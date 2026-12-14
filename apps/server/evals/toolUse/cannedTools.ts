@@ -268,6 +268,7 @@ export function makeCannedComputerLayer(calls: Array<ToolCall>) {
   const grantId = "eval-grant";
   const app = { bundleId: "com.apple.TextEdit", pid: 4242, windowId: 101 };
   return Layer.mock(ComputerControlService)({
+    supportsNativeApps: true,
     connectChromeTab: (_, input) =>
       Effect.sync(() => {
         calls.push({ tool: "chrome_connect", input });

@@ -42,6 +42,7 @@ import {
   type OverlayHostHooks,
   type OverlayUpdatePayload,
 } from "./DesktopOverlayCoordinator.ts";
+import { createWindowsBrowserStop } from "./WindowsBrowserStop.ts";
 import { MacosComputerUseHelper, type MacosHelperOptions } from "./MacosComputerUseHelper.ts";
 
 const decodeUpdateCommand = Schema.decodeUnknownSync(FleetDesktopCommand, {
@@ -198,7 +199,7 @@ export class DesktopControlRuntime {
             liveChrome?.handleGrantPausedChanged(grant);
           }
           if (grant.status === "active") {
-            void coordinator?.showGrantOnPill(
+            void coordinator?.refreshGrantOnPill(
               grant,
               "Resumed",
               grant.kind === "chrome_tab" ? "Background tab" : "Background",
@@ -1352,7 +1353,13 @@ export const layer = Layer.effect(
     let cachedAdvertisedOrigins: string[] = [];
     let cachedAdvertisedExpiresAt = 0;
 
-    const runtime = new DesktopControlRuntime({
+    const showStop =
+      environment.platform === "win32"
+        ? createWindowsBrowserStop(() => {
+            void runtime.overlay.stopAll("USER_STOPPED_PILL").catch(() => undefined);
+          })
+        : undefined;
+    const runtime: DesktopControlRuntime = new DesktopControlRuntime({
       helperOptions: {
         resourcesPath: environment.resourcesPath,
         desktopRootDir: environment.appRoot,
@@ -1408,6 +1415,7 @@ export const layer = Layer.effect(
           }
         : {}),
       overlayHooks: {
+        ...(showStop ? { setBrowserStopVisible: showStop } : {}),
         registerGlobalShortcut(accelerator, onTrigger) {
           void Effect.runPromise(globalShortcut.register(accelerator, onTrigger));
         },

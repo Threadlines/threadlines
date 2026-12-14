@@ -27,7 +27,6 @@ import {
   __setEnvironmentApiOverrideForTests,
 } from "../../environmentApi";
 import { writePrimaryEnvironmentDescriptor } from "../../environments/primary/context";
-import { useSavedEnvironmentRuntimeStore } from "../../environments/runtime";
 import { resetTestPage } from "../../lib/testPage.browser-harness";
 import { __resetLocalApiForTests } from "../../localApi";
 import { AppAtomRegistryProvider, resetAppAtomRegistryForTests } from "../../rpc/atomRegistry";
@@ -36,6 +35,7 @@ import {
   resetServerStateForTests,
   setServerConfigSnapshot,
 } from "../../rpc/serverState";
+import { SettingsAvailabilityProvider } from "../settings/settingsPlaceAvailability";
 import { ComputerSettingsPanel } from "../settings/ComputerSettings";
 import { ToastProvider } from "../ui/toast";
 import { ComputerApprovalCard } from "./ComputerApprovalCard";
@@ -170,6 +170,7 @@ describe("Computer & Chrome", () => {
       capabilities: { repositoryIdentity: true, computerControl: true },
     });
     __setEnvironmentApiOverrideForTests(MAC, {
+      dictation: { subscribeStatus: () => () => undefined },
       computer: {
         ...computerApi,
         subscribeState: (listener: (next: ComputerControlStatus) => void) => {
@@ -191,50 +192,75 @@ describe("Computer & Chrome", () => {
   });
 
   describe("Settings page", () => {
-    it("offers only browser sharing and Windows stop controls on an updated Windows desktop", async () => {
+    it("offers Chrome on Windows without Mac permissions and lets the user stop a shared tab", async () => {
       const config = serverConfig({ enableChromeControl: true });
       const environment = {
         ...config.environment,
-        label: "PC",
-        platform: { os: "windows", arch: "x64" },
-        capabilities: { ...config.environment.capabilities, windowsBrowserControl: true },
-      } as const;
+        label: "Windows",
+        platform: { os: "windows", arch: "x64" } as const,
+      };
       writePrimaryEnvironmentDescriptor(environment);
       setServerConfigSnapshot({ ...config, environment });
       status = {
         ...BASE_STATUS,
         enableComputerUse: false,
         chromeBrowsers: [
-          { id: "chrome", label: "Google Chrome", status: "permission_denied" },
-          { id: "edge", label: "Microsoft Edge", status: "toggle_off" },
+          { id: "chrome", label: "Google Chrome", status: "toggle_off" },
+          { id: "edge", label: "Microsoft Edge", status: "permission_denied" },
+        ],
+        activeGrants: [
+          {
+            grantId: "windows-tab",
+            kind: "chrome_tab",
+            threadId: THREAD,
+            participantId: null,
+            agentLabel: "Codex",
+            targetLabel: "Orders",
+            approvedOrigin: "https://shop.example.com",
+            status: "active",
+            expiresAtMs: Date.now() + 15_000,
+          },
         ],
       };
-      const screen = await mountInRouter(<ComputerSettingsPanel />);
-      await expect.element(page.getByText(/edge:\/\/inspect/)).toBeVisible();
-      await expect.element(page.getByText(/Windows blocked access/)).toBeVisible();
-      await expect.element(page.getByText(/Ctrl\+Shift\+Period/)).toBeVisible();
+      function WindowsThread() {
+        const control = useThreadComputerControl(environment.environmentId, THREAD);
+        return (
+          control && (
+            <ComputerLiveControlRows environmentId={environment.environmentId} control={control} />
+          )
+        );
+      }
+      const screen = await mountInRouter(
+        <SettingsAvailabilityProvider
+          surface="full"
+          host={{ searchActive: false, searchSession: 0 }}
+        >
+          <ComputerSettingsPanel />
+          <WindowsThread />
+        </SettingsAvailabilityProvider>,
+      );
+      const toggle = page.getByRole("switch", { name: "Control real Chrome" });
+      await expect.element(toggle).toBeEnabled();
       expect(document.querySelector('[data-place="computer.mac"]')).toBeNull();
       expect(document.querySelector('[data-place="computer.apps"]')).toBeNull();
-      expect(document.body.textContent).not.toMatch(/macOS|Mac apps|System Settings/);
-      await page.getByRole("switch", { name: "Share browser tabs" }).click();
+      await expect.element(page.getByText(/Check that your Windows account/)).toBeVisible();
+      await expect.element(page.getByText(/chrome:\/\/inspect/)).toBeVisible();
+      await page.getByRole("button", { name: "Stop", exact: true }).click();
+      await vi.waitFor(() =>
+        expect(computerApi.stopGrant).toHaveBeenCalledWith({
+          grantId: "windows-tab",
+          reason: "USER_STOP",
+        }),
+      );
+      await toggle.click();
       await vi.waitFor(() =>
         expect(updateServerSettings).toHaveBeenCalledWith({ enableChromeControl: false }),
       );
-      await screen.unmount();
-    });
-
-    it("does not offer sharing on older Windows servers with only the original capability", async () => {
-      const config = serverConfig({});
-      const environment = {
-        ...config.environment,
-        platform: { os: "windows", arch: "x64" },
-      } as const;
-      writePrimaryEnvironmentDescriptor(environment);
-      setServerConfigSnapshot({ ...config, environment });
-      const screen = await mountInRouter(<ComputerSettingsPanel />);
-      await expect.element(page.getByText(/Open the latest Threadlines desktop app/)).toBeVisible();
-      expect(document.querySelector('[role="switch"]')).toBeNull();
-      expect(computerApi.getState).not.toHaveBeenCalled();
+      await expect.element(toggle).toHaveAttribute("aria-checked", "false");
+      await toggle.click();
+      await vi.waitFor(() =>
+        expect(updateServerSettings).toHaveBeenCalledWith({ enableChromeControl: true }),
+      );
       await screen.unmount();
     });
 
@@ -371,68 +397,6 @@ describe("Computer & Chrome", () => {
       expect(chromeRow?.textContent).toContain("without naming Threadlines");
       await screen.unmount();
     });
-  });
-
-  it("sends Stop to the linked Windows desktop that owns the shared tab", async () => {
-    const pc = EnvironmentId.make("linked-windows");
-    const stopGrant = vi.fn(async () => ({ revoked: true }));
-    useSavedEnvironmentRuntimeStore.getState().patch(pc, {
-      descriptor: {
-        environmentId: pc,
-        label: "PC",
-        platform: { os: "windows", arch: "x64" },
-        serverVersion: "0.0.0-test",
-        capabilities: {
-          repositoryIdentity: true,
-          computerControl: true,
-          windowsBrowserControl: true,
-        },
-      },
-    });
-    __setEnvironmentApiOverrideForTests(pc, {
-      computer: {
-        ...computerApi,
-        stopGrant,
-        subscribeState(listener: (next: ComputerControlStatus) => void) {
-          listener({
-            ...BASE_STATUS,
-            enableComputerUse: false,
-            activeGrants: [
-              {
-                grantId: "pc-tab",
-                kind: "chrome_tab",
-                threadId: THREAD,
-                participantId: null,
-                agentLabel: "Codex",
-                targetLabel: "example.com",
-                status: "active",
-                expiresAtMs: Date.now() + 15000,
-              },
-            ],
-          });
-          return () => undefined;
-        },
-      },
-    } as unknown as EnvironmentApi);
-    function LinkedRow() {
-      return (
-        <ComputerLiveControlRows
-          environmentId={pc}
-          control={useThreadComputerControl(pc, THREAD)}
-        />
-      );
-    }
-    try {
-      const screen = await mountInRouter(<LinkedRow />);
-      await page.getByRole("button", { name: "Stop", exact: true }).click();
-      await vi.waitFor(() =>
-        expect(stopGrant).toHaveBeenCalledWith({ grantId: "pc-tab", reason: "USER_STOP" }),
-      );
-      expect(computerApi.stopGrant).not.toHaveBeenCalled();
-      await screen.unmount();
-    } finally {
-      useSavedEnvironmentRuntimeStore.getState().clear(pc);
-    }
   });
 
   describe("Chrome connection", () => {

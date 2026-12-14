@@ -14,7 +14,7 @@ import {
 } from "../../browserPanelStore";
 import { Button } from "../ui/button";
 import { pushNavigationPolicy, readBrowserSiteAccess } from "./browserApprovals";
-import { clearPageUserEdit } from "./browserLifecycle";
+import { clearPageUserEdit, notePageRendererGone } from "./browserLifecycle";
 import type { BrowserViewport } from "./pageSizes";
 import { useBrowserLiveStore } from "../../browserLiveStore";
 import { isElectron } from "../../env";
@@ -436,6 +436,7 @@ export function PreviewTabFrame({
     };
     const onStop = () => publishNav(false);
     const onCrash = () => {
+      notePageRendererGone(threadRef, tab.id);
       setCrashed(true);
       publishNav(false);
     };

@@ -1,5 +1,6 @@
 /**
- * Passkeys in the browser panel, through Touch ID.
+ * Electron uses the Windows platform authenticator automatically. On macOS
+ * the browser panel must configure Touch ID before pages can use it.
  *
  * Electron serves WebAuthn's platform authenticator only once it is told where
  * to keep credentials: a keychain access group the app is entitled to. That
@@ -74,13 +75,6 @@ export function passkeyAccountLabel(account: Electron.WebAuthnAccount): string {
   return displayName || name || "Passkey";
 }
 
-/** The window showing a frame: the app window around a panel tab, or a sign-in pop-up. */
-function windowShowing(frame: Electron.WebFrameMain | null): Electron.BrowserWindow | null {
-  const contents = frame === null ? undefined : Electron.webContents.fromFrame(frame);
-  if (contents === undefined || contents.isDestroyed()) return null;
-  return Electron.BrowserWindow.fromWebContents(contents.hostWebContents ?? contents);
-}
-
 /**
  * Answers a page that found several of the user's passkeys for a site.
  *
@@ -94,8 +88,9 @@ export function choosePasskeyAccount(
   details: Electron.SelectWebauthnAccountDetails,
   callback: (credentialId?: string | null) => void,
 ): void {
+  const frame = details.frame;
   const [only, ...others] = details.accounts;
-  if (only === undefined) {
+  if (only === undefined || frame === null || frame.isDestroyed() || frame.detached) {
     callback();
     return;
   }
@@ -113,13 +108,37 @@ export function choosePasskeyAccount(
     cancelId: buttons.length - 1,
     noLink: true,
   };
-  const parent = windowShowing(details.frame);
-  const shown =
-    parent === null
-      ? Electron.dialog.showMessageBox(options)
-      : Electron.dialog.showMessageBox(parent, options);
-  shown.then(
-    ({ response }) => callback(details.accounts[response]?.credentialId ?? null),
-    () => callback(),
-  );
+  // The site may navigate away or close its popup while the chooser is open.
+  const choose = async () => {
+    const contents = Electron.webContents.fromFrame(frame);
+    if (!contents || contents.isDestroyed()) return null;
+    const parent = Electron.BrowserWindow.fromWebContents(contents.hostWebContents ?? contents);
+    if (!parent || parent.isDestroyed()) return null;
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    const onNavigate = (event: Electron.WebContentsDidStartNavigationEventParams) => {
+      if (!event.isSameDocument && (event.isMainFrame || event.frame === frame)) cancel();
+    };
+    contents.on("did-start-navigation", onNavigate);
+    contents.once("destroyed", cancel);
+    try {
+      const { response } = await Electron.dialog.showMessageBox(parent, {
+        ...options,
+        signal: controller.signal,
+      });
+      if (
+        controller.signal.aborted ||
+        details.frame === null ||
+        frame.isDestroyed() ||
+        frame.detached
+      ) {
+        return null;
+      }
+      return details.accounts[response]?.credentialId ?? null;
+    } finally {
+      contents.off("did-start-navigation", onNavigate);
+      contents.off("destroyed", cancel);
+    }
+  };
+  void choose().then(callback, () => callback());
 }

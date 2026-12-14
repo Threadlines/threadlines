@@ -12,6 +12,7 @@
     "dev:electron": "node scripts/dev-electron.mjs",
     "dev:server-bundle": "vp run --filter @threadlines/server dev:bundle",
     "smoke-test": "node scripts/smoke-test.mjs",
+    "smoke-test:browser": "node scripts/browser-smoke.mjs",
     "start": "node scripts/start-electron.mjs",
     "test": "vp exec vp test run --passWithNoTests",
     "typecheck": "tsc --noEmit",

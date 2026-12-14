@@ -1,4 +1,8 @@
-import { makeLocalFileTracer, makeTraceSink } from "@threadlines/shared/observability";
+import {
+  makeLocalFileTracer,
+  makeTraceSink,
+  type TraceRecordHead,
+} from "@threadlines/shared/observability";
 import { parsePersistedServerObservabilitySettings } from "@threadlines/shared/serverSettings";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
@@ -29,6 +33,48 @@ const DESKTOP_LOG_BATCH_WINDOW_MS = 25;
 const DESKTOP_LOG_BATCH_MAX_BYTES = 16 * 1024;
 const DESKTOP_BACKEND_CHILD_LOG_FIBER_ID = "#backend-child";
 const DESKTOP_TRACE_BATCH_WINDOW_MS = 200;
+const DESKTOP_SLOW_TRACE_RECORD_THRESHOLD_MS = 1_000;
+const DESKTOP_TRACE_SAMPLE_MODULO = 20;
+
+const sampledDesktopSpanNames = new Set([
+  "desktop.backdropMonitor.setBackdropActive",
+  "desktop.ipc.invoke",
+  "desktop.ipc.preview.memory",
+  "desktop.ipc.preview.setLifecycle",
+  "PreviewAutomation.attach",
+  "PreviewAutomation.attachDebugger",
+  "PreviewAutomation.setLifecycle",
+]);
+
+function traceSampleHash(input: string): number {
+  let hash = 2_166_136_261;
+  for (let index = 0; index < input.length; index += 1) {
+    hash ^= input.charCodeAt(index);
+    hash = Math.imul(hash, 16_777_619);
+  }
+  return hash >>> 0;
+}
+
+export function shouldRecordDesktopLocalTrace(record: TraceRecordHead): boolean {
+  if (record.durationMs >= DESKTOP_SLOW_TRACE_RECORD_THRESHOLD_MS || record.events.length > 0) {
+    return true;
+  }
+  if (
+    record.type === "effect-span" &&
+    record.exit !== undefined &&
+    record.exit._tag !== "Success"
+  ) {
+    return true;
+  }
+  if (sampledDesktopSpanNames.has(record.name)) {
+    return (
+      traceSampleHash(`${record.traceId}:${record.spanId}:${record.name}`) %
+        DESKTOP_TRACE_SAMPLE_MODULO ===
+      0
+    );
+  }
+  return true;
+}
 
 function isBrokenPipeError(error: unknown): boolean {
   return (
@@ -487,6 +533,7 @@ const tracerLayer = Layer.unwrap(
       maxFiles: DESKTOP_LOG_FILE_MAX_FILES,
       batchWindowMs: DESKTOP_TRACE_BATCH_WINDOW_MS,
       sink,
+      shouldRecord: shouldRecordDesktopLocalTrace,
       ...(delegate ? { delegate } : {}),
     });
 

@@ -79,21 +79,24 @@ async function setRunState(
   threadRef: ScopedThreadRef,
   tabId: string,
   state: PageRunState,
-): Promise<void> {
+): Promise<boolean> {
   const key = livePageKey(threadRef, tabId);
   if ((runStateByPage.get(key) ?? "active") === state) {
-    return;
+    return false;
   }
   const webContentsId = webContentsIdOf(threadRef, tabId);
   if (webContentsId === null) {
-    return;
+    return false;
   }
   runStateByPage.set(key, state);
+  let applied = true;
   await window.desktopBridge?.previewSetLifecycle?.({ webContentsId, state }).catch(() => {
+    applied = false;
     // Unknown now, unless a newer change was asked for since: that one owns
     // the record.
     if (runStateByPage.get(key) === state) runStateByPage.delete(key);
   });
+  return applied;
 }
 
 /**
@@ -105,7 +108,7 @@ function wake(threadRef: ScopedThreadRef, tabId: string): Promise<void> {
   if (runStateByPage.get(livePageKey(threadRef, tabId)) === "working") {
     return Promise.resolve();
   }
-  return setRunState(threadRef, tabId, "active");
+  return setRunState(threadRef, tabId, "active").then(() => undefined);
 }
 
 /** Two frames of the app, or a moment if the window is not drawing. */
@@ -195,6 +198,11 @@ export function notePageHidden(threadRef: ScopedThreadRef, tabId: string): void 
   }
 }
 
+/** Clears cached desktop run state when a guest renderer crashes and loses overrides. */
+export function notePageRendererGone(threadRef: ScopedThreadRef, tabId: string): void {
+  runStateByPage.delete(livePageKey(threadRef, tabId));
+}
+
 /** Forgets a thread's pages once its browser has closed. */
 export function forgetThreadPages(threadRef: ScopedThreadRef): void {
   const prefix = `${scopedThreadKey(threadRef)}\n`;
@@ -223,7 +231,13 @@ export function hasLifecycleWork(): boolean {
   for (const [threadKey, browser] of Object.entries(live.liveByThreadKey)) {
     const state = selectThreadBrowserState(panel.browserStateByThreadKey, browser.threadRef);
     const shownTab = live.shownThreadKey === threadKey ? state.activeTabId : null;
-    if (state.tabs.some((tab) => tab.id !== shownTab)) {
+    if (
+      state.tabs.some(
+        (tab) =>
+          tab.id !== shownTab &&
+          !selectLivePageState(live.pageStateByThreadKey, browser.threadRef, tab.id).evicted,
+      )
+    ) {
       return true;
     }
   }
@@ -257,6 +271,10 @@ export async function runBrowserLifecycleCheck(now = Date.now()): Promise<void> 
       shareByWebContents.set(id, process.workingSetKb / process.webContentsIds.length);
     }
   }
+  const desktopLifecycleByWebContents =
+    memory?.lifecycles !== undefined
+      ? new Map(memory.lifecycles.map((entry) => [entry.webContentsId, entry.state]))
+      : null;
 
   const pages: Array<LifecyclePage & { threadRef: ScopedThreadRef; tabId: string }> = [];
   for (const browser of Object.values(live.liveByThreadKey)) {
@@ -333,16 +351,21 @@ export async function runBrowserLifecycleCheck(now = Date.now()): Promise<void> 
     }
     await setRunState(page.threadRef, page.tabId, "active");
   }
+  const transitionedThisPass = new Set<string>();
   for (const key of plan.background) {
     const page = byKey.get(key);
     if (page === undefined || !stillIdle(page)) continue;
     live.setPageState(page.threadRef, page.tabId, { drawn: false });
-    await setRunState(page.threadRef, page.tabId, "background");
+    if (await setRunState(page.threadRef, page.tabId, "background")) {
+      transitionedThisPass.add(key);
+    }
   }
   for (const key of plan.freeze) {
     const page = byKey.get(key);
     if (page === undefined || !stillIdle(page)) continue;
-    await setRunState(page.threadRef, page.tabId, "frozen");
+    if (await setRunState(page.threadRef, page.tabId, "frozen")) {
+      transitionedThisPass.add(key);
+    }
   }
   for (const key of plan.evict) {
     const page = byKey.get(key);
@@ -352,23 +375,43 @@ export async function runBrowserLifecycleCheck(now = Date.now()): Promise<void> 
     live.setPageState(page.threadRef, page.tabId, { evicted: true, drawn: false });
   }
   // The desktop makes a page active before any command on it, and not every
-  // command comes through here (a theme change restyles hidden pages too). So
-  // what each idle page should be is said again; the desktop ignores a state a
-  // page is already in.
+  // command comes through here (a theme change restyles hidden pages too).
+  // Reconcile only pages whose desktop state actually drifted (or all idle
+  // pages when talking to a desktop bridge that does not report lifecycles).
   const evicted = new Set(plan.evict);
   for (const page of pages) {
     const state = runStateByPage.get(page.key);
     if (
       state === undefined ||
       state === "active" ||
-      state === "working" ||
       evicted.has(page.key) ||
-      !stillIdle(page)
+      transitionedThisPass.has(page.key)
     ) {
       continue;
     }
     const webContentsId = webContentsIdOf(page.threadRef, page.tabId);
     if (webContentsId === null) continue;
+    if (state === "working") {
+      // Only re-assert `working` when desktop explicitly reports drift (for
+      // example after a renderer crash restored background throttling).
+      if (
+        desktopLifecycleByWebContents === null ||
+        desktopLifecycleByWebContents.get(webContentsId) === "working"
+      ) {
+        continue;
+      }
+      await window.desktopBridge
+        ?.previewSetLifecycle?.({ webContentsId, state: "working" })
+        .catch(() => undefined);
+      continue;
+    }
+    if (!stillIdle(page)) continue;
+    if (
+      desktopLifecycleByWebContents !== null &&
+      desktopLifecycleByWebContents.get(webContentsId) === state
+    ) {
+      continue;
+    }
     await window.desktopBridge
       ?.previewSetLifecycle?.({ webContentsId, state })
       .catch(() => undefined);

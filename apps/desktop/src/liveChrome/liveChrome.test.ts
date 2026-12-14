@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Duplex } from "node:stream";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { ComputerGrantRegistry } from "../computerUse/computerUsePolicy.ts";
 import { DesktopOverlayCoordinator } from "../computerUse/DesktopOverlayCoordinator.ts";
@@ -1778,11 +1778,15 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-redir-races-"));
     const sockets: Duplex[] = [];
     let targetSeq = 0;
+    let lateScreenshot: (() => void) | undefined;
+    let stalledCaptures = 0;
     let mode:
       | "load_then_www_during_frametree"
       | "attach_revoked_during_paint"
       | "inflight_nav_delayed_detach"
       | "idle_redirect_before_nav"
+      | "stalled_frame_tree"
+      | "stalled_screenshot"
       | "redirect_during_screenshot" = "load_then_www_during_frametree";
 
     let detachAcked = false;
@@ -1918,6 +1922,7 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
               reply({ id: msg.id, result: { frameId: "f_main" } });
             }
           } else if (msg.method === "Page.getFrameTree") {
+            if (mode === "stalled_frame_tree") continue;
             if (mode === "load_then_www_during_frametree") {
               // While Page.getFrameTree is pending after Page.loadEventFired, emit a second
               // navigation to www.google.com — must NOT silently auto-promote.
@@ -1968,7 +1973,10 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
               },
             });
           } else if (msg.method === "Page.captureScreenshot") {
-            if (mode === "redirect_during_screenshot") {
+            if (mode === "stalled_screenshot") {
+              stalledCaptures += 1;
+              lateScreenshot = () => reply({ id: msg.id, result: { data: "late" } });
+            } else if (mode === "redirect_during_screenshot") {
               // Tab redirects while captureScreenshot is in flight.
               reply({
                 method: "Page.frameNavigated",
@@ -2014,7 +2022,9 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
               });
             }
             const expr = String(msg.params?.expression ?? "");
-            if (expr.includes("iframe")) {
+            if (expr.includes("injected.ariaSnapshot(")) {
+              reply({ id: msg.id, result: { result: { value: "Orders" } } });
+            } else if (expr.includes("iframe")) {
               reply({ id: msg.id, result: { result: { value: false } } });
             } else {
               reply({ id: msg.id, result: { result: { value: { ok: true } } } });
@@ -2051,6 +2061,7 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
       overlay,
       excludedOrigins: new Set(),
       browserCandidates: [{ id: "chrome", label: "Google Chrome", userDataDir: tmpDir }],
+      screenshotTimeoutMs: 500,
       getInjectedSource: () => "globalThis.__mock = true;",
     });
 
@@ -2173,7 +2184,7 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
         expect(preRevokedNav.error.redirect?.toOrigin).toBe("https://docs.stripe.com");
       }
 
-      // 5. Redirect during Page.captureScreenshot discards pixels and returns ORIGIN_CHANGED + query-free redirect.
+      // A stalled screenshot must leave the same grant usable for an accessibility snapshot.
       mode = "idle_redirect_before_nav";
       currentFrame = {
         url: "https://stripe.com/",
@@ -2188,6 +2199,43 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
       });
       expect(shotGrant.ok).toBe(true);
       if (!shotGrant.ok) return;
+      mode = "stalled_frame_tree";
+      const unreachable = await liveChrome.invokeTabOperation({
+        grantId: shotGrant.result.grantId,
+        caller,
+        op: { op: "screenshot" },
+      });
+      expect(unreachable).toMatchObject({ ok: false, error: { code: "TAB_UNREACHABLE" } });
+
+      mode = "stalled_screenshot";
+      const send = vi.spyOn(liveChrome["clientsByBrowser"].get("chrome")!, "send");
+      const timedOut = await liveChrome.invokeTabOperation({
+        grantId: shotGrant.result.grantId,
+        caller,
+        op: { op: "screenshot" },
+      });
+      const capture = send.mock.calls.find(([method]) => method === "Page.captureScreenshot");
+      send.mockRestore();
+      expect(capture?.[3]).toBeGreaterThan(0);
+      expect(capture?.[3]).toBeLessThanOrEqual(500);
+      expect(timedOut).toMatchObject({
+        ok: false,
+        error: {
+          code: "CDP_TIMEOUT",
+          retryable: false,
+          message: expect.stringContaining("chrome_snapshot"),
+        },
+      });
+      expect(stalledCaptures).toBe(1);
+      lateScreenshot?.();
+      const snapshot = await liveChrome.invokeTabOperation({
+        grantId: shotGrant.result.grantId,
+        caller,
+        op: { op: "snapshot" },
+      });
+      expect(snapshot).toMatchObject({ ok: true, result: { ariaSnapshot: "Orders" } });
+
+      // A redirect during capture still discards pixels and returns a query-free redirect.
       mode = "redirect_during_screenshot";
       const shotRedir = await liveChrome.invokeTabOperation({
         grantId: shotGrant.result.grantId,

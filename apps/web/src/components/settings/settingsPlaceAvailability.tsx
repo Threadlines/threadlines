@@ -10,7 +10,7 @@ import {
   useState,
 } from "react";
 
-import { computerSupport } from "../computer/computerSupport";
+import { controlPlatform } from "../computer/controlPlatform";
 import { useDictationStatus } from "../../dictation/dictationStatusStore";
 import {
   usePrimaryEnvironmentDescriptor,
@@ -99,8 +99,7 @@ export interface PlaceSignals {
   readonly vcsJujutsu: boolean;
   /** This computer's server has devices (capability `devices`). */
   readonly devices: boolean;
-  readonly computerControl: boolean;
-  readonly macAppControl: boolean;
+  readonly computerControl: ReturnType<typeof controlPlatform>;
   readonly suggestionProviders: ReadonlySet<string>;
 }
 
@@ -166,15 +165,15 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   "devices.enable": (s) => !s.phone && s.devices,
   "devices.agentAccess": (s) => !s.phone && s.devices,
   "devices.tools": (s) => !s.phone && s.devices,
-  // The phone rule in placeShown keeps Computer & Chrome out of phone search.
-  "settings.computer": (s) => s.computerControl,
-  "computer.mac": (s) => s.computerControl && s.macAppControl,
-  "computer.enableMac": (s) => s.computerControl && s.macAppControl,
-  "computer.chrome": (s) => s.computerControl,
-  "computer.enableChrome": (s) => s.computerControl,
-  "computer.apps": (s) => s.computerControl && s.macAppControl,
-  "computer.alwaysAllowed": (s) => s.computerControl && s.macAppControl,
-  "computer.blocked": (s) => s.computerControl && s.macAppControl,
+  // Both desktops offer Chrome. Only Macs offer native app control.
+  "settings.computer": (s) => s.computerControl !== null,
+  "computer.mac": (s) => s.computerControl === "darwin",
+  "computer.enableMac": (s) => s.computerControl === "darwin",
+  "computer.chrome": (s) => s.computerControl !== null,
+  "computer.enableChrome": (s) => s.computerControl !== null,
+  "computer.apps": (s) => s.computerControl === "darwin",
+  "computer.alwaysAllowed": (s) => s.computerControl === "darwin",
+  "computer.blocked": (s) => s.computerControl === "darwin",
   // Providers › Suggestions: only providers the user currently has turned on.
   "providers.suggestions": (s) => s.suggestionProviders.size > 0,
   "providers.claudeSuggestions": (s) => s.suggestionProviders.has("claudeAgent"),
@@ -217,8 +216,7 @@ export const STATIC_SIGNALS: PlaceSignals = {
   sourceControlAgentGitRules: true,
   vcsJujutsu: true,
   devices: true,
-  computerControl: true,
-  macAppControl: true,
+  computerControl: "darwin",
   suggestionProviders: new Set(Object.keys(SUGGESTION_SETTINGS)),
 };
 
@@ -318,7 +316,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
   const sourceControlAgentGitRules = capabilities?.sourceControlAgentGitRules === true;
   const vcsJujutsu = capabilities?.vcsJujutsu === true;
   const devices = capabilities?.devices === true;
-  const support = computerSupport(effectiveDescriptor);
+  const computerControl = controlPlatform(effectiveDescriptor);
   const alertsSupport = pushAlertsSupport();
   const alertsShown = alertsSupport !== "unsupported" && alertComputers > 0;
   const canSetBackground = background !== null && canSetDesktopBackgroundOptions();
@@ -347,8 +345,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       sourceControlAgentGitRules,
       vcsJujutsu,
       devices,
-      computerControl: support !== null,
-      macAppControl: support === "mac",
+      computerControl,
       suggestionProviders,
     }),
     [
@@ -362,7 +359,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       background,
       canSetBackground,
       suggestionProviders,
-      support,
+      computerControl,
       customWorktreesDirectory,
       desktopReach,
       devices,

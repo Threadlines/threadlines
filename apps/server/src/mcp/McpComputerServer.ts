@@ -68,7 +68,7 @@ import {
   COMPUTER_SCREENSHOT_TOOL_NAME,
   COMPUTER_SCROLL_TOOL_NAME,
   COMPUTER_SNAPSHOT_TOOL_NAME,
-  computerToolsForPlatform,
+  COMPUTER_TOOLS,
   COMPUTER_TYPE_TOOL_NAME,
 } from "./computerTools.ts";
 import {
@@ -232,9 +232,7 @@ export const CHROME_TAB_QUICK_START =
 export const COMPUTER_APPS_QUICK_START =
   "Inspect an approved window with computer_snapshot (pass ocr: true for canvas or PDF apps) or computer_screenshot, then act with computer_click, computer_type, computer_press, computer_drag, computer_scroll, and computer_app. Prefer element refs from snapshots so actions run in the background without moving the user's cursor. If a call returns USER_TOOK_CONTROL or OUTCOME_UNKNOWN, stop and inspect before retrying.";
 
-const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools")(function* (
-  platform: NodeJS.Platform,
-) {
+const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools")(function* () {
   const server = yield* McpServer.McpServer;
   const computer = yield* ComputerControlService;
   const validationErrors = new WeakSet<McpSchema.CallToolResult>();
@@ -503,7 +501,8 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
     keyOf: ({ tool, outcome }) => `${tool}\u0000${outcome}`,
   });
 
-  for (const tool of computerToolsForPlatform(platform)) {
+  for (const tool of COMPUTER_TOOLS) {
+    if (!computer.supportsNativeApps && !tool.name.startsWith("chrome_")) continue;
     const handle = handlers[tool.name]!;
     yield* server.addTool({
       tool: describe(tool),
@@ -530,24 +529,18 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
 });
 
 export const COMPUTER_MCP_SERVER_INSTRUCTIONS =
-  "Control approved macOS apps (computer_*) and user-shared real Chrome tabs (chrome_*) on this Mac. Prefer threadlines_browser for localhost/dev previews, chrome_* for signed-in real Chrome tabs, and computer_* for native Mac apps.";
+  "Use threadlines_browser for local previews and chrome_* for user-shared Chrome tabs on Windows and macOS. Only macOS offers computer_* for approved native apps.";
 
-export const layerForPlatform = (platform: NodeJS.Platform) =>
-  Layer.fresh(
-    Layer.effectDiscard(registerComputerTools(platform)).pipe(
-      Layer.provideMerge(
-        McpServer.layerHttp({
-          name: "threadlines-computer",
-          version: "1",
-          path: MCP_COMPUTER_ROUTE_PATH,
-          instructions:
-            platform === "win32"
-              ? "Use chrome_* for a user-approved Chrome, Edge or Brave tab on Windows. Use threadlines_browser for previews and ordinary browsing."
-              : COMPUTER_MCP_SERVER_INSTRUCTIONS,
-          protocols: [McpProtocol.v2025_06_18],
-        }).pipe(Layer.provide(AuthenticationLive)),
-      ),
+export const layer = Layer.fresh(
+  Layer.effectDiscard(registerComputerTools()).pipe(
+    Layer.provideMerge(
+      McpServer.layerHttp({
+        name: "threadlines-computer",
+        version: "1",
+        path: MCP_COMPUTER_ROUTE_PATH,
+        instructions: COMPUTER_MCP_SERVER_INSTRUCTIONS,
+        protocols: [McpProtocol.v2025_06_18],
+      }).pipe(Layer.provide(AuthenticationLive)),
     ),
-  );
-
-export const layer = layerForPlatform(process.platform);
+  ),
+);

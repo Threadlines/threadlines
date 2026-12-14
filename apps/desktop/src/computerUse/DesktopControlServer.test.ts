@@ -45,6 +45,53 @@ async function postJson(
 }
 
 describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
+  it("keeps Stop visible across threads and restores it when an idle tab is used again", async () => {
+    const visible = vi.fn();
+    const runtime = new DesktopControlRuntime({
+      initialFlags: { enableComputerUse: false, enableChromeControl: true },
+      overlayHooks: { setBrowserStopVisible: visible },
+      helperOptions: { platform: "win32" },
+    });
+    const tab = (threadId: string) => {
+      const result = runtime.registry.registerGrant({
+        kind: "chrome_tab",
+        caller: { ...testCaller, threadId },
+        agentLabel: "Agent",
+        targetLabel: "Orders",
+        chromeTargetId: threadId,
+        approvedOrigin: "https://example.com",
+      });
+      if (!result.ok) throw new Error(result.error.message);
+      return result.grant;
+    };
+    await runtime.start();
+    try {
+      const first = tab("one");
+      const second = tab("two");
+      await runtime.overlay.showGrantOnPill(first);
+      await runtime.overlay.showGrantOnPill(second);
+      runtime.registry.setPaused(second.grantId, true);
+      await runtime.overlay.hideOverlayForIdleThread("one");
+      expect(visible).toHaveBeenLastCalledWith(true);
+      runtime.registry.revokeGrant(second.grantId, "USER_STOP");
+      expect(visible).toHaveBeenLastCalledWith(false);
+      expect(runtime.registry.listActiveGrants()).toEqual([first]);
+      runtime.registry.setPaused(first.grantId, true);
+      await runtime.overlay.refreshGrantOnPill(first, "Paused for sign-in");
+      runtime.registry.setPaused(first.grantId, false);
+      expect(visible).toHaveBeenLastCalledWith(false);
+      await runtime.overlay.showGrantOnPill(first);
+      expect(visible).toHaveBeenLastCalledWith(true);
+      await runtime.overlay.stopAll("USER_STOPPED_PILL");
+      expect(visible).toHaveBeenLastCalledWith(false);
+      expect(runtime.registry.listActiveGrants()).toEqual([]);
+      await runtime.overlay.showGrantOnPill(first);
+      expect(visible).toHaveBeenLastCalledWith(false);
+    } finally {
+      await runtime.close();
+    }
+  });
+
   it("limits the private update route to authenticated, current desktop commands", async () => {
     const runtime = new DesktopControlRuntime();
     const { url, token } = await runtime.start();
@@ -212,6 +259,10 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
     const activeBlockers = new Set<number>();
     let failNextStops = 1;
     const resolveDelayedRef: { fn: (() => void) | null } = { fn: null };
+    let markDelayedStartEntered!: () => void;
+    const delayedStartEntered = new Promise<void>((resolve) => {
+      markDelayedStartEntered = resolve;
+    });
     const preventAppSuspension = vi.fn(async () => {
       const id = nextBlockerId++;
       if (id === 201) {
@@ -220,6 +271,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
             activeBlockers.add(id);
             resolve();
           };
+          markDelayedStartEntered();
         });
         return id;
       }
@@ -265,9 +317,10 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       expect(activeBlockers.has(200)).toBe(true);
 
       // Scheduled retry calls stop(200) again and clears the blocker.
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      expect(activeBlockers.size).toBe(0);
-      expect(stop).toHaveBeenCalledTimes(2);
+      await vi.waitFor(() => {
+        expect(activeBlockers.size).toBe(0);
+        expect(stop).toHaveBeenCalledTimes(2);
+      });
       expect(stop).toHaveBeenNthCalledWith(2, 200);
 
       // Aborted/exited engage whose immediate stop fails must also retain and retry the blocker ID.
@@ -276,7 +329,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
         active: true,
         desktopLaunchId: "launch-retry",
       });
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await delayedStartEntered;
       const exitPromise = runtime.onBackendExited();
       resolveDelayedRef.fn?.();
       const engageRes = await pendingEngage;

@@ -551,9 +551,7 @@ const withComputerTestHarness = async <A>(
           return yield* Effect.gen(function* () {
             const service = yield* ComputerControlService;
             const settingsService = yield* ServerSettingsService;
-            yield* McpComputerServer.layerForPlatform(
-              options.serviceOptions?.platform ?? "darwin",
-            ).pipe(HttpRouter.serve, Layer.build);
+            yield* McpComputerServer.layer.pipe(HttpRouter.serve, Layer.build);
             const httpServer = yield* HttpServer.HttpServer;
             const port = (httpServer.address as NetAddress.InetAddress).port;
             const mcpUrl = `http://127.0.0.1:${port}${MCP_COMPUTER_ROUTE_PATH}`;
@@ -691,7 +689,7 @@ describe("McpComputerServer & ComputerControlService", () => {
     expect(computerToolsEnabled({ enableComputerUse: true }, "darwin")).toBe(true);
   });
 
-  it("offers only approved browser tab tools on Windows and skips the Mac helper", async () => {
+  it("offers only Chrome on Windows even with Mac settings copied over and skips the Mac helper", async () => {
     await withComputerTestHarness(
       {
         settings: { enableComputerUse: true, enableChromeControl: true },
@@ -723,15 +721,15 @@ describe("McpComputerServer & ComputerControlService", () => {
         try {
           const opened = await openMcpSession(mcpUrl, cred.token);
           if (!("session" in opened)) throw new Error("expected session");
-          const list = await postMcp(
+          const response = await postMcp(
             mcpUrl,
             cred.token,
             { jsonrpc: "2.0", id: 2, method: "tools/list" },
             opened.session,
           );
-          const body = (await list.json()) as { result: { tools: Array<{ name: string }> } };
-          expect(body.result.tools.map((tool) => tool.name).toSorted()).toEqual(
-            COMPUTER_TOOLS.map((tool) => tool.name)
+          const body = (await response.json()) as { result: { tools: Array<{ name: string }> } };
+          expect(body.result.tools.map((t) => t.name).toSorted()).toEqual(
+            COMPUTER_TOOLS.map((t) => t.name)
               .filter((name) => name.startsWith("chrome_"))
               .toSorted(),
           );

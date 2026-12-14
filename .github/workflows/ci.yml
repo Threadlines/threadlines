@@ -299,6 +299,11 @@ jobs:
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         run: node scripts/ensure-electron-binary.ts
 
+      - name: Run Electron browser smoke test
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        shell: bash
+        run: vp run '@threadlines/desktop#smoke-test:browser'
+
       - name: Run Windows guardrail suites
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         shell: bash

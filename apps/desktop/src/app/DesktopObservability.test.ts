@@ -1,6 +1,7 @@
 import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import type { EffectTraceRecord } from "@threadlines/shared/observability";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -166,4 +167,66 @@ describe("DesktopObservability", () => {
       Effect.provide(Layer.mergeAll(NodeServices.layer, NodeHttpClient.layerUndici)),
     ),
   );
+
+  it("samples quiet high-frequency desktop spans while preserving slow, failed, logged, and normal spans", () => {
+    const makeRecord = (
+      index: number,
+      name: string,
+      overrides: Partial<EffectTraceRecord> = {},
+    ): EffectTraceRecord => ({
+      type: "effect-span",
+      name,
+      kind: "internal",
+      traceId: "desktop-trace",
+      spanId: `span-${index}`,
+      sampled: true,
+      startTimeUnixNano: "0",
+      endTimeUnixNano: "1000",
+      durationMs: 0.4,
+      attributes: {},
+      events: [],
+      links: [],
+      exit: { _tag: "Success" },
+      ...overrides,
+    });
+
+    for (const spanName of [
+      "desktop.backdropMonitor.setBackdropActive",
+      "desktop.ipc.invoke",
+      "desktop.ipc.preview.memory",
+      "desktop.ipc.preview.setLifecycle",
+      "PreviewAutomation.attach",
+      "PreviewAutomation.attachDebugger",
+      "PreviewAutomation.setLifecycle",
+    ]) {
+      const quiet = Array.from({ length: 1_000 }, (_, index) => makeRecord(index, spanName));
+      const kept = quiet.filter(DesktopObservability.shouldRecordDesktopLocalTrace).length;
+      assert.isAbove(kept, 0, spanName);
+      assert.isBelow(kept, 100, spanName);
+
+      const logged = makeRecord(1, spanName, {
+        events: [
+          {
+            name: "desktop.event",
+            timeUnixNano: "500",
+            attributes: { "effect.logLevel": "INFO" },
+          },
+        ],
+      });
+      assert.isTrue(DesktopObservability.shouldRecordDesktopLocalTrace(logged), spanName);
+
+      const slow = makeRecord(2, spanName, { durationMs: 1_000 });
+      assert.isTrue(DesktopObservability.shouldRecordDesktopLocalTrace(slow), spanName);
+
+      const failed = makeRecord(3, spanName, {
+        exit: { _tag: "Failure", cause: "ipc failed" },
+      });
+      assert.isTrue(DesktopObservability.shouldRecordDesktopLocalTrace(failed), spanName);
+    }
+
+    const unsampled = Array.from({ length: 100 }, (_, index) =>
+      makeRecord(index, "desktop.updates.applyDownloadProgress"),
+    );
+    assert.equal(unsampled.filter(DesktopObservability.shouldRecordDesktopLocalTrace).length, 100);
+  });
 });

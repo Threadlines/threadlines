@@ -413,8 +413,6 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * live control row.
    */
   computerControl: Schema.optionalKey(Schema.Boolean),
-  /** Older Windows servers reported computerControl without a browser control UI. */
-  windowsBrowserControl: Schema.optionalKey(Schema.Boolean),
   /**
    * The Issues page and `issues.*` RPCs across GitHub, GitLab, Azure DevOps,
    * Gitea/Forgejo/Codeberg, and Jira Cloud. Older servers omit it; clients hide

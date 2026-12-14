@@ -376,6 +376,7 @@ interface ProbeCache {
 }
 
 export interface ComputerControlServiceShape {
+  readonly supportsNativeApps: boolean;
   readonly getState: (
     session: ComputerApprovalClientSession,
     input?: {
@@ -789,6 +790,16 @@ export const makeComputerControlService = (
   ServerConfig | ServerSettingsService | Scope.Scope
 > =>
   Effect.gen(function* () {
+    const supportsNativeApps = (options.platform ?? process.platform) === "darwin";
+    const requireNativeApps = supportsNativeApps
+      ? Effect.void
+      : Effect.fail(
+          new ComputerControlError({
+            code: "UNSUPPORTED_PLATFORM",
+            detail: "Native app control is available only on macOS.",
+            retryable: false,
+          }),
+        );
     const config = yield* ServerConfig;
     const settingsService = yield* ServerSettingsService;
     const registry = options.sessionRegistry ?? mcpSessionRegistry;
@@ -802,10 +813,8 @@ export const makeComputerControlService = (
         ? config.desktopControlToken.trim()
         : null;
     const desktopLaunchId = config.desktopLaunchId ?? "desktop-local";
-    const browserOnly = (options.platform ?? process.platform) === "win32";
-    const browserDisabledDetail = browserOnly
-      ? "Ask the user to turn on Share browser tabs in Settings > Computer & Chrome."
-      : "Real Chrome control is turned off. Ask the user to turn on Control real Chrome in Settings -> Computer & Chrome.";
+    const browserDisabledDetail =
+      "Real Chrome control is turned off. Ask the user to turn on Control real Chrome in Settings -> Computer & Chrome.";
     const bridgeAvailable = bridgeUrl !== null && bridgeToken !== null;
 
     const grantsById = new Map<string, TrackedGrant>();
@@ -1011,11 +1020,11 @@ export const makeComputerControlService = (
       }
     };
     const probeCache: ProbeCache = {
-      accessibility: bridgeAvailable && !browserOnly ? "not_granted" : "unavailable",
-      screenRecording: bridgeAvailable && !browserOnly ? "not_granted" : "unavailable",
+      accessibility: bridgeAvailable && supportsNativeApps ? "not_granted" : "unavailable",
+      screenRecording: bridgeAvailable && supportsNativeApps ? "not_granted" : "unavailable",
       helperDetail: bridgeAvailable
         ? undefined
-        : "Agent control requires the Threadlines desktop app on this computer.",
+        : "Computer and Chrome control require the Threadlines desktop app on this computer.",
       chromeBrowsers: [],
       connectedChromeBrowsers: [],
     };
@@ -1059,7 +1068,7 @@ export const makeComputerControlService = (
       }));
       return {
         desktopBridgeAvailable: bridgeAvailable,
-        enableComputerUse: !browserOnly && settings.enableComputerUse,
+        enableComputerUse: supportsNativeApps && settings.enableComputerUse,
         enableChromeControl: settings.enableChromeControl,
         accessibility: probeCache.accessibility,
         screenRecording: probeCache.screenRecording,
@@ -1170,13 +1179,13 @@ export const makeComputerControlService = (
       Effect.gen(function* () {
         if (!bridgeAvailable) return;
         yield* postBridge("/v1/settings/sync", {
-          enableComputerUse: !browserOnly && flags.enableComputerUse,
+          enableComputerUse: supportsNativeApps && flags.enableComputerUse,
           enableChromeControl: flags.enableChromeControl,
         }).pipe(Effect.ignore);
         // Mirror local revocations when toggles flip off or apps are added to the blocklist.
         let changed = false;
         const blockedSet = new Set((flags.computerBlockedApps ?? []).map(normalizeBundleId));
-        if (!flags.enableComputerUse) {
+        if (!supportsNativeApps || !flags.enableComputerUse) {
           threadApprovedApps.clear();
           for (const [id, grant] of grantsById) {
             if (grant.kind === "app") {
@@ -1365,7 +1374,7 @@ export const makeComputerControlService = (
       const before = JSON.stringify(probeCache);
       const [probeRes, chromeRes] = yield* Effect.all(
         [
-          browserOnly
+          !supportsNativeApps
             ? Effect.succeed(null)
             : postBridge<{
                 readonly accessibility?: unknown;
@@ -1681,6 +1690,7 @@ export const makeComputerControlService = (
       ComputerControlError
     > =>
       Effect.gen(function* () {
+        yield* requireNativeApps;
         const settings = yield* settingsService.getSettings.pipe(
           Effect.mapError(
             (err) =>
@@ -1691,7 +1701,7 @@ export const makeComputerControlService = (
               }),
           ),
         );
-        if (browserOnly || !settings.enableComputerUse) {
+        if (!supportsNativeApps || !settings.enableComputerUse) {
           return yield* new ComputerControlError({
             code: "COMPUTER_USE_DISABLED",
             detail:
@@ -3204,6 +3214,7 @@ export const makeComputerControlService = (
 
     const updateAppList: ComputerControlServiceShape["updateAppList"] = (session, input) =>
       Effect.gen(function* () {
+        yield* requireNativeApps;
         if (!isTrustedComputerApprovalClient(session)) {
           return yield* new ComputerControlError({
             code: "UNTRUSTED_APPROVAL_CLIENT",
@@ -3322,6 +3333,7 @@ export const makeComputerControlService = (
 
     const listApps: ComputerControlServiceShape["listApps"] = (scope, input) =>
       Effect.gen(function* () {
+        yield* requireNativeApps;
         const settings = yield* settingsService.getSettings.pipe(
           Effect.mapError(
             (err) =>
@@ -3332,7 +3344,7 @@ export const makeComputerControlService = (
               }),
           ),
         );
-        if (browserOnly || !settings.enableComputerUse) {
+        if (!supportsNativeApps || !settings.enableComputerUse) {
           return yield* new ComputerControlError({
             code: "COMPUTER_USE_DISABLED",
             detail:
@@ -3480,7 +3492,7 @@ export const makeComputerControlService = (
         }
         // On a cold start the user may never have opened Settings. Name the
         // browser that will actually prompt, including an Edge-only desktop.
-        if (browserOnly && input.browserId === undefined) yield* refreshProbes;
+        if (!supportsNativeApps && input.browserId === undefined) yield* refreshProbes;
         const connectSessionLive = yield* registry.isLive(scope.sessionKey, scope.generation);
         if (stopAllEpoch !== epochAtStart || !connectSessionLive) {
           return yield* new ComputerControlError({
@@ -3503,7 +3515,7 @@ export const makeComputerControlService = (
             ? (probeCache.chromeBrowsers.find((b) => b.id === input.browserId)?.label ??
               CHROME_BROWSER_LABELS[input.browserId])
             : (probeCache.chromeBrowsers.find((b) => b.status === "ready")?.label ??
-              (browserOnly ? "your browser" : "Chrome"));
+              (!supportsNativeApps ? "your browser" : "Chrome"));
         const alreadyConnected =
           input.browserId !== undefined
             ? probeCache.connectedChromeBrowsers.some((b) => b.id === input.browserId)
@@ -4520,6 +4532,7 @@ export const makeComputerControlService = (
       });
 
     return ComputerControlService.of({
+      supportsNativeApps,
       getState,
       streamFor,
       respondApproval,

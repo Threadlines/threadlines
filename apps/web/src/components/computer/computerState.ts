@@ -28,18 +28,21 @@ import {
   subscribeEnvironmentConnections,
   useSavedEnvironmentRuntimeStore,
 } from "../../environments/runtime";
-import { computerSupport } from "./computerSupport";
+
+import { controlPlatform } from "./controlPlatform";
 
 export function useComputerControlSupported(environmentId: EnvironmentId | null): boolean {
   const primaryDescriptor = usePrimaryEnvironmentDescriptor();
-  const linked = useSavedEnvironmentRuntimeStore(
-    (state) =>
-      environmentId !== null && computerSupport(state.byId[environmentId]?.descriptor) !== null,
-  );
+  const linked = useSavedEnvironmentRuntimeStore((state) => {
+    if (environmentId === null) return false;
+    const descriptor = state.byId[environmentId]?.descriptor;
+    return controlPlatform(descriptor) !== null;
+  });
   if (environmentId === null) return false;
-  return primaryDescriptor?.environmentId === environmentId
-    ? computerSupport(primaryDescriptor) !== null
-    : linked;
+  if (primaryDescriptor?.environmentId === environmentId) {
+    return controlPlatform(primaryDescriptor) !== null;
+  }
+  return linked;
 }
 
 interface Followed {

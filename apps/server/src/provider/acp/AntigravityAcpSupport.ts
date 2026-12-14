@@ -1714,7 +1714,7 @@ export function makeAntigravityDescriptor(
           sweptReviewHomes = true;
           yield* sweepStaleSideRuntimeHomes.pipe(Effect.forkDetach);
         }
-        const spawn = yield* makeAntigravityReview({
+        const { spawn, approvals } = yield* makeAntigravityReview({
           executable: leased.executable,
           checkout: cwd,
           profileDir: paths.profileDir,
@@ -1724,7 +1724,7 @@ export function makeAntigravityDescriptor(
         return {
           spawn,
           sessionCwd: spawn.cwd,
-          approvals: "decline" as const,
+          approvals,
           verifyStarted: Effect.void,
         };
       }),

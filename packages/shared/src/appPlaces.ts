@@ -612,17 +612,9 @@ const PAGES = [
     kind: "page",
     title: "Computer & Chrome",
     about:
-      "Choose whether agents can use a browser tab you share. On a Mac, you can also approve individual apps.",
+      "Let agents use a Chrome tab you choose on Windows or macOS. On a Mac, you can also approve individual apps.",
     route: { to: "/settings/computer" },
-    keywords: [
-      "computer use",
-      "mac apps",
-      "chrome",
-      "accessibility",
-      "screen recording",
-      "remote debugging",
-      "automation",
-    ],
+    keywords: ["computer use", "chrome", "remote debugging", "automation"],
   },
   {
     id: "settings.keybindings",

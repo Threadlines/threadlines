@@ -1534,6 +1534,15 @@ export const DesktopPreviewMemorySchema = Schema.Struct({
       webContentsIds: Schema.Array(Schema.Number),
     }),
   ),
+  /** Current desktop lifecycle state of each live webview, when known. */
+  lifecycles: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        webContentsId: Schema.Number,
+        state: DesktopPreviewLifecycleState,
+      }),
+    ),
+  ),
 });
 export type DesktopPreviewMemory = typeof DesktopPreviewMemorySchema.Type;
 

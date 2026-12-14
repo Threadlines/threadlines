@@ -32,11 +32,7 @@ import {
   INJECTED_WORLD_NAME,
   injectedScriptSource,
 } from "../preview/injectedRuntime.ts";
-import {
-  toCdpKeyDefinition,
-  toCdpModifierBitmask,
-  type PreviewKeyModifier,
-} from "../preview/keyEvents.ts";
+import { cdpKeyPress, toCdpKeyDefinition, type PreviewKeyModifier } from "../preview/keyEvents.ts";
 import {
   AGENT_SCREENSHOT_BUDGET_BYTES,
   AGENT_SCREENSHOT_ENCODINGS,
@@ -57,6 +53,23 @@ import {
   sanitizePopupOrigin,
   validateChromeHttpUrl,
 } from "./urlSanitizer.ts";
+
+// Windows can stop producing frames for a background or minimized tab. Share
+// one deadline across frame checks and encodings without activating the tab.
+const WINDOWS_SCREENSHOT_TIMEOUT_MS = 4_000;
+
+function screenshotTimeLeft(deadline: number | undefined): number | undefined {
+  if (deadline === undefined) return undefined;
+  const remaining = Math.ceil(deadline - performance.now());
+  if (remaining <= 0) throw new CdpError("CDP_TIMEOUT", "Screenshot deadline expired.");
+  return remaining;
+}
+
+// Always send cleanup commands, even if the capture used the entire budget.
+function cleanupTimeLeft(deadline: number | undefined, limit: number): number {
+  if (deadline === undefined) return limit;
+  return Math.max(1, Math.min(limit, Math.ceil(deadline - performance.now())));
+}
 
 const MAX_CONSOLE_ERRORS = 40;
 const MAX_FAILED_REQUESTS = 40;
@@ -211,6 +224,7 @@ export interface DesktopLiveChromeOptions {
     | undefined;
   readonly browserCandidates?: ReadonlyArray<ChromeBrowserCandidate> | undefined;
   readonly connectTimeoutMs?: number | undefined;
+  readonly screenshotTimeoutMs?: number | undefined;
   /** Override for both picker and post-task idle close timers (mainly for tests). */
   readonly browserIdleCloseMs?: number | undefined;
   /** How long to keep an unshared tab-picker connection warm (default 135s, > 120s approval timeout). */
@@ -917,6 +931,7 @@ export class DesktopLiveChrome {
   private excludedOriginsCache: Set<string>;
   private readonly browserCandidates: ReadonlyArray<ChromeBrowserCandidate> | undefined;
   private readonly connectTimeoutMs: number;
+  private readonly screenshotTimeoutMs: number | undefined;
   private readonly pickerIdleCloseMs: number;
   private readonly taskIdleCloseMs: number;
   private readonly getInjectedSource: () => string;
@@ -943,6 +958,9 @@ export class DesktopLiveChrome {
     this.excludedOriginsCache = new Set(options.excludedOrigins);
     this.browserCandidates = options.browserCandidates;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 60_000;
+    this.screenshotTimeoutMs =
+      options.screenshotTimeoutMs ??
+      (process.platform === "win32" ? WINDOWS_SCREENSHOT_TIMEOUT_MS : undefined);
     this.pickerIdleCloseMs =
       options.pickerIdleCloseMs ?? options.browserIdleCloseMs ?? DEFAULT_PICKER_IDLE_CLOSE_MS;
     this.taskIdleCloseMs =
@@ -2716,6 +2734,11 @@ export class DesktopLiveChrome {
       };
     }
 
+    const deadline =
+      op.op === "screenshot" && this.screenshotTimeoutMs !== undefined
+        ? performance.now() + this.screenshotTimeoutMs
+        : undefined;
+
     // Revalidate live committed origin and securityOrigin BEFORE every read or write.
     let frameTree: CdpFrameTree;
     try {
@@ -2723,6 +2746,7 @@ export class DesktopLiveChrome {
         "Page.getFrameTree",
         undefined,
         session.sessionId,
+        screenshotTimeLeft(deadline),
       );
       frameTree = res.frameTree;
     } catch (err) {
@@ -2794,6 +2818,9 @@ export class DesktopLiveChrome {
     }
 
     try {
+      if (op.op === "screenshot") {
+        return await this.captureFittedScreenshot(client, grant, session, frameTree, deadline);
+      }
       return await this.runAuthorizedOp(
         client,
         grant,
@@ -2827,6 +2854,19 @@ export class DesktopLiveChrome {
             retryable: false,
           },
         };
+      }
+      if (deadline !== undefined && err instanceof CdpError && err.code === "CDP_TIMEOUT") {
+        return (
+          this.checkStillActive(grant, session, false) ?? {
+            ok: false,
+            error: {
+              code: err.code,
+              message:
+                "Chrome timed out taking a screenshot. Use chrome_snapshot with the same grantId to read the page. If an image is essential and the tab is hidden, ask the user to show the tab before retrying.",
+              retryable: false,
+            },
+          }
+        );
       }
       const isAmbiguous =
         err instanceof CdpError &&
@@ -2969,22 +3009,6 @@ export class DesktopLiveChrome {
           failedRequests: [...session.failedRequests],
         },
       };
-    }
-
-    if (op.op === "screenshot") {
-      const restricted = await this.hasRestrictedEmbeddedFrames(client, session, frameTree);
-      if (restricted) {
-        return {
-          ok: false,
-          error: {
-            code: "CROSS_ORIGIN_IFRAME_VISIBLE",
-            message:
-              "This Chrome tab contains a cross-origin or sandboxed embedded frame. Screenshots are blocked so third-party frames are not captured.",
-            retryable: false,
-          },
-        };
-      }
-      return this.captureFittedScreenshot(client, grant, session);
     }
 
     if (op.op === "navigate") {
@@ -3589,31 +3613,9 @@ export class DesktopLiveChrome {
       }
       const preKeyCheck = this.checkStillActive(grant, session, false);
       if (preKeyCheck !== null) return preKeyCheck;
-      const keyDef = toCdpKeyDefinition(op.key);
-      const modifiers = toCdpModifierBitmask(op.modifiers);
-      await client.send(
-        "Input.dispatchKeyEvent",
-        {
-          type: "keyDown",
-          key: keyDef.key,
-          code: keyDef.code,
-          windowsVirtualKeyCode: keyDef.windowsVirtualKeyCode,
-          ...(keyDef.text !== undefined && modifiers === 0 ? { text: keyDef.text } : {}),
-          modifiers,
-        },
-        session.sessionId,
-      );
-      await client.send(
-        "Input.dispatchKeyEvent",
-        {
-          type: "keyUp",
-          key: keyDef.key,
-          code: keyDef.code,
-          windowsVirtualKeyCode: keyDef.windowsVirtualKeyCode,
-          modifiers,
-        },
-        session.sessionId,
-      );
+      const { down, up } = cdpKeyPress(op.key, op.modifiers);
+      await client.send("Input.dispatchKeyEvent", down, session.sessionId);
+      await client.send("Input.dispatchKeyEvent", up, session.sessionId);
       return {
         ok: true,
         result: { pressed: op.key, documentGeneration: session.documentGeneration },
@@ -3621,6 +3623,7 @@ export class DesktopLiveChrome {
     }
 
     if (op.op === "scroll") {
+      void this.overlay.showGrantOnPill(grant, "Scrolling", "Background tab");
       const deltaX = op.deltaX ?? 0;
       const deltaY = op.deltaY ?? 300;
       await client.send(
@@ -3739,6 +3742,7 @@ export class DesktopLiveChrome {
     client: CdpClient,
     session: AttachedTabSession,
     frameTree: CdpFrameTree,
+    deadline: number | undefined,
   ): Promise<boolean> {
     const frameSummary = collectFrameSummary(
       frameTree,
@@ -3758,6 +3762,7 @@ export class DesktopLiveChrome {
           grantUniveralAccess: false,
         },
         session.sessionId,
+        screenshotTimeLeft(deadline),
       );
       worldByFrameId.set(fid, world.executionContextId);
     }
@@ -3791,6 +3796,7 @@ export class DesktopLiveChrome {
           "DOM.getFrameOwner",
           { frameId: target.frameId },
           session.sessionId,
+          screenshotTimeLeft(deadline),
         );
         if (ownerRes.backendNodeId === undefined) {
           return true;
@@ -3799,6 +3805,7 @@ export class DesktopLiveChrome {
           "DOM.resolveNode",
           { backendNodeId: ownerRes.backendNodeId, executionContextId: ownerCtxId },
           session.sessionId,
+          screenshotTimeLeft(deadline),
         );
         objectId = resolved.object?.objectId;
         if (!objectId) {
@@ -3812,19 +3819,18 @@ export class DesktopLiveChrome {
             returnByValue: true,
           },
           session.sessionId,
+          screenshotTimeLeft(deadline),
         );
         // Require strict `false` (verified zero-pixel / hidden / off-viewport); fail closed otherwise.
         if (vis.result?.value !== false) {
           return true;
         }
-      } catch {
+      } catch (err) {
+        if (deadline !== undefined && err instanceof CdpError && err.code === "CDP_TIMEOUT")
+          throw err;
         return true;
       } finally {
-        if (objectId !== undefined) {
-          await client
-            .send("Runtime.releaseObject", { objectId }, session.sessionId)
-            .catch(() => undefined);
-        }
+        await this.releaseRemoteObject(client, session.sessionId, objectId, deadline);
       }
     }
 
@@ -3894,6 +3900,7 @@ export class DesktopLiveChrome {
           returnByValue: true,
         },
         session.sessionId,
+        screenshotTimeLeft(deadline),
       );
       if (check.result?.value !== false) {
         return true;
@@ -3907,12 +3914,28 @@ export class DesktopLiveChrome {
     client: CdpClient,
     grant: ComputerGrantRecord,
     session: AttachedTabSession,
+    frameTree: CdpFrameTree,
+    deadline: number | undefined,
   ): Promise<ComputerOpOutcome> {
+    void this.overlay.showGrantOnPill(grant, "Taking screenshot", "Background tab");
+    const restricted = await this.hasRestrictedEmbeddedFrames(client, session, frameTree, deadline);
+    if (restricted) {
+      return {
+        ok: false,
+        error: {
+          code: "CROSS_ORIGIN_IFRAME_VISIBLE",
+          message:
+            "This Chrome tab contains a cross-origin or sandboxed embedded frame. Screenshots are blocked so third-party frames are not captured.",
+          retryable: false,
+        },
+      };
+    }
+
     // Temporarily hide our own in-tab highlight border and pointer so screenshots stay clean,
     // without flickering the Chrome tab-strip title indicator off and back on.
-    await this.clearInTabOverlays(session, { keepTabTitle: true });
+    await this.clearInTabOverlays(session, { keepTabTitle: true, deadline });
     try {
-      return await this.captureFittedScreenshotInner(client, grant, session);
+      return await this.captureFittedScreenshotInner(client, grant, session, deadline);
     } finally {
       if (
         !session.detached &&
@@ -3924,6 +3947,7 @@ export class DesktopLiveChrome {
           session.sessionId,
           session.lastMainIsolatedContextId,
           grant.agentLabel,
+          deadline,
         );
       }
     }
@@ -3933,6 +3957,7 @@ export class DesktopLiveChrome {
     client: CdpClient,
     grant: ComputerGrantRecord,
     session: AttachedTabSession,
+    deadline: number | undefined,
   ): Promise<ComputerOpOutcome> {
     const metrics = await client.send<{
       readonly cssLayoutViewport?: {
@@ -3945,7 +3970,7 @@ export class DesktopLiveChrome {
         readonly clientWidth?: number;
         readonly clientHeight?: number;
       };
-    }>("Page.getLayoutMetrics", undefined, session.sessionId);
+    }>("Page.getLayoutMetrics", undefined, session.sessionId, screenshotTimeLeft(deadline));
 
     const logicalWidth = Math.max(
       1,
@@ -3981,6 +4006,7 @@ export class DesktopLiveChrome {
           },
         },
         session.sessionId,
+        screenshotTimeLeft(deadline),
       );
       const byteLength = Buffer.byteLength(shot.data, "base64");
       if (byteLength <= AGENT_SCREENSHOT_BUDGET_BYTES) {
@@ -3992,6 +4018,7 @@ export class DesktopLiveChrome {
           "Page.getFrameTree",
           undefined,
           session.sessionId,
+          screenshotTimeLeft(deadline),
         );
         if (!isApprovedFrame(postTree.frame, session.approvedOrigin, this.excludedOrigins)) {
           const redirect =
@@ -4010,7 +4037,7 @@ export class DesktopLiveChrome {
             },
           };
         }
-        if (await this.hasRestrictedEmbeddedFrames(client, session, postTree)) {
+        if (await this.hasRestrictedEmbeddedFrames(client, session, postTree, deadline)) {
           return {
             ok: false,
             error: {
@@ -4085,10 +4112,16 @@ export class DesktopLiveChrome {
     client: CdpClient,
     sessionId: string,
     objectId: string | undefined,
+    deadline?: number,
   ): Promise<void> {
     if (objectId === undefined) return;
     try {
-      await client.send("Runtime.releaseObject", { objectId }, sessionId, 1_500);
+      await client.send(
+        "Runtime.releaseObject",
+        { objectId },
+        sessionId,
+        cleanupTimeLeft(deadline, 1_500),
+      );
     } catch {
       // Ignore cleanup failures.
     }
@@ -4503,13 +4536,14 @@ export class DesktopLiveChrome {
     sessionId: string,
     contextId: number,
     agentLabel: string,
+    deadline?: number,
   ): Promise<void> {
     try {
       await client.send(
         "Runtime.evaluate",
         { expression: buildInTabBorderScript(agentLabel), contextId, returnByValue: true },
         sessionId,
-        2_000,
+        cleanupTimeLeft(deadline, 2_000),
       );
     } catch {
       // Best-effort visual indicator only.
@@ -4546,7 +4580,10 @@ export class DesktopLiveChrome {
 
   private async clearInTabOverlays(
     session: AttachedTabSession,
-    options?: { readonly keepTabTitle?: boolean | undefined },
+    options?: {
+      readonly keepTabTitle?: boolean | undefined;
+      readonly deadline?: number | undefined;
+    },
   ): Promise<void> {
     if (session.detached || session.lastMainIsolatedContextId === null) return;
     const client = this.clientsByBrowser.get(session.browserId);
@@ -4562,7 +4599,7 @@ export class DesktopLiveChrome {
           returnByValue: true,
         },
         session.sessionId,
-        1_500,
+        cleanupTimeLeft(options?.deadline, 1_500),
       );
     } catch {
       // Best-effort isolated-world cleanup only.
@@ -5015,7 +5052,7 @@ export class DesktopLiveChrome {
       session.pausedPopupOrigin = popupOrigin;
       this.registry.setPaused(grantId, true);
       this.notifyNavigationWaiters(grantId);
-      void this.overlay.showGrantOnPill(
+      void this.overlay.refreshGrantOnPill(
         grant,
         `Paused for sign-in (${popupOrigin})`,
         "Background tab",
