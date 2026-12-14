@@ -6,7 +6,10 @@ import {
   MessageId,
   ProjectId,
   ProviderInstanceId,
+  RoomAgentRequestId,
   ThreadId,
+  ThreadParticipantId,
+  TurnId,
   type OrchestrationMessage,
   type OrchestrationThread,
 } from "@threadlines/contracts";
@@ -176,5 +179,311 @@ describe("restartContinueVerdict", () => {
     expect(verdict(cutThread([typed]), { turnMessageId: MessageId.make("typed") }).kind).toBe(
       "continue",
     );
+  });
+
+  it("continues a settled room reply when it carries forward a user turn", () => {
+    const gemini = ThreadParticipantId.make("agent-gemini");
+    const opus = ThreadParticipantId.make("agent-opus");
+    const participants: OrchestrationThread["participants"] = [
+      {
+        id: gemini,
+        handle: "Gemini 4 Neon",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("antigravity"),
+          model: "gemini-4-neon",
+        },
+        joinedAt: minutesAgo(60),
+        leftAt: null,
+      },
+      {
+        id: opus,
+        handle: "Opus 5.5",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus-5-5",
+        },
+        joinedAt: minutesAgo(60),
+        leftAt: null,
+      },
+    ];
+    const reqId = RoomAgentRequestId.make("req-handoff-1");
+
+    // Gemini handed off to primary, user queued a question that ran first, then
+    // the queued hand-off reply started and was cut off by the restart.
+    const askGemini = userMessage("m-user-1", minutesAgo(10), {
+      participantId: gemini,
+      composer: "typed",
+    });
+    const handOffToPrimary = userMessage("m-handoff", minutesAgo(9), {
+      fromAgent: { participantId: gemini },
+      requestId: reqId,
+      requestKind: "hand_off",
+    });
+    const handOffReply = userMessage("hand-off-reply:req-handoff-1", minutesAgo(2), {
+      participantId: gemini,
+      fromAgent: { participantId: null },
+      requestId: reqId,
+      requestKind: "reply",
+    });
+    const interveningQuestion = userMessage("m-user-2", minutesAgo(2), {
+      participantId: gemini,
+      composer: "typed",
+    });
+
+    expect(
+      verdict(
+        cutThread([askGemini, handOffToPrimary, handOffReply, interveningQuestion], {
+          participants,
+        }),
+        { participantId: gemini, turnMessageId: handOffReply.id },
+      ),
+    ).toEqual({ kind: "continue", participantId: gemini });
+
+    // Primary agent's own chained replies / continues after a person turn (including
+    // Implement via sentFrom) also continue.
+    const implement = userMessage("m-implement", minutesAgo(15), {
+      sentFrom: { kind: "computer", name: "Mac", os: "macOS" },
+    });
+    const priorContinue = userMessage("m-restart-1", minutesAgo(12), {
+      text: RESTART_CONTINUE_MESSAGE,
+      trigger: "serverRestart",
+    });
+    const reviewReply = userMessage("review-reply:1", minutesAgo(5), {
+      fromAgent: { participantId: opus },
+      requestKind: "reply",
+    });
+    const secondReply = userMessage("hand-off-reply:2", minutesAgo(1), {
+      fromAgent: { participantId: gemini },
+      requestKind: "reply",
+    });
+    expect(
+      verdict(cutThread([implement, priorContinue, reviewReply, secondReply], { participants }), {
+        participantId: null,
+        turnMessageId: secondReply.id,
+      }),
+    ).toEqual({ kind: "continue", participantId: null });
+
+    // A background review started during a user turn still resumes even if an
+    // unrelated hand-off ran and finished for that agent before the review
+    // reply returned, and even if a later hand-off is queued behind it.
+    const bgReviewId = RoomAgentRequestId.make("req-bg-review-user");
+    const bgReviewRequest = userMessage("m-bg-review-req", minutesAgo(8), {
+      participantId: opus,
+      fromAgent: { participantId: gemini },
+      requestId: bgReviewId,
+      requestKind: "review",
+    });
+    const interveningHandOff = userMessage("m-intervening-handoff", minutesAgo(5), {
+      participantId: gemini,
+      fromAgent: { participantId: null },
+      requestKind: "hand_off",
+    });
+    const queuedHandOffMsg = userMessage("m-queued-handoff", minutesAgo(2), {
+      participantId: gemini,
+      fromAgent: { participantId: null },
+      requestKind: "hand_off",
+    });
+    const bgReviewReply = userMessage("review-reply:bg-user", minutesAgo(1), {
+      participantId: gemini,
+      fromAgent: { participantId: opus },
+      requestId: bgReviewId,
+      requestKind: "reply",
+    });
+    expect(
+      verdict(
+        cutThread(
+          [askGemini, bgReviewRequest, interveningHandOff, queuedHandOffMsg, bgReviewReply],
+          {
+            participants,
+            queuedFollowUps: [
+              {
+                messageId: queuedHandOffMsg.id,
+                text: "Queued hand-off",
+                attachments: [],
+                participantId: gemini,
+                fromAgent: { participantId: null },
+                runtimeMode: "full-access",
+                interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+                createdAt: minutesAgo(2),
+              },
+            ],
+            agentRequests: {
+              ...EMPTY_AGENT_REQUEST_STATE,
+              open: [
+                {
+                  requestId: RoomAgentRequestId.make("req-queued-handoff"),
+                  kind: "hand_off",
+                  status: "queued",
+                  from: { participantId: null },
+                  to: { participantId: gemini },
+                  callerTurnId: TurnId.make("turn-queued"),
+                  requestMessageId: queuedHandOffMsg.id,
+                  chainEpoch: 0,
+                  createdAt: minutesAgo(2),
+                },
+              ],
+            },
+          },
+        ),
+        { participantId: gemini, turnMessageId: bgReviewReply.id },
+      ),
+    ).toEqual({ kind: "continue", participantId: gemini });
+  });
+
+  it("does not continue a room hand-off request or a reply for a non-user turn", () => {
+    const gemini = ThreadParticipantId.make("agent-gemini");
+    const opus = ThreadParticipantId.make("agent-opus");
+    const participants: OrchestrationThread["participants"] = [
+      {
+        id: gemini,
+        handle: "Gemini 4 Neon",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("antigravity"),
+          model: "gemini-4-neon",
+        },
+        joinedAt: minutesAgo(60),
+        leftAt: null,
+      },
+      {
+        id: opus,
+        handle: "Opus 5.5",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus-5-5",
+        },
+        joinedAt: minutesAgo(60),
+        leftAt: null,
+      },
+    ];
+
+    // Direct hand-off request is never continued.
+    const handOff = userMessage("m-handoff", minutesAgo(2), {
+      participantId: gemini,
+      fromAgent: { participantId: null },
+      requestKind: "hand_off",
+    });
+    expect(
+      verdict(cutThread([handOff], { participants }), {
+        participantId: gemini,
+        turnMessageId: handOff.id,
+      }).kind,
+    ).toBe("note");
+
+    // Gemini had an earlier user turn, then primary handed off to Gemini, and
+    // Opus replied to Gemini during that hand-off: even after startup settles
+    // the open hand-off, Gemini's turn before the reply was the hand-off, not
+    // the user's earlier message.
+    const oldUserTurn = userMessage("m-old-user", minutesAgo(30), {
+      participantId: gemini,
+      composer: "typed",
+    });
+    const reviewReplyToGemini = userMessage("review-reply:nested", minutesAgo(1), {
+      participantId: gemini,
+      fromAgent: { participantId: opus },
+      requestKind: "reply",
+    });
+    expect(
+      verdict(cutThread([oldUserTurn, handOff, reviewReplyToGemini], { participants }), {
+        participantId: gemini,
+        turnMessageId: reviewReplyToGemini.id,
+      }).kind,
+    ).toBe("note");
+
+    // An open hand-off targeting the receiving agent also blocks continuing a reply.
+    expect(
+      verdict(
+        cutThread([oldUserTurn, reviewReplyToGemini], {
+          participants,
+          agentRequests: {
+            ...EMPTY_AGENT_REQUEST_STATE,
+            open: [
+              {
+                requestId: RoomAgentRequestId.make("req-open-handoff"),
+                kind: "hand_off",
+                status: "running",
+                from: { participantId: null },
+                to: { participantId: gemini },
+                callerTurnId: TurnId.make("turn-parent"),
+                requestMessageId: handOff.id,
+                chainEpoch: 0,
+                createdAt: minutesAgo(3),
+              },
+            ],
+          },
+        }),
+        { participantId: gemini, turnMessageId: reviewReplyToGemini.id },
+      ).kind,
+    ).toBe("note");
+
+    // A reply tracing back to a parent request (even through a usage-limit
+    // continue) or a scheduled task does not continue.
+    const fromParent = userMessage("m-parent", minutesAgo(10), {
+      fromThread: {
+        kind: "request",
+        threadId: ThreadId.make("parent"),
+        requestId: ChildRequestId.make("child-req-1"),
+      },
+    });
+    const limitContinue = userMessage("m-limit", minutesAgo(5), {
+      trigger: "usageLimitReset",
+    });
+    const replyToPrimary = userMessage("hand-off-reply:parent", minutesAgo(1), {
+      fromAgent: { participantId: gemini },
+      requestKind: "reply",
+    });
+    expect(
+      verdict(cutThread([fromParent, limitContinue, replyToPrimary], { participants }), {
+        participantId: null,
+        turnMessageId: replyToPrimary.id,
+      }).kind,
+    ).toBe("note");
+
+    const scheduledStart = userMessage("m-sched", minutesAgo(10));
+    expect(
+      verdict(cutThread([scheduledStart, replyToPrimary], { participants }), {
+        participantId: null,
+        turnMessageId: replyToPrimary.id,
+      }).kind,
+    ).toBe("note");
+
+    // A delayed background review started during a scheduled turn does not
+    // inherit an unrelated user question asked before the reply arrived.
+    const schedReviewId = RoomAgentRequestId.make("req-bg-review-sched");
+    const schedReviewRequest = userMessage("m-sched-review-req", minutesAgo(9), {
+      participantId: opus,
+      fromAgent: { participantId: null },
+      requestId: schedReviewId,
+      requestKind: "review",
+    });
+    const unrelatedUserQuestion = userMessage("m-unrelated-user", minutesAgo(4), {
+      composer: "typed",
+    });
+    const schedReviewReply = userMessage("review-reply:sched", minutesAgo(1), {
+      fromAgent: { participantId: opus },
+      requestId: schedReviewId,
+      requestKind: "reply",
+    });
+    expect(
+      verdict(
+        cutThread([scheduledStart, schedReviewRequest, unrelatedUserQuestion, schedReviewReply], {
+          participants,
+        }),
+        { participantId: null, turnMessageId: schedReviewReply.id },
+      ).kind,
+    ).toBe("note");
+
+    // A cancelled or notSent reply is never continued.
+    const cancelledReply = userMessage("hand-off-reply:cancelled", minutesAgo(1), {
+      participantId: gemini,
+      fromAgent: { participantId: null },
+      requestKind: "reply",
+      requestOutcome: "cancelled",
+    });
+    expect(
+      verdict(cutThread([oldUserTurn, cancelledReply], { participants }), {
+        participantId: gemini,
+        turnMessageId: cancelledReply.id,
+      }).kind,
+    ).toBe("note");
   });
 });

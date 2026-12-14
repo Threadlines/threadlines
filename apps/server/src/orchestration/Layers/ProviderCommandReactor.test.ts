@@ -10041,6 +10041,285 @@ describe("ProviderCommandReactor", () => {
     },
   );
 
+  it("continues a settled room hand-off reply cut off by a restart for the receiving participant", async () => {
+    const threadId = ThreadId.make("thread-cut-room-reply");
+    const projectId = asProjectId("project-cut-room-reply");
+    const geminiId = ThreadParticipantId.make("00000000-0000-4000-8000-000000000001");
+    const requestId = RoomAgentRequestId.make("req-cut-room-reply");
+    const replyMessageId = asMessageId(`hand-off-reply:${requestId}`);
+    const now = "2026-01-01T00:00:00.000Z";
+
+    const harness = await createHarness({
+      beforeStart: (engine) =>
+        Effect.gen(function* () {
+          yield* engine.dispatch({
+            type: "project.create",
+            commandId: CommandId.make("cmd-project-cut-room-reply"),
+            projectId,
+            title: "Cut Room Reply",
+            workspaceRoot: PROJECT_ROOT,
+            defaultModelSelection: null,
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("cmd-thread-create-cut-room-reply"),
+            threadId,
+            projectId,
+            title: "Audit Computer Use Support",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-5-codex",
+            },
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "full-access",
+            branch: null,
+            worktreePath: null,
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.participant.add",
+            commandId: CommandId.make("cmd-add-gemini-cut-room-reply"),
+            threadId,
+            participant: {
+              id: geminiId,
+              handle: "gemini",
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("codex"),
+                model: "gpt-5-codex",
+              },
+            },
+            createdAt: now,
+          });
+          // User asks Gemini; Gemini hands off to the primary agent.
+          yield* engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.make("cmd-user-ask-gemini"),
+            threadId,
+            participantId: geminiId,
+            message: {
+              messageId: asMessageId("msg-user-ask-gemini"),
+              role: "user",
+              text: "Coordinate Milestone 2.",
+              attachments: [],
+            },
+            composer: "typed",
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "full-access",
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-gemini-turn-running"),
+            threadId,
+            session: {
+              threadId,
+              status: "running",
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "full-access",
+              activeTurnId: asTurnId("turn-gemini-1"),
+              participantId: geminiId,
+              lastError: null,
+              updatedAt: now,
+            },
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.agent-request.submit",
+            commandId: CommandId.make("cmd-gemini-handoff"),
+            threadId,
+            requestId,
+            kind: "hand_off",
+            from: { participantId: geminiId },
+            to: { participantId: null },
+            callerTurnId: asTurnId("turn-gemini-1"),
+            chainEpoch: 0,
+            message: {
+              messageId: asMessageId("msg-handoff-to-primary"),
+              text: "Build Milestone 2.",
+            },
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-gemini-turn-ready"),
+            threadId,
+            session: {
+              threadId,
+              status: "ready",
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "full-access",
+              activeTurnId: null,
+              participantId: geminiId,
+              lastError: null,
+              updatedAt: now,
+            },
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.agent-request.queue",
+            commandId: CommandId.make("cmd-queue-handoff"),
+            threadId,
+            requestId,
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.follow-up.send-queued",
+            commandId: CommandId.make("cmd-send-handoff"),
+            threadId,
+            messageId: asMessageId("msg-handoff-to-primary"),
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-primary-handoff-running"),
+            threadId,
+            session: {
+              threadId,
+              status: "running",
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "full-access",
+              activeTurnId: asTurnId("turn-primary-handoff"),
+              lastError: null,
+              updatedAt: now,
+            },
+            createdAt: now,
+          });
+          // While primary works, the user queues a question for Gemini.
+          yield* engine.dispatch({
+            type: "thread.follow-up.submit",
+            commandId: CommandId.make("cmd-user-queued-question"),
+            threadId,
+            turnId: asTurnId("turn-primary-handoff"),
+            participantId: geminiId,
+            message: {
+              messageId: asMessageId("msg-user-queued-question"),
+              role: "user",
+              text: "Can we merge 1398 now?",
+              attachments: [],
+            },
+            delivery: "queue",
+            composer: "typed",
+            createdAt: now,
+          });
+          // Primary finishes and settles the hand-off, queueing hand-off-reply behind the user's question.
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-primary-handoff-ready"),
+            threadId,
+            session: {
+              threadId,
+              status: "ready",
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "full-access",
+              activeTurnId: null,
+              lastError: null,
+              updatedAt: now,
+            },
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.agent-request.settle",
+            commandId: CommandId.make("cmd-settle-handoff"),
+            threadId,
+            requestId,
+            outcome: "answered",
+            reply: {
+              messageId: replyMessageId,
+              text: "Milestone 2 is ready for Gemini's review.",
+            },
+            createdAt: now,
+          });
+          // Gemini answers the user's queued question first, then starts the hand-off reply turn.
+          yield* engine.dispatch({
+            type: "thread.follow-up.send-queued",
+            commandId: CommandId.make("cmd-send-user-question"),
+            threadId,
+            messageId: asMessageId("msg-user-queued-question"),
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-gemini-question-running"),
+            threadId,
+            session: {
+              threadId,
+              status: "running",
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "full-access",
+              activeTurnId: asTurnId("turn-gemini-question"),
+              participantId: geminiId,
+              lastError: null,
+              updatedAt: now,
+            },
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-gemini-question-ready"),
+            threadId,
+            session: {
+              threadId,
+              status: "ready",
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "full-access",
+              activeTurnId: null,
+              participantId: geminiId,
+              lastError: null,
+              updatedAt: now,
+            },
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.follow-up.send-queued",
+            commandId: CommandId.make("cmd-send-handoff-reply"),
+            threadId,
+            messageId: replyMessageId,
+            createdAt: now,
+          });
+          yield* engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("cmd-gemini-reply-running"),
+            threadId,
+            session: {
+              threadId,
+              status: "running",
+              providerName: "codex",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              runtimeMode: "full-access",
+              activeTurnId: asTurnId("turn-gemini-reply-cut"),
+              participantId: geminiId,
+              lastError: null,
+              updatedAt: now,
+            },
+            createdAt: now,
+          });
+        }),
+    });
+
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+      threadId: `${threadId}__agent__${geminiId}`,
+      input: expect.stringContaining(RESTART_CONTINUE_MESSAGE),
+    });
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    expect(thread?.messages.at(-1)).toMatchObject({
+      role: "user",
+      participantId: geminiId,
+      text: RESTART_CONTINUE_MESSAGE,
+      trigger: "serverRestart",
+    });
+    expect(
+      thread?.activities.some((entry) => entry.kind === "provider.session.restart-interrupted"),
+    ).toBe(false);
+  });
+
   it("sends a steer that missed its turn as the next turn", async () => {
     const harness = await createHarness();
     const turnId = asTurnId("turn-stale");
