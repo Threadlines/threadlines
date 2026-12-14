@@ -350,8 +350,11 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
             <PencilLineIcon className="size-3" />
           </span>
           <textarea
-            aria-label="Custom answer"
-            placeholder="Or type your own answer"
+            // A question without options asks only for a typed answer.
+            aria-label={activeQuestion.options.length > 0 ? "Custom answer" : "Your answer"}
+            placeholder={
+              activeQuestion.options.length > 0 ? "Or type your own answer" : "Type your answer"
+            }
             value={progress.customAnswer}
             onChange={(event) => onCustomAnswerChange(activeQuestion.id, event.target.value)}
             onKeyDown={(event) => {

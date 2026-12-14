@@ -205,7 +205,7 @@ export function roomInstructionsFor(
 ): string {
   const groups: Array<string> = [];
   if (listed.has(GUIDE_TOOL_NAME)) groups.push("app guide");
-  if (listed.has(CHOICE_TOOL_NAME)) groups.push("single and multiple choice questions");
+  if (listed.has(CHOICE_TOOL_NAME)) groups.push("choice and typed-answer questions");
   if (listed.has(SETTINGS_CHANGE_TOOL_NAME)) groups.push("settings changes");
   if (listed.has(SECRET_REQUEST_TOOL_NAME)) groups.push("secret requests");
   if (listed.has(ALERT_ASSISTANTS_TOOL_NAME)) groups.push("assistant alerts");

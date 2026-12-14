@@ -56,6 +56,7 @@ describe("app_guide", () => {
     const result = await Effect.runPromise(guide({ topic: "question-cards" }));
     expect(result.outcome).toBe("ok");
     expect(result.answer).toContain('mode "many"');
+    expect(result.answer).toContain('mode "text"');
     expect(result.answer).toContain("ask_choice");
     expect(result.answer).toContain("custom answer field");
     expect(result.answer).toContain("Native Codex questions allow one choice");
