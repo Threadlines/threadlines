@@ -1519,8 +1519,9 @@ describe("VcsStatusBroadcaster", () => {
           Effect.gen(function* () {
             const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
 
-            // Attach an interactive subscriber first, then a backgroundOnly supervisor
-            // (so the monitor already starts interactive without an upgrade refresh).
+            // Attach an interactive subscriber first and wait for it to register,
+            // then attach a backgroundOnly supervisor (so the monitor already
+            // starts interactive without triggering an upgrade refresh).
             const interactiveScope = yield* Scope.make();
             const interactiveReady = yield* Deferred.make<void>();
             yield* Stream.runForEach(
@@ -1533,6 +1534,7 @@ describe("VcsStatusBroadcaster", () => {
                   ? Deferred.succeed(interactiveReady, undefined).pipe(Effect.ignore)
                   : Effect.void,
             ).pipe(Effect.forkIn(interactiveScope));
+            yield* Deferred.await(interactiveReady);
 
             const bgReady = yield* Deferred.make<void>();
             yield* Stream.runForEach(
@@ -1549,7 +1551,6 @@ describe("VcsStatusBroadcaster", () => {
                   : Effect.void,
             ).pipe(Effect.forkScoped);
 
-            yield* Deferred.await(interactiveReady);
             yield* Deferred.await(bgReady);
             yield* Deferred.await(watchAttached);
 
