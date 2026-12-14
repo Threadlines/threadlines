@@ -1,4 +1,5 @@
 import type { RestoreStoredWorktreeInput, StoredWorktreeOwner } from "./storedWorktrees.ts";
+import { checkoutPresence } from "./CheckoutPresence.ts";
 import * as nodeOs from "node:os";
 import * as nodePath from "node:path";
 
@@ -221,6 +222,12 @@ export interface GitRemoteStatusOptions {
    * cooldown.
    */
   readonly upstreamMaxAgeMs?: number;
+  /**
+   * Recomputes branch, upstream, and divergence against already-local refs
+   * without triggering a network fetch. Used for git-dir watcher refreshes
+   * so local metadata updates cannot cascade into repeated `git fetch` loops.
+   */
+  readonly skipUpstreamFetch?: boolean;
 }
 
 export interface GitPreparedCommitContext {
@@ -1097,6 +1104,13 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   const detectRepository: VcsDriver.VcsDriverShape["detectRepository"] = Effect.fn(
     "detectRepository",
   )(function* (cwd) {
+    if (
+      (yield* checkoutPresence(cwd).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+      )) === "missing"
+    ) {
+      return null;
+    }
     // One process answers all three. Git exits non-zero inside `.git`, in a
     // bare repository and outside any repository: none is a work tree.
     const result = yield* gitCommand(

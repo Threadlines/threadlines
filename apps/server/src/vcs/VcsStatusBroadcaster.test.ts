@@ -1196,4 +1196,397 @@ describe("VcsStatusBroadcaster", () => {
       }).pipe(Effect.provide(makeTestLayer(state)));
     },
   );
+
+  it.effect(
+    "classifies refs/remotes/* as remote-only with skipUpstreamFetch without postponing periodic fetch, and refs/remotes/*/HEAD as full",
+    () =>
+      Effect.gen(function* () {
+        const realFs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const repoDir = yield* realFs.realPath(
+          yield* realFs.makeTempDirectoryScoped({
+            prefix: "t3-vcs-status-remote-ref-",
+          }),
+        );
+        const gitDir = path.join(repoDir, ".git");
+        const refsRemotesDir = path.join(gitDir, "refs", "remotes");
+        const refsRemotesOriginDir = path.join(refsRemotesDir, "origin");
+        yield* realFs.makeDirectory(refsRemotesOriginDir, { recursive: true });
+        yield* realFs.writeFileString(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
+
+        const recursiveWatch = process.platform === "darwin" || process.platform === "win32";
+        const expectedRemoteWatchDir = recursiveWatch ? refsRemotesDir : refsRemotesOriginDir;
+
+        const remoteRefWatchEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
+        const watchAttached = yield* Deferred.make<void>();
+        const localRefreshedAfterHead = yield* Deferred.make<void>();
+        const observedRemoteOptions: Array<GitRemoteStatusOptions | undefined> = [];
+        let localCalls = 0;
+
+        const fakeFs = FileSystem.makeNoop({
+          ...realFs,
+          watch: (targetPath, options) => {
+            if (targetPath.toLowerCase() === expectedRemoteWatchDir.toLowerCase()) {
+              return Stream.unwrap(
+                Deferred.succeed(watchAttached, undefined).pipe(
+                  Effect.ignore,
+                  Effect.as(Stream.fromQueue(remoteRefWatchEvents)),
+                ),
+              );
+            }
+            return realFs.watch(targetPath, options);
+          },
+        });
+
+        const testLayer = VcsStatusBroadcaster.layer.pipe(
+          Layer.provide(Layer.succeed(FileSystem.FileSystem, fakeFs)),
+          Layer.provideMerge(NodeServices.layer),
+          Layer.provide(
+            Layer.mock(GitWorkflowService.GitWorkflowService)({
+              localStatus: () =>
+                Effect.gen(function* () {
+                  localCalls += 1;
+                  if (localCalls >= 2) {
+                    yield* Deferred.succeed(localRefreshedAfterHead, undefined).pipe(Effect.ignore);
+                  }
+                  return baseLocalStatus;
+                }),
+              remoteStatus: (_input, remoteOptions) =>
+                Effect.sync(() => {
+                  observedRemoteOptions.push(remoteOptions);
+                  return baseRemoteStatus;
+                }),
+              invalidateLocalStatus: () => Effect.void,
+              invalidateRemoteStatus: () => Effect.void,
+            }),
+          ),
+        );
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+            const snapshotReady = yield* Deferred.make<void>();
+            yield* Stream.runForEach(
+              broadcaster.streamStatus(
+                { cwd: repoDir },
+                { automaticRemoteRefreshInterval: Effect.succeed(Duration.minutes(5)) },
+              ),
+              (event) =>
+                event._tag === "snapshot"
+                  ? Deferred.succeed(snapshotReady, undefined).pipe(Effect.ignore)
+                  : Effect.void,
+            ).pipe(Effect.forkScoped);
+
+            yield* Deferred.await(snapshotReady);
+            yield* Deferred.await(watchAttached);
+            const initialLocalCalls = localCalls;
+            const initialRemoteCount = observedRemoteOptions.length;
+            assert.equal(initialRemoteCount, 1);
+
+            // Advance 4 minutes, then emit a remote-tracking branch update.
+            yield* TestClock.adjust(Duration.minutes(4));
+            yield* Queue.offer(remoteRefWatchEvents, {
+              _tag: "Update",
+              path: recursiveWatch ? "origin/feature" : "feature",
+            });
+            yield* TestClock.adjust(Duration.millis(50));
+            yield* TestClock.adjust(Duration.millis(400));
+
+            assert.equal(localCalls, initialLocalCalls);
+            assert.equal(observedRemoteOptions.length, 2);
+            assert.equal(observedRemoteOptions[1]?.skipUpstreamFetch, true);
+
+            // Advance just 1 more minute (total 5 min since initial fetch): periodic fetch
+            // must STILL fire with skipUpstreamFetch !== true because the watcher refresh
+            // did not reset fetchedAtMs.
+            yield* TestClock.adjust(Duration.minutes(1));
+            assert.equal(observedRemoteOptions.length, 3);
+            assert.notEqual(observedRemoteOptions[2]?.skipUpstreamFetch, true);
+
+            // Emitting refs/remotes/origin/HEAD must trigger a full refresh (local + remote).
+            const localBeforeHead = localCalls;
+            yield* Queue.offer(remoteRefWatchEvents, {
+              _tag: "Update",
+              path: recursiveWatch ? "origin/HEAD" : "HEAD",
+            });
+            yield* TestClock.adjust(Duration.millis(50));
+            yield* TestClock.adjust(Duration.millis(400));
+            yield* Deferred.await(localRefreshedAfterHead);
+            assert.isAbove(localCalls, localBeforeHead);
+            assert.equal(observedRemoteOptions.length, 4);
+            assert.equal(observedRemoteOptions[3]?.skipUpstreamFetch, true);
+          }),
+        ).pipe(Effect.provide(testLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "skips PR lookups for backgroundOnly monitors and hydrates PR cleanly when an interactive subscriber joins mid-flight",
+    () =>
+      Effect.gen(function* () {
+        const observedRemoteOptions: Array<
+          Parameters<GitWorkflowService.GitWorkflowServiceShape["remoteStatus"]>[1]
+        > = [];
+        const bgRemoteStarted = yield* Deferred.make<void>();
+        const releaseBgRemote = yield* Deferred.make<void>();
+        const interactivePr = {
+          number: 99,
+          title: "Hydrated PR",
+          url: "https://github.com/octocat/example-app/pull/99",
+          baseRef: "main",
+          headRef: "feature/status-broadcast",
+          state: "open" as const,
+        };
+
+        const testLayer = VcsStatusBroadcaster.layer.pipe(
+          Layer.provideMerge(NodeServices.layer),
+          Layer.provide(
+            Layer.mock(GitWorkflowService.GitWorkflowService)({
+              localStatus: () => Effect.succeed(baseLocalStatus),
+              remoteStatus: (_input, remoteOptions) =>
+                Effect.gen(function* () {
+                  observedRemoteOptions.push(remoteOptions);
+                  if (remoteOptions?.skipPullRequestLookup === true) {
+                    yield* Deferred.succeed(bgRemoteStarted, undefined).pipe(Effect.ignore);
+                    yield* Deferred.await(releaseBgRemote);
+                    return {
+                      ...baseRemoteStatus,
+                      behindCount: 3,
+                      upstreamHeadSha: "abc123",
+                      pr: null,
+                    };
+                  }
+                  return { ...baseRemoteStatus, pr: interactivePr };
+                }),
+              invalidateLocalStatus: () => Effect.void,
+              invalidateRemoteStatus: () => Effect.void,
+            }),
+          ),
+        );
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+            const bgEvents: Array<VcsStatusStreamEvent> = [];
+            const interactiveEvents: Array<VcsStatusStreamEvent> = [];
+            const interactiveHydrated = yield* Deferred.make<void>();
+
+            // Start a backgroundOnly monitor (like AutomaticGitFetchSupervisor).
+            yield* Stream.runForEach(
+              broadcaster.streamStatus(
+                { cwd: "/repo-bg" },
+                {
+                  backgroundOnly: true,
+                  automaticRemoteRefreshInterval: Effect.succeed(Duration.minutes(5)),
+                },
+              ),
+              (event) =>
+                Effect.sync(() => {
+                  bgEvents.push(event);
+                }),
+            ).pipe(Effect.forkScoped);
+
+            // Wait until the background remote refresh is in flight with skipPullRequestLookup: true.
+            yield* Deferred.await(bgRemoteStarted);
+            assert.equal(observedRemoteOptions.length, 1);
+            assert.equal(observedRemoteOptions[0]?.skipPullRequestLookup, true);
+
+            // An interactive subscriber joins while the background remote read is still in flight.
+            yield* Stream.runForEach(
+              broadcaster.streamStatus(
+                { cwd: "/repo-bg" },
+                { automaticRemoteRefreshInterval: Effect.succeed(Duration.zero) },
+              ),
+              (event) =>
+                Effect.gen(function* () {
+                  interactiveEvents.push(event);
+                  if (event._tag === "remoteUpdated" && event.remote?.pr?.number === 99) {
+                    yield* Deferred.succeed(interactiveHydrated, undefined).pipe(Effect.ignore);
+                  }
+                }),
+            ).pipe(Effect.forkScoped);
+
+            // The interactive handoff triggers a fresh remote lookup with skipPullRequestLookup: false.
+            yield* Deferred.await(interactiveHydrated);
+            assert.isAtLeast(observedRemoteOptions.length, 2);
+            assert.notEqual(
+              observedRemoteOptions[observedRemoteOptions.length - 1]?.skipPullRequestLookup,
+              true,
+            );
+
+            // Now release the older background remote read (which returns newer divergence
+            // behindCount: 3 / upstreamHeadSha: "abc123" and pr: null).
+            // Both the newer upstream divergence AND the interactive PR #99 must survive.
+            yield* Deferred.succeed(releaseBgRemote, undefined);
+            yield* TestClock.adjust(Duration.millis(50));
+
+            const latestRemote = yield* broadcaster.getStatus({ cwd: "/repo-bg" });
+            assert.equal(latestRemote.pr?.number, 99);
+            assert.equal(latestRemote.behindCount, 3);
+            assert.equal(latestRemote.upstreamHeadSha, "abc123");
+            assert.isFalse(
+              interactiveEvents.some(
+                (event) =>
+                  event._tag === "remoteUpdated" &&
+                  event.remote !== null &&
+                  event.remote.pr === null,
+              ),
+            );
+            assert.isTrue(
+              interactiveEvents.some(
+                (event) =>
+                  event._tag === "remoteUpdated" &&
+                  event.remote?.behindCount === 3 &&
+                  event.remote?.upstreamHeadSha === "abc123" &&
+                  event.remote?.pr?.number === 99,
+              ),
+            );
+          }),
+        ).pipe(Effect.provide(testLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "re-evaluates interactive demand inside the semaphore for queued watcher refreshes",
+    () =>
+      Effect.gen(function* () {
+        const realFs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const repoDir = yield* realFs.realPath(
+          yield* realFs.makeTempDirectoryScoped({
+            prefix: "t3-vcs-status-queued-watcher-",
+          }),
+        );
+        const gitDir = path.join(repoDir, ".git");
+        const refsRemotesDir = path.join(gitDir, "refs", "remotes");
+        const refsRemotesOriginDir = path.join(refsRemotesDir, "origin");
+        yield* realFs.makeDirectory(refsRemotesOriginDir, { recursive: true });
+        yield* realFs.writeFileString(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
+
+        const recursiveWatch = process.platform === "darwin" || process.platform === "win32";
+        const expectedRemoteWatchDir = recursiveWatch ? refsRemotesDir : refsRemotesOriginDir;
+
+        const remoteRefWatchEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
+        const watchAttached = yield* Deferred.make<void>();
+        const blockerGate = yield* Deferred.make<void>();
+        const blockersStarted = yield* Queue.unbounded<string>();
+        const targetWatcherDone = yield* Deferred.make<void>();
+        const targetRemoteOptions: Array<
+          Parameters<GitWorkflowService.GitWorkflowServiceShape["remoteStatus"]>[1]
+        > = [];
+
+        const fakeFs = FileSystem.makeNoop({
+          ...realFs,
+          watch: (targetPath, options) => {
+            if (targetPath.toLowerCase() === expectedRemoteWatchDir.toLowerCase()) {
+              return Stream.unwrap(
+                Deferred.succeed(watchAttached, undefined).pipe(
+                  Effect.ignore,
+                  Effect.as(Stream.fromQueue(remoteRefWatchEvents)),
+                ),
+              );
+            }
+            return realFs.watch(targetPath, options);
+          },
+        });
+
+        const testLayer = VcsStatusBroadcaster.layer.pipe(
+          Layer.provide(Layer.succeed(FileSystem.FileSystem, fakeFs)),
+          Layer.provideMerge(NodeServices.layer),
+          Layer.provide(
+            Layer.mock(GitWorkflowService.GitWorkflowService)({
+              localStatus: () => Effect.succeed(baseLocalStatus),
+              remoteStatus: (input, remoteOptions) =>
+                Effect.gen(function* () {
+                  if (input.cwd.startsWith("/blocker-")) {
+                    yield* Queue.offer(blockersStarted, input.cwd);
+                    yield* Deferred.await(blockerGate);
+                    return baseRemoteStatus;
+                  }
+                  targetRemoteOptions.push(remoteOptions);
+                  if (targetRemoteOptions.length >= 1) {
+                    yield* Deferred.succeed(targetWatcherDone, undefined).pipe(Effect.ignore);
+                  }
+                  return baseRemoteStatus;
+                }),
+              invalidateLocalStatus: () => Effect.void,
+              invalidateRemoteStatus: () => Effect.void,
+            }),
+          ),
+        );
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+
+            // Attach an interactive subscriber first, then a backgroundOnly supervisor
+            // (so the monitor already starts interactive without an upgrade refresh).
+            const interactiveScope = yield* Scope.make();
+            const interactiveReady = yield* Deferred.make<void>();
+            yield* Stream.runForEach(
+              broadcaster.streamStatus(
+                { cwd: repoDir },
+                { automaticRemoteRefreshInterval: Effect.succeed(Duration.zero) },
+              ),
+              (event) =>
+                event._tag === "snapshot"
+                  ? Deferred.succeed(interactiveReady, undefined).pipe(Effect.ignore)
+                  : Effect.void,
+            ).pipe(Effect.forkIn(interactiveScope));
+
+            const bgReady = yield* Deferred.make<void>();
+            yield* Stream.runForEach(
+              broadcaster.streamStatus(
+                { cwd: repoDir },
+                {
+                  backgroundOnly: true,
+                  automaticRemoteRefreshInterval: Effect.succeed(Duration.zero),
+                },
+              ),
+              (event) =>
+                event._tag === "snapshot"
+                  ? Deferred.succeed(bgReady, undefined).pipe(Effect.ignore)
+                  : Effect.void,
+            ).pipe(Effect.forkScoped);
+
+            yield* Deferred.await(interactiveReady);
+            yield* Deferred.await(bgReady);
+            yield* Deferred.await(watchAttached);
+
+            // Saturate all 4 remoteRefreshSemaphore permits with 4 other repos.
+            for (let index = 0; index < 4; index += 1) {
+              yield* Stream.runDrain(
+                broadcaster.streamStatus(
+                  { cwd: `/blocker-${index}` },
+                  { automaticRemoteRefreshInterval: Effect.succeed(Duration.minutes(5)) },
+                ),
+              ).pipe(Effect.forkScoped);
+            }
+            for (let index = 0; index < 4; index += 1) {
+              yield* Queue.take(blockersStarted);
+            }
+
+            // Emit a watcher event while the interactive subscriber is still connected;
+            // it queues on the saturated semaphore.
+            yield* Queue.offer(remoteRefWatchEvents, {
+              _tag: "Update",
+              path: recursiveWatch ? "origin/feature" : "feature",
+            });
+            yield* TestClock.adjust(Duration.millis(50));
+            yield* TestClock.adjust(Duration.millis(400));
+            assert.equal(targetRemoteOptions.length, 0);
+
+            // Disconnect the interactive subscriber while the watcher refresh is queued.
+            yield* Scope.close(interactiveScope, Exit.void);
+
+            // Release the semaphore permits; the queued watcher refresh must observe
+            // that no interactive subscriber remains and skip PR lookup.
+            yield* Deferred.succeed(blockerGate, undefined);
+            yield* Deferred.await(targetWatcherDone);
+            assert.equal(targetRemoteOptions.length, 1);
+            assert.equal(targetRemoteOptions[0]?.skipPullRequestLookup, true);
+          }),
+        ).pipe(Effect.provide(testLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

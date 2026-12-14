@@ -594,7 +594,7 @@ function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
             "--limit",
             String(input.limit ?? 1),
             "--json",
-            "id,number,title,url,baseRefName,headRefName,state,mergedAt,autoMergeRequest,isCrossRepository,headRepository,headRepositoryOwner",
+            "id,number,title,url,baseRefName,headRefName,state,mergedAt,updatedAt,autoMergeRequest,isCrossRepository,headRepository,headRepositoryOwner",
           ],
         }).pipe(
           Effect.map((result) => JSON.parse(result.stdout) as unknown[]),
@@ -5240,6 +5240,89 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
             Effect.map((r) => r.stdout.trim()),
           ),
         ).toBe(trunkShaBefore);
+      }),
+    25_000,
+  );
+
+  it.effect(
+    "supports skipUpstreamFetch, skipPullRequestLookup with same-branch PR preservation, and open-only default-branch PR lookups",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("threadlines-git-manager-batch-b-");
+        yield* initRepo(repoDir);
+        const remoteDir = yield* createBareRemote();
+        yield* configureVisibleRemoteUrlWithLocalRewrite(
+          repoDir,
+          "origin",
+          "https://github.com/octocat/example-app.git",
+          remoteDir,
+        );
+        yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+        yield* runGit(repoDir, ["checkout", "-b", "feature/batch-b"]);
+        fs.writeFileSync(path.join(repoDir, "feature.txt"), "feature\n");
+        yield* runGit(repoDir, ["add", "feature.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "Feature commit"]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "feature/batch-b"]);
+
+        const { manager, ghCalls } = yield* makeManager({
+          ghScenario: {
+            prListByHeadSelector: {
+              "feature/batch-b": JSON.stringify([
+                {
+                  number: 77,
+                  title: "Feature PR",
+                  url: "https://github.com/octocat/example-app/pull/77",
+                  baseRefName: "main",
+                  headRefName: "feature/batch-b",
+                  state: "OPEN",
+                },
+              ]),
+            },
+          },
+        });
+
+        // 1) Initial interactive remoteStatus fetches PR #77 for feature/batch-b.
+        const initial = yield* manager.remoteStatus({ cwd: repoDir });
+        expect(initial?.pr?.number).toBe(77);
+        const callsAfterInitial = ghCalls.length;
+        expect(callsAfterInitial).toBeGreaterThan(0);
+
+        // Push a new commit to the bare remote from a separate clone.
+        const peerDir = yield* makeTempDir("threadlines-git-manager-batch-b-peer-");
+        yield* runGit(peerDir, ["clone", remoteDir, "."]);
+        yield* runGit(peerDir, ["config", "user.email", "test@example.com"]);
+        yield* runGit(peerDir, ["config", "user.name", "Test User"]);
+        yield* runGit(peerDir, ["checkout", "feature/batch-b"]);
+        fs.writeFileSync(path.join(peerDir, "peer.txt"), "peer\n");
+        yield* runGit(peerDir, ["add", "peer.txt"]);
+        yield* runGit(peerDir, ["commit", "-m", "Peer commit"]);
+        yield* runGit(peerDir, ["push", "origin", "feature/batch-b"]);
+
+        // 2) skipUpstreamFetch + skipPullRequestLookup skips both git fetch and gh pr list,
+        //    preserving the cached same-branch PR #77.
+        const skipped = yield* manager.remoteStatus(
+          { cwd: repoDir },
+          { skipUpstreamFetch: true, skipPullRequestLookup: true },
+        );
+        expect(skipped?.behindCount).toBe(0);
+        expect(skipped?.pr?.number).toBe(77);
+        expect(ghCalls.length).toBe(callsAfterInitial);
+
+        // 3) Switching to default branch `main` with skipPullRequestLookup clears the old
+        //    feature branch PR without spawning gh.
+        yield* runGit(repoDir, ["checkout", "main"]);
+        const skippedOnMain = yield* manager.remoteStatus(
+          { cwd: repoDir },
+          { skipUpstreamFetch: true, skipPullRequestLookup: true },
+        );
+        expect(skippedOnMain?.pr).toBeNull();
+        expect(ghCalls.length).toBe(callsAfterInitial);
+
+        // 4) Interactive remoteStatus on default branch `main` queries `--state open` (not `all`).
+        yield* manager.remoteStatus({ cwd: repoDir }, { skipUpstreamFetch: true });
+        const newCalls = ghCalls.slice(callsAfterInitial);
+        expect(newCalls.length).toBeGreaterThan(0);
+        expect(newCalls.every((call) => call.includes("--state open"))).toBe(true);
       }),
     25_000,
   );

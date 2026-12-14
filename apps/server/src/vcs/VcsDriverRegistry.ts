@@ -16,6 +16,7 @@ import {
   normalizeFilesystemPathForComparison,
 } from "@threadlines/shared/path";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { checkoutPresence } from "./CheckoutPresence.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import * as JjVcsDriver from "./JjVcsDriver.ts";
 import { findNearestVcsMarker } from "./jjLayout.ts";
@@ -373,6 +374,21 @@ export const make = Effect.fn("makeVcsDriverRegistry")(function* () {
     readonly cwd: string;
     readonly requestedKind: VcsDriverKind | "auto";
   }) {
+    // Short-circuit confirmed-missing directories before walking parent
+    // configs or spawning `git rev-parse` / `jj`, preserving negative TTL so
+    // recreated directories are picked up promptly.
+    if (
+      (yield* checkoutPresence(input.cwd).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+      )) === "missing"
+    ) {
+      return {
+        handle: null,
+        check: null,
+        verifiedAtMs: yield* Clock.currentTimeMillis,
+      } satisfies CachedDetectionEntry;
+    }
+
     // Resolve project-level vcs.json inside the cached lookup so repeated
     // detect/resolve calls on the same cwd avoid walking parent directories on
     // NTFS on every VCS operation.

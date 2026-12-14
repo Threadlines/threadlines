@@ -50,7 +50,7 @@ const makeAutomaticGitFetchSupervisor = Effect.gen(function* () {
       Stream.runDrain(
         vcsStatusBroadcaster.streamStatus(
           { cwd: workspaceRoot },
-          { automaticRemoteRefreshInterval },
+          { automaticRemoteRefreshInterval, backgroundOnly: true },
         ),
       ).pipe(
         Effect.catch((error) =>

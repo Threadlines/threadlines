@@ -78,9 +78,13 @@ describe("VcsDriverRegistry", () => {
     );
 
     return Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const repoDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "vcs-registry-cache-",
+      });
       const registry = yield* VcsDriverRegistry.VcsDriverRegistry;
-      const first = yield* registry.resolve({ cwd: "/repo", requestedKind: "git" });
-      const second = yield* registry.resolve({ cwd: "/repo", requestedKind: "git" });
+      const first = yield* registry.resolve({ cwd: repoDir, requestedKind: "git" });
+      const second = yield* registry.resolve({ cwd: repoDir, requestedKind: "git" });
 
       assert.equal(first.repository.rootPath, "/repo");
       assert.equal(second.repository.rootPath, "/repo");
@@ -88,7 +92,7 @@ describe("VcsDriverRegistry", () => {
         calls.map((call) => normalizeGitArgs(call.args).join(" ")),
         ["rev-parse --is-inside-work-tree --show-toplevel --git-common-dir"],
       );
-    }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(Layer.mergeAll(layer, NodeServices.layer)));
   });
 
   it.effect(
@@ -130,23 +134,60 @@ describe("VcsDriverRegistry", () => {
       );
 
       return Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const repoDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "vcs-registry-routing-",
+        });
         const registry = yield* VcsDriverRegistry.VcsDriverRegistry;
-        const detected = yield* registry.detect({ cwd: "/repo" });
+        const detected = yield* registry.detect({ cwd: repoDir });
         assert.strictEqual(detected?.kind, "git");
         assert.strictEqual(resolveKindCalls, 1);
         assert.deepStrictEqual(commands, ["git"]);
 
-        const jjDetected = yield* registry.detect({ cwd: "/repo", requestedKind: "jj" });
+        const jjDetected = yield* registry.detect({ cwd: repoDir, requestedKind: "jj" });
         assert.strictEqual(jjDetected?.kind, "jj");
         assert.strictEqual(jjDetected?.repository.rootPath, "/repo");
 
         const unknownExit = yield* Effect.exit(
-          registry.detect({ cwd: "/repo", requestedKind: "unknown" }),
+          registry.detect({ cwd: repoDir, requestedKind: "unknown" }),
         );
         assert.strictEqual(unknownExit._tag, "Success");
-      }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(Layer.mergeAll(layer, NodeServices.layer)));
     },
   );
+
+  it.effect("short-circuits missing directories without spawning git or jj", () => {
+    const commands: string[] = [];
+    const layer = Layer.effect(VcsDriverRegistry.VcsDriverRegistry, VcsDriverRegistry.make()).pipe(
+      Layer.provide(NodeServices.layer),
+      Layer.provide(
+        Layer.mock(VcsProjectConfig.VcsProjectConfig)({
+          resolveKind: () => Effect.succeed("auto"),
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(VcsProcess.VcsProcess)({
+          run: (input) =>
+            Effect.sync(() => {
+              commands.push(input.command);
+              return processOutput("");
+            }),
+        }),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const parent = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "vcs-registry-missing-",
+      });
+      const missingDir = `${parent}/deleted-worktree`;
+      const registry = yield* VcsDriverRegistry.VcsDriverRegistry;
+      const detected = yield* registry.detect({ cwd: missingDir });
+      assert.isNull(detected);
+      assert.deepStrictEqual(commands, []);
+    }).pipe(Effect.provide(Layer.mergeAll(layer, NodeServices.layer)));
+  });
 
   it.effect(
     "auto-detects colocated .jj + .git repos with jj, falls back to git only on default ENOENT, and preserves configured jjBinaryPath errors",

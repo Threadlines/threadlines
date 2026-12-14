@@ -57,6 +57,7 @@ import { compactTraceAttributes } from "@threadlines/shared/observability";
 import { decodeJsonResult } from "@threadlines/shared/schemaJson";
 import { resolveEffectiveSourceControlSettings } from "@threadlines/shared/serverSettings";
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
+import { checkoutPresence } from "./CheckoutPresence.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { makeGitFastRefs } from "./gitFastRefs.ts";
 import { makeCheckoutProjectResolver } from "./resolveProjectForCheckout.ts";
@@ -2684,6 +2685,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     cwd: string,
     options: { readonly divergence: boolean },
   ) {
+    if (
+      (yield* checkoutPresence(cwd).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+      )) === "missing"
+    ) {
+      return NON_REPOSITORY_STATUS_DETAILS;
+    }
     const statusResult = yield* executeGit(
       "GitVcsDriver.statusDetails.status",
       cwd,
@@ -3079,6 +3087,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   const statusDetails: GitVcsDriver.GitVcsDriverShape["statusDetails"] = Effect.fn("statusDetails")(
     function* (cwd) {
+      if (
+        (yield* checkoutPresence(cwd).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+        )) === "missing"
+      ) {
+        return NON_REPOSITORY_STATUS_DETAILS;
+      }
       yield* refreshStatusUpstreamInBackgroundBestEffort(cwd);
       return yield* readStatusDetailsLocal(cwd);
     },
@@ -3087,6 +3102,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const statusDetailsRemote: GitVcsDriver.GitVcsDriverShape["statusDetailsRemote"] = Effect.fn(
     "statusDetailsRemote",
   )(function* (cwd, options) {
+    if (
+      (yield* checkoutPresence(cwd).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+      )) === "missing"
+    ) {
+      return NON_REPOSITORY_REMOTE_STATUS_DETAILS;
+    }
     if (options?.forceRefresh === true) {
       yield* refreshRemoteRefs(cwd, { includeTags: true, force: true }).pipe(
         Effect.catchIf(isMissingGitCwdError, () => Effect.void),
@@ -3096,6 +3118,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // Reads taken before a fetch are not reused after it: refs moved, and the
     // checkout may have switched branches while it ran.
     const reads = yield* initialStatusReads(cwd);
+    if (options?.skipUpstreamFetch === true) {
+      return yield* readStatusDetailsRemote(cwd, reads);
+    }
     const headBefore = yield* readCheckoutHeadContents(cwd);
     if (options?.upstreamMaxAgeMs !== undefined) {
       yield* expireUpstreamFetchOlderThan(reads, options.upstreamMaxAgeMs).pipe(

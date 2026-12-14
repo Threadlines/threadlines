@@ -211,7 +211,129 @@ const prCalls = (subcommand: string) =>
     .filter(([input]) => input.args[0] === "pr" && input.args[1] === subcommand)
     .map(([input]) => input);
 
-const prListCalls = () => prCalls("list");
+const prListCalls = () =>
+  mockExecute.mock.calls
+    .filter(
+      ([input]) =>
+        (input.args[0] === "pr" && input.args[1] === "list") ||
+        (input.args[0] === "api" &&
+          input.args[1] === "graphql" &&
+          String(input.stdin ?? "").includes("pullRequests(first:")),
+    )
+    .map(([input]) => input);
+
+const listCallRepository = (input: {
+  readonly args: ReadonlyArray<string>;
+  readonly stdin?: string | undefined;
+}): string | null => {
+  const fromArgs = repositoryArg(input.args);
+  if (fromArgs !== null) return fromArgs;
+  if (input.args[0] === "api" && input.args[1] === "graphql" && input.stdin !== undefined) {
+    return repositoryArg(syntheticListArgsFromGraphql(input.stdin));
+  }
+  return null;
+};
+
+/**
+ * Converts a legacy `gh pr list --json` row array (from test helpers) into the
+ * unified repository GraphQL listing response shape so existing list tests
+ * exercise the consolidated single-call GraphQL pipeline directly.
+ */
+const toGraphqlRepositoryListOutput = (
+  cliOutput: VcsProcess.VcsProcessOutput,
+): VcsProcess.VcsProcessOutput => {
+  const raw = cliOutput.stdout.trim();
+  const rows = (raw.length === 0 ? [] : JSON.parse(raw)) as Array<Record<string, unknown>>;
+  const nodes = rows.map((row) => {
+    const rawAuthor = row.author as Record<string, unknown> | null | undefined;
+    const rawReviewRequests =
+      (row.reviewRequests as Array<Record<string, unknown>> | undefined) ?? [];
+    const rawLabels = (row.labels as Array<Record<string, unknown>> | undefined) ?? [];
+    const rawChecks = (row.statusCheckRollup as Array<Record<string, unknown>> | undefined) ?? null;
+    const {
+      reviewRequests: _rr,
+      labels: _labels,
+      statusCheckRollup: _checks,
+      author: _author,
+      ...rest
+    } = row;
+    return {
+      ...rest,
+      author:
+        rawAuthor == null
+          ? null
+          : {
+              __typename: rawAuthor.is_bot === true || rawAuthor.isBot === true ? "Bot" : "User",
+              login: rawAuthor.login ?? null,
+              id: rawAuthor.id ?? null,
+              avatarUrl: rawAuthor.avatarUrl ?? null,
+            },
+      labels: { nodes: rawLabels },
+      reviewRequests: {
+        nodes: rawReviewRequests.map((req) => ({
+          requestedReviewer: {
+            __typename: req.__typename ?? (req.slug ? "Team" : "User"),
+            login: req.login ?? null,
+            slug: req.slug ?? null,
+            name: req.name ?? null,
+          },
+        })),
+      },
+      ...(rawChecks !== null
+        ? {
+            commits: {
+              nodes: [
+                {
+                  commit: {
+                    statusCheckRollup: {
+                      state: null,
+                      contexts: {
+                        pageInfo: { hasNextPage: false },
+                        nodes: rawChecks,
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          }
+        : {}),
+    };
+  });
+  return {
+    ...cliOutput,
+    stdout: JSON.stringify({ data: { repository: { pullRequests: { nodes } } } }),
+  };
+};
+
+const syntheticListArgsFromGraphql = (stdin: string | undefined): ReadonlyArray<string> => {
+  const parsed = JSON.parse(stdin ?? "{}") as {
+    readonly query?: string;
+    readonly variables?: {
+      readonly owner?: string;
+      readonly name?: string;
+      readonly first?: number;
+    };
+  };
+  const owner = parsed.variables?.owner ?? "";
+  const name = parsed.variables?.name ?? "";
+  const query = parsed.query ?? "";
+  const state = query.includes("states: [MERGED]")
+    ? "merged"
+    : query.includes("states: [CLOSED]")
+      ? "closed"
+      : "open";
+  return [
+    "pr",
+    "list",
+    "--repo",
+    `${owner}/${name}`,
+    "--state",
+    state,
+    "--limit",
+    String(parsed.variables?.first ?? 50),
+  ];
+};
 
 const jsonFieldsArg = (args: ReadonlyArray<string>) => {
   const index = args.indexOf("--json");
@@ -292,6 +414,11 @@ const authoredSearchJson = (nodes: ReadonlyArray<Record<string, unknown>> = []) 
  */
 const graphqlJson = (stdin: string | undefined) => {
   const document = stdin ?? "";
+  if (document.includes("pullRequests(first:")) {
+    return toGraphqlRepositoryListOutput(
+      processOutput(JSON.stringify([pullRequestRow({ number: 12, author: "hubot" })])),
+    ).stdout;
+  }
   if (document.includes("search(query:")) {
     return authoredSearchJson();
   }
@@ -369,6 +496,11 @@ const listAnswers = (handlers: {
       return Effect.succeed(authStatusOutput("octocat"));
     }
     if (input.args[0] === "api" && input.args[1] === "graphql") {
+      if (String(input.stdin ?? "").includes("pullRequests(first:")) {
+        return handlers
+          .list(syntheticListArgsFromGraphql(input.stdin))
+          .pipe(Effect.map(toGraphqlRepositoryListOutput));
+      }
       return handlers.authored === undefined
         ? Effect.succeed(processOutput(authoredSearchJson()))
         : handlers.authored();
@@ -537,7 +669,7 @@ describe("PullRequestService.list", () => {
       );
       assert.deepStrictEqual(result.errors, []);
       assert.deepStrictEqual(
-        prListCalls().map((input) => repositoryArg(input.args)),
+        prListCalls().map((input) => listCallRepository(input)),
         ["octocat/example-app"],
       );
     }).pipe(Effect.provide(layer)),
@@ -644,7 +776,7 @@ describe("PullRequestService.list", () => {
         [["project-checkout", 7]],
       );
       assert.deepStrictEqual(
-        prListCalls().map((input) => repositoryArg(input.args)),
+        prListCalls().map((input) => listCallRepository(input)),
         ["octocat/example-app"],
       );
     }).pipe(Effect.provide(layer)),
@@ -909,6 +1041,10 @@ describe("PullRequestService.list", () => {
                   ...row,
                   id: "PR_1",
                   mergeStateStatus: "BEHIND",
+                  isMergeQueueEnabled: true,
+                  isInMergeQueue: false,
+                  autoMergeRequest: null,
+                  timelineItems: { nodes: [{ reason: "failed_checks" }] },
                 },
               ]),
             ),
@@ -1501,26 +1637,11 @@ describe("PullRequestService.lookup", () => {
           ...pullRequestRow({ number: 1, author: "hubot" }),
           id: "PR_1",
           autoMergeRequest: null,
+          isInMergeQueue: true,
         };
         listAnswers({
           list: () => Effect.succeed(processOutput(JSON.stringify([row]))),
           repository: () => Effect.succeed(processOutput(repositoryJson())),
-          authored: () =>
-            Effect.succeed(
-              processOutput(
-                JSON.stringify({
-                  data: {
-                    nodes: [
-                      {
-                        id: "PR_1",
-                        isInMergeQueue: true,
-                        autoMergeRequest: null,
-                      },
-                    ],
-                  },
-                }),
-              ),
-            ),
         });
         const service = yield* PullRequestService.PullRequestService;
         const list = yield* service.list({ state: "open", includeAuthored: false });
@@ -3086,5 +3207,266 @@ describe("PullRequestService viewed files", () => {
           });
         }).pipe(Effect.provide(customLayer));
       }),
+  );
+
+  it.effect(
+    "shares host-scoped viewer, raw per-remote list, and repository caches with remaining TTL across projects",
+    () =>
+      Effect.gen(function* () {
+        withProjects([
+          project({
+            id: "project-alpha",
+            title: "Alpha",
+            provider: "github",
+            repository: "octocat/example-app",
+          }),
+          project({
+            id: "project-beta",
+            title: "Beta",
+            provider: "github",
+            repository: "Octocat/Example-App",
+          }),
+          project({
+            id: "project-gamma",
+            title: "Gamma",
+            provider: "github",
+            repository: "octocat/other-repo",
+          }),
+        ]);
+        listAnswers({
+          list: (args) =>
+            Effect.succeed(
+              processOutput(
+                JSON.stringify([
+                  pullRequestRow({
+                    number: repositoryArg(args) === "octocat/other-repo" ? 2 : 1,
+                    author: "hubot",
+                  }),
+                ]),
+              ),
+            ),
+          repository: () => Effect.succeed(processOutput(repositoryJson())),
+        });
+
+        const service = yield* PullRequestService.PullRequestService;
+
+        // First call populates viewer, raw list, and repo caches for octocat/example-app.
+        const alpha = yield* service.list({
+          state: "open",
+          projectId: ProjectId.make("project-alpha"),
+          includeAuthored: false,
+        });
+        assert.deepStrictEqual(
+          alpha.entries.map((entry) => [entry.projectId, entry.projectTitle, entry.number]),
+          [["project-alpha", "Alpha", 1]],
+        );
+        const authCalls = () =>
+          mockExecute.mock.calls.filter(([input]) => input.args[0] === "auth");
+        assert.equal(authCalls().length, 1);
+        assert.equal(prListCalls().length, 1);
+        assert.equal(repositoryReadCalls().length, 1);
+
+        // Another project on the same GitHub host shares the host-scoped viewer cache.
+        yield* service.list({
+          state: "open",
+          projectId: ProjectId.make("project-gamma"),
+          includeAuthored: false,
+        });
+        assert.equal(authCalls().length, 1);
+        assert.equal(prListCalls().length, 2);
+
+        // Advance 20 s (10 s left on the 30 s TTL) and query a sibling project pointing
+        // at the same remote. It reuses both raw list and repo caches with Beta's metadata.
+        yield* TestClock.adjust("20 seconds");
+        const beta = yield* service.list({
+          state: "open",
+          projectId: ProjectId.make("project-beta"),
+          includeAuthored: false,
+        });
+        assert.deepStrictEqual(
+          beta.entries.map((entry) => [entry.projectId, entry.projectTitle, entry.number]),
+          [["project-beta", "Beta", 1]],
+        );
+        assert.equal(prListCalls().length, 2);
+        assert.equal(repositoryReadCalls().length, 2);
+
+        // Switching includeAuthored from false to true also reuses the cached raw list.
+        yield* service.list({
+          state: "open",
+          projectId: ProjectId.make("project-beta"),
+          includeAuthored: true,
+        });
+        assert.equal(prListCalls().length, 2);
+
+        // Advancing another 15 s (total 35 s since original fetch) expires Beta's listCache
+        // entry because its TTL was capped to the remaining 10 s rather than extended by 30 s.
+        yield* TestClock.adjust("15 seconds");
+        yield* service.list({
+          state: "open",
+          projectId: ProjectId.make("project-beta"),
+          includeAuthored: false,
+        });
+        assert.equal(prListCalls().length, 3);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("seeds merged PR number lookups indefinitely from merged listings", () =>
+    Effect.gen(function* () {
+      onlyGitHubProject();
+      listAnswers({
+        list: () =>
+          Effect.succeed(
+            processOutput(
+              JSON.stringify([
+                {
+                  ...pullRequestRow({
+                    number: 42,
+                    author: "octocat",
+                  }),
+                  state: "MERGED",
+                  mergedAt: "2026-08-31T12:00:00Z",
+                },
+              ]),
+            ),
+          ),
+      });
+
+      const service = yield* PullRequestService.PullRequestService;
+      const listed = yield* service.list({ state: "merged", includeAuthored: false });
+      assert.deepStrictEqual(
+        listed.entries.map((entry) => [entry.number, entry.state]),
+        [[42, "merged"]],
+      );
+      const callsAfterList = mockExecute.mock.calls.length;
+
+      // Well past the 30 s open lookup TTL, the merged PR number still answers from cache.
+      yield* TestClock.adjust("5 minutes");
+      const lookedUp = yield* service.lookup({
+        ...lookupTarget,
+        items: [{ number: 42 }],
+      });
+      assert.equal(lookedUp.answers[0]?.pullRequest?.number, 42);
+      assert.equal(lookedUp.answers[0]?.pullRequest?.state, "merged");
+      assert.equal(mockExecute.mock.calls.length, callsAfterList);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "supersedes an unexpired open lookup cache entry when workspace or authored merged listings confirm a merge",
+    () =>
+      Effect.gen(function* () {
+        onlyGitHubProject();
+        let stage: "open-lookup" | "merged-list" = "open-lookup";
+        mockExecute.mockImplementation((input) => {
+          if (input.args[0] === "auth") {
+            return Effect.succeed(authStatusOutput("octocat"));
+          }
+          if (input.args[0] === "api" && input.args[1] === "graphql") {
+            const stdin = String(input.stdin ?? "");
+            if (stage === "open-lookup" && stdin.includes("pullRequest(number:")) {
+              return Effect.succeed(
+                processOutput(
+                  JSON.stringify({
+                    data: {
+                      repository: {
+                        n0: lookupNode({
+                          number: 42,
+                          headRefName: "feature/ship",
+                          state: "OPEN",
+                        }),
+                      },
+                    },
+                  }),
+                ),
+              );
+            }
+            if (stdin.includes("pullRequests(first:")) {
+              return Effect.succeed(
+                toGraphqlRepositoryListOutput(
+                  processOutput(
+                    JSON.stringify([
+                      {
+                        ...pullRequestRow({ number: 42, author: "octocat" }),
+                        state: "MERGED",
+                        mergedAt: "2026-08-31T12:00:00Z",
+                      },
+                    ]),
+                  ),
+                ),
+              );
+            }
+            if (stdin.includes("search(query:")) {
+              return Effect.succeed(
+                processOutput(
+                  JSON.stringify({
+                    data: {
+                      search: {
+                        nodes: [
+                          {
+                            ...authoredSearchNode({
+                              number: 77,
+                              repository: "octocat/external-repo",
+                            }),
+                            state: "MERGED",
+                            mergedAt: "2026-08-31T12:05:00Z",
+                          },
+                        ],
+                      },
+                    },
+                  }),
+                ),
+              );
+            }
+          }
+          return Effect.succeed(processOutput(repositoryJson()));
+        });
+
+        const service = yield* PullRequestService.PullRequestService;
+
+        // 1) Look up PR #42 while it is open (populates unexpired 30 s open lookup cache).
+        const openLookup = yield* service.lookup({
+          ...lookupTarget,
+          items: [{ number: 42 }],
+        });
+        assert.equal(openLookup.answers[0]?.pullRequest?.state, "open");
+
+        // 2) 10 s later (still inside the 30 s open TTL), list merged PRs including authored.
+        yield* TestClock.adjust("10 seconds");
+        stage = "merged-list";
+        const mergedList = yield* service.list({ state: "merged", includeAuthored: true });
+        assert.deepStrictEqual(
+          mergedList.entries.map((entry) => [entry.repository, entry.number, entry.state]),
+          [
+            ["octocat/example-app", 42, "merged"],
+            ["octocat/external-repo", 77, "merged"],
+          ],
+        );
+        const callsAfterMergedList = mockExecute.mock.calls.length;
+
+        // 3) Immediately (while the original open entry would not have expired), lookup #42
+        //    must return the superseded merged answer without hitting GitHub.
+        const mergedLookupImmediate = yield* service.lookup({
+          ...lookupTarget,
+          items: [{ number: 42 }],
+        });
+        assert.equal(mergedLookupImmediate.answers[0]?.pullRequest?.state, "merged");
+        assert.equal(mockExecute.mock.calls.length, callsAfterMergedList);
+
+        // 4) Well past the original open TTL, both #42 and authored-only #77 remain cached
+        //    indefinitely as merged with zero provider calls.
+        yield* TestClock.adjust("5 minutes");
+        const mergedLookupLater = yield* service.lookup({
+          ...lookupTarget,
+          items: [{ number: 42 }],
+        });
+        const authoredLookupLater = yield* service.lookup({
+          projectId: lookupTarget.projectId,
+          repository: "octocat/external-repo",
+          items: [{ number: 77 }],
+        });
+        assert.equal(mergedLookupLater.answers[0]?.pullRequest?.state, "merged");
+        assert.equal(authoredLookupLater.answers[0]?.pullRequest?.state, "merged");
+        assert.equal(mockExecute.mock.calls.length, callsAfterMergedList);
+      }).pipe(Effect.provide(layer)),
   );
 });
