@@ -32,11 +32,7 @@ import {
   INJECTED_WORLD_NAME,
   injectedScriptSource,
 } from "../preview/injectedRuntime.ts";
-import {
-  toCdpKeyDefinition,
-  toCdpModifierBitmask,
-  type PreviewKeyModifier,
-} from "../preview/keyEvents.ts";
+import { cdpKeyPress, toCdpKeyDefinition, type PreviewKeyModifier } from "../preview/keyEvents.ts";
 import {
   AGENT_SCREENSHOT_BUDGET_BYTES,
   AGENT_SCREENSHOT_ENCODINGS,
@@ -3589,31 +3585,9 @@ export class DesktopLiveChrome {
       }
       const preKeyCheck = this.checkStillActive(grant, session, false);
       if (preKeyCheck !== null) return preKeyCheck;
-      const keyDef = toCdpKeyDefinition(op.key);
-      const modifiers = toCdpModifierBitmask(op.modifiers);
-      await client.send(
-        "Input.dispatchKeyEvent",
-        {
-          type: "keyDown",
-          key: keyDef.key,
-          code: keyDef.code,
-          windowsVirtualKeyCode: keyDef.windowsVirtualKeyCode,
-          ...(keyDef.text !== undefined && modifiers === 0 ? { text: keyDef.text } : {}),
-          modifiers,
-        },
-        session.sessionId,
-      );
-      await client.send(
-        "Input.dispatchKeyEvent",
-        {
-          type: "keyUp",
-          key: keyDef.key,
-          code: keyDef.code,
-          windowsVirtualKeyCode: keyDef.windowsVirtualKeyCode,
-          modifiers,
-        },
-        session.sessionId,
-      );
+      const { down, up } = cdpKeyPress(op.key, op.modifiers);
+      await client.send("Input.dispatchKeyEvent", down, session.sessionId);
+      await client.send("Input.dispatchKeyEvent", up, session.sessionId);
       return {
         ok: true,
         result: { pressed: op.key, documentGeneration: session.documentGeneration },

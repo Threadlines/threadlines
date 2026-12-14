@@ -902,7 +902,7 @@ const buildAppUnderTest = (options?: {
           Layer.mock(DeviceService)({}),
           Layer.mock(DeviceChannels)({ releaseConnection: () => Effect.void }),
           // Computer and Chrome control are tested on their own (McpComputerServer.test.ts).
-          Layer.mock(ComputerControlService)({}),
+          Layer.mock(ComputerControlService)({ supportsNativeApps: false }),
           // The watched keys' registry, empty: the routes' doors read it.
           SecretScrubberLive,
           Layer.mock(CommandRuns)({

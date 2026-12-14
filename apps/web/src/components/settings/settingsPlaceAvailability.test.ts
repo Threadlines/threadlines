@@ -25,3 +25,21 @@ describe("settings places on the phone", () => {
     expect(placeShown(phone, "settings.keybindings" as SettingsPlaceSearchId)).toBe(false);
   });
 });
+
+describe("Computer & Chrome settings", () => {
+  it("keeps Mac app permissions out of Windows search", () => {
+    const windows = { ...STATIC_SIGNALS, computerControl: "windows" as const };
+    expect(placeShown(windows, "settings.computer")).toBe(true);
+    expect(placeShown(windows, "computer.enableChrome")).toBe(true);
+    expect(placeShown(windows, "computer.enableMac")).toBe(false);
+    expect(placeShown(windows, "computer.blocked")).toBe(false);
+    expect(placeShown(windows, "computer.alwaysAllowed")).toBe(false);
+  });
+
+  it("hides the page and rows when control is unavailable", () => {
+    const unsupported = { ...STATIC_SIGNALS, computerControl: null };
+    expect(placeShown(unsupported, "settings.computer")).toBe(false);
+    expect(placeShown(unsupported, "computer.enableChrome")).toBe(false);
+    expect(placeShown(unsupported, "computer.enableMac")).toBe(false);
+  });
+});

@@ -59,9 +59,10 @@ function isPendingPermission(status: ComputerPermissionStatus): boolean {
   return status === "not_granted" || status === "unavailable";
 }
 
-function needsSetupRefresh(state: ComputerControlStatus | null): boolean {
+function needsSetupRefresh(state: ComputerControlStatus | null, mac: boolean): boolean {
   if (state === null || !state.desktopBridgeAvailable) return false;
   const macPending =
+    mac &&
     state.enableComputerUse &&
     (isPendingPermission(state.accessibility) || isPendingPermission(state.screenRecording));
   const installedBrowsers = state.chromeBrowsers.filter(
@@ -104,10 +105,11 @@ function usePrimaryComputerControl() {
  * they may use without asking or never
  * (docs/design/native-computer-use-and-chrome.md). Always the app's own
  * computer. Only the desktop app's window and paired phones or tablets may
- * change it: a browser tab on the Mac could be one an agent controls.
+ * change it: an agent might control a browser tab on this computer.
  */
 export function ComputerSettingsPanel() {
   const shown = useSettingsPlaceShown();
+  const mac = shown("computer.mac");
   const { environmentId, state, trusted } = usePrimaryComputerControl();
   const supported = useComputerControlSupported(environmentId);
   const [checking, setChecking] = useState(false);
@@ -148,7 +150,7 @@ export function ComputerSettingsPanel() {
 
   // Lightly poll while an enabled capability is still waiting on setup (for example,
   // when System Settings or Chrome sits side by side without a focus change).
-  const pollingForSetup = supported && environmentId !== null && needsSetupRefresh(state);
+  const pollingForSetup = supported && environmentId !== null && needsSetupRefresh(state, mac);
   useEffect(() => {
     if (!pollingForSetup) return;
     const timer = window.setInterval(() => {
@@ -174,7 +176,7 @@ export function ComputerSettingsPanel() {
         <SettingsPageHeader section="/settings/computer" />
         <SettingsGroup>
           <p className={NOTE_CLASS}>
-            Agents can control apps and Chrome only on a Mac running an up-to-date Threadlines.
+            Chrome control needs an up-to-date Threadlines desktop app on Windows or macOS.
           </p>
         </SettingsGroup>
       </SettingsPageContainer>
@@ -202,7 +204,7 @@ export function ComputerSettingsPanel() {
         <SettingsGroup data-testid="computer-settings-no-bridge">
           <p className={NOTE_CLASS}>
             {state.helperDetail ??
-              "Agent control needs the Threadlines desktop app running on this Mac."}
+              "Agent control needs the Threadlines desktop app running on this computer."}
           </p>
         </SettingsGroup>
       ) : null}
@@ -211,41 +213,51 @@ export function ComputerSettingsPanel() {
           {checkError}
         </p>
       ) : null}
-      <SettingsSection place="computer.mac">
-        <ControlMacAppsRow />
-        {state !== null && state.enableComputerUse && state.desktopBridgeAvailable ? (
-          <>
-            <PermissionRow
-              title="Accessibility"
-              purpose="Lets agents read and press the controls of apps you approve."
-              status={state.accessibility}
-              pane="accessibility"
-            />
-            <PermissionRow
-              title="Screen Recording"
-              purpose="Lets agents take pictures of the one window they work in."
-              status={state.screenRecording}
-              pane="screen_recording"
-            />
-          </>
-        ) : null}
-      </SettingsSection>
-      <SettingsSection place="computer.chrome">
+      {mac ? (
+        <SettingsSection place="computer.mac">
+          <ControlMacAppsRow />
+          {state !== null && state.enableComputerUse && state.desktopBridgeAvailable ? (
+            <>
+              <PermissionRow
+                title="Accessibility"
+                purpose="Lets agents read and press the controls of apps you approve."
+                status={state.accessibility}
+                pane="accessibility"
+              />
+              <PermissionRow
+                title="Screen Recording"
+                purpose="Lets agents take pictures of the one window they work in."
+                status={state.screenRecording}
+                pane="screen_recording"
+              />
+            </>
+          ) : null}
+        </SettingsSection>
+      ) : null}
+      <SettingsSection
+        place="computer.chrome"
+        description={
+          mac
+            ? undefined
+            : "Stop control in chat or from the Threadlines tray menu. Press Ctrl+Shift+Period to stop all browser control."
+        }
+      >
         <ControlRealChromeRow />
         {state !== null && state.enableChromeControl && state.desktopBridgeAvailable ? (
           <ChromeBrowserRows
+            mac={mac}
             environmentId={environmentId}
             browsers={state.chromeBrowsers}
             connected={state.connectedChromeBrowsers ?? []}
           />
         ) : null}
       </SettingsSection>
-      <AppPermissionsSection environmentId={environmentId} trusted={trusted} />
+      {mac ? <AppPermissionsSection environmentId={environmentId} trusted={trusted} /> : null}
     </SettingsPageContainer>
   );
 }
 
-/** Opened in a browser tab on the Mac: it can look, not change. */
+/** A local browser tab can view these settings. */
 function UntrustedClientNotice() {
   return (
     <SettingsGroup data-testid="computer-settings-untrusted">
@@ -253,8 +265,8 @@ function UntrustedClientNotice() {
         <span className="font-medium text-foreground">
           You can't change these from a browser tab.
         </span>{" "}
-        Open the Threadlines app on this Mac, or Threadlines on a paired phone or tablet. A tab on
-        the Mac could be one an agent controls, so it can't approve or turn on control.
+        Open the Threadlines desktop app or use a paired phone or tablet. A browser tab on this
+        computer could be under agent control.
       </p>
     </SettingsGroup>
   );
@@ -443,11 +455,13 @@ const CHROME_BADGE: Record<
 
 /** Each browser Threadlines looked for, and whether an agent could reach it now. */
 function ChromeBrowserRows({
+  mac,
   environmentId,
   browsers,
   connected,
 }: {
   readonly environmentId: EnvironmentId | null;
+  readonly mac: boolean;
   readonly browsers: ReadonlyArray<ChromeBrowserProbeEntry>;
   readonly connected: ReadonlyArray<ConnectedChromeBrowser>;
 }) {
@@ -496,6 +510,10 @@ function ChromeBrowserRows({
             );
             break;
           case "permission_denied":
+            if (!mac) {
+              description = `Check that your Windows account can read the ${browser.label} profile folder.`;
+              break;
+            }
             description = openPrivacy
               ? `macOS kept Threadlines from reading ${browser.label}'s folder. Allow it under Files & Folders.`
               : `macOS kept Threadlines from reading ${browser.label}'s folder. Allow it under Files & Folders on the Mac.`;
@@ -536,7 +554,7 @@ function ChromeBrowserRows({
       })}
       {installed.length === 0 && unlisted.length === 0 ? (
         <p className={cn(SETTINGS_GROUP_ROW_CLASS, NOTE_CLASS)}>
-          No Chrome, Brave or Edge on this Mac.
+          No Chrome, Brave or Edge on this computer.
         </p>
       ) : missing.length > 0 ? (
         <p className={cn(SETTINGS_GROUP_ROW_CLASS, NOTE_CLASS)} data-testid="chrome-not-installed">

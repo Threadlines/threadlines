@@ -185,6 +185,26 @@ describe("PreviewAutomation", () => {
     }
   });
 
+  it.effect("sends shifted text but no shortcut text to the guest", () =>
+    Effect.gen(function* () {
+      const { contents, commands } = makeFakeGuest(103);
+      fakeWebContentsById.set(103, contents);
+      const automation = yield* PreviewAutomation.PreviewAutomation;
+      yield* automation.press({ webContentsId: 103, key: "k", modifiers: ["Alt"] });
+      yield* automation.press({ webContentsId: 103, key: "Enter", modifiers: ["Shift"] });
+      const keys = commands.filter((cmd) => cmd.method === "Input.dispatchKeyEvent");
+      assert.deepStrictEqual(
+        keys.map(({ params }) => [params?.type, params?.key, params?.text]),
+        [
+          ["keyDown", "k", undefined],
+          ["keyUp", "k", undefined],
+          ["keyDown", "Enter", "\r"],
+          ["keyUp", "Enter", undefined],
+        ],
+      );
+    }).pipe(Effect.provide(testLayer)),
+  );
+
   it.effect("ends a tab screencast as soon as the user takes control", () =>
     Effect.gen(function* () {
       const { contents, commands } = makeFakeGuest(102);

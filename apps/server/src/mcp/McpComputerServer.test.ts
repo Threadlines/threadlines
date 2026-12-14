@@ -522,7 +522,7 @@ const withComputerTestHarness = async <A>(
           } as never);
           const computerLayer = Layer.effect(
             ComputerControlService,
-            makeComputerControlService(options.serviceOptions),
+            makeComputerControlService({ platform: "darwin", ...options.serviceOptions }),
           ).pipe(Layer.provide(Layer.mergeAll(configLayer, settingsLayer)));
 
           const analyticsLayer =
@@ -666,6 +666,52 @@ describe("trustedApprovalClient & policy guards", () => {
 });
 
 describe("McpComputerServer & ComputerControlService", () => {
+  it("offers only Chrome on Windows even with Mac settings copied over", async () => {
+    await withComputerTestHarness(
+      {
+        settings: { enableComputerUse: true, enableChromeControl: true },
+        serviceOptions: { platform: "win32" },
+      },
+      async ({ mcpUrl, bridge, service }) => {
+        const cred = await Effect.runPromise(
+          mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: true,
+            room: false,
+            computer: true,
+          }),
+        );
+        try {
+          const opened = await openMcpSession(mcpUrl, cred.token);
+          if (!("session" in opened)) throw new Error("expected session");
+          const response = await postMcp(
+            mcpUrl,
+            cred.token,
+            { jsonrpc: "2.0", id: 2, method: "tools/list" },
+            opened.session,
+          );
+          const body = (await response.json()) as { result: { tools: Array<{ name: string }> } };
+          expect(body.result.tools.map((t) => t.name).toSorted()).toEqual(
+            COMPUTER_TOOLS.map((t) => t.name)
+              .filter((name) => name.startsWith("chrome_"))
+              .toSorted(),
+          );
+          const state = await Effect.runPromise(
+            service.getState(DESKTOP_CLIENT, { refresh: false }),
+          );
+          expect(state.enableComputerUse).toBe(false);
+          expect(state.enableChromeControl).toBe(true);
+          expect(bridge.syncedSettings.at(-1)).toEqual({
+            enableComputerUse: false,
+            enableChromeControl: true,
+          });
+        } finally {
+          await Effect.runPromise(mcpSessionRegistry.revoke(THREAD, cred.generation));
+        }
+      },
+    );
+  });
+
   it("enforces bearer auth, side-runtime isolation, tools/list schema validity, and outsideLimit", async () => {
     await withComputerTestHarness(
       { settings: { enableComputerUse: true } },

@@ -373,6 +373,7 @@ interface ProbeCache {
 }
 
 export interface ComputerControlServiceShape {
+  readonly supportsNativeApps: boolean;
   readonly getState: (
     session: ComputerApprovalClientSession,
     input?: {
@@ -786,6 +787,7 @@ function sameDesktopCaller(a: DesktopCallerPayload, b: DesktopCallerPayload): bo
 }
 
 export interface MakeComputerControlServiceOptions {
+  readonly platform?: NodeJS.Platform;
   readonly sessionRegistry?: McpSessionRegistryShape | undefined;
   readonly approvalTimeout?: Duration.Input | undefined;
   readonly heartbeatInterval?: Duration.Input | undefined;
@@ -800,6 +802,16 @@ export const makeComputerControlService = (
   ServerConfig | ServerSettingsService | Scope.Scope
 > =>
   Effect.gen(function* () {
+    const supportsNativeApps = (options.platform ?? process.platform) === "darwin";
+    const requireNativeApps = supportsNativeApps
+      ? Effect.void
+      : Effect.fail(
+          new ComputerControlError({
+            code: "UNSUPPORTED_PLATFORM",
+            detail: "Native app control is available only on macOS.",
+            retryable: false,
+          }),
+        );
     const config = yield* ServerConfig;
     const settingsService = yield* ServerSettingsService;
     const registry = options.sessionRegistry ?? mcpSessionRegistry;
@@ -1022,7 +1034,7 @@ export const makeComputerControlService = (
       screenRecording: bridgeAvailable ? "not_granted" : "unavailable",
       helperDetail: bridgeAvailable
         ? undefined
-        : "Computer and Chrome control require the local Threadlines desktop app on this Mac.",
+        : "Computer and Chrome control require the Threadlines desktop app on this computer.",
       chromeBrowsers: [],
       connectedChromeBrowsers: [],
     };
@@ -1066,7 +1078,7 @@ export const makeComputerControlService = (
       }));
       return {
         desktopBridgeAvailable: bridgeAvailable,
-        enableComputerUse: settings.enableComputerUse,
+        enableComputerUse: supportsNativeApps && settings.enableComputerUse,
         enableChromeControl: settings.enableChromeControl,
         accessibility: probeCache.accessibility,
         screenRecording: probeCache.screenRecording,
@@ -1177,13 +1189,13 @@ export const makeComputerControlService = (
       Effect.gen(function* () {
         if (!bridgeAvailable) return;
         yield* postBridge("/v1/settings/sync", {
-          enableComputerUse: flags.enableComputerUse,
+          enableComputerUse: supportsNativeApps && flags.enableComputerUse,
           enableChromeControl: flags.enableChromeControl,
         }).pipe(Effect.ignore);
         // Mirror local revocations when toggles flip off or apps are added to the blocklist.
         let changed = false;
         const blockedSet = new Set((flags.computerBlockedApps ?? []).map(normalizeBundleId));
-        if (!flags.enableComputerUse) {
+        if (!supportsNativeApps || !flags.enableComputerUse) {
           threadApprovedApps.clear();
           for (const [id, grant] of grantsById) {
             if (grant.kind === "app") {
@@ -1686,6 +1698,7 @@ export const makeComputerControlService = (
       ComputerControlError
     > =>
       Effect.gen(function* () {
+        yield* requireNativeApps;
         const settings = yield* settingsService.getSettings.pipe(
           Effect.mapError(
             (err) =>
@@ -3209,6 +3222,7 @@ export const makeComputerControlService = (
 
     const updateAppList: ComputerControlServiceShape["updateAppList"] = (session, input) =>
       Effect.gen(function* () {
+        yield* requireNativeApps;
         if (!isTrustedComputerApprovalClient(session)) {
           return yield* new ComputerControlError({
             code: "UNTRUSTED_APPROVAL_CLIENT",
@@ -3327,6 +3341,7 @@ export const makeComputerControlService = (
 
     const listApps: ComputerControlServiceShape["listApps"] = (scope, input) =>
       Effect.gen(function* () {
+        yield* requireNativeApps;
         const settings = yield* settingsService.getSettings.pipe(
           Effect.mapError(
             (err) =>
@@ -4523,6 +4538,7 @@ export const makeComputerControlService = (
       });
 
     return ComputerControlService.of({
+      supportsNativeApps,
       getState,
       streamFor,
       respondApproval,

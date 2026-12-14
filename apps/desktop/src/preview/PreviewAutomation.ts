@@ -91,7 +91,7 @@ import {
   AGENT_SCREENSHOT_PNG_ENCODINGS,
   fitScreenshot,
 } from "./screenshotFit.ts";
-import { toCdpKeyDefinition, toCdpModifierBitmask } from "./keyEvents.ts";
+import { cdpKeyPress, toCdpKeyDefinition, toCdpModifierBitmask } from "./keyEvents.ts";
 import {
   buildPreviewDialogScript,
   MAX_PREVIEW_DIALOG_EVENTS,
@@ -5858,20 +5858,14 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
       );
     }),
     press: Effect.fn("PreviewAutomation.press")(function* (input: DesktopPreviewPressInput) {
-      const definition = toCdpKeyDefinition(input.key);
-      const modifiers = toCdpModifierBitmask(input.modifiers);
+      const { down, up } = cdpKeyPress(input.key, input.modifiers);
       yield* agentKeys(input.webContentsId, input.controlEpoch, (send, { contents }) =>
         withAgentDialogScope(
           contents,
           resolveActiveKeyboardSession(contents.id, dialogStateOf(contents.id)),
           Effect.gen(function* () {
-            yield* send("Input.dispatchKeyEvent", { type: "keyDown", ...definition, modifiers });
-            const { text: _text, ...releasedDefinition } = definition;
-            yield* send("Input.dispatchKeyEvent", {
-              type: "keyUp",
-              ...releasedDefinition,
-              modifiers,
-            });
+            yield* send("Input.dispatchKeyEvent", down);
+            yield* send("Input.dispatchKeyEvent", up);
           }),
         ),
       );

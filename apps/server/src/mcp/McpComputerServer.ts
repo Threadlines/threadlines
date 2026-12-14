@@ -502,6 +502,7 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
   });
 
   for (const tool of COMPUTER_TOOLS) {
+    if (!computer.supportsNativeApps && !tool.name.startsWith("chrome_")) continue;
     const handle = handlers[tool.name]!;
     yield* server.addTool({
       tool: describe(tool),
@@ -528,7 +529,7 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
 });
 
 export const COMPUTER_MCP_SERVER_INSTRUCTIONS =
-  "Control approved macOS apps (computer_*) and user-shared real Chrome tabs (chrome_*) on this Mac. Prefer threadlines_browser for localhost/dev previews, chrome_* for signed-in real Chrome tabs, and computer_* for native Mac apps.";
+  "Use threadlines_browser for local previews and chrome_* for user-shared Chrome tabs on Windows and macOS. Only macOS offers computer_* for approved native apps.";
 
 export const layer = Layer.fresh(
   Layer.effectDiscard(registerComputerTools()).pipe(
