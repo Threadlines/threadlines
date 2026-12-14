@@ -67,7 +67,7 @@ const makeAutomaticGitFetchSupervisor = Effect.gen(function* () {
     readonly snapshotSequence: number;
     readonly projects: ReadonlyArray<OrchestrationProjectShell>;
   }> =>
-    projectionSnapshotQuery.getShellSnapshot().pipe(
+    projectionSnapshotQuery.getShellSnapshot({ includeRepositoryIdentities: false }).pipe(
       Effect.map(({ snapshotSequence, projects }) => ({ snapshotSequence, projects })),
       Effect.catch((error) =>
         Effect.logWarning("vcs.automatic-fetch.snapshot-query-failed", { error }).pipe(

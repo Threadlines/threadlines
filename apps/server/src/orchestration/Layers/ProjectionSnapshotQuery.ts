@@ -2212,6 +2212,89 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       ),
     );
 
+  const listStartupActiveThreadRows = SqlSchema.findAll({
+    Request: Schema.Void,
+    Result: Schema.Struct({
+      threadId: ThreadId,
+      modelSelection: ProjectionThreadShellDbRowSchema.fields.modelSelection,
+      goal: ProjectionThreadShellDbRowSchema.fields.goal,
+      participants: ProjectionThreadShellDbRowSchema.fields.participants,
+      sideTurns: ProjectionThreadShellDbRowSchema.fields.sideTurns,
+    }),
+    execute: () =>
+      sql`
+        SELECT
+          thread_id AS "threadId",
+          model_selection_json AS "modelSelection",
+          goal AS "goal",
+          participants AS "participants",
+          side_turn AS "sideTurns"
+        FROM projection_threads
+        WHERE deleted_at IS NULL
+          AND archived_at IS NULL
+        ORDER BY created_at ASC, thread_id ASC
+      `,
+  });
+
+  const listStartupSessionSettlementState: NonNullable<
+    ProjectionSnapshotQueryShape["listStartupSessionSettlementState"]
+  > = () =>
+    sql
+      .withTransaction(
+        Effect.all([
+          listStartupActiveThreadRows(undefined),
+          listActiveThreadSessionRows(undefined),
+          listArchivedThreadSessionRows(undefined),
+          listArchivedSideTurnRows(undefined),
+        ]),
+      )
+      .pipe(
+        Effect.map(([activeRows, activeSessionRows, archivedSessionRows, archivedSideTurnRows]) => {
+          const activeSessionByThread = new Map(
+            activeSessionRows.map((row) => [row.threadId, mapSessionRow(row)] as const),
+          );
+          const activeThreads = activeRows.map((row) => ({
+            id: row.threadId,
+            session: activeSessionByThread.get(row.threadId) ?? null,
+            sideTurns: row.sideTurns ?? [],
+            goal: row.goal,
+            participants: row.participants,
+            modelSelection: row.modelSelection,
+          }));
+          const archivedByThread = new Map<
+            ThreadId,
+            {
+              readonly threadId: ThreadId;
+              session: OrchestrationSession | null;
+              sideTurns: ReadonlyArray<OrchestrationSideTurn>;
+            }
+          >();
+          const archivedEntryFor = (threadId: ThreadId) => {
+            const existing = archivedByThread.get(threadId);
+            if (existing !== undefined) return existing;
+            const created = { threadId, session: null, sideTurns: [] };
+            archivedByThread.set(threadId, created);
+            return created;
+          };
+          for (const row of archivedSessionRows) {
+            archivedEntryFor(row.threadId).session = mapSessionRow(row);
+          }
+          for (const row of archivedSideTurnRows) {
+            archivedEntryFor(row.threadId).sideTurns = row.sideTurns;
+          }
+          return {
+            activeThreads,
+            archivedThreads: [...archivedByThread.values()],
+          };
+        }),
+        Effect.mapError(
+          toPersistenceSqlOrDecodeError(
+            "ProjectionSnapshotQuery.listStartupSessionSettlementState:query",
+            "ProjectionSnapshotQuery.listStartupSessionSettlementState:decodeRows",
+          ),
+        ),
+      );
+
   const listArchivedThreadsLiveState: ProjectionSnapshotQueryShape["listArchivedThreadsLiveState"] =
     () =>
       sql
@@ -4157,7 +4240,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       );
   };
 
-  const getShellSnapshot: ProjectionSnapshotQueryShape["getShellSnapshot"] = () =>
+  const getShellSnapshot: ProjectionSnapshotQueryShape["getShellSnapshot"] = (options) =>
     sql
       .withTransaction(
         Effect.all([
@@ -4239,7 +4322,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
               }
 
               const repositoryIdentities =
-                yield* resolveRepositoryIdentitiesForProjects(projectRows);
+                options?.includeRepositoryIdentities === false
+                  ? new Map<ProjectId, OrchestrationProject["repositoryIdentity"]>()
+                  : yield* resolveRepositoryIdentitiesForProjects(projectRows);
               const latestTurnByThread = new Map(
                 latestTurnRows.map((row) => [row.threadId, mapLatestTurn(row)] as const),
               );
@@ -4286,7 +4371,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         }),
       );
 
-  const getArchivedShellSnapshot: ProjectionSnapshotQueryShape["getArchivedShellSnapshot"] = () =>
+  const getArchivedShellSnapshot: ProjectionSnapshotQueryShape["getArchivedShellSnapshot"] = (
+    options,
+  ) =>
     sql
       .withTransaction(
         Effect.all([
@@ -4368,9 +4455,12 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
               }
 
               const activeProjectIds = new Set(threadRows.map((row) => row.projectId));
-              const repositoryIdentities = yield* resolveRepositoryIdentitiesForProjects(
-                projectRows.filter((row) => activeProjectIds.has(row.projectId)),
-              );
+              const repositoryIdentities =
+                options?.includeRepositoryIdentities === false
+                  ? new Map<ProjectId, OrchestrationProject["repositoryIdentity"]>()
+                  : yield* resolveRepositoryIdentitiesForProjects(
+                      projectRows.filter((row) => activeProjectIds.has(row.projectId)),
+                    );
               const latestTurnByThread = new Map(
                 latestTurnRows.map((row) => [row.threadId, mapLatestTurn(row)] as const),
               );
@@ -5329,6 +5419,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     getSnapshot,
     getShellSnapshot,
     listRunningWorkflowRuns,
+    listStartupSessionSettlementState,
     listArchivedThreadsLiveState,
     getArchivedShellSnapshot,
     getSnapshotSequence,

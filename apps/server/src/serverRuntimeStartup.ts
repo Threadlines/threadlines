@@ -396,7 +396,9 @@ export const pauseActiveGoalsForShutdown = Effect.gen(function* () {
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
   const providerService = yield* ProviderService;
   const orchestrationEngine = yield* OrchestrationEngineService;
-  const snapshot = yield* projectionSnapshotQuery.getShellSnapshot();
+  const snapshot = yield* projectionSnapshotQuery.getShellSnapshot({
+    includeRepositoryIdentities: false,
+  });
   const activeGoalThreads = snapshot.threads.filter((thread) => thread.goal?.status === "active");
 
   yield* Effect.forEach(

@@ -3603,6 +3603,62 @@ it.effect(
       assert.deepStrictEqual(resolveCalls.toSorted(), ["/tmp/deleted-root", "/tmp/shared-root"]);
       assert.equal(fullSnapshot.projects.length, 3);
       assert.equal(fullSnapshot.projects[2]?.repositoryIdentity?.rootPath, "/tmp/deleted-root");
+
+      resolveCalls.length = 0;
+
+      // Internal callers opting out of repository identity resolution skip every resolver call.
+      const shellWithoutIdentities = yield* snapshotQuery.getShellSnapshot({
+        includeRepositoryIdentities: false,
+      });
+      assert.deepStrictEqual(resolveCalls, []);
+      assert.equal(shellWithoutIdentities.projects.length, 2);
+      assert.equal(shellWithoutIdentities.projects[0]?.repositoryIdentity, null);
+
+      const archivedWithoutIdentities = yield* snapshotQuery.getArchivedShellSnapshot({
+        includeRepositoryIdentities: false,
+      });
+      assert.deepStrictEqual(resolveCalls, []);
+      assert.equal(archivedWithoutIdentities.projects.length, 0);
+
+      // Seed an active thread, an archived thread with a session, and an empty archived thread.
+      yield* sql`
+        INSERT INTO projection_threads (
+          thread_id, project_id, title, model_selection_json, runtime_mode, interaction_mode,
+          created_at, updated_at, archived_at
+        )
+        VALUES
+          (
+            'thread-active-settle', 'project-1', 'Active', '{"provider":"codex","model":"gpt-5-codex"}',
+            'full-access', 'default', '2026-04-04T00:00:00.000Z', '2026-04-04T00:00:00.000Z', NULL
+          ),
+          (
+            'thread-archived-with-session', 'project-1', 'Archived live', '{"provider":"codex","model":"gpt-5-codex"}',
+            'full-access', 'default', '2026-04-04T00:00:01.000Z', '2026-04-04T00:00:01.000Z', '2026-04-04T00:01:00.000Z'
+          ),
+          (
+            'thread-archived-empty', 'project-1', 'Archived empty', '{"provider":"codex","model":"gpt-5-codex"}',
+            'full-access', 'default', '2026-04-04T00:00:02.000Z', '2026-04-04T00:00:02.000Z', '2026-04-04T00:01:00.000Z'
+          )
+      `;
+      yield* sql`
+        INSERT INTO projection_thread_sessions (
+          thread_id, status, provider_name, runtime_mode, updated_at
+        )
+        VALUES (
+          'thread-archived-with-session', 'running', 'codex', 'full-access', '2026-04-04T00:01:00.000Z'
+        )
+      `;
+
+      const settlement = yield* snapshotQuery.listStartupSessionSettlementState!();
+      assert.deepStrictEqual(resolveCalls, []);
+      assert.deepStrictEqual(
+        settlement.activeThreads.map((thread) => thread.id),
+        ["thread-active-settle"],
+      );
+      assert.deepStrictEqual(
+        settlement.archivedThreads.map((thread) => thread.threadId),
+        ["thread-archived-with-session"],
+      );
     }).pipe(Effect.provide(layer));
   },
 );

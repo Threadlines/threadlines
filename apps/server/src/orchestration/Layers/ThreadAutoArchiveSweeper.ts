@@ -82,7 +82,7 @@ const makeThreadAutoArchiveSweeper = (options?: ThreadAutoArchiveSweeperLiveOpti
 
       const inactiveDays = settings.autoArchiveInactiveThreadsDays;
       const snapshot = yield* projectionSnapshotQuery
-        .getShellSnapshot()
+        .getShellSnapshot({ includeRepositoryIdentities: false })
         .pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("thread.auto-archive.snapshot-query-failed", { cause }).pipe(

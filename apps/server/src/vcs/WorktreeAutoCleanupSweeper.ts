@@ -228,8 +228,10 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
       Effect.gen(function* () {
         const [liveSnapshot, archivedSnapshot] = yield* Effect.all(
           [
-            projectionSnapshotQuery.getShellSnapshot(),
-            projectionSnapshotQuery.getArchivedShellSnapshot(),
+            projectionSnapshotQuery.getShellSnapshot({ includeRepositoryIdentities: false }),
+            projectionSnapshotQuery.getArchivedShellSnapshot({
+              includeRepositoryIdentities: false,
+            }),
           ],
           { concurrency: "unbounded" },
         ).pipe(

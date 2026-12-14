@@ -10,11 +10,15 @@ import {
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Tracer from "effect/Tracer";
 
 import {
   CODEX_SCHEDULED_PROBE_TTL_MS,
+  codexScheduledProbeCacheabilityReason,
+  codexScheduledProbeReuseOutcome,
   earliestCodexUsageResetMs,
   isCacheableCodexScheduledProbe,
+  makeCodexScheduledProbeRunner,
   readDirectoryTreeSignature,
   resolveEffectiveCodexProbeHome,
   shouldReuseCodexScheduledProbe,
@@ -245,5 +249,154 @@ describe("CodexDriver scheduled probe caching", () => {
         assert.notEqual(before, after);
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it("reports non-sensitive cacheability and reuse outcomes for every scheduled probe path", () => {
+    const missingSnapshot = makeCodexSnapshot({
+      installed: false,
+      status: "error",
+      auth: { status: "unknown" },
+      accountUsage: undefined,
+    });
+    assert.equal(
+      codexScheduledProbeCacheabilityReason(missingSnapshot, { binaryPresent: false }),
+      "cacheable",
+    );
+    assert.equal(
+      codexScheduledProbeCacheabilityReason(missingSnapshot, { binaryPresent: true }),
+      "not_installed_binary_present",
+    );
+    assert.equal(
+      codexScheduledProbeCacheabilityReason(
+        makeCodexSnapshot({ status: "warning", auth: { status: "unauthenticated" } }),
+        { binaryPresent: true },
+      ),
+      "not_ready",
+    );
+    assert.equal(
+      codexScheduledProbeCacheabilityReason(
+        makeCodexSnapshot({
+          auth: { status: "authenticated", type: "chatgpt", modelProviderUnknown: true },
+        }),
+        { binaryPresent: true },
+      ),
+      "model_provider_unknown",
+    );
+    assert.equal(
+      codexScheduledProbeCacheabilityReason(makeCodexSnapshot({ accountUsage: undefined }), {
+        binaryPresent: true,
+      }),
+      "missing_rate_limits",
+    );
+
+    const checkedAtMs = 1_700_000_000_000;
+    const cached: CachedCodexScheduledProbe = {
+      signature: "sig-a",
+      snapshot: makeCodexSnapshot(),
+      checkedAtMs,
+      earliestResetMs: checkedAtMs + 6 * 60_000,
+    };
+    assert.equal(codexScheduledProbeReuseOutcome(undefined, "sig-a", checkedAtMs), "miss_empty");
+    assert.equal(
+      codexScheduledProbeReuseOutcome(cached, "sig-b", checkedAtMs + 60_000),
+      "miss_signature",
+    );
+    assert.equal(
+      codexScheduledProbeReuseOutcome(cached, "sig-a", checkedAtMs + 6 * 60_000),
+      "miss_reset",
+    );
+    assert.equal(
+      codexScheduledProbeReuseOutcome(
+        { ...cached, earliestResetMs: undefined },
+        "sig-a",
+        checkedAtMs + CODEX_SCHEDULED_PROBE_TTL_MS,
+      ),
+      "miss_ttl",
+    );
+    assert.equal(codexScheduledProbeReuseOutcome(cached, "sig-a", checkedAtMs + 5 * 60_000), "hit");
+  });
+
+  it.effect(
+    "records unified outcome and store attributes on CodexDriver.scheduledCheckProvider across hits, stored misses, and mid-probe signature changes",
+    () =>
+      Effect.gen(function* () {
+        const recordedSpans: Array<{
+          readonly name: string;
+          readonly attributes: ReadonlyMap<string, unknown>;
+        }> = [];
+        const tracer = Tracer.make({
+          span: (options) => {
+            const span = new Tracer.NativeSpan(options);
+            const end = span.end.bind(span);
+            span.end = (endTime, exit) => {
+              end(endTime, exit);
+              if (span.sampled) {
+                recordedSpans.push({
+                  name: span.name,
+                  attributes: new Map(span.attributes),
+                });
+              }
+            };
+            return span;
+          },
+        });
+
+        let signature = "sig-1";
+        let mutateSignatureDuringProbe = false;
+        let probeRuns = 0;
+        const runner = makeCodexScheduledProbeRunner({
+          isEnabled: () => true,
+          readProbeSignature: Effect.sync(() => ({ signature, binaryPresent: true })),
+          runProbe: Effect.sync(() => {
+            probeRuns += 1;
+            if (mutateSignatureDuringProbe) {
+              signature = "sig-mutated";
+            }
+            return makeCodexSnapshot();
+          }),
+        });
+
+        yield* Effect.gen(function* () {
+          // 1. Initial scheduled probe misses empty cache and stores.
+          yield* runner.scheduledCheckProvider;
+          // 2. Second scheduled probe hits the cache without running checkProvider.
+          yield* runner.scheduledCheckProvider;
+          // 3. Signature changes before probe, and changes again mid-probe.
+          signature = "sig-2";
+          mutateSignatureDuringProbe = true;
+          yield* runner.scheduledCheckProvider;
+          // 4. Because mid-probe mutation cleared the cache, the next call misses empty.
+          mutateSignatureDuringProbe = false;
+          yield* runner.scheduledCheckProvider;
+        }).pipe(Effect.withTracer(tracer));
+
+        assert.equal(probeRuns, 3);
+        const scheduledSpans = recordedSpans.filter(
+          (span) => span.name === "CodexDriver.scheduledCheckProvider",
+        );
+        const checkSpans = recordedSpans.filter(
+          (span) => span.name === "CodexDriver.checkProvider",
+        );
+        assert.equal(scheduledSpans.length, 4);
+        assert.equal(checkSpans.length, 3);
+
+        assert.equal(scheduledSpans[0]!.attributes.get("codex.probeCache.outcome"), "miss_empty");
+        assert.equal(scheduledSpans[0]!.attributes.get("codex.probeCache.store"), "stored");
+
+        assert.equal(scheduledSpans[1]!.attributes.get("codex.probeCache.outcome"), "hit");
+        assert.equal(scheduledSpans[1]!.attributes.get("codex.probeCache.store"), "reused");
+
+        assert.equal(
+          scheduledSpans[2]!.attributes.get("codex.probeCache.outcome"),
+          "miss_signature",
+        );
+        assert.equal(
+          scheduledSpans[2]!.attributes.get("codex.probeCache.store"),
+          "signature_changed_during_probe",
+        );
+
+        assert.equal(scheduledSpans[3]!.attributes.get("codex.probeCache.outcome"), "miss_empty");
+        assert.equal(scheduledSpans[3]!.attributes.get("codex.probeCache.store"), "stored");
+      }),
   );
 });

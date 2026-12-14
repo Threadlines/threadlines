@@ -235,7 +235,7 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
       Effect.gen(function* () {
         if (!terminals.restartBlockerCount)
           return { blockers: ["unknown terminal activity"], failedMoves: [] };
-        const shell = yield* snapshots.getShellSnapshot();
+        const shell = yield* snapshots.getShellSnapshot({ includeRepositoryIdentities: false });
         const active = yield* sql<{ scheduled: number; incoming: number }>`
       SELECT EXISTS(SELECT 1 FROM scheduled_runs WHERE status IN ('launching','queued','started')) AS scheduled,
         EXISTS(SELECT 1 FROM link_moves WHERE status NOT IN ('committed','aborted')

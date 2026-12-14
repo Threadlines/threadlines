@@ -116,6 +116,16 @@ interface TransportSession {
   /** True once this session is intentionally being torn down. */
   closing: boolean;
   /**
+   * True strictly while Effect's `makeProtocolSocket` has cleared `currentError`
+   * and is running the read loop for an open socket. Driven only by
+   * `ConnectionHooks.onConnect` / `onDisconnect` and session teardown, so a
+   * delayed raw `close` event from a superseded physical socket cannot mark a
+   * healthy replacement socket offline.
+   */
+  protocolConnected: boolean;
+  /** Waiters parked until `protocolConnected` becomes true or the session closes. */
+  readonly readyWaiters: Set<() => void>;
+  /**
    * Aborts for the unary requests still waiting on an answer. A missed
    * heartbeat counts as a transient error, so the protocol opens a new socket
    * and keeps waiting on requests that went out on the dead one, whose answers
@@ -138,6 +148,8 @@ interface RunningStreamRegistration {
   cancel: () => void;
   /** True when interrupted because the transport reconnected onto a replacement socket. */
   reconnecting: boolean;
+  /** Fails the stream immediately on transport disconnect without waiting for fiber teardown. */
+  failNow: (error: Error) => void;
 }
 
 function isLivenessProbableSocket(
@@ -326,11 +338,61 @@ export class WsTransport {
     let active = true;
     let hasReceivedValue = false;
     let consecutiveFailures = 0;
+    let transportConsecutiveFailures = 0;
     let retryAttempt = 0;
     const retryDelayMs = Duration.toMillis(
       Duration.fromInputUnsafe(options?.retryDelay ?? DEFAULT_SUBSCRIPTION_RETRY_DELAY_MS),
     );
     let cancelCurrentStream: () => void = NOOP;
+    let cancelCurrentWait: () => void = NOOP;
+
+    const waitUntilSessionReadyOrCancelled = (session: TransportSession): Promise<void> => {
+      if (
+        !active ||
+        this.disposed ||
+        session.closing ||
+        session.protocolConnected ||
+        session !== this.session
+      ) {
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => {
+        let settled = false;
+        const wake = () => {
+          if (settled) return;
+          settled = true;
+          session.readyWaiters.delete(wake);
+          if (cancelCurrentWait === wake) {
+            cancelCurrentWait = NOOP;
+          }
+          resolve();
+        };
+        session.readyWaiters.add(wake);
+        cancelCurrentWait = wake;
+      });
+    };
+
+    const waitCancellableDelay = (session: TransportSession, ms: number): Promise<void> => {
+      if (!active || this.disposed || session.closing || session !== this.session) {
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => {
+        let settled = false;
+        const wake = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          session.readyWaiters.delete(wake);
+          if (cancelCurrentWait === wake) {
+            cancelCurrentWait = NOOP;
+          }
+          resolve();
+        };
+        const timer = setTimeout(wake, ms);
+        session.readyWaiters.add(wake);
+        cancelCurrentWait = wake;
+      });
+    };
 
     void (async () => {
       for (;;) {
@@ -368,6 +430,7 @@ export class WsTransport {
               this.hasReportedTransportDisconnect = false;
               hasReceivedValue = true;
               consecutiveFailures = 0;
+              transportConsecutiveFailures = 0;
               retryAttempt = 0;
             },
           );
@@ -408,6 +471,7 @@ export class WsTransport {
           }
 
           if (session !== this.session || runningStream?.wasReconnecting() === true) {
+            transportConsecutiveFailures = 0;
             continue;
           }
 
@@ -423,7 +487,8 @@ export class WsTransport {
               error: formattedError,
               attempt: consecutiveFailures,
             });
-            await sleep(
+            await waitCancellableDelay(
+              session,
               Math.min(
                 retryDelayMs * 2 ** Math.min(consecutiveFailures - 1, 10),
                 MAX_SUBSCRIPTION_FAILURE_BACKOFF_MS,
@@ -438,13 +503,33 @@ export class WsTransport {
             });
           }
           this.hasReportedTransportDisconnect = true;
-          await sleep(retryDelayMs);
+          transportConsecutiveFailures += 1;
+          if (!session.protocolConnected && session === this.session && !this.disposed) {
+            // While Effect's protocol socket is offline, `protocol.send()` fails
+            // synchronously with `currentError`. Park until `onProtocolConnect`
+            // (after `currentError` clears) or a session swap wakes us.
+            await waitUntilSessionReadyOrCancelled(session);
+            if (session.protocolConnected || session !== this.session) {
+              transportConsecutiveFailures = 0;
+            }
+            continue;
+          }
+          const baseTransportDelay = Math.min(
+            retryDelayMs * 2 ** Math.min(transportConsecutiveFailures - 1, 10),
+            MAX_SUBSCRIPTION_FAILURE_BACKOFF_MS,
+          );
+          const jitteredTransportDelay = Math.min(
+            MAX_SUBSCRIPTION_FAILURE_BACKOFF_MS,
+            Math.max(1, Math.round(baseTransportDelay * (0.85 + Math.random() * 0.3))),
+          );
+          await waitCancellableDelay(session, jitteredTransportDelay);
         }
       }
     })();
 
     return () => {
       active = false;
+      cancelCurrentWait();
       cancelCurrentStream();
     };
   }
@@ -525,7 +610,7 @@ export class WsTransport {
 
   private cancelStreamsForSession(
     session: TransportSession,
-    options?: { readonly reconnecting?: boolean },
+    options?: { readonly reconnecting?: boolean; readonly disconnectError?: Error },
   ): void {
     const running = this.runningStreamsBySession.get(session);
     if (!running) {
@@ -537,7 +622,11 @@ export class WsTransport {
         registration.reconnecting = true;
       }
       try {
-        registration.cancel();
+        if (options?.disconnectError !== undefined) {
+          registration.failNow(options.disconnectError);
+        } else {
+          registration.cancel();
+        }
       } catch {
         // A stream that already exited cannot be cancelled again; ignore.
       }
@@ -572,6 +661,8 @@ export class WsTransport {
 
   private closeSession(session: TransportSession) {
     session.closing = true;
+    session.protocolConnected = false;
+    flushSessionReadyWaiters(session);
     abortSessionPendingRequests(session);
     this.cancelStreamsForSession(session);
     return session.runtime.runPromise(Scope.close(session.clientScope, Exit.void)).finally(() => {
@@ -608,6 +699,19 @@ export class WsTransport {
               hasOpenedPhysicalSocket = true;
               this.lifecycleHandlers?.onOpen?.();
             },
+            onProtocolConnect: () => {
+              if (session !== null && !session.closing && !this.disposed) {
+                session.protocolConnected = true;
+                flushSessionReadyWaiters(session);
+              }
+              this.lifecycleHandlers?.onProtocolConnect?.();
+            },
+            onProtocolDisconnect: () => {
+              if (session !== null) {
+                session.protocolConnected = false;
+              }
+              this.lifecycleHandlers?.onProtocolDisconnect?.();
+            },
             onMessage: () => {
               this.lastInboundMessageAt = Date.now();
               this.lifecycleHandlers?.onMessage?.();
@@ -624,11 +728,16 @@ export class WsTransport {
             },
             onHeartbeatTimeout: () => {
               // Runs once the protocol has dropped the socket and before it
-              // opens a replacement, so every request still pending here went
-              // out on the dead one. A request made from now on waits for the
-              // replacement socket and is left alone.
+              // opens a replacement, so every request and subscription still
+              // active here was bound to the dead one. Fail active streams now
+              // so disconnect cleanup (`onRetry`) runs immediately and each
+              // subscription parks until `onProtocolConnect` wakes it.
               if (session !== null) {
+                session.protocolConnected = false;
                 abortSessionPendingRequests(session);
+                this.cancelStreamsForSession(session, {
+                  disconnectError: new Error("WebSocket heartbeat timed out."),
+                });
               }
               this.lifecycleHandlers?.onHeartbeatTimeout?.();
             },
@@ -653,6 +762,8 @@ export class WsTransport {
       clientScope,
       clientPromise: runtime.runPromise(Scope.provide(clientScope)(makeWsRpcProtocolClient)),
       closing: false,
+      protocolConnected: false,
+      readyWaiters: new Set(),
       pendingRequests: new Set(),
     };
     return session;
@@ -696,14 +807,40 @@ export class WsTransport {
       };
       this.streamRequestStartListeners.add(requestStartListener);
     }
-    const registration: RunningStreamRegistration = { cancel: NOOP, reconnecting: false };
+    let settled = false;
+    const settleSuccess = () => {
+      if (settled) return;
+      settled = true;
+      if (requestStartListener) {
+        this.streamRequestStartListeners.delete(requestStartListener);
+        requestStartListener = null;
+      }
+      resolveCompleted();
+    };
+    const settleFailure = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      if (requestStartListener) {
+        this.streamRequestStartListeners.delete(requestStartListener);
+        requestStartListener = null;
+      }
+      rejectCompleted(error);
+    };
+    const registration: RunningStreamRegistration = {
+      cancel: NOOP,
+      reconnecting: false,
+      failNow: (error) => {
+        settleFailure(error);
+        registration.cancel();
+      },
+    };
     let hasExited = false;
     const cancel = session.runtime.runCallback(
       Effect.promise(() => session.clientPromise).pipe(
         Effect.flatMap((client) =>
           Stream.runForEach(connect(client), (value) =>
             Effect.sync(() => {
-              if (!isActive()) {
+              if (settled || !isActive()) {
                 return;
               }
 
@@ -721,16 +858,12 @@ export class WsTransport {
         onExit: (exit) => {
           hasExited = true;
           this.unregisterRunningStream(session, registration);
-          if (requestStartListener) {
-            this.streamRequestStartListeners.delete(requestStartListener);
-            requestStartListener = null;
-          }
           if (Exit.isSuccess(exit)) {
-            resolveCompleted();
+            settleSuccess();
             return;
           }
 
-          rejectCompleted(Cause.squash(exit.cause));
+          settleFailure(Cause.squash(exit.cause));
         },
       },
     );
@@ -746,6 +879,16 @@ export class WsTransport {
       wasReconnecting: () => registration.reconnecting,
     };
   }
+}
+
+function flushSessionReadyWaiters(session: TransportSession): void {
+  if (!session.readyWaiters || session.readyWaiters.size === 0) {
+    return;
+  }
+  for (const wake of session.readyWaiters) {
+    wake();
+  }
+  session.readyWaiters.clear();
 }
 
 function abortSessionPendingRequests(session: TransportSession): void {

@@ -9842,17 +9842,19 @@ const make = Effect.gen(function* () {
   const announceMissingCheckoutToThreads = Effect.fnUntraced(function* (observation: {
     readonly cwd: string;
   }) {
-    const snapshot = yield* projectionSnapshotQuery.getShellSnapshot().pipe(
-      Effect.catchCause((cause) =>
-        Effect.logWarning(
-          "provider command reactor could not resolve threads for missing checkout",
-          {
-            cwd: observation.cwd,
-            cause: Cause.pretty(cause),
-          },
-        ).pipe(Effect.as(null)),
-      ),
-    );
+    const snapshot = yield* projectionSnapshotQuery
+      .getShellSnapshot({ includeRepositoryIdentities: false })
+      .pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning(
+            "provider command reactor could not resolve threads for missing checkout",
+            {
+              cwd: observation.cwd,
+              cause: Cause.pretty(cause),
+            },
+          ).pipe(Effect.as(null)),
+        ),
+      );
     if (snapshot === null) {
       return;
     }
@@ -10089,17 +10091,27 @@ const make = Effect.gen(function* () {
 
   const settleSessionsFromPreviousProcess = Effect.fn("settleSessionsFromPreviousProcess")(
     function* () {
-      const snapshot = yield* projectionSnapshotQuery.getShellSnapshot();
+      const settlement = projectionSnapshotQuery.listStartupSessionSettlementState
+        ? yield* projectionSnapshotQuery.listStartupSessionSettlementState()
+        : yield* Effect.gen(function* () {
+            const snapshot = yield* projectionSnapshotQuery.getShellSnapshot({
+              includeRepositoryIdentities: false,
+            });
+            const archived = yield* projectionSnapshotQuery.listArchivedThreadsLiveState();
+            return {
+              activeThreads: snapshot.threads,
+              archivedThreads: archived,
+            };
+          });
       // Archived threads too: archiving doesn't stop an agent, and one left
       // running or starting would say so forever once it is restored.
-      const archived = yield* projectionSnapshotQuery.listArchivedThreadsLiveState();
       const threads = [
-        ...snapshot.threads.map((thread) => ({
+        ...settlement.activeThreads.map((thread) => ({
           id: thread.id,
           session: thread.session,
           sideTurns: liveSideTurns(thread),
         })),
-        ...archived.map((entry) => ({
+        ...settlement.archivedThreads.map((entry) => ({
           id: entry.threadId,
           session: entry.session,
           sideTurns: entry.sideTurns,
@@ -10262,7 +10274,7 @@ const make = Effect.gen(function* () {
       // Managed goal loops run inside this server process, so an active managed
       // goal left over from a crash or restart cannot safely resume blindly:
       // visibly pause it so the user can review and click Resume.
-      for (const thread of snapshot.threads) {
+      for (const thread of settlement.activeThreads) {
         const goal = thread.goal;
         if (goal === null || goal.status !== "active") {
           continue;

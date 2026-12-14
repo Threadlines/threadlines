@@ -2448,6 +2448,10 @@ export interface EnvironmentApi {
     connect: (
       input: PreviewAutomationHost,
       listener: (message: PreviewAutomationHostMessage) => void,
+      options?: {
+        readonly onResubscribe?: () => void;
+        readonly onRetry?: (error: unknown, attempt: number) => void;
+      },
     ) => () => void;
     respond: (response: PreviewAutomationResponse) => Promise<void>;
     /** Only for servers that advertise `browserApprovalWait`. */
@@ -2456,8 +2460,11 @@ export interface EnvironmentApi {
     connectClient: (
       input: PreviewAutomationClientHost,
       listener: (message: PreviewAutomationHostMessage) => void,
-      /** Called when the subscription is made again after the connection dropped. */
-      options?: { readonly onResubscribe?: () => void },
+      /** Called when the subscription fails or is made again after the connection dropped. */
+      options?: {
+        readonly onResubscribe?: () => void;
+        readonly onRetry?: (error: unknown, attempt: number) => void;
+      },
     ) => () => void;
     claim: (claim: PreviewAutomationClaim) => Promise<void>;
     /** Only for servers that advertise `browserLoopbackTunnel`. */

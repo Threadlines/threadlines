@@ -12,8 +12,12 @@ import {
 } from "@threadlines/contracts";
 import { NodeServices } from "@effect/platform-node";
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Scheduler from "effect/Scheduler";
 import * as Stream from "effect/Stream";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { afterEach, vi } from "vite-plus/test";
@@ -261,7 +265,7 @@ const makeFixture = Effect.fn("makeFixture")(function* () {
     Layer.provide(NodeServices.layer),
   );
 
-  return { root, claudeProjects, config, layer } as const;
+  return { root, claudeProjects, config, settings, layer } as const;
 });
 
 const window = {
@@ -619,5 +623,171 @@ describe("UsageService.readSummary", () => {
 
         yield* Effect.promise(() => NodeFSP.rm(fixture.root, { recursive: true, force: true }));
       }),
+  );
+
+  it.effect(
+    "coalesces concurrent identical readSummary calls, isolates single-waiter cancellation, and keeps empty providers distinct from omitted providers",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* makeFixture();
+        const codexSessionsRoot = NodePath.join(
+          fixture.settings.providers.codex.homePath ?? "",
+          "sessions",
+        );
+        let codexExistsChecks = 0;
+        let gate: Deferred.Deferred<void> | null = null;
+        let entered: Deferred.Deferred<void> | null = null;
+        const realFs = yield* FileSystem.FileSystem;
+
+        const countingFsLayer = Layer.succeed(FileSystem.FileSystem, {
+          ...realFs,
+          exists: (target) =>
+            Effect.gen(function* () {
+              if (target === codexSessionsRoot) {
+                codexExistsChecks += 1;
+                if (entered !== null) {
+                  yield* Deferred.succeed(entered, undefined);
+                }
+                if (gate !== null) {
+                  yield* Deferred.await(gate);
+                }
+              }
+              return yield* realFs.exists(target);
+            }),
+        });
+
+        const serviceLayer = UsageServiceLive.pipe(
+          Layer.provide(
+            Layer.mock(ServerSettingsService)({
+              start: Effect.void,
+              ready: Effect.void,
+              getSettings: Effect.succeed(fixture.settings),
+              updateSettings: () => Effect.succeed(fixture.settings),
+              streamChanges: Stream.empty,
+            }),
+          ),
+          Layer.provide(Layer.succeed(ServerConfig, fixture.config)),
+          Layer.provide(ratesHttpClientLayer),
+          Layer.provide(countingFsLayer),
+          Layer.provide(NodeServices.layer),
+        );
+
+        try {
+          yield* Effect.gen(function* () {
+            const usage = yield* UsageService;
+            gate = yield* Deferred.make<void>();
+            entered = yield* Deferred.make<void>();
+
+            const baseInput = {
+              sinceDay: UsageDay.make("2026-08-07"),
+              untilDay: UsageDay.make("2026-08-07"),
+              timeZone: "UTC",
+            };
+
+            // Two concurrent identical callers + one caller with `providers: []` (distinct key).
+            const firstFiber = yield* usage.readSummary(baseInput).pipe(Effect.forkChild);
+            const secondFiber = yield* usage.readSummary(baseInput).pipe(Effect.forkChild);
+            const emptyProvidersSummary = yield* usage.readSummary({
+              ...baseInput,
+              providers: [],
+            });
+            expect(emptyProvidersSummary.sources).toEqual([]);
+
+            yield* Deferred.await(entered);
+            yield* Effect.yieldNow;
+            // Interrupting the first waiter must not abort the shared scan for the second waiter.
+            yield* Fiber.interrupt(firstFiber);
+            yield* Deferred.succeed(gate, undefined);
+
+            const secondSummary = yield* Fiber.join(secondFiber);
+            expect(secondSummary.sinceDay).toBe("2026-08-07");
+            expect(secondSummary.sources.length).toBeGreaterThan(0);
+            expect(codexExistsChecks).toBe(1);
+          }).pipe(Effect.provide(serviceLayer));
+        } finally {
+          yield* Effect.promise(() => NodeFSP.rm(fixture.root, { recursive: true, force: true }));
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "does not spawn duplicate scans or leak work when all waiters cancel under aggressive cooperative yielding",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* makeFixture();
+        const codexSessionsRoot = NodePath.join(
+          fixture.settings.providers.codex.homePath ?? "",
+          "sessions",
+        );
+        let codexExistsChecks = 0;
+        let interruptedWorkers = 0;
+        const gate = yield* Deferred.make<void>();
+        const entered = yield* Deferred.make<void>();
+        const interrupted = yield* Deferred.make<void>();
+        const realFs = yield* FileSystem.FileSystem;
+
+        const countingFsLayer = Layer.succeed(FileSystem.FileSystem, {
+          ...realFs,
+          exists: (target) =>
+            Effect.gen(function* () {
+              if (target === codexSessionsRoot) {
+                codexExistsChecks += 1;
+                yield* Deferred.succeed(entered, undefined);
+                yield* Deferred.await(gate).pipe(
+                  Effect.onInterrupt(() =>
+                    Effect.sync(() => {
+                      interruptedWorkers += 1;
+                    }).pipe(Effect.andThen(Deferred.succeed(interrupted, undefined))),
+                  ),
+                );
+              }
+              return yield* realFs.exists(target);
+            }),
+        });
+
+        const serviceLayer = UsageServiceLive.pipe(
+          Layer.provide(
+            Layer.mock(ServerSettingsService)({
+              start: Effect.void,
+              ready: Effect.void,
+              getSettings: Effect.succeed(fixture.settings),
+              updateSettings: () => Effect.succeed(fixture.settings),
+              streamChanges: Stream.empty,
+            }),
+          ),
+          Layer.provide(Layer.succeed(ServerConfig, fixture.config)),
+          Layer.provide(ratesHttpClientLayer),
+          Layer.provide(countingFsLayer),
+          Layer.provide(NodeServices.layer),
+        );
+
+        try {
+          yield* Effect.gen(function* () {
+            const usage = yield* UsageService;
+            const input = {
+              sinceDay: UsageDay.make("2026-08-07"),
+              untilDay: UsageDay.make("2026-08-07"),
+              timeZone: "UTC",
+            };
+
+            const first = yield* usage.readSummary(input).pipe(Effect.forkChild);
+            const second = yield* usage.readSummary(input).pipe(Effect.forkChild);
+            yield* Deferred.await(entered);
+            yield* Effect.yieldNow;
+
+            yield* Fiber.interrupt(first);
+            yield* Fiber.interrupt(second);
+            yield* Deferred.await(interrupted);
+
+            expect(codexExistsChecks).toBe(1);
+            expect(interruptedWorkers).toBe(1);
+          }).pipe(
+            Effect.provide(serviceLayer),
+            Effect.provideService(Scheduler.MaxOpsBeforeYield, 3),
+          );
+        } finally {
+          yield* Effect.promise(() => NodeFSP.rm(fixture.root, { recursive: true, force: true }));
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
