@@ -333,6 +333,7 @@ const PROVIDER_NAMES: Readonly<Record<string, string>> = {
   fireworks: "Fireworks",
   "github-copilot": "GitHub Copilot",
   google: "Google",
+  "google-ai-ultra": "Google AI Ultra",
   "google-vertex": "Google Vertex AI",
   groq: "Groq",
   huggingface: "Hugging Face",
