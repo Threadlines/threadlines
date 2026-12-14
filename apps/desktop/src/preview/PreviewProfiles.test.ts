@@ -29,6 +29,8 @@ function makePreviewSession(
   const shape: PreviewSession.PreviewSessionShape = {
     getSession: () => Effect.die("unexpected getSession"),
     clearCache: () => Effect.die("unexpected clearCache"),
+    clearDiskCaches: () => Effect.die("unexpected clearDiskCaches"),
+    activePartitions: Effect.succeed(new Set()),
     clearBrowsingData: () => Effect.die("unexpected clearBrowsingData"),
     storedPartitions: Effect.succeed(stored),
     clearAllData: (partition) =>

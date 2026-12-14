@@ -63,6 +63,16 @@ export interface PreviewSessionShape {
   /** Clears the HTTP cache only. The caller reloads whatever it is showing. */
   readonly clearCache: (partition: string) => Effect.Effect<void, PreviewSessionError>;
   /**
+   * Clears HTTP `Cache` and/or V8 `Code Cache` without reloading open tabs or
+   * touching cookies, IndexedDB, Local Storage, or Service Workers.
+   */
+  readonly clearDiskCaches: (
+    partition: string,
+    options: { readonly httpCache: boolean; readonly codeCache: boolean },
+  ) => Effect.Effect<void, PreviewSessionError>;
+  /** Preview partitions that currently have live non-destroyed webview guests. */
+  readonly activePartitions: Effect.Effect<ReadonlySet<string>>;
+  /**
    * Signs out: clears cookies and site storage, then reloads every open tab in
    * the partition so none keeps showing a signed-in page from memory.
    */
@@ -260,6 +270,30 @@ export const make = Effect.gen(function* () {
       // in, and clearing both when asked for one loses work.
       const previewSession = yield* getSession(partition);
       yield* run(partition, () => previewSession.clearCache());
+    }),
+    clearDiskCaches: Effect.fn("PreviewSession.clearDiskCaches")(function* (
+      partition: string,
+      options: { readonly httpCache: boolean; readonly codeCache: boolean },
+    ) {
+      if (!options.httpCache && !options.codeCache) {
+        return;
+      }
+      const previewSession = yield* getSession(partition);
+      if (options.httpCache) {
+        yield* run(partition, () => previewSession.clearCache());
+      }
+      if (options.codeCache) {
+        yield* run(partition, () => previewSession.clearCodeCaches({}));
+      }
+    }),
+    activePartitions: Effect.sync(() => {
+      const active = new Set<string>();
+      for (const [partition, previewSession] of configured) {
+        if (previewGuestsIn(previewSession).length > 0) {
+          active.add(partition);
+        }
+      }
+      return active;
     }),
     clearBrowsingData: Effect.fn("PreviewSession.clearBrowsingData")(function* (partition: string) {
       const previewSession = yield* getSession(partition);

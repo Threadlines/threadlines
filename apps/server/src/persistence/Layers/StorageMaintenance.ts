@@ -22,6 +22,7 @@ import {
   type StorageMaintenanceReport,
   type StorageMaintenanceRunOptions,
   type StorageMaintenanceShape,
+  type StorageMaintenanceStageDurations,
 } from "../Services/StorageMaintenance.ts";
 
 /**
@@ -59,6 +60,12 @@ const INCREMENTAL_VACUUM_MAX_BATCHES = 64;
 
 const INITIAL_DELAY = Duration.minutes(2);
 const RUN_INTERVAL = Duration.hours(6);
+/** Follow-up delay when a budgeted live pass stopped early while making progress. */
+const CONTINUATION_DELAY = Duration.minutes(5);
+/** Default elapsed-time slice budget for live background maintenance passes. */
+export const DEFAULT_MAX_RUN_DURATION_MILLIS = 5_000;
+/** Log even zero-row passes at Info when they exceed this elapsed duration. */
+const SLOW_MAINTENANCE_LOG_THRESHOLD_MILLIS = 1_000;
 
 const storageMaintenanceEnabled = () =>
   (process.env.THREADLINES_STORAGE_MAINTENANCE ?? "1") !== "0";
@@ -217,6 +224,129 @@ const makeStorageMaintenance = Effect.gen(function* () {
   const walCheckpointer = yield* Effect.serviceOption(SqliteWalCheckpointer);
   let payloadByteLengthExpr: string | null = null;
   let loggedCompactDbHint = false;
+  let deletedThreadsResumeSequence: number | null = null;
+  let supersededResumeThreadId: string | null = null;
+  let compactionResumeThreadId: string | null = null;
+  let nextStartStageIndex = 0;
+
+  interface NullRowKeysetCursor {
+    readonly sequence: number | null;
+    readonly createdAt: string;
+    readonly activityId: string;
+  }
+  interface HistoricalRevisitProgress {
+    readonly nullFinished: boolean;
+    readonly nextSequence: number;
+  }
+  interface TurnScopeRow {
+    readonly activityId: string;
+    readonly kind: string;
+    readonly participantId: string | null;
+    readonly sideTurnId: string | null;
+    readonly eventSequence: number | null;
+  }
+  interface ToolGroupAccumulator {
+    hasStarted: boolean;
+    updates: Array<{ readonly activityId: string; readonly orderIndex: number }>;
+    lastCompleted: { readonly activityId: string; readonly orderIndex: number } | null;
+  }
+  interface InFlightTurnResume {
+    readonly threadId: string;
+    readonly turnId: string | null;
+    readonly historical: boolean;
+    readonly minAppliedSequence: number;
+    scopeDone: boolean;
+    scopeOffset: number;
+    scopeRows: TurnScopeRow[];
+    bucketIndex: number;
+    phase:
+      | "contextWindow"
+      | "toolCallIds"
+      | "toolPayloads"
+      | "candidateMedia"
+      | "completedMedia"
+      | "delete";
+    phaseOffset: number;
+    cwParticipantIndex: number;
+    cwResolvableIds: string[];
+    toolGroups: Map<string, ToolGroupAccumulator>;
+    payloadById: Map<string, { payloadJson: string; tone: string; summary: string }>;
+    matchedPairs: Array<{ readonly candidateId: string; readonly completedId: string }>;
+    candidateMediaById: Map<string, Array<string>>;
+    completedIdsNeedingMedia: string[];
+    completedMediaById: Map<string, ReadonlySet<string>>;
+    pendingDeletes: Array<{ readonly activityId: string; readonly deleteMedia: boolean }>;
+  }
+  interface InFlightRateLimitResume {
+    readonly threadId: string;
+    readonly minAppliedSequence: number;
+    scanDone: boolean;
+    offset: number;
+    rows: Array<{ readonly activityId: string; readonly isRunning: boolean }>;
+    deleteOffset: number;
+  }
+
+  const historicalProgressByThread = new Map<string, HistoricalRevisitProgress>();
+  const supersededNullCursors = new Map<string, NullRowKeysetCursor>();
+  const compactionNullCursors = new Map<string, NullRowKeysetCursor>();
+  let inFlightTurnResume: InFlightTurnResume | null = null;
+  let inFlightRateLimitResume: InFlightRateLimitResume | null = null;
+
+  const clearAllResumeState = () => {
+    deletedThreadsResumeSequence = null;
+    supersededResumeThreadId = null;
+    compactionResumeThreadId = null;
+    nextStartStageIndex = 0;
+    historicalProgressByThread.clear();
+    supersededNullCursors.clear();
+    compactionNullCursors.clear();
+    inFlightTurnResume = null;
+    inFlightRateLimitResume = null;
+  };
+
+  const isPastDeadline = (deadlineMillis: number): Effect.Effect<boolean> =>
+    Number.isFinite(deadlineMillis)
+      ? Clock.currentTimeMillis.pipe(Effect.map((now) => now >= deadlineMillis))
+      : Effect.succeed(false);
+
+  const readNullSequencedActivityPage = <Row extends object>(input: {
+    readonly threadId: string;
+    readonly selectColumns: string;
+    readonly cursor: NullRowKeysetCursor | null;
+    readonly limit: number;
+  }) => {
+    const base = `SELECT ${input.selectColumns} FROM projection_thread_activities WHERE thread_id = ? AND event_sequence IS NULL`;
+    if (input.cursor === null) {
+      return sql.unsafe<Row>(
+        `${base} ORDER BY sequence ASC, created_at ASC, activity_id ASC LIMIT ?`,
+        [input.threadId, input.limit],
+      );
+    }
+    if (input.cursor.sequence === null) {
+      return sql.unsafe<Row>(
+        `${base} AND ((sequence IS NULL AND (created_at > ? OR (created_at = ? AND activity_id > ?))) OR sequence IS NOT NULL) ORDER BY sequence ASC, created_at ASC, activity_id ASC LIMIT ?`,
+        [
+          input.threadId,
+          input.cursor.createdAt,
+          input.cursor.createdAt,
+          input.cursor.activityId,
+          input.limit,
+        ],
+      );
+    }
+    return sql.unsafe<Row>(
+      `${base} AND (sequence > ? OR (sequence = ? AND (created_at > ? OR (created_at = ? AND activity_id > ?)))) ORDER BY sequence ASC, created_at ASC, activity_id ASC LIMIT ?`,
+      [
+        input.threadId,
+        input.cursor.sequence,
+        input.cursor.sequence,
+        input.cursor.createdAt,
+        input.cursor.createdAt,
+        input.cursor.activityId,
+        input.limit,
+      ],
+    );
+  };
 
   const resolvePayloadByteLengthExpr = Effect.gen(function* () {
     if (payloadByteLengthExpr !== null) {
@@ -257,6 +387,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
   const deleteAllBatches = (
     batchSize: number,
     makeStatement: (limit: number) => Effect.Effect<unknown, SqlError>,
+    deadlineMillis: number,
   ) =>
     Effect.gen(function* () {
       let total = 0;
@@ -265,7 +396,10 @@ const makeStorageMaintenance = Effect.gen(function* () {
         total += deleted;
         yield* Effect.yieldNow;
         if (deleted < batchSize) {
-          return total;
+          return { deleted: total, hitBudget: false };
+        }
+        if (yield* isPastDeadline(deadlineMillis)) {
+          return { deleted: total, hitBudget: true };
         }
       }
     });
@@ -276,11 +410,15 @@ const makeStorageMaintenance = Effect.gen(function* () {
    */
   const deleteActivityIdsBatched = (
     ids: ReadonlyArray<{ readonly activityId: string; readonly deleteMedia: boolean }>,
+    deadlineMillis: number,
   ) =>
     Effect.gen(function* () {
       let deletedActivities = 0;
       let deletedMedia = 0;
       for (let offset = 0; offset < ids.length; offset += DELETE_BATCH_SIZE) {
+        if (offset > 0 && (yield* isPastDeadline(deadlineMillis))) {
+          return { deletedActivities, deletedMedia, hitBudget: true };
+        }
         const batch = ids.slice(offset, offset + DELETE_BATCH_SIZE);
         const mediaSourceIds = batch
           .filter((entry) => entry.deleteMedia)
@@ -315,27 +453,30 @@ const makeStorageMaintenance = Effect.gen(function* () {
         deletedMedia += counts.batchMedia;
         yield* Effect.yieldNow;
       }
-      return { deletedActivities, deletedMedia };
+      return { deletedActivities, deletedMedia, hitBudget: false };
     });
 
-  const pruneExpiredReceipts = Effect.gen(function* () {
-    const nowMillis = yield* Clock.currentTimeMillis;
-    const cutoffIso = DateTime.formatIso(
-      DateTime.makeUnsafe(nowMillis - Duration.toMillis(RECEIPT_TTL)),
-    );
-    return yield* deleteAllBatches(
-      DELETE_BATCH_SIZE,
-      (limit) => sql`
-        DELETE FROM orchestration_command_receipts
-        WHERE command_id IN (
-          SELECT command_id
-          FROM orchestration_command_receipts
-          WHERE accepted_at < ${cutoffIso}
-          LIMIT ${limit}
-        )
-      `,
-    );
-  });
+  const pruneExpiredReceipts = (deadlineMillis: number) =>
+    Effect.gen(function* () {
+      const nowMillis = yield* Clock.currentTimeMillis;
+      const cutoffIso = DateTime.formatIso(
+        DateTime.makeUnsafe(nowMillis - Duration.toMillis(RECEIPT_TTL)),
+      );
+      const result = yield* deleteAllBatches(
+        DELETE_BATCH_SIZE,
+        (limit) => sql`
+          DELETE FROM orchestration_command_receipts
+          WHERE command_id IN (
+            SELECT command_id
+            FROM orchestration_command_receipts
+            WHERE accepted_at < ${cutoffIso}
+            LIMIT ${limit}
+          )
+        `,
+        deadlineMillis,
+      );
+      return { deletedReceipts: result.deleted, hitBudget: result.hitBudget };
+    });
 
   // Reads that pick thread events by type (here and in
   // pruneActivityEventsBeyondCap) name `idx_orch_events_thread_maintenance`
@@ -350,6 +491,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
       WHERE aggregate_kind = 'thread'
         AND event_type = 'thread.deleted'
         AND sequence <= ${minAppliedSequence}
+      ORDER BY sequence ASC, stream_id ASC
     `;
 
   /**
@@ -359,7 +501,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
    * still acknowledges `delivered: true` if a remote child replays after the
    * deleted parent is pruned.
    */
-  const deleteDeletedThreadMessages = (threadId: string) =>
+  const deleteDeletedThreadMessages = (threadId: string, deadlineMillis: number) =>
     Effect.gen(function* () {
       let total = 0;
       for (;;) {
@@ -397,7 +539,10 @@ const makeStorageMaintenance = Effect.gen(function* () {
         total += deleted;
         yield* Effect.yieldNow;
         if (deleted < DELETE_BATCH_SIZE) {
-          return total;
+          return { deleted: total, hitBudget: false };
+        }
+        if (yield* isPastDeadline(deadlineMillis)) {
+          return { deleted: total, hitBudget: true };
         }
       }
     });
@@ -410,9 +555,22 @@ const makeStorageMaintenance = Effect.gen(function* () {
    * tombstones. A single read-only indexed `EXISTS` probe skips empty write
    * transactions for already-cleaned deleted threads.
    */
-  const pruneDeletedThreadEvents = (minAppliedSequence: number) =>
+  const pruneDeletedThreadEvents = (
+    minAppliedSequence: number,
+    deadlineMillis: number,
+    ignoreResumeCursor: boolean,
+  ) =>
     Effect.gen(function* () {
-      const deletedThreads = yield* readDeletedThreads(minAppliedSequence);
+      const allDeletedThreads = yield* readDeletedThreads(minAppliedSequence);
+      const startResumeSequence = ignoreResumeCursor ? null : deletedThreadsResumeSequence;
+      // Scan strictly forward from the resume sequence without wrapping back
+      // onto already-visited tombstones, so a multi-slice sweep finishes and
+      // returns to the regular 6-hour cadence.
+      const orderedThreads =
+        startResumeSequence === null
+          ? allDeletedThreads
+          : allDeletedThreads.filter((thread) => thread.deletedSequence >= startResumeSequence);
+
       let deletedEvents = 0;
       let deletedDiffBlobs = 0;
       let deletedProjectedActivities = 0;
@@ -420,8 +578,34 @@ const makeStorageMaintenance = Effect.gen(function* () {
       let deletedProjectedThreadRows = 0;
       let deletedProjectedMedia = 0;
       let threadsProbedSinceYield = 0;
+      let processedCount = 0;
+      let advancedResume = false;
 
-      for (const thread of deletedThreads) {
+      const returnBudgetExhausted = (resumeSequence: number) => {
+        if (!ignoreResumeCursor) {
+          if (deletedThreadsResumeSequence !== resumeSequence) {
+            advancedResume = true;
+          }
+          deletedThreadsResumeSequence = resumeSequence;
+        }
+        return {
+          deletedEvents,
+          deletedDiffBlobs,
+          deletedProjectedActivities,
+          deletedProjectedMessages,
+          deletedProjectedThreadRows,
+          deletedProjectedMedia,
+          hitBudget: true,
+          advancedResume,
+        };
+      };
+
+      for (const thread of orderedThreads) {
+        if (processedCount > 0 && (yield* isPastDeadline(deadlineMillis))) {
+          return returnBudgetExhausted(thread.deletedSequence);
+        }
+        processedCount += 1;
+
         const probeRows = yield* sql<{
           readonly hasEvents: number;
           readonly hasDiffBlobs: number;
@@ -473,7 +657,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
         }
 
         if (probe.hasEvents) {
-          deletedEvents += yield* deleteAllBatches(
+          const res = yield* deleteAllBatches(
             DELETE_BATCH_SIZE,
             (limit) => sql`
               DELETE FROM orchestration_events
@@ -486,10 +670,13 @@ const makeStorageMaintenance = Effect.gen(function* () {
                 LIMIT ${limit}
               )
             `,
+            deadlineMillis,
           );
+          deletedEvents += res.deleted;
+          if (res.hitBudget) return returnBudgetExhausted(thread.deletedSequence);
         }
         if (probe.hasDiffBlobs) {
-          deletedDiffBlobs += yield* deleteAllBatches(
+          const res = yield* deleteAllBatches(
             DIFF_BLOB_DELETE_BATCH_SIZE,
             (limit) => sql`
               DELETE FROM checkpoint_diff_blobs
@@ -500,10 +687,13 @@ const makeStorageMaintenance = Effect.gen(function* () {
                 LIMIT ${limit}
               )
             `,
+            deadlineMillis,
           );
+          deletedDiffBlobs += res.deleted;
+          if (res.hitBudget) return returnBudgetExhausted(thread.deletedSequence);
         }
         if (probe.hasMedia) {
-          deletedProjectedMedia += yield* deleteAllBatches(
+          const res = yield* deleteAllBatches(
             DELETE_BATCH_SIZE,
             (limit) => sql`
               DELETE FROM projection_thread_media
@@ -514,10 +704,13 @@ const makeStorageMaintenance = Effect.gen(function* () {
                 LIMIT ${limit}
               )
             `,
+            deadlineMillis,
           );
+          deletedProjectedMedia += res.deleted;
+          if (res.hitBudget) return returnBudgetExhausted(thread.deletedSequence);
         }
         if (probe.hasActivities) {
-          deletedProjectedActivities += yield* deleteAllBatches(
+          const res = yield* deleteAllBatches(
             DELETE_BATCH_SIZE,
             (limit) => sql`
               DELETE FROM projection_thread_activities
@@ -528,13 +721,18 @@ const makeStorageMaintenance = Effect.gen(function* () {
                 LIMIT ${limit}
               )
             `,
+            deadlineMillis,
           );
+          deletedProjectedActivities += res.deleted;
+          if (res.hitBudget) return returnBudgetExhausted(thread.deletedSequence);
         }
         if (probe.hasMessages) {
-          deletedProjectedMessages += yield* deleteDeletedThreadMessages(thread.threadId);
+          const res = yield* deleteDeletedThreadMessages(thread.threadId, deadlineMillis);
+          deletedProjectedMessages += res.deleted;
+          if (res.hitBudget) return returnBudgetExhausted(thread.deletedSequence);
         }
         if (probe.hasPlans) {
-          deletedProjectedThreadRows += yield* deleteAllBatches(
+          const res = yield* deleteAllBatches(
             DELETE_BATCH_SIZE,
             (limit) => sql`
               DELETE FROM projection_thread_proposed_plans
@@ -545,10 +743,13 @@ const makeStorageMaintenance = Effect.gen(function* () {
                 LIMIT ${limit}
               )
             `,
+            deadlineMillis,
           );
+          deletedProjectedThreadRows += res.deleted;
+          if (res.hitBudget) return returnBudgetExhausted(thread.deletedSequence);
         }
         if (probe.hasTurns) {
-          deletedProjectedThreadRows += yield* deleteAllBatches(
+          const res = yield* deleteAllBatches(
             DELETE_BATCH_SIZE,
             (limit) => sql`
               DELETE FROM projection_turns
@@ -559,7 +760,10 @@ const makeStorageMaintenance = Effect.gen(function* () {
                 LIMIT ${limit}
               )
             `,
+            deadlineMillis,
           );
+          deletedProjectedThreadRows += res.deleted;
+          if (res.hitBudget) return returnBudgetExhausted(thread.deletedSequence);
         }
         if (probe.hasSessions) {
           deletedProjectedThreadRows += yield* deleteBatch(sql`
@@ -569,7 +773,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
           yield* Effect.yieldNow;
         }
         if (probe.hasApprovals) {
-          deletedProjectedThreadRows += yield* deleteAllBatches(
+          const res = yield* deleteAllBatches(
             DELETE_BATCH_SIZE,
             (limit) => sql`
               DELETE FROM projection_pending_approvals
@@ -580,10 +784,13 @@ const makeStorageMaintenance = Effect.gen(function* () {
                 LIMIT ${limit}
               )
             `,
+            deadlineMillis,
           );
+          deletedProjectedThreadRows += res.deleted;
+          if (res.hitBudget) return returnBudgetExhausted(thread.deletedSequence);
         }
         if (probe.hasPages) {
-          deletedProjectedThreadRows += yield* deleteAllBatches(
+          const res = yield* deleteAllBatches(
             DELETE_BATCH_SIZE,
             (limit) => sql`
               DELETE FROM projection_thread_pages
@@ -594,10 +801,13 @@ const makeStorageMaintenance = Effect.gen(function* () {
                 LIMIT ${limit}
               )
             `,
+            deadlineMillis,
           );
+          deletedProjectedThreadRows += res.deleted;
+          if (res.hitBudget) return returnBudgetExhausted(thread.deletedSequence);
         }
         if (probe.hasCmdRequests) {
-          deletedProjectedThreadRows += yield* deleteAllBatches(
+          const res = yield* deleteAllBatches(
             DELETE_BATCH_SIZE,
             (limit) => sql`
               DELETE FROM projection_thread_command_requests
@@ -608,10 +818,13 @@ const makeStorageMaintenance = Effect.gen(function* () {
                 LIMIT ${limit}
               )
             `,
+            deadlineMillis,
           );
+          deletedProjectedThreadRows += res.deleted;
+          if (res.hitBudget) return returnBudgetExhausted(thread.deletedSequence);
         }
         if (probe.hasCmdRuns) {
-          deletedProjectedThreadRows += yield* deleteAllBatches(
+          const res = yield* deleteAllBatches(
             DELETE_BATCH_SIZE,
             (limit) => sql`
               DELETE FROM projection_thread_command_runs
@@ -622,10 +835,13 @@ const makeStorageMaintenance = Effect.gen(function* () {
                 LIMIT ${limit}
               )
             `,
+            deadlineMillis,
           );
+          deletedProjectedThreadRows += res.deleted;
+          if (res.hitBudget) return returnBudgetExhausted(thread.deletedSequence);
         }
         if (probe.hasSubagents) {
-          deletedProjectedThreadRows += yield* deleteAllBatches(
+          const res = yield* deleteAllBatches(
             DELETE_BATCH_SIZE,
             (limit) => sql`
               DELETE FROM projection_thread_subagents
@@ -636,10 +852,13 @@ const makeStorageMaintenance = Effect.gen(function* () {
                 LIMIT ${limit}
               )
             `,
+            deadlineMillis,
           );
+          deletedProjectedThreadRows += res.deleted;
+          if (res.hitBudget) return returnBudgetExhausted(thread.deletedSequence);
         }
         if (probe.hasWorkflowRuns) {
-          deletedProjectedThreadRows += yield* deleteAllBatches(
+          const res = yield* deleteAllBatches(
             DELETE_BATCH_SIZE,
             (limit) => sql`
               DELETE FROM projection_thread_workflow_runs
@@ -650,7 +869,10 @@ const makeStorageMaintenance = Effect.gen(function* () {
                 LIMIT ${limit}
               )
             `,
+            deadlineMillis,
           );
+          deletedProjectedThreadRows += res.deleted;
+          if (res.hitBudget) return returnBudgetExhausted(thread.deletedSequence);
         }
         if (probe.hasCursor) {
           yield* sql`
@@ -660,6 +882,11 @@ const makeStorageMaintenance = Effect.gen(function* () {
         }
       }
 
+      if (deletedThreadsResumeSequence !== null) {
+        advancedResume = true;
+      }
+      deletedThreadsResumeSequence = null;
+
       return {
         deletedEvents,
         deletedDiffBlobs,
@@ -667,6 +894,8 @@ const makeStorageMaintenance = Effect.gen(function* () {
         deletedProjectedMessages,
         deletedProjectedThreadRows,
         deletedProjectedMedia,
+        hitBudget: false,
+        advancedResume,
       };
     });
 
@@ -675,7 +904,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
    * `MAX_THREAD_ACTIVITIES` per thread. Older turn steps remain in
    * `projection_thread_activities` for `getTurnActivities`.
    */
-  const pruneActivityEventsBeyondCap = (minAppliedSequence: number) =>
+  const pruneActivityEventsBeyondCap = (minAppliedSequence: number, deadlineMillis: number) =>
     Effect.gen(function* () {
       const overCapThreads = yield* sql<{ readonly threadId: string }>`
         SELECT stream_id AS "threadId"
@@ -684,10 +913,16 @@ const makeStorageMaintenance = Effect.gen(function* () {
           AND event_type = 'thread.activity-appended'
         GROUP BY stream_id
         HAVING COUNT(*) > ${MAX_THREAD_ACTIVITIES}
+        ORDER BY stream_id ASC
       `;
 
       let deletedEvents = 0;
+      let processedThreads = 0;
       for (const thread of overCapThreads) {
+        if (processedThreads > 0 && (yield* isPastDeadline(deadlineMillis))) {
+          return { deletedEvents, hitBudget: true };
+        }
+        processedThreads += 1;
         const cutoffRows = yield* sql<{ readonly sequence: number }>`
           SELECT sequence
           FROM orchestration_events INDEXED BY idx_orch_events_thread_maintenance
@@ -702,7 +937,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
           continue;
         }
 
-        deletedEvents += yield* deleteAllBatches(
+        const res = yield* deleteAllBatches(
           DELETE_BATCH_SIZE,
           (limit) => sql`
             DELETE FROM orchestration_events
@@ -717,9 +952,14 @@ const makeStorageMaintenance = Effect.gen(function* () {
               LIMIT ${limit}
             )
           `,
+          deadlineMillis,
         );
+        deletedEvents += res.deleted;
+        if (res.hitBudget) {
+          return { deletedEvents, hitBudget: true };
+        }
       }
-      return deletedEvents;
+      return { deletedEvents, hitBudget: false };
     });
 
   const readActivityMediaKeysBatch = (activityIds: ReadonlyArray<string>) =>
@@ -769,9 +1009,11 @@ const makeStorageMaintenance = Effect.gen(function* () {
   const pruneSupersededProjectedActivities = (
     minAppliedSequence: number,
     historicalThreadLimit: number,
+    deadlineMillis: number,
+    ignoreResumeCursor: boolean,
   ) =>
     Effect.gen(function* () {
-      const threads = yield* sql<{
+      const allThreads = yield* sql<{
         readonly threadId: string;
         readonly activeTurnId: string | null;
         readonly sideTurnJson: string | null;
@@ -790,7 +1032,15 @@ const makeStorageMaintenance = Effect.gen(function* () {
         LEFT JOIN projection_thread_sessions AS s ON s.thread_id = t.thread_id
         LEFT JOIN storage_maintenance_thread_cursors AS c ON c.thread_id = t.thread_id
         WHERE t.deleted_at IS NULL
+        ORDER BY t.thread_id ASC
       `;
+      const startResumeId = ignoreResumeCursor ? null : supersededResumeThreadId;
+      // Scan strictly forward from `startResumeId` without wrapping onto
+      // earlier threads so a multi-slice sweep finishes and returns to 6 h.
+      const threads =
+        startResumeId === null
+          ? allThreads
+          : allThreads.filter((thread) => thread.threadId >= startResumeId);
 
       let deletedProjectedActivities = 0;
       let deletedProjectedMedia = 0;
@@ -798,8 +1048,638 @@ const makeStorageMaintenance = Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;
       const nowIso = DateTime.formatIso(DateTime.makeUnsafe(now));
       let historicalThreadsChecked = 0;
+      let prunedCursorThreadsAdvanced = 0;
+      let processedCount = 0;
+      let advancedResume = false;
+
+      const returnBudgetExhausted = (resumeThreadId: string) => {
+        if (!ignoreResumeCursor) {
+          if (supersededResumeThreadId !== resumeThreadId) {
+            advancedResume = true;
+          }
+          supersededResumeThreadId = resumeThreadId;
+        }
+        return {
+          deletedProjectedActivities,
+          deletedProjectedMedia,
+          historicalThreadsChecked,
+          prunedCursorThreadsAdvanced,
+          hitBudget: true,
+          advancedResume,
+        };
+      };
+
+      const processResumableTurn = (input: {
+        readonly threadId: string;
+        readonly turnId: string | null;
+        readonly historical: boolean;
+        readonly runningSideTurnIds: ReadonlySet<string>;
+      }) =>
+        Effect.gen(function* () {
+          let state: InFlightTurnResume;
+          if (
+            !ignoreResumeCursor &&
+            inFlightTurnResume !== null &&
+            inFlightTurnResume.threadId === input.threadId &&
+            inFlightTurnResume.turnId === input.turnId &&
+            inFlightTurnResume.historical === input.historical
+          ) {
+            state = inFlightTurnResume;
+          } else {
+            state = {
+              threadId: input.threadId,
+              turnId: input.turnId,
+              historical: input.historical,
+              minAppliedSequence,
+              scopeDone: false,
+              scopeOffset: 0,
+              scopeRows: [],
+              bucketIndex: 0,
+              phase: "contextWindow",
+              phaseOffset: 0,
+              cwParticipantIndex: 0,
+              cwResolvableIds: [],
+              toolGroups: new Map(),
+              payloadById: new Map(),
+              matchedPairs: [],
+              candidateMediaById: new Map(),
+              completedIdsNeedingMedia: [],
+              completedMediaById: new Map(),
+              pendingDeletes: [],
+            };
+          }
+
+          const pauseTurn = () => {
+            if (!ignoreResumeCursor) {
+              inFlightTurnResume = state;
+              advancedResume = true;
+            }
+            return { hitBudget: true };
+          };
+
+          if (!state.scopeDone) {
+            for (;;) {
+              const page =
+                state.turnId === null
+                  ? yield* sql<TurnScopeRow>`
+                      SELECT
+                        activity_id AS "activityId",
+                        kind,
+                        participant_id AS "participantId",
+                        side_turn_id AS "sideTurnId",
+                        event_sequence AS "eventSequence"
+                      FROM projection_thread_activities
+                      WHERE thread_id = ${state.threadId}
+                        AND turn_id IS NULL
+                        AND COALESCE(event_sequence, 0) <= ${state.minAppliedSequence}
+                        AND kind IN (
+                          'tool.started',
+                          'tool.updated',
+                          'tool.completed',
+                          'context-window.updated'
+                        )
+                      ORDER BY event_sequence ASC, sequence ASC, created_at ASC, activity_id ASC
+                      LIMIT ${ACTIVITY_SCAN_PAGE_SIZE} OFFSET ${state.scopeOffset}
+                    `
+                  : yield* sql<TurnScopeRow>`
+                      SELECT
+                        activity_id AS "activityId",
+                        kind,
+                        participant_id AS "participantId",
+                        side_turn_id AS "sideTurnId",
+                        event_sequence AS "eventSequence"
+                      FROM projection_thread_activities
+                      WHERE thread_id = ${state.threadId}
+                        AND turn_id = ${state.turnId}
+                        AND COALESCE(event_sequence, 0) <= ${state.minAppliedSequence}
+                        AND kind IN (
+                          'tool.started',
+                          'tool.updated',
+                          'tool.completed',
+                          'context-window.updated'
+                        )
+                      ORDER BY event_sequence ASC, sequence ASC, created_at ASC, activity_id ASC
+                      LIMIT ${ACTIVITY_SCAN_PAGE_SIZE} OFFSET ${state.scopeOffset}
+                    `;
+              state.scopeRows.push(...page);
+              yield* Effect.yieldNow;
+              if (page.length < ACTIVITY_SCAN_PAGE_SIZE) {
+                state.scopeDone = true;
+                break;
+              }
+              state.scopeOffset += page.length;
+              if (yield* isPastDeadline(deadlineMillis)) {
+                return pauseTurn();
+              }
+            }
+          }
+
+          // Partition by sideTurnId so room side answers stay isolated and
+          // running side turns are never touched.
+          const rowsBySideTurn = new Map<string, Array<TurnScopeRow>>();
+          for (const row of state.scopeRows) {
+            if (
+              state.turnId === null &&
+              row.sideTurnId !== null &&
+              input.runningSideTurnIds.has(row.sideTurnId)
+            ) {
+              continue;
+            }
+            const sideKey = row.sideTurnId ?? "";
+            const bucket = rowsBySideTurn.get(sideKey);
+            if (bucket) {
+              bucket.push(row);
+            } else {
+              rowsBySideTurn.set(sideKey, [row]);
+            }
+          }
+          const buckets = [...rowsBySideTurn.values()];
+
+          const resetBucketPhase = () => {
+            state.phase = "contextWindow";
+            state.phaseOffset = 0;
+            state.cwParticipantIndex = 0;
+            state.cwResolvableIds = [];
+            state.toolGroups = new Map();
+            state.payloadById = new Map();
+            state.matchedPairs = [];
+            state.candidateMediaById = new Map();
+            state.completedIdsNeedingMedia = [];
+            state.completedMediaById = new Map();
+            state.pendingDeletes = [];
+          };
+
+          while (state.bucketIndex < buckets.length) {
+            const bucket = buckets[state.bucketIndex]!;
+
+            // Phase 1: Deduplicate resolvable `context-window.updated` per participant.
+            if (state.phase === "contextWindow") {
+              const contextWindowByParticipant = new Map<string, Array<string>>();
+              for (const row of bucket) {
+                if (row.kind !== "context-window.updated") continue;
+                const pKey = row.participantId ?? "";
+                const list = contextWindowByParticipant.get(pKey);
+                if (list) {
+                  list.push(row.activityId);
+                } else {
+                  contextWindowByParticipant.set(pKey, [row.activityId]);
+                }
+              }
+              const cwGroups = [...contextWindowByParticipant.values()];
+              while (state.cwParticipantIndex < cwGroups.length) {
+                const cwIds = cwGroups[state.cwParticipantIndex]!;
+                if (cwIds.length <= 1) {
+                  state.cwParticipantIndex += 1;
+                  state.phaseOffset = 0;
+                  state.cwResolvableIds = [];
+                  continue;
+                }
+                while (state.phaseOffset < cwIds.length) {
+                  const chunkIds = cwIds.slice(
+                    state.phaseOffset,
+                    state.phaseOffset + DELETE_BATCH_SIZE,
+                  );
+                  const payloadRows = yield* sql<{
+                    readonly activityId: string;
+                    readonly payloadJson: string;
+                  }>`
+                    SELECT
+                      activity_id AS "activityId",
+                      payload_json AS "payloadJson"
+                    FROM projection_thread_activities
+                    WHERE ${sql.in("activity_id", chunkIds)}
+                  `;
+                  const payloadById = new Map(
+                    payloadRows.map((row) => [row.activityId, row.payloadJson] as const),
+                  );
+                  for (const activityId of chunkIds) {
+                    const payloadJson = payloadById.get(activityId);
+                    if (
+                      payloadJson !== undefined &&
+                      isResolvableContextWindowPayload(payloadJson)
+                    ) {
+                      state.cwResolvableIds.push(activityId);
+                    }
+                  }
+                  state.phaseOffset += chunkIds.length;
+                  yield* Effect.yieldNow;
+                  if (state.phaseOffset < cwIds.length && (yield* isPastDeadline(deadlineMillis))) {
+                    return pauseTurn();
+                  }
+                }
+                // Keep the newest resolvable reading and every malformed reading.
+                for (let index = 0; index < state.cwResolvableIds.length - 1; index += 1) {
+                  state.pendingDeletes.push({
+                    activityId: state.cwResolvableIds[index]!,
+                    deleteMedia: false,
+                  });
+                }
+                state.cwParticipantIndex += 1;
+                state.phaseOffset = 0;
+                state.cwResolvableIds = [];
+                if (
+                  state.cwParticipantIndex < cwGroups.length &&
+                  (yield* isPastDeadline(deadlineMillis))
+                ) {
+                  return pauseTurn();
+                }
+              }
+              state.phase = "toolCallIds";
+              state.phaseOffset = 0;
+            }
+
+            // Phase 2: Remove updates whose data survives in the final tool result.
+            const hasAnyToolUpdate = bucket.some((row) => row.kind === "tool.updated");
+            const hasAnyToolCompleted = bucket.some((row) => row.kind === "tool.completed");
+            if (!hasAnyToolUpdate || !hasAnyToolCompleted) {
+              if (state.phase !== "delete") {
+                state.phase = "delete";
+                state.phaseOffset = 0;
+              }
+            } else {
+              if (state.phase === "toolCallIds") {
+                const toolEntries: Array<{
+                  readonly activityId: string;
+                  readonly kind: string;
+                  readonly orderIndex: number;
+                }> = [];
+                for (let index = 0; index < bucket.length; index += 1) {
+                  const row = bucket[index]!;
+                  if (
+                    row.kind === "tool.started" ||
+                    row.kind === "tool.updated" ||
+                    row.kind === "tool.completed"
+                  ) {
+                    toolEntries.push({
+                      activityId: row.activityId,
+                      kind: row.kind,
+                      orderIndex: index,
+                    });
+                  }
+                }
+                while (state.phaseOffset < toolEntries.length) {
+                  const chunk = toolEntries.slice(
+                    state.phaseOffset,
+                    state.phaseOffset + DELETE_BATCH_SIZE,
+                  );
+                  const callRows = yield* sql<{
+                    readonly activityId: string;
+                    readonly toolCallId: string | null;
+                  }>`
+                    SELECT
+                      activity_id AS "activityId",
+                      json_extract(payload_json, '$.toolCallId') AS "toolCallId"
+                    FROM projection_thread_activities
+                    WHERE ${sql.in(
+                      "activity_id",
+                      chunk.map((entry) => entry.activityId),
+                    )}
+                  `;
+                  const callIdByActivity = new Map(
+                    callRows.map((row) => [row.activityId, row.toolCallId] as const),
+                  );
+                  for (const entry of chunk) {
+                    const toolCallId = callIdByActivity.get(entry.activityId);
+                    if (typeof toolCallId !== "string" || toolCallId.length === 0) {
+                      continue;
+                    }
+                    let group = state.toolGroups.get(toolCallId);
+                    if (!group) {
+                      group = { hasStarted: false, updates: [], lastCompleted: null };
+                      state.toolGroups.set(toolCallId, group);
+                    }
+                    if (entry.kind === "tool.started") {
+                      group.hasStarted = true;
+                    } else if (entry.kind === "tool.updated") {
+                      group.updates.push({
+                        activityId: entry.activityId,
+                        orderIndex: entry.orderIndex,
+                      });
+                    } else if (entry.kind === "tool.completed") {
+                      group.lastCompleted = {
+                        activityId: entry.activityId,
+                        orderIndex: entry.orderIndex,
+                      };
+                    }
+                  }
+                  state.phaseOffset += chunk.length;
+                  yield* Effect.yieldNow;
+                  if (
+                    state.phaseOffset < toolEntries.length &&
+                    (yield* isPastDeadline(deadlineMillis))
+                  ) {
+                    return pauseTurn();
+                  }
+                }
+                state.phase = "toolPayloads";
+                state.phaseOffset = 0;
+              }
+
+              const eligibleGroups: Array<{
+                readonly completedId: string;
+                readonly candidateIds: ReadonlyArray<string>;
+              }> = [];
+              const neededPayloadIds: string[] = [];
+              for (const group of state.toolGroups.values()) {
+                if (group.lastCompleted === null || group.updates.length === 0) {
+                  continue;
+                }
+                const priorUpdates = group.updates.filter(
+                  (entry) => entry.orderIndex < group.lastCompleted!.orderIndex,
+                );
+                // When no `tool.started` exists (e.g. ACP), preserve the earliest
+                // `tool.updated` so the step keeps its original start timestamp.
+                const candidates = group.hasStarted ? priorUpdates : priorUpdates.slice(1);
+                if (candidates.length === 0) {
+                  continue;
+                }
+                const candidateIds = candidates.map((entry) => entry.activityId);
+                eligibleGroups.push({
+                  completedId: group.lastCompleted.activityId,
+                  candidateIds,
+                });
+                neededPayloadIds.push(group.lastCompleted.activityId, ...candidateIds);
+              }
+
+              if (state.phase === "toolPayloads") {
+                if (eligibleGroups.length > 0) {
+                  while (state.phaseOffset < neededPayloadIds.length) {
+                    const chunkIds = neededPayloadIds.slice(
+                      state.phaseOffset,
+                      state.phaseOffset + DELETE_BATCH_SIZE,
+                    );
+                    const payloadRows = yield* sql<{
+                      readonly activityId: string;
+                      readonly payloadJson: string;
+                      readonly tone: string;
+                      readonly summary: string;
+                    }>`
+                      SELECT
+                        activity_id AS "activityId",
+                        tone, summary, payload_json AS "payloadJson"
+                      FROM projection_thread_activities
+                      WHERE ${sql.in("activity_id", chunkIds)}
+                    `;
+                    for (const row of payloadRows) {
+                      state.payloadById.set(row.activityId, row);
+                    }
+                    state.phaseOffset += chunkIds.length;
+                    yield* Effect.yieldNow;
+                    if (
+                      state.phaseOffset < neededPayloadIds.length &&
+                      (yield* isPastDeadline(deadlineMillis))
+                    ) {
+                      return pauseTurn();
+                    }
+                  }
+
+                  for (const group of eligibleGroups) {
+                    const completedJson = state.payloadById.get(group.completedId);
+                    if (completedJson === undefined) {
+                      continue;
+                    }
+                    for (const candidateId of group.candidateIds) {
+                      const candidateJson = state.payloadById.get(candidateId);
+                      if (
+                        candidateJson !== undefined &&
+                        isSupersededToolUpdatePayload(
+                          candidateJson.payloadJson,
+                          completedJson.payloadJson,
+                          state.historical &&
+                            candidateJson.summary === completedJson.summary &&
+                            candidateJson.tone === completedJson.tone,
+                        )
+                      ) {
+                        state.matchedPairs.push({ candidateId, completedId: group.completedId });
+                      }
+                    }
+                  }
+                }
+                state.phase = state.matchedPairs.length > 0 ? "candidateMedia" : "delete";
+                state.phaseOffset = 0;
+              }
+
+              if (state.phase === "candidateMedia") {
+                const completedSet = new Set(state.completedIdsNeedingMedia);
+                while (state.phaseOffset < state.matchedPairs.length) {
+                  const chunk = state.matchedPairs.slice(
+                    state.phaseOffset,
+                    state.phaseOffset + DELETE_BATCH_SIZE,
+                  );
+                  const chunkMedia = yield* readActivityMediaKeysBatch(
+                    chunk.map((entry) => entry.candidateId),
+                  );
+                  for (const entry of chunk) {
+                    const keys = chunkMedia.get(entry.candidateId);
+                    if (keys && keys.length > 0) {
+                      state.candidateMediaById.set(entry.candidateId, keys);
+                      completedSet.add(entry.completedId);
+                    }
+                  }
+                  state.completedIdsNeedingMedia = [...completedSet];
+                  state.phaseOffset += chunk.length;
+                  yield* Effect.yieldNow;
+                  if (
+                    state.phaseOffset < state.matchedPairs.length &&
+                    (yield* isPastDeadline(deadlineMillis))
+                  ) {
+                    return pauseTurn();
+                  }
+                }
+                state.phase = "completedMedia";
+                state.phaseOffset = 0;
+              }
+
+              if (state.phase === "completedMedia") {
+                while (state.phaseOffset < state.completedIdsNeedingMedia.length) {
+                  const chunkIds = state.completedIdsNeedingMedia.slice(
+                    state.phaseOffset,
+                    state.phaseOffset + DELETE_BATCH_SIZE,
+                  );
+                  const chunkMedia = yield* readActivityMediaKeysBatch(chunkIds);
+                  for (const completedId of chunkIds) {
+                    state.completedMediaById.set(
+                      completedId,
+                      new Set(chunkMedia.get(completedId) ?? []),
+                    );
+                  }
+                  state.phaseOffset += chunkIds.length;
+                  yield* Effect.yieldNow;
+                  if (
+                    state.phaseOffset < state.completedIdsNeedingMedia.length &&
+                    (yield* isPastDeadline(deadlineMillis))
+                  ) {
+                    return pauseTurn();
+                  }
+                }
+
+                for (const entry of state.matchedPairs) {
+                  const candidateMediaKeys = state.candidateMediaById.get(entry.candidateId);
+                  if (candidateMediaKeys && candidateMediaKeys.length > 0) {
+                    const completedMediaKeys = state.completedMediaById.get(entry.completedId);
+                    const allCovered =
+                      completedMediaKeys !== undefined &&
+                      candidateMediaKeys.every((key) => completedMediaKeys.has(key));
+                    if (!allCovered) {
+                      continue;
+                    }
+                    state.pendingDeletes.push({ activityId: entry.candidateId, deleteMedia: true });
+                  } else {
+                    state.pendingDeletes.push({
+                      activityId: entry.candidateId,
+                      deleteMedia: false,
+                    });
+                  }
+                }
+                state.phase = "delete";
+                state.phaseOffset = 0;
+              }
+            }
+
+            if (state.phase === "delete") {
+              while (state.phaseOffset < state.pendingDeletes.length) {
+                const slice = state.pendingDeletes.slice(
+                  state.phaseOffset,
+                  state.phaseOffset + DELETE_BATCH_SIZE,
+                );
+                const deleted = yield* deleteActivityIdsBatched(slice, Number.POSITIVE_INFINITY);
+                deletedProjectedActivities += deleted.deletedActivities;
+                deletedProjectedMedia += deleted.deletedMedia;
+                state.phaseOffset += slice.length;
+                if (
+                  state.phaseOffset < state.pendingDeletes.length &&
+                  (yield* isPastDeadline(deadlineMillis))
+                ) {
+                  return pauseTurn();
+                }
+              }
+            }
+
+            state.bucketIndex += 1;
+            resetBucketPhase();
+            if (state.bucketIndex < buckets.length && (yield* isPastDeadline(deadlineMillis))) {
+              return pauseTurn();
+            }
+          }
+
+          if (inFlightTurnResume === state) {
+            inFlightTurnResume = null;
+          }
+          return { hitBudget: false };
+        });
+
+      const processResumableRateLimits = (input: {
+        readonly threadId: string;
+        readonly runningTurnIds: ReadonlySet<string>;
+        readonly runningSideTurnIds: ReadonlySet<string>;
+      }) =>
+        Effect.gen(function* () {
+          let state: InFlightRateLimitResume;
+          if (
+            !ignoreResumeCursor &&
+            inFlightRateLimitResume !== null &&
+            inFlightRateLimitResume.threadId === input.threadId
+          ) {
+            state = inFlightRateLimitResume;
+          } else {
+            state = {
+              threadId: input.threadId,
+              minAppliedSequence,
+              scanDone: false,
+              offset: 0,
+              rows: [],
+              deleteOffset: 0,
+            };
+          }
+
+          const pauseRateLimits = () => {
+            if (!ignoreResumeCursor) {
+              inFlightRateLimitResume = state;
+              advancedResume = true;
+            }
+            return { hitBudget: true };
+          };
+
+          if (!state.scanDone) {
+            for (;;) {
+              const rlPage = yield* sql<{
+                readonly activityId: string;
+                readonly kind: string;
+                readonly turnId: string | null;
+                readonly sideTurnId: string | null;
+              }>`
+                SELECT
+                  activity_id AS "activityId",
+                  kind,
+                  turn_id AS "turnId",
+                  side_turn_id AS "sideTurnId"
+                FROM projection_thread_activities
+                WHERE thread_id = ${state.threadId}
+                  AND COALESCE(event_sequence, 0) <= ${state.minAppliedSequence}
+                ORDER BY event_sequence DESC, sequence DESC, created_at DESC, activity_id DESC
+                LIMIT ${ACTIVITY_SCAN_PAGE_SIZE} OFFSET ${state.offset}
+              `;
+              for (const row of rlPage) {
+                if (row.kind === "account.rate-limits.updated") {
+                  const isRunning =
+                    (row.turnId !== null && input.runningTurnIds.has(row.turnId)) ||
+                    (row.turnId === null &&
+                      row.sideTurnId !== null &&
+                      input.runningSideTurnIds.has(row.sideTurnId));
+                  state.rows.push({ activityId: row.activityId, isRunning });
+                }
+              }
+              yield* Effect.yieldNow;
+              if (rlPage.length < ACTIVITY_SCAN_PAGE_SIZE) {
+                state.scanDone = true;
+                break;
+              }
+              state.offset += rlPage.length;
+              if (yield* isPastDeadline(deadlineMillis)) {
+                return pauseRateLimits();
+              }
+            }
+          }
+
+          const rateLimitDeletes: Array<{
+            readonly activityId: string;
+            readonly deleteMedia: boolean;
+          }> = [];
+          for (let index = 1; index < state.rows.length; index += 1) {
+            const entry = state.rows[index]!;
+            if (!entry.isRunning) {
+              rateLimitDeletes.push({ activityId: entry.activityId, deleteMedia: false });
+            }
+          }
+          while (state.deleteOffset < rateLimitDeletes.length) {
+            const slice = rateLimitDeletes.slice(
+              state.deleteOffset,
+              state.deleteOffset + DELETE_BATCH_SIZE,
+            );
+            const deleted = yield* deleteActivityIdsBatched(slice, Number.POSITIVE_INFINITY);
+            deletedProjectedActivities += deleted.deletedActivities;
+            deletedProjectedMedia += deleted.deletedMedia;
+            state.deleteOffset += slice.length;
+            if (
+              state.deleteOffset < rateLimitDeletes.length &&
+              (yield* isPastDeadline(deadlineMillis))
+            ) {
+              return pauseRateLimits();
+            }
+          }
+
+          if (inFlightRateLimitResume === state) {
+            inFlightRateLimitResume = null;
+          }
+          return { hitBudget: false };
+        });
 
       for (const thread of threads) {
+        if (processedCount > 0 && (yield* isPastDeadline(deadlineMillis))) {
+          return returnBudgetExhausted(thread.threadId);
+        }
+        processedCount += 1;
+
         // Revisit an idle thread once, even if the normal pass already saw
         // its last event. The existing cursor timestamp records this pass.
         const idleAt = Date.parse(thread.updatedAt) + Duration.toMillis(Duration.days(14));
@@ -809,8 +1689,17 @@ const makeStorageMaintenance = Effect.gen(function* () {
           parseRunningSideTurnIds(thread.sideTurnJson).size === 0 &&
           (thread.lastCheckedAt === null || Date.parse(thread.lastCheckedAt) < idleAt);
         if (historical && historicalThreadsChecked >= historicalThreadLimit) continue;
+        const savedHistorical =
+          historical && !ignoreResumeCursor
+            ? historicalProgressByThread.get(thread.threadId)
+            : undefined;
         const hasCursor = !historical && thread.cursorSequence !== null;
-        const cursor = hasCursor ? thread.cursorSequence! : 0;
+        const skipNullScan = hasCursor || savedHistorical?.nullFinished === true;
+        const cursor = historical
+          ? (savedHistorical?.nextSequence ?? 0)
+          : hasCursor
+            ? thread.cursorSequence!
+            : 0;
 
         const maxSeqRows = yield* sql<{ readonly maxSeq: number | null }>`
           SELECT MAX(event_sequence) AS "maxSeq"
@@ -847,11 +1736,15 @@ const makeStorageMaintenance = Effect.gen(function* () {
         }
         const runningSideTurnIds = parseRunningSideTurnIds(thread.sideTurnJson);
 
-        const candidateTurnIds = new Set<string | null>();
+        const candidateTurnFirstSeq = new Map<string | null, number | null>();
         let hasRateLimitActivity = false;
+        let rateLimitFirstSeq: number | null | undefined = undefined;
         let minSkippedEventSequence: number | null = null;
         let skippedLegacyNullRow = false;
         let maxScannedEventSequence = cursor;
+        let scanCutShort = false;
+        let nullScanCutShort = false;
+        let nextNullCursorToPersist: NullRowKeysetCursor | null = null;
 
         const recordScannedRow = (row: {
           readonly eventSequence: number | null;
@@ -880,50 +1773,79 @@ const makeStorageMaintenance = Effect.gen(function* () {
           }
           if (row.kind === "account.rate-limits.updated") {
             hasRateLimitActivity = true;
+            if (rateLimitFirstSeq === undefined) {
+              rateLimitFirstSeq = row.eventSequence;
+            } else if (row.eventSequence === null) {
+              rateLimitFirstSeq = null;
+            } else if (rateLimitFirstSeq !== null && row.eventSequence < rateLimitFirstSeq) {
+              rateLimitFirstSeq = row.eventSequence;
+            }
           }
           if (
             row.kind === "tool.updated" ||
             row.kind === "tool.completed" ||
             row.kind === "context-window.updated"
           ) {
-            candidateTurnIds.add(row.turnId);
+            const existing = candidateTurnFirstSeq.get(row.turnId);
+            if (existing === undefined) {
+              candidateTurnFirstSeq.set(row.turnId, row.eventSequence);
+            } else if (row.eventSequence === null) {
+              candidateTurnFirstSeq.set(row.turnId, null);
+            } else if (existing !== null && row.eventSequence < existing) {
+              candidateTurnFirstSeq.set(row.turnId, row.eventSequence);
+            }
           }
         };
 
-        // First run for this thread also covers pre-migration-050 rows whose
-        // `event_sequence` is NULL.
-        if (!hasCursor) {
-          let nullOffset = 0;
+        // First run for this thread (or an in-progress historical/legacy pass)
+        // also covers pre-migration-050 rows whose `event_sequence` is NULL,
+        // using a stable keyset cursor so continuations never restart at row 0.
+        if (!skipNullScan) {
+          type NullMetaRow = {
+            readonly activityId: string;
+            readonly sequence: number | null;
+            readonly createdAt: string;
+            readonly eventSequence: number | null;
+            readonly turnId: string | null;
+            readonly sideTurnId: string | null;
+            readonly kind: string;
+          };
+          let nullCursor: NullRowKeysetCursor | null = ignoreResumeCursor
+            ? null
+            : (supersededNullCursors.get(thread.threadId) ?? null);
           for (;;) {
-            const nullRows = yield* sql<{
-              readonly eventSequence: number | null;
-              readonly turnId: string | null;
-              readonly sideTurnId: string | null;
-              readonly kind: string;
-            }>`
-              SELECT
-                event_sequence AS "eventSequence",
-                turn_id AS "turnId",
-                side_turn_id AS "sideTurnId",
-                kind
-              FROM projection_thread_activities
-              WHERE thread_id = ${thread.threadId}
-                AND event_sequence IS NULL
-              ORDER BY sequence ASC, created_at ASC, activity_id ASC
-              LIMIT ${ACTIVITY_SCAN_PAGE_SIZE} OFFSET ${nullOffset}
-            `;
+            const nullRows = yield* readNullSequencedActivityPage<NullMetaRow>({
+              threadId: thread.threadId,
+              selectColumns:
+                'activity_id AS "activityId", sequence, created_at AS "createdAt", event_sequence AS "eventSequence", turn_id AS "turnId", side_turn_id AS "sideTurnId", kind',
+              cursor: nullCursor,
+              limit: ACTIVITY_SCAN_PAGE_SIZE,
+            });
             for (const row of nullRows) {
               recordScannedRow(row);
             }
             yield* Effect.yieldNow;
             if (nullRows.length < ACTIVITY_SCAN_PAGE_SIZE) {
+              nextNullCursorToPersist = null;
               break;
             }
-            nullOffset += nullRows.length;
+            const tail = nullRows[nullRows.length - 1]!;
+            nullCursor = {
+              sequence: tail.sequence,
+              createdAt: tail.createdAt,
+              activityId: tail.activityId,
+            };
+            if (yield* isPastDeadline(deadlineMillis)) {
+              scanCutShort = true;
+              nullScanCutShort = true;
+              skippedLegacyNullRow = true;
+              nextNullCursorToPersist = nullCursor;
+              break;
+            }
           }
         }
 
-        if (maxSeq !== null && maxSeq > cursor) {
+        if (!scanCutShort && maxSeq !== null && maxSeq > cursor) {
           let pageCursor = cursor;
           for (;;) {
             const pageRows = yield* sql<{
@@ -959,414 +1881,145 @@ const makeStorageMaintenance = Effect.gen(function* () {
               break;
             }
             pageCursor = lastSeq;
+            if (yield* isPastDeadline(deadlineMillis)) {
+              scanCutShort = true;
+              break;
+            }
           }
         }
 
-        const toDelete: Array<{ readonly activityId: string; readonly deleteMedia: boolean }> = [];
-
-        for (const turnId of candidateTurnIds) {
-          type ScopeRow = {
-            readonly activityId: string;
-            readonly kind: string;
-            readonly participantId: string | null;
-            readonly sideTurnId: string | null;
-            readonly eventSequence: number | null;
-          };
-          const scopeRows: ScopeRow[] = [];
-          let scopeOffset = 0;
-          for (;;) {
-            const page =
-              turnId === null
-                ? yield* sql<ScopeRow>`
-                    SELECT
-                      activity_id AS "activityId",
-                      kind,
-                      participant_id AS "participantId",
-                      side_turn_id AS "sideTurnId",
-                      event_sequence AS "eventSequence"
-                    FROM projection_thread_activities
-                    WHERE thread_id = ${thread.threadId}
-                      AND turn_id IS NULL
-                      AND COALESCE(event_sequence, 0) <= ${minAppliedSequence}
-                      AND kind IN (
-                        'tool.started',
-                        'tool.updated',
-                        'tool.completed',
-                        'context-window.updated'
-                      )
-                    ORDER BY event_sequence ASC, sequence ASC, created_at ASC, activity_id ASC
-                    LIMIT ${ACTIVITY_SCAN_PAGE_SIZE} OFFSET ${scopeOffset}
-                  `
-                : yield* sql<ScopeRow>`
-                    SELECT
-                      activity_id AS "activityId",
-                      kind,
-                      participant_id AS "participantId",
-                      side_turn_id AS "sideTurnId",
-                      event_sequence AS "eventSequence"
-                    FROM projection_thread_activities
-                    WHERE thread_id = ${thread.threadId}
-                      AND turn_id = ${turnId}
-                      AND COALESCE(event_sequence, 0) <= ${minAppliedSequence}
-                      AND kind IN (
-                        'tool.started',
-                        'tool.updated',
-                        'tool.completed',
-                        'context-window.updated'
-                      )
-                    ORDER BY event_sequence ASC, sequence ASC, created_at ASC, activity_id ASC
-                    LIMIT ${ACTIVITY_SCAN_PAGE_SIZE} OFFSET ${scopeOffset}
-                  `;
-            scopeRows.push(...page);
-            yield* Effect.yieldNow;
-            if (page.length < ACTIVITY_SCAN_PAGE_SIZE) {
-              break;
-            }
-            scopeOffset += page.length;
+        let threadStoppedEarly = scanCutShort;
+        let unprocessedLegacyNull = false;
+        let unprocessedMinSeq: number | null = null;
+        const noteUnprocessed = (seq: number | null | undefined) => {
+          if (seq === undefined) return;
+          if (seq === null) {
+            unprocessedLegacyNull = true;
+          } else if (unprocessedMinSeq === null || seq < unprocessedMinSeq) {
+            unprocessedMinSeq = seq;
           }
+        };
 
-          // Partition by sideTurnId so room side answers stay isolated and
-          // running side turns are never touched.
-          const rowsBySideTurn = new Map<string, Array<ScopeRow>>();
-          for (const row of scopeRows) {
-            if (
-              turnId === null &&
-              row.sideTurnId !== null &&
-              runningSideTurnIds.has(row.sideTurnId)
-            ) {
-              continue;
+        const candidateTurnEntries = [...candidateTurnFirstSeq.entries()];
+        let turnsProcessed = 0;
+
+        for (let turnIdx = 0; turnIdx < candidateTurnEntries.length; turnIdx += 1) {
+          const [turnId, turnFirstSeq] = candidateTurnEntries[turnIdx]!;
+          if (turnsProcessed > 0 && (yield* isPastDeadline(deadlineMillis))) {
+            threadStoppedEarly = true;
+            for (let rem = turnIdx; rem < candidateTurnEntries.length; rem += 1) {
+              noteUnprocessed(candidateTurnEntries[rem]![1]);
             }
-            const sideKey = row.sideTurnId ?? "";
-            const bucket = rowsBySideTurn.get(sideKey);
-            if (bucket) {
-              bucket.push(row);
-            } else {
-              rowsBySideTurn.set(sideKey, [row]);
-            }
+            break;
           }
-
-          for (const bucket of rowsBySideTurn.values()) {
-            // 1. Deduplicate resolvable `context-window.updated` per participant.
-            const contextWindowByParticipant = new Map<string, Array<string>>();
-            for (const row of bucket) {
-              if (row.kind !== "context-window.updated") continue;
-              const pKey = row.participantId ?? "";
-              const list = contextWindowByParticipant.get(pKey);
-              if (list) {
-                list.push(row.activityId);
-              } else {
-                contextWindowByParticipant.set(pKey, [row.activityId]);
-              }
+          turnsProcessed += 1;
+          const turnRes = yield* processResumableTurn({
+            threadId: thread.threadId,
+            turnId,
+            historical,
+            runningSideTurnIds,
+          });
+          if (turnRes.hitBudget) {
+            threadStoppedEarly = true;
+            noteUnprocessed(turnFirstSeq);
+            for (let rem = turnIdx + 1; rem < candidateTurnEntries.length; rem += 1) {
+              noteUnprocessed(candidateTurnEntries[rem]![1]);
             }
-            for (const cwIds of contextWindowByParticipant.values()) {
-              if (cwIds.length <= 1) continue;
-              const resolvableIds: string[] = [];
-              for (let offset = 0; offset < cwIds.length; offset += DELETE_BATCH_SIZE) {
-                const chunkIds = cwIds.slice(offset, offset + DELETE_BATCH_SIZE);
-                const payloadRows = yield* sql<{
-                  readonly activityId: string;
-                  readonly payloadJson: string;
-                }>`
-                  SELECT
-                    activity_id AS "activityId",
-                    payload_json AS "payloadJson"
-                  FROM projection_thread_activities
-                  WHERE ${sql.in("activity_id", chunkIds)}
-                `;
-                const payloadById = new Map(
-                  payloadRows.map((row) => [row.activityId, row.payloadJson] as const),
-                );
-                for (const activityId of chunkIds) {
-                  const payloadJson = payloadById.get(activityId);
-                  if (payloadJson !== undefined && isResolvableContextWindowPayload(payloadJson)) {
-                    resolvableIds.push(activityId);
-                  }
-                }
-                yield* Effect.yieldNow;
-              }
-              // Keep the newest resolvable reading and every malformed reading.
-              for (let index = 0; index < resolvableIds.length - 1; index += 1) {
-                toDelete.push({ activityId: resolvableIds[index]!, deleteMedia: false });
-              }
-            }
-
-            // 2. Remove updates whose data survives in the final tool result.
-            const hasAnyToolUpdate = bucket.some((row) => row.kind === "tool.updated");
-            const hasAnyToolCompleted = bucket.some((row) => row.kind === "tool.completed");
-            if (!hasAnyToolUpdate || !hasAnyToolCompleted) {
-              continue;
-            }
-
-            const toolGroups = new Map<
-              string,
-              {
-                hasStarted: boolean;
-                updates: Array<{ readonly activityId: string; readonly orderIndex: number }>;
-                lastCompleted: { readonly activityId: string; readonly orderIndex: number } | null;
-              }
-            >();
-            const toolEntries: Array<{
-              readonly activityId: string;
-              readonly kind: string;
-              readonly orderIndex: number;
-            }> = [];
-            for (let index = 0; index < bucket.length; index += 1) {
-              const row = bucket[index]!;
-              if (
-                row.kind === "tool.started" ||
-                row.kind === "tool.updated" ||
-                row.kind === "tool.completed"
-              ) {
-                toolEntries.push({ activityId: row.activityId, kind: row.kind, orderIndex: index });
-              }
-            }
-            for (let offset = 0; offset < toolEntries.length; offset += DELETE_BATCH_SIZE) {
-              const chunk = toolEntries.slice(offset, offset + DELETE_BATCH_SIZE);
-              const callRows = yield* sql<{
-                readonly activityId: string;
-                readonly toolCallId: string | null;
-              }>`
-                SELECT
-                  activity_id AS "activityId",
-                  json_extract(payload_json, '$.toolCallId') AS "toolCallId"
-                FROM projection_thread_activities
-                WHERE ${sql.in(
-                  "activity_id",
-                  chunk.map((entry) => entry.activityId),
-                )}
-              `;
-              const callIdByActivity = new Map(
-                callRows.map((row) => [row.activityId, row.toolCallId] as const),
-              );
-              for (const entry of chunk) {
-                const toolCallId = callIdByActivity.get(entry.activityId);
-                if (typeof toolCallId !== "string" || toolCallId.length === 0) {
-                  continue;
-                }
-                let group = toolGroups.get(toolCallId);
-                if (!group) {
-                  group = { hasStarted: false, updates: [], lastCompleted: null };
-                  toolGroups.set(toolCallId, group);
-                }
-                if (entry.kind === "tool.started") {
-                  group.hasStarted = true;
-                } else if (entry.kind === "tool.updated") {
-                  group.updates.push({
-                    activityId: entry.activityId,
-                    orderIndex: entry.orderIndex,
-                  });
-                } else if (entry.kind === "tool.completed") {
-                  group.lastCompleted = {
-                    activityId: entry.activityId,
-                    orderIndex: entry.orderIndex,
-                  };
-                }
-              }
-              yield* Effect.yieldNow;
-            }
-
-            const eligibleGroups: Array<{
-              readonly completedId: string;
-              readonly candidateIds: ReadonlyArray<string>;
-            }> = [];
-            const neededPayloadIds: string[] = [];
-            for (const group of toolGroups.values()) {
-              if (group.lastCompleted === null || group.updates.length === 0) {
-                continue;
-              }
-              const priorUpdates = group.updates.filter(
-                (entry) => entry.orderIndex < group.lastCompleted!.orderIndex,
-              );
-              // When no `tool.started` exists (e.g. ACP), preserve the earliest
-              // `tool.updated` so the step keeps its original start timestamp.
-              const candidates = group.hasStarted ? priorUpdates : priorUpdates.slice(1);
-              if (candidates.length === 0) {
-                continue;
-              }
-              const candidateIds = candidates.map((entry) => entry.activityId);
-              eligibleGroups.push({
-                completedId: group.lastCompleted.activityId,
-                candidateIds,
-              });
-              neededPayloadIds.push(group.lastCompleted.activityId, ...candidateIds);
-            }
-
-            if (eligibleGroups.length > 0) {
-              const payloadById = new Map<
-                string,
-                { payloadJson: string; tone: string; summary: string }
-              >();
-              for (let offset = 0; offset < neededPayloadIds.length; offset += DELETE_BATCH_SIZE) {
-                const chunkIds = neededPayloadIds.slice(offset, offset + DELETE_BATCH_SIZE);
-                const payloadRows = yield* sql<{
-                  readonly activityId: string;
-                  readonly payloadJson: string;
-                  readonly tone: string;
-                  readonly summary: string;
-                }>`
-                  SELECT
-                    activity_id AS "activityId",
-                    tone, summary, payload_json AS "payloadJson"
-                  FROM projection_thread_activities
-                  WHERE ${sql.in("activity_id", chunkIds)}
-                `;
-                for (const row of payloadRows) {
-                  payloadById.set(row.activityId, row);
-                }
-                yield* Effect.yieldNow;
-              }
-
-              const matchedPairs: Array<{
-                readonly candidateId: string;
-                readonly completedId: string;
-              }> = [];
-              for (const group of eligibleGroups) {
-                const completedJson = payloadById.get(group.completedId);
-                if (completedJson === undefined) {
-                  continue;
-                }
-                for (const candidateId of group.candidateIds) {
-                  const candidateJson = payloadById.get(candidateId);
-                  if (
-                    candidateJson !== undefined &&
-                    isSupersededToolUpdatePayload(
-                      candidateJson.payloadJson,
-                      completedJson.payloadJson,
-                      historical &&
-                        candidateJson.summary === completedJson.summary &&
-                        candidateJson.tone === completedJson.tone,
-                    )
-                  ) {
-                    matchedPairs.push({ candidateId, completedId: group.completedId });
-                  }
-                }
-              }
-
-              if (matchedPairs.length > 0) {
-                const candidateMediaById = new Map<string, Array<string>>();
-                const completedIdsNeedingMedia = new Set<string>();
-                for (let offset = 0; offset < matchedPairs.length; offset += DELETE_BATCH_SIZE) {
-                  const chunk = matchedPairs.slice(offset, offset + DELETE_BATCH_SIZE);
-                  const chunkMedia = yield* readActivityMediaKeysBatch(
-                    chunk.map((entry) => entry.candidateId),
-                  );
-                  for (const entry of chunk) {
-                    const keys = chunkMedia.get(entry.candidateId);
-                    if (keys && keys.length > 0) {
-                      candidateMediaById.set(entry.candidateId, keys);
-                      completedIdsNeedingMedia.add(entry.completedId);
-                    }
-                  }
-                  yield* Effect.yieldNow;
-                }
-
-                const completedMediaById = new Map<string, ReadonlySet<string>>();
-                if (completedIdsNeedingMedia.size > 0) {
-                  const completedIdList = [...completedIdsNeedingMedia];
-                  for (
-                    let offset = 0;
-                    offset < completedIdList.length;
-                    offset += DELETE_BATCH_SIZE
-                  ) {
-                    const chunkIds = completedIdList.slice(offset, offset + DELETE_BATCH_SIZE);
-                    const chunkMedia = yield* readActivityMediaKeysBatch(chunkIds);
-                    for (const completedId of chunkIds) {
-                      completedMediaById.set(
-                        completedId,
-                        new Set(chunkMedia.get(completedId) ?? []),
-                      );
-                    }
-                    yield* Effect.yieldNow;
-                  }
-                }
-
-                for (const entry of matchedPairs) {
-                  const candidateMediaKeys = candidateMediaById.get(entry.candidateId);
-                  if (candidateMediaKeys && candidateMediaKeys.length > 0) {
-                    const completedMediaKeys = completedMediaById.get(entry.completedId);
-                    const allCovered =
-                      completedMediaKeys !== undefined &&
-                      candidateMediaKeys.every((key) => completedMediaKeys.has(key));
-                    if (!allCovered) {
-                      continue;
-                    }
-                    toDelete.push({ activityId: entry.candidateId, deleteMedia: true });
-                  } else {
-                    toDelete.push({ activityId: entry.candidateId, deleteMedia: false });
-                  }
-                }
-              }
-            }
+            break;
           }
         }
 
         if (hasRateLimitActivity) {
-          // Paginate in yielded chunks via `idx_projection_thread_activities_event_order`
-          // so even a thread with thousands of rate-limit updates never stalls.
-          const rateLimitRows: Array<{
-            readonly activityId: string;
-            readonly isRunning: boolean;
-          }> = [];
-          let rlOffset = 0;
-          for (;;) {
-            const rlPage = yield* sql<{
-              readonly activityId: string;
-              readonly kind: string;
-              readonly turnId: string | null;
-              readonly sideTurnId: string | null;
-            }>`
-              SELECT
-                activity_id AS "activityId",
-                kind,
-                turn_id AS "turnId",
-                side_turn_id AS "sideTurnId"
-              FROM projection_thread_activities
-              WHERE thread_id = ${thread.threadId}
-                AND COALESCE(event_sequence, 0) <= ${minAppliedSequence}
-              ORDER BY event_sequence DESC, sequence DESC, created_at DESC, activity_id DESC
-              LIMIT ${ACTIVITY_SCAN_PAGE_SIZE} OFFSET ${rlOffset}
-            `;
-            for (const row of rlPage) {
-              if (row.kind === "account.rate-limits.updated") {
-                const isRunning =
-                  (row.turnId !== null && runningTurnIds.has(row.turnId)) ||
-                  (row.turnId === null &&
-                    row.sideTurnId !== null &&
-                    runningSideTurnIds.has(row.sideTurnId));
-                rateLimitRows.push({ activityId: row.activityId, isRunning });
+          const isResumingRateLimits =
+            !ignoreResumeCursor &&
+            inFlightRateLimitResume !== null &&
+            inFlightRateLimitResume.threadId === thread.threadId;
+          if (
+            (threadStoppedEarly && !isResumingRateLimits) ||
+            (!isResumingRateLimits && (yield* isPastDeadline(deadlineMillis)))
+          ) {
+            threadStoppedEarly = true;
+            noteUnprocessed(rateLimitFirstSeq);
+          } else {
+            const rlRes = yield* processResumableRateLimits({
+              threadId: thread.threadId,
+              runningTurnIds,
+              runningSideTurnIds,
+            });
+            if (rlRes.hitBudget) {
+              threadStoppedEarly = true;
+              noteUnprocessed(rateLimitFirstSeq);
+            }
+          }
+        }
+
+        // Update stable NULL-row keyset cursor ONLY when no NULL-row turns/rate-limits
+        // from the scanned pages were left unprocessed.
+        if (!ignoreResumeCursor) {
+          if (nullScanCutShort && !unprocessedLegacyNull && nextNullCursorToPersist !== null) {
+            supersededNullCursors.set(thread.threadId, nextNullCursorToPersist);
+            advancedResume = true;
+          } else if (!nullScanCutShort && !unprocessedLegacyNull) {
+            supersededNullCursors.delete(thread.threadId);
+          }
+        }
+
+        const safeScannedMax =
+          scanCutShort && !nullScanCutShort
+            ? Math.max(cursor, maxScannedEventSequence - 1)
+            : maxScannedEventSequence;
+        const earliestBlocker =
+          minSkippedEventSequence !== null && unprocessedMinSeq !== null
+            ? Math.min(minSkippedEventSequence, unprocessedMinSeq)
+            : (minSkippedEventSequence ?? unprocessedMinSeq);
+        const nextCursor =
+          earliestBlocker !== null
+            ? Math.max(cursor, Math.min(safeScannedMax, earliestBlocker - 1))
+            : safeScannedMax;
+
+        if (historical) {
+          if (threadStoppedEarly) {
+            // Preserve intra-thread historical progress separately from the
+            // durable 14-day completion timestamp (`updated_at`).
+            if (!ignoreResumeCursor) {
+              const prevProgress = historicalProgressByThread.get(thread.threadId);
+              const nextNullFinished =
+                skipNullScan || (!skippedLegacyNullRow && !unprocessedLegacyNull);
+              const nextProgress: HistoricalRevisitProgress = {
+                nullFinished: nextNullFinished,
+                nextSequence: nextNullFinished ? nextCursor : 0,
+              };
+              if (
+                prevProgress === undefined ||
+                prevProgress.nullFinished !== nextProgress.nullFinished ||
+                prevProgress.nextSequence !== nextProgress.nextSequence
+              ) {
+                advancedResume = true;
               }
+              historicalProgressByThread.set(thread.threadId, nextProgress);
             }
-            yield* Effect.yieldNow;
-            if (rlPage.length < ACTIVITY_SCAN_PAGE_SIZE) {
-              break;
+          } else {
+            historicalProgressByThread.delete(thread.threadId);
+            if (!skippedLegacyNullRow && !unprocessedLegacyNull) {
+              const finalCursor = Math.max(thread.cursorSequence ?? 0, nextCursor);
+              yield* sql`
+                INSERT INTO storage_maintenance_thread_cursors (
+                  thread_id,
+                  pruned_through_event_sequence,
+                  updated_at
+                )
+                VALUES (${thread.threadId}, ${finalCursor}, ${nowIso})
+                ON CONFLICT (thread_id)
+                DO UPDATE SET
+                  pruned_through_event_sequence = excluded.pruned_through_event_sequence,
+                  updated_at = excluded.updated_at
+              `;
+              prunedCursorThreadsAdvanced += 1;
             }
-            rlOffset += rlPage.length;
           }
-          // Keep the newest reading overall plus every reading belonging to an
-          // active foreground or side turn until that turn settles.
-          for (let index = 1; index < rateLimitRows.length; index += 1) {
-            const entry = rateLimitRows[index]!;
-            if (!entry.isRunning) {
-              toDelete.push({ activityId: entry.activityId, deleteMedia: false });
-            }
-          }
-        }
-
-        if (toDelete.length > 0) {
-          const deleted = yield* deleteActivityIdsBatched(toDelete);
-          deletedProjectedActivities += deleted.deletedActivities;
-          deletedProjectedMedia += deleted.deletedMedia;
-        }
-
-        // If a legacy `event_sequence IS NULL` row was skipped because its turn
-        // is still running, keep the thread without a cursor so the next pass
-        // after settlement still visits NULL-sequenced rows.
-        if (!skippedLegacyNullRow) {
-          const nextCursor =
-            minSkippedEventSequence !== null
-              ? Math.max(cursor, minSkippedEventSequence - 1)
-              : maxScannedEventSequence;
-          if (!hasCursor || nextCursor > cursor) {
+        } else if (!skippedLegacyNullRow && !unprocessedLegacyNull) {
+          const shouldPersistCursor = (!hasCursor && !threadStoppedEarly) || nextCursor > cursor;
+          if (shouldPersistCursor) {
             yield* sql`
               INSERT INTO storage_maintenance_thread_cursors (
                 thread_id,
@@ -1379,11 +2032,28 @@ const makeStorageMaintenance = Effect.gen(function* () {
                 pruned_through_event_sequence = excluded.pruned_through_event_sequence,
                 updated_at = excluded.updated_at
             `;
+            prunedCursorThreadsAdvanced += 1;
           }
+        }
+
+        if (threadStoppedEarly) {
+          return returnBudgetExhausted(thread.threadId);
         }
       }
 
-      return { deletedProjectedActivities, deletedProjectedMedia, historicalThreadsChecked };
+      if (supersededResumeThreadId !== null) {
+        advancedResume = true;
+      }
+      supersededResumeThreadId = null;
+
+      return {
+        deletedProjectedActivities,
+        deletedProjectedMedia,
+        historicalThreadsChecked,
+        prunedCursorThreadsAdvanced,
+        hitBudget: false,
+        advancedResume,
+      };
     });
 
   /**
@@ -1401,10 +2071,12 @@ const makeStorageMaintenance = Effect.gen(function* () {
   const compactOversizedProjectedActivities = (
     minAppliedSequence: number,
     compactionThreadLimit: number,
+    deadlineMillis: number,
+    ignoreResumeCursor: boolean,
   ) =>
     Effect.gen(function* () {
       const byteLenExpr = yield* resolvePayloadByteLengthExpr;
-      const threads = yield* sql<{
+      const allThreads = yield* sql<{
         readonly threadId: string;
         readonly activeTurnId: string | null;
         readonly sideTurnJson: string | null;
@@ -1419,17 +2091,151 @@ const makeStorageMaintenance = Effect.gen(function* () {
         INNER JOIN storage_maintenance_thread_cursors AS c ON c.thread_id = t.thread_id
         LEFT JOIN projection_thread_sessions AS s ON s.thread_id = t.thread_id
         WHERE t.deleted_at IS NULL
+        ORDER BY t.thread_id ASC
       `;
+      const startResumeId = ignoreResumeCursor ? null : compactionResumeThreadId;
+      // Scan strictly forward from `startResumeId` without wrapping onto
+      // earlier threads so a multi-slice sweep finishes and returns to 6 h.
+      const threads =
+        startResumeId === null
+          ? allThreads
+          : allThreads.filter((thread) => thread.threadId >= startResumeId);
 
       let compactedProjectedActivities = 0;
       let compactedActivityBytes = 0;
+      let compactedCursorThreadsAdvanced = 0;
       let threadsCheckedSinceYield = 0;
       let threadsCompacted = 0;
+      let processedCount = 0;
+      let advancedResume = false;
+
+      const returnBudgetExhausted = (resumeThreadId: string) => {
+        if (!ignoreResumeCursor) {
+          if (compactionResumeThreadId !== resumeThreadId) {
+            advancedResume = true;
+          }
+          compactionResumeThreadId = resumeThreadId;
+        }
+        return {
+          compactedProjectedActivities,
+          compactedActivityBytes,
+          compactedCursorThreadsAdvanced,
+          hitBudget: true,
+          advancedResume,
+        };
+      };
+
+      const compactCandidateBatches = (
+        candidates: ReadonlyArray<{
+          readonly activityId: string;
+          readonly payloadBytes: number;
+          readonly eventSequence: number | null;
+          readonly sequence: number | null;
+          readonly createdAt: string;
+        }>,
+      ) =>
+        Effect.gen(function* () {
+          if (candidates.length === 0) {
+            return {
+              hitBudget: false,
+              minUnfinishedEventSequence: null as number | null,
+              lastCompletedNullCursor: null as NullRowKeysetCursor | null,
+            };
+          }
+          const batches = partitionPayloadCompactionBatches(candidates);
+          let lastCompletedNullCursor: NullRowKeysetCursor | null = null;
+          for (let batchIdx = 0; batchIdx < batches.length; batchIdx += 1) {
+            if (batchIdx > 0 && (yield* isPastDeadline(deadlineMillis))) {
+              let minUnfinishedEventSequence: number | null = null;
+              for (let rem = batchIdx; rem < batches.length; rem += 1) {
+                for (const entry of batches[rem]!) {
+                  if (
+                    entry.eventSequence !== null &&
+                    (minUnfinishedEventSequence === null ||
+                      entry.eventSequence < minUnfinishedEventSequence)
+                  ) {
+                    minUnfinishedEventSequence = entry.eventSequence;
+                  }
+                }
+              }
+              return { hitBudget: true, minUnfinishedEventSequence, lastCompletedNullCursor };
+            }
+            const batch = batches[batchIdx]!;
+            const batchIds = batch.map((entry) => entry.activityId);
+            const payloadRows = yield* sql<{
+              readonly activityId: string;
+              readonly payloadJson: string;
+            }>`
+              SELECT
+                activity_id AS "activityId",
+                payload_json AS "payloadJson"
+              FROM projection_thread_activities
+              WHERE ${sql.in("activity_id", batchIds)}
+            `;
+            const updates: Array<{
+              readonly activityId: string;
+              readonly nextPayloadJson: string;
+              readonly savedBytes: number;
+            }> = [];
+            for (const row of payloadRows) {
+              const compacted = compactStoredToolActivityPayload(row.payloadJson, {
+                activityId: row.activityId,
+              });
+              if (compacted !== null) {
+                const savedBytes =
+                  Buffer.byteLength(row.payloadJson, "utf8") - Buffer.byteLength(compacted, "utf8");
+                if (savedBytes > 0) {
+                  updates.push({
+                    activityId: row.activityId,
+                    nextPayloadJson: compacted,
+                    savedBytes,
+                  });
+                }
+              }
+            }
+            if (updates.length > 0) {
+              yield* sql.withTransaction(
+                Effect.forEach(
+                  updates,
+                  (entry) => sql`
+                    UPDATE projection_thread_activities
+                    SET payload_json = ${entry.nextPayloadJson}
+                    WHERE activity_id = ${entry.activityId}
+                  `,
+                  { discard: true },
+                ),
+              );
+              compactedProjectedActivities += updates.length;
+              for (const entry of updates) {
+                compactedActivityBytes += entry.savedBytes;
+              }
+            }
+            const batchTail = batch[batch.length - 1];
+            if (batchTail !== undefined && batchTail.eventSequence === null) {
+              lastCompletedNullCursor = {
+                sequence: batchTail.sequence,
+                createdAt: batchTail.createdAt,
+                activityId: batchTail.activityId,
+              };
+            }
+            yield* Effect.yieldNow;
+          }
+          return {
+            hitBudget: false,
+            minUnfinishedEventSequence: null as number | null,
+            lastCompletedNullCursor,
+          };
+        });
 
       for (const thread of threads) {
         if (threadsCompacted >= compactionThreadLimit) {
           break;
         }
+        if (processedCount > 0 && (yield* isPastDeadline(deadlineMillis))) {
+          return returnBudgetExhausted(thread.threadId);
+        }
+        processedCount += 1;
+
         if (thread.activeTurnId !== null || parseRunningSideTurnIds(thread.sideTurnJson).size > 0) {
           continue;
         }
@@ -1478,76 +2284,119 @@ const makeStorageMaintenance = Effect.gen(function* () {
               SET compacted_through_event_sequence = 0
               WHERE thread_id = ${thread.threadId}
             `;
+            compactedCursorThreadsAdvanced += 1;
             continue;
           }
         }
 
         threadsCompacted += 1;
-        const candidates: Array<{ readonly activityId: string; readonly payloadBytes: number }> =
-          [];
-        const recordCandidate = (row: {
-          readonly activityId: string;
-          readonly kind: string;
-          readonly payloadBytes: number;
-        }) => {
-          if (
-            (row.kind === "tool.started" ||
-              row.kind === "tool.updated" ||
-              row.kind === "tool.completed") &&
-            !row.activityId.startsWith(CHECKPOINT_FILES_ACTIVITY_ID_PREFIX) &&
-            row.payloadBytes > COMPACT_ACTIVITY_PAYLOAD_MIN_BYTES
-          ) {
-            candidates.push({ activityId: row.activityId, payloadBytes: row.payloadBytes });
-          }
-        };
+        let persistedCursor = thread.compactedCursor;
+        let threadAdvancedCursor = false;
+        const persistCompactedCursor = (nextCursor: number) =>
+          Effect.gen(function* () {
+            if (persistedCursor === null || nextCursor > persistedCursor) {
+              yield* sql`
+                UPDATE storage_maintenance_thread_cursors
+                SET compacted_through_event_sequence = ${nextCursor}
+                WHERE thread_id = ${thread.threadId}
+              `;
+              persistedCursor = nextCursor;
+              if (!threadAdvancedCursor) {
+                threadAdvancedCursor = true;
+                compactedCursorThreadsAdvanced += 1;
+              }
+            }
+          });
 
         type ScanRow = {
           readonly activityId: string;
           readonly eventSequence: number | null;
+          readonly sequence: number | null;
+          readonly createdAt: string;
           readonly kind: string;
           readonly payloadBytes: number;
         };
 
-        if (thread.compactedCursor === null) {
-          let nullOffset = 0;
+        const collectPageCandidates = (rows: ReadonlyArray<ScanRow>) => {
+          const candidates: Array<{
+            readonly activityId: string;
+            readonly payloadBytes: number;
+            readonly eventSequence: number | null;
+            readonly sequence: number | null;
+            readonly createdAt: string;
+          }> = [];
+          for (const row of rows) {
+            if (
+              (row.kind === "tool.started" ||
+                row.kind === "tool.updated" ||
+                row.kind === "tool.completed") &&
+              !row.activityId.startsWith(CHECKPOINT_FILES_ACTIVITY_ID_PREFIX) &&
+              row.payloadBytes > COMPACT_ACTIVITY_PAYLOAD_MIN_BYTES
+            ) {
+              candidates.push({
+                activityId: row.activityId,
+                payloadBytes: row.payloadBytes,
+                eventSequence: row.eventSequence,
+                sequence: row.sequence,
+                createdAt: row.createdAt,
+              });
+            }
+          }
+          return candidates;
+        };
+
+        if (persistedCursor === null) {
+          let nullCursor: NullRowKeysetCursor | null = ignoreResumeCursor
+            ? null
+            : (compactionNullCursors.get(thread.threadId) ?? null);
           for (;;) {
-            const nullRows = yield* sql.unsafe<ScanRow>(
-              `SELECT
-                 activity_id AS "activityId",
-                 event_sequence AS "eventSequence",
-                 kind,
-                 ${byteLenExpr} AS "payloadBytes"
-               FROM projection_thread_activities
-               WHERE thread_id = ?
-                 AND event_sequence IS NULL
-               ORDER BY sequence ASC, created_at ASC, activity_id ASC
-               LIMIT ? OFFSET ?`,
-              [thread.threadId, ACTIVITY_SCAN_PAGE_SIZE, nullOffset],
-            );
-            for (const row of nullRows) {
-              recordCandidate(row);
+            const nullRows = yield* readNullSequencedActivityPage<ScanRow>({
+              threadId: thread.threadId,
+              selectColumns: `activity_id AS "activityId", event_sequence AS "eventSequence", sequence, created_at AS "createdAt", kind, ${byteLenExpr} AS "payloadBytes"`,
+              cursor: nullCursor,
+              limit: ACTIVITY_SCAN_PAGE_SIZE,
+            });
+            const compactRes = yield* compactCandidateBatches(collectPageCandidates(nullRows));
+            if (compactRes.hitBudget) {
+              if (!ignoreResumeCursor && compactRes.lastCompletedNullCursor !== null) {
+                compactionNullCursors.set(thread.threadId, compactRes.lastCompletedNullCursor);
+                advancedResume = true;
+              }
+              return returnBudgetExhausted(thread.threadId);
             }
             yield* Effect.yieldNow;
             if (nullRows.length < ACTIVITY_SCAN_PAGE_SIZE) {
               break;
             }
-            nullOffset += nullRows.length;
+            const tail = nullRows[nullRows.length - 1]!;
+            nullCursor = {
+              sequence: tail.sequence,
+              createdAt: tail.createdAt,
+              activityId: tail.activityId,
+            };
+            if (yield* isPastDeadline(deadlineMillis)) {
+              if (!ignoreResumeCursor) {
+                compactionNullCursors.set(thread.threadId, nullCursor);
+                advancedResume = true;
+              }
+              return returnBudgetExhausted(thread.threadId);
+            }
           }
+          compactionNullCursors.delete(thread.threadId);
+          // All legacy NULL-sequenced rows finished; mark the 0 baseline durably.
+          yield* persistCompactedCursor(0);
         }
 
-        const startCursor = thread.compactedCursor ?? 0;
-        let maxScannedSequence = startCursor;
+        const startCursor = persistedCursor ?? 0;
         if (maxSeq !== null && maxSeq > startCursor) {
-          type SequencedScanRow = ScanRow & {
-            readonly sequence: number | null;
-            readonly createdAt: string;
-          };
+          type SequencedScanRow = ScanRow;
           let cursor: {
             readonly eventSequence: number;
             readonly sequence: number | null;
             readonly createdAt: string;
             readonly activityId: string;
           } | null = null;
+          let maxScannedSequence = startCursor;
           for (;;) {
             const pageRows: ReadonlyArray<SequencedScanRow> =
               cursor === null
@@ -1657,7 +2506,14 @@ const makeStorageMaintenance = Effect.gen(function* () {
               if (row.eventSequence !== null && row.eventSequence > maxScannedSequence) {
                 maxScannedSequence = row.eventSequence;
               }
-              recordCandidate(row);
+            }
+            const compactRes = yield* compactCandidateBatches(collectPageCandidates(pageRows));
+            if (compactRes.hitBudget) {
+              if (compactRes.minUnfinishedEventSequence !== null) {
+                const safeCursor = Math.max(startCursor, compactRes.minUnfinishedEventSequence - 1);
+                yield* persistCompactedCursor(safeCursor);
+              }
+              return returnBudgetExhausted(thread.threadId);
             }
             yield* Effect.yieldNow;
             const tail = pageRows[pageRows.length - 1];
@@ -1668,6 +2524,12 @@ const makeStorageMaintenance = Effect.gen(function* () {
             ) {
               break;
             }
+            if (yield* isPastDeadline(deadlineMillis)) {
+              // Stay strictly below `tail.eventSequence` in case additional rows
+              // on the next page share that event_sequence.
+              yield* persistCompactedCursor(Math.max(startCursor, tail.eventSequence - 1));
+              return returnBudgetExhausted(thread.threadId);
+            }
             cursor = {
               eventSequence: tail.eventSequence,
               sequence: tail.sequence,
@@ -1675,75 +2537,24 @@ const makeStorageMaintenance = Effect.gen(function* () {
               activityId: tail.activityId,
             };
           }
-        }
-
-        if (candidates.length > 0) {
-          const batches = partitionPayloadCompactionBatches(candidates);
-          for (const batch of batches) {
-            const batchIds = batch.map((entry) => entry.activityId);
-            const payloadRows = yield* sql<{
-              readonly activityId: string;
-              readonly payloadJson: string;
-            }>`
-              SELECT
-                activity_id AS "activityId",
-                payload_json AS "payloadJson"
-              FROM projection_thread_activities
-              WHERE ${sql.in("activity_id", batchIds)}
-            `;
-            const updates: Array<{
-              readonly activityId: string;
-              readonly nextPayloadJson: string;
-              readonly savedBytes: number;
-            }> = [];
-            for (const row of payloadRows) {
-              const compacted = compactStoredToolActivityPayload(row.payloadJson, {
-                activityId: row.activityId,
-              });
-              if (compacted !== null) {
-                const savedBytes =
-                  Buffer.byteLength(row.payloadJson, "utf8") - Buffer.byteLength(compacted, "utf8");
-                if (savedBytes > 0) {
-                  updates.push({
-                    activityId: row.activityId,
-                    nextPayloadJson: compacted,
-                    savedBytes,
-                  });
-                }
-              }
-            }
-            if (updates.length > 0) {
-              yield* sql.withTransaction(
-                Effect.forEach(
-                  updates,
-                  (entry) => sql`
-                    UPDATE projection_thread_activities
-                    SET payload_json = ${entry.nextPayloadJson}
-                    WHERE activity_id = ${entry.activityId}
-                  `,
-                  { discard: true },
-                ),
-              );
-              compactedProjectedActivities += updates.length;
-              for (const entry of updates) {
-                compactedActivityBytes += entry.savedBytes;
-              }
-            }
-            yield* Effect.yieldNow;
-          }
-        }
-
-        const nextCompactedCursor = Math.max(startCursor, maxScannedSequence);
-        if (thread.compactedCursor === null || nextCompactedCursor > thread.compactedCursor) {
-          yield* sql`
-            UPDATE storage_maintenance_thread_cursors
-            SET compacted_through_event_sequence = ${nextCompactedCursor}
-            WHERE thread_id = ${thread.threadId}
-          `;
+          yield* persistCompactedCursor(Math.max(startCursor, maxScannedSequence));
+        } else {
+          yield* persistCompactedCursor(startCursor);
         }
       }
 
-      return { compactedProjectedActivities, compactedActivityBytes };
+      if (compactionResumeThreadId !== null) {
+        advancedResume = true;
+      }
+      compactionResumeThreadId = null;
+
+      return {
+        compactedProjectedActivities,
+        compactedActivityBytes,
+        compactedCursorThreadsAdvanced,
+        hitBudget: false,
+        advancedResume,
+      };
     });
 
   const readPageStats = Effect.gen(function* () {
@@ -1781,16 +2592,27 @@ const makeStorageMaintenance = Effect.gen(function* () {
    * can physically shrink the database file without hitting
    * `ERROR_USER_MAPPED_FILE`.
    */
-  const reclaimFreePages = (autoVacuumMode: number | null) =>
+  const reclaimFreePages = (autoVacuumMode: number | null, deadlineMillis: number) =>
     Effect.gen(function* () {
       if (autoVacuumMode !== 2) {
-        return { reclaimedPages: 0, checkpointed: false };
+        return {
+          reclaimedPages: 0,
+          checkpointed: false,
+          hitBudget: false,
+          embeddedCheckpointDurationMillis: 0,
+        };
       }
       const initialFreePages = (yield* readPageStats).freePages;
       if (initialFreePages <= 0) {
-        return { reclaimedPages: 0, checkpointed: false };
+        return {
+          reclaimedPages: 0,
+          checkpointed: false,
+          hitBudget: false,
+          embeddedCheckpointDurationMillis: 0,
+        };
       }
 
+      let hitBudget = false;
       const runVacuumBatches = Effect.gen(function* () {
         let reclaimed = 0;
         for (let batch = 0; batch < INCREMENTAL_VACUUM_MAX_BATCHES; batch += 1) {
@@ -1806,22 +2628,45 @@ const makeStorageMaintenance = Effect.gen(function* () {
           if (delta === 0) {
             break;
           }
+          if (
+            batch + 1 < INCREMENTAL_VACUUM_MAX_BATCHES &&
+            (yield* isPastDeadline(deadlineMillis))
+          ) {
+            hitBudget = true;
+            break;
+          }
         }
         return reclaimed;
       });
 
       if (Option.isSome(walCheckpointer)) {
         let checkpointed = false;
+        let embeddedCheckpointDurationMillis = 0;
         const reclaimedPages = yield* walCheckpointer.value.withMmapSuspended(runVacuumBatches, {
-          onCheckpoint: (result) => {
+          onCheckpoint: (result, durationMillis) => {
             checkpointed = result !== null && !isIncompleteWalCheckpoint(result);
+            embeddedCheckpointDurationMillis += Math.max(0, durationMillis);
           },
         });
-        return { reclaimedPages, checkpointed };
+        return { reclaimedPages, checkpointed, hitBudget, embeddedCheckpointDurationMillis };
       }
       const reclaimedPages = yield* runVacuumBatches;
-      return { reclaimedPages, checkpointed: false };
+      return {
+        reclaimedPages,
+        checkpointed: false,
+        hitBudget,
+        embeddedCheckpointDurationMillis: 0,
+      };
     });
+
+  const STAGE_ORDER = [
+    "expiredReceipts",
+    "deletedThreads",
+    "activityEventsBeyondCap",
+    "supersededActivities",
+    "payloadCompaction",
+    "incrementalVacuum",
+  ] as const;
 
   const run: StorageMaintenanceShape["run"] = (options?: StorageMaintenanceRunOptions) =>
     Effect.gen(function* () {
@@ -1829,12 +2674,22 @@ const makeStorageMaintenance = Effect.gen(function* () {
       const historicalThreadLimit = options?.historicalThreadLimit ?? DELETE_BATCH_SIZE;
       const compactionThreadLimit = options?.compactionThreadLimit ?? DELETE_BATCH_SIZE;
       const skipIncrementalVacuum = options?.skipIncrementalVacuum === true;
-
-      const deletedReceipts = yield* pruneExpiredReceipts;
+      const maxDurationMillis = options?.maxDurationMillis ?? DEFAULT_MAX_RUN_DURATION_MILLIS;
+      const isBounded = Number.isFinite(maxDurationMillis);
+      const runDeadlineMillis = isBounded
+        ? startedAtMillis + Math.max(0, maxDurationMillis)
+        : Number.POSITIVE_INFINITY;
+      const ignoreResumeCursor = !isBounded;
+      if (ignoreResumeCursor) {
+        clearAllResumeState();
+      }
 
       // Event pruning is gated on the slowest projector: everything at or
       // below this sequence is fully materialized everywhere.
       const minAppliedSequence = yield* projectionStateRepository.minLastAppliedSequence();
+      const autoVacuumMode = skipIncrementalVacuum ? null : yield* readAutoVacuumMode;
+
+      let deletedReceipts = 0;
       let deletedThreadEvents = 0;
       let deletedActivityEvents = 0;
       let deletedDiffBlobs = 0;
@@ -1845,35 +2700,164 @@ const makeStorageMaintenance = Effect.gen(function* () {
       let compactedProjectedActivities = 0;
       let compactedActivityBytes = 0;
       let historicalThreadsChecked = 0;
-      if (minAppliedSequence !== null) {
-        const deletedThreadResult = yield* pruneDeletedThreadEvents(minAppliedSequence);
-        deletedThreadEvents = deletedThreadResult.deletedEvents;
-        deletedDiffBlobs = deletedThreadResult.deletedDiffBlobs;
-        deletedProjectedActivities += deletedThreadResult.deletedProjectedActivities;
-        deletedProjectedMessages = deletedThreadResult.deletedProjectedMessages;
-        deletedProjectedThreadRows = deletedThreadResult.deletedProjectedThreadRows;
-        deletedProjectedMedia += deletedThreadResult.deletedProjectedMedia;
-        deletedActivityEvents = yield* pruneActivityEventsBeyondCap(minAppliedSequence);
-        const projectedPruneResult = yield* pruneSupersededProjectedActivities(
-          minAppliedSequence,
-          historicalThreadLimit,
-        );
-        historicalThreadsChecked = projectedPruneResult.historicalThreadsChecked;
-        deletedProjectedActivities += projectedPruneResult.deletedProjectedActivities;
-        deletedProjectedMedia += projectedPruneResult.deletedProjectedMedia;
-        const compactionResult = yield* compactOversizedProjectedActivities(
-          minAppliedSequence,
-          compactionThreadLimit,
-        );
-        compactedProjectedActivities = compactionResult.compactedProjectedActivities;
-        compactedActivityBytes = compactionResult.compactedActivityBytes;
+      let prunedCursorThreadsAdvanced = 0;
+      let compactedCursorThreadsAdvanced = 0;
+      let reclaimedPages = 0;
+      let vacuumCheckpointed = false;
+      let advancedResumeCursor = false;
+      let budgetExhausted = false;
+
+      const stageDurations: {
+        expiredReceipts: number;
+        deletedThreads: number;
+        activityEventsBeyondCap: number;
+        supersededActivities: number;
+        payloadCompaction: number;
+        incrementalVacuum: number;
+        walCheckpoint: number;
+      } = {
+        expiredReceipts: 0,
+        deletedThreads: 0,
+        activityEventsBeyondCap: 0,
+        supersededActivities: 0,
+        payloadCompaction: 0,
+        incrementalVacuum: 0,
+        walCheckpoint: 0,
+      };
+
+      const startStageIndex = isBounded ? nextStartStageIndex : 0;
+      let firstSkippedStageIndex: number | null = null;
+      let firstExhaustedStageIndex: number | null = null;
+
+      for (let offset = 0; offset < STAGE_ORDER.length; offset += 1) {
+        const stageIdx = (startStageIndex + offset) % STAGE_ORDER.length;
+        const stageName = STAGE_ORDER[stageIdx]!;
+        const remainingStages = STAGE_ORDER.length - offset;
+
+        const stageStart = yield* Clock.currentTimeMillis;
+        let stageDeadlineMillis = Number.POSITIVE_INFINITY;
+        if (isBounded) {
+          const remainingRunMs = Math.max(0, runDeadlineMillis - stageStart);
+          if (remainingRunMs <= 0) {
+            budgetExhausted = true;
+            firstSkippedStageIndex ??= stageIdx;
+            continue;
+          }
+          const stageBudgetMs = Math.max(1, Math.floor(remainingRunMs / remainingStages));
+          stageDeadlineMillis = Math.min(runDeadlineMillis, stageStart + stageBudgetMs);
+        }
+
+        let stageHitBudget = false;
+        let embeddedCheckpointMs = 0;
+
+        switch (stageName) {
+          case "expiredReceipts": {
+            const res = yield* pruneExpiredReceipts(stageDeadlineMillis);
+            deletedReceipts = res.deletedReceipts;
+            stageHitBudget = res.hitBudget;
+            break;
+          }
+          case "deletedThreads": {
+            if (minAppliedSequence !== null) {
+              const res = yield* pruneDeletedThreadEvents(
+                minAppliedSequence,
+                stageDeadlineMillis,
+                ignoreResumeCursor,
+              );
+              deletedThreadEvents = res.deletedEvents;
+              deletedDiffBlobs = res.deletedDiffBlobs;
+              deletedProjectedActivities += res.deletedProjectedActivities;
+              deletedProjectedMessages = res.deletedProjectedMessages;
+              deletedProjectedThreadRows = res.deletedProjectedThreadRows;
+              deletedProjectedMedia += res.deletedProjectedMedia;
+              stageHitBudget = res.hitBudget;
+              advancedResumeCursor ||= res.advancedResume;
+            }
+            break;
+          }
+          case "activityEventsBeyondCap": {
+            if (minAppliedSequence !== null) {
+              const res = yield* pruneActivityEventsBeyondCap(
+                minAppliedSequence,
+                stageDeadlineMillis,
+              );
+              deletedActivityEvents = res.deletedEvents;
+              stageHitBudget = res.hitBudget;
+            }
+            break;
+          }
+          case "supersededActivities": {
+            if (minAppliedSequence !== null) {
+              const res = yield* pruneSupersededProjectedActivities(
+                minAppliedSequence,
+                historicalThreadLimit,
+                stageDeadlineMillis,
+                ignoreResumeCursor,
+              );
+              historicalThreadsChecked = res.historicalThreadsChecked;
+              deletedProjectedActivities += res.deletedProjectedActivities;
+              deletedProjectedMedia += res.deletedProjectedMedia;
+              prunedCursorThreadsAdvanced = res.prunedCursorThreadsAdvanced;
+              stageHitBudget = res.hitBudget;
+              advancedResumeCursor ||= res.advancedResume;
+            }
+            break;
+          }
+          case "payloadCompaction": {
+            if (minAppliedSequence !== null) {
+              const res = yield* compactOversizedProjectedActivities(
+                minAppliedSequence,
+                compactionThreadLimit,
+                stageDeadlineMillis,
+                ignoreResumeCursor,
+              );
+              compactedProjectedActivities = res.compactedProjectedActivities;
+              compactedActivityBytes = res.compactedActivityBytes;
+              compactedCursorThreadsAdvanced = res.compactedCursorThreadsAdvanced;
+              stageHitBudget = res.hitBudget;
+              advancedResumeCursor ||= res.advancedResume;
+            }
+            break;
+          }
+          case "incrementalVacuum": {
+            if (!skipIncrementalVacuum) {
+              const res = yield* reclaimFreePages(autoVacuumMode, stageDeadlineMillis);
+              reclaimedPages = res.reclaimedPages;
+              vacuumCheckpointed = res.checkpointed;
+              stageHitBudget = res.hitBudget;
+              embeddedCheckpointMs = res.embeddedCheckpointDurationMillis;
+            }
+            break;
+          }
+        }
+
+        const stageEnd = yield* Clock.currentTimeMillis;
+        const rawStageDuration = Math.max(0, stageEnd - stageStart);
+        if (stageName === "incrementalVacuum" && embeddedCheckpointMs > 0) {
+          stageDurations.incrementalVacuum += Math.max(0, rawStageDuration - embeddedCheckpointMs);
+          stageDurations.walCheckpoint += embeddedCheckpointMs;
+        } else {
+          stageDurations[stageName] += rawStageDuration;
+        }
+
+        if (stageHitBudget) {
+          budgetExhausted = true;
+          firstExhaustedStageIndex ??= stageIdx;
+        }
       }
 
-      const autoVacuumMode = yield* readAutoVacuumMode;
-      const vacuumResult = skipIncrementalVacuum
-        ? { reclaimedPages: 0, checkpointed: false }
-        : yield* reclaimFreePages(autoVacuumMode);
-      const reclaimedPages = vacuumResult.reclaimedPages;
+      if (isBounded) {
+        if (firstSkippedStageIndex !== null) {
+          nextStartStageIndex = firstSkippedStageIndex;
+        } else if (firstExhaustedStageIndex !== null) {
+          nextStartStageIndex =
+            firstExhaustedStageIndex === startStageIndex
+              ? (startStageIndex + 1) % STAGE_ORDER.length
+              : firstExhaustedStageIndex;
+        } else {
+          nextStartStageIndex = 0;
+        }
+      }
 
       const anythingChanged =
         deletedReceipts +
@@ -1890,17 +2874,28 @@ const makeStorageMaintenance = Effect.gen(function* () {
 
       // Non-blocking PASSIVE checkpoint drains WAL frames generated by pruning
       // without waiting on concurrent readers (off-thread when the worker is active).
-      if (anythingChanged && !vacuumResult.checkpointed) {
+      if (anythingChanged && !vacuumCheckpointed) {
+        const checkpointStart = yield* Clock.currentTimeMillis;
         if (Option.isSome(walCheckpointer)) {
           yield* walCheckpointer.value.checkpointNow.pipe(Effect.ignore);
         } else {
           yield* sql.unsafe("PRAGMA wal_checkpoint(PASSIVE);").pipe(Effect.ignore);
         }
+        const checkpointEnd = yield* Clock.currentTimeMillis;
+        stageDurations.walCheckpoint += Math.max(0, checkpointEnd - checkpointStart);
       }
 
       const pageStats = yield* readPageStats;
       const databaseBytes = pageStats.totalPages * pageStats.pageSize;
       const reusableBytes = pageStats.freePages * pageStats.pageSize;
+      const durationMillis = Math.max(0, (yield* Clock.currentTimeMillis) - startedAtMillis);
+      const madeProgress =
+        anythingChanged ||
+        prunedCursorThreadsAdvanced > 0 ||
+        compactedCursorThreadsAdvanced > 0 ||
+        historicalThreadsChecked > 0 ||
+        advancedResumeCursor;
+      const stageDurationMillis: StorageMaintenanceStageDurations = { ...stageDurations };
       const report: StorageMaintenanceReport = {
         deletedReceipts,
         deletedThreadEvents,
@@ -1918,7 +2913,12 @@ const makeStorageMaintenance = Effect.gen(function* () {
         databaseBytes,
         reusableBytes,
         historicalThreadsChecked,
-        durationMillis: (yield* Clock.currentTimeMillis) - startedAtMillis,
+        prunedCursorThreadsAdvanced,
+        compactedCursorThreadsAdvanced,
+        budgetExhausted,
+        madeProgress,
+        stageDurationMillis,
+        durationMillis,
       };
 
       if (
@@ -1938,10 +2938,19 @@ const makeStorageMaintenance = Effect.gen(function* () {
         );
       }
 
-      if (anythingChanged) {
-        yield* Effect.logInfo("storage maintenance pruned rows").pipe(
-          Effect.annotateLogs({ ...report }),
-        );
+      if (
+        anythingChanged ||
+        budgetExhausted ||
+        durationMillis >= SLOW_MAINTENANCE_LOG_THRESHOLD_MILLIS
+      ) {
+        const message = anythingChanged
+          ? budgetExhausted
+            ? "storage maintenance pruned rows (budget reached; will continue)"
+            : "storage maintenance pruned rows"
+          : budgetExhausted
+            ? "storage maintenance paused at slice budget (will continue)"
+            : "storage maintenance slow scan found nothing to prune";
+        yield* Effect.logInfo(message).pipe(Effect.annotateLogs({ ...report }));
       } else {
         yield* Effect.logDebug("storage maintenance found nothing to prune").pipe(
           Effect.annotateLogs({ ...report }),
@@ -1968,8 +2977,9 @@ const logMaintenanceFailure = (error: PersistenceSqlError) =>
 
 /**
  * Periodic driver: one pass shortly after boot (delayed so it never
- * competes with startup), then every `RUN_INTERVAL`. Failures are logged
- * and the schedule keeps going. Disable with
+ * competes with startup), then every `RUN_INTERVAL` (or `CONTINUATION_DELAY`
+ * when a live pass stopped at its slice budget while making progress).
+ * Failures are logged and the schedule keeps going. Disable with
  * `THREADLINES_STORAGE_MAINTENANCE=0`.
  */
 export const StorageMaintenanceDaemonLive = Layer.effectDiscard(
@@ -1979,17 +2989,18 @@ export const StorageMaintenanceDaemonLive = Layer.effectDiscard(
       return;
     }
     const storageMaintenance = yield* StorageMaintenance;
-    const scheduledRun = storageMaintenance.runOnce.pipe(
-      Effect.asVoid,
-      Effect.catchTag("PersistenceSqlError", logMaintenanceFailure),
+    const scheduledPass = storageMaintenance.runOnce.pipe(
+      Effect.map((report) =>
+        report.budgetExhausted && report.madeProgress ? CONTINUATION_DELAY : RUN_INTERVAL,
+      ),
+      Effect.catchTag("PersistenceSqlError", (error) =>
+        logMaintenanceFailure(error).pipe(Effect.as(RUN_INTERVAL)),
+      ),
+      Effect.flatMap((nextDelay) => Effect.sleep(nextDelay)),
     );
 
     yield* Effect.forkScoped(
-      Effect.sleep(INITIAL_DELAY).pipe(
-        Effect.andThen(
-          Effect.forever(scheduledRun.pipe(Effect.andThen(Effect.sleep(RUN_INTERVAL)))),
-        ),
-      ),
+      Effect.sleep(INITIAL_DELAY).pipe(Effect.andThen(Effect.forever(scheduledPass))),
     );
   }),
 ).pipe(Layer.provide(StorageMaintenanceLive));

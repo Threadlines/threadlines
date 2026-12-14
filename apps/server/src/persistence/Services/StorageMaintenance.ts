@@ -27,6 +27,16 @@ import type * as Effect from "effect/Effect";
 
 import type { ProjectionRepositoryError } from "../Errors.ts";
 
+export interface StorageMaintenanceStageDurations {
+  readonly expiredReceipts: number;
+  readonly deletedThreads: number;
+  readonly activityEventsBeyondCap: number;
+  readonly supersededActivities: number;
+  readonly payloadCompaction: number;
+  readonly incrementalVacuum: number;
+  readonly walCheckpoint: number;
+}
+
 export interface StorageMaintenanceReport {
   /** Command receipts removed by TTL. */
   readonly deletedReceipts: number;
@@ -58,6 +68,16 @@ export interface StorageMaintenanceReport {
   readonly databaseBytes: number;
   readonly reusableBytes: number;
   readonly historicalThreadsChecked: number;
+  /** Threads whose superseded-activity pruning cursor advanced during this pass. */
+  readonly prunedCursorThreadsAdvanced: number;
+  /** Threads whose oversized-payload compaction cursor advanced during this pass. */
+  readonly compactedCursorThreadsAdvanced: number;
+  /** True when this pass stopped early because its elapsed-time slice budget ran out. */
+  readonly budgetExhausted: boolean;
+  /** True when the pass deleted/compacted/reclaimed data or advanced durable/resume cursors. */
+  readonly madeProgress: boolean;
+  /** Elapsed milliseconds spent in each maintenance stage. */
+  readonly stageDurationMillis: StorageMaintenanceStageDurations;
   readonly durationMillis: number;
 }
 
@@ -68,6 +88,11 @@ export interface StorageMaintenanceRunOptions {
   readonly compactionThreadLimit?: number;
   /** Skip `PRAGMA incremental_vacuum` (used by offline `compact-db` before full `VACUUM`). */
   readonly skipIncrementalVacuum?: boolean;
+  /**
+   * Elapsed-time slice budget for the pass in milliseconds. Defaults to a short
+   * live budget; pass `Number.POSITIVE_INFINITY` for unbounded offline runs.
+   */
+  readonly maxDurationMillis?: number;
 }
 
 export interface StorageMaintenanceShape {
