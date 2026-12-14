@@ -100,6 +100,7 @@ export interface PlaceSignals {
   /** This computer's server has devices (capability `devices`). */
   readonly devices: boolean;
   readonly windowsAppInspection?: boolean;
+  readonly windowsAppInteraction?: boolean;
   readonly computerControl: ReturnType<typeof controlPlatform>;
   readonly suggestionProviders: ReadonlySet<string>;
 }
@@ -169,6 +170,10 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   // Both desktops offer Chrome. Only Macs offer native app control.
   "settings.computer": (s) => s.computerControl !== null,
   "computer.windows": (s) => s.computerControl === "windows" && s.windowsAppInspection === true,
+  "computer.enableWindowsInteraction": (s) =>
+    s.computerControl === "windows" &&
+    s.windowsAppInspection === true &&
+    s.windowsAppInteraction === true,
   "computer.enableWindows": (s) =>
     s.computerControl === "windows" && s.windowsAppInspection === true,
   "computer.mac": (s) => s.computerControl === "darwin",
@@ -281,6 +286,18 @@ function useEnabledSuggestionProviders() {
   }, [providerInstances, providers]);
 }
 
+// Keep search, the panel and its writes on the same PC when a Windows thread is active.
+export function useComputerSettingsDescriptor() {
+  const primary = usePrimaryEnvironmentDescriptor();
+  const active = useStore((state) => state.activeEnvironmentId);
+  const linked = useSavedEnvironmentRuntimeStore((state) => {
+    if (!active || active === primary?.environmentId) return null;
+    const runtime = state.byId[active];
+    return runtime?.descriptor ?? runtime?.serverConfig?.environment ?? null;
+  });
+  return linked?.platform.os === "windows" ? linked : primary;
+}
+
 function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals {
   const background = useDesktopBackgroundOptions();
   const dictation = useDictationStatus(usePrimaryEnvironmentId());
@@ -320,8 +337,10 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
   const sourceControlAgentGitRules = capabilities?.sourceControlAgentGitRules === true;
   const vcsJujutsu = capabilities?.vcsJujutsu === true;
   const devices = capabilities?.devices === true;
-  const computerControl = controlPlatform(effectiveDescriptor);
-  const windowsAppInspection = capabilities?.windowsAppInspection === true;
+  const computer = useComputerSettingsDescriptor();
+  const computerControl = controlPlatform(computer);
+  const windowsAppInteraction = computer?.capabilities.windowsAppInteraction === true;
+  const windowsAppInspection = computer?.capabilities.windowsAppInspection === true;
   const alertsSupport = pushAlertsSupport();
   const alertsShown = alertsSupport !== "unsupported" && alertComputers > 0;
   const canSetBackground = background !== null && canSetDesktopBackgroundOptions();
@@ -352,6 +371,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       devices,
       computerControl,
       windowsAppInspection,
+      windowsAppInteraction,
       suggestionProviders,
     }),
     [
@@ -367,6 +387,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       suggestionProviders,
       computerControl,
       windowsAppInspection,
+      windowsAppInteraction,
       customWorktreesDirectory,
       desktopReach,
       devices,

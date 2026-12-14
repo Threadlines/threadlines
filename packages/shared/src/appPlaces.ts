@@ -611,8 +611,7 @@ const PAGES = [
     id: "settings.computer",
     kind: "page",
     title: "Computer & Chrome",
-    about:
-      "Let agents use a Chrome tab you choose on Windows or macOS. On a Mac, you can also approve individual apps.",
+    about: "Choose which apps and Chrome tabs agents can use on Windows or macOS.",
     route: { to: "/settings/computer" },
     keywords: ["computer use", "chrome", "remote debugging", "automation"],
   },
@@ -1234,7 +1233,7 @@ const SECTIONS = [
     kind: "section",
     parent: "settings.computer",
     title: "Windows apps",
-    about: "Read-only access to windows you choose.",
+    about: "Choose what agents can do in each window.",
     keywords: ["inspect", "screenshot"],
   },
   {
@@ -2840,10 +2839,19 @@ const ROWS = [
     kind: "row",
     parent: "computer.windows",
     title: "Inspect Windows apps",
-    about:
-      "Agents can ask to read controls in one window. Screenshots need separate approval. Agents can't click or type.",
+    about: "Agents can ask to read controls in one window. Screenshots need separate approval.",
     keywords: ["Windows", "inspection", "computer_snapshot", "screenshot"],
     value: onOff((s) => s.enableWindowsAppInspection),
+    widensAgents: true,
+  },
+  {
+    id: "computer.enableWindowsInteraction",
+    kind: "row",
+    parent: "computer.windows",
+    title: "Interact with Windows apps",
+    about: "Agents can ask to click, type and scroll in one window without taking focus.",
+    keywords: ["Windows", "interaction", "computer_click", "computer_type", "computer_scroll"],
+    value: onOff((s) => s.enableWindowsAppInteraction),
     widensAgents: true,
   },
   {

@@ -1776,7 +1776,7 @@ export const layer = Layer.effect(
           }
         : {}),
       overlayHooks: {
-        ...(showStop ? { setBrowserStopVisible: showStop } : {}),
+        ...(showStop ? { setWindowsStop: showStop } : {}),
         registerGlobalShortcut(accelerator, onTrigger) {
           void Effect.runPromise(globalShortcut.register(accelerator, onTrigger));
         },

@@ -11706,6 +11706,27 @@ describe("Settings pages in the Settings layout", () => {
     );
   });
 
+  it("links to computer settings on a phone paired with a Windows PC", async () => {
+    const config = codeConfig();
+    setUp({
+      ...config,
+      environment: {
+        ...config.environment,
+        platform: { os: "windows", arch: "x64" },
+        capabilities: {
+          ...config.environment.capabilities,
+          computerControl: true,
+          windowsAppInspection: true,
+          windowsAppInteraction: true,
+        },
+      },
+    });
+    await renderSettingsApp("/settings", { hostedStatic: true });
+    await expect
+      .element(page.getByRole("link", { name: /^Computer & Chrome/ }))
+      .toHaveAttribute("href", "/settings/computer");
+  });
+
   it("lists the phone's tabs on its index in labeled clusters, each with what it holds", async () => {
     setUp(codeConfig());
     await renderSettingsApp("/settings", { hostedStatic: true });

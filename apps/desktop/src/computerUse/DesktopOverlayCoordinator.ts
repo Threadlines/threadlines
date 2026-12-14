@@ -3,6 +3,7 @@
  * teardown coordinator shared across BOTH native Mac computer-use grants and
  * real Chrome tab grants.
  */
+import type { WindowsStopMode } from "./WindowsBrowserStop.ts";
 import type { ComputerGrantRecord, ComputerGrantRegistry } from "./computerUsePolicy.ts";
 import type { HelperPillEvent, MacosComputerUseHelper } from "./MacosComputerUseHelper.ts";
 
@@ -30,7 +31,7 @@ export interface OverlayUpdatePayload {
 }
 
 export interface OverlayHostHooks {
-  readonly setBrowserStopVisible?: (visible: boolean) => void;
+  readonly setWindowsStop?: (mode: WindowsStopMode | null, allowOpen: boolean) => void;
   readonly registerGlobalShortcut?: (accelerator: string, onTrigger: () => void) => void;
   readonly unregisterGlobalShortcut?: (accelerator: string) => void;
   readonly subscribePowerSuspend?: (onSuspend: () => void) => () => void;
@@ -49,7 +50,7 @@ export class DesktopOverlayCoordinator {
   private transportActive = false;
   private disposed = false;
   private unsubscribePower: (() => void) | null = null;
-  private readonly visibleTabs = new Map<string, string>();
+  private readonly visibleWindowsGrants = new Map<string, string>();
   private displayedThreadId: string | null = null;
   private displayedGrantId: string | null = null;
 
@@ -105,15 +106,24 @@ export class DesktopOverlayCoordinator {
     }
   }
 
+  private syncWindowsStop(allowOpen = false): void {
+    if (!this.hooks.setWindowsStop) return;
+    for (const id of this.visibleWindowsGrants.keys()) {
+      if (this.registry.getGrant(id)?.inspection?.operation === "interact") {
+        this.hooks.setWindowsStop("interaction", allowOpen);
+        return;
+      }
+    }
+    this.hooks.setWindowsStop(this.visibleWindowsGrants.size ? "control" : null, allowOpen);
+  }
+
   /**
    * Hides the floating overlay immediately when the currently displayed grant is
    * revoked (for example after an `allow_once` action finishes while another
    * thread still keeps an idle `allow_thread` grant).
    */
   onGrantRevoked(grantId: string): void {
-    if (this.visibleTabs.delete(grantId) && this.visibleTabs.size === 0) {
-      this.hooks.setBrowserStopVisible?.(false);
-    }
+    if (this.visibleWindowsGrants.delete(grantId)) this.syncWindowsStop();
     if (this.displayedGrantId !== grantId) {
       return;
     }
@@ -135,11 +145,11 @@ export class DesktopOverlayCoordinator {
    * keeping `allow_thread` permissions intact for follow-up turns.
    */
   async hideOverlayForIdleThread(threadId: string): Promise<void> {
-    for (const [id, thread] of this.visibleTabs) {
+    for (const [id, thread] of this.visibleWindowsGrants) {
       if (thread === threadId && !this.registry.getGrant(id)?.inspection)
-        this.visibleTabs.delete(id);
+        this.visibleWindowsGrants.delete(id);
     }
-    if (this.visibleTabs.size === 0) this.hooks.setBrowserStopVisible?.(false);
+    this.syncWindowsStop();
     if (this.displayedThreadId !== threadId) {
       return;
     }
@@ -171,13 +181,13 @@ export class DesktopOverlayCoordinator {
     targetWindowId?: number,
   ): Promise<void> {
     if (
-      this.hooks.setBrowserStopVisible &&
+      this.hooks.setWindowsStop &&
       (grant.kind === "chrome_tab" || grant.inspection !== undefined) &&
       grant.status !== "revoked" &&
       !this.disposed
     ) {
-      this.visibleTabs.set(grant.grantId, grant.caller.threadId);
-      this.hooks.setBrowserStopVisible(true);
+      this.visibleWindowsGrants.set(grant.grantId, grant.caller.threadId);
+      this.syncWindowsStop(true);
     }
     await this.refreshGrantOnPill(grant, actionLabel, modeOverride, targetWindowId);
   }

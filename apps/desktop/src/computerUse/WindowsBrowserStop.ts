@@ -2,11 +2,13 @@ import { BrowserWindow, screen } from "electron";
 import { isAppWindow } from "../electron/ElectronWindow.ts";
 
 const STOP_URL = "https://stop.invalid/";
-const WIDTH = 282;
+export type WindowsStopMode = "control" | "interaction";
+const WIDTH = 300;
 const HEIGHT = 48;
 
 // A fixed document with no scripts, preload, or app session. Only the label is draggable.
-const DOCUMENT = `<!doctype html>
+function stopPage(label: string) {
+  const html = `<!doctype html>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
 <title>Threadlines computer control</title>
@@ -23,11 +25,21 @@ const DOCUMENT = `<!doctype html>
   a:hover, a:focus-visible { background:Highlight; color:HighlightText }
 </style>
 <span><svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5">
-  <rect x="1.5" y="2.5" width="15" height="13" rx="2"/><path d="M2 6.5h14"/></svg>Computer control</span>
+  <rect x="1.5" y="2.5" width="15" height="13" rx="2"/><path d="M2 6.5h14"/></svg>${label}</span>
 <a href="${STOP_URL}" draggable="false" aria-label="Stop all computer control">Stop all</a>`;
+
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+}
+
+const pages = {
+  control: stopPage("Computer control"),
+  interaction: stopPage("App interaction active"),
+} satisfies Record<WindowsStopMode, string>;
 
 export function createWindowsBrowserStop(stopAll: () => void) {
   let current: BrowserWindow | null = null;
+  let mode: WindowsStopMode | null = null;
+  let revision = 0;
 
   function destroy() {
     const window = current;
@@ -35,7 +47,7 @@ export function createWindowsBrowserStop(stopAll: () => void) {
     if (window && !window.isDestroyed()) window.destroy();
   }
 
-  function show() {
+  function createWindow() {
     const owner = BrowserWindow.getAllWindows().find(isAppWindow);
     const { workArea } = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
     const window = new BrowserWindow({
@@ -85,23 +97,26 @@ export function createWindowsBrowserStop(stopAll: () => void) {
     window.once("ready-to-show", () => {
       if (current === window && !window.isDestroyed()) window.showInactive();
     });
-    void window
-      .loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(DOCUMENT)}`)
-      .catch(() => {
-        if (current === window) destroy();
-      });
+    return window;
   }
 
-  return (visible: boolean) => {
-    if (!visible) {
+  return (next: WindowsStopMode | null, allowOpen = true) => {
+    if (!next) {
       destroy();
-    } else if (!current) {
-      try {
-        show();
-      } catch {
-        // The tray and panic shortcut must keep working if window creation fails.
-        destroy();
-      }
+      return;
+    }
+    if (current ? mode === next : !allowOpen) return;
+    try {
+      const window = current ?? createWindow();
+      mode = next;
+      // A later navigation can cancel this one while the bar stays open.
+      const load = ++revision;
+      void window.loadURL(pages[next]).catch(() => {
+        if (current === window && revision === load) destroy();
+      });
+    } catch {
+      // The tray and panic shortcut still work if window creation fails.
+      destroy();
     }
   };
 }

@@ -35,6 +35,12 @@ describe("Computer & Chrome settings", () => {
     expect(placeShown({ ...windows, windowsAppInspection: true }, "computer.enableWindows")).toBe(
       true,
     );
+    const interaction = "computer.enableWindowsInteraction";
+    expect(placeShown({ ...windows, windowsAppInspection: true }, interaction)).toBe(false);
+    expect(placeShown({ ...windows, windowsAppInteraction: true }, interaction)).toBe(false);
+    const both = { ...windows, windowsAppInspection: true, windowsAppInteraction: true };
+    expect(placeShown(both, interaction)).toBe(true);
+    expect(placeShown({ ...both, computerControl: null }, interaction)).toBe(false);
     expect(placeShown(windows, "computer.enableMac")).toBe(false);
     expect(placeShown(windows, "computer.blocked")).toBe(false);
     expect(placeShown(windows, "computer.alwaysAllowed")).toBe(false);

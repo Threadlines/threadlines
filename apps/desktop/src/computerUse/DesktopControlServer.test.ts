@@ -47,7 +47,11 @@ async function postJson(
 
 describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
   it("pins Windows writes to a live title and aborts only the writing thread", async () => {
-    const runtime = new DesktopControlRuntime({ helperOptions: { platform: "win32" } });
+    const stopMode = vi.fn();
+    const runtime = new DesktopControlRuntime({
+      helperOptions: { platform: "win32" },
+      overlayHooks: { setWindowsStop: stopMode },
+    });
     const app = { pid: 55, bundleId: "win:exe:sample", windowId: 7 };
     const call = vi
       .spyOn(WindowsComputerUseHelper.prototype, "call")
@@ -99,6 +103,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       await sync(true);
       const params = { ...app, ref: "e1", snapshotId: "s1" };
       const snapshot = await register(await prepare("snapshot"));
+      expect(stopMode).toHaveBeenLastCalledWith("control", true);
       const action = { caller, action: "click", params, grantId: snapshot };
       expect(await post("computer/action", action)).toMatchObject({ ok: false });
       const offer = await prepare("interact");
@@ -111,6 +116,11 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
         ok: false,
       });
       const grantId = await register(await prepare("interact"));
+      expect(stopMode).toHaveBeenLastCalledWith("interaction", true);
+      const other = { ...caller, threadId: "reader" };
+      await register(await prepare("screenshot", other));
+      await runtime.overlay.hideOverlayForIdleThread(caller.threadId);
+      expect(stopMode).toHaveBeenLastCalledWith("interaction", false);
       const body = { ...action, grantId };
       for (const patch of [
         { params: { ...params, windowId: 8 } },
@@ -124,6 +134,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
         expect(await post("computer/" + op, body)).toMatchObject({ ok: false });
       const pending = await prepare("interact");
       await sync(false);
+      expect(stopMode).toHaveBeenLastCalledWith("control", false);
       expect(await post("grants/register", pending)).toMatchObject({ ok: false });
       expect(await post("computer/snapshot", action)).toMatchObject({ ok: true });
       await sync(true);
@@ -253,7 +264,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
     const visible = vi.fn();
     const runtime = new DesktopControlRuntime({
       initialFlags: { enableComputerUse: false, enableChromeControl: true },
-      overlayHooks: { setBrowserStopVisible: visible },
+      overlayHooks: { setWindowsStop: visible },
       helperOptions: { platform: "win32" },
     });
     const tab = (threadId: string) => {
@@ -276,21 +287,21 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       await runtime.overlay.showGrantOnPill(second);
       runtime.registry.setPaused(second.grantId, true);
       await runtime.overlay.hideOverlayForIdleThread("one");
-      expect(visible).toHaveBeenLastCalledWith(true);
+      expect(visible).toHaveBeenLastCalledWith("control", false);
       runtime.registry.revokeGrant(second.grantId, "USER_STOP");
-      expect(visible).toHaveBeenLastCalledWith(false);
+      expect(visible).toHaveBeenLastCalledWith(null, false);
       expect(runtime.registry.listActiveGrants()).toEqual([first]);
       runtime.registry.setPaused(first.grantId, true);
       await runtime.overlay.refreshGrantOnPill(first, "Paused for sign-in");
       runtime.registry.setPaused(first.grantId, false);
-      expect(visible).toHaveBeenLastCalledWith(false);
+      expect(visible).toHaveBeenLastCalledWith(null, false);
       await runtime.overlay.showGrantOnPill(first);
-      expect(visible).toHaveBeenLastCalledWith(true);
+      expect(visible).toHaveBeenLastCalledWith("control", true);
       await runtime.overlay.stopAll("USER_STOPPED_PILL");
-      expect(visible).toHaveBeenLastCalledWith(false);
+      expect(visible).toHaveBeenLastCalledWith(null, false);
       expect(runtime.registry.listActiveGrants()).toEqual([]);
       await runtime.overlay.showGrantOnPill(first);
-      expect(visible).toHaveBeenLastCalledWith(false);
+      expect(visible).toHaveBeenLastCalledWith(null, false);
     } finally {
       await runtime.close();
     }

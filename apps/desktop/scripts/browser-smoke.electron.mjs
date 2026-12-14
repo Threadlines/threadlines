@@ -119,17 +119,24 @@ async function checkStopWindow(main) {
   let stops = 0;
   const show = createWindowsBrowserStop(() => {
     stops++;
-    show(false);
+    show(null);
   });
   for (const action of ["left", "middle", "close", "idle", "exit"]) {
     console.log("Checking Stop window action", action);
-    show(true);
+    show("control");
     const stop = BrowserWindow.getAllWindows().find((window) => window !== main);
     assert.ok(stop);
     // Keep the smoke test off the user's screen.
     stop.showInactive = () => {};
     assert.notEqual(stop.webContents.session, main.webContents.session);
     await once(stop.webContents, "did-finish-load");
+    const label = () =>
+      stop.webContents.executeJavaScript("document.querySelector('span').innerText.trim()");
+    assert.equal(await label(), "Computer control");
+    const changed = once(stop.webContents, "did-finish-load");
+    show("interaction");
+    await changed;
+    assert.equal(await label(), "App interaction active");
     const closed = once(stop, "closed");
     if (action === "left" || action === "middle") {
       const { x, y } = await stop.webContents.executeJavaScript(
@@ -145,7 +152,7 @@ async function checkStopWindow(main) {
         });
       }
     } else if (action === "close") stop.close();
-    else if (action === "idle") show(false);
+    else if (action === "idle") show(null);
     else main.destroy();
     await closed;
   }

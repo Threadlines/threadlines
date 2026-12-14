@@ -57,6 +57,7 @@ describe("SETTINGS_NAV_ITEMS", () => {
       "/settings/abilities",
       "/settings/plugins",
       "/settings/instructions",
+      "/settings/computer",
       "/settings/source-control",
       "/settings/commits",
       "/settings/worktrees",
