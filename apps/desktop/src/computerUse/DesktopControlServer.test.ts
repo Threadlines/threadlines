@@ -212,6 +212,10 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
     const activeBlockers = new Set<number>();
     let failNextStops = 1;
     const resolveDelayedRef: { fn: (() => void) | null } = { fn: null };
+    let markDelayedStartEntered!: () => void;
+    const delayedStartEntered = new Promise<void>((resolve) => {
+      markDelayedStartEntered = resolve;
+    });
     const preventAppSuspension = vi.fn(async () => {
       const id = nextBlockerId++;
       if (id === 201) {
@@ -220,6 +224,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
             activeBlockers.add(id);
             resolve();
           };
+          markDelayedStartEntered();
         });
         return id;
       }
@@ -265,9 +270,10 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       expect(activeBlockers.has(200)).toBe(true);
 
       // Scheduled retry calls stop(200) again and clears the blocker.
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      expect(activeBlockers.size).toBe(0);
-      expect(stop).toHaveBeenCalledTimes(2);
+      await vi.waitFor(() => {
+        expect(activeBlockers.size).toBe(0);
+        expect(stop).toHaveBeenCalledTimes(2);
+      });
       expect(stop).toHaveBeenNthCalledWith(2, 200);
 
       // Aborted/exited engage whose immediate stop fails must also retain and retry the blocker ID.
@@ -276,7 +282,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
         active: true,
         desktopLaunchId: "launch-retry",
       });
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await delayedStartEntered;
       const exitPromise = runtime.onBackendExited();
       resolveDelayedRef.fn?.();
       const engageRes = await pendingEngage;
