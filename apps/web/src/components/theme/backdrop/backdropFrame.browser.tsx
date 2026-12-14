@@ -386,7 +386,7 @@ describe("backdrop frame", { timeout: 60_000 }, () => {
       "grid",
       `let first = true;
       threadlines.backdrop({ mode: "grid", cell: { width: 10, height: 14 }, glyphs: " #",
-        setup(info) { first = info.t < 0.25; },
+        setup(info) { first = info.frame === 1; },
         draw(grid) {
           for (let i = 0; i < grid.glyph.length; i++) {
             grid.glyph[i] = -1;

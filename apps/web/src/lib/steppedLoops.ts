@@ -34,7 +34,7 @@
 export const LOOP_FPS_PROPERTY = "--loop-fps";
 
 /** The most poses a second while nobody can be looking at the page. */
-export const UNATTENDED_LOOP_FPS = 10;
+export const UNATTENDED_LOOP_FPS = 4;
 
 /** Whether the user can be looking at the page, and when that may have changed (pageAttention.ts). */
 export interface LoopAttention {
@@ -44,17 +44,23 @@ export interface LoopAttention {
 }
 
 /**
- * Cuts a loop's progress into `fps` poses a second and moves its start (by
- * half a pose at most) so its poses change on the grid all stepped loops share.
+ * Cuts a loop's progress into `fps` poses a second, snaps its active duration
+ * to an integer multiple of the pose interval when needed so loops with
+ * different periods never drift apart, and moves its start (by half a pose at
+ * most) onto the grid all stepped loops share.
  */
-function stepLoop(animation: Animation, fps: number): void {
+function stepLoop(animation: Animation, fps: number, baseDuration: number): void {
   const effect = animation.effect;
   if (!effect || animation.timeline !== document.timeline) return;
   const timing = effect.getComputedTiming();
-  const duration = Number(timing.duration);
-  if (!Number.isFinite(duration) || duration <= 0) return;
+  if (!Number.isFinite(baseDuration) || baseDuration <= 0) return;
   const pose = 1000 / fps;
-  effect.updateTiming({ easing: `steps(${Math.max(1, Math.round(duration / pose))})` });
+  const steps = Math.max(1, Math.round(baseDuration / pose));
+  const snappedDuration = steps * pose;
+  effect.updateTiming({
+    duration: Math.abs(snappedDuration - baseDuration) < 0.01 ? baseDuration : snappedDuration,
+    easing: `steps(${steps})`,
+  });
   const startTime = animation.startTime;
   if (typeof startTime !== "number") return;
   // The loop's first pose begins once its delay has passed: that moment goes on the grid.
@@ -77,8 +83,8 @@ export function installSteppedLoops(attention: LoopAttention): () => void {
   ) {
     return () => {};
   }
-  /** Each stepped loop with the rate its CSS asked for. */
-  const asked = new WeakMap<Animation, number>();
+  /** Each stepped loop with the rate and base duration its CSS asked for. */
+  const asked = new WeakMap<Animation, { readonly fps: number; readonly duration: number }>();
   let attended = attention.isAttended();
   const shown = (fps: number) => (attended ? fps : Math.min(fps, UNATTENDED_LOOP_FPS));
 
@@ -103,8 +109,10 @@ export function installSteppedLoops(attention: LoopAttention): () => void {
       getComputedStyle(effect.target).getPropertyValue(LOOP_FPS_PROPERTY),
     );
     if (!(fps > 0)) return;
-    asked.set(animation, fps);
-    stepLoop(animation, shown(fps));
+    const duration = Number(effect.getComputedTiming().duration);
+    if (!Number.isFinite(duration) || duration <= 0) return;
+    asked.set(animation, { fps, duration });
+    stepLoop(animation, shown(fps), duration);
   };
   const onLoopEvent = (event: AnimationEvent) => {
     if (!(event.target instanceof Element)) return;
@@ -115,8 +123,8 @@ export function installSteppedLoops(attention: LoopAttention): () => void {
     if (next === attended) return;
     attended = next;
     for (const animation of document.getAnimations()) {
-      const fps = asked.get(animation);
-      if (fps !== undefined) stepLoop(animation, shown(fps));
+      const entry = asked.get(animation);
+      if (entry !== undefined) stepLoop(animation, shown(entry.fps), entry.duration);
     }
   };
 

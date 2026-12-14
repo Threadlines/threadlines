@@ -257,6 +257,7 @@ import {
   isWaitingOnUserState,
   workingDotsStateForLabel,
 } from "./WorkingAnchorDots";
+import { WorkingShimmer } from "./WorkingShimmer";
 import { formatWorkspaceRelativePath } from "../../filePathDisplay";
 import { formatProviderDriverKindLabel } from "../../providerModels";
 import { useLocalImagePreview } from "~/hooks/useLocalImagePreview";
@@ -4808,13 +4809,12 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
               {/* -top-px: the 12px box centers half a pixel low against the
                   type's caps, and dots read best a hair above middle. */}
               <WorkingAnchorDots state={dotsState} className="relative -top-px -mr-0.5 shrink-0" />
-              <span
-                className="working-shimmer min-w-0 truncate"
+              <WorkingShimmer
+                text={row.createdAt ? row.label : `${row.label}...`}
+                className="min-w-0 truncate"
                 data-tone={waitingOnUser ? "warning" : undefined}
                 data-turn-working-label="true"
-              >
-                {row.createdAt ? row.label : `${row.label}...`}
-              </span>
+              />
             </span>
             {row.createdAt ? (
               <>

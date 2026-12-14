@@ -912,7 +912,7 @@ describe("MessagesTimeline", () => {
       'class="working-dots relative -top-px -mr-0.5 shrink-0" data-state="working"',
     );
     expect(markup).toContain(
-      '<span class="working-shimmer min-w-0 truncate" data-turn-working-label="true">Typechecking</span>',
+      '<span class="working-shimmer min-w-0 truncate" data-turn-working-label="true">Typechecking<span class="working-shimmer-mask" aria-hidden="true"><span class="working-shimmer-glint" data-shimmer="Typechecking"></span></span></span>',
     );
     expect(markup).not.toContain("text-warning-foreground");
     expect((markup.match(/class="thread-halo /gu) ?? []).length).toBe(0);
@@ -936,7 +936,7 @@ describe("MessagesTimeline", () => {
     expect(markup).toContain('data-state="approval"');
     expect(markup).toContain("text-warning-foreground");
     expect(markup).toContain(
-      '<span class="working-shimmer min-w-0 truncate" data-tone="warning" data-turn-working-label="true">Waiting for approval</span>',
+      '<span class="working-shimmer min-w-0 truncate" data-tone="warning" data-turn-working-label="true">Waiting for approval<span class="working-shimmer-mask" aria-hidden="true"><span class="working-shimmer-glint" data-shimmer="Waiting for approval"></span></span></span>',
     );
   });
 
