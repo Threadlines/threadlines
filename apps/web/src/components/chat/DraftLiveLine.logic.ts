@@ -55,10 +55,13 @@ export function computeLiveLineGeometry(input: {
   const { column, composer } = input;
   const composerTop = composer.top - column.top;
   const clipTop = Math.max(0, input.viewport ? input.viewport.top - column.top : 0);
+  const viewportBottom = input.viewport
+    ? Math.min(composerTop, input.viewport.top + input.viewport.height - column.top)
+    : composerTop;
   if (composerTop - clipTop < MIN_RUN) return null;
   if (input.now) {
     const from = { x: input.now.left - column.left, y: input.now.top - column.top };
-    if (composerTop - from.y < MIN_RUN) return null;
+    if (from.y > viewportBottom || composerTop - from.y < MIN_RUN) return null;
     return {
       kind: "drawn",
       width: column.width,
@@ -70,7 +73,7 @@ export function computeLiveLineGeometry(input: {
   }
   if (input.gutter) {
     const anchorY = input.gutter.top - column.top;
-    if (composerTop - anchorY < MIN_RUN) return null;
+    if (anchorY > viewportBottom || composerTop - anchorY < MIN_RUN) return null;
     return {
       kind: "gutter",
       width: column.width,

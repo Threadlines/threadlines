@@ -2554,10 +2554,12 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     }
     if (emptyState) {
       return (
-        // In the new-thread hero the chat column scrolls as one, so this stops
-        // filling and scrolling on its own and takes the height of its content.
+        // DraftEmptyState (`data-draft-stacked`) owns its inner scroll area so
+        // its project question stays pinned directly above the composer on
+        // short viewports. Keeping outer `overflow-y-auto` lets the pane still
+        // scroll if the viewport shrinks shorter than the pinned footer.
         <div className="h-full overflow-x-hidden overflow-y-auto overscroll-y-contain">
-          <div className="page-gutters flex min-h-full flex-col items-center justify-center py-8 [--side-gutter:--spacing(4)] has-[[data-draft-stacked]]:pt-4 has-[[data-draft-stacked]]:pb-3 has-[[data-draft-stacked]]:[--side-gutter:--spacing(3)] sm:has-[[data-draft-stacked]]:[--side-gutter:--spacing(5)]">
+          <div className="flex min-h-full flex-col items-center justify-center not-has-[[data-draft-stacked]]:page-gutters not-has-[[data-draft-stacked]]:py-8 not-has-[[data-draft-stacked]]:[--side-gutter:--spacing(4)] has-[[data-draft-stacked]]:h-full has-[[data-draft-stacked]]:min-h-0 has-[[data-draft-stacked]]:justify-start">
             {emptyState}
           </div>
         </div>

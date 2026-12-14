@@ -19,6 +19,8 @@ import { computeLiveLineGeometry, type LiveLineGeometry } from "./DraftLiveLine.
 
 /** The element the new-thread screen scrolls in, if any. */
 function scrollViewportOf(screen: HTMLElement, column: HTMLElement): HTMLElement | null {
+  const inner = screen.querySelector<HTMLElement>("[data-draft-scroll]");
+  if (inner) return inner;
   let element = screen.parentElement;
   while (element && element !== column) {
     const overflowY = getComputedStyle(element).overflowY;
@@ -70,6 +72,8 @@ export function DraftLiveLine({ screenRef }: { screenRef: RefObject<HTMLElement 
     const resizes = new ResizeObserver(schedule);
     resizes.observe(column);
     resizes.observe(screen);
+    const scroller = scrollViewportOf(screen, column);
+    if (scroller) resizes.observe(scroller);
     const form = column.querySelector("[data-chat-composer-form]");
     if (form) resizes.observe(form);
     // The map draws in after data arrives and grows or folds later.
