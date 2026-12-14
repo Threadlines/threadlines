@@ -28,7 +28,8 @@ import { Tool } from "effect/ai";
 
 import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "../../mcp/browserTools.ts";
 import { AskUserToRunTool } from "../../mcp/commandTools.ts";
-import { COMPUTER_TOOLS } from "../../mcp/computerTools.ts";
+import { computerToolsEnabled } from "../../computerUse/platform.ts";
+import { computerToolsForPlatform } from "../../mcp/computerTools.ts";
 import { measureDeferredDispatchPairBytes } from "../../mcp/deferredToolDispatch.ts";
 import { DEVICE_TOOLS } from "../../mcp/deviceTools.ts";
 import { BROWSER_MCP_SERVER_NAME } from "../../mcp/McpHttpServer.ts";
@@ -155,7 +156,7 @@ function threadlinesToolBytesTable() {
     pagesNativeLazy: sumNativeLazy(PAGES_MCP_SERVER_NAME, pageTools),
     commands: sumToolkit([AskUserToRunTool]),
     device: sumToolkit(DEVICE_TOOLS),
-    computer: sumToolkit(COMPUTER_TOOLS),
+    computer: sumToolkit(computerToolsForPlatform(process.platform)),
     roomTools,
   };
   return cachedToolBytes;
@@ -195,7 +196,7 @@ export function measureThreadlinesEagerMcpTools(
     bytes += table.device.bytes;
     count += table.device.count;
   }
-  if (settings?.enableComputerUse === true || settings?.enableChromeControl === true) {
+  if (computerToolsEnabled(settings)) {
     bytes += table.computer.bytes;
     count += table.computer.count;
   }

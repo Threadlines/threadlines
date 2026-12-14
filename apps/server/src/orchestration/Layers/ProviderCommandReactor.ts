@@ -94,6 +94,11 @@ import { ComputerLinkRepository, isUsableLink } from "../../links/ComputerLinkRe
 import { OutsideAgentConnectionRepository } from "../../outsideAgents/OutsideAgentConnectionRepository.ts";
 import { OutsideAgentConnections } from "../../outsideAgents/OutsideAgentConnections.ts";
 import { ProjectContext } from "../../projectContext/ProjectContext.ts";
+import { ServerConfig } from "../../config.ts";
+import {
+  computerToolsEnabled,
+  windowsBrowserControlAvailable,
+} from "../../computerUse/platform.ts";
 import { ComputerControlService } from "../../computerUse/ComputerControlService.ts";
 import { CLAUDE_GOALS_UPDATE_DETAIL } from "../../provider/Drivers/ClaudeGoals.ts";
 import {
@@ -730,6 +735,10 @@ const make = Effect.gen(function* () {
   const textGeneration = yield* TextGeneration;
   const serverSettingsService = yield* ServerSettingsService;
   const computerControl = yield* Effect.serviceOption(ComputerControlService);
+  const serverConfig = yield* Effect.serviceOption(ServerConfig);
+  const canAttachComputerTools =
+    process.platform !== "win32" ||
+    windowsBrowserControlAvailable(Option.getOrUndefined(serverConfig));
   const analytics = yield* Effect.serviceOption(AnalyticsService);
   // Absent on a CLI-only server, which has no agents to bring in.
   const providerRegistry = yield* Effect.serviceOption(ProviderRegistry);
@@ -1909,8 +1918,7 @@ const make = Effect.gen(function* () {
       (thread.scheduledRun ?? null) !== null ||
       (thread.outsideOrigin ?? null) !== null;
     const computerToolsWanted =
-      !fencedOff &&
-      (toolSettings?.enableComputerUse === true || toolSettings?.enableChromeControl === true);
+      !fencedOff && canAttachComputerTools && computerToolsEnabled(toolSettings);
     const noteSessionFence = Effect.sync(() => {
       if (fencedOff) sessionsStartedFenced.add(sessionKey);
       else sessionsStartedFenced.delete(sessionKey);
@@ -10865,7 +10873,7 @@ const make = Effect.gen(function* () {
         settings.agentDeviceAccess === true
           ? { deviceTools: true }
           : {}),
-        ...(settings?.enableComputerUse === true || settings?.enableChromeControl === true
+        ...(canAttachComputerTools && computerToolsEnabled(settings)
           ? { computerTools: true }
           : {}),
       });
@@ -11100,8 +11108,7 @@ const make = Effect.gen(function* () {
           settings.agentDeviceAccess === true
             ? { deviceTools: true }
             : {}),
-          ...(!fencedOff &&
-          (settings?.enableComputerUse === true || settings?.enableChromeControl === true)
+          ...(!fencedOff && canAttachComputerTools && computerToolsEnabled(settings)
             ? { computerTools: true }
             : {}),
         })

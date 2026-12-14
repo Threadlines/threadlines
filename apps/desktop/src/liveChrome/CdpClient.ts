@@ -100,6 +100,7 @@ export class CdpClient {
   static connect(
     wsUrl: string,
     options: {
+      readonly browserLabel?: string;
       readonly connectTimeoutMs?: number | undefined;
       readonly signal?: AbortSignal | undefined;
     } = {},
@@ -125,10 +126,11 @@ export class CdpClient {
       );
     }
 
+    const browser = options.browserLabel ?? "Chrome";
     const timeoutMs = options.connectTimeoutMs ?? 60_000;
     return new Promise<CdpClient>((resolve, reject) => {
       if (options.signal?.aborted) {
-        reject(new CdpError("CONNECT_CANCELLED", "Chrome connection was cancelled."));
+        reject(new CdpError("CONNECT_CANCELLED", `${browser} connection was cancelled.`));
         return;
       }
 
@@ -160,7 +162,7 @@ export class CdpClient {
       };
 
       const onAbort = () => {
-        fail(new CdpError("CONNECT_CANCELLED", "Chrome connection was cancelled."));
+        fail(new CdpError("CONNECT_CANCELLED", `${browser} connection was cancelled.`));
       };
       options.signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -168,7 +170,7 @@ export class CdpClient {
         fail(
           new CdpError(
             "CHROME_CONSENT_TIMEOUT",
-            "Timed out waiting for Chrome to accept the remote debugging connection. Click Allow in Chrome and try again.",
+            `Timed out waiting for ${browser} to allow remote debugging. Check the prompt in ${browser} and try again.`,
           ),
         );
       }, timeoutMs);
@@ -207,8 +209,8 @@ export class CdpClient {
           new CdpError(
             code === 403 ? "CHROME_CONSENT_DENIED" : "CDP_UPGRADE_REJECTED",
             code === 403
-              ? "Chrome rejected the remote debugging connection (Allow was declined or toggle is off)."
-              : `Chrome rejected WebSocket upgrade with HTTP ${code}.`,
+              ? `${browser} declined the remote debugging connection. Check whether remote debugging is on.`
+              : `${browser} rejected WebSocket upgrade with HTTP ${code}.`,
           ),
         );
       });
@@ -218,12 +220,14 @@ export class CdpClient {
           fail(
             new CdpError(
               "CHROME_NOT_LISTENING",
-              "Chrome is not listening on the port in DevToolsActivePort. Ensure Chrome is open with chrome://inspect/#remote-debugging turned on.",
+              `${browser} is not listening on its debugging port. Check that ${browser} is open and remote debugging is on.`,
             ),
           );
           return;
         }
-        fail(new CdpError("CDP_CONNECT_FAILED", `Could not connect to Chrome CDP: ${err.message}`));
+        fail(
+          new CdpError("CDP_CONNECT_FAILED", `Could not connect to ${browser} CDP: ${err.message}`),
+        );
       });
 
       req.end();

@@ -91,6 +91,9 @@ final class InputEngine {
   ) throws {
     let eventTypes: [CGEventType] = [
       .mouseMoved,
+      .leftMouseDragged,
+      .rightMouseDragged,
+      .otherMouseDragged,
       .leftMouseDown,
       .leftMouseUp,
       .rightMouseDown,
@@ -128,6 +131,9 @@ final class InputEngine {
   private func withHumanYieldTap<T>(_ body: () throws -> T) throws -> T {
     let mask =
       (1 << CGEventType.mouseMoved.rawValue)
+      | (1 << CGEventType.leftMouseDragged.rawValue)
+      | (1 << CGEventType.rightMouseDragged.rawValue)
+      | (1 << CGEventType.otherMouseDragged.rawValue)
       | (1 << CGEventType.leftMouseDown.rawValue)
       | (1 << CGEventType.leftMouseUp.rawValue)
       | (1 << CGEventType.rightMouseDown.rawValue)
@@ -148,7 +154,9 @@ final class InputEngine {
         return Unmanaged.passUnretained(event)
       }
       switch type {
-      case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+      case .tapDisabledByTimeout, .tapDisabledByUserInput,
+        .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+        .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
         .otherMouseDown, .otherMouseUp, .scrollWheel, .keyDown, .keyUp, .flagsChanged:
         engine.stateLock.withLock { engine.userTookControlFlag = true }
       case .mouseMoved:
@@ -286,11 +294,16 @@ final class InputEngine {
         globalPoint: globalPoint,
         ownerPid: ownerPid
       )
+      try checkCancelled(expectedEpoch: expectedEpoch)
       postMouse(downType, at: globalPoint, button: cgButton, clickState: 1)
       Thread.sleep(forTimeInterval: 0.025)
       postMouse(upType, at: globalPoint, button: cgButton, clickState: 1)
       if doubleClick {
         Thread.sleep(forTimeInterval: 0.04)
+        try checkCancelled(expectedEpoch: expectedEpoch)
+        try SafetyGuard.verifyWindowFrontmostAtPoint(
+          windowId: windowId, pid: pid, globalPoint: globalPoint, ownerPid: ownerPid
+        )
         try checkCancelled(expectedEpoch: expectedEpoch)
         postMouse(downType, at: globalPoint, button: cgButton, clickState: 2)
         Thread.sleep(forTimeInterval: 0.025)
@@ -300,12 +313,73 @@ final class InputEngine {
     }
   }
 
+  private static func elementAttribute(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
+      let value, CFGetTypeID(value) == AXUIElementGetTypeID()
+    else { return nil }
+    return (value as! AXUIElement)
+  }
+
+  private static func focusedElement(pid: pid_t) -> AXUIElement? {
+    elementAttribute(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute)
+  }
+
+  private func verifyKeyboardTarget(pid: pid_t, windowId: CGWindowID, field: AXUIElement?, epoch: UInt64) throws {
+    try SafetyGuard.verifyFocusedWindow(pid: pid, windowId: windowId)
+    if let field {
+      try Self.verifyFieldFocus(expected: field, focused: Self.focusedElement(pid: pid))
+    }
+    try checkCancelled(expectedEpoch: epoch)
+  }
+
+  // A combo box or table cell may focus its child editor. Bind subsequent keys to
+  // that specific editor so a focus change within the container still stops typing.
+  @discardableResult
+  static func verifyFieldFocus(
+    expected: AXUIElement, focused: AXUIElement?, allowChild: Bool = false,
+    parent: (AXUIElement) -> AXUIElement? = { elementAttribute($0, kAXParentAttribute) }
+  ) throws -> AXUIElement {
+    if let focused {
+      if CFEqual(expected, focused) { return focused }
+      if allowChild {
+        var element = focused
+        for _ in 0..<6 {
+          guard let next = parent(element) else { break }
+          if CFEqual(expected, next) { return focused }
+          element = next
+        }
+      }
+    }
+    throw HelperErrorPayload(
+      code: .outcomeUnknown,
+      message: "Could not verify focus on the requested field. Inspect the window before retrying.",
+      retryable: false,
+      inspectBeforeRetry: true
+    )
+  }
+
+  static func withTypingProgress(_ body: (inout Bool) throws -> Void) throws {
+    var started = false
+    do {
+      try body(&started)
+    } catch let error as HelperErrorPayload where started && error.inspectBeforeRetry != true {
+      throw HelperErrorPayload(
+        code: .outcomeUnknown,
+        message: "Input may have partially applied. \(error.message) Inspect the field before retrying.",
+        retryable: false,
+        inspectBeforeRetry: true
+      )
+    }
+  }
+
   func foregroundType(
     expectedEpoch: UInt64,
     pid: pid_t,
     windowId: CGWindowID,
     bundleId: String,
     clickPoint: CGPoint?,
+    expectedField: AXUIElement?,
     text: String,
     clear: Bool,
     submit: Bool,
@@ -317,42 +391,74 @@ final class InputEngine {
     try activateTargetWindow(pid: pid, windowId: windowId, bundleId: bundleId, axEngine: axEngine)
 
     try withHumanYieldTap {
-      if let pt = clickPoint {
-        try SafetyGuard.verifyWindowFrontmostAtPoint(
-          windowId: windowId,
-          pid: pid,
-          globalPoint: pt,
-          ownerPid: ownerPid
+      try Self.withTypingProgress { started in
+        try checkCancelled(expectedEpoch: expectedEpoch)
+        if let pt = clickPoint {
+          try SafetyGuard.verifyWindowFrontmostAtPoint(
+            windowId: windowId,
+            pid: pid,
+            globalPoint: pt,
+            ownerPid: ownerPid
+          )
+          onPointerTargetReady?(windowId, pt)
+          postMouse(.mouseMoved, at: pt, button: .left)
+          Thread.sleep(forTimeInterval: 0.02)
+          try SafetyGuard.verifyWindowFrontmostAtPoint(
+            windowId: windowId, pid: pid, globalPoint: pt, ownerPid: ownerPid
+          )
+          try checkCancelled(expectedEpoch: expectedEpoch)
+          started = true
+          postMouse(.leftMouseDown, at: pt, button: .left)
+          Thread.sleep(forTimeInterval: 0.02)
+          postMouse(.leftMouseUp, at: pt, button: .left)
+          Thread.sleep(forTimeInterval: 0.04)
+        }
+
+        try checkCancelled(expectedEpoch: expectedEpoch)
+        let editor: AXUIElement?
+        if let pt = clickPoint {
+          let focused = Self.focusedElement(pid: pid)
+          // An OCR label or container can leave an unrelated editor focused.
+          // Only accept a different element if it actually covers the click.
+          let coversClick = focused.flatMap { AccessibilityEngine.readFrame(of: $0) }?.contains(pt) == true
+          if let expectedField {
+            editor = try Self.verifyFieldFocus(expected: expectedField, focused: focused, allowChild: coversClick)
+          } else {
+            guard let focused, coversClick else {
+              throw HelperErrorPayload(
+                code: .targetNotFound, message: "Could not locate a focused editor at the OCR result.", retryable: false
+              )
+            }
+            editor = focused
+          }
+        } else {
+          editor = nil
+        }
+        try verifyKeyboardTarget(pid: pid, windowId: windowId, field: editor, epoch: expectedEpoch)
+
+        if clear {
+          started = true
+          try dispatchKeyCode(0, flags: .maskCommand) // Cmd+A
+          Thread.sleep(forTimeInterval: 0.02)
+          try checkCancelled(expectedEpoch: expectedEpoch)
+          try verifyKeyboardTarget(pid: pid, windowId: windowId, field: editor, epoch: expectedEpoch)
+          try dispatchKeyCode(51, flags: []) // Delete
+          Thread.sleep(forTimeInterval: 0.02)
+        }
+
+        if !text.isEmpty { started = true }
+        try dispatchUnicodeText(
+          text, expectedEpoch: expectedEpoch, pid: pid, windowId: windowId, expectedField: editor
         )
-        onPointerTargetReady?(windowId, pt)
-        postMouse(.mouseMoved, at: pt, button: .left)
-        Thread.sleep(forTimeInterval: 0.02)
-        postMouse(.leftMouseDown, at: pt, button: .left)
-        Thread.sleep(forTimeInterval: 0.02)
-        postMouse(.leftMouseUp, at: pt, button: .left)
-        Thread.sleep(forTimeInterval: 0.04)
-      }
 
-      try checkCancelled(expectedEpoch: expectedEpoch)
-      try SafetyGuard.verifyFocusedWindow(pid: pid, windowId: windowId)
-
-      if clear {
-        try dispatchKeyCode(0, flags: .maskCommand) // Cmd+A
-        Thread.sleep(forTimeInterval: 0.02)
+        if submit {
+          try checkCancelled(expectedEpoch: expectedEpoch)
+          try verifyKeyboardTarget(pid: pid, windowId: windowId, field: editor, epoch: expectedEpoch)
+          started = true
+          try dispatchKeyCode(36, flags: []) // Return
+        }
         try checkCancelled(expectedEpoch: expectedEpoch)
-        try SafetyGuard.verifyFocusedWindow(pid: pid, windowId: windowId)
-        try dispatchKeyCode(51, flags: []) // Delete
-        Thread.sleep(forTimeInterval: 0.02)
       }
-
-      try dispatchUnicodeText(text, expectedEpoch: expectedEpoch, pid: pid, windowId: windowId)
-
-      if submit {
-        try checkCancelled(expectedEpoch: expectedEpoch)
-        try SafetyGuard.verifyFocusedWindow(pid: pid, windowId: windowId)
-        try dispatchKeyCode(36, flags: []) // Return
-      }
-      try checkCancelled(expectedEpoch: expectedEpoch)
     }
   }
 
@@ -363,6 +469,7 @@ final class InputEngine {
     bundleId: String,
     key: String,
     modifiers: [String],
+    expectedField: AXUIElement? = nil,
     axEngine: AccessibilityEngine
   ) throws {
     try resetTakeoverFlagForAttempt(expectedEpoch: expectedEpoch)
@@ -379,7 +486,20 @@ final class InputEngine {
 
     try withHumanYieldTap {
       try checkCancelled(expectedEpoch: expectedEpoch)
-      try SafetyGuard.verifyFocusedWindow(pid: pid, windowId: windowId)
+      var editor: AXUIElement?
+      if let expectedField {
+        try SafetyGuard.verifyFocusedWindow(pid: pid, windowId: windowId)
+        if (try? Self.verifyFieldFocus(
+          expected: expectedField, focused: Self.focusedElement(pid: pid), allowChild: true
+        )) == nil {
+          try checkCancelled(expectedEpoch: expectedEpoch)
+          _ = AXUIElementSetAttributeValue(expectedField, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        }
+        editor = try Self.verifyFieldFocus(
+          expected: expectedField, focused: Self.focusedElement(pid: pid), allowChild: true
+        )
+      }
+      try verifyKeyboardTarget(pid: pid, windowId: windowId, field: editor, epoch: expectedEpoch)
       try dispatchKeyCode(keyCode, flags: flags)
       try checkCancelled(expectedEpoch: expectedEpoch)
     }
@@ -416,6 +536,10 @@ final class InputEngine {
       try checkCancelled(expectedEpoch: expectedEpoch)
       postMouse(.mouseMoved, at: from, button: .left)
       Thread.sleep(forTimeInterval: 0.02)
+      try SafetyGuard.verifyWindowFrontmostAtPoint(
+        windowId: windowId, pid: pid, globalPoint: from, ownerPid: ownerPid
+      )
+      try checkCancelled(expectedEpoch: expectedEpoch)
       postMouse(.leftMouseDown, at: from, button: .left)
       let steps = 12
       for i in 1...steps {
@@ -428,6 +552,7 @@ final class InputEngine {
           globalPoint: pt,
           ownerPid: ownerPid
         )
+        try checkCancelled(expectedEpoch: expectedEpoch)
         postMouse(.leftMouseDragged, at: pt, button: .left)
         Thread.sleep(forTimeInterval: 0.015)
       }
@@ -469,6 +594,10 @@ final class InputEngine {
       try checkCancelled(expectedEpoch: expectedEpoch)
       postMouse(.mouseMoved, at: globalPoint, button: .left)
       Thread.sleep(forTimeInterval: 0.02)
+      try SafetyGuard.verifyWindowFrontmostAtPoint(
+        windowId: windowId, pid: pid, globalPoint: globalPoint, ownerPid: ownerPid
+      )
+      try checkCancelled(expectedEpoch: expectedEpoch)
       // macOS CGEvent scroll wheel uses negative values to scroll downward.
       // Clamp finite Doubles before Int conversion so huge values never trap.
       let safeY = (-deltaY).isFinite ? max(-50_000.0, min(50_000.0, -deltaY)) : 0.0
@@ -511,13 +640,14 @@ final class InputEngine {
     _ text: String,
     expectedEpoch: UInt64,
     pid: pid_t,
-    windowId: CGWindowID
+    windowId: CGWindowID,
+    expectedField: AXUIElement?
   ) throws {
     // Dispatch one character per keyDown/keyUp event: apps like macOS Calculator
     // and SwiftUI key handlers only read the first character of a multi-unit CGEvent.
     for char in text {
       try checkCancelled(expectedEpoch: expectedEpoch)
-      try SafetyGuard.verifyFocusedWindow(pid: pid, windowId: windowId)
+      try verifyKeyboardTarget(pid: pid, windowId: windowId, field: expectedField, epoch: expectedEpoch)
       if char == "\n" || char == "\r" {
         try dispatchKeyCode(36, flags: [])
         Thread.sleep(forTimeInterval: 0.02)
@@ -550,6 +680,8 @@ final class InputEngine {
         down.post(tap: .cghidEventTap)
         Thread.sleep(forTimeInterval: 0.008)
         up.post(tap: .cghidEventTap)
+      } else {
+        throw HelperErrorPayload(code: .internalError, message: "Could not create a keyboard event.", retryable: false)
       }
       Thread.sleep(forTimeInterval: 0.015)
     }
