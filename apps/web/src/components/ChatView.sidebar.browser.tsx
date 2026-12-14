@@ -1325,8 +1325,8 @@ describe("ChatView (full app): sidebar", () => {
             .getByTestId("chats-list-row-status"),
         )
         .toMatchTextContent(/^working/);
-      // The list says what is working, so the rail stops saying it.
-      expect(document.querySelector('[data-testid="rail-chats-working"]')).toBeNull();
+      // The working count stays on the rail even while the chats list is open.
+      await expect.element(page.getByTestId("rail-chats-working")).toMatchTextContent("1");
 
       await page.getByTestId("chats-list-row").filter({ hasText: "Draft reply" }).click();
       await waitForURL(
@@ -1731,20 +1731,12 @@ describe("ChatView (full app): sidebar", () => {
         ),
       };
       const chatsButton = page.getByTestId("rail-chats");
-      // The chats list beside the open chat marks the answer, so the rail leaves it be.
+      // An unread answer shows as a blue dot on the rail even while the chats
+      // list is open, with no needs-you count: nothing waits on the user.
       await vi.waitFor(() => {
         expect(
           document.querySelectorAll('[data-testid="chats-list-row"][data-unread]'),
         ).toHaveLength(1);
-      });
-      expect(
-        document.querySelector('[data-testid="rail-chats"] [data-testid="rail-unread-dot"]'),
-      ).toBeNull();
-      // With the list hidden, an unread answer is a blue dot, not a count:
-      // nothing waits on the user.
-      await page.getByTestId("titlebar-sidebar-toggle").click();
-      await vi.waitFor(() => {
-        expect(useUiStateStore.getState().sidebarListOpen).toBe(false);
       });
       await expect.element(chatsButton.getByTestId("rail-unread-dot")).toBeVisible();
       expect(
@@ -1753,6 +1745,12 @@ describe("ChatView (full app): sidebar", () => {
       expect(
         document.querySelector('[data-testid="rail-threads"] [data-testid="rail-unread-dot"]'),
       ).toBeNull();
+      // Hiding the list keeps the dot visible until the chat is opened.
+      await page.getByTestId("titlebar-sidebar-toggle").click();
+      await vi.waitFor(() => {
+        expect(useUiStateStore.getState().sidebarListOpen).toBe(false);
+      });
+      await expect.element(chatsButton.getByTestId("rail-unread-dot")).toBeVisible();
 
       // From a chat, the shortcuts walk the chats, never into the inbox.
       press("next");

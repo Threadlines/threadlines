@@ -52,11 +52,7 @@ import {
   type ThreadAttentionCounts,
 } from "../Sidebar.logic";
 import { ChromeIconButton, ChromeTooltip } from "./ChromeIconButton";
-import {
-  DESTINATION_LISTS,
-  destinationHasList,
-  resolveShownDestinationList,
-} from "./destinationLists";
+import { destinationHasList } from "./destinationLists";
 import { usePendingLinkRequests } from "./linkedComputers";
 import { useListNewThreadStore } from "./listNewThreadStore";
 import { RailUpdateButton } from "./RailUpdateButton";
@@ -95,19 +91,13 @@ export interface NavigationDestination {
   /** Threads waiting on the user: an amber count on the icon. */
   readonly needsYou: number;
   /**
-   * General chats only (on Threads while they are a section of it): a result
-   * nobody has looked at yet (a finished turn, a ready plan). A blue dot
-   * beside the count, unless `ownListShowing`.
+   * A result nobody has looked at yet: finished general chats (on Threads
+   * while they are a section of it) or new local workspace issue activity.
+   * Shown as a blue dot beside the count.
    */
   readonly unread: boolean;
-  /** Threads at work: a blue dot and count under the icon, unless `ownListShowing`. */
+  /** Threads at work: a blue dot and count under the icon. */
   readonly working: number;
-  /**
-   * Its own list is beside the rail (or in a phone's sheet), saying what is
-   * working and unread, so the icon leaves those to it. What waits on the
-   * user stays on the icon.
-   */
-  readonly ownListShowing: boolean;
   readonly shortcutLabel: string | null;
   /** A short mono line in the tooltip ("3 working", "1.2M today"). */
   readonly detail: string | null;
@@ -328,10 +318,10 @@ function joinDetails(...parts: Array<string | null>): string | null {
 
 /**
  * Every destination with what the rail says about it, and what choosing one
- * does. `listOpen` is whether the list beside the rail is showing: the Threads
- * and General Chats icons carry their work unless that list is their own,
- * which says it otherwise. While the chats are a section of Threads, General
- * Chats has no button and Threads carries the chats' work too.
+ * does. `listOpen` is whether the list beside the rail is showing, reported
+ * as `aria-expanded` on the selected destination when it has a list. While
+ * the chats are a section of Threads, General Chats has no button and Threads
+ * carries the chats' work too.
  *
  * `select` takes the click's place in a run of quick clicks (its `detail`: 1
  * for a single click, 2 for a double-click's second, 0 from a key). Choosing
@@ -389,7 +379,6 @@ export function useNavigationDestinations(options: { readonly listOpen: boolean 
         }
       : attention.threads;
     const unreadOn = generalChatsInThreads ? "threads" : "chats";
-    const shownList = options.listOpen ? resolveShownDestinationList(selected, isMobile) : null;
     return NAVIGATION_DESTINATION_ORDER.flatMap((id): NavigationDestination[] => {
       // A destination that would only ever say "unsupported" is not offered.
       if (id === "pull-requests" && !hasPullRequests) return [];
@@ -412,7 +401,6 @@ export function useNavigationDestinations(options: { readonly listOpen: boolean 
           needsYou: id === "pull-requests" ? pullRequestsNeedingYou : (counts?.needsYou ?? 0),
           unread: id === unreadOn ? attention.chatsUnread : id === "issues" ? issuesUnread : false,
           working: counts?.working ?? 0,
-          ownListShowing: shownList !== null && shownList === DESTINATION_LISTS[id],
           shortcutLabel: command
             ? shortcutLabelForCommand(keybindings, command, shortcutOptions)
             : // Settings opens from the desktop app's own menu shortcut.
@@ -601,8 +589,7 @@ function DestinationButton({
   readonly onSelect: (id: NavigationDestinationId, clickCount: number) => void;
 }) {
   const Icon = destination.icon;
-  const working = destination.ownListShowing ? 0 : destination.working;
-  const unread = destination.unread && !destination.ownListShowing;
+  const { working, unread } = destination;
   // The marks and counts are drawn for the eye; the name says them for a reader.
   const label = [
     destination.label,
