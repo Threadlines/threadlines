@@ -85,4 +85,38 @@ describe("computeLiveLineGeometry", () => {
       }),
     ).toBeNull();
   });
+
+  it("hides the live line once an anchor scrolls below the scroll area's bottom above a pinned footer", () => {
+    const pinnedViewport = rect(150, 50, 800, 490);
+    expect(
+      computeLiveLineGeometry({
+        column,
+        composer,
+        viewport: pinnedViewport,
+        now: rect(660, 780),
+        gutter: null,
+      }),
+    ).toBeNull();
+    expect(
+      computeLiveLineGeometry({
+        column,
+        composer,
+        viewport: pinnedViewport,
+        now: null,
+        gutter: rect(660, 70),
+      }),
+    ).toBeNull();
+  });
+
+  it("connects a visible anchor inside the scroll area down to the composer past a pinned footer", () => {
+    const pinnedViewport = rect(150, 50, 800, 490);
+    const geometry = computeLiveLineGeometry({
+      column,
+      composer,
+      viewport: pinnedViewport,
+      now: null,
+      gutter: rect(300, 70),
+    });
+    expect(geometry).toMatchObject({ kind: "gutter", x: 20, top: 200 - GUTTER_LEAD, bottom: 600 });
+  });
 });

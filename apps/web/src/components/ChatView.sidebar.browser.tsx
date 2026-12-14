@@ -3185,4 +3185,140 @@ describe("ChatView (full app): sidebar", () => {
       await mounted.cleanup();
     }
   });
+
+  it("keeps the selected project question visible without scrolling on a short phone viewport", async () => {
+    const baseSnapshot = withActiveProjects(
+      createSnapshotForTargetUser({
+        targetMessageId: "msg-user-short-phone-draft" as MessageId,
+        targetText: "short phone draft",
+      }),
+      ["Alpha", "Beta", "Gamma", "Delta"],
+    );
+    const threadTemplate = baseSnapshot.threads[0]!;
+    const extraProjectThreads = Array.from({ length: 6 }, (_, index) => {
+      const id = `thread-short-phone-${index + 1}` as ThreadId;
+      return {
+        ...threadTemplate,
+        id,
+        title: `Recent task ${index + 1} on the current project`,
+        updatedAt: isoAt(index + 1),
+        messages: threadTemplate.messages.map((message, messageIndex) => ({
+          ...message,
+          id: `msg-short-phone-${index + 1}-${messageIndex}` as MessageId,
+        })),
+        session: threadTemplate.session
+          ? {
+              ...threadTemplate.session,
+              threadId: id,
+            }
+          : null,
+      };
+    });
+    const snapshot = {
+      ...baseSnapshot,
+      threads: [...baseSnapshot.threads, ...extraProjectThreads],
+    };
+
+    const mounted = await mountChatView({
+      viewport: { ...DEFAULT_VIEWPORT, name: "short-phone", width: 390, height: 520 },
+      snapshot,
+    });
+
+    try {
+      // Open Home with enough active projects to overflow the map area.
+      await mounted.router.navigate({ to: "/" });
+      const homeScroller = await waitForElement(
+        () => document.querySelector<HTMLElement>("[data-draft-scroll]"),
+        "Home should render its scrollable map container.",
+      );
+      await vi.waitFor(() => {
+        const question = document.querySelector<HTMLElement>("[data-draft-stacked] h2");
+        const composer = document.querySelector<HTMLElement>("[data-chat-composer-form]");
+        expect(question).not.toBeNull();
+        expect(composer).not.toBeNull();
+        expect(homeScroller.scrollHeight).toBeGreaterThan(homeScroller.clientHeight);
+        expect(homeScroller.scrollTop).toBe(0);
+        const questionRect = question!.getBoundingClientRect();
+        const composerRect = composer!.getBoundingClientRect();
+        const scrollerRect = homeScroller.getBoundingClientRect();
+        expect(questionRect.top).toBeGreaterThanOrEqual(scrollerRect.bottom - 1);
+        expect(questionRect.bottom).toBeLessThanOrEqual(composerRect.top + 1);
+        expect(questionRect.bottom).toBeLessThanOrEqual(window.innerHeight);
+      });
+
+      // Zoom into the project with 7 threads (rows layout with recent threads + more fold).
+      const busyProjectTitle = baseSnapshot.projects[0]!.title;
+      const projectRow = await waitForElement(
+        () =>
+          document.querySelector<HTMLElement>(
+            `[data-testid="workspace-map-project"][aria-label="Open ${busyProjectTitle}"]`,
+          ),
+        "Home should list the busy project.",
+      );
+      projectRow.click();
+      await waitForURL(
+        mounted.router,
+        (path) => UUID_ROUTE_RE.test(path),
+        "Clicking the busy project should open its draft map.",
+      );
+
+      let pinnedTopBeforeScroll = 0;
+      await vi.waitFor(() => {
+        const scroller = document.querySelector<HTMLElement>("[data-draft-scroll]");
+        const question = document.querySelector<HTMLElement>("[data-draft-stacked] h2");
+        const composer = document.querySelector<HTMLElement>("[data-chat-composer-form]");
+        const map = document.querySelector<HTMLElement>('[data-testid="project-thread-map"]');
+        const liveLine = document.querySelector<SVGSVGElement>('[data-draft-live-line="gutter"]');
+        expect(scroller).not.toBeNull();
+        expect(question).not.toBeNull();
+        expect(composer).not.toBeNull();
+        expect(map).not.toBeNull();
+        expect(liveLine).not.toBeNull();
+        expect(scroller!.clientHeight).toBeGreaterThan(0);
+        expect(scroller!.scrollHeight).toBeGreaterThan(scroller!.clientHeight);
+        expect(scroller!.scrollTop).toBe(0);
+        const questionRect = question!.getBoundingClientRect();
+        const composerRect = composer!.getBoundingClientRect();
+        const scrollerRect = scroller!.getBoundingClientRect();
+        expect(getComputedStyle(question!).paddingLeft).toBe("20px");
+        expect(questionRect.top).toBeGreaterThanOrEqual(scrollerRect.bottom - 1);
+        expect(questionRect.bottom).toBeLessThanOrEqual(composerRect.top + 1);
+        expect(questionRect.bottom).toBeLessThanOrEqual(window.innerHeight);
+        pinnedTopBeforeScroll = questionRect.top;
+      });
+
+      // Expanding the thread map and scrolling it keep the project question pinned.
+      const moreButton = document.querySelector<HTMLButtonElement>(
+        '[data-testid="project-thread-map-more"]',
+      );
+      expect(moreButton).not.toBeNull();
+      moreButton!.click();
+      await vi.waitFor(() => {
+        expect(
+          document.querySelectorAll('[data-testid="project-thread-map-thread"]').length,
+        ).toBeGreaterThan(4);
+      });
+
+      const draftScroller = document.querySelector<HTMLElement>("[data-draft-scroll]")!;
+      draftScroller.scrollTop = draftScroller.scrollHeight;
+      await vi.waitFor(() => {
+        expect(draftScroller.scrollTop).toBeGreaterThan(0);
+        const question = document.querySelector<HTMLElement>("[data-draft-stacked] h2")!;
+        expect(Math.abs(question.getBoundingClientRect().top - pinnedTopBeforeScroll)).toBeLessThan(
+          1,
+        );
+      });
+
+      // The pinned project picker opens directly without scrolling back.
+      const pickerButton = page
+        .getByRole("heading", { name: /What's next in/ })
+        .getByRole("button");
+      await expect.element(pickerButton).toBeVisible();
+      await pickerButton.click();
+      await expect.element(page.getByRole("menuitem", { name: "Alpha" })).toBeVisible();
+      await userEvent.keyboard("{Escape}");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
 });

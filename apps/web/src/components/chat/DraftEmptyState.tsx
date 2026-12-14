@@ -17,7 +17,7 @@ import {
   MonitorIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useId, useMemo, useRef } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef } from "react";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 
@@ -58,6 +58,7 @@ import {
 import { OpenSourceSupportLinks } from "../OpenSourceSupportLinks";
 import { riseDelay, ThreadlinesFigure } from "../ThreadlinesFigure";
 import { ProjectThreadMap, THREAD_MAP_GUTTER_X, useOpenThreadKey } from "./ProjectThreadMap";
+import { THREAD_MAP_MIN_DRAWN_WIDTH } from "./ProjectThreadMap.logic";
 import { WorkspaceMap } from "./WorkspaceMap";
 import { DraftLiveLine } from "./DraftLiveLine";
 import {
@@ -89,7 +90,27 @@ interface DraftEmptyStateProps {
 }
 
 /** The narrow layout's text indent, clear of the gutter line (see THREAD_MAP_GUTTER_X). */
-const NARROW_INDENT_CLASS = "@max-[32.5rem]:ps-5";
+const NARROW_INDENT_CLASS = "group-data-[draft-narrow]/draft:ps-5";
+const DRAFT_GUTTERS_CLASS =
+  "page-gutters [--side-gutter:--spacing(3)] sm:[--side-gutter:--spacing(5)]";
+const SCROLL_FADE_PX = 20;
+
+function syncDraftScrollFade(scroller: HTMLElement) {
+  const topFade = Math.min(SCROLL_FADE_PX, Math.max(0, Math.round(scroller.scrollTop)));
+  const remaining = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
+  const bottomFade = Math.min(SCROLL_FADE_PX, Math.max(0, Math.round(remaining)));
+  if (topFade === 0 && bottomFade === 0) {
+    scroller.style.maskImage = "";
+    scroller.style.webkitMaskImage = "";
+    return;
+  }
+  const topStop = topFade > 0 ? `transparent, black ${topFade}px` : "black 0px";
+  const bottomStop =
+    bottomFade > 0 ? `black calc(100% - ${bottomFade}px), transparent` : "black 100%";
+  const mask = `linear-gradient(to bottom, ${topStop}, ${bottomStop})`;
+  scroller.style.maskImage = mask;
+  scroller.style.webkitMaskImage = mask;
+}
 
 /**
  * The new-thread screen: the map is the page. The composer is the chat view's
@@ -100,10 +121,12 @@ const NARROW_INDENT_CLASS = "@max-[32.5rem]:ps-5";
  * project, or general chats. Home maps every project, one line each, with the
  * composer aimed at one of them (DraftSurfaceContext).
  *
- * Top to bottom: the way between the zooms, a notice when the user did not
- * choose to be here, a cushion, the map, the repository links, a cushion, and
- * the question that sits on the composer. On a phone the top cushion grows,
- * so the rows and links sit low, in reach of a thumb.
+ * Top to bottom: a scrolling pane holding the way between the zooms, a notice
+ * when the user did not choose to be here, a cushion, the map, and the
+ * repository links; then, pinned directly above the composer so the selected
+ * project is always visible without scrolling, the question and any starter
+ * prompts. On a phone the top cushion grows, so the rows and links sit low, in
+ * reach of a thumb.
  */
 export function DraftEmptyState({
   currentProjectRef,
@@ -200,6 +223,42 @@ export function DraftEmptyState({
   );
 
   const rootRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const scrollContentRef = useRef<HTMLDivElement>(null);
+  const mapColumnRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    const scroller = scrollRef.current;
+    const content = scrollContentRef.current;
+    const mapColumn = mapColumnRef.current;
+    if (!root || !scroller || !content || !mapColumn) return;
+    let frame = 0;
+    const sync = () => {
+      frame = 0;
+      syncDraftScrollFade(scroller);
+      // Match ProjectThreadMap / WorkspaceMap's narrow breakpoint against the
+      // map column's actual width (inside any scrollbar), so the pinned footer
+      // never drops its gutter indent while the map stays in rows layout.
+      const narrow = mapColumn.getBoundingClientRect().width < THREAD_MAP_MIN_DRAWN_WIDTH;
+      root.toggleAttribute("data-draft-narrow", narrow);
+    };
+    const schedule = () => {
+      if (frame !== 0) return;
+      frame = requestAnimationFrame(sync);
+    };
+    sync();
+    scroller.addEventListener("scroll", schedule, { passive: true });
+    const resizes = new ResizeObserver(schedule);
+    resizes.observe(scroller);
+    resizes.observe(content);
+    resizes.observe(mapColumn);
+    return () => {
+      cancelAnimationFrame(frame);
+      scroller.removeEventListener("scroll", schedule);
+      resizes.disconnect();
+    };
+  }, []);
 
   const notice = useDraftScreenNoticeStore((state) => state.notice);
   const dismissNotice = useDraftScreenNoticeStore((state) => state.dismiss);
@@ -243,7 +302,7 @@ export function DraftEmptyState({
   return (
     <div
       ref={rootRef}
-      className="@container relative mx-auto flex w-full max-w-4xl flex-1 flex-col self-stretch"
+      className="group/draft relative flex h-full min-h-0 w-full flex-1 flex-col self-stretch"
       // Marks the new-thread screen for the theme backdrop (backdropZones.ts):
       // nothing to read yet, so the art shows around this screen's text.
       data-draft-stacked=""
@@ -251,156 +310,175 @@ export function DraftEmptyState({
     >
       <DraftLiveLine screenRef={rootRef} />
       <div
-        className={cn(
-          "no-thread-rise flex min-h-8 items-center gap-3 select-none",
-          NARROW_INDENT_CLASS,
-        )}
-        style={riseDelay("0s")}
+        ref={scrollRef}
+        className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-y-contain"
+        data-draft-scroll=""
       >
-        {home !== null ? (
-          <p className="flex items-baseline gap-2 text-sm">
-            <span className="font-medium text-foreground">All projects</span>
-            <span className="text-muted-foreground">the past 7 days</span>
-          </p>
-        ) : showAllProjects ? (
-          <Button
-            className="-ms-2.5 text-muted-foreground hover:text-foreground"
-            data-testid="draft-all-projects"
-            onClick={() => void navigate({ to: "/" })}
-            size="sm"
-            variant="ghost"
-          >
-            <ArrowLeftIcon />
-            All projects
-          </Button>
-        ) : null}
-        {home === null && !isGeneralChat && currentProjectRef ? (
-          <DraftTopRowLinks
-            projectRefs={mapProjectRefs ?? [currentProjectRef]}
-            worktreePickup={worktreePickup}
-          />
-        ) : null}
-      </div>
-      {shownNotice ? (
-        <div
-          className={cn(
-            "mt-2 flex items-start gap-2 text-sm text-muted-foreground",
-            NARROW_INDENT_CLASS,
-          )}
-          data-testid="draft-screen-notice"
-          role="status"
-        >
-          <InfoIcon aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
-          <span className="min-w-0">{shownNotice.text}</span>
-          <button
-            aria-label="Dismiss"
-            className="-mt-0.5 inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:text-foreground focus-ring"
-            onClick={() => dismissNotice(shownNotice.id)}
-            type="button"
-          >
-            <XIcon className="size-3.5" />
-          </button>
-        </div>
-      ) : null}
-      {/* The top cushion: grows most on a phone, so what follows sits low. */}
-      <div aria-hidden="true" className="min-h-6 flex-1 @max-[32.5rem]:flex-[3]" />
-      {home === null && !isGeneralChat ? (
-        <WorktreePickupSlot worktreePickup={worktreePickup} />
-      ) : null}
-      {map}
-      {/* Where the gutter line starts when nothing above draws one (Home's rows on a phone). */}
-      {home !== null ? (
-        <span
-          aria-hidden="true"
-          // Offset so the line starts below the rows' counts, not through them.
-          className="relative top-7 hidden size-0 @max-[32.5rem]:block"
-          data-draft-map-gutter=""
-          style={{ marginLeft: THREAD_MAP_GUTTER_X }}
-        />
-      ) : null}
-      <OpenSourceSupportLinks
-        className={cn(
-          "mt-8 justify-center @max-[32.5rem]:mt-6 @max-[32.5rem]:flex-nowrap @max-[32.5rem]:justify-start @max-[32.5rem]:gap-x-1 @max-[32.5rem]:[&_:is(a,button)]:px-1 @max-[32.5rem]:[&_:is(a,button)]:whitespace-nowrap",
-          NARROW_INDENT_CLASS,
-        )}
-        delay="0.5s"
-      />
-      <div
-        aria-hidden="true"
-        className="min-h-6 flex-1 @max-[32.5rem]:min-h-5 @max-[32.5rem]:flex-none"
-      />
-      <h2
-        className={cn(
-          "no-thread-rise max-w-full text-xl tracking-tight text-foreground",
-          NARROW_INDENT_CLASS,
-        )}
-        style={riseDelay("0.16s")}
-      >
-        What's next in{" "}
-        <ProjectPickerMenu
-          align="start"
-          label={home !== null ? "Aim at a project" : "Switch project"}
-          trigger={
-            <InlinePickerTrigger>
-              {isGeneralChat ? (
-                <MessagesSquareIcon className="size-3.5 shrink-0 text-muted-foreground" />
-              ) : currentProject ? (
-                <ProjectFavicon
-                  cwd={currentProject.cwd}
-                  environmentId={currentProject.environmentId}
-                  name={currentProjectName ?? currentProject.name}
+        <div ref={scrollContentRef} className={cn("flex min-h-full flex-col", DRAFT_GUTTERS_CLASS)}>
+          <div ref={mapColumnRef} className="mx-auto flex w-full max-w-4xl flex-1 flex-col pt-4">
+            <div
+              className={cn(
+                "no-thread-rise flex min-h-8 items-center gap-3 select-none",
+                NARROW_INDENT_CLASS,
+              )}
+              style={riseDelay("0s")}
+            >
+              {home !== null ? (
+                <p className="flex items-baseline gap-2 text-sm">
+                  <span className="font-medium text-foreground">All projects</span>
+                  <span className="text-muted-foreground">the past 7 days</span>
+                </p>
+              ) : showAllProjects ? (
+                <Button
+                  className="-ms-2.5 text-muted-foreground hover:text-foreground"
+                  data-testid="draft-all-projects"
+                  onClick={() => void navigate({ to: "/" })}
+                  size="sm"
+                  variant="ghost"
+                >
+                  <ArrowLeftIcon />
+                  All projects
+                </Button>
+              ) : null}
+              {home === null && !isGeneralChat && currentProjectRef ? (
+                <DraftTopRowLinks
+                  projectRefs={mapProjectRefs ?? [currentProjectRef]}
+                  worktreePickup={worktreePickup}
                 />
               ) : null}
-              <span className="min-w-0 truncate">{targetName}</span>
-            </InlinePickerTrigger>
-          }
-          header={
-            generalChatsRef ? (
-              <MenuGroup>
-                <MenuItem
-                  className={cn(
-                    MENU_PICK_ITEM_CLASS_NAME,
-                    isGeneralChat && MENU_PICK_ITEM_SELECTED_CLASS_NAME,
-                  )}
-                  onClick={() => {
-                    void startNewGeneralChatThread(handleNewThread, generalChatsRef);
-                  }}
+            </div>
+            {shownNotice ? (
+              <div
+                className={cn(
+                  "mt-2 flex items-start gap-2 text-sm text-muted-foreground",
+                  NARROW_INDENT_CLASS,
+                )}
+                data-testid="draft-screen-notice"
+                role="status"
+              >
+                <InfoIcon aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+                <span className="min-w-0">{shownNotice.text}</span>
+                <button
+                  aria-label="Dismiss"
+                  className="-mt-0.5 inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:text-foreground focus-ring"
+                  onClick={() => dismissNotice(shownNotice.id)}
+                  type="button"
                 >
-                  <MessagesSquareIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                  <span className="flex-1">General chat</span>
-                </MenuItem>
-              </MenuGroup>
-            ) : undefined
-          }
-          rows={menuSnapshots.map((snapshot) => ({
-            key: snapshot.projectKey,
-            name: snapshot.displayName,
-            cwd: snapshot.cwd,
-            environmentId: snapshot.environmentId,
-            orderKeys: snapshot.memberProjects.map((member) => member.physicalProjectKey),
-            cwds: snapshot.memberProjects.map((member) => member.cwd),
-            selected:
-              currentProjectKey !== null &&
-              snapshot.memberProjectRefs.some(
-                (memberRef) => scopedProjectKey(memberRef) === currentProjectKey,
-              ),
-            trailing: hasRemoteMachines ? <ProjectPlaceGlyphs snapshot={snapshot} /> : null,
-          }))}
-          onPick={(row) => {
-            const snapshot = menuSnapshots.find((candidate) => candidate.projectKey === row.key);
-            if (snapshot) {
-              pickProject(scopeProjectRef(snapshot.environmentId, snapshot.id));
-            }
-          }}
-        />
-        ?
-      </h2>
-      <StarterPrompts
-        currentProjectRef={currentProjectRef}
-        composerTarget={composerTarget}
-        onStarter={onStarter}
-        isGeneralChat={isGeneralChat}
-      />
+                  <XIcon className="size-3.5" />
+                </button>
+              </div>
+            ) : null}
+            {/* The top cushion: grows most on a phone, so what follows sits low. */}
+            <div
+              aria-hidden="true"
+              className="min-h-6 flex-1 group-data-[draft-narrow]/draft:flex-[3]"
+            />
+            {home === null && !isGeneralChat ? (
+              <WorktreePickupSlot worktreePickup={worktreePickup} />
+            ) : null}
+            {map}
+            {/* Where the gutter line starts when nothing above draws one (Home's rows on a phone). */}
+            {home !== null ? (
+              <span
+                aria-hidden="true"
+                // Offset so the line starts below the rows' counts, not through them.
+                className="relative top-7 hidden size-0 group-data-[draft-narrow]/draft:block"
+                data-draft-map-gutter=""
+                style={{ marginLeft: THREAD_MAP_GUTTER_X }}
+              />
+            ) : null}
+            <OpenSourceSupportLinks
+              className={cn(
+                "mt-8 justify-center group-data-[draft-narrow]/draft:mt-6 group-data-[draft-narrow]/draft:flex-nowrap group-data-[draft-narrow]/draft:justify-start group-data-[draft-narrow]/draft:gap-x-1 group-data-[draft-narrow]/draft:[&_:is(a,button)]:px-1 group-data-[draft-narrow]/draft:[&_:is(a,button)]:whitespace-nowrap",
+                NARROW_INDENT_CLASS,
+              )}
+              delay="0.5s"
+            />
+            <div
+              aria-hidden="true"
+              className="min-h-4 flex-1 group-data-[draft-narrow]/draft:min-h-3 group-data-[draft-narrow]/draft:flex-none"
+            />
+          </div>
+        </div>
+      </div>
+      <div className={cn("shrink-0", DRAFT_GUTTERS_CLASS)}>
+        <div className="mx-auto w-full max-w-4xl pt-2 pb-3">
+          <h2
+            className={cn(
+              "no-thread-rise max-w-full text-xl tracking-tight text-foreground",
+              NARROW_INDENT_CLASS,
+            )}
+            style={riseDelay("0.16s")}
+          >
+            What's next in{" "}
+            <ProjectPickerMenu
+              align="start"
+              label={home !== null ? "Aim at a project" : "Switch project"}
+              trigger={
+                <InlinePickerTrigger>
+                  {isGeneralChat ? (
+                    <MessagesSquareIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                  ) : currentProject ? (
+                    <ProjectFavicon
+                      cwd={currentProject.cwd}
+                      environmentId={currentProject.environmentId}
+                      name={currentProjectName ?? currentProject.name}
+                    />
+                  ) : null}
+                  <span className="min-w-0 truncate">{targetName}</span>
+                </InlinePickerTrigger>
+              }
+              header={
+                generalChatsRef ? (
+                  <MenuGroup>
+                    <MenuItem
+                      className={cn(
+                        MENU_PICK_ITEM_CLASS_NAME,
+                        isGeneralChat && MENU_PICK_ITEM_SELECTED_CLASS_NAME,
+                      )}
+                      onClick={() => {
+                        void startNewGeneralChatThread(handleNewThread, generalChatsRef);
+                      }}
+                    >
+                      <MessagesSquareIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                      <span className="flex-1">General chat</span>
+                    </MenuItem>
+                  </MenuGroup>
+                ) : undefined
+              }
+              rows={menuSnapshots.map((snapshot) => ({
+                key: snapshot.projectKey,
+                name: snapshot.displayName,
+                cwd: snapshot.cwd,
+                environmentId: snapshot.environmentId,
+                orderKeys: snapshot.memberProjects.map((member) => member.physicalProjectKey),
+                cwds: snapshot.memberProjects.map((member) => member.cwd),
+                selected:
+                  currentProjectKey !== null &&
+                  snapshot.memberProjectRefs.some(
+                    (memberRef) => scopedProjectKey(memberRef) === currentProjectKey,
+                  ),
+                trailing: hasRemoteMachines ? <ProjectPlaceGlyphs snapshot={snapshot} /> : null,
+              }))}
+              onPick={(row) => {
+                const snapshot = menuSnapshots.find(
+                  (candidate) => candidate.projectKey === row.key,
+                );
+                if (snapshot) {
+                  pickProject(scopeProjectRef(snapshot.environmentId, snapshot.id));
+                }
+              }}
+            />
+            ?
+          </h2>
+          <StarterPrompts
+            currentProjectRef={currentProjectRef}
+            composerTarget={composerTarget}
+            onStarter={onStarter}
+            isGeneralChat={isGeneralChat}
+          />
+        </div>
+      </div>
     </div>
   );
 }
