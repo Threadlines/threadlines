@@ -2128,4 +2128,325 @@ describe("WsTransport.requestWithReconnectRetry", () => {
     });
     await transport.dispose();
   });
+
+  it("parks disconnected subscriptions on SocketCloseError instead of retrying every 250ms, then resumes on reconnect", async () => {
+    vi.useFakeTimers();
+    try {
+      const transport = createTransport("ws://localhost:3020", {
+        getRetryDelayMs: () => 5_000,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sockets).toHaveLength(1);
+      const firstSocket = getSocket();
+      firstSocket.open();
+
+      const retriesA = vi.fn();
+      const retriesB = vi.fn();
+      const resubscribedA = vi.fn();
+      const unsubscribeA = transport.subscribe(
+        (client) => client[WS_METHODS.subscribeServerLifecycle]({}),
+        () => undefined,
+        {
+          tag: WS_METHODS.subscribeServerLifecycle,
+          onRetry: retriesA,
+          onResubscribe: resubscribedA,
+        },
+      );
+      const unsubscribeB = transport.subscribe(
+        (client) => client[WS_METHODS.subscribeServerLifecycle]({}),
+        () => undefined,
+        { tag: WS_METHODS.subscribeServerLifecycle, onRetry: retriesB },
+      );
+      await vi.advanceTimersByTimeAsync(20);
+      expect(firstSocket.sent).toHaveLength(2);
+
+      // Deliver one chunk to stream A so `hasReceivedValue` is true.
+      const reqA = JSON.parse(firstSocket.sent[0] ?? "{}") as { id: string };
+      firstSocket.serverMessage(
+        JSON.stringify({
+          _tag: "Chunk",
+          requestId: reqA.id,
+          values: [
+            {
+              version: 1,
+              sequence: 1,
+              type: "welcome",
+              payload: {
+                environment: {
+                  environmentId: "environment-local",
+                  label: "Local environment",
+                  platform: { os: "darwin", arch: "arm64" },
+                  serverVersion: "0.0.0-test",
+                  capabilities: { repositoryIdentity: true },
+                },
+                cwd: "/tmp/workspace",
+                projectName: "workspace",
+              },
+            },
+          ],
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Simulate peer disconnect (clean close 1000) while replacement socket is delayed 5s.
+      firstSocket.close(1000, "The device disconnected.");
+      await vi.advanceTimersByTimeAsync(2_500);
+
+      // Each subscription must park after 1 failure instead of hammering every 250ms.
+      expect(retriesA).toHaveBeenCalledTimes(1);
+      expect(retriesB).toHaveBeenCalledTimes(1);
+      expect(resubscribedA).not.toHaveBeenCalled();
+
+      // Let the protocol open the replacement socket after 5s.
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(sockets).toHaveLength(2);
+      const secondSocket = getSocket();
+      secondSocket.open();
+      await vi.advanceTimersByTimeAsync(20);
+
+      const resubscribeRequests = secondSocket.sent.filter((raw) =>
+        raw.includes('"_tag":"Request"'),
+      );
+      expect(resubscribeRequests).toHaveLength(2);
+      expect(resubscribedA).toHaveBeenCalledTimes(1);
+
+      unsubscribeA();
+      unsubscribeB();
+      await transport.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("classifies open-socket error followed by close as a transport disconnect and resumes immediately on reconnect", async () => {
+    vi.useFakeTimers();
+    try {
+      const transport = createTransport("ws://localhost:3020", {
+        getRetryDelayMs: () => 2_000,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      const firstSocket = getSocket();
+      firstSocket.open();
+
+      const onRetry = vi.fn();
+      const unsubscribe = transport.subscribe(
+        (client) => client[WS_METHODS.subscribeServerLifecycle]({}),
+        () => undefined,
+        { tag: "stream-read-error", onRetry },
+      );
+      await vi.advanceTimersByTimeAsync(20);
+      expect(firstSocket.sent).toHaveLength(1);
+
+      // Open socket emits error() (SocketReadError) then close(): must park cleanly,
+      // not enter non-transport exponential backoff.
+      firstSocket.error();
+      firstSocket.close(1006, "");
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(onRetry).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sockets).toHaveLength(2);
+      const secondSocket = getSocket();
+      secondSocket.open();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(secondSocket.sent).toHaveLength(1);
+
+      unsubscribe();
+      await transport.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores delayed close events from an obsolete physical socket and does not leave subscriptions parked", async () => {
+    vi.useFakeTimers();
+    try {
+      const transport = createTransport(
+        "ws://localhost:3020",
+        {
+          getRetryDelayMs: () => 50,
+        },
+        {
+          pingIntervalMs: 100,
+          pingTimeoutMs: 150,
+        },
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      const firstSocket = getSocket();
+      firstSocket.ignoreClose = true;
+      firstSocket.open();
+
+      const unsubscribe = transport.subscribe(
+        (client) => client[WS_METHODS.subscribeServerLifecycle]({}),
+        () => undefined,
+        { tag: WS_METHODS.subscribeServerLifecycle, retryDelay: 20 },
+      );
+      await vi.advanceTimersByTimeAsync(20);
+      expect(firstSocket.sent).toHaveLength(1);
+
+      // Let heartbeat time out so the protocol drops socket 1 (whose close is delayed)
+      // and opens socket 2 inside the same TransportSession.
+      await vi.advanceTimersByTimeAsync(500);
+      expect(sockets).toHaveLength(2);
+      const secondSocket = getSocket();
+      secondSocket.open();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(secondSocket.sent.length).toBeGreaterThanOrEqual(1);
+
+      // Now deliver the delayed close event from obsolete socket 1.
+      firstSocket.ignoreClose = false;
+      firstSocket.close(1000, "delayed stale close");
+      await vi.advanceTimersByTimeAsync(20);
+
+      // The obsolete close must not mark the healthy replacement socket disconnected.
+      expect(getWsConnectionStatus().phase).toBe("connected");
+
+      // Verify socket 2 still functions and does not stay permanently parked on a transport stream failure.
+      const countRequests = (sock: MockWebSocket) =>
+        sock.sent.filter((raw) => raw.includes('"_tag":"Request"')).length;
+      const requestsBefore = countRequests(secondSocket);
+      expect(requestsBefore).toBe(1);
+      secondSocket.serverMessage(
+        JSON.stringify({
+          _tag: "Defect",
+          defect: "SocketCloseError: transient",
+        }),
+      );
+      // Advance less than pingTimeoutMs so socket 2 stays alive and must retry on itself.
+      await vi.advanceTimersByTimeAsync(80);
+      expect(sockets).toHaveLength(2);
+      expect(countRequests(secondSocket)).toBeGreaterThan(requestsBefore);
+
+      unsubscribe();
+      await transport.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fires onRetry immediately on heartbeat timeout while replacement socket is withheld, then resubscribes on reconnect", async () => {
+    vi.useFakeTimers();
+    try {
+      const transport = createTransport(
+        "ws://localhost:3020",
+        {
+          getRetryDelayMs: () => 50,
+        },
+        {
+          pingIntervalMs: 100,
+          pingTimeoutMs: 150,
+        },
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      const firstSocket = getSocket();
+      firstSocket.open();
+
+      let retryCalls = 0;
+      let resubscribeCalls = 0;
+      const unsubscribe = transport.subscribe(
+        (client) => client[WS_METHODS.subscribeServerLifecycle]({}),
+        () => undefined,
+        {
+          tag: WS_METHODS.subscribeServerLifecycle,
+          onRetry: () => {
+            retryCalls += 1;
+          },
+          onResubscribe: () => {
+            resubscribeCalls += 1;
+          },
+        },
+      );
+      await vi.advanceTimersByTimeAsync(20);
+      const firstRequest = JSON.parse(
+        firstSocket.sent.find((raw) => raw.includes('"_tag":"Request"')) ?? "{}",
+      ) as { id: string };
+      firstSocket.serverMessage(
+        JSON.stringify({
+          _tag: "Chunk",
+          requestId: firstRequest.id,
+          values: [
+            {
+              version: 1,
+              sequence: 1,
+              type: "welcome",
+              payload: {
+                environment: {
+                  environmentId: "env-heartbeat",
+                  label: "Heartbeat",
+                  platform: { os: "darwin", arch: "arm64" },
+                  serverVersion: "0.0.0-test",
+                  capabilities: { terminal: true },
+                },
+                cwd: "/tmp",
+                projectName: "test",
+              },
+            },
+          ],
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(10);
+
+      // Let heartbeat time out while withholding the replacement socket.
+      await vi.advanceTimersByTimeAsync(350);
+      expect(retryCalls).toBe(1);
+      expect(resubscribeCalls).toBe(0);
+
+      // Staying offline must keep the subscription parked instead of retrying.
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(retryCalls).toBe(1);
+      expect(resubscribeCalls).toBe(0);
+
+      // Once the replacement socket connects, the subscription wakes and resubscribes.
+      expect(sockets.length).toBeGreaterThanOrEqual(2);
+      const replacementSocket = getSocket();
+      replacementSocket.open();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(
+        replacementSocket.sent.filter((raw) => raw.includes('"_tag":"Request"')).length,
+      ).toBeGreaterThanOrEqual(1);
+      expect(resubscribeCalls).toBe(1);
+
+      unsubscribe();
+      await transport.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels a parked subscription on unsubscribe so it never resubscribes when the socket reopens", async () => {
+    vi.useFakeTimers();
+    try {
+      const transport = createTransport("ws://localhost:3020", {
+        getRetryDelayMs: () => 2_000,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      const firstSocket = getSocket();
+      firstSocket.open();
+
+      const unsubscribe = transport.subscribe(
+        (client) => client[WS_METHODS.subscribeServerLifecycle]({}),
+        () => undefined,
+        { tag: "stream-unsub-parked" },
+      );
+      await vi.advanceTimersByTimeAsync(20);
+      expect(firstSocket.sent).toHaveLength(1);
+
+      firstSocket.close(1000, "The device disconnected.");
+      await vi.advanceTimersByTimeAsync(50);
+
+      // Unsubscribe while parked.
+      unsubscribe();
+
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(sockets).toHaveLength(2);
+      const secondSocket = getSocket();
+      secondSocket.open();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(secondSocket.sent).toHaveLength(0);
+
+      await transport.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

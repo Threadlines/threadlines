@@ -1566,6 +1566,9 @@ export function connectEnvironmentBrowserHost(input: {
       },
       listen(null),
       {
+        onRetry: () => {
+          abortAll();
+        },
         onResubscribe: () => {
           abortAll();
           input.onReconnect();
@@ -1601,6 +1604,11 @@ export function connectEnvironmentBrowserHost(input: {
                 features: perThreadFeatures,
               },
               listen(threadId),
+              {
+                onRetry: () => {
+                  abortAll();
+                },
+              },
             ),
           };
   };

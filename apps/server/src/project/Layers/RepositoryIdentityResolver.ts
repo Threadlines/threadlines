@@ -2,9 +2,11 @@ import type { RepositoryIdentity, SourceControlProviderKind } from "@threadlines
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -693,13 +695,75 @@ export const makeRepositoryIdentityResolver = Effect.fn("makeRepositoryIdentityR
       },
     );
 
+    interface InFlightRootCheck {
+      readonly deferred: Deferred.Deferred<boolean>;
+      fiber: Fiber.Fiber<void, never> | null;
+      waiters: number;
+    }
+    const inFlightRootChecks = new Map<RepositoryRootLookup, InFlightRootCheck>();
+
+    const checkRootStillHoldsCoalesced = (
+      cwd: string,
+      remembered: RepositoryRootLookup,
+    ): Effect.Effect<boolean> => {
+      const check = remembered.check;
+      if (check === null) {
+        return Effect.succeed(true);
+      }
+      return Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          let entry = inFlightRootChecks.get(remembered);
+          if (entry === undefined) {
+            // Allocate synchronously so Effect's cooperative scheduler cannot
+            // yield between the map lookup and insertion.
+            const deferred = Deferred.makeUnsafe<boolean>();
+            const created: InFlightRootCheck = { deferred, fiber: null, waiters: 1 };
+            inFlightRootChecks.set(remembered, created);
+            created.fiber = yield* Effect.exit(
+              Effect.interruptible(checks.stillHolds(cwd, check)),
+            ).pipe(
+              Effect.flatMap((exit) =>
+                Effect.sync(() => {
+                  if (inFlightRootChecks.get(remembered) === created) {
+                    inFlightRootChecks.delete(remembered);
+                  }
+                }).pipe(Effect.andThen(Deferred.done(deferred, exit)), Effect.asVoid),
+              ),
+              Effect.forkDetach,
+            );
+            entry = created;
+          } else {
+            entry.waiters += 1;
+          }
+          const activeEntry = entry;
+          return yield* restore(Deferred.await(activeEntry.deferred)).pipe(
+            Effect.onInterrupt(() =>
+              Effect.suspend(() => {
+                activeEntry.waiters -= 1;
+                if (
+                  activeEntry.waiters <= 0 &&
+                  inFlightRootChecks.get(remembered) === activeEntry
+                ) {
+                  inFlightRootChecks.delete(remembered);
+                  return activeEntry.fiber
+                    ? Fiber.interrupt(activeEntry.fiber).pipe(Effect.forkDetach, Effect.asVoid)
+                    : Effect.void;
+                }
+                return Effect.void;
+              }),
+            ),
+          );
+        }),
+      );
+    };
+
     const resolveRoot = Effect.fn("RepositoryIdentityResolver.resolveRoot")(function* (
       cwd: string,
     ) {
       const normalizedKey =
         process.platform === "win32" ? normalizeFilesystemPathForComparison(cwd) : cwd;
       const remembered = yield* Cache.get(repositoryRootCache, normalizedKey);
-      if (remembered.check === null || (yield* checks.stillHolds(cwd, remembered.check))) {
+      if (yield* checkRootStillHoldsCoalesced(cwd, remembered)) {
         return remembered.root;
       }
       // Drops only the entry just checked, so callers that found the same

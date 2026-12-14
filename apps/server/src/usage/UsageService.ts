@@ -37,6 +37,7 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -588,34 +589,18 @@ export const make = Effect.gen(function* () {
       return records;
     });
 
-  const readSummary = Effect.fn("UsageService.readSummary")(function* (input: UsageSummaryInput) {
-    if (input.sinceDay > input.untilDay) {
-      return yield* new UsageReadError({
-        reason: "invalidWindow",
-        detail: `sinceDay '${input.sinceDay}' is after untilDay '${input.untilDay}'`,
-      });
-    }
+  interface InFlightSummaryRead {
+    readonly deferred: Deferred.Deferred<UsageSummary, UsageReadError>;
+    fiber: Fiber.Fiber<void, never> | null;
+    waiters: number;
+  }
+  const inFlightSummaries = new Map<string, InFlightSummaryRead>();
 
-    const windowStart = DateTime.make(`${input.sinceDay}T00:00:00Z`);
-    const windowEnd = DateTime.make(`${input.untilDay}T00:00:00Z`);
-    if (Option.isNone(windowStart) || Option.isNone(windowEnd)) {
-      return yield* new UsageReadError({
-        reason: "invalidWindow",
-        detail: `'${input.sinceDay}'..'${input.untilDay}' is not a valid date range`,
-      });
-    }
-
-    const sinceMs = DateTime.toEpochMillis(windowStart.value);
-    const spanDays = Math.round((DateTime.toEpochMillis(windowEnd.value) - sinceMs) / DAY_MS) + 1;
-    // The scan cache only retains this far back, so a longer window would cold
-    // scan every call. Reject it rather than silently taking minutes.
-    if (spanDays > USAGE_MAX_WINDOW_DAYS) {
-      return yield* new UsageReadError({
-        reason: "invalidWindow",
-        detail: `window of ${spanDays} days exceeds the ${USAGE_MAX_WINDOW_DAYS}-day maximum`,
-      });
-    }
-
+  const runReadSummary = Effect.fn("UsageService.readSummary")(function* (
+    input: UsageSummaryInput,
+    shownProviders: ReadonlySet<string>,
+    sinceMs: number,
+  ) {
     const startedAtMs = yield* Clock.currentTimeMillis;
     yield* ensureRates();
     yield* ensureScanCacheLoaded;
@@ -625,7 +610,6 @@ export const make = Effect.gen(function* () {
     // instance we already hold so `readSummary` stays context-free.
     // Only the providers the client can show: one built before a provider
     // existed would fail to decode the whole summary over it.
-    const shownProviders = new Set<string>(input.providers ?? USAGE_LEGACY_PROVIDER_KINDS);
     const scanSources = (yield* resolveSources().pipe(
       Effect.provideService(Path.Path, path),
     )).filter((source) => shownProviders.has(source.provider));
@@ -787,6 +771,92 @@ export const make = Effect.gen(function* () {
       scanDurationMs: Math.max(0, finishedAtMs - startedAtMs),
     } satisfies UsageSummary;
   });
+
+  const readSummary = (input: UsageSummaryInput): Effect.Effect<UsageSummary, UsageReadError> => {
+    if (input.sinceDay > input.untilDay) {
+      return Effect.fail(
+        new UsageReadError({
+          reason: "invalidWindow",
+          detail: `sinceDay '${input.sinceDay}' is after untilDay '${input.untilDay}'`,
+        }),
+      );
+    }
+
+    const windowStart = DateTime.make(`${input.sinceDay}T00:00:00Z`);
+    const windowEnd = DateTime.make(`${input.untilDay}T00:00:00Z`);
+    if (Option.isNone(windowStart) || Option.isNone(windowEnd)) {
+      return Effect.fail(
+        new UsageReadError({
+          reason: "invalidWindow",
+          detail: `'${input.sinceDay}'..'${input.untilDay}' is not a valid date range`,
+        }),
+      );
+    }
+
+    const sinceMs = DateTime.toEpochMillis(windowStart.value);
+    const spanDays = Math.round((DateTime.toEpochMillis(windowEnd.value) - sinceMs) / DAY_MS) + 1;
+    // The scan cache only retains this far back, so a longer window would cold
+    // scan every call. Reject it rather than silently taking minutes.
+    if (spanDays > USAGE_MAX_WINDOW_DAYS) {
+      return Effect.fail(
+        new UsageReadError({
+          reason: "invalidWindow",
+          detail: `window of ${spanDays} days exceeds the ${USAGE_MAX_WINDOW_DAYS}-day maximum`,
+        }),
+      );
+    }
+
+    const shownProviders = new Set<string>(input.providers ?? USAGE_LEGACY_PROVIDER_KINDS);
+    const key = JSON.stringify([
+      input.sinceDay,
+      input.untilDay,
+      input.timeZone,
+      [...shownProviders].toSorted(),
+    ]);
+
+    return Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        let entry = inFlightSummaries.get(key);
+        if (entry === undefined) {
+          // Allocate synchronously so Effect's cooperative scheduler cannot
+          // yield between the map lookup and insertion.
+          const deferred = Deferred.makeUnsafe<UsageSummary, UsageReadError>();
+          const created: InFlightSummaryRead = { deferred, fiber: null, waiters: 1 };
+          inFlightSummaries.set(key, created);
+          created.fiber = yield* Effect.exit(
+            Effect.interruptible(runReadSummary(input, shownProviders, sinceMs)),
+          ).pipe(
+            Effect.flatMap((exit) =>
+              Effect.sync(() => {
+                if (inFlightSummaries.get(key) === created) {
+                  inFlightSummaries.delete(key);
+                }
+              }).pipe(Effect.andThen(Deferred.done(deferred, exit)), Effect.asVoid),
+            ),
+            Effect.forkDetach,
+          );
+          entry = created;
+        } else {
+          entry.waiters += 1;
+        }
+        const activeEntry = entry;
+        return yield* restore(Deferred.await(activeEntry.deferred)).pipe(
+          Effect.onInterrupt(() =>
+            Effect.suspend(() => {
+              activeEntry.waiters -= 1;
+              if (activeEntry.waiters <= 0 && inFlightSummaries.get(key) === activeEntry) {
+                inFlightSummaries.delete(key);
+                return activeEntry.fiber
+                  ? Fiber.interrupt(activeEntry.fiber).pipe(Effect.forkDetach, Effect.asVoid)
+                  : Effect.void;
+              }
+              return Effect.void;
+            }),
+          ),
+        );
+      }),
+    );
+  };
 
   return { readSummary } as const;
 });

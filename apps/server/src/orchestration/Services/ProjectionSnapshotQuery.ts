@@ -235,6 +235,32 @@ export interface ProjectionSnapshotQueryShape {
   >;
 
   /**
+   * Narrow startup read for settling sessions, side turns, and active managed
+   * goals left over from a previous server process. Reads only the required
+   * thread/session columns and skips project repository identity resolution,
+   * latest turns, and diff stats. Preserves the archived inclusion predicate
+   * (only archived threads that have a session or live side turn).
+   */
+  readonly listStartupSessionSettlementState?: () => Effect.Effect<
+    {
+      readonly activeThreads: ReadonlyArray<{
+        readonly id: ThreadId;
+        readonly session: OrchestrationSession | null;
+        readonly sideTurns: ReadonlyArray<OrchestrationSideTurn>;
+        readonly goal: OrchestrationThreadShell["goal"];
+        readonly participants: OrchestrationThreadShell["participants"];
+        readonly modelSelection: OrchestrationThreadShell["modelSelection"];
+      }>;
+      readonly archivedThreads: ReadonlyArray<{
+        readonly threadId: ThreadId;
+        readonly session: OrchestrationSession | null;
+        readonly sideTurns: ReadonlyArray<OrchestrationSideTurn>;
+      }>;
+    },
+    ProjectionRepositoryError
+  >;
+
+  /**
    * Archived threads' sessions and side answers, for settling what a
    * previous process left running. Used once at startup; it builds none of
    * the archive page's shell (no repositories, no diff stats).
@@ -248,10 +274,9 @@ export interface ProjectionSnapshotQueryShape {
     ProjectionRepositoryError
   >;
 
-  readonly getShellSnapshot: () => Effect.Effect<
-    OrchestrationShellSnapshot,
-    ProjectionRepositoryError
-  >;
+  readonly getShellSnapshot: (options?: {
+    readonly includeRepositoryIdentities?: boolean;
+  }) => Effect.Effect<OrchestrationShellSnapshot, ProjectionRepositoryError>;
 
   /**
    * Read archived thread shell summaries for the archive page.
@@ -259,10 +284,9 @@ export interface ProjectionSnapshotQueryShape {
    * This query is separate from the main shell snapshot so archived threads
    * are never bootstrapped into normal navigation state.
    */
-  readonly getArchivedShellSnapshot: () => Effect.Effect<
-    OrchestrationShellSnapshot,
-    ProjectionRepositoryError
-  >;
+  readonly getArchivedShellSnapshot: (options?: {
+    readonly includeRepositoryIdentities?: boolean;
+  }) => Effect.Effect<OrchestrationShellSnapshot, ProjectionRepositoryError>;
 
   /**
    * Read the latest projection snapshot sequence without hydrating read-model

@@ -277,9 +277,138 @@ export const readDirectoryTreeSignature = (
     return tokens.join("\u0003");
   });
 
+export type CodexScheduledProbeCacheabilityReason =
+  | "cacheable"
+  | "not_installed_binary_present"
+  | "not_ready"
+  | "model_provider_unknown"
+  | "missing_rate_limits";
+
+export type CodexScheduledProbeStoreOutcome =
+  | "stored"
+  | "reused"
+  | "signature_changed_during_probe"
+  | Exclude<CodexScheduledProbeCacheabilityReason, "cacheable">;
+
+export interface CodexScheduledProbeSignatureReading {
+  readonly signature: string;
+  readonly binaryPresent: boolean;
+}
+
+export function makeCodexScheduledProbeRunner<E = never>(input: {
+  readonly isEnabled: () => boolean;
+  readonly readProbeSignature: Effect.Effect<CodexScheduledProbeSignatureReading>;
+  readonly runProbe: Effect.Effect<ServerProvider, E>;
+}) {
+  let cachedProbe: CachedCodexScheduledProbe | undefined;
+  let lastScheduledCacheHitSnapshot: ServerProvider | undefined;
+
+  const runCheckedProbe = Effect.gen(function* () {
+    const [beforeProbe, startedAtMs] = yield* Effect.all(
+      [input.readProbeSignature, Clock.currentTimeMillis],
+      { concurrency: "unbounded" },
+    );
+    const checked = yield* input.runProbe;
+    const afterProbe = yield* input.readProbeSignature;
+    const cacheability = codexScheduledProbeCacheabilityReason(checked, {
+      binaryPresent: afterProbe.binaryPresent,
+    });
+    let storeOutcome: Exclude<CodexScheduledProbeStoreOutcome, "reused">;
+    if (beforeProbe.signature !== afterProbe.signature) {
+      cachedProbe = undefined;
+      storeOutcome = "signature_changed_during_probe";
+    } else if (cacheability === "cacheable") {
+      cachedProbe = {
+        signature: afterProbe.signature,
+        snapshot: checked,
+        checkedAtMs: startedAtMs,
+        earliestResetMs: earliestCodexUsageResetMs(checked.accountUsage),
+      };
+      storeOutcome = "stored";
+    } else {
+      cachedProbe = undefined;
+      storeOutcome = cacheability;
+    }
+    yield* Effect.annotateCurrentSpan({
+      "codex.probeCache.store": storeOutcome,
+    });
+    return { snapshot: checked, storeOutcome } as const;
+  }).pipe(Effect.withSpan("CodexDriver.checkProvider"));
+
+  const checkProvider: Effect.Effect<ServerProvider, E> = runCheckedProbe.pipe(
+    Effect.map((result) => result.snapshot),
+  );
+
+  const scheduledCheckProvider: Effect.Effect<ServerProvider, E> = Effect.gen(function* () {
+    if (!input.isEnabled()) {
+      cachedProbe = undefined;
+      lastScheduledCacheHitSnapshot = undefined;
+      const result = yield* runCheckedProbe;
+      yield* Effect.annotateCurrentSpan({
+        "codex.probeCache.outcome": "disabled",
+        "codex.probeCache.store": result.storeOutcome,
+      });
+      return result.snapshot;
+    }
+    const [{ signature }, nowMs] = yield* Effect.all(
+      [input.readProbeSignature, Clock.currentTimeMillis],
+      { concurrency: "unbounded" },
+    );
+    const outcome = codexScheduledProbeReuseOutcome(cachedProbe, signature, nowMs);
+    if (outcome === "hit") {
+      lastScheduledCacheHitSnapshot = cachedProbe!.snapshot;
+      yield* Effect.annotateCurrentSpan({
+        "codex.probeCache.outcome": outcome,
+        "codex.probeCache.store": "reused",
+      });
+      return cachedProbe!.snapshot;
+    }
+    lastScheduledCacheHitSnapshot = undefined;
+    const result = yield* runCheckedProbe;
+    yield* Effect.annotateCurrentSpan({
+      "codex.probeCache.outcome": outcome,
+      "codex.probeCache.store": result.storeOutcome,
+    });
+    return result.snapshot;
+  }).pipe(Effect.withSpan("CodexDriver.scheduledCheckProvider"));
+
+  return {
+    checkProvider,
+    scheduledCheckProvider,
+    isLastScheduledCacheHit: (snapshot: ServerProvider) =>
+      snapshot === lastScheduledCacheHitSnapshot,
+    updateCachedSnapshot: (previous: ServerProvider, reconciled: ServerProvider) => {
+      if (cachedProbe && cachedProbe.snapshot === previous && reconciled !== previous) {
+        cachedProbe = {
+          ...cachedProbe,
+          snapshot: reconciled,
+          earliestResetMs: earliestCodexUsageResetMs(reconciled.accountUsage),
+        };
+      }
+    },
+    patchCachedSnapshot: (patch: (snapshot: ServerProvider) => ServerProvider) => {
+      if (cachedProbe) {
+        const nextSnapshot = patch(cachedProbe.snapshot);
+        cachedProbe = {
+          ...cachedProbe,
+          snapshot: nextSnapshot,
+          earliestResetMs: earliestCodexUsageResetMs(nextSnapshot.accountUsage),
+        };
+      }
+    },
+  } as const;
+}
+
+export type CodexScheduledProbeReuseOutcome =
+  | "hit"
+  | "miss_empty"
+  | "miss_signature"
+  | "miss_ttl"
+  | "miss_reset";
+
 /**
- * Whether a completed Codex probe is stable enough to cache across scheduled
- * 5-minute ticks.
+ * Classifies whether a completed Codex probe is stable enough to cache across
+ * scheduled 5-minute ticks and returns the non-sensitive reason when rejected.
  * - Missing-binary results are cached only when the binary is confirmed absent
  *   on PATH/disk (not a transient spawn error like resource exhaustion).
  * - Probes with `auth.modelProviderUnknown` (failed `modelProvider/list`) stay
@@ -290,24 +419,54 @@ export const readDirectoryTreeSignature = (
  * - Unauthenticated, warning, and error states stay uncached so external logins
  *   (including OS keychain) and transient errors recover promptly.
  */
+export function codexScheduledProbeCacheabilityReason(
+  snapshot: ServerProvider,
+  options: { readonly binaryPresent: boolean },
+): CodexScheduledProbeCacheabilityReason {
+  if (!snapshot.installed) {
+    return options.binaryPresent ? "not_installed_binary_present" : "cacheable";
+  }
+  if (snapshot.status !== "ready" || snapshot.auth.status !== "authenticated") {
+    return "not_ready";
+  }
+  if (snapshot.auth.modelProviderUnknown === true) {
+    return "model_provider_unknown";
+  }
+  const isDirectChatGpt = snapshot.auth.type === "chatgpt" && !snapshot.auth.modelProvider;
+  if (isDirectChatGpt && (!snapshot.accountUsage || snapshot.accountUsage.limits.length === 0)) {
+    return "missing_rate_limits";
+  }
+  return "cacheable";
+}
+
 export function isCacheableCodexScheduledProbe(
   snapshot: ServerProvider,
   options: { readonly binaryPresent: boolean },
 ): boolean {
-  if (!snapshot.installed) {
-    return !options.binaryPresent;
+  return codexScheduledProbeCacheabilityReason(snapshot, options) === "cacheable";
+}
+
+export function codexScheduledProbeReuseOutcome(
+  cached: CachedCodexScheduledProbe | undefined,
+  signature: string,
+  nowMs: number,
+): CodexScheduledProbeReuseOutcome {
+  if (!cached) {
+    return "miss_empty";
   }
-  if (snapshot.status !== "ready" || snapshot.auth.status !== "authenticated") {
-    return false;
+  if (cached.signature !== signature) {
+    return "miss_signature";
   }
-  if (snapshot.auth.modelProviderUnknown === true) {
-    return false;
+  if (!cached.snapshot.installed) {
+    return "hit";
   }
-  const isDirectChatGpt = snapshot.auth.type === "chatgpt" && !snapshot.auth.modelProvider;
-  if (isDirectChatGpt && (!snapshot.accountUsage || snapshot.accountUsage.limits.length === 0)) {
-    return false;
+  if (nowMs - cached.checkedAtMs >= CODEX_SCHEDULED_PROBE_TTL_MS) {
+    return "miss_ttl";
   }
-  return true;
+  if (cached.earliestResetMs !== undefined && nowMs >= cached.earliestResetMs) {
+    return "miss_reset";
+  }
+  return "hit";
 }
 
 export function shouldReuseCodexScheduledProbe(
@@ -315,19 +474,7 @@ export function shouldReuseCodexScheduledProbe(
   signature: string,
   nowMs: number,
 ): boolean {
-  if (!cached || cached.signature !== signature) {
-    return false;
-  }
-  if (!cached.snapshot.installed) {
-    return true;
-  }
-  if (nowMs - cached.checkedAtMs >= CODEX_SCHEDULED_PROBE_TTL_MS) {
-    return false;
-  }
-  if (cached.earliestResetMs !== undefined && nowMs >= cached.earliestResetMs) {
-    return false;
-  }
-  return true;
+  return codexScheduledProbeReuseOutcome(cached, signature, nowMs) === "hit";
 }
 /**
  * How long a title or commit message waits for the instance's first status
@@ -534,12 +681,14 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
           process.platform === "win32"
             ? path.join(processEnv.ProgramData ?? "C:\\ProgramData", "OpenAI", "Codex")
             : "/etc/codex";
+        // Omit `models_cache.json`: `codex app-server` rewrites it during
+        // status probes and active sessions, which would otherwise invalidate
+        // `beforeProbe === afterProbe` on every single run.
         const watchedPaths = [
           path.join(probeHome, "auth.json"),
           path.join(probeHome, "config.toml"),
           path.join(probeHome, "managed_config.toml"),
           path.join(probeHome, "requirements.toml"),
-          path.join(probeHome, "models_cache.json"),
           path.join(probeHome, "secrets"),
           path.join(probeHome, "secrets", "codex_auth.age"),
           path.join(systemCodexDir, "config.toml"),
@@ -572,15 +721,16 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
         return { signature, binaryPresent: true };
       });
 
-      let cachedProbe: CachedCodexScheduledProbe | undefined;
-      let lastScheduledCacheHitSnapshot: ServerProvider | undefined;
-
-      const checkProvider = Effect.gen(function* () {
-        const [beforeProbe, startedAtMs] = yield* Effect.all(
-          [readProbeSignature, Clock.currentTimeMillis],
-          { concurrency: "unbounded" },
-        );
-        const checked = yield* checkCodexProviderStatus(
+      const {
+        checkProvider,
+        scheduledCheckProvider,
+        isLastScheduledCacheHit,
+        updateCachedSnapshot,
+        patchCachedSnapshot,
+      } = makeCodexScheduledProbeRunner({
+        isEnabled: () => effectiveConfig.enabled,
+        readProbeSignature,
+        runProbe: checkCodexProviderStatus(
           effectiveConfig,
           undefined,
           processEnv,
@@ -591,39 +741,7 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
           Effect.map(stampIdentity),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.ensuring(Deferred.succeed(firstCheckEnded, undefined)),
-        );
-        const afterProbe = yield* readProbeSignature;
-        if (
-          beforeProbe.signature === afterProbe.signature &&
-          isCacheableCodexScheduledProbe(checked, { binaryPresent: afterProbe.binaryPresent })
-        ) {
-          cachedProbe = {
-            signature: afterProbe.signature,
-            snapshot: checked,
-            checkedAtMs: startedAtMs,
-            earliestResetMs: earliestCodexUsageResetMs(checked.accountUsage),
-          };
-        } else {
-          cachedProbe = undefined;
-        }
-        return checked;
-      });
-
-      const scheduledCheckProvider = Effect.gen(function* () {
-        if (!effectiveConfig.enabled) {
-          cachedProbe = undefined;
-          return yield* checkProvider;
-        }
-        const [{ signature }, nowMs] = yield* Effect.all(
-          [readProbeSignature, Clock.currentTimeMillis],
-          { concurrency: "unbounded" },
-        );
-        if (shouldReuseCodexScheduledProbe(cachedProbe, signature, nowMs)) {
-          lastScheduledCacheHitSnapshot = cachedProbe!.snapshot;
-          return cachedProbe!.snapshot;
-        }
-        lastScheduledCacheHitSnapshot = undefined;
-        return yield* checkProvider;
+        ),
       });
 
       const snapshot = yield* makeManagedServerProvider<CodexSettings>({
@@ -646,17 +764,11 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
         scheduledCheckProvider,
         reconcileSnapshot: (previous, next) => {
           const base =
-            next === lastScheduledCacheHitSnapshot && previous.status === "ready"
+            isLastScheduledCacheHit(next) && previous.status === "ready"
               ? { ...next, skills: previous.skills }
               : next;
           const reconciled = reconcileCodexSnapshotAccountUsage(previous, base);
-          if (cachedProbe && cachedProbe.snapshot === next && reconciled !== next) {
-            cachedProbe = {
-              ...cachedProbe,
-              snapshot: reconciled,
-              earliestResetMs: earliestCodexUsageResetMs(reconciled.accountUsage),
-            };
-          }
+          updateCachedSnapshot(next, reconciled);
           return reconciled;
         },
         // Only the advisory is this enrichment's to write. Account usage and
@@ -760,13 +872,7 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
               );
               if (!accountUsage) return null;
               const updated = { ...current, accountUsage };
-              if (cachedProbe) {
-                cachedProbe = {
-                  ...cachedProbe,
-                  snapshot: { ...cachedProbe.snapshot, accountUsage },
-                  earliestResetMs: earliestCodexUsageResetMs(accountUsage),
-                };
-              }
+              patchCachedSnapshot((cached) => ({ ...cached, accountUsage }));
               return updated;
             });
           }),
@@ -775,12 +881,7 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
             if (current.status !== "ready") return null;
             const skills = parseCodexSkillsListResponse(skillsResponse, cwd);
             const nextSkills = [...skills];
-            if (cachedProbe) {
-              cachedProbe = {
-                ...cachedProbe,
-                snapshot: { ...cachedProbe.snapshot, skills: nextSkills },
-              };
-            }
+            patchCachedSnapshot((cached) => ({ ...cached, skills: nextSkills }));
             return { ...current, skills: nextSkills };
           }),
         onAppListUpdated: () => invalidateAppsCache,

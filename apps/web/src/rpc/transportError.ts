@@ -4,7 +4,10 @@ import * as Schema from "effect/Schema";
 const TRANSPORT_ERROR_PATTERNS = [
   /\bSocketCloseError\b/i,
   /\bSocketOpenError\b/i,
+  /\bSocketReadError\b/i,
+  /An error occurred during Read\b/i,
   /Unable to connect to the Threadlines server WebSocket\./i,
+  /WebSocket heartbeat timed out\./i,
   /\bping timeout\b/i,
 ] as const;
 

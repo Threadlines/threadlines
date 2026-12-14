@@ -153,6 +153,7 @@ export function startComputerLinksSync(): () => void {
       streams.set(
         environmentId,
         connection.client.links.subscribe((snapshot) => store().put(environmentId, snapshot), {
+          onRetry: () => store().markStale(environmentId),
           onResubscribe: () => store().markStale(environmentId),
         }),
       );

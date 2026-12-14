@@ -33,7 +33,8 @@ export function createEnvironmentApi(rpcClient: WsRpcClient): EnvironmentApi {
       transcribe: rpcClient.dictation.transcribe,
     },
     previewAutomation: {
-      connect: (input, listener) => rpcClient.previewAutomation.connect(input, listener),
+      connect: (input, listener, options) =>
+        rpcClient.previewAutomation.connect(input, listener, options),
       respond: (response) => rpcClient.previewAutomation.respond(response),
       progress: (progress) => rpcClient.previewAutomation.progress(progress),
       connectClient: (input, listener, options) =>

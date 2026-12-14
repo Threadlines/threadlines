@@ -127,7 +127,9 @@ const make = Effect.gen(function* () {
       return false;
     }
 
-    const shellSnapshot = yield* projectionSnapshotQuery.getShellSnapshot();
+    const shellSnapshot = yield* projectionSnapshotQuery.getShellSnapshot({
+      includeRepositoryIdentities: false,
+    });
     const sharedWithThread = shellSnapshot.threads.some(
       (shell) =>
         !sameId(shell.id, input.threadId) &&

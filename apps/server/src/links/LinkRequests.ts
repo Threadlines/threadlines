@@ -1582,7 +1582,7 @@ const make = Effect.gen(function* () {
   const listThreads: LinkRequestsShape["listThreads"] = (link) =>
     Effect.gen(function* () {
       const shell = yield* snapshots
-        .getShellSnapshot()
+        .getShellSnapshot({ includeRepositoryIdentities: false })
         .pipe(Effect.orElseSucceed(() => ({ threads: [] as const })));
       const all = yield* providers.getProviders;
       return {
