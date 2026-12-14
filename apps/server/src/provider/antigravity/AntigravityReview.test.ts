@@ -71,7 +71,7 @@ it("isolates the reviewer from profile hooks, settings and the working directory
     const reviewRoot = await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          const spawn = yield* makeAntigravityReview({
+          const { spawn } = yield* makeAntigravityReview({
             executable,
             checkout: root,
             profileDir: root,
@@ -101,6 +101,109 @@ it("isolates the reviewer from profile hooks, settings and the working directory
     );
     await expect(fs.stat(reviewRoot)).rejects.toMatchObject({ code: "ENOENT" });
     expect(await fs.readFile(token, "utf8")).toBe("dummy-sign-in");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+it("permits only checkout reads and the room diff in an isolated review", async () => {
+  const root = await fs.realpath(await fs.mkdtemp(join(tmpdir(), "review-permissions-")));
+  try {
+    const checkout = join(root, "project");
+    const outside = join(root, "project-private");
+    await fs.mkdir(checkout);
+    await fs.mkdir(outside);
+    const file = join(checkout, "source.ts");
+    const executable = join(outside, "managed-cli");
+    await fs.writeFile(file, "source");
+    await fs.writeFile(executable, "cli", { mode: 0o700 });
+    await fs.symlink(outside, join(checkout, "link"), "junction");
+    const token = antigravityTokenPath(root);
+    await fs.mkdir(dirname(token), { recursive: true });
+    await fs.writeFile(token, "dummy-sign-in");
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { approvals } = yield* makeAntigravityReview({
+            executable,
+            checkout,
+            profileDir: root,
+            signIn: { method: "oauth-personal", project: "", location: "", key: "" },
+            usage: undefined,
+          });
+          const read = {
+            toolCallId: "call_1",
+            kind: "read",
+            status: "pending",
+            name: "read_file",
+            title: "File ../../project/source.ts",
+            locations: [{ path: file }],
+            rawInput: { Path: file },
+          } as const;
+          const diff = {
+            toolCallId: "call_2",
+            kind: "other",
+            status: "pending",
+            name: "mcp_threadlines_room_room_diff",
+            title: "Run mcp_threadlines_room_room_diff",
+            rawInput: { view: "status", toolSummary: "Git status check" },
+          } as const;
+          expect(yield* approvals(read)).toBe(true);
+          expect(
+            yield* approvals({ ...read, rawInput: { Path: file, StartLine: 2, EndLine: 4 } }),
+          ).toBe(true);
+          expect(yield* approvals(diff)).toBe(true);
+          const wrapped = {
+            toolCallId: "call_3",
+            kind: "execute",
+            name: "call_mcp_tool",
+            title: "MCP Tool room_diff",
+            rawInput: {
+              ServerName: "threadlines_room",
+              ToolName: "room_diff",
+              Arguments: { view: "status" },
+            },
+          } as const;
+          expect(yield* approvals(wrapped)).toBe(true);
+          expect(
+            yield* approvals({
+              ...wrapped,
+              rawInput: { ...wrapped.rawInput, ServerName: "external" },
+            }),
+          ).toBe(false);
+          expect(
+            yield* approvals({
+              ...wrapped,
+              title: "MCP Tool room_ask",
+              rawInput: { ...wrapped.rawInput, ToolName: "room_ask" },
+            }),
+          ).toBe(false);
+
+          for (const path of [
+            executable,
+            join(checkout, "link", "managed-cli"),
+            "source.ts",
+            join(checkout, "missing"),
+          ]) {
+            expect(
+              yield* approvals({ ...read, locations: [{ path }], rawInput: { Path: path } }),
+            ).toBe(false);
+          }
+          expect(yield* approvals({ ...read, locations: [{ path: executable }] })).toBe(false);
+          expect(yield* approvals({ ...read, kind: "edit" })).toBe(false);
+          expect(yield* approvals({ ...read, name: "write_file" })).toBe(false);
+          expect(yield* approvals({ ...read, rawInput: { Path: file, command: "run" } })).toBe(
+            false,
+          );
+          expect(yield* approvals({ ...diff, kind: "execute" })).toBe(false);
+          expect(yield* approvals({ ...diff, name: "invoke_subagent" })).toBe(false);
+          expect(yield* approvals({ ...diff, title: "Run mcp_threadlines_room_room_ask" })).toBe(
+            false,
+          );
+        }),
+      ),
+    );
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

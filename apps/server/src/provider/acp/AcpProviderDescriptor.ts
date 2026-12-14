@@ -645,13 +645,10 @@ export interface AcpSideRuntime {
   readonly sessionCwd?: string;
   /** Replaces the descriptor's `spawn` for this process. */
   readonly spawn: AcpSpawnInput;
-  /**
-   * How the agent's approval requests are answered, never by the user.
-   * `decline`: each is turned down once. `approve-once`: each is allowed once,
-   * for an agent whose own kernel sandbox (checked by `verifyStarted`) is
-   * what keeps it read-only, and that ends its whole turn on a declined step.
-   */
-  readonly approvals: "decline" | "approve-once";
+  /** A side session can grant individual reads once. It never prompts the user. */
+  readonly approvals:
+    | "decline"
+    | ((call: EffectAcpSchema.ToolCallUpdate) => Effect.Effect<boolean>);
   /**
    * Run once the agent has started its session. Fails when the agent did not
    * come up locked down, and the side answer is then refused.
@@ -727,8 +724,8 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
    * user's or the project's settings loaded. Absent: the agent never answers
    * on the side. Fails when it cannot promise that here; whatever it sets up
    * lives in the scope and is torn down with the process. The generic core
-   * adds the rest: only the room's read tools, every approval and question
-   * declined, no mode changes, and a fresh start (never a fork).
+   * adds the rest: only the room's read tools, no user prompts,
+   * no mode changes, and a fresh start (never a fork).
    */
   readonly supportsReview?: (settings: Settings) => boolean;
   readonly sideRuntime?: (

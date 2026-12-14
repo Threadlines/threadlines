@@ -1,8 +1,11 @@
 import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, sep } from "node:path";
+import { isAbsolute, join, sep } from "node:path";
 import * as Effect from "effect/Effect";
+import type { ToolCallUpdate } from "effect-acp/schema";
+import { ROOM_MCP_SERVER_NAME } from "../../mcp/roomToolAccess.ts";
+import { antigravityDirectMcpTool, antigravityProxiedMcpTool } from "./AntigravityToolCalls.ts";
 import {
   makeSideRuntimeHome,
   removeSideRuntimeHome,
@@ -59,6 +62,37 @@ export function reviewSandboxArgs(input: { agent: string; checkout: string; temp
   ];
 }
 
+// The checkout is outside the CLI's temporary workspace. Antigravity can
+// end the entire review when a single permission request is declined.
+function allowReviewRead(checkout: string, call: ToolCallUpdate): Effect.Effect<boolean> {
+  if (call.name === "mcp_threadlines_room_room_diff" || call.name === "call_mcp_tool") {
+    const mcp =
+      call.name === "call_mcp_tool"
+        ? antigravityProxiedMcpTool(call)
+        : antigravityDirectMcpTool(call);
+    return Effect.succeed(mcp?.server === ROOM_MCP_SERVER_NAME && mcp.tool === "room_diff");
+  }
+  const input = call.rawInput;
+  if (
+    call.name !== "read_file" ||
+    call.kind !== "read" ||
+    !input ||
+    typeof input !== "object" ||
+    !("Path" in input) ||
+    typeof input.Path !== "string" ||
+    !isAbsolute(input.Path) ||
+    Object.keys(input).some((key) => !["Path", "StartLine", "EndLine"].includes(key)) ||
+    call.locations?.some(({ path }) => path !== input.Path) ||
+    call.content?.some((part) => part.type === "diff" || part.type === "terminal")
+  )
+    return Effect.succeed(false);
+  const file = input.Path;
+  return Effect.tryPromise(() => fs.realpath(file)).pipe(
+    Effect.map((resolved) => resolved.startsWith(checkout + sep)),
+    Effect.catch(() => Effect.succeed(false)),
+  );
+}
+
 export const makeAntigravityReview = (input: {
   executable: string;
   checkout: string;
@@ -105,7 +139,7 @@ export const makeAntigravityReview = (input: {
           ),
         );
     }
-    return {
+    const spawn = {
       command: launcher,
       args: [
         ...reviewSandboxArgs({ temp, checkout, agent }),
@@ -122,5 +156,6 @@ export const makeAntigravityReview = (input: {
       cwd,
       inheritEnv: false,
       shell: false,
-    };
+    } as const;
+    return { spawn, approvals: (call: ToolCallUpdate) => allowReviewRead(checkout, call) };
   });

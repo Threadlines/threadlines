@@ -3585,12 +3585,13 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               );
               return Effect.gen(function* () {
                 yield* logNative(input.threadId, "session/request_permission", params);
-                // A side runtime never shows a request. It is answered once,
-                // as its descriptor says (AcpSideRuntime.approvals): declined,
-                // or allowed where the agent's own sandbox keeps it read-only.
-                // Never "always", and never `cancelled`, which ends the turn.
+                // Never persist a side session grant or answer a question on the user's behalf.
                 if (side !== undefined) {
-                  const kind = side.approvals === "approve-once" ? "allow_once" : "reject_once";
+                  const allowed =
+                    side.approvals !== "decline" &&
+                    !descriptor.classifyPermissionRequest?.(params) &&
+                    (yield* side.approvals(params.toolCall));
+                  const kind = allowed ? "allow_once" : "reject_once";
                   const once = params.options.find(
                     (option) => option.kind === kind && option.optionId.trim() !== "",
                   );
@@ -6042,7 +6043,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         const promptParts = yield* promptContent(
           ctx,
           ctx.lockdown === "side-review" && descriptor.supportsReview
-            ? `${seededText}\n\nThe project is read-only at ${JSON.stringify(ctx.cwdRoots[0])}. Use absolute paths to read source files or room_diff to inspect changes. The current directory is temporary. Shell commands are disabled.`
+            ? `${seededText}\n\nThe project is read-only at ${JSON.stringify(ctx.cwdRoots[0])}. The current directory is temporary. Use only read_file with absolute paths and room_diff. Review the changes yourself without shell commands or subagents.`
             : seededText.length > 0 || planMode
               ? planMode
                 ? `${planMode.promptPrefix}${seededText}`
