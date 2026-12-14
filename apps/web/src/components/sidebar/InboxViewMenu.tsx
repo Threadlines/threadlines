@@ -261,18 +261,18 @@ export const InboxViewMenu = memo(function InboxViewMenu(props: InboxViewMenuPro
                   aria-label={activeFilters ? `View options: ${activeFilters}` : "View options"}
                   data-testid="inbox-view-trigger"
                   data-filtered={activeFilters ? "true" : undefined}
-                  className="relative inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:bg-sidebar-accent/60 hover:text-foreground focus-ring"
+                  className="relative inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:bg-sidebar-accent/60 hover:text-foreground focus-ring phone:size-8"
                 />
               }
             />
           }
         >
-          <SlidersHorizontalIcon className="size-3.5" />
+          <SlidersHorizontalIcon className="size-3.5 phone:size-4" />
           {activeFilters ? (
             <span
               aria-hidden
               data-testid="inbox-view-filter-dot"
-              className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-foreground"
+              className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-foreground phone:top-1.5 phone:right-1.5"
             />
           ) : null}
         </TooltipTrigger>

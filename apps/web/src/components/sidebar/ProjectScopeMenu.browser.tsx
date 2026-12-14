@@ -74,8 +74,6 @@ async function renderMenu(
         onResetCustomOrder={vi.fn()}
         onGroupingChange={vi.fn()}
         onAddProject={vi.fn()}
-        onNewThread={vi.fn()}
-        newThreadShortcutLabel={null}
         {...props}
       />
     </QueryClientProvider>,

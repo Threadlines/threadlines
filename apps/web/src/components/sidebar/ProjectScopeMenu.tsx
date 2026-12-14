@@ -5,7 +5,6 @@ import {
   EllipsisIcon,
   FolderIcon,
   FolderPlusIcon,
-  SquarePenIcon,
 } from "lucide-react";
 import React, { memo, useCallback, useMemo, useState } from "react";
 import type {
@@ -193,12 +192,6 @@ export interface ProjectScopeMenuProps {
   onResetCustomOrder: () => void;
   /** `opener` is where focus returns when Add project closes. */
   onAddProject: (opener?: HTMLElement) => void;
-  /**
-   * A new-thread button at the row's end, on a phone. Null on a wide screen,
-   * where the rail's New thread is the one.
-   */
-  onNewThread: (() => void) | null;
-  newThreadShortcutLabel: string | null;
 }
 
 /**
@@ -236,8 +229,6 @@ export const ProjectScopeMenu = memo(function ProjectScopeMenu(props: ProjectSco
     onSortChange,
     onResetCustomOrder,
     onAddProject,
-    onNewThread,
-    newThreadShortcutLabel,
   } = props;
   const projectGroupingSettings = useSettings(selectProjectGroupingSettings);
   const { updateSettings } = useUpdateSettings();
@@ -907,36 +898,15 @@ export const ProjectScopeMenu = memo(function ProjectScopeMenu(props: ProjectSco
                   type="button"
                   aria-label="Add project"
                   data-testid="sidebar-add-project-trigger"
-                  className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:bg-sidebar-accent/60 hover:text-foreground focus-ring"
+                  className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:bg-sidebar-accent/60 hover:text-foreground focus-ring phone:size-8"
                   onClick={(event) => onAddProject(event.currentTarget)}
                 />
               }
             >
-              <FolderPlusIcon className="size-3.5" />
+              <FolderPlusIcon className="size-3.5 phone:size-4" />
             </TooltipTrigger>
             <TooltipPopup side="bottom">Add project</TooltipPopup>
           </Tooltip>
-          {onNewThread ? (
-            <Tooltip>
-              <TooltipTrigger
-                delay={0}
-                render={
-                  <button
-                    type="button"
-                    aria-label="New thread"
-                    data-testid="new-thread-button"
-                    className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:bg-sidebar-accent/60 hover:text-foreground focus-ring"
-                    onClick={onNewThread}
-                  />
-                }
-              >
-                <SquarePenIcon className="size-3.5" />
-              </TooltipTrigger>
-              <TooltipPopup side="bottom">
-                {newThreadShortcutLabel ? `New thread (${newThreadShortcutLabel})` : "New thread"}
-              </TooltipPopup>
-            </Tooltip>
-          ) : null}
         </div>
       </div>
 
