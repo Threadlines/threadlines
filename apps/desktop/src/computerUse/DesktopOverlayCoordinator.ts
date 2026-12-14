@@ -30,6 +30,7 @@ export interface OverlayUpdatePayload {
 }
 
 export interface OverlayHostHooks {
+  readonly setBrowserStopVisible?: (visible: boolean) => void;
   readonly registerGlobalShortcut?: (accelerator: string, onTrigger: () => void) => void;
   readonly unregisterGlobalShortcut?: (accelerator: string) => void;
   readonly subscribePowerSuspend?: (onSuspend: () => void) => () => void;
@@ -48,6 +49,7 @@ export class DesktopOverlayCoordinator {
   private transportActive = false;
   private disposed = false;
   private unsubscribePower: (() => void) | null = null;
+  private readonly visibleTabs = new Map<string, string>();
   private displayedThreadId: string | null = null;
   private displayedGrantId: string | null = null;
 
@@ -109,6 +111,9 @@ export class DesktopOverlayCoordinator {
    * thread still keeps an idle `allow_thread` grant).
    */
   onGrantRevoked(grantId: string): void {
+    if (this.visibleTabs.delete(grantId) && this.visibleTabs.size === 0) {
+      this.hooks.setBrowserStopVisible?.(false);
+    }
     if (this.displayedGrantId !== grantId) {
       return;
     }
@@ -130,6 +135,10 @@ export class DesktopOverlayCoordinator {
    * keeping `allow_thread` permissions intact for follow-up turns.
    */
   async hideOverlayForIdleThread(threadId: string): Promise<void> {
+    for (const [id, thread] of this.visibleTabs) {
+      if (thread === threadId) this.visibleTabs.delete(id);
+    }
+    if (this.visibleTabs.size === 0) this.hooks.setBrowserStopVisible?.(false);
     if (this.displayedThreadId !== threadId) {
       return;
     }
@@ -155,6 +164,26 @@ export class DesktopOverlayCoordinator {
 
   /** Reflects a grant on the floating Stop pill, preserving/refreshing target window border when targetWindowId is known. */
   async showGrantOnPill(
+    grant: ComputerGrantRecord,
+    actionLabel?: string,
+    modeOverride?: string,
+    targetWindowId?: number,
+  ): Promise<void> {
+    if (
+      this.hooks.setBrowserStopVisible &&
+      grant.kind === "chrome_tab" &&
+      grant.status !== "revoked" &&
+      !this.disposed
+    ) {
+      this.visibleTabs.set(grant.grantId, grant.caller.threadId);
+      this.hooks.setBrowserStopVisible(true);
+    }
+    await this.refreshGrantOnPill(grant, actionLabel, modeOverride, targetWindowId);
+  }
+
+  // Resume and popup events can change the Mac label while the agent is idle.
+  // Neither event should reopen the Windows Stop window.
+  async refreshGrantOnPill(
     grant: ComputerGrantRecord,
     actionLabel?: string,
     modeOverride?: string,

@@ -2968,6 +2968,7 @@ export class DesktopLiveChrome {
     }
 
     if (op.op === "screenshot") {
+      void this.overlay.showGrantOnPill(grant, "Taking screenshot", "Background tab");
       const restricted = await this.hasRestrictedEmbeddedFrames(client, session, frameTree);
       if (restricted) {
         return {
@@ -3595,6 +3596,7 @@ export class DesktopLiveChrome {
     }
 
     if (op.op === "scroll") {
+      void this.overlay.showGrantOnPill(grant, "Scrolling", "Background tab");
       const deltaX = op.deltaX ?? 0;
       const deltaY = op.deltaY ?? 300;
       await client.send(
@@ -4988,7 +4990,7 @@ export class DesktopLiveChrome {
       session.pausedPopupOrigin = popupOrigin;
       this.registry.setPaused(grantId, true);
       this.notifyNavigationWaiters(grantId);
-      void this.overlay.showGrantOnPill(
+      void this.overlay.refreshGrantOnPill(
         grant,
         `Paused for sign-in (${popupOrigin})`,
         "Background tab",
