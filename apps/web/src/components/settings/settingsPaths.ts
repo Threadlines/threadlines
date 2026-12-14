@@ -43,6 +43,7 @@ export const HOSTED_STATIC_SETTINGS_SECTION_PATHS = [
   "/settings/abilities",
   "/settings/plugins",
   "/settings/instructions",
+  "/settings/computer",
   "/settings/source-control",
   "/settings/commits",
   "/settings/worktrees",

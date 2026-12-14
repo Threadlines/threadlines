@@ -35,7 +35,8 @@ export function useComputerControlSupported(environmentId: EnvironmentId | null)
   const primaryDescriptor = usePrimaryEnvironmentDescriptor();
   const linked = useSavedEnvironmentRuntimeStore((state) => {
     if (environmentId === null) return false;
-    const descriptor = state.byId[environmentId]?.descriptor;
+    const runtime = state.byId[environmentId];
+    const descriptor = runtime?.descriptor ?? runtime?.serverConfig?.environment;
     return controlPlatform(descriptor) !== null;
   });
   if (environmentId === null) return false;

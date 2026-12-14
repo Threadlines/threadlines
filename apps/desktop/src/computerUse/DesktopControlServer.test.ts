@@ -46,6 +46,126 @@ async function postJson(
 }
 
 describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
+  it("pins Windows writes to a live title and aborts only the writing thread", async () => {
+    const stopMode = vi.fn();
+    const runtime = new DesktopControlRuntime({
+      helperOptions: { platform: "win32" },
+      overlayHooks: { setWindowsStop: stopMode },
+    });
+    const app = { pid: 55, bundleId: "win:exe:sample", windowId: 7 };
+    const call = vi
+      .spyOn(WindowsComputerUseHelper.prototype, "call")
+      .mockImplementation(async (method) => ({
+        ok: true,
+        result:
+          method === "probe"
+            ? { canInspect: true, protocolVersion: 3, accessibility: "ready" }
+            : {
+                ...app,
+                appName: "Demo",
+                blockId: app.bundleId,
+                title: "Live",
+                publisher: "Demo",
+                windows: [{ windowId: 7, title: "Live" }],
+              },
+      }));
+    const abort = vi.spyOn(WindowsComputerUseHelper.prototype, "abortInFlight").mockResolvedValue();
+    const { url, token, windowsAppInteraction } = await runtime.start();
+    const post = async (route: string, body: Record<string, unknown>) =>
+      (await postJson(url, "/v1/" + route, token, body)).json;
+    const sync = (enabled: boolean) =>
+      post("settings/sync", {
+        enableWindowsAppInspection: true,
+        enableWindowsAppInteraction: enabled,
+      });
+    const caller = testCaller;
+    const prepare = async (operation: string, identity = caller) => {
+      const picker = await post(
+        operation === "interact" ? "computer/window_info" : "computer/app_windows",
+        { ...app, caller: identity, title: "Forged", operation },
+      );
+      expect(picker).toMatchObject({
+        ok: true,
+        result: { windows: [{ windowId: 7, title: "Live" }] },
+      });
+      return {
+        caller: identity,
+        ...app,
+        kind: "app",
+        pickerId: (picker.result as { pickerId: string }).pickerId,
+        once: false,
+      };
+    };
+    const register = async (p: Record<string, unknown>) =>
+      ((await post("grants/register", p)).result as { grantId: string }).grantId;
+    try {
+      expect(windowsAppInteraction).toBe(true);
+      await sync(true);
+      const params = { ...app, ref: "e1", snapshotId: "s1" };
+      const snapshot = await register(await prepare("snapshot"));
+      expect(stopMode).toHaveBeenLastCalledWith("control", true);
+      const action = { caller, action: "click", params, grantId: snapshot };
+      expect(await post("computer/action", action)).toMatchObject({ ok: false });
+      const offer = await prepare("interact");
+      expect(await post("grants/register", { ...offer, windowId: 9 })).toMatchObject({ ok: false });
+      const once = await register({ ...offer, once: true });
+      expect(await post("computer/action", { ...action, grantId: once })).toMatchObject({
+        ok: true,
+      });
+      expect(await post("computer/action", { ...action, grantId: once })).toMatchObject({
+        ok: false,
+      });
+      const grantId = await register(await prepare("interact"));
+      expect(stopMode).toHaveBeenLastCalledWith("interaction", true);
+      const other = { ...caller, threadId: "reader" };
+      await register(await prepare("screenshot", other));
+      await runtime.overlay.hideOverlayForIdleThread(caller.threadId);
+      expect(stopMode).toHaveBeenLastCalledWith("interaction", false);
+      const body = { ...action, grantId };
+      for (const patch of [
+        { params: { ...params, windowId: 8 } },
+        { caller: { ...caller, threadId: "other" } },
+        { grantId: "fake" },
+        { params: { ...params, submit: true } },
+        ...["press", "drag", "app", "submit"].map((action) => ({ action })),
+      ])
+        expect(await post("computer/action", { ...body, ...patch })).toMatchObject({ ok: false });
+      for (const op of ["snapshot", "screenshot"])
+        expect(await post("computer/" + op, body)).toMatchObject({ ok: false });
+      const pending = await prepare("interact");
+      await sync(false);
+      expect(stopMode).toHaveBeenLastCalledWith("control", false);
+      expect(await post("grants/register", pending)).toMatchObject({ ok: false });
+      expect(await post("computer/snapshot", action)).toMatchObject({ ok: true });
+      await sync(true);
+      expect(await post("computer/action", body)).toMatchObject({ ok: false });
+      const worker = call.mock.instances.at(-1);
+      await prepare("interact", { ...caller, threadId: "other" });
+      expect(call.mock.instances.at(-1)).not.toBe(worker);
+      for (const route of ["pause", "revoke"]) {
+        const id = await register(await prepare("interact"));
+        const started = Promise.withResolvers<void>(),
+          late = Promise.withResolvers<{ ok: true; result: string }>();
+        call.mockImplementationOnce(() => {
+          started.resolve();
+          return late.promise;
+        });
+        const running = post("computer/action", { ...body, grantId: id });
+        await started.promise;
+        await post("grants/" + route, { grantId: id, paused: true });
+        late.resolve({ ok: true, result: "late" });
+        expect(await running).toMatchObject({
+          ok: false,
+          error: { code: "OUTCOME_UNKNOWN", retryable: false, inspectBeforeRetry: true },
+        });
+        expect(abort.mock.instances.at(-1)).toBe(worker);
+      }
+    } finally {
+      call.mockRestore();
+      abort.mockRestore();
+      await runtime.close();
+    }
+  });
   it("pins Windows reads to the chosen app, caller, window and operation and discards late replies", async () => {
     const runtime = new DesktopControlRuntime({ helperOptions: { platform: "win32" } });
     const call = vi
@@ -144,7 +264,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
     const visible = vi.fn();
     const runtime = new DesktopControlRuntime({
       initialFlags: { enableComputerUse: false, enableChromeControl: true },
-      overlayHooks: { setBrowserStopVisible: visible },
+      overlayHooks: { setWindowsStop: visible },
       helperOptions: { platform: "win32" },
     });
     const tab = (threadId: string) => {
@@ -167,21 +287,21 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       await runtime.overlay.showGrantOnPill(second);
       runtime.registry.setPaused(second.grantId, true);
       await runtime.overlay.hideOverlayForIdleThread("one");
-      expect(visible).toHaveBeenLastCalledWith(true);
+      expect(visible).toHaveBeenLastCalledWith("control", false);
       runtime.registry.revokeGrant(second.grantId, "USER_STOP");
-      expect(visible).toHaveBeenLastCalledWith(false);
+      expect(visible).toHaveBeenLastCalledWith(null, false);
       expect(runtime.registry.listActiveGrants()).toEqual([first]);
       runtime.registry.setPaused(first.grantId, true);
       await runtime.overlay.refreshGrantOnPill(first, "Paused for sign-in");
       runtime.registry.setPaused(first.grantId, false);
-      expect(visible).toHaveBeenLastCalledWith(false);
+      expect(visible).toHaveBeenLastCalledWith(null, false);
       await runtime.overlay.showGrantOnPill(first);
-      expect(visible).toHaveBeenLastCalledWith(true);
+      expect(visible).toHaveBeenLastCalledWith("control", true);
       await runtime.overlay.stopAll("USER_STOPPED_PILL");
-      expect(visible).toHaveBeenLastCalledWith(false);
+      expect(visible).toHaveBeenLastCalledWith(null, false);
       expect(runtime.registry.listActiveGrants()).toEqual([]);
       await runtime.overlay.showGrantOnPill(first);
-      expect(visible).toHaveBeenLastCalledWith(false);
+      expect(visible).toHaveBeenLastCalledWith(null, false);
     } finally {
       await runtime.close();
     }

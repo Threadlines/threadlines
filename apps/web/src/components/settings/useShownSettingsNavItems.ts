@@ -16,6 +16,7 @@ export function useShownSettingsNavItems(hostedStatic: boolean): ReadonlyArray<S
   const shown = useSettingsPlaceShown();
   const items = hostedStatic ? HOSTED_STATIC_SETTINGS_NAV_ITEMS : SETTINGS_NAV_ITEMS;
   return items.filter((item) => {
+    if (hostedStatic && item.place === "settings.computer") return shown(item.place);
     const page = placeById(item.place);
     return !("appliesWhen" in page && page.appliesWhen === "desktop") || shown(item.place);
   });

@@ -98,6 +98,7 @@ import { ServerConfig } from "../../config.ts";
 import {
   computerToolsEnabled,
   windowsBrowserControlAvailable,
+  windowsInteractionAvailable,
   windowsInspectionAvailable,
   windowsTools,
 } from "../../computerUse/platform.ts";
@@ -747,8 +748,13 @@ const make = Effect.gen(function* () {
     const flags = windowsTools(
       settings ?? undefined,
       windowsInspectionAvailable(Option.getOrUndefined(serverConfig)),
+      windowsInteractionAvailable(Option.getOrUndefined(serverConfig)),
     );
-    return (flags.browser ? "browser" : "") + (flags.inspection ? "inspection" : "");
+    return (
+      (flags.browser ? "browser" : "") +
+      (flags.inspection ? "inspection" : "") +
+      (flags.interaction ? "interaction" : "")
+    );
   };
 
   const analytics = yield* Effect.serviceOption(AnalyticsService);

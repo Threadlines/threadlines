@@ -86,7 +86,7 @@ export interface WindowInspection {
   readonly blockId: string;
   readonly windowId: number;
   readonly pid: number;
-  readonly operation: "snapshot" | "screenshot";
+  readonly operation: "snapshot" | "screenshot" | "interact";
   readonly once: boolean;
 }
 export interface ComputerGrantRecord {
@@ -107,6 +107,7 @@ export interface ComputerGrantRecord {
 }
 
 export interface ComputerControlFeatureFlags {
+  readonly enableWindowsAppInteraction?: boolean;
   readonly enableWindowsAppInspection?: boolean;
   readonly windowsBlockedApps?: readonly string[];
   readonly enableComputerUse: boolean;
@@ -212,13 +213,15 @@ export interface ComputerGrantRegistryCallbacks {
   readonly onActiveGrantsChanged?: (activeCount: number) => void;
   readonly onGrantRevoked?: (grant: ComputerGrantRecord, reason: string) => void;
   readonly onGrantPausedChanged?: (grant: ComputerGrantRecord) => void;
-  readonly onAbortInFlightNeeded?: (reason: string) => void;
+  readonly onAbortInFlightNeeded?: (reason: string, grant: ComputerGrantRecord) => void;
 }
 
 export class ComputerGrantRegistry {
   private readonly grants = new Map<string, ComputerGrantRecord>();
   private readonly inFlightByGrant = new Map<string, QueuedMutation>();
   private readonly queueByGrant = new Map<string, QueuedMutation[]>();
+  // Window IDs belong to individual workers. Serialize by process across threads.
+  private readonly windowsLocks = new Map<number, ForegroundInputMutex>();
   readonly foregroundMutex = new ForegroundInputMutex();
 
   private flags: ComputerControlFeatureFlags;
@@ -254,6 +257,7 @@ export class ComputerGrantRegistry {
       if (
         g.inspection &&
         (!next.enableWindowsAppInspection ||
+          (g.inspection.operation === "interact" && !next.enableWindowsAppInteraction) ||
           next.windowsBlockedApps?.includes(g.inspection.blockId))
       )
         this.revokeGrant(g.grantId, "INSPECTION_DISABLED");
@@ -340,7 +344,10 @@ export class ComputerGrantRegistry {
         };
       }
       if (
-        !(input.inspection ? this.flags.enableWindowsAppInspection : this.flags.enableComputerUse)
+        !(input.inspection
+          ? this.flags.enableWindowsAppInspection &&
+            (input.inspection.operation !== "interact" || this.flags.enableWindowsAppInteraction)
+          : this.flags.enableComputerUse)
       ) {
         return {
           ok: false,
@@ -552,6 +559,7 @@ export class ComputerGrantRegistry {
         const w = record.inspection;
         if (
           !this.flags.enableWindowsAppInspection ||
+          (w?.operation === "interact" && !this.flags.enableWindowsAppInteraction) ||
           !w ||
           !input.inspection ||
           w.pid !== input.inspection.pid ||
@@ -641,6 +649,7 @@ export class ComputerGrantRegistry {
    * foreground mutex when `isForeground` is true.
    */
   runSerializedMutation<T>(input: {
+    readonly inspection?: { pid: number; windowId: number; operation: "interact" };
     readonly grantId: string;
     readonly caller: ComputerCallerIdentity;
     readonly expectedKind?: ComputerGrantKind | undefined;
@@ -649,6 +658,7 @@ export class ComputerGrantRegistry {
     readonly execute: (grant: ComputerGrantRecord) => Promise<ComputerOpOutcome<T>>;
   }): Promise<ComputerOpOutcome<T>> {
     const precheck = this.authorizeCall({
+      ...(input.inspection ? { inspection: input.inspection } : {}),
       grantId: input.grantId,
       caller: input.caller,
       expectedKind: input.expectedKind,
@@ -666,6 +676,7 @@ export class ComputerGrantRegistry {
         resolve: resolve as (value: ComputerOpOutcome) => void,
         run: async () => {
           const auth = this.authorizeCall({
+            ...(input.inspection ? { inspection: input.inspection } : {}),
             grantId: input.grantId,
             caller: input.caller,
             expectedKind: input.expectedKind,
@@ -673,11 +684,14 @@ export class ComputerGrantRegistry {
           });
           if (!auth.ok) return auth;
 
-          if (!input.isForeground) {
-            return input.execute(auth.grant);
-          }
-
-          const acquired = await this.foregroundMutex.acquire(input.grantId);
+          if (!input.isForeground && !input.inspection) return input.execute(auth.grant);
+          const pid = input.inspection?.pid;
+          const mutex =
+            pid === undefined
+              ? this.foregroundMutex
+              : (this.windowsLocks.get(pid) ?? new ForegroundInputMutex());
+          if (pid !== undefined) this.windowsLocks.set(pid, mutex);
+          const acquired = await mutex.acquire(input.grantId);
           if (!acquired) {
             const current = this.grants.get(input.grantId);
             return {
@@ -691,15 +705,18 @@ export class ComputerGrantRegistry {
           }
           try {
             const postLockAuth = this.authorizeCall({
+              ...(input.inspection ? { inspection: input.inspection } : {}),
               grantId: input.grantId,
               caller: input.caller,
               expectedKind: input.expectedKind,
               expectedBundleId: input.expectedBundleId,
             });
             if (!postLockAuth.ok) return postLockAuth;
+            task.started = true;
             return await input.execute(postLockAuth.grant);
           } finally {
-            this.foregroundMutex.release(input.grantId);
+            mutex.release(input.grantId);
+            if (pid !== undefined && !mutex.currentHolder()) this.windowsLocks.delete(pid);
           }
         },
       };
@@ -734,7 +751,7 @@ export class ComputerGrantRegistry {
         continue;
       }
 
-      next.started = true;
+      next.started = !grant.inspection;
       this.inFlightByGrant.set(grantId, next);
       try {
         const res = await next.run();
@@ -749,7 +766,9 @@ export class ComputerGrantRegistry {
             ok: false,
             error: {
               code: "OUTCOME_UNKNOWN",
-              message: `Action interrupted (${err instanceof Error ? err.message : String(err)}). Inspect the app state before retrying.`,
+              message: grant.inspection
+                ? "Action interrupted. Inspect before retrying."
+                : `Action interrupted (${err instanceof Error ? err.message : String(err)}). Inspect the app state before retrying.`,
               retryable: false,
               inspectBeforeRetry: true,
             },
@@ -774,7 +793,7 @@ export class ComputerGrantRegistry {
       this.foregroundMutex.cancelWaitersForGrant(grantId);
       this.cancelQueuedForGrant(grantId, "GRANT_PAUSED", "Control was paused by the user.");
       if (this.inFlightByGrant.has(grantId)) {
-        this.callbacks.onAbortInFlightNeeded?.("USER_PAUSED");
+        this.callbacks.onAbortInFlightNeeded?.("USER_PAUSED", record);
       }
     }
     this.callbacks.onGrantPausedChanged?.(record);
@@ -807,6 +826,8 @@ export class ComputerGrantRegistry {
     record.revokedReason = reason;
 
     this.foregroundMutex.cancelWaitersForGrant(grantId);
+    if (record.inspection)
+      this.windowsLocks.get(record.inspection.pid)?.cancelWaitersForGrant(grantId);
     this.cancelQueuedForGrant(
       grantId,
       "GRANT_REVOKED",
@@ -816,7 +837,12 @@ export class ComputerGrantRegistry {
     const inFlight = this.inFlightByGrant.get(grantId);
     if (inFlight !== undefined && !inFlight.settled) {
       inFlight.settled = true;
-      if (record.kind === "chrome_tab" && reason === "ORIGIN_CHANGED") {
+      if (record.inspection && !inFlight.started) {
+        inFlight.resolve({
+          ok: false,
+          error: { code: "GRANT_REVOKED", message: "Cancelled before dispatch.", retryable: false },
+        });
+      } else if (record.kind === "chrome_tab" && reason === "ORIGIN_CHANGED") {
         inFlight.resolve({
           ok: false,
           error: {
@@ -846,7 +872,7 @@ export class ComputerGrantRegistry {
             inspectBeforeRetry: true,
           },
         });
-        this.callbacks.onAbortInFlightNeeded?.(reason);
+        this.callbacks.onAbortInFlightNeeded?.(reason, record);
       }
     }
 
@@ -881,9 +907,7 @@ export class ComputerGrantRegistry {
         }
       }
     }
-    if (count > 0) {
-      this.callbacks.onAbortInFlightNeeded?.(reason);
-    }
+
     return count;
   }
 

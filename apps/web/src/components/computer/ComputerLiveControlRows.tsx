@@ -115,7 +115,11 @@ export function ComputerLiveControlRows({
             lead={
               grant.inspection
                 ? grant.agentLabel +
-                  (grant.inspection === "screenshot" ? " can capture " : " can read ") +
+                  (grant.inspection === "interact"
+                    ? " can interact with "
+                    : grant.inspection === "screenshot"
+                      ? " can capture "
+                      : " can read ") +
                   grant.targetLabel
                 : `${grant.agentLabel} controls ${grantTargetText(grant)}`
             }
@@ -233,11 +237,13 @@ function ControlRow({
       )}
     >
       <span aria-hidden="true" className={cn("size-[7px] shrink-0 rounded-full", DOT_CLASS[dot])} />
-      <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
-        <span className="truncate font-medium text-foreground">{lead}</span>
+      <span className="flex min-w-0 flex-1 items-baseline gap-1.5 max-sm:flex-col max-sm:gap-0">
+        <span className="truncate font-medium text-foreground max-sm:w-full max-sm:whitespace-normal max-sm:break-words">
+          {lead}
+        </span>
         {detail ? (
           <span
-            className="truncate text-muted-foreground"
+            className="max-w-full truncate text-muted-foreground"
             data-testid="computer-live-control-action"
           >
             · {detail}

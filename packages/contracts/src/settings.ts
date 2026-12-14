@@ -1400,6 +1400,9 @@ export const ServerSettings = Schema.Struct({
    */
   enableComputerUse: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Windows users approve one window at a time. No persistent allow list. */
+  enableWindowsAppInteraction: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(false)),
+  ),
   enableWindowsAppInspection: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
@@ -1733,6 +1736,7 @@ export const ServerSettingsPatch = Schema.Struct({
   enableClaudeArtifacts: Schema.optionalKey(Schema.Boolean),
   enableDevices: Schema.optionalKey(Schema.Boolean),
   agentDeviceAccess: Schema.optionalKey(Schema.Boolean),
+  enableWindowsAppInteraction: Schema.optionalKey(Schema.Boolean),
   enableWindowsAppInspection: Schema.optionalKey(Schema.Boolean),
   windowsBlockedApps: Schema.optionalKey(
     Schema.Array(

@@ -71,7 +71,10 @@ function CardHeading({
   return (
     <div className="flex flex-wrap items-center gap-2">
       <span className="text-sm tracking-[0.2em] uppercase">Agent request</span>
-      <span className="text-sm font-medium" data-testid="computer-approval-heading">
+      <span
+        className="min-w-0 break-words text-sm font-medium"
+        data-testid="computer-approval-heading"
+      >
         {heading}
       </span>
       {count > 1 ? (
@@ -128,10 +131,17 @@ function AppApprovalCard({
 }) {
   const { responding, error, respond } = useApprovalAnswer(environmentId, request.requestId);
   const appName = request.appName.trim() || request.bundleId;
-  const [windowId, selectWindow] = useState<number>();
+  const [selectedWindowId, selectWindow] = useState<number>();
   const w = request.windows;
   if (w) {
     const shot = w.operation === "screenshot";
+    const interact = w.operation === "interact";
+    const target = interact && w.candidates.length === 1 ? w.candidates[0] : undefined;
+    const windowId = interact ? target?.windowId : selectedWindowId;
+    const allow = (decision: "allow_once" | "allow_thread") => {
+      if (windowId === undefined) return;
+      void respond(decision, { windowId, ...(interact ? { confirmInteraction: true } : {}) });
+    };
     return (
       <div
         className="space-y-2 px-4 py-3.5 text-[13px] sm:px-5 sm:py-4"
@@ -141,7 +151,11 @@ function AppApprovalCard({
         <CardHeading
           heading={
             request.agentLabel +
-            (shot ? " wants a screenshot of " : " wants to read controls in ") +
+            (interact
+              ? " wants to interact with "
+              : shot
+                ? " wants a screenshot of "
+                : " wants to read controls in ") +
             appName
           }
           position={position}
@@ -152,7 +166,33 @@ function AppApprovalCard({
           {w.publisher ? "Verified publisher: " + w.publisher : "Unverified publisher"}
         </p>
         {request.reason ? <p className="break-words">{request.reason}</p> : null}
-        {shot ? (
+        {interact ? (
+          <>
+            <div className="space-y-1 break-words">
+              <p>
+                <span className="text-muted-foreground">Window · </span>
+                <bdi className="font-medium">
+                  {target ? target.title.trim() || "Untitled window" : "Window unavailable"}
+                </bdi>
+              </p>
+              {w.actionSummary ? (
+                <p>
+                  <span className="text-muted-foreground">First action · </span>
+                  {w.actionSummary}
+                </p>
+              ) : null}
+            </div>
+            <p>
+              The agent can click, type and scroll in this window without taking focus. Screenshots
+              need separate approval.
+            </p>
+            {w.overwriteWarning ? (
+              <p className="font-medium text-warning-foreground">
+                Typing can replace existing text in this window.
+              </p>
+            ) : null}
+          </>
+        ) : shot ? (
           <p className="text-warning-foreground">
             Screenshots may share everything visible in the selected window, including private
             information.
@@ -162,24 +202,28 @@ function AppApprovalCard({
             The agent can read text and controls. This does not allow screenshots, clicks or typing.
           </p>
         )}
-        <fieldset className="max-h-48 overflow-y-auto">
-          <legend className="font-medium">Choose a window</legend>
-          {w.candidates.map((c, i) => (
-            <label
-              key={c.windowId}
-              className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-2 hover:bg-muted"
-            >
-              <input
-                type="radio"
-                name={request.requestId}
-                checked={windowId === c.windowId}
-                disabled={responding}
-                onChange={() => selectWindow(c.windowId)}
-              />
-              <span className="min-w-0 break-words">{c.title || "Untitled window " + (i + 1)}</span>
-            </label>
-          ))}
-        </fieldset>
+        {!interact ? (
+          <fieldset className="max-h-48 overflow-y-auto">
+            <legend className="font-medium">Choose a window</legend>
+            {w.candidates.map((c, i) => (
+              <label
+                key={c.windowId}
+                className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-2 hover:bg-muted"
+              >
+                <input
+                  type="radio"
+                  name={request.requestId}
+                  checked={windowId === c.windowId}
+                  disabled={responding}
+                  onChange={() => selectWindow(c.windowId)}
+                />
+                <span className="min-w-0 break-words">
+                  {c.title || "Untitled window " + (i + 1)}
+                </span>
+              </label>
+            ))}
+          </fieldset>
+        ) : null}
         <CardError error={error} />
         <div className="flex flex-wrap items-center justify-end gap-2">
           <Button
@@ -188,7 +232,7 @@ function AppApprovalCard({
             disabled={responding}
             onClick={() => void respond("block")}
           >
-            Block this app
+            {interact ? "Block app" : "Block this app"}
           </Button>
           <Button
             size="sm"
@@ -202,14 +246,14 @@ function AppApprovalCard({
             size="sm"
             variant="outline"
             disabled={responding || windowId === undefined}
-            onClick={() => windowId !== undefined && void respond("allow_thread", { windowId })}
+            onClick={() => allow("allow_thread")}
           >
-            Allow this window in this thread
+            {interact ? "Allow in this thread" : "Allow this window in this thread"}
           </Button>
           <Button
             size="sm"
             disabled={responding || windowId === undefined}
-            onClick={() => windowId !== undefined && void respond("allow_once", { windowId })}
+            onClick={() => allow("allow_once")}
           >
             Allow once
           </Button>
