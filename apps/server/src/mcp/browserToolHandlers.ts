@@ -192,6 +192,8 @@ const forwarder = Effect.gen(function* () {
           );
           const working = resolveThreadWorkingCwd({
             projectCwd: project?.workspaceRoot,
+            projectKind: project?.kind,
+            threadId: thread.id,
             worktreePath: thread.worktreePath,
             effectiveCwd: thread.effectiveCwd,
           });
@@ -199,7 +201,13 @@ const forwarder = Effect.gen(function* () {
             primaryCwd = working;
             roots.push(working);
           }
-          if (project?.workspaceRoot !== undefined && !roots.includes(project.workspaceRoot)) {
+          // General Chats share one parent folder across every chat's scratch
+          // directories, so never expose that parent as an upload root.
+          if (
+            project?.workspaceRoot !== undefined &&
+            project.kind !== "general-chat" &&
+            !roots.includes(project.workspaceRoot)
+          ) {
             roots.push(project.workspaceRoot);
           }
         }

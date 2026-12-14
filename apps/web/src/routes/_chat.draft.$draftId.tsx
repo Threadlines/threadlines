@@ -1,5 +1,6 @@
 import { scopeProjectRef, scopeThreadRef } from "@threadlines/client-runtime";
 import { projectScriptCwd } from "@threadlines/shared/projectScripts";
+import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import { useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { Suspense, lazy, useCallback, useEffect, useMemo } from "react";
@@ -168,7 +169,11 @@ function DraftChatThreadRouteView() {
   });
   const fileViewerCwd = isGeneralChatDraft
     ? draftProject && draftThreadRef
-      ? `${draftProject.cwd}/threads/${draftThreadRef.threadId}`
+      ? resolveThreadWorkingCwd({
+          projectCwd: draftProject.cwd,
+          projectKind: draftProject.kind,
+          threadId: draftThreadRef.threadId,
+        })
       : null
     : (sourceControlTarget?.cwd ?? null);
   const fileViewerProjectRoot = isGeneralChatDraft

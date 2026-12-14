@@ -142,6 +142,18 @@ describe("ChatHeader", () => {
     const generalChat = renderChatHeader({ activeProjectName: "General chats", openInCwd: null });
     expect(generalChat).toContain("General chats");
     expect(generalChat).not.toContain("project options");
+    expect(generalChat).not.toContain("folder options");
+
+    const savedGeneralChat = renderChatHeader({
+      activeProjectName: "General chats",
+      isGeneralChat: true,
+      openInCwd: "/state/general-chats/threads/thread-1",
+      projectCwd: "/state/general-chats/threads/thread-1",
+      fileBrowserAvailable: true,
+    });
+    expect(savedGeneralChat).toContain('aria-label="General chats, folder options"');
+    expect(savedGeneralChat).toContain('aria-label="Browse chat files"');
+    expect(savedGeneralChat).not.toContain("project options");
   });
 
   it("leads the project crumb with the project's icon, not its worktree's", () => {

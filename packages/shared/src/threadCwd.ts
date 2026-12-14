@@ -1,4 +1,18 @@
-import type { ThreadEffectiveCwdSource } from "@threadlines/contracts";
+import type { ProjectKind, ThreadEffectiveCwdSource } from "@threadlines/contracts";
+
+/**
+ * Per-thread scratch folder for a General Chat, matching the server's
+ * `generalChatThreadScratchCwd` layout (`<workspaceRoot>/threads/<threadId>`).
+ */
+export function resolveGeneralChatScratchCwd(projectCwd: string, threadId: string): string {
+  const separator = projectCwd.includes("\\") && !projectCwd.includes("/") ? "\\" : "/";
+  let end = projectCwd.length;
+  while (end > 0 && (projectCwd[end - 1] === "/" || projectCwd[end - 1] === "\\")) {
+    end -= 1;
+  }
+  const trimmed = projectCwd.slice(0, end);
+  return `${trimmed}${separator}threads${separator}${threadId}`;
+}
 
 /**
  * Working directory a thread's workspace surfaces (source control, file
@@ -8,10 +22,12 @@ import type { ThreadEffectiveCwdSource } from "@threadlines/contracts";
  * configured checkout (the agent entered a git worktree mid-session, or
  * edited files in one) so those surfaces show what the agent is actually
  * doing. Otherwise the thread's configured worktree applies, then the
- * project root.
+ * project root (or the chat's scratch folder for a General Chat).
  */
 export function resolveThreadWorkingCwd(input: {
   projectCwd: string;
+  projectKind?: ProjectKind | null | undefined;
+  threadId?: string | null | undefined;
   worktreePath?: string | null | undefined;
   effectiveCwd?: string | null | undefined;
 }): string;
@@ -21,14 +37,23 @@ export function resolveThreadWorkingCwd(input: {
  */
 export function resolveThreadWorkingCwd(input: {
   projectCwd: string | null | undefined;
+  projectKind?: ProjectKind | null | undefined;
+  threadId?: string | null | undefined;
   worktreePath?: string | null | undefined;
   effectiveCwd?: string | null | undefined;
 }): string | null;
 export function resolveThreadWorkingCwd(input: {
   projectCwd: string | null | undefined;
+  projectKind?: ProjectKind | null | undefined;
+  threadId?: string | null | undefined;
   worktreePath?: string | null | undefined;
   effectiveCwd?: string | null | undefined;
 }): string | null {
+  if (input.projectKind === "general-chat") {
+    return input.projectCwd && input.threadId
+      ? resolveGeneralChatScratchCwd(input.projectCwd, input.threadId)
+      : null;
+  }
   return input.effectiveCwd ?? input.worktreePath ?? input.projectCwd ?? null;
 }
 

@@ -127,6 +127,7 @@ export interface MediaPanelProps {
   readonly environmentId: EnvironmentId;
   readonly projectId: ProjectId;
   readonly threadId: ThreadId;
+  readonly isGeneralChat?: boolean;
   /** Changes whenever this thread's turn summaries do, so the list follows turns. */
   readonly turnsRevision: string;
   /** False while the tab sits hidden in the strip: no listing is fetched then. */
@@ -148,9 +149,14 @@ function absolutePath(entry: MediaEntry): string {
   return resolvePathLinkTarget(entry.relativePath, entry.cwd);
 }
 
-function describeShared(entry: ChatMediaEntry, includeThread: boolean): string {
+function describeShared(
+  entry: ChatMediaEntry,
+  includeThread: boolean,
+  isGeneralChat: boolean,
+): string {
   const origin = CHAT_MEDIA_ORIGIN_LABELS[entry.origin];
-  return includeThread ? `${origin} · ${entry.threadTitle.trim() || "Untitled thread"}` : origin;
+  const fallback = isGeneralChat ? "Untitled chat" : "Untitled thread";
+  return includeThread ? `${origin} · ${entry.threadTitle.trim() || fallback}` : origin;
 }
 
 /** A read as something an `<img>` can show, or null. */
@@ -167,8 +173,18 @@ function describeChange(entry: MediaEntry, includeThread: boolean): string {
 }
 
 export const MediaPanel = memo(function MediaPanel(props: MediaPanelProps) {
-  const { environmentId, projectId, threadId, turnsRevision, visible, onGoToChat } = props;
+  const {
+    environmentId,
+    projectId,
+    threadId,
+    isGeneralChat = false,
+    turnsRevision,
+    visible,
+    onGoToChat,
+  } = props;
   const [scope, setScope] = useState<MediaScope>("thread");
+  // General chats are independent conversations, so keep Media scoped to this chat.
+  const effectiveScope: MediaScope = isGeneralChat ? "thread" : scope;
   const [sort, setSort] = useState<MediaSort>("newest");
   const [groupBy, setGroupBy] = useState<MediaGroupBy>("type");
   const [query, setQuery] = useState("");
@@ -178,7 +194,7 @@ export const MediaPanel = memo(function MediaPanel(props: MediaPanelProps) {
   // any of them changes this. A turn can finish a moment before its files are
   // recorded, so the view also re-reads now and then while it is on screen.
   const projectRevision = useStore((state) =>
-    scope === "project" && visible
+    effectiveScope === "project" && visible
       ? selectSidebarThreadsForProjectRef(state, scopeProjectRef(environmentId, projectId))
           .map(
             (thread) =>
@@ -191,8 +207,8 @@ export const MediaPanel = memo(function MediaPanel(props: MediaPanelProps) {
     projectMediaQueryOptions({
       environmentId,
       projectId,
-      threadId: scope === "thread" ? threadId : null,
-      revision: scope === "thread" ? turnsRevision : `${turnsRevision}|${projectRevision}`,
+      threadId: effectiveScope === "thread" ? threadId : null,
+      revision: effectiveScope === "thread" ? turnsRevision : `${turnsRevision}|${projectRevision}`,
       enabled: visible,
       refetchInterval: REFRESH_MS,
     }),
@@ -212,12 +228,12 @@ export const MediaPanel = memo(function MediaPanel(props: MediaPanelProps) {
             query,
             sort,
             // One thread's files have nothing to group by thread.
-            groupBy: scope === "thread" ? "type" : groupBy,
+            groupBy: effectiveScope === "thread" ? "type" : groupBy,
           })
         : [],
-    [entries, groupBy, query, scope, sort],
+    [effectiveScope, entries, groupBy, query, sort],
   );
-  const showThread = scope === "project";
+  const showThread = effectiveScope === "project";
 
   // Full pictures are read straight from the server, fresh each time and
   // kept only by the viewer, never in the shared query cache: a walk through
@@ -271,14 +287,14 @@ export const MediaPanel = memo(function MediaPanel(props: MediaPanelProps) {
         .map((picture) => ({
           key: chatMediaKey(picture),
           name: picture.name,
-          detail: describeShared(picture, true),
+          detail: describeShared(picture, true, isGeneralChat),
           load: () =>
             picture.source.kind === "remote"
               ? Promise.resolve(picture.source.url)
               : readChatMediaFile(environmentId, picture).then(readResultDataUrl),
         })),
     ],
-    [chatVisible, environmentId, groups, readCurrent],
+    [chatVisible, environmentId, groups, isGeneralChat, readCurrent],
   );
 
   /** Open the viewer at one picture; false when the viewer could not open. */
@@ -470,15 +486,19 @@ export const MediaPanel = memo(function MediaPanel(props: MediaPanelProps) {
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-media-panel="true">
       <div className="flex shrink-0 items-center gap-2 px-3 pt-2.5 pb-1.5">
-        <SegmentedControl
-          size="sm"
-          value={scope}
-          onValueChange={setScope}
-          aria-label="Whose media to show"
-        >
-          <SegmentedControlItem value="thread">This thread</SegmentedControlItem>
-          <SegmentedControlItem value="project">All threads</SegmentedControlItem>
-        </SegmentedControl>
+        {!isGeneralChat ? (
+          <SegmentedControl
+            size="sm"
+            value={scope}
+            onValueChange={setScope}
+            aria-label="Whose media to show"
+          >
+            <SegmentedControlItem value="thread">This thread</SegmentedControlItem>
+            <SegmentedControlItem value="project">All threads</SegmentedControlItem>
+          </SegmentedControl>
+        ) : (
+          <span className="text-xs font-medium text-muted-foreground">This chat</span>
+        )}
         <span className="flex-1" />
         <Menu>
           <MenuTrigger
@@ -500,7 +520,7 @@ export const MediaPanel = memo(function MediaPanel(props: MediaPanelProps) {
               <MenuRadioItem value="oldest">Oldest first</MenuRadioItem>
               <MenuRadioItem value="name">Name</MenuRadioItem>
             </MenuRadioGroup>
-            {scope === "project" ? (
+            {effectiveScope === "project" ? (
               <>
                 <MenuSeparator />
                 <MenuGroupLabel>Group by</MenuGroupLabel>
@@ -573,8 +593,10 @@ export const MediaPanel = memo(function MediaPanel(props: MediaPanelProps) {
           <p className="px-3 py-3 text-xs text-muted-foreground">
             {query.trim().length > 0
               ? `Nothing matches "${query.trim()}".`
-              : scope === "thread"
-                ? "No pictures or files from this thread yet."
+              : effectiveScope === "thread"
+                ? isGeneralChat
+                  ? "No pictures or files from this chat yet."
+                  : "No pictures or files from this thread yet."
                 : "No pictures or files in this project yet."}
           </p>
         ) : (
@@ -652,8 +674,9 @@ export const MediaPanel = memo(function MediaPanel(props: MediaPanelProps) {
             {listing.data?.truncated || listing.data?.chatTruncated
               ? "Showing the newest 2,000. "
               : ""}
-            Files outside the project's folder, or in folders git ignores, show here only if the
-            chat showed them.
+            {isGeneralChat
+              ? "Pictures and files shared or attached in chat show here."
+              : "Files outside the project's folder, or in folders git ignores, show here only if the chat showed them."}
           </p>
         ) : null}
       </div>

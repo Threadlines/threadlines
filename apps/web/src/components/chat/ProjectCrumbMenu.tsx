@@ -2,7 +2,7 @@ import type { EditorId, EnvironmentId, ResolvedKeybindingsConfig } from "@thread
 import { areFilesystemPathsEqual, shortenHomePath } from "@threadlines/shared/path";
 import { threadWorkingCwdLabel } from "@threadlines/shared/threadCwd";
 import { memo, useCallback, useEffect, useMemo } from "react";
-import { ChevronDownIcon, CopyIcon, FolderGit2Icon } from "lucide-react";
+import { ChevronDownIcon, CopyIcon, FolderGit2Icon, MessagesSquareIcon } from "lucide-react";
 import { isOpenFavoriteEditorShortcut, shortcutLabelForCommand } from "../../keybindings";
 import { usePreferredEditor } from "../../editorPreferences";
 import { useWindowDragMenu } from "../../hooks/useWindowDragPress";
@@ -43,6 +43,7 @@ import { useCommandHandlers } from "~/commands/commandHandlers";
  */
 export const ProjectCrumbMenu = memo(function ProjectCrumbMenu({
   projectName,
+  isGeneralChat = false,
   environmentId,
   projectCwd,
   cwd,
@@ -52,6 +53,7 @@ export const ProjectCrumbMenu = memo(function ProjectCrumbMenu({
   availableEditors,
 }: {
   projectName: string;
+  isGeneralChat?: boolean | undefined;
   environmentId: EnvironmentId;
   /** The project's own folder, which its icon is read from. Not the worktree:
    *  the sidebar asks by this folder too, so the two always show the same icon. */
@@ -145,17 +147,23 @@ export const ProjectCrumbMenu = memo(function ProjectCrumbMenu({
             {...(dragMenu.triggerProps ?? {})}
             type="button"
             className="-ms-1 inline-flex min-w-0 max-w-48 items-center gap-0.5 rounded-md px-1 py-0.5 text-sm text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring data-popup-open:bg-accent data-popup-open:text-foreground"
-            aria-label={`${projectName}, project options`}
+            aria-label={
+              isGeneralChat ? `${projectName}, folder options` : `${projectName}, project options`
+            }
             title={projectName}
           />
         }
       >
-        <ProjectFavicon
-          environmentId={environmentId}
-          cwd={projectCwd}
-          name={projectName}
-          className="me-1"
-        />
+        {isGeneralChat ? (
+          <MessagesSquareIcon aria-hidden="true" className="me-1 size-3.5 shrink-0" />
+        ) : (
+          <ProjectFavicon
+            environmentId={environmentId}
+            cwd={projectCwd}
+            name={projectName}
+            className="me-1"
+          />
+        )}
         <span className="truncate">{projectName}</span>
         <ChevronDownIcon aria-hidden="true" className="size-3 shrink-0 opacity-60" />
       </MenuTrigger>
