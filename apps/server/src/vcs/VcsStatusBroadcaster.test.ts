@@ -1498,7 +1498,7 @@ describe("VcsStatusBroadcaster", () => {
               localStatus: () => Effect.succeed(baseLocalStatus),
               remoteStatus: (input, remoteOptions) =>
                 Effect.gen(function* () {
-                  if (input.cwd.startsWith("/blocker-")) {
+                  if (path.basename(input.cwd).startsWith("blocker-")) {
                     yield* Queue.offer(blockersStarted, input.cwd);
                     yield* Deferred.await(blockerGate);
                     return baseRemoteStatus;
