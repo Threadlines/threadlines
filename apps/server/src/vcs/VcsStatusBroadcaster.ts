@@ -68,12 +68,12 @@ const CHECKOUT_PRESENCE_POLL_INTERVAL = Duration.seconds(2);
 const CHECKOUT_MISSING_CONFIRMATION_WINDOW = Duration.seconds(2);
 
 /**
- * What a git metadata change can have moved. An index write (staging, or
- * someone else's `git status` saving its refresh) changes only the
- * working-tree view; HEAD, reflogs, refs, config and packed-refs can also move
- * the branch, its upstream and its divergence.
+ * What a git metadata change can have moved. An index write changes only the
+ * working-tree view (`local`); remote-tracking branch updates change only
+ * upstream divergence (`remote`); HEAD, reflogs, local refs, remote symbolic
+ * HEAD, config and packed-refs can move both (`full`).
  */
-type GitDirChange = "local" | "full";
+type GitDirChange = "local" | "remote" | "full";
 
 /**
  * - `gitDir`: the checkout's own git dir (`.git`, or `.git/worktrees/<name>`
@@ -97,7 +97,8 @@ type GitDirWatchRootKind =
   | "logs"
   | "commonRoot"
   | "commonLogs"
-  | "sharedRefs"
+  | "sharedHeadRefs"
+  | "sharedRemoteRefs"
   | "jjWorkingCopy"
   | "jjOpHeads"
   | "jjGitRefs";
@@ -143,7 +144,11 @@ const GIT_DIR_FULL_REFRESH_ENTRIES: ReadonlySet<string> = new Set([
 const INDEX_ENTRY_PATTERN = /^(?:index|sharedindex\.[0-9a-f]+)$/;
 
 /** What an entry changing under a watch root means for the checkout, or null for nothing. */
-const classifyGitDirEvent = (kind: GitDirWatchRootKind, fileName: string): GitDirChange | null => {
+const classifyGitDirEvent = (
+  kind: GitDirWatchRootKind,
+  relativePath: string,
+  fileName: string,
+): GitDirChange | null => {
   // Lock files churn while git commands run.
   if (fileName.endsWith(".lock")) {
     return null;
@@ -158,8 +163,15 @@ const classifyGitDirEvent = (kind: GitDirWatchRootKind, fileName: string): GitDi
       return COMMON_ROOT_ENTRIES_FOR_LINKED_WORKTREES.has(fileName) ? "full" : null;
     case "commonLogs":
       return fileName === "HEAD" ? "full" : null;
+    case "sharedRemoteRefs": {
+      // `refs/remotes/<remote>/HEAD` changes the default branch reported by
+      // local status (`isDefaultRef`); all other remote-tracking ref updates
+      // affect remote divergence only and do not require `git status`.
+      const normalized = relativePath.replaceAll("\\", "/");
+      return normalized === "HEAD" || normalized.endsWith("/HEAD") ? "full" : "remote";
+    }
     case "logs":
-    case "sharedRefs":
+    case "sharedHeadRefs":
     case "jjOpHeads":
     case "jjGitRefs":
       return "full";
@@ -168,8 +180,12 @@ const classifyGitDirEvent = (kind: GitDirWatchRootKind, fileName: string): GitDi
   }
 };
 
-const mergeGitDirChanges = (pending: GitDirChange | null, next: GitDirChange): GitDirChange =>
-  pending === "full" || next === "full" ? "full" : "local";
+const mergeGitDirChanges = (pending: GitDirChange | null, next: GitDirChange): GitDirChange => {
+  if (pending === null || pending === next) {
+    return next;
+  }
+  return "full";
+};
 
 interface VcsStatusChange {
   readonly cwd: string;
@@ -208,9 +224,16 @@ interface CachedValue<T> {
   readonly value: T;
 }
 
+interface CachedRemoteValue extends CachedValue<VcsStatusRemoteResult | null> {
+  /** Timestamp of the last remote refresh that allowed an upstream fetch. */
+  readonly fetchedAtMs: number | null;
+  /** True when this remote value was computed without a pull request provider lookup. */
+  readonly skippedPrLookup: boolean;
+}
+
 interface CachedVcsStatus {
   readonly local: CachedValue<VcsStatusLocalResult> | null;
-  readonly remote: CachedValue<VcsStatusRemoteResult | null> | null;
+  readonly remote: CachedRemoteValue | null;
 }
 
 interface CachedUpdate<T> {
@@ -221,10 +244,18 @@ interface CachedUpdate<T> {
 interface ActiveCwdMonitor {
   readonly fiber: Fiber.Fiber<void, never>;
   readonly subscriberCount: number;
+  readonly interactiveSubscriberCount: number;
 }
 
 interface StreamStatusOptions {
   readonly automaticRemoteRefreshInterval?: Effect.Effect<Duration.Duration, never>;
+  /**
+   * True for unattended background fetch monitors (such as
+   * `AutomaticGitFetchSupervisor`) that keep Git refs warm without rendering a
+   * PR badge. While no interactive subscriber is attached, remote refreshes
+   * skip PR provider lookups.
+   */
+  readonly backgroundOnly?: boolean;
 }
 
 export function remoteRefreshFailureDelay(
@@ -352,6 +383,13 @@ export const layer = Layer.effect(
     );
     const cacheRef = yield* Ref.make(new Map<string, CachedVcsStatus>());
     const monitorsRef = yield* SynchronizedRef.make(new Map<string, ActiveCwdMonitor>());
+    // Synchronous mirrors updated alongside `monitorsRef` and interactive remote
+    // refreshes so background loops and git-dir handlers can check interactive
+    // demand and detect superseded skipped-PR reads without extra locks.
+    const interactiveCountByKey = new Map<string, number>();
+    const interactiveRemoteGenerationByKey = new Map<string, number>();
+    const hasInteractiveSubscriber = (key: string): boolean =>
+      (interactiveCountByKey.get(key) ?? 0) > 0;
 
     const getCachedStatus = Effect.fn("VcsStatusBroadcaster.getCachedStatus")(function* (
       cwd: string,
@@ -402,23 +440,85 @@ export const layer = Layer.effect(
       function* (
         cwd: string,
         remote: VcsStatusRemoteResult | null,
-        options?: { publish?: boolean },
+        options?: {
+          readonly publish?: boolean;
+          readonly didAttemptFetch?: boolean;
+          readonly skippedPrLookup?: boolean;
+          readonly expectedInteractiveGeneration?: number;
+          readonly startLocalFingerprint?: string | null | undefined;
+        },
       ) {
         const key = cwdCacheKey(cwd);
         const updatedAtMs = yield* Clock.currentTimeMillis;
-        const nextRemote = {
-          fingerprint: fingerprintStatusPart(remote),
-          updatedAtMs,
-          value: remote,
-        } satisfies CachedValue<VcsStatusRemoteResult | null>;
-        const shouldPublish = yield* Ref.modify(cacheRef, (cache) => {
+        const skippedPrLookup = options?.skippedPrLookup === true;
+        const didAttemptFetch = options?.didAttemptFetch !== false;
+        const fingerprint = fingerprintStatusPart(remote);
+        const [shouldPublish, publishedValue] = yield* Ref.modify(cacheRef, (cache) => {
           const previous = cache.get(key) ?? { local: null, remote: null };
+          const currentInteractiveGen = interactiveRemoteGenerationByKey.get(key) ?? 0;
+          const supersededSkippedRead =
+            skippedPrLookup &&
+            options?.expectedInteractiveGeneration !== undefined &&
+            currentInteractiveGen !== options.expectedInteractiveGeneration;
+          if (supersededSkippedRead) {
+            if (!didAttemptFetch || previous.remote === null) {
+              return [[false, previous.remote?.value ?? null] as const, cache] as const;
+            }
+            const sameLocalState =
+              options?.startLocalFingerprint === undefined ||
+              previous.local?.fingerprint === options.startLocalFingerprint;
+            if (sameLocalState && remote !== null && previous.remote.value !== null) {
+              // Preserve the newer interactive PR result while keeping fresh
+              // upstream divergence (ahead/behind/upstreamHeadSha) from the
+              // completed background fetch.
+              const mergedValue: VcsStatusRemoteResult = {
+                ...remote,
+                pr: previous.remote.value.pr,
+              };
+              const mergedFingerprint = fingerprintStatusPart(mergedValue);
+              const nextRemote: CachedRemoteValue = {
+                ...previous.remote,
+                fingerprint: mergedFingerprint,
+                updatedAtMs,
+                fetchedAtMs: updatedAtMs,
+                value: mergedValue,
+              };
+              const nextCache = new Map(cache);
+              nextCache.set(key, {
+                ...previous,
+                remote: nextRemote,
+              });
+              return [
+                [previous.remote.fingerprint !== mergedFingerprint, mergedValue] as const,
+                nextCache,
+              ] as const;
+            }
+            const nextCache = new Map(cache);
+            nextCache.set(key, {
+              ...previous,
+              remote: {
+                ...previous.remote,
+                fetchedAtMs: updatedAtMs,
+              },
+            });
+            return [[false, previous.remote.value] as const, nextCache] as const;
+          }
+          const nextRemote: CachedRemoteValue = {
+            fingerprint,
+            updatedAtMs,
+            fetchedAtMs: didAttemptFetch ? updatedAtMs : (previous.remote?.fetchedAtMs ?? null),
+            skippedPrLookup,
+            value: remote,
+          };
           const nextCache = new Map(cache);
           nextCache.set(key, {
             ...previous,
             remote: nextRemote,
           });
-          return [previous.remote?.fingerprint !== nextRemote.fingerprint, nextCache] as const;
+          return [
+            [previous.remote?.fingerprint !== nextRemote.fingerprint, remote] as const,
+            nextCache,
+          ] as const;
         });
 
         if (options?.publish && shouldPublish) {
@@ -426,14 +526,14 @@ export const layer = Layer.effect(
             cwd,
             event: {
               _tag: "remoteUpdated",
-              remote,
+              remote: publishedValue,
             },
           });
         }
 
         return {
           changed: shouldPublish,
-          value: remote,
+          value: publishedValue,
         } satisfies CachedUpdate<VcsStatusRemoteResult | null>;
       },
     );
@@ -502,23 +602,65 @@ export const layer = Layer.effect(
 
     const refreshRemoteStatus = Effect.fn("VcsStatusBroadcaster.refreshRemoteStatus")(function* (
       cwd: string,
-      options?: { readonly forceRefresh?: boolean; readonly upstreamMaxAgeMs?: number },
-    ) {
+      options?: {
+        readonly forceRefresh?: boolean;
+        readonly upstreamMaxAgeMs?: number;
+        readonly skipUpstreamFetch?: boolean;
+        readonly skipPullRequestLookup?: boolean;
+      },
+    ): Effect.fn.Return<CachedUpdate<VcsStatusRemoteResult | null>, GitManagerServiceError> {
+      const key = cwdCacheKey(cwd);
+      const skippedPrLookup = options?.skipPullRequestLookup === true;
+      const didAttemptFetch = options?.forceRefresh === true || options?.skipUpstreamFetch !== true;
+      const startInteractiveGeneration = interactiveRemoteGenerationByKey.get(key) ?? 0;
+      const startLocalFingerprint = skippedPrLookup
+        ? ((yield* getCachedStatus(cwd))?.local?.fingerprint ?? null)
+        : undefined;
+      if (!skippedPrLookup) {
+        interactiveRemoteGenerationByKey.set(key, startInteractiveGeneration + 1);
+      }
       yield* workflow.invalidateRemoteStatus(cwd);
       // Refreshes this broadcaster starts on its own may reuse a pull request
       // answer from the last minute; an explicit refresh asks the host.
       const remote = yield* workflow.remoteStatus(
         { cwd },
         options?.forceRefresh === true
-          ? options
+          ? { forceRefresh: true }
           : {
               allowRecentPullRequest: true,
               ...(options?.upstreamMaxAgeMs === undefined
                 ? {}
                 : { upstreamMaxAgeMs: options.upstreamMaxAgeMs }),
+              ...(options?.skipUpstreamFetch === true ? { skipUpstreamFetch: true } : {}),
+              ...(skippedPrLookup ? { skipPullRequestLookup: true } : {}),
             },
       );
-      return yield* updateCachedRemoteStatus(cwd, remote, { publish: true });
+      const updated = yield* updateCachedRemoteStatus(cwd, remote, {
+        publish: true,
+        didAttemptFetch,
+        skippedPrLookup,
+        ...(skippedPrLookup
+          ? {
+              expectedInteractiveGeneration: startInteractiveGeneration,
+              startLocalFingerprint,
+            }
+          : {}),
+      });
+      // If an interactive subscriber attached while this background-only read
+      // was in flight, schedule an immediate PR lookup against local refs so
+      // the badge populates without waiting for the next poll interval.
+      if (
+        skippedPrLookup &&
+        hasInteractiveSubscriber(key) &&
+        (interactiveRemoteGenerationByKey.get(key) ?? 0) === startInteractiveGeneration
+      ) {
+        yield* refreshRemoteStatus(cwd, { skipUpstreamFetch: true }).pipe(
+          Effect.asVoid,
+          Effect.ignoreCause({ log: true }),
+          Effect.forkIn(broadcasterScope),
+        );
+      }
+      return updated;
     });
 
     const refreshStatus: VcsStatusBroadcasterShape["refreshStatus"] = Effect.fn(
@@ -532,12 +674,26 @@ export const layer = Layer.effect(
       return mergeGitStatusParts(local, remote.value);
     });
 
+    const remoteRefreshSemaphore = yield* Semaphore.make(REMOTE_REFRESH_CONCURRENCY);
+
     const refreshAfterGitDirChange = Effect.fn("VcsStatusBroadcaster.refreshAfterGitDirChange")(
       function* (cwd: string, change: GitDirChange) {
+        const key = cwdCacheKey(cwd);
+        const runRemote = () =>
+          remoteRefreshSemaphore.withPermits(1)(
+            Effect.suspend(() =>
+              refreshRemoteStatus(cwd, {
+                skipUpstreamFetch: true,
+                ...(!hasInteractiveSubscriber(key) ? { skipPullRequestLookup: true } : {}),
+              }),
+            ),
+          );
         yield* Effect.all(
           change === "full"
-            ? [refreshLocalStatus(cwd), refreshRemoteStatus(cwd)]
-            : [refreshLocalStatus(cwd)],
+            ? [refreshLocalStatus(cwd), runRemote()]
+            : change === "remote"
+              ? [runRemote()]
+              : [refreshLocalStatus(cwd)],
           { concurrency: "unbounded" },
         ).pipe(withPairedStatusReads, Effect.asVoid, Effect.ignoreCause({ log: true }));
       },
@@ -598,12 +754,12 @@ export const layer = Layer.effect(
             { path: path.join(gitDir, "logs"), kind: "logs" },
             { path: commonDir, kind: "commonRoot" },
             { path: path.join(commonDir, "logs"), kind: "commonLogs" },
-            { path: path.join(commonDir, "refs", "heads"), kind: "sharedRefs" },
+            { path: path.join(commonDir, "refs", "heads"), kind: "sharedHeadRefs" },
             {
               path: SUPPORTS_RECURSIVE_DIR_WATCH
                 ? path.join(commonDir, "refs", "remotes")
                 : path.join(commonDir, "refs", "remotes", "origin"),
-              kind: "sharedRefs",
+              kind: "sharedRemoteRefs",
             },
           );
         }
@@ -632,7 +788,8 @@ export const layer = Layer.effect(
 
     const watchGitDirRoot = (root: GitDirWatchRoot): Stream.Stream<GitDirChange, never> => {
       const watchOptions =
-        SUPPORTS_RECURSIVE_DIR_WATCH && root.kind === "sharedRefs"
+        SUPPORTS_RECURSIVE_DIR_WATCH &&
+        (root.kind === "sharedHeadRefs" || root.kind === "sharedRemoteRefs")
           ? { recursive: true }
           : undefined;
       const attemptWatch = (attempt: number): Stream.Stream<GitDirChange, never> => {
@@ -640,7 +797,7 @@ export const layer = Layer.effect(
         return fs.watch(root.path, watchOptions).pipe(
           Stream.mapEffect((event) => {
             sawHealthyEvent = true;
-            const change = classifyGitDirEvent(root.kind, path.basename(event.path));
+            const change = classifyGitDirEvent(root.kind, event.path, path.basename(event.path));
             // macOS reports a change to the watched directory under its own
             // name during scratch index writes. A worktree named HEAD or
             // index can also have a real entry by that name.
@@ -750,11 +907,11 @@ export const layer = Layer.effect(
         }
       });
 
-    const remoteRefreshSemaphore = yield* Semaphore.make(REMOTE_REFRESH_CONCURRENCY);
     const makeRemoteRefreshLoop = (
       cwd: string,
       automaticRemoteRefreshInterval: Effect.Effect<Duration.Duration, never>,
     ) => {
+      const key = cwdCacheKey(cwd);
       return Effect.gen(function* () {
         const consecutiveFailuresRef = yield* Ref.make(0);
         const consecutiveUnchangedRefreshesRef = yield* Ref.make(0);
@@ -768,11 +925,11 @@ export const layer = Layer.effect(
           }
 
           const cached = yield* getCachedStatus(cwd);
-          const cachedRemoteUpdatedAtMs = cached?.remote?.updatedAtMs ?? null;
-          if (cachedRemoteUpdatedAtMs !== null) {
+          const cachedRemoteFetchedAtMs = cached?.remote?.fetchedAtMs ?? null;
+          if (cachedRemoteFetchedAtMs !== null) {
             const nowMs = yield* Clock.currentTimeMillis;
             const activeIntervalMs = Duration.toMillis(activeInterval);
-            const cacheAgeMs = Math.max(0, nowMs - cachedRemoteUpdatedAtMs);
+            const cacheAgeMs = Math.max(0, nowMs - cachedRemoteFetchedAtMs);
             if (cacheAgeMs < activeIntervalMs) {
               return Duration.millis(Math.max(1, activeIntervalMs - cacheAgeMs));
             }
@@ -780,7 +937,7 @@ export const layer = Layer.effect(
 
           const outcome = yield* remoteRefreshSemaphore.withPermits(1)(
             Effect.gen(function* () {
-              // Re-check setting and cache freshness after acquiring the permit so
+              // Re-check setting and fetch freshness after acquiring the permit so
               // disabling auto-fetch or a manual refresh cancels the queued poll.
               const recheckedInterval = yield* automaticRemoteRefreshInterval;
               if (Duration.isZero(recheckedInterval)) {
@@ -790,11 +947,11 @@ export const layer = Layer.effect(
                 };
               }
               const latestCached = yield* getCachedStatus(cwd);
-              const latestUpdatedAtMs = latestCached?.remote?.updatedAtMs ?? null;
-              if (latestUpdatedAtMs !== null) {
+              const latestFetchedAtMs = latestCached?.remote?.fetchedAtMs ?? null;
+              if (latestFetchedAtMs !== null) {
                 const nowMs = yield* Clock.currentTimeMillis;
                 const recheckedMs = Duration.toMillis(recheckedInterval);
-                const ageMs = Math.max(0, nowMs - latestUpdatedAtMs);
+                const ageMs = Math.max(0, nowMs - latestFetchedAtMs);
                 if (ageMs < recheckedMs) {
                   return {
                     _tag: "skip" as const,
@@ -802,7 +959,10 @@ export const layer = Layer.effect(
                   };
                 }
               }
-              const refreshExit = yield* refreshRemoteStatus(cwd).pipe(Effect.exit);
+              const refreshExit = yield* refreshRemoteStatus(
+                cwd,
+                !hasInteractiveSubscriber(key) ? { skipPullRequestLookup: true } : undefined,
+              ).pipe(Effect.exit);
               return { _tag: "ran" as const, exit: refreshExit, interval: recheckedInterval };
             }),
           );
@@ -911,19 +1071,27 @@ export const layer = Layer.effect(
     const retainCwdMonitor = Effect.fn("VcsStatusBroadcaster.retainCwdMonitor")(function* (
       cwd: string,
       automaticRemoteRefreshInterval: Effect.Effect<Duration.Duration, never>,
+      options?: { readonly backgroundOnly?: boolean },
     ) {
       const key = cwdCacheKey(cwd);
-      yield* SynchronizedRef.modifyEffect(monitorsRef, (activeMonitors) => {
+      const interactiveDelta = options?.backgroundOnly === true ? 0 : 1;
+      return yield* SynchronizedRef.modifyEffect(monitorsRef, (activeMonitors) => {
         const existing = activeMonitors.get(key);
         if (existing) {
+          const nextInteractiveCount = existing.interactiveSubscriberCount + interactiveDelta;
+          const upgradedFromBackground =
+            existing.interactiveSubscriberCount === 0 && nextInteractiveCount > 0;
+          interactiveCountByKey.set(key, nextInteractiveCount);
           const nextMonitors = new Map(activeMonitors);
           nextMonitors.set(key, {
             ...existing,
             subscriberCount: existing.subscriberCount + 1,
+            interactiveSubscriberCount: nextInteractiveCount,
           });
-          return Effect.succeed([undefined, nextMonitors] as const);
+          return Effect.succeed([{ upgradedFromBackground }, nextMonitors] as const);
         }
 
+        interactiveCountByKey.set(key, interactiveDelta);
         return makeCwdMonitor(cwd, automaticRemoteRefreshInterval).pipe(
           Effect.forkIn(broadcasterScope),
           Effect.map((fiber) => {
@@ -931,8 +1099,9 @@ export const layer = Layer.effect(
             nextMonitors.set(key, {
               fiber,
               subscriberCount: 1,
+              interactiveSubscriberCount: interactiveDelta,
             });
-            return [undefined, nextMonitors] as const;
+            return [{ upgradedFromBackground: false }, nextMonitors] as const;
           }),
         );
       });
@@ -940,8 +1109,10 @@ export const layer = Layer.effect(
 
     const releaseCwdMonitor = Effect.fn("VcsStatusBroadcaster.releaseCwdMonitor")(function* (
       cwd: string,
+      options?: { readonly backgroundOnly?: boolean },
     ) {
       const key = cwdCacheKey(cwd);
+      const interactiveDelta = options?.backgroundOnly === true ? 0 : 1;
       const monitorToInterrupt = yield* SynchronizedRef.modify(monitorsRef, (activeMonitors) => {
         const existing = activeMonitors.get(key);
         if (!existing) {
@@ -949,14 +1120,25 @@ export const layer = Layer.effect(
         }
 
         if (existing.subscriberCount > 1) {
+          const nextInteractiveCount = Math.max(
+            0,
+            existing.interactiveSubscriberCount - interactiveDelta,
+          );
+          if (nextInteractiveCount > 0) {
+            interactiveCountByKey.set(key, nextInteractiveCount);
+          } else {
+            interactiveCountByKey.delete(key);
+          }
           const nextMonitors = new Map(activeMonitors);
           nextMonitors.set(key, {
             ...existing,
             subscriberCount: existing.subscriberCount - 1,
+            interactiveSubscriberCount: nextInteractiveCount,
           });
           return [null, nextMonitors] as const;
         }
 
+        interactiveCountByKey.delete(key);
         const nextMonitors = new Map(activeMonitors);
         nextMonitors.delete(key);
         return [existing.fiber, nextMonitors] as const;
@@ -971,24 +1153,40 @@ export const layer = Layer.effect(
     // kick off a background refresh for parts that are old enough to have
     // drifted so freshly opened threads converge without a manual refresh.
     const revalidateStaleSnapshot = Effect.fn("VcsStatusBroadcaster.revalidateStaleSnapshot")(
-      function* (cwd: string, cached: CachedVcsStatus | null) {
-        if (cached === null) {
+      function* (
+        cwd: string,
+        cached: CachedVcsStatus | null,
+        options?: { readonly forcePrLookup?: boolean },
+      ) {
+        const needsPrLookup = options?.forcePrLookup === true;
+        if (cached === null && !needsPrLookup) {
           return;
         }
+        const key = cwdCacheKey(cwd);
         const nowMs = yield* Clock.currentTimeMillis;
         const staleLocal =
+          cached !== null &&
           cached.local !== null &&
           nowMs - cached.local.updatedAtMs >= Duration.toMillis(SNAPSHOT_LOCAL_REVALIDATE_AGE);
         const staleRemote =
+          cached !== null &&
           cached.remote !== null &&
           nowMs - cached.remote.updatedAtMs >= Duration.toMillis(SNAPSHOT_REMOTE_REVALIDATE_AGE);
-        if (!staleLocal && !staleRemote) {
+        if (!staleLocal && !staleRemote && !needsPrLookup) {
           return;
         }
+        const skipPullRequestLookup = !hasInteractiveSubscriber(key);
         yield* Effect.all(
           [
             ...(staleLocal ? [refreshLocalStatus(cwd)] : []),
-            ...(staleRemote ? [refreshRemoteStatus(cwd)] : []),
+            ...(staleRemote || needsPrLookup
+              ? [
+                  refreshRemoteStatus(cwd, {
+                    ...(skipPullRequestLookup ? { skipPullRequestLookup: true } : {}),
+                    ...(!staleRemote && needsPrLookup ? { skipUpstreamFetch: true } : {}),
+                  }),
+                ]
+              : []),
           ],
           { concurrency: "unbounded" },
         ).pipe(
@@ -1008,14 +1206,22 @@ export const layer = Layer.effect(
           const cached = yield* getCachedStatus(cwd);
           const initialLocal = cached?.local ? cached.local.value : yield* loadLocalStatus(cwd);
           const initialRemote = cached?.remote?.value ?? null;
-          yield* revalidateStaleSnapshot(cwd, cached);
-          yield* retainCwdMonitor(
+          const isBackgroundOnly = options?.backgroundOnly === true;
+          const { upgradedFromBackground } = yield* retainCwdMonitor(
             cwd,
             options?.automaticRemoteRefreshInterval ??
               Effect.succeed(DEFAULT_VCS_STATUS_REFRESH_INTERVAL),
+            { backgroundOnly: isBackgroundOnly },
           );
-
-          const release = releaseCwdMonitor(cwd).pipe(Effect.ignore, Effect.asVoid);
+          const release = releaseCwdMonitor(cwd, { backgroundOnly: isBackgroundOnly }).pipe(
+            Effect.ignore,
+            Effect.asVoid,
+          );
+          yield* revalidateStaleSnapshot(cwd, cached, {
+            forcePrLookup:
+              upgradedFromBackground &&
+              (cached?.remote == null || cached.remote.skippedPrLookup === true),
+          }).pipe(Effect.onError(() => release));
 
           const cwdKey = cwdCacheKey(cwd);
           return Stream.concat(

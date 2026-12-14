@@ -71,9 +71,12 @@ describe("AutomaticGitFetchSupervisor", () => {
         const projectA = project("project-a", "/repo-a");
         const projectB = project("project-b", "/repo-b");
 
+        const observedBackgroundFlags: Array<boolean | undefined> = [];
+
         const broadcasterLayer = Layer.mock(VcsStatusBroadcaster)({
-          streamStatus: ({ cwd }) =>
-            Stream.concat(
+          streamStatus: ({ cwd }, options) => {
+            observedBackgroundFlags.push(options?.backgroundOnly);
+            return Stream.concat(
               Stream.fromEffect(
                 Ref.update(activeRoots, (roots) => new Set(roots).add(cwd)).pipe(
                   Effect.andThen(Queue.offer(transitions, `started:${cwd}`)),
@@ -100,7 +103,8 @@ describe("AutomaticGitFetchSupervisor", () => {
                   return next;
                 }).pipe(Effect.andThen(Queue.offer(transitions, `stopped:${cwd}`)), Effect.asVoid),
               ),
-            ),
+            );
+          },
         });
         const engineLayer = Layer.mock(OrchestrationEngineService)({
           subscribeDomainEvents: Effect.map(
@@ -170,6 +174,7 @@ describe("AutomaticGitFetchSupervisor", () => {
             });
             expect(yield* takeTransition).toBe("stopped:/repo-a");
             expect(yield* Ref.get(activeRoots)).toEqual(new Set(["/repo-c"]));
+            expect(observedBackgroundFlags).toEqual([true, true, true]);
           }).pipe(Effect.provide(liveLayer)),
         );
 

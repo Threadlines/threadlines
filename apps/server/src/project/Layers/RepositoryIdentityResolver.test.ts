@@ -12,6 +12,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Scheduler from "effect/Scheduler";
 import { TestClock } from "effect/testing";
 import { ChildProcessSpawner } from "effect/process";
@@ -1070,6 +1071,74 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
           Effect.provide(resolverLayer),
           Effect.provideService(Scheduler.MaxOpsBeforeYield, 3),
         );
+      }),
+  );
+
+  it.effect(
+    "returns null with zero Git subprocesses when a checkout disappears between outer and inner presence checks",
+    () =>
+      Effect.gen(function* () {
+        const realFs = yield* FileSystem.FileSystem;
+        const targetDir = yield* realFs.makeTempDirectoryScoped({
+          prefix: "t3-repository-identity-vanished-",
+        });
+        let statCount = 0;
+        let spawnedCommands = 0;
+
+        const flakyFsLayer = Layer.succeed(FileSystem.FileSystem, {
+          ...realFs,
+          stat: (target) => {
+            if (target === targetDir) {
+              statCount += 1;
+              if (statCount >= 2) {
+                return Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "NotFound",
+                    module: "FileSystem",
+                    method: "stat",
+                    pathOrDescriptor: target,
+                    description: "ENOENT: no such file or directory",
+                    cause: Object.assign(new Error("ENOENT: no such file or directory"), {
+                      code: "ENOENT",
+                    }),
+                  }),
+                );
+              }
+            }
+            return realFs.stat(target);
+          },
+        });
+        const countingRunnerLayer = Layer.succeed(ProcessRunner.ProcessRunner, {
+          run: () => {
+            spawnedCommands += 1;
+            return Effect.succeed({
+              stdout: "",
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(1),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+            });
+          },
+        });
+
+        const resolverLayer = Layer.effect(
+          RepositoryIdentityResolver,
+          makeRepositoryIdentityResolver({ cacheCapacity: 16 }),
+        ).pipe(
+          Layer.provide(flakyFsLayer),
+          Layer.provide(countingRunnerLayer),
+          Layer.provide(NodeServices.layer),
+        );
+
+        const resolved = yield* Effect.gen(function* () {
+          const resolver = yield* RepositoryIdentityResolver;
+          return yield* resolver.resolve(targetDir);
+        }).pipe(Effect.provide(resolverLayer));
+
+        expect(resolved).toBeNull();
+        expect(statCount).toBeGreaterThanOrEqual(2);
+        expect(spawnedCommands).toBe(0);
       }),
   );
 });

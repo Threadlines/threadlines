@@ -65,7 +65,7 @@ function toChangeRequest(summary: GitHubCli.GitHubPullRequestSummary): ChangeReq
     baseRefName: summary.baseRefName,
     headRefName: summary.headRefName,
     state: summary.state ?? "open",
-    updatedAt: Option.none(),
+    updatedAt: summary.updatedAt ?? Option.none(),
     ...(summary.autoMergeEnabled !== undefined
       ? { autoMergeEnabled: summary.autoMergeEnabled }
       : {}),

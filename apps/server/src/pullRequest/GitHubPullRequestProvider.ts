@@ -57,6 +57,7 @@ import {
   BRANCH_PROTECTION_RULES_GRAPHQL_QUERY,
   buildCleanedGitHubMergeMessage,
   buildGitHubListBehindCheckRequest,
+  buildGitHubRepositoryPullRequestsListQuery,
   buildGitHubReviewerRequestJson,
   buildGitHubReviewSubmissionJson,
   decodeGitHubAuthoredPullRequestsJson,
@@ -73,6 +74,7 @@ import {
   decodeGitHubPullRequestNodeIdJson,
   decodeGitHubPullRequestReviewThreadsPageJson,
   decodeGitHubPullRequestViewedFilesPageJson,
+  decodeGitHubRepositoryPullRequestsListJson,
   decodeGitHubReviewThreadResolutionPageJson,
   type GitHubBranchRules,
   type GitHubFailedWorkflowRunsPage,
@@ -367,6 +369,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
     readonly host?: string;
     readonly query: string;
     readonly variables: Readonly<Record<string, GitHubGraphQlVariable>>;
+    readonly maxOutputBytes?: number;
   }) =>
     run({
       operation: input.operation,
@@ -374,6 +377,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
       host: resolveHost(input.host),
       args: ["api", "graphql", ...apiHostArgs(input.host), "--input", "-"],
       stdin: encodeGraphQlRequestJson({ query: input.query, variables: input.variables }),
+      ...(input.maxOutputBytes === undefined ? {} : { maxOutputBytes: input.maxOutputBytes }),
     });
 
   const graphqlRead = <A>(input: {
@@ -382,6 +386,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
     readonly host?: string;
     readonly query: string;
     readonly variables: Readonly<Record<string, GitHubGraphQlVariable>>;
+    readonly maxOutputBytes?: number;
     readonly decode: (raw: string) => Result.Result<A, Cause.Cause<Schema.SchemaError>>;
   }) =>
     graphql(input).pipe(
@@ -1061,6 +1066,114 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
       );
     });
 
+  /**
+   * 50 PRs with up to 100 detailed check contexts each can exceed the default
+   * 1 MB process output cap on busy repositories; allow up to 16 MiB for list
+   * payloads so large repos never fail decoding from truncated JSON.
+   */
+  const LIST_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+
+  /** Hosts (such as older GHES) whose GraphQL schema lacks fields in the unified list query. */
+  const graphqlListUnsupportedHosts = new Set<string>();
+
+  const isGraphQlListSchemaFallbackDetail = (detail: string): boolean =>
+    /Field '[^']+' doesn't exist on type/iu.test(detail) ||
+    /Unknown type '[^']+'/iu.test(detail) ||
+    /No such type \S+, so it can't be a fragment condition/iu.test(detail) ||
+    /Fragment cannot be spread here/iu.test(detail) ||
+    /Field '[^']+' cannot be selected/iu.test(detail) ||
+    /Unknown argument '[^']+' on field/iu.test(detail);
+
+  const listChangeRequestsViaCli = (
+    validated: ProviderRepositoryRef & {
+      readonly state: PullRequestListState;
+      readonly limit: number;
+    },
+  ): Effect.Effect<ReadonlyArray<GitHubPullRequestListRow>, PullRequestProviderError> =>
+    run({
+      operation: "list",
+      cwd: validated.cwd,
+      host: resolveHost(validated.host),
+      maxOutputBytes: LIST_MAX_OUTPUT_BYTES,
+      args: [
+        "pr",
+        "list",
+        ...repositoryArgs(validated.repository, validated.host),
+        "--state",
+        validated.state,
+        "--limit",
+        String(validated.limit),
+        "--json",
+        listFieldsFor(validated.state),
+      ],
+    }).pipe(
+      Effect.flatMap((output) => {
+        const raw = output.stdout.trim();
+        if (raw.length === 0) {
+          return Effect.succeed([]);
+        }
+        const decoded = decodeGitHubPullRequestListJson(raw);
+        return Result.isSuccess(decoded)
+          ? Effect.succeed(decoded.success)
+          : Effect.fail(decodeError("list", "PR list", decoded.failure));
+      }),
+      Effect.flatMap((rows) => withGitHubMergeQueue(github.execute, validated.cwd, rows, true)),
+    );
+
+  const listChangeRequestsViaGraphql = (
+    validated: ProviderRepositoryRef & {
+      readonly state: PullRequestListState;
+      readonly limit: number;
+    },
+  ): Effect.Effect<
+    ReadonlyArray<GitHubPullRequestListRow> | "schema-fallback",
+    PullRequestProviderError
+  > => {
+    const { owner, name } = repositoryParts(validated.repository);
+    return github
+      .execute({
+        cwd: validated.cwd,
+        host: resolveHost(validated.host),
+        args: ["api", "graphql", ...apiHostArgs(validated.host), "--input", "-"],
+        stdin: encodeGraphQlRequestJson({
+          query: buildGitHubRepositoryPullRequestsListQuery(validated.state),
+          variables: { owner, name, first: validated.limit },
+        }),
+        maxOutputBytes: LIST_MAX_OUTPUT_BYTES,
+      })
+      .pipe(
+        Effect.matchEffect({
+          onFailure: (error) => {
+            const providerError = toProviderError("list", error);
+            if (
+              providerError.reason === "failed" &&
+              isGraphQlListSchemaFallbackDetail(error.detail)
+            ) {
+              return Effect.succeed<"schema-fallback">("schema-fallback");
+            }
+            return Effect.fail(providerError);
+          },
+          onSuccess: (output) => {
+            const decoded = decodeGitHubRepositoryPullRequestsListJson(output.stdout.trim());
+            if (!Result.isSuccess(decoded)) {
+              return Effect.fail(decodeError("list", "GraphQL", decoded.failure));
+            }
+            const rows = decoded.success;
+            return rows === null
+              ? Effect.fail(
+                  new PullRequestProviderError({
+                    provider: PROVIDER_KIND,
+                    operation: "list",
+                    reason: "failed",
+                    detail: `Could not resolve to a Repository with the name '${validated.repository}'.`,
+                  }),
+                )
+              : Effect.succeed(rows);
+          },
+        }),
+      );
+  };
+
   const provider: PullRequestProviderApi = {
     kind: PROVIDER_KIND,
     capabilities: GITHUB_PULL_REQUEST_CAPABILITIES,
@@ -1079,34 +1192,20 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
       ),
 
     listChangeRequests: (input) =>
-      withValidatedRef("list", input, (validated) =>
-        run({
-          operation: "list",
-          cwd: validated.cwd,
-          host: resolveHost(validated.host),
-          args: [
-            "pr",
-            "list",
-            ...repositoryArgs(validated.repository, validated.host),
-            "--state",
-            validated.state,
-            "--limit",
-            String(validated.limit),
-            "--json",
-            listFieldsFor(validated.state),
-          ],
-        }).pipe(
-          Effect.flatMap((output) => {
-            const raw = output.stdout.trim();
-            if (raw.length === 0) {
-              return Effect.succeed([]);
-            }
-            const decoded = decodeGitHubPullRequestListJson(raw);
-            return Result.isSuccess(decoded)
-              ? Effect.succeed(decoded.success)
-              : Effect.fail(decodeError("list", "PR list", decoded.failure));
-          }),
-          Effect.flatMap((rows) => withGitHubMergeQueue(github.execute, validated.cwd, rows, true)),
+      withValidatedRef("list", input, (validated) => {
+        const host = resolveHost(validated.host);
+        const readRows = graphqlListUnsupportedHosts.has(host)
+          ? listChangeRequestsViaCli(validated)
+          : listChangeRequestsViaGraphql(validated).pipe(
+              Effect.flatMap((rows) => {
+                if (rows === "schema-fallback") {
+                  graphqlListUnsupportedHosts.add(host);
+                  return listChangeRequestsViaCli(validated);
+                }
+                return Effect.succeed(rows);
+              }),
+            );
+        return readRows.pipe(
           Effect.flatMap((rows) =>
             withAuthorAvatars({
               operation: "list",
@@ -1116,8 +1215,8 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
             }),
           ),
           Effect.flatMap((rows) => withBranchRequirements(validated, rows)),
-        ),
-      ),
+        );
+      }),
 
     lookupChangeRequests: (input) => lookupChangeRequests(input),
 
@@ -1948,6 +2047,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
       heldBaseStates.clear();
       pullRequestNodeIds.clear();
       heldBranchRules.clear();
+      graphqlListUnsupportedHosts.clear();
     }),
   };
 

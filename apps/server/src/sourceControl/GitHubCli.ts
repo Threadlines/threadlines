@@ -1,6 +1,8 @@
 import * as Context from "effect/Context";
+import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
@@ -43,6 +45,7 @@ export interface GitHubPullRequestSummary {
   readonly baseRefName: string;
   readonly headRefName: string;
   readonly state?: "open" | "closed" | "merged";
+  readonly updatedAt?: Option.Option<DateTime.Utc>;
   /** Auto-merge is enabled or the PR is in the merge queue. */
   readonly autoMergeEnabled?: boolean;
   readonly isCrossRepository?: boolean;
@@ -397,7 +400,7 @@ export const make = Effect.fn("makeGitHubCli")(function* () {
           "--limit",
           String(input.limit ?? 1),
           "--json",
-          "id,number,title,url,baseRefName,headRefName,state,mergedAt,autoMergeRequest,isCrossRepository,headRepository,headRepositoryOwner",
+          "id,number,title,url,baseRefName,headRefName,state,mergedAt,updatedAt,autoMergeRequest,isCrossRepository,headRepository,headRepositoryOwner",
         ],
       }).pipe(
         Effect.map((result) => result.stdout.trim()),
@@ -418,7 +421,10 @@ export const make = Effect.fn("makeGitHubCli")(function* () {
 
                   return withGitHubMergeQueue(execute, input.cwd, decoded.success).pipe(
                     Effect.map((rows) =>
-                      rows.map(({ id: _id, updatedAt: _updatedAt, ...summary }) => summary),
+                      rows.map(({ id: _id, updatedAt, ...summary }) => ({
+                        ...summary,
+                        ...(Option.isSome(updatedAt) ? { updatedAt } : {}),
+                      })),
                     ),
                   );
                 }),

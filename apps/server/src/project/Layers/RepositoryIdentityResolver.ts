@@ -47,6 +47,7 @@ import {
   gitConfigFingerprintStillHolds,
   type GitConfigFingerprint,
 } from "../../vcs/gitConfigFingerprint.ts";
+import { checkoutPresence } from "../../vcs/CheckoutPresence.ts";
 import { findNearestVcsMarker, resolveJjWorkspaceLayout } from "../../vcs/jjLayout.ts";
 import { parseJjRemoteList } from "../../vcs/jjParsers.ts";
 import {
@@ -309,6 +310,8 @@ interface RepositoryRootCheck {
 interface RepositoryRootLookup {
   readonly root: string;
   readonly check: RepositoryRootCheck | null;
+  /** True when `cwd` was confirmed missing on disk before probing VCS commands. */
+  readonly missing?: boolean;
 }
 
 const makeRepositoryRootChecks = Effect.fn("makeRepositoryRootChecks")(function* () {
@@ -450,7 +453,14 @@ const makeRepositoryRootChecks = Effect.fn("makeRepositoryRootChecks")(function*
 const resolveRepositoryRoot = Effect.fn("resolveRepositoryIdentityCacheKey")(function* (
   cwd: string,
   checks: Effect.Success<ReturnType<typeof makeRepositoryRootChecks>>,
-): Effect.fn.Return<RepositoryRootLookup, never, ProcessRunner.ProcessRunner> {
+): Effect.fn.Return<
+  RepositoryRootLookup,
+  never,
+  ProcessRunner.ProcessRunner | FileSystem.FileSystem
+> {
+  if ((yield* checkoutPresence(cwd)) === "missing") {
+    return { root: cwd, check: null, missing: true };
+  }
   // Check nearest on-disk VCS marker first so a pure `.jj` workspace nested
   // inside an outer Git checkout resolves to its own `.jj` root rather than
   // inheriting the enclosing Git repository's identity.
@@ -605,6 +615,7 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn("resolveRepositoryIdenti
 export const makeRepositoryIdentityResolver = Effect.fn("makeRepositoryIdentityResolver")(
   function* (options: RepositoryIdentityResolverOptions = {}) {
     const processRunner = yield* ProcessRunner.ProcessRunner;
+    const fileSystem = yield* FileSystem.FileSystem;
     const secretStore = yield* Effect.serviceOption(ServerSecretStore);
     const checks = yield* makeRepositoryRootChecks();
     const capacity = options.cacheCapacity ?? DEFAULT_REPOSITORY_IDENTITY_CACHE_CAPACITY;
@@ -613,6 +624,7 @@ export const makeRepositoryIdentityResolver = Effect.fn("makeRepositoryIdentityR
       (cwd) =>
         resolveRepositoryRoot(cwd, checks).pipe(
           Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
         ),
       {
         capacity,
@@ -763,8 +775,11 @@ export const makeRepositoryIdentityResolver = Effect.fn("makeRepositoryIdentityR
       const normalizedKey =
         process.platform === "win32" ? normalizeFilesystemPathForComparison(cwd) : cwd;
       const remembered = yield* Cache.get(repositoryRootCache, normalizedKey);
+      if (remembered.missing === true) {
+        return remembered;
+      }
       if (yield* checkRootStillHoldsCoalesced(cwd, remembered)) {
-        return remembered.root;
+        return remembered;
       }
       // Drops only the entry just checked, so callers that found the same
       // stale entry together share the one git run that replaces it.
@@ -773,13 +788,24 @@ export const makeRepositoryIdentityResolver = Effect.fn("makeRepositoryIdentityR
         normalizedKey,
         (current) => current === remembered,
       );
-      return (yield* Cache.get(repositoryRootCache, normalizedKey)).root;
+      return yield* Cache.get(repositoryRootCache, normalizedKey);
     });
 
     const resolve: RepositoryIdentityResolverShape["resolve"] = Effect.fn(
       "RepositoryIdentityResolver.resolve",
     )(function* (cwd) {
-      const root = yield* resolveRoot(cwd);
+      if (
+        (yield* checkoutPresence(cwd).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+        )) === "missing"
+      ) {
+        return null;
+      }
+      const rootLookup = yield* resolveRoot(cwd);
+      if (rootLookup.missing === true) {
+        return null;
+      }
+      const root = rootLookup.root;
       const remembered = yield* Cache.get(repositoryIdentityCache, root);
       if (remembered.configFingerprint === null) {
         return remembered.identity;

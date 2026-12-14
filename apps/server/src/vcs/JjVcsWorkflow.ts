@@ -1103,7 +1103,8 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     const lastFetchMs = lastRemoteFetchMsByRepo.get(layout.realJjRepoDir);
     const shouldFetch =
       options?.forceRefresh === true ||
-      (options?.upstreamMaxAgeMs !== undefined &&
+      (options?.skipUpstreamFetch !== true &&
+        options?.upstreamMaxAgeMs !== undefined &&
         (lastFetchMs === undefined || nowMs - lastFetchMs >= options.upstreamMaxAgeMs));
     if (shouldFetch) {
       const remotes = yield* listRemotesInternal(layout.realWorkspaceRoot);
