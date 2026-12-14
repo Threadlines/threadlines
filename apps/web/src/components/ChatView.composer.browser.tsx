@@ -1,4 +1,6 @@
 import {
+  ChildRequestId,
+  EventId,
   ORCHESTRATION_WS_METHODS,
   MessageId,
   type OrchestrationReadModel,
@@ -1551,6 +1553,156 @@ describe("ChatView (full app): composer", () => {
       );
     } finally {
       // The choice outlives the view; later tests start from the thread's own agent.
+      useRoomRecipientStore.getState().choose(THREAD_REF, null);
+      await mounted.cleanup();
+    }
+  });
+
+  it("keeps showing the addressed room agent's suggestion after another agent answers a child report", async () => {
+    const astraId = "4d3c2b1a-9f8e-4d7c-8b6a-5f4e3d2c1b0a" as ThreadParticipantId;
+    const ownTurnId = "turn-prompt-suggestion" as TurnId;
+    const astraTurnId = "turn-astra-child-report" as TurnId;
+    const base = createSnapshotWithPromptSuggestion("Open a PR for this branch");
+    // Pin the composer to the thread's own agent while Astra holds the latest turn.
+    useRoomRecipientStore.getState().choose(THREAD_REF, null);
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...base,
+        threads: base.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                participants: [
+                  {
+                    id: astraId,
+                    handle: "GPT-6.3-Astra",
+                    modelSelection: {
+                      instanceId: ProviderInstanceId.make("codex"),
+                      model: "gpt-5.3-codex",
+                    },
+                    joinedAt: NOW_ISO,
+                    leftAt: null,
+                  },
+                ],
+                messages: [
+                  ...thread.messages,
+                  {
+                    id: MessageId.make("msg-own-reply"),
+                    role: "assistant" as const,
+                    text: "The changes are uncommitted. Let me know if you want a PR opened.",
+                    turnId: ownTurnId,
+                    streaming: false,
+                    createdAt: "2026-02-23T00:00:10.000Z",
+                    updatedAt: "2026-02-23T00:00:10.000Z",
+                  },
+                  {
+                    id: MessageId.make("msg-child-report"),
+                    role: "user" as const,
+                    text: "Windows verification passed.",
+                    participantId: astraId,
+                    fromThread: {
+                      threadId: "thread-child-windows" as ThreadId,
+                      requestId: ChildRequestId.make("req-child-windows"),
+                      kind: "report" as const,
+                    },
+                    turnId: null,
+                    streaming: false,
+                    createdAt: "2026-02-23T00:01:00.000Z",
+                    updatedAt: "2026-02-23T00:01:00.000Z",
+                  },
+                  {
+                    id: MessageId.make("msg-astra-reply"),
+                    role: "assistant" as const,
+                    text: "Final Windows verification passed.",
+                    participantId: astraId,
+                    turnId: astraTurnId,
+                    streaming: false,
+                    createdAt: "2026-02-23T00:01:03.000Z",
+                    updatedAt: "2026-02-23T00:01:03.000Z",
+                  },
+                ],
+                latestTurn: {
+                  turnId: astraTurnId,
+                  state: "completed" as const,
+                  requestedAt: "2026-02-23T00:01:00.000Z",
+                  startedAt: "2026-02-23T00:01:01.000Z",
+                  completedAt: "2026-02-23T00:01:03.000Z",
+                  assistantMessageId: MessageId.make("msg-astra-reply"),
+                },
+                session: {
+                  ...thread.session!,
+                  participantId: astraId,
+                  providerName: "codex",
+                  providerInstanceId: ProviderInstanceId.make("codex"),
+                  status: "ready" as const,
+                  activeTurnId: null,
+                  updatedAt: "2026-02-23T00:01:03.000Z",
+                },
+                activities: [
+                  ...thread.activities,
+                  {
+                    id: EventId.make("activity-astra-suggestion"),
+                    tone: "info" as const,
+                    kind: "prompt-suggestion.updated",
+                    summary: "Prompt suggestion updated",
+                    payload: { suggestion: "Run the Windows smoke suite", provider: "codex" },
+                    turnId: astraTurnId,
+                    participantId: astraId,
+                    createdAt: "2026-02-23T00:01:04.000Z",
+                  },
+                ],
+              }
+            : thread,
+        ),
+      },
+      configureFixture: (nextFixture) => {
+        nextFixture.serverConfig = {
+          ...nextFixture.serverConfig,
+          providers: [...nextFixture.serverConfig.providers, CLAUDE_TEST_PROVIDER],
+        };
+      },
+    });
+
+    try {
+      const suggestionText = await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-prompt-suggestion-text="true"]'),
+        "Unable to find the addressed room agent's fallback prompt suggestion.",
+      );
+      expect(suggestionText.textContent).toBe("Open a PR for this branch");
+
+      // Escape dismisses the fallback turn's suggestion specifically.
+      const composerEditor = await waitForComposerEditor();
+      composerEditor.focus();
+      composerEditor.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+      await waitForElement(
+        () => (document.querySelector('[data-prompt-suggestion="true"]') ? null : document.body),
+        "Pressing Escape did not dismiss the fallback prompt suggestion.",
+      );
+
+      // Switching to Astra still shows Astra's own suggestion on the latest turn.
+      useRoomRecipientStore.getState().choose(THREAD_REF, astraId);
+      const astraSuggestion = await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-prompt-suggestion-text="true"]'),
+        "Unable to find Astra's prompt suggestion after switching recipients.",
+      );
+      expect(astraSuggestion.textContent).toBe("Run the Windows smoke suite");
+
+      // Dismissing Astra's suggestion and switching back must not resurrect Gemini's.
+      composerEditor.focus();
+      composerEditor.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+      await waitForElement(
+        () => (document.querySelector('[data-prompt-suggestion="true"]') ? null : document.body),
+        "Pressing Escape did not dismiss Astra's prompt suggestion.",
+      );
+      useRoomRecipientStore.getState().choose(THREAD_REF, null);
+      await waitForLayout();
+      expect(document.querySelector('[data-prompt-suggestion="true"]')).toBeNull();
+    } finally {
       useRoomRecipientStore.getState().choose(THREAD_REF, null);
       await mounted.cleanup();
     }

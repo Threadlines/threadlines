@@ -272,6 +272,7 @@ import { deriveLatestContextWindowSnapshot } from "../../lib/contextWindow";
 import {
   suggestionSettingKey,
   resolvePromptSuggestionView,
+  resolveRoomFallbackSuggestionTurnId,
   selectPromptSuggestion,
 } from "../../lib/promptSuggestions";
 import {
@@ -1745,10 +1746,26 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     (showPlanFollowUpPrompt && activeProposedPlan !== null);
   const showCollapsedMobilePromptRow =
     isComposerCollapsedMobile && !isComposerApprovalState && pendingUserInputs.length === 0;
-  // Turn whose suggestion the user already responded to. Suppresses the stale
-  // suggestion from flashing back over an empty composer while the next turn is
-  // connecting / starting (before it registers as the latest turn).
-  const [dismissedSuggestionTurnId, setDismissedSuggestionTurnId] = useState<TurnId | null>(null);
+  // Turns whose suggestions the user already acted on (by sending a follow-up
+  // or pressing Escape). Kept as a set so dismissing a second room agent's
+  // suggestion does not bring back an earlier agent's dismissed suggestion, and
+  // suppresses post-submit flash until a newer turn registers.
+  const [dismissedSuggestionTurnIds, setDismissedSuggestionTurnIds] = useState<ReadonlySet<TurnId>>(
+    () => new Set(),
+  );
+  const dismissSuggestionTurn = useCallback((turnId: TurnId | null | undefined) => {
+    if (turnId == null) {
+      return;
+    }
+    setDismissedSuggestionTurnIds((previous) => {
+      if (previous.has(turnId)) {
+        return previous;
+      }
+      const next = new Set(previous);
+      next.add(turnId);
+      return next;
+    });
+  }, []);
   const queuedFollowUpCount = activeThread?.queuedFollowUps?.length ?? 0;
 
   const composerFooterHasWideActions = showPlanFollowUpPrompt;
@@ -1982,15 +1999,37 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     participants: activeThread?.participants ?? [],
   });
   const threadMessages = activeThread?.messages;
+  const roomTurnOwnersByTurnId = useMemo(
+    () => (threadHasOtherAgents ? roomTurnOwners(threadMessages ?? []) : undefined),
+    [threadHasOtherAgents, threadMessages],
+  );
   // Undefined while the thread's own agent is the only one: every record is its own.
   const isFromRecipientAgent = useMemo(() => {
-    if (!threadHasOtherAgents) {
+    if (!roomTurnOwnersByTurnId) {
       return undefined;
     }
-    const turnOwners = roomTurnOwners(threadMessages ?? []);
     return (activity: OrchestrationThreadActivity) =>
-      roomActivityAgent(activity, turnOwners) === recipientAgentId;
-  }, [recipientAgentId, threadHasOtherAgents, threadMessages]);
+      roomActivityAgent(activity, roomTurnOwnersByTurnId) === recipientAgentId;
+  }, [recipientAgentId, roomTurnOwnersByTurnId]);
+  const fallbackSuggestionTurnId = useMemo(() => {
+    const latestTurn = activeThread?.latestTurn ?? null;
+    if (!roomTurnOwnersByTurnId || !latestTurn || latestTurn.state === "running") {
+      return null;
+    }
+    return resolveRoomFallbackSuggestionTurnId({
+      messages: threadMessages ?? [],
+      recipientAgentId,
+      turnOwners: roomTurnOwnersByTurnId,
+      latestTurnId: latestTurn.turnId,
+      sessionParticipantId: activeThread?.session?.participantId ?? null,
+    });
+  }, [
+    activeThread?.latestTurn,
+    activeThread?.session?.participantId,
+    recipientAgentId,
+    roomTurnOwnersByTurnId,
+    threadMessages,
+  ]);
   const activeContextWindow = useMemo(
     () => deriveLatestContextWindowSnapshot(activeThreadActivities ?? [], isFromRecipientAgent),
     [activeThreadActivities, isFromRecipientAgent],
@@ -2019,13 +2058,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         showPlanFollowUpPrompt,
         queuedMessageCount: queuedFollowUpCount,
         latestTurn: activeThread?.latestTurn ?? null,
-        dismissedTurnId: dismissedSuggestionTurnId,
+        fallbackTurnId: fallbackSuggestionTurnId,
+        dismissedTurnId: null,
+        dismissedTurnIds: dismissedSuggestionTurnIds,
         activities: activeThreadActivities ?? [],
       }),
     [
       activeThread?.latestTurn,
       activeThreadActivities,
-      dismissedSuggestionTurnId,
+      dismissedSuggestionTurnIds,
+      fallbackSuggestionTurnId,
       isComposerApprovalState,
       isFromRecipientAgent,
       isSendBusy,
@@ -3135,8 +3177,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       // Sending a follow-up to a completed turn consumes that turn's suggestion;
       // keep it hidden until a newer turn produces its own.
       const latestTurn = activeThread?.latestTurn ?? null;
-      if (composerSendState.hasSendableContent && latestTurn?.state === "completed") {
-        setDismissedSuggestionTurnId(latestTurn.turnId);
+      const turnToDismiss =
+        fallbackSuggestionTurnId ?? (latestTurn?.state === "completed" ? latestTurn.turnId : null);
+      if (composerSendState.hasSendableContent && turnToDismiss !== null) {
+        dismissSuggestionTurn(turnToDismiss);
       }
       onSend(event, options);
       if (shouldBlurMobileComposerOnSubmit()) {
@@ -3145,6 +3189,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     },
     [
       activeThread?.latestTurn,
+      dismissSuggestionTurn,
+      fallbackSuggestionTurnId,
       hasBlockingQuestion,
       includesDestination,
       blurMobileComposerAfterSend,
@@ -3235,7 +3281,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         composerEditorRef.current?.canShowCompletion() === false
       )
     ) {
-      setDismissedSuggestionTurnId(activeThread?.latestTurn?.turnId ?? null);
+      dismissSuggestionTurn(fallbackSuggestionTurnId ?? activeThread?.latestTurn?.turnId ?? null);
       return true;
     }
     // Cmd/Ctrl+Enter sends this one message the other way from the send
