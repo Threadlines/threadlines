@@ -9339,4 +9339,365 @@ describe("ProviderRuntimeIngestion", () => {
     );
     expect(activity?.payload).toEqual({ reason: "turn_failed" });
   });
+
+  it("records a late prompt suggestion from a room agent after another participant takes the slot, and ignores stale or departed ones", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-late-suggestion");
+    const astraId = ThreadParticipantId.make("11111111-1111-4111-8111-111111111111");
+    const departedId = ThreadParticipantId.make("22222222-2222-4222-8222-222222222222");
+    const geminiTurnId = asTurnId("turn-gemini-1");
+    const astraTurnId = asTurnId("turn-astra-1");
+    const interruptedTurnId = asTurnId("turn-gemini-interrupted");
+    const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+      Effect.runPromise(harness.engine.dispatch(command));
+
+    await dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("cmd-late-sug-create"),
+      threadId,
+      projectId: asProjectId("project-1"),
+      title: "Room Suggestion Test",
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("antigravity"),
+        model: "gemini-4-neon",
+      },
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "full-access",
+      branch: null,
+      worktreePath: null,
+      createdAt: now,
+    });
+    await dispatch({
+      type: "thread.participant.add",
+      commandId: CommandId.make("cmd-late-sug-add-astra"),
+      threadId,
+      participant: {
+        id: astraId,
+        handle: "GPT-6.3-Astra",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-6.3-astra",
+        },
+      },
+      createdAt: now,
+    });
+    await dispatch({
+      type: "thread.participant.add",
+      commandId: CommandId.make("cmd-late-sug-add-departed"),
+      threadId,
+      participant: {
+        id: departedId,
+        handle: "Claude",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus-4-6",
+        },
+      },
+      createdAt: now,
+    });
+
+    // Gemini completes a turn while holding the slot.
+    await dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make("cmd-late-sug-gemini-slot"),
+      threadId,
+      session: {
+        threadId,
+        participantId: null,
+        status: "ready",
+        providerName: "antigravity",
+        providerInstanceId: ProviderInstanceId.make("antigravity"),
+        providerThreadId: "gemini-provider-thread",
+        runtimeMode: "full-access",
+        activeTurnId: null,
+        updatedAt: now,
+        lastError: null,
+      },
+      createdAt: now,
+    });
+    harness.emit({
+      type: "turn.started",
+      eventId: asEventId("evt-late-sug-gemini-start"),
+      provider: ProviderDriverKind.make("antigravity"),
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      providerThreadId: "gemini-provider-thread",
+      threadId,
+      turnId: geminiTurnId,
+      createdAt: "2026-01-01T00:00:01.000Z",
+    });
+    harness.emit({
+      type: "content.delta",
+      eventId: asEventId("evt-late-sug-gemini-delta"),
+      provider: ProviderDriverKind.make("antigravity"),
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      providerThreadId: "gemini-provider-thread",
+      threadId,
+      turnId: geminiTurnId,
+      createdAt: "2026-01-01T00:00:01.500Z",
+      payload: {
+        streamKind: "assistant_text",
+        delta: "The changes are uncommitted. Let me know if you want a PR opened.",
+      },
+    });
+    harness.emit({
+      type: "turn.completed",
+      eventId: asEventId("evt-late-sug-gemini-end"),
+      provider: ProviderDriverKind.make("antigravity"),
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      providerThreadId: "gemini-provider-thread",
+      threadId,
+      turnId: geminiTurnId,
+      createdAt: "2026-01-01T00:00:02.000Z",
+      payload: { state: "completed" },
+    });
+    // Record an interrupted turn too, which must not accept a late suggestion.
+    harness.emit({
+      type: "turn.started",
+      eventId: asEventId("evt-late-sug-gemini-int-start"),
+      provider: ProviderDriverKind.make("antigravity"),
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      providerThreadId: "gemini-provider-thread",
+      threadId,
+      turnId: interruptedTurnId,
+      createdAt: "2026-01-01T00:00:03.000Z",
+    });
+    harness.emit({
+      type: "turn.completed",
+      eventId: asEventId("evt-late-sug-gemini-int-end"),
+      provider: ProviderDriverKind.make("antigravity"),
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      providerThreadId: "gemini-provider-thread",
+      threadId,
+      turnId: interruptedTurnId,
+      createdAt: "2026-01-01T00:00:04.000Z",
+      payload: { state: "interrupted" },
+    });
+    await harness.drain();
+
+    // Astra takes the session slot and completes its own turn.
+    await dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make("cmd-late-sug-astra-slot"),
+      threadId,
+      session: {
+        threadId,
+        participantId: astraId,
+        status: "running",
+        providerName: "codex",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerThreadId: "astra-provider-thread",
+        runtimeMode: "full-access",
+        activeTurnId: astraTurnId,
+        updatedAt: "2026-01-01T00:00:05.000Z",
+        lastError: null,
+      },
+      createdAt: "2026-01-01T00:00:05.000Z",
+    });
+    harness.emit({
+      type: "turn.started",
+      eventId: asEventId("evt-late-sug-astra-start"),
+      provider: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerThreadId: "astra-provider-thread",
+      participantId: astraId,
+      threadId,
+      turnId: astraTurnId,
+      createdAt: "2026-01-01T00:00:05.000Z",
+    });
+    harness.emit({
+      type: "content.delta",
+      eventId: asEventId("evt-late-sug-astra-delta"),
+      provider: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerThreadId: "astra-provider-thread",
+      participantId: astraId,
+      threadId,
+      turnId: astraTurnId,
+      createdAt: "2026-01-01T00:00:05.500Z",
+      payload: {
+        streamKind: "assistant_text",
+        delta: "Final Windows verification passed.",
+      },
+    });
+    harness.emit({
+      type: "turn.completed",
+      eventId: asEventId("evt-late-sug-astra-end"),
+      provider: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerThreadId: "astra-provider-thread",
+      participantId: astraId,
+      threadId,
+      turnId: astraTurnId,
+      createdAt: "2026-01-01T00:00:06.000Z",
+      payload: { state: "completed" },
+    });
+    await dispatch({
+      type: "thread.participant.remove",
+      commandId: CommandId.make("cmd-late-sug-remove-departed"),
+      threadId,
+      participantId: departedId,
+      createdAt: "2026-01-01T00:00:06.000Z",
+    });
+    await harness.drain();
+
+    // Gemini's background prompt suggestion arrives after Astra took the slot.
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-late-sug-gemini"),
+      provider: ProviderDriverKind.make("antigravity"),
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      providerThreadId: "gemini-provider-thread",
+      threadId,
+      turnId: geminiTurnId,
+      createdAt: "2026-01-01T00:00:07.000Z",
+      payload: { suggestion: "Open a PR for fix/windows-browser-capture" },
+    });
+    // Interrupted turn, mismatched instance, another agent's turn, and departed participant must all be ignored.
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-late-sug-interrupted"),
+      provider: ProviderDriverKind.make("antigravity"),
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      threadId,
+      turnId: interruptedTurnId,
+      createdAt: "2026-01-01T00:00:07.100Z",
+      payload: { suggestion: "Should not appear for interrupted turn" },
+    });
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-late-sug-wrong-instance"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      threadId,
+      turnId: geminiTurnId,
+      createdAt: "2026-01-01T00:00:07.200Z",
+      payload: { suggestion: "Should not appear for wrong instance" },
+    });
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-late-sug-wrong-owner"),
+      provider: ProviderDriverKind.make("antigravity"),
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      threadId,
+      turnId: astraTurnId,
+      createdAt: "2026-01-01T00:00:07.250Z",
+      payload: { suggestion: "Should not attach Gemini suggestion to Astra's turn" },
+    });
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-late-sug-departed"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      participantId: departedId,
+      threadId,
+      turnId: geminiTurnId,
+      createdAt: "2026-01-01T00:00:07.300Z",
+      payload: { suggestion: "Should not appear for departed agent" },
+    });
+    await harness.drain();
+
+    // Switch slot back to Gemini and verify a late suggestion from Astra is also recorded with Astra's participantId.
+    await dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make("cmd-late-sug-gemini-slot-again"),
+      threadId,
+      session: {
+        threadId,
+        participantId: null,
+        status: "ready",
+        providerName: "antigravity",
+        providerInstanceId: ProviderInstanceId.make("antigravity"),
+        providerThreadId: "gemini-provider-thread",
+        runtimeMode: "full-access",
+        activeTurnId: null,
+        updatedAt: "2026-01-01T00:00:08.000Z",
+        lastError: null,
+      },
+      createdAt: "2026-01-01T00:00:08.000Z",
+    });
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-late-sug-astra"),
+      provider: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerThreadId: "astra-provider-thread",
+      participantId: astraId,
+      threadId,
+      turnId: astraTurnId,
+      createdAt: "2026-01-01T00:00:09.000Z",
+      payload: { suggestion: "Run the Windows smoke suite" },
+    });
+    await harness.drain();
+
+    // Even if a departed participant still holds the session slot, its late suggestion must be ignored.
+    await dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make("cmd-late-sug-astra-slot-before-leave"),
+      threadId,
+      session: {
+        threadId,
+        participantId: astraId,
+        status: "ready",
+        providerName: "codex",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerThreadId: "astra-provider-thread",
+        runtimeMode: "full-access",
+        activeTurnId: null,
+        updatedAt: "2026-01-01T00:00:10.000Z",
+        lastError: null,
+      },
+      createdAt: "2026-01-01T00:00:10.000Z",
+    });
+    await dispatch({
+      type: "thread.participant.remove",
+      commandId: CommandId.make("cmd-late-sug-remove-astra"),
+      threadId,
+      participantId: astraId,
+      createdAt: "2026-01-01T00:00:11.000Z",
+    });
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-late-sug-departed-slot-holder"),
+      provider: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerThreadId: "astra-provider-thread",
+      participantId: astraId,
+      threadId,
+      turnId: astraTurnId,
+      createdAt: "2026-01-01T00:00:12.000Z",
+      payload: { suggestion: "Should not appear after leaving while holding the slot" },
+    });
+    await harness.drain();
+
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    const suggestionActivities = (thread?.activities ?? []).filter(
+      (entry) => entry.kind === "prompt-suggestion.updated",
+    );
+    expect(suggestionActivities).toHaveLength(2);
+    expect(suggestionActivities[0]).toMatchObject({
+      turnId: geminiTurnId,
+      payload: {
+        suggestion: "Open a PR for fix/windows-browser-capture",
+        provider: "antigravity",
+      },
+    });
+    expect(suggestionActivities[0]?.participantId).toBeUndefined();
+    expect(
+      (suggestionActivities[0]?.payload as Record<string, unknown> | undefined)
+        ?.sourceAgentThreadId,
+    ).toBeUndefined();
+    expect(suggestionActivities[1]).toMatchObject({
+      turnId: astraTurnId,
+      participantId: astraId,
+      payload: {
+        suggestion: "Run the Windows smoke suite",
+        provider: "codex",
+      },
+    });
+    expect(
+      (suggestionActivities[1]?.payload as Record<string, unknown> | undefined)
+        ?.sourceAgentThreadId,
+    ).toBeUndefined();
+  });
 });

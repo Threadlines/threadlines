@@ -3645,6 +3645,117 @@ const make = Effect.gen(function* () {
         yield* recordCheckBacks(event, thread);
         return;
       }
+      if (event.type === "turn.prompt-suggestion.updated") {
+        const eventParticipantId = event.participantId ?? null;
+        const participantSelection =
+          eventParticipantId === null
+            ? thread.modelSelection
+            : thread.participants.find(
+                (entry) => entry.id === eventParticipantId && entry.leftAt === null,
+              )?.modelSelection;
+        if (participantSelection === undefined) {
+          yield* Effect.logDebug(
+            "provider runtime ingestion ignored a departed room agent's event",
+            {
+              eventId: event.eventId,
+              eventType: event.type,
+              threadId: thread.id,
+              participantId: eventParticipantId,
+            },
+          );
+          return;
+        }
+        const holdsSlot = eventParticipantId === sessionSlotParticipantId(thread.session);
+        if (holdsSlot) {
+          if (
+            STRICT_PROVIDER_LIFECYCLE_GUARD &&
+            !runtimeEventMatchesThreadSession(event, thread.session)
+          ) {
+            yield* Effect.logDebug("provider runtime ingestion ignored stale provider event", {
+              eventId: event.eventId,
+              eventType: event.type,
+              eventProvider: event.provider,
+              eventProviderInstanceId: event.providerInstanceId,
+              threadId: thread.id,
+              sessionProvider: thread.session?.providerName,
+              sessionProviderInstanceId: thread.session?.providerInstanceId,
+            });
+            return;
+          }
+        } else {
+          // A room agent's background prompt suggestion can finish after
+          // another agent takes the session slot. Keep it only for an active
+          // participant's own completed turn on its current provider instance.
+          const turnId = toTurnId(event.turnId);
+          const matchesInstance =
+            !STRICT_PROVIDER_LIFECYCLE_GUARD ||
+            event.providerInstanceId === undefined ||
+            sameId(event.providerInstanceId, participantSelection.instanceId);
+          const projectedTurn =
+            turnId !== undefined && matchesInstance
+              ? yield* projectionTurnRepository
+                  .getByTurnId({ threadId: thread.id, turnId })
+                  .pipe(Effect.orElseSucceed(() => Option.none()))
+              : Option.none();
+          const detail =
+            Option.isSome(projectedTurn) && projectedTurn.value.state === "completed"
+              ? yield* resolveThreadDetail(thread.id)
+              : undefined;
+          const turnOwnerMessage =
+            detail !== undefined && Option.isSome(projectedTurn)
+              ? ((projectedTurn.value.assistantMessageId !== null
+                  ? findMessageById(detail.messages, projectedTurn.value.assistantMessageId)
+                  : undefined) ??
+                (projectedTurn.value.pendingMessageId !== null
+                  ? findMessageById(detail.messages, projectedTurn.value.pendingMessageId)
+                  : undefined) ??
+                detail.messages.find(
+                  (message) =>
+                    message.role === "assistant" &&
+                    message.sideTurnId === undefined &&
+                    message.turnId === turnId,
+                ))
+              : undefined;
+          const ownsTurn =
+            turnOwnerMessage !== undefined &&
+            (turnOwnerMessage.participantId ?? null) === eventParticipantId;
+          if (!matchesInstance || !ownsTurn) {
+            yield* Effect.logDebug(
+              "provider runtime ingestion ignored an idle room agent's event",
+              {
+                eventId: event.eventId,
+                eventType: event.type,
+                threadId: thread.id,
+                participantId: eventParticipantId,
+              },
+            );
+            return;
+          }
+        }
+        // Only compare against the slot session's providerThreadId when this
+        // agent holds the slot; another agent's session would misattribute it
+        // as a subagent.
+        const attribution = holdsSlot
+          ? providerThreadIdFromEvent(event) !== undefined &&
+            !thread.session?.providerThreadId?.trim()
+            ? ((yield* resolveThreadDetail(thread.id)) ?? thread)
+            : thread
+          : { session: null, subagents: [] };
+        const activities = yield* projectRuntimeActivities(event, attribution, thread.id);
+        yield* Effect.forEach(activities, (activity) =>
+          orchestrationEngine.dispatch({
+            type: "thread.activity.append",
+            commandId: providerCommandId(event, "thread-activity-append"),
+            threadId: thread.id,
+            activity:
+              event.participantId != null && activity.participantId === undefined
+                ? { ...activity, participantId: event.participantId }
+                : activity,
+            createdAt: activity.createdAt,
+          }),
+        ).pipe(Effect.asVoid);
+        return;
+      }
       // A thread moving or moved to another computer is frozen here: its
       // runtime was stopped at the freeze, and a turn one starts by itself
       // anyway is refused and stopped.

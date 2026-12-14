@@ -2,9 +2,10 @@ import type {
   OrchestrationLatestTurn,
   OrchestrationThreadActivity,
   ProviderDriverKind,
+  ThreadParticipantId,
   TurnId,
 } from "@threadlines/contracts";
-import type { SessionPhase } from "../types";
+import type { ChatMessage, SessionPhase } from "../types";
 
 export const SUGGESTION_SETTINGS = {
   claudeAgent: "claudeSuggestions",
@@ -92,6 +93,107 @@ export function deriveLatestPromptSuggestion(
   return null;
 }
 
+export type RoomSuggestionMessage = Pick<
+  ChatMessage,
+  | "role"
+  | "turnId"
+  | "participantId"
+  | "sideTurnId"
+  | "fromAgent"
+  | "fromThread"
+  | "fromOutside"
+  | "afterMove"
+  | "trigger"
+  | "requestKind"
+  | "requestOutcome"
+  | "notSent"
+  | "streaming"
+>;
+
+function isPersonSuggestionMessage(
+  message: Pick<
+    RoomSuggestionMessage,
+    "fromAgent" | "fromThread" | "fromOutside" | "afterMove" | "trigger" | "requestKind"
+  >,
+): boolean {
+  return (
+    message.fromAgent === undefined &&
+    message.fromThread === undefined &&
+    message.fromOutside === undefined &&
+    message.afterMove !== true &&
+    message.trigger === undefined &&
+    message.requestKind === undefined
+  );
+}
+
+/**
+ * In a room where another agent ran the thread's latest turn (for example,
+ * answering a child-thread report or room reply), finds the addressed agent's
+ * own latest completed turn so its prompt suggestion can still show while the
+ * composer targets it.
+ *
+ * Returns null once a person's message or any newer prompt addressed to this
+ * agent appeared after that turn, since its suggestion is then stale.
+ */
+export function resolveRoomFallbackSuggestionTurnId(input: {
+  readonly messages: ReadonlyArray<RoomSuggestionMessage>;
+  readonly recipientAgentId: ThreadParticipantId | null;
+  readonly turnOwners: ReadonlyMap<TurnId, ThreadParticipantId | null>;
+  readonly latestTurnId: TurnId;
+  readonly sessionParticipantId: ThreadParticipantId | null;
+}): TurnId | null {
+  const { messages, recipientAgentId, turnOwners, latestTurnId, sessionParticipantId } = input;
+  const latestTurnOwner = turnOwners.has(latestTurnId)
+    ? (turnOwners.get(latestTurnId) ?? null)
+    : sessionParticipantId;
+  if (latestTurnOwner === recipientAgentId) {
+    return null;
+  }
+
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (!message || message.sideTurnId !== undefined) {
+      continue;
+    }
+    if (message.role === "assistant") {
+      if (message.turnId == null) {
+        continue;
+      }
+      if ((message.participantId ?? null) === recipientAgentId) {
+        return message.streaming ? null : message.turnId;
+      }
+      continue;
+    }
+    if (message.role !== "user") {
+      continue;
+    }
+    if (
+      message.notSent === true ||
+      message.requestOutcome === "cancelled" ||
+      message.requestKind === "invite"
+    ) {
+      continue;
+    }
+    if (message.turnId != null) {
+      if (turnOwners.get(message.turnId) === recipientAgentId) {
+        continue;
+      }
+      if (isPersonSuggestionMessage(message)) {
+        return null;
+      }
+      continue;
+    }
+    if ((message.participantId ?? null) === recipientAgentId) {
+      return null;
+    }
+    if (isPersonSuggestionMessage(message)) {
+      return null;
+    }
+  }
+
+  return null;
+}
+
 export interface PromptSuggestionSelectionInput {
   /**
    * The kind of agent the next message goes to (in a room, the one the
@@ -125,6 +227,11 @@ export interface PromptSuggestionSelectionInput {
   readonly queuedMessageCount: number;
   readonly latestTurn: Pick<OrchestrationLatestTurn, "turnId" | "state"> | null;
   /**
+   * In a room, the addressed agent's own latest completed turn when another
+   * agent ran `latestTurn` without an intervening user message.
+   */
+  readonly fallbackTurnId?: TurnId | null | undefined;
+  /**
    * The turn whose suggestion the user already acted on, by sending a
    * follow-up or by pressing Escape. Its suggestion stays hidden until a newer
    * turn completes, so it does not flash back over the composer during the
@@ -132,6 +239,11 @@ export interface PromptSuggestionSelectionInput {
    * new turn has not registered yet.
    */
   readonly dismissedTurnId: TurnId | null;
+  /**
+   * Additional turns dismissed in this session, so dismissing a second room
+   * agent's suggestion does not bring back an earlier agent's dismissed one.
+   */
+  readonly dismissedTurnIds?: ReadonlySet<TurnId> | undefined;
   readonly activities: ReadonlyArray<OrchestrationThreadActivity>;
 }
 
@@ -161,17 +273,25 @@ export function selectPromptSuggestion(
   }
 
   const latestTurn = input.latestTurn;
-  if (!latestTurn || latestTurn.state !== "completed") {
+  if (!latestTurn || latestTurn.state === "running") {
     return null;
   }
-  if (input.dismissedTurnId !== null && latestTurn.turnId === input.dismissedTurnId) {
+  const usingFallback = input.fallbackTurnId != null && input.fallbackTurnId !== latestTurn.turnId;
+  if (!usingFallback && latestTurn.state !== "completed") {
+    return null;
+  }
+  const targetTurnId = usingFallback ? input.fallbackTurnId : latestTurn.turnId;
+  if (
+    (input.dismissedTurnId !== null && targetTurnId === input.dismissedTurnId) ||
+    input.dismissedTurnIds?.has(targetTurnId) === true
+  ) {
     return null;
   }
 
   const recipientDriverKind = input.recipientDriverKind;
   const isFromRecipient = input.isFromRecipient;
   return deriveLatestPromptSuggestion(input.activities, {
-    turnId: latestTurn.turnId,
+    turnId: targetTurnId,
     accept: (activity) =>
       promptSuggestionProvider(activity) === recipientDriverKind &&
       (isFromRecipient === undefined || isFromRecipient(activity)),
