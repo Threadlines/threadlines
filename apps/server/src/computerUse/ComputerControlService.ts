@@ -15,6 +15,13 @@
  * - Publishes reactive `ComputerControlStatus` snapshots for Settings, inline
  *   approval cards, and the composer live control bar.
  */
+import { hostname } from "node:os";
+import {
+  setProviderWindowsTools,
+  windowsInspectionAvailable,
+  windowsTools,
+  type WindowsTools,
+} from "./platform.ts";
 import crypto from "node:crypto";
 import {
   type ChromeBrowserId,
@@ -321,6 +328,7 @@ type DesktopBridgeResponse<T = Record<string, unknown>> =
   | { readonly ok: false; readonly error: DesktopBridgeErrorPayload };
 
 interface TrackedGrant {
+  readonly inspection?: { operation: "snapshot" | "screenshot"; windowId: number; pid: number };
   readonly grantId: string;
   readonly kind: ComputerGrantKind;
   readonly caller: DesktopCallerPayload;
@@ -352,6 +360,7 @@ type PendingApprovalOutcome =
   | { readonly approved: false; readonly code: string; readonly detail: string };
 
 interface PendingApprovalEntry {
+  readonly pickerId?: string;
   request: ComputerApprovalRequest;
   readonly caller: DesktopCallerPayload;
   readonly requestedBrowserId?: ChromeBrowserId | undefined;
@@ -368,6 +377,7 @@ interface PendingApprovalEntry {
 }
 
 interface ProbeCache {
+  windowsHelperReady?: boolean;
   accessibility: ComputerPermissionStatus;
   screenRecording: ComputerPermissionStatus;
   helperDetail: string | undefined;
@@ -376,6 +386,7 @@ interface ProbeCache {
 }
 
 export interface ComputerControlServiceShape {
+  readonly windowsTools?: () => WindowsTools | undefined;
   readonly supportsNativeApps: boolean;
   readonly getState: (
     session: ComputerApprovalClientSession,
@@ -423,7 +434,8 @@ export interface ComputerControlServiceShape {
     input: {
       readonly bundleId: string;
       readonly pid: number;
-      readonly windowId: number;
+      readonly windowId?: number | undefined;
+      readonly grantId?: string | undefined;
       readonly ocr?: boolean | undefined;
       readonly maxNodes?: number | undefined;
       readonly reason?: string | undefined;
@@ -434,7 +446,8 @@ export interface ComputerControlServiceShape {
     input: {
       readonly bundleId: string;
       readonly pid: number;
-      readonly windowId: number;
+      readonly windowId?: number | undefined;
+      readonly grantId?: string | undefined;
       readonly crop?:
         | {
             readonly x: number;
@@ -447,6 +460,8 @@ export interface ComputerControlServiceShape {
     },
   ) => Effect.Effect<
     {
+      readonly grantId?: string;
+      readonly windowId?: number;
       readonly mimeType: string;
       readonly base64: string;
       readonly width: number;
@@ -816,6 +831,29 @@ export const makeComputerControlService = (
     const browserDisabledDetail =
       "Real Chrome control is turned off. Ask the user to turn on Control real Chrome in Settings -> Computer & Chrome.";
     const bridgeAvailable = bridgeUrl !== null && bridgeToken !== null;
+    const isWindows = (options.platform ?? process.platform) === "win32";
+    const blockIds = new Map<string, string>();
+    const blockId = (id: string) => blockIds.get(id) ?? id;
+    if (isWindows && options.platform === undefined)
+      yield* Effect.addFinalizer(() => Effect.sync(() => setProviderWindowsTools(undefined)));
+    const inspectionAvailable = windowsInspectionAvailable(
+      config,
+      options.platform ?? process.platform,
+    );
+    let enabled: WindowsTools | undefined = isWindows
+      ? { browser: false, inspection: false }
+      : undefined;
+    const inspectionError = (detail: string, code = "TARGET_MISMATCH") =>
+      new ComputerControlError({
+        code,
+        detail: detail + " Do not retry through another tool.",
+        retryable: false,
+      });
+    const inspectionSettings = settingsService.getSettings.pipe(
+      Effect.mapError(() =>
+        inspectionError("Cannot read inspection settings.", "SETTINGS_UNAVAILABLE"),
+      ),
+    );
 
     const grantsById = new Map<string, TrackedGrant>();
     const pendingApprovals = new Map<string, PendingApprovalEntry>();
@@ -1053,6 +1091,7 @@ export const makeComputerControlService = (
       const activeGrants: ComputerActiveGrantSummary[] = [...grantsById.values()].map((g) => ({
         grantId: g.grantId,
         kind: g.kind,
+        ...(g.inspection ? { inspection: g.inspection.operation } : {}),
         threadId: g.caller.threadId as ThreadId,
         participantId: g.caller.participantId as ThreadParticipantId | null,
         agentLabel: g.agentLabel,
@@ -1068,6 +1107,12 @@ export const makeComputerControlService = (
       }));
       return {
         desktopBridgeAvailable: bridgeAvailable,
+        ...(inspectionAvailable
+          ? {
+              enableWindowsAppInspection: enabled?.inspection === true,
+              windowsHelperReady: probeCache.windowsHelperReady ?? true,
+            }
+          : {}),
         enableComputerUse: supportsNativeApps && settings.enableComputerUse,
         enableChromeControl: settings.enableChromeControl,
         accessibility: probeCache.accessibility,
@@ -1172,20 +1217,39 @@ export const makeComputerControlService = (
       );
 
     const syncFlagsToDesktop = (flags: {
+      readonly enableWindowsAppInspection?: boolean;
+      readonly windowsBlockedApps?: readonly { bundleId: string }[];
       readonly enableComputerUse: boolean;
       readonly enableChromeControl: boolean;
       readonly computerBlockedApps?: ReadonlyArray<string> | undefined;
     }): Effect.Effect<void> =>
       Effect.gen(function* () {
+        if (isWindows) {
+          enabled = windowsTools(bridgeAvailable ? flags : undefined, inspectionAvailable);
+          if (options.platform === undefined) setProviderWindowsTools(enabled);
+        }
         if (!bridgeAvailable) return;
+        const blockedWindows = inspectionAvailable
+          ? (flags.windowsBlockedApps?.map((a) => a.bundleId) ?? [])
+          : [];
         yield* postBridge("/v1/settings/sync", {
+          ...(inspectionAvailable
+            ? {
+                enableWindowsAppInspection: enabled?.inspection === true,
+                windowsBlockedApps: blockedWindows,
+              }
+            : {}),
           enableComputerUse: supportsNativeApps && flags.enableComputerUse,
           enableChromeControl: flags.enableChromeControl,
         }).pipe(Effect.ignore);
         // Mirror local revocations when toggles flip off or apps are added to the blocklist.
         let changed = false;
-        const blockedSet = new Set((flags.computerBlockedApps ?? []).map(normalizeBundleId));
-        if (!supportsNativeApps || !flags.enableComputerUse) {
+        const blockedSet = new Set(
+          supportsNativeApps ? (flags.computerBlockedApps ?? []).map(normalizeBundleId) : [],
+        );
+        for (const id of blockedWindows) blockedSet.add(id);
+        for (const [id, key] of blockIds) if (blockedSet.has(key)) blockedSet.add(id);
+        if (!enabled?.inspection && (!supportsNativeApps || !flags.enableComputerUse)) {
           threadApprovedApps.clear();
           for (const [id, grant] of grantsById) {
             if (grant.kind === "app") {
@@ -1200,7 +1264,9 @@ export const makeComputerControlService = (
               yield* Deferred.succeed(pending.deferred, {
                 approved: false,
                 code: "COMPUTER_USE_DISABLED",
-                detail: "Mac app control was turned off in Settings -> Computer & Chrome.",
+                detail: isWindows
+                  ? "Windows inspection was turned off in Settings."
+                  : "Mac app control was turned off in Settings -> Computer & Chrome.",
               }).pipe(Effect.ignore);
               changed = true;
             }
@@ -1295,7 +1361,9 @@ export const makeComputerControlService = (
             if (pending.request.kind === "app" && blockedSet.has(pending.request.bundleId)) {
               const reason = {
                 code: "TARGET_BLOCKED",
-                detail: `Application '${pending.request.bundleId}' was added to blocked apps in Settings -> Computer & Chrome.`,
+                detail: pending.request.windows
+                  ? "The user blocked this app."
+                  : `Application '${pending.request.bundleId}' was added to blocked apps in Settings -> Computer & Chrome.`,
               };
               pending.cancelled = true;
               pending.cancelReason = reason;
@@ -1374,9 +1442,10 @@ export const makeComputerControlService = (
       const before = JSON.stringify(probeCache);
       const [probeRes, chromeRes] = yield* Effect.all(
         [
-          !supportsNativeApps
+          !supportsNativeApps && !inspectionAvailable
             ? Effect.succeed(null)
             : postBridge<{
+                readonly canInspect?: boolean;
                 readonly accessibility?: unknown;
                 readonly screenRecording?: unknown;
                 readonly detail?: unknown;
@@ -1388,6 +1457,11 @@ export const makeComputerControlService = (
         ],
         { concurrency: 2 },
       );
+      if (inspectionAvailable)
+        probeCache.windowsHelperReady =
+          probeRes?._tag === "Success" &&
+          probeRes.success.canInspect === true &&
+          probeRes.success.accessibility === "ready";
       if (probeRes?._tag === "Success") {
         probeCache.accessibility = asPermissionStatus(probeRes.success.accessibility);
         probeCache.screenRecording = asPermissionStatus(probeRes.success.screenRecording);
@@ -1435,13 +1509,16 @@ export const makeComputerControlService = (
     yield* syncFlagsToDesktop(initialSettings);
 
     let prevEnableComputerUse = initialSettings.enableComputerUse;
+    let prevInspection = enabled?.inspection === true;
     let prevEnableChromeControl = initialSettings.enableChromeControl;
     // Subscribe synchronously before returning so immediate settings updates are never missed.
     const settingsChanges = yield* settingsService.subscribeChanges;
     yield* Stream.runForEach(settingsChanges, (nextSettings) => {
       const turnedOn =
+        (inspectionAvailable && !prevInspection && nextSettings.enableWindowsAppInspection) ||
         (!prevEnableComputerUse && nextSettings.enableComputerUse) ||
         (!prevEnableChromeControl && nextSettings.enableChromeControl);
+      prevInspection = nextSettings.enableWindowsAppInspection;
       prevEnableComputerUse = nextSettings.enableComputerUse;
       prevEnableChromeControl = nextSettings.enableChromeControl;
       return syncFlagsToDesktop(nextSettings).pipe(
@@ -1454,8 +1531,31 @@ export const makeComputerControlService = (
     // and sync warm-idle Chrome connection state so closed sockets clear promptly.
     const heartbeatTick = Effect.gen(function* () {
       if (!bridgeAvailable) return;
-      if (grantsById.size === 0 && probeCache.connectedChromeBrowsers.length === 0) return;
       let changed = false;
+      // A desktop Stop or a native worker restart invalidates outstanding pickers.
+      // Only reconcile requests that existed before this round trip.
+      const waiting = [...pendingApprovals.values()].filter((p) => p.pickerId && !p.resolving);
+      if (waiting.length) {
+        const current = yield* postBridge<{ pickerIds: string[] }>(
+          "/v1/grants/pending-windows",
+          {},
+        ).pipe(Effect.result);
+        if (current._tag === "Success") {
+          const active = new Set(current.success.pickerIds);
+          for (const entry of waiting) {
+            const id = entry.request.requestId;
+            if (entry.resolving || active.has(entry.pickerId!) || !pendingApprovals.delete(id))
+              continue;
+            entry.cancelled = true;
+            yield* Deferred.succeed(entry.deferred, {
+              approved: false,
+              code: "PICKER_EXPIRED",
+              detail: "Window inspection stopped.",
+            });
+            changed = true;
+          }
+        }
+      }
       for (const grant of Array.from(grantsById.values())) {
         const alive = yield* registry.isLive(
           grant.caller.sessionKey as ThreadId,
@@ -1965,6 +2065,36 @@ export const makeComputerControlService = (
           });
         }
 
+        if (input.decision === "block") {
+          const req = pending.request;
+          if (req.kind !== "app" || !req.windows)
+            return yield* inspectionError(
+              "Only Windows apps can be blocked here.",
+              "INVALID_APPROVAL_DECISION",
+            );
+          pending.resolving = true;
+          const saved = yield* settingsService
+            .updateSettingsWith((current) =>
+              Effect.succeed({
+                windowsBlockedApps: [
+                  ...current.windowsBlockedApps.filter((a) => a.bundleId !== blockId(req.bundleId)),
+                  { bundleId: blockId(req.bundleId), appName: req.appName },
+                ],
+              }),
+            )
+            .pipe(
+              Effect.mapError(() =>
+                inspectionError("Could not save block.", "SETTINGS_WRITE_FAILED"),
+              ),
+              Effect.tapError(() =>
+                Effect.sync(() => {
+                  pending.resolving = false;
+                }),
+              ),
+            );
+          yield* syncFlagsToDesktop(saved);
+          return { requestId: input.requestId, decision: input.decision };
+        }
         if (input.decision === "deny") {
           const reason =
             pending.request.kind === "chrome_redirect"
@@ -2017,6 +2147,17 @@ export const makeComputerControlService = (
 
         if (pending.request.kind === "app") {
           const req = pending.request;
+          const w = req.windows;
+          const windowId = input.windowId;
+          if (
+            w &&
+            (input.decision === "always_allow" ||
+              !w.candidates.some((v) => v.windowId === windowId))
+          )
+            return yield* inspectionError(
+              "Choose one offered window for this request.",
+              "INVALID_APPROVAL_DECISION",
+            );
           if (req.isBrowser && input.decision === "always_allow") {
             return yield* new ComputerControlError({
               code: "WHOLE_BROWSER_ALWAYS_ALLOW_FORBIDDEN",
@@ -2035,13 +2176,29 @@ export const makeComputerControlService = (
             caller: pending.caller,
             agentLabel: req.agentLabel,
             targetLabel: req.appName,
+            ...(w
+              ? { pickerId: pending.pickerId, windowId, once: input.decision === "allow_once" }
+              : {}),
             bundleId: req.bundleId,
             allowWholeWindowBrowser: req.allowWholeWindowBrowser,
             leaseMs: LEASE_TTL_MS,
           }).pipe(
-            Effect.tapError(() =>
-              Effect.sync(() => {
+            Effect.tapError((error) =>
+              Effect.gen(function* () {
                 pending.resolving = false;
+                if (
+                  w &&
+                  error.code === "PICKER_EXPIRED" &&
+                  pendingApprovals.delete(input.requestId)
+                ) {
+                  pending.cancelled = true;
+                  yield* Deferred.succeed(pending.deferred, {
+                    approved: false,
+                    code: error.code,
+                    detail: error.detail,
+                  });
+                  yield* publishStatus;
+                }
               }),
             ),
           );
@@ -2072,6 +2229,20 @@ export const makeComputerControlService = (
                 computerBlockedApps: [] as ReadonlyArray<string>,
               })),
             );
+            if (w) {
+              if (
+                !inspectionAvailable ||
+                !("enableWindowsAppInspection" in latest) ||
+                !latest.enableWindowsAppInspection ||
+                latest.windowsBlockedApps.some((a) => a.bundleId === blockId(req.bundleId))
+              )
+                return {
+                  ok: false as const,
+                  code: "TARGET_BLOCKED",
+                  detail: "Window inspection is no longer allowed.",
+                };
+              return { ok: true as const };
+            }
             if (!latest.enableComputerUse || (req.isBrowser && !latest.enableChromeControl)) {
               return {
                 ok: false as const,
@@ -2191,13 +2362,16 @@ export const makeComputerControlService = (
             targetLabel: req.appName,
             bundleId: req.bundleId,
             allowOnce: input.decision === "allow_once",
+            ...(w
+              ? { inspection: { pid: w.pid, operation: w.operation, windowId: windowId! } }
+              : {}),
             allowOnceClaimed: false,
             status: "active",
             lastActionSeq: 0,
             expiresAtMs: reg.expiresAtMs ?? Date.now() + LEASE_TTL_MS,
           };
           grantsById.set(grant.grantId, grant);
-          if (input.decision === "allow_thread") {
+          if (!w && input.decision === "allow_thread") {
             const approvalKey = threadApprovalCallerKey(pending.caller);
             let approvedSet = threadApprovedApps.get(approvalKey);
             if (approvedSet === undefined) {
@@ -3052,6 +3226,10 @@ export const makeComputerControlService = (
             retryable: false,
           });
         }
+        if (input.paused && grantsById.get(input.grantId)?.inspection) {
+          yield* revokeGrantInternal(input.grantId, "USER_PAUSED");
+          return { grantId: input.grantId, paused: true };
+        }
         const res = yield* postBridge<{ readonly grantId: string; readonly paused: boolean }>(
           "/v1/grants/pause",
           { grantId: input.grantId, paused: input.paused },
@@ -3070,7 +3248,7 @@ export const makeComputerControlService = (
         const ended = recentEndedAppGrants.get(input.grantId);
         if (active !== undefined) {
           dropThreadApprovalForGrant(active);
-          if (active.kind === "app" && active.bundleId !== undefined) {
+          if (!active.inspection && active.kind === "app" && active.bundleId !== undefined) {
             for (const [otherId, otherGrant] of Array.from(grantsById.entries())) {
               if (
                 otherId !== input.grantId &&
@@ -3331,8 +3509,164 @@ export const makeComputerControlService = (
         } satisfies ComputerUpdateAppListResult;
       });
 
+    type WindowInput = Parameters<ComputerControlServiceShape["snapshotWindow"]>[1] & {
+      crop?: unknown;
+    };
+    const inspectWindow = <A extends Record<string, unknown>>(
+      scope: McpInvocationScope,
+      input: WindowInput,
+      operation: "snapshot" | "screenshot",
+    ) =>
+      Effect.gen(function* () {
+        const epoch = stopAllEpoch;
+        const caller = toDesktopCaller(scope);
+        const { bundleId, pid } = input;
+        const check = Effect.gen(function* () {
+          const settings = yield* inspectionSettings;
+          if (!inspectionAvailable || !settings.enableWindowsAppInspection)
+            return yield* inspectionError("Windows inspection is off.", "COMPUTER_USE_DISABLED");
+          if (settings.windowsBlockedApps.some((a) => a.bundleId === blockId(bundleId)))
+            return yield* inspectionError("The user blocked this app.", "TARGET_BLOCKED");
+          if (
+            !(yield* registry.isLive(scope.sessionKey, scope.generation)) ||
+            epoch !== stopAllEpoch
+          )
+            return yield* inspectionError("Inspection stopped.", "SESSION_STOPPED");
+        });
+        yield* check;
+        if (input.ocr)
+          return yield* inspectionError("OCR is unavailable on Windows.", "OCR_UNAVAILABLE");
+        let grant = input.grantId ? grantsById.get(input.grantId) : undefined;
+        if (input.windowId !== undefined || input.grantId !== undefined) {
+          if (
+            !grant ||
+            !grant.inspection ||
+            grant.allowOnce ||
+            grant.status !== "active" ||
+            !sameDesktopCaller(grant.caller, caller) ||
+            grant.bundleId !== bundleId ||
+            grant.inspection.pid !== pid ||
+            grant.inspection.windowId !== input.windowId ||
+            grant.inspection.operation !== operation
+          )
+            return yield* inspectionError(
+              "No active approval for this window and operation.",
+              "GRANT_MISMATCH",
+            );
+        } else {
+          const picker = yield* postBridge<{
+            pickerId: string;
+            blockId?: string;
+            appName: string;
+            publisher: string;
+            windows: { windowId: number; title: string }[];
+          }>("/v1/computer/app_windows", { caller, bundleId, pid, operation });
+          if (picker.blockId && picker.blockId !== bundleId) blockIds.set(bundleId, picker.blockId);
+          if (!picker.windows.length)
+            return yield* inspectionError("No eligible windows are open.", "TARGET_NOT_FOUND");
+          yield* check;
+          const requestId = "cappr_" + crypto.randomUUID();
+          const deferred = yield* Deferred.make<PendingApprovalOutcome>();
+          const entry: PendingApprovalEntry = {
+            caller,
+            pickerId: picker.pickerId,
+            resolving: false,
+            cancelled: false,
+            deferred,
+            request: {
+              kind: "app",
+              requestId,
+              threadId: scope.threadId,
+              participantId: scope.participantId,
+              agentLabel: agentLabelFor(scope),
+              bundleId,
+              appName: picker.appName,
+              isBrowser: false,
+              allowWholeWindowBrowser: false,
+              ...(input.reason ? { reason: input.reason } : {}),
+              createdAt: new Date().toISOString(),
+              windows: {
+                computer: hostname(),
+                publisher: picker.publisher,
+                pid,
+                operation,
+                candidates: picker.windows.map(({ windowId, title }) => ({ windowId, title })),
+              },
+            },
+          };
+          pendingApprovals.set(requestId, entry);
+          const outcome = yield* publishStatus.pipe(
+            Effect.andThen(Deferred.await(deferred)),
+            Effect.timeoutOption(approvalTimeout),
+            Effect.ensuring(
+              Effect.gen(function* () {
+                if (pendingApprovals.delete(requestId)) {
+                  entry.cancelled = true;
+                  yield* publishStatus;
+                }
+                if (entry.cancelled) {
+                  yield* postBridge("/v1/computer/cancel_picker", {
+                    caller,
+                    pickerId: picker.pickerId,
+                  }).pipe(Effect.ignore);
+                }
+              }),
+            ),
+          );
+          if (outcome._tag === "None")
+            return yield* inspectionError("Window approval timed out.", "APPROVAL_TIMED_OUT");
+          if (!outcome.value.approved)
+            return yield* inspectionError(outcome.value.detail, outcome.value.code);
+          grant = outcome.value.grant;
+        }
+        if (!grant?.inspection) return yield* inspectionError("No window was approved.");
+        const selected = grant;
+        const windowId = grant.inspection.windowId;
+        const grantId = grant.grantId;
+        return yield* Effect.gen(function* () {
+          yield* check;
+          if (epoch !== stopAllEpoch || grantsById.get(grantId) !== selected)
+            return yield* inspectionError("Inspection stopped.", "GRANT_REVOKED");
+          recordGrantActivity(
+            selected,
+            "background",
+            operation === "snapshot" ? "Reading controls" : "Taking a screenshot",
+          );
+          yield* publishStatus;
+          const result = yield* postBridge<A>("/v1/computer/" + operation, {
+            caller,
+            grantId,
+            params: { bundleId, pid, windowId, maxNodes: input.maxNodes, crop: input.crop },
+          });
+          yield* check;
+          if (epoch !== stopAllEpoch || grantsById.get(grantId) !== selected)
+            return yield* inspectionError("Inspection stopped.", "GRANT_REVOKED");
+          return { ...result, windowId, grantId };
+        }).pipe(
+          Effect.tapError(() => revokeGrantInternal(grantId, "READ_FAILED")),
+          Effect.ensuring(
+            selected.allowOnce ? revokeGrantInternal(grantId, "ALLOW_ONCE_COMPLETED") : Effect.void,
+          ),
+        );
+      });
     const listApps: ComputerControlServiceShape["listApps"] = (scope, input) =>
       Effect.gen(function* () {
+        if (isWindows) {
+          const settings = yield* inspectionSettings;
+          if (!inspectionAvailable || !settings.enableWindowsAppInspection)
+            return yield* inspectionError("Windows inspection is off.", "COMPUTER_USE_DISABLED");
+          const result = yield* postBridge<{ apps: { bundleId: string; blockId?: string }[] }>(
+            "/v1/computer/apps",
+            { caller: toDesktopCaller(scope) },
+          );
+          return {
+            apps: result.apps.flatMap(({ blockId: key, ...app }) =>
+              settings.windowsBlockedApps.some((b) => b.bundleId === (key ?? app.bundleId))
+                ? []
+                : [app],
+            ),
+          };
+        }
         yield* requireNativeApps;
         const settings = yield* settingsService.getSettings.pipe(
           Effect.mapError(
@@ -3359,53 +3693,81 @@ export const makeComputerControlService = (
       });
 
     const snapshotWindow: ComputerControlServiceShape["snapshotWindow"] = (scope, input) =>
-      withAppGrant(scope, input.bundleId, input.reason, (grant) =>
-        Effect.gen(function* () {
-          recordGrantActivity(
-            grant,
-            "background",
-            input.ocr === true ? "Reading window with OCR" : "Reading window",
-          );
-          yield* publishStatus;
-          return yield* postBridge<Record<string, unknown>>("/v1/computer/snapshot", {
-            grantId: grant.grantId,
-            caller: grant.caller,
-            params: {
-              bundleId: grant.bundleId,
-              pid: input.pid,
-              windowId: input.windowId,
-              ...(input.ocr !== undefined ? { includeOcr: input.ocr } : {}),
-              ...(input.maxNodes !== undefined ? { maxNodes: input.maxNodes } : {}),
-            },
-          });
-        }),
-      );
+      isWindows
+        ? inspectWindow<Record<string, unknown>>(scope, input, "snapshot")
+        : input.windowId === undefined
+          ? Effect.fail(
+              new ComputerControlError({
+                code: "INVALID_REQUEST",
+                detail: "Mac windows require a windowId.",
+                retryable: false,
+              }),
+            )
+          : withAppGrant(scope, input.bundleId, input.reason, (grant) =>
+              Effect.gen(function* () {
+                recordGrantActivity(
+                  grant,
+                  "background",
+                  input.ocr === true ? "Reading window with OCR" : "Reading window",
+                );
+                yield* publishStatus;
+                return yield* postBridge<Record<string, unknown>>("/v1/computer/snapshot", {
+                  grantId: grant.grantId,
+                  caller: grant.caller,
+                  params: {
+                    bundleId: grant.bundleId,
+                    pid: input.pid,
+                    windowId: input.windowId,
+                    ...(input.ocr !== undefined ? { includeOcr: input.ocr } : {}),
+                    ...(input.maxNodes !== undefined ? { maxNodes: input.maxNodes } : {}),
+                  },
+                });
+              }),
+            );
 
     const screenshotWindow: ComputerControlServiceShape["screenshotWindow"] = (scope, input) =>
-      withAppGrant(scope, input.bundleId, input.reason, (grant) =>
-        Effect.gen(function* () {
-          recordGrantActivity(grant, "background", "Capturing window screenshot");
-          yield* publishStatus;
-          return yield* postBridge<{
-            readonly mimeType: string;
-            readonly base64: string;
-            readonly width: number;
-            readonly height: number;
-            readonly logicalWidth: number;
-            readonly logicalHeight: number;
-            readonly scale: number;
-          }>("/v1/computer/screenshot", {
-            grantId: grant.grantId,
-            caller: grant.caller,
-            params: {
-              bundleId: grant.bundleId,
-              pid: input.pid,
-              windowId: input.windowId,
-              ...(input.crop !== undefined ? { crop: input.crop } : {}),
-            },
-          });
-        }),
-      );
+      isWindows
+        ? inspectWindow<{
+            mimeType: string;
+            base64: string;
+            width: number;
+            height: number;
+            logicalWidth: number;
+            logicalHeight: number;
+            scale: number;
+          }>(scope, input, "screenshot")
+        : input.windowId === undefined
+          ? Effect.fail(
+              new ComputerControlError({
+                code: "INVALID_REQUEST",
+                detail: "Mac windows require a windowId.",
+                retryable: false,
+              }),
+            )
+          : withAppGrant(scope, input.bundleId, input.reason, (grant) =>
+              Effect.gen(function* () {
+                recordGrantActivity(grant, "background", "Capturing window screenshot");
+                yield* publishStatus;
+                return yield* postBridge<{
+                  readonly mimeType: string;
+                  readonly base64: string;
+                  readonly width: number;
+                  readonly height: number;
+                  readonly logicalWidth: number;
+                  readonly logicalHeight: number;
+                  readonly scale: number;
+                }>("/v1/computer/screenshot", {
+                  grantId: grant.grantId,
+                  caller: grant.caller,
+                  params: {
+                    bundleId: grant.bundleId,
+                    pid: input.pid,
+                    windowId: input.windowId,
+                    ...(input.crop !== undefined ? { crop: input.crop } : {}),
+                  },
+                });
+              }),
+            );
 
     const runComputerAction: ComputerControlServiceShape["runComputerAction"] = (
       scope,
@@ -4498,7 +4860,7 @@ export const makeComputerControlService = (
           // above the composer vanishes without waiting on desktop HTTP I/O;
           // `threadApprovedApps` retains `allow_thread` permissions unless the
           // desktop reports the grant was already revoked (e.g. via the Stop pill).
-          if (grant.kind === "app") {
+          if (grant.kind === "app" && (!grant.inspection || grant.allowOnce)) {
             grantsById.delete(grantId);
             rememberEndedAppGrant(grant);
             appGrantsToEnd.push(grant);
@@ -4533,6 +4895,7 @@ export const makeComputerControlService = (
 
     return ComputerControlService.of({
       supportsNativeApps,
+      windowsTools: () => enabled,
       getState,
       streamFor,
       respondApproval,

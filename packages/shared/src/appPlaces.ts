@@ -1230,6 +1230,14 @@ const SECTIONS = [
   },
   // Computer & Chrome
   {
+    id: "computer.windows",
+    kind: "section",
+    parent: "settings.computer",
+    title: "Windows apps",
+    about: "Read-only access to windows you choose.",
+    keywords: ["inspect", "screenshot"],
+  },
+  {
     id: "computer.mac",
     kind: "section",
     parent: "settings.computer",
@@ -2826,7 +2834,18 @@ const ROWS = [
     value: onOff((settings) => settings.agentDeviceAccess),
     widensAgents: true,
   },
-  // Computer & Chrome › Mac apps
+  // Computer & Chrome
+  {
+    id: "computer.enableWindows",
+    kind: "row",
+    parent: "computer.windows",
+    title: "Inspect Windows apps",
+    about:
+      "Agents can ask to read controls in one window. Screenshots need separate approval. Agents can't click or type.",
+    keywords: ["Windows", "inspection", "computer_snapshot", "screenshot"],
+    value: onOff((s) => s.enableWindowsAppInspection),
+    widensAgents: true,
+  },
   {
     id: "computer.enableMac",
     kind: "row",

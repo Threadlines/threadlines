@@ -8,6 +8,7 @@
  *
  * @module provider/acp/AcpAdapter
  */
+import { computerStandbyKey } from "../../computerUse/platform.ts";
 import {
   ApprovalRequestId,
   EventId,
@@ -2782,7 +2783,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   agentPagesRequested,
                   commandRequestsRequested,
                   deviceToolsRequested,
-                  computerToolsRequested,
+                  computerToolsRequested: computerStandbyKey(computerToolsRequested),
                   projectInstructions: input.projectInstructions ?? "",
                   runsInManagedWorktree,
                   preloadedMcp: [...preloadedUserMcpServers].sort((a, b) =>
@@ -7227,7 +7228,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           agentPagesRequested,
           commandRequestsRequested,
           deviceToolsRequested,
-          computerToolsRequested,
+          computerToolsRequested: computerStandbyKey(computerToolsRequested),
           projectInstructions: input.projectInstructions ?? "",
           runsInManagedWorktree,
           preloadedMcp: [...preloadedUserMcpServers].sort((a, b) => a.name.localeCompare(b.name)),

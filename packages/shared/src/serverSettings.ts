@@ -141,6 +141,7 @@ export function applyServerSettingsPatch(
   const {
     automaticGitFetchInterval,
     computerAlwaysAllowedApps,
+    windowsBlockedApps,
     computerBlockedApps,
     newThreadModelSelection,
     newThreadRoomAgents,
@@ -162,6 +163,7 @@ export function applyServerSettingsPatch(
       : {}),
     ...(automaticGitFetchInterval !== undefined ? { automaticGitFetchInterval } : {}),
     ...(computerAlwaysAllowedApps !== undefined ? { computerAlwaysAllowedApps } : {}),
+    ...(windowsBlockedApps !== undefined ? { windowsBlockedApps } : {}),
     ...(computerBlockedApps !== undefined ? { computerBlockedApps } : {}),
     ...(newThreadModelSelection !== undefined ? { newThreadModelSelection } : {}),
     ...(newThreadRoomAgents !== undefined ? { newThreadRoomAgents } : {}),

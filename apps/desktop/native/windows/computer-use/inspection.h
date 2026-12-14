@@ -56,6 +56,7 @@ class Inspection {
                 put(row, L"appName", app.appName);
                 put(row, L"publisher", app.publisher);
                 put(row, L"bundleId", app.bundleId);
+                put(row, L"blockId", app.blockId);
                 number(row, L"pid", pid);
                 number(row, L"windowCount", count);
                 flag(row, L"approved", false);
@@ -108,6 +109,7 @@ class Inspection {
         result.SetNamedValue(L"windows", entries);
         put(result, L"appName", app.appName);
         put(result, L"publisher", app.publisher);
+        put(result, L"blockId", app.blockId);
         return result;
     }
 

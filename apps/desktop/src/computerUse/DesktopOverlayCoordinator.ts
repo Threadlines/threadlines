@@ -136,7 +136,8 @@ export class DesktopOverlayCoordinator {
    */
   async hideOverlayForIdleThread(threadId: string): Promise<void> {
     for (const [id, thread] of this.visibleTabs) {
-      if (thread === threadId) this.visibleTabs.delete(id);
+      if (thread === threadId && !this.registry.getGrant(id)?.inspection)
+        this.visibleTabs.delete(id);
     }
     if (this.visibleTabs.size === 0) this.hooks.setBrowserStopVisible?.(false);
     if (this.displayedThreadId !== threadId) {
@@ -171,7 +172,7 @@ export class DesktopOverlayCoordinator {
   ): Promise<void> {
     if (
       this.hooks.setBrowserStopVisible &&
-      grant.kind === "chrome_tab" &&
+      (grant.kind === "chrome_tab" || grant.inspection !== undefined) &&
       grant.status !== "revoked" &&
       !this.disposed
     ) {

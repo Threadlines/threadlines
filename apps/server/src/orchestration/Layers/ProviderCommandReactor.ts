@@ -98,6 +98,8 @@ import { ServerConfig } from "../../config.ts";
 import {
   computerToolsEnabled,
   windowsBrowserControlAvailable,
+  windowsInspectionAvailable,
+  windowsTools,
 } from "../../computerUse/platform.ts";
 import { ComputerControlService } from "../../computerUse/ComputerControlService.ts";
 import { CLAUDE_GOALS_UPDATE_DETAIL } from "../../provider/Drivers/ClaudeGoals.ts";
@@ -739,6 +741,16 @@ const make = Effect.gen(function* () {
   const canAttachComputerTools =
     process.platform !== "win32" ||
     windowsBrowserControlAvailable(Option.getOrUndefined(serverConfig));
+  const computerMode = (settings: Parameters<typeof computerToolsEnabled>[0]) => {
+    if (!canAttachComputerTools) return "";
+    if (process.platform !== "win32") return computerToolsEnabled(settings) ? "enabled" : "";
+    const flags = windowsTools(
+      settings ?? undefined,
+      windowsInspectionAvailable(Option.getOrUndefined(serverConfig)),
+    );
+    return (flags.browser ? "browser" : "") + (flags.inspection ? "inspection" : "");
+  };
+
   const analytics = yield* Effect.serviceOption(AnalyticsService);
   // Absent on a CLI-only server, which has no agents to bring in.
   const providerRegistry = yield* Effect.serviceOption(ProviderRegistry);
@@ -848,13 +860,8 @@ const make = Effect.gen(function* () {
    * session starts again with the thread as it is then.
    */
   const sessionsStartedFenced = new Set<ThreadId>();
-  /**
-   * Whether `computerTools` (`threadlines_computer`) was enabled when a live
-   * runtime started. Turning on Mac app or real Chrome control in Settings
-   * while a conversation is already running restarts the runtime on its next
-   * idle turn so the model receives the MCP server and instructions.
-   */
-  const sessionsStartedWithComputerTools = new Map<ThreadId, boolean>();
+  // Restart on the next idle turn if the provider cached a different Windows tool set.
+  const sessionsStartedWithComputerTools = new Map<ThreadId, string>();
 
   /**
    * Which optional groups on `threadlines_room` were listed when a live
@@ -1917,8 +1924,7 @@ const make = Effect.gen(function* () {
       (thread.remoteOrigin ?? null) !== null ||
       (thread.scheduledRun ?? null) !== null ||
       (thread.outsideOrigin ?? null) !== null;
-    const computerToolsWanted =
-      !fencedOff && canAttachComputerTools && computerToolsEnabled(toolSettings);
+    const computerToolsWanted = fencedOff ? "" : computerMode(toolSettings);
     const noteSessionFence = Effect.sync(() => {
       if (fencedOff) sessionsStartedFenced.add(sessionKey);
       else sessionsStartedFenced.delete(sessionKey);
@@ -2637,9 +2643,11 @@ const make = Effect.gen(function* () {
             activeSession.roomTools !== false &&
             appToolsExpanded));
       const computerToolsMissing =
-        computerToolsWanted &&
         activeSession !== undefined &&
-        sessionsStartedWithComputerTools.get(sessionKey) === false;
+        (process.platform === "win32"
+          ? (sessionsStartedWithComputerTools.get(sessionKey) ?? "") !== computerToolsWanted
+          : Boolean(computerToolsWanted) &&
+            sessionsStartedWithComputerTools.get(sessionKey) === "");
       const roomToolsMissing =
         (roomToolsWanted && activeSession?.roomTools === undefined) ||
         roomScopeExpanded ||
@@ -10873,9 +10881,7 @@ const make = Effect.gen(function* () {
         settings.agentDeviceAccess === true
           ? { deviceTools: true }
           : {}),
-        ...(canAttachComputerTools && computerToolsEnabled(settings)
-          ? { computerTools: true }
-          : {}),
+        ...(computerMode(settings) ? { computerTools: true } : {}),
       });
 
       if (isWorktreeDraft && Option.isSome(standbyWorktreePool) && reactorScope !== undefined) {
@@ -11108,9 +11114,7 @@ const make = Effect.gen(function* () {
           settings.agentDeviceAccess === true
             ? { deviceTools: true }
             : {}),
-          ...(!fencedOff && canAttachComputerTools && computerToolsEnabled(settings)
-            ? { computerTools: true }
-            : {}),
+          ...(!fencedOff && computerMode(settings) ? { computerTools: true } : {}),
         })
         .pipe(Effect.forkIn(reactorScope), Effect.asVoid);
     }).pipe(

@@ -6,7 +6,7 @@
   "type": "module",
   "main": "dist-electron/main.cjs",
   "scripts": {
-    "build": "vp pack && node scripts/preview-vendor.mjs && node scripts/build-macos-computer-use.mjs",
+    "build": "vp pack && node scripts/preview-vendor.mjs && node scripts/build-macos-computer-use.mjs && node scripts/build-windows-computer-use.mjs --if-available",
     "dev": "node scripts/dev.mjs",
     "dev:bundle": "vp pack --watch",
     "dev:electron": "node scripts/dev-electron.mjs",

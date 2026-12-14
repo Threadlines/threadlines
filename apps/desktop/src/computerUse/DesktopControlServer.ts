@@ -7,6 +7,7 @@
  * real Chrome calls even when the Threadlines window is closed or driven from
  * a phone, and prevents Fleet host migration across linked computers.
  */
+import { WindowsComputerUseHelper } from "./WindowsComputerUseHelper.ts";
 import { FleetDesktopCommand, type FleetDesktopStatus } from "@threadlines/contracts";
 import * as Schema from "effect/Schema";
 import crypto from "node:crypto";
@@ -63,6 +64,7 @@ const VALID_CHROME_BROWSER_IDS = new Set<string>([
 ]);
 
 export interface DesktopControlEndpointInfo {
+  readonly windowsAppInspection?: boolean;
   readonly url: string;
   readonly token: string;
   readonly port: number;
@@ -149,6 +151,23 @@ export class DesktopControlRuntime {
   readonly token: string;
   readonly registry: ComputerGrantRegistry;
   readonly helper: MacosComputerUseHelper;
+  readonly windowsHelper: WindowsComputerUseHelper | null;
+  private readonly windowsThreads = new Map<string, WindowsComputerUseHelper>();
+  private readonly helperOptions: DesktopControlRuntimeOptions["helperOptions"];
+  private windowsReady = false;
+  private readonly pickers = new Map<
+    string,
+    {
+      blockId: string;
+      caller: ComputerCallerIdentity;
+      pid: number;
+      bundleId: string;
+      operation: "snapshot" | "screenshot";
+      ids: number[];
+      expires: number;
+    }
+  >();
+  private readonly reading = new Set<string>();
   readonly overlay: DesktopOverlayCoordinator;
   readonly liveChrome: DesktopLiveChrome;
 
@@ -181,6 +200,11 @@ export class DesktopControlRuntime {
     let coordinator: DesktopOverlayCoordinator | null = null;
     let liveChrome: DesktopLiveChrome | null = null;
 
+    const windows = (options.helperOptions?.platform ?? process.platform) === "win32";
+    this.helperOptions = options.helperOptions;
+    this.windowsHelper = windows ? new WindowsComputerUseHelper(options.helperOptions) : null;
+    const threads = this.windowsThreads;
+    const reading = this.reading;
     this.registry = new ComputerGrantRegistry({
       ...(options.initialFlags !== undefined ? { initialFlags: options.initialFlags } : {}),
       ...(options.leaseMs !== undefined ? { leaseMs: options.leaseMs } : {}),
@@ -189,6 +213,11 @@ export class DesktopControlRuntime {
           coordinator?.onActiveGrantsChanged(activeCount);
         },
         onGrantRevoked(grant) {
+          if (grant.inspection) {
+            const native = threads.get(grant.caller.threadId);
+            if (reading.delete(grant.grantId)) void native?.abortInFlight();
+            native?.scheduleIdleCheck();
+          }
           if (grant.kind === "chrome_tab") {
             void liveChrome?.handleGrantRevoked(grant.grantId);
           }
@@ -232,6 +261,7 @@ export class DesktopControlRuntime {
           this.queueActiveControlPublish();
         },
         onTransportTeardown: async (reason) => {
+          await this.stopWindowsInspection();
           await overlayHooks?.onTransportTeardown?.(reason);
           await liveChrome?.closeAll(reason);
         },
@@ -292,10 +322,24 @@ export class DesktopControlRuntime {
     });
 
     this.sweepTimer = setInterval(() => {
+      for (const [id, picker] of this.pickers)
+        if (picker.expires <= Date.now()) {
+          this.pickers.delete(id);
+          this.windowsThreads.get(picker.caller.threadId)?.scheduleIdleCheck();
+        }
       this.registry.sweepExpiredLeases();
     }, LEASE_SWEEP_INTERVAL_MS);
     this.sweepTimer.unref?.();
 
+    if (this.windowsHelper) {
+      const probe = await this.windowsHelper.call<{ canInspect: boolean; accessibility: string }>(
+        "probe",
+        undefined,
+        10000,
+      );
+      this.windowsReady =
+        probe.ok && probe.result.canInspect && probe.result.accessibility === "ready";
+    }
     return this.endpointInfo();
   }
 
@@ -342,11 +386,47 @@ export class DesktopControlRuntime {
     });
   }
 
+  // The native worker owns its window IDs. Aborting a blocked read must not
+  // invalidate another thread's grants or its pending window picker.
+  private inspectionWorker(threadId: string) {
+    const existing = this.windowsThreads.get(threadId);
+    if (existing) return existing;
+    const worker = new WindowsComputerUseHelper({
+      ...this.helperOptions,
+      onWorkerReset: () => {
+        if (this.windowsThreads.get(threadId) !== worker) return;
+        if (!worker.isRunning()) this.windowsThreads.delete(threadId);
+        for (const [id, picker] of this.pickers)
+          if (picker.caller.threadId === threadId) this.pickers.delete(id);
+        for (const grant of this.registry.listActiveGrants()) {
+          if (!grant.inspection || grant.caller.threadId !== threadId) continue;
+          this.reading.delete(grant.grantId);
+          this.registry.revokeGrant(grant.grantId, "WORKER_RESET");
+        }
+      },
+      hasActiveNativeGrants: () =>
+        Array.from(this.pickers.values()).some((p) => p.caller.threadId === threadId) ||
+        this.registry
+          .listActiveGrants()
+          .some((g) => g.inspection && g.caller.threadId === threadId),
+    });
+    this.windowsThreads.set(threadId, worker);
+    return worker;
+  }
+
+  private async stopWindowsInspection() {
+    this.pickers.clear();
+    const workers = [...this.windowsThreads.values()];
+    this.windowsThreads.clear();
+    await Promise.all([this.windowsHelper?.stop(), ...workers.map((worker) => worker.stop())]);
+  }
+
   endpointInfo(): DesktopControlEndpointInfo {
     return {
       url: `http://127.0.0.1:${this.port}`,
       token: this.token,
       port: this.port,
+      ...(this.windowsReady ? { windowsAppInspection: true } : {}),
     };
   }
 
@@ -659,7 +739,7 @@ export class DesktopControlRuntime {
     }
 
     if (route === "/v1/probe") {
-      return this.helper.call("probe", undefined, 10_000);
+      return (this.windowsHelper ?? this.helper).call("probe", undefined, 10_000);
     }
 
     if (route === "/v1/settings/sync") {
@@ -672,7 +752,23 @@ export class DesktopControlRuntime {
         typeof body.enableChromeControl === "boolean"
           ? body.enableChromeControl
           : current.enableChromeControl;
-      this.registry.setFeatureFlags({ enableComputerUse, enableChromeControl });
+      const enableWindowsAppInspection =
+        this.windowsReady && body.enableWindowsAppInspection === true;
+      const windowsBlockedApps = Array.isArray(body.windowsBlockedApps)
+        ? body.windowsBlockedApps.filter((v): v is string => typeof v === "string")
+        : [];
+      this.registry.setFeatureFlags({
+        enableComputerUse: !this.windowsHelper && enableComputerUse,
+        enableChromeControl,
+        ...(this.windowsHelper ? { enableWindowsAppInspection, windowsBlockedApps } : {}),
+      });
+      if (this.windowsHelper) {
+        for (const [id, p] of this.pickers)
+          if (!enableWindowsAppInspection || windowsBlockedApps.includes(p.blockId))
+            this.pickers.delete(id);
+        if (current.enableWindowsAppInspection && !enableWindowsAppInspection)
+          await this.stopWindowsInspection();
+      }
       // Ensure idle or pending Chrome CDP sockets close immediately when Chrome control flips off.
       if (!enableChromeControl) {
         await this.liveChrome.closeAll("CHROME_CONTROL_DISABLED");
@@ -680,6 +776,130 @@ export class DesktopControlRuntime {
       return { ok: true, result: this.registry.getFeatureFlags() };
     }
 
+    const refused = (message: string, code = "TARGET_MISMATCH") => ({
+      ok: false as const,
+      error: { code, message, retryable: false },
+    });
+    if (this.windowsHelper && route.startsWith("/v1/computer/")) {
+      const flags = this.registry.getFeatureFlags();
+      if (!flags.enableWindowsAppInspection)
+        return refused("Windows inspection is disabled.", "COMPUTER_USE_DISABLED");
+      const caller = parseCallerIdentity(body.caller);
+      if (
+        !caller ||
+        this.closed ||
+        !this.sleepInhibitionAccepting ||
+        (this.activeBackendLaunchId && caller.desktopLaunchId !== this.activeBackendLaunchId)
+      )
+        return refused("Invalid inspection caller.");
+      if (route === "/v1/computer/apps") {
+        const result = await this.inspectionWorker(caller.threadId).call<{
+          apps: { blockId: string }[];
+        }>("apps");
+        if (!result.ok) return result;
+        const current = this.registry.getFeatureFlags();
+        if (!current.enableWindowsAppInspection)
+          return refused("Inspection stopped.", "USER_STOPPED");
+        return {
+          ok: true,
+          result: {
+            apps: result.result.apps.filter(
+              (app) => !current.windowsBlockedApps?.includes(app.blockId),
+            ),
+          },
+        };
+      }
+      if (route === "/v1/computer/cancel_picker") {
+        const id = typeof body.pickerId === "string" ? body.pickerId : "";
+        const picker = this.pickers.get(id);
+        if (picker && this.registry.callerMatches(picker.caller, caller)) {
+          this.pickers.delete(id);
+          this.windowsThreads.get(caller.threadId)?.scheduleIdleCheck();
+        }
+        return { ok: true, result: {} };
+      }
+      if (route === "/v1/computer/app_windows") {
+        const { pid, bundleId, operation } = body;
+        if (
+          typeof pid !== "number" ||
+          typeof bundleId !== "string" ||
+          flags.windowsBlockedApps?.includes(bundleId) ||
+          (operation !== "snapshot" && operation !== "screenshot")
+        )
+          return refused("Invalid inspection request.");
+        const worker = this.inspectionWorker(caller.threadId);
+        const res = await worker.call<{
+          blockId: string;
+          appName: string;
+          publisher: string;
+          windows: Array<{ windowId: number; title: string }>;
+        }>("app_windows", { pid, bundleId });
+        if (!res.ok) return res;
+        const current = this.registry.getFeatureFlags();
+        if (!current.enableWindowsAppInspection)
+          return refused("Inspection stopped.", "USER_STOPPED");
+        if (this.windowsThreads.get(caller.threadId) !== worker)
+          return refused("Inspection stopped.", "USER_STOPPED");
+        if (current.windowsBlockedApps?.includes(res.result.blockId))
+          return refused("App blocked.", "TARGET_BLOCKED");
+        for (const [key, p] of this.pickers) if (p.expires < Date.now()) this.pickers.delete(key);
+        if (!res.result.windows.length)
+          return refused("No eligible windows are open.", "TARGET_NOT_FOUND");
+        if (this.pickers.size >= 128) return refused("Too many pending window requests.", "BUSY");
+        const pickerId = crypto.randomUUID();
+        this.pickers.set(pickerId, {
+          blockId: res.result.blockId,
+          caller,
+          pid,
+          bundleId,
+          operation,
+          ids: res.result.windows.map((w) => w.windowId),
+          expires: Date.now() + 125000,
+        });
+        return { ok: true, result: { ...res.result, pickerId } };
+      }
+      const operation =
+        route === "/v1/computer/snapshot"
+          ? "snapshot"
+          : route === "/v1/computer/screenshot"
+            ? "screenshot"
+            : null;
+      if (!operation) return refused("Windows inspection is read-only.", "UNSUPPORTED_ACTION");
+      const params = body.params;
+      if (
+        !isPlainObject(params) ||
+        typeof body.grantId !== "string" ||
+        typeof params.bundleId !== "string"
+      )
+        return refused("Missing window grant.");
+      const auth = this.registry.authorizeCall({
+        caller,
+        grantId: body.grantId,
+        expectedKind: "app",
+        expectedBundleId: params.bundleId,
+        inspection: { pid: params.pid, windowId: params.windowId, operation },
+      });
+      if (!auth.ok) return auth;
+      const g = auth.grant;
+      if (this.reading.has(g.grantId)) return refused("A read is in progress.", "BUSY");
+      if (g.inspection?.once) g.consumed = true;
+      this.reading.add(g.grantId);
+      try {
+        const worker = this.windowsThreads.get(caller.threadId);
+        if (!worker) return refused("Inspection stopped.", "GRANT_REVOKED");
+        const result = await worker.call(operation, params);
+        this.registry.sweepExpiredLeases();
+        return g.status === "active"
+          ? result
+          : refused("Window access stopped. Do not retry through another tool.", "GRANT_REVOKED");
+      } finally {
+        this.reading.delete(g.grantId);
+        if (g.inspection?.once) this.registry.revokeGrant(g.grantId, "ALLOW_ONCE_COMPLETED");
+      }
+    }
+    if (this.windowsHelper && route === "/v1/grants/pending-windows") {
+      return { ok: true, result: { pickerIds: Array.from(this.pickers.keys()) } };
+    }
     if (route === "/v1/grants/register") {
       const caller = parseCallerIdentity(body.caller);
       const kind =
@@ -694,7 +914,30 @@ export class DesktopControlRuntime {
           },
         };
       }
+      let inspection;
+      if (this.windowsHelper && kind === "app") {
+        const picker =
+          typeof body.pickerId === "string" ? this.pickers.get(body.pickerId) : undefined;
+        if (
+          !picker ||
+          picker.expires < Date.now() ||
+          !this.registry.callerMatches(picker.caller, caller) ||
+          picker.bundleId !== body.bundleId ||
+          typeof body.windowId !== "number" ||
+          !picker.ids.includes(body.windowId)
+        )
+          return refused("This window picker is no longer active.", "PICKER_EXPIRED");
+        this.pickers.delete(String(body.pickerId));
+        inspection = {
+          blockId: picker.blockId,
+          pid: picker.pid,
+          windowId: body.windowId,
+          operation: picker.operation,
+          once: body.once !== false,
+        };
+      }
       const res = this.registry.registerGrant({
+        ...(inspection ? { inspection } : {}),
         kind,
         caller,
         agentLabel:

@@ -9,11 +9,12 @@ const desktop = path.resolve(import.meta.dirname, "..");
 const sources = path.join(desktop, "native/windows/computer-use");
 const out = path.join(desktop, "dist-native");
 
-function compilerEnvironment() {
+function compilerEnvironment(optional) {
   const vswhere = path.join(
     process.env["ProgramFiles(x86)"] ?? "C:/Program Files (x86)",
     "Microsoft Visual Studio/Installer/vswhere.exe",
   );
+  if (optional && !fs.existsSync(vswhere)) return null;
   const vs = execFileSync(
     vswhere,
     [
@@ -28,6 +29,7 @@ function compilerEnvironment() {
     ],
     { encoding: "utf8" },
   ).trim();
+  if (optional && !vs) return null;
   if (!vs) throw new Error("Install Visual Studio C++ x64 build tools and the Windows SDK.");
   const result = execFileSync("cmd.exe", ["/d", "/s", "/c", "call vcvars64.bat >nul && set"], {
     cwd: path.join(vs, "VC/Auxiliary/Build"),
@@ -41,12 +43,22 @@ function compilerEnvironment() {
   return env;
 }
 
-export function buildWindowsComputerUseHelper({ force = false, test = false } = {}) {
+export function buildWindowsComputerUseHelper({
+  force = false,
+  test = false,
+  optional = false,
+} = {}) {
   if (process.platform !== "win32" || process.arch !== "x64") {
     return { skipped: true, binaryPath: null };
   }
   fs.mkdirSync(out, { recursive: true });
-  const env = compilerEnvironment();
+  const env = compilerEnvironment(optional && !test);
+  if (!env)
+    return {
+      skipped: true,
+      binaryPath: null,
+      reason: "Install Visual Studio C++ x64 build tools to enable Windows inspection.",
+    };
   const hash = crypto.createHash("sha256");
   hash.update(`x64-${env.VCTOOLSVERSION}-${env.WINDOWSSDKVERSION}`);
   hash.update(fs.readFileSync(fileURLToPath(import.meta.url)));
@@ -121,9 +133,11 @@ export function buildWindowsComputerUseHelper({ force = false, test = false } = 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const result = buildWindowsComputerUseHelper({
     force: process.argv.includes("--force"),
+    optional: process.argv.includes("--if-available"),
     test: process.argv.includes("--test"),
   });
-  if (result.skipped) console.log("Skipped Windows helper. Only Windows x64 is supported.");
+  if (result.skipped)
+    console.log(result.reason ?? "Skipped Windows helper. Only Windows x64 is supported.");
   else
     console.log(
       `${result.cached ? "Cached" : "Built"} ${result.binaryPath} (${fs.statSync(result.binaryPath).size} bytes)`,

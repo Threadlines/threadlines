@@ -7,6 +7,7 @@
  *
  * @module CodexAdapterLive
  */
+import { computerStandbyKey } from "../../computerUse/platform.ts";
 import {
   type ChatAttachment,
   type CanonicalItemType,
@@ -3456,7 +3457,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           agentPages: input.agentPages,
           commandRequests: input.commandRequests,
           deviceTools: input.deviceTools,
-          computerTools: input.computerTools,
+          computerTools: computerStandbyKey(input.computerTools),
           hasRealtimeAudio: options?.publishRealtimeAudio !== undefined,
         }),
       ),

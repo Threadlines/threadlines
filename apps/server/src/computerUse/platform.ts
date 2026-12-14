@@ -28,13 +28,59 @@ export function windowsBrowserControlAvailable(
 
 export function computerToolsEnabled(
   settings:
-    | { readonly enableComputerUse?: boolean; readonly enableChromeControl?: boolean }
+    | {
+        readonly enableWindowsAppInspection?: boolean;
+        readonly enableComputerUse?: boolean;
+        readonly enableChromeControl?: boolean;
+      }
     | null
     | undefined,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
   return (
     settings?.enableChromeControl === true ||
-    (platform !== "win32" && settings?.enableComputerUse === true)
+    (platform === "win32"
+      ? settings?.enableWindowsAppInspection === true
+      : platform === "darwin" && settings?.enableComputerUse === true)
   );
+}
+
+export function windowsInspectionAvailable(
+  config:
+    | Pick<ServerConfigShape, "desktopControlUrl" | "desktopControlToken" | "windowsAppInspection">
+    | undefined,
+  platform: NodeJS.Platform = process.platform,
+) {
+  return windowsBrowserControlAvailable(config, platform) && config?.windowsAppInspection === true;
+}
+export type WindowsTools = { browser: boolean; inspection: boolean };
+export function windowsTools(
+  settings: { enableChromeControl?: boolean; enableWindowsAppInspection?: boolean } | undefined,
+  available: boolean,
+): WindowsTools {
+  return {
+    browser: settings?.enableChromeControl === true,
+    inspection: available && settings?.enableWindowsAppInspection === true,
+  };
+}
+
+// Provider adapters build prompts synchronously, outside the Effect context.
+// One desktop backend owns the provider sessions for this process.
+let providerSelection: WindowsTools | undefined;
+export function setProviderWindowsTools(next: WindowsTools | undefined) {
+  providerSelection = next;
+}
+export function providerWindowsTools() {
+  return providerSelection ?? { browser: true, inspection: false };
+}
+// A warm provider may already have cached its MCP tool list.
+export function computerStandbyKey(attached: boolean) {
+  return attached && process.platform === "win32" ? providerWindowsTools() : attached;
+}
+
+export function enabledWindowsTool(name: string, flags: WindowsTools) {
+  return name.startsWith("chrome_")
+    ? flags.browser
+    : flags.inspection &&
+        ["computer_apps", "computer_snapshot", "computer_screenshot"].includes(name);
 }

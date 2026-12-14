@@ -22,7 +22,7 @@ inline bool protectedApp(Metadata const& m) {
     for (auto const* item : {&m.filename, &m.original, &m.product, &m.family, &m.aumid}) {
         auto name = lower(*item);
         for (auto tag : {L"threadlines", L"chrome", L"chromium", L"msedge", L"microsoftedge",
-                         L"microsoft edge", L"firefox", L"waterfox", L"librewolf", L"brave",
+                         L"microsoft edge", L"firefox", L"waterfox", L"palemoon", L"pale moon", L"mullvad browser", L"mullvadbrowser", L"librewolf", L"brave",
                          L"vivaldi", L"opera browser", L"operagx", L"arcbrowser", L"zen browser",
                          L"duckduckgo", L"tor browser", L"torbrowser", L"floorp", L"thorium",
                          L"thebrowsercompany", L"microsoft.microsoftedge", L"passwordsafe",
@@ -156,7 +156,7 @@ inline Text contentHash(HANDLE file) {
 struct Identity {
     DWORD pid;
     uint64_t started;
-    Text bundleId, appName, publisher, image;
+    Text bundleId, appName, publisher, image, blockId;
     bool operator==(Identity const&) const = default;
 };
 inline Text appId(Metadata const& m, Text const& path, Text const& session, Text const& content) {
@@ -217,7 +217,10 @@ inline Identity identify(DWORD pid, DWORD owner, Parents const& parents, Text co
                  std::to_wstring(fileInfo.nFileIndexLow) + L":" + hash;
     if (WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT) stale();
     auto label = m.publisher.empty() || m.product.empty() ? m.filename : m.product;
-    return {pid, start, appId(m, path, session, hash), label.substr(0, 128), m.publisher, image};
+    auto id = appId(m, path, session, hash);
+    // A content block lasts across worker restarts. Only the session ID authorizes reads.
+    auto blockId = id.starts_with(L"win:session:") ? L"win:content:" + hash : id;
+    return {pid, start, id, label.substr(0, 128), m.publisher, image, blockId};
 }
 
 inline DWORD windowPid(HWND hwnd) {

@@ -112,7 +112,13 @@ export function ComputerLiveControlRows({
             dot={paused ? "paused" : "active"}
             divided={!last || hasElsewhereRow || hasWaitingRow}
             data-grant-id={grant.grantId}
-            lead={`${grant.agentLabel} controls ${grantTargetText(grant)}`}
+            lead={
+              grant.inspection
+                ? grant.agentLabel +
+                  (grant.inspection === "screenshot" ? " can capture " : " can read ") +
+                  grant.targetLabel
+                : `${grant.agentLabel} controls ${grantTargetText(grant)}`
+            }
             detail={grant.lastAction}
             pill={
               <Badge variant={badgeVariant} size="sm">

@@ -86,6 +86,7 @@ export interface ServerConfigShape extends ServerDerivedPaths {
   /** Non-secret per-spawn id echoed on the environment route; see contracts. */
   readonly desktopLaunchId: string | undefined;
   /** Loopback URL for the local Electron main-process computer/Chrome control bridge. */
+  readonly windowsAppInspection?: boolean | undefined;
   readonly desktopControlUrl?: string | undefined;
   /** Per-launch bearer secret authenticating this server to `desktopControlUrl`. */
   readonly desktopControlToken?: string | undefined;

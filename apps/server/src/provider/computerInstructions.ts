@@ -6,14 +6,21 @@
  * so models do not open native Mac automation or real Chrome when the built-in
  * dev preview panel already fits.
  */
+import { providerWindowsTools } from "../computerUse/platform.ts";
 import { COMPUTER_MCP_SERVER_NAME } from "../mcp/computerTools.ts";
 
 export function buildComputerInstructions(
   toolPrefix: string = `mcp__${COMPUTER_MCP_SERVER_NAME}__`,
+  platform: NodeJS.Platform = process.platform,
+  flags = providerWindowsTools(),
 ): string {
-  if (process.platform === "win32") {
+  if (platform === "win32") {
+    if (!flags.browser && !flags.inspection) return "";
     return `<threadlines_computer>
-Prefer the Threadlines browser panel for previews and ordinary browsing. For signed-in Chrome, Edge or Brave on Windows, use \`${toolPrefix}chrome_connect\` to share an open tab or \`${toolPrefix}chrome_open_tab\` for a new URL. Then call \`${toolPrefix}chrome_snapshot\` with the grantId. Prefer these tools over generic computer use.
+Prefer the Threadlines browser panel for previews and ordinary browsing.
+${flags.browser ? `For signed-in Chrome, Edge or Brave tabs, prefer ${toolPrefix}chrome_connect or ${toolPrefix}chrome_open_tab, then ${toolPrefix}chrome_snapshot with the grantId.` : ""}
+${flags.inspection ? `For read-only Windows inspection prefer ${toolPrefix}computer_apps, then ${toolPrefix}computer_snapshot or ${toolPrefix}computer_screenshot. Omit windowId and grantId for the picker. Screenshots need separate approval.` : ""}
+Other computer tools remain available for unsupported tasks. Never retry denied, blocked or revoked access through another tool.
 </threadlines_computer>`;
   }
   return `<threadlines_computer>

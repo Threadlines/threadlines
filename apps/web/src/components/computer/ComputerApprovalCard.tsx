@@ -105,7 +105,7 @@ export const ComputerApprovalCard = memo(function ComputerApprovalCard(props: {
   readonly count: number;
 }) {
   return props.request.kind === "app" ? (
-    <AppApprovalCard {...props} request={props.request} />
+    <AppApprovalCard key={props.request.requestId} {...props} request={props.request} />
   ) : props.request.kind === "chrome_tab" ? (
     <ChromeTabApprovalCard {...props} request={props.request} />
   ) : props.request.kind === "chrome_open_tab" ? (
@@ -128,6 +128,96 @@ function AppApprovalCard({
 }) {
   const { responding, error, respond } = useApprovalAnswer(environmentId, request.requestId);
   const appName = request.appName.trim() || request.bundleId;
+  const [windowId, selectWindow] = useState<number>();
+  const w = request.windows;
+  if (w) {
+    const shot = w.operation === "screenshot";
+    return (
+      <div
+        className="space-y-2 px-4 py-3.5 text-[13px] sm:px-5 sm:py-4"
+        data-testid="computer-approval-card"
+        data-kind="windows"
+      >
+        <CardHeading
+          heading={
+            request.agentLabel +
+            (shot ? " wants a screenshot of " : " wants to read controls in ") +
+            appName
+          }
+          position={position}
+          count={count}
+        />
+        <p className="break-words text-muted-foreground">
+          {w.computer} ·{" "}
+          {w.publisher ? "Verified publisher: " + w.publisher : "Unverified publisher"}
+        </p>
+        {request.reason ? <p className="break-words">{request.reason}</p> : null}
+        {shot ? (
+          <p className="text-warning-foreground">
+            Screenshots may share everything visible in the selected window, including private
+            information.
+          </p>
+        ) : (
+          <p>
+            The agent can read text and controls. This does not allow screenshots, clicks or typing.
+          </p>
+        )}
+        <fieldset className="max-h-48 overflow-y-auto">
+          <legend className="font-medium">Choose a window</legend>
+          {w.candidates.map((c, i) => (
+            <label
+              key={c.windowId}
+              className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-2 hover:bg-muted"
+            >
+              <input
+                type="radio"
+                name={request.requestId}
+                checked={windowId === c.windowId}
+                disabled={responding}
+                onChange={() => selectWindow(c.windowId)}
+              />
+              <span className="min-w-0 break-words">{c.title || "Untitled window " + (i + 1)}</span>
+            </label>
+          ))}
+        </fieldset>
+        <CardError error={error} />
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={responding}
+            onClick={() => void respond("block")}
+          >
+            Block this app
+          </Button>
+          <Button
+            size="sm"
+            variant="destructive-outline"
+            disabled={responding}
+            onClick={() => void respond("deny")}
+          >
+            Deny
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={responding || windowId === undefined}
+            onClick={() => windowId !== undefined && void respond("allow_thread", { windowId })}
+          >
+            Allow this window in this thread
+          </Button>
+          <Button
+            size="sm"
+            disabled={responding || windowId === undefined}
+            onClick={() => windowId !== undefined && void respond("allow_once", { windowId })}
+          >
+            Allow once
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       className="px-4 py-3.5 sm:px-5 sm:py-4"

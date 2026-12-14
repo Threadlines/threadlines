@@ -7,6 +7,7 @@ import type { ComputerOpOutcome, ComputerPolicyError } from "./computerUsePolicy
 export const DEFAULT_HELPER_IDLE_TIMEOUT_MS = 30_000;
 
 export interface NativeHelperOptions {
+  readonly onWorkerReset?: () => void;
   readonly binaryPath?: string | undefined;
   readonly resourcesPath?: string | undefined;
   readonly desktopRootDir?: string | undefined;
@@ -118,6 +119,7 @@ export abstract class NativeHelperSupervisor {
         void (async () => {
           if (method !== "abort" && this.isRunning()) {
             const aborted = await this.call("abort", undefined, 400);
+            this.options.onWorkerReset?.();
             if (!aborted.ok) {
               await this.stop();
             }
@@ -183,7 +185,7 @@ export abstract class NativeHelperSupervisor {
       inspectBeforeRetry: true,
     });
     if (proc === null) return;
-
+    this.options.onWorkerReset?.();
     await new Promise<void>((resolve) => {
       let done = false;
       const finish = () => {
@@ -281,6 +283,7 @@ export abstract class NativeHelperSupervisor {
     proc.on("exit", () => {
       if (this.child !== proc) return;
       this.child = null;
+      this.options.onWorkerReset?.();
       this.stdoutBuffer = "";
       this.clearIdleTimer();
       this.failAllPending({
@@ -294,6 +297,7 @@ export abstract class NativeHelperSupervisor {
     proc.on("error", () => {
       if (this.child !== proc) return;
       this.child = null;
+      this.options.onWorkerReset?.();
       this.clearIdleTimer();
       this.failAllPending({
         code: "HELPER_UNAVAILABLE",
@@ -327,6 +331,8 @@ export abstract class NativeHelperSupervisor {
         entry.resolve({ ok: true, result: parsed.result });
       } else {
         const err = (parsed.error ?? {}) as Partial<ComputerPolicyError>;
+        if (["ABORTED", "TIMEOUT", "HELPER_DISCONNECTED"].includes(err.code ?? ""))
+          this.options.onWorkerReset?.();
         entry.resolve({
           ok: false,
           error: {

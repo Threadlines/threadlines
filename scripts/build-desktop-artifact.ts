@@ -900,6 +900,45 @@ export function resolveDesktopBuildIconAssets(_version: string): DesktopBuildIco
   };
 }
 
+export const WINDOWS_HELPER = "bin/threadlines-computer-use.exe";
+export function windowsHelperSignatureScript(sign: boolean) {
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "$file = $env:THREADLINES_HELPER_FILE",
+    ...(sign
+      ? [
+          "Import-Module TrustedSigning -RequiredVersion 0.5.8",
+          "$options = $env:THREADLINES_SIGNING_OPTIONS | ConvertFrom-Json -AsHashtable",
+          "Invoke-TrustedSigning @options -Files $file",
+        ]
+      : []),
+    "if ((Get-AuthenticodeSignature -LiteralPath $file).Status -ne 'Valid') { throw 'Invalid Windows inspection helper signature' }",
+  ].join("; ");
+}
+const checkWindowsHelper = Effect.fn("checkWindowsHelper")(function* (
+  file: string,
+  signed: boolean,
+  sign: boolean,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  if (!(yield* fs.exists(file)))
+    return yield* new BuildScriptError({ message: "Missing Windows inspection helper at " + file });
+  if (!signed) return;
+  const { publisherName: _, ...options } = yield* AzureTrustedSigningOptionsConfig;
+  yield* runCommand(
+    ChildProcess.make(
+      "pwsh",
+      ["-NoProfile", "-NonInteractive", "-Command", windowsHelperSignatureScript(sign)],
+      {
+        env: {
+          ...process.env,
+          THREADLINES_HELPER_FILE: file,
+          THREADLINES_SIGNING_OPTIONS: JSON.stringify(options),
+        },
+      },
+    ),
+  );
+});
 export const MAC_COMPUTER_USE_HELPER_BINARY_NAME = "threadlines-computer-use";
 export const MAC_COMPUTER_USE_HELPER_RESOURCE_PATH = `bin/${MAC_COMPUTER_USE_HELPER_BINARY_NAME}`;
 
@@ -947,6 +986,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   stageResourcesDir?: string,
   /** Signs the main app with passkey entitlements and embeds the profile that allows them. */
   macPasskeys?: { readonly provisioningProfile: string; readonly entitlementsFileName: string },
+  targetArch?: typeof BuildArch.Type,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -1073,6 +1113,9 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     // conpty_console_list.node, etc.) are unpacked outside app.asar.
     buildConfig.asarUnpack = ["**/node_modules/node-pty/**"];
     buildConfig.extraResources = [
+      ...(targetArch === "x64"
+        ? [{ from: stageResourcePath(WINDOWS_HELPER), to: WINDOWS_HELPER }]
+        : []),
       {
         from: "apps/desktop/resources/icon.ico",
         to: "icon.ico",
@@ -1338,6 +1381,25 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
   // release CI compiles shared JS bundles on Linux before packaging on macOS.
   if (options.platform === "mac") {
     yield* stageMacComputerUseHelper(repoRoot, stageResourcesDir, options.arch, options.verbose);
+  } else if (options.platform === "win" && options.arch === "x64") {
+    if (process.platform !== "win32" || process.arch !== "x64")
+      return yield* new BuildScriptError({
+        message: "Windows x64 packaging requires a Windows x64 build host.",
+      });
+    yield* runCommand(
+      ChildProcess.make(
+        process.execPath,
+        [path.join(repoRoot, "apps/desktop/scripts/build-windows-computer-use.mjs")],
+        { cwd: repoRoot, ...commandOutputOptions(options.verbose) },
+      ),
+    );
+    const staged = path.join(stageResourcesDir, WINDOWS_HELPER);
+    yield* fs.makeDirectory(path.dirname(staged), { recursive: true });
+    yield* fs.copyFile(
+      path.join(repoRoot, "apps/desktop/dist-native/threadlines-computer-use.exe"),
+      staged,
+    );
+    yield* checkWindowsHelper(staged, options.signed, true);
   }
 
   const stageDependencies = {
@@ -1399,6 +1461,7 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
             provisioningProfile: options.macProvisioningProfile,
             entitlementsFileName: MAC_PASSKEY_ENTITLEMENTS_FILE_NAME,
           },
+      options.arch,
     ),
     ...(passkeySigning === undefined
       ? {}
@@ -1506,6 +1569,14 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
   }
 
   const stageEntries = yield* fs.readDirectory(stageDistDir);
+  if (options.platform === "win" && options.arch === "x64") {
+    yield* checkWindowsHelper(
+      path.join(stageDistDir, "win-unpacked", "resources", WINDOWS_HELPER),
+      options.signed,
+      false,
+    );
+  }
+
   if (options.platform === "mac") {
     yield* applyMacMinimumSystemVersion(stageDistDir, stageEntries);
     yield* verifyPackagedMacComputerUseHelper(stageDistDir, stageEntries, options.arch);

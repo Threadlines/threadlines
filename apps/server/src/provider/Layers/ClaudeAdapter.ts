@@ -175,7 +175,7 @@ import {
   COMMANDS_MCP_SERVER_NAME,
 } from "../../mcp/commandTools.ts";
 import { CLAUDE_DEVICE_TOOL_IDS, DEVICE_MCP_SERVER_NAME } from "../../mcp/deviceTools.ts";
-import { CLAUDE_COMPUTER_TOOL_IDS, COMPUTER_MCP_SERVER_NAME } from "../../mcp/computerTools.ts";
+import { claudeComputerToolIds, COMPUTER_MCP_SERVER_NAME } from "../../mcp/computerTools.ts";
 import { buildComputerInstructions } from "../computerInstructions.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
@@ -10951,7 +10951,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           ...(credential !== undefined && deviceTools ? CLAUDE_DEVICE_TOOL_IDS : []),
           // Threadlines enforces its own trusted per-app and Chrome tab-picker
           // approval cards inside ComputerControlService.
-          ...(credential !== undefined && computerTools ? CLAUDE_COMPUTER_TOOL_IDS : []),
+          ...(credential !== undefined && computerTools ? claudeComputerToolIds() : []),
         ],
         ...(effectiveEffort
           ? {
