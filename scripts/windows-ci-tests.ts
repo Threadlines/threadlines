@@ -31,6 +31,7 @@ export const WINDOWS_SERVER_TEST_FILES = [
   "src/device/LocalDeviceHost.test.ts",
   "src/diagnostics/ProcessDiagnostics.test.ts",
   "src/mcp/browserToolHandlers.test.ts",
+  "src/mcp/McpComputerServer.test.ts",
   "src/media/ProjectMedia.test.ts",
   "src/observability/StallMonitor.test.ts",
   "src/orchestration/Layers/ThreadStorageEstimator.test.ts",
@@ -81,13 +82,14 @@ function resolveVpInvocation(): {
   return { command: "vp", prefixArgs: [] };
 }
 
-function runStep(label: string, args: ReadonlyArray<string>, cwd: string): void {
+function runStep(label: string, args: ReadonlyArray<string>, cwd: string, env = process.env): void {
   const startedAt = performance.now();
   const { command, prefixArgs } = resolveVpInvocation();
   console.log(`\n==> [windows-ci] ${label}`);
 
   const result = spawnSync(command, [...prefixArgs, ...args], {
     cwd,
+    env,
     stdio: "inherit",
   });
 
@@ -105,13 +107,52 @@ function runStep(label: string, args: ReadonlyArray<string>, cwd: string): void 
 
 function main(): void {
   const startedAt = performance.now();
-  const filterArgs = WINDOWS_UNIT_TEST_EXCLUDED_PACKAGES.flatMap((pkg) => ["--filter", `!${pkg}`]);
+  const runLiveBrowser = process.platform === "win32" && process.env.GITHUB_ACTIONS === "true";
+  const desktopRoot = resolve(repoRoot, "apps/desktop");
+  const liveTest = "src/liveChrome/DesktopLiveChrome.e2e.test.ts";
+  // Run the real browser on its own so the other suites do not compete with it for CPU.
+  if (runLiveBrowser) {
+    const programFiles = process.env.ProgramFiles ?? "C:/Program Files";
+    const programFilesX86 = process.env["ProgramFiles(x86)"] ?? "C:/Program Files (x86)";
+    const chrome = [
+      process.env.CHROME_FOR_TESTING_BIN,
+      resolve(programFiles, "Google/Chrome/Application/chrome.exe"),
+      resolve(programFilesX86, "Google/Chrome/Application/chrome.exe"),
+    ].find((candidate) => candidate && existsSync(candidate));
+    const edge = [
+      resolve(programFilesX86, "Microsoft/Edge/Application/msedge.exe"),
+      resolve(programFiles, "Microsoft/Edge/Application/msedge.exe"),
+    ].find((candidate) => existsSync(candidate));
+    if (!chrome && !edge) throw new Error("Windows browser control tests require Chrome or Edge.");
+    for (const browser of new Set([chrome, edge])) {
+      if (!browser) continue;
+      runStep(
+        `Live tab control with ${browser}`,
+        ["exec", "vp", "test", "run", liveTest, "--reporter=verbose"],
+        desktopRoot,
+        { ...process.env, CHROME_FOR_TESTING_BIN: browser },
+      );
+    }
+  }
+
+  const filterArgs = [
+    ...WINDOWS_UNIT_TEST_EXCLUDED_PACKAGES,
+    ...(runLiveBrowser ? ["@threadlines/desktop"] : []),
+  ].flatMap((pkg) => ["--filter", `!${pkg}`]);
 
   runStep(
     "Workspace package unit tests",
     ["exec", "vp", "run", "--parallel", "--concurrency-limit", "4", ...filterArgs, "test"],
     repoRoot,
   );
+
+  if (runLiveBrowser) {
+    runStep(
+      "Desktop unit tests",
+      ["exec", "vp", "test", "run", "--exclude", liveTest],
+      desktopRoot,
+    );
+  }
 
   runStep(
     `Windows server regression suite (${WINDOWS_SERVER_TEST_FILES.length} files)`,

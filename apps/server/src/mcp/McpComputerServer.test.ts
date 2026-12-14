@@ -36,6 +36,7 @@ import { AnalyticsService } from "../telemetry/Services/AnalyticsService.ts";
 import * as McpComputerServer from "./McpComputerServer.ts";
 import { MCP_COMPUTER_ROUTE_PATH } from "./McpHttpServer.ts";
 import { mcpSessionRegistry } from "./McpSessionRegistry.ts";
+import { computerToolsEnabled, windowsBrowserControlAvailable } from "../computerUse/platform.ts";
 import { COMPUTER_TOOLS } from "./computerTools.ts";
 
 const THREAD = ThreadId.make("4b7a3f12-9c8d-4e51-a2b3-0192837465ab");
@@ -522,7 +523,7 @@ const withComputerTestHarness = async <A>(
           } as never);
           const computerLayer = Layer.effect(
             ComputerControlService,
-            makeComputerControlService(options.serviceOptions),
+            makeComputerControlService({ platform: "darwin", ...options.serviceOptions }),
           ).pipe(Layer.provide(Layer.mergeAll(configLayer, settingsLayer)));
 
           const analyticsLayer =
@@ -545,12 +546,14 @@ const withComputerTestHarness = async <A>(
             projectionLayer,
             computerLayer,
             analyticsLayer,
-            NodeHttpServer.layer(() => NodeHttp.createServer(), { port: 0 }),
+            NodeHttpServer.layer(() => NodeHttp.createServer(), { host: "127.0.0.1", port: 0 }),
           );
           return yield* Effect.gen(function* () {
             const service = yield* ComputerControlService;
             const settingsService = yield* ServerSettingsService;
-            yield* McpComputerServer.layer.pipe(HttpRouter.serve, Layer.build);
+            yield* McpComputerServer.layerForPlatform(
+              options.serviceOptions?.platform ?? "darwin",
+            ).pipe(HttpRouter.serve, Layer.build);
             const httpServer = yield* HttpServer.HttpServer;
             const port = (httpServer.address as NetAddress.InetAddress).port;
             const mcpUrl = `http://127.0.0.1:${port}${MCP_COMPUTER_ROUTE_PATH}`;
@@ -666,6 +669,79 @@ describe("trustedApprovalClient & policy guards", () => {
 });
 
 describe("McpComputerServer & ComputerControlService", () => {
+  it("requires the local desktop bridge before offering Windows browser control", () => {
+    const config = { desktopControlUrl: "http://127.0.0.1:1234", desktopControlToken: "test" };
+    expect(windowsBrowserControlAvailable(config, "win32")).toBe(true);
+    expect(windowsBrowserControlAvailable(undefined, "win32")).toBe(false);
+    expect(windowsBrowserControlAvailable({ ...config, desktopControlToken: " " }, "win32")).toBe(
+      false,
+    );
+    expect(
+      windowsBrowserControlAvailable(
+        { ...config, desktopControlUrl: "http://example.org:1234" },
+        "win32",
+      ),
+    ).toBe(false);
+    expect(windowsBrowserControlAvailable(config, "darwin")).toBe(false);
+  });
+
+  it("ignores a saved Mac app preference when starting Windows sessions", () => {
+    expect(computerToolsEnabled({ enableComputerUse: true }, "win32")).toBe(false);
+    expect(computerToolsEnabled({ enableChromeControl: true }, "win32")).toBe(true);
+    expect(computerToolsEnabled({ enableComputerUse: true }, "darwin")).toBe(true);
+  });
+
+  it("offers only approved browser tab tools on Windows and skips the Mac helper", async () => {
+    await withComputerTestHarness(
+      {
+        settings: { enableComputerUse: true, enableChromeControl: true },
+        serviceOptions: { platform: "win32" },
+      },
+      async ({ mcpUrl, bridge, service }) => {
+        const status = await Effect.runPromise(service.getState(DESKTOP_CLIENT));
+        expect(status).toMatchObject({
+          trustedClient: true,
+          enableComputerUse: false,
+          enableChromeControl: true,
+          accessibility: "unavailable",
+          screenRecording: "unavailable",
+          chromeBrowsers: [{ id: "chrome", status: "ready" }],
+        });
+        expect(bridge.syncedSettings.at(-1)).toEqual({
+          enableComputerUse: false,
+          enableChromeControl: true,
+        });
+        expect(bridge.calls.some((call) => call.route === "/v1/probe")).toBe(false);
+        const cred = await Effect.runPromise(
+          mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: true,
+            room: false,
+            computer: true,
+          }),
+        );
+        try {
+          const opened = await openMcpSession(mcpUrl, cred.token);
+          if (!("session" in opened)) throw new Error("expected session");
+          const list = await postMcp(
+            mcpUrl,
+            cred.token,
+            { jsonrpc: "2.0", id: 2, method: "tools/list" },
+            opened.session,
+          );
+          const body = (await list.json()) as { result: { tools: Array<{ name: string }> } };
+          expect(body.result.tools.map((tool) => tool.name).toSorted()).toEqual(
+            COMPUTER_TOOLS.map((tool) => tool.name)
+              .filter((name) => name.startsWith("chrome_"))
+              .toSorted(),
+          );
+        } finally {
+          await Effect.runPromise(mcpSessionRegistry.revoke(THREAD, cred.generation));
+        }
+      },
+    );
+  });
+
   it("enforces bearer auth, side-runtime isolation, tools/list schema validity, and outsideLimit", async () => {
     await withComputerTestHarness(
       { settings: { enableComputerUse: true } },
@@ -1010,9 +1086,9 @@ describe("McpComputerServer & ComputerControlService", () => {
     );
   });
 
-  it("handles real Chrome tab picker validation, participant pinning, pause/resume trust, native screenshot images, and allow_once auto-revoke", async () => {
+  it.each(["darwin", "win32"] as const)("enforces tab grants on %s", async (platform) => {
     await withComputerTestHarness(
-      { settings: { enableChromeControl: true } },
+      { settings: { enableChromeControl: true }, serviceOptions: { platform } },
       async ({ mcpUrl, bridge, service }) => {
         const keyA = participantSessionKey(THREAD, AGENT_A);
         const keyB = participantSessionKey(THREAD, AGENT_B);
@@ -1849,16 +1925,18 @@ describe("McpComputerServer & ComputerControlService", () => {
       tabsStartedResolve = resolve;
     });
     let connectedOnDesktop = false;
+    let availableBrowser = { id: "edge", label: "Microsoft Edge" };
 
     await withComputerTestHarness(
       {
         settings: { enableChromeControl: true },
+        serviceOptions: { platform: "win32" },
         bridgeOverrides: {
           "/v1/chrome/probe": async () => ({
             payload: {
               ok: true,
               result: {
-                browsers: [{ id: "chrome", label: "Google Chrome", status: "ready", port: 9222 }],
+                browsers: [{ ...availableBrowser, status: "ready", port: 9222 }],
                 connectedBrowsers: connectedOnDesktop
                   ? [{ id: "chrome", label: "Google Chrome" }]
                   : [],
@@ -1932,7 +2010,6 @@ describe("McpComputerServer & ComputerControlService", () => {
         try {
           // 1) Cold connect publishes `phase: "connecting"` immediately before `/v1/chrome/tabs` finishes.
           const cancelledConnect = callMcpTool(mcpUrl, cred.token, "chrome_connect", {
-            browserId: "chrome",
             reason: "Check billing page",
           });
           await tabsStarted;
@@ -1944,7 +2021,7 @@ describe("McpComputerServer & ComputerControlService", () => {
             const req = st.pendingApprovals[0];
             if (req && req.kind === "chrome_tab" && req.phase === "connecting") {
               connectingReqId = req.requestId;
-              expect(req.connectingBrowserLabel).toBe("Google Chrome");
+              expect(req.connectingBrowserLabel).toBe("Microsoft Edge");
               expect(req.tabs).toEqual([]);
               return true;
             }
@@ -1990,6 +2067,7 @@ describe("McpComputerServer & ComputerControlService", () => {
           tabsStarted = new Promise<void>((resolve) => {
             tabsStartedResolve = resolve;
           });
+          availableBrowser = { id: "chrome", label: "Google Chrome" };
           const connectPromise = callMcpTool(mcpUrl, cred.token, "chrome_connect", {
             browserId: "chrome",
           });

@@ -612,7 +612,7 @@ const PAGES = [
     kind: "page",
     title: "Computer & Chrome",
     about:
-      "Whether agents can control Mac apps and a tab in your real Chrome, the macOS permissions that needs, and which apps they may use.",
+      "Choose whether agents can use a browser tab you share. On a Mac, you can also approve individual apps.",
     route: { to: "/settings/computer" },
     keywords: [
       "computer use",

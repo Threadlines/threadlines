@@ -151,6 +151,34 @@ describe("liveChrome chromeDiscovery", () => {
     expect(parseDevToolsActivePort("9222").ok).toBe(false);
   });
 
+  it("discovers Windows Chrome and Edge independently under a temporary user profile", () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-win-profile-"));
+    try {
+      const local = path.join(homeDir, "AppData", "Local");
+      const chrome = path.join(local, "Google", "Chrome", "User Data");
+      const edge = path.join(local, "Microsoft", "Edge", "User Data");
+      fs.mkdirSync(chrome, { recursive: true });
+      fs.mkdirSync(edge, { recursive: true });
+      const before = discoverChromiumDebugEndpoints({ platform: "win32", homeDir });
+      expect(before.find((entry) => entry.id === "edge")).toMatchObject({
+        status: "toggle_off",
+        detail: expect.stringContaining("edge://inspect/#remote-debugging"),
+      });
+      fs.writeFileSync(
+        path.join(edge, "DevToolsActivePort"),
+        "49152\r\n/devtools/browser/edge-1\r\n",
+      );
+      const entries = discoverChromiumDebugEndpoints({ platform: "win32", homeDir });
+      expect(entries.find((entry) => entry.id === "chrome")?.status).toBe("toggle_off");
+      expect(entries.find((entry) => entry.id === "edge")).toMatchObject({
+        status: "ready",
+        wsUrl: "ws://127.0.0.1:49152/devtools/browser/edge-1",
+      });
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
   it("classifies ready, toggle_off, not_installed, and invalid_port_file without reading profile databases", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "tl-chrome-disc-"));
     try {
@@ -240,8 +268,13 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
     const addr = server.address() as { port: number };
     try {
       await expect(
-        CdpClient.connect(`ws://127.0.0.1:${addr.port}/devtools/browser/deny`),
-      ).rejects.toMatchObject({ code: "CHROME_CONSENT_DENIED" });
+        CdpClient.connect(`ws://127.0.0.1:${addr.port}/devtools/browser/deny`, {
+          browserLabel: "Microsoft Edge",
+        }),
+      ).rejects.toMatchObject({
+        code: "CHROME_CONSENT_DENIED",
+        message: expect.stringContaining("Microsoft Edge"),
+      });
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));

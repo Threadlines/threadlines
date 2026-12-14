@@ -28,27 +28,18 @@ import {
   subscribeEnvironmentConnections,
   useSavedEnvironmentRuntimeStore,
 } from "../../environments/runtime";
+import { computerSupport } from "./computerSupport";
 
-/**
- * Whether a computer's server offers Mac app and Chrome control: it reports
- * `computerControl` and runs on macOS. Read from the primary computer's
- * descriptor or a saved computer's, again whenever one changes.
- */
 export function useComputerControlSupported(environmentId: EnvironmentId | null): boolean {
   const primaryDescriptor = usePrimaryEnvironmentDescriptor();
-  const linked = useSavedEnvironmentRuntimeStore((state) => {
-    if (environmentId === null) return false;
-    const descriptor = state.byId[environmentId]?.descriptor;
-    return descriptor?.capabilities.computerControl === true && descriptor.platform.os === "darwin";
-  });
+  const linked = useSavedEnvironmentRuntimeStore(
+    (state) =>
+      environmentId !== null && computerSupport(state.byId[environmentId]?.descriptor) !== null,
+  );
   if (environmentId === null) return false;
-  if (primaryDescriptor?.environmentId === environmentId) {
-    return (
-      primaryDescriptor.capabilities.computerControl === true &&
-      primaryDescriptor.platform.os === "darwin"
-    );
-  }
-  return linked;
+  return primaryDescriptor?.environmentId === environmentId
+    ? computerSupport(primaryDescriptor) !== null
+    : linked;
 }
 
 interface Followed {

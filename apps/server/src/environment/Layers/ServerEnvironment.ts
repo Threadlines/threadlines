@@ -8,6 +8,7 @@ import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 
+import { windowsBrowserControlAvailable } from "../../computerUse/platform.ts";
 import { ServerConfig } from "../../config.ts";
 import { layer as ProcessRunnerLive } from "../../processRunner.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
@@ -142,6 +143,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       devices: true,
       deviceLogs: true,
       computerControl: true,
+      ...(windowsBrowserControlAvailable(serverConfig) ? { windowsBrowserControl: true } : {}),
       deviceNames: true,
       draftGoalSetup: true,
       pullRequestSwitchesByNumber: true,

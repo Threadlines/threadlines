@@ -3039,6 +3039,12 @@ const makeCoreRpcLayer = (
                       "Computer and Chrome control settings can only be changed from the Threadlines desktop app or a paired remote device.",
                   });
                 }
+                if (process.platform === "win32" && patch.enableComputerUse === true) {
+                  return yield* new ServerSettingsError({
+                    settingsPath: "<policy>",
+                    detail: "Windows supports browser tab sharing only.",
+                  });
+                }
                 if (patch.computerAlwaysAllowedApps !== undefined) {
                   const forbidden = patch.computerAlwaysAllowedApps.find(
                     (bundleId) => isBundleHardBlocked(bundleId) || isBrowserBundle(bundleId),

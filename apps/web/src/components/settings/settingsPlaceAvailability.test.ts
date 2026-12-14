@@ -25,3 +25,13 @@ describe("settings places on the phone", () => {
     expect(placeShown(phone, "settings.keybindings" as SettingsPlaceSearchId)).toBe(false);
   });
 });
+
+it("offers browser settings without app permissions on Windows", () => {
+  const windows = { ...STATIC_SIGNALS, computerControl: true, macAppControl: false };
+  expect(placeShown(windows, "settings.computer")).toBe(true);
+  expect(placeShown(windows, "computer.enableChrome")).toBe(true);
+  expect(placeShown(windows, "computer.enableMac")).toBe(false);
+  expect(placeShown(windows, "computer.apps")).toBe(false);
+  expect(placeShown(windows, "computer.alwaysAllowed")).toBe(false);
+  expect(placeShown(windows, "computer.blocked")).toBe(false);
+});

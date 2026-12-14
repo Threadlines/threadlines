@@ -243,7 +243,7 @@ describe("buildTurnStartParams", () => {
     },
   };
 
-  it("delivers the attached Chrome and Mac tools to Codex even without a collaboration mode", () => {
+  it("delivers the platform's attached computer tools to Codex even without a collaboration mode", () => {
     for (const mode of ["default", "plan", undefined] as const) {
       const params = Effect.runSync(
         buildTurnStartParams({
@@ -258,7 +258,10 @@ describe("buildTurnStartParams", () => {
       assert.ok(controls?.value.includes("mcp__threadlines_browser__browser_snapshot"));
       assert.ok(controls?.value.includes("threadlines-place:plugins.connections"));
       assert.ok(controls?.value.includes("mcp__threadlines_computer__chrome_connect"));
-      assert.ok(controls?.value.includes("mcp__threadlines_computer__computer_apps"));
+      assert.equal(
+        controls?.value.includes("mcp__threadlines_computer__computer_apps"),
+        process.platform !== "win32",
+      );
       assert.equal(
         Boolean(params.additionalContext?.threadlines_browser_demos),
         mode === "default",

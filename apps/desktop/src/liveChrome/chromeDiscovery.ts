@@ -213,7 +213,7 @@ export function discoverChromiumDebugEndpoints(
           detail:
             effectivePlatform === "darwin"
               ? "macOS blocked access to Chrome's folder. Allow Threadlines in System Settings > Privacy & Security > Files & Folders."
-              : `Access to ${candidate.label}'s profile folder was denied. Check file permissions or antivirus exclusions.`,
+              : `Access to ${candidate.label}'s profile folder was denied. Check the folder permissions.`,
         };
       }
       if (isErrnoCode(err, ["ENOENT"])) {
@@ -224,13 +224,15 @@ export function discoverChromiumDebugEndpoints(
         } catch {
           dirExists = false;
         }
+        const scheme =
+          candidate.id === "edge" || candidate.id === "brave" ? candidate.id : "chrome";
         return {
           id: candidate.id,
           label: candidate.label,
           status: dirExists ? "toggle_off" : "not_installed",
           activePortPath,
           detail: dirExists
-            ? `Open chrome://inspect/#remote-debugging in ${candidate.label} and turn on Allow remote debugging.`
+            ? `Open ${scheme}://inspect/#remote-debugging in ${candidate.label} and turn on Allow remote debugging.`
             : `${candidate.label} profile folder was not found.`,
         };
       }

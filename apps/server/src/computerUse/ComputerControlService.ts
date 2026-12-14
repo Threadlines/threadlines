@@ -65,6 +65,7 @@ import {
   mcpSessionRegistry,
 } from "../mcp/McpSessionRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { parseLoopbackBridgeUrl } from "./platform.ts";
 import {
   type ComputerApprovalClientSession,
   isBrowserBundle,
@@ -72,6 +73,8 @@ import {
   isTrustedComputerApprovalClient,
   normalizeBundleId,
 } from "./trustedApprovalClient.ts";
+
+export { parseLoopbackBridgeUrl } from "./platform.ts";
 
 const LEASE_TTL_MS = 15_000;
 const LEASE_HEARTBEAT_INTERVAL = Duration.seconds(5);
@@ -511,21 +514,6 @@ export class ComputerControlService extends Context.Service<
   ComputerControlServiceShape
 >()("@threadlines/server/computerUse/ComputerControlService") {}
 
-export function parseLoopbackBridgeUrl(raw: string | undefined): string | null {
-  if (!raw || raw.trim().length === 0) return null;
-  try {
-    const parsed = new URL(raw.trim());
-    if (parsed.protocol !== "http:" || parsed.hostname !== "127.0.0.1") {
-      return null;
-    }
-    const port = Number.parseInt(parsed.port, 10);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-    return `http://127.0.0.1:${port}`;
-  } catch {
-    return null;
-  }
-}
-
 function asPermissionStatus(raw: unknown): ComputerPermissionStatus {
   if (
     raw === "ready" ||
@@ -786,6 +774,7 @@ function sameDesktopCaller(a: DesktopCallerPayload, b: DesktopCallerPayload): bo
 }
 
 export interface MakeComputerControlServiceOptions {
+  readonly platform?: NodeJS.Platform;
   readonly sessionRegistry?: McpSessionRegistryShape | undefined;
   readonly approvalTimeout?: Duration.Input | undefined;
   readonly heartbeatInterval?: Duration.Input | undefined;
@@ -813,6 +802,10 @@ export const makeComputerControlService = (
         ? config.desktopControlToken.trim()
         : null;
     const desktopLaunchId = config.desktopLaunchId ?? "desktop-local";
+    const browserOnly = (options.platform ?? process.platform) === "win32";
+    const browserDisabledDetail = browserOnly
+      ? "Ask the user to turn on Share browser tabs in Settings > Computer & Chrome."
+      : "Real Chrome control is turned off. Ask the user to turn on Control real Chrome in Settings -> Computer & Chrome.";
     const bridgeAvailable = bridgeUrl !== null && bridgeToken !== null;
 
     const grantsById = new Map<string, TrackedGrant>();
@@ -1018,11 +1011,11 @@ export const makeComputerControlService = (
       }
     };
     const probeCache: ProbeCache = {
-      accessibility: bridgeAvailable ? "not_granted" : "unavailable",
-      screenRecording: bridgeAvailable ? "not_granted" : "unavailable",
+      accessibility: bridgeAvailable && !browserOnly ? "not_granted" : "unavailable",
+      screenRecording: bridgeAvailable && !browserOnly ? "not_granted" : "unavailable",
       helperDetail: bridgeAvailable
         ? undefined
-        : "Computer and Chrome control require the local Threadlines desktop app on this Mac.",
+        : "Agent control requires the Threadlines desktop app on this computer.",
       chromeBrowsers: [],
       connectedChromeBrowsers: [],
     };
@@ -1066,7 +1059,7 @@ export const makeComputerControlService = (
       }));
       return {
         desktopBridgeAvailable: bridgeAvailable,
-        enableComputerUse: settings.enableComputerUse,
+        enableComputerUse: !browserOnly && settings.enableComputerUse,
         enableChromeControl: settings.enableChromeControl,
         accessibility: probeCache.accessibility,
         screenRecording: probeCache.screenRecording,
@@ -1177,7 +1170,7 @@ export const makeComputerControlService = (
       Effect.gen(function* () {
         if (!bridgeAvailable) return;
         yield* postBridge("/v1/settings/sync", {
-          enableComputerUse: flags.enableComputerUse,
+          enableComputerUse: !browserOnly && flags.enableComputerUse,
           enableChromeControl: flags.enableChromeControl,
         }).pipe(Effect.ignore);
         // Mirror local revocations when toggles flip off or apps are added to the blocklist.
@@ -1372,11 +1365,13 @@ export const makeComputerControlService = (
       const before = JSON.stringify(probeCache);
       const [probeRes, chromeRes] = yield* Effect.all(
         [
-          postBridge<{
-            readonly accessibility?: unknown;
-            readonly screenRecording?: unknown;
-            readonly detail?: unknown;
-          }>("/v1/probe", {}).pipe(Effect.result),
+          browserOnly
+            ? Effect.succeed(null)
+            : postBridge<{
+                readonly accessibility?: unknown;
+                readonly screenRecording?: unknown;
+                readonly detail?: unknown;
+              }>("/v1/probe", {}).pipe(Effect.result),
           postBridge<{
             readonly browsers?: unknown;
             readonly connectedBrowsers?: unknown;
@@ -1384,12 +1379,12 @@ export const makeComputerControlService = (
         ],
         { concurrency: 2 },
       );
-      if (probeRes._tag === "Success") {
+      if (probeRes?._tag === "Success") {
         probeCache.accessibility = asPermissionStatus(probeRes.success.accessibility);
         probeCache.screenRecording = asPermissionStatus(probeRes.success.screenRecording);
         probeCache.helperDetail =
           typeof probeRes.success.detail === "string" ? probeRes.success.detail : undefined;
-      } else {
+      } else if (probeRes !== null) {
         probeCache.helperDetail = probeRes.failure.detail;
       }
       if (chromeRes._tag === "Success") {
@@ -1696,7 +1691,7 @@ export const makeComputerControlService = (
               }),
           ),
         );
-        if (!settings.enableComputerUse) {
+        if (browserOnly || !settings.enableComputerUse) {
           return yield* new ComputerControlError({
             code: "COMPUTER_USE_DISABLED",
             detail:
@@ -3337,7 +3332,7 @@ export const makeComputerControlService = (
               }),
           ),
         );
-        if (!settings.enableComputerUse) {
+        if (browserOnly || !settings.enableComputerUse) {
           return yield* new ComputerControlError({
             code: "COMPUTER_USE_DISABLED",
             detail:
@@ -3458,8 +3453,7 @@ export const makeComputerControlService = (
         if (!settings.enableChromeControl) {
           return yield* new ComputerControlError({
             code: "CHROME_CONTROL_DISABLED",
-            detail:
-              "Real Chrome control is turned off. Ask the user to turn on Control real Chrome in Settings -> Computer & Chrome.",
+            detail: browserDisabledDetail,
             retryable: false,
           });
         }
@@ -3484,6 +3478,9 @@ export const makeComputerControlService = (
             retryable: false,
           });
         }
+        // On a cold start the user may never have opened Settings. Name the
+        // browser that will actually prompt, including an Edge-only desktop.
+        if (browserOnly && input.browserId === undefined) yield* refreshProbes;
         const connectSessionLive = yield* registry.isLive(scope.sessionKey, scope.generation);
         if (stopAllEpoch !== epochAtStart || !connectSessionLive) {
           return yield* new ComputerControlError({
@@ -3505,7 +3502,8 @@ export const makeComputerControlService = (
           input.browserId !== undefined
             ? (probeCache.chromeBrowsers.find((b) => b.id === input.browserId)?.label ??
               CHROME_BROWSER_LABELS[input.browserId])
-            : (probeCache.chromeBrowsers.find((b) => b.status === "ready")?.label ?? "Chrome");
+            : (probeCache.chromeBrowsers.find((b) => b.status === "ready")?.label ??
+              (browserOnly ? "your browser" : "Chrome"));
         const alreadyConnected =
           input.browserId !== undefined
             ? probeCache.connectedChromeBrowsers.some((b) => b.id === input.browserId)
@@ -3864,8 +3862,7 @@ export const makeComputerControlService = (
         if (!settings.enableChromeControl) {
           return yield* new ComputerControlError({
             code: "CHROME_CONTROL_DISABLED",
-            detail:
-              "Real Chrome control is turned off. Ask the user to turn on Control real Chrome in Settings -> Computer & Chrome.",
+            detail: browserDisabledDetail,
             retryable: false,
           });
         }

@@ -83,9 +83,13 @@ export const COMPUTER_TOOL_NAMES = [
   CHROME_RELEASE_TOOL_NAME,
 ] as const;
 
-export const CLAUDE_COMPUTER_TOOL_IDS = COMPUTER_TOOL_NAMES.map(
-  (name) => `mcp__${COMPUTER_MCP_SERVER_NAME}__${name}`,
-);
+function supportedOnPlatform(name: string, platform: NodeJS.Platform): boolean {
+  return platform !== "win32" || name.startsWith("chrome_");
+}
+
+export const CLAUDE_COMPUTER_TOOL_IDS = COMPUTER_TOOL_NAMES.filter((name) =>
+  supportedOnPlatform(name, process.platform),
+).map((name) => `mcp__${COMPUTER_MCP_SERVER_NAME}__${name}`);
 
 const GenericResult = Schema.Record(Schema.String, Schema.Unknown);
 
@@ -402,3 +406,7 @@ export const COMPUTER_TOOLS = [
   ChromeSelectTool,
   ChromeReleaseTool,
 ];
+
+export function computerToolsForPlatform(platform: NodeJS.Platform) {
+  return COMPUTER_TOOLS.filter((tool) => supportedOnPlatform(tool.name, platform));
+}

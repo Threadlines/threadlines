@@ -1074,7 +1074,7 @@ export class DesktopLiveChrome {
           code: "CHROME_DEBUGGING_OFF",
           message:
             toggleOff?.detail ??
-            "Open chrome://inspect/#remote-debugging in Chrome and turn on Allow remote debugging.",
+            "Open your browser and turn on remote debugging. Check Settings > Computer & Chrome in Threadlines for the address.",
           retryable: false,
         },
       };
@@ -1743,7 +1743,7 @@ export class DesktopLiveChrome {
           code: "CHROME_DEBUGGING_OFF",
           message:
             toggleOff?.detail ??
-            "Open chrome://inspect/#remote-debugging in Chrome and turn on Allow remote debugging.",
+            "Open your browser and turn on remote debugging. Check Settings > Computer & Chrome in Threadlines for the address.",
           retryable: false,
         },
       };
@@ -4634,6 +4634,7 @@ export class DesktopLiveChrome {
         let client: CdpClient;
         try {
           client = await CdpClient.connect(entry.wsUrl, {
+            browserLabel: entry.label,
             connectTimeoutMs: this.connectTimeoutMs,
             signal: controller.signal,
           });
