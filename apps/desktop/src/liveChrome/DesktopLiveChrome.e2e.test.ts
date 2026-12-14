@@ -205,6 +205,19 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
         // Origin A (approved work app + same-origin child iframe + sandboxed iframe + clean form)
         serverA = http.createServer((req, res) => {
           const reqPath = (req.url ?? "/").split("?")[0];
+          if (reqPath === "/sign-in") {
+            res.writeHead(302, {
+              "set-cookie": "work_session=FIXTURE_COOKIE; HttpOnly; SameSite=Lax; Path=/app",
+              location: "/app?session=TOP_SECRET_SESSION",
+            });
+            res.end();
+            return;
+          }
+          if (reqPath === "/app" && req.headers.cookie !== "work_session=FIXTURE_COOKIE") {
+            res.writeHead(401);
+            res.end("Sign in required");
+            return;
+          }
           if (reqPath === "/api/fail") {
             res.writeHead(500, { "content-type": "application/json" });
             res.end(JSON.stringify({ error: "boom" }));
@@ -272,7 +285,7 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
           }
           // Default /app fixture with OOPIF, sandboxed iframe, same-origin child iframe, occluded button & select, diagnostics, SSO popup, and Leave Site link.
           res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-          res.end(`<!doctype html><html><head><title>Work Tracker</title></head><body style="font-family:sans-serif;margin:16px;">
+          res.end(`<!doctype html><html><head><title>Loading</title></head><body onload="document.title='Work Tracker'" style="font-family:sans-serif;margin:16px;">
             <h1>Work Tracker</h1>
             <div style="position:relative;width:240px;height:84px;">
               <button id="occluded-btn" style="position:absolute;left:0;top:0;width:200px;height:36px;">Occluded Action</button>
@@ -301,6 +314,7 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
             "--remote-debugging-port=0",
             `--user-data-dir=${userDataDir}`,
             "--no-first-run",
+            ...(process.platform === "darwin" ? ["--use-mock-keychain"] : []),
             "--no-default-browser-check",
             "--disable-popup-blocking",
             "--window-size=1024,768",
@@ -330,10 +344,12 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
         // Open every fixture through CDP once Chrome is ready.
         const parsedPort = parseDevToolsActivePort(activePortRaw);
         expect(parsedPort.ok).toBe(true);
-        const setupClient = await CdpClient.connect(parsedPort.ok ? parsedPort.wsUrl : "");
+        const setupClient = await CdpClient.connect(parsedPort.ok ? parsedPort.wsUrl : "", {
+          connectTimeoutMs: 15_000,
+        });
         try {
           await setupClient.send("Target.createTarget", {
-            url: `http://localhost:${portA}/app?session=TOP_SECRET_SESSION`,
+            url: `http://localhost:${portA}/sign-in`,
           });
           await setupClient.send("Target.createTarget", {
             url: `http://localhost:${portA}/clean-form`,
@@ -369,6 +385,7 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
               localServerPorts: [portThreadlines],
             }),
             browserCandidates: [{ id: "chrome", label: "Chrome for Testing", userDataDir }],
+            connectTimeoutMs: 15_000,
             browserIdleCloseMs: 10_000,
           },
         });
@@ -394,7 +411,7 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
           expect(tabsRes.json.ok).toBe(true);
           tabs = (tabsRes.json.result as { tabs: typeof tabs }).tabs;
           if (
-            tabs.some((t) => t.sanitizedUrl.endsWith("/app")) &&
+            tabs.some((t) => t.sanitizedUrl.endsWith("/app") && t.title === "Work Tracker") &&
             tabs.some((t) => t.sanitizedUrl.endsWith("/clean-form"))
           ) {
             break;
@@ -409,7 +426,7 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
         const cleanTab = tabs.find(
           (t) => t.sanitizedUrl === `http://localhost:${portA}/clean-form`,
         );
-        expect(workTab).toBeDefined();
+        expect(workTab?.title).toBe("Work Tracker");
         expect(cleanTab).toBeDefined();
         expect(workTab!.sanitizedUrl).not.toContain("TOP_SECRET_SESSION");
 
@@ -480,6 +497,7 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
           readonly failedRequests: Array<{ url: string; detail: string }>;
         };
         expect(snap1Res.ariaSnapshot).toContain("Work Tracker");
+        expect(JSON.stringify(snap1Res)).not.toContain("FIXTURE_COOKIE");
         expect(snap1Res.ariaSnapshot).toContain("Child Action");
         expect(snap1Res.ariaSnapshot).not.toContain("OOPIF_SECRET_BUTTON");
         expect(snap1Res.ariaSnapshot).not.toContain("SANDBOXED_DOM_SECRET");
@@ -497,25 +515,29 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
           op: { op: "click", ref: diagRef!, expectedGeneration: snap1Res.documentGeneration },
         });
         expect(clickDiag.json.ok).toBe(true);
-        await new Promise((r) => setTimeout(r, 250));
-
-        const snapAfterDiag = await postJson(endpoint.url, "/v1/chrome/op", endpoint.token, {
-          grantId: workGrant.grantId,
-          caller: testCaller,
-          op: { op: "snapshot" },
-        });
-        const diagPayload = snapAfterDiag.json.result as typeof snap1Res;
-        expect(diagPayload.consoleErrors.some((line) => line.includes("APPROVED_PAGE_ERROR"))).toBe(
-          true,
+        const diagPayload = await vi.waitFor(
+          async () => {
+            const snapshot = await postJson(endpoint.url, "/v1/chrome/op", endpoint.token, {
+              grantId: workGrant.grantId,
+              caller: testCaller,
+              op: { op: "snapshot" },
+            });
+            expect(snapshot.json.ok).toBe(true);
+            const result = snapshot.json.result as typeof snap1Res;
+            expect(result.failedRequests).toContainEqual({
+              url: `http://localhost:${portA}/api/fail`,
+              detail: "HTTP 500",
+            });
+            expect(result.consoleErrors.some((line) => line.includes("APPROVED_PAGE_ERROR"))).toBe(
+              true,
+            );
+            return result;
+          },
+          { timeout: 5_000 },
         );
         expect(
           diagPayload.consoleErrors.some((line) => line.includes("SANDBOXED_CONSOLE_SECRET")),
         ).toBe(false);
-        expect(
-          diagPayload.failedRequests.some(
-            (r) => r.url === `http://localhost:${portA}/api/fail` && r.detail === "HTTP 500",
-          ),
-        ).toBe(true);
         expect(JSON.stringify(diagPayload.failedRequests)).not.toContain("TOP_SECRET_QUERY");
 
         // 7. Same-origin child iframe click + type works cleanly.
@@ -622,7 +644,10 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
           throw new Error(`clickSso failed: ${JSON.stringify(clickSso.json)}`);
         }
         expect(clickSso.json.ok).toBe(true);
-        await new Promise((r) => setTimeout(r, 250));
+        await vi.waitFor(
+          () => expect(runtime?.registry.getGrant(workGrant.grantId)?.status).toBe("paused"),
+          { timeout: 5_000 },
+        );
 
         const pausedStatus = await postJson(endpoint.url, "/v1/chrome/op", endpoint.token, {
           grantId: workGrant.grantId,
@@ -736,8 +761,21 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
         expect(runtime.registry.getGrant(cleanGrant.grantId)?.status).toBe("active");
 
         // Reloading the tab while the thread is idle must NOT resurrect the border or `● ` dot.
-        await cleanClient.send("Page.reload", undefined, cleanSession.sessionId);
-        await new Promise((r) => setTimeout(r, 250));
+        const loaded = vi.fn();
+        const unsubscribe = cleanClient.onEvent((event) => {
+          if (
+            event.sessionId === cleanSession.sessionId &&
+            event.method === "Page.loadEventFired"
+          ) {
+            loaded();
+          }
+        });
+        try {
+          await cleanClient.send("Page.reload", undefined, cleanSession.sessionId);
+          await vi.waitFor(() => expect(loaded).toHaveBeenCalled(), { timeout: 5_000 });
+        } finally {
+          unsubscribe();
+        }
         const borderAfterIdleReload = (await cleanClient.send(
           "Runtime.evaluate",
           {
@@ -754,7 +792,7 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
           caller: testCaller,
           op: { op: "screenshot" },
         });
-        expect(shotRes.json.ok).toBe(true);
+        expect(shotRes.json.ok, JSON.stringify(shotRes.json.error)).toBe(true);
         const shotData = shotRes.json.result as {
           readonly mimeType: string;
           readonly base64: string;
@@ -1131,6 +1169,7 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
             "--remote-debugging-port=0",
             `--user-data-dir=${userDataDir}`,
             "--no-first-run",
+            ...(process.platform === "darwin" ? ["--use-mock-keychain"] : []),
             "--no-default-browser-check",
             "--disable-background-networking",
             "--disable-component-update",
@@ -1143,6 +1182,8 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
             stdio: ["ignore", "pipe", "pipe"],
           },
         );
+        chromeProc.stdout?.resume();
+        chromeProc.stderr?.resume();
         await waitForFile(path.join(userDataDir, "DevToolsActivePort"), 15_000);
 
         runtime = new DesktopControlRuntime({
@@ -1186,7 +1227,7 @@ describe("DesktopLiveChrome live Chrome for Testing e2e", () => {
           url: `http://127.0.0.1:${portA}/home`,
           connect: true,
         });
-        expect(prepared.json.ok).toBe(true);
+        expect(prepared.json.ok, JSON.stringify(prepared.json)).toBe(true);
         const prepResult = prepared.json.result as {
           browserId: string;
           origin: string;

@@ -45,6 +45,53 @@ async function postJson(
 }
 
 describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
+  it("keeps Stop visible across threads and restores it when an idle tab is used again", async () => {
+    const visible = vi.fn();
+    const runtime = new DesktopControlRuntime({
+      initialFlags: { enableComputerUse: false, enableChromeControl: true },
+      overlayHooks: { setBrowserStopVisible: visible },
+      helperOptions: { platform: "win32" },
+    });
+    const tab = (threadId: string) => {
+      const result = runtime.registry.registerGrant({
+        kind: "chrome_tab",
+        caller: { ...testCaller, threadId },
+        agentLabel: "Agent",
+        targetLabel: "Orders",
+        chromeTargetId: threadId,
+        approvedOrigin: "https://example.com",
+      });
+      if (!result.ok) throw new Error(result.error.message);
+      return result.grant;
+    };
+    await runtime.start();
+    try {
+      const first = tab("one");
+      const second = tab("two");
+      await runtime.overlay.showGrantOnPill(first);
+      await runtime.overlay.showGrantOnPill(second);
+      runtime.registry.setPaused(second.grantId, true);
+      await runtime.overlay.hideOverlayForIdleThread("one");
+      expect(visible).toHaveBeenLastCalledWith(true);
+      runtime.registry.revokeGrant(second.grantId, "USER_STOP");
+      expect(visible).toHaveBeenLastCalledWith(false);
+      expect(runtime.registry.listActiveGrants()).toEqual([first]);
+      runtime.registry.setPaused(first.grantId, true);
+      await runtime.overlay.refreshGrantOnPill(first, "Paused for sign-in");
+      runtime.registry.setPaused(first.grantId, false);
+      expect(visible).toHaveBeenLastCalledWith(false);
+      await runtime.overlay.showGrantOnPill(first);
+      expect(visible).toHaveBeenLastCalledWith(true);
+      await runtime.overlay.stopAll("USER_STOPPED_PILL");
+      expect(visible).toHaveBeenLastCalledWith(false);
+      expect(runtime.registry.listActiveGrants()).toEqual([]);
+      await runtime.overlay.showGrantOnPill(first);
+      expect(visible).toHaveBeenLastCalledWith(false);
+    } finally {
+      await runtime.close();
+    }
+  });
+
   it("limits the private update route to authenticated, current desktop commands", async () => {
     const runtime = new DesktopControlRuntime();
     const { url, token } = await runtime.start();
