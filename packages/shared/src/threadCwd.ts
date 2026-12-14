@@ -6,7 +6,11 @@ import type { ProjectKind, ThreadEffectiveCwdSource } from "@threadlines/contrac
  */
 export function resolveGeneralChatScratchCwd(projectCwd: string, threadId: string): string {
   const separator = projectCwd.includes("\\") && !projectCwd.includes("/") ? "\\" : "/";
-  const trimmed = projectCwd.replace(/[/\\]+$/u, "");
+  let end = projectCwd.length;
+  while (end > 0 && (projectCwd[end - 1] === "/" || projectCwd[end - 1] === "\\")) {
+    end -= 1;
+  }
+  const trimmed = projectCwd.slice(0, end);
   return `${trimmed}${separator}threads${separator}${threadId}`;
 }
 
