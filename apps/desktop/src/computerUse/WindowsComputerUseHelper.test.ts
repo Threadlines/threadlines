@@ -22,6 +22,10 @@ vi.mock("node:child_process", async (importOriginal) => {
         const send = msg => process.stdout.write(JSON.stringify(msg) + "\\n");
         lines.on("line", line => {
           const req = JSON.parse(line);
+          if (req.method === "click" && req.params?.interrupt) {
+            send({id:req.id,ok:false,workerReset:true,error:{code:"OUTCOME_UNKNOWN",message:"Stopped",retryable:false,inspectBeforeRetry:true}});
+            return;
+          }
           if (req.method === "snapshot") { pending = req.id; return; }
           if (req.method === "abort" && pending) {
             send({id:pending, ok:false, error:{code:"ABORTED",message:"Stopped",retryable:false,inspectBeforeRetry:true}});
@@ -43,6 +47,33 @@ afterEach(async () => {
 });
 
 describe("Windows inspection helper", () => {
+  it("passes --interaction only by opt-in and downgrades a live helper", async () => {
+    helper = new WindowsComputerUseHelper({ ...helperOptions, interaction: true, managed: true });
+    for (const method of ["window_info", "click", "type", "scroll"])
+      expect(await helper.call(method)).toMatchObject({
+        ok: true,
+        result: { owner: expect.arrayContaining(["--interaction"]) },
+      });
+    for (const method of ["app", "drag", "press", "submit", "set_interaction"])
+      expect(await helper.call(method)).toMatchObject({ ok: false });
+    await helper.setInteraction(false);
+    expect(await helper.call("type")).toMatchObject({ ok: false });
+    expect(await helper.call("window_info")).toMatchObject({ ok: true });
+    await helper.stop();
+    expect(await helper.call("probe")).toMatchObject({
+      ok: true,
+      result: { owner: expect.not.arrayContaining(["--interaction"]) },
+    });
+  });
+  it("invalidates window IDs when cancellation kills a writing worker", async () => {
+    const onWorkerReset = vi.fn();
+    helper = new WindowsComputerUseHelper({ ...helperOptions, interaction: true, onWorkerReset });
+    expect(await helper.call("click", { interrupt: true })).toMatchObject({
+      ok: false,
+      error: { code: "OUTCOME_UNKNOWN", inspectBeforeRetry: true },
+    });
+    expect(onWorkerReset).toHaveBeenCalledOnce();
+  });
   it("prefers a packaged binary over a development build", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "inspection-"));
     try {
@@ -141,6 +172,7 @@ describe("Windows inspection helper", () => {
     async () => {
       helper = new WindowsComputerUseHelper({
         binaryPath: liveBinary!,
+        managed: true,
         hasActiveNativeGrants: () => true,
       });
       expect((await helper.call("probe")).ok).toBe(true);
@@ -160,6 +192,21 @@ describe("Windows inspection helper", () => {
       expect(before).toMatch(/^\d+$/u);
       expect(await helper.call("abort")).toMatchObject({ ok: true });
       expect((await helper.call("probe")).ok).toBe(true);
+      expect(workerPid()).toBe(before);
+      await helper.setInteraction(true);
+      expect(await helper.call("probe")).toMatchObject({
+        ok: true,
+        result: { readOnly: false, protocolVersion: 3 },
+      });
+      expect(await helper.call("click", {})).toMatchObject({
+        ok: false,
+        error: { code: "TARGET_NOT_FOUND" },
+      });
+      await helper.setInteraction(false);
+      expect(await helper.call("probe")).toMatchObject({
+        ok: true,
+        result: { readOnly: true, canInteract: false },
+      });
       expect(workerPid()).toBe(before);
     },
     30_000,

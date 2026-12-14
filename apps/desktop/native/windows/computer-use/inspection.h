@@ -41,7 +41,7 @@ inline Object windowInfo(Target const& t, uint32_t id) {
 
 class Inspection {
     DWORD owner;
-    bool interact;
+    bool interact, managed;
     Text session = uuid();
     std::map<uint32_t, Target> targets;
 
@@ -129,10 +129,15 @@ class Inspection {
     }
 
 public:
-    explicit Inspection(DWORD pid, bool enabled = false) : owner(pid), interact(enabled) {}
+    explicit Inspection(DWORD pid, bool enabled = false, bool dynamic = false)
+        : owner(pid), interact(enabled), managed(dynamic || enabled) {}
     Object run(Request const& request) {
         auto const& method = request.method;
         auto const& p = request.params;
+        if (managed && method == L"set_interaction") {
+            interact = p.GetNamedBoolean(L"enabled");
+            return Object{};
+        }
         if (!readMethod(method) && !(interact && mutation(method))) throw unsupported;
         if (method == L"probe") {
             Object result;
@@ -144,7 +149,7 @@ public:
             put(result, L"accessibility", automation() ? L"ready" : L"unavailable");
             put(result, L"screenRecording", capture ? L"ready" : L"unavailable");
             flag(result, L"readOnly", !interact);
-            number(result, L"protocolVersion", 2);
+            number(result, L"protocolVersion", 3);
             flag(result, L"canInteract", canInspect && interact);
             return result;
         }

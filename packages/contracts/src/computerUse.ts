@@ -69,7 +69,7 @@ export const EligibleChromeTabSummary = Schema.Struct({
 export type EligibleChromeTabSummary = typeof EligibleChromeTabSummary.Type;
 
 export const ComputerActiveGrantSummary = Schema.Struct({
-  inspection: Schema.optionalKey(Schema.Literals(["snapshot", "screenshot"])),
+  inspection: Schema.optionalKey(Schema.Literals(["snapshot", "screenshot", "interact"])),
   grantId: TrimmedNonEmptyString,
   kind: ComputerGrantKind,
   threadId: ThreadId,
@@ -104,7 +104,9 @@ export const ComputerAppApprovalRequest = Schema.Struct({
       computer: Schema.String,
       publisher: Schema.String,
       pid: Schema.Int,
-      operation: Schema.Literals(["snapshot", "screenshot"]),
+      operation: Schema.Literals(["snapshot", "screenshot", "interact"]),
+      actionSummary: Schema.optionalKey(Schema.String),
+      overwriteWarning: Schema.optionalKey(Schema.Boolean),
       candidates: Schema.Array(Schema.Struct({ windowId: Schema.Int, title: Schema.String })),
     }),
   ),
@@ -199,6 +201,8 @@ export type ComputerApprovalRequest = typeof ComputerApprovalRequest.Type;
 
 export const ComputerControlStatus = Schema.Struct({
   enableWindowsAppInspection: Schema.optionalKey(Schema.Boolean),
+  enableWindowsAppInteraction: Schema.optionalKey(Schema.Boolean),
+  windowsInteractionReady: Schema.optionalKey(Schema.Boolean),
   windowsHelperReady: Schema.optionalKey(Schema.Boolean),
   desktopBridgeAvailable: Schema.Boolean,
   enableComputerUse: Schema.Boolean,
@@ -227,6 +231,8 @@ export const ComputerGetStateInput = Schema.Struct({
 export type ComputerGetStateInput = typeof ComputerGetStateInput.Type;
 
 export const ComputerRespondApprovalInput = Schema.Struct({
+  /** Only clients that displayed the write permission can approve it. */
+  confirmInteraction: Schema.optionalKey(Schema.Boolean),
   windowId: Schema.optionalKey(Schema.Int),
   requestId: TrimmedNonEmptyString,
   decision: ComputerApprovalDecision,
@@ -402,6 +408,7 @@ const BoundedScrollDelta = Schema.Finite.check(
 );
 
 export const ComputerClickToolInput = Schema.Struct({
+  grantId: Schema.optionalKey(TrimmedNonEmptyString),
   bundleId: TrimmedNonEmptyString,
   pid: Schema.Int,
   windowId: Schema.Int,
@@ -427,6 +434,7 @@ export const ComputerClickToolInput = Schema.Struct({
 });
 
 export const ComputerTypeToolInput = Schema.Struct({
+  grantId: Schema.optionalKey(TrimmedNonEmptyString),
   bundleId: TrimmedNonEmptyString,
   pid: Schema.Int,
   windowId: Schema.Int,
@@ -468,6 +476,7 @@ export const ComputerDragToolInput = Schema.Struct({
 });
 
 export const ComputerScrollToolInput = Schema.Struct({
+  grantId: Schema.optionalKey(TrimmedNonEmptyString),
   bundleId: TrimmedNonEmptyString,
   pid: Schema.Int,
   windowId: Schema.Int,

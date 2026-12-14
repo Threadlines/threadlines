@@ -1,4 +1,7 @@
-import { windowsInspectionAvailable } from "../../computerUse/platform.ts";
+import {
+  windowsInteractionAvailable,
+  windowsInspectionAvailable,
+} from "../../computerUse/platform.ts";
 import { EnvironmentId, type ExecutionEnvironmentDescriptor } from "@threadlines/contracts";
 import { randomUUIDv4 } from "@threadlines/shared/uuid";
 import * as Effect from "effect/Effect";
@@ -143,6 +146,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       devices: true,
       deviceLogs: true,
       computerControl: true,
+      ...(windowsInteractionAvailable(serverConfig) ? { windowsAppInteraction: true } : {}),
       ...(windowsInspectionAvailable(serverConfig) ? { windowsAppInspection: true } : {}),
       deviceNames: true,
       draftGoalSetup: true,

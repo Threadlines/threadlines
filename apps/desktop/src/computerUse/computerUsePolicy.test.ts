@@ -20,6 +20,75 @@ function makeCaller(overrides: Partial<ComputerCallerIdentity> = {}): ComputerCa
 }
 
 describe("computerUsePolicy security and concurrency invariants", () => {
+  it("serializes Windows writes across thread-local IDs and cancels a waiter without aborting its owner", async () => {
+    const abort = vi.fn();
+    const registry = new ComputerGrantRegistry({
+      initialFlags: {
+        enableComputerUse: false,
+        enableChromeControl: false,
+        enableWindowsAppInspection: true,
+        enableWindowsAppInteraction: true,
+      },
+      callbacks: { onAbortInFlightNeeded: abort },
+    });
+    function register(windowId: number) {
+      const caller = makeCaller({ threadId: "thread" + windowId });
+      const inspection = { operation: "interact" as const, pid: 77, windowId };
+      const bundleId = "win:exe:test";
+      const g = registry.registerGrant({
+        kind: "app",
+        agentLabel: "Agent",
+        targetLabel: "Notes",
+        caller,
+        bundleId,
+        inspection: { ...inspection, blockId: bundleId, once: false },
+      });
+      if (!g.ok) throw Error(g.error.code);
+      return {
+        caller,
+        inspection,
+        expectedBundleId: bundleId,
+        grantId: g.grant.grantId,
+        isForeground: false,
+      };
+    }
+    const a = register(1),
+      b = register(2),
+      c = register(3);
+    const gate = Promise.withResolvers<void>();
+    const order: string[] = [];
+    const first = registry.runSerializedMutation({
+      ...a,
+      execute: async () => {
+        order.push("a");
+        await gate.promise;
+        return { ok: true, result: 1 };
+      },
+    });
+    const second = registry.runSerializedMutation({
+      ...b,
+      execute: async () => {
+        order.push("b");
+        return { ok: true, result: 2 };
+      },
+    });
+    const third = registry.runSerializedMutation({
+      ...c,
+      execute: async () => {
+        order.push("c");
+        return { ok: true, result: 3 };
+      },
+    });
+    await Promise.resolve();
+    expect(order).toEqual(["a"]);
+    registry.setPaused(b.grantId, true);
+    expect(await second).toMatchObject({ ok: false, error: { code: "GRANT_REVOKED" } });
+    expect(abort).not.toHaveBeenCalled();
+    gate.resolve();
+    await Promise.all([first, third]);
+    expect(order).toEqual(["a", "c"]);
+  });
+
   it("hard-blocks password managers, System Settings, and Threadlines itself", () => {
     expect(isBundleHardBlocked("com.1password.1password")).toBe(true);
     expect(isBundleHardBlocked("com.agilebits.onepassword7")).toBe(true);
@@ -323,6 +392,6 @@ describe("computerUsePolicy security and concurrency invariants", () => {
     expect(r2.ok).toBe(false);
     if (!r2.ok) expect(r2.error.code).toBe("GRANT_REVOKED");
     expect(secondRan).not.toHaveBeenCalled();
-    expect(onAbort).toHaveBeenCalledWith("PANIC_SHORTCUT");
+    expect(onAbort).toHaveBeenCalledWith("PANIC_SHORTCUT", g.grant);
   });
 });

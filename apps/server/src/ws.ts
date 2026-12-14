@@ -99,7 +99,7 @@ import { resolveAttachmentPathById } from "./attachmentStore.ts";
 import { CheckpointDiffQuery } from "./checkpointing/Services/CheckpointDiffQuery.ts";
 import { ProjectMedia } from "./media/ProjectMedia.ts";
 import { CheckpointRevert } from "./checkpointing/Services/CheckpointRevert.ts";
-import { windowsInspectionAvailable } from "./computerUse/platform.ts";
+import { windowsInteractionAvailable, windowsInspectionAvailable } from "./computerUse/platform.ts";
 import { ServerConfig } from "./config.ts";
 import { makeIdleUpdates, type IdleUpdates } from "./fleet/idleUpdates.ts";
 import { makeFleetUpdates } from "./fleet/fleetUpdates.ts";
@@ -3042,7 +3042,14 @@ const makeCoreRpcLayer = (
                 }
                 if (
                   (process.platform !== "darwin" && patch.enableComputerUse === true) ||
-                  (patch.enableWindowsAppInspection === true && !windowsInspectionAvailable(config))
+                  (patch.enableWindowsAppInspection === true &&
+                    !windowsInspectionAvailable(config)) ||
+                  (patch.enableWindowsAppInteraction === true &&
+                    (!windowsInteractionAvailable(config) ||
+                      !(
+                        patch.enableWindowsAppInspection ??
+                        (yield* serverSettings.getSettings).enableWindowsAppInspection
+                      )))
                 ) {
                   return yield* new ServerSettingsError({
                     settingsPath: "<policy>",

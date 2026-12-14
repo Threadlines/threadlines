@@ -54,7 +54,7 @@ struct Worker {
     handle job{CreateJobObjectW(nullptr, nullptr)};
     handle input, output, process;
     Reader reader{};
-    Worker(DWORD owner, bool interact) {
+    Worker(DWORD owner, bool interact, bool managed = false) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         check_bool(SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation,
@@ -90,6 +90,7 @@ struct Worker {
         if (!GetModuleFileNameW(nullptr, exe, 32768)) blocked();
         auto cmd = L"\"" + Text(exe) + L"\" --worker " + std::to_wstring(owner);
         if (interact) cmd += L" --interaction";
+        else if (managed) cmd += L" --managed";
         PROCESS_INFORMATION info{};
         check_bool(CreateProcessW(exe, cmd.data(), nullptr, nullptr, TRUE,
             CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
@@ -106,7 +107,7 @@ struct Task {
 };
 struct Broker {
     DWORD owner;
-    bool interact, writing = false;
+    bool interact, managed, writing = false;
     std::mutex lock;
     std::condition_variable wake;
     std::deque<Task> pending;
@@ -114,7 +115,8 @@ struct Broker {
     hstring running;
     std::chrono::steady_clock::time_point deadline;
 
-    Broker(DWORD pid, bool enabled) : owner(pid), interact(enabled) {}
+    Broker(DWORD pid, bool enabled, bool dynamic = false)
+        : owner(pid), interact(enabled), managed(dynamic || enabled) {}
 
     // The caller holds the lock. Drop replies from a cancelled worker even
     // if it completed its last read just as Stop arrived.
@@ -123,7 +125,9 @@ struct Broker {
         if (!running.empty()) {
             if (worker) TerminateJobObject(worker->job.get(), 1);
             worker.reset();
-            send(error(running, writing ? uncertain : f));
+            auto response = error(running, writing ? uncertain : f);
+            flag(response, L"workerReset", true);
+            send(response);
             running.clear();
         }
         for (auto const& task : pending) send(error(task.id, f));
@@ -138,11 +142,14 @@ struct Broker {
                 cancel({L"ABORTED", L"Inspection cancelled."});
                 reply(success(id));
                 if (r.method == L"shutdown") ExitProcess(0);
-            } else if (!readMethod(r.method) && !(interact && mutation(r.method))) {
+            } else if (!readMethod(r.method) && !(interact && mutation(r.method)) &&
+                       !(managed && r.method == L"set_interaction")) {
                 reply(error(id, unsupported));
             } else if (pending.size() >= 32) {
                 reply(error(id, {L"BUSY", L"Too many outstanding requests."}));
             } else {
+                // Settings changes share the worker FIFO so refs survive a downgrade.
+                if (r.method == L"set_interaction") interact = r.params.GetNamedBoolean(L"enabled");
                 pending.push_back({id, line, mutation(r.method)});
                 wake.notify_one();
             }
@@ -161,7 +168,7 @@ struct Broker {
             writing = false;
             deadline = std::chrono::steady_clock::now() + 20s;
             try {
-                if (!worker) worker = std::make_shared<Worker>(owner, interact);
+                if (!worker) worker = std::make_shared<Worker>(owner, interact, managed);
             } catch (...) {
                 cancel({L"HELPER_UNAVAILABLE", L"Windows could not start the inspection worker."});
                 continue;

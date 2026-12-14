@@ -34,6 +34,7 @@ export const DesktopBackendBootstrap = Schema.Struct({
    */
   desktopControlUrl: Schema.optional(TrimmedNonEmptyString),
   windowsAppInspection: Schema.optional(Schema.Boolean),
+  windowsAppInteraction: Schema.optionalKey(Schema.Boolean),
   desktopControlToken: Schema.optional(TrimmedNonEmptyString),
 });
 

@@ -49,6 +49,7 @@ export function isTrustedComputerApprovalClient(
 export function patchTouchesComputerControlSettings(patch: ServerSettingsPatch): boolean {
   return (
     patch.enableWindowsAppInspection !== undefined ||
+    patch.enableWindowsAppInteraction !== undefined ||
     patch.windowsBlockedApps !== undefined ||
     patch.enableComputerUse !== undefined ||
     patch.enableChromeControl !== undefined ||

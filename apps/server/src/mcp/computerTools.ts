@@ -414,7 +414,61 @@ export const COMPUTER_TOOLS = [
 
 const pickerHelp =
   "Omit windowId and grantId to let the user pick a window. For a thread approval, reuse both IDs only for the same operation.";
+const windowsActionTarget = {
+  bundleId: ComputerClickToolInput.fields.bundleId,
+  pid: Schema.Int,
+  windowId: Schema.Int,
+  ref: Schema.NonEmptyString,
+  snapshotId: Schema.NonEmptyString,
+  grantId: ComputerClickToolInput.fields.grantId,
+};
+const interactionHelp =
+  " Use a fresh snapshot ref. Omit grantId for window interaction approval. Reuse only an interaction grant for the same window. Inspect after acting and never replay an uncertain action.";
 const windowsInspectionTools = [
+  loadedOnDemand(
+    Tool.make(COMPUTER_CLICK_TOOL_NAME, {
+      description: "Activate a Windows control once in the background." + interactionHelp,
+      parameters: Schema.Struct(windowsActionTarget),
+      success: GenericResult,
+    })
+      .annotate(Tool.Title, "Activate Windows control")
+      .annotate(Tool.Readonly, false)
+      .annotate(Tool.Destructive, true)
+      .annotate(Tool.Idempotent, false),
+  ),
+  loadedOnDemand(
+    Tool.make(COMPUTER_TYPE_TOOL_NAME, {
+      description:
+        "Fill an empty Windows field in the background. Set clear=true only to replace its contents. Cannot submit." +
+        interactionHelp,
+      parameters: Schema.Struct({
+        ...windowsActionTarget,
+        text: Schema.String,
+        clear: Schema.optionalKey(Schema.Boolean),
+      }),
+      success: GenericResult,
+    })
+      .annotate(Tool.Title, "Fill Windows field")
+      .annotate(Tool.Readonly, false)
+      .annotate(Tool.Destructive, true)
+      .annotate(Tool.Idempotent, false),
+  ),
+  loadedOnDemand(
+    Tool.make(COMPUTER_SCROLL_TOOL_NAME, {
+      description:
+        "Scroll a Windows control in the background. Use signed deltaX or deltaY. Magnitudes of 100 or more request a large step." +
+        interactionHelp,
+      parameters: Schema.Struct({
+        ...windowsActionTarget,
+        deltaX: ComputerScrollToolInput.fields.deltaX,
+        deltaY: ComputerScrollToolInput.fields.deltaY,
+      }),
+      success: GenericResult,
+    })
+      .annotate(Tool.Title, "Scroll Windows control")
+      .annotate(Tool.Readonly, false)
+      .annotate(Tool.Idempotent, false),
+  ),
   loadedUpFront(
     Tool.make(COMPUTER_APPS_TOOL_NAME, {
       description:

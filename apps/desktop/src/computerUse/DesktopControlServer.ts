@@ -65,6 +65,7 @@ const VALID_CHROME_BROWSER_IDS = new Set<string>([
 
 export interface DesktopControlEndpointInfo {
   readonly windowsAppInspection?: boolean;
+  readonly windowsAppInteraction?: boolean;
   readonly url: string;
   readonly token: string;
   readonly port: number;
@@ -155,6 +156,9 @@ export class DesktopControlRuntime {
   private readonly windowsThreads = new Map<string, WindowsComputerUseHelper>();
   private readonly helperOptions: DesktopControlRuntimeOptions["helperOptions"];
   private windowsReady = false;
+  private windowsInteractionReady = false;
+  private managedWorkers = false;
+  private interactionEpoch = 0;
   private readonly pickers = new Map<
     string,
     {
@@ -162,7 +166,7 @@ export class DesktopControlRuntime {
       caller: ComputerCallerIdentity;
       pid: number;
       bundleId: string;
-      operation: "snapshot" | "screenshot";
+      operation: "snapshot" | "screenshot" | "interact";
       ids: number[];
       expires: number;
     }
@@ -235,8 +239,9 @@ export class DesktopControlRuntime {
             );
           }
         },
-        onAbortInFlightNeeded() {
-          void helper.abortInFlight();
+        onAbortInFlightNeeded(_reason, grant) {
+          if (grant.inspection) void threads.get(grant.caller.threadId)?.abortInFlight();
+          else if (!windows) void helper.abortInFlight();
         },
       },
     });
@@ -332,13 +337,17 @@ export class DesktopControlRuntime {
     this.sweepTimer.unref?.();
 
     if (this.windowsHelper) {
-      const probe = await this.windowsHelper.call<{ canInspect: boolean; accessibility: string }>(
-        "probe",
-        undefined,
-        10000,
-      );
+      const probe = await this.windowsHelper.call<{
+        canInspect: boolean;
+        accessibility: string;
+        protocolVersion?: number;
+      }>("probe", undefined, 10000);
       this.windowsReady =
         probe.ok && probe.result.canInspect && probe.result.accessibility === "ready";
+      // Read-only probes report canInteract=false even for a capable helper.
+      const version = probe.ok ? (probe.result.protocolVersion ?? 0) : 0;
+      this.windowsInteractionReady = this.windowsReady && version >= 2;
+      this.managedWorkers = this.windowsInteractionReady && version >= 3;
     }
     return this.endpointInfo();
   }
@@ -393,6 +402,8 @@ export class DesktopControlRuntime {
     if (existing) return existing;
     const worker = new WindowsComputerUseHelper({
       ...this.helperOptions,
+      managed: this.managedWorkers,
+      interaction: this.registry.getFeatureFlags().enableWindowsAppInteraction === true,
       onWorkerReset: () => {
         if (this.windowsThreads.get(threadId) !== worker) return;
         if (!worker.isRunning()) this.windowsThreads.delete(threadId);
@@ -427,6 +438,7 @@ export class DesktopControlRuntime {
       token: this.token,
       port: this.port,
       ...(this.windowsReady ? { windowsAppInspection: true } : {}),
+      ...(this.windowsInteractionReady ? { windowsAppInteraction: true } : {}),
     };
   }
 
@@ -754,18 +766,37 @@ export class DesktopControlRuntime {
           : current.enableChromeControl;
       const enableWindowsAppInspection =
         this.windowsReady && body.enableWindowsAppInspection === true;
+      const enableWindowsAppInteraction =
+        enableWindowsAppInspection &&
+        this.windowsInteractionReady &&
+        body.enableWindowsAppInteraction === true;
       const windowsBlockedApps = Array.isArray(body.windowsBlockedApps)
         ? body.windowsBlockedApps.filter((v): v is string => typeof v === "string")
         : [];
       this.registry.setFeatureFlags({
         enableComputerUse: !this.windowsHelper && enableComputerUse,
         enableChromeControl,
-        ...(this.windowsHelper ? { enableWindowsAppInspection, windowsBlockedApps } : {}),
+        ...(this.windowsHelper
+          ? { enableWindowsAppInspection, enableWindowsAppInteraction, windowsBlockedApps }
+          : {}),
       });
       if (this.windowsHelper) {
         for (const [id, p] of this.pickers)
-          if (!enableWindowsAppInspection || windowsBlockedApps.includes(p.blockId))
+          if (
+            !enableWindowsAppInspection ||
+            (p.operation === "interact" && !enableWindowsAppInteraction) ||
+            windowsBlockedApps.includes(p.blockId)
+          )
             this.pickers.delete(id);
+        if (current.enableWindowsAppInteraction !== enableWindowsAppInteraction) {
+          this.interactionEpoch++;
+          if (enableWindowsAppInspection)
+            await Promise.all(
+              [...this.windowsThreads.values()].map((worker) =>
+                worker.setInteraction(enableWindowsAppInteraction),
+              ),
+            );
+        }
         if (current.enableWindowsAppInspection && !enableWindowsAppInspection)
           await this.stopWindowsInspection();
       }
@@ -818,13 +849,17 @@ export class DesktopControlRuntime {
         }
         return { ok: true, result: {} };
       }
-      if (route === "/v1/computer/app_windows") {
-        const { pid, bundleId, operation } = body;
+      if (route === "/v1/computer/app_windows" || route === "/v1/computer/window_info") {
+        const { pid, bundleId, operation, windowId } = body;
+        const epoch = this.interactionEpoch;
+        const interact = route === "/v1/computer/window_info";
         if (
           typeof pid !== "number" ||
           typeof bundleId !== "string" ||
           flags.windowsBlockedApps?.includes(bundleId) ||
-          (operation !== "snapshot" && operation !== "screenshot")
+          (operation !== "snapshot" && operation !== "screenshot" && operation !== "interact") ||
+          interact !== (operation === "interact") ||
+          (interact && (!flags.enableWindowsAppInteraction || !Number.isSafeInteger(windowId)))
         )
           return refused("Invalid inspection request.");
         const worker = this.inspectionWorker(caller.threadId);
@@ -833,18 +868,38 @@ export class DesktopControlRuntime {
           appName: string;
           publisher: string;
           windows: Array<{ windowId: number; title: string }>;
-        }>("app_windows", { pid, bundleId });
+          title?: string;
+          windowId?: number;
+          pid?: number;
+          bundleId?: string;
+        }>(interact ? "window_info" : "app_windows", {
+          pid,
+          bundleId,
+          ...(interact ? { windowId } : {}),
+        });
         if (!res.ok) return res;
         const current = this.registry.getFeatureFlags();
         if (!current.enableWindowsAppInspection)
           return refused("Inspection stopped.", "USER_STOPPED");
+        if (
+          interact &&
+          (epoch !== this.interactionEpoch ||
+            !current.enableWindowsAppInteraction ||
+            res.result.windowId !== windowId ||
+            res.result.pid !== pid ||
+            res.result.bundleId !== bundleId ||
+            typeof res.result.title !== "string")
+        )
+          return refused("Window interaction is unavailable.");
+        const windows = interact
+          ? [{ windowId: res.result.windowId!, title: res.result.title! }]
+          : res.result.windows;
         if (this.windowsThreads.get(caller.threadId) !== worker)
           return refused("Inspection stopped.", "USER_STOPPED");
         if (current.windowsBlockedApps?.includes(res.result.blockId))
           return refused("App blocked.", "TARGET_BLOCKED");
         for (const [key, p] of this.pickers) if (p.expires < Date.now()) this.pickers.delete(key);
-        if (!res.result.windows.length)
-          return refused("No eligible windows are open.", "TARGET_NOT_FOUND");
+        if (!windows.length) return refused("No eligible windows are open.", "TARGET_NOT_FOUND");
         if (this.pickers.size >= 128) return refused("Too many pending window requests.", "BUSY");
         const pickerId = crypto.randomUUID();
         this.pickers.set(pickerId, {
@@ -853,10 +908,73 @@ export class DesktopControlRuntime {
           pid,
           bundleId,
           operation,
-          ids: res.result.windows.map((w) => w.windowId),
+          ids: windows.map((w) => w.windowId),
           expires: Date.now() + 125000,
         });
-        return { ok: true, result: { ...res.result, pickerId } };
+        return { ok: true, result: { ...res.result, windows, pickerId } };
+      }
+      if (route === "/v1/computer/action") {
+        const { action, params, grantId } = body;
+        if (
+          !flags.enableWindowsAppInteraction ||
+          (action !== "click" && action !== "type" && action !== "scroll") ||
+          !isPlainObject(params) ||
+          params.submit === true ||
+          params.point !== undefined ||
+          params.modifiers !== undefined ||
+          params.doubleClick === true ||
+          (params.button !== undefined && params.button !== "left")
+        )
+          return refused(
+            "Only approved background actions by ref are supported.",
+            "UNSUPPORTED_ACTION",
+          );
+        const { pid, windowId, bundleId, ref, snapshotId } = params;
+        if (
+          typeof pid !== "number" ||
+          typeof windowId !== "number" ||
+          typeof bundleId !== "string" ||
+          typeof grantId !== "string" ||
+          typeof ref !== "string" ||
+          !ref ||
+          typeof snapshotId !== "string" ||
+          !snapshotId
+        )
+          return refused("Missing window or snapshot reference.");
+        let once = false;
+        const result = await this.registry.runSerializedMutation({
+          grantId,
+          caller,
+          expectedKind: "app",
+          expectedBundleId: bundleId,
+          isForeground: false,
+          inspection: { pid, windowId, operation: "interact" },
+          execute: async (grant) => {
+            once = grant.inspection?.once === true;
+            if (once) grant.consumed = true;
+            const worker = this.windowsThreads.get(caller.threadId);
+            if (!worker) return refused("Window access ended.", "GRANT_REVOKED");
+            const reply = await worker.call(action, params);
+            this.registry.sweepExpiredLeases();
+            if (
+              grant.status !== "active" ||
+              (!reply.ok &&
+                ["TIMEOUT", "HELPER_DISCONNECTED", "ABORTED"].includes(reply.error.code))
+            )
+              return {
+                ok: false,
+                error: {
+                  code: "OUTCOME_UNKNOWN",
+                  message: "Inspect the window before retrying.",
+                  retryable: false,
+                  inspectBeforeRetry: true,
+                },
+              };
+            return reply;
+          },
+        });
+        if (once) this.registry.revokeGrant(grantId, "ALLOW_ONCE_COMPLETED");
+        return result;
       }
       const operation =
         route === "/v1/computer/snapshot"

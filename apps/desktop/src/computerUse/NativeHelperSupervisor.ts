@@ -89,6 +89,10 @@ export abstract class NativeHelperSupervisor {
     return this.isRunning() ? (this.child?.pid ?? null) : null;
   }
 
+  protected launchArgs(): string[] {
+    return [];
+  }
+
   async call<T = unknown>(
     method: string,
     params?: unknown,
@@ -96,6 +100,14 @@ export abstract class NativeHelperSupervisor {
   ): Promise<ComputerOpOutcome<T>> {
     const error = this.validate(method);
     if (error) return { ok: false, error };
+    return this.sendRpc<T>(method, params, timeoutMs);
+  }
+
+  protected async sendRpc<T>(
+    method: string,
+    params: unknown,
+    timeoutMs: number,
+  ): Promise<ComputerOpOutcome<T>> {
     const proc = this.ensureSpawned();
     if (proc === null) {
       return {
@@ -253,7 +265,7 @@ export abstract class NativeHelperSupervisor {
     }
 
     const ownerPid = this.options.ownerPid ?? process.pid;
-    const proc = spawn(binaryPath, ["--owner-pid", String(ownerPid)], {
+    const proc = spawn(binaryPath, ["--owner-pid", String(ownerPid), ...this.launchArgs()], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -331,7 +343,10 @@ export abstract class NativeHelperSupervisor {
         entry.resolve({ ok: true, result: parsed.result });
       } else {
         const err = (parsed.error ?? {}) as Partial<ComputerPolicyError>;
-        if (["ABORTED", "TIMEOUT", "HELPER_DISCONNECTED"].includes(err.code ?? ""))
+        if (
+          parsed.workerReset === true ||
+          ["ABORTED", "TIMEOUT", "HELPER_DISCONNECTED"].includes(err.code ?? "")
+        )
           this.options.onWorkerReset?.();
         entry.resolve({
           ok: false,

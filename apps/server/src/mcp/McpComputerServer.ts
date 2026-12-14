@@ -274,7 +274,12 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
         Effect.andThen(
           decode(payload ?? {}).pipe(
             Effect.matchEffect({
-              onFailure: (err) => Effect.succeed(badArguments(err)),
+              onFailure: (err) =>
+                Effect.succeed(
+                  badArguments(
+                    Object.is(schema, ComputerTypeToolInput) ? "Invalid field arguments." : err,
+                  ),
+                ),
               onSuccess: (input) =>
                 run(caller, input).pipe(
                   Effect.map((result) =>
@@ -519,7 +524,7 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
 
   const windows = computer.windowsTools?.() !== undefined;
   for (const tool of windows
-    ? computerToolsForPlatform("win32", { browser: true, inspection: true })
+    ? computerToolsForPlatform("win32", { browser: true, inspection: true, interaction: true })
     : COMPUTER_TOOLS) {
     if (!windows && !computer.supportsNativeApps && !tool.name.startsWith("chrome_")) continue;
     const enabled = () => !windows || enabledWindowsTool(tool.name, computer.windowsTools!()!);
@@ -530,30 +535,45 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
         ? Context.add(tool.annotations, McpSchema.EnabledWhen, enabled)
         : tool.annotations,
       handle: (payload) =>
-        !enabled()
-          ? Effect.succeed(textResult("Access disabled. Do not retry through another tool.", true))
-          : Effect.withFiber((fiber) =>
-              handle(callerOf(fiber), payload).pipe(
-                Effect.tap((result) =>
-                  Effect.sync(() => {
-                    toolCallCounter.increment({
-                      tool: tool.name,
-                      outcome: validationErrors.has(result)
-                        ? "validation_error"
-                        : result.isError === true
-                          ? "error"
-                          : "ok",
-                    });
-                  }),
+        windows &&
+        ["computer_click", "computer_type", "computer_scroll"].includes(tool.name) &&
+        payload &&
+        typeof payload === "object" &&
+        ["modifiers", "point", "x", "y", "doubleClick", "button", "submit"].some(
+          (k) => k in payload && (payload as Record<string, unknown>)[k] !== false,
+        )
+          ? Effect.succeed(
+              textResult("Unsupported Windows action.", true, {
+                code: "UNSUPPORTED_ACTION",
+                retryable: false,
+              }),
+            )
+          : !enabled()
+            ? Effect.succeed(
+                textResult("Access disabled. Do not retry through another tool.", true),
+              )
+            : Effect.withFiber((fiber) =>
+                handle(callerOf(fiber), payload).pipe(
+                  Effect.tap((result) =>
+                    Effect.sync(() => {
+                      toolCallCounter.increment({
+                        tool: tool.name,
+                        outcome: validationErrors.has(result)
+                          ? "validation_error"
+                          : result.isError === true
+                            ? "error"
+                            : "ok",
+                      });
+                    }),
+                  ),
                 ),
               ),
-            ),
     });
   }
 });
 
 export const COMPUTER_MCP_SERVER_INSTRUCTIONS =
-  "Use threadlines_browser for local previews. Use only listed tools. Windows native access is read-only and window-specific. Never work around denied or revoked access with another tool.";
+  "Use threadlines_browser for local previews. Use only listed tools. Windows inspection, screenshots and background actions require separate window approvals. Never work around denied or revoked access with another tool.";
 
 export const layer = Layer.fresh(
   Layer.effectDiscard(registerComputerTools()).pipe(

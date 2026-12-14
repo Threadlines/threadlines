@@ -117,9 +117,18 @@ void policyTests() {
     Inspection inspector(GetCurrentProcessId());
     Inspection enabled(GetCurrentProcessId(), true);
     auto probe = enabled.run({L"probe", Object{}});
-    require(integer(probe, L"protocolVersion") == 2 && !probe.GetNamedBoolean(L"readOnly") &&
+    require(integer(probe, L"protocolVersion") == 3 && !probe.GetNamedBoolean(L"readOnly") &&
             probe.GetNamedBoolean(L"canInteract") == probe.GetNamedBoolean(L"canInspect"), "probe");
     require(inspector.run({L"probe", Object{}}).GetNamedBoolean(L"readOnly"), "read-only default");
+    Object mode;
+    flag(mode, L"enabled", true);
+    fails(L"UNSUPPORTED_ACTION", [&]{ inspector.run({L"set_interaction", mode}); });
+    Inspection managed(GetCurrentProcessId(), false, true);
+    managed.run({L"set_interaction", mode});
+    fails(L"TARGET_NOT_FOUND", [&]{ managed.run({L"click", Object{}}); });
+    flag(mode, L"enabled", false);
+    managed.run({L"set_interaction", mode});
+    fails(L"UNSUPPORTED_ACTION", [&]{ managed.run({L"click", Object{}}); });
     for (auto method : {L"click", L"type", L"scroll", L"press", L"drag", L"app"})
         fails(L"UNSUPPORTED_ACTION", [&]{ inspector.run({method, Object{}}); });
     for (auto method : {L"window_info", L"click", L"type", L"scroll"})
@@ -583,6 +592,7 @@ void cancellationTests() {
     broker.cancel({L"ABORTED", L"Stopped"}, [&](Object const& r){ replies.push_back(r); });
     require(WaitForSingleObject(worker->process.get(), 3000) == WAIT_OBJECT_0, "worker still running");
     require(replies.size() == 2 && !broker.worker && broker.pending.empty(), "cancelled pending work");
+    require(replies.front().GetNamedBoolean(L"workerReset"), "cancel must invalidate worker refs");
     auto sent = replies.front().GetNamedObject(L"error");
     auto queued = replies.back().GetNamedObject(L"error");
     require(sent.GetNamedString(L"code") == L"OUTCOME_UNKNOWN" &&

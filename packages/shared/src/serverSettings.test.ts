@@ -19,6 +19,21 @@ import {
   resolveEffectiveSourceControlSettings,
 } from "./serverSettings.ts";
 
+it("turns off interaction when Windows inspection is disabled", () => {
+  expect(DEFAULT_SERVER_SETTINGS.enableWindowsAppInteraction).toBe(false);
+  const both = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+    enableWindowsAppInspection: true,
+    enableWindowsAppInteraction: true,
+  });
+  expect(both.enableWindowsAppInteraction).toBe(true);
+  const off = applyServerSettingsPatch(both, { enableWindowsAppInspection: false });
+  expect(off.enableWindowsAppInteraction).toBe(false);
+  expect(
+    applyServerSettingsPatch(off, { enableWindowsAppInteraction: true })
+      .enableWindowsAppInteraction,
+  ).toBe(false);
+});
+
 describe("serverSettings helpers", () => {
   it("normalizes optional persisted strings", () => {
     expect(normalizePersistedServerSettingString(undefined)).toBeUndefined();

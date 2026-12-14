@@ -18,6 +18,7 @@
 import { hostname } from "node:os";
 import {
   setProviderWindowsTools,
+  windowsInteractionAvailable,
   windowsInspectionAvailable,
   windowsTools,
   type WindowsTools,
@@ -328,7 +329,11 @@ type DesktopBridgeResponse<T = Record<string, unknown>> =
   | { readonly ok: false; readonly error: DesktopBridgeErrorPayload };
 
 interface TrackedGrant {
-  readonly inspection?: { operation: "snapshot" | "screenshot"; windowId: number; pid: number };
+  readonly inspection?: {
+    operation: "snapshot" | "screenshot" | "interact";
+    windowId: number;
+    pid: number;
+  };
   readonly grantId: string;
   readonly kind: ComputerGrantKind;
   readonly caller: DesktopCallerPayload;
@@ -378,6 +383,7 @@ interface PendingApprovalEntry {
 
 interface ProbeCache {
   windowsHelperReady?: boolean;
+  windowsInteractionReady?: boolean;
   accessibility: ComputerPermissionStatus;
   screenRecording: ComputerPermissionStatus;
   helperDetail: string | undefined;
@@ -840,8 +846,12 @@ export const makeComputerControlService = (
       config,
       options.platform ?? process.platform,
     );
+    const interactionAvailable = windowsInteractionAvailable(
+      config,
+      options.platform ?? process.platform,
+    );
     let enabled: WindowsTools | undefined = isWindows
-      ? { browser: false, inspection: false }
+      ? { browser: false, inspection: false, interaction: false }
       : undefined;
     const inspectionError = (detail: string, code = "TARGET_MISMATCH") =>
       new ComputerControlError({
@@ -1110,6 +1120,12 @@ export const makeComputerControlService = (
         ...(inspectionAvailable
           ? {
               enableWindowsAppInspection: enabled?.inspection === true,
+              ...(interactionAvailable
+                ? {
+                    enableWindowsAppInteraction: enabled?.interaction === true,
+                    windowsInteractionReady: probeCache.windowsInteractionReady ?? true,
+                  }
+                : {}),
               windowsHelperReady: probeCache.windowsHelperReady ?? true,
             }
           : {}),
@@ -1218,6 +1234,7 @@ export const makeComputerControlService = (
 
     const syncFlagsToDesktop = (flags: {
       readonly enableWindowsAppInspection?: boolean;
+      readonly enableWindowsAppInteraction?: boolean;
       readonly windowsBlockedApps?: readonly { bundleId: string }[];
       readonly enableComputerUse: boolean;
       readonly enableChromeControl: boolean;
@@ -1225,7 +1242,11 @@ export const makeComputerControlService = (
     }): Effect.Effect<void> =>
       Effect.gen(function* () {
         if (isWindows) {
-          enabled = windowsTools(bridgeAvailable ? flags : undefined, inspectionAvailable);
+          enabled = windowsTools(
+            bridgeAvailable ? flags : undefined,
+            inspectionAvailable,
+            interactionAvailable,
+          );
           if (options.platform === undefined) setProviderWindowsTools(enabled);
         }
         if (!bridgeAvailable) return;
@@ -1236,6 +1257,7 @@ export const makeComputerControlService = (
           ...(inspectionAvailable
             ? {
                 enableWindowsAppInspection: enabled?.inspection === true,
+                enableWindowsAppInteraction: enabled?.interaction === true,
                 windowsBlockedApps: blockedWindows,
               }
             : {}),
@@ -1249,6 +1271,29 @@ export const makeComputerControlService = (
         );
         for (const id of blockedWindows) blockedSet.add(id);
         for (const [id, key] of blockIds) if (blockedSet.has(key)) blockedSet.add(id);
+        if (!enabled?.interaction) {
+          for (const [id, grant] of grantsById)
+            if (grant.inspection?.operation === "interact") {
+              grantsById.delete(id);
+              changed = true;
+              yield* postBridge("/v1/grants/revoke", {
+                grantId: id,
+                reason: "INTERACTION_DISABLED",
+              }).pipe(Effect.ignore);
+            }
+          for (const [id, pending] of pendingApprovals) {
+            if (pending.request.kind !== "app" || pending.request.windows?.operation !== "interact")
+              continue;
+            pending.cancelled = true;
+            pendingApprovals.delete(id);
+            changed = true;
+            yield* Deferred.succeed(pending.deferred, {
+              approved: false,
+              code: "COMPUTER_USE_DISABLED",
+              detail: "Window interaction was turned off.",
+            });
+          }
+        }
         if (!enabled?.inspection && (!supportsNativeApps || !flags.enableComputerUse)) {
           threadApprovedApps.clear();
           for (const [id, grant] of grantsById) {
@@ -1446,6 +1491,7 @@ export const makeComputerControlService = (
             ? Effect.succeed(null)
             : postBridge<{
                 readonly canInspect?: boolean;
+                readonly protocolVersion?: number;
                 readonly accessibility?: unknown;
                 readonly screenRecording?: unknown;
                 readonly detail?: unknown;
@@ -1462,6 +1508,11 @@ export const makeComputerControlService = (
           probeRes?._tag === "Success" &&
           probeRes.success.canInspect === true &&
           probeRes.success.accessibility === "ready";
+      if (interactionAvailable)
+        probeCache.windowsInteractionReady =
+          probeCache.windowsHelperReady === true &&
+          probeRes?._tag === "Success" &&
+          (probeRes.success.protocolVersion ?? 0) >= 2;
       if (probeRes?._tag === "Success") {
         probeCache.accessibility = asPermissionStatus(probeRes.success.accessibility);
         probeCache.screenRecording = asPermissionStatus(probeRes.success.screenRecording);
@@ -2149,6 +2200,11 @@ export const makeComputerControlService = (
           const req = pending.request;
           const w = req.windows;
           const windowId = input.windowId;
+          if (w?.operation === "interact" && input.confirmInteraction !== true)
+            return yield* inspectionError(
+              "Approve from a client that shows Windows interaction permissions.",
+              "INVALID_APPROVAL_DECISION",
+            );
           if (
             w &&
             (input.decision === "always_allow" ||
@@ -2234,6 +2290,8 @@ export const makeComputerControlService = (
                 !inspectionAvailable ||
                 !("enableWindowsAppInspection" in latest) ||
                 !latest.enableWindowsAppInspection ||
+                (w.operation === "interact" &&
+                  (!interactionAvailable || !latest.enableWindowsAppInteraction)) ||
                 latest.windowsBlockedApps.some((a) => a.bundleId === blockId(req.bundleId))
               )
                 return {
@@ -3511,11 +3569,16 @@ export const makeComputerControlService = (
 
     type WindowInput = Parameters<ComputerControlServiceShape["snapshotWindow"]>[1] & {
       crop?: unknown;
+      mutation?: {
+        action: "click" | "type" | "scroll";
+        label: string;
+        params: Record<string, unknown>;
+      };
     };
     const inspectWindow = <A extends Record<string, unknown>>(
       scope: McpInvocationScope,
       input: WindowInput,
-      operation: "snapshot" | "screenshot",
+      operation: "snapshot" | "screenshot" | "interact",
     ) =>
       Effect.gen(function* () {
         const epoch = stopAllEpoch;
@@ -3525,6 +3588,11 @@ export const makeComputerControlService = (
           const settings = yield* inspectionSettings;
           if (!inspectionAvailable || !settings.enableWindowsAppInspection)
             return yield* inspectionError("Windows inspection is off.", "COMPUTER_USE_DISABLED");
+          if (
+            operation === "interact" &&
+            (!interactionAvailable || !settings.enableWindowsAppInteraction || !input.mutation)
+          )
+            return yield* inspectionError("Windows interaction is off.", "COMPUTER_USE_DISABLED");
           if (settings.windowsBlockedApps.some((a) => a.bundleId === blockId(bundleId)))
             return yield* inspectionError("The user blocked this app.", "TARGET_BLOCKED");
           if (
@@ -3537,7 +3605,10 @@ export const makeComputerControlService = (
         if (input.ocr)
           return yield* inspectionError("OCR is unavailable on Windows.", "OCR_UNAVAILABLE");
         let grant = input.grantId ? grantsById.get(input.grantId) : undefined;
-        if (input.windowId !== undefined || input.grantId !== undefined) {
+        if (
+          (operation !== "interact" && input.windowId !== undefined) ||
+          input.grantId !== undefined
+        ) {
           if (
             !grant ||
             !grant.inspection ||
@@ -3560,7 +3631,18 @@ export const makeComputerControlService = (
             appName: string;
             publisher: string;
             windows: { windowId: number; title: string }[];
-          }>("/v1/computer/app_windows", { caller, bundleId, pid, operation });
+          }>(operation === "interact" ? "/v1/computer/window_info" : "/v1/computer/app_windows", {
+            caller,
+            bundleId,
+            pid,
+            operation,
+            ...(operation === "interact" ? { windowId: input.windowId } : {}),
+          });
+          if (
+            operation === "interact" &&
+            (picker.windows.length !== 1 || picker.windows[0]?.windowId !== input.windowId)
+          )
+            return yield* inspectionError("Window identity changed.");
           if (picker.blockId && picker.blockId !== bundleId) blockIds.set(bundleId, picker.blockId);
           if (!picker.windows.length)
             return yield* inspectionError("No eligible windows are open.", "TARGET_NOT_FOUND");
@@ -3590,6 +3672,13 @@ export const makeComputerControlService = (
                 publisher: picker.publisher,
                 pid,
                 operation,
+                ...(input.mutation
+                  ? {
+                      actionSummary: input.mutation.label,
+                      // A thread approval permits later replacements even when the first action scrolls.
+                      overwriteWarning: true,
+                    }
+                  : {}),
                 candidates: picker.windows.map(({ windowId, title }) => ({ windowId, title })),
               },
             },
@@ -3630,9 +3719,45 @@ export const makeComputerControlService = (
           recordGrantActivity(
             selected,
             "background",
-            operation === "snapshot" ? "Reading controls" : "Taking a screenshot",
+            input.mutation?.label ??
+              (operation === "snapshot" ? "Reading controls" : "Taking a screenshot"),
           );
           yield* publishStatus;
+          if (input.mutation) {
+            const unknown = () =>
+              new ComputerControlError({
+                code: "OUTCOME_UNKNOWN",
+                detail:
+                  "The action may have run. Inspect before retrying. Do not retry through another tool.",
+                inspectBeforeRetry: true,
+                retryable: false,
+              });
+            yield* check;
+            if (grantsById.get(grantId) !== selected)
+              return yield* inspectionError("Interaction ended.", "GRANT_REVOKED");
+            const result = yield* postBridge<A>("/v1/computer/action", {
+              caller,
+              grantId,
+              action: input.mutation.action,
+              params: { ...input.mutation.params, bundleId, pid, windowId },
+            }).pipe(
+              Effect.mapError((err) =>
+                [
+                  "DESKTOP_BRIDGE_UNREACHABLE",
+                  "TIMEOUT",
+                  "ABORTED",
+                  "HELPER_DISCONNECTED",
+                  "OUTCOME_UNKNOWN",
+                ].includes(err.code)
+                  ? unknown()
+                  : err,
+              ),
+            );
+            yield* check.pipe(Effect.mapError(unknown));
+            if (grantsById.get(grantId) !== selected || epoch !== stopAllEpoch)
+              return yield* unknown();
+            return { ...result, windowId, grantId };
+          }
           const result = yield* postBridge<A>("/v1/computer/" + operation, {
             caller,
             grantId,
@@ -3643,7 +3768,22 @@ export const makeComputerControlService = (
             return yield* inspectionError("Inspection stopped.", "GRANT_REVOKED");
           return { ...result, windowId, grantId };
         }).pipe(
-          Effect.tapError(() => revokeGrantInternal(grantId, "READ_FAILED")),
+          Effect.tapError((err) => {
+            if (!input.mutation) return revokeGrantInternal(grantId, "READ_FAILED");
+            if (
+              [
+                "NEEDS_FOREGROUND",
+                "STALE_SNAPSHOT",
+                "TARGET_DISABLED",
+                "TARGET_READ_ONLY",
+                "UNSUPPORTED_ACTION",
+                "INVALID_REQUEST",
+                "VALUE_TOO_LARGE",
+              ].includes(err.code)
+            )
+              return Effect.void;
+            return revokeGrantInternal(grantId, "INTERACTION_FAILED");
+          }),
           Effect.ensuring(
             selected.allowOnce ? revokeGrantInternal(grantId, "ALLOW_ONCE_COMPLETED") : Effect.void,
           ),
@@ -3769,47 +3909,93 @@ export const makeComputerControlService = (
               }),
             );
 
+    const runWindowsAction: ComputerControlServiceShape["runComputerAction"] = (
+      scope,
+      action,
+      input,
+    ) => {
+      const { grantId, pid, windowId, snapshotId, ref, actionLabel: _, ...rest } = input.params;
+      if (
+        (action !== "click" && action !== "type" && action !== "scroll") ||
+        rest.submit === true ||
+        rest.point !== undefined ||
+        rest.doubleClick === true ||
+        rest.modifiers !== undefined ||
+        (rest.button !== undefined && rest.button !== "left")
+      )
+        return Effect.fail(
+          inspectionError("Only background actions by ref are supported.", "UNSUPPORTED_ACTION"),
+        );
+      if (
+        typeof pid !== "number" ||
+        typeof windowId !== "number" ||
+        typeof snapshotId !== "string" ||
+        !snapshotId ||
+        typeof ref !== "string" ||
+        !ref ||
+        (grantId !== undefined && typeof grantId !== "string")
+      )
+        return Effect.fail(
+          inspectionError("Use a current snapshot and window reference.", "INVALID_REQUEST"),
+        );
+      const label = { click: "Clicking a control", type: "Filling a field", scroll: "Scrolling" }[
+        action
+      ];
+      return inspectWindow(
+        scope,
+        {
+          bundleId: input.bundleId,
+          pid,
+          windowId,
+          grantId,
+          mutation: { action, label, params: { ...rest, ref, snapshotId } },
+        },
+        "interact",
+      );
+    };
     const runComputerAction: ComputerControlServiceShape["runComputerAction"] = (
       scope,
       action,
       input,
     ) =>
-      withAppGrant(scope, input.bundleId, input.reason, (grant) =>
-        Effect.gen(function* () {
-          const initial = describeComputerAction(action, input.params);
-          const actionSeq = recordGrantActivity(grant, initial.mode, initial.label);
-          yield* publishStatus;
-          const result = yield* postBridge<Record<string, unknown>>("/v1/computer/action", {
-            grantId: grant.grantId,
-            caller: grant.caller,
-            action,
-            params: {
-              ...input.params,
-              bundleId: grant.bundleId,
-            },
-          });
-          // Refine background/foreground mode from the actual execution mode reported by Swift
-          // (e.g. an AX click that fell back to foreground CGEvent), only if no newer action
-          // has superseded this one on the same grant.
-          if (typeof result.mode === "string") {
-            const actualMode: ComputerControlMode =
-              result.mode === "foreground_cgevent"
-                ? "foreground"
-                : result.mode === "background_ax"
-                  ? "background"
-                  : initial.mode;
-            if (
-              grantsById.get(grant.grantId) === grant &&
-              grant.lastActionSeq === actionSeq &&
-              actualMode !== grant.lastMode
-            ) {
-              grant.lastMode = actualMode;
+      isWindows
+        ? runWindowsAction(scope, action, input)
+        : withAppGrant(scope, input.bundleId, input.reason, (grant) =>
+            Effect.gen(function* () {
+              const initial = describeComputerAction(action, input.params);
+              const actionSeq = recordGrantActivity(grant, initial.mode, initial.label);
               yield* publishStatus;
-            }
-          }
-          return result;
-        }),
-      );
+              const result = yield* postBridge<Record<string, unknown>>("/v1/computer/action", {
+                grantId: grant.grantId,
+                caller: grant.caller,
+                action,
+                params: {
+                  ...input.params,
+                  bundleId: grant.bundleId,
+                },
+              });
+              // Refine background/foreground mode from the actual execution mode reported by Swift
+              // (e.g. an AX click that fell back to foreground CGEvent), only if no newer action
+              // has superseded this one on the same grant.
+              if (typeof result.mode === "string") {
+                const actualMode: ComputerControlMode =
+                  result.mode === "foreground_cgevent"
+                    ? "foreground"
+                    : result.mode === "background_ax"
+                      ? "background"
+                      : initial.mode;
+                if (
+                  grantsById.get(grant.grantId) === grant &&
+                  grant.lastActionSeq === actionSeq &&
+                  actualMode !== grant.lastMode
+                ) {
+                  grant.lastMode = actualMode;
+                  yield* publishStatus;
+                }
+              }
+              return result;
+            }),
+          );
 
     const connectChromeTab: ComputerControlServiceShape["connectChromeTab"] = (scope, input) =>
       Effect.gen(function* () {
