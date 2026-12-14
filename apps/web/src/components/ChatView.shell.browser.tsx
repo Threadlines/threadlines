@@ -433,15 +433,29 @@ describe("ChatView (full app): app shell", () => {
       await expect
         .element(threadsButton.getByTestId("rail-needs-you-badge"))
         .toMatchTextContent("1");
-      // While the list shows, it says what is working; the rail stays quiet.
-      expect(document.querySelector('[data-testid="rail-threads-working"]')).toBeNull();
+      // The working count stays on the rail even while the list is open.
+      await expect.element(page.getByTestId("rail-threads-working")).toMatchTextContent("1");
+      // The selection covers both the icon and its working count.
+      await vi.waitFor(() => {
+        const button = document
+          .querySelector('[data-testid="rail-threads"]')!
+          .getBoundingClientRect();
+        const fill = document.querySelector('[data-testid="rail-selection"]')!;
+        expect(button.height).toBeGreaterThan(34);
+        expect(fill.getBoundingClientRect().height).toBe(button.height);
+      });
       const panel = document.querySelector('[data-testid="app-panel"]')!;
       const list = document.querySelector('[data-slot="sidebar-container"]')!;
       // The list opens the work panel, just inside its hairline edge.
       expect(
         Math.abs(list.getBoundingClientRect().left - panel.getBoundingClientRect().left),
       ).toBeLessThanOrEqual(1);
-      const frameButtons = ["titlebar-sidebar-toggle", "new-thread-button", "rail-threads"];
+      const frameButtons = [
+        "titlebar-sidebar-toggle",
+        "new-thread-button",
+        "rail-threads",
+        "rail-chats",
+      ];
       const placeOf = (testId: string) => {
         const rect = document.querySelector(`[data-testid="${testId}"]`)!.getBoundingClientRect();
         return { left: rect.left, top: rect.top };
@@ -460,15 +474,6 @@ describe("ChatView (full app): app shell", () => {
       await expect.element(page.getByTestId("rail-threads-working")).toMatchTextContent("1");
       // Hiding the list moves no button in the frame; only the page's edge moves.
       expect(frameButtons.map(placeOf)).toEqual(placesBefore);
-      // The selection grows with the button to take in its count.
-      await vi.waitFor(() => {
-        const button = document
-          .querySelector('[data-testid="rail-threads"]')!
-          .getBoundingClientRect();
-        const fill = document.querySelector('[data-testid="rail-selection"]')!;
-        expect(button.height).toBeGreaterThan(34);
-        expect(fill.getBoundingClientRect().height).toBe(button.height);
-      });
       await vi.waitFor(() => {
         const thread = document.querySelector('[data-slot="sidebar-inset"]')!;
         expect(
@@ -476,7 +481,7 @@ describe("ChatView (full app): app shell", () => {
         ).toBeLessThanOrEqual(1);
       });
 
-      // Mod+B brings the list back.
+      // Mod+B brings the list back without hiding the working count or shifting the rail.
       const useMetaForMod = isMacPlatform(navigator.platform);
       window.dispatchEvent(
         new KeyboardEvent("keydown", {
@@ -489,8 +494,9 @@ describe("ChatView (full app): app shell", () => {
       );
       await vi.waitFor(() => {
         expect(useUiStateStore.getState().sidebarListOpen).toBe(true);
-        expect(document.querySelector('[data-testid="rail-threads-working"]')).toBeNull();
       });
+      await expect.element(page.getByTestId("rail-threads-working")).toMatchTextContent("1");
+      expect(frameButtons.map(placeOf)).toEqual(placesBefore);
 
       // Another page's list says nothing of the threads, so the rail does.
       await mounted.router.navigate({ to: "/chats" });
