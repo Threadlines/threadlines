@@ -211,9 +211,22 @@ it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invar
   const { steps } = jobs.windows_test;
   const setup = steps.findIndex((step) => step.uses === "./.github/actions/setup-vp");
   const install = steps.findIndex((step) => step.run === "node scripts/ensure-electron-binary.ts");
+  const browserSmoke = steps.findIndex(
+    (step) => step.run === "vp run '@threadlines/desktop#smoke-test:browser'",
+  );
   const tests = steps.findIndex((step) => step.run === "node scripts/windows-ci-tests.ts");
   assert.isAtLeast(setup, 0);
   assert.isAbove(install, setup, "Windows CI must install Electron after dependencies");
+  assert.isAbove(
+    browserSmoke,
+    install,
+    "Windows CI must run browser smoke after installing Electron",
+  );
+  assert.equal(
+    steps[browserSmoke]?.if,
+    steps[install]?.if,
+    "Reuse the same PR verdict for browser smoke",
+  );
   assert.isAbove(tests, install, "Windows CI must install Electron before parallel tests");
   assert.equal(steps[install]?.if, steps[tests]?.if, "Skip both steps when reusing PR checks");
 
