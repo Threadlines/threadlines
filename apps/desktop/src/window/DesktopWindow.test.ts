@@ -401,6 +401,8 @@ function makeTestLayer(input: {
           input.previewSession ?? {
             getSession: () => Effect.succeed({} as Electron.Session),
             clearCache: () => Effect.void,
+            clearDiskCaches: () => Effect.void,
+            activePartitions: Effect.succeed(new Set<string>()),
             clearBrowsingData: () => Effect.void,
             clearAllData: () => Effect.void,
             storedPartitions: Effect.succeed([]),
@@ -1974,6 +1976,8 @@ describe("DesktopWindow", () => {
         previewSession: {
           getSession,
           clearCache: () => Effect.void,
+          clearDiskCaches: () => Effect.void,
+          activePartitions: Effect.succeed(new Set<string>()),
           clearBrowsingData: () => Effect.void,
           clearAllData: () => Effect.void,
           storedPartitions: Effect.succeed([]),

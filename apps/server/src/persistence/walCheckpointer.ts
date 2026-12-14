@@ -112,7 +112,9 @@ export interface SqliteWalCheckpointerShape {
    */
   readonly withMmapSuspended: <A, E, R>(
     body: Effect.Effect<A, E, R>,
-    options?: { readonly onCheckpoint?: (result: WalCheckpointResult | null) => void },
+    options?: {
+      readonly onCheckpoint?: (result: WalCheckpointResult | null, durationMillis: number) => void;
+    },
   ) => Effect.Effect<A, E, R>;
   /** Whether the off-thread WAL checkpoint worker is currently active. */
   readonly isWorkerActive: Effect.Effect<boolean>;
@@ -867,6 +869,7 @@ export const makeWalCheckpointer = (input: MakeWalCheckpointerOptions) =>
                 yield* sql.unsafe("PRAGMA mmap_size = 0;").pipe(Effect.ignore);
               }
               const value = yield* body;
+              const checkpointStartedAtMs = yield* Clock.currentTimeMillis;
               if (workerAllowed && (workerState === "idle" || workerState === "starting")) {
                 yield* ensureWorkerReady;
               }
@@ -874,8 +877,12 @@ export const makeWalCheckpointer = (input: MakeWalCheckpointerOptions) =>
                 allowFallbackToMain: true,
                 refreshMmap: false,
               });
-              options?.onCheckpoint?.(checkpointResult);
-              lastCheckpointAtMs = yield* Clock.currentTimeMillis;
+              const checkpointEndedAtMs = yield* Clock.currentTimeMillis;
+              options?.onCheckpoint?.(
+                checkpointResult,
+                Math.max(0, checkpointEndedAtMs - checkpointStartedAtMs),
+              );
+              lastCheckpointAtMs = checkpointEndedAtMs;
               writesAtLastCheckpoint = writeGeneration;
               burstSignaled = false;
               return value;

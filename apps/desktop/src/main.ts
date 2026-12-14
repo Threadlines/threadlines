@@ -55,6 +55,7 @@ import * as PreviewAutomation from "./preview/PreviewAutomation.ts";
 import * as PreviewAuthPrompts from "./preview/PreviewAuthPrompts.ts";
 import * as PreviewPermissionPrompts from "./preview/PreviewPermissionPrompts.ts";
 import * as PreviewLoopbackProxy from "./preview/PreviewLoopbackProxy.ts";
+import * as PreviewCacheBudget from "./preview/PreviewCacheBudget.ts";
 import * as PreviewPopups from "./preview/PreviewPopups.ts";
 import * as PreviewProfiles from "./preview/PreviewProfiles.ts";
 import * as PreviewScopes from "./preview/PreviewScopes.ts";
@@ -117,6 +118,12 @@ const resolvedUserDataPath = resolveDesktopUserDataPath({
   directoryExists: NodeFS.existsSync,
 });
 Electron.app.setPath("userData", resolvedUserDataPath);
+
+// Must also run synchronously before Electron's "ready" event so Chromium's
+// NetworkService adopts the per-session HTTP disk cache cap at initialization.
+PreviewCacheBudget.appendDiskCacheSizeSwitch(process.argv, (switchName, value) => {
+  Electron.app.commandLine.appendSwitch(switchName, value);
+});
 
 // Ordering matters: Electron scopes the single-instance lock to the current
 // userData path and creates that directory as it acquires the lock, so the
@@ -420,7 +427,7 @@ const desktopApplicationLayer = Layer.mergeAll(
   DesktopApplicationMenu.layer,
   DesktopBackground.layer.pipe(Layer.provideMerge(DesktopStatusIndicator.layer)),
   DesktopScreenCapture.layer,
-  PreviewProfiles.layer,
+  PreviewCacheBudget.daemonLayer.pipe(Layer.provideMerge(PreviewProfiles.layer)),
   DesktopRelayRetirement.layer,
   DesktopCliCommand.layer,
   desktopSshLayer,

@@ -216,6 +216,7 @@ export const compactDatabase = (input: CompactDatabaseInput) =>
                 historicalThreadLimit: Number.POSITIVE_INFINITY,
                 compactionThreadLimit: Number.POSITIVE_INFINITY,
                 skipIncrementalVacuum: true,
+                maxDurationMillis: Number.POSITIVE_INFINITY,
               });
 
         // Convert mode-0 databases to incremental auto-vacuum (mode 2) and
