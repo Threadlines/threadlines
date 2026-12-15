@@ -39,6 +39,18 @@ export {
 const clamp01 = (value: number) => Math.min(1, Math.max(0, value));
 
 /**
+ * Whether the backdrop frame itself is painting and tinting every glass zone
+ * (so the app's own glass surfaces turn transparent in CSS).
+ */
+export function isGlassFramed(status: ThemeBackdropStatus | null, tooHeavy: boolean): boolean {
+  return (
+    status !== null &&
+    ((status.kind === "running" && !tooHeavy) ||
+      (status.kind === "still" && status.framed === true))
+  );
+}
+
+/**
  * The tint each surface paints in CSS. Opaque until the backdrop reports,
  * clear while it runs (the frame tints), floors raised to the still's
  * minimum otherwise, that raise fading by `clarity` as the frame's does.
@@ -54,7 +66,7 @@ export function cssGlassTints(
 ): GlassFloors {
   if (status === null) return { frame: 1, list: 1, column: 1, composer: 1, page: 1 };
   // The frame tints over the art itself: live, or one frame standing for Motion: Still.
-  if ((status.kind === "running" && !tooHeavy) || (status.kind === "still" && status.framed)) {
+  if (isGlassFramed(status, tooHeavy)) {
     return { frame: 0, list: 0, column: 0, composer: 0, page: 0 };
   }
   const minimum = status.kind === "running" ? 1 : clamp01(status.minimumTint) * (1 - clarity);

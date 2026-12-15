@@ -42,6 +42,7 @@ interface Probe {
   t: number;
   staleDropped: number;
   fading: boolean;
+  hasMask: boolean;
   state: "running" | "hold" | "paused";
 }
 
@@ -1155,5 +1156,120 @@ describe("backdrop frame", { timeout: 60_000 }, () => {
       expect(p.workerAlive).toBe(true);
     });
     expect(mounted.messages.some((message) => message.type === "failure")).toBe(false);
+  });
+
+  it("retains canvas artwork through a Motion: Still fade, captures downscaled stills, and resumes cleanly after hiding", async () => {
+    mounted = await mountFrame();
+    const black = document.createElement("canvas");
+    black.width = 16;
+    black.height = 10;
+    const context = black.getContext("2d")!;
+    context.fillStyle = "#000";
+    context.fillRect(0, 0, black.width, black.height);
+
+    // WebGL2 canvas paints bright white over a dark theme base; the still is black.
+    // Under Motion: Still, frame 1 triggers a fade from the still and immediately
+    // pauses the worker, so `gpu.source` must stay alive until the fade finishes.
+    mounted.post({ type: "test:fade-ms", ms: 200 });
+    mounted.start(
+      "canvas",
+      `threadlines.backdrop({ mode: "canvas", context: "webgl2",
+        draw(gl, info) {
+          gl.viewport(0, 0, info.cols, info.rows);
+          gl.clearColor(1.0, 1.0, 1.0, 1.0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+        } });`,
+      [{ ...COLUMN, tint: 0 }],
+      [],
+      black.toDataURL("image/png"),
+    );
+    mounted.post({
+      type: "glass",
+      textColors: [],
+      textRatios: [],
+      clarity: 1,
+    });
+    mounted.post({ type: "conditions", conditions: { ...LIVE, motion: "still" } });
+
+    await mounted.framesAbove(0);
+    await waitForFrame(async () => {
+      const p = await mounted!.probe();
+      expect(p.workerAlive).toBe(false);
+      expect(p.state).toBe("paused");
+      expect(p.fading).toBe(false);
+    });
+    // Final standing pixels must be the white canvas art, never the dark theme base.
+    expect((await mounted.shownNow()).column?.high).toBeGreaterThan(0.95);
+
+    // Capturing a downscaled still builds mipmaps on a temporary copy of single-level `gpu.art`.
+    const requestId = "still-mip-check";
+    mounted.post({ type: "capture-still", requestId, width: 160, height: 100 });
+    const stillReply = await waitForFrame(() => {
+      const found = mounted!.messages.find(
+        (message) => message.type === "still" && message.requestId === requestId,
+      );
+      if (!found) throw new Error("no still yet");
+      return found as Message & { dataUrl: string };
+    });
+    expect(stillReply.dataUrl.startsWith("data:image/png;base64,")).toBe(true);
+    const decoded = new Image();
+    decoded.src = stillReply.dataUrl;
+    await decoded.decode();
+    expect([decoded.width, decoded.height]).toEqual([160, 100]);
+    const checkCanvas = document.createElement("canvas");
+    checkCanvas.width = 160;
+    checkCanvas.height = 100;
+    const checkCtx = checkCanvas.getContext("2d")!;
+    checkCtx.drawImage(decoded, 0, 0);
+    const [r, g, b] = checkCtx.getImageData(80, 50, 1, 1).data;
+    expect([r, g, b]).toEqual([255, 255, 255]);
+
+    // Resizing while paused (e.g. idle or busy) must resample the retained canvas
+    // art target instead of wiping it to the dark theme base color.
+    mounted.post({ type: "conditions", conditions: { ...LIVE, idle: true } });
+    await waitForFrame(async () => expect((await mounted!.probe()).state).toBe("paused"));
+    mounted.post({ type: "viewport", width: 720, height: 460, dpr: 1 });
+    expect((await mounted.shownNow()).column?.high).toBeGreaterThan(0.95);
+
+    // Hiding drops the zone mask and keeps it dropped across hidden zone/glass
+    // messages; becoming visible again rebuilds it cleanly.
+    mounted.post({ type: "conditions", conditions: { ...LIVE, visible: false } });
+    await waitForFrame(async () => {
+      const p = await mounted!.probe();
+      expect(p.state).toBe("paused");
+      expect(p.hasMask).toBe(false);
+    });
+    mounted.post({ type: "zones", zones: [{ ...COLUMN, id: "hidden-zone", tint: 0 }] });
+    mounted.post({ type: "glass", textColors: [], textRatios: [], clarity: 1 });
+    expect((await mounted.probe()).hasMask).toBe(false);
+    const hidden = await mounted.probe();
+    mounted.post({ type: "conditions", conditions: { ...LIVE, motion: "still", visible: true } });
+    await waitForFrame(async () => expect((await mounted!.probe()).hasMask).toBe(true));
+    mounted.post({ type: "conditions", conditions: LIVE });
+    await mounted.framesAbove(hidden.drawnFrames + 1);
+    await waitForFrame(async () => expect((await mounted!.probe()).fading).toBe(false));
+    expect((await mounted.shownNow())["hidden-zone"]?.high).toBeGreaterThan(0.95);
+    expect(mounted.messages.some((message) => message.type === "failure")).toBe(false);
+  });
+
+  it("caps frame and canvas pixel ratio to 1 on high-DPI viewports", async () => {
+    mounted = await mountFrame();
+    mounted.start(
+      "canvas",
+      `threadlines.backdrop({ mode: "canvas", context: "webgl2",
+        draw(gl, info) {
+          gl.viewport(0, 0, info.cols, info.rows);
+          const ok = info.scale === 1 && info.cols === 800 && info.rows === 500;
+          gl.clearColor(ok ? 1.0 : 0.0, ok ? 1.0 : 0.0, ok ? 1.0 : 0.0, 1.0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+        } });`,
+      [{ ...COLUMN, tint: 0 }],
+      [],
+    );
+    mounted.post({ type: "glass", textColors: [], textRatios: [], clarity: 1 });
+    mounted.post({ type: "viewport", width: 800, height: 500, dpr: 2 });
+    const afterResize = await mounted.probe();
+    await mounted.framesAbove(afterResize.ticks + 1);
+    expect((await mounted.shownNow()).column?.high).toBeGreaterThan(0.95);
   });
 });

@@ -519,7 +519,6 @@ export function backdropFrameRuntime(
     source: GLHandle;
     sourceSize: string;
     art: Target | null;
-    artLevels: number;
     quarterA: Target | null;
     quarterB: Target | null;
     /** The tint each patch of glass needs, per tint color (one per channel), an eighth of the window. */
@@ -986,7 +985,6 @@ void main() {
       source,
       sourceSize: "",
       art: null,
-      artLevels: 1,
       quarterA: null,
       quarterB: null,
       tintMap: null,
@@ -1068,11 +1066,36 @@ void main() {
     if (canvas.width !== size.width) canvas.width = size.width;
     if (canvas.height !== size.height) canvas.height = size.height;
     if (!gpu.art || gpu.art.width !== size.width || gpu.art.height !== size.height) {
-      dropTarget(gl, gpu.art);
-      // Every level, for stills drawn smaller than the window (captureStill fills them in).
-      gpu.artLevels = Math.floor(Math.log2(Math.max(size.width, size.height))) + 1;
-      gpu.art = makeTarget(gl, size.width, size.height, gpu.artLevels);
-      artHeld = false;
+      // If paused in canvas mode after `releasePausedGpu` shrank `gpu.source`,
+      // resample the retained art into the resized target so resizing while
+      // paused (e.g. Motion: Still) never flashes blank theme base color.
+      const previousArt =
+        artHeld && shown?.kind === "canvas" && gpu.sourceSize === "" ? gpu.art : null;
+      // Single level during live rendering; captureStill copies into a temporary
+      // mipmapped target on demand so steady-state VRAM pays no mipmap overhead.
+      const nextArt = makeTarget(gl, size.width, size.height, 1);
+      if (previousArt) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, nextArt.framebuffer);
+        gl.viewport(0, 0, nextArt.width, nextArt.height);
+        gl.disable(gl.BLEND);
+        gl.bindVertexArray(gpu.empty);
+        gl.useProgram(gpu.fade.program);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, previousArt.texture);
+        gl.uniform1i(gpu.fade.uniform("uSource"), 0);
+        gl.uniform2f(gpu.fade.uniform("uSize"), nextArt.width, nextArt.height);
+        gl.uniform1f(gpu.fade.uniform("uAlpha"), 1);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        dropTarget(gl, previousArt);
+        gpu.art = nextArt;
+        artHeld = true;
+        frostStale = true;
+      } else {
+        dropTarget(gl, gpu.art);
+        gpu.art = nextArt;
+        artHeld = false;
+      }
     }
     if (
       !gpu.quarterA ||
@@ -1179,6 +1202,28 @@ void main() {
     current.listening.abort();
     current.worker.terminate();
     if (current.url) URL.revokeObjectURL(current.url);
+  };
+
+  /**
+   * Releases transient GPU storage while the art is paused:
+   * - `gpu.source` for `canvas` mode once any active fade has finished (the
+   *   rendered frame already lives in `gpu.art`, which `recomposite`,
+   *   `captureStill` and `beginFade` read from);
+   * - `gpu.mask` while the window is hidden (`visible === false`), recreated
+   *   lazily by `drawZoneMask` on the next render or recomposite.
+   */
+  const releasePausedGpu = () => {
+    if (!gl || !gpu || contextLost) return;
+    if (shown?.kind === "canvas" && gpu.sourceSize !== "" && fadeFrom === null) {
+      gl.bindTexture(gl.TEXTURE_2D, gpu.source);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gpu.sourceSize = "";
+    }
+    if (conditions?.visible === false && gpu.mask) {
+      dropTarget(gl, gpu.mask);
+      gpu.mask = null;
+      maskStale = true;
+    }
   };
 
   const startArt = () => {
@@ -1835,6 +1880,7 @@ void main() {
     if (fadeAlpha() <= 0) {
       endFade();
       render();
+      if (runState() === "paused") releasePausedGpu();
       return;
     }
     render();
@@ -2072,30 +2118,29 @@ void main() {
   const drawZoneMask = () => {
     if (!gl || !gpu || contextLost) return;
     const size = deviceSize();
+    const hasClasses = zoneClasses.length > 0;
+    const maskWidth = hasClasses ? size.width : 1;
+    const maskHeight = hasClasses ? size.height : 1;
     const layers = Math.max(1, Math.ceil(zoneClasses.length / 4));
     let mask = gpu.mask;
-    if (
-      !mask ||
-      mask.width !== size.width ||
-      mask.height !== size.height ||
-      mask.layers !== layers
-    ) {
+    if (!mask || mask.width !== maskWidth || mask.height !== maskHeight || mask.layers !== layers) {
       dropTarget(gl, mask);
       const texture = gl.createTexture();
       const framebuffer = gl.createFramebuffer();
       if (!texture || !framebuffer) throw new Error("WebGL objects unavailable");
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, texture);
-      gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, size.width, size.height, layers);
+      gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, maskWidth, maskHeight, layers);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      mask = { texture, framebuffer, width: size.width, height: size.height, layers };
+      mask = { texture, framebuffer, width: maskWidth, height: maskHeight, layers };
       gpu.mask = mask;
       maskStale = true;
     }
     if (!maskStale) return;
     maskStale = false;
+    if (!hasClasses) return;
     const target = mask;
     const attach = (layer: number) => {
       if (!gl) return;
@@ -2256,6 +2301,12 @@ void main() {
     const size = deviceSize();
     const { art: artTarget } = gpu;
     if (!artTarget) return false;
+    // After pausing in canvas mode (`releasePausedGpu`), `gpu.source` has been
+    // shrunk to 1×1 while `gpu.art` still holds the rendered frame. Preserve
+    // `gpu.art` rather than painting over it with `theme.base`.
+    if (artHeld && frame?.kind === "canvas" && gpu.sourceSize === "" && fadeFrom === null) {
+      return true;
+    }
 
     // 1. The art, over its background, into the art target.
     gl.bindFramebuffer(gl.FRAMEBUFFER, artTarget.framebuffer);
@@ -2494,59 +2545,80 @@ void main() {
     if (!gl || !gpu || contextLost || !gpu.art || !shown) return null;
     let w = Math.max(1, Math.round(width));
     let h = Math.max(1, Math.round(height));
-    for (let attempt = 0; attempt < 4; attempt++) {
-      dropTarget(gl, gpu.still);
-      gpu.still = makeTarget(gl, w, h, 1);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, gpu.still.framebuffer);
-      gl.viewport(0, 0, w, h);
+    // Build mipmaps on a temporary copy so steady-state `gpu.art` stays single-level.
+    const levels = Math.floor(Math.log2(Math.max(gpu.art.width, gpu.art.height))) + 1;
+    const stillSource = makeTarget(gl, gpu.art.width, gpu.art.height, levels);
+    try {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, stillSource.framebuffer);
+      gl.viewport(0, 0, stillSource.width, stillSource.height);
       gl.disable(gl.BLEND);
-      gl.useProgram(gpu.quad.program);
       gl.bindVertexArray(gpu.empty);
+      gl.useProgram(gpu.fade.program);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, gpu.art.texture);
-      // A still smaller than the window reads the art's smaller copies, made here: no frame needs them.
-      if (attempt === 0) gl.generateMipmap(gl.TEXTURE_2D);
-      gl.uniform1i(gpu.quad.uniform("uSource"), 0);
-      gl.uniform1f(gpu.quad.uniform("uDpr"), 1);
-      gl.uniform1f(gpu.quad.uniform("uDeviceHeight"), h);
-      // Cover: the still's pixels map onto the window, cropped to its shape.
-      const scale = Math.max(w / viewport.width, h / viewport.height);
-      const offsetX = (w - viewport.width * scale) / 2;
-      const offsetY = (h - viewport.height * scale) / 2;
-      // The art target counts rows from the bottom; the still's v runs from the top.
-      gl.uniform4f(
-        gpu.quad.uniform("uMap"),
-        1 / (viewport.width * scale),
-        -1 / (viewport.height * scale),
-        -offsetX / (viewport.width * scale),
-        1 + offsetY / (viewport.height * scale),
-      );
+      gl.uniform1i(gpu.fade.uniform("uSource"), 0);
+      gl.uniform2f(gpu.fade.uniform("uSize"), stillSource.width, stillSource.height);
+      gl.uniform1f(gpu.fade.uniform("uAlpha"), 1);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
-      const pixels = new Uint8Array(w * h * 4);
-      gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      const still = doc.createElement("canvas");
-      still.width = w;
-      still.height = h;
-      const context = still.getContext("2d");
-      if (!context) return null;
-      const image = context.createImageData(w, h);
-      for (let row = 0; row < h; row++) {
-        const from = (h - 1 - row) * w * 4;
-        image.data.set(pixels.subarray(from, from + w * 4), row * w * 4);
-      }
-      for (let at = 3; at < image.data.length; at += 4) image.data[at] = 255;
-      context.putImageData(image, 0, 0);
-      const url = still.toDataURL("image/png");
-      if (url.length <= limits.maxStillChars) {
+      gl.bindTexture(gl.TEXTURE_2D, stillSource.texture);
+      gl.generateMipmap(gl.TEXTURE_2D);
+
+      for (let attempt = 0; attempt < 4; attempt++) {
         dropTarget(gl, gpu.still);
-        gpu.still = null;
-        return url;
+        gpu.still = makeTarget(gl, w, h, 1);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, gpu.still.framebuffer);
+        gl.viewport(0, 0, w, h);
+        gl.disable(gl.BLEND);
+        gl.useProgram(gpu.quad.program);
+        gl.bindVertexArray(gpu.empty);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, stillSource.texture);
+        gl.uniform1i(gpu.quad.uniform("uSource"), 0);
+        gl.uniform1f(gpu.quad.uniform("uDpr"), 1);
+        gl.uniform1f(gpu.quad.uniform("uDeviceHeight"), h);
+        // Cover: the still's pixels map onto the window, cropped to its shape.
+        const scale = Math.max(w / viewport.width, h / viewport.height);
+        const offsetX = (w - viewport.width * scale) / 2;
+        const offsetY = (h - viewport.height * scale) / 2;
+        // The art target counts rows from the bottom; the still's v runs from the top.
+        gl.uniform4f(
+          gpu.quad.uniform("uMap"),
+          1 / (viewport.width * scale),
+          -1 / (viewport.height * scale),
+          -offsetX / (viewport.width * scale),
+          1 + offsetY / (viewport.height * scale),
+        );
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        const pixels = new Uint8Array(w * h * 4);
+        gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        const still = doc.createElement("canvas");
+        still.width = w;
+        still.height = h;
+        const context = still.getContext("2d");
+        if (!context) return null;
+        const image = context.createImageData(w, h);
+        for (let row = 0; row < h; row++) {
+          const from = (h - 1 - row) * w * 4;
+          image.data.set(pixels.subarray(from, from + w * 4), row * w * 4);
+        }
+        for (let at = 3; at < image.data.length; at += 4) image.data[at] = 255;
+        context.putImageData(image, 0, 0);
+        const url = still.toDataURL("image/png");
+        if (url.length <= limits.maxStillChars) {
+          return url;
+        }
+        w = Math.max(1, Math.round(w / 2));
+        h = Math.max(1, Math.round(h / 2));
       }
-      w = Math.max(1, Math.round(w / 2));
-      h = Math.max(1, Math.round(h / 2));
+      return null;
+    } finally {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      dropTarget(gl, stillSource);
+      dropTarget(gl, gpu.still);
+      gpu.still = null;
     }
-    return null;
   };
 
   const answerStills = () => {
@@ -2613,6 +2685,7 @@ void main() {
     if (state === "running" || standingStill()) continueFade();
     if (state === "paused") {
       stopArt();
+      releasePausedGpu();
       return;
     }
     if (state === "hold") {
@@ -2915,7 +2988,7 @@ void main() {
         }
         theme = { ...theme, texts, clarity: message.clarity };
         if (textsChanged) updateTextBounds(texts);
-        recomposite();
+        if (conditions?.visible !== false) recomposite();
         return;
       }
       case "zones": {
@@ -2923,8 +2996,9 @@ void main() {
         if (!next) return;
         zones = next;
         classifyZones();
-        // Zones update while paused too: recomposite and remeasure the kept frame.
-        recomposite();
+        // Zones update while paused too: recomposite when visible, or defer
+        // mask allocation until visible again when hidden.
+        if (conditions?.visible !== false) recomposite();
         return;
       }
       case "activity": {
@@ -2965,12 +3039,16 @@ void main() {
       case "conditions": {
         const next = readConditions(message.conditions);
         if (!next) return;
+        const wasHidden = conditions?.visible === false;
         if (conditions?.busy && !next.busy) busyUntil = now() + timing.busyResumeMs;
         if (conditions?.hold === true && next.hold !== true) {
           budgetSamples = [];
           budgetStart = now();
         }
         conditions = next;
+        if (wasHidden && next.visible && (maskStale || tintMapStale || gpu?.mask === null)) {
+          recomposite();
+        }
         schedule();
         return;
       }
@@ -3041,6 +3119,7 @@ void main() {
         staleDropped,
         state: runState(),
         fading: fadeFrom !== null,
+        hasMask: gpu?.mask !== null,
       } as unknown as { type: "test:probe" });
       return;
     }
@@ -3072,7 +3151,7 @@ void main() {
     if (message.type === "test:capture-shown") {
       captureShown = message.on === true;
       shownWorst.clear();
-      if (captureShown) render();
+      if (captureShown) recomposite();
     }
   };
 

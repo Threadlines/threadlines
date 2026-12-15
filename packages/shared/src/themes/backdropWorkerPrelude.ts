@@ -556,6 +556,7 @@ export function backdropWorkerPrelude(global: object, config: BackdropWorkerConf
                 alpha: true,
                 antialias: false,
                 premultipliedAlpha: true,
+                powerPreference: "low-power",
               })
             : canvas.getContext("2d", { alpha: true });
         if (!context) {

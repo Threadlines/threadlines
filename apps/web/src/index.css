@@ -660,12 +660,45 @@ html.electron body {
 [data-slot="app-panel-corner"]::after {
   border-color: var(--border);
 }
-/* Over glass the frame is the art itself, which nothing on top can repaint,
-   so the pages are clipped round instead (and pay for the masks). */
+/* Over glass the frame is the art itself, which nothing on top can repaint.
+   While the backdrop frame is actively tinting an art page (`data-glass-framed`
+   and `data-glass-page="art"`), every glass page surface turns transparent, so
+   `app-panel` can stay square (avoiding panel-sized compositor mask layers)
+   while `app-panel-shape` still draws the rounded top-left hairline. Only the
+   two opaque surfaces that can occupy the top-left corner over live glass round
+   themselves locally: a floating `[data-overlay]` list and an expanded browser
+   panel. During startup, unframed still fallback, non-art pages, or the 220 ms
+   floating overlay slide, `app-panel` keeps its rounded clip so nothing pokes
+   outside the curve. */
 html[data-glass] [data-slot="app-panel-corner"] {
   display: none;
 }
-html[data-glass] [data-slot="app-panel"] {
+html[data-glass]:not([data-glass-framed]) [data-slot="app-panel"],
+html[data-glass]:not([data-glass-page="art"]) [data-slot="app-panel"],
+html[data-glass][data-glass-framed][data-glass-page="art"]
+  [data-slot="app-panel"]:has(> [data-slot="sidebar"][data-overlay][data-sliding]),
+html[data-glass][data-glass-framed][data-glass-page="art"]
+  [data-slot="app-panel"]:has([data-terminal-layout="page"]),
+html[data-glass][data-glass-framed][data-glass-page="art"]
+  [data-slot="app-panel"]:has(
+    > [data-slot="sidebar"]:is([data-state="collapsed"], [data-overlay])
+      ~ [data-slot="sidebar-inset"]
+      [data-linked-thread-view]
+  ) {
+  @variant desktop {
+    border-top-left-radius: calc(var(--app-radius-large) - 1px);
+  }
+}
+html[data-glass][data-glass-framed][data-glass-page="art"]
+  [data-slot="app-panel"]
+  > [data-slot="sidebar"][data-overlay]
+  [data-slot="sidebar-inner"],
+html[data-glass][data-glass-framed][data-glass-page="art"]
+  [data-slot="app-panel"]
+  > [data-slot="sidebar"]:is([data-state="collapsed"], [data-overlay])
+  ~ [data-slot="sidebar-inset"]
+  [data-chat-column].hidden
+  + [data-testid="browser-panel"] {
   @variant desktop {
     border-top-left-radius: calc(var(--app-radius-large) - 1px);
   }

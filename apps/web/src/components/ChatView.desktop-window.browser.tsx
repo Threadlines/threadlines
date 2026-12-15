@@ -14,6 +14,7 @@ import {
   waitForServerConfigToApply,
 } from "./ChatView.browser-harness";
 import { useCommandPaletteStore } from "../commandPaletteStore";
+import { applyGlassTints } from "../theme/themeApply";
 
 // The desktop app: `isElectron` is read when modules load, so this whole file
 // runs as the app's own window would (the other ChatView suites are a browser).
@@ -172,6 +173,157 @@ describe("ChatView (full app): the desktop app's window", () => {
       document.body.style.outline = "";
       await mounted.cleanup();
       document.documentElement.classList.remove("electron");
+    }
+  });
+
+  it("keeps glass mode's rounded top-left corner without panel-sized mask layers", async () => {
+    const root = document.documentElement;
+    root.classList.add("electron");
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-desktop-glass-corner" as MessageId,
+        targetText: "desktop glass corner",
+      }),
+    });
+    const session = cdp();
+    const backdrop = document.createElement("div");
+    backdrop.setAttribute("aria-hidden", "true");
+    backdrop.style.cssText =
+      "position:fixed;inset:0;z-index:-1;pointer-events:none;background:rgb(0, 220, 40)";
+    document.body.appendChild(backdrop);
+
+    const readCornerPixel = async (x: number, y: number) => {
+      const { data } = (await session.send("Page.captureScreenshot", {
+        format: "png",
+        clip: { x: Math.floor(x), y: Math.floor(y), width: 2, height: 2, scale: 1 },
+      })) as { data: string };
+      const image = new Image();
+      image.src = `data:image/png;base64,${data}`;
+      await image.decode();
+      const canvas = document.createElement("canvas");
+      canvas.width = image.width;
+      canvas.height = image.height;
+      const context = canvas.getContext("2d")!;
+      context.drawImage(image, 0, 0);
+      const [r, g, b] = context.getImageData(0, 0, 1, 1).data;
+      return { r: r!, g: g!, b: b! };
+    };
+
+    try {
+      const sidebarInner = await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-slot="sidebar-inner"]'),
+        "The thread list should show beside the thread.",
+      );
+      const panel = document.querySelector<HTMLElement>('[data-testid="app-panel"]')!;
+      const shape = document.querySelector<HTMLElement>('[data-slot="app-panel-shape"]')!;
+      const sidebar = panel.querySelector<HTMLElement>(':scope > [data-slot="sidebar"]')!;
+
+      // Live framed glass: CSS glass surfaces are transparent while the backdrop
+      // frame paints tints behind them.
+      root.setAttribute("data-glass", "");
+      root.setAttribute("data-glass-page", "art");
+      applyGlassTints(
+        "--glass-frame: 0%; --glass-list: 0%; --glass-column: 0%; --glass-composer: 0%; --glass-page: 0%;",
+        true,
+      );
+
+      expect(getComputedStyle(shape).borderTopLeftRadius).not.toBe("0px");
+      expect(getComputedStyle(panel).borderTopLeftRadius).toBe("0px");
+
+      let layers: ReadonlyArray<{
+        readonly drawsContent: boolean;
+        readonly backendNodeId?: number;
+        readonly width: number;
+        readonly height: number;
+      }> | null = null;
+      session.on("LayerTree.layerTreeDidChange", (event) => {
+        if (event.layers) layers = event.layers;
+      });
+      await session.send("LayerTree.enable");
+
+      const assertNoPanelSizedMasks = async () => {
+        await Promise.all(
+          document
+            .getAnimations()
+            .filter((animation) => animation.effect?.getComputedTiming().endTime !== Infinity)
+            .map((animation) => animation.finished.catch(() => undefined)),
+        );
+        layers = null;
+        await vi.waitFor(
+          () => {
+            document.body.style.outline = document.body.style.outline ? "" : "0 solid transparent";
+            expect(layers?.some((layer) => layer.drawsContent && layer.backendNodeId)).toBe(true);
+          },
+          { timeout: 5_000 },
+        );
+        const panelArea = panel.clientWidth * panel.clientHeight * devicePixelRatio ** 2;
+        const masks = layers!.filter(
+          (layer) =>
+            layer.drawsContent &&
+            layer.backendNodeId === undefined &&
+            layer.width * layer.height >= panelArea * 0.5,
+        );
+        expect(masks).toEqual([]);
+      };
+
+      // Expanded docked list on framed glass: zero panel-sized masks.
+      await assertNoPanelSizedMasks();
+
+      // Narrow floating overlay list: solid `--sidebar` fill rounds locally when
+      // settled open (still zero panel-sized masks) and clips the panel while
+      // `data-sliding` is active during the 220 ms slide.
+      await mounted.setViewport({ ...DEFAULT_VIEWPORT, name: "desktop-narrow-glass", width: 520 });
+      await vi.waitFor(() => {
+        expect(sidebar.hasAttribute("data-overlay")).toBe(true);
+        expect(sidebar.dataset.state).toBe("collapsed");
+      });
+      await assertNoPanelSizedMasks();
+
+      // Open the floating overlay drawer and wait for the 220 ms slide to settle.
+      const toggle = document.querySelector<HTMLButtonElement>(
+        '[data-testid="titlebar-sidebar-toggle"]',
+      );
+      expect(toggle).not.toBeNull();
+      toggle!.click();
+      await vi.waitFor(() => {
+        expect(sidebar.dataset.state).toBe("expanded");
+        expect(sidebar.hasAttribute("data-sliding")).toBe(true);
+        expect(getComputedStyle(panel).borderTopLeftRadius).not.toBe("0px");
+      });
+      await vi.waitFor(() => expect(sidebar.hasAttribute("data-sliding")).toBe(false), {
+        timeout: 2_000,
+      });
+      expect(getComputedStyle(panel).borderTopLeftRadius).toBe("0px");
+      expect(getComputedStyle(sidebarInner).borderTopLeftRadius).not.toBe("0px");
+      await assertNoPanelSizedMasks();
+
+      // Pixel check at the outer top-left corner of the solid floating overlay:
+      // outside the 10 px curve shows the bright-green backdrop, not sidebar fill.
+      const shapeRect = shape.getBoundingClientRect();
+      const outerCorner = await readCornerPixel(shapeRect.left + 1, shapeRect.top + 1);
+      expect(outerCorner.g).toBeGreaterThan(150);
+      expect(outerCorner.r).toBeLessThan(80);
+      // Inside the curve shows the solid floating sidebar fill (not green).
+      const innerCorner = await readCornerPixel(shapeRect.left + 14, shapeRect.top + 14);
+      expect(innerCorner.g - innerCorner.r).toBeLessThan(80);
+
+      // Unframed CSS fallback (startup / still image): panel restores its rounded
+      // clip so translucent page fills (Usage, Settings, Chat) stay clipped round.
+      applyGlassTints(
+        "--glass-frame: 70%; --glass-list: 60%; --glass-column: 65%; --glass-composer: 80%; --glass-page: 65%;",
+        false,
+      );
+      expect(getComputedStyle(panel).borderTopLeftRadius).not.toBe("0px");
+    } finally {
+      await session.send("LayerTree.disable");
+      backdrop.remove();
+      applyGlassTints(null);
+      root.removeAttribute("data-glass");
+      root.removeAttribute("data-glass-page");
+      document.body.style.outline = "";
+      await mounted.cleanup();
+      root.classList.remove("electron");
     }
   });
 
