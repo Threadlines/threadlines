@@ -31,6 +31,8 @@ import {
 } from "../sourceControl/GitHubCli.ts";
 import { type TextGenerationShape, TextGeneration } from "../textGeneration/TextGeneration.ts";
 import type { TextGenerationPolicy } from "../textGeneration/TextGenerationPolicy.ts";
+import { GitWorkflowService } from "./GitWorkflowService.ts";
+import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as GitHubSourceControlProvider from "../sourceControl/GitHubSourceControlProvider.ts";
@@ -1158,6 +1160,55 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       expect(first.pr?.number).toBe(113);
       expect(second.pr?.number).toBe(113);
       expect(ghCalls.filter((call) => call.startsWith("pr list "))).toHaveLength(1);
+    }),
+  );
+
+  it.effect("finds a newly opened PR on an unchanged branch without fetching again", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTempDir("threadlines-git-manager-");
+      yield* initRepo(cwd);
+      const branch = "feature/new-pr";
+      yield* runGit(cwd, ["checkout", "-b", branch]);
+      const remote = yield* createBareRemote();
+      yield* runGit(cwd, ["remote", "add", "origin", remote]);
+      yield* runGit(cwd, ["push", "-u", "origin", branch]);
+
+      const startedProcesses: Array<ReadonlyArray<string>> = [];
+      const pr = {
+        number: 1436,
+        title: "New PR",
+        url: "https://github.com/pingdotgg/codething-mvp/pull/1436",
+        baseRefName: "main",
+        headRefName: branch,
+      };
+      const { manager } = yield* makeManager({
+        startedProcesses,
+        ghScenario: {
+          // @effect-diagnostics-next-line preferSchemaOverJson:off
+          prListSequenceByHeadSelector: { [branch]: ["[]", JSON.stringify([pr])] },
+        },
+      });
+      const layer = VcsStatusBroadcaster.layer.pipe(
+        Layer.provide(NodeServices.layer),
+        Layer.provide(
+          Layer.mock(GitWorkflowService)({
+            localStatus: manager.localStatus,
+            remoteStatus: manager.remoteStatus,
+            invalidateRemoteStatus: manager.invalidateRemoteStatus,
+          }),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+        expect((yield* broadcaster.getStatus({ cwd })).pr).toBeNull();
+        startedProcesses.length = 0;
+        yield* broadcaster.refreshRemoteStatus(cwd, {
+          skipUpstreamFetch: true,
+          allowRecentPullRequest: false,
+        });
+        expect((yield* broadcaster.getStatus({ cwd })).pr?.number).toBe(pr.number);
+        expect(startedProcesses.some((args) => args.includes("fetch"))).toBe(false);
+      }).pipe(Effect.provide(layer));
     }),
   );
 

@@ -1,6 +1,7 @@
 import {
   CommandId,
   EventId,
+  GitCommandError,
   MessageId,
   ProjectId,
   ProviderInstanceId,
@@ -31,6 +32,10 @@ import {
   PullRequestService,
   type PullRequestServiceShape,
 } from "../../pullRequest/PullRequestService.ts";
+import {
+  VcsStatusBroadcaster,
+  type VcsStatusBroadcasterShape,
+} from "../../vcs/VcsStatusBroadcaster.ts";
 import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
@@ -121,6 +126,7 @@ function pullRequest(
     createdAt: "2026-09-24T02:30:00.000Z",
     headBranch: `branch-${number}`,
     viewerIsAuthor: true,
+    state: "open",
     ...overrides,
   } as PullRequestDetail;
 }
@@ -194,6 +200,9 @@ describe("ThreadPullRequestLinker", () => {
     const domainEvents = Effect.runSync(Queue.unbounded<OrchestrationEvent>());
     const dispatched: OrchestrationCommand[] = [];
     const detailReads: number[] = [];
+    const refreshRemoteStatus = vi.fn<VcsStatusBroadcasterShape["refreshRemoteStatus"]>(
+      () => Effect.void,
+    );
     const detailInputs: Array<{
       readonly host?: string;
       readonly repository: string;
@@ -248,6 +257,7 @@ describe("ThreadPullRequestLinker", () => {
         Layer.provideMerge(Layer.succeed(ProjectionSnapshotQuery, snapshotQuery)),
         Layer.provideMerge(Layer.succeed(ProjectionThreadMessageRepository, threadMessages)),
         Layer.provideMerge(Layer.succeed(PullRequestService, pullRequests)),
+        Layer.provide(Layer.mock(VcsStatusBroadcaster)({ refreshRemoteStatus })),
       ),
     );
     const linker = await runtime.runPromise(Effect.service(ThreadPullRequestLinker));
@@ -255,6 +265,7 @@ describe("ThreadPullRequestLinker", () => {
     await runtime.runPromise(linker.start().pipe(Scope.provide(scope)));
     return {
       dispatched,
+      refreshRemoteStatus,
       detailReads,
       detailInputs,
       linkCommands: () =>
@@ -270,7 +281,8 @@ describe("ThreadPullRequestLinker", () => {
   };
 
   it("links the pull request the agent opened on another branch, and only that one", async () => {
-    const { detailReads, finishMessage, linkCommands } = await startLinker(hostAnswer);
+    const { detailReads, finishMessage, linkCommands, refreshRemoteStatus } =
+      await startLinker(hostAnswer);
     finishMessage();
     // The same message again: nothing turned away is read from the host twice.
     finishMessage();
@@ -288,6 +300,29 @@ describe("ThreadPullRequestLinker", () => {
       expect.objectContaining({ number: 294 }),
     ]);
     expect(detailReads.toSorted()).toEqual([279, 283, 292, 294, 294]);
+    expect(refreshRemoteStatus).toHaveBeenCalledExactlyOnceWith(THREAD.worktreePath, {
+      skipUpstreamFetch: true,
+      allowRecentPullRequest: false,
+    });
+  });
+
+  it("keeps linking other branches when the checkout refresh fails", async () => {
+    const { finishMessage, linkCommands, refreshRemoteStatus } = await startLinker(hostAnswer, {
+      messageText: [292, 294].map((number) => HOST.get(number)!.url).join(" "),
+    });
+    refreshRemoteStatus.mockReturnValue(
+      Effect.fail(
+        new GitCommandError({
+          operation: "status",
+          command: "git status",
+          cwd: THREAD.worktreePath!,
+          detail: "Checkout unavailable",
+        }),
+      ),
+    );
+    finishMessage();
+    await vi.waitFor(() => expect(linkCommands()[0]).toMatchObject({ number: 294 }));
+    expect(refreshRemoteStatus).toHaveBeenCalled();
   });
 
   it("reads the message again when the host did not answer, and links it then", async () => {

@@ -11,6 +11,7 @@ import {
   findChangeRequestUrls,
   repositoryHostOf,
 } from "@threadlines/shared/sourceControl";
+import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -21,6 +22,7 @@ import * as Stream from "effect/Stream";
 
 import { ProjectionThreadMessageRepository } from "../../persistence/Services/ProjectionThreadMessages.ts";
 import { PullRequestService } from "../../pullRequest/PullRequestService.ts";
+import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import {
@@ -69,16 +71,9 @@ interface LinkWork {
   readonly attempt: number;
 }
 
-/**
- * Whether a pull request the agent linked is one this thread opened: the
- * viewer wrote it (the agent works as the viewer), after the thread began, on
- * a branch other than the thread's own. One that was already open when the
- * thread started is something the agent is talking about, not something it
- * made, and the one on the thread's own branch is found from the branch.
- */
-export function isPullRequestOpenedByThread(
-  detail: Pick<PullRequestDetail, "viewerIsAuthor" | "createdAt" | "headBranch">,
-  thread: Pick<OrchestrationThreadShell, "createdAt" | "branch">,
+function isNewPullRequestByViewer(
+  detail: Pick<PullRequestDetail, "viewerIsAuthor" | "createdAt">,
+  thread: Pick<OrchestrationThreadShell, "createdAt">,
 ): boolean {
   const openedAt = Date.parse(detail.createdAt);
   const threadStartedAt = Date.parse(thread.createdAt);
@@ -86,8 +81,7 @@ export function isPullRequestOpenedByThread(
     detail.viewerIsAuthor &&
     Number.isFinite(openedAt) &&
     Number.isFinite(threadStartedAt) &&
-    openedAt >= threadStartedAt &&
-    detail.headBranch !== thread.branch
+    openedAt >= threadStartedAt
   );
 }
 
@@ -99,11 +93,12 @@ const make = (options?: ThreadPullRequestLinkerLiveOptions) =>
     const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
     const threadMessages = yield* ProjectionThreadMessageRepository;
     const pullRequestService = yield* PullRequestService;
+    const vcsStatus = yield* VcsStatusBroadcaster;
 
-    // Pull requests read once and found not to be the thread's, keyed by thread
+    // Pull requests already handled without a link command, keyed by thread
     // and number, so a link the agent repeats is not read from the host again.
     // Only the worker's one fiber touches it. Kept for the server's lifetime.
-    const declined = new Set<string>();
+    const handled = new Set<string>();
 
     // A finished message's event carries no text when it only closes a
     // streamed one; the projection holds what streamed in, and it is written
@@ -162,7 +157,7 @@ const make = (options?: ThreadPullRequestLinkerLiveOptions) =>
           link.host !== projectHost ||
           link.repository.toLowerCase() !== repository.toLowerCase() ||
           thread.linkedPullRequests.some((linked) => linked.number === link.number) ||
-          declined.has(key)
+          handled.has(key)
         ) {
           continue;
         }
@@ -193,8 +188,31 @@ const make = (options?: ThreadPullRequestLinkerLiveOptions) =>
           unanswered = true;
           continue;
         }
-        if (!isPullRequestOpenedByThread(detail.value, thread)) {
-          declined.add(key);
+        if (!isNewPullRequestByViewer(detail.value, thread)) {
+          handled.add(key);
+          continue;
+        }
+        if (detail.value.headBranch === thread.branch) {
+          // The composer and sidebar read this PR from branch status. The push
+          // can cache a missing PR just before the agent opens it.
+          if (detail.value.state === "open") {
+            const cwd = resolveThreadWorkingCwd({
+              projectCwd: project.workspaceRoot,
+              worktreePath: thread.worktreePath,
+              effectiveCwd: thread.effectiveCwd,
+            });
+            const refreshed = yield* vcsStatus
+              .refreshRemoteStatus(cwd, {
+                skipUpstreamFetch: true,
+                allowRecentPullRequest: false,
+              })
+              .pipe(Effect.option);
+            if (Option.isNone(refreshed)) {
+              unanswered = true;
+              continue;
+            }
+          }
+          handled.add(key);
           continue;
         }
         const createdAt = yield* nowIso;

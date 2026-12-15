@@ -292,11 +292,14 @@ export interface VcsStatusBroadcasterShape {
   /**
    * Reads the remote part again and sends it to every subscriber, fetching the
    * upstream unless it was fetched within `upstreamMaxAgeMs`: for a surface
-   * about to show how far behind the remote the checkout is.
+   * about to show how far behind the remote the checkout is. A new PR can
+   * appear without a push, so callers can recheck it without fetching refs.
    */
   readonly refreshRemoteStatus: (
     cwd: string,
-    options: { readonly upstreamMaxAgeMs: number },
+    options:
+      | { readonly upstreamMaxAgeMs: number }
+      | { readonly skipUpstreamFetch: true; readonly allowRecentPullRequest: false },
   ) => Effect.Effect<void, GitManagerServiceError>;
   readonly streamStatus: (
     input: VcsStatusInput,
@@ -607,6 +610,7 @@ export const layer = Layer.effect(
         readonly upstreamMaxAgeMs?: number;
         readonly skipUpstreamFetch?: boolean;
         readonly skipPullRequestLookup?: boolean;
+        readonly allowRecentPullRequest?: boolean;
       },
     ): Effect.fn.Return<CachedUpdate<VcsStatusRemoteResult | null>, GitManagerServiceError> {
       const key = cwdCacheKey(cwd);
@@ -627,7 +631,7 @@ export const layer = Layer.effect(
         options?.forceRefresh === true
           ? { forceRefresh: true }
           : {
-              allowRecentPullRequest: true,
+              allowRecentPullRequest: options?.allowRecentPullRequest ?? true,
               ...(options?.upstreamMaxAgeMs === undefined
                 ? {}
                 : { upstreamMaxAgeMs: options.upstreamMaxAgeMs }),
