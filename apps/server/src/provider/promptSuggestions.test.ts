@@ -5,6 +5,7 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  inspectPromptSuggestion,
   isAttachmentBootstrapPromptEcho,
   repeatsAttachmentPrompt,
   sanitizePromptSuggestion,
@@ -176,5 +177,54 @@ describe("sanitizePromptSuggestion", () => {
     expect(sanitizePromptSuggestion("Update v2.1 config and rerun tests")).toBe(
       "Update v2.1 config and rerun tests",
     );
+  });
+
+  it("reports the specific filter rule when inspecting rejected suggestions", () => {
+    expect(inspectPromptSuggestion("   ")).toEqual({ accepted: false, reason: "empty" });
+    expect(inspectPromptSuggestion("...")).toEqual({ accepted: false, reason: "no-text" });
+    expect(inspectPromptSuggestion("Line 1\nLine 2")).toEqual({
+      accepted: false,
+      reason: "multiline",
+    });
+    expect(inspectPromptSuggestion("nothing")).toEqual({
+      accepted: false,
+      reason: "no-suggestion",
+    });
+    expect(inspectPromptSuggestion("Thanks!")).toEqual({
+      accepted: false,
+      reason: "evaluative-filler",
+    });
+    expect(inspectPromptSuggestion("Let me run the tests")).toEqual({
+      accepted: false,
+      reason: "assistant-voice",
+    });
+    expect(inspectPromptSuggestion("User: run tests")).toEqual({
+      accepted: false,
+      reason: "chat-label",
+    });
+    expect(inspectPromptSuggestion("Fix bug. Then commit.")).toEqual({
+      accepted: false,
+      reason: "multiple-sentences",
+    });
+    expect(inspectPromptSuggestion("**Run tests**")).toEqual({
+      accepted: false,
+      reason: "markdown-or-tag",
+    });
+    expect(inspectPromptSuggestion(ATTACHMENT_ONLY_PROVIDER_PROMPT)).toEqual({
+      accepted: false,
+      reason: "attachment-echo",
+    });
+    expect(inspectPromptSuggestion("a".repeat(121))).toEqual({
+      accepted: false,
+      reason: "too-long",
+    });
+    expect(inspectPromptSuggestion("word ".repeat(13))).toEqual({
+      accepted: false,
+      reason: "too-many-words",
+    });
+    expect(inspectPromptSuggestion('"Commit and open a PR"')).toEqual({
+      accepted: true,
+      suggestion: "Commit and open a PR",
+    });
   });
 });

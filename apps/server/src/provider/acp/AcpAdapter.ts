@@ -134,10 +134,10 @@ import {
 } from "../Errors.ts";
 import { buildFileAttachmentNote } from "../fileAttachmentPrompt.ts";
 import {
+  inspectPromptSuggestion,
   PROMPT_SUGGESTION_MAX_CHARS_PER_MESSAGE,
   PROMPT_SUGGESTION_MAX_MESSAGES,
   type PromptSuggestionMessage,
-  sanitizePromptSuggestion,
 } from "../promptSuggestions.ts";
 import { type EventNdjsonLogger, makeEventNdjsonLogger } from "../Layers/EventNdjsonLogger.ts";
 import type { ProviderAdapterShape } from "../Services/ProviderAdapter.ts";
@@ -558,6 +558,16 @@ interface AcpSessionContext {
   readonly promptSuggestionsAllowed: boolean;
   /** Whether the currently running turn qualifies for a follow-up prompt suggestion. */
   activeTurnSuggestNextMessage: boolean;
+  /**
+   * Suggestion eligibility carried forward from the session's last user-facing
+   * turn to agent-started wake-up continuations. Cleared on plan/automated turns,
+   * explicit interrupts, rollbacks, and silent goal control prompts.
+   */
+  continuationSuggestion:
+    | {
+        readonly ready?: Effect.Effect<boolean> | undefined;
+      }
+    | undefined;
   /** Native ACP `prompt_suggestions_update` buffered while a turn is still active. */
   pendingNativeSuggestion:
     | {
@@ -647,7 +657,15 @@ interface AcpSessionContext {
   /** Held while a turn starts, so concurrent sends queue instead of racing. */
   readonly turnStartLock: Semaphore.Semaphore;
   /** The active turn is one the agent started itself; settled when it ends. */
-  agentTurn: { readonly turnId: TurnId; readonly ended: Deferred.Deferred<void> } | undefined;
+  agentTurn:
+    | {
+        readonly turnId: TurnId;
+        readonly ended: Deferred.Deferred<void>;
+        suggestNextMessage: boolean;
+        suggestionReady?: Effect.Effect<boolean> | undefined;
+        readonly suggestionGeneration: number;
+      }
+    | undefined;
   /** When the agent's own turn last produced anything (ms since epoch). */
   agentTurnLastActivityMs: number;
   /**
@@ -678,6 +696,8 @@ interface AcpSessionContext {
         readonly turnId: TurnId;
         readonly drained: Deferred.Deferred<void>;
         readonly closed: Deferred.Deferred<void>;
+        suggestNextMessage: boolean;
+        suggestionReady?: Effect.Effect<boolean> | undefined;
       }
     | undefined;
   /** The newest position the agent has listed, so a later prompt is placed after it. */
@@ -772,8 +792,8 @@ interface AcpMachineSession {
       readonly planMode: AcpPromptPlanMode | undefined;
       /** Set when the turn's opening prompt failed before being written to the agent. */
       setupFailed?: Cause.Cause<unknown>;
-      readonly suggestNextMessage: boolean;
-      readonly suggestionReady?: Effect.Effect<boolean> | undefined;
+      suggestNextMessage: boolean;
+      suggestionReady?: Effect.Effect<boolean> | undefined;
       readonly suggestionGeneration: number;
     }
   >;
@@ -1761,8 +1781,12 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             }),
           });
           if (sampled === undefined) return yield* record("no-result");
-          const suggestion = sanitizePromptSuggestion(sampled);
-          if (suggestion === undefined) return yield* record("filtered");
+          const inspected = inspectPromptSuggestion(sampled);
+          if (!inspected.accepted) {
+            yield* Effect.annotateCurrentSpan("suggestion.filter_reason", inspected.reason);
+            return yield* record("filtered");
+          }
+          const suggestion = inspected.suggestion;
           if (!(yield* promptSuggestions.shouldSuggest(target.model)))
             return yield* record("provider-ineligible");
           if (retrying && (!(yield* target.ready) || !empty()))
@@ -1834,7 +1858,11 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           buffered.generation === input.turnSuggestionGeneration
         ) {
           target.nativeReceived = true;
-          if (buffered.suggestion !== null && (yield* isNativePromptSuggestionsEnabled)) {
+          if (
+            buffered.suggestion !== null &&
+            (yield* isNativePromptSuggestionsEnabled) &&
+            (yield* target.ready)
+          ) {
             if (
               ctx.stopped ||
               ctx.lastSuggestionTarget !== target ||
@@ -1932,12 +1960,21 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       Effect.gen(function* () {
         if (ctx.stopped || ctx.activeTurnId !== undefined) return;
         yield* dropSuggestion(ctx);
+        const inherited = ctx.continuationSuggestion;
+        const suggestNextMessage = inherited !== undefined;
         ctx.activeTurnId = turnId;
-        ctx.agentTurn = { turnId, ended: yield* Deferred.make<void>() };
+        ctx.agentTurn = {
+          turnId,
+          ended: yield* Deferred.make<void>(),
+          suggestNextMessage,
+          suggestionReady: inherited?.ready,
+          suggestionGeneration: ctx.suggestionGeneration,
+        };
         ctx.agentTurnLastActivityMs = Date.now();
         ctx.history.push({ turnId, agentTurn: true });
         recordHistory(ctx);
         resetTurnState(ctx);
+        ctx.activeTurnSuggestNextMessage = suggestNextMessage;
         ctx.session = { ...ctx.session, activeTurnId: turnId, updatedAt: yield* nowIso };
         yield* offerRuntimeEvent({
           type: "turn.started",
@@ -2008,9 +2045,13 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         if (ctx.agentTurnAhead?.turnId === agentTurn.turnId) ctx.agentTurnAhead = undefined;
         if (ctx.activeTurnId === agentTurn.turnId) ctx.activeTurnId = undefined;
         ctx.session = { ...ctx.session, activeTurnId: undefined, updatedAt: yield* nowIso };
+        if (ctx.activeTurnReplyTail.trim().length > 0) {
+          pushRecentMessage(ctx, "assistant", ctx.activeTurnReplyTail);
+        }
+        const stamp = yield* makeEventStamp();
         yield* offerRuntimeEvent({
           type: "turn.completed",
-          ...(yield* makeEventStamp()),
+          ...stamp,
           provider: PROVIDER,
           threadId: ctx.threadId,
           turnId: agentTurn.turnId,
@@ -2025,6 +2066,18 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               : {}),
           },
         });
+        if (outcome.state === "completed") {
+          yield* completeTurnSuggestions(ctx, {
+            turnId: agentTurn.turnId,
+            model: ctx.session.model,
+            completedEventId: stamp.eventId,
+            suggestNextMessage: agentTurn.suggestNextMessage,
+            suggestionReady: agentTurn.suggestionReady,
+            turnSuggestionGeneration: agentTurn.suggestionGeneration,
+          });
+        } else {
+          ctx.pendingNativeSuggestion = undefined;
+        }
         yield* Deferred.succeed(agentTurn.ended, undefined);
       });
 
@@ -4305,6 +4358,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               .slice(-PROMPT_SUGGESTION_MAX_MESSAGES),
             promptSuggestionsAllowed,
             activeTurnSuggestNextMessage: false,
+            continuationSuggestion: undefined,
             pendingNativeSuggestion: undefined,
             lastSuggestionTarget: undefined,
             suggestionFiber: undefined,
@@ -4485,6 +4539,24 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     if (ctx.stopped || !ctx.promptSuggestionsAllowed) {
                       return;
                     }
+                    // A non-empty update whose candidates were all locally
+                    // unsupported or rejected is not an explicit withdrawal:
+                    // record the filter rule, clear any buffered suggestion
+                    // from earlier in the turn, and leave fallback free to run.
+                    if (event.suggestion === null && !event.explicitWithdrawal) {
+                      yield* Effect.annotateCurrentSpan({
+                        "suggestion.provider": PROVIDER,
+                        "suggestion.source": "native",
+                        "suggestion.outcome": "filtered",
+                        ...(event.filterReason !== undefined
+                          ? { "suggestion.filter_reason": event.filterReason }
+                          : {}),
+                      }).pipe(Effect.withSpan("AcpAdapter.nativePromptSuggestionFiltered"));
+                      if (ctx.activeTurnId !== undefined) {
+                        ctx.pendingNativeSuggestion = undefined;
+                      }
+                      return;
+                    }
                     const generationBefore = ctx.suggestionGeneration;
                     // Withdrawals (`null`) always proceed even while the
                     // setting is off, so turning the switch back on later does
@@ -4538,6 +4610,16 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                           payload: event.rawPayload,
                         },
                       });
+                      return;
+                    }
+                    if (!(yield* target.ready)) {
+                      return;
+                    }
+                    if (
+                      ctx.stopped ||
+                      ctx.lastSuggestionTarget !== target ||
+                      ctx.suggestionGeneration !== generationBefore
+                    ) {
                       return;
                     }
                     target.emittedSuggestion = true;
@@ -5368,7 +5450,18 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             yield* dropSuggestion(ctx);
             ctx.activeTurnId = turnId;
             resetTurnState(ctx);
-            ctx.activeTurnSuggestNextMessage = caller?.suggestNextMessage === true;
+            const suggestNextMessage =
+              caller !== undefined
+                ? caller.suggestNextMessage === true
+                : ctx.continuationSuggestion !== undefined;
+            const suggestionReady =
+              caller !== undefined ? caller.suggestionReady : ctx.continuationSuggestion?.ready;
+            if (caller !== undefined) {
+              ctx.continuationSuggestion = suggestNextMessage
+                ? { ready: caller.suggestionReady }
+                : undefined;
+            }
+            ctx.activeTurnSuggestNextMessage = suggestNextMessage;
             if (caller?.userMessageText) {
               pushRecentMessage(ctx, "user", caller.userMessageText);
             }
@@ -5385,8 +5478,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               model: caller?.prompt.model ?? ctx.session.model,
               resolvedModel: caller?.prompt.resolvedModel ?? resolveModelId(ctx.session.model),
               planMode: caller?.planMode,
-              suggestNextMessage: caller?.suggestNextMessage === true,
-              suggestionReady: caller?.suggestionReady,
+              suggestNextMessage,
+              suggestionReady,
               suggestionGeneration: ctx.suggestionGeneration,
             });
             yield* offerRuntimeEvent({
@@ -5450,6 +5543,15 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               ctx.pendingNativeSuggestion = undefined;
               if (caller.userMessageText) {
                 pushRecentMessage(ctx, "user", caller.userMessageText);
+              }
+              if (caller.suggestNextMessage === true) {
+                ctx.activeTurnSuggestNextMessage = true;
+                ctx.continuationSuggestion = { ready: caller.suggestionReady };
+                const turn = machine.turns.get(command.turnId);
+                if (turn !== undefined) {
+                  turn.suggestNextMessage = true;
+                  turn.suggestionReady = caller.suggestionReady;
+                }
               }
             }
             yield* Deferred.succeed(
@@ -5909,6 +6011,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           );
         }
         const text = input.input?.trim() ?? "";
+        const userMessageText = (input.typed?.text ?? input.input ?? "").trim();
         const parts = yield* promptContent(
           ctx,
           text.length > 0 ? text : undefined,
@@ -5927,7 +6030,11 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             preamble: undefined,
             delivered,
           },
-          ...(text.length > 0 ? { userMessageText: text } : {}),
+          ...(userMessageText.length > 0 ? { userMessageText } : {}),
+          ...(input.suggestNextMessage === true ? { suggestNextMessage: true } : {}),
+          ...(input.suggestionReady !== undefined
+            ? { suggestionReady: input.suggestionReady }
+            : {}),
           planMode: undefined,
           reply,
         });
@@ -6214,15 +6321,22 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         yield* prepared.configure;
         yield* dropSuggestion(ctx);
         const turnSuggestionGeneration = ctx.suggestionGeneration;
+        const suggestNextMessage =
+          input.suggestNextMessage === true && input.interactionMode !== "plan";
         ctx.activeTurnId = turnId;
         const prompt = {
           turnId,
           drained: yield* Deferred.make<void>(),
           closed: yield* Deferred.make<void>(),
+          suggestNextMessage,
+          suggestionReady: input.suggestionReady,
         };
         ctx.openPrompt = prompt;
         resetTurnState(ctx);
-        ctx.activeTurnSuggestNextMessage = input.suggestNextMessage === true;
+        ctx.activeTurnSuggestNextMessage = suggestNextMessage;
+        ctx.continuationSuggestion = suggestNextMessage
+          ? { ready: input.suggestionReady }
+          : undefined;
         const userMessageText = (input.typed?.text ?? input.input ?? "").trim();
         if (userMessageText.length > 0) {
           pushRecentMessage(ctx, "user", userMessageText);
@@ -6323,9 +6437,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 turnId,
                 model,
                 completedEventId: completedStamp.eventId,
-                suggestNextMessage:
-                  input.suggestNextMessage === true && input.interactionMode !== "plan",
-                suggestionReady: input.suggestionReady,
+                suggestNextMessage: prompt.suggestNextMessage,
+                suggestionReady: prompt.suggestionReady,
                 turnSuggestionGeneration,
               });
             } else {
@@ -6413,6 +6526,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     const interruptTurn: AcpAdapterShape["interruptTurn"] = (threadId) =>
       Effect.gen(function* () {
         const ctx = yield* requireSession(threadId);
+        ctx.continuationSuggestion = undefined;
         yield* dropSuggestion(ctx);
         const turnId = ctx.activeTurnId;
         const promptFiber = ctx.promptFiber;
@@ -6475,6 +6589,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               });
             }
             const text = input.input?.trim() ?? "";
+            const userMessageText = (input.typed?.text ?? input.input ?? "").trim();
             const content = yield* promptContent(
               ctx,
               text.length > 0 ? text : undefined,
@@ -6491,6 +6606,21 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 mapAcpToAdapterError(PROVIDER, input.threadId, "turn/steer", cause),
               ),
             );
+            if (userMessageText.length > 0) {
+              pushRecentMessage(ctx, "user", userMessageText);
+            }
+            if (input.suggestNextMessage === true) {
+              ctx.activeTurnSuggestNextMessage = true;
+              ctx.continuationSuggestion = { ready: input.suggestionReady };
+              if (ctx.openPrompt?.turnId === turnId) {
+                ctx.openPrompt.suggestNextMessage = true;
+                ctx.openPrompt.suggestionReady = input.suggestionReady;
+              }
+              if (ctx.agentTurn?.turnId === turnId) {
+                ctx.agentTurn.suggestNextMessage = true;
+                ctx.agentTurn.suggestionReady = input.suggestionReady;
+              }
+            }
             return { threadId: input.threadId, turnId, resumeCursor: ctx.session.resumeCursor };
           })
       : descriptor.turnMachine?.steer === true
@@ -6563,6 +6693,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             issue: "numTurns must be an integer >= 1.",
           });
         }
+        ctx.continuationSuggestion = undefined;
         yield* dropSuggestion(ctx);
         ctx.turns.splice(Math.max(0, ctx.turns.length - numTurns));
         const conversationHistory = descriptor.conversationHistory;
@@ -6903,6 +7034,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               });
             }
           }
+          ctx.continuationSuggestion = undefined;
           yield* dropSuggestion(ctx, { withdrawEmitted: true });
           ctx.suppressControlTurnOutput = true;
           ctx.activeControlReplyText = "";

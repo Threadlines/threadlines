@@ -12,6 +12,7 @@ import type { ServerProviderAuth, ServerProviderAccountUsage } from "@threadline
 import {
   PROMPT_SUGGESTION_INSTRUCTIONS,
   PROMPT_SUGGESTION_USAGE_CEILING_PERCENT,
+  inspectPromptSuggestion,
   modelReasoningEfforts,
   sanitizePromptSuggestion,
   selectSuggestionEffort,
@@ -24,6 +25,7 @@ export const CODEX_SUGGESTION_PROMPT = PROMPT_SUGGESTION_INSTRUCTIONS;
 export const CODEX_SUGGESTION_USAGE_CEILING_PERCENT = PROMPT_SUGGESTION_USAGE_CEILING_PERCENT;
 
 export const codexSuggestionFromSample = sanitizePromptSuggestion;
+export const inspectCodexSuggestionFromSample = inspectPromptSuggestion;
 export const codexSuggestionEffort = selectSuggestionEffort;
 export { modelReasoningEfforts };
 

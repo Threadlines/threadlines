@@ -193,7 +193,10 @@ export interface ProviderServiceShape {
    * Add user input to a running provider turn.
    */
   readonly steerTurn: (
-    input: ProviderSteerTurnInput,
+    input: ProviderSteerTurnInput & {
+      /** Server-only check for messages queued while the provider was answering. */
+      readonly suggestionReady?: Effect.Effect<boolean> | undefined;
+    },
   ) => Effect.Effect<ProviderTurnStartResult, ProviderServiceError>;
 
   /**

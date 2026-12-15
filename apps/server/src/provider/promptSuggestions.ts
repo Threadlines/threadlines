@@ -184,30 +184,58 @@ export function appendTailCapped(current: string, chunk: string, maxChars: numbe
   return combined.length <= maxChars ? combined : combined.slice(combined.length - maxChars);
 }
 
+export type PromptSuggestionFilterReason =
+  | "empty"
+  | "no-text"
+  | "multiline"
+  | "no-suggestion"
+  | "evaluative-filler"
+  | "assistant-voice"
+  | "chat-label"
+  | "multiple-sentences"
+  | "markdown-or-tag"
+  | "attachment-echo"
+  | "too-long"
+  | "too-many-words";
+
+export type PromptSuggestionSanitizeResult =
+  | { readonly accepted: true; readonly suggestion: string }
+  | { readonly accepted: false; readonly reason: PromptSuggestionFilterReason };
+
+/**
+ * Validates and cleans a candidate prompt suggestion, returning the exact
+ * rejection rule when it is dropped so traces can attribute filtered results
+ * without logging suggestion text.
+ */
+export function inspectPromptSuggestion(
+  text: string | null | undefined,
+): PromptSuggestionSanitizeResult {
+  const line = stripOuterQuotes(text ?? "");
+  if (line.length === 0) return { accepted: false, reason: "empty" };
+  if (!/[\p{L}\p{N}]/u.test(line)) return { accepted: false, reason: "no-text" };
+  if (/[\r\n]/u.test(line)) return { accepted: false, reason: "multiline" };
+  if (NO_SUGGESTION.test(line)) return { accepted: false, reason: "no-suggestion" };
+  if (isAttachmentBootstrapPromptEcho(line)) return { accepted: false, reason: "attachment-echo" };
+  if (EVALUATIVE_FILLER.test(line)) return { accepted: false, reason: "evaluative-filler" };
+  if (ASSISTANT_VOICE.test(line)) return { accepted: false, reason: "assistant-voice" };
+  if (CHAT_LABEL_PREFIX.test(line)) return { accepted: false, reason: "chat-label" };
+  if (MULTIPLE_SENTENCES.test(line)) return { accepted: false, reason: "multiple-sentences" };
+  if (MARKDOWN_OR_TAG.test(line)) return { accepted: false, reason: "markdown-or-tag" };
+  if (line.length > MAX_SUGGESTION_CHARS) return { accepted: false, reason: "too-long" };
+  if (line.split(/\s+/u).length > MAX_SUGGESTION_WORDS) {
+    return { accepted: false, reason: "too-many-words" };
+  }
+  return { accepted: true, suggestion: line };
+}
+
 /**
  * The suggestion in a sample's answer, or undefined when it isn't one: no
  * text, more than one line, too long for the box's one line, or a word for
  * "nothing". Quotes the model wrapped it in come off.
  */
 export function sanitizePromptSuggestion(text: string | null | undefined): string | undefined {
-  const line = stripOuterQuotes(text ?? "");
-  if (
-    line.length === 0 ||
-    !/[\p{L}\p{N}]/u.test(line) ||
-    /[\r\n]/u.test(line) ||
-    NO_SUGGESTION.test(line) ||
-    EVALUATIVE_FILLER.test(line) ||
-    ASSISTANT_VOICE.test(line) ||
-    CHAT_LABEL_PREFIX.test(line) ||
-    MULTIPLE_SENTENCES.test(line) ||
-    MARKDOWN_OR_TAG.test(line) ||
-    isAttachmentBootstrapPromptEcho(line)
-  ) {
-    return undefined;
-  }
-  if (line.length > MAX_SUGGESTION_CHARS) return undefined;
-  if (line.split(/\s+/u).length > MAX_SUGGESTION_WORDS) return undefined;
-  return line;
+  const result = inspectPromptSuggestion(text);
+  return result.accepted ? result.suggestion : undefined;
 }
 
 /**

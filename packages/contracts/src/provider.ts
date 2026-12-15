@@ -486,6 +486,11 @@ export const ProviderSteerTurnInput = Schema.Struct({
   deviceNote: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(1_000))),
   /** See ProviderTurnClient. */
   clientDevice: Schema.optional(ProviderTurnClient),
+  /**
+   * A person steered this turn and can use a suggestion once it finishes.
+   * Omit for automated steers, plans and messages with a queued follow-up.
+   */
+  suggestNextMessage: Schema.optional(Schema.Boolean),
 });
 export type ProviderSteerTurnInput = typeof ProviderSteerTurnInput.Type;
 
