@@ -42,11 +42,14 @@ function ProjectMonogram(props: { glyph: string; hue: number; className: string 
         } as CSSProperties
       }
       className={cn(
-        "inline-flex size-3.5 shrink-0 items-center justify-center rounded-sm bg-[var(--project-monogram-bg)] text-[9px] leading-none font-semibold text-[var(--project-monogram-fg)] dark:text-[var(--project-monogram-fg-dark)]",
+        // Keep the glyph out of normal flow so this box has no inner text
+        // baseline and aligns identically to <FolderIcon> and <img> inside
+        // inline-flex triggers.
+        "relative inline-block size-3.5 shrink-0 rounded-sm bg-[var(--project-monogram-bg)] text-[9px] leading-none font-semibold text-[var(--project-monogram-fg)] dark:text-[var(--project-monogram-fg-dark)]",
         props.className,
       )}
     >
-      {props.glyph}
+      <span className="absolute inset-0 flex items-center justify-center">{props.glyph}</span>
     </span>
   );
 }

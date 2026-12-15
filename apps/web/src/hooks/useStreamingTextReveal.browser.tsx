@@ -1,9 +1,14 @@
 import { ASSISTANT_STREAM_FLUSH_INTERVAL_MS } from "@threadlines/shared/threadLimits";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
 
-import { useStreamingTextReveal } from "./useStreamingTextReveal";
+import ChatMarkdown from "../components/ChatMarkdown";
+import {
+  StreamingRevealSyncContext,
+  useStreamingRevealSync,
+  useStreamingTextReveal,
+} from "./useStreamingTextReveal";
 
 const FULL_TEXT = "First paragraph of a streamed reply. Second sentence with more words to reveal.";
 
@@ -290,6 +295,247 @@ describe("useStreamingTextReveal", () => {
       vi.advanceTimersByTime(200);
       expect(rafSpy).not.toHaveBeenCalled();
       rafSpy.mockRestore();
+    } finally {
+      hasFocusSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("hides empty trailing code fences and list items until their first character arrives", async () => {
+    vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+    const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    try {
+      function EmptyTrailingHarness(props: { step: number }) {
+        const ref = useRef<HTMLDivElement>(null);
+        useStreamingTextReveal(ref, true);
+        return (
+          <div>
+            <div ref={ref} data-testid="empty-trailing-body">
+              <p>
+                {props.step === 0
+                  ? "Intro."
+                  : "Intro paragraph with plenty of trailing words still waiting to be revealed."}
+              </p>
+              {props.step >= 1 ? (
+                <ul>
+                  <li data-testid="trailing-li">{props.step >= 2 ? "First item" : ""}</li>
+                </ul>
+              ) : null}
+              {props.step >= 1 ? (
+                <div className="chat-markdown-codeblock-group" data-testid="trailing-code-group">
+                  <div className="chat-markdown-codeblock">
+                    <div className="chat-markdown-codeblock-actions" data-chat-find-ignore="">
+                      <button type="button" aria-label="Copy" />
+                    </div>
+                    <pre data-testid="trailing-pre">
+                      <code>{props.step >= 2 ? "const x = 1;" : ""}</code>
+                    </pre>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+            <span data-testid="empty-trailing-step">{props.step}</span>
+          </div>
+        );
+      }
+
+      const screen = await render(<EmptyTrailingHarness step={0} />);
+      const stepEl = screen.getByTestId("empty-trailing-step");
+      await expect.element(stepEl).toHaveTextContent("0");
+
+      // Step 1: an empty <li> and an opened code fence (no text node yet) arrive
+      // while the reveal is still inside the paragraph above them.
+      await screen.rerender(<EmptyTrailingHarness step={1} />);
+      await expect.element(stepEl).toHaveTextContent("1");
+      expect(screen.getByTestId("trailing-li").element().style.display).toBe("none");
+      expect(screen.getByTestId("trailing-code-group").element().style.display).toBe("none");
+      expect(screen.getByTestId("trailing-pre").element().style.display).toBe("none");
+
+      // Step 2: the first characters land inside both; they remain hidden until
+      // the reveal advances to them, with no flash-then-collapse.
+      await screen.rerender(<EmptyTrailingHarness step={2} />);
+      await expect.element(stepEl).toHaveTextContent("2");
+      expect(screen.getByTestId("trailing-li").element().style.display).toBe("none");
+      expect(screen.getByTestId("trailing-code-group").element().style.display).toBe("none");
+      expect(screen.getByTestId("trailing-pre").element().style.display).toBe("none");
+
+      // Advance the reveal so everything lands visible.
+      for (let frame = 0; frame < 40; frame += 1) {
+        vi.advanceTimersByTime(16);
+      }
+      expect(screen.getByTestId("trailing-li").element().style.display).toBe("");
+      expect(screen.getByTestId("trailing-code-group").element().style.display).toBe("");
+      expect(screen.getByTestId("trailing-pre").element().style.display).toBe("");
+    } finally {
+      hasFocusSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps empty trailing markdown list items and code fences hidden even if the reveal catches up during a pause", async () => {
+    vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+    const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    try {
+      function RealMarkdownHarness(props: { text: string; streaming: boolean }) {
+        const ref = useRef<HTMLDivElement>(null);
+        const { revealing, sync } = useStreamingTextReveal(ref, props.streaming);
+        return (
+          <StreamingRevealSyncContext.Provider value={props.streaming || revealing ? sync : null}>
+            <div ref={ref} data-testid="real-md-body">
+              <ChatMarkdown text={props.text} cwd={undefined} isStreaming={props.streaming} />
+            </div>
+          </StreamingRevealSyncContext.Provider>
+        );
+      }
+
+      const screen = await render(<RealMarkdownHarness text={"- first"} streaming={true} />);
+      const body = screen.getByTestId("real-md-body").element();
+      await vi.waitFor(() => {
+        expect(body.querySelectorAll("li").length).toBe(1);
+      });
+
+      // Stream a bare trailing `- ` list item; react-markdown inserts a trailing
+      // newline text node inside <ul> after the empty <li>.
+      await screen.rerender(<RealMarkdownHarness text={"- first\n- "} streaming={true} />);
+      await vi.waitFor(() => {
+        expect(body.querySelectorAll("li").length).toBe(2);
+      });
+
+      // Let the reveal catch up completely during a pause between chunks.
+      for (let frame = 0; frame < 30; frame += 1) {
+        vi.advanceTimersByTime(16);
+      }
+      const items = body.querySelectorAll<HTMLElement>("li");
+      expect(items[0]?.style.display).toBe("");
+      expect(items[1]?.style.display).toBe("none");
+
+      // Once the second item receives text and reveals, it becomes visible.
+      await screen.rerender(<RealMarkdownHarness text={"- first\n- second"} streaming={true} />);
+      await vi.waitFor(() => {
+        expect(body.textContent).toContain("first");
+      });
+      for (let frame = 0; frame < 30; frame += 1) {
+        vi.advanceTimersByTime(16);
+      }
+      expect(body.querySelectorAll<HTMLElement>("li")[1]?.style.display).toBe("");
+      expect(body.textContent).toContain("second");
+
+      // Open a trailing code fence and let the reveal catch up during a pause.
+      await screen.rerender(
+        <RealMarkdownHarness text={"- first\n- second\n\n```ts\n"} streaming={true} />,
+      );
+      await vi.waitFor(() => {
+        expect(body.querySelector(".chat-markdown-codeblock-group")).not.toBeNull();
+      });
+      for (let frame = 0; frame < 30; frame += 1) {
+        vi.advanceTimersByTime(16);
+      }
+      expect(body.querySelector<HTMLElement>(".chat-markdown-codeblock-group")?.style.display).toBe(
+        "none",
+      );
+
+      // First code characters reveal the block cleanly.
+      await screen.rerender(
+        <RealMarkdownHarness text={"- first\n- second\n\n```ts\nconst x = 1;"} streaming={true} />,
+      );
+      for (let frame = 0; frame < 60; frame += 1) {
+        vi.advanceTimersByTime(16);
+      }
+      expect(body.querySelector<HTMLElement>(".chat-markdown-codeblock-group")?.style.display).toBe(
+        "",
+      );
+      expect(body.textContent).toContain("const x = 1;");
+    } finally {
+      hasFocusSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores code block action labels so settling a shell block never hides it or drops focus", async () => {
+    vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+    const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    try {
+      function ActionLabelHarness(props: { streaming: boolean }) {
+        const ref = useRef<HTMLDivElement>(null);
+        useStreamingTextReveal(ref, props.streaming);
+        return (
+          <div ref={ref} data-testid="action-label-body">
+            <div className="chat-markdown-codeblock-group" data-testid="code-group">
+              <div className="chat-markdown-codeblock">
+                <div className="chat-markdown-codeblock-actions" data-chat-find-ignore="">
+                  {!props.streaming ? (
+                    <button type="button" data-testid="run-btn">
+                      Run in terminal
+                    </button>
+                  ) : null}
+                  <button type="button" data-testid="copy-btn">
+                    Copy
+                  </button>
+                </div>
+                <pre>
+                  <code>git status</code>
+                </pre>
+              </div>
+            </div>
+          </div>
+        );
+      }
+
+      const screen = await render(<ActionLabelHarness streaming={true} />);
+      const group = screen.getByTestId("code-group").element() as HTMLElement;
+      const copyBtn = screen.getByTestId("copy-btn").element() as HTMLButtonElement;
+      copyBtn.focus();
+      expect(document.activeElement).toBe(copyBtn);
+
+      // Streaming ends and inserts "Run in terminal" ahead of "git status".
+      await screen.rerender(<ActionLabelHarness streaming={false} />);
+      expect(group.style.display).toBe("");
+      expect(document.activeElement).toBe(copyBtn);
+      expect(screen.getByTestId("run-btn").element().textContent).toBe("Run in terminal");
+    } finally {
+      hasFocusSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("coalesces reveal sync calls from many updated blocks in one commit into a single DOM scan", async () => {
+    vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+    const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    try {
+      function SyncingBlock(props: { text: string }) {
+        const syncReveal = useStreamingRevealSync();
+        useLayoutEffect(() => {
+          syncReveal?.();
+        });
+        return <p>{props.text}</p>;
+      }
+
+      function ManyBlocksHarness(props: { count: number }) {
+        const ref = useRef<HTMLDivElement>(null);
+        const { sync } = useStreamingTextReveal(ref, true);
+        return (
+          <StreamingRevealSyncContext.Provider value={sync}>
+            <div ref={ref} data-testid="many-blocks-body">
+              {Array.from({ length: props.count }, (_, index) => (
+                <SyncingBlock key={index} text={`Paragraph ${index}`} />
+              ))}
+            </div>
+          </StreamingRevealSyncContext.Provider>
+        );
+      }
+
+      const screen = await render(<ManyBlocksHarness count={1} />);
+      const body = screen.getByTestId("many-blocks-body").element();
+      const walkerSpy = vi.spyOn(document, "createTreeWalker");
+      try {
+        // Mount 30 new blocks in a single commit. Only the first child sync
+        // should walk the container; the remaining 29 layout effects skip.
+        await screen.rerender(<ManyBlocksHarness count={31} />);
+        const containerWalks = walkerSpy.mock.calls.filter(([root]) => root === body).length;
+        expect(containerWalks).toBe(1);
+      } finally {
+        walkerSpy.mockRestore();
+      }
     } finally {
       hasFocusSpy.mockRestore();
       vi.useRealTimers();

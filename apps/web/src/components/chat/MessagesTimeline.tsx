@@ -238,7 +238,10 @@ import { type TimestampFormat } from "@threadlines/contracts/settings";
 import { formatDateAndTime, formatTimestamp } from "../../timestampFormat";
 import { useSettings } from "../../hooks/useSettings";
 import { useStreamingHeightFloor } from "../../hooks/useStreamingHeightFloor";
-import { useStreamingTextReveal } from "../../hooks/useStreamingTextReveal";
+import {
+  StreamingRevealSyncContext,
+  useStreamingTextReveal,
+} from "../../hooks/useStreamingTextReveal";
 import { findSearchTextHighlightSpans } from "../../lib/searchTextHighlight";
 
 import {
@@ -4260,7 +4263,7 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
   const { isWorking } = use(TimelineRowActivityCtx);
   const streaming = Boolean(row.message.streaming);
   const revealRef = useRef<HTMLDivElement>(null);
-  const { revealing } = useStreamingTextReveal(revealRef, streaming);
+  const { revealing, sync: syncReveal } = useStreamingTextReveal(revealRef, streaming);
   // Still being written, or its last characters still landing. A main-turn
   // message left marked streaming by an agent that stopped mid-reply is not
   // being written; a side answer settles its own message when it ends.
@@ -4337,19 +4340,21 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
               data-chat-find-body=""
             >
               <CodeBlockRunScopeContext value={runScope}>
-                <ChatMarkdown
-                  text={messageText}
-                  cwd={ctx.markdownCwd}
-                  environmentId={ctx.activeThreadEnvironmentId}
-                  threadId={ctx.activeThreadId ?? undefined}
-                  isStreaming={Boolean(row.message.streaming)}
-                  skills={ctx.skills}
-                  searchHighlightQuery={
-                    ctx.activeSearchTargetMessageId === row.message.id
-                      ? ctx.searchTargetQuery
-                      : undefined
-                  }
-                />
+                <StreamingRevealSyncContext value={streaming || revealing ? syncReveal : null}>
+                  <ChatMarkdown
+                    text={messageText}
+                    cwd={ctx.markdownCwd}
+                    environmentId={ctx.activeThreadEnvironmentId}
+                    threadId={ctx.activeThreadId ?? undefined}
+                    isStreaming={Boolean(row.message.streaming)}
+                    skills={ctx.skills}
+                    searchHighlightQuery={
+                      ctx.activeSearchTargetMessageId === row.message.id
+                        ? ctx.searchTargetQuery
+                        : undefined
+                    }
+                  />
+                </StreamingRevealSyncContext>
               </CodeBlockRunScopeContext>
             </div>
           </FallbackAssistantResponseContainer>
