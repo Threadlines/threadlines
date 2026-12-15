@@ -324,7 +324,7 @@ function LinkedThreadMessages({
         </div>
       </div>
       {/* Where the message box would be: why there is none, and the way to one. */}
-      <div className="page-gutters pb-[calc(var(--safe-area-bottom)+1rem)] [--side-gutter:--spacing(4)] sm:[--side-gutter:--spacing(6)]">
+      <div className="page-gutters pb-[max(var(--safe-area-bottom),1rem)] [--side-gutter:--spacing(4)] sm:[--side-gutter:--spacing(6)]">
         <div className="mx-auto w-full max-w-4xl">
           <div
             data-testid="linked-thread-notice"

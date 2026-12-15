@@ -10452,14 +10452,7 @@ export default function ChatView(props: ChatViewProps) {
             </div>
 
             {/* Input bar */}
-            <div
-              className={cn(
-                "page-gutters [--side-gutter:--spacing(3)] sm:[--side-gutter:--spacing(5)]",
-                isGitRepo
-                  ? "pb-[calc(var(--safe-area-bottom)+0.25rem)]"
-                  : "pb-[calc(var(--safe-area-bottom)+0.75rem)] sm:pb-[calc(var(--safe-area-bottom)+1rem)]",
-              )}
-            >
+            <div className="page-gutters pb-[max(var(--safe-area-bottom),0.75rem)] sm:pb-[max(var(--safe-area-bottom),1rem)] [--side-gutter:--spacing(3)] sm:[--side-gutter:--spacing(5)]">
               <div className="relative isolate mx-auto w-full">
                 <div className="relative z-10">
                   <ChatComposer

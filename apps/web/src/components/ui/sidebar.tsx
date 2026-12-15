@@ -364,7 +364,7 @@ function Sidebar({
             <DrawerDescription className="sr-only">Displays the mobile sidebar.</DrawerDescription>
             <div
               className={cn(
-                "flex h-full w-full flex-col pb-safe pt-safe",
+                "flex h-full w-full flex-col pb-safe pt-safe [&:has([data-slot=sidebar-footer]:not(:empty))]:pb-0",
                 side === "left" ? "pl-safe" : "pr-safe",
               )}
             >
@@ -814,9 +814,14 @@ function SidebarHeader({ className, ...props }: React.ComponentProps<"div">) {
 }
 
 function SidebarFooter({ className, ...props }: React.ComponentProps<"div">) {
+  const { isMobile } = useSidebar();
   return (
     <div
-      className={cn("flex flex-col gap-2 p-2", className)}
+      className={cn(
+        "flex flex-col gap-2 p-2",
+        isMobile && "pb-[max(var(--safe-area-bottom),0.5rem)]",
+        className,
+      )}
       data-sidebar="footer"
       data-slot="sidebar-footer"
       {...props}
