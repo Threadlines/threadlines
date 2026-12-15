@@ -1077,6 +1077,19 @@ describe("McpComputerServer & ComputerControlService", () => {
             confirmForeground: true,
           };
           expect(JSON.stringify(await status())).not.toContain(secret);
+          expect(await status()).toMatchObject({ trustedClient: true, localDesktopClient: false });
+          expect(
+            await Effect.runPromise(service.getState(DESKTOP_CLIENT, { refresh: false })),
+          ).toMatchObject({ trustedClient: true, localDesktopClient: true });
+          expect(
+            await Effect.runPromise(
+              service.getState(SAME_MACHINE_BROWSER_CLIENT, { refresh: false }),
+            ),
+          ).toMatchObject({
+            trustedClient: false,
+            localDesktopClient: false,
+            pendingApprovals: [],
+          });
           expect((await status()).pendingApprovals[0]).toMatchObject({
             windows: { operation: "foreground", overwriteWarning: true },
           });

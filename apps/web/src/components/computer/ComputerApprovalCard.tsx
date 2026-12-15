@@ -94,15 +94,11 @@ function CardError({ error }: { readonly error: string | null }) {
   );
 }
 
-/**
- * An agent asks to control a Mac app or a tab in the user's real Chrome
- * (docs/design/native-computer-use-and-chrome.md). Docked above the message
- * box like the other agent requests. Only the desktop app's window and paired
- * phones or tablets ever receive these, so the buttons always work here.
- */
+/** Foreground requests can only be answered in the target PC's desktop app. */
 export const ComputerApprovalCard = memo(function ComputerApprovalCard(props: {
   readonly environmentId: EnvironmentId;
   readonly request: ComputerApprovalRequest;
+  readonly localDesktopClient?: boolean;
   /** Where this one sits among the thread's waiting requests, from 1. */
   readonly position: number;
   readonly count: number;
@@ -119,6 +115,7 @@ export const ComputerApprovalCard = memo(function ComputerApprovalCard(props: {
 });
 
 function AppApprovalCard({
+  localDesktopClient,
   environmentId,
   request,
   position,
@@ -126,6 +123,7 @@ function AppApprovalCard({
 }: {
   readonly environmentId: EnvironmentId;
   readonly request: ComputerAppApprovalRequest;
+  readonly localDesktopClient?: boolean;
   readonly position: number;
   readonly count: number;
 }) {
@@ -136,10 +134,17 @@ function AppApprovalCard({
   if (w) {
     const shot = w.operation === "screenshot";
     const interact = w.operation === "interact";
-    const target = interact && w.candidates.length === 1 ? w.candidates[0] : undefined;
-    const windowId = interact ? target?.windowId : selectedWindowId;
+    const foreground = w.operation === "foreground";
+    const pinned = foreground || interact;
+    const target = pinned && w.candidates.length === 1 ? w.candidates[0] : undefined;
+    const windowId = pinned ? target?.windowId : selectedWindowId;
     const allow = (decision: "allow_once" | "allow_thread") => {
       if (windowId === undefined) return;
+      if (foreground) {
+        if (localDesktopClient === true && decision === "allow_once")
+          void respond(decision, { windowId, confirmForeground: true });
+        return;
+      }
       void respond(decision, { windowId, ...(interact ? { confirmInteraction: true } : {}) });
     };
     return (
@@ -151,11 +156,13 @@ function AppApprovalCard({
         <CardHeading
           heading={
             request.agentLabel +
-            (interact
-              ? " wants to interact with "
-              : shot
-                ? " wants a screenshot of "
-                : " wants to read controls in ") +
+            (foreground
+              ? " wants to use your mouse and keyboard in "
+              : interact
+                ? " wants to interact with "
+                : shot
+                  ? " wants a screenshot of "
+                  : " wants to read controls in ") +
             appName
           }
           position={position}
@@ -166,7 +173,7 @@ function AppApprovalCard({
           {w.publisher ? "Verified publisher: " + w.publisher : "Unverified publisher"}
         </p>
         {request.reason ? <p className="break-words">{request.reason}</p> : null}
-        {interact ? (
+        {pinned ? (
           <>
             <div className="space-y-1 break-words">
               <p>
@@ -177,15 +184,24 @@ function AppApprovalCard({
               </p>
               {w.actionSummary ? (
                 <p>
-                  <span className="text-muted-foreground">First action · </span>
+                  <span className="text-muted-foreground">
+                    {foreground ? "Action" : "First action"} ·{" "}
+                  </span>
                   {w.actionSummary}
                 </p>
               ) : null}
             </div>
-            <p>
-              The agent can click, type and scroll in this window without taking focus. Screenshots
-              need separate approval.
-            </p>
+            {foreground ? (
+              <p>
+                Threadlines will bring this window forward and send real mouse or keyboard input.
+                Move the mouse or press a key on the PC to stop.
+              </p>
+            ) : (
+              <p>
+                The agent can click, type and scroll in this window without taking focus.
+                Screenshots need separate approval.
+              </p>
+            )}
             {w.overwriteWarning ? (
               <p className="font-medium text-warning-foreground">
                 Typing can replace existing text in this window.
@@ -202,7 +218,7 @@ function AppApprovalCard({
             The agent can read text and controls. This does not allow screenshots, clicks or typing.
           </p>
         )}
-        {!interact ? (
+        {!pinned ? (
           <fieldset className="max-h-48 overflow-y-auto">
             <legend className="font-medium">Choose a window</legend>
             {w.candidates.map((c, i) => (
@@ -225,39 +241,54 @@ function AppApprovalCard({
           </fieldset>
         ) : null}
         <CardError error={error} />
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={responding}
-            onClick={() => void respond("block")}
+        {foreground && localDesktopClient !== true ? (
+          <p className="font-medium break-words">
+            Answer this request on <bdi>{w.computer}</bdi>.
+          </p>
+        ) : (
+          <div
+            className={
+              foreground
+                ? "grid grid-cols-2 gap-2 sm:flex sm:justify-end"
+                : "flex flex-wrap items-center justify-end gap-2"
+            }
           >
-            {interact ? "Block app" : "Block this app"}
-          </Button>
-          <Button
-            size="sm"
-            variant="destructive-outline"
-            disabled={responding}
-            onClick={() => void respond("deny")}
-          >
-            Deny
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={responding || windowId === undefined}
-            onClick={() => allow("allow_thread")}
-          >
-            {interact ? "Allow in this thread" : "Allow this window in this thread"}
-          </Button>
-          <Button
-            size="sm"
-            disabled={responding || windowId === undefined}
-            onClick={() => allow("allow_once")}
-          >
-            Allow once
-          </Button>
-        </div>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={responding}
+              onClick={() => void respond("block")}
+            >
+              {pinned ? "Block app" : "Block this app"}
+            </Button>
+            <Button
+              size="sm"
+              variant="destructive-outline"
+              disabled={responding}
+              onClick={() => void respond("deny")}
+            >
+              Deny
+            </Button>
+            {!foreground ? (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={responding || windowId === undefined}
+                onClick={() => allow("allow_thread")}
+              >
+                {interact ? "Allow in this thread" : "Allow this window in this thread"}
+              </Button>
+            ) : null}
+            <Button
+              size="sm"
+              className={foreground ? "col-span-2" : undefined}
+              disabled={responding || windowId === undefined}
+              onClick={() => allow("allow_once")}
+            >
+              Allow once
+            </Button>
+          </div>
+        )}
       </div>
     );
   }

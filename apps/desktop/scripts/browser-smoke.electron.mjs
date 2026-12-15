@@ -133,10 +133,15 @@ async function checkStopWindow(main) {
     const label = () =>
       stop.webContents.executeJavaScript("document.querySelector('span').innerText.trim()");
     assert.equal(await label(), "Computer control");
-    const changed = once(stop.webContents, "did-finish-load");
-    show("interaction");
-    await changed;
-    assert.equal(await label(), "App interaction active");
+    for (const [mode, expected] of [
+      ["interaction", "App interaction active"],
+      ["foreground", "Mouse and keyboard active"],
+    ]) {
+      const changed = once(stop.webContents, "did-finish-load");
+      show(mode);
+      await changed;
+      assert.equal(await label(), expected);
+    }
     const closed = once(stop, "closed");
     if (action === "left" || action === "middle") {
       const { x, y } = await stop.webContents.executeJavaScript(

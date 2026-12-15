@@ -231,6 +231,7 @@ function ComputerSettingsPage() {
         <SettingsSection place="computer.windows">
           <InspectWindowsRow />
           {shown("computer.enableWindowsInteraction") ? <InteractWindowsRow /> : null}
+          {shown("computer.enableWindowsForeground") ? <WindowsForegroundRow /> : null}
           <WindowsBlockedApps />
         </SettingsSection>
       ) : null}
@@ -356,6 +357,9 @@ export function InspectWindowsRow() {
               write({
                 enableWindowsAppInspection: Boolean(checked),
                 ...(!checked && interaction ? { enableWindowsAppInteraction: false } : {}),
+                ...(!checked && settings.enableWindowsForegroundControl
+                  ? { enableWindowsForegroundControl: false }
+                  : {}),
               })
             }
           />
@@ -392,7 +396,52 @@ export function InteractWindowsRow() {
             disabled={
               !trusted || pending || (!on && (!inspection || !state?.windowsInteractionReady))
             }
-            onCheckedChange={(checked) => write({ enableWindowsAppInteraction: Boolean(checked) })}
+            onCheckedChange={(checked) =>
+              write({
+                enableWindowsAppInteraction: Boolean(checked),
+                ...(!checked && settings.enableWindowsForegroundControl
+                  ? { enableWindowsForegroundControl: false }
+                  : {}),
+              })
+            }
+          />
+          {target}
+        </>
+      }
+    />
+  );
+}
+
+export function WindowsForegroundRow() {
+  const { settings, trusted, state, target, error, pending, write } = useComputerSetting();
+  const on = settings.enableWindowsForegroundControl;
+  const hint =
+    !settings.enableWindowsAppInspection || !settings.enableWindowsAppInteraction
+      ? "Turn on inspection and interaction first."
+      : !state
+        ? "Checking helper"
+        : !state.windowsForegroundReady
+          ? "Mouse and keyboard control is unavailable. Select Check again to retry."
+          : null;
+  return (
+    <SettingsRow
+      place="computer.enableWindowsForeground"
+      status={
+        error ? (
+          <SettingError error={error} />
+        ) : hint ? (
+          <span className="text-xs text-muted-foreground">{hint}</span>
+        ) : null
+      }
+      control={
+        <>
+          <Switch
+            aria-label="Use mouse and keyboard in Windows apps"
+            checked={on}
+            disabled={!trusted || pending || (!on && hint !== null)}
+            onCheckedChange={(checked) =>
+              write({ enableWindowsForegroundControl: Boolean(checked) })
+            }
           />
           {target}
         </>

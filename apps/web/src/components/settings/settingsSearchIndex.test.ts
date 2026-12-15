@@ -117,6 +117,7 @@ describe("settings search", () => {
           computerControl: "windows",
           windowsAppInspection: true,
           windowsAppInteraction: true,
+          windowsForegroundControl: true,
         },
         id,
       );
@@ -130,6 +131,10 @@ describe("settings search", () => {
       keybindings: DEFAULT_RESOLVED_KEYBINDINGS,
     }).map((item) => item.key);
     expect(all).toContain("computer.enableWindowsInteraction");
+    expect(all).toContain("computer.enableWindowsForeground");
+    expect(
+      search("mouse and keyboard", { surface: "phone", shown: phoneShown }).results[0]?.item.key,
+    ).toBe("computer.enableWindowsForeground");
     expect(all).not.toContain("computer.enableMac");
     for (const key of [...keys, ...all]) {
       expect(key).not.toMatch(/^(keybindings|diagnostics)\./);

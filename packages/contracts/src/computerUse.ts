@@ -226,6 +226,7 @@ export const ComputerControlStatus = Schema.Struct({
    * `pendingApprovals` is always empty. Absent from older servers.
    */
   trustedClient: Schema.optionalKey(Schema.Boolean),
+  localDesktopClient: Schema.optionalKey(Schema.Boolean),
 });
 export type ComputerControlStatus = typeof ComputerControlStatus.Type;
 

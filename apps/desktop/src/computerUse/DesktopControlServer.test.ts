@@ -48,9 +48,10 @@ async function postJson(
 describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
   it("requires fresh foreground consent, suppresses focus and cancels on disable", async () => {
     const focus = vi.fn();
+    const stopMode = vi.fn();
     const runtime = new DesktopControlRuntime({
       helperOptions: { platform: "win32" },
-      overlayHooks: { onFocusThread: focus },
+      overlayHooks: { onFocusThread: focus, setWindowsStop: stopMode },
     });
     const app = { pid: 55, bundleId: "win:exe:sample", windowId: 7 },
       caller = testCaller;
@@ -94,11 +95,11 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
         enableWindowsAppInteraction: true,
         enableWindowsForegroundControl: enabled,
       });
-    const offer = async () => {
+    const offer = async (operation = "foreground") => {
       const picker = await post("computer/window_info", {
         ...app,
         caller,
-        operation: "foreground",
+        operation,
       });
       return {
         ...app,
@@ -112,12 +113,21 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
     try {
       expect(windowsForegroundControl).toBe(true);
       await sync(true);
+      expect(
+        await post("grants/register", {
+          ...(await offer("interact")),
+          once: false,
+          confirmForeground: false,
+        }),
+      ).toMatchObject({ ok: true });
+      expect(stopMode).toHaveBeenLastCalledWith("interaction", true);
       const p = await offer(),
         second = await offer();
       for (const patch of [{ once: false }, { confirmForeground: false }]) {
         expect(await post("grants/register", { ...p, ...patch })).toMatchObject({ ok: false });
       }
       const { grantId } = (await post("grants/register", p)).result as { grantId: string };
+      expect(stopMode).toHaveBeenLastCalledWith("foreground", true);
       const params = { ...app, snapshotId: "s", ref: "e1", mode: "foreground", key: "Enter" };
       const request = { caller, grantId, params, action: "press" };
       expect(
@@ -134,6 +144,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       expect(await post("grants/register", second)).toMatchObject({ ok: false });
       await sync(false);
       expect(cancel).toHaveBeenCalledOnce();
+      expect(stopMode).toHaveBeenLastCalledWith("interaction", false);
       expect(await pending).toMatchObject({
         ok: false,
         error: { code: "OUTCOME_UNKNOWN", inspectBeforeRetry: true },

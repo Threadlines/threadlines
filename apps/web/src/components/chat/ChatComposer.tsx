@@ -2842,6 +2842,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         key={pendingComputerApproval.requestId}
         environmentId={routeThreadRef.environmentId}
         request={pendingComputerApproval}
+        localDesktopClient={computerControl.state.localDesktopClient === true}
         position={1}
         count={computerControl.approvals.length}
       />

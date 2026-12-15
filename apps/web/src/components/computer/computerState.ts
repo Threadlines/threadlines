@@ -167,7 +167,7 @@ export interface ThreadComputerControl {
   readonly otherGrants: ReadonlyArray<ComputerActiveGrantSummary>;
   /** Requests waiting in other threads on this computer, oldest first. */
   readonly otherApprovals: ReadonlyArray<ComputerApprovalRequest>;
-  /** This connection may answer approvals and resume grants. */
+  /** Foreground approval also requires state.localDesktopClient. */
   readonly trusted: boolean;
 }
 

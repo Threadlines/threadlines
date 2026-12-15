@@ -40,6 +40,13 @@ describe("Computer & Chrome settings", () => {
     expect(placeShown({ ...windows, windowsAppInteraction: true }, interaction)).toBe(false);
     const both = { ...windows, windowsAppInspection: true, windowsAppInteraction: true };
     expect(placeShown(both, interaction)).toBe(true);
+    const foreground = "computer.enableWindowsForeground";
+    const ready = { ...both, windowsForegroundControl: true };
+    expect(placeShown(ready, foreground)).toBe(true);
+    expect(placeShown(both, foreground)).toBe(false);
+    expect(placeShown({ ...ready, windowsAppInspection: false }, foreground)).toBe(false);
+    expect(placeShown({ ...ready, windowsAppInteraction: false }, foreground)).toBe(false);
+    expect(placeShown({ ...ready, computerControl: "darwin" }, foreground)).toBe(false);
     expect(placeShown({ ...both, computerControl: null }, interaction)).toBe(false);
     expect(placeShown(windows, "computer.enableMac")).toBe(false);
     expect(placeShown(windows, "computer.blocked")).toBe(false);

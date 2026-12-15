@@ -49,6 +49,9 @@ describe("Windows Stop bar", () => {
     bar.loadURL.mockReturnValueOnce(interrupted.promise);
     update("interaction");
     update("interaction");
+    update("foreground");
+    update("foreground");
+    update("interaction", false);
     update("control");
     interrupted.reject(new Error("superseded"));
     await Promise.resolve();
@@ -56,9 +59,13 @@ describe("Windows Stop bar", () => {
     expect(bar.destroy).not.toHaveBeenCalled();
     const pages = bar.loadURL.mock.calls.map(([url]) => decodeURIComponent(url));
     expect(pages).toEqual(
-      ["Computer control", "App interaction active", "Computer control"].map((label) =>
-        expect.stringContaining(label),
-      ),
+      [
+        "Computer control",
+        "App interaction active",
+        "Mouse and keyboard active",
+        "App interaction active",
+        "Computer control",
+      ].map((label) => expect.stringContaining(label)),
     );
     for (const page of pages) {
       expect(page).toContain("default-src 'none'");

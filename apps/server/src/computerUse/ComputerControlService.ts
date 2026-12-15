@@ -2091,10 +2091,11 @@ export const makeComputerControlService = (
       session: ComputerApprovalClientSession,
     ): ComputerControlStatus =>
       isTrustedComputerApprovalClient(session)
-        ? { ...status, trustedClient: true }
+        ? { ...status, trustedClient: true, localDesktopClient: isLocalDesktopApproval(session) }
         : {
             ...status,
             trustedClient: false,
+            localDesktopClient: false,
             // Untrusted same-machine browser tabs cannot answer approvals and must
             // not see candidate Chrome tabs or pending requests before approval.
             pendingApprovals: [],
