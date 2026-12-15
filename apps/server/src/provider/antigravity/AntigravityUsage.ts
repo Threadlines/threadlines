@@ -275,52 +275,56 @@ const ClaimResponse = Schema.Struct({
   bankedResets: Summary.fields.bankedResets,
 });
 const CliQuotaBucket = Schema.Struct({
-  id: Schema.optional(Schema.NonEmptyString),
-  bucketId: Schema.optional(Schema.NonEmptyString),
-  name: Schema.optional(Schema.String),
-  displayName: Schema.optional(Schema.String),
-  description: Schema.optional(Schema.String),
-  window: Schema.optional(Schema.String),
-  remaining_fraction: Schema.optional(Schema.Number),
-  remainingFraction: Schema.optional(Schema.Number),
-  reset_time: Schema.optional(Schema.String),
-  resetTime: Schema.optional(Schema.String),
-  disabled: Schema.optional(Schema.Boolean),
+  id: Schema.optional(Schema.NullOr(Schema.String)),
+  bucketId: Schema.optional(Schema.NullOr(Schema.String)),
+  name: Schema.optional(Schema.NullOr(Schema.String)),
+  displayName: Schema.optional(Schema.NullOr(Schema.String)),
+  description: Schema.optional(Schema.NullOr(Schema.String)),
+  window: Schema.optional(Schema.NullOr(Schema.String)),
+  remaining_fraction: Schema.optional(Schema.NullOr(Schema.Number)),
+  remainingFraction: Schema.optional(Schema.NullOr(Schema.Number)),
+  remaining_amount: Schema.optional(Schema.NullOr(Schema.Number)),
+  remainingAmount: Schema.optional(Schema.NullOr(Schema.Number)),
+  reset_time: Schema.optional(Schema.NullOr(Schema.String)),
+  resetTime: Schema.optional(Schema.NullOr(Schema.String)),
+  disabled: Schema.optional(Schema.NullOr(Schema.Boolean)),
 });
 const CliQuotaGroup = Schema.Struct({
-  name: Schema.optional(Schema.String),
-  displayName: Schema.optional(Schema.String),
-  description: Schema.optional(Schema.String),
-  buckets: Schema.optional(Schema.Array(CliQuotaBucket)),
+  name: Schema.optional(Schema.NullOr(Schema.String)),
+  displayName: Schema.optional(Schema.NullOr(Schema.String)),
+  description: Schema.optional(Schema.NullOr(Schema.String)),
+  buckets: Schema.optional(Schema.NullOr(Schema.Array(CliQuotaBucket))),
 });
 const CliBankedReset = Schema.Struct({
-  reset_id: Schema.optional(Schema.NonEmptyString),
-  resetId: Schema.optional(Schema.NonEmptyString),
-  display_label: Schema.optional(Schema.String),
-  displayLabel: Schema.optional(Schema.String),
-  expire_time: Schema.optional(Schema.String),
-  expireTime: Schema.optional(Schema.String),
-  claimable: Schema.optional(Schema.Boolean),
-  ineligible_reason: Schema.optional(Schema.Union([Schema.String, Schema.Number])),
-  ineligibleReason: Schema.optional(Schema.Union([Schema.String, Schema.Number])),
-  remaining_count: Schema.optional(Schema.Number),
-  remainingCount: Schema.optional(Schema.Number),
-  bucket_ids: Schema.optional(Schema.Array(Schema.String)),
-  bucketIds: Schema.optional(Schema.Array(Schema.String)),
+  reset_id: Schema.optional(Schema.NullOr(Schema.String)),
+  resetId: Schema.optional(Schema.NullOr(Schema.String)),
+  display_label: Schema.optional(Schema.NullOr(Schema.String)),
+  displayLabel: Schema.optional(Schema.NullOr(Schema.String)),
+  expire_time: Schema.optional(Schema.NullOr(Schema.String)),
+  expireTime: Schema.optional(Schema.NullOr(Schema.String)),
+  claimable: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  ineligible_reason: Schema.optional(Schema.NullOr(Schema.Union([Schema.String, Schema.Number]))),
+  ineligibleReason: Schema.optional(Schema.NullOr(Schema.Union([Schema.String, Schema.Number]))),
+  remaining_count: Schema.optional(Schema.NullOr(Schema.Number)),
+  remainingCount: Schema.optional(Schema.NullOr(Schema.Number)),
+  bucket_ids: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
+  bucketIds: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
 });
 const CliUsageData = Schema.Struct({
-  groups: Schema.optional(Schema.Array(CliQuotaGroup)),
-  buckets: Schema.optional(Schema.Array(CliQuotaBucket)),
-  banked_resets: Schema.optional(Schema.Array(CliBankedReset)),
-  bankedResets: Schema.optional(Schema.Array(CliBankedReset)),
+  groups: Schema.optional(Schema.NullOr(Schema.Array(CliQuotaGroup))),
+  buckets: Schema.optional(Schema.NullOr(Schema.Array(CliQuotaBucket))),
+  banked_resets: Schema.optional(Schema.NullOr(Schema.Array(CliBankedReset))),
+  bankedResets: Schema.optional(Schema.NullOr(Schema.Array(CliBankedReset))),
 });
 const CliUsageEnvelope = Schema.Struct({
-  status: Schema.optional(Schema.String),
+  status: Schema.optional(Schema.NullOr(Schema.String)),
   command: Schema.optional(
-    Schema.Struct({
-      name: Schema.optional(Schema.String),
-      data: Schema.optional(CliUsageData),
-    }),
+    Schema.NullOr(
+      Schema.Struct({
+        name: Schema.optional(Schema.NullOr(Schema.String)),
+        data: Schema.optional(Schema.NullOr(CliUsageData)),
+      }),
+    ),
   ),
 });
 const UserInfo = Schema.Struct({ email: Schema.optional(Schema.String) });
@@ -462,6 +466,12 @@ interface ParsedQuotaWindows {
   readonly ok: boolean;
   readonly windows: ReadonlyArray<QuotaWindow>;
   readonly bankedResets: ReadonlyArray<ParsedBankedReset>;
+  /**
+   * True when the response succeeded with valid informational groups or
+   * non-percentage buckets (e.g. count-only `remaining_amount` or shared-pool
+   * Workspace plans with no per-user percentage meter).
+   */
+  readonly unmetered?: boolean;
 }
 
 function familyForBucketId(
@@ -612,7 +622,7 @@ export function antigravitySummaryWindows(
 const GENERIC_LIMIT_LABEL = /\b(?:limit|quota)\b/iu;
 
 function parseCliBankedResets(
-  entries: ReadonlyArray<typeof CliBankedReset.Type> | undefined,
+  entries: ReadonlyArray<typeof CliBankedReset.Type> | null | undefined,
   host: string,
 ): ReadonlyArray<ParsedBankedReset> {
   if (!entries || entries.length === 0) return [];
@@ -620,24 +630,20 @@ function parseCliBankedResets(
   for (const entry of entries) {
     const resetId = (entry.resetId ?? entry.reset_id)?.trim();
     if (!resetId) continue;
+    const displayLabel = entry.displayLabel ?? entry.display_label ?? undefined;
+    const expireTime = entry.expireTime ?? entry.expire_time ?? undefined;
+    const claimable = entry.claimable ?? undefined;
+    const ineligibleReason = entry.ineligibleReason ?? entry.ineligible_reason ?? undefined;
+    const remainingCount = entry.remainingCount ?? entry.remaining_count ?? undefined;
+    const bucketIds = entry.bucketIds ?? entry.bucket_ids ?? undefined;
     normalized.push({
       resetId,
-      ...(entry.displayLabel !== undefined || entry.display_label !== undefined
-        ? { displayLabel: entry.displayLabel ?? entry.display_label }
-        : {}),
-      ...(entry.expireTime !== undefined || entry.expire_time !== undefined
-        ? { expireTime: entry.expireTime ?? entry.expire_time }
-        : {}),
-      ...(entry.claimable !== undefined ? { claimable: entry.claimable } : {}),
-      ...(entry.ineligibleReason !== undefined || entry.ineligible_reason !== undefined
-        ? { ineligibleReason: entry.ineligibleReason ?? entry.ineligible_reason }
-        : {}),
-      ...(entry.remainingCount !== undefined || entry.remaining_count !== undefined
-        ? { remainingCount: entry.remainingCount ?? entry.remaining_count }
-        : {}),
-      ...(entry.bucketIds !== undefined || entry.bucket_ids !== undefined
-        ? { bucketIds: entry.bucketIds ?? entry.bucket_ids }
-        : {}),
+      ...(displayLabel !== undefined ? { displayLabel } : {}),
+      ...(expireTime !== undefined ? { expireTime } : {}),
+      ...(claimable !== undefined ? { claimable } : {}),
+      ...(ineligibleReason !== undefined ? { ineligibleReason } : {}),
+      ...(remainingCount !== undefined ? { remainingCount } : {}),
+      ...(bucketIds !== undefined ? { bucketIds } : {}),
     });
   }
   return parseBankedResets(normalized, host);
@@ -655,39 +661,64 @@ function parseCliUsageAnswer(
 ): ParsedQuotaWindows {
   const decoded = decodeCliUsageEnvelope(answer);
   if (decoded._tag === "None") return { ok: false, windows: [], bankedResets: [] };
-  const { status, command } = decoded.value;
+  const status = decoded.value.status ?? undefined;
+  const command = decoded.value.command ?? undefined;
   if (status !== undefined && status.trim().toUpperCase() !== "SUCCESS") {
     return { ok: false, windows: [], bankedResets: [] };
   }
-  if (command?.name !== undefined && command.name.trim().toLowerCase() !== "usage") {
-    return { ok: false, windows: [], bankedResets: [] };
-  }
-  const data = command?.data;
   if (
-    data === undefined ||
-    (data.groups === undefined &&
-      data.buckets === undefined &&
-      data.banked_resets === undefined &&
-      data.bankedResets === undefined)
+    command?.name !== undefined &&
+    command.name !== null &&
+    command.name.trim().toLowerCase() !== "usage"
   ) {
     return { ok: false, windows: [], bankedResets: [] };
   }
-  const groups = data.groups?.some((group) => group.buckets?.length)
-    ? data.groups
-    : [{ name: undefined, displayName: undefined, buckets: data.buckets }];
+  const data = command?.data ?? undefined;
+  if (
+    data === undefined ||
+    (data.groups == null &&
+      data.buckets == null &&
+      data.banked_resets == null &&
+      data.bankedResets == null)
+  ) {
+    return { ok: false, windows: [], bankedResets: [] };
+  }
+  const dataGroups = data.groups ?? undefined;
+  const dataBuckets = data.buckets ?? undefined;
+  const hasInformationalGroup =
+    dataGroups?.some(
+      (group) =>
+        !group.buckets?.length &&
+        [group.displayName, group.name, group.description].some(
+          (field) => typeof field === "string" && field.trim().length > 0,
+        ),
+    ) === true;
+  const groups = dataGroups?.some((group) => group.buckets?.length)
+    ? dataGroups
+    : [{ name: undefined, displayName: undefined, buckets: dataBuckets }];
   const windows = new Map<string, QuotaWindow>();
+  let hasUnmeteredBucket = false;
   for (const group of groups ?? []) {
-    const groupDisplayName = group.displayName ?? group.name;
+    const groupDisplayName = group.displayName?.trim() || group.name?.trim() || undefined;
     for (const bucket of group.buckets ?? []) {
       if (bucket.disabled) continue;
-      const bucketId = (bucket.id ?? bucket.bucketId)?.trim();
+      const bucketId = bucket.id?.trim() || bucket.bucketId?.trim() || undefined;
+      const remainingFraction = bucket.remaining_fraction ?? bucket.remainingFraction ?? undefined;
+      const rawBucketLabel = bucket.displayName?.trim() || bucket.name?.trim() || undefined;
+      if (remainingFraction === undefined) {
+        const hasCountOnlyAmount =
+          (bucket.remaining_amount !== undefined && bucket.remaining_amount !== null) ||
+          (bucket.remainingAmount !== undefined && bucket.remainingAmount !== null);
+        if (hasCountOnlyAmount || Boolean(bucketId || rawBucketLabel)) {
+          hasUnmeteredBucket = true;
+        }
+        continue;
+      }
       if (!bucketId) continue;
-      const remainingFraction = bucket.remaining_fraction ?? bucket.remainingFraction;
       const usedPercent = usedPercentOf({ remainingFraction });
       if (usedPercent === undefined) continue;
       const pooled = bucket.window === "5h" || bucket.window === "weekly";
       const period: Period = pooled ? (bucket.window as Period) : "quota";
-      const rawBucketLabel = bucket.displayName ?? bucket.name;
       const bucketDisplayName =
         rawBucketLabel !== undefined && !GENERIC_LIMIT_LABEL.test(rawBucketLabel)
           ? rawBucketLabel
@@ -698,11 +729,11 @@ function parseCliUsageAnswer(
         bucketDisplayName,
       });
       const minutes = PERIOD_MINUTES[period];
-      const rawResetMs = parseTime(bucket.reset_time ?? bucket.resetTime);
+      const rawResetMs = parseTime(bucket.reset_time ?? bucket.resetTime ?? undefined);
       const resetsAtMs = rawResetMs !== undefined && rawResetMs > 0 ? rawResetMs : undefined;
       const untouched =
         remainingFraction === 1 &&
-        bucket.description === undefined &&
+        (bucket.description === undefined || bucket.description === null) &&
         minutes !== undefined &&
         resetsAtMs !== undefined &&
         Math.abs(resetsAtMs - requestedAtMs - minutes * 60_000) <= 60_000;
@@ -714,8 +745,18 @@ function parseCliUsageAnswer(
       });
     }
   }
-  const bankedResets = parseCliBankedResets(data.bankedResets ?? data.banked_resets, host);
-  return { ok: true, windows: [...windows.values()], bankedResets };
+  const bankedResets = parseCliBankedResets(
+    data.bankedResets ?? data.banked_resets ?? undefined,
+    host,
+  );
+  const unmetered = windows.size === 0 && (hasInformationalGroup || hasUnmeteredBucket);
+  const ok = windows.size > 0 || bankedResets.length > 0 || unmetered;
+  return {
+    ok,
+    windows: [...windows.values()],
+    bankedResets,
+    ...(unmetered ? { unmetered: true } : {}),
+  };
 }
 
 /**
@@ -1044,6 +1085,7 @@ interface QuotaRead {
   readonly windows: ReadonlyArray<QuotaWindow>;
   readonly bankedByHost: ReadonlyArray<HostBankedResetsUpdate>;
   readonly complete: boolean;
+  readonly unmetered?: boolean;
 }
 
 /**
@@ -1355,6 +1397,8 @@ export interface AntigravityUsageStatus {
   /** Names the Google account the rest belongs to (`ServerProviderAuth.accountId`). */
   readonly accountId?: string;
   readonly accountUsage?: ServerProviderAccountUsage;
+  /** True when the account's latest healthy read confirmed an unmetered plan with no quota meters. */
+  readonly clearAccountUsage?: boolean;
   readonly email?: string;
   /** Set when there is something to say: an expired token, or a failed read. */
   readonly usage?: ServerProviderAuthCapability;
@@ -1529,7 +1573,9 @@ export const makeAntigravityUsageReader = (
     let reading: Reading | undefined;
     let emails = new Map<string, string>();
     /** The key, access-token hash, time and outcome of the last read started. */
-    let lastAttempt: { key: string; tokenHash: string; atMs: number; failed: boolean } | undefined;
+    let lastAttempt:
+      | { key: string; tokenHash: string; atMs: number; failed: boolean; unmetered?: boolean }
+      | undefined;
     /** Most recent background read landed for the active account, for `reconcile`. */
     let latestLanded:
       | { readonly accountId: string; readonly status: AntigravityUsageStatus }
@@ -1617,6 +1663,11 @@ export const makeAntigravityUsageReader = (
       const email = token.email ?? emails.get(key);
       const expired = isTokenExpired(token, nowMs);
       const failed = lastAttempt?.key === key && lastAttempt.failed;
+      const clearAccountUsage =
+        kept === undefined &&
+        lastAttempt?.key === key &&
+        !lastAttempt.failed &&
+        lastAttempt.unmetered === true;
       const usage: ServerProviderAuthCapability | undefined =
         expired && failed
           ? { status: "unavailable", detail: ANTIGRAVITY_USAGE_EXPIRED_DETAIL }
@@ -1630,6 +1681,7 @@ export const makeAntigravityUsageReader = (
       return {
         accountId: accountIdOf(key),
         ...(kept ? { accountUsage: kept } : {}),
+        ...(clearAccountUsage ? { clearAccountUsage: true } : {}),
         ...(email ? { email } : {}),
         ...(usage ? { usage } : {}),
       };
@@ -1679,7 +1731,18 @@ export const makeAntigravityUsageReader = (
           read.windows.length > 0 ||
           nextBanked.merged.length > 0 ||
           (previousForKey !== undefined && anyAnswered);
-        if (hasReadingData) {
+        if (read.complete && read.unmetered && read.windows.length === 0) {
+          reading =
+            nextBanked.merged.length > 0
+              ? {
+                  key,
+                  windows: [],
+                  bankedByHost: nextBanked.byHost,
+                  bankedResets: nextBanked.merged,
+                  accountUsage: antigravityAccountUsage([], checkedAt, nextBanked.merged, nowMs),
+                }
+              : undefined;
+        } else if (hasReadingData) {
           const windows =
             read.windows.length > 0
               ? mergeRead(previousForKey?.windows, read, checkedAt)
@@ -1708,7 +1771,9 @@ export const makeAntigravityUsageReader = (
             !read.complete ||
             (read.windows.length === 0 &&
               nextBanked.merged.length === 0 &&
+              read.unmetered !== true &&
               !preservedHealthyWindows),
+          ...(read.complete && read.unmetered === true ? { unmetered: true } : {}),
         };
         const nextStatus = statusFor(current, key, nowMs);
         latestLanded = { accountId: accountIdOf(key), status: nextStatus };
@@ -1801,7 +1866,12 @@ export const makeAntigravityUsageReader = (
           activeKey,
           activeToken.tokenHash,
           started,
-          { windows: cliParsed.windows, bankedByHost, complete: cliParsed.ok },
+          {
+            windows: cliParsed.windows,
+            bankedByHost,
+            complete: cliParsed.ok,
+            ...(cliParsed.unmetered ? { unmetered: true } : {}),
+          },
           email,
           hostOrder,
         );
@@ -1840,6 +1910,9 @@ export const makeAntigravityUsageReader = (
           tokenHash: token.tokenHash,
           atMs: nowMs,
           failed: lastAttempt?.key === key && !tokenChanged ? lastAttempt.failed : false,
+          ...(lastAttempt?.key === key && !tokenChanged && lastAttempt.unmetered === true
+            ? { unmetered: true }
+            : {}),
         };
         // A changed account or renewed token replaces any read still running on the old one.
         yield* FiberHandle.run(inFlight, read(token, key, input.method), {
@@ -2233,7 +2306,9 @@ export function withAntigravityUsage<
   const sameAccount = previousAccountId === undefined || previousAccountId === status.accountId;
   const { accountUsage: previousUsage, ...rest } = target;
   const email = status.email ?? (sameAccount ? previousEmail : undefined);
-  const accountUsage = status.accountUsage ?? (sameAccount ? previousUsage : undefined);
+  const accountUsage =
+    status.accountUsage ??
+    (status.clearAccountUsage ? undefined : sameAccount ? previousUsage : undefined);
   return {
     ...rest,
     auth: {

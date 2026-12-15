@@ -26,7 +26,7 @@
  */
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 import { readRegularFile } from "./AntigravityFileReads.ts";
 import { ANTIGRAVITY_APP_DATA_DIR } from "./AntigravityRelease.ts";
@@ -149,10 +149,49 @@ async function resolveMainCheckoutIfWorktree(repoTop: string): Promise<string | 
   return dirname(realCommonGitDir);
 }
 
+async function isValidJjRepoDir(candidate: string): Promise<boolean> {
+  const stat = await fs.stat(candidate).catch(() => null);
+  if (!stat?.isDirectory()) return false;
+  const [storeStat, opHeadsStat] = await Promise.all([
+    fs.stat(join(candidate, "store")).catch(() => null),
+    fs.stat(join(candidate, "op_heads")).catch(() => null),
+  ]);
+  return storeStat?.isDirectory() === true || opHeadsStat?.isDirectory() === true;
+}
+
+/**
+ * Resolves a Jujutsu workspace root (`.jj/repo` directory or secondary workspace
+ * pointer file) back to its main workspace checkout without spawning `jj`,
+ * matching `resolveJjWorkspaceLayoutSync` in `jjLayout.ts`.
+ */
+async function resolveMainCheckoutIfJjWorkspace(repoTop: string): Promise<string | undefined> {
+  const dotJj = join(repoTop, ".jj");
+  const dotJjStat = await fs.stat(dotJj).catch(() => null);
+  if (!dotJjStat?.isDirectory()) return undefined;
+  const jjRepoPath = join(dotJj, "repo");
+  const jjRepoStat = await fs.stat(jjRepoPath).catch(() => null);
+  if (!jjRepoStat) return undefined;
+  if (jjRepoStat.isDirectory()) return repoTop;
+  if (!jjRepoStat.isFile()) return undefined;
+  const raw = await readRegularFile(jjRepoPath, { maxBytes: 16_384, followLink: false });
+  const pointer = raw?.toString("utf8").trim();
+  if (pointer) {
+    const jjRepoDir = isAbsolute(pointer) ? pointer : resolve(dotJj, pointer);
+    if (await isValidJjRepoDir(jjRepoDir)) {
+      const realJjRepoDir = await fs.realpath(jjRepoDir).catch(() => jjRepoDir);
+      if (basename(realJjRepoDir) === "repo" && basename(dirname(realJjRepoDir)) === ".jj") {
+        return dirname(dirname(realJjRepoDir));
+      }
+    }
+  }
+  return repoTop;
+}
+
 /**
  * Canonical project key for `cwd`: resolves through symlinks, walks up to the
- * git repository root, and maps linked git worktrees to their main checkout so
- * every worktree thread shares the project's plugin and skill overrides.
+ * git or Jujutsu repository root, and maps linked git worktrees and secondary
+ * `jj` workspaces to their main checkout so every workspace thread shares the
+ * project's plugin and skill overrides.
  */
 export async function resolveAntigravityProjectKey(cwd: string): Promise<string> {
   const resolved = resolve(cwd);
@@ -169,6 +208,11 @@ export async function resolveAntigravityProjectKey(cwd: string): Promise<string>
       const target = mainCheckout
         ? await fs.realpath(mainCheckout).catch(() => mainCheckout)
         : cursor;
+      return normalizedPathKey(target);
+    }
+    const jjTarget = await resolveMainCheckoutIfJjWorkspace(cursor);
+    if (jjTarget !== undefined) {
+      const target = await fs.realpath(jjTarget).catch(() => jjTarget);
       return normalizedPathKey(target);
     }
     const parent = dirname(cursor);

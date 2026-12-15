@@ -25,6 +25,11 @@ export function isAcpQuotaExceededError(error: unknown): boolean {
   return isAcpRequestError(error) && error.code === -32003;
 }
 
+/** ACP's `overloaded`: the agent rejected a request because its upstream model or service is overloaded. */
+export function isAcpOverloadedError(error: unknown): boolean {
+  return isAcpRequestError(error) && error.code === -32004;
+}
+
 export function mapAcpToAdapterError(
   provider: ProviderDriverKind,
   threadId: ThreadId,

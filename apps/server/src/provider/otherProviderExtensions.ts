@@ -49,6 +49,7 @@ import {
   parseJsoncObject,
 } from "./antigravity/AntigravityExtensions.ts";
 import { antigravityInstancePaths } from "./antigravity/AntigravityProfile.ts";
+import { antigravitySupportsTildeManifestPaths } from "./antigravity/AntigravityRelease.ts";
 import {
   readAntigravityProjectOverrides,
   setAntigravityProjectSkillOverride,
@@ -258,6 +259,17 @@ export const findRepositoryRoot = Effect.fn("otherProviderExtensions.findReposit
         Effect.catch(() => Effect.succeed(false)),
       );
       if (gitExists) return current;
+      const jjDotStat = yield* fileSystem
+        .stat(path.join(current, ".jj"))
+        .pipe(Effect.catch(() => Effect.succeed(null)));
+      if (jjDotStat?.type === "Directory") {
+        const jjRepoStat = yield* fileSystem
+          .stat(path.join(current, ".jj", "repo"))
+          .pipe(Effect.catch(() => Effect.succeed(null)));
+        if (jjRepoStat?.type === "Directory" || jjRepoStat?.type === "File") {
+          return current;
+        }
+      }
       const parent = path.dirname(current);
       if (parent === current) return path.resolve(cwd);
       current = parent;
@@ -1184,6 +1196,7 @@ export const readOtherProviderInventory = Effect.fn(
         : []),
     ];
     const includeHomeAgentsSkills = antigravitySupportsHomeAgentsSkills(input.snapshot?.version);
+    const expandHomeInManifests = antigravitySupportsTildeManifestPaths(input.snapshot?.version);
     const antigravityToggleNotice = projectCwd
       ? "Applies to this project inside Threadlines only. Terminal agy sessions still load ~/.gemini/config/skills."
       : "Applies inside Threadlines only. Terminal agy sessions still load ~/.gemini/config/skills.";
@@ -1263,6 +1276,7 @@ export const readOtherProviderInventory = Effect.fn(
         includeProject: projectCwd !== undefined,
         userHome,
         includeHomeAgentsSkills,
+        expandHomeInManifests,
       });
       skills = yield* Effect.forEach(
         listed,
@@ -1421,6 +1435,8 @@ export const readOtherProviderInventory = Effect.fn(
           const pluginsResult = yield* Effect.promise(() =>
             listAntigravityPlugins({
               profileDir,
+              userHome,
+              expandHomeInManifests,
               ...(projectCwd ? { projectCwd } : {}),
               ...(projectBoundary ? { projectBoundary } : {}),
               includeCatalog: input.includePluginCatalog === true,

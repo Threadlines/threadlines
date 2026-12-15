@@ -728,6 +728,130 @@ describe("Antigravity plan limits", () => {
   );
 
   it.effect(
+    "treats informational groups and count-only or fraction-less buckets as healthy without marking usage unavailable",
+    () =>
+      Effect.gen(function* () {
+        for (const payload of [
+          // Shared-pool Workspace informational group with empty buckets.
+          cliEnvelope({
+            groups: [
+              {
+                name: "Workspace Shared Pool",
+                description: "Managed by your organization",
+                buckets: [],
+              },
+            ],
+          }),
+          // Go nil slice serialized as `null` with an empty name but non-empty description.
+          cliEnvelope({
+            groups: [
+              {
+                name: "",
+                description: "Managed by your organization",
+                buckets: null,
+              },
+            ],
+            banked_resets: null,
+          }),
+          // Count-only bucket using `remaining_amount` without `remaining_fraction`.
+          cliEnvelope({
+            groups: [
+              {
+                name: "Credits",
+                buckets: [
+                  {
+                    id: "ai-credits",
+                    name: "AI Credits",
+                    remaining_amount: 42,
+                    remaining_fraction: null,
+                  },
+                ],
+              },
+            ],
+          }),
+          // Bucket omitting `remaining_fraction` altogether.
+          cliEnvelope({
+            buckets: [{ id: "gemini-5h", window: "5h", name: "Gemini" }],
+          }),
+        ]) {
+          const { readOnce } = yield* setup({ cli: { payload } });
+          const snapshot = yield* readOnce;
+          assert.equal(snapshot.accountUsage, undefined);
+          assert.equal(snapshot.auth.capabilities?.usage, undefined);
+        }
+
+        // Transitioning from metered limits to an unmetered shared pool clears stale windows and reset timers.
+        let transitionPayload: unknown = CLI_USAGE_PAYLOAD;
+        const { readOnce: readTransition, reader: transitionReader } = yield* setup({
+          cli: () => ({ payload: transitionPayload }),
+        });
+        const metered = yield* readTransition;
+        assert.isDefined(metered.accountUsage);
+        assert.isDefined(yield* transitionReader.usageLimitFor("Claude Sonnet 5.5"));
+
+        transitionPayload = cliEnvelope({
+          groups: [{ name: "Workspace Shared Pool", buckets: [] }],
+        });
+        yield* TestClock.adjust("3 minutes");
+        const afterUnmetered = yield* readTransition;
+        assert.equal(afterUnmetered.accountUsage, undefined);
+        assert.equal(afterUnmetered.auth.capabilities?.usage, undefined);
+        assert.equal(yield* transitionReader.usageLimitFor("Claude Sonnet 5.5"), undefined);
+
+        // Mixed payload: an informational group (`buckets: null`) alongside a metered group keeps the meter.
+        const { readOnce: readMixed } = yield* setup({
+          cli: {
+            payload: cliEnvelope({
+              groups: [
+                { name: "Workspace Note", buckets: null },
+                {
+                  name: "Gemini Models",
+                  buckets: [{ id: "gemini-5h", window: "5h", remaining_fraction: 0.7 }],
+                },
+              ],
+            }),
+          },
+        });
+        const mixed = yield* readMixed;
+        assert.equal(mixed.auth.capabilities?.usage, undefined);
+        assert.deepEqual(windowsOf(mixed), [{ label: "Gemini", minutes: 300, used: 30 }]);
+
+        // Truly malformed / empty CLI data still marks usage unavailable, even when banked resets were cached earlier.
+        let emptyAfterBankedPayload: unknown = cliEnvelope({
+          ...CLI_USAGE_PAYLOAD.command.data,
+          banked_resets: [
+            {
+              reset_id: "reset-1",
+              claimable: true,
+              remaining_count: 1,
+              bucket_ids: ["gemini-5h"],
+            },
+          ],
+        });
+        const { readOnce: readEmptyAfterBanked } = yield* setup({
+          cli: () => ({ payload: emptyAfterBankedPayload }),
+        });
+        const initialWithBanked = yield* readEmptyAfterBanked;
+        assert.equal(initialWithBanked.auth.capabilities?.usage, undefined);
+
+        for (const badPayload of [
+          cliEnvelope({}),
+          cliEnvelope({ groups: null, buckets: null }),
+          cliEnvelope({ groups: [], buckets: [] }),
+        ]) {
+          emptyAfterBankedPayload = badPayload;
+          yield* TestClock.adjust("3 minutes");
+          const empty = yield* readEmptyAfterBanked;
+          assert.deepEqual(empty.auth.capabilities?.usage, {
+            status: "unavailable",
+            reason: "unreachable",
+            detail: ANTIGRAVITY_USAGE_FAILED_DETAIL,
+          });
+        }
+      }),
+  );
+
+  it.effect(
     "treats a Cloud Code redirect as a failed banked-reset lookup without breaking CLI quota",
     () =>
       Effect.gen(function* () {

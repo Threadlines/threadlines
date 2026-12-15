@@ -53,7 +53,10 @@ import { isAntigravityLoadedUpFront, isLoadedUpFront } from "../../mcp/toolLoadi
 import type { AntigravityInstalledPluginRecord } from "./AntigravityExtensions.ts";
 import { readRegularFile } from "./AntigravityFileReads.ts";
 import { antigravityAgentDir } from "./AntigravityProfile.ts";
-import { antigravitySupportsNativeLazyMcpVersion } from "./AntigravityRelease.ts";
+import {
+  antigravityExemptsBuiltinSkillsVersion,
+  antigravitySupportsNativeLazyMcpVersion,
+} from "./AntigravityRelease.ts";
 
 /** Hard eager customization token budget enforced by Antigravity CLI (`customization_token_budget`). */
 export const ANTIGRAVITY_EAGER_TOKEN_LIMIT = 20_000;
@@ -599,7 +602,7 @@ async function measureBuiltinAntigravitySkills(profileDir: string): Promise<{
  * optional project scope, breaking down Threadlines MCP tools, enabled
  * plugins, standalone skills, standalone workflows and custom agents,
  * standalone MCP servers (charging full schemas only for eager tools), and
- * built-in skills.
+ * built-in skills (excluded on Antigravity 1.5.30+).
  */
 export async function computeAntigravityCustomizationBudget(input: {
   readonly profileDir: string;
@@ -613,9 +616,12 @@ export async function computeAntigravityCustomizationBudget(input: {
   readonly scope: "machine" | "project";
 }): Promise<ProviderExtensionCustomizationBudget> {
   const nativeLazyMcp = antigravitySupportsNativeLazyMcpVersion(input.antigravityVersion);
+  const exemptBuiltinSkills = antigravityExemptsBuiltinSkillsVersion(input.antigravityVersion);
   const [threadlines, builtin, standaloneCustom] = await Promise.all([
     Promise.resolve(measureThreadlinesEagerMcpTools(input.serverSettings, { nativeLazyMcp })),
-    measureBuiltinAntigravitySkills(input.profileDir),
+    exemptBuiltinSkills
+      ? Promise.resolve({ bytes: 0, count: 0 })
+      : measureBuiltinAntigravitySkills(input.profileDir),
     measureStandaloneWorkflowsAndAgents({
       profileDir: input.profileDir,
       projectCwd: input.projectCwd,

@@ -5,6 +5,7 @@ import { ProviderDriverKind } from "@threadlines/contracts";
 import {
   acpAvailableDecisions,
   acpPermissionOptionId,
+  isAcpOverloadedError,
   isAcpQuotaExceededError,
   mapAcpToAdapterError,
 } from "./AcpAdapterSupport.ts";
@@ -59,5 +60,12 @@ describe("AcpAdapterSupport", () => {
     expect(isAcpQuotaExceededError(EffectAcpErrors.AcpRequestError.quotaExceeded())).toBe(true);
     expect(isAcpQuotaExceededError(EffectAcpErrors.AcpRequestError.authRequired())).toBe(false);
     expect(isAcpQuotaExceededError(new Error("Quota exceeded"))).toBe(false);
+  });
+
+  it("recognizes ACP -32004 overloaded errors", () => {
+    expect(isAcpOverloadedError(EffectAcpErrors.AcpRequestError.overloaded())).toBe(true);
+    expect(isAcpOverloadedError(EffectAcpErrors.AcpRequestError.quotaExceeded())).toBe(false);
+    expect(isAcpOverloadedError(EffectAcpErrors.AcpRequestError.authRequired())).toBe(false);
+    expect(isAcpOverloadedError(new Error("Overloaded"))).toBe(false);
   });
 });

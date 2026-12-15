@@ -456,6 +456,44 @@ nativeControlsAdapterTestLayer("an agent driven through its own controls", (it) 
       }),
   );
 
+  it.effect(
+    "classifies an ACP -32004 overloaded prompt error as overloaded without status-code text",
+    () =>
+      Effect.gen(function* () {
+        const adapter = yield* NativeControlsAdapter;
+        const serverSettings = yield* ServerSettingsService;
+        const threadId = ThreadId.make("native-controls-overloaded");
+        const wrapperPath = yield* Effect.promise(() =>
+          makeMockAgentWrapper({ T3_ACP_FAIL_FIRST_PROMPT: "overloaded" }),
+        );
+        yield* serverSettings.updateSettings({
+          providers: { cursor: { binaryPath: wrapperPath } },
+        });
+        const turnCompletedFiber = yield* Stream.filter(
+          adapter.streamEvents,
+          (event) => String(event.threadId) === String(threadId) && event.type === "turn.completed",
+        ).pipe(Stream.runHead, Effect.forkChild);
+        yield* adapter.startSession({
+          threadId,
+          provider: ProviderDriverKind.make("cursor"),
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+        });
+        yield* adapter.sendTurn({ threadId, input: "do the thing", attachments: [] });
+        const turnCompleted = yield* Fiber.join(turnCompletedFiber);
+        assert.equal(turnCompleted._tag, "Some");
+        if (turnCompleted._tag !== "Some" || turnCompleted.value.type !== "turn.completed") {
+          return;
+        }
+        assert.equal(turnCompleted.value.payload.state, "failed");
+        assert.equal(turnCompleted.value.payload.failureCategory, "overloaded");
+        assert.include(
+          turnCompleted.value.payload.errorMessage ?? "",
+          "Service is temporarily busy.",
+        );
+      }),
+  );
+
   it.effect("tells its driver when a model change is refused until sign-in", () =>
     Effect.gen(function* () {
       const adapter = yield* NativeControlsAdapter;

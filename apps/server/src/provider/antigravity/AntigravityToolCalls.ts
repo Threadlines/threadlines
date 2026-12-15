@@ -923,6 +923,15 @@ function formatSwarmToolPresentation(
           return { kind: "other", title: "List swarm models" };
         case "model": {
           const model = typeof input?.model === "string" ? input.model.trim() : "";
+          if (name.toLowerCase() === "all") {
+            return {
+              kind: "other",
+              title:
+                model.length > 0
+                  ? `Switch all swarm workers to ${model}`
+                  : "Switch swarm model for all workers",
+            };
+          }
           if (name.length > 0 && model.length > 0) {
             return { kind: "other", title: `Switch @${name} model to ${model}` };
           }

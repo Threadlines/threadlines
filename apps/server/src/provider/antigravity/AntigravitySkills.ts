@@ -22,11 +22,12 @@
  * 6. Plugins installed in the profile
  *
  * A root holding a `SKILL.md` is one skill; otherwise each folder directly
- * inside it is. Manifests follow the CLI's rules (changelog 1.4 to 1.5.2):
+ * inside it is. Manifests follow the CLI's rules (changelog 1.4 to 1.5.31):
  * `inherits` reads another manifest, `include_only` and `exclude` match
  * names literally (no patterns), may be null, and apply to a named skill
  * folder or `SKILL.md` alike, a nested item loads only when `include_only`
- * names it (`category/my-skill`), and `~` is not expanded.
+ * names it (`category/my-skill`), and leading `~` / `~/` expands to the user's
+ * home directory on CLI 1.5.30+ (never `~name`).
  *
  * Project files are untrusted, so nothing outside the project or its
  * repository root is listed or even opened for a project: the CLI skips
@@ -52,7 +53,7 @@ import * as Schema from "effect/Schema";
 
 import { openRegularFile, readOpenedRegularFile } from "./AntigravityFileReads.ts";
 import { readAntigravityProjectOverrides } from "./AntigravityProjectOverrides.ts";
-import { antigravityUserGeminiDir } from "./AntigravityUserConfig.ts";
+import { antigravityUserGeminiDir, expandAntigravityHomePath } from "./AntigravityUserConfig.ts";
 
 const MAX_SKILL_BYTES = 1_000_000;
 const MAX_SCAN_BYTES = 8_000_000;
@@ -165,9 +166,19 @@ class SkillScan {
   readonly skills = new Map<string, ServerProviderSkill>();
 
   private readonly deadline: number;
+  private readonly userHome: string | undefined;
+  private readonly expandHomeInManifests: boolean;
 
-  constructor(deadline: number) {
+  constructor(
+    deadline: number,
+    options: {
+      readonly userHome?: string | undefined;
+      readonly expandHomeInManifests?: boolean | undefined;
+    } = {},
+  ) {
     this.deadline = deadline;
+    this.userHome = options.userHome;
+    this.expandHomeInManifests = options.expandHomeInManifests !== false;
   }
 
   /** Charges `count` entries or lookups; false (and the scan over) when they don't fit. */
@@ -388,9 +399,12 @@ class SkillScan {
     const manifest = decodeManifest(raw);
     if (Option.isNone(manifest)) return;
     const baseDir = input.baseDir ?? dirname(path);
-    // The CLI does not expand `~`, so `~/x` is a folder named `~` next to the manifest.
-    const resolveEntry = (entryPath: string) =>
-      isAbsolute(entryPath) ? resolve(entryPath) : resolve(baseDir, entryPath);
+    const resolveEntry = (entryPath: string) => {
+      const expanded = this.expandHomeInManifests
+        ? expandAntigravityHomePath(entryPath, this.userHome)
+        : entryPath;
+      return isAbsolute(expanded) ? resolve(expanded) : resolve(baseDir, expanded);
+    };
     const nextVisited = new Set(visited).add(path);
     for (const inherited of manifest.value.inherits ?? []) {
       await this.scanManifest({
@@ -433,11 +447,21 @@ class SkillScan {
   }
 }
 
-/** The nearest folder at or above `cwd` holding `.git`, or `cwd` when there is none. */
+/** True when `dir` holds a valid `.jj` root (`.jj/repo` directory or secondary workspace pointer file). */
+async function hasJjRoot(dir: string): Promise<boolean> {
+  const dotJj = join(dir, ".jj");
+  const dotJjStat = await fs.stat(dotJj).catch(() => undefined);
+  if (!dotJjStat?.isDirectory()) return false;
+  const jjRepoStat = await fs.stat(join(dotJj, "repo")).catch(() => undefined);
+  return jjRepoStat !== undefined && (jjRepoStat.isDirectory() || jjRepoStat.isFile());
+}
+
+/** The nearest folder at or above `cwd` holding `.git` or a valid `.jj` root, or `cwd` when there is none. */
 async function repositoryRoot(scan: SkillScan, cwd: string): Promise<string> {
   for (let dir = cwd; ; dir = dirname(dir)) {
     if (scan.exhausted) return cwd;
     if (await fs.lstat(join(dir, ".git")).catch(() => undefined)) return dir;
+    if (await hasJjRoot(dir)) return dir;
     if (dirname(dir) === dir) return cwd;
   }
 }
@@ -469,6 +493,8 @@ export interface ListAntigravitySkillsInput {
   readonly userHome?: string;
   /** False for older binaries (< 1.5.16) that do not read `~/.agents/skills`. Defaults to true. */
   readonly includeHomeAgentsSkills?: boolean;
+  /** False for older binaries (< 1.5.30) that do not expand `~` in `skills.json`. Defaults to true. */
+  readonly expandHomeInManifests?: boolean;
 }
 
 export interface AntigravitySkillListing {
@@ -491,6 +517,10 @@ export async function listAntigravitySkillsNow(
       : undefined;
   const scan = new SkillScan(
     Date.now() + (options.timeLimitMs ?? Duration.toMillis(LIST_TIME_LIMIT)),
+    {
+      userHome: input.userHome,
+      expandHomeInManifests: input.expandHomeInManifests,
+    },
   );
 
   // Nothing outside the project or its repository root is opened for it.
@@ -606,6 +636,7 @@ export function makeAntigravitySkillsLister() {
       input.includeProject !== false ? "1" : "0",
       input.userHome ? resolve(input.userHome) : "",
       input.includeHomeAgentsSkills !== false ? "1" : "0",
+      input.expandHomeInManifests !== false ? "1" : "0",
     ].join("\0");
     return Effect.promise(() =>
       listAntigravitySkillsNow(input).catch((): AntigravitySkillListing => ({
