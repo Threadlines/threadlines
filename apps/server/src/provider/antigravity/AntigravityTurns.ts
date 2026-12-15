@@ -209,6 +209,28 @@ function parseApiError(
   return undefined;
 }
 
+const RENDERED_ERROR_BANNER = /^(?:⚠\s+|API error:\s*)/iu;
+
+function isAntigravityStructuredError(text: string): boolean {
+  return (
+    PREPAID_BALANCE_INSUFFICIENT.test(text) ||
+    parseApiError(text) !== undefined ||
+    QUOTA_EXHAUSTED.test(text) ||
+    VALIDATION_REQUIRED.test(text) ||
+    LOST_THINKING_SIGNATURE.test(text)
+  );
+}
+
+/**
+ * Whether `text` matches one of Antigravity's rendered upstream error banners
+ * (for example `⚠ NOT_FOUND (code 404): Requested entity was not found.`,
+ * `Error 429, Message: ..., Status: RESOURCE_EXHAUSTED`, or
+ * `API error: the request failed.`).
+ */
+export function isAntigravityErrorText(text: string): boolean {
+  return isAntigravityStructuredError(text) || RENDERED_ERROR_BANNER.test(text.trim());
+}
+
 /**
  * What an Antigravity failure was, from the error text the agent gave
  * (its JSON-RPC error, or the error step in its log). `refusal` is the stop
@@ -368,13 +390,7 @@ function antigravityPromptOutcome(
             if ("error" in answer) {
               const errorText = acpErrorText(answer.error);
               const overloaded = isAcpOverloaded(answer.error);
-              const recognized =
-                errorText !== undefined &&
-                (PREPAID_BALANCE_INSUFFICIENT.test(errorText) ||
-                  parseApiError(errorText) !== undefined ||
-                  QUOTA_EXHAUSTED.test(errorText) ||
-                  VALIDATION_REQUIRED.test(errorText) ||
-                  LOST_THINKING_SIGNATURE.test(errorText));
+              const recognized = errorText !== undefined && isAntigravityStructuredError(errorText);
               return recognized
                 ? yield* withMeterReset(antigravityFailure({ errorText, overloaded, nowMs }))
                 : undefined;

@@ -3201,6 +3201,113 @@ it.live(
 
       yield* goalAdapter.stopSession(goalThread);
       yield* Fiber.interrupt(goalFiber);
+
+      // Scenario D: Non-empty native prompt_suggestions_update whose candidates are
+      // all locally rejected does NOT suppress the fallback sampler.
+      const unusableNativeBinary = yield* Effect.promise(() =>
+        makeMockAgentWrapper({
+          T3_ACP_PROMPT_RESPONSE_TEXT: "Done checking.",
+          T3_ACP_EMIT_PROMPT_SUGGESTION_DURING: "Thanks!",
+        }),
+      );
+      let unusableFallbackCalls = 0;
+      const unusableAdapter = yield* makeAcpAdapter(
+        CURSOR_ACP_DESCRIPTOR,
+        decodeCursorSettings({ enabled: true, binaryPath: unusableNativeBinary }),
+        {
+          promptSuggestions: {
+            nativeEnabled: Effect.succeed(true),
+            shouldSuggest: () => Effect.succeed(true),
+            sample: () =>
+              Effect.sync(() => {
+                unusableFallbackCalls += 1;
+                return "Commit the fix";
+              }),
+          },
+        },
+      );
+      const unusableEvents = yield* Queue.unbounded<ProviderRuntimeEvent>();
+      const unusableFiber = yield* Stream.runForEach(unusableAdapter.streamEvents, (event) =>
+        Queue.offer(unusableEvents, event).pipe(Effect.asVoid),
+      ).pipe(Effect.forkScoped);
+
+      const unusableThread = ThreadId.make("acp-native-unusable-fallback-thread");
+      yield* unusableAdapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: unusableThread,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+      });
+      const unusableTurn = yield* unusableAdapter.sendTurn({
+        threadId: unusableThread,
+        input: "Check status",
+        suggestNextMessage: true,
+      });
+      const fallbackAfterUnusable = yield* Effect.gen(function* () {
+        while (true) {
+          const next = yield* Queue.take(unusableEvents);
+          if (
+            next.type === "turn.prompt-suggestion.updated" &&
+            next.turnId === unusableTurn.turnId
+          ) {
+            return next;
+          }
+        }
+      }).pipe(Effect.timeout("5 seconds"));
+      assert.equal(unusableFallbackCalls, 1);
+      if (fallbackAfterUnusable.type === "turn.prompt-suggestion.updated") {
+        assert.equal(fallbackAfterUnusable.payload.suggestion, "Commit the fix");
+      }
+      yield* unusableAdapter.stopSession(unusableThread);
+      yield* Fiber.interrupt(unusableFiber);
+
+      // Scenario E: Buffered and async native suggestions respect suggestionReady (e.g. plan mode / queued follow-up).
+      const gatedNativeBinary = yield* Effect.promise(() =>
+        makeMockAgentWrapper({
+          T3_ACP_PROMPT_RESPONSE_TEXT: "Finished.",
+          T3_ACP_EMIT_PROMPT_SUGGESTION_DURING: "Buffered native hint",
+          T3_ACP_EMIT_PROMPT_SUGGESTION_AFTER: "Async native hint",
+          T3_ACP_PROMPT_SUGGESTION_AFTER_DELAY_MS: "20",
+        }),
+      );
+      const gatedAdapter = yield* makeAcpAdapter(
+        CURSOR_ACP_DESCRIPTOR,
+        decodeCursorSettings({ enabled: true, binaryPath: gatedNativeBinary }),
+        {
+          promptSuggestions: {
+            nativeEnabled: Effect.succeed(true),
+            shouldSuggest: () => Effect.succeed(true),
+            sample: () => Effect.succeed("Should not run"),
+          },
+        },
+      );
+      const gatedEvents: Array<ProviderRuntimeEvent> = [];
+      const gatedFiber = yield* Stream.runForEach(gatedAdapter.streamEvents, (event) =>
+        Effect.sync(() => {
+          gatedEvents.push(event);
+        }),
+      ).pipe(Effect.forkScoped);
+
+      const gatedThread = ThreadId.make("acp-native-ready-gated-thread");
+      yield* gatedAdapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: gatedThread,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+      });
+      yield* gatedAdapter.sendTurn({
+        threadId: gatedThread,
+        input: "Work before thread becomes ineligible",
+        suggestNextMessage: true,
+        suggestionReady: Effect.succeed(false),
+      });
+      yield* Effect.sleep(Duration.millis(200));
+      assert.equal(
+        gatedEvents.some((event) => event.type === "turn.prompt-suggestion.updated"),
+        false,
+      );
+      yield* gatedAdapter.stopSession(gatedThread);
+      yield* Fiber.interrupt(gatedFiber);
     }).pipe(
       Effect.scoped,
       Effect.provide(

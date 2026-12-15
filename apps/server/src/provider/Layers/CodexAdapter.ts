@@ -79,7 +79,10 @@ import {
 import { type CodexAdapterShape } from "../Services/CodexAdapter.ts";
 import { addProviderAuthHint, isProviderAuthErrorMessage } from "../providerAuthHints.ts";
 import { isAgentOutputEvent } from "../turnLatency.ts";
-import { CODEX_SUGGESTION_PROMPT, codexSuggestionFromSample } from "./CodexPromptSuggestions.ts";
+import {
+  CODEX_SUGGESTION_PROMPT,
+  inspectCodexSuggestionFromSample,
+} from "./CodexPromptSuggestions.ts";
 import { httpStatusFailureCategory, withFailureCategory } from "../providerFailureCategory.ts";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { buildFileAttachmentNote } from "../fileAttachmentPrompt.ts";
@@ -5039,10 +5042,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         ...(effort !== undefined ? { effort } : {}),
         disableMcp: true,
       });
-      const suggestion = codexSuggestionFromSample(sample.text);
+      const inspected = inspectCodexSuggestionFromSample(sample.text);
+      const suggestion = inspected.accepted ? inspected.suggestion : undefined;
       // Samples write no transcript, so their usage is only here.
       yield* Effect.annotateCurrentSpan({
-        "codex.suggestion.kept": suggestion !== undefined,
+        "codex.suggestion.kept": inspected.accepted,
+        ...(!inspected.accepted ? { "codex.suggestion.filter_reason": inspected.reason } : {}),
         "codex.suggestion.input_tokens": sample.inputTokens ?? -1,
         "codex.suggestion.cached_input_tokens": sample.cachedInputTokens ?? -1,
         "codex.suggestion.output_tokens": sample.outputTokens ?? -1,

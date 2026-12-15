@@ -5800,6 +5800,7 @@ const make = Effect.gen(function* () {
                       (result) =>
                         Option.isSome(result) &&
                         !result.value.archivedAt &&
+                        result.value.interactionMode !== "plan" &&
                         result.value.goal?.status !== "active" &&
                         !result.value.queuedFollowUps?.length,
                     ),
@@ -6085,6 +6086,33 @@ const make = Effect.gen(function* () {
       steer: true,
     });
     const steerClientDevice = providerTurnClientFromSentFrom(event.payload.sentFrom);
+    const followUpMessage = thread.messages.find(
+      (entry) => entry.id === event.payload.messageId,
+    ) ?? {
+      id: event.payload.messageId,
+      fromAgent: undefined,
+      fromThread: undefined,
+      fromOutside: event.payload.fromOutside,
+      composer: event.payload.composer,
+      sentFrom: event.payload.sentFrom,
+      trigger: undefined,
+      requestKind: undefined,
+      agentModels: event.payload.agentModels,
+    };
+    const steerOrigin = turnMessageOrigin({
+      message: followUpMessage,
+      fromOutside: event.payload.fromOutside,
+    });
+    const steerSuggestsNextMessage =
+      thread.interactionMode !== "plan" &&
+      thread.goal?.status !== "active" &&
+      !thread.queuedFollowUps?.some((queued) => queued.messageId !== event.payload.messageId) &&
+      shouldSuggestNextMessage({
+        origin: steerOrigin,
+        message: followUpMessage,
+        participantId: event.payload.participantId,
+        thread,
+      });
     const delivered = yield* providerService
       .steerTurn({
         threadId: steerSessionKey,
@@ -6099,6 +6127,24 @@ const make = Effect.gen(function* () {
           : {}),
         ...(deviceNote !== undefined ? { deviceNote } : {}),
         ...(steerClientDevice !== undefined ? { clientDevice: steerClientDevice } : {}),
+        ...(steerSuggestsNextMessage
+          ? {
+              suggestNextMessage: true,
+              suggestionReady: projectionSnapshotQuery
+                .getThreadShellById(event.payload.threadId)
+                .pipe(
+                  Effect.map(
+                    (result) =>
+                      Option.isSome(result) &&
+                      !result.value.archivedAt &&
+                      result.value.interactionMode !== "plan" &&
+                      result.value.goal?.status !== "active" &&
+                      !result.value.queuedFollowUps?.length,
+                  ),
+                  Effect.orElseSucceed(() => false),
+                ),
+            }
+          : {}),
       })
       .pipe(
         Effect.as(true),

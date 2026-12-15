@@ -38,6 +38,7 @@ import {
   antigravityTurnBehavior,
   antigravityTurnUsageTotals,
   antigravityWorkAfterPrompt,
+  isAntigravityErrorText,
 } from "./AntigravityTurns.ts";
 import { normalizeAntigravityToolCall } from "./AntigravityToolCalls.ts";
 
@@ -97,6 +98,11 @@ const startAgy = (
     /** The thread's workspace, in place of the server's folder: `"mock"` is the mock's own folder, which holds the profile. */
     readonly cwd?: "mock";
     readonly agentVersion?: string;
+    readonly promptSuggestions?: Parameters<typeof makeAcpAdapter>[2] extends infer O
+      ? O extends { readonly promptSuggestions?: infer P }
+        ? P
+        : never
+      : never;
   },
 ) =>
   Effect.gen(function* () {
@@ -154,6 +160,9 @@ const startAgy = (
             Effect.sync(() => void commandReports.push(commands?.map((command) => command.name))),
           // The status lists one skill.
           skillNames: Effect.succeed(new Set(["review"])),
+          ...(startOverrides?.promptSuggestions !== undefined
+            ? { promptSuggestions: startOverrides.promptSuggestions }
+            : {}),
           ...(turnMachineSeams !== undefined ? { turnMachineSeams } : {}),
         },
       );
@@ -3151,5 +3160,180 @@ describe("Antigravity tool rows and attachments", () => {
           yield* Effect.promise(() => rm(dir, { recursive: true, force: true }));
         }
       }),
+  );
+
+  it.live("recognizes rendered Antigravity error banners via isAntigravityErrorText", () =>
+    Effect.sync(() => {
+      expect(
+        isAntigravityErrorText("⚠ NOT_FOUND (code 404): Requested entity was not found."),
+      ).toBe(true);
+      expect(
+        isAntigravityErrorText("Error 429, Message: Quota exceeded, Status: RESOURCE_EXHAUSTED"),
+      ).toBe(true);
+      expect(isAntigravityErrorText("Your organization's prepaid balance is insufficient.")).toBe(
+        true,
+      );
+      expect(isAntigravityErrorText("API error: the request failed.")).toBe(true);
+      expect(isAntigravityErrorText("⚠ Backend temporarily unavailable")).toBe(true);
+      expect(isAntigravityErrorText("Commit and open a PR")).toBe(false);
+    }),
+  );
+
+  it.live(
+    "suggests next message when an agent-started wake-up turn completes after a failed user turn",
+    () =>
+      Effect.gen(function* () {
+        let sampledMessages: ReadonlyArray<{ readonly role: string; readonly text: string }> = [];
+        const agy = yield* startAgy(
+          "wake-after-error",
+          undefined,
+          "full-access",
+          undefined,
+          undefined,
+          {
+            promptSuggestions: {
+              shouldSuggest: () => Effect.succeed(true),
+              sample: ({ messages }) =>
+                Effect.sync(() => {
+                  sampledMessages = messages;
+                  return "Commit and open a PR";
+                }),
+            },
+          },
+        );
+        const { turnId: firstTurnId } = yield* agy.adapter.sendTurn({
+          threadId: agy.threadId,
+          input: "implement the five fixes",
+          attachments: [],
+          suggestNextMessage: true,
+        });
+        yield* agy.waitFor((events) => completedTurns(events).length === 2);
+        const [firstCompleted, wakeCompleted] = completedTurns(agy.events);
+        expect(firstCompleted?.turnId).toBe(firstTurnId);
+        expect(firstCompleted?.payload.state).toBe("failed");
+        expect(wakeCompleted?.turnId).not.toBe(firstTurnId);
+        expect(wakeCompleted?.payload).toMatchObject({ state: "completed", stopReason: null });
+
+        yield* agy.waitFor((events) =>
+          events.some(
+            (event) =>
+              event.type === "turn.prompt-suggestion.updated" &&
+              event.turnId === wakeCompleted?.turnId,
+          ),
+        );
+        const suggestionEvent = agy.events.find(
+          (event) =>
+            event.type === "turn.prompt-suggestion.updated" &&
+            event.turnId === wakeCompleted?.turnId,
+        );
+        expect(suggestionEvent).toMatchObject({
+          type: "turn.prompt-suggestion.updated",
+          turnId: wakeCompleted?.turnId,
+          payload: { suggestion: "Commit and open a PR" },
+        });
+        expect(sampledMessages.at(-1)?.text).toContain("All steps are complete");
+      }).pipe(Effect.scoped, Effect.provide(testServices)),
+  );
+
+  it.live(
+    "does not suggest on an agent-started wake-up turn after a plan turn, unless steered by a person",
+    () =>
+      Effect.gen(function* () {
+        let sampleCount = 0;
+        const agy = yield* startAgy(
+          "wake-steerable",
+          undefined,
+          "full-access",
+          undefined,
+          undefined,
+          {
+            promptSuggestions: {
+              shouldSuggest: () => Effect.succeed(true),
+              sample: () =>
+                Effect.sync(() => {
+                  sampleCount += 1;
+                  return "Run the full test suite";
+                }),
+            },
+          },
+        );
+        // First turn is ineligible (suggestNextMessage: false).
+        const { turnId: firstTurnId } = yield* agy.adapter.sendTurn({
+          threadId: agy.threadId,
+          input: "automated step",
+          attachments: [],
+          suggestNextMessage: false,
+        });
+        yield* agy.waitFor((events) => completedTurns(events).length === 1);
+        expect(completedTurns(agy.events)[0]?.turnId).toBe(firstTurnId);
+
+        // Wait for the agent-started wake-up turn to open.
+        yield* agy.waitFor(
+          (events) => events.filter((event) => event.type === "turn.started").length === 2,
+        );
+        const wakeTurnId = agy.events.filter((event) => event.type === "turn.started")[1]?.turnId;
+        expect(wakeTurnId).toBeDefined();
+
+        // A human steer restores suggestion eligibility for the running wake-up turn.
+        yield* agy.adapter.steerTurn!({
+          threadId: agy.threadId,
+          expectedTurnId: wakeTurnId!,
+          input: "also run lint",
+          suggestNextMessage: true,
+          suggestionReady: Effect.succeed(true),
+        });
+        yield* agy.waitFor((events) => completedTurns(events).length === 2);
+        yield* agy.waitFor((events) =>
+          events.some(
+            (event) =>
+              event.type === "turn.prompt-suggestion.updated" && event.turnId === wakeTurnId,
+          ),
+        );
+        expect(sampleCount).toBe(1);
+        expect(
+          agy.events.find(
+            (event) =>
+              event.type === "turn.prompt-suggestion.updated" && event.turnId === wakeTurnId,
+          ),
+        ).toMatchObject({
+          payload: { suggestion: "Run the full test suite" },
+        });
+      }).pipe(Effect.scoped, Effect.provide(testServices)),
+  );
+
+  it.live("does not suggest on an agent-started wake-up turn after a plan-mode turn", () =>
+    Effect.gen(function* () {
+      let sampleCount = 0;
+      const agy = yield* startAgy(
+        "wake-after-error",
+        undefined,
+        "full-access",
+        undefined,
+        undefined,
+        {
+          promptSuggestions: {
+            shouldSuggest: () => Effect.succeed(true),
+            sample: () =>
+              Effect.sync(() => {
+                sampleCount += 1;
+                return "Should not run";
+              }),
+          },
+        },
+      );
+      yield* agy.adapter.sendTurn({
+        threadId: agy.threadId,
+        input: "draft a plan",
+        attachments: [],
+        interactionMode: "plan",
+        suggestNextMessage: true,
+      });
+      yield* agy.waitFor((events) => completedTurns(events).length === 2);
+      yield* Effect.sleep("250 millis");
+      expect(sampleCount).toBe(0);
+      expect(agy.events.some((event) => event.type === "turn.prompt-suggestion.updated")).toBe(
+        false,
+      );
+    }).pipe(Effect.scoped, Effect.provide(testServices)),
   );
 });

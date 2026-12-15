@@ -1424,6 +1424,116 @@ describe("ProviderCommandReactor", () => {
     expect(steered.input).not.toContain(role);
   });
 
+  it("passes suggestNextMessage on human follow-up steers, not on automated or plan-mode steers", async () => {
+    const harness = await createHarness();
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-steer-sugg-start"),
+        threadId: ThreadId.make("thread-1"),
+        message: {
+          messageId: asMessageId("msg-steer-sugg-start"),
+          role: "user",
+          text: "start work",
+          attachments: [],
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      }),
+    );
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    const activeTurnId = asTurnId("turn-1");
+
+    // 1. Human typed steer -> eligible for prompt suggestion.
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.follow-up.submit",
+        commandId: CommandId.make("cmd-steer-human"),
+        threadId: ThreadId.make("thread-1"),
+        turnId: activeTurnId,
+        message: {
+          messageId: asMessageId("msg-steer-human"),
+          role: "user",
+          text: "also run lint",
+          attachments: [],
+        },
+        delivery: "steer",
+        composer: "typed",
+        createdAt: "2026-01-01T00:00:01.000Z",
+      }),
+    );
+    await waitFor(() => harness.steerTurn.mock.calls.length === 1);
+    const humanSteer = harness.steerTurn.mock.calls[0]?.[0] as {
+      readonly suggestNextMessage?: boolean;
+      readonly suggestionReady?: Effect.Effect<boolean>;
+    };
+    expect(humanSteer.suggestNextMessage).toBe(true);
+    expect(humanSteer.suggestionReady).toBeDefined();
+    expect(await Effect.runPromise(humanSteer.suggestionReady!)).toBe(true);
+
+    // 2. Unmarked automated steer -> not eligible for prompt suggestion.
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.follow-up.submit",
+        commandId: CommandId.make("cmd-steer-auto"),
+        threadId: ThreadId.make("thread-1"),
+        turnId: activeTurnId,
+        message: {
+          messageId: asMessageId("msg-steer-auto"),
+          role: "user",
+          text: "automated follow-up",
+          attachments: [],
+        },
+        delivery: "steer",
+        createdAt: "2026-01-01T00:00:02.000Z",
+      }),
+    );
+    await waitFor(() => harness.steerTurn.mock.calls.length === 2);
+    const autoSteer = harness.steerTurn.mock.calls[1]?.[0] as {
+      readonly suggestNextMessage?: boolean;
+      readonly suggestionReady?: Effect.Effect<boolean>;
+    };
+    expect(autoSteer.suggestNextMessage).toBeUndefined();
+    expect(autoSteer.suggestionReady).toBeUndefined();
+
+    // 3. Switching thread to plan mode disables suggestionReady and subsequent human steers.
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.interaction-mode.set",
+        commandId: CommandId.make("cmd-steer-plan-mode"),
+        threadId: ThreadId.make("thread-1"),
+        interactionMode: "plan",
+        createdAt: "2026-01-01T00:00:03.000Z",
+      }),
+    );
+    expect(await Effect.runPromise(humanSteer.suggestionReady!)).toBe(false);
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.follow-up.submit",
+        commandId: CommandId.make("cmd-steer-human-plan"),
+        threadId: ThreadId.make("thread-1"),
+        turnId: activeTurnId,
+        message: {
+          messageId: asMessageId("msg-steer-human-plan"),
+          role: "user",
+          text: "plan steer",
+          attachments: [],
+        },
+        delivery: "steer",
+        composer: "typed",
+        createdAt: "2026-01-01T00:00:04.000Z",
+      }),
+    );
+    await waitFor(() => harness.steerTurn.mock.calls.length === 3);
+    const planSteer = harness.steerTurn.mock.calls[2]?.[0] as {
+      readonly suggestNextMessage?: boolean;
+      readonly suggestionReady?: Effect.Effect<boolean>;
+    };
+    expect(planSteer.suggestNextMessage).toBeUndefined();
+    expect(planSteer.suggestionReady).toBeUndefined();
+  });
+
   async function createPeerMessagingHarness(failRoomToolsAttach = false, crossProject = false) {
     const harness = await createHarness({ failRoomToolsAttach });
     const createdAt = "2026-01-01T00:00:01.000Z";

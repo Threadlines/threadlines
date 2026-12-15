@@ -1895,6 +1895,33 @@ const program = Effect.gen(function* () {
         }).pipe(Effect.forkDetach);
         return { stopReason: "end_turn" as const };
       }
+      if (scenario === "wake-after-error") {
+        appendLogSteps(sessionId, [
+          [14, textOf(request.prompt)],
+          [17, GATEWAY_ERROR],
+        ]);
+        yield* say(sessionId, "API error: the request failed.");
+        yield* Effect.gen(function* () {
+          yield* Effect.sleep("200 millis");
+          yield* say(sessionId, "All steps are complete and ready to commit.");
+          yield* modelCallEnds(sessionId);
+        }).pipe(Effect.forkDetach);
+        return { stopReason: "end_turn" as const };
+      }
+      if (scenario === "wake-steerable") {
+        if (promptsSeen === 1) {
+          yield* say(sessionId, "Waiting.");
+          yield* modelCallEnds(sessionId);
+          yield* Effect.gen(function* () {
+            yield* Effect.sleep("200 millis");
+            yield* say(sessionId, "Working on background result.");
+          }).pipe(Effect.forkDetach);
+          return { stopReason: "end_turn" as const };
+        }
+        yield* say(sessionId, `Steered: ${textOf(request.prompt)}`);
+        yield* modelCallEnds(sessionId);
+        return { stopReason: "end_turn" as const };
+      }
       if (scenario === "wake-permission-reask") {
         yield* update(sessionId, { sessionUpdate: "tool_call", ...command, status: "in_progress" });
         yield* say(sessionId, "I'll report once the build finishes.");

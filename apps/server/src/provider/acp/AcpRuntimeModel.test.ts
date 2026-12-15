@@ -527,11 +527,38 @@ describe("AcpRuntimeModel", () => {
       }),
     ]);
 
-    // Empty suggestions list withdraws any active suggestion.
+    // Empty suggestions list is an explicit withdrawal.
     expect(parseSuggestions([])).toEqual([
       expect.objectContaining({
         _tag: "PromptSuggestionsUpdated",
         suggestion: null,
+        explicitWithdrawal: true,
+      }),
+    ]);
+
+    // Non-empty list whose candidates are all unusable is NOT an explicit withdrawal
+    // and preserves the first filter reason for tracing.
+    expect(
+      parseSuggestions([
+        { prompt: [{ type: "text", text: "Thanks!" }] },
+        { prompt: [{ type: "image", mimeType: "image/png", data: "AAAA" }] },
+      ]),
+    ).toEqual([
+      expect.objectContaining({
+        _tag: "PromptSuggestionsUpdated",
+        suggestion: null,
+        explicitWithdrawal: false,
+        filterReason: "evaluative-filler",
+      }),
+    ]);
+    expect(
+      parseSuggestions([{ prompt: [{ type: "image", mimeType: "image/png", data: "AAAA" }] }]),
+    ).toEqual([
+      expect.objectContaining({
+        _tag: "PromptSuggestionsUpdated",
+        suggestion: null,
+        explicitWithdrawal: false,
+        filterReason: "unsupported-block",
       }),
     ]);
   });

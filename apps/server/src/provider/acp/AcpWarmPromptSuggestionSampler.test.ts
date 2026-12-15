@@ -7,6 +7,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
 import { CursorSettings } from "@threadlines/contracts";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -215,6 +216,39 @@ rl.on("line", (line) => {
     }
     if (mode === "hang-prompt") {
       // Never replies; waits for close or cancel/kill.
+      return;
+    }
+    if (mode === "refusal") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Quota reached" },
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id, result: { stopReason: "refusal" } });
+      return;
+    }
+    if (mode === "api-error-banner") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: "\\n⚠ NOT_FOUND (code 404): Requested entity was not found.\\n",
+            },
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
       return;
     }
     send({
@@ -878,5 +912,91 @@ it.layer(NodeServices.layer)("AcpWarmPromptSuggestionSampler", (it) => {
         // Only the 1 allowed normal call + 2 no-close calls should have prompted.
         expect(frames.filter((frame) => frame.method === "session/prompt")).toHaveLength(3);
       }).pipe(Effect.scoped),
+  );
+
+  it.effect("rejects refusal stop reasons, hidden outcome errors, and provider error banners", () =>
+    Effect.gen(function* () {
+      const fixture = makeTempFixture("threadlines-warm-suggestion-errors-");
+      yield* Effect.addFinalizer(() => Effect.sync(fixture.cleanup));
+      const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const fileSystem = yield* FileSystem.FileSystem;
+
+      let agentMode = "refusal";
+      let reportHiddenOutcomeFailure = false;
+      const descriptor: AcpProviderDescriptor<CursorSettings> = {
+        ...makeWarmDescriptor({
+          scriptPath: fixture.scriptPath,
+          logPath: fixture.logPath,
+          getMode: () => agentMode,
+        }),
+        turnMachine: {
+          workAfterPrompt: () => undefined,
+          steer: false,
+          silentLimit: Duration.minutes(5),
+          outcome: {
+            watch: () =>
+              Effect.succeed({
+                check: () =>
+                  Effect.succeed(
+                    reportHiddenOutcomeFailure
+                      ? { errorMessage: "Antigravity: Requested entity was not found." }
+                      : undefined,
+                  ),
+              }),
+          },
+        },
+      };
+
+      const sampler = yield* makeWarmAcpPromptSuggestionSampler({
+        descriptor,
+        settings: decodeCursorSettings({ enabled: true, binaryPath: fixture.scriptPath }),
+        environment: process.env,
+        commandSpawner,
+        fileSystem,
+        isFailureText: (text) => /\bNOT_FOUND \(code 404\):/u.test(text),
+      });
+
+      // 1. stopReason === "refusal" is skipped even if text chunks arrived.
+      expect(
+        yield* sampler.sample({
+          cwd: process.cwd(),
+          prompt: "Refusal turn",
+          model: "gemini-4-hydrogen",
+        }),
+      ).toBeUndefined();
+
+      // 2. Rendered error banner on a normal end_turn is rejected by isFailureText.
+      yield* sampler.close;
+      agentMode = "api-error-banner";
+      expect(
+        yield* sampler.sample({
+          cwd: process.cwd(),
+          prompt: "Error banner turn",
+          model: "gemini-4-hydrogen",
+        }),
+      ).toBeUndefined();
+
+      // 3. Hidden failure reported by descriptor.turnMachine.outcome is rejected.
+      yield* sampler.close;
+      agentMode = "normal";
+      reportHiddenOutcomeFailure = true;
+      expect(
+        yield* sampler.sample({
+          cwd: process.cwd(),
+          prompt: "Hidden log error turn",
+          model: "gemini-4-hydrogen",
+        }),
+      ).toBeUndefined();
+
+      // 4. Normal reply succeeds once no failure is reported.
+      reportHiddenOutcomeFailure = false;
+      expect(
+        yield* sampler.sample({
+          cwd: process.cwd(),
+          prompt: "Healthy turn",
+          model: "gemini-4-hydrogen",
+        }),
+      ).toBe("Run tests #2 (gemini-4-hydrogen:low)");
+    }).pipe(Effect.scoped),
   );
 });

@@ -109,6 +109,8 @@ export interface MakeWarmAcpPromptSuggestionSamplerInput<Settings extends AcpPro
   readonly maxSessions?: number;
   /** Each attempt gets its own timeout, excluding time waiting for the sampler. */
   readonly timeoutMs?: number;
+  /** Optional provider-specific check rejecting rendered error banners emitted as text. */
+  readonly isFailureText?: (text: string) => boolean;
 }
 
 interface SampleResult {
@@ -868,6 +870,12 @@ export function makeWarmAcpPromptSuggestionSampler<Settings extends AcpProviderS
             completedNormally = true;
             return skip("retry-ineligible");
           }
+          const outcomeWatch =
+            descriptor.turnMachine?.outcome !== undefined
+              ? yield* descriptor.turnMachine.outcome
+                  .watch(openedSessionId, resolvedLiveModel?.slug)
+                  .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+              : undefined;
           promptSent = true;
           attempt.sent = run;
           const promptResult = yield* proc.acp.agent.prompt({
@@ -879,8 +887,23 @@ export function makeWarmAcpPromptSuggestionSampler<Settings extends AcpProviderS
           if (run.sawToolCall || promptResult.stopReason === "cancelled") {
             return skip(run.sawToolCall ? "tool-call" : "cancelled");
           }
+          if (promptResult.stopReason === "refusal") {
+            return skip("refusal");
+          }
+          if (outcomeWatch !== undefined) {
+            const hiddenFailure = yield* outcomeWatch
+              .check({ response: promptResult })
+              .pipe(Effect.catchCause(() => Effect.succeed(undefined)));
+            if (hiddenFailure !== undefined) {
+              return skip("provider-error");
+            }
+          }
           const raw = run.output.trim();
-          return raw.length > 0 ? { text: raw } : skip("empty");
+          if (raw.length === 0) return skip("empty");
+          if (input.isFailureText?.(raw) === true) {
+            return skip("provider-error");
+          }
+          return { text: raw };
         });
 
         return yield* body.pipe(

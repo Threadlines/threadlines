@@ -44,6 +44,7 @@ import {
   isAntigravitySuggestionUsageNearLimit,
   selectAntigravitySuggestionTarget,
 } from "../antigravity/AntigravityPromptSuggestions.ts";
+import { isAntigravityErrorText } from "../antigravity/AntigravityTurns.ts";
 import { buildTranscriptPromptSuggestionPrompt } from "../promptSuggestions.ts";
 import { antigravityReleaseFor } from "../antigravity/AntigravityRelease.ts";
 import {
@@ -285,6 +286,7 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
               commandSpawner,
               fileSystem,
               getVersionKey,
+              isFailureText: isAntigravityErrorText,
             });
             yield* Stream.runForEach(serverSettings.streamChanges, (next) =>
               next.antigravitySuggestions ? Effect.void : warmSampler.close,

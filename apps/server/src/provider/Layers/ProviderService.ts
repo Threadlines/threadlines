@@ -2946,9 +2946,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           );
         }
 
-        const turn = yield* routed.adapter.steerTurn(
-          routed.adapter.sendsDeviceNote === true ? input : withDeviceNoteInFront(input),
-        );
+        const turn = yield* routed.adapter.steerTurn({
+          ...(routed.adapter.sendsDeviceNote === true ? input : withDeviceNoteInFront(input)),
+          ...(rawInput.suggestionReady ? { suggestionReady: rawInput.suggestionReady } : {}),
+        });
         yield* directory.upsert({
           threadId: input.threadId,
           provider: routed.adapter.provider,
