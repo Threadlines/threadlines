@@ -1243,6 +1243,74 @@ describe("ChatView (full app): composer", () => {
     }
   });
 
+  it("accepts the prompt suggestion and prefix completion with Right Arrow without interfering with caret movement or modifiers", async () => {
+    const suggestion = "Commit this and open the PR";
+    const { mounted, composerEditor } = await mountPromptSuggestion(suggestion);
+    try {
+      // Modifier chords on Right Arrow do not accept.
+      composerEditor.focus();
+      composerEditor.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "ArrowRight",
+          metaKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await waitForLayout();
+      expect(composerEditor.textContent?.trim()).toBe("");
+
+      // Plain Right Arrow in an empty box accepts the full suggestion.
+      composerEditor.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }),
+      );
+      await waitForElement(
+        () => (composerEditor.textContent?.trim() === suggestion ? composerEditor : null),
+        () =>
+          `Right Arrow never moved the suggestion into the composer; it holds "${
+            composerEditor.textContent ?? ""
+          }".`,
+      );
+      await waitForSuggestionGone(
+        "The suggestion stayed drawn over the text Right Arrow filled in.",
+      );
+
+      // With typed text matching the start of the suggestion, moving the caret
+      // left hides completion so Right Arrow moves the caret instead of accepting.
+      await page.getByTestId("composer-editor").fill("commit this");
+      await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-prompt-suggestion-remainder="true"]'),
+        "Typing the suggestion's first words dropped the rest of it.",
+      );
+      await userEvent.keyboard("{ArrowLeft}");
+      await waitForSuggestionGone("Moving the caret back left the completion visible.");
+      await userEvent.keyboard("{ArrowRight}");
+      await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-prompt-suggestion-remainder="true"]'),
+        "Moving the caret back to the end did not restore the completion.",
+      );
+      expect(composerEditor.textContent?.trim()).toBe("commit this");
+
+      // Once at the end with completion visible, plain Right Arrow finishes it.
+      composerEditor.focus();
+      composerEditor.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }),
+      );
+      await waitForElement(
+        () =>
+          composerEditor.textContent?.trim() === "commit this and open the PR"
+            ? composerEditor
+            : null,
+        () =>
+          `Right Arrow never finished the suggestion; the composer holds "${
+            composerEditor.textContent ?? ""
+          }".`,
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("keeps the rest of the suggestion after the cursor while typing its first words", async () => {
     const suggestion = "Commit this and open the PR";
     const { mounted, composerEditor } = await mountPromptSuggestion(suggestion);

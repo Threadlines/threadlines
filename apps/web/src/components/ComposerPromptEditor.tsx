@@ -1252,7 +1252,13 @@ export interface ComposerPromptEditorHandle {
 }
 
 /** Keys the composer may claim before the editor acts on them. */
-export type ComposerCommandKey = "ArrowDown" | "ArrowUp" | "Enter" | "Tab" | "Escape";
+export type ComposerCommandKey =
+  | "ArrowDown"
+  | "ArrowUp"
+  | "ArrowRight"
+  | "Enter"
+  | "Tab"
+  | "Escape";
 
 interface ComposerPromptEditorProps {
   value: string;
@@ -1319,6 +1325,11 @@ function ComposerCommandKeyPlugin(props: {
       (event) => handleCommand("ArrowUp", event),
       COMMAND_PRIORITY_HIGH,
     );
+    const unregisterArrowRight = editor.registerCommand(
+      KEY_ARROW_RIGHT_COMMAND,
+      (event) => handleCommand("ArrowRight", event),
+      COMMAND_PRIORITY_HIGH,
+    );
     const unregisterEnter = editor.registerCommand(
       KEY_ENTER_COMMAND,
       (event) => handleCommand("Enter", event),
@@ -1338,6 +1349,7 @@ function ComposerCommandKeyPlugin(props: {
     return () => {
       unregisterArrowDown();
       unregisterArrowUp();
+      unregisterArrowRight();
       unregisterEnter();
       unregisterTab();
       unregisterEscape();

@@ -2865,10 +2865,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     };
   }, [composerCursor, composerTerminalContexts, promptRef]);
 
-  // Tab, or a click on its key, takes the suggestion: all of it into an empty
-  // box, or the rest of it after the words typed so far.
+  // Tab, Right Arrow, or a click on its key takes the suggestion: all of it
+  // into an empty box, or the rest of it after the words typed so far.
   const acceptPromptSuggestion = useCallback((): boolean => {
-    if (!promptSuggestion || promptSuggestionView === null) {
+    if (
+      !promptSuggestion ||
+      promptSuggestionView === null ||
+      isConnecting ||
+      isComposerApprovalState ||
+      hasBlockingQuestion ||
+      composerUnavailable
+    ) {
       return false;
     }
     const snapshot = readComposerSnapshot();
@@ -2894,7 +2901,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     focusAfterWrite(nextPrompt, nextCursor);
     return true;
   }, [
+    composerUnavailable,
     focusAfterWrite,
+    hasBlockingQuestion,
+    isComposerApprovalState,
+    isConnecting,
     promptRef,
     promptSuggestion,
     promptSuggestionView,
@@ -3264,11 +3275,23 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     ) {
       return true;
     }
-    // Tab takes the agent's suggestion in the box: all of it when the box is
-    // empty, or the rest when the typed words start it, so it never clobbers
-    // other text. The menu branch above already claimed Tab when a slash or
-    // mention menu is open.
-    if (key === "Tab" && acceptPromptSuggestion()) {
+    // Tab or Right Arrow takes the agent's suggestion in the box: all of it
+    // when the box is empty, or the rest when the typed words start it, so it
+    // never clobbers other text. The menu branch above already claimed Tab
+    // when a slash or mention menu is open; Right Arrow also stays out of open
+    // menus, modifier chords, and IME composition.
+    if (
+      (key === "Tab" ||
+        (key === "ArrowRight" &&
+          !menuIsActive &&
+          !event.shiftKey &&
+          !event.altKey &&
+          !event.metaKey &&
+          !event.ctrlKey &&
+          !event.isComposing &&
+          event.keyCode !== 229)) &&
+      acceptPromptSuggestion()
+    ) {
       return true;
     }
     // Escape puts the usual hint back until a newer turn leaves a suggestion.

@@ -35,6 +35,7 @@ import {
   ThreadParticipantId,
   TurnId,
 } from "@threadlines/contracts";
+import { ATTACHMENT_ONLY_PROVIDER_PROMPT } from "@threadlines/shared/fileAttachments";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -9699,5 +9700,224 @@ describe("ProviderRuntimeIngestion", () => {
       (suggestionActivities[1]?.payload as Record<string, unknown> | undefined)
         ?.sourceAgentThreadId,
     ).toBeUndefined();
+  });
+
+  it("drops attachment-echo prompt suggestions while keeping real follow-ups", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-attachment-echo-suggestion");
+    const attachmentTurnId = asTurnId("turn-attachment-1");
+    const textTurnId = asTurnId("turn-text-2");
+    const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+      Effect.runPromise(harness.engine.dispatch(command));
+
+    await dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("cmd-attach-sug-create"),
+      threadId,
+      projectId: asProjectId("project-1"),
+      title: "Attachment Suggestion Echo Test",
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-sonnet-4-6",
+      },
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "full-access",
+      branch: null,
+      worktreePath: null,
+      createdAt: now,
+    });
+    await dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make("cmd-attach-sug-slot"),
+      threadId,
+      session: {
+        threadId,
+        participantId: null,
+        status: "running",
+        providerName: "claudeAgent",
+        providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+        providerThreadId: "claude-provider-thread",
+        runtimeMode: "full-access",
+        activeTurnId: null,
+        updatedAt: now,
+        lastError: null,
+      },
+      createdAt: now,
+    });
+    await dispatch({
+      type: "thread.turn.start",
+      commandId: CommandId.make("cmd-attach-sug-turn-1"),
+      threadId,
+      message: {
+        messageId: asMessageId("msg-attach-1"),
+        role: "user",
+        text: "Fix the spacing in this screenshot",
+        attachments: [
+          {
+            type: "image",
+            id: "att-shot-1",
+            name: "shot.png",
+            mimeType: "image/png",
+            sizeBytes: 256,
+          },
+        ],
+      },
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "full-access",
+      createdAt: "2026-01-01T00:00:01.000Z",
+    });
+    await dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make("cmd-attach-sug-bind-1"),
+      threadId,
+      turnStartedBy: { messageId: asMessageId("msg-attach-1"), turnId: attachmentTurnId },
+      session: {
+        threadId,
+        participantId: null,
+        status: "running",
+        providerName: "claudeAgent",
+        providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+        providerThreadId: "claude-provider-thread",
+        runtimeMode: "full-access",
+        activeTurnId: attachmentTurnId,
+        updatedAt: "2026-01-01T00:00:01.200Z",
+        lastError: null,
+      },
+      createdAt: "2026-01-01T00:00:01.200Z",
+    });
+    await harness.drain();
+
+    harness.emit({
+      type: "turn.started",
+      eventId: asEventId("evt-attach-turn-1-start"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerThreadId: "claude-provider-thread",
+      threadId,
+      turnId: attachmentTurnId,
+      createdAt: "2026-01-01T00:00:01.500Z",
+    });
+    harness.emit({
+      type: "turn.completed",
+      eventId: asEventId("evt-attach-turn-1-end"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerThreadId: "claude-provider-thread",
+      threadId,
+      turnId: attachmentTurnId,
+      createdAt: "2026-01-01T00:00:02.000Z",
+      payload: { state: "completed" },
+    });
+    await harness.drain();
+
+    // Echoing the attachment turn's own text or the attachment bootstrap placeholder must be dropped.
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-attach-sug-echo-user"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerThreadId: "claude-provider-thread",
+      threadId,
+      turnId: attachmentTurnId,
+      createdAt: "2026-01-01T00:00:02.100Z",
+      payload: { suggestion: "fix the spacing in this screenshot" },
+    });
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-attach-sug-echo-placeholder"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerThreadId: "claude-provider-thread",
+      threadId,
+      turnId: attachmentTurnId,
+      createdAt: "2026-01-01T00:00:02.200Z",
+      payload: { suggestion: `Ultrathink:\n${ATTACHMENT_ONLY_PROVIDER_PROMPT}` },
+    });
+    // A genuine follow-up on the attachment turn is still recorded.
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-attach-sug-real"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerThreadId: "claude-provider-thread",
+      threadId,
+      turnId: attachmentTurnId,
+      createdAt: "2026-01-01T00:00:02.300Z",
+      payload: { suggestion: "Check mobile spacing too" },
+    });
+    await harness.drain();
+
+    // On a later text-only turn, an attachment bootstrap placeholder echo is still dropped,
+    // while a normal follow-up passes through.
+    await dispatch({
+      type: "thread.turn.start",
+      commandId: CommandId.make("cmd-attach-sug-turn-2"),
+      threadId,
+      message: {
+        messageId: asMessageId("msg-text-2"),
+        role: "user",
+        text: "Now run the tests",
+        attachments: [],
+      },
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "full-access",
+      createdAt: "2026-01-01T00:00:03.000Z",
+    });
+    await harness.drain();
+    harness.emit({
+      type: "turn.started",
+      eventId: asEventId("evt-text-turn-2-start"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerThreadId: "claude-provider-thread",
+      threadId,
+      turnId: textTurnId,
+      createdAt: "2026-01-01T00:00:03.500Z",
+    });
+    harness.emit({
+      type: "turn.completed",
+      eventId: asEventId("evt-text-turn-2-end"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerThreadId: "claude-provider-thread",
+      threadId,
+      turnId: textTurnId,
+      createdAt: "2026-01-01T00:00:04.000Z",
+      payload: { state: "completed" },
+    });
+    await harness.drain();
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-text-sug-echo-placeholder"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerThreadId: "claude-provider-thread",
+      threadId,
+      turnId: textTurnId,
+      createdAt: "2026-01-01T00:00:04.100Z",
+      payload: { suggestion: "[User attached one or more files without additional text.]" },
+    });
+    harness.emit({
+      type: "turn.prompt-suggestion.updated",
+      eventId: asEventId("evt-text-sug-real"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      providerThreadId: "claude-provider-thread",
+      threadId,
+      turnId: textTurnId,
+      createdAt: "2026-01-01T00:00:04.200Z",
+      payload: { suggestion: "Commit the fix" },
+    });
+    await harness.drain();
+
+    const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+    const suggestionActivities = (thread?.activities ?? []).filter(
+      (entry) => entry.kind === "prompt-suggestion.updated",
+    );
+    expect(suggestionActivities.map((entry) => entry.payload)).toEqual([
+      { suggestion: "Check mobile spacing too", provider: "claudeAgent" },
+      { suggestion: "Commit the fix", provider: "claudeAgent" },
+    ]);
   });
 });
