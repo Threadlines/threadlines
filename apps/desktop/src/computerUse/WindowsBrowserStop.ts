@@ -2,7 +2,7 @@ import { BrowserWindow, screen } from "electron";
 import { isAppWindow } from "../electron/ElectronWindow.ts";
 
 const STOP_URL = "https://stop.invalid/";
-export type WindowsStopMode = "control" | "interaction";
+export type WindowsStopMode = "control" | "interaction" | "foreground";
 const WIDTH = 300;
 const HEIGHT = 48;
 
@@ -34,6 +34,7 @@ function stopPage(label: string) {
 const pages = {
   control: stopPage("Computer control"),
   interaction: stopPage("App interaction active"),
+  foreground: stopPage("Mouse and keyboard active"),
 } satisfies Record<WindowsStopMode, string>;
 
 export function createWindowsBrowserStop(stopAll: () => void) {

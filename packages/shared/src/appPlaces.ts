@@ -2855,6 +2855,17 @@ const ROWS = [
     widensAgents: true,
   },
   {
+    id: "computer.enableWindowsForeground",
+    kind: "row",
+    parent: "computer.windows",
+    title: "Use mouse and keyboard in Windows apps",
+    about:
+      "Approve each action on the Windows PC before an agent brings a window forward and uses the mouse or keyboard.",
+    keywords: ["Windows", "foreground", "computer_press", "computer_drag", "computer_app"],
+    value: onOff((s) => s.enableWindowsForegroundControl),
+    widensAgents: true,
+  },
+  {
     id: "computer.enableMac",
     kind: "row",
     parent: "computer.mac",

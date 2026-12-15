@@ -236,6 +236,9 @@ describe("Computer & Chrome", () => {
         .element(page.getByRole("switch", { name: "Inspect Windows apps" }))
         .toBeEnabled();
       expect(page.getByRole("switch", { name: "Interact with Windows apps" }).query()).toBeNull();
+      expect(
+        page.getByRole("switch", { name: "Use mouse and keyboard in Windows apps" }).query(),
+      ).toBeNull();
       await expect.element(page.getByText("Notes")).toBeVisible();
       expect(document.body.textContent).not.toContain("win:exe:");
       await page.getByRole("button", { name: "Unblock" }).click();
@@ -262,6 +265,7 @@ describe("Computer & Chrome", () => {
             ...config.environment.capabilities,
             windowsAppInspection: true,
             windowsAppInteraction: true,
+            windowsForegroundControl: true,
           },
         };
         if (surface === "phone") writePrimaryEnvironmentDescriptor(null);
@@ -273,11 +277,13 @@ describe("Computer & Chrome", () => {
           serverConfig: { ...config, environment: descriptor },
           serverConfigStale: false,
         });
-        const update = vi.fn(async (patch: object) => ({ ...config.settings, ...patch }));
+        let saved = config.settings;
+        const update = vi.fn(async (patch: object) => (saved = { ...saved, ...patch }));
         const getState = vi.fn(async () => ({
           ...BASE_STATUS,
           windowsHelperReady: true,
           windowsInteractionReady: true,
+          windowsForegroundReady: true,
         }));
         __setEnvironmentApiOverrideForTests(remote, {
           settings: { update },
@@ -298,6 +304,20 @@ describe("Computer & Chrome", () => {
         await toggle.click();
         await expect.element(toggle).toBeChecked();
         expect(update).toHaveBeenCalledWith({ enableWindowsAppInteraction: true });
+        const foreground = page.getByRole("switch", {
+          name: "Use mouse and keyboard in Windows apps",
+        });
+        await expect.element(foreground).toBeEnabled();
+        await foreground.click();
+        await expect.element(foreground).toBeChecked();
+        expect(update).toHaveBeenLastCalledWith({ enableWindowsForegroundControl: true });
+        expect(getServerConfig()?.settings.enableWindowsForegroundControl).not.toBe(true);
+        await toggle.click();
+        await expect.element(foreground).not.toBeChecked();
+        expect(update).toHaveBeenLastCalledWith({
+          enableWindowsAppInteraction: false,
+          enableWindowsForegroundControl: false,
+        });
         expect(updateServerSettings).not.toHaveBeenCalled();
         expect(computerApi.getState).not.toHaveBeenCalled();
         expect(getServerConfig()?.settings.enableWindowsAppInteraction).not.toBe(true);
@@ -315,6 +335,7 @@ describe("Computer & Chrome", () => {
           ...config.environment.capabilities,
           windowsAppInspection: true,
           windowsAppInteraction: true,
+          windowsForegroundControl: true,
         },
       };
       writePrimaryEnvironmentDescriptor(environment);
@@ -331,6 +352,11 @@ describe("Computer & Chrome", () => {
       const inspect = page.getByRole("switch", { name: "Inspect Windows apps" });
       const interact = page.getByRole("switch", { name: "Interact with Windows apps" });
       const refresh = page.getByRole("button", { name: "Check again" });
+      const foreground = page.getByRole("switch", {
+        name: "Use mouse and keyboard in Windows apps",
+      });
+      await expect.element(foreground).toBeDisabled();
+      await expect.element(foreground).not.toBeChecked();
       await expect.element(interact).toBeDisabled();
       await expect.element(page.getByText(/Turn on Inspect Windows apps first/)).toBeVisible();
       await inspect.click();
@@ -343,10 +369,37 @@ describe("Computer & Chrome", () => {
       status = { ...status, trustedClient: true };
       await refresh.click();
       await expect.element(interact).toBeEnabled();
+      await expect.element(foreground).toBeDisabled();
       await interact.click();
       await expect.element(interact).toBeChecked();
       expect(updateServerSettings).toHaveBeenLastCalledWith({ enableWindowsAppInteraction: true });
-      status = { ...status, windowsInteractionReady: false };
+      await expect.element(foreground).toBeDisabled();
+      await expect
+        .element(page.getByText(/Mouse and keyboard control is unavailable/))
+        .toBeVisible();
+      status = { ...status, windowsForegroundReady: true, trustedClient: false };
+      await refresh.click();
+      await expect.element(interact).toBeDisabled();
+      await expect.element(foreground).toBeDisabled();
+      status = { ...status, trustedClient: true };
+      await refresh.click();
+      await expect.element(foreground).toBeEnabled();
+      await foreground.click();
+      await expect.element(foreground).toBeChecked();
+      expect(updateServerSettings).toHaveBeenLastCalledWith({
+        enableWindowsForegroundControl: true,
+      });
+      status = { ...status, windowsForegroundReady: false };
+      await refresh.click();
+      await expect
+        .element(page.getByText(/Mouse and keyboard control is unavailable/))
+        .toBeVisible();
+      await foreground.click();
+      await expect.element(foreground).not.toBeChecked();
+      expect(updateServerSettings).toHaveBeenLastCalledWith({
+        enableWindowsForegroundControl: false,
+      });
+      status = { ...status, windowsInteractionReady: false, windowsForegroundReady: true };
       await refresh.click();
       await expect.element(page.getByText(/Interaction is unavailable/)).toBeVisible();
       await interact.click();
@@ -356,12 +409,17 @@ describe("Computer & Chrome", () => {
       await refresh.click();
       await interact.click();
       await expect.element(interact).toBeChecked();
+      await foreground.click();
+      await expect.element(foreground).toBeChecked();
       await inspect.click();
+      await expect.element(foreground).not.toBeChecked();
+      await expect.element(foreground).toBeDisabled();
       await expect.element(interact).not.toBeChecked();
       await expect.element(interact).toBeDisabled();
       expect(updateServerSettings).toHaveBeenLastCalledWith({
         enableWindowsAppInspection: false,
         enableWindowsAppInteraction: false,
+        enableWindowsForegroundControl: false,
       });
       await screen.unmount();
     });
@@ -694,6 +752,105 @@ describe("Computer & Chrome", () => {
   });
 
   describe("approval cards", () => {
+    const foregroundRequest = {
+      kind: "app",
+      requestId: "foreground",
+      threadId: THREAD,
+      participantId: null,
+      agentLabel: "Claude",
+      bundleId: "win:exe:hash",
+      appName: "Notes",
+      isBrowser: false,
+      allowWholeWindowBrowser: false,
+      createdAt: "2026-01-01",
+      windows: {
+        operation: "foreground",
+        computer: "Office PC",
+        publisher: "Example Inc.",
+        pid: 123,
+        candidates: [{ windowId: 7, title: "Draft " + "a".repeat(64) }],
+        actionSummary: "Filling a field",
+        overwriteWarning: true,
+      },
+    } satisfies ComputerApprovalRequest;
+
+    it.each([
+      ["Allow once", "allow_once"],
+      ["Deny", "deny"],
+      ["Block app", "block"],
+    ] as const)(
+      "answers %s on the local PC for just one foreground action",
+      async (label, decision) => {
+        const screen = await mountInRouter(
+          <div style={{ width: 300 }}>
+            <ComputerApprovalCard
+              environmentId={MAC}
+              request={foregroundRequest}
+              localDesktopClient
+              position={1}
+              count={1}
+            />
+          </div>,
+        );
+        await expect
+          .element(page.getByText("Claude wants to use your mouse and keyboard in Notes"))
+          .toBeVisible();
+        await expect.element(page.getByText(/Office PC · Verified publisher/)).toBeVisible();
+        await expect.element(page.getByText("Filling a field")).toBeVisible();
+        await expect.element(page.getByText(/send real mouse or keyboard input/)).toBeVisible();
+        await expect.element(page.getByText(/Move the mouse or press a key/)).toBeVisible();
+        await expect.element(page.getByText(/replace existing text/)).toBeVisible();
+        expect(page.getByRole("radio").query()).toBeNull();
+        expect(page.getByRole("button", { name: /thread|Always allow/i }).query()).toBeNull();
+        await waitForProductionStyles();
+        const card = page.getByTestId("computer-approval-card").element();
+        expect(card.querySelector("bdi")?.textContent).toBe(
+          foregroundRequest.windows.candidates[0]!.title,
+        );
+        expect(card.scrollWidth).toBeLessThanOrEqual(card.clientWidth);
+        await page.getByRole("button", { name: label, exact: true }).click();
+        await vi.waitFor(() =>
+          expect(computerApi.respondApproval).toHaveBeenCalledWith({
+            requestId: "foreground",
+            decision,
+            ...(decision === "allow_once" ? { windowId: 7, confirmForeground: true } : {}),
+          }),
+        );
+        await screen.unmount();
+      },
+    );
+    it.each([false, undefined])(
+      "directs linked clients to the PC when localDesktopClient is %s",
+      async (local) => {
+        const screen = await mountInRouter(
+          <div style={{ width: 300 }}>
+            <ComputerApprovalCard
+              environmentId={EnvironmentId.make("office-pc")}
+              position={1}
+              count={1}
+              {...(local === undefined ? {} : { localDesktopClient: local })}
+              request={{
+                ...foregroundRequest,
+                windows: {
+                  ...foregroundRequest.windows,
+                  publisher: "",
+                  actionSummary: "Scrolling",
+                  overwriteWarning: false,
+                },
+              }}
+            />
+          </div>,
+        );
+        await expect.element(page.getByText(/Unverified publisher/)).toBeVisible();
+        const card = page.getByTestId("computer-approval-card").element();
+        expect(card.textContent).toContain("Answer this request on Office PC.");
+        expect(card.textContent).not.toContain("replace existing text");
+        expect(card.querySelector("button")).toBeNull();
+        await waitForProductionStyles();
+        expect(card.scrollWidth).toBeLessThanOrEqual(card.clientWidth);
+        await screen.unmount();
+      },
+    );
     it.each([
       ["Allow once", "allow_once"],
       ["Allow in this thread", "allow_thread"],
@@ -831,6 +988,7 @@ describe("Computer & Chrome", () => {
     );
 
     it.each([
+      ["foreground", "Claude is using the mouse and keyboard in Notes"],
       ["interact", "Claude can interact with Notes"],
       ["snapshot", "Claude can read Notes"],
       ["screenshot", "Claude can capture Notes"],
@@ -859,16 +1017,26 @@ describe("Computer & Chrome", () => {
         },
         THREAD,
       );
+      const size = [window.innerWidth, window.innerHeight] as const;
+      if (inspection === "foreground") await page.viewport(300, 720);
       const live = await mountInRouter(
         <ComputerLiveControlRows environmentId={remote} control={control} />,
       );
       await expect.element(page.getByText(label)).toBeVisible();
+      if (inspection === "foreground") {
+        await waitForProductionStyles();
+        const row = page.getByTestId("computer-live-control").element();
+        expect(row.scrollWidth).toBeLessThanOrEqual(row.clientWidth);
+        const lead = page.getByText(label).element();
+        expect(lead.scrollWidth).toBeLessThanOrEqual(lead.clientWidth);
+      }
       await page.getByRole("button", { name: "Stop", exact: true }).click();
       await vi.waitFor(() =>
         expect(stopGrant).toHaveBeenCalledWith({ grantId: "windows-window", reason: "USER_STOP" }),
       );
       expect(computerApi.stopGrant).not.toHaveBeenCalled();
       await live.unmount();
+      if (inspection === "foreground") await page.viewport(...size);
     });
     it("offers every answer for an ordinary app, and sends the one picked", async () => {
       const screen = await mountInRouter(

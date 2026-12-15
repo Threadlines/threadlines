@@ -88,6 +88,7 @@ export interface ServerConfigShape extends ServerDerivedPaths {
   /** Loopback URL for the local Electron main-process computer/Chrome control bridge. */
   readonly windowsAppInspection?: boolean | undefined;
   readonly windowsAppInteraction?: boolean | undefined;
+  readonly windowsForegroundControl?: boolean | undefined;
   readonly desktopControlUrl?: string | undefined;
   /** Per-launch bearer secret authenticating this server to `desktopControlUrl`. */
   readonly desktopControlToken?: string | undefined;

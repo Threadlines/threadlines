@@ -8,7 +8,11 @@
  * a phone, and prevents Fleet host migration across linked computers.
  */
 import { WindowsComputerUseHelper } from "./WindowsComputerUseHelper.ts";
-import { FleetDesktopCommand, type FleetDesktopStatus } from "@threadlines/contracts";
+import {
+  validWindowsAction,
+  FleetDesktopCommand,
+  type FleetDesktopStatus,
+} from "@threadlines/contracts";
 import * as Schema from "effect/Schema";
 import crypto from "node:crypto";
 import http from "node:http";
@@ -66,6 +70,7 @@ const VALID_CHROME_BROWSER_IDS = new Set<string>([
 export interface DesktopControlEndpointInfo {
   readonly windowsAppInspection?: boolean;
   readonly windowsAppInteraction?: boolean;
+  readonly windowsForegroundControl?: boolean;
   readonly url: string;
   readonly token: string;
   readonly port: number;
@@ -157,8 +162,10 @@ export class DesktopControlRuntime {
   private readonly helperOptions: DesktopControlRuntimeOptions["helperOptions"];
   private windowsReady = false;
   private windowsInteractionReady = false;
+  private windowsForegroundReady = false;
   private managedWorkers = false;
   private interactionEpoch = 0;
+  private foregroundEpoch = 0;
   private readonly pickers = new Map<
     string,
     {
@@ -166,7 +173,7 @@ export class DesktopControlRuntime {
       caller: ComputerCallerIdentity;
       pid: number;
       bundleId: string;
-      operation: "snapshot" | "screenshot" | "interact";
+      operation: "snapshot" | "screenshot" | "interact" | "foreground";
       ids: number[];
       expires: number;
     }
@@ -240,7 +247,9 @@ export class DesktopControlRuntime {
           }
         },
         onAbortInFlightNeeded(_reason, grant) {
-          if (grant.inspection) void threads.get(grant.caller.threadId)?.abortInFlight();
+          if (grant.inspection?.operation === "foreground")
+            void threads.get(grant.caller.threadId)?.cancelForeground();
+          else if (grant.inspection) void threads.get(grant.caller.threadId)?.abortInFlight();
           else if (!windows) void helper.abortInFlight();
         },
       },
@@ -261,6 +270,10 @@ export class DesktopControlRuntime {
       helper: this.helper,
       hooks: {
         ...overlayHooks,
+        onFocusThread: (id) => {
+          if (!windows || !this.registry.foregroundMutex.currentHolder())
+            overlayHooks?.onFocusThread?.(id);
+        },
         onActiveGrantCountChanged: (activeCount) => {
           overlayHooks?.onActiveGrantCountChanged?.(activeCount);
           this.queueActiveControlPublish();
@@ -339,6 +352,7 @@ export class DesktopControlRuntime {
     if (this.windowsHelper) {
       const probe = await this.windowsHelper.call<{
         canInspect: boolean;
+        canForeground?: boolean;
         accessibility: string;
         protocolVersion?: number;
       }>("probe", undefined, 10000);
@@ -347,6 +361,11 @@ export class DesktopControlRuntime {
       // Read-only probes report canInteract=false even for a capable helper.
       const version = probe.ok ? (probe.result.protocolVersion ?? 0) : 0;
       this.windowsInteractionReady = this.windowsReady && version >= 2;
+      this.windowsForegroundReady =
+        this.windowsInteractionReady &&
+        version >= 4 &&
+        probe.ok &&
+        probe.result.canForeground === true;
       this.managedWorkers = this.windowsInteractionReady && version >= 3;
     }
     return this.endpointInfo();
@@ -403,6 +422,14 @@ export class DesktopControlRuntime {
     const worker = new WindowsComputerUseHelper({
       ...this.helperOptions,
       managed: this.managedWorkers,
+      foregroundCapable: this.windowsForegroundReady,
+      foreground: this.registry.getFeatureFlags().enableWindowsForegroundControl === true,
+      onTakeover: () => {
+        this.registry.cancelQueuedForeground();
+        this.foregroundEpoch++;
+        for (const [id, p] of this.pickers)
+          if (p.operation === "foreground") this.pickers.delete(id);
+      },
       interaction: this.registry.getFeatureFlags().enableWindowsAppInteraction === true,
       onWorkerReset: () => {
         if (this.windowsThreads.get(threadId) !== worker) return;
@@ -438,6 +465,7 @@ export class DesktopControlRuntime {
       token: this.token,
       port: this.port,
       ...(this.windowsReady ? { windowsAppInspection: true } : {}),
+      ...(this.windowsForegroundReady ? { windowsForegroundControl: true } : {}),
       ...(this.windowsInteractionReady ? { windowsAppInteraction: true } : {}),
     };
   }
@@ -770,6 +798,10 @@ export class DesktopControlRuntime {
         enableWindowsAppInspection &&
         this.windowsInteractionReady &&
         body.enableWindowsAppInteraction === true;
+      const enableWindowsForegroundControl =
+        enableWindowsAppInteraction &&
+        this.windowsForegroundReady &&
+        body.enableWindowsForegroundControl === true;
       const windowsBlockedApps = Array.isArray(body.windowsBlockedApps)
         ? body.windowsBlockedApps.filter((v): v is string => typeof v === "string")
         : [];
@@ -777,7 +809,12 @@ export class DesktopControlRuntime {
         enableComputerUse: !this.windowsHelper && enableComputerUse,
         enableChromeControl,
         ...(this.windowsHelper
-          ? { enableWindowsAppInspection, enableWindowsAppInteraction, windowsBlockedApps }
+          ? {
+              enableWindowsAppInspection,
+              enableWindowsAppInteraction,
+              enableWindowsForegroundControl,
+              windowsBlockedApps,
+            }
           : {}),
       });
       if (this.windowsHelper) {
@@ -785,15 +822,24 @@ export class DesktopControlRuntime {
           if (
             !enableWindowsAppInspection ||
             (p.operation === "interact" && !enableWindowsAppInteraction) ||
+            (p.operation === "foreground" && !enableWindowsForegroundControl) ||
             windowsBlockedApps.includes(p.blockId)
           )
             this.pickers.delete(id);
-        if (current.enableWindowsAppInteraction !== enableWindowsAppInteraction) {
-          this.interactionEpoch++;
+        if (
+          current.enableWindowsAppInteraction !== enableWindowsAppInteraction ||
+          current.enableWindowsForegroundControl !== enableWindowsForegroundControl
+        ) {
+          if (current.enableWindowsAppInteraction !== enableWindowsAppInteraction)
+            this.interactionEpoch++;
+          this.foregroundEpoch++;
           if (enableWindowsAppInspection)
             await Promise.all(
               [...this.windowsThreads.values()].map((worker) =>
-                worker.setInteraction(enableWindowsAppInteraction),
+                Promise.all([
+                  worker.setInteraction(enableWindowsAppInteraction),
+                  worker.setForeground(enableWindowsForegroundControl),
+                ]),
               ),
             );
         }
@@ -851,14 +897,18 @@ export class DesktopControlRuntime {
       }
       if (route === "/v1/computer/app_windows" || route === "/v1/computer/window_info") {
         const { pid, bundleId, operation, windowId } = body;
-        const epoch = this.interactionEpoch;
+        const epoch = operation === "foreground" ? this.foregroundEpoch : this.interactionEpoch;
         const interact = route === "/v1/computer/window_info";
         if (
           typeof pid !== "number" ||
           typeof bundleId !== "string" ||
           flags.windowsBlockedApps?.includes(bundleId) ||
-          (operation !== "snapshot" && operation !== "screenshot" && operation !== "interact") ||
-          interact !== (operation === "interact") ||
+          (operation !== "snapshot" &&
+            operation !== "screenshot" &&
+            operation !== "interact" &&
+            operation !== "foreground") ||
+          (operation === "foreground" && !flags.enableWindowsForegroundControl) ||
+          interact !== (operation === "interact" || operation === "foreground") ||
           (interact && (!flags.enableWindowsAppInteraction || !Number.isSafeInteger(windowId)))
         )
           return refused("Invalid inspection request.");
@@ -883,8 +933,9 @@ export class DesktopControlRuntime {
           return refused("Inspection stopped.", "USER_STOPPED");
         if (
           interact &&
-          (epoch !== this.interactionEpoch ||
+          (epoch !== (operation === "foreground" ? this.foregroundEpoch : this.interactionEpoch) ||
             !current.enableWindowsAppInteraction ||
+            (operation === "foreground" && !current.enableWindowsForegroundControl) ||
             res.result.windowId !== windowId ||
             res.result.pid !== pid ||
             res.result.bundleId !== bundleId ||
@@ -917,44 +968,39 @@ export class DesktopControlRuntime {
         const { action, params, grantId } = body;
         if (
           !flags.enableWindowsAppInteraction ||
-          (action !== "click" && action !== "type" && action !== "scroll") ||
+          typeof action !== "string" ||
           !isPlainObject(params) ||
-          params.submit === true ||
-          params.point !== undefined ||
-          params.modifiers !== undefined ||
-          params.doubleClick === true ||
-          (params.button !== undefined && params.button !== "left")
+          !validWindowsAction(action, params, flags.enableWindowsForegroundControl === true)
         )
-          return refused(
-            "Only approved background actions by ref are supported.",
-            "UNSUPPORTED_ACTION",
-          );
-        const { pid, windowId, bundleId, ref, snapshotId } = params;
+          return refused("Unsupported Windows action.", "UNSUPPORTED_ACTION");
+        const { pid, windowId, bundleId, mode, ...options } = params;
+        const foreground = mode === "foreground";
         if (
           typeof pid !== "number" ||
           typeof windowId !== "number" ||
           typeof bundleId !== "string" ||
-          typeof grantId !== "string" ||
-          typeof ref !== "string" ||
-          !ref ||
-          typeof snapshotId !== "string" ||
-          !snapshotId
+          typeof grantId !== "string"
         )
-          return refused("Missing window or snapshot reference.");
+          return refused("Missing window identity.");
         let once = false;
         const result = await this.registry.runSerializedMutation({
           grantId,
           caller,
           expectedKind: "app",
           expectedBundleId: bundleId,
-          isForeground: false,
-          inspection: { pid, windowId, operation: "interact" },
+          isForeground: foreground,
+          inspection: { pid, windowId, operation: foreground ? "foreground" : "interact" },
           execute: async (grant) => {
             once = grant.inspection?.once === true;
             if (once) grant.consumed = true;
             const worker = this.windowsThreads.get(caller.threadId);
             if (!worker) return refused("Window access ended.", "GRANT_REVOKED");
-            const reply = await worker.call(action, params);
+            const reply = await worker.call(foreground ? "foreground_" + action : action, {
+              pid,
+              windowId,
+              bundleId,
+              ...options,
+            });
             this.registry.sweepExpiredLeases();
             if (
               grant.status !== "active" ||
@@ -1045,6 +1091,16 @@ export class DesktopControlRuntime {
           !picker.ids.includes(body.windowId)
         )
           return refused("This window picker is no longer active.", "PICKER_EXPIRED");
+        if (
+          picker.operation === "foreground" &&
+          (body.once !== true ||
+            body.confirmForeground !== true ||
+            this.registry.foregroundMutex.currentHolder())
+        )
+          return refused(
+            "Foreground control requires a fresh local approval while idle.",
+            "INVALID_APPROVAL_DECISION",
+          );
         this.pickers.delete(String(body.pickerId));
         inspection = {
           blockId: picker.blockId,

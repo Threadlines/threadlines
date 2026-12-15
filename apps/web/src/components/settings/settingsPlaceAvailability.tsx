@@ -101,6 +101,7 @@ export interface PlaceSignals {
   readonly devices: boolean;
   readonly windowsAppInspection?: boolean;
   readonly windowsAppInteraction?: boolean;
+  readonly windowsForegroundControl?: boolean;
   readonly computerControl: ReturnType<typeof controlPlatform>;
   readonly suggestionProviders: ReadonlySet<string>;
 }
@@ -174,6 +175,11 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
     s.computerControl === "windows" &&
     s.windowsAppInspection === true &&
     s.windowsAppInteraction === true,
+  "computer.enableWindowsForeground": (s) =>
+    s.computerControl === "windows" &&
+    s.windowsAppInspection === true &&
+    s.windowsAppInteraction === true &&
+    s.windowsForegroundControl === true,
   "computer.enableWindows": (s) =>
     s.computerControl === "windows" && s.windowsAppInspection === true,
   "computer.mac": (s) => s.computerControl === "darwin",
@@ -339,6 +345,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
   const devices = capabilities?.devices === true;
   const computer = useComputerSettingsDescriptor();
   const computerControl = controlPlatform(computer);
+  const windowsForegroundControl = computer?.capabilities.windowsForegroundControl === true;
   const windowsAppInteraction = computer?.capabilities.windowsAppInteraction === true;
   const windowsAppInspection = computer?.capabilities.windowsAppInspection === true;
   const alertsSupport = pushAlertsSupport();
@@ -372,6 +379,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       computerControl,
       windowsAppInspection,
       windowsAppInteraction,
+      windowsForegroundControl,
       suggestionProviders,
     }),
     [
@@ -388,6 +396,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       computerControl,
       windowsAppInspection,
       windowsAppInteraction,
+      windowsForegroundControl,
       customWorktreesDirectory,
       desktopReach,
       devices,

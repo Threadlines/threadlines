@@ -1,6 +1,6 @@
 #pragma once
 #include "capture.h"
-#include "actions.h"
+#include "foregroundTarget.h"
 
 namespace tl {
 struct Target {
@@ -41,7 +41,8 @@ inline Object windowInfo(Target const& t, uint32_t id) {
 
 class Inspection {
     DWORD owner;
-    bool interact, managed;
+    bool interact, managed, foregroundEnabled;
+    std::optional<ForegroundTarget> active;
     Text session = uuid();
     std::map<uint32_t, Target> targets;
 
@@ -129,16 +130,21 @@ class Inspection {
     }
 
 public:
-    explicit Inspection(DWORD pid, bool enabled = false, bool dynamic = false)
-        : owner(pid), interact(enabled), managed(dynamic || enabled) {}
+    explicit Inspection(DWORD pid, bool enabled = false, bool dynamic = false, bool fg = false)
+        : owner(pid), interact(enabled), managed(dynamic || enabled), foregroundEnabled(fg) {}
     Object run(Request const& request) {
         auto const& method = request.method;
         auto const& p = request.params;
+        if (method == L"_verify" && active && interact && foregroundEnabled) {
+            active->verify(p);
+            return Object{};
+        }
+        active.reset();
         if (managed && method == L"set_interaction") {
             interact = p.GetNamedBoolean(L"enabled");
             return Object{};
         }
-        if (!readMethod(method) && !(interact && mutation(method))) throw unsupported;
+        if (!readMethod(method) && !(interact && (mutation(method) || (foregroundEnabled && foregroundMethod(method))))) throw unsupported;
         if (method == L"probe") {
             Object result;
             bool capture = false;
@@ -149,7 +155,9 @@ public:
             put(result, L"accessibility", automation() ? L"ready" : L"unavailable");
             put(result, L"screenRecording", capture ? L"ready" : L"unavailable");
             flag(result, L"readOnly", !interact);
-            number(result, L"protocolVersion", 3);
+            number(result, L"protocolVersion", 4);
+            flag(result, L"canForeground", canInspect);
+            flag(result, L"foregroundEnabled", foregroundEnabled && interact);
             flag(result, L"canInteract", canInspect && interact);
             return result;
         }
@@ -168,6 +176,11 @@ public:
         if (t.app.pid != integer(p, L"pid") || p.GetNamedString(L"bundleId") != t.app.bundleId)
             stale();
         revalidate(t);
+        if (foregroundMethod(method)) {
+            auto result = active.emplace().prepare(t.hwnd, t.app, t.history, request);
+            revalidate(t);
+            return result;
+        }
         if (mutation(method))
             return performAction(t.hwnd, t.app.pid, t.history, request, [&]{ revalidate(t); });
         if (method == L"window_info") {
@@ -183,6 +196,11 @@ public:
             try { result = screenshot(t.hwnd, bounds, p); }
             catch (hresult_error const&) { unavailable(); }
             checkCapture(t.hwnd);
+            if (foregroundEnabled) {
+                t.history.frame = Frame{uuid(), bounds, cropFor(bounds, p),
+                                        integer(result, L"width"), integer(result, L"height")};
+                put(result, L"frameId", t.history.frame->id);
+            }
         }
         revalidate(t);
         if (boundsOf(t.hwnd) != bounds) stale();

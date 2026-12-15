@@ -86,12 +86,13 @@ export interface WindowInspection {
   readonly blockId: string;
   readonly windowId: number;
   readonly pid: number;
-  readonly operation: "snapshot" | "screenshot" | "interact";
+  readonly operation: "snapshot" | "screenshot" | "interact" | "foreground";
   readonly once: boolean;
 }
 export interface ComputerGrantRecord {
   readonly inspection?: WindowInspection;
   consumed?: boolean;
+  readonly startByMs?: number;
   readonly grantId: string;
   readonly kind: ComputerGrantKind;
   readonly caller: ComputerCallerIdentity;
@@ -107,6 +108,7 @@ export interface ComputerGrantRecord {
 }
 
 export interface ComputerControlFeatureFlags {
+  readonly enableWindowsForegroundControl?: boolean;
   readonly enableWindowsAppInteraction?: boolean;
   readonly enableWindowsAppInspection?: boolean;
   readonly windowsBlockedApps?: readonly string[];
@@ -146,6 +148,7 @@ interface QueuedMutation {
 }
 
 interface ForegroundWaiter {
+  readonly shared: boolean;
   readonly grantId: string;
   readonly resolve: (acquired: boolean) => void;
   cancelled: boolean;
@@ -160,6 +163,7 @@ interface ForegroundWaiter {
  * steal focus from each other mid-keystroke.
  */
 export class ForegroundInputMutex {
+  private readers = new Set<string>();
   private holderGrantId: string | null = null;
   private readonly waiters: ForegroundWaiter[] = [];
 
@@ -167,26 +171,29 @@ export class ForegroundInputMutex {
     return this.holderGrantId;
   }
 
-  acquire(grantId: string): Promise<boolean> {
-    if (this.holderGrantId === null) {
-      this.holderGrantId = grantId;
-      return Promise.resolve(true);
-    }
-    return new Promise<boolean>((resolve) => {
-      this.waiters.push({ grantId, resolve, cancelled: false });
+  acquire(grantId: string, shared = false): Promise<boolean> {
+    return new Promise((resolve) => {
+      this.waiters.push({ grantId, shared, resolve, cancelled: false });
+      this.drain();
     });
   }
 
-  release(grantId: string): void {
-    if (this.holderGrantId !== grantId) return;
-    this.holderGrantId = null;
-    while (this.waiters.length > 0) {
-      const next = this.waiters.shift();
-      if (next === undefined || next.cancelled) continue;
-      this.holderGrantId = next.grantId;
+  // A queued writer prevents new readers from starving it.
+  private drain() {
+    while (!this.holderGrantId && this.waiters.length) {
+      const next = this.waiters[0]!;
+      if (!next.cancelled && !next.shared && this.readers.size) return;
+      this.waiters.shift();
+      if (next.cancelled) continue;
+      if (next.shared) this.readers.add(next.grantId);
+      else this.holderGrantId = next.grantId;
       next.resolve(true);
-      return;
     }
+  }
+  release(grantId: string) {
+    this.readers.delete(grantId);
+    if (this.holderGrantId === grantId) this.holderGrantId = null;
+    this.drain();
   }
 
   cancelWaitersForGrant(grantId: string): void {
@@ -196,6 +203,7 @@ export class ForegroundInputMutex {
         waiter.resolve(false);
       }
     }
+    this.drain();
   }
 
   cancelAllWaiters(): void {
@@ -257,7 +265,9 @@ export class ComputerGrantRegistry {
       if (
         g.inspection &&
         (!next.enableWindowsAppInspection ||
-          (g.inspection.operation === "interact" && !next.enableWindowsAppInteraction) ||
+          ((g.inspection.operation === "interact" || g.inspection.operation === "foreground") &&
+            !next.enableWindowsAppInteraction) ||
+          (g.inspection.operation === "foreground" && !next.enableWindowsForegroundControl) ||
           next.windowsBlockedApps?.includes(g.inspection.blockId))
       )
         this.revokeGrant(g.grantId, "INSPECTION_DISABLED");
@@ -346,7 +356,11 @@ export class ComputerGrantRegistry {
       if (
         !(input.inspection
           ? this.flags.enableWindowsAppInspection &&
-            (input.inspection.operation !== "interact" || this.flags.enableWindowsAppInteraction)
+            (input.inspection.operation === "foreground"
+              ? input.inspection.once &&
+                this.flags.enableWindowsAppInteraction &&
+                this.flags.enableWindowsForegroundControl
+              : input.inspection.operation !== "interact" || this.flags.enableWindowsAppInteraction)
           : this.flags.enableComputerUse)
       ) {
         return {
@@ -440,7 +454,11 @@ export class ComputerGrantRegistry {
       ...(input.chromeTargetId !== undefined ? { chromeTargetId: input.chromeTargetId } : {}),
       ...(input.approvedOrigin !== undefined ? { approvedOrigin: input.approvedOrigin } : {}),
       allowWholeWindowBrowser: input.allowWholeWindowBrowser === true,
-      expiresAtMs: this.now() + ttl,
+      expiresAtMs:
+        this.now() + (input.inspection?.operation === "foreground" ? Math.min(ttl, 25_000) : ttl),
+      // A foreground request may wait behind one 20s UIA call. Heartbeats
+      // keep the lease alive but cannot extend the deadline for starting it.
+      ...(input.inspection?.operation === "foreground" ? { startByMs: this.now() + 25_000 } : {}),
       status: "active",
       revokedReason: null,
     };
@@ -486,7 +504,10 @@ export class ComputerGrantRegistry {
       };
     }
     const ttl = Math.min(this.leaseMs, Math.max(2_000, leaseMs ?? this.leaseMs));
-    record.expiresAtMs = this.now() + ttl;
+    record.expiresAtMs =
+      record.startByMs !== undefined && !record.consumed
+        ? Math.min(this.now() + ttl, record.startByMs)
+        : this.now() + ttl;
     return { ok: true, expiresAtMs: record.expiresAtMs };
   }
 
@@ -559,7 +580,9 @@ export class ComputerGrantRegistry {
         const w = record.inspection;
         if (
           !this.flags.enableWindowsAppInspection ||
-          (w?.operation === "interact" && !this.flags.enableWindowsAppInteraction) ||
+          ((w?.operation === "interact" || w?.operation === "foreground") &&
+            !this.flags.enableWindowsAppInteraction) ||
+          (w?.operation === "foreground" && !this.flags.enableWindowsForegroundControl) ||
           !w ||
           !input.inspection ||
           w.pid !== input.inspection.pid ||
@@ -644,12 +667,20 @@ export class ComputerGrantRegistry {
     return { ok: true, grant: record };
   }
 
-  /**
-   * Serializes mutations per grant and acquires the single desktop-wide
-   * foreground mutex when `isForeground` is true.
-   */
+  cancelQueuedForeground() {
+    for (const grant of this.grants.values()) {
+      if (
+        grant.inspection?.operation === "foreground" &&
+        !this.inFlightByGrant.get(grant.grantId)?.started
+      )
+        this.revokeGrant(grant.grantId, "USER_TOOK_CONTROL");
+    }
+  }
+
+  // Serialize by grant, then by Windows PID. Background UIA calls share
+  // the desktop lock. Foreground input needs it exclusively.
   runSerializedMutation<T>(input: {
-    readonly inspection?: { pid: number; windowId: number; operation: "interact" };
+    readonly inspection?: { pid: number; windowId: number; operation: "interact" | "foreground" };
     readonly grantId: string;
     readonly caller: ComputerCallerIdentity;
     readonly expectedKind?: ComputerGrantKind | undefined;
@@ -703,7 +734,32 @@ export class ComputerGrantRegistry {
               },
             };
           }
+          let global = false;
           try {
+            if (pid !== undefined) {
+              if (auth.grant.status !== "active")
+                return {
+                  ok: false,
+                  error: {
+                    code: "GRANT_REVOKED",
+                    message: "Window control ended.",
+                    retryable: false,
+                  },
+                };
+              global = await this.foregroundMutex.acquire(
+                input.grantId,
+                input.inspection?.operation !== "foreground",
+              );
+              if (!global)
+                return {
+                  ok: false,
+                  error: {
+                    code: "GRANT_REVOKED",
+                    message: "Window control ended.",
+                    retryable: false,
+                  },
+                };
+            }
             const postLockAuth = this.authorizeCall({
               ...(input.inspection ? { inspection: input.inspection } : {}),
               grantId: input.grantId,
@@ -713,8 +769,17 @@ export class ComputerGrantRegistry {
             });
             if (!postLockAuth.ok) return postLockAuth;
             task.started = true;
-            return await input.execute(postLockAuth.grant);
+            const fg = input.inspection?.operation === "foreground";
+            if (fg) {
+              postLockAuth.grant.consumed = true;
+              postLockAuth.grant.expiresAtMs = this.now() + this.leaseMs;
+            }
+            const result = await input.execute(postLockAuth.grant);
+            if (fg && !result.ok && result.error.code === "USER_TOOK_CONTROL")
+              this.cancelQueuedForeground();
+            return result;
           } finally {
+            if (global) this.foregroundMutex.release(input.grantId);
             mutex.release(input.grantId);
             if (pid !== undefined && !mutex.currentHolder()) this.windowsLocks.delete(pid);
           }

@@ -115,11 +115,13 @@ export function ComputerLiveControlRows({
             lead={
               grant.inspection
                 ? grant.agentLabel +
-                  (grant.inspection === "interact"
-                    ? " can interact with "
-                    : grant.inspection === "screenshot"
-                      ? " can capture "
-                      : " can read ") +
+                  (grant.inspection === "foreground"
+                    ? " is using the mouse and keyboard in "
+                    : grant.inspection === "interact"
+                      ? " can interact with "
+                      : grant.inspection === "screenshot"
+                        ? " can capture "
+                        : " can read ") +
                   grant.targetLabel
                 : `${grant.agentLabel} controls ${grantTargetText(grant)}`
             }

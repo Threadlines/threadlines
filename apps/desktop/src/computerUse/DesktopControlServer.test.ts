@@ -46,6 +46,122 @@ async function postJson(
 }
 
 describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
+  it("requires fresh foreground consent, suppresses focus and cancels on disable", async () => {
+    const focus = vi.fn();
+    const stopMode = vi.fn();
+    const runtime = new DesktopControlRuntime({
+      helperOptions: { platform: "win32" },
+      overlayHooks: { onFocusThread: focus, setWindowsStop: stopMode },
+    });
+    const app = { pid: 55, bundleId: "win:exe:sample", windowId: 7 },
+      caller = testCaller;
+    const started = Promise.withResolvers<void>(),
+      late = Promise.withResolvers<{ ok: true; result: string }>();
+    const cancel = vi
+      .spyOn(WindowsComputerUseHelper.prototype, "cancelForeground")
+      .mockResolvedValue();
+    const call = vi
+      .spyOn(WindowsComputerUseHelper.prototype, "call")
+      .mockImplementation(async (method) => {
+        if (method === "foreground_press") {
+          started.resolve();
+          return late.promise;
+        }
+        return {
+          ok: true,
+          result:
+            method === "probe"
+              ? {
+                  canInspect: true,
+                  accessibility: "ready",
+                  canForeground: true,
+                  protocolVersion: 4,
+                }
+              : {
+                  ...app,
+                  appName: "Demo",
+                  publisher: "Demo",
+                  blockId: app.bundleId,
+                  title: "Live",
+                },
+        };
+      });
+    const { url, token, windowsForegroundControl } = await runtime.start();
+    const post = async (route: string, body: Record<string, unknown>) =>
+      (await postJson(url, "/v1/" + route, token, body)).json;
+    const sync = (enabled: boolean) =>
+      post("settings/sync", {
+        enableWindowsAppInspection: true,
+        enableWindowsAppInteraction: true,
+        enableWindowsForegroundControl: enabled,
+      });
+    const offer = async (operation = "foreground") => {
+      const picker = await post("computer/window_info", {
+        ...app,
+        caller,
+        operation,
+      });
+      return {
+        ...app,
+        kind: "app",
+        caller,
+        pickerId: (picker.result as { pickerId: string }).pickerId,
+        once: true,
+        confirmForeground: true,
+      };
+    };
+    try {
+      expect(windowsForegroundControl).toBe(true);
+      await sync(true);
+      expect(
+        await post("grants/register", {
+          ...(await offer("interact")),
+          once: false,
+          confirmForeground: false,
+        }),
+      ).toMatchObject({ ok: true });
+      expect(stopMode).toHaveBeenLastCalledWith("interaction", true);
+      const p = await offer(),
+        second = await offer();
+      for (const patch of [{ once: false }, { confirmForeground: false }]) {
+        expect(await post("grants/register", { ...p, ...patch })).toMatchObject({ ok: false });
+      }
+      const { grantId } = (await post("grants/register", p)).result as { grantId: string };
+      expect(stopMode).toHaveBeenLastCalledWith("foreground", true);
+      const params = { ...app, snapshotId: "s", ref: "e1", mode: "foreground", key: "Enter" };
+      const request = { caller, grantId, params, action: "press" };
+      expect(
+        await post("computer/action", {
+          ...request,
+          action: "click",
+          params: { ...params, mode: "background" },
+        }),
+      ).toMatchObject({ ok: false });
+      const pending = post("computer/action", request);
+      await started.promise;
+      runtime.overlay.handlePillEvent({ event: "pill_focus_thread", threadId: caller.threadId });
+      expect(focus).not.toHaveBeenCalled();
+      expect(await post("grants/register", second)).toMatchObject({ ok: false });
+      await sync(false);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(stopMode).toHaveBeenLastCalledWith("interaction", false);
+      expect(await pending).toMatchObject({
+        ok: false,
+        error: { code: "OUTCOME_UNKNOWN", inspectBeforeRetry: true },
+      });
+      late.resolve({ ok: true, result: "late" });
+      await sync(true);
+      expect(await post("computer/action", request)).toMatchObject({ ok: false });
+      expect(call.mock.calls.filter(([m]) => m === "foreground_press")).toHaveLength(1);
+      await vi.waitFor(() => expect(runtime.registry.foregroundMutex.currentHolder()).toBeNull());
+      runtime.overlay.handlePillEvent({ event: "pill_focus_thread", threadId: caller.threadId });
+      expect(focus).toHaveBeenCalledOnce();
+    } finally {
+      late.resolve({ ok: true, result: "late" });
+      await runtime.close();
+      vi.restoreAllMocks();
+    }
+  });
   it("pins Windows writes to a live title and aborts only the writing thread", async () => {
     const stopMode = vi.fn();
     const runtime = new DesktopControlRuntime({

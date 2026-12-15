@@ -99,7 +99,11 @@ import { resolveAttachmentPathById } from "./attachmentStore.ts";
 import { CheckpointDiffQuery } from "./checkpointing/Services/CheckpointDiffQuery.ts";
 import { ProjectMedia } from "./media/ProjectMedia.ts";
 import { CheckpointRevert } from "./checkpointing/Services/CheckpointRevert.ts";
-import { windowsInteractionAvailable, windowsInspectionAvailable } from "./computerUse/platform.ts";
+import {
+  windowsForegroundAvailable,
+  windowsInteractionAvailable,
+  windowsInspectionAvailable,
+} from "./computerUse/platform.ts";
 import { ServerConfig } from "./config.ts";
 import { makeIdleUpdates, type IdleUpdates } from "./fleet/idleUpdates.ts";
 import { makeFleetUpdates } from "./fleet/fleetUpdates.ts";
@@ -296,7 +300,7 @@ import {
 import { respondToAuthError } from "./auth/http.ts";
 import { shareRepeatedPayloadValues } from "@threadlines/shared/activityPayloadRefs";
 import { MAX_THREAD_ACTIVITIES } from "@threadlines/shared/threadLimits";
-import { isInternalClientSession } from "./auth/utils.ts";
+import { isInternalClientSession, isLoopbackAddress, requestRemoteAddress } from "./auth/utils.ts";
 
 const decodeCodexSettings = Schema.decodeUnknownEffect(CodexSettings);
 const isOrchestrationDispatchCommandError = Schema.is(OrchestrationDispatchCommandError);
@@ -1053,6 +1057,7 @@ const makeDeviceRpcLayer = (viewerId: string) =>
  * browser tab on this computer cannot self-approve control.
  */
 const makeComputerRpcLayer = (currentSession: {
+  readonly localDesktopRenderer: boolean;
   readonly sessionId: AuthSessionId;
   readonly role: "owner" | "client";
   readonly subject: string;
@@ -1699,6 +1704,7 @@ const IssuesRpcLayer = WsIssuesRpcGroup.toLayer(
 /** Every RPC the WebSocket serves, for one connection. */
 const makeWsRpcLayer = (
   currentSession: {
+    readonly localDesktopRenderer: boolean;
     readonly sessionId: AuthSessionId;
     readonly role: "owner" | "client";
     readonly subject: string;
@@ -3058,6 +3064,16 @@ const makeCoreRpcLayer = (
                   (process.platform !== "darwin" && patch.enableComputerUse === true) ||
                   (patch.enableWindowsAppInspection === true &&
                     !windowsInspectionAvailable(config)) ||
+                  (patch.enableWindowsForegroundControl === true &&
+                    (!windowsForegroundAvailable(config) ||
+                      !(
+                        patch.enableWindowsAppInspection ??
+                        (yield* serverSettings.getSettings).enableWindowsAppInspection
+                      ) ||
+                      !(
+                        patch.enableWindowsAppInteraction ??
+                        (yield* serverSettings.getSettings).enableWindowsAppInteraction
+                      ))) ||
                   (patch.enableWindowsAppInteraction === true &&
                     (!windowsInteractionAvailable(config) ||
                       !(
@@ -5115,7 +5131,14 @@ export const websocketRpcRouteLayer = Layer.unwrap(
         }).pipe(
           Effect.provide(
             makeWsRpcLayer(
-              session,
+              {
+                ...session,
+                // The renderer uses a cookie. Internal relay bridges also have
+                // the desktop subject, but use bearer credentials.
+                localDesktopRenderer:
+                  session.method === "browser-session-cookie" &&
+                  isLoopbackAddress(requestRemoteAddress(request) ?? ""),
+              },
               viewerId,
               sentFromRef,
               devicePlace,

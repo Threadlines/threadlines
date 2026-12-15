@@ -203,7 +203,12 @@ export function measureThreadlinesEagerMcpTools(
   if (computerToolsEnabled(settings)) {
     if (process.platform === "win32") {
       const flags = providerWindowsTools();
-      const selected = windowsTools(settings, flags.inspection, flags.interaction);
+      const selected = windowsTools(
+        settings,
+        flags.inspection,
+        flags.interaction,
+        flags.foreground,
+      );
       for (const tool of computerToolsForPlatform("win32", {
         ...selected,
         browser: selected.browser && flags.browser,

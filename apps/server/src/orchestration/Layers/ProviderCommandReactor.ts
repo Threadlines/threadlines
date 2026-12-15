@@ -99,6 +99,7 @@ import {
   computerToolsEnabled,
   windowsBrowserControlAvailable,
   windowsInteractionAvailable,
+  windowsForegroundAvailable,
   windowsInspectionAvailable,
   windowsTools,
 } from "../../computerUse/platform.ts";
@@ -754,11 +755,13 @@ const make = Effect.gen(function* () {
       settings ?? undefined,
       windowsInspectionAvailable(Option.getOrUndefined(serverConfig)),
       windowsInteractionAvailable(Option.getOrUndefined(serverConfig)),
+      windowsForegroundAvailable(Option.getOrUndefined(serverConfig)),
     );
     return (
       (flags.browser ? "browser" : "") +
       (flags.inspection ? "inspection" : "") +
-      (flags.interaction ? "interaction" : "")
+      (flags.interaction ? "interaction" : "") +
+      (flags.foreground ? "foreground" : "")
     );
   };
 

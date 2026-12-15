@@ -108,13 +108,16 @@ export class DesktopOverlayCoordinator {
 
   private syncWindowsStop(allowOpen = false): void {
     if (!this.hooks.setWindowsStop) return;
+    let mode: WindowsStopMode | null = this.visibleWindowsGrants.size ? "control" : null;
     for (const id of this.visibleWindowsGrants.keys()) {
-      if (this.registry.getGrant(id)?.inspection?.operation === "interact") {
-        this.hooks.setWindowsStop("interaction", allowOpen);
-        return;
+      const operation = this.registry.getGrant(id)?.inspection?.operation;
+      if (operation === "foreground") {
+        mode = "foreground";
+        break;
       }
+      if (operation === "interact") mode = "interaction";
     }
-    this.hooks.setWindowsStop(this.visibleWindowsGrants.size ? "control" : null, allowOpen);
+    this.hooks.setWindowsStop(mode, allowOpen);
   }
 
   /**

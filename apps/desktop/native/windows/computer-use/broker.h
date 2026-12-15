@@ -1,5 +1,5 @@
 #pragma once
-#include "common.h"
+#include "foreground.h"
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -39,8 +39,16 @@ inline bool writeLine(HANDLE pipe, std::string line) {
     }
     return true;
 }
+// EOF, broken output, owner death and explicit shutdown all pass here.
+inline InputState* brokerInput{};
+[[noreturn]] inline void exitHelper(UINT status) {
+    if (brokerInput) {
+        for (int i = 0; i < 8 && !brokerInput->cancel(); ++i) Sleep(5);
+    }
+    ExitProcess(status);
+}
 inline void reply(Object const& o) {
-    if (!writeLine(GetStdHandle(STD_OUTPUT_HANDLE), to_string(o.Stringify()))) ExitProcess(1);
+    if (!writeLine(GetStdHandle(STD_OUTPUT_HANDLE), to_string(o.Stringify()))) exitHelper(1);
 }
 
 inline void pipePair(handle& read, handle& write) {
@@ -54,7 +62,7 @@ struct Worker {
     handle job{CreateJobObjectW(nullptr, nullptr)};
     handle input, output, process;
     Reader reader{};
-    Worker(DWORD owner, bool interact, bool managed = false) {
+    Worker(DWORD owner, bool interact, bool managed = false, bool fg = false) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         check_bool(SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation,
@@ -89,7 +97,8 @@ struct Worker {
         wchar_t exe[32768]{};
         if (!GetModuleFileNameW(nullptr, exe, 32768)) blocked();
         auto cmd = L"\"" + Text(exe) + L"\" --worker " + std::to_wstring(owner);
-        if (interact) cmd += L" --interaction";
+        if (fg) cmd += interact ? L" --foreground" : L" --foreground-off";
+        else if (interact) cmd += L" --interaction";
         else if (managed) cmd += L" --managed";
         PROCESS_INFORMATION info{};
         check_bool(CreateProcessW(exe, cmd.data(), nullptr, nullptr, TRUE,
@@ -104,9 +113,14 @@ struct Task {
     hstring id;
     std::string line;
     bool writes;
+    bool foreground = false;
+    uint64_t ticket = 0;
 };
 struct Broker {
     DWORD owner;
+    const bool foregroundCapable;
+    bool foregroundEnabled, inForeground = false, interrupting = false;
+    InputState input;
     bool interact, managed, writing = false;
     std::mutex lock;
     std::condition_variable wake;
@@ -115,17 +129,19 @@ struct Broker {
     hstring running;
     std::chrono::steady_clock::time_point deadline;
 
-    Broker(DWORD pid, bool enabled, bool dynamic = false)
-        : owner(pid), interact(enabled), managed(dynamic || enabled) {}
+    Broker(DWORD pid, bool enabled, bool dynamic = false, bool fg = false)
+        : owner(pid), foregroundCapable(fg), foregroundEnabled(fg && enabled),
+          interact(enabled), managed(dynamic || enabled) {}
 
     // The caller holds the lock. Drop replies from a cancelled worker even
     // if it completed its last read just as Stop arrived.
     void cancel(Failure const& f, std::function<void(Object const&)> const& send = reply) {
+        input.cancel();
         // An idle abort must preserve the other grants' window IDs and session.
         if (!running.empty()) {
             if (worker) TerminateJobObject(worker->job.get(), 1);
             worker.reset();
-            auto response = error(running, writing ? uncertain : f);
+            auto response = error(running, writing || (inForeground && input.sent) ? uncertain : f);
             flag(response, L"workerReset", true);
             send(response);
             running.clear();
@@ -133,29 +149,121 @@ struct Broker {
         for (auto const& task : pending) send(error(task.id, f));
         pending.clear();
     }
-    void dispatch(std::string const& line) {
-        std::lock_guard guard(lock);
+    // Let the MTA finish its current verification. Only discard window IDs
+    // if the provider is still stuck after cancellation.
+    bool interruptForeground() {
+        if (!inForeground || running.empty()) return false;
+        input.cancel();
+        if (!interrupting) {
+            interrupting = true;
+            deadline = std::chrono::steady_clock::now() + 1500ms;
+        }
+        return true;
+    }
+    void dispatch(std::string const& line, std::function<void(Object const&)> const& send = reply) {
         hstring id;
         try {
             auto r = parse(line, id);
-            if (r.method == L"abort" || r.method == L"shutdown") {
-                cancel({L"ABORTED", L"Inspection cancelled."});
-                reply(success(id));
-                if (r.method == L"shutdown") ExitProcess(0);
-            } else if (!readMethod(r.method) && !(interact && mutation(r.method)) &&
-                       !(managed && r.method == L"set_interaction")) {
-                reply(error(id, unsupported));
+            bool shutdown = r.method == L"shutdown", abort = r.method == L"abort";
+            bool control = r.method == L"set_foreground" || r.method == L"cancel_foreground";
+            bool enable = r.method == L"set_foreground" && r.params.GetNamedBoolean(L"enabled");
+            bool downgrade = managed && r.method == L"set_interaction" && !r.params.GetNamedBoolean(L"enabled");
+            // Invalidate tickets before waiting for the FIFO or its reply lock.
+            if (abort || shutdown || downgrade || (foregroundCapable && control && !enable)) input.cancel();
+            std::lock_guard guard(lock);
+            bool fg = foregroundMethod(r.method);
+            if (downgrade) foregroundEnabled = false;
+            if (downgrade || (foregroundCapable && control && !enable)) interruptForeground();
+            if (abort || shutdown || (control && foregroundCapable)) {
+                if (abort && interruptForeground()) {
+                    for (auto& task : pending) send(error(task.id, cancelled));
+                    pending.clear();
+                } else if (abort || shutdown) cancel(cancelled, send);
+                if (r.method == L"set_foreground") {
+                    if (enable && !interact) return send(error(id, unsupported));
+                    foregroundEnabled = enable;
+                }
+                Object result;
+                flag(result, L"released", enable ? false : input.finish());
+                send(success(id, result));
+                if (shutdown) exitHelper(0);
+            } else if (r.params.HasKey(L"mode") ||
+                       (!readMethod(r.method) && !(interact && mutation(r.method)) &&
+                        !(managed && r.method == L"set_interaction") &&
+                        !(fg && interact && foregroundEnabled))) {
+                send(error(id, unsupported));
             } else if (pending.size() >= 32) {
-                reply(error(id, {L"BUSY", L"Too many outstanding requests."}));
+                send(error(id, {L"BUSY", L"Too many outstanding requests."}));
             } else {
                 // Settings changes share the worker FIFO so refs survive a downgrade.
                 if (r.method == L"set_interaction") interact = r.params.GetNamedBoolean(L"enabled");
-                pending.push_back({id, line, mutation(r.method)});
+                pending.push_back({id, line, mutation(r.method), fg, input.epoch.load()});
                 wake.notify_one();
             }
         } catch (...) {
-            reply(error(id, {L"INVALID_REQUEST", L"Invalid helper request."}));
+            std::lock_guard guard(lock);
+            send(error(id, {L"INVALID_REQUEST", L"Invalid helper request."}));
         }
+    }
+    // This exchange is private to the worker pipes. Only the broker can
+    // inject input, and worker geometry never appears in a public reply.
+    bool executeForeground(Task const& task, Worker& child, std::string& response) {
+        bool connected = true;
+        auto exchange = [&](std::string const& line) {
+            std::string data;
+            Object o{nullptr};
+            if (!writeLine(child.input.get(), line) || !child.reader.line(data, maxReply) ||
+                !Object::TryParse(to_hstring(data), o) || o.GetNamedString(L"id") != task.id) {
+                connected = false;
+                throw cancelled;
+            }
+            if (!o.GetNamedBoolean(L"ok")) {
+                auto details = o.GetNamedObject(L"error");
+                throw Failure{Text(details.GetNamedString(L"code")), Text(details.GetNamedString(L"message"))};
+            }
+            return o.GetNamedObject(L"result");
+        };
+        auto verify = [&](Object const& params) {
+            Object call;
+            put(call, L"id", task.id);
+            put(call, L"method", L"_verify");
+            call.SetNamedValue(L"params", params);
+            exchange(to_string(call.Stringify()));
+        };
+        Object outcome;
+        auto a = std::make_shared<Activity>();
+        try {
+            hstring id;
+            auto request = parse(task.line, id);
+            validateForeground(request);
+            input.begin(task.ticket, a);
+            checkIntegrity(GetCurrentProcess());
+            checkDesktop();
+            auto info = exchange(task.line);
+            input.check(task.ticket, *a);
+            ForegroundRun action{owner, input, task.ticket, *a, verify};
+            InputMonitor monitor(*a);
+            action.pin(integer(request.params, L"pid"), info);
+            monitor.waitForPause([&]{ action.check(); });
+            action.run(request, info);
+            action.check();
+            outcome = success(task.id);
+        } catch (Failure const& e) {
+            if (e.code == takeover.code) a->taken = true;
+            outcome = error(task.id, input.sent ? uncertain : e);
+        } catch (...) {
+            outcome = error(task.id, input.sent ? uncertain : unsupported);
+        }
+        if (!input.finish()) outcome = error(task.id, uncertain);
+        if (a->taken || a->failed) {
+            input.cancel();
+            outcome = error(task.id, input.sent ? uncertain : a->taken ? takeover : monitorLost);
+            if (a->taken) flag(outcome, L"userTookControl", true);
+        } else if (input.epoch != task.ticket)
+            outcome = error(task.id, input.sent ? uncertain : cancelled);
+        flag(outcome, L"workerReset", false);
+        response = to_string(outcome.Stringify());
+        return connected;
     }
     void serve() {
         init_apartment(apartment_type::multi_threaded);
@@ -166,9 +274,12 @@ struct Broker {
             pending.pop_front();
             running = task.id;
             writing = false;
+            input.sent = false;
+            inForeground = task.foreground;
+            interrupting = false;
             deadline = std::chrono::steady_clock::now() + 20s;
             try {
-                if (!worker) worker = std::make_shared<Worker>(owner, interact, managed);
+                if (!worker) worker = std::make_shared<Worker>(owner, interact, managed, foregroundCapable);
             } catch (...) {
                 cancel({L"HELPER_UNAVAILABLE", L"Windows could not start the inspection worker."});
                 continue;
@@ -178,24 +289,37 @@ struct Broker {
             auto current = worker;
             guard.unlock();
             std::string response;
-            bool ok = writeLine(current->input.get(), task.line) && current->reader.line(response, maxReply);
+            bool ok = task.foreground ? executeForeground(task, *current, response) :
+                writeLine(current->input.get(), task.line) && current->reader.line(response, maxReply);
             guard.lock();
             if (worker != current) continue;
             if (!ok) {
                 cancel({L"HELPER_DISCONNECTED", L"The inspection worker exited."});
                 continue;
             }
+            if (foregroundCapable && !task.foreground) {
+                hstring id;
+                if (parse(task.line, id).method == L"probe") {
+                    auto o = Object::Parse(to_hstring(response));
+                    if (o.GetNamedBoolean(L"ok"))
+                        flag(o.GetNamedObject(L"result"), L"foregroundEnabled", foregroundEnabled);
+                    response = to_string(o.Stringify());
+                }
+            }
             running.clear();
-            if (!writeLine(GetStdHandle(STD_OUTPUT_HANDLE), std::move(response))) ExitProcess(1);
+            if (!writeLine(GetStdHandle(STD_OUTPUT_HANDLE), std::move(response))) exitHelper(1);
         }
     }
     void watch(HANDLE parent) {
         init_apartment(apartment_type::multi_threaded);
         for (;;) {
-            if (WaitForSingleObject(parent, 100) != WAIT_TIMEOUT) ExitProcess(0);
+            if (foregroundCapable) input.poll();
+            if (WaitForSingleObject(parent, foregroundCapable ? 10 : 100) != WAIT_TIMEOUT) exitHelper(0);
             std::unique_lock guard(lock, std::try_to_lock);
-            if (guard && !running.empty() && std::chrono::steady_clock::now() >= deadline)
+            if (guard && !running.empty() && std::chrono::steady_clock::now() >= deadline) {
+                if (!interrupting && interruptForeground()) continue;
                 cancel({L"TIMEOUT", L"Windows inspection timed out."});
+            }
         }
     }
 };

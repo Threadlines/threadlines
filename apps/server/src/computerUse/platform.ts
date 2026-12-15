@@ -30,6 +30,7 @@ export function computerToolsEnabled(
   settings:
     | {
         readonly enableWindowsAppInspection?: boolean;
+        readonly enableWindowsForegroundControl?: boolean;
         readonly enableWindowsAppInteraction?: boolean;
         readonly enableComputerUse?: boolean;
         readonly enableChromeControl?: boolean;
@@ -68,25 +69,45 @@ export function windowsInteractionAvailable(
 ) {
   return windowsInspectionAvailable(config, platform) && config?.windowsAppInteraction === true;
 }
-export type WindowsTools = { browser: boolean; inspection: boolean; interaction: boolean };
+export function windowsForegroundAvailable(
+  config:
+    | (Parameters<typeof windowsInteractionAvailable>[0] & {
+        windowsForegroundControl?: boolean | undefined;
+      })
+    | undefined,
+  platform: NodeJS.Platform = process.platform,
+) {
+  return windowsInteractionAvailable(config, platform) && config?.windowsForegroundControl === true;
+}
+export type WindowsTools = {
+  foreground: boolean;
+  browser: boolean;
+  inspection: boolean;
+  interaction: boolean;
+};
 export function windowsTools(
   settings:
     | {
         enableChromeControl?: boolean;
         enableWindowsAppInspection?: boolean;
+        enableWindowsForegroundControl?: boolean;
         enableWindowsAppInteraction?: boolean;
       }
     | undefined,
   available: boolean,
   interactionAvailable: boolean,
+  foregroundAvailable = false,
 ): WindowsTools {
+  const interaction =
+    available &&
+    interactionAvailable &&
+    settings?.enableWindowsAppInspection === true &&
+    settings.enableWindowsAppInteraction === true;
   return {
+    foreground:
+      interaction && foregroundAvailable && settings?.enableWindowsForegroundControl === true,
     browser: settings?.enableChromeControl === true,
-    interaction:
-      available &&
-      interactionAvailable &&
-      settings?.enableWindowsAppInspection === true &&
-      settings.enableWindowsAppInteraction === true,
+    interaction,
     inspection: available && settings?.enableWindowsAppInspection === true,
   };
 }
@@ -98,7 +119,9 @@ export function setProviderWindowsTools(next: WindowsTools | undefined) {
   providerSelection = next;
 }
 export function providerWindowsTools() {
-  return providerSelection ?? { browser: true, inspection: false, interaction: false };
+  return (
+    providerSelection ?? { browser: true, inspection: false, interaction: false, foreground: false }
+  );
 }
 // A warm provider may already have cached its MCP tool list.
 export function computerStandbyKey(attached: boolean) {
@@ -111,5 +134,7 @@ export function enabledWindowsTool(name: string, flags: WindowsTools) {
     : flags.inspection &&
         (["computer_apps", "computer_snapshot", "computer_screenshot"].includes(name) ||
           (flags.interaction &&
-            ["computer_click", "computer_type", "computer_scroll"].includes(name)));
+            (["computer_click", "computer_type", "computer_scroll"].includes(name) ||
+              (flags.foreground &&
+                ["computer_app", "computer_drag", "computer_press"].includes(name)))));
 }

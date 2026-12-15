@@ -186,6 +186,7 @@ const jsonEncoder = new TextEncoder();
 export function listOnlyGrantedTools(
   response: HttpServerResponse.HttpServerResponse,
   granted: ReadonlySet<string>,
+  replacements?: ReadonlyMap<string, unknown>,
 ): HttpServerResponse.HttpServerResponse {
   const body = response.body;
   if (body._tag !== "Uint8Array" || !body.contentType.includes("json")) return response;
@@ -211,7 +212,15 @@ export function listOnlyGrantedTools(
         typeof tool.name === "string" &&
         granted.has(tool.name),
     );
-    if (tools.length === result.tools.length) return message;
+    if (replacements)
+      for (const [i, tool] of tools.entries()) {
+        const replacement = replacements.get(tool.name);
+        if (replacement) {
+          tools[i] = replacement;
+          changed = true;
+        }
+      }
+    if (!changed && tools.length === result.tools.length) return message;
     changed = true;
     return { ...message, result: { ...result, tools } };
   };
