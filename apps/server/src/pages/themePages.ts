@@ -64,10 +64,10 @@ export function themePreviewText(input: {
         : backdrop.mode;
     const canvas2dWarning =
       backdrop.mode === "canvas" && stats.canvasContext === "2d" && cappedFps > 12
-        ? ' Canvas 2d uploads a full-window bitmap every frame and adds Retina GPU work that headless preview does not measure: switch to context: "webgl2" (or grid/pixels) for smooth motion, or lower maxFps to 12 or less.'
+        ? ' Canvas 2d uploads a full-window bitmap every frame and does about 2x the Retina GPU work of webgl2 (cost headless preview does not measure): switch to context: "webgl2" (or grid/pixels) for smooth 15 to 24 fps motion, or lower maxFps to 12 or less.'
         : "";
     lines.push(
-      `Art: ${modeLabel} mode, up to ${cappedFps} fps. Measured ${round(stats.fps, 1)} fps and ${round(stats.msPerSecond, 1)} ms of work a second: ${stats.energy}.${stats.throttled ? " The runtime slowed it down to keep it in budget; make each frame cheaper." : ""}${stats.energy === "light" ? "" : " Aim for light: heavy art steps itself down and then goes still."}${canvas2dWarning}`,
+      `Art: ${modeLabel} mode, up to ${cappedFps} fps. Measured ${round(stats.fps, 1)} fps and ${round(stats.msPerSecond, 1)} ms of work a second: ${stats.energy}.${stats.throttled ? " The runtime slowed it down to keep it in budget; make each frame cheaper." : ""}${stats.energy === "light" ? "" : " Aim for light: art over budget slows itself down, and missed frames or the desktop CPU watchdog stop it."}${canvas2dWarning}`,
     );
   }
   lines.push(

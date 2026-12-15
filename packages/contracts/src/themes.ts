@@ -568,7 +568,13 @@ export const BackdropConditions = Schema.Struct({
   visible: Schema.Boolean,
   /** The user is resizing the window or dragging a divider: the art holds still. */
   busy: Schema.Boolean,
-  /** No input and no agent working for two minutes. */
+  /**
+   * Hold the current frame without stopping the worker (for example, shortly
+   * after the window loses focus). Resumes immediately without restarting or
+   * cross-fading. Applies only to live motion.
+   */
+  hold: Schema.optionalKey(Schema.Boolean),
+  /** No input for two minutes while focused, or unfocused past the hold window. */
   idle: Schema.Boolean,
   /** The window is the one in front: the art runs at the theme's own rate. */
   focused: Schema.Boolean,

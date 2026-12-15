@@ -2,7 +2,7 @@ import type { BackdropConditions, ThemeBackdrop } from "@threadlines/contracts";
 import { color, colorBox, minimumGlassTint } from "@threadlines/shared/themeColor";
 import { glassTextColors } from "@threadlines/shared/themeContrast";
 import { deriveThemeTokens } from "@threadlines/shared/themeTokens";
-import { createRef } from "react";
+import { createRef, useState } from "react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 import { render } from "vitest-browser-react";
@@ -456,5 +456,87 @@ describe("ThemeBackdropHost", () => {
     triggerDprChange(1, 1.25);
     expect(listenersByQuery.has("(resolution: 1.25dppx)")).toBe(true);
     await expectRenderedDpr(1.25);
+  });
+
+  it("exempts unfocused hold from the progress watchdog and clears hover on hold", async () => {
+    const hoverAndClickArt = `let clicks = 0;
+    threadlines.backdrop({
+      mode: "pixels", width: 8, height: 8, hover: true,
+      draw(pixels, info) {
+        const p = info.pointer || { x: 0, y: 0, inside: false, clicks: [] };
+        clicks += p.clicks.length;
+        const r = p.inside ? 200 : 20;
+        const g = Math.min(255, clicks * 80);
+        const b = Math.min(255, Math.max(0, p.x));
+        for (let i = 0; i < pixels.data.length; i += 4) {
+          pixels.data[i] = r; pixels.data[i + 1] = g; pixels.data[i + 2] = b; pixels.data[i + 3] = 255;
+        }
+      },
+    });`;
+
+    const statuses: ThemeBackdropStatus[] = [];
+    const ref = createRef<ThemeBackdropHostHandle>();
+    let setConditions: ((next: BackdropConditions) => void) | null = null;
+    function Harness() {
+      const [conditions, update] = useState<BackdropConditions>({ ...LIVE, focused: true });
+      setConditions = update;
+      return (
+        <ThemeBackdropHost
+          ref={ref}
+          themeKey="hold-under-test"
+          backdrop={{ mode: "pixels", script: hoverAndClickArt, maxFps: 20 }}
+          base="dark"
+          tokens={tokens}
+          blur={16}
+          zones={[]}
+          conditions={conditions}
+          activity={{ working: 0, waiting: 0 }}
+          pulse={0}
+          onStatus={(status) => statuses.push(status)}
+        />
+      );
+    }
+
+    const screen = await render(<Harness />);
+    cleanup.push(() => {
+      void screen.unmount();
+    });
+
+    await vi.waitFor(
+      () => expect(statuses.some((status) => status.kind === "running")).toBe(true),
+      { timeout: 8_000, interval: 50 },
+    );
+
+    // Move inside so hover becomes active.
+    window.dispatchEvent(new PointerEvent("pointermove", { clientX: 64, clientY: 48 }));
+    await vi.waitFor(
+      async () => {
+        const [r, , b] = await readStillPixel(await ref.current!.captureStill(8, 8));
+        expect(Math.abs(r - 200)).toBeLessThanOrEqual(4);
+        expect(Math.abs(b - 64)).toBeLessThanOrEqual(4);
+      },
+      { timeout: 6_000, interval: 80 },
+    );
+
+    // Enter unfocused hold and stay past the watchdog limit: no failure, frame stays mounted.
+    setConditions!({ ...LIVE, focused: false, hold: true });
+    await new Promise((resolve) => setTimeout(resolve, BACKDROP_WATCHDOG_MS + 1_200));
+    expect(statuses.some((status) => status.kind === "failed")).toBe(false);
+    expect(frameElement()).not.toBeNull();
+
+    // A click while held (such as clicking back into the window) is queued and delivered on resume,
+    // and entering hold cleared hover (`inside: false`, `x: 0`).
+    window.dispatchEvent(new MouseEvent("click", { clientX: 40, clientY: 40, detail: 1 }));
+    setConditions!({ ...LIVE, focused: true });
+
+    await vi.waitFor(
+      async () => {
+        const [r, g, b] = await readStillPixel(await ref.current!.captureStill(8, 8));
+        expect(Math.abs(r - 20)).toBeLessThanOrEqual(4);
+        expect(Math.abs(g - 80)).toBeLessThanOrEqual(4);
+        expect(b).toBeLessThanOrEqual(4);
+      },
+      { timeout: 6_000, interval: 80 },
+    );
   });
 });

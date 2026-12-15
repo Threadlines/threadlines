@@ -6,10 +6,10 @@ import { render } from "vitest-browser-react";
 import { WorkingAnchorDots } from "../components/chat/WorkingAnchorDots";
 import { WorkingShimmer } from "../components/chat/WorkingShimmer";
 import { readAfterEachPaint } from "./frameProbe.browser-harness";
-import { installSteppedLoops, UNATTENDED_LOOP_FPS } from "./steppedLoops";
+import { installSteppedLoops } from "./steppedLoops";
 
 // Boxes sliding 300px a second, forever. At 30 poses a second one only ever
-// sits on a multiple of 10px; at 10 a second, on a multiple of 30px.
+// sits on a multiple of 10px.
 const SCENE = (
   <div style={{ position: "relative", width: 400, height: 60 }}>
     <style>{`
@@ -103,24 +103,8 @@ function stepIntervalMs(animation: Animation): number {
 
 describe("installSteppedLoops", () => {
   let uninstall: (() => void) | undefined;
-  let inFront = true;
-  let attentionChanged: (() => void) | undefined;
-  /** Puts this window in front of every other app, or behind one. */
-  const setInFront = (next: boolean) => {
-    inFront = next;
-    attentionChanged?.();
-  };
   const install = () => {
-    inFront = true;
-    uninstall = installSteppedLoops({
-      isAttended: () => inFront,
-      onChange: (listener) => {
-        attentionChanged = listener;
-        return () => {
-          attentionChanged = undefined;
-        };
-      },
-    });
+    uninstall = installSteppedLoops();
   };
   const hasBegun = (name: string) => typeof loopOf(name).animation.startTime === "number";
   afterEach(() => {
@@ -162,7 +146,7 @@ describe("installSteppedLoops", () => {
     }
   });
 
-  it("slows stepped loops while another app is in front, and brings them back", async () => {
+  it("keeps stepped loops at 30 fps across window blur and loops started while blurred", async () => {
     install();
     const screen = await render(SCENE);
     try {
@@ -170,27 +154,26 @@ describe("installSteppedLoops", () => {
         timeout: 5_000,
       });
 
-      setInFront(false);
-      const { stepped: behind } = await positionsUntil(
+      window.dispatchEvent(new Event("blur"));
+      // A loop that starts after blur is still stepped at 30 fps, never dropped to 4 fps.
+      loopOf("held").element.style.animationPlayState = "running";
+      await vi.waitFor(() => expect(isStepped(loopOf("held").animation)).toBe(true), {
+        timeout: 5_000,
+      });
+      expect(Math.abs(stepIntervalMs(loopOf("stepped").animation) - POSE_MS)).toBeLessThan(0.05);
+      expect(Math.abs(stepIntervalMs(loopOf("held").animation) - POSE_MS)).toBeLessThan(0.05);
+      const { stepped } = await positionsUntil(
         ["stepped"],
-        (seen) => new Set(seen.stepped).size > 1,
+        (seen) => new Set(seen.stepped).size > 2,
       );
-      expect(new Set(behind).size).toBeGreaterThan(1);
-      expect(offGrid(behind, 300 / UNATTENDED_LOOP_FPS)).toEqual([]);
-
-      setInFront(true);
-      const { stepped: inFront } = await positionsUntil(
-        ["stepped"],
-        (seen) => offGrid(seen.stepped, 300 / UNATTENDED_LOOP_FPS).length > 0,
-      );
-      expect(offGrid(inFront, 10)).toEqual([]);
-      expect(offGrid(inFront, 300 / UNATTENDED_LOOP_FPS).length).toBeGreaterThan(0);
+      expect(offGrid(stepped, 10)).toEqual([]);
     } finally {
+      window.dispatchEvent(new Event("focus"));
       await screen.unmount();
     }
   });
 
-  it("steps the working dots' loops and the status word's sheen", async () => {
+  it("steps the working dots' loops and the status word's sheen onto the shared 30 fps grid", async () => {
     install();
     const screen = await render(
       <>
@@ -218,17 +201,8 @@ describe("installSteppedLoops", () => {
         expect(Math.abs(stepIntervalMs(animation) - POSE_MS)).toBeLessThan(0.05);
       }
 
-      // Unattended loops with different base durations (2.6s shimmer, 3.6s gather, 8s orbit)
-      // must keep both their starts and every subsequent step locked to the shared grid.
-      const unattendedPoseMs = 1000 / UNATTENDED_LOOP_FPS;
-      setInFront(false);
-      for (const animation of loops()) {
-        expect(msOffSharedGrid(animation, unattendedPoseMs)).toBeLessThan(0.05);
-        expect(Math.abs(stepIntervalMs(animation) - unattendedPoseMs)).toBeLessThan(0.05);
-      }
-
-      // Returning to attended restores the 30 FPS grid and original durations.
-      setInFront(true);
+      // Window blur leaves all 8 loops on the 30 fps grid with their original durations.
+      window.dispatchEvent(new Event("blur"));
       for (const animation of loops()) {
         expect(msOffSharedGrid(animation, POSE_MS)).toBeLessThan(0.05);
         expect(Math.abs(stepIntervalMs(animation) - POSE_MS)).toBeLessThan(0.05);
@@ -239,6 +213,7 @@ describe("installSteppedLoops", () => {
           .toSorted((a, b) => a - b),
       ).toEqual([2600, 2600, 3600, 3600, 3600, 8000, 8000, 8000]);
     } finally {
+      window.dispatchEvent(new Event("focus"));
       await screen.unmount();
     }
   });

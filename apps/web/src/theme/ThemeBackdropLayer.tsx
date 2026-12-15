@@ -70,6 +70,8 @@ const ZONE_MIN_INTERVAL_MS = 100;
 /** Remeasure once more after this, for layout that moves by transition (the list's slide). */
 const ZONE_SETTLE_MS = 300;
 const IDLE_AFTER_MS = 2 * 60 * 1000;
+/** Brief grace after losing focus so Spotlight or quick Cmd-Tab switches don't freeze the art. */
+const UNFOCUSED_HOLD_MS = 1_500;
 const UNFOCUSED_PAUSE_MS = 30_000;
 const IDLE_CHECK_MS = 15_000;
 
@@ -124,12 +126,13 @@ export function ThemeBackdropLayer(props: {
     phone,
   });
 
-  // Match the backdrop frame's own mayRun() gate so the main-process 2s CPU
-  // watchdog stops waking up when the user is idle or thermally throttled.
+  // Match the backdrop frame's active drawing gate so the main-process 2s CPU
+  // watchdog stops waking up while held unfocused, idle, or thermally throttled.
   const liveArtActive =
     conditions.motion === "live" &&
     conditions.visible &&
     !conditions.idle &&
+    conditions.hold !== true &&
     conditions.thermal !== "serious" &&
     conditions.thermal !== "critical";
   useEffect(() => {
@@ -388,40 +391,61 @@ function useWindowFocused(): boolean {
 
 const WAKE_EVENTS = ["pointerdown", "pointermove", "keydown", "wheel", "touchstart"] as const;
 
+export interface BackdropAttentionState {
+  readonly hold: boolean;
+  readonly idle: boolean;
+}
+
 /**
- * Pauses the live backdrop when the user stops interacting with this window,
- * regardless of background or remote Fleet agent activity:
+ * Holds and pauses the live backdrop when the user stops interacting with this
+ * window, regardless of background or remote Fleet agent activity:
  * - Focused: pauses after `IDLE_AFTER_MS` (2 min) of inactivity, counting both
  *   host-page input and desktop system idle (for embedded `<webview>` browser
  *   panels) via `pageAttention.ts`.
- * - Unfocused (behind another app): pauses after `UNFOCUSED_PAUSE_MS` (30 s)
- *   so occluded windows settle to their standing frosted frame and release the
- *   backdrop worker and GPU.
+ * - Unfocused (behind or beside another app): keeps running smoothly during a
+ *   `UNFOCUSED_HOLD_MS` (1.5 s) grace window so Spotlight or quick Cmd-Tab
+ *   switches do not freeze it, then enters warm `hold` (stops ticks while
+ *   keeping the worker alive for instant exact-spot resume), and finally
+ *   transitions to `idle` at `UNFOCUSED_PAUSE_MS` (30 s from blur) to shut
+ *   down the worker and free memory.
  */
-export function useBackdropIdle(focused: boolean): boolean {
-  const [idleState, setIdleState] = useState<{
+export function useBackdropAttentionState(focused: boolean): BackdropAttentionState {
+  const [state, setState] = useState<{
     readonly focused: boolean;
+    readonly hold: boolean;
     readonly idle: boolean;
-  }>({ focused, idle: false });
+  }>({ focused, hold: false, idle: false });
   // Reconcile focus transitions during render so a quick blur -> refocus round
-  // trip never resurrects a stale focused-idle state, and blurring an already
-  // paused window stays paused instead of briefly waking for 30 s.
-  const effectiveIdle =
-    idleState.focused === focused ? idleState.idle : focused ? false : idleState.idle;
-  if (idleState.focused !== focused) {
-    setIdleState({ focused, idle: effectiveIdle });
+  // trip never resurrects a stale focused-idle or held state, and blurring an
+  // already-idle window stays paused instead of briefly waking.
+  const effectiveHold = state.focused === focused ? state.hold : false;
+  const effectiveIdle = state.focused === focused ? state.idle : focused ? false : state.idle;
+  if (state.focused !== focused) {
+    setState({ focused, hold: effectiveHold, idle: effectiveIdle });
   }
   const activeSinceRef = useRef(0);
   const checkEpochRef = useRef(0);
 
   useEffect(() => {
     if (!focused) {
-      const timer = setTimeout(() => {
-        setIdleState((prev) =>
-          !prev.focused && prev.idle ? prev : { focused: false, idle: true },
+      // Measure both thresholds from blur. An already-idle window stays paused
+      // and never regresses back to `hold`.
+      const holdTimer = setTimeout(() => {
+        setState((prev) =>
+          prev.focused || prev.idle || prev.hold
+            ? prev
+            : { focused: false, hold: true, idle: false },
+        );
+      }, UNFOCUSED_HOLD_MS);
+      const pauseTimer = setTimeout(() => {
+        setState((prev) =>
+          prev.focused || prev.idle ? prev : { focused: false, hold: false, idle: true },
         );
       }, UNFOCUSED_PAUSE_MS);
-      return () => clearTimeout(timer);
+      return () => {
+        clearTimeout(holdTimer);
+        clearTimeout(pauseTimer);
+      };
     }
     let cancelled = false;
     checkEpochRef.current += 1;
@@ -430,14 +454,20 @@ export function useBackdropIdle(focused: boolean): boolean {
       Math.min(pageIdleMs(), Math.max(0, Date.now() - activeSinceRef.current));
     const checkLocalIdle = () => {
       if (readHostIdleMs() < IDLE_AFTER_MS) {
-        setIdleState((prev) =>
-          prev.focused && !prev.idle ? prev : { focused: true, idle: false },
+        setState((prev) =>
+          prev.focused && !prev.idle && !prev.hold
+            ? prev
+            : { focused: true, hold: false, idle: false },
         );
         return;
       }
       const readSystemIdle = window.desktopBridge?.getSystemIdleMs;
       if (!readSystemIdle) {
-        setIdleState((prev) => (prev.focused && prev.idle ? prev : { focused: true, idle: true }));
+        setState((prev) =>
+          prev.focused && prev.idle && !prev.hold
+            ? prev
+            : { focused: true, hold: false, idle: true },
+        );
         return;
       }
       const epoch = checkEpochRef.current;
@@ -446,21 +476,27 @@ export function useBackdropIdle(focused: boolean): boolean {
           if (cancelled || epoch !== checkEpochRef.current) return;
           if (Number.isFinite(systemIdleMs) && systemIdleMs >= 0 && systemIdleMs < IDLE_AFTER_MS) {
             activeSinceRef.current = Math.max(activeSinceRef.current, Date.now() - systemIdleMs);
-            setIdleState((prev) =>
-              prev.focused && !prev.idle ? prev : { focused: true, idle: false },
+            setState((prev) =>
+              prev.focused && !prev.idle && !prev.hold
+                ? prev
+                : { focused: true, hold: false, idle: false },
             );
             return;
           }
           const nextIdle = readHostIdleMs() >= IDLE_AFTER_MS;
-          setIdleState((prev) =>
-            prev.focused && prev.idle === nextIdle ? prev : { focused: true, idle: nextIdle },
+          setState((prev) =>
+            prev.focused && prev.idle === nextIdle && !prev.hold
+              ? prev
+              : { focused: true, hold: false, idle: nextIdle },
           );
         },
         () => {
           if (cancelled || epoch !== checkEpochRef.current) return;
           const nextIdle = readHostIdleMs() >= IDLE_AFTER_MS;
-          setIdleState((prev) =>
-            prev.focused && prev.idle === nextIdle ? prev : { focused: true, idle: nextIdle },
+          setState((prev) =>
+            prev.focused && prev.idle === nextIdle && !prev.hold
+              ? prev
+              : { focused: true, hold: false, idle: nextIdle },
           );
         },
       );
@@ -482,7 +518,7 @@ export function useBackdropIdle(focused: boolean): boolean {
     const wake = () => {
       checkEpochRef.current += 1;
       activeSinceRef.current = Date.now();
-      setIdleState({ focused: true, idle: false });
+      setState({ focused: true, hold: false, idle: false });
     };
     const options = { capture: true, passive: true, once: true } as const;
     for (const type of WAKE_EVENTS) document.addEventListener(type, wake, options);
@@ -491,7 +527,12 @@ export function useBackdropIdle(focused: boolean): boolean {
     };
   }, [focused, effectiveIdle]);
 
-  return effectiveIdle;
+  return { hold: effectiveHold, idle: effectiveIdle };
+}
+
+/** Whether the live backdrop has transitioned into full worker-shutdown idle. */
+export function useBackdropIdle(focused: boolean): boolean {
+  return useBackdropAttentionState(focused).idle;
 }
 
 const UNKNOWN_POWER: DesktopPowerState = {
@@ -560,7 +601,7 @@ function useBackdropConditions(input: {
   const documentVisible = useDocumentVisible();
   const focused = useWindowFocused();
   const busy = useLayoutBusy();
-  const idle = useBackdropIdle(focused);
+  const { hold: unfocusedHold, idle } = useBackdropAttentionState(focused);
   const power = usePowerState();
   const motion =
     input.motionSetting === "still" || reducedMotion || input.tooHeavy || input.phone
@@ -573,19 +614,24 @@ function useBackdropConditions(input: {
       ? "serious"
       : power.thermal;
   const visible = documentVisible && input.artShown;
+  // Keep running at full rate during the brief 1.5 s blur grace before holding
+  // so losing focus never flashes a stutter before resting cleanly.
+  const effectiveFocused = focused || (!unfocusedHold && !idle);
+  const hold = motion === "live" && unfocusedHold;
   const { slowdown } = input;
   return useMemo(
     () => ({
       motion,
       visible,
       busy,
+      ...(hold ? { hold: true } : {}),
       idle,
-      focused,
+      focused: effectiveFocused,
       power: power.power,
       thermal,
       slowdown,
     }),
-    [motion, visible, busy, idle, focused, power.power, thermal, slowdown],
+    [motion, visible, busy, hold, idle, effectiveFocused, power.power, thermal, slowdown],
   );
 }
 
