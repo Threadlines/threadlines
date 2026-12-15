@@ -120,6 +120,8 @@ const FLUSH_SECONDS = ASSISTANT_STREAM_FLUSH_INTERVAL_MS / 1_000;
  */
 const TARGET_BACKLOG_SECONDS = 1.5 * FLUSH_SECONDS;
 const MAX_BACKLOG_SECONDS = 3 * FLUSH_SECONDS;
+/** Even after a long pause, show each batch within 200 ms of its DOM commit. */
+const MAX_REVEAL_MS = 200;
 /** Once the message completes, the remaining tail lands within this window. */
 const DRAIN_MS = 120;
 const MAX_FRAME_SECONDS = 0.05;
@@ -219,6 +221,7 @@ class RevealMask {
   private rate: number | null = null;
   private lastGrowthAt: number | null = null;
   private lastFrameAt: number | null = null;
+  private readonly batches: Array<{ at: number; from: number; to: number }> = [];
   private drain: { startAt: number; from: number } | null = null;
   private frame: number | null = null;
   private active = false;
@@ -269,6 +272,7 @@ class RevealMask {
       this.frame = null;
     }
     this.lastFrameAt = null;
+    this.batches.length = 0;
     this.drain = null;
     this.wasStreaming = false;
     this.awaitingDeferredSettle = false;
@@ -318,6 +322,11 @@ class RevealMask {
     const now = performance.now();
     const previousTotal = this.total;
     this.collect(mutatedTextNodes);
+    if (this.total < previousTotal) {
+      // A Markdown rewrite can shorten the text. Its old deadline must
+      // never reveal characters added after the rewrite.
+      for (const batch of this.batches) batch.to = Math.min(batch.to, this.total);
+    }
 
     const streaming = this.isStreaming();
     if (this.shown === null) {
@@ -327,11 +336,13 @@ class RevealMask {
     } else if (this.total < this.shown) {
       // Not an append (retry, edit, thread swap): never animate backwards.
       this.shown = this.total;
+      this.batches.length = 0;
       this.appliedEntryIndex = 0;
       this.appliedBlockIndex = 0;
       this.entriesMasked = false;
       this.blocksMasked = false;
     } else if (streaming && this.total > previousTotal) {
+      this.batches.push({ at: now, from: this.shown, to: this.total });
       const grown = this.total - previousTotal;
       this.rate =
         this.lastGrowthAt === null
@@ -442,6 +453,7 @@ class RevealMask {
     } else {
       // Caught up to the latest flush: stop burning animation frames until more
       // text arrives, and restart the frame clock fresh when it does.
+      this.batches.length = 0;
       if (this.frame !== null) {
         cancelAnimationFrame(this.frame);
         this.frame = null;
@@ -480,11 +492,23 @@ class RevealMask {
       });
     } else if (this.drain) {
       const progress = Math.min((now - this.drain.startAt) / DRAIN_MS, 1);
-      this.shown = this.drain.from + (this.total - this.drain.from) * progress;
+      this.shown = Math.max(
+        this.shown,
+        this.drain.from + (this.total - this.drain.from) * progress,
+      );
       if (progress >= 1) this.drain = null;
     } else {
       this.shown = this.total;
     }
+
+    // Advance each pending batch on its own clock. New text and the final
+    // drain cannot extend the deadline for text that already arrived.
+    for (const batch of this.batches) {
+      const progress = Math.max(0, Math.min(1, (now - batch.at) / MAX_REVEAL_MS));
+      this.shown = Math.max(this.shown, batch.from + (batch.to - batch.from) * progress);
+    }
+    this.shown = Math.min(this.shown, this.total);
+    while (this.batches.length && this.batches[0]!.to <= this.shown) this.batches.shift();
 
     this.apply();
     this.observer.takeRecords();

@@ -38,6 +38,40 @@ const REPLY = [
 ].join("");
 
 describe("splitStreamingAssistantMarkdownFlush", () => {
+  it("sends punctuation inside code without waiting for another paragraph", () => {
+    for (const example of ["`f(*args, **kwargs)`", "`[`", "`\\`", "``a`[*b``", "`a || b`"]) {
+      const text = "Use " + example + " here.";
+      for (let size = 1; size <= text.length; size++) {
+        expect(stream(text, size).sent).toBe(text);
+      }
+    }
+  });
+
+  it("keeps table separators outside inline code", () => {
+    const header = "| Test | Result |\n| --- | --- |\n";
+    const row = "| `a || b` | true |";
+    expect(stream(header + row, header.length).buffered).toBe(row);
+    expect(stream(header + row + "\n", header.length).buffered).toBe("");
+  });
+
+  it("releases unmatched markers at a paragraph break and still holds the new span", () => {
+    for (const marker of ["*nix", "[0, n)", "`open", "[docs](url"]) {
+      for (const gap of ["\n\n", "\r\n \t\r\n"]) {
+        const prefix = "Try " + marker + gap + "Next ";
+        const text = prefix + "**still open";
+        for (const size of [1, 3, text.length]) {
+          expect(stream(text, size).sent).toBe(prefix);
+        }
+      }
+    }
+  });
+
+  it("keeps outer markers open across code and soft line breaks", () => {
+    for (const span of ["**see `a**`\nmore", "[see `]`\nmore", "`x\ny"]) {
+      expect(stream("Read " + span, 1).buffered).toBe(span);
+    }
+  });
+
   it("sends a code block as it streams, wherever the batches cut its fences", () => {
     for (const size of [1, 2, 3, 5, 8]) {
       const { sent, buffered, waiting } = stream(REPLY, size);

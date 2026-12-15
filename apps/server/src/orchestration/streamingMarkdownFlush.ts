@@ -180,7 +180,9 @@ function stripOuterTablePipes(line: string): string {
 }
 
 function isPotentialMarkdownTableRow(line: string): boolean {
-  const trimmed = line.trim();
+  if (!line.includes("|")) return false;
+  const masked = line.includes("`") ? maskInlineCode(line) : line;
+  const trimmed = (masked.length === line.length ? masked : line).trim();
   if (!trimmed || trimmed.startsWith(">")) {
     return false;
   }
@@ -311,13 +313,14 @@ function findClosingMarkdownParenthesis(text: string, startIndex: number): numbe
   return null;
 }
 
-/** The first inline code span left open. `text` holds no fenced code block. */
-function findUnclosedInlineCodeSpanStart(text: string): number | null {
+/** Hide punctuation inside code from the link and emphasis scans, preserving offsets. */
+function maskInlineCode(text: string): string {
   let inlineCode: { start: number; tickCount: number } | null = null;
+  let masked = "";
 
   for (let index = 0; index < text.length; index += 1) {
     const char = text[index];
-    if (char === "\\") {
+    if (!inlineCode && char === "\\") {
       index += 1;
       continue;
     }
@@ -333,6 +336,7 @@ function findUnclosedInlineCodeSpanStart(text: string): number | null {
     const tickCount = runEnd - runStart;
 
     if (inlineCode && tickCount === inlineCode.tickCount) {
+      masked += text.slice(masked.length, inlineCode.start) + "`".repeat(runEnd - inlineCode.start);
       inlineCode = null;
     } else if (inlineCode === null) {
       inlineCode = { start: runStart, tickCount };
@@ -341,7 +345,8 @@ function findUnclosedInlineCodeSpanStart(text: string): number | null {
     index = runEnd - 1;
   }
 
-  return inlineCode?.start ?? null;
+  // The length of the result also marks where an unfinished span starts.
+  return masked + text.slice(masked.length, inlineCode?.start);
 }
 
 function findUnclosedLinkStart(text: string): number | null {
@@ -445,16 +450,23 @@ export function splitStreamingAssistantMarkdownFlush(
   const pendingStarts: number[] = blocks.heldStart === null ? [] : [blocks.heldStart];
   if (blocks.fence === null) {
     const outside = text.slice(blocks.outsideStart, end);
-    for (const start of [
-      findUnclosedInlineCodeSpanStart(outside),
-      findUnclosedLinkStart(outside),
-      findUnclosedEmphasisStart(outside),
-      findPendingMarkdownTableStart(outside, {
-        continuingTable: blocks.outsideStart === 0 && state.continuingTable,
-      }),
-    ]) {
-      if (start !== null) pendingStarts.push(blocks.outsideStart + start);
+    // A blank line ends a paragraph. No inline marker before it can still close.
+    let paragraphStart = 0;
+    for (const blank of outside.matchAll(/\n[ \t\r]*\n/gu)) {
+      paragraphStart = blank.index + blank[0].length;
     }
+    const inline = maskInlineCode(outside.slice(paragraphStart));
+    for (const start of [
+      inline.length,
+      findUnclosedLinkStart(inline),
+      findUnclosedEmphasisStart(inline),
+    ]) {
+      if (start !== null) pendingStarts.push(blocks.outsideStart + paragraphStart + start);
+    }
+    const tableStart = findPendingMarkdownTableStart(outside, {
+      continuingTable: blocks.outsideStart === 0 && state.continuingTable,
+    });
+    if (tableStart !== null) pendingStarts.push(blocks.outsideStart + tableStart);
   }
   if (pendingStarts.length === 0) {
     return { readyText: text, pendingText: "" };
