@@ -19,6 +19,7 @@ import {
   ChromeSnapshotToolInput,
   ChromeStatusToolInput,
   ChromeTypeToolInput,
+  WindowsActionInputs,
   ComputerAppsToolInput,
   ComputerAppToolInput,
   ComputerClickToolInput,
@@ -424,7 +425,37 @@ const windowsActionTarget = {
 };
 const interactionHelp =
   " Use a fresh snapshot ref. Omit grantId for window interaction approval. Reuse only an interaction grant for the same window. Inspect after acting and never replay an uncertain action.";
-const windowsInspectionTools = [
+const foregroundDescriptions = {
+  click: "Click a ref in the background. Foreground allows a point, right-click or double-click.",
+  type: "Fill an empty field in the background. Foreground inserts at the focused caret. Use clear=true only to replace text. No submit or control characters.",
+  scroll:
+    "Scroll by ref in the background. Foreground accepts a point or ref and one signed delta up to 1200.",
+  press:
+    "Press Enter, Tab, Shift+Tab, Space, Escape, Backspace, Delete, Home, End, Left, Right, Up, Down, PageUp or PageDown on the focused ref.",
+  drag: "Drag between two points in one window.",
+  app: "Focus or restore an existing approved window. Cannot launch or quit an app.",
+};
+const windowsForegroundTools = Object.entries(WindowsActionInputs).map(([action, parameters]) =>
+  loadedOnDemand(
+    Tool.make(`computer_${action}`, {
+      description:
+        foregroundDescriptions[action as keyof typeof foregroundDescriptions] +
+        " Foreground requires mode=foreground and Allow once on the Windows PC. Omit grantId. Never auto-escalate or replay." +
+        (["click", "type", "scroll"].includes(action)
+          ? " Background requires a fresh snapshot ref. For background only, reuse an interaction grant for this window or omit grantId for approval."
+          : "") +
+        (["click", "scroll", "drag"].includes(action)
+          ? " For points use snapshotId with window coordinates or frameId with screenshot pixels."
+          : ""),
+      parameters,
+      success: GenericResult,
+    })
+      .annotate(Tool.Readonly, false)
+      .annotate(Tool.Destructive, true)
+      .annotate(Tool.Idempotent, false),
+  ),
+);
+const windowsBackgroundTools = [
   loadedOnDemand(
     Tool.make(COMPUTER_CLICK_TOOL_NAME, {
       description: "Activate a Windows control once in the background." + interactionHelp,
@@ -469,6 +500,8 @@ const windowsInspectionTools = [
       .annotate(Tool.Readonly, false)
       .annotate(Tool.Idempotent, false),
   ),
+];
+const windowsInspectionTools = [
   loadedUpFront(
     Tool.make(COMPUTER_APPS_TOOL_NAME, {
       description:
@@ -506,6 +539,7 @@ export function computerToolsForPlatform(
 ) {
   if (platform !== "win32") return COMPUTER_TOOLS;
   return [
+    ...(flags.foreground ? windowsForegroundTools : windowsBackgroundTools),
     ...windowsInspectionTools,
     ...COMPUTER_TOOLS.filter((t) => t.name.startsWith("chrome_")),
   ].filter((t) => enabledWindowsTool(t.name, flags));

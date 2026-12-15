@@ -3,9 +3,15 @@
 
 int wmain(int argc, wchar_t** argv) {
     using namespace tl;
-    bool fg = argc == 4 && Text(argv[3]) == L"--foreground";
-    bool interact = fg || (argc == 4 && Text(argv[3]) == L"--interaction");
-    bool managed = argc == 4 && Text(argv[3]) == L"--managed";
+    // Managed brokers can start with the foreground gate closed while
+    // retaining the same worker's opaque window IDs across setting changes.
+    bool gated = argc == 5 && Text(argv[1]) == L"--owner-pid" &&
+                 Text(argv[3]) == L"--foreground" &&
+                 (Text(argv[4]) == L"--managed" || Text(argv[4]) == L"--interaction");
+    bool fg = gated || (argc == 4 && Text(argv[3]) == L"--foreground");
+    bool interact = gated ? Text(argv[4]) == L"--interaction" :
+                    fg || (argc == 4 && Text(argv[3]) == L"--interaction");
+    bool managed = gated || (argc == 4 && Text(argv[3]) == L"--managed");
     bool dormant = argc == 4 && Text(argv[1]) == L"--worker" && Text(argv[3]) == L"--foreground-off";
     if (argc != 3 && !interact && !managed && !dormant) return 2;
     DWORD owner = wcstoul(argv[2], nullptr, 10);
@@ -24,6 +30,7 @@ int wmain(int argc, wchar_t** argv) {
     handle parent{OpenProcess(SYNCHRONIZE, FALSE, owner)};
     if (!parent) return 2;
     Broker broker(owner, interact, managed, fg);
+    if (gated) broker.foregroundEnabled = false;
     brokerInput = &broker.input;
     std::thread(&Broker::watch, &broker, parent.get()).detach();
     std::thread(&Broker::serve, &broker).detach();

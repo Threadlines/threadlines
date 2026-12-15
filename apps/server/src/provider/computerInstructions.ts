@@ -20,6 +20,7 @@ export function buildComputerInstructions(
 Prefer the Threadlines browser panel for previews and ordinary browsing.
 ${flags.browser ? `For signed-in Chrome, Edge or Brave tabs, prefer ${toolPrefix}chrome_connect or ${toolPrefix}chrome_open_tab, then ${toolPrefix}chrome_snapshot with the grantId.` : ""}
 ${flags.inspection ? `For read-only Windows inspection prefer ${toolPrefix}computer_apps, then ${toolPrefix}computer_snapshot or ${toolPrefix}computer_screenshot. Omit windowId and grantId for the picker. Screenshots need separate approval.` : ""}
+${flags.foreground ? `Windows foreground control requires mode="foreground" and fresh Allow once on the Windows PC. Omit grantId. Use ${toolPrefix}computer_press for Enter or Tab, ${toolPrefix}computer_drag within one window, and ${toolPrefix}computer_app only to focus or restore. Click, type and scroll default to background. Never auto-escalate or retry after takeover, denial or uncertain input.` : ""}
 ${flags.inspection && flags.interaction ? `For Windows background actions use ${toolPrefix}computer_click, ${toolPrefix}computer_type or ${toolPrefix}computer_scroll with windowId, snapshotId and ref. Omit grantId for separate interaction approval. Only reuse an interaction grant for that window. Refresh the snapshot after each action. Never replay an uncertain action. Type replaces a draft only with clear=true and cannot submit.` : ""}
 Other computer tools remain available for unsupported tasks. Never retry denied, blocked or revoked access through another tool.
 </threadlines_computer>`;

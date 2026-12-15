@@ -508,6 +508,7 @@ export const resolveServerConfig = (
       desktopControlUrl,
       windowsAppInspection: bootstrap?.windowsAppInspection,
       windowsAppInteraction: bootstrap?.windowsAppInteraction,
+      windowsForegroundControl: bootstrap?.windowsForegroundControl,
       desktopControlToken,
       shellEnvironmentPrepared,
       autoBootstrapProjectFromCwd,

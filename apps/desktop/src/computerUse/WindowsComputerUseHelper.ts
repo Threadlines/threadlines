@@ -18,6 +18,9 @@ const METHODS = new Set([
 ]);
 
 export interface WindowsHelperOptions extends Omit<NativeHelperOptions, "hasActiveGrants"> {
+  readonly foregroundCapable?: boolean;
+  readonly foreground?: boolean;
+  readonly onTakeover?: () => void;
   readonly interaction?: boolean;
   readonly managed?: boolean;
   readonly arch?: NodeJS.Architecture;
@@ -32,6 +35,7 @@ export function resolveWindowsHelperBinaryPath(
 
 export class WindowsComputerUseHelper extends NativeHelperSupervisor {
   private interaction: boolean;
+  private foreground: boolean;
   private readonly windows: WindowsHelperOptions;
   constructor(windows: WindowsHelperOptions = {}) {
     super(
@@ -42,12 +46,35 @@ export class WindowsComputerUseHelper extends NativeHelperSupervisor {
     );
     this.windows = windows;
     this.interaction = windows.interaction === true;
+    this.foreground =
+      this.interaction && windows.foregroundCapable === true && windows.foreground === true;
   }
 
   protected override launchArgs() {
+    if (this.windows.foregroundCapable)
+      return this.foreground
+        ? ["--foreground"]
+        : ["--foreground", this.interaction ? "--interaction" : "--managed"];
     return this.interaction ? ["--interaction"] : this.windows.managed ? ["--managed"] : [];
   }
+  protected override onEvent(event: Record<string, unknown>) {
+    if (event.event === "takeover") this.windows.onTakeover?.();
+  }
+  async cancelForeground() {
+    if (!this.windows.foregroundCapable || !this.isRunning()) return;
+    const reply = await this.sendRpc<{ released: boolean }>("cancel_foreground", undefined, 500);
+    if (!reply.ok || !reply.result.released) await this.stop();
+  }
+  async setForeground(enabled: boolean) {
+    enabled = enabled && this.windows.foregroundCapable === true && this.interaction;
+    if (this.foreground === enabled) return;
+    this.foreground = enabled;
+    if (!this.isRunning()) return;
+    const reply = await this.sendRpc<{ released: boolean }>("set_foreground", { enabled }, 1000);
+    if (!reply.ok || (!enabled && !reply.result.released)) await this.stop();
+  }
   async setInteraction(enabled: boolean) {
+    if (!enabled && this.foreground) void this.setForeground(false);
     if (this.interaction === enabled) return;
     this.interaction = enabled;
     if (!this.isRunning()) return;
@@ -60,6 +87,18 @@ export class WindowsComputerUseHelper extends NativeHelperSupervisor {
   protected override validate(method: string): ComputerPolicyError | undefined {
     if (
       !METHODS.has(method) &&
+      !(
+        this.foreground &&
+        this.interaction &&
+        [
+          "foreground_click",
+          "foreground_type",
+          "foreground_scroll",
+          "foreground_press",
+          "foreground_drag",
+          "foreground_app",
+        ].includes(method)
+      ) &&
       !(this.interaction && ["click", "type", "scroll"].includes(method))
     ) {
       return {

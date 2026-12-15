@@ -158,6 +158,10 @@ export function applyServerSettingsPatch(
   // and blocked scope arrays are deduplicated and canonically ordered.
   let nextWithReplacements = {
     ...next,
+    enableWindowsForegroundControl:
+      next.enableWindowsAppInspection &&
+      next.enableWindowsAppInteraction &&
+      next.enableWindowsForegroundControl,
     enableWindowsAppInteraction:
       next.enableWindowsAppInspection && next.enableWindowsAppInteraction,
     ...(patch.providerInstances !== undefined

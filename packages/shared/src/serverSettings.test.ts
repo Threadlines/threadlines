@@ -19,6 +19,26 @@ import {
   resolveEffectiveSourceControlSettings,
 } from "./serverSettings.ts";
 
+it("requires both Windows prerequisites and never restores foreground on re-enable", () => {
+  expect(DEFAULT_SERVER_SETTINGS.enableWindowsForegroundControl).toBe(false);
+  for (const name of ["enableWindowsAppInteraction", "enableWindowsAppInspection"] as const) {
+    const active = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      enableWindowsAppInspection: true,
+      enableWindowsAppInteraction: true,
+      enableWindowsForegroundControl: true,
+    });
+    expect(active.enableWindowsForegroundControl).toBe(true);
+    const off = applyServerSettingsPatch(active, { [name]: false });
+    expect(off.enableWindowsForegroundControl).toBe(false);
+    expect(
+      applyServerSettingsPatch(off, { enableWindowsForegroundControl: true })
+        .enableWindowsForegroundControl,
+    ).toBe(false);
+    expect(applyServerSettingsPatch(off, { [name]: true }).enableWindowsForegroundControl).toBe(
+      false,
+    );
+  }
+});
 it("turns off interaction when Windows inspection is disabled", () => {
   expect(DEFAULT_SERVER_SETTINGS.enableWindowsAppInteraction).toBe(false);
   const both = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {

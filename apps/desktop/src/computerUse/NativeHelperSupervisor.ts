@@ -381,6 +381,8 @@ export abstract class NativeHelperSupervisor {
       return;
     }
 
+    if (this.foregroundBroker && parsed.userTookControl === true)
+      this.onEvent({ event: "takeover" });
     if (typeof parsed.event === "string") {
       this.onEvent(parsed);
       return;

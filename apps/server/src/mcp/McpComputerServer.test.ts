@@ -63,6 +63,7 @@ const TINY_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
 
 const DESKTOP_CLIENT: ComputerApprovalClientSession = {
+  localDesktopRenderer: true,
   subject: DESKTOP_BOOTSTRAP_SUBJECT,
   role: "owner",
   client: {
@@ -481,6 +482,7 @@ const withComputerTestHarness = async <A>(
   options: {
     readonly settings?: Parameters<typeof ServerSettingsService.layerTest>[0];
     readonly windowsAppInteraction?: boolean;
+    readonly windowsForegroundControl?: boolean;
     readonly windowsAppInspection?: boolean;
     readonly serviceOptions?: MakeComputerControlServiceOptions;
     readonly bridgeOverrides?: Readonly<Record<string, FakeBridgeRouteOverride>>;
@@ -522,6 +524,7 @@ const withComputerTestHarness = async <A>(
             desktopControlToken: bridge.token,
             windowsAppInspection: options.windowsAppInspection,
             windowsAppInteraction: options.windowsAppInteraction,
+            windowsForegroundControl: options.windowsForegroundControl,
             desktopLaunchId: "launch-test-1",
           } as never);
           const projectionLayer = Layer.succeed(ProjectionSnapshotQuery, {
@@ -729,58 +732,69 @@ describe("McpComputerServer & ComputerControlService", () => {
   it("keeps Windows prompts and Claude tools aligned with the active Windows permissions", () => {
     for (const browser of [false, true])
       for (const inspection of [false, true])
-        for (const interaction of [false, true]) {
-          const flags = windowsTools(
-            {
-              enableChromeControl: browser,
-              enableWindowsAppInspection: inspection,
-              enableWindowsAppInteraction: interaction,
-            },
-            true,
-            true,
-          );
-          expect(flags.interaction).toBe(inspection && interaction);
-          if (process.platform === "win32") {
-            try {
-              setProviderWindowsTools(flags);
-              expect(computerStandbyKey(true)).toEqual(flags);
-              const base = {
-                ...DEFAULT_SERVER_SETTINGS,
-                enableChromeControl: false,
-                enableWindowsAppInspection: false,
-                enableWindowsAppInteraction: false,
-              };
-              const measured = measureThreadlinesEagerMcpTools({
-                ...base,
+        for (const interaction of [false, true])
+          for (const foreground of [false, true]) {
+            const flags = windowsTools(
+              {
                 enableChromeControl: browser,
                 enableWindowsAppInspection: inspection,
                 enableWindowsAppInteraction: interaction,
-              });
-              expect(measured.count - measureThreadlinesEagerMcpTools(base).count).toBe(
-                computerToolsForPlatform("win32", flags).length,
-              );
-            } finally {
-              setProviderWindowsTools(undefined);
+                enableWindowsForegroundControl: foreground,
+              },
+              true,
+              true,
+              true,
+            );
+            expect(flags.foreground).toBe(inspection && interaction && foreground);
+            expect(flags.interaction).toBe(inspection && interaction);
+            if (process.platform === "win32") {
+              try {
+                setProviderWindowsTools(flags);
+                expect(computerStandbyKey(true)).toEqual(flags);
+                const base = {
+                  ...DEFAULT_SERVER_SETTINGS,
+                  enableChromeControl: false,
+                  enableWindowsAppInspection: false,
+                  enableWindowsAppInteraction: false,
+                };
+                const measured = measureThreadlinesEagerMcpTools({
+                  ...base,
+                  enableChromeControl: browser,
+                  enableWindowsAppInspection: inspection,
+                  enableWindowsAppInteraction: interaction,
+                  enableWindowsForegroundControl: foreground,
+                });
+                expect(measured.count - measureThreadlinesEagerMcpTools(base).count).toBe(
+                  computerToolsForPlatform("win32", flags).length,
+                );
+              } finally {
+                setProviderWindowsTools(undefined);
+              }
             }
+            const instructions = buildComputerInstructions("", "win32", flags);
+            expect(instructions.includes("chrome_connect")).toBe(browser);
+            expect(instructions.includes("computer_snapshot")).toBe(inspection);
+            expect(instructions.includes("computer_press")).toBe(
+              inspection && interaction && foreground,
+            );
+            expect(instructions.includes("computer_click")).toBe(inspection && interaction);
+            const tools = computerToolsForPlatform("win32", flags);
+            expect(claudeComputerToolIds("win32", flags).sort()).toEqual(
+              tools.map((tool) => "mcp__threadlines_computer__" + tool.name).sort(),
+            );
           }
-          const instructions = buildComputerInstructions("", "win32", flags);
-          expect(instructions.includes("chrome_connect")).toBe(browser);
-          expect(instructions.includes("computer_snapshot")).toBe(inspection);
-          expect(instructions.includes("computer_click")).toBe(inspection && interaction);
-          const tools = computerToolsForPlatform("win32", flags);
-          expect(claudeComputerToolIds("win32", flags).sort()).toEqual(
-            tools.map((tool) => "mcp__threadlines_computer__" + tool.name).sort(),
-          );
-        }
   });
 
   it("changes Windows tools live and scopes phone approval to one window and operation", async () => {
     const analytics: unknown[] = [];
     let pickerActive = true;
+    const dispatched = Promise.withResolvers<void>();
+    const releasePress = Promise.withResolvers<void>();
     await withComputerTestHarness(
       {
         windowsAppInspection: true,
         windowsAppInteraction: true,
+        windowsForegroundControl: true,
         onAnalyticsEvent: (name, props) => {
           analytics.push([name, props]);
         },
@@ -790,15 +804,30 @@ describe("McpComputerServer & ComputerControlService", () => {
           "/v1/grants/pending-windows": async () => ({
             payload: { ok: true, result: { pickerIds: pickerActive ? ["picker"] : [] } },
           }),
-          "/v1/computer/action": async (body) => ({
-            payload:
-              body.action === "click"
-                ? {
-                    ok: false,
-                    error: { code: "STALE_SNAPSHOT", message: "Inspect again", retryable: false },
-                  }
-                : { ok: true, result: { performed: true } },
-          }),
+          "/v1/computer/action": async (body) => {
+            if (body.action === "drag") {
+              pickerActive = false;
+              return {
+                payload: {
+                  ok: false,
+                  error: { code: "USER_TOOK_CONTROL", message: "Stopped", retryable: false },
+                },
+              };
+            }
+            if (body.action === "press") {
+              dispatched.resolve();
+              await releasePress.promise;
+            }
+            return {
+              payload:
+                body.action === "click"
+                  ? {
+                      ok: false,
+                      error: { code: "STALE_SNAPSHOT", message: "Inspect again", retryable: false },
+                    }
+                  : { ok: true, result: { performed: true } },
+            };
+          },
           "/v1/computer/window_info": async () => ({
             payload: {
               ok: true,
@@ -835,6 +864,7 @@ describe("McpComputerServer & ComputerControlService", () => {
         try {
           const opened = await openMcpSession(mcpUrl, cred.token);
           if (!("session" in opened)) throw Error("session");
+          let clickSchema = "";
           const tools = async () => {
             const response = await postMcp(
               mcpUrl,
@@ -845,6 +875,9 @@ describe("McpComputerServer & ComputerControlService", () => {
             const body = (await response.json()) as { result: { tools: { name: string }[] } };
             expect(JSON.stringify(body.result.tools)).not.toMatch(
               /macOS|Apple Vision|ScreenCaptureKit/,
+            );
+            clickSchema = JSON.stringify(
+              body.result.tools.find((t) => t.name === "computer_click") ?? {},
             );
             return body.result.tools.map((t) => t.name).sort();
           };
@@ -993,6 +1026,133 @@ describe("McpComputerServer & ComputerControlService", () => {
           expect((await read("computer_click", { ...writeTarget, windowId: 999 })).isError).toBe(
             true,
           );
+          expect((await read("computer_scroll", { ...writeTarget, deltaY: 20 })).isError).toBe(
+            false,
+          );
+          const fgTarget = { ...target, mode: "foreground" };
+          expect(clickSchema).not.toContain("frameId");
+          expect((await read("computer_click", fgTarget)).isError).toBe(true);
+          await Effect.runPromise(
+            settingsService.updateSettings({ enableWindowsForegroundControl: true }),
+          );
+          await waitFor(() => service.windowsTools?.()?.foreground === true);
+          expect(await tools()).toEqual(
+            expect.arrayContaining(["computer_press", "computer_drag", "computer_app"]),
+          );
+          expect(clickSchema).toContain("frameId");
+          for (const args of [
+            { ...fgTarget, grantId: writeTarget.grantId },
+            { ...fgTarget, submit: true },
+          ]) {
+            expect((await read("computer_type", { ...args, text: secret })).isError).toBe(true);
+          }
+          expect(
+            (
+              await read("computer_app", {
+                ...app,
+                windowId: 101,
+                mode: "foreground",
+                action: "launch",
+              })
+            ).isError,
+          ).toBe(true);
+          for (const [name, args] of [
+            ["computer_press", { key: "Alt+Tab" }],
+            ["computer_type", { text: "Hello\n" }],
+            ["computer_scroll", { deltaY: 5, deltaX: 10 }],
+          ] as const) {
+            expect((await read(name, { ...fgTarget, ...args })).isError).toBe(true);
+          }
+          const fg = read("computer_type", {
+            ...fgTarget,
+            text: secret,
+            reason: secret,
+            actionLabel: secret,
+            clear: true,
+          });
+          const consent = {
+            requestId: await request(),
+            decision: "allow_once" as const,
+            windowId: 101,
+            confirmForeground: true,
+          };
+          expect(JSON.stringify(await status())).not.toContain(secret);
+          expect((await status()).pendingApprovals[0]).toMatchObject({
+            windows: { operation: "foreground", overwriteWarning: true },
+          });
+          await expect(
+            Effect.runPromise(service.respondApproval(REMOTE_PHONE_CLIENT, consent)),
+          ).rejects.toThrow();
+          await expect(
+            Effect.runPromise(
+              service.respondApproval({ ...DESKTOP_CLIENT, localDesktopRenderer: false }, consent),
+            ),
+          ).rejects.toThrow();
+          for (const patch of [
+            { confirmForeground: false },
+            { decision: "allow_thread" as const },
+            { decision: "always_allow" as const },
+          ]) {
+            await expect(
+              Effect.runPromise(service.respondApproval(DESKTOP_CLIENT, { ...consent, ...patch })),
+            ).rejects.toThrow();
+          }
+          await Effect.runPromise(service.respondApproval(DESKTOP_CLIENT, consent));
+          expect((await fg).structuredContent).toMatchObject({ performed: true });
+          const press = read("computer_press", { ...fgTarget, key: "Enter" });
+          await Effect.runPromise(
+            service.respondApproval(DESKTOP_CLIENT, { ...consent, requestId: await request() }),
+          );
+          try {
+            await dispatched.promise;
+            const active = (await status()).activeGrants.find((g) => g.inspection === "foreground");
+            expect(active).toBeDefined();
+            const focus = read("computer_app", {
+              ...app,
+              mode: "foreground",
+              windowId: 101,
+              action: "focus",
+            });
+            const next = await request();
+            await expect(
+              Effect.runPromise(
+                service.respondApproval(DESKTOP_CLIENT, { ...consent, requestId: next }),
+              ),
+            ).rejects.toThrow(/active/);
+            await Effect.runPromise(
+              service.respondApproval(DESKTOP_CLIENT, { requestId: next, decision: "deny" }),
+            );
+            expect((await focus).isError).toBe(true);
+            await Effect.runPromise(service.stopGrant({ grantId: active!.grantId }));
+          } finally {
+            releasePress.resolve();
+          }
+          expect(JSON.stringify(await press)).toContain("OUTCOME_UNKNOWN");
+          const drag = read("computer_drag", {
+            ...app,
+            mode: "foreground",
+            windowId: 101,
+            frameId: "frame",
+            from: { x: 0, y: 0 },
+            to: { x: 10, y: 10 },
+          });
+          const dragId = await request();
+          const waiting = read("computer_press", { ...fgTarget, key: "Tab" });
+          await waitFor(async () => (await status()).pendingApprovals.length === 2);
+          await Effect.runPromise(
+            service.respondApproval(DESKTOP_CLIENT, { ...consent, requestId: dragId }),
+          );
+          expect(JSON.stringify(await drag)).toContain("USER_TOOK_CONTROL");
+          expect((await status()).pendingApprovals).toEqual([]);
+          expect((await waiting).isError).toBe(true);
+          pickerActive = true;
+          expect(JSON.stringify(analytics)).not.toContain(secret);
+          await Effect.runPromise(
+            settingsService.updateSettings({ enableWindowsForegroundControl: false }),
+          );
+          await waitFor(() => service.windowsTools?.()?.foreground === false);
+          expect(await tools()).not.toContain("computer_press");
+          expect(clickSchema).not.toContain("frameId");
           expect((await read("computer_scroll", { ...writeTarget, deltaY: 20 })).isError).toBe(
             false,
           );

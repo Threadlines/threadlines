@@ -25,7 +25,7 @@ vi.mock("node:child_process", async (importOriginal) => {
         lines.on("line", line => {
           const req = JSON.parse(line);
           if (req.method === "foreground_type") return;
-          if (req.method === "cancel_foreground") {
+          if (req.method === "cancel_foreground" || req.method==="set_foreground") {
             send({id:req.id,ok:true,result:{released:true}});
             return;
           }
@@ -145,6 +145,28 @@ describe("Windows inspection helper", () => {
     });
     expect(onWorkerReset).not.toHaveBeenCalled();
     expect((await fg.call("probe")).ok).toBe(true);
+  });
+  it("keeps foreground closed until enabled and cancels independently of a pending read", async () => {
+    helper = new WindowsComputerUseHelper({
+      ...helperOptions,
+      managed: true,
+      foregroundCapable: true,
+      interaction: true,
+    });
+    expect(await helper.call("probe")).toMatchObject({
+      result: { owner: expect.arrayContaining(["--foreground", "--interaction"]) },
+    });
+    expect((await helper.call("foreground_press")).ok).toBe(false);
+    await helper.setForeground(true);
+    expect((await helper.call("foreground_press")).ok).toBe(true);
+    const pid = helper.getPid();
+    const read = helper.call("snapshot");
+    await helper.cancelForeground();
+    await helper.setForeground(false);
+    expect((await helper.call("foreground_click")).ok).toBe(false);
+    expect(helper.getPid()).toBe(pid);
+    await helper.abortInFlight();
+    expect((await read).ok).toBe(false);
   });
   it("passes --interaction only by opt-in and downgrades a live helper", async () => {
     helper = new WindowsComputerUseHelper({ ...helperOptions, interaction: true, managed: true });
@@ -312,6 +334,37 @@ describe("Windows inspection helper", () => {
       });
       expect(workerPid()).toBe(before);
       expect(onWorkerReset).not.toHaveBeenCalled();
+    },
+    30000,
+  );
+  it.skipIf(!live)(
+    "changes managed foreground permissions without losing the native worker",
+    async () => {
+      helper = new WindowsComputerUseHelper({
+        binaryPath: liveBinary!,
+        managed: true,
+        foregroundCapable: true,
+      });
+      expect(await helper.call("probe")).toMatchObject({
+        result: { readOnly: true, foregroundEnabled: false },
+      });
+      const before = workerPid();
+      expect(before).toMatch(/^\d+$/u);
+      await helper.setInteraction(true);
+      expect(await helper.call("probe")).toMatchObject({
+        result: { readOnly: false, foregroundEnabled: false },
+      });
+      await helper.setForeground(true);
+      expect(await helper.call("probe")).toMatchObject({ result: { foregroundEnabled: true } });
+      await helper.setForeground(false);
+      expect(await helper.call("probe")).toMatchObject({
+        result: { readOnly: false, foregroundEnabled: false },
+      });
+      await helper.setInteraction(false);
+      expect(await helper.call("probe")).toMatchObject({
+        result: { readOnly: true, foregroundEnabled: false },
+      });
+      expect(workerPid()).toBe(before);
     },
     30000,
   );

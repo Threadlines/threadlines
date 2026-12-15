@@ -414,6 +414,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   windowsAppInspection: Schema.optionalKey(Schema.Boolean),
   windowsAppInteraction: Schema.optionalKey(Schema.Boolean),
+  windowsForegroundControl: Schema.optionalKey(Schema.Boolean),
   computerControl: Schema.optionalKey(Schema.Boolean),
   /**
    * The Issues page and `issues.*` RPCs across GitHub, GitLab, Azure DevOps,

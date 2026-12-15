@@ -20,6 +20,131 @@ function makeCaller(overrides: Partial<ComputerCallerIdentity> = {}): ComputerCa
 }
 
 describe("computerUsePolicy security and concurrency invariants", () => {
+  it("bounds the time to start but renews an approved foreground action while it runs", async () => {
+    let now = 0;
+    const registry = new ComputerGrantRegistry({
+      now: () => now,
+      initialFlags: {
+        enableComputerUse: false,
+        enableChromeControl: false,
+        enableWindowsAppInspection: true,
+        enableWindowsAppInteraction: true,
+        enableWindowsForegroundControl: true,
+      },
+    });
+    const caller = makeCaller();
+    const bundleId = "win:exe:test";
+    const inspection = { pid: 33, windowId: 1, operation: "foreground" as const };
+    const register = () => {
+      const g = registry.registerGrant({
+        kind: "app",
+        agentLabel: "Agent",
+        targetLabel: "Notes",
+        caller,
+        bundleId,
+        inspection: { ...inspection, once: true, blockId: bundleId },
+      });
+      if (!g.ok) throw Error(g.error.code);
+      return g.grant.grantId;
+    };
+    const idle = register(),
+      grantId = register();
+    for (now = 5000; now <= 20000; now += 5000) {
+      registry.renewLease(idle, caller);
+      registry.renewLease(grantId, caller);
+    }
+    now = 21000;
+    const result = await registry.runSerializedMutation({
+      inspection,
+      caller,
+      expectedBundleId: bundleId,
+      grantId,
+      isForeground: true,
+      execute: async () => {
+        now = 26000;
+        expect(registry.renewLease(idle, caller).ok).toBe(false);
+        expect(registry.renewLease(grantId, caller).ok).toBe(true);
+        now = 39000;
+        expect(registry.sweepExpiredLeases()).toBe(0);
+        return { ok: true, result: true };
+      },
+    });
+    expect(result.ok).toBe(true);
+    expect(
+      registry.authorizeCall({ caller, grantId, inspection, expectedBundleId: bundleId }).ok,
+    ).toBe(false);
+  });
+  it("shares background access across processes, then cancels both lock queues on takeover", async () => {
+    const registry = new ComputerGrantRegistry({
+      initialFlags: {
+        enableComputerUse: false,
+        enableChromeControl: false,
+        enableWindowsAppInspection: true,
+        enableWindowsAppInteraction: true,
+        enableWindowsForegroundControl: true,
+      },
+    });
+    const entered: string[] = [];
+    const readers = Promise.withResolvers<void>(),
+      writer = Promise.withResolvers<void>();
+    function run(name: string, pid: number, foreground: boolean) {
+      const caller = makeCaller({ threadId: name });
+      const inspection = {
+        pid,
+        windowId: 1,
+        operation: foreground ? ("foreground" as const) : ("interact" as const),
+      };
+      const bundleId = "win:exe:test";
+      const g = registry.registerGrant({
+        kind: "app",
+        agentLabel: "Agent",
+        targetLabel: "Notes",
+        caller,
+        bundleId,
+        inspection: { ...inspection, once: foreground, blockId: bundleId },
+      });
+      if (!g.ok) throw Error(g.error.code);
+      return registry.runSerializedMutation({
+        inspection,
+        caller,
+        expectedBundleId: bundleId,
+        grantId: g.grant.grantId,
+        isForeground: foreground,
+        execute: async () => {
+          entered.push(name);
+          if (foreground) {
+            await writer.promise;
+            return {
+              ok: false,
+              error: { code: "USER_TOOK_CONTROL", message: "Stopped", retryable: false },
+            };
+          }
+          await readers.promise;
+          return { ok: true, result: true };
+        },
+      });
+    }
+    const a = run("a", 1, false),
+      b = run("b", 2, false);
+    await vi.waitFor(() => expect(entered).toEqual(["a", "b"]));
+    const first = run("first", 1, true);
+    const otherReader = run("reader", 3, false);
+    await vi.waitFor(() => expect(entered).toEqual(["a", "b", "reader"]));
+    readers.resolve();
+    await Promise.all([a, b, otherReader]);
+    await vi.waitFor(() => expect(entered.at(-1)).toBe("first"));
+    const same = run("same", 1, true),
+      other = run("other", 2, true),
+      background = run("last", 4, false);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(entered.at(-1)).toBe("first");
+    writer.resolve();
+    expect(await first).toMatchObject({ ok: false, error: { code: "USER_TOOK_CONTROL" } });
+    for (const queued of [same, other])
+      expect(await queued).toMatchObject({ ok: false, error: { code: "GRANT_REVOKED" } });
+    await background;
+    expect(entered).toEqual(["a", "b", "reader", "first", "last"]);
+  });
   it("serializes Windows writes across thread-local IDs and cancels a waiter without aborting its owner", async () => {
     const abort = vi.fn();
     const registry = new ComputerGrantRegistry({
@@ -79,8 +204,7 @@ describe("computerUsePolicy security and concurrency invariants", () => {
         return { ok: true, result: 3 };
       },
     });
-    await Promise.resolve();
-    expect(order).toEqual(["a"]);
+    await vi.waitFor(() => expect(order).toEqual(["a"]));
     registry.setPaused(b.grantId, true);
     expect(await second).toMatchObject({ ok: false, error: { code: "GRANT_REVOKED" } });
     expect(abort).not.toHaveBeenCalled();

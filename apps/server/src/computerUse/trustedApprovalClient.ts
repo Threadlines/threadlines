@@ -16,6 +16,7 @@ import { DESKTOP_BOOTSTRAP_SUBJECT, thisComputerAddresses } from "../auth/utils.
 import { sessionDevicePlace } from "../orchestration/messageSentFrom.ts";
 
 export interface ComputerApprovalClientSession {
+  readonly localDesktopRenderer?: boolean;
   readonly subject: string;
   readonly role: AuthSessionRole;
   readonly client: AuthClientMetadata;
@@ -46,10 +47,18 @@ export function isTrustedComputerApprovalClient(
   return sessionDevicePlace(session, ownAddresses) === "elsewhere";
 }
 
+export function isLocalDesktopApproval(session: ComputerApprovalClientSession) {
+  return (
+    session.role === "owner" &&
+    session.subject === DESKTOP_BOOTSTRAP_SUBJECT &&
+    session.localDesktopRenderer === true
+  );
+}
 export function patchTouchesComputerControlSettings(patch: ServerSettingsPatch): boolean {
   return (
     patch.enableWindowsAppInspection !== undefined ||
     patch.enableWindowsAppInteraction !== undefined ||
+    patch.enableWindowsForegroundControl !== undefined ||
     patch.windowsBlockedApps !== undefined ||
     patch.enableComputerUse !== undefined ||
     patch.enableChromeControl !== undefined ||

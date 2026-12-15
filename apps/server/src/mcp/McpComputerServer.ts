@@ -24,6 +24,8 @@ import {
   ChromeSnapshotToolInput,
   ChromeStatusToolInput,
   ChromeTypeToolInput,
+  WindowsActionInputs,
+  validWindowsAction,
   ComputerAppsToolInput,
   ComputerAppToolInput,
   ComputerClickToolInput,
@@ -76,6 +78,7 @@ import {
 import {
   MCP_COMPUTER_ROUTE_PATH,
   normalizeMcpHttpResponse,
+  listOnlyGrantedTools,
   readBearerToken,
   unauthorizedMcpResponse,
 } from "./McpHttpServer.ts";
@@ -91,6 +94,17 @@ export class McpComputerInvocation extends Context.Service<
 
 const authenticate = Effect.gen(function* () {
   const limits = yield* makeOutsideToolLimits;
+  const computer = yield* ComputerControlService;
+  const background = new Map(
+    computerToolsForPlatform("win32", {
+      inspection: true,
+      interaction: true,
+      foreground: false,
+      browser: false,
+    })
+      .filter((t) => Object.hasOwn(WindowsActionInputs, t.name.slice("computer_".length)))
+      .map((t) => [t.name, describe(t)] as const),
+  );
   return Effect.fn("McpComputerServer.authenticate")(function* (
     handler: Effect.Effect<
       HttpServerResponse.HttpServerResponse,
@@ -111,6 +125,17 @@ const authenticate = Effect.gen(function* () {
         ...(outsideLimit !== null ? { outsideLimit } : {}),
       }),
       Effect.map(normalizeMcpHttpResponse),
+      Effect.map((response) => {
+        const flags = computer.windowsTools?.();
+        if (!flags || flags.foreground || !flags.interaction) return response;
+        // MCP copies descriptors on registration. Replace the three shared
+        // action schemas when foreground permission is off.
+        return listOnlyGrantedTools(
+          response,
+          new Set(computerToolsForPlatform("win32", flags).map((t) => t.name)),
+          background,
+        );
+      }),
     );
   });
 });
@@ -154,7 +179,7 @@ const failureResult = <E>(cause: Cause.Cause<E>) => {
   if (isComputerControlError(error)) {
     return Effect.succeed(
       textResult(
-        /DENIED|REVOKED|BLOCKED|USER_STOPPED|GRANT_NOT_FOUND/.test(error.code) &&
+        /DENIED|REVOKED|BLOCKED|USER_STOPPED|GRANT_NOT_FOUND|USER_TOOK_CONTROL/.test(error.code) &&
           !error.detail.includes("Do not retry")
           ? error.detail + " Do not retry through another tool."
           : error.detail,
@@ -277,7 +302,10 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
               onFailure: (err) =>
                 Effect.succeed(
                   badArguments(
-                    Object.is(schema, ComputerTypeToolInput) ? "Invalid field arguments." : err,
+                    Object.is(schema, ComputerTypeToolInput) ||
+                      Object.is(schema, WindowsActionInputs.type)
+                      ? "Invalid field arguments."
+                      : err,
                   ),
                 ),
               onSuccess: (input) =>
@@ -325,10 +353,16 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
                   Effect.map((shot) =>
                     imageResult({
                       label: shot.grantId
-                        ? `Window ${shot.windowId}, grant ${shot.grantId}`
+                        ? `Window ${shot.windowId}, grant ${shot.grantId}${shot.frameId ? ", frame " + shot.frameId : ""}`
                         : `Window screenshot of ${input.bundleId} (window ${input.windowId})`,
                       ...(shot.grantId
-                        ? { extra: { windowId: shot.windowId, grantId: shot.grantId } }
+                        ? {
+                            extra: {
+                              windowId: shot.windowId,
+                              grantId: shot.grantId,
+                              ...(shot.frameId ? { frameId: shot.frameId } : {}),
+                            },
+                          }
                         : {}),
                       ...shot,
                     }),
@@ -523,8 +557,21 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
   });
 
   const windows = computer.windowsTools?.() !== undefined;
+  if (windows)
+    for (const [name, schema] of Object.entries(WindowsActionInputs)) {
+      const action = name as keyof typeof WindowsActionInputs;
+      handlers["computer_" + name] = jsonHandler(schema, (caller, input) => {
+        const { bundleId, ...params } = input;
+        return computer.runComputerAction(caller, action, { bundleId, params });
+      });
+    }
   for (const tool of windows
-    ? computerToolsForPlatform("win32", { browser: true, inspection: true, interaction: true })
+    ? computerToolsForPlatform("win32", {
+        browser: true,
+        inspection: true,
+        interaction: true,
+        foreground: true,
+      })
     : COMPUTER_TOOLS) {
     if (!windows && !computer.supportsNativeApps && !tool.name.startsWith("chrome_")) continue;
     const enabled = () => !windows || enabledWindowsTool(tool.name, computer.windowsTools!()!);
@@ -536,12 +583,14 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
         : tool.annotations,
       handle: (payload) =>
         windows &&
-        ["computer_click", "computer_type", "computer_scroll"].includes(tool.name) &&
-        payload &&
-        typeof payload === "object" &&
-        ["modifiers", "point", "x", "y", "doubleClick", "button", "submit"].some(
-          (k) => k in payload && (payload as Record<string, unknown>)[k] !== false,
-        )
+        Object.hasOwn(WindowsActionInputs, tool.name.slice("computer_".length)) &&
+        (!payload ||
+          typeof payload !== "object" ||
+          !validWindowsAction(
+            tool.name.slice("computer_".length),
+            payload as Record<string, unknown>,
+            computer.windowsTools?.()?.foreground === true,
+          ))
           ? Effect.succeed(
               textResult("Unsupported Windows action.", true, {
                 code: "UNSUPPORTED_ACTION",

@@ -1,5 +1,6 @@
 import {
   windowsInteractionAvailable,
+  windowsForegroundAvailable,
   windowsInspectionAvailable,
 } from "../../computerUse/platform.ts";
 import { EnvironmentId, type ExecutionEnvironmentDescriptor } from "@threadlines/contracts";
@@ -146,6 +147,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       devices: true,
       deviceLogs: true,
       computerControl: true,
+      ...(windowsForegroundAvailable(serverConfig) ? { windowsForegroundControl: true } : {}),
       ...(windowsInteractionAvailable(serverConfig) ? { windowsAppInteraction: true } : {}),
       ...(windowsInspectionAvailable(serverConfig) ? { windowsAppInspection: true } : {}),
       deviceNames: true,
