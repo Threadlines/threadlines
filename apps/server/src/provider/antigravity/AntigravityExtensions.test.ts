@@ -1271,14 +1271,20 @@ describe("AntigravityExtensions", () => {
       assert.isFalse(budget.topContributors.some((c) => c.id === "escape"));
 
       // Compact Threadlines tool baseline stays well under 5,500 tokens on 1.5.24-1.5.25,
-      // and drops significantly on 1.5.26+ where on-demand browser/room/theme tools load lazily.
+      // and drops significantly on 1.5.26+ where on-demand browser/room/theme tools load lazily
+      // while thread_start stays billed eagerly when agent threads are enabled.
       const threadlinesBaseline = measureThreadlinesEagerMcpTools(undefined);
       const threadlinesNativeLazy = measureThreadlinesEagerMcpTools(undefined, {
         nativeLazyMcp: true,
       });
+      const threadlinesNativeLazyNoThreads = measureThreadlinesEagerMcpTools(
+        { agentThreads: "off" } as never,
+        { nativeLazyMcp: true },
+      );
       assert.isBelow(Math.ceil(threadlinesBaseline.bytes / 4), 5_500);
       assert.isBelow(threadlinesNativeLazy.bytes, threadlinesBaseline.bytes - 6_000);
       assert.isBelow(Math.ceil(threadlinesNativeLazy.bytes / 4), 3_000);
+      assert.isAbove(threadlinesNativeLazy.bytes - threadlinesNativeLazyNoThreads.bytes, 1_000);
 
       const budget1526 = await computeAntigravityCustomizationBudget({
         profileDir,

@@ -308,6 +308,7 @@ export const ThreadStartTool = loadedOnDemand(
       success: ThreadStartResult,
     }).annotate(Tool.Title, "Start threads"),
   ),
+  { antigravityUpFront: true },
 );
 
 export const ThreadListTool = loadedOnDemand(

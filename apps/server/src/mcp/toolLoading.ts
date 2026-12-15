@@ -32,9 +32,23 @@ export const CLAUDE_ALWAYS_LOAD_META_KEY = "anthropic/alwaysLoad";
 /** The `_meta` key Antigravity CLI 1.5.26+ reads to load a tool eagerly instead of lazily. */
 export const ANTIGRAVITY_ALWAYS_LOAD_META_KEY = "antigravity/alwaysLoad";
 
-/** Marks a tool loaded when the model looks it up, not up front. */
-export const loadedOnDemand = <T extends Tool.Any>(tool: T): T =>
-  tool.annotate(Tool.Meta, { [CLAUDE_ALWAYS_LOAD_META_KEY]: false }) as T;
+/**
+ * Marks a tool loaded when the model looks it up, not up front.
+ *
+ * Pass `{ antigravityUpFront: true }` to keep Claude Code (and other
+ * `anthropic/alwaysLoad` readers) on demand while loading the tool eagerly on
+ * Antigravity 1.5.26+ (`antigravity/alwaysLoad: true`). Use this when
+ * Antigravity's untyped lazy `call_mcp_tool` wrapper trips upstream mid-stream
+ * 400 errors on nested or array arguments (`antigravity-cli` #2310).
+ */
+export const loadedOnDemand = <T extends Tool.Any>(
+  tool: T,
+  options?: { readonly antigravityUpFront?: boolean | undefined },
+): T =>
+  tool.annotate(Tool.Meta, {
+    [CLAUDE_ALWAYS_LOAD_META_KEY]: false,
+    ...(options?.antigravityUpFront === true ? { [ANTIGRAVITY_ALWAYS_LOAD_META_KEY]: true } : {}),
+  }) as T;
 
 /** Marks an up-front tool eager for providers whose MCP tools default to lazy (Antigravity 1.5.26+). */
 export const loadedUpFront = <T extends Tool.Any>(tool: T): T =>
@@ -50,6 +64,10 @@ export const toolMeta = (tool: Tool.Any): Record<string, unknown> | undefined =>
 /** Whether this tool is held in the prompt from the first turn. */
 export const isLoadedUpFront = (tool: Tool.Any): boolean =>
   toolMeta(tool)?.[CLAUDE_ALWAYS_LOAD_META_KEY] !== false;
+
+/** Whether Antigravity 1.5.26+ loads this tool eagerly instead of behind `call_mcp_tool`. */
+export const isAntigravityLoadedUpFront = (tool: Tool.Any): boolean =>
+  toolMeta(tool)?.[ANTIGRAVITY_ALWAYS_LOAD_META_KEY] === true;
 
 /**
  * What a Claude session is told about the tools it has to look up: a line for
