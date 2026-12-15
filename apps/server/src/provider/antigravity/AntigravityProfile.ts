@@ -15,7 +15,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readEnvVar, setEnvVar } from "../ProviderInstanceEnvironment.ts";
 import * as fs from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join, posix, resolve, win32 } from "node:path";
 
 import { resolveCommandPath } from "@threadlines/shared/shell";
 import * as Effect from "effect/Effect";
@@ -51,6 +51,87 @@ export const antigravityStateDirOf = (profileDir: string) => resolve(profileDir,
 /** The agent's own state dir inside the profile. */
 export const antigravityAgentDir = (profileDir: string) =>
   join(profileDir, ANTIGRAVITY_APP_DATA_DIR);
+
+function windowsPathRoot(pathStr: string): string {
+  const root = win32.parse(pathStr).root.replaceAll("/", "\\").toLowerCase();
+  if (root === "\\\\?\\unc\\" || root === "\\\\.\\unc\\") {
+    const normalized = pathStr.replaceAll("/", "\\").toLowerCase();
+    const match = /^(\\\\[?.]\\unc\\[^\\]+\\[^\\]+)(?:\\|$)/u.exec(normalized);
+    return match ? `${match[1]}\\` : "";
+  }
+  return root;
+}
+
+/**
+ * Value for `agy acp --app-data-dir` when launching with `effectiveProfileDir`.
+ *
+ * `agy acp` joins `--app-data-dir` beneath `--gemini-dir` using Go's
+ * `filepath.Join` without resolving symlinks. Plain launches use the bare
+ * folder name (`antigravity-acp`). Overlay sessions under
+ * `agy-tmp/<hash>/run-<id>/gemini-home` pass the relative path back to
+ * `<profileDir>/antigravity-acp` so Go cleans it directly to the permanent
+ * profile path instead of recording ephemeral `agy-tmp` paths in conversation
+ * history, while keeping `filepath.Base` equal to `antigravity-acp`.
+ *
+ * Falls back to `ANTIGRAVITY_APP_DATA_DIR` (the overlay's link or junction)
+ * when a safe relative path cannot be formed, such as across Windows drives or
+ * UNC shares.
+ */
+export function antigravityAppDataDirArg(
+  effectiveProfileDir: string,
+  profileDir: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const pathApi = platform === "win32" ? win32 : posix;
+  if (!pathApi.isAbsolute(effectiveProfileDir) || !pathApi.isAbsolute(profileDir)) {
+    return ANTIGRAVITY_APP_DATA_DIR;
+  }
+  if (platform === "win32") {
+    const effectiveRoot = windowsPathRoot(effectiveProfileDir);
+    const profileRoot = windowsPathRoot(profileDir);
+    if (effectiveRoot.length <= 1 || profileRoot.length <= 1 || effectiveRoot !== profileRoot) {
+      return ANTIGRAVITY_APP_DATA_DIR;
+    }
+  }
+  const resolvedEffective = pathApi.resolve(effectiveProfileDir);
+  const resolvedProfile = pathApi.resolve(profileDir);
+  if (platform === "win32") {
+    const resolvedEffectiveRoot = windowsPathRoot(resolvedEffective);
+    const resolvedProfileRoot = windowsPathRoot(resolvedProfile);
+    if (
+      resolvedEffectiveRoot.length <= 1 ||
+      resolvedProfileRoot.length <= 1 ||
+      resolvedEffectiveRoot !== resolvedProfileRoot
+    ) {
+      return ANTIGRAVITY_APP_DATA_DIR;
+    }
+  }
+  const sameProfile =
+    platform === "win32"
+      ? resolvedEffective.toLowerCase() === resolvedProfile.toLowerCase()
+      : resolvedEffective === resolvedProfile;
+  if (sameProfile) {
+    return ANTIGRAVITY_APP_DATA_DIR;
+  }
+  const realAppDataDir = pathApi.join(resolvedProfile, ANTIGRAVITY_APP_DATA_DIR);
+  const relativePath = pathApi.relative(resolvedEffective, realAppDataDir);
+  if (
+    relativePath.length === 0 ||
+    pathApi.isAbsolute(relativePath) ||
+    pathApi.basename(relativePath) !== ANTIGRAVITY_APP_DATA_DIR
+  ) {
+    return ANTIGRAVITY_APP_DATA_DIR;
+  }
+  // Prefix `./` (or `.\` on Windows) if the path starts with `-` so CLI flag
+  // parsers cannot mistake the first path segment for an option.
+  const arg = relativePath.startsWith("-") ? `.${pathApi.sep}${relativePath}` : relativePath;
+  const rejoined = pathApi.join(resolvedEffective, arg);
+  const matchesTarget =
+    platform === "win32"
+      ? rejoined.toLowerCase() === realAppDataDir.toLowerCase()
+      : rejoined === realAppDataDir;
+  return matchesTarget ? arg : ANTIGRAVITY_APP_DATA_DIR;
+}
 
 /**
  * Where the CLI keeps a Google sign-in when it uses file storage (see
