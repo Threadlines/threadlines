@@ -142,6 +142,14 @@ export class AcpRequestError extends Schema.TaggedError<AcpRequestError>()("AcpR
     });
   }
 
+  static overloaded(message = "Overloaded", data?: unknown) {
+    return new AcpRequestError({
+      code: -32004,
+      errorMessage: message,
+      ...(data !== undefined ? { data } : {}),
+    });
+  }
+
   toProtocolError() {
     const data = Schema.is(Schema.Json)(this.data) ? this.data : undefined;
     return AcpSchema.Error.make({

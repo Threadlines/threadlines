@@ -135,10 +135,11 @@ that account's agent sees, including skills the agent keeps in its own profile. 
 Settings). When two have the same name, the first wins in this order:
 `~/.gemini/config/skills`, the project's `.gemini/skills`, `~/.gemini/antigravity-cli/skills`, the
 project's `.agents/skills`, `.agent/skills`, then `~/.agents/skills` (1.5.16+). Folders a `skills.json` declares come after those: the project's
-`.agents/skills.json` in the project and each folder above it up to the repository root, then
+`.agents/skills.json` in the project and each folder above it up to the `.git` or `.jj` repository root, then
 `~/.gemini/config/skills.json`. Threadlines follows the same rules as Antigravity for these files:
 `inherits` reads another file, `include_only` and `exclude` match names exactly, a nested skill
-loads only when `include_only` names it (`category/my-skill`), `~` is not expanded, and a project's
+loads only when `include_only` names it (`category/my-skill`), leading `~` and `~/` expand to the
+home directory on Antigravity 1.5.30+ (leaving `~name` entries literal), and a project's
 file can only point inside the project. A project skill folder that is a link to somewhere outside
 the project is not listed, though Antigravity may still load it: Threadlines doesn't read outside a
 project for it. Skills of plugins installed in that account's profile are listed unless the plugin

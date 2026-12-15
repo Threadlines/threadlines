@@ -145,6 +145,7 @@ import {
   acpAvailableDecisions,
   acpPermissionOptionId,
   isAcpAuthRequiredError,
+  isAcpOverloadedError,
   isAcpQuotaExceededError,
   mapAcpToAdapterError,
 } from "./AcpAdapterSupport.ts";
@@ -1121,6 +1122,13 @@ function isQuotaExceededFailure(error: unknown): boolean {
   const wrapped =
     typeof error === "object" && error !== null && "cause" in error ? error.cause : undefined;
   return isAcpQuotaExceededError(error) || isAcpQuotaExceededError(wrapped);
+}
+
+/** An ACP overloaded error (`-32004`), as thrown or as the cause of the adapter's wrapper. */
+function isOverloadedFailure(error: unknown): boolean {
+  const wrapped =
+    typeof error === "object" && error !== null && "cause" in error ? error.cause : undefined;
+  return isAcpOverloadedError(error) || isAcpOverloadedError(wrapped);
 }
 
 export function makeAcpAdapter<Settings extends AcpProviderSettings>(
@@ -5010,7 +5018,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           ? ("auth" as const)
           : isQuotaExceededFailure(failure)
             ? ("rate_limit" as const)
-            : undefined);
+            : isOverloadedFailure(failure)
+              ? ("overloaded" as const)
+              : undefined);
       const detail = reportedFailure
         ? reportedFailure
         : failure instanceof Error

@@ -39,7 +39,9 @@ const failLoadSession = process.env.T3_ACP_FAIL_LOAD_SESSION === "1";
 const agentInfo = process.env.T3_ACP_AGENT_INFO;
 /** Refuses the first prompt it gets, as an agent that errors before taking it does. */
 let failFirstPrompt =
-  process.env.T3_ACP_FAIL_FIRST_PROMPT === "1" || process.env.T3_ACP_FAIL_FIRST_PROMPT === "quota"
+  process.env.T3_ACP_FAIL_FIRST_PROMPT === "1" ||
+  process.env.T3_ACP_FAIL_FIRST_PROMPT === "quota" ||
+  process.env.T3_ACP_FAIL_FIRST_PROMPT === "overloaded"
     ? process.env.T3_ACP_FAIL_FIRST_PROMPT
     : undefined;
 /** Ends every prompt with this stop reason and no reply, as a refusing model does. */
@@ -476,7 +478,9 @@ const program = Effect.gen(function* () {
         failFirstPrompt = undefined;
         return yield* mode === "quota"
           ? AcpError.AcpRequestError.quotaExceeded("Cannot continue right now.")
-          : AcpError.AcpRequestError.invalidParams("The mock agent refused this prompt.");
+          : mode === "overloaded"
+            ? AcpError.AcpRequestError.overloaded("Service is temporarily busy.")
+            : AcpError.AcpRequestError.invalidParams("The mock agent refused this prompt.");
       }
 
       if (silentPromptStopReason) {

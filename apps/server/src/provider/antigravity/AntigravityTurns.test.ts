@@ -1897,6 +1897,41 @@ describe("Antigravity turn reading", () => {
       failureCategory: "rate_limit",
       usageLimit: { resetsAt: "2026-11-23T12:00:45.200Z" },
     });
+    // 1.5.28 NON_RETRYABLE_QUOTA_EXCEEDED surfaces as quota exhaustion (Go map, JSON, or bare token).
+    expect(
+      antigravityFailure({
+        errorText:
+          "Details: [map[metadata:map[quotaResetDelay:30m0s] reason:NON_RETRYABLE_QUOTA_EXCEEDED]]",
+        nowMs,
+      }),
+    ).toEqual({
+      errorMessage: "You've reached your Antigravity quota for now.",
+      failureCategory: "rate_limit",
+      usageLimit: { resetsAt: "2026-11-23T12:30:00.000Z" },
+    });
+    expect(
+      antigravityFailure({
+        errorText:
+          'RESOURCE_EXHAUSTED (code 429): Quota exceeded. {"details":[{"reason":"NON_RETRYABLE_QUOTA_EXCEEDED"}]}',
+        nowMs,
+      }),
+    ).toEqual({
+      errorMessage: "You've reached your Antigravity quota for now.",
+      failureCategory: "rate_limit",
+      usageLimit: {},
+    });
+    // Prepaid balance still takes precedence over NON_RETRYABLE_QUOTA_EXCEEDED.
+    expect(
+      antigravityFailure({
+        errorText:
+          'RESOURCE_EXHAUSTED (code 429): Your organization\'s prepaid balance is insufficient. {"reason":"NON_RETRYABLE_QUOTA_EXCEEDED"}',
+        nowMs,
+      }),
+    ).toEqual({
+      errorMessage:
+        "Your organization's prepaid balance is insufficient. Contact your administrator to add funds.",
+      failureCategory: "refusal",
+    });
     expect(
       antigravityFailure({
         errorText: "PRESOURCE_EXHAUSTED (code 429): Too many requests.",
@@ -1977,6 +2012,28 @@ describe("Antigravity turn reading", () => {
         };
         expect((yield* check({ error: timed }))?.usageLimit?.window).toBeUndefined();
         expect(asked).toHaveLength(1);
+
+        // 1.5.28 NON_RETRYABLE_QUOTA_EXCEEDED is also recognized and filled from the plan meter.
+        const nonRetryable = {
+          _tag: "AcpRequestError",
+          errorMessage: "RESOURCE_EXHAUSTED: NON_RETRYABLE_QUOTA_EXCEEDED",
+        };
+        expect(yield* check({ error: nonRetryable })).toMatchObject({
+          failureCategory: "rate_limit",
+          usageLimit: { window: "weekly", resetsAt: "2026-11-24T00:00:00.000Z" },
+        });
+        expect(asked).toHaveLength(2);
+
+        // ACP -32004 overloaded keeps failureCategory="overloaded" even when carrying a recognized API error code.
+        const overloadedWithApiStatus = {
+          _tag: "AcpRequestError",
+          code: -32004,
+          errorMessage: "UNAVAILABLE (code 500): Service busy.",
+        };
+        expect(yield* check({ error: overloadedWithApiStatus })).toEqual({
+          errorMessage: "Antigravity: Service busy. (500 UNAVAILABLE)",
+          failureCategory: "overloaded",
+        });
       }),
   );
 

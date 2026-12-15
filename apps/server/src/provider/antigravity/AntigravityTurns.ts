@@ -24,6 +24,7 @@ import * as Effect from "effect/Effect";
 import type * as EffectAcpSchema from "effect-acp/schema";
 
 import { httpStatusFailureCategory } from "../providerFailureCategory.ts";
+import { isAcpOverloadedError } from "../acp/AcpAdapterSupport.ts";
 import type {
   AcpPromptFailure,
   AcpPromptOutcome,
@@ -122,8 +123,13 @@ const GRPC_STATUS_NAMES =
   "CANCELLED|UNKNOWN|INVALID_ARGUMENT|DEADLINE_EXCEEDED|NOT_FOUND|ALREADY_EXISTS|PERMISSION_DENIED|RESOURCE_EXHAUSTED|FAILED_PRECONDITION|ABORTED|OUT_OF_RANGE|UNIMPLEMENTED|INTERNAL|UNAVAILABLE|DATA_LOSS|UNAUTHENTICATED";
 /** 1.5 with a Google account: "STATUS (code NNN): message". */
 const STATUS_ERROR = new RegExp(`(${GRPC_STATUS_NAMES}) \\(code (\\d{3})\\): (\\P{Cc}+)`, "u");
-/** Go map (`reason:QUOTA_EXHAUSTED`) or 1.5 JSON (`"reason": "QUOTA_EXHAUSTED"`). */
-const QUOTA_EXHAUSTED = /(?:\breason:QUOTA_EXHAUSTED\b|"reason"\s*:\s*"QUOTA_EXHAUSTED")/u;
+/**
+ * Go map (`reason:QUOTA_EXHAUSTED`, `reason:NON_RETRYABLE_QUOTA_EXCEEDED`),
+ * 1.5 JSON (`"reason": "QUOTA_EXHAUSTED"` / `"NON_RETRYABLE_QUOTA_EXCEEDED"`),
+ * or bare `NON_RETRYABLE_QUOTA_EXCEEDED` (CLI 1.5.28+).
+ */
+const QUOTA_EXHAUSTED =
+  /(?:\breason:(?:QUOTA_EXHAUSTED|NON_RETRYABLE_QUOTA_EXCEEDED)\b|"reason"\s*:\s*"(?:QUOTA_EXHAUSTED|NON_RETRYABLE_QUOTA_EXCEEDED)"|\bNON_RETRYABLE_QUOTA_EXCEEDED\b)/u;
 /** Gemini Enterprise empty prepaid wallet (CLI 1.5.17+): stops immediately, no quota reset timer. */
 const PREPAID_BALANCE_INSUFFICIENT =
   /prepaid balance is insufficient|\bPREPAID_BALANCE_INSUFFICIENT\b/iu;
@@ -213,6 +219,7 @@ export function antigravityFailure(input: {
   readonly errorText: string | undefined;
   readonly stopReason?: string | undefined;
   readonly reachedModel?: boolean;
+  readonly overloaded?: boolean;
   readonly nowMs: number;
 }): AcpPromptFailure | undefined {
   const text = input.errorText ?? "";
@@ -244,25 +251,42 @@ export function antigravityFailure(input: {
     };
   }
   const api = parseApiError(text);
-  if (api === undefined) return { errorMessage: UNKNOWN_ERROR_MESSAGE };
-  const rateLimited = api.httpStatus === 429 || api.status === "RESOURCE_EXHAUSTED";
+  if (api === undefined) {
+    return {
+      errorMessage: UNKNOWN_ERROR_MESSAGE,
+      ...(input.overloaded === true ? { failureCategory: "overloaded" as const } : {}),
+    };
+  }
+  const rateLimited =
+    input.overloaded !== true && (api.httpStatus === 429 || api.status === "RESOURCE_EXHAUSTED");
   const resetsAt = rateLimited ? quotaResetAt(text, input.nowMs) : undefined;
-  const failureCategory = rateLimited
-    ? "rate_limit"
-    : api.httpStatus === 404
-      ? input.reachedModel === true
-        ? "server_error"
-        : "model_unavailable"
-      : api.httpStatus === 401 || api.status === "UNAUTHENTICATED"
-        ? input.reachedModel === true
-          ? "server_error"
-          : "auth"
-        : httpStatusFailureCategory(api.httpStatus);
+  const failureCategory =
+    input.overloaded === true
+      ? "overloaded"
+      : rateLimited
+        ? "rate_limit"
+        : api.httpStatus === 404
+          ? input.reachedModel === true
+            ? "server_error"
+            : "model_unavailable"
+          : api.httpStatus === 401 || api.status === "UNAUTHENTICATED"
+            ? input.reachedModel === true
+              ? "server_error"
+              : "auth"
+            : httpStatusFailureCategory(api.httpStatus);
   return {
     errorMessage: `Antigravity: ${api.message} (${api.status.startsWith(String(api.httpStatus)) ? api.status : `${api.httpStatus} ${api.status}`})`,
     ...(failureCategory !== undefined ? { failureCategory } : {}),
     ...(resetsAt !== undefined ? { usageLimit: { resetsAt } } : {}),
   };
+}
+
+/** Whether an ACP error carries code `-32004` (`overloaded`). */
+function isAcpOverloaded(error: unknown): boolean {
+  return (
+    isAcpOverloadedError(error) ||
+    (isRecord(error) && error._tag === "AcpRequestError" && error.code === -32004)
+  );
 }
 
 /** The error text an ACP error carries: its message and any data the agent attached. */
@@ -343,6 +367,7 @@ function antigravityPromptOutcome(
             // Words it doesn't recognize keep the core's own reading.
             if ("error" in answer) {
               const errorText = acpErrorText(answer.error);
+              const overloaded = isAcpOverloaded(answer.error);
               const recognized =
                 errorText !== undefined &&
                 (PREPAID_BALANCE_INSUFFICIENT.test(errorText) ||
@@ -351,7 +376,7 @@ function antigravityPromptOutcome(
                   VALIDATION_REQUIRED.test(errorText) ||
                   LOST_THINKING_SIGNATURE.test(errorText));
               return recognized
-                ? yield* withMeterReset(antigravityFailure({ errorText, nowMs }))
+                ? yield* withMeterReset(antigravityFailure({ errorText, overloaded, nowMs }))
                 : undefined;
             }
             // A normal end can hide an upstream error that only the

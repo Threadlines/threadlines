@@ -46,6 +46,20 @@ export const ANTIGRAVITY_NATIVE_LAZY_MCP_MIN_VERSION = "1.5.26";
 export const ANTIGRAVITY_EMBEDDED_MEDIA_MIN_VERSION = "1.5.27";
 
 /**
+ * First Antigravity CLI version where built-in skills unpacked under
+ * `<appDataDir>/builtin/skills` are excluded from the 20,000-token user
+ * customization budget.
+ */
+export const ANTIGRAVITY_BUILTIN_SKILLS_EXEMPT_MIN_VERSION = "1.5.30";
+
+/**
+ * First Antigravity CLI version where customization manifests (`skills.json`,
+ * `plugins.json`, `rules.json`) expand leading `~` and `~/` paths to the
+ * user's home directory.
+ */
+export const ANTIGRAVITY_TILDE_MANIFEST_MIN_VERSION = "1.5.30";
+
+/**
  * Compares a semver `version` against a plain `major.minor.patch` `floor`,
  * treating prerelease tags (e.g. `1.5.26-rc1`) as older than the release.
  * Returns `undefined` when `version` is not parseable.
@@ -90,6 +104,32 @@ export function antigravitySupportsEmbeddedMediaVersion(
 ): boolean {
   if (!version) return false;
   return antigravityMeetsVersionFloor(version, ANTIGRAVITY_EMBEDDED_MEDIA_MIN_VERSION) === true;
+}
+
+/**
+ * Whether an Antigravity CLI version excludes built-in skills from the
+ * 20,000-token user customization budget (`1.5.30+`). Returns `false` when
+ * the version is missing or unknown.
+ */
+export function antigravityExemptsBuiltinSkillsVersion(
+  version: string | null | undefined,
+): boolean {
+  if (!version) return false;
+  return (
+    antigravityMeetsVersionFloor(version, ANTIGRAVITY_BUILTIN_SKILLS_EXEMPT_MIN_VERSION) === true
+  );
+}
+
+/**
+ * Whether an Antigravity CLI version expands leading `~` and `~/` paths in
+ * customization manifests (`1.5.30+`). Returns `false` only when a known
+ * version is strictly older than `1.5.30`.
+ */
+export function antigravitySupportsTildeManifestPaths(version: string | null | undefined): boolean {
+  const trimmed = version?.trim();
+  if (!trimmed) return true;
+  const meets = antigravityMeetsVersionFloor(trimmed, ANTIGRAVITY_TILDE_MANIFEST_MIN_VERSION);
+  return meets ?? true;
 }
 
 export type AntigravityAssetKey =

@@ -71,6 +71,7 @@ import {
   antigravityMeetsVersionFloor,
   antigravitySupportsEmbeddedMediaVersion,
   antigravitySupportsNativeLazyMcpVersion,
+  antigravitySupportsTildeManifestPaths,
   type AntigravityPlatformRelease,
 } from "../antigravity/AntigravityRelease.ts";
 import type { AntigravityReleaseSource } from "../antigravity/AntigravityReleaseSource.ts";
@@ -2110,6 +2111,7 @@ export function makeAntigravityDescriptor(
           profileDir: paths.profileDir,
           userHome,
           includeHomeAgentsSkills: antigravitySupportsHomeAgentsSkills(installedVersion),
+          expandHomeInManifests: antigravitySupportsTildeManifestPaths(installedVersion),
         });
       }),
     modelDiscoveryTimeoutMs: ANTIGRAVITY_DISCOVERY_TIMEOUT_MS,

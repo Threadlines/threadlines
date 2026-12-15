@@ -548,6 +548,13 @@ describe("Antigravity swarm tool formatting", () => {
         .title,
     ).toBe("Switch @parser model to neon");
     expect(
+      apply({ title: "Run swarm", rawInput: { action: "model", name: "all", model: "neon" } })
+        .title,
+    ).toBe("Switch all swarm workers to neon");
+    expect(apply({ title: "Run swarm", rawInput: { action: "model", name: "@all" } }).title).toBe(
+      "Switch swarm model for all workers",
+    );
+    expect(
       apply({ title: "Run swarm", rawInput: { action: "title", title: "Release audit" } }).title,
     ).toBe('Set swarm title "Release audit"');
     expect(

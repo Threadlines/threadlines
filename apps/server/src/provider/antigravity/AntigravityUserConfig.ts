@@ -35,7 +35,17 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  posix,
+  relative,
+  resolve,
+  sep,
+  win32,
+} from "node:path";
 
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -118,6 +128,26 @@ interface SharedConfigRecord {
 /** Beside the profile, so the record is outside the folder the agent keeps as its home. */
 export const antigravitySharedConfigRecordPath = (profileDir: string) =>
   `${profileDir}.shared-config.json`;
+
+/**
+ * Expands a leading `~` or `~/` (plus `~\` on Windows) in an Antigravity
+ * customization manifest path to `userHome` (CLI 1.5.30+, with 1.5.31 ensuring
+ * `~name` entries stay literal).
+ */
+export function expandAntigravityHomePath(
+  entryPath: string,
+  userHome: string | undefined,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const trimmedHome = userHome?.trim();
+  if (!trimmedHome) return entryPath;
+  const pathApi = platform === "win32" ? win32 : posix;
+  if (entryPath === "~") return pathApi.resolve(trimmedHome);
+  if (entryPath.startsWith("~/") || (platform === "win32" && entryPath.startsWith("~\\"))) {
+    return pathApi.join(pathApi.resolve(trimmedHome), entryPath.slice(2));
+  }
+  return entryPath;
+}
 
 function isSafeEntryName(name: string): boolean {
   return (
