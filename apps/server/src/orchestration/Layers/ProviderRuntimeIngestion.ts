@@ -58,6 +58,10 @@ import { turnAdmission } from "../turnAdmission.ts";
 import { metricAttributes, providerFirstOutputDuration } from "../../observability/Metrics.ts";
 import { isAgentOutputEvent } from "../../provider/turnLatency.ts";
 import {
+  isAttachmentBootstrapPromptEcho,
+  repeatsAttachmentPrompt,
+} from "../../provider/promptSuggestions.ts";
+import {
   checkpointFileFromParsedDiff,
   parseTurnDiffFilesFromUnifiedDiff,
 } from "../../checkpointing/Diffs.ts";
@@ -3646,6 +3650,19 @@ const make = Effect.gen(function* () {
         return;
       }
       if (event.type === "turn.prompt-suggestion.updated") {
+        const suggestionText =
+          typeof event.payload.suggestion === "string" ? event.payload.suggestion : null;
+        if (suggestionText !== null && isAttachmentBootstrapPromptEcho(suggestionText)) {
+          yield* Effect.logDebug(
+            "provider runtime ingestion ignored attachment-placeholder prompt suggestion",
+            {
+              eventId: event.eventId,
+              threadId: thread.id,
+              turnId: event.turnId,
+            },
+          );
+          return;
+        }
         const eventParticipantId = event.participantId ?? null;
         const participantSelection =
           eventParticipantId === null
@@ -3666,6 +3683,11 @@ const make = Effect.gen(function* () {
           return;
         }
         const holdsSlot = eventParticipantId === sessionSlotParticipantId(thread.session);
+        const turnId = toTurnId(event.turnId);
+        let projectedTurn:
+          | Effect.Success<ReturnType<typeof projectionTurnRepository.getByTurnId>>
+          | undefined;
+        let detail: Effect.Success<ReturnType<typeof resolveThreadDetail>> | undefined;
         if (holdsSlot) {
           if (
             STRICT_PROVIDER_LIFECYCLE_GUARD &&
@@ -3686,18 +3708,17 @@ const make = Effect.gen(function* () {
           // A room agent's background prompt suggestion can finish after
           // another agent takes the session slot. Keep it only for an active
           // participant's own completed turn on its current provider instance.
-          const turnId = toTurnId(event.turnId);
           const matchesInstance =
             !STRICT_PROVIDER_LIFECYCLE_GUARD ||
             event.providerInstanceId === undefined ||
             sameId(event.providerInstanceId, participantSelection.instanceId);
-          const projectedTurn =
+          projectedTurn =
             turnId !== undefined && matchesInstance
               ? yield* projectionTurnRepository
                   .getByTurnId({ threadId: thread.id, turnId })
                   .pipe(Effect.orElseSucceed(() => Option.none()))
               : Option.none();
-          const detail =
+          detail =
             Option.isSome(projectedTurn) && projectedTurn.value.state === "completed"
               ? yield* resolveThreadDetail(thread.id)
               : undefined;
@@ -3732,13 +3753,64 @@ const make = Effect.gen(function* () {
             return;
           }
         }
+        if (suggestionText !== null && turnId !== undefined) {
+          if (projectedTurn === undefined) {
+            projectedTurn = yield* projectionTurnRepository
+              .getByTurnId({ threadId: thread.id, turnId })
+              .pipe(Effect.orElseSucceed(() => Option.none()));
+          }
+          if (detail === undefined) {
+            detail = yield* resolveThreadDetail(thread.id);
+          }
+          const boundMessageId = Option.isSome(projectedTurn)
+            ? projectedTurn.value.pendingMessageId
+            : null;
+          const canUsePendingTurnStart =
+            boundMessageId === null &&
+            holdsSlot &&
+            thread.latestTurn?.turnId === turnId &&
+            (Option.isNone(projectedTurn) || projectedTurn.value.providerInitiated !== true);
+          const pendingMessageId =
+            boundMessageId ??
+            (canUsePendingTurnStart
+              ? Option.getOrNull(
+                  yield* projectionTurnRepository
+                    .getPendingTurnStartByThreadId({ threadId: thread.id })
+                    .pipe(
+                      Effect.map(Option.map((pending) => pending.messageId)),
+                      Effect.orElseSucceed(() => Option.none()),
+                    ),
+                )
+              : null);
+          const turnUserMessages =
+            detail === undefined
+              ? []
+              : detail.messages.filter(
+                  (message) =>
+                    message.role === "user" &&
+                    message.sideTurnId === undefined &&
+                    ((pendingMessageId !== null && message.id === pendingMessageId) ||
+                      message.turnId === turnId),
+                );
+          if (repeatsAttachmentPrompt(turnUserMessages, suggestionText)) {
+            yield* Effect.logDebug(
+              "provider runtime ingestion ignored attachment-echo prompt suggestion",
+              {
+                eventId: event.eventId,
+                threadId: thread.id,
+                turnId,
+              },
+            );
+            return;
+          }
+        }
         // Only compare against the slot session's providerThreadId when this
         // agent holds the slot; another agent's session would misattribute it
         // as a subagent.
         const attribution = holdsSlot
           ? providerThreadIdFromEvent(event) !== undefined &&
             !thread.session?.providerThreadId?.trim()
-            ? ((yield* resolveThreadDetail(thread.id)) ?? thread)
+            ? (detail ?? (yield* resolveThreadDetail(thread.id)) ?? thread)
             : thread
           : { session: null, subagents: [] };
         const activities = yield* projectRuntimeActivities(event, attribution, thread.id);
