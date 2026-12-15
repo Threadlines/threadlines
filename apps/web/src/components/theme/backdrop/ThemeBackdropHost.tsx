@@ -158,7 +158,10 @@ const mayRun = (conditions: BackdropConditions) =>
   conditions.thermal !== "critical";
 
 const shouldDraw = (conditions: BackdropConditions) =>
-  conditions.motion === "live" && mayRun(conditions) && !conditions.busy;
+  conditions.motion === "live" &&
+  mayRun(conditions) &&
+  !conditions.busy &&
+  conditions.hold !== true;
 
 export const ThemeBackdropHost = forwardRef<ThemeBackdropHostHandle, ThemeBackdropHostProps>(
   function ThemeBackdropHost(props, ref) {
@@ -508,17 +511,28 @@ function BackdropFrame(props: BackdropFrameProps) {
   }, [working, waiting, post]);
 
   const { motion, visible, busy, idle, focused, power, thermal, slowdown } = props.conditions;
+  const hold = props.conditions.hold === true;
   useEffect(() => {
     const state = session.current;
     if (!state.started) return;
     post({
       type: "conditions",
-      conditions: { motion, visible, busy, idle, focused, power, thermal, slowdown },
+      conditions: {
+        motion,
+        visible,
+        busy,
+        ...(hold ? { hold: true } : {}),
+        idle,
+        focused,
+        power,
+        thermal,
+        slowdown,
+      },
     });
     // Coming back to drawing gets a fresh grace period before the watchdog judges it.
     state.lastProgressAt = performance.now();
     state.lastHeartbeatAt = performance.now();
-  }, [motion, visible, busy, idle, focused, power, thermal, slowdown, post]);
+  }, [motion, visible, busy, hold, idle, focused, power, thermal, slowdown, post]);
   const { pulse } = props;
   // The Glass slider moving, or new theme colors: new text bounds and clarity, same frame.
   const textsKey = JSON.stringify(textsFor(props.tokens, props.textRatio));
@@ -540,8 +554,10 @@ function BackdropFrame(props: BackdropFrameProps) {
     post({ type: "pulse", kind: "turn-done" });
   }, [pulse, post]);
 
-  // Pointer input: completed clicks always while live; throttled hover only when the art opted in.
+  // Pointer input: completed clicks while live (including warm hold so a refocusing click lands);
+  // throttled hover only when the art opted in and is not held unfocused.
   const pointerActive = props.conditions.motion === "live" && mayRun(props.conditions);
+  const hoverActive = pointerActive && wantsHover && props.conditions.hold !== true;
   useEffect(() => {
     if (!pointerActive) return;
     let onDivider = false;
@@ -591,15 +607,17 @@ function BackdropFrame(props: BackdropFrameProps) {
     window.addEventListener("pointerup", onPointerEnd, passiveCapture);
     window.addEventListener("pointercancel", onPointerEnd, passiveCapture);
     window.addEventListener("click", onClick, passiveCapture);
-    if (!wantsHover) {
-      return () => {
-        clearDividerReset();
-        window.removeEventListener("pointerdown", onPointerDown, { capture: true });
-        window.removeEventListener("pointerup", onPointerEnd, { capture: true });
-        window.removeEventListener("pointercancel", onPointerEnd, { capture: true });
-        window.removeEventListener("click", onClick, { capture: true });
-      };
-    }
+    return () => {
+      clearDividerReset();
+      window.removeEventListener("pointerdown", onPointerDown, { capture: true });
+      window.removeEventListener("pointerup", onPointerEnd, { capture: true });
+      window.removeEventListener("pointercancel", onPointerEnd, { capture: true });
+      window.removeEventListener("click", onClick, { capture: true });
+    };
+  }, [pointerActive, post]);
+
+  useEffect(() => {
+    if (!hoverActive) return;
     let lastSentAt = Number.NEGATIVE_INFINITY;
     let trailingTimer: number | null = null;
     let pendingMove: { x: number; y: number } | null = null;
@@ -647,17 +665,12 @@ function BackdropFrame(props: BackdropFrameProps) {
     document.documentElement.addEventListener("pointerleave", onLeave);
     window.addEventListener("blur", onLeave);
     return () => {
-      clearDividerReset();
-      window.removeEventListener("pointerdown", onPointerDown, { capture: true });
-      window.removeEventListener("pointerup", onPointerEnd, { capture: true });
-      window.removeEventListener("pointercancel", onPointerEnd, { capture: true });
-      window.removeEventListener("click", onClick, { capture: true });
       window.removeEventListener("pointermove", onMove);
       document.documentElement.removeEventListener("pointerleave", onLeave);
       window.removeEventListener("blur", onLeave);
       onLeave();
     };
-  }, [pointerActive, wantsHover, post]);
+  }, [hoverActive, post]);
 
   // The watchdog: a frame that stops answering, or answers but stops drawing, is removed.
   useEffect(() => {

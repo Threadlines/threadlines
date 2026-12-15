@@ -3,7 +3,11 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
 
 import { useStore } from "../store";
-import { selectBackdropActivitySummary, useBackdropIdle } from "./ThemeBackdropLayer";
+import {
+  selectBackdropActivitySummary,
+  useBackdropAttentionState,
+  useBackdropIdle,
+} from "./ThemeBackdropLayer";
 
 function IdleHarness({
   initialFocused,
@@ -16,6 +20,23 @@ function IdleHarness({
   onSetFocused(setFocused);
   const idle = useBackdropIdle(focused);
   return <span data-testid="idle">{idle ? "idle" : "active"}</span>;
+}
+
+function AttentionHarness({
+  initialFocused,
+  onSetFocused,
+}: {
+  readonly initialFocused: boolean;
+  readonly onSetFocused: (setFocused: (next: boolean) => void) => void;
+}) {
+  const [focused, setFocused] = useState(initialFocused);
+  onSetFocused(setFocused);
+  const attention = useBackdropAttentionState(focused);
+  return (
+    <span data-testid="attention">
+      {attention.idle ? "idle" : attention.hold ? "hold" : "active"}
+    </span>
+  );
 }
 
 describe("ThemeBackdropLayer", () => {
@@ -124,6 +145,79 @@ describe("ThemeBackdropLayer", () => {
 
       setFocused!(true);
       await expect.element(screen.getByTestId("idle")).toHaveTextContent("active");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("holds unfocused backdrops after 1.5 s, pauses at 30 s, and resets cleanly on refocus", async () => {
+    vi.useFakeTimers();
+    let setFocused: ((next: boolean) => void) | null = null;
+    const screen = await render(
+      <AttentionHarness
+        initialFocused={true}
+        onSetFocused={(fn) => {
+          setFocused = fn;
+        }}
+      />,
+    );
+    try {
+      await expect.element(screen.getByTestId("attention")).toHaveTextContent("active");
+
+      // Blur starts the 1.5 s grace window: still active at 1499 ms, held at 1500 ms.
+      setFocused!(false);
+      await vi.advanceTimersByTimeAsync(1_499);
+      await expect.element(screen.getByTestId("attention")).toHaveTextContent("active");
+      await vi.advanceTimersByTimeAsync(1);
+      await expect.element(screen.getByTestId("attention")).toHaveTextContent("hold");
+
+      // Refocusing during hold resumes immediately and cancels pending timers.
+      setFocused!(true);
+      await expect.element(screen.getByTestId("attention")).toHaveTextContent("active");
+
+      // A rapid blur -> focus -> blur sequence measures the 1.5 s hold from the second blur.
+      setFocused!(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+      setFocused!(true);
+      await vi.advanceTimersByTimeAsync(200);
+      setFocused!(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect.element(screen.getByTestId("attention")).toHaveTextContent("active");
+      await vi.advanceTimersByTimeAsync(500);
+      await expect.element(screen.getByTestId("attention")).toHaveTextContent("hold");
+
+      // Remains held until 30 s from the second blur, then transitions to full idle.
+      await vi.advanceTimersByTimeAsync(28_499);
+      await expect.element(screen.getByTestId("attention")).toHaveTextContent("hold");
+      await vi.advanceTimersByTimeAsync(1);
+      await expect.element(screen.getByTestId("attention")).toHaveTextContent("idle");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("keeps an already focused-idle window paused instead of regressing to hold on blur", async () => {
+    vi.useFakeTimers();
+    let setFocused: ((next: boolean) => void) | null = null;
+    const screen = await render(
+      <AttentionHarness
+        initialFocused={true}
+        onSetFocused={(fn) => {
+          setFocused = fn;
+        }}
+      />,
+    );
+    try {
+      await vi.advanceTimersByTimeAsync(135_000);
+      await expect.element(screen.getByTestId("attention")).toHaveTextContent("idle");
+
+      setFocused!(false);
+      await expect.element(screen.getByTestId("attention")).toHaveTextContent("idle");
+      await vi.advanceTimersByTimeAsync(2_000);
+      await expect.element(screen.getByTestId("attention")).toHaveTextContent("idle");
+
+      setFocused!(true);
+      await expect.element(screen.getByTestId("attention")).toHaveTextContent("active");
     } finally {
       await screen.unmount();
     }

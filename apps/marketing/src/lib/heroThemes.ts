@@ -46,8 +46,8 @@ export const HERO_FRAME_PATH = "/hero/backdrop-frame.html";
 
 /** Showcase files and the SHA-256 of each as published in Threadlines/themes (its showcase index). */
 export const SHOWCASE_FILE_SHA256 = {
-  "nexus-minimal": "cbcb29f0f379dc0b9495e2f0ca817aee7298a9dc21943100322a2d5985b3bd9a",
-  "obsidian-cube": "33cbfd626472605f3ade138fa7eae62e0793b230463faaa0b13b4dde5065de5b",
+  "nexus-minimal": "1a6601b5a26c85c39e71a9f3e7b1d2b126e359e37b646f0698017933910f3663",
+  "obsidian-cube": "ebe6abf5123c220bfb47ed458aa3fac5714efdafd58519ed2c613b369844b825",
   sommarstuga: "650046ce858d8b1d179c35bb49d0f6027df3a9ae8dc7a798610ce6cab760162f",
 } as const;
 type ShowcaseId = keyof typeof SHOWCASE_FILE_SHA256;

@@ -301,11 +301,12 @@ export function backdropFrameRuntime(
 
   const readConditions = (value: unknown): BackdropConditions | null => {
     if (!isRecord(value)) return null;
-    const { motion, visible, busy, idle, focused, power, thermal, slowdown } = value;
+    const { motion, visible, busy, hold, idle, focused, power, thermal, slowdown } = value;
     if (motion !== "live" && motion !== "still") return null;
     if (
       typeof visible !== "boolean" ||
       typeof busy !== "boolean" ||
+      (hold !== undefined && typeof hold !== "boolean") ||
       typeof idle !== "boolean" ||
       typeof focused !== "boolean"
     ) {
@@ -322,7 +323,17 @@ export function backdropFrameRuntime(
       return null;
     }
     if (!isInt(slowdown, 0, limits.maxSlowdown)) return null;
-    return { motion, visible, busy, idle, focused, power, thermal, slowdown };
+    return {
+      motion,
+      visible,
+      busy,
+      ...(hold !== undefined ? { hold } : {}),
+      idle,
+      focused,
+      power,
+      thermal,
+      slowdown,
+    };
   };
 
   // ---------------------------------------------------------------------
@@ -1556,7 +1567,14 @@ void main() {
     }
     if (fadeNext) {
       fadeNext = false;
-      beginFade();
+      // If the opening frame arrived while already in an unfocused hold, show it
+      // directly rather than starting a fade that `fadeStep` would immediately freeze.
+      if (conditions?.hold === true) {
+        stillImage?.close();
+        stillImage = null;
+      } else {
+        beginFade();
+      }
     }
     render();
     drawnFrames += 1;
@@ -2555,10 +2573,14 @@ void main() {
     // switched to (often by keyboard) shows its art at once.
     if (c.busy || now() < busyUntil) return drawnFrames === 0 ? "running" : "hold";
     // Still: one frame of the art, then it stands, frosted and tinted like
-    // the live art. A frame already on screen (from before Still, or the
-    // still's fade) stays; after a lost context, or once the window settles
-    // at a new size, one is drawn again.
+    // the live art. Checked before unfocused hold so Still / phone / Reduce
+    // Motion always shut down their worker instead of keeping it warm.
     if (c.motion === "still") return shown === null || stillStale ? "running" : "paused";
+    // Unfocused hold freezes live motion with the worker kept warm so refocus
+    // resumes from the exact scene without restarting or cross-fading. Checking
+    // `shown === null` ensures WebGL context restoration or a freshly loaded
+    // theme still paints a frame before holding.
+    if (c.hold === true) return shown === null ? "running" : "hold";
     return "running";
   };
 
@@ -2598,6 +2620,10 @@ void main() {
       tickTimer = null;
       lastTickAt = null;
       lastTickDue = null;
+      // Reset budget accumulation across holds so held time never averages down
+      // per-second work and falsely relaxes `throttle`.
+      budgetSamples = [];
+      budgetStart = now();
       if (resumeTimer !== null) win.clearTimeout(resumeTimer);
       const wait = busyUntil - now();
       if (wait > 0) resumeTimer = win.setTimeout(schedule, wait + 1);
@@ -2806,6 +2832,8 @@ void main() {
 
   /** Tests: each worker's last frame reply, so one can be replayed once its worker is gone. */
   const lastReplies = new Map<Art, unknown>();
+  /** Tests: handle from WEBGL_lose_context so tests can restore a context after losing it. */
+  let loseContextExt: { loseContext(): void; restoreContext(): void } | null = null;
 
   const onInit = (message: Record<string, unknown>) => {
     if (theme || failed) return;
@@ -2938,6 +2966,10 @@ void main() {
         const next = readConditions(message.conditions);
         if (!next) return;
         if (conditions?.busy && !next.busy) busyUntil = now() + timing.busyResumeMs;
+        if (conditions?.hold === true && next.hold !== true) {
+          budgetSamples = [];
+          budgetStart = now();
+        }
         conditions = next;
         schedule();
         return;
@@ -3025,7 +3057,12 @@ void main() {
       return;
     }
     if (message.type === "test:lose-context") {
-      gl?.getExtension("WEBGL_lose_context")?.loseContext();
+      loseContextExt = gl?.getExtension("WEBGL_lose_context") ?? null;
+      loseContextExt?.loseContext();
+      return;
+    }
+    if (message.type === "test:restore-context") {
+      loseContextExt?.restoreContext();
       return;
     }
     if (message.type === "test:replay-stale") {

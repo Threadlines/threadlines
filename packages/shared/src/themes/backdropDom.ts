@@ -97,7 +97,7 @@ export interface BackdropGL {
     layer: number,
   ): void;
   generateMipmap(target: number): void;
-  getExtension(name: "WEBGL_lose_context"): { loseContext(): void } | null;
+  getExtension(name: "WEBGL_lose_context"): { loseContext(): void; restoreContext(): void } | null;
   getProgramInfoLog(program: GLHandle): string | null;
   getProgramParameter(program: GLHandle, name: number): unknown;
   getShaderInfoLog(shader: GLHandle): string | null;

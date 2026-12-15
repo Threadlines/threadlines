@@ -1062,4 +1062,98 @@ describe("backdrop frame", { timeout: 60_000 }, () => {
     await mounted.framesAbove(resumed.drawnFrames + 2);
     expect(mounted.messages.some((message) => message.type === "failure")).toBe(false);
   });
+
+  it("freezes ticks while held unfocused, keeps the worker warm, and resumes immediately from the same scene", async () => {
+    mounted = await mountFrame();
+    mounted.start("grid", GRID_ART, [COLUMN]);
+    await mounted.framesAbove(3);
+
+    mounted.post({ type: "conditions", conditions: { ...LIVE, hold: true } });
+    await waitForFrame(async () => {
+      const p = await mounted!.probe();
+      expect(p.state).toBe("hold");
+      expect(p.ticks).toBe(p.drawnFrames);
+    });
+    const held = await mounted.probe();
+    expect(held.workerAlive).toBe(true);
+
+    // Resize, activity changes, and turn-done pulses while held must not wake ticks.
+    mounted.post({ type: "viewport", width: 760, height: 480, dpr: window.devicePixelRatio || 1 });
+    mounted.post({ type: "activity", activity: { working: 2, waiting: 0 } });
+    mounted.post({ type: "pulse", kind: "turn-done" });
+    await sleep(350);
+    const stillHeld = await mounted.probe();
+    expect(stillHeld.state).toBe("hold");
+    expect(stillHeld.workerAlive).toBe(true);
+    expect(stillHeld.generation).toBe(held.generation);
+    expect(stillHeld.ticks).toBe(held.ticks);
+    expect(stillHeld.drawnFrames).toBe(held.drawnFrames);
+
+    // Clearing hold resumes immediately without restarting the worker, fading, or jumping art time.
+    const resumedAt = performance.now();
+    mounted.post({ type: "conditions", conditions: { ...LIVE, focused: true } });
+    const resumed = await mounted.framesAbove(stillHeld.drawnFrames);
+    expect(resumed.generation).toBe(stillHeld.generation);
+    expect(resumed.fading).toBe(false);
+    expect(resumed.t).toBeGreaterThan(stillHeld.t);
+    expect(resumed.t - stillHeld.t).toBeLessThan((performance.now() - resumedAt) / 1000 + 0.25);
+  });
+
+  it("lets Motion: Still shut down its worker even when hold is set", async () => {
+    mounted = await mountFrame();
+    mounted.start("grid", GRID_ART, [COLUMN]);
+    mounted.post({ type: "conditions", conditions: { ...LIVE, motion: "still", hold: true } });
+    await mounted.framesAbove(0);
+    await waitForFrame(async () => {
+      const p = await mounted!.probe();
+      expect(p.workerAlive).toBe(false);
+      expect(p.state).toBe("paused");
+    });
+  });
+
+  it("redraws one frame without fading when a context restores or a theme opens during hold", async () => {
+    mounted = await mountFrame();
+    const white = document.createElement("canvas");
+    white.width = 16;
+    white.height = 10;
+    const context = white.getContext("2d")!;
+    context.fillStyle = "#fff";
+    context.fillRect(0, 0, white.width, white.height);
+
+    // Opening while already held paints the first frame directly (no frozen fade), then holds.
+    mounted.post({ type: "test:fade-ms", ms: 60_000 });
+    mounted.start(
+      "grid",
+      `threadlines.backdrop({ mode: "grid", cell: { width: 10, height: 14 }, glyphs: " #",
+        draw(grid) {
+          for (let i = 0; i < grid.glyph.length; i++) {
+            grid.glyph[i] = -1;
+            grid.bg.fill(0, i * 4, i * 4 + 3);
+            grid.bg[i * 4 + 3] = 255;
+          }
+        } });`,
+      [COLUMN],
+      [],
+      white.toDataURL("image/png"),
+    );
+    mounted.post({ type: "conditions", conditions: { ...LIVE, hold: true } });
+    const first = await mounted.framesAbove(0);
+    expect(first.fading).toBe(false);
+    expect((await mounted.shownNow()).column?.high).toBeLessThan(0.05);
+    await waitForFrame(async () => expect((await mounted!.probe()).state).toBe("hold"));
+
+    // Losing and restoring the WebGL context while held clears `shown`, repaints one frame, then holds again.
+    const beforeLoss = await mounted.probe();
+    mounted.post({ type: "test:lose-context" });
+    await waitForFrame(async () => expect((await mounted!.probe()).workerAlive).toBe(false));
+    mounted.post({ type: "test:restore-context" });
+    const restored = await mounted.framesAbove(beforeLoss.drawnFrames);
+    expect(restored.fading).toBe(false);
+    await waitForFrame(async () => {
+      const p = await mounted!.probe();
+      expect(p.state).toBe("hold");
+      expect(p.workerAlive).toBe(true);
+    });
+    expect(mounted.messages.some((message) => message.type === "failure")).toBe(false);
+  });
 });

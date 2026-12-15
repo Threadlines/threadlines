@@ -1017,6 +1017,18 @@ it.layer(NodeServices.layer)("themePreviewText", (it) => {
       });
       assert.include(webgl, "canvas (webgl2) mode, up to 24 fps");
       assert.notInclude(webgl, 'context: "webgl2"');
+
+      const heavy = themePreviewText({
+        manifest: baseManifest(24),
+        problems: [],
+        fontProblem: null,
+        report: {
+          ...previewReport("webgl2"),
+          stats: { ...previewReport("webgl2").stats, energy: "heavy" as const, msPerSecond: 65 },
+        },
+      });
+      assert.include(heavy, "art over budget slows itself down");
+      assert.include(heavy, "missed frames or the desktop CPU watchdog stop it");
     }),
   );
 });
