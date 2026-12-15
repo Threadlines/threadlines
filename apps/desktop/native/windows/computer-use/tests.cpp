@@ -117,7 +117,7 @@ void policyTests() {
     Inspection inspector(GetCurrentProcessId());
     Inspection enabled(GetCurrentProcessId(), true);
     auto probe = enabled.run({L"probe", Object{}});
-    require(integer(probe, L"protocolVersion") == 3 && !probe.GetNamedBoolean(L"readOnly") &&
+    require(integer(probe, L"protocolVersion") == 4 && !probe.GetNamedBoolean(L"readOnly") &&
             probe.GetNamedBoolean(L"canInteract") == probe.GetNamedBoolean(L"canInspect"), "probe");
     require(inspector.run({L"probe", Object{}}).GetNamedBoolean(L"readOnly"), "read-only default");
     Object mode;
@@ -606,6 +606,7 @@ void cancellationTests() {
     }
     std::cout << "Native cancellation during a live edit passed" << std::endl;
 }
+#include "foregroundTests.h"
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -613,8 +614,12 @@ int wmain(int argc, wchar_t** argv) {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
     try {
         if (argc == 3 && Text(argv[1]) == L"--worker") return coverProcess();
+        if (argc == 4 && Text(argv[1]) == L"--worker" && Text(argv[3]) == L"--foreground")
+            return foregroundClient(wcstoul(argv[2], nullptr, 10));
         if (argc == 4 && Text(argv[1]) == L"--worker") return blockedWorker();
         policyTests();
+        foregroundTests();
+        liveForegroundTests();
         liveTests(WS_POPUP);
         liveTests(WS_OVERLAPPEDWINDOW);
         actionTests();

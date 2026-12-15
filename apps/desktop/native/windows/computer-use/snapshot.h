@@ -133,12 +133,21 @@ struct Ref {
     bool writable = false;
     Text scrollTarget;
 };
+struct Frame {
+    Text id;
+    Bounds bounds;
+    Crop crop;
+    uint32_t width, height;
+};
 struct Snapshot {
+    Bounds bounds{};
     Text id = uuid();
     std::map<Text, Ref> refs;
 };
 struct History {
     std::deque<Snapshot> snapshots;
+    std::optional<Frame> frame;
+    void invalidate() { snapshots.clear(); frame.reset(); }
     void retain(Snapshot s) {
         snapshots.push_back(std::move(s));
         if (snapshots.size() > 3) snapshots.pop_front();
@@ -368,6 +377,7 @@ public:
         WindowTree view(hwnd, pid, limits);
         Array nodes;
         Snapshot snapshot;
+        snapshot.bounds = bounds;
         Text tree;
         std::vector<Text> scrollTargets;
         view.scan([&](Path const& path) {

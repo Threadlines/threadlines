@@ -3,9 +3,11 @@
 
 int wmain(int argc, wchar_t** argv) {
     using namespace tl;
-    bool interact = argc == 4 && Text(argv[3]) == L"--interaction";
+    bool fg = argc == 4 && Text(argv[3]) == L"--foreground";
+    bool interact = fg || (argc == 4 && Text(argv[3]) == L"--interaction");
     bool managed = argc == 4 && Text(argv[3]) == L"--managed";
-    if (argc != 3 && !interact && !managed) return 2;
+    bool dormant = argc == 4 && Text(argv[1]) == L"--worker" && Text(argv[3]) == L"--foreground-off";
+    if (argc != 3 && !interact && !managed && !dormant) return 2;
     DWORD owner = wcstoul(argv[2], nullptr, 10);
     if (!owner) return 2;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -14,17 +16,18 @@ int wmain(int argc, wchar_t** argv) {
     std::string line;
     if (Text(argv[1]) == L"--worker") {
         // Only the dedicated MTA worker calls UI Automation or graphics APIs.
-        Inspection inspector(owner, interact, managed);
+        Inspection inspector(owner, interact, managed || dormant, fg || dormant);
         while (input.line(line, maxRequest)) reply(respond(inspector, line));
         return 0;
     }
     if (Text(argv[1]) != L"--owner-pid") return 2;
     handle parent{OpenProcess(SYNCHRONIZE, FALSE, owner)};
     if (!parent) return 2;
-    Broker broker(owner, interact, managed);
+    Broker broker(owner, interact, managed, fg);
+    brokerInput = &broker.input;
     std::thread(&Broker::watch, &broker, parent.get()).detach();
     std::thread(&Broker::serve, &broker).detach();
     while (input.line(line, maxRequest)) broker.dispatch(line);
     // Exit closes our sole Job handle, including when a provider is hung.
-    ExitProcess(0);
+    exitHelper(0);
 }

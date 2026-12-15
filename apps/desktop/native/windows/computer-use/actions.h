@@ -64,7 +64,7 @@ struct Dispatch {
     History& history;
     bool sent = false;
     template<class F> void once(F invoke) {
-        history.snapshots.clear();
+        history.invalidate();
         sent = true;
         if (FAILED(invoke())) throw uncertain;
     }

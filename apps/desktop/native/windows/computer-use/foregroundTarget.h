@@ -1,0 +1,181 @@
+#pragma once
+#include <numeric>
+#include "actions.h"
+#include "input.h"
+
+namespace tl {
+// The public protocol uses logical window coordinates. With frameId the
+// coordinates are pixels in that particular cropped, encoded screenshot.
+inline POINT framePoint(Frame const& frame, Object const& p) {
+    auto x = p.GetNamedNumber(L"x"), y = p.GetNamedNumber(L"y");
+    if (!(x >= 0 && x < frame.width && y >= 0 && y < frame.height)) invalid();
+    return {frame.bounds.x + frame.crop.x + LONG((floor(x) + .5) * frame.crop.width / frame.width),
+            frame.bounds.y + frame.crop.y + LONG((floor(y) + .5) * frame.crop.height / frame.height)};
+}
+inline void coordinates(Object const& o, POINT point) {
+    number(o, L"x", point.x);
+    number(o, L"y", point.y);
+}
+inline POINT readCoordinates(Object const& o) {
+    return {LONG(o.GetNamedNumber(L"x")), LONG(o.GetNamedNumber(L"y"))};
+}
+inline const Failure lostFocus{L"FOREGROUND_DENIED", L"Windows did not keep the requested target in focus."};
+inline const Failure covered{L"WINDOW_OCCLUDED", L"The target is covered or capturing input elsewhere."};
+
+enum class Selection { caret, partial, full };
+inline const Failure selectionPending{L"SELECTION_PENDING", L"Waiting for the field to select all text."};
+
+inline Selection editSelection(DWORD_PTR range, UINT length) {
+    auto start = LOWORD(range), end = HIWORD(range);
+    if (start > end || end > length) throw unsupported;
+    if (start == end) return Selection::caret;
+    return !start && end == length ? Selection::full : Selection::partial;
+}
+
+// Compare range endpoints, not text. Repeated substrings must never count
+// as the whole document. Require exactly one range in this control.
+inline Selection textSelection(IUIAutomationTextPattern* text) {
+    com_ptr<IUIAutomationTextRangeArray> ranges;
+    com_ptr<IUIAutomationTextRange> selection, document;
+    int count{};
+    if (!text || FAILED(text->GetSelection(ranges.put())) || !ranges ||
+        FAILED(ranges->get_Length(&count)) || count != 1 ||
+        FAILED(ranges->GetElement(0, selection.put())) || !selection ||
+        FAILED(text->get_DocumentRange(document.put())) || !document) throw unsupported;
+    constexpr auto start = TextPatternRangeEndpoint_Start, end = TextPatternRangeEndpoint_End;
+    int first{}, last{}, span{}, extent{};
+    if (FAILED(selection->CompareEndpoints(start, document.get(), start, &first)) ||
+        FAILED(selection->CompareEndpoints(end, document.get(), end, &last)) ||
+        FAILED(selection->CompareEndpoints(start, selection.get(), end, &span)) ||
+        FAILED(document->CompareEndpoints(start, document.get(), end, &extent)) ||
+        first < 0 || last > 0 || span > 0 || extent >= 0) throw unsupported;
+    if (!span) return Selection::caret;
+    return !first && !last ? Selection::full : Selection::partial;
+}
+
+inline Selection currentSelection(IUIAutomationElement* element, HWND focus, UINT length) {
+    DWORD_PTR range{};
+    UIA_HWND native{};
+    if (SUCCEEDED(element->get_CurrentNativeWindowHandle(&native)) &&
+        reinterpret_cast<HWND>(native) == focus && lower(windowClass(focus)) == L"edit" &&
+        SendMessageTimeoutW(focus, EM_GETSEL, 0, 0, SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 100, &range))
+        return editSelection(range, length);
+    auto text = pattern<IUIAutomationTextPattern>(element, UIA_TextPatternId);
+    return textSelection(text.get());
+}
+
+inline void verifySelection(Selection selection, bool clear, bool selected) {
+    if (selected && selection != Selection::full) throw selectionPending;
+    if (!clear && selection != Selection::caret) throw unsupported;
+}
+
+// Lives only in the MTA worker. No caller-supplied HWND ever reaches the
+// input broker. The broker consumes the private reply and never forwards it.
+struct ForegroundTarget {
+    HWND hwnd{};
+    DWORD pid{};
+    Bounds bounds{};
+    bool keyboard{}, typing{}, clear{};
+    std::optional<Ref> saved;
+    std::unique_ptr<WindowTree> tree;
+    Path path;
+
+    Object prepare(HWND window, Identity const& app, History& history, Request const& r) {
+        hwnd = window;
+        pid = app.pid;
+        Object result;
+        put(result, L"hwnd", std::to_wstring(reinterpret_cast<UINT_PTR>(hwnd)));
+        put(result, L"started", std::to_wstring(app.started));
+        if (r.method == L"foreground_app") return result;
+        if (IsIconic(hwnd)) throw lostFocus;
+        bounds = boundsOf(hwnd);
+        number(result, L"left", bounds.x);
+        number(result, L"top", bounds.y);
+        number(result, L"width", bounds.width);
+        number(result, L"height", bounds.height);
+        number(result, L"dpi", bounds.dpi);
+        auto& p = r.params;
+        typing = r.method == L"foreground_type";
+        keyboard = typing || r.method == L"foreground_press";
+        clear = option(p, L"clear");
+        tree = std::make_unique<WindowTree>(hwnd, pid, Limits(Object{}));
+        if (p.HasKey(L"frameId")) {
+            if (p.HasKey(L"snapshotId") || p.HasKey(L"ref") || !history.frame ||
+                history.frame->id != p.GetNamedString(L"frameId") || history.frame->bounds != bounds) expired();
+        } else {
+            auto id = p.GetNamedString(L"snapshotId");
+            bool found = false;
+            for (auto& s : history.snapshots) if (s.id == id && s.bounds == bounds) found = true;
+            if (!found) expired();
+        }
+        auto point = [&](const wchar_t* key) {
+            auto value = p.GetNamedObject(key);
+            return p.HasKey(L"frameId") ? framePoint(*history.frame, value) : logicalPoint(bounds, value);
+        };
+        if (p.HasKey(L"ref")) {
+            if (p.HasKey(L"point") || r.method == L"foreground_drag") invalid();
+            saved = lookup(history, p);
+            path = tree->resolve(*saved);
+            refreshPath(*tree, path);
+            checkLive(path.back());
+            if (typing && (!saved->writable || saved->key.type != UIA_EditControlTypeId)) throw unsupported;
+            if (typing) flag(result, L"selectAll", clear && !saved->original.empty);
+            if (!keyboard) {
+                RECT box{};
+                check_hresult(path.back().element->get_CurrentBoundingRectangle(&box));
+                if (IsRectEmpty(&box)) expired();
+                coordinates(result, {std::midpoint(box.left, box.right), std::midpoint(box.top, box.bottom)});
+            }
+        } else if (keyboard) invalid();
+        else if (r.method == L"foreground_drag") {
+            coordinates(result, point(L"from"));
+            Object end;
+            coordinates(end, point(L"to"));
+            result.SetNamedValue(L"end", end);
+        } else coordinates(result, point(L"point"));
+        history.invalidate();
+        return result;
+    }
+
+    void verifyEdit(Node const& n, Object const& p, HWND focus) {
+        auto value = requiredPattern<IUIAutomationValuePattern>(n, UIA_ValuePatternId);
+        BOOL locked{};
+        if (FAILED(value->get_CurrentIsReadOnly(&locked)) || locked) blocked();
+        if (!option(p, L"initial")) return;
+        BString before;
+        if (FAILED(readValue(n.element.get(), value.get(), before)) ||
+            fieldValue(before).hash != saved->original.hash) expired();
+        if (!before.size()) return;
+        verifySelection(currentSelection(n.element.get(), focus, before.size()), clear, option(p, L"selected"));
+    }
+    void verify(Object const& p) {
+        if (!tree || boundsOf(hwnd) != bounds) expired();
+        auto client = automation();
+        Element hit;
+        if (keyboard) check_hresult(client->GetFocusedElement(hit.put()));
+        else check_hresult(client->ElementFromPoint(readCoordinates(p), hit.put()));
+        if (!hit) blocked();
+        if (saved) {
+            refreshPath(*tree, path);
+            auto& n = path.back();
+            checkLive(n);
+            BOOL equal{};
+            if (FAILED(client->CompareElements(n.element.get(), hit.get(), &equal)) || !equal) throw lostFocus;
+            if (typing) verifyEdit(n, p, reinterpret_cast<HWND>(UINT_PTR(std::stoull(
+                Text(p.GetNamedString(L"focus"))))));
+        }
+        // Coordinate clicks must also reject password controls and their children.
+        Element root;
+        check_hresult(client->ElementFromHandle(hwnd, root.put()));
+        for (unsigned depth = 0; hit && depth <= 24; ++depth) {
+            auto n = tree->refresh(hit, L"root");
+            if (!n.valid || n.hidden || !n.enabled) blocked();
+            BOOL equal{};
+            check_hresult(client->CompareElements(root.get(), hit.get(), &equal));
+            if (equal) return;
+            hit = tree->parent(hit);
+        }
+        blocked();
+    }
+};
+} // namespace tl

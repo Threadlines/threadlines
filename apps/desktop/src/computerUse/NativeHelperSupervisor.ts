@@ -19,7 +19,7 @@ export interface NativeHelperOptions {
 
 interface PendingRpc {
   readonly resolve: (outcome: ComputerOpOutcome) => void;
-  readonly timer: ReturnType<typeof setTimeout>;
+  readonly timer?: ReturnType<typeof setTimeout>;
 }
 
 export function resolveHelperBinaryPath(
@@ -59,6 +59,8 @@ export abstract class NativeHelperSupervisor {
   private readonly idleTimeoutMs: number;
   private child: ChildProcessWithoutNullStreams | null = null;
   private stdoutBuffer = "";
+  private foregroundBroker = false;
+  private releasing: Promise<void> | null = null;
   private nextCallId = 1;
   private readonly pending = new Map<string, PendingRpc>();
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -108,6 +110,15 @@ export abstract class NativeHelperSupervisor {
     params: unknown,
     timeoutMs: number,
   ): Promise<ComputerOpOutcome<T>> {
+    if (this.releasing)
+      return {
+        ok: false,
+        error: {
+          code: "ABORTED",
+          message: "Windows foreground control is stopping.",
+          retryable: false,
+        },
+      };
     const proc = this.ensureSpawned();
     if (proc === null) {
       return {
@@ -129,17 +140,23 @@ export abstract class NativeHelperSupervisor {
         // Stop native input BEFORE settling TIMEOUT so the foreground lock is never
         // released while a long keystroke/drag loop is still posting CGEvents.
         void (async () => {
-          if (method !== "abort" && this.isRunning()) {
-            const aborted = await this.call("abort", undefined, 400);
-            this.options.onWorkerReset?.();
-            if (!aborted.ok) {
+          const foreground = this.foregroundBroker && method.startsWith("foreground_");
+          if (method !== "abort" && method !== "cancel_foreground" && this.isRunning()) {
+            const aborted = foreground
+              ? await this.sendRpc<{ released: boolean }>("cancel_foreground", undefined, 400)
+              : await this.call("abort", undefined, 400);
+            if (!foreground) this.options.onWorkerReset?.();
+            if (
+              !aborted.ok ||
+              (foreground && (aborted.result as { released?: boolean })?.released !== true)
+            ) {
               await this.stop();
             }
           }
           resolve({
             ok: false,
             error: {
-              code: "TIMEOUT",
+              code: foreground ? "OUTCOME_UNKNOWN" : "TIMEOUT",
               message: `${this.system} computer-use helper timed out after ${timeoutMs}ms on '${method}'.`,
               retryable: false,
               inspectBeforeRetry: true,
@@ -186,8 +203,41 @@ export abstract class NativeHelperSupervisor {
 
   /** Stops the helper process cleanly and settles any pending calls as OUTCOME_UNKNOWN. */
   async stop(): Promise<void> {
+    if (!this.foregroundBroker) return this.stopProcess();
+    this.releasing ??= this.stopProcess().finally(() => {
+      this.releasing = null;
+    });
+    return this.releasing;
+  }
+
+  private async stopProcess(): Promise<void> {
     this.clearIdleTimer();
     const proc = this.child;
+    if (proc && this.foregroundBroker) {
+      // Windows terminates a process immediately on SIGTERM. Give the broker
+      // a chance to release its synthetic input before any forced shutdown.
+      await new Promise<void>((resolve) => {
+        const id = `shutdown_${this.nextCallId++}`;
+        const finish = () => {
+          clearTimeout(timer);
+          this.pending.delete(id);
+          proc.off("exit", finish);
+          resolve();
+        };
+        // A negative acknowledgement still needs the original exit deadline.
+        // Keep this timer separate from the one cleared on any RPC reply.
+        const timer = setTimeout(finish, 2_000);
+        this.pending.set(id, {
+          resolve: (reply) => {
+            if (reply.ok && (reply.result as { released?: boolean })?.released === true) finish();
+          },
+        });
+        proc.once("exit", finish);
+        proc.stdin.end(JSON.stringify({ id, method: "shutdown" }) + "\n");
+      });
+      this.clearIdleTimer();
+      if (proc !== this.child) return;
+    }
     this.child = null;
     this.stdoutBuffer = "";
     this.failAllPending({
@@ -265,7 +315,9 @@ export abstract class NativeHelperSupervisor {
     }
 
     const ownerPid = this.options.ownerPid ?? process.pid;
-    const proc = spawn(binaryPath, ["--owner-pid", String(ownerPid), ...this.launchArgs()], {
+    const args = this.launchArgs();
+    this.foregroundBroker = this.system === "Windows" && args.includes("--foreground");
+    const proc = spawn(binaryPath, ["--owner-pid", String(ownerPid), ...args], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -336,7 +388,12 @@ export abstract class NativeHelperSupervisor {
 
     if (typeof parsed.id === "string") {
       const entry = this.pending.get(parsed.id);
-      if (entry === undefined) return;
+      if (entry === undefined) {
+        // A timed-out foreground verification may outlive its caller. Only
+        // invalidate window IDs if the broker actually lost the MTA worker.
+        if (this.foregroundBroker && parsed.workerReset === true) this.options.onWorkerReset?.();
+        return;
+      }
       this.pending.delete(parsed.id);
       clearTimeout(entry.timer);
       if (parsed.ok === true) {
@@ -345,7 +402,8 @@ export abstract class NativeHelperSupervisor {
         const err = (parsed.error ?? {}) as Partial<ComputerPolicyError>;
         if (
           parsed.workerReset === true ||
-          ["ABORTED", "TIMEOUT", "HELPER_DISCONNECTED"].includes(err.code ?? "")
+          (parsed.workerReset !== false &&
+            ["ABORTED", "TIMEOUT", "HELPER_DISCONNECTED"].includes(err.code ?? ""))
         )
           this.options.onWorkerReset?.();
         entry.resolve({

@@ -9,6 +9,8 @@ import {
 } from "./WindowsComputerUseHelper.ts";
 import { DEFAULT_HELPER_IDLE_TIMEOUT_MS } from "./NativeHelperSupervisor.ts";
 
+let stalledChild: import("node:child_process").ChildProcess;
+
 // Exercise real pipes on every host. Only replace the fixture executable.
 vi.mock("node:child_process", async (importOriginal) => {
   const original = await importOriginal<typeof import("node:child_process")>();
@@ -22,6 +24,19 @@ vi.mock("node:child_process", async (importOriginal) => {
         const send = msg => process.stdout.write(JSON.stringify(msg) + "\\n");
         lines.on("line", line => {
           const req = JSON.parse(line);
+          if (req.method === "foreground_type") return;
+          if (req.method === "cancel_foreground") {
+            send({id:req.id,ok:true,result:{released:true}});
+            return;
+          }
+          if (req.method === "shutdown" && process.argv.includes("--foreground")) {
+            if (process.argv.includes("--stall-release")) {
+              setTimeout(() => process.exit(1), 8_000);
+              return;
+            }
+            setTimeout(() => send({ id:req.id, ok:true, result:{ released:true } }), 250);
+            return;
+          }
           if (req.method === "click" && req.params?.interrupt) {
             send({id:req.id,ok:false,workerReset:true,error:{code:"OUTCOME_UNKNOWN",message:"Stopped",retryable:false,inspectBeforeRetry:true}});
             return;
@@ -35,18 +50,102 @@ vi.mock("node:child_process", async (importOriginal) => {
           if (req.method === "shutdown") lines.close();
         });
       `;
-      return original.spawn(file, ["-e", script, "--", ...args], options);
+      const proc = original.spawn(file, ["-e", script, "--", ...args], options);
+      if (args.includes("--stall-release")) stalledChild = proc;
+      return proc;
     },
   };
 });
 
 const helperOptions = { platform: "win32", arch: "x64", binaryPath: process.execPath } as const;
+// Only this fixture launches the new protocol. The production helper
+// must reject all foreground operations even when interaction is on.
+class ForegroundFixture extends WindowsComputerUseHelper {
+  protected override launchArgs() {
+    return ["--foreground"];
+  }
+  rpc(method: string, params?: unknown, timeout = 3_000) {
+    return this.sendRpc(method, params, timeout);
+  }
+}
 let helper: WindowsComputerUseHelper;
 afterEach(async () => {
   await helper?.stop();
 });
 
 describe("Windows inspection helper", () => {
+  it("keeps production launches and method validation foreground-off", async () => {
+    for (const interaction of [false, true]) {
+      helper = new WindowsComputerUseHelper({ ...helperOptions, managed: true, interaction });
+      expect(await helper.call("probe")).toMatchObject({
+        ok: true,
+        result: { owner: expect.not.arrayContaining(["--foreground"]) },
+      });
+      for (const name of [
+        "set_foreground",
+        "cancel_foreground",
+        "foreground_click",
+        "foreground_type",
+        "foreground_scroll",
+        "foreground_press",
+        "foreground_drag",
+        "foreground_app",
+        "_verify",
+      ]) {
+        expect(await helper.call(name)).toMatchObject({
+          ok: false,
+          error: { code: "UNSUPPORTED_ACTION" },
+        });
+      }
+      await helper.stop();
+    }
+  });
+  it("waits for release before terminating a foreground broker", async () => {
+    helper = new ForegroundFixture(helperOptions);
+    expect((await helper.call("probe")).ok).toBe(true);
+    const start = Date.now();
+    const stop = helper.stop();
+    const again = helper.stop();
+    expect(await helper.call("probe")).toMatchObject({ ok: false, error: { code: "ABORTED" } });
+    await again;
+    expect(helper.isRunning()).toBe(false);
+    await stop;
+    expect(Date.now() - start).toBeGreaterThanOrEqual(230);
+    expect(helper.isRunning()).toBe(false);
+  });
+
+  it("removes the release listener before forced shutdown on timeout", async () => {
+    class StalledBroker extends ForegroundFixture {
+      protected override launchArgs() {
+        return [...super.launchArgs(), "--stall-release"];
+      }
+    }
+    let duringReset: number | undefined;
+    helper = new StalledBroker({
+      ...helperOptions,
+      onWorkerReset: () => {
+        duringReset = stalledChild.listenerCount("exit");
+      },
+    });
+    expect((await helper.call("probe")).ok).toBe(true);
+    const before = stalledChild.listenerCount("exit");
+    await helper.stop();
+    expect(duringReset).toBe(before);
+    expect(helper.isRunning()).toBe(false);
+  }, 10_000);
+
+  it("cancels a timed out foreground write without discarding live refs", async () => {
+    const onWorkerReset = vi.fn();
+    const fg = new ForegroundFixture({ ...helperOptions, onWorkerReset });
+    helper = fg;
+    expect((await fg.call("probe")).ok).toBe(true);
+    expect(await fg.rpc("foreground_type", {}, 50)).toMatchObject({
+      ok: false,
+      error: { code: "OUTCOME_UNKNOWN", retryable: false, inspectBeforeRetry: true },
+    });
+    expect(onWorkerReset).not.toHaveBeenCalled();
+    expect((await fg.call("probe")).ok).toBe(true);
+  });
   it("passes --interaction only by opt-in and downgrades a live helper", async () => {
     helper = new WindowsComputerUseHelper({ ...helperOptions, interaction: true, managed: true });
     for (const method of ["window_info", "click", "type", "scroll"])
@@ -165,8 +264,57 @@ describe("Windows inspection helper", () => {
     expect(helper.getPid()).toBeNull();
   });
 
+  // The broker can also own a console host. Only compare the inspection worker.
+  const workerPid = () =>
+    execFileSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `(Get-CimInstance Win32_Process -Filter "ParentProcessId = ${helper.getPid()} AND Name = 'threadlines-computer-use.exe'").ProcessId`,
+      ],
+      { encoding: "utf8", windowsHide: true, timeout: 10_000 },
+    ).trim();
   const liveBinary = resolveWindowsHelperBinaryPath({});
   const live = process.platform === "win32" && process.arch === "x64" && liveBinary !== null;
+  it.skipIf(!live)(
+    "cancels and disables foreground without replacing the native worker",
+    async () => {
+      const onWorkerReset = vi.fn();
+      const fg = new ForegroundFixture({ binaryPath: liveBinary!, onWorkerReset });
+      helper = fg;
+      expect(await fg.call("probe")).toMatchObject({
+        ok: true,
+        result: { protocolVersion: 4, foregroundEnabled: true },
+      });
+      const before = workerPid();
+      expect(before).toMatch(/^\d+$/u);
+      expect(await fg.rpc("foreground_press", { key: "Alt+Tab" })).toMatchObject({
+        ok: false,
+        error: { code: "UNSUPPORTED_ACTION" },
+      });
+      expect(await fg.rpc("cancel_foreground")).toMatchObject({
+        ok: true,
+        result: { released: true },
+      });
+      expect(await fg.rpc("set_foreground", { enabled: false })).toMatchObject({
+        ok: true,
+        result: { released: true },
+      });
+      expect(await fg.rpc("foreground_press", { key: "Enter" })).toMatchObject({
+        ok: false,
+        error: { code: "UNSUPPORTED_ACTION" },
+      });
+      expect(await fg.call("probe")).toMatchObject({
+        ok: true,
+        result: { foregroundEnabled: false, readOnly: false },
+      });
+      expect(workerPid()).toBe(before);
+      expect(onWorkerReset).not.toHaveBeenCalled();
+    },
+    30000,
+  );
   it.skipIf(!live)(
     "keeps the same native worker and its window mappings across idle aborts",
     async () => {
@@ -176,18 +324,6 @@ describe("Windows inspection helper", () => {
         hasActiveNativeGrants: () => true,
       });
       expect((await helper.call("probe")).ok).toBe(true);
-      // The broker can also own a console host. Only compare the inspection worker.
-      const workerPid = () =>
-        execFileSync(
-          "powershell.exe",
-          [
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            `(Get-CimInstance Win32_Process -Filter "ParentProcessId = ${helper.getPid()} AND Name = 'threadlines-computer-use.exe'").ProcessId`,
-          ],
-          { encoding: "utf8", windowsHide: true, timeout: 10_000 },
-        ).trim();
       const before = workerPid();
       expect(before).toMatch(/^\d+$/u);
       expect(await helper.call("abort")).toMatchObject({ ok: true });
@@ -196,7 +332,12 @@ describe("Windows inspection helper", () => {
       await helper.setInteraction(true);
       expect(await helper.call("probe")).toMatchObject({
         ok: true,
-        result: { readOnly: false, protocolVersion: 3 },
+        result: {
+          readOnly: false,
+          protocolVersion: 4,
+          canForeground: expect.any(Boolean),
+          foregroundEnabled: false,
+        },
       });
       expect(await helper.call("click", {})).toMatchObject({
         ok: false,
