@@ -252,9 +252,7 @@ export interface PromptSuggestionSelectionInput {
  * decides how it shows; see `resolvePromptSuggestionView`. Kept as a pure
  * function so the gating can be unit tested without rendering the composer.
  */
-export function selectPromptSuggestion(
-  input: PromptSuggestionSelectionInput,
-): PromptSuggestion | null {
+export function promptSuggestionTarget(input: PromptSuggestionSelectionInput): TurnId | null {
   if (input.recipientDriverKind === undefined || input.recipientSuggestionsOff === true) {
     return null;
   }
@@ -288,6 +286,14 @@ export function selectPromptSuggestion(
     return null;
   }
 
+  return targetTurnId;
+}
+
+export function selectPromptSuggestion(
+  input: PromptSuggestionSelectionInput,
+): PromptSuggestion | null {
+  const targetTurnId = promptSuggestionTarget(input);
+  if (targetTurnId === null) return null;
   const recipientDriverKind = input.recipientDriverKind;
   const isFromRecipient = input.isFromRecipient;
   return deriveLatestPromptSuggestion(input.activities, {

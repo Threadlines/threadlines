@@ -30,7 +30,7 @@ import {
   JiraCredentialsClearInput,
   JiraCredentialsSaveInput,
 } from "./issue.ts";
-import { ThreadId } from "./baseSchemas.ts";
+import { ThreadId, TurnId } from "./baseSchemas.ts";
 import { AuthAccessStreamEvent } from "./auth.ts";
 import {
   OutsideAgentApproveInput,
@@ -964,6 +964,7 @@ export const WS_METHODS = {
   pushSendTest: "push.sendTest",
   /** Every client: the thread on screen, so it gets no alerts meanwhile. */
   presenceSetViewing: "presence.setViewing",
+  presenceSuggestionRetry: "presence.suggestionRetry",
   /** Every client: this window is in use, so phones that asked to can stay quiet. */
   presenceNoteActive: "presence.noteActive",
 
@@ -2692,6 +2693,12 @@ export const WsPresenceSetViewingRpc = Rpc.make(WS_METHODS.presenceSetViewing, {
   payload: PresenceSetViewingInput,
 });
 
+export const WsPresenceSuggestionRetryRpc = Rpc.make(WS_METHODS.presenceSuggestionRetry, {
+  payload: Schema.Struct({ threadId: ThreadId, turnId: TurnId }),
+  success: Schema.Void,
+  stream: true,
+});
+
 export const WsPresenceNoteActiveRpc = Rpc.make(WS_METHODS.presenceNoteActive, {
   payload: PresenceNoteActiveInput,
 });
@@ -3626,8 +3633,6 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsPushRegisterRpc,
   WsPushUnregisterRpc,
   WsPushSendTestRpc,
-  WsPresenceSetViewingRpc,
-  WsPresenceNoteActiveRpc,
   WsRelayDirectRoutesRpc,
   WsLinksListRpc,
   WsLinksSubscribeRpc,
@@ -3961,7 +3966,14 @@ export const WsIssuesRpcGroup = RpcGroup.make(
   WsIssuesJiraClearCredentialsRpc,
 );
 
+export const WsPresenceRpcGroup = RpcGroup.make(
+  WsPresenceSetViewingRpc,
+  WsPresenceSuggestionRetryRpc,
+  WsPresenceNoteActiveRpc,
+);
+
 export const WsRpcGroup = WsCoreRpcGroup.merge(
+  WsPresenceRpcGroup,
   WsProviderExtensionsRpcGroup,
   WsOutsideAgentsRpcGroup,
   WsThemesRpcGroup,

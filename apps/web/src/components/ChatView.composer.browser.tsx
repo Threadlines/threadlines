@@ -38,6 +38,7 @@ import {
   THREAD_KEY,
   NOW_ISO,
   fixture,
+  rpcHarness,
   wsRequests,
   DEFAULT_VIEWPORT,
   WIDE_FOOTER_VIEWPORT,
@@ -51,6 +52,7 @@ import {
   setDraftThreadWithoutWorktree,
   CLAUDE_TEST_PROVIDER,
   createSnapshotWithPromptSuggestion,
+  withPrimaryCapabilities,
   waitForLayout,
   waitForElement,
   waitForURL,
@@ -1118,6 +1120,60 @@ describe("ChatView (full app): composer", () => {
       // Hidden until the row is hovered or focused, which is the whole point of
       // the shared wrapper.
       expect(getComputedStyle(compactActions!).opacity).toBe("0");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("offers a suggestion retry only while the Antigravity composer is empty", async () => {
+    const base = createSnapshotWithPromptSuggestion("unused");
+    const instanceId = ProviderInstanceId.make("antigravity");
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...base,
+        threads: base.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                modelSelection: { instanceId, model: "gemini-4-neon" },
+                activities: [],
+              }
+            : thread,
+        ),
+      },
+      configureFixture: (nextFixture) => {
+        withPrimaryCapabilities(nextFixture, { suggestionRetry: true });
+        nextFixture.serverConfig = {
+          ...nextFixture.serverConfig,
+          providers: [
+            ...nextFixture.serverConfig.providers,
+            {
+              ...CLAUDE_TEST_PROVIDER,
+              driver: ProviderDriverKind.make("antigravity"),
+              instanceId,
+            },
+          ],
+        };
+      },
+    });
+    try {
+      const subscriptions = () =>
+        [...rpcHarness.activeStreams].filter(
+          (request) => request._tag === WS_METHODS.presenceSuggestionRetry,
+        );
+      const expected = {
+        _tag: WS_METHODS.presenceSuggestionRetry,
+        threadId: THREAD_ID,
+        turnId: "turn-prompt-suggestion",
+      };
+      await waitForComposerEditor();
+      await vi.waitFor(() => expect(subscriptions()).toEqual([expected]));
+      await page.getByTestId("composer-editor").fill("private draft");
+      await waitForComposerText("private draft");
+      await vi.waitFor(() => expect(subscriptions()).toHaveLength(0));
+      useComposerDraftStore.getState().setPrompt(THREAD_REF, "");
+      await vi.waitFor(() => expect(subscriptions()).toEqual([expected]));
     } finally {
       await mounted.cleanup();
     }

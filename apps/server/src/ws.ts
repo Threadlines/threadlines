@@ -74,6 +74,7 @@ import {
   SwarmRequestError,
   WS_METHODS,
   WsCoreRpcGroup,
+  WsPresenceRpcGroup,
   WsIssuesRpcGroup,
   WsPullRequestsRpcGroup,
   WsProviderExtensionsRpcGroup,
@@ -105,6 +106,7 @@ import {
   windowsInspectionAvailable,
 } from "./computerUse/platform.ts";
 import { ServerConfig } from "./config.ts";
+import { suggestionRetryPresence } from "./provider/suggestionRetryPresence.ts";
 import { makeIdleUpdates, type IdleUpdates } from "./fleet/idleUpdates.ts";
 import { makeFleetUpdates } from "./fleet/fleetUpdates.ts";
 import { fileAttachmentMimeTypeForExtension } from "@threadlines/shared/fileAttachments";
@@ -1734,11 +1736,29 @@ const makeWsRpcLayer = (
     MovesRpcLayer,
     ThemeVsCodeRpcLayer,
     makeDeviceRpcLayer(viewerId),
+    makePresenceRpcLayer(viewerId, sessionIsComputer(currentSession)),
     makeComputerRpcLayer(currentSession),
     LinkedThreadsRpcLayer,
     SwarmRpcLayer,
     PullRequestsRpcLayer,
     IssuesRpcLayer,
+  );
+
+const makePresenceRpcLayer = (viewerId: string, computer: boolean) =>
+  WsPresenceRpcGroup.toLayer(
+    Effect.gen(function* () {
+      const config = yield* ServerConfig;
+      const pushAlerts = yield* PushAlerts;
+      return WsPresenceRpcGroup.of({
+        [WS_METHODS.presenceSuggestionRetry]: (input) =>
+          suggestionRetryPresence(config).subscribe(input.threadId, input.turnId),
+        [WS_METHODS.presenceSetViewing]: (input) =>
+          pushAlerts.setViewing(viewerId, input.threadId, computer),
+        // Only a computer's use says the user is at one, whatever a client asks.
+        [WS_METHODS.presenceNoteActive]: (input) =>
+          computer ? pushAlerts.noteComputerActive(input.idleMs) : Effect.void,
+      });
+    }),
   );
 
 const makeCoreRpcLayer = (
@@ -4691,13 +4711,6 @@ const makeCoreRpcLayer = (
           observeRpcEffect(WS_METHODS.pushSendTest, pushAlerts.sendTest(currentSessionId), {
             "rpc.aggregate": "push",
           }),
-        [WS_METHODS.presenceSetViewing]: (input) =>
-          pushAlerts.setViewing(viewerId, input.threadId, sessionIsComputer(currentSession)),
-        // Only a computer's use says the user is at one, whatever a client asks.
-        [WS_METHODS.presenceNoteActive]: (input) =>
-          sessionIsComputer(currentSession)
-            ? pushAlerts.noteComputerActive(input.idleMs)
-            : Effect.void,
         [WS_METHODS.relayDirectRoutes]: (_input) =>
           observeRpcEffect(
             WS_METHODS.relayDirectRoutes,

@@ -512,6 +512,7 @@ export interface WsRpcClient {
   };
   /** The thread this connection shows, so the computer keeps it quiet. */
   readonly presence: {
+    readonly suggestionRetry: RpcInputStreamMethod<typeof WS_METHODS.presenceSuggestionRetry>;
     readonly setViewing: RpcUnaryMethod<typeof WS_METHODS.presenceSetViewing>;
     readonly noteActive: RpcUnaryMethod<typeof WS_METHODS.presenceNoteActive>;
   };
@@ -1572,6 +1573,12 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
       sendTest: () => transport.request((client) => client[WS_METHODS.pushSendTest]({})),
     },
     presence: {
+      suggestionRetry: (input, listener, options) =>
+        transport.subscribe(
+          (client) => client[WS_METHODS.presenceSuggestionRetry](input),
+          listener,
+          { ...options, tag: WS_METHODS.presenceSuggestionRetry },
+        ),
       setViewing: (input) =>
         transport.request((client) => client[WS_METHODS.presenceSetViewing](input)),
       noteActive: (input) =>

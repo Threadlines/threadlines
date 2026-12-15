@@ -37,6 +37,7 @@ import {
   validateAntigravityRuntime,
 } from "../acp/AntigravityAcpSupport.ts";
 import { type AcpProviderDriverEnv, makeAcpProviderDriver } from "../acp/AcpProviderDriver.ts";
+import { suggestionRetryPresence } from "../suggestionRetryPresence.ts";
 import { makeWarmAcpPromptSuggestionSampler } from "../acp/AcpWarmPromptSuggestionSampler.ts";
 import {
   isAntigravityPromptSuggestionAuthSupported,
@@ -288,23 +289,30 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
             yield* Stream.runForEach(serverSettings.streamChanges, (next) =>
               next.antigravitySuggestions ? Effect.void : warmSampler.close,
             ).pipe(Effect.ignoreCause({ log: false }), Effect.forkScoped);
+            const skip = (reason: string) => Effect.annotateCurrentSpan("suggestion.skip", reason);
             const isAllowed = (targetModelName: string | undefined) =>
               Effect.gen(function* () {
-                if (!isAntigravityPromptSuggestionAuthSupported(signIn.method)) return false;
+                if (!isAntigravityPromptSuggestionAuthSupported(signIn.method)) {
+                  yield* skip("auth");
+                  return false;
+                }
                 const on = yield* serverSettings.readStored.pipe(
                   Effect.map((current) => current.antigravitySuggestions),
                   Effect.orElseSucceed(() => false),
                 );
                 if (!on) {
                   yield* warmSampler.close;
+                  yield* skip("disabled");
                   return false;
                 }
                 const current = yield* getSnapshot;
-                return !isAntigravitySuggestionUsageNearLimit(
+                const nearLimit = isAntigravitySuggestionUsageNearLimit(
                   current.accountUsage,
                   targetModelName,
                   yield* Clock.currentTimeMillis,
                 );
+                if (nearLimit) yield* skip("usage-limit");
+                return !nearLimit;
               });
             return {
               nativeEnabled: serverSettings.readStored.pipe(
@@ -315,18 +323,21 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
                 Effect.gen(function* () {
                   const current = yield* getSnapshot;
                   const target = selectAntigravitySuggestionTarget(current.models);
-                  if (target === undefined) return false;
+                  if (target === undefined) return yield* skip("no-model").pipe(Effect.as(false));
                   return yield* isAllowed(target.modelName);
                 }),
-              sample: ({ cwd, messages }) =>
+              hasEmptyComposer: suggestionRetryPresence(serverConfig).hasEmptyComposer,
+              sample: ({ cwd, messages, retryIf }) =>
                 Effect.gen(function* () {
                   const prompt = buildTranscriptPromptSuggestionPrompt(messages);
-                  if (prompt === undefined) return undefined;
+                  if (prompt === undefined)
+                    return yield* skip("no-context").pipe(Effect.as(undefined));
                   // Select and quota-check one target from a single snapshot so
                   // a catalog refresh cannot switch models between check and call.
                   const current = yield* getSnapshot;
                   const target = selectAntigravitySuggestionTarget(current.models);
-                  if (target === undefined) return undefined;
+                  if (target === undefined)
+                    return yield* skip("no-model").pipe(Effect.as(undefined));
                   if (!(yield* isAllowed(target.modelName))) return undefined;
                   let checkedModelName = target.modelName;
                   const sampled = yield* warmSampler.sample({
@@ -334,6 +345,7 @@ export const AntigravityDriver: ProviderDriver<AntigravitySettings, AntigravityD
                     prompt,
                     model: target.model,
                     options: target.options,
+                    retryIf,
                     shouldProceed: () => isAllowed(target.modelName),
                     allowLiveModel: ({ name }) => {
                       checkedModelName = name;

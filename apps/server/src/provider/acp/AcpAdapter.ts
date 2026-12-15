@@ -468,7 +468,9 @@ export interface AcpAdapterOptions<Settings extends AcpProviderSettings> {
      */
     readonly nativeEnabled?: Effect.Effect<boolean>;
     readonly shouldSuggest: (model: string | undefined) => Effect.Effect<boolean>;
+    readonly hasEmptyComposer?: (threadId: ThreadId, turnId: TurnId) => boolean;
     readonly sample: (input: {
+      readonly retryIf: Effect.Effect<boolean>;
       readonly cwd: string;
       readonly model: string | undefined;
       readonly messages: ReadonlyArray<PromptSuggestionMessage>;
@@ -1723,43 +1725,41 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         if (ctx.stopped || ctx.lockdown !== undefined || ctx.recentMessages.length === 0) return;
         const generation = target.generation;
         const messages = [...ctx.recentMessages];
+        const current = () =>
+          !ctx.stopped &&
+          ctx.suggestionGeneration === generation &&
+          ctx.lastSuggestionTarget === target &&
+          !target.nativeReceived;
+        const threadId = parseSessionKey(ctx.threadId).threadId;
+        const empty = () => promptSuggestions.hasEmptyComposer?.(threadId, target.turnId) === true;
+        const record = (outcome: string) =>
+          Effect.annotateCurrentSpan("suggestion.outcome", outcome);
         const fiber = yield* Effect.gen(function* () {
+          yield* Effect.annotateCurrentSpan("suggestion.provider", PROVIDER);
           // Give asynchronous ACP updates a chance to replace the extra request.
           if (ctx.promptSuggestionsAllowed) yield* Effect.sleep(Duration.millis(100));
-          if (!(yield* promptSuggestions.shouldSuggest(target.model)) || !(yield* target.ready))
-            return;
-          if (
-            ctx.stopped ||
-            ctx.suggestionGeneration !== generation ||
-            ctx.lastSuggestionTarget !== target ||
-            target.nativeReceived
-          ) {
-            return;
-          }
+          if (!(yield* promptSuggestions.shouldSuggest(target.model)))
+            return yield* record("provider-ineligible");
+          if (!(yield* target.ready)) return yield* record("thread-ineligible");
+          if (!current()) return yield* record("superseded");
+          let retrying = false;
           const sampled = yield* promptSuggestions.sample({
             cwd: ctx.session.cwd ?? ctx.cwdRoots[0] ?? process.cwd(),
             model: target.model,
             messages,
+            retryIf: Effect.gen(function* () {
+              retrying = true;
+              return current() && empty() && (yield* target.ready) && current() && empty();
+            }),
           });
+          if (sampled === undefined) return yield* record("no-result");
           const suggestion = sanitizePromptSuggestion(sampled);
-          if (
-            suggestion === undefined ||
-            ctx.stopped ||
-            ctx.suggestionGeneration !== generation ||
-            ctx.lastSuggestionTarget !== target ||
-            target.nativeReceived ||
-            !(yield* promptSuggestions.shouldSuggest(target.model))
-          ) {
-            return;
-          }
-          if (
-            ctx.stopped ||
-            ctx.suggestionGeneration !== generation ||
-            ctx.lastSuggestionTarget !== target ||
-            target.nativeReceived
-          ) {
-            return;
-          }
+          if (suggestion === undefined) return yield* record("filtered");
+          if (!(yield* promptSuggestions.shouldSuggest(target.model)))
+            return yield* record("provider-ineligible");
+          if (retrying && (!(yield* target.ready) || !empty()))
+            return yield* record("retry-ineligible");
+          if (!current()) return yield* record("superseded");
           target.emittedSuggestion = true;
           yield* offerRuntimeEvent({
             type: "turn.prompt-suggestion.updated",
@@ -1770,15 +1770,12 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             turnId: target.turnId,
             payload: { suggestion },
           });
+          yield* record("emitted");
         }).pipe(
-          Effect.withSpan("AcpAdapter.suggestNextMessage"),
           Effect.catchCause((cause) =>
-            Effect.logDebug("ACP made no prompt suggestion", {
-              provider: PROVIDER,
-              threadId: ctx.threadId,
-              cause,
-            }),
+            Cause.hasInterruptsOnly(cause) ? Effect.interrupt : record("error"),
           ),
+          Effect.withSpan("AcpAdapter.suggestNextMessage"),
           Effect.forkIn(ctx.scope),
         );
         ctx.suggestionFiber = fiber;

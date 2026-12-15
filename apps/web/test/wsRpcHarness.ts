@@ -36,6 +36,7 @@ const STREAM_METHODS = new Set<string>([
   WS_METHODS.subscribeServerConfig,
   WS_METHODS.subscribeAuthAccess,
   WS_METHODS.subscribeServerLifecycle,
+  WS_METHODS.presenceSuggestionRetry,
   WS_METHODS.providerAuthSubscribe,
   WS_METHODS.dictationSubscribeStatus,
   WS_METHODS.scheduledTasksSubscribe,
@@ -76,6 +77,7 @@ function asEffect(result: UnaryResolverResult): Effect.Effect<unknown, Error> {
 
 export class BrowserWsRpcHarness {
   readonly requests: Array<NormalizedWsRpcRequestBody> = [];
+  readonly activeStreams = new Set<NormalizedWsRpcRequestBody>();
 
   private readonly parser = RpcSerialization.json.makeUnsafe();
   private client: BrowserWsClient | null = null;
@@ -196,6 +198,8 @@ export class BrowserWsRpcHarness {
     }
     return Stream.fromIterable(this.getInitialStreamValues(request) ?? []).pipe(
       Stream.concat(Stream.fromPubSub(pubsub)),
+      Stream.onStart(Effect.sync(() => this.activeStreams.add(request))),
+      Stream.ensuring(Effect.sync(() => this.activeStreams.delete(request))),
     );
   }
 }

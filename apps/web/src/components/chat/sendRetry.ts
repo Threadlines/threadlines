@@ -95,7 +95,7 @@ type ComposerContents = Pick<
   | "drawingContexts"
 >;
 
-function isComposerEmpty(draft: ComposerContents | null): boolean {
+export function isComposerEmpty(draft: ComposerContents | null): boolean {
   return (
     draft === null ||
     (draft.prompt.length === 0 &&

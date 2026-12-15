@@ -2525,6 +2525,9 @@ it.live(
       const sampleStarted = yield* Deferred.make<void>();
       const releaseBlockedSample = yield* Deferred.make<void>();
       let blockNextSample = false;
+      let simulateTypingDuringRetry = false;
+      let composerEmpty = true;
+      const retryFiber = yield* Deferred.make<Fiber.Fiber<unknown, unknown>>();
       const seenBatches: Array<ReadonlyArray<{ readonly role: string; readonly text: string }>> =
         [];
 
@@ -2535,9 +2538,16 @@ it.live(
         {
           promptSuggestions: {
             shouldSuggest: () => Effect.succeed(true),
-            sample: ({ messages }) =>
+            hasEmptyComposer: () => composerEmpty,
+            sample: ({ messages, retryIf }) =>
               Effect.gen(function* () {
                 seenBatches.push(messages);
+                if (simulateTypingDuringRetry) {
+                  assert.isTrue(yield* retryIf);
+                  yield* Deferred.succeed(retryFiber, yield* Effect.fiber);
+                  composerEmpty = false;
+                  return "Don't show this retry";
+                }
                 if (blockNextSample) {
                   yield* Deferred.succeed(sampleStarted, undefined);
                   yield* Deferred.await(releaseBlockedSample);
@@ -2635,6 +2645,28 @@ it.live(
             event.type === "turn.prompt-suggestion.updated" && event.turnId === thirdTurn.turnId,
         ),
         false,
+      );
+
+      simulateTypingDuringRetry = true;
+      const typingTurn = yield* adapter.sendTurn({
+        threadId,
+        input: "Try another",
+        suggestNextMessage: true,
+      });
+      yield* Deferred.await(retryFiber).pipe(
+        Effect.flatMap(Fiber.await),
+        Effect.timeout("5 seconds"),
+      );
+      // Drain any event the retry published before checking what reached the composer.
+      const afterTyping = yield* adapter.sendTurn({ threadId, input: "Next message" });
+      yield* waitForEvent(
+        (event) => event.type === "turn.completed" && event.turnId === afterTyping.turnId,
+      );
+      assert.isFalse(
+        allEvents.some(
+          (event) =>
+            event.type === "turn.prompt-suggestion.updated" && event.turnId === typingTurn.turnId,
+        ),
       );
 
       assert.equal(closeCalls, 0);

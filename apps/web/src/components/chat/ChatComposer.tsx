@@ -193,7 +193,10 @@ import {
   buildDefaultComposerPlaceholder,
 } from "./composerPlaceholder";
 import { getComposerProviderState } from "./composerProviderState";
-import { usePrimaryEnvironmentId } from "../../environments/primary";
+import {
+  usePrimaryEnvironmentId,
+  subscribePrimaryEnvironmentDescriptor,
+} from "../../environments/primary";
 import { isAppBackendEnvironment } from "../../environments/providerComputer";
 import { ContextWindowMeter } from "./ContextWindowMeter";
 import { ProviderUsageSignIn } from "./providerSignIn";
@@ -268,8 +271,17 @@ import {
   type PendingApproval,
   type PendingUserInput,
 } from "../../session-logic";
+import {
+  readEnvironmentConnection,
+  readEnvironmentDescriptor,
+  subscribeEnvironmentConnections,
+  useSavedEnvironmentRuntimeStore,
+} from "../../environments/runtime";
+import { useSurfaceAttended } from "../../lib/pageAttention";
+import { isComposerEmpty } from "./sendRetry";
 import { deriveLatestContextWindowSnapshot } from "../../lib/contextWindow";
 import {
+  promptSuggestionTarget,
   suggestionSettingKey,
   resolvePromptSuggestionView,
   resolveRoomFallbackSuggestionTurnId,
@@ -2044,25 +2056,24 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     suggestionKey ?? "codexSuggestions",
   );
   const recipientSuggestionsOff = suggestionKey === undefined || !suggestionsOn;
-  const promptSuggestion = useMemo(
-    () =>
-      selectPromptSuggestion({
-        recipientDriverKind,
-        recipientSuggestionsOff,
-        isFromRecipient: isFromRecipientAgent,
-        phase,
-        sideAnswerInProgress,
-        isSendBusy,
-        hasComposerApproval: isComposerApprovalState,
-        pendingUserInputCount: pendingUserInputs.length,
-        showPlanFollowUpPrompt,
-        queuedMessageCount: queuedFollowUpCount,
-        latestTurn: activeThread?.latestTurn ?? null,
-        fallbackTurnId: fallbackSuggestionTurnId,
-        dismissedTurnId: null,
-        dismissedTurnIds: dismissedSuggestionTurnIds,
-        activities: activeThreadActivities ?? [],
-      }),
+  const suggestionInput = useMemo(
+    () => ({
+      recipientDriverKind,
+      recipientSuggestionsOff,
+      isFromRecipient: isFromRecipientAgent,
+      phase,
+      sideAnswerInProgress,
+      isSendBusy,
+      hasComposerApproval: isComposerApprovalState,
+      pendingUserInputCount: pendingUserInputs.length,
+      showPlanFollowUpPrompt,
+      queuedMessageCount: queuedFollowUpCount,
+      latestTurn: activeThread?.latestTurn ?? null,
+      fallbackTurnId: fallbackSuggestionTurnId,
+      dismissedTurnId: null,
+      dismissedTurnIds: dismissedSuggestionTurnIds,
+      activities: activeThreadActivities ?? [],
+    }),
     [
       activeThread?.latestTurn,
       activeThreadActivities,
@@ -2080,6 +2091,59 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       sideAnswerInProgress,
     ],
   );
+  const promptSuggestion = useMemo(
+    () => selectPromptSuggestion(suggestionInput),
+    [suggestionInput],
+  );
+  const attended = useSurfaceAttended();
+  const latestTurnId = activeThread?.latestTurn?.turnId;
+  const latestOwner =
+    latestTurnId && roomTurnOwnersByTurnId?.has(latestTurnId)
+      ? roomTurnOwnersByTurnId.get(latestTurnId)
+      : (activeThread?.session?.participantId ?? null);
+  const retryTurnId =
+    attended &&
+    recipientDriverKind === "antigravity" &&
+    !promptSuggestion &&
+    isComposerEmpty(composerDraft) &&
+    composerDraft.persistedAttachments.length === 0 &&
+    composerDraft.persistedDrawingContexts.length === 0 &&
+    activeThread?.latestTurn?.state === "completed" &&
+    latestOwner === recipientAgentId &&
+    promptSuggestionTarget(suggestionInput) === activeThread.latestTurn.turnId
+      ? activeThread.latestTurn.turnId
+      : null;
+  const retryThreadId = activeThread?.id;
+  useEffect(() => {
+    if (!retryTurnId || !retryThreadId) return;
+    // A saved computer can finish connecting after its thread is already on screen.
+    let subscribed: ReturnType<typeof readEnvironmentConnection> = null;
+    let stop: (() => void) | undefined;
+    const sync = () => {
+      const connection = readEnvironmentDescriptor(environmentId)?.capabilities.suggestionRetry
+        ? readEnvironmentConnection(environmentId)
+        : null;
+      if (connection === subscribed) return;
+      stop?.();
+      subscribed = connection;
+      stop = connection?.client.presence.suggestionRetry(
+        { threadId: retryThreadId, turnId: retryTurnId },
+        () => {},
+      );
+    };
+    const stopConnections = subscribeEnvironmentConnections(sync);
+    const stopDescriptor =
+      environmentId === primaryEnvironmentId
+        ? subscribePrimaryEnvironmentDescriptor(sync)
+        : useSavedEnvironmentRuntimeStore.subscribe(sync);
+    sync();
+    return () => {
+      stopConnections();
+      stopDescriptor();
+      stop?.();
+    };
+  }, [environmentId, primaryEnvironmentId, retryThreadId, retryTurnId]);
+
   const promptSuggestionView = useMemo(
     () =>
       promptSuggestion
