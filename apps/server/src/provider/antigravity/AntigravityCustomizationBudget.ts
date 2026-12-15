@@ -49,7 +49,7 @@ import {
   THREAD_TOOL_NAMES,
 } from "../../mcp/roomToolAccess.ts";
 import { FindVsCodeThemeTool, PreviewThemeTool, ShowThemeTool } from "../../mcp/themeTools.ts";
-import { isLoadedUpFront } from "../../mcp/toolLoading.ts";
+import { isAntigravityLoadedUpFront, isLoadedUpFront } from "../../mcp/toolLoading.ts";
 import type { AntigravityInstalledPluginRecord } from "./AntigravityExtensions.ts";
 import { readRegularFile } from "./AntigravityFileReads.ts";
 import { antigravityAgentDir } from "./AntigravityProfile.ts";
@@ -109,6 +109,7 @@ let cachedToolBytes: Readonly<{
     readonly bytes: number;
     readonly lazyBytes: number;
     readonly upFront: boolean;
+    readonly antigravityUpFront: boolean;
   }>;
 }> | null = null;
 
@@ -122,7 +123,9 @@ function threadlinesToolBytesTable() {
     bytes: tools.reduce(
       (total, tool) =>
         total +
-        (isLoadedUpFront(tool) ? measureToolBytes(tool) : lazyMcpToolBytes(serverName, tool.name)),
+        (isAntigravityLoadedUpFront(tool)
+          ? measureToolBytes(tool)
+          : lazyMcpToolBytes(serverName, tool.name)),
       0,
     ),
     count: tools.length,
@@ -136,6 +139,7 @@ function threadlinesToolBytesTable() {
     bytes: measureToolBytes(tool),
     lazyBytes: lazyMcpToolBytes(ROOM_MCP_SERVER_NAME, tool.name),
     upFront: isLoadedUpFront(tool),
+    antigravityUpFront: isAntigravityLoadedUpFront(tool),
   }));
   const pageTools = [
     ShowPageTool,
@@ -168,11 +172,11 @@ function threadlinesToolBytesTable() {
 
 /**
  * Measures Threadlines' own MCP tools enabled by `settings` for a typical
- * Antigravity chat session. On `agy 1.5.26+` (`nativeLazyMcp: true`), only
- * up-front tools marked `_meta["antigravity/alwaysLoad"]: true` count their
- * full schemas while `loadedOnDemand` tools bill bare lazy names. Older
- * versions (`1.5.24-1.5.25`) force dynamic MCP servers eager and use compact
- * `tool_help` / `tool_call` dispatch on `threadlines_room` and `threadlines_pages`.
+ * Antigravity chat session. On `agy 1.5.26+` (`nativeLazyMcp: true`), tools
+ * marked `_meta["antigravity/alwaysLoad"]: true` count their full schemas while
+ * lazy tools bill bare lazy names. Older versions (`1.5.24-1.5.25`) force
+ * dynamic MCP servers eager and use compact `tool_help` / `tool_call` dispatch
+ * on `threadlines_room` and `threadlines_pages`.
  */
 export function measureThreadlinesEagerMcpTools(
   settings: ServerSettings | undefined,
@@ -233,7 +237,7 @@ export function measureThreadlinesEagerMcpTools(
     if (!invitesOn && INVITE_SET.has(tool.name)) continue;
     if (!threadsOn && (THREAD_SET.has(tool.name) || SCHEDULE_SET.has(tool.name))) continue;
     if (!noteWriteOn && tool.name === PROJECT_NOTE_WRITE_TOOL_NAME) continue;
-    if (tool.upFront) {
+    if (nativeLazyMcp ? tool.antigravityUpFront : tool.upFront) {
       bytes += tool.bytes;
       count += 1;
     } else if (nativeLazyMcp) {

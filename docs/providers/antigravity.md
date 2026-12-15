@@ -55,8 +55,9 @@ Questions asked via Antigravity's `ask_question` tool appear as normal multi-ste
 (browser panel, rooms, pages, commands, devices) are attached to every session (Antigravity 1.5.26+
 advertises `mcpCapabilities.http`; Threadlines also keeps `assumeHttpMcp` enabled for 1.5.24 and
 1.5.25). On Antigravity 1.5.26+, ACP client-configured MCP servers default to lazy loading, so
-Threadlines marks its up-front tools with `_meta["antigravity/alwaysLoad"]: true`, leaves
-on-demand browser, room, and theme tools natively lazy, and omits the `tool_help` / `tool_call`
+Threadlines marks its up-front tools (and `thread_start`, so its nested `threads` array avoids
+Antigravity's lazy `call_mcp_tool` wrapper) with `_meta["antigravity/alwaysLoad"]: true`, leaves
+other on-demand browser, room, and theme tools natively lazy, and omits the `tool_help` / `tool_call`
 wrapper. On Antigravity 1.5.24 and 1.5.25, where session-attached MCP servers load every tool
 eagerly against the 20,000-token customization budget, sessions keep the compact `tool_help` and
 `tool_call` dispatchers on `threadlines_room` and `threadlines_pages` while keeping up-front tools

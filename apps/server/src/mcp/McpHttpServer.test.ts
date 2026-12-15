@@ -2023,11 +2023,16 @@ describe("MCP endpoints", () => {
             "anthropic/alwaysLoad": false,
           });
 
-          // Room: direct tools (no tool_help/tool_call), up-front tools eager, on-demand lazy.
+          // Room: direct tools (no tool_help/tool_call), up-front tools eager, on-demand lazy
+          // (with thread_start marked eager on Antigravity so it bypasses call_mcp_tool).
           expect(roomListed.tools).not.toContain("tool_help");
           expect(roomListed.tools).not.toContain("tool_call");
           expect(roomListed.metaByTool["app_guide"]).toEqual({ "antigravity/alwaysLoad": true });
           expect(roomListed.metaByTool["room_ask"]).toEqual({ "antigravity/alwaysLoad": true });
+          expect(roomListed.metaByTool["thread_start"]).toEqual({
+            "anthropic/alwaysLoad": false,
+            "antigravity/alwaysLoad": true,
+          });
           expect(roomListed.metaByTool["schedule_create"]).toEqual({
             "anthropic/alwaysLoad": false,
           });
