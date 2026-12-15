@@ -1161,6 +1161,7 @@ describe("MessagesTimeline with the real virtual list", () => {
   // is hidden. While the list follows the bottom, neither may pull the text
   // down.
   it("keeps streamed markdown from bouncing as its blocks arrive", async () => {
+    const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
     const props = buildProps();
     const script = [
       "Here is what happens when a job fails, step by step, with the parts that matter most.",
@@ -1247,6 +1248,7 @@ describe("MessagesTimeline with the real virtual list", () => {
       expect(list.scrollHeight - list.clientHeight - list.scrollTop).toBeLessThanOrEqual(1);
     } finally {
       stopReading();
+      hasFocusSpy.mockRestore();
       await screen.unmount();
     }
   });

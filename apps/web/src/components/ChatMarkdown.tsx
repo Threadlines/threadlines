@@ -19,6 +19,7 @@ import React, {
   useContext,
   useDeferredValue,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -37,6 +38,7 @@ import {
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 import { failureNotice, toastManager } from "./ui/toast";
 import { copyWithNotice } from "./ui/copyWithNotice";
+import { useStreamingRevealSync } from "../hooks/useStreamingTextReveal";
 import { openInPreferredEditor } from "../editorPreferences";
 import {
   isPathWithinCwd,
@@ -415,6 +417,7 @@ interface ChatCodeBlockProps {
  */
 function ChatCodeBlock({ className, code, plain }: ChatCodeBlockProps) {
   const { isStreaming, themeName } = useContext(MarkdownDocumentContext);
+  const syncReveal = useStreamingRevealSync();
   const language = extractFenceLanguage(className);
   const cacheKey = createHighlightCacheKey(code, language, themeName);
   const [highlighted, setHighlighted] = useState<{ cacheKey: string; html: string } | null>(null);
@@ -508,6 +511,10 @@ function ChatCodeBlock({ className, code, plain }: ChatCodeBlockProps) {
     },
     [],
   );
+
+  useLayoutEffect(() => {
+    syncReveal?.();
+  });
 
   if (highlightedHtml !== null) {
     return (
@@ -1817,6 +1824,12 @@ const MarkdownBlock = memo(function MarkdownBlock({
   // (older CPUs) instead of parsing every 50ms server flush. A settled block's
   // text never changes, so deferring it costs nothing.
   const deferredText = useDeferredValue(text);
+  const syncReveal = useStreamingRevealSync();
+  // Mask deferred markdown commits in the same commit's layout phase so the
+  // virtual list never measures an unrevealed tail ahead of the observer.
+  useLayoutEffect(() => {
+    syncReveal?.();
+  });
   // Math in any of the forms models write it becomes the `$$` the parser
   // reads (once per settled block); then a streaming tail's open markers close.
   const renderedText = useMemo(() => {

@@ -3262,6 +3262,7 @@ describe("ChatView (full app): sidebar", () => {
         "Clicking the busy project should open its draft map.",
       );
 
+      await document.fonts.ready;
       let pinnedTopBeforeScroll = 0;
       await vi.waitFor(() => {
         const scroller = document.querySelector<HTMLElement>("[data-draft-scroll]");
@@ -3274,6 +3275,12 @@ describe("ChatView (full app): sidebar", () => {
         expect(composer).not.toBeNull();
         expect(map).not.toBeNull();
         expect(liveLine).not.toBeNull();
+        // Settle the h2 entrance rise (`no-thread-rise`, 7px translateY after a
+        // 160ms delay) so the baseline captures the pinned layout position, not
+        // an in-flight transform.
+        for (const animation of question!.getAnimations()) {
+          animation.finish();
+        }
         expect(scroller!.clientHeight).toBeGreaterThan(0);
         expect(scroller!.scrollHeight).toBeGreaterThan(scroller!.clientHeight);
         expect(scroller!.scrollTop).toBe(0);

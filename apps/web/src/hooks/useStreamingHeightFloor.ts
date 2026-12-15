@@ -33,6 +33,13 @@ export function useStreamingHeightFloor(
       floor = height;
       container.style.minHeight = `${floor}px`;
     };
+    const initialRect = container.getBoundingClientRect();
+    if (initialRect.width > 0) {
+      width = initialRect.width;
+    }
+    if (initialRect.height > 0) {
+      hold(initialRect.height);
+    }
     const observer = new ResizeObserver(([entry]) => {
       const box = entry?.borderBoxSize[0];
       if (!box) return;

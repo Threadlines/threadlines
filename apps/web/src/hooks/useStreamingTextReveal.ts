@@ -1,7 +1,27 @@
 import { ASSISTANT_STREAM_FLUSH_INTERVAL_MS } from "@threadlines/shared/threadLimits";
-import { type RefObject, useLayoutEffect, useRef, useState } from "react";
+import {
+  createContext,
+  type RefObject,
+  useCallback,
+  useContext,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
 import { isPageAttended, onPageAttentionChange } from "../lib/pageAttention";
+
+/**
+ * Lets deferred children inside a streaming message (such as `MarkdownBlock`
+ * committing a `useDeferredValue` update or `ChatCodeBlock` updating streamed
+ * highlight lines) mask newly inserted DOM synchronously in their own layout
+ * effect before the virtual list measures the row.
+ */
+export const StreamingRevealSyncContext = createContext<(() => void) | null>(null);
+
+export function useStreamingRevealSync(): (() => void) | null {
+  return useContext(StreamingRevealSyncContext);
+}
 
 /**
  * Reveals streamed assistant text at a steady per-frame pace instead of in the
@@ -16,11 +36,14 @@ import { isPageAttended, onPageAttentionChange } from "../lib/pageAttention";
 export function useStreamingTextReveal(
   containerRef: RefObject<HTMLElement | null>,
   streaming: boolean,
-): { revealing: boolean } {
+): { revealing: boolean; sync: () => void } {
   const [revealing, setRevealing] = useState(false);
   const streamingRef = useRef(streaming);
   const maskRef = useRef<RevealMask | null>(null);
   streamingRef.current = streaming;
+  const sync = useCallback(() => {
+    maskRef.current?.syncIfMutated();
+  }, []);
 
   const disposeMask = () => {
     const current = maskRef.current;
@@ -79,10 +102,10 @@ export function useStreamingTextReveal(
   // microtask, and would record the unrevealed tail: one line too tall, taken
   // back a moment later, which drops the text below.
   useLayoutEffect(() => {
-    if (streaming || revealing) maskRef.current?.sync();
+    if (streaming || revealing) maskRef.current?.syncIfMutated();
   });
 
-  return { revealing };
+  return { revealing, sync };
 }
 
 /** Rendered characters per second assumed before the first flush is measured. */
@@ -102,7 +125,10 @@ const DRAIN_MS = 120;
 const MAX_FRAME_SECONDS = 0.05;
 const EMA_WEIGHT = 0.35;
 /** Elements hidden outright while none of their text is revealed yet. */
-const BLOCK_SELECTOR = "p, li, tr, pre, h1, h2, h3, h4, h5, h6, table, blockquote, ul, ol";
+const BLOCK_SELECTOR =
+  "p, li, tr, pre, h1, h2, h3, h4, h5, h6, table, blockquote, ul, ol, .chat-markdown-codeblock-group";
+/** Empty blocks carrying visual media stay visible even without text nodes. */
+const NON_TEXT_MEDIA_SELECTOR = "img, canvas, video";
 
 interface RevealStepInput {
   readonly shown: number;
@@ -139,6 +165,25 @@ function prefersReducedMotion(): boolean {
   return (
     typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches
   );
+}
+
+function isCodeBlockActionText(node: Text): boolean {
+  const parent = node.parentElement;
+  return parent !== null && parent.closest(".chat-markdown-codeblock-actions") !== null;
+}
+
+function firstContentTextEntry(
+  element: HTMLElement,
+  entryByNode: ReadonlyMap<Text, TextEntry>,
+): TextEntry | null {
+  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const entry = entryByNode.get(node as Text);
+    if (entry && /\S/.test(entry.full)) {
+      return entry;
+    }
+  }
+  return null;
 }
 
 function safePrefixLength(text: string, length: number): number {
@@ -254,6 +299,14 @@ class RevealMask {
     return mutatedTextNodes;
   }
 
+  /** Syncs only when the DOM has pending mutations since the last pass. */
+  syncIfMutated() {
+    if (this.disposed) return;
+    const records = this.observer.takeRecords();
+    if (records.length === 0) return;
+    this.sync(records);
+  }
+
   /** Re-reads the DOM after React (or a deferred render) committed new text. */
   sync(records?: ReadonlyArray<MutationRecord>) {
     if (this.disposed) return;
@@ -313,10 +366,12 @@ class RevealMask {
   private collect(mutatedTextNodes: ReadonlySet<Text>) {
     const walker = document.createTreeWalker(this.container, NodeFilter.SHOW_TEXT);
     const entries: TextEntry[] = [];
-    const startByNode = new Map<Text, number>();
+    const entryByNode = new Map<Text, TextEntry>();
+    const nonWhitespaceEntries: TextEntry[] = [];
     let offset = 0;
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
       const text = node as Text;
+      if (isCodeBlockActionText(text)) continue;
       let entry = this.known.get(text);
       if (!entry || text.data !== entry.written || mutatedTextNodes.has(text)) {
         // Either a node we have never seen or one React rewrote since we
@@ -326,8 +381,11 @@ class RevealMask {
         this.known.set(text, entry);
       }
       entry.start = offset;
-      startByNode.set(text, offset);
+      entryByNode.set(text, entry);
       entries.push(entry);
+      if (/\S/.test(entry.full)) {
+        nonWhitespaceEntries.push(entry);
+      }
       offset += entry.full.length;
     }
     this.entries = entries;
@@ -335,13 +393,30 @@ class RevealMask {
 
     const blocks: BlockEntry[] = [];
     const hiddenBefore = new Set(this.blocks.filter((b) => b.hidden).map((b) => b.element));
+    let followingContentCursor = 0;
     for (const element of this.container.querySelectorAll<HTMLElement>(BLOCK_SELECTOR)) {
-      const first = document
-        .createTreeWalker(element, NodeFilter.SHOW_TEXT)
-        .nextNode() as Text | null;
-      if (!first) continue;
-      const start = startByNode.get(first);
-      if (start === undefined) continue;
+      const first = firstContentTextEntry(element, entryByNode);
+      let start: number;
+      if (first) {
+        start = first.start;
+      } else {
+        if (element.querySelector(NON_TEXT_MEDIA_SELECTOR) !== null) continue;
+        // An empty block (a bare `- ` list item or an opened code fence before
+        // its first character arrives) has no non-whitespace content yet.
+        // Anchor it to the next non-whitespace content entry that follows it
+        // (or Infinity at the trailing edge) so surrounding whitespace nodes
+        // like `</ul>`'s newline cannot reveal an empty bullet or frame early.
+        while (
+          followingContentCursor < nonWhitespaceEntries.length &&
+          (element.compareDocumentPosition(nonWhitespaceEntries[followingContentCursor]!.node) &
+            Node.DOCUMENT_POSITION_FOLLOWING) ===
+            0
+        ) {
+          followingContentCursor += 1;
+        }
+        const following = nonWhitespaceEntries[followingContentCursor];
+        start = following ? following.start : Number.POSITIVE_INFINITY;
+      }
       blocks.push({ element, start, hidden: hiddenBefore.has(element) });
       hiddenBefore.delete(element);
     }
