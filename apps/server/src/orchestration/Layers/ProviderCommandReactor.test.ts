@@ -46,7 +46,9 @@ import {
   ThreadParticipantId,
   TurnId,
 } from "@threadlines/contracts";
+import { MAX_THREAD_ACTIVITIES } from "@threadlines/shared/threadLimits";
 import * as Deferred from "effect/Deferred";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Fiber from "effect/Fiber";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -899,6 +901,7 @@ describe("ProviderCommandReactor", () => {
     const serverSettings = await managedRuntime.runPromise(Effect.service(ServerSettingsService));
     return {
       engine,
+      sql: await managedRuntime.runPromise(Effect.service(SqlClient.SqlClient)),
       updateServerSettings: (patch: ServerSettingsPatch) =>
         Effect.runPromise(serverSettings.updateSettings(patch)),
       readModel: () => Effect.runPromise(snapshotQuery.getSnapshot()),
@@ -15565,6 +15568,75 @@ describe("ProviderCommandReactor", () => {
           },
         }),
       ]);
+    });
+
+    it("delivers only the first Choice answer when two devices submit during one steer", async () => {
+      const harness = await createHarness();
+      await setQuestionSession(harness, "running");
+      const threadId = ThreadId.make("thread-1");
+      const activity = choiceCard(asTurnId("turn-1"), now);
+      const dispatch = (command: OrchestrationCommand) =>
+        Effect.runPromise(harness.engine.dispatch(command));
+      await dispatch({
+        type: "thread.activity.append",
+        commandId: CommandId.make("cmd-post-choice"),
+        threadId,
+        activity,
+        createdAt: now,
+      });
+      const submit = (kind: "phone" | "computer", label: string) =>
+        dispatch({
+          type: "thread.user-input.respond",
+          commandId: CommandId.make(`cmd-answer-${kind}-${label}`),
+          threadId,
+          requestId: asApprovalRequestId(activity.payload.requestId),
+          answers: { "choice-1": [label] },
+          sentFrom: { kind },
+          createdAt: now,
+        });
+      const release = Effect.runSync(Deferred.make<void>());
+      const steer = harness.steerTurn.getMockImplementation()!;
+      harness.steerTurn.mockImplementationOnce((input) =>
+        Deferred.await(release).pipe(Effect.andThen(steer(input))),
+      );
+
+      await submit("phone", "Portrait");
+      try {
+        await waitFor(() => harness.steerTurn.mock.calls.length === 1);
+        await submit("computer", "Landscape");
+      } finally {
+        Effect.runSync(Deferred.succeed(release, undefined));
+      }
+      await harness.drain();
+
+      expect(harness.steerTurn).toHaveBeenCalledTimes(1);
+      expect(harness.respondToUserInput).not.toHaveBeenCalled();
+      const thread = (await harness.readModel()).threads[0];
+      expect(thread?.messages).toMatchObject([
+        { text: "Which layout?\nPortrait", sentFrom: { kind: "phone" } },
+      ]);
+      expect(
+        thread?.activities.filter((item) => item.kind === "user-input.resolved"),
+      ).toMatchObject([{ payload: { answers: { "choice-1": ["Portrait"] } } }]);
+
+      // A device can submit again after both prompt activities have fallen
+      // out of the recent window. This still belongs to the closed Choice.
+      await Effect.runPromise(harness.sql`
+        WITH RECURSIVE steps(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM steps WHERE n < ${MAX_THREAD_ACTIVITIES})
+        INSERT INTO projection_thread_activities
+          (activity_id, thread_id, event_sequence, tone, kind, summary, payload_json, created_at)
+        SELECT 'after-choice-' || n, ${threadId},
+          (SELECT MAX(event_sequence) FROM projection_thread_activities WHERE thread_id = ${threadId}) + n,
+          'tool', 'tool.completed', 'Step', '{}', ${now}
+        FROM steps
+      `);
+      const recent = (await harness.readModel()).threads[0]!.activities;
+      expect(recent).toHaveLength(MAX_THREAD_ACTIVITIES);
+      expect(recent.every((item) => item.kind === "tool.completed")).toBe(true);
+      await submit("phone", "Landscape");
+      await harness.drain();
+      expect(harness.steerTurn).toHaveBeenCalledTimes(1);
+      expect(harness.respondToUserInput).not.toHaveBeenCalled();
     });
 
     it.each(["unsupported", "turn-finishing"] as const)(

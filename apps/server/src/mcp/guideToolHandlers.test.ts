@@ -61,6 +61,8 @@ describe("app_guide", () => {
     expect(result.answer).toContain("custom answer field");
     expect(result.answer).toContain("Native Codex questions allow one choice");
     expect(result.answer).toContain("Select one or more");
+    expect(result.answer).toContain("finish on your computer");
+    expect(result.answer).toContain("restarting the host");
     expect(reads).toEqual([]);
   });
 

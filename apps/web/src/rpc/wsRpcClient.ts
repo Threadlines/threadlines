@@ -718,6 +718,10 @@ export interface WsRpcClient {
   readonly orchestration: {
     readonly dispatchCommand: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.dispatchCommand>;
     readonly warmUpTurn: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.warmUpTurn>;
+    readonly setChoiceDraft: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.setChoiceDraft>;
+    readonly subscribeChoiceDraft: RpcInputStreamMethod<
+      typeof ORCHESTRATION_WS_METHODS.subscribeChoiceDraft
+    >;
     readonly warmUpStandby: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.warmUpStandby>;
     readonly getTurnDiff: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.getTurnDiff>;
     readonly getFullThreadDiff: RpcUnaryMethod<typeof ORCHESTRATION_WS_METHODS.getFullThreadDiff>;
@@ -1885,6 +1889,14 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
       // one would only start an agent nobody is typing to anymore.
       warmUpTurn: (input) =>
         transport.request((client) => client[ORCHESTRATION_WS_METHODS.warmUpTurn](input)),
+      setChoiceDraft: (input) =>
+        transport.request((client) => client[ORCHESTRATION_WS_METHODS.setChoiceDraft](input)),
+      subscribeChoiceDraft: (input, listener, options) =>
+        transport.subscribe(
+          (client) => client[ORCHESTRATION_WS_METHODS.subscribeChoiceDraft](input),
+          listener,
+          { ...options, tag: ORCHESTRATION_WS_METHODS.subscribeChoiceDraft },
+        ),
       warmUpStandby: (input) =>
         transport.request((client) => client[ORCHESTRATION_WS_METHODS.warmUpStandby](input)),
       getTurnDiff: (input) =>

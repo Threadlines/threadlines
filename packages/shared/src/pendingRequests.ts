@@ -13,7 +13,10 @@
  * can never succeed.
  */
 
-import type { ProviderRequestKind } from "@threadlines/contracts";
+import { EventId, type ProviderRequestKind } from "@threadlines/contracts";
+
+/** Native provider prompts can have the same flags as an ask_choice card. */
+export const choiceActivityId = (requestId: string) => EventId.make(`ask-choice:${requestId}`);
 
 export interface PendingRequestActivityKinds {
   readonly requested: string;
@@ -99,6 +102,17 @@ export interface OpenPendingRequest<A extends PendingRequestActivityLike> {
   readonly activity: A;
 }
 
+export function closesPendingRequest(
+  activity: PendingRequestActivityLike,
+  kinds: PendingRequestActivityKinds,
+): boolean {
+  return (
+    activity.kind === kinds.resolved ||
+    (activity.kind === kinds.respondFailed &&
+      isStalePendingRequestFailureDetail(extractFailureDetail(activity.payload)))
+  );
+}
+
 /**
  * Replays `orderedActivities` (callers must pass them in thread order) and
  * returns the requests that are still open, in the order they were opened.
@@ -120,15 +134,7 @@ export function collectOpenPendingRequests<A extends PendingRequestActivityLike>
       continue;
     }
 
-    if (activity.kind === kinds.resolved) {
-      openByRequestId.delete(requestId);
-      continue;
-    }
-
-    if (
-      activity.kind === kinds.respondFailed &&
-      isStalePendingRequestFailureDetail(extractFailureDetail(activity.payload))
-    ) {
+    if (closesPendingRequest(activity, kinds)) {
       openByRequestId.delete(requestId);
     }
   }

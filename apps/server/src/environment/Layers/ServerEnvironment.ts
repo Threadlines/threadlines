@@ -94,6 +94,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
     capabilities: {
       repositoryIdentity: true,
       pullRequests: true,
+      choiceDrafts: true,
       issues: true,
       issuesSeenSync: true,
       issuesJira: true,

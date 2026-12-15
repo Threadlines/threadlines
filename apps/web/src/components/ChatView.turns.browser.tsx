@@ -14,6 +14,7 @@ import * as Effect from "effect/Effect";
 import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import { getPrimaryEnvironmentConnection } from "../environments/runtime";
 import { getClientSettings, updateSettings } from "../hooks/useSettings";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { COMPOSER_COMPACT_MIN_LEFT_CONTROLS_WIDTH_PX } from "../rightPanelLayout";
@@ -60,6 +61,7 @@ import {
   mountChatView,
   registerChatViewSuiteHooks,
   sendShellThreadUpsert,
+  withPrimaryCapabilities,
 } from "./ChatView.browser-harness";
 
 vi.mock("../lib/gitStatusState", () => ({
@@ -721,6 +723,244 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     } finally {
       await mounted.cleanup();
     }
+  });
+
+  describe("Choice drafts", () => {
+    const { subscribeChoiceDraft, setChoiceDraft } = ORCHESTRATION_WS_METHODS;
+    const card = { threadId: THREAD_ID, requestId: "req-browser-user-input" };
+    const enableDrafts = (next: TestFixture) =>
+      withPrimaryCapabilities(next, { choiceDrafts: true });
+    const writes = () => wsRequests.filter((request) => request._tag === setChoiceDraft);
+    const replies = () =>
+      wsRequests.filter((request) => request.type === "thread.user-input.respond");
+    const waitForSubscription = () =>
+      vi.waitFor(() => expect(wsRequests).toContainEqual({ _tag: subscribeChoiceDraft, ...card }));
+
+    it("shares a phone pick immediately and keeps newer typing across a delayed update", async () => {
+      let revision = 1;
+      await using _mounted = await mountChatView({
+        viewport: PHONE_VIEWPORT,
+        snapshot: createSnapshotWithPendingUserInput({ choice: true }),
+        configureFixture: enableDrafts,
+        resolveRpc: (body) => (body._tag === setChoiceDraft ? ++revision : undefined),
+      });
+      await waitForSubscription();
+      rpcHarness.emitStreamValue(subscribeChoiceDraft, {
+        revision,
+        answers: { scope: { selectedOptionLabels: ["Broad"] } },
+      });
+      await expect
+        .element(await waitForButtonContainingText("Broad"))
+        .toHaveAttribute("aria-pressed", "true");
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        (await waitForButtonContainingText("Tight")).click();
+        await waitForLayout();
+        expect(writes()).toMatchObject([
+          { ...card, questionId: "scope", answer: { selectedOptionLabels: ["Tight"] } },
+        ]);
+        (await waitForButtonByText("Next question")).click();
+        await waitForButtonContainingText("Conservative");
+        const answer = page.getByLabelText("Custom answer");
+        await answer.fill("Test");
+        await answer.fill("Test on a copy first");
+        rpcHarness.emitStreamValue(subscribeChoiceDraft, {
+          revision: ++revision,
+          answers: { scope: { selectedOptionLabels: ["Tight"] }, risk: { customAnswer: "Older" } },
+        });
+        await waitForLayout();
+        await expect.element(answer).toHaveValue("Test on a copy first");
+        expect(writes()).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1_000);
+      } finally {
+        vi.useRealTimers();
+      }
+      await vi.waitFor(() => expect(writes()).toHaveLength(2));
+      expect(writes()[1]).toMatchObject({
+        ...card,
+        questionId: "risk",
+        answer: { customAnswer: "Test on a copy first" },
+      });
+      expect(replies()).toEqual([]);
+    });
+
+    it("keeps a second pick while the host acknowledges the first, then accepts a later edit", async () => {
+      let acknowledge!: (revision: number) => void;
+      const first = new Promise<number>((resolve) => {
+        acknowledge = resolve;
+      });
+      await using _mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: createSnapshotWithPendingUserInput({ choice: true }),
+        configureFixture: enableDrafts,
+        resolveRpc: (body) => {
+          if (body._tag === setChoiceDraft) return writes().length === 1 ? first : 2;
+          return undefined;
+        },
+      });
+      await waitForSubscription();
+      const tight = await waitForButtonContainingText("Tight");
+      const broad = await waitForButtonContainingText("Broad");
+      tight.click();
+      await vi.waitFor(() => expect(writes()).toHaveLength(1));
+      broad.click();
+      const update = (revision: number, pick: string) =>
+        rpcHarness.emitStreamValue(subscribeChoiceDraft, {
+          revision,
+          answers: { scope: { selectedOptionLabels: [pick] } },
+        });
+      update(1, "Tight");
+      await waitForLayout();
+      await expect.element(broad).toHaveAttribute("aria-pressed", "true");
+      acknowledge(1);
+      await vi.waitFor(() => expect(writes()).toHaveLength(2));
+      expect(writes()[1]).toMatchObject({
+        questionId: "scope",
+        answer: { selectedOptionLabels: ["Broad"] },
+      });
+      update(3, "Tight");
+      await expect.element(tight).toHaveAttribute("aria-pressed", "true");
+      expect(writes()).toHaveLength(2);
+      expect(replies()).toEqual([]);
+    });
+
+    it("keeps a failed edit visible until a fresh host update arrives", async () => {
+      await using _mounted = await mountChatView({
+        viewport: PHONE_VIEWPORT,
+        snapshot: createSnapshotWithPendingUserInput({ choice: true }),
+        configureFixture: enableDrafts,
+        resolveRpc: (body) => (body._tag === setChoiceDraft ? null : undefined),
+      });
+      await waitForSubscription();
+      const update = (revision: number, customAnswer: string) =>
+        rpcHarness.emitStreamValue(subscribeChoiceDraft, {
+          revision,
+          answers: { scope: { customAnswer } },
+        });
+      const text = page.getByLabelText("Custom answer");
+      update(1, "Initial");
+      await expect.element(text).toHaveValue("Initial");
+      await text.fill("Still typing");
+      await vi.waitFor(() => expect(writes()).toHaveLength(1));
+      await waitForLayout();
+      await expect.element(text).toHaveValue("Still typing");
+      update(2, "Saved on desktop");
+      await expect.element(text).toHaveValue("Saved on desktop");
+      expect(writes()).toHaveLength(1);
+      expect(replies()).toEqual([]);
+    });
+
+    it.each(["before", "after"])(
+      "keeps the newer answer when reconnecting %s the first snapshot",
+      async (when) => {
+        let acknowledge!: (revision: number) => void;
+        const lost = new Promise<number>((resolve) => {
+          acknowledge = resolve;
+        });
+        await using _mounted = await mountChatView({
+          viewport: PHONE_VIEWPORT,
+          snapshot: createSnapshotWithPendingUserInput({ choice: true }),
+          configureFixture: enableDrafts,
+          resolveRpc: (body) => {
+            if (body._tag === setChoiceDraft) return writes().length === 1 ? lost : 3;
+            return undefined;
+          },
+        });
+        await waitForSubscription();
+        const text = page.getByLabelText("Custom answer");
+        if (when === "after") {
+          rpcHarness.emitStreamValue(subscribeChoiceDraft, {
+            revision: 1,
+            answers: { scope: { customAnswer: "Initial" } },
+          });
+          await expect.element(text).toHaveValue("Initial");
+        }
+        try {
+          (await waitForButtonContainingText("Tight")).click();
+          await vi.waitFor(() => expect(writes()).toHaveLength(1));
+          await getPrimaryEnvironmentConnection().client.reconnect();
+          await vi.waitFor(() =>
+            expect(
+              wsRequests.filter((request) => request._tag === subscribeChoiceDraft),
+            ).toHaveLength(2),
+          );
+          rpcHarness.emitStreamValue(subscribeChoiceDraft, {
+            revision: 3,
+            answers: { scope: { customAnswer: "Changed on desktop" } },
+          });
+          await expect.element(text).toHaveValue("Changed on desktop");
+          expect(writes()).toHaveLength(1);
+          expect(replies()).toEqual([]);
+        } finally {
+          acknowledge(2);
+        }
+      },
+    );
+
+    it("lets the desktop review and submit the phone's answers without echoing them", async () => {
+      await using _mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: createSnapshotWithPendingUserInput({
+          choice: true,
+          additionalQuestions: [
+            { id: "notes", header: "Notes", question: "Any constraints?", options: [] },
+          ],
+        }),
+        configureFixture: enableDrafts,
+      });
+      await waitForSubscription();
+      rpcHarness.emitStreamValue(subscribeChoiceDraft, {
+        revision: 5,
+        answers: {
+          scope: { selectedOptionLabels: ["Tight"] },
+          risk: { skipped: true },
+          notes: { customAnswer: "Keep the keyboard shortcuts." },
+        },
+      });
+      await expect
+        .element(await waitForButtonContainingText("Tight"))
+        .toHaveAttribute("aria-pressed", "true");
+      (await waitForButtonByText("Next question")).click();
+      await waitForButtonContainingText("Conservative");
+      await page.getByRole("button", { name: "Next question" }).click();
+      await expect
+        .element(page.getByRole("textbox", { name: /^(Custom|Your) answer$/ }))
+        .toHaveValue("Keep the keyboard shortcuts.");
+      expect(writes()).toEqual([]);
+      expect(replies()).toEqual([]);
+
+      (await waitForButtonByText("Submit answers")).click();
+      await vi.waitFor(() =>
+        expect(replies()).toMatchObject([
+          {
+            ...card,
+            answers: { scope: "Tight", notes: "Keep the keyboard shortcuts." },
+            unanswered: { risk: "skipped" },
+          },
+        ]),
+      );
+    });
+
+    it.each([
+      { name: "a Choice on an older host", choice: true, choiceDrafts: false },
+      { name: "a provider question on a current host", choice: false, choiceDrafts: true },
+    ])("keeps answers local for $name", async ({ choice, choiceDrafts }) => {
+      await using _mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: createSnapshotWithPendingUserInput({
+          choice,
+          isBlocking: false,
+          canLeaveUnanswered: true,
+        }),
+        configureFixture: (next) => withPrimaryCapabilities(next, { choiceDrafts }),
+      });
+      (await waitForButtonContainingText("Broad")).click();
+      (await waitForButtonByText("Next question")).click();
+      await waitForButtonContainingText("Conservative");
+      expect(wsRequests.some((request) => request._tag === subscribeChoiceDraft)).toBe(false);
+      expect(writes()).toEqual([]);
+    });
   });
 
   it("submits pending user input only after explicitly reviewing the final answer", async () => {

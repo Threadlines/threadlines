@@ -119,10 +119,12 @@ import {
   APPROVAL_ACTIVITY_KINDS,
   collectOpenPendingRequests,
   extractPendingRequestId,
+  type PendingRequestActivityLike,
   PENDING_REQUEST_EXPIRED_REASON,
   PENDING_REQUEST_INTERRUPTED_REASON,
   USER_INPUT_ACTIVITY_KINDS,
 } from "@threadlines/shared/pendingRequests";
+import { MAX_THREAD_ACTIVITIES } from "@threadlines/shared/threadLimits";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -208,8 +210,10 @@ import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import { SecretScrubber } from "../../secrets/SecretScrubber.ts";
 import { ThreadContextSeedBuilder } from "../../provider/contextSeed/ThreadContextSeedBuilder.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
+import { ProjectionThreadActivityRepositoryLive } from "../../persistence/Layers/ProjectionThreadActivities.ts";
 import { ProjectionThreadSubagentRepositoryLive } from "../../persistence/Layers/ProjectionThreadSubagents.ts";
 import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/ProjectionTurns.ts";
+import { ProjectionThreadActivityRepository } from "../../persistence/Services/ProjectionThreadActivities.ts";
 import { ProjectionThreadSubagentRepository } from "../../persistence/Services/ProjectionThreadSubagents.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
@@ -709,6 +713,7 @@ const make = Effect.gen(function* () {
   const orchestrationEngine = yield* OrchestrationEngineService;
   const secretScrubber = yield* SecretScrubber;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
+  const activityRepository = yield* ProjectionThreadActivityRepository;
   const projectionThreadSubagentRepository = yield* ProjectionThreadSubagentRepository;
   const projectionTurnRepository = yield* ProjectionTurnRepository;
   // Computer links, when this server has them: see RemoteRequestGate.
@@ -7274,11 +7279,18 @@ const make = Effect.gen(function* () {
         ? readRequestedUserInput(openQuestion.activity.payload)
         : Option.none();
       if (!openQuestion) {
-        const previous = thread.activities.findLast(
-          (activity) =>
-            activity.kind === USER_INPUT_ACTIVITY_KINDS.requested &&
-            extractPendingRequestId(activity.payload) === event.payload.requestId,
-        );
+        // Once a long-running Choice closes, its request can fall out of the
+        // recent window before the second device's response is processed.
+        const matches = (activity: PendingRequestActivityLike) =>
+          activity.kind === USER_INPUT_ACTIVITY_KINDS.requested &&
+          extractPendingRequestId(activity.payload) === event.payload.requestId;
+        const previous =
+          thread.activities.findLast(matches) ??
+          (thread.activities.length >= MAX_THREAD_ACTIVITIES
+            ? (yield* activityRepository.listPromptsByThreadId({ threadId: thread.id })).findLast(
+                matches,
+              )
+            : undefined);
         const previousQuestion = previous
           ? readRequestedUserInput(previous.payload)
           : Option.none();
@@ -11251,6 +11263,7 @@ const make = Effect.gen(function* () {
 });
 
 export const ProviderCommandReactorLive = Layer.effect(ProviderCommandReactor, make).pipe(
+  Layer.provide(ProjectionThreadActivityRepositoryLive),
   Layer.provide(ProjectionThreadSubagentRepositoryLive),
   Layer.provide(ProjectionTurnRepositoryLive),
 );

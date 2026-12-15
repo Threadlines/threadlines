@@ -24,6 +24,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   repositoryIdentity: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Older servers omit the key; clients read an absent value as unsupported. */
   pullRequests: Schema.optionalKey(Schema.Boolean),
+  /** The host shares unfinished answers on open Choice cards. */
+  choiceDrafts: Schema.optionalKey(Schema.Boolean),
   /**
    * The server lets a browser request wait for the user's answer (see
    * `PreviewAutomationProgressSchema`). Absent on older servers, whose clients

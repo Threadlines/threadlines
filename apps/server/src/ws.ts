@@ -129,6 +129,7 @@ import {
 } from "./orchestration/Services/OrchestrationEngine.ts";
 import { ProviderCommandReactor } from "./orchestration/Services/ProviderCommandReactor.ts";
 import { ProjectionSnapshotQuery } from "./orchestration/Services/ProjectionSnapshotQuery.ts";
+import { makeChoiceDrafts, type ChoiceDrafts } from "./orchestration/choiceDrafts.ts";
 import { ComputerLinkClient } from "./links/ComputerLinkClient.ts";
 import { makeLinkedThreadRead } from "./links/linkedThreadRead.ts";
 import { AgentPages } from "./pages/AgentPages.ts";
@@ -1707,6 +1708,7 @@ const makeWsRpcLayer = (
   sentFromRef: Ref.Ref<MessageSentFrom | undefined>,
   devicePlace: MessageSentFrom["place"],
   subscribeShell: SharedShellSubscribe,
+  choiceDrafts: ChoiceDrafts,
   idleUpdates: IdleUpdates,
 ) =>
   Layer.mergeAll(
@@ -1716,6 +1718,7 @@ const makeWsRpcLayer = (
       sentFromRef,
       devicePlace,
       subscribeShell,
+      choiceDrafts,
       idleUpdates,
     ),
     ProviderExtensionsRpcLayer,
@@ -1747,6 +1750,7 @@ const makeCoreRpcLayer = (
   devicePlace: MessageSentFrom["place"],
   /** Server-shared coalesced shell stream fanout. */
   subscribeShell: SharedShellSubscribe,
+  choiceDrafts: ChoiceDrafts,
   idleUpdates: IdleUpdates,
 ) =>
   WsCoreRpcGroup.toLayer(
@@ -2433,6 +2437,16 @@ const makeCoreRpcLayer = (
         );
 
       return WsCoreRpcGroup.of({
+        [ORCHESTRATION_WS_METHODS.setChoiceDraft]: (input) =>
+          observeRpcEffect(ORCHESTRATION_WS_METHODS.setChoiceDraft, choiceDrafts.set(input), {
+            "rpc.aggregate": "orchestration",
+          }),
+        [ORCHESTRATION_WS_METHODS.subscribeChoiceDraft]: (input) =>
+          observeRpcStream(
+            ORCHESTRATION_WS_METHODS.subscribeChoiceDraft,
+            choiceDrafts.subscribe(input),
+            { "rpc.aggregate": "orchestration" },
+          ),
         // A hint while the user types; open to paired devices, like sending.
         [ORCHESTRATION_WS_METHODS.warmUpTurn]: (input) =>
           observeRpcEffect(
@@ -4955,6 +4969,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
     const deviceChannels = yield* DeviceChannels;
     const orchestrationEngine = yield* OrchestrationEngineService;
     const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
+    const choiceDrafts = yield* makeChoiceDrafts;
 
     // One server-wide coalesced shell producer feeds every connected client's
     // bounded queue: shell projection queries run once per coalesced window
@@ -5105,6 +5120,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
               sentFromRef,
               devicePlace,
               subscribeShell,
+              choiceDrafts,
               idleUpdates,
             ).pipe(
               Layer.provide(

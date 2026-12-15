@@ -1,15 +1,11 @@
 import type {
+  ChoiceDraftAnswer,
   UserInputQuestion,
   UserInputUnanswered,
   UserInputUnansweredReason,
 } from "@threadlines/contracts";
 
-export interface PendingUserInputDraftAnswer {
-  selectedOptionLabels?: string[];
-  customAnswer?: string;
-  /** The user skipped the question; choosing or typing an answer undoes it. */
-  skipped?: boolean;
-}
+export type PendingUserInputDraftAnswer = ChoiceDraftAnswer;
 
 /** The draft of a skipped question. */
 export const SKIPPED_PENDING_USER_INPUT_DRAFT: PendingUserInputDraftAnswer = { skipped: true };
@@ -43,7 +39,7 @@ function normalizeDraftAnswer(value: string | undefined): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function normalizeSelectedOptionLabels(value: string[] | undefined): string[] {
+function normalizeSelectedOptionLabels(value: readonly string[] | undefined): string[] {
   if (!Array.isArray(value)) {
     return [];
   }

@@ -21,6 +21,7 @@ import {
   KeybindingRule,
   MessageId,
   ExternalLauncherError,
+  type OrchestrationThreadActivity,
   type OrchestrationThreadShell,
   TerminalNotRunningError,
   type ClientOrchestrationCommand,
@@ -60,6 +61,8 @@ import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/process";
@@ -148,6 +151,7 @@ import {
   OrchestrationListenerCallbackError,
 } from "./orchestration/Errors.ts";
 import { firstSendWorktreeBranch } from "./orchestration/childRequestIds.ts";
+import { choiceActivityId } from "./orchestration/userInput.ts";
 import {
   ProjectionSnapshotQuery,
   type ProjectionSnapshotQueryShape,
@@ -5314,6 +5318,143 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       const stale = yield* read(ThreadId.make("already-active")).pipe(Effect.result);
       assert.equal(stale._tag, "Failure");
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("hands an open Choice draft to a paired device and clears it on resolution", () =>
+    Effect.gen(function* () {
+      const events = yield* PubSub.unbounded<OrchestrationEvent>();
+      const requestId = ApprovalRequestId.make("layout");
+      const card = { threadId: defaultThreadId, requestId };
+      const thread = makeDefaultOrchestrationReadModel().threads[0]!;
+      const requested = {
+        id: choiceActivityId(requestId),
+        tone: "info",
+        kind: "user-input.requested",
+        summary: "User input requested",
+        turnId: TurnId.make("layout-turn"),
+        createdAt: thread.createdAt,
+        payload: {
+          requestId,
+          isBlocking: false,
+          responseMode: "message",
+          canLeaveUnanswered: true,
+          questions: [
+            { id: "choice-1", header: "Title", question: "Which title?", options: [] },
+            {
+              id: "choice-2",
+              header: "Layout",
+              question: "Which layout?",
+              options: ["Portrait", "Landscape"].map((label) => ({ label, description: label })),
+            },
+          ],
+        },
+      } satisfies OrchestrationThreadActivity;
+      const activities: OrchestrationThreadActivity[] = [requested];
+      yield* buildAppUnderTest({
+        config: { host: "0.0.0.0" },
+        layers: {
+          orchestrationEngine: {
+            subscribeDomainEvents: Effect.map(PubSub.subscribe(events), Stream.fromSubscription),
+            streamDomainEvents: Stream.fromPubSub(events),
+          },
+          projectionSnapshotQuery: {
+            getThreadDetailById: () =>
+              Effect.succeed(Option.some({ ...thread, activities: [...activities] })),
+          },
+        },
+      });
+      const cookie = yield* getAuthenticatedSessionCookieHeader();
+      const pairing = yield* HttpClient.post("/api/auth/pairing-token", { headers: { cookie } });
+      const { credential } = (yield* pairing.json) as { credential: string };
+      const url = yield* getWsServerUrl("/ws", { authenticated: false });
+      const pairedUrl = yield* getWsServerUrl("/ws", { credential });
+      const { subscribeChoiceDraft: subscribe, setChoiceDraft: edit } = ORCHESTRATION_WS_METHODS;
+      const title = { ...card, questionId: "choice-1", answer: { customAnswer: "Draft " } };
+      const layout = {
+        ...card,
+        questionId: "choice-2",
+        answer: { selectedOptionLabels: ["Landscape"] },
+      };
+
+      yield* Effect.scoped(
+        withWsRpcClient(appendSessionCookieToWsUrl(url, cookie), (desktop) =>
+          withWsRpcClient(pairedUrl, (phone) =>
+            Effect.gen(function* () {
+              const feed = yield* Stream.toQueue(desktop[subscribe](card).pipe(Stream.take(5)), {
+                capacity: 8,
+              });
+              const next = Queue.take(feed);
+              const snapshot = () =>
+                Stream.runHead(phone[subscribe](card)).pipe(Effect.map(Option.getOrUndefined));
+              assert.deepEqual(yield* next, { revision: 0, answers: {} });
+              assert.isNull(yield* phone[edit]({ ...title, questionId: "unknown" }));
+              assert.isNull(
+                yield* phone[edit]({ ...layout, answer: { selectedOptionLabels: ["Unknown"] } }),
+              );
+              assert.equal(yield* desktop[edit](title), 1);
+              const first = { revision: 1, answers: { "choice-1": title.answer } };
+              assert.deepEqual(yield* next, first);
+              assert.deepEqual(yield* snapshot(), first);
+
+              // A rewind can remove a later question but keep this one open.
+              const later = { ...card, requestId: ApprovalRequestId.make("later") };
+              activities.push({
+                ...requested,
+                id: choiceActivityId(later.requestId),
+                turnId: TurnId.make("later-turn"),
+                payload: { ...requested.payload, requestId: later.requestId },
+              });
+              assert.equal(
+                yield* phone[edit]({ ...title, ...later, answer: { skipped: true } }),
+                1,
+              );
+              const laterFeed = yield* Stream.toQueue(
+                phone[subscribe](later).pipe(Stream.take(2)),
+                { capacity: 2 },
+              );
+              assert.deepEqual((yield* Queue.take(laterFeed)).answers, {
+                "choice-1": { skipped: true },
+              });
+              activities.pop();
+              yield* PubSub.publish(events, {
+                ...makeThreadActivityEvent(1),
+                type: "thread.reverted",
+                payload: { threadId: defaultThreadId, turnCount: 1 },
+              });
+              assert.deepEqual((yield* Queue.take(laterFeed)).answers, {});
+              assert.deepEqual(yield* snapshot(), first);
+
+              assert.equal(yield* phone[edit](layout), 2);
+              assert.deepEqual(yield* next, {
+                revision: 2,
+                answers: { ...first.answers, "choice-2": layout.answer },
+              });
+              // The 30,000 character chat-reply limit does not apply to card text.
+              const answer = { customAnswer: ` ${"x".repeat(30_001)} ` };
+              assert.equal(yield* phone[edit]({ ...title, answer }), 3);
+              const latest = {
+                revision: 3,
+                answers: { "choice-1": answer, "choice-2": layout.answer },
+              };
+              assert.deepEqual(yield* next, latest);
+              assert.deepEqual(yield* snapshot(), latest);
+
+              const event = makeThreadActivityEvent(2);
+              const activity = {
+                ...event.payload.activity,
+                kind: "user-input.resolved",
+                payload: { requestId },
+              };
+              activities.push(activity);
+              yield* PubSub.publish(events, { ...event, payload: { ...event.payload, activity } });
+              assert.deepEqual((yield* next).answers, {});
+              assert.isNull(yield* phone[edit](title));
+              assert.deepEqual(yield* snapshot(), { revision: 0, answers: {} });
+            }).pipe(Effect.timeout("10 seconds"), Effect.scoped),
+          ),
+        ),
+      );
+    }).pipe(Effect.provide(NodeHttpServer.layerTest), TestClock.withLive),
   );
 
   it.effect("sends repeated payload values once, only to clients that restore them", () =>
