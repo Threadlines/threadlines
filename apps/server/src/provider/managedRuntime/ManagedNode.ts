@@ -71,53 +71,53 @@ export interface ManagedNodePlatformRelease {
 const DIST_URL = "https://nodejs.org/dist";
 
 /**
- * Node.js 24.23.0 (LTS). Sizes and hashes were taken from the published
+ * Node.js 24.24.0 (LTS). Sizes and hashes were taken from the published
  * archives and match the release's signed `SHASUMS256.txt`. Every npm agent
  * in the ACP registry accepts this line in its `engines`.
  */
 export const MANAGED_NODE_RELEASE: ManagedNodeRelease = {
-  version: "24.23.0",
+  version: "24.24.0",
   assets: {
     "darwin-arm64": {
-      url: `${DIST_URL}/v24.23.0/node-v24.23.0-darwin-arm64.tar.gz`,
-      sha256: "fceeebf57c1f4f18aa6aa92114e60e3a55fa8a31210fffac52a2886b24a957c6",
-      archiveBytes: 53_173_205,
-      unpackedBytes: 197_820_627,
+      url: `${DIST_URL}/v24.24.0/node-v24.24.0-darwin-arm64.tar.gz`,
+      sha256: "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14",
+      archiveBytes: 53_188_409,
+      unpackedBytes: 197_802_948,
       kind: "tar.gz",
     },
     "darwin-x64": {
-      url: `${DIST_URL}/v24.23.0/node-v24.23.0-darwin-x64.tar.gz`,
-      sha256: "fea7684ed898b204119a840a8283e7062eb61c5a185c1965996d2ebfc36ef666",
-      archiveBytes: 54_567_909,
-      unpackedBytes: 201_214_784,
+      url: `${DIST_URL}/v24.24.0/node-v24.24.0-darwin-x64.tar.gz`,
+      sha256: "584e8ea7a28ae61bd74d550c23883026b6febf7c0def35588a0ff62128875272",
+      archiveBytes: 54_598_457,
+      unpackedBytes: 201_252_065,
       kind: "tar.gz",
     },
     "linux-arm64": {
-      url: `${DIST_URL}/v24.23.0/node-v24.23.0-linux-arm64.tar.gz`,
-      sha256: "bf65da170e4379961830989f2ae8e56cc537797ff836568da955ea66a267a7fd",
-      archiveBytes: 58_175_392,
-      unpackedBytes: 198_486_171,
+      url: `${DIST_URL}/v24.24.0/node-v24.24.0-linux-arm64.tar.gz`,
+      sha256: "b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8",
+      archiveBytes: 58_151_492,
+      unpackedBytes: 198_413_404,
       kind: "tar.gz",
     },
     "linux-x64": {
-      url: `${DIST_URL}/v24.23.0/node-v24.23.0-linux-x64.tar.gz`,
-      sha256: "87245483164e626bcc267117435d5642609c53df37a26cc51d9545cc9956b49a",
-      archiveBytes: 58_497_812,
-      unpackedBytes: 201_945_839,
+      url: `${DIST_URL}/v24.24.0/node-v24.24.0-linux-x64.tar.gz`,
+      sha256: "dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937",
+      archiveBytes: 58_536_341,
+      unpackedBytes: 201_911_816,
       kind: "tar.gz",
     },
     "win32-arm64": {
-      url: `${DIST_URL}/v24.23.0/node-v24.23.0-win-arm64.zip`,
-      sha256: "aae1d7736df4a9ba8d29aa4e15690b067f3444d19c1988ffddc9edfa7e9fc348",
-      archiveBytes: 33_988_768,
-      unpackedBytes: 93_988_737,
+      url: `${DIST_URL}/v24.24.0/node-v24.24.0-win-arm64.zip`,
+      sha256: "e182bd1026a6811c5ef22d8380dcc0bbb78006f752ee911f830f9b418e0da22f",
+      archiveBytes: 33_985_219,
+      unpackedBytes: 93_920_222,
       kind: "zip",
     },
     "win32-x64": {
-      url: `${DIST_URL}/v24.23.0/node-v24.23.0-win-x64.zip`,
-      sha256: "7f8cb5585b380e593928948c25f94dedea987f5f5a8d51fbbf3b2a1511cc8772",
-      archiveBytes: 37_837_704,
-      unpackedBytes: 104_525_697,
+      url: `${DIST_URL}/v24.24.0/node-v24.24.0-win-x64.zip`,
+      sha256: "97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc",
+      archiveBytes: 37_858_374,
+      unpackedBytes: 104_503_262,
       kind: "zip",
     },
   },
