@@ -83,32 +83,33 @@ final class InputEngine {
     }
   }
 
+  private static let humanInputEventTypes: [CGEventType] = [
+    .mouseMoved,
+    .leftMouseDragged,
+    .rightMouseDragged,
+    .otherMouseDragged,
+    .leftMouseDown,
+    .leftMouseUp,
+    .rightMouseDown,
+    .rightMouseUp,
+    .otherMouseDown,
+    .otherMouseUp,
+    .scrollWheel,
+    .keyDown,
+    .keyUp,
+    .flagsChanged,
+  ]
+
   /// Waits briefly for a 1.5s pause in human input so foreground steps never fight the user's hand.
   func waitForHumanPause(
     expectedEpoch: UInt64,
     minIdleSeconds: Double = 1.5,
     maxWaitSeconds: Double = 4.0
   ) throws {
-    let eventTypes: [CGEventType] = [
-      .mouseMoved,
-      .leftMouseDragged,
-      .rightMouseDragged,
-      .otherMouseDragged,
-      .leftMouseDown,
-      .leftMouseUp,
-      .rightMouseDown,
-      .rightMouseUp,
-      .otherMouseDown,
-      .otherMouseUp,
-      .scrollWheel,
-      .keyDown,
-      .keyUp,
-      .flagsChanged,
-    ]
     let deadline = Date().addingTimeInterval(maxWaitSeconds)
     while true {
       try checkCancelled(expectedEpoch: expectedEpoch)
-      let minSinceInput = eventTypes
+      let minSinceInput = Self.humanInputEventTypes
         .map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }
         .min() ?? minIdleSeconds
       if minSinceInput >= minIdleSeconds {
@@ -129,21 +130,9 @@ final class InputEngine {
   /// untagged human click, mouse-up, scroll, key, modifier change, or >12pt pointer movement.
   /// Fails closed if the event tap cannot be installed.
   private func withHumanYieldTap<T>(_ body: () throws -> T) throws -> T {
-    let mask =
-      (1 << CGEventType.mouseMoved.rawValue)
-      | (1 << CGEventType.leftMouseDragged.rawValue)
-      | (1 << CGEventType.rightMouseDragged.rawValue)
-      | (1 << CGEventType.otherMouseDragged.rawValue)
-      | (1 << CGEventType.leftMouseDown.rawValue)
-      | (1 << CGEventType.leftMouseUp.rawValue)
-      | (1 << CGEventType.rightMouseDown.rawValue)
-      | (1 << CGEventType.rightMouseUp.rawValue)
-      | (1 << CGEventType.otherMouseDown.rawValue)
-      | (1 << CGEventType.otherMouseUp.rawValue)
-      | (1 << CGEventType.scrollWheel.rawValue)
-      | (1 << CGEventType.keyDown.rawValue)
-      | (1 << CGEventType.keyUp.rawValue)
-      | (1 << CGEventType.flagsChanged.rawValue)
+    let mask = Self.humanInputEventTypes.reduce(CGEventMask(0)) { acc, type in
+      acc | (CGEventMask(1) << CGEventMask(type.rawValue))
+    }
 
     let refcon = Unmanaged.passUnretained(self).toOpaque()
     let callback: CGEventTapCallBack = { _, type, event, userInfo in
@@ -187,7 +176,7 @@ final class InputEngine {
         tap: .cgSessionEventTap,
         place: .headInsertEventTap,
         options: .listenOnly,
-        eventsOfInterest: CGEventMask(mask),
+        eventsOfInterest: mask,
         callback: callback,
         userInfo: refcon
       )
