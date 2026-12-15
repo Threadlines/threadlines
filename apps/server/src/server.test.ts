@@ -106,6 +106,7 @@ import {
   disableLoopbackWebsocketCompression,
   makeRoutesLayer,
 } from "./server.ts";
+import { suggestionRetryPresence } from "./provider/suggestionRetryPresence.ts";
 import { PushAlerts, type PushAlertsShape } from "./pushAlerts/PushAlerts.ts";
 import { relayDirectRouteLayer } from "./relay/directRoute.ts";
 import { RelayHost, type RelayHostShape } from "./relay/RelayHost.ts";
@@ -1318,7 +1319,11 @@ const buildAppUnderTest = (options?: {
     const app = yield* Layer.build(appLayer);
     // The app's own sign-ins, for a case that needs one no HTTP route makes
     // (a relay device's).
-    return { ...config, sessions: Context.get(app, SessionCredentialService) };
+    return {
+      ...config,
+      sessions: Context.get(app, SessionCredentialService),
+      retryPresence: suggestionRetryPresence(config),
+    };
   });
 
 const parseSessionCookieFromWsUrl = (
@@ -5317,6 +5322,30 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.deepStrictEqual(yield* read(thread.id), { messages: thread.messages });
       const stale = yield* read(ThreadId.make("already-active")).pipe(Effect.result);
       assert.equal(stale._tag, "Failure");
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("releases suggestion retry eligibility when the empty composer leaves", () =>
+    Effect.gen(function* () {
+      const { retryPresence } = yield* buildAppUnderTest();
+      const turnId = TurnId.make("empty-composer-turn");
+      const eligible = () => retryPresence.hasEmptyComposer(defaultThreadId, turnId);
+      assert.isFalse(eligible());
+      yield* Effect.scoped(
+        withWsRpcClient(yield* getWsServerUrl("/ws"), (client) =>
+          Effect.gen(function* () {
+            const stream = client[WS_METHODS.presenceSuggestionRetry]({
+              threadId: defaultThreadId,
+              turnId,
+            });
+            const subscription = yield* Stream.runDrain(stream).pipe(Effect.forkScoped);
+            yield* Effect.promise(() => vi.waitFor(() => assert.isTrue(eligible())));
+            assert.isFalse(retryPresence.hasEmptyComposer(defaultThreadId, TurnId.make("other")));
+            yield* Fiber.interrupt(subscription);
+            yield* Effect.promise(() => vi.waitFor(() => assert.isFalse(eligible())));
+          }),
+        ),
+      );
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 

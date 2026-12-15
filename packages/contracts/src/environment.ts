@@ -203,6 +203,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   eventTasks: Schema.optionalKey(Schema.Boolean),
   /** Takes phone alert registrations (`push.register`, `presence.setViewing`). */
   pushAlerts: Schema.optionalKey(Schema.Boolean),
+  /** Accepts an empty composer's subscription for a timed-out suggestion. */
+  suggestionRetry: Schema.optionalKey(Schema.Boolean),
   /**
    * Accepts the active reader's resolved theme (`pages.reportViewerTheme`) so
    * `preview_page` screenshots match the reader's light/dark mode and palette.

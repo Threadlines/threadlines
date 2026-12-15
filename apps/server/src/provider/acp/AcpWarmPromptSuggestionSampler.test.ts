@@ -579,6 +579,99 @@ it.layer(NodeServices.layer)("AcpWarmPromptSuggestionSampler", (it) => {
       }).pipe(Effect.scoped),
   );
 
+  for (const scenario of ["success", "timeout", "typing", "changed-during-boot"] as const) {
+    it.effect("handles a stalled suggestion with " + scenario, () =>
+      Effect.gen(function* () {
+        const fixture = makeTempFixture("threadlines-suggestion-timeout-");
+        yield* Effect.addFinalizer(() => Effect.sync(fixture.cleanup));
+        let boots = 0;
+        const sampler = yield* makeWarmAcpPromptSuggestionSampler({
+          descriptor: makeWarmDescriptor({
+            scriptPath: fixture.scriptPath,
+            logPath: fixture.logPath,
+            getMode: () => (++boots === 1 || scenario === "timeout" ? "hang-prompt" : "normal"),
+          }),
+          settings: decodeCursorSettings({ enabled: true, binaryPath: fixture.scriptPath }),
+          environment: process.env,
+          commandSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+          fileSystem: yield* FileSystem.FileSystem,
+        });
+        const prompts = () =>
+          readLoggedFrames(fixture.logPath).filter((frame) => frame.method === "session/prompt");
+        const span = yield* Effect.currentSpan;
+        const result = yield* sampler
+          .sample({
+            cwd: process.cwd(),
+            prompt: "Private transcript",
+            model: "gemini-4-hydrogen",
+            retryIf: Effect.sync(
+              () => scenario !== "typing" && !(scenario === "changed-during-boot" && boots > 1),
+            ),
+          })
+          .pipe(Effect.forkScoped);
+        yield* waitUntil(() => prompts().length === 1);
+        yield* TestClock.adjust("11999 millis");
+        expect(boots).toBe(1);
+        yield* TestClock.adjust("1 milli");
+        if (scenario === "timeout") {
+          yield* waitUntil(() => prompts().length === 2);
+          yield* TestClock.adjust("12 seconds");
+        }
+        const text = yield* Fiber.join(result);
+        if (scenario === "success") expect(text).toContain("Run tests");
+        else expect(text).toBeUndefined();
+        const retried = scenario === "success" || scenario === "timeout";
+        expect(prompts()).toHaveLength(retried ? 2 : 1);
+        if (retried) expect(prompts()[1]?.pid).not.toBe(prompts()[0]?.pid);
+        expect(boots).toBe(scenario === "typing" ? 1 : 2);
+        expect(span.attributes.get("suggestion.first")).toBe("timeout");
+        expect(span.attributes.get("suggestion.retry")).toBe(
+          scenario === "success"
+            ? "answered"
+            : scenario === "timeout"
+              ? "timeout"
+              : "retry-ineligible",
+        );
+      }).pipe(Effect.withSpan("test.retry"), Effect.scoped),
+    );
+  }
+
+  it.effect("keeps a completed suggestion if cleanup crosses the timeout", () =>
+    Effect.gen(function* () {
+      const fixture = makeTempFixture("threadlines-suggestion-cleanup-");
+      yield* Effect.addFinalizer(() => Effect.sync(fixture.cleanup));
+      const cleaning = yield* Deferred.make<void>();
+      const sampler = yield* makeWarmAcpPromptSuggestionSampler({
+        descriptor: makeWarmDescriptor({
+          scriptPath: fixture.scriptPath,
+          logPath: fixture.logPath,
+          onEphemeralSessionClosed: () =>
+            Deferred.succeed(cleaning, undefined).pipe(Effect.andThen(Effect.sleep("13 seconds"))),
+        }),
+        settings: decodeCursorSettings({ enabled: true, binaryPath: fixture.scriptPath }),
+        commandSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+        fileSystem: yield* FileSystem.FileSystem,
+        environment: process.env,
+      });
+      let checks = 0;
+      const sample = yield* sampler
+        .sample({
+          cwd: process.cwd(),
+          prompt: "Suggest",
+          model: "gemini-4-hydrogen",
+          retryIf: Effect.sync(() => {
+            checks++;
+            return false;
+          }),
+        })
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(cleaning);
+      yield* TestClock.adjust("14 seconds");
+      expect(yield* Fiber.join(sample)).toContain("Run tests");
+      expect(checks).toBe(0);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("drains LaunchGate immediately when close() runs while a prompt is in flight", () =>
     Effect.gen(function* () {
       const fixture = makeTempFixture("threadlines-warm-suggestion-close-inflight-");

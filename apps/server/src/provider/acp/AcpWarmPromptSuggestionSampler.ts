@@ -56,7 +56,7 @@ import {
 
 export const DEFAULT_WARM_SUGGESTION_IDLE_MS = 10 * 60_000;
 export const DEFAULT_WARM_SUGGESTION_MAX_SESSIONS = 50;
-const DEFAULT_WARM_SUGGESTION_TIMEOUT_MS = 30_000;
+const DEFAULT_WARM_SUGGESTION_TIMEOUT_MS = 12_000;
 const FORCE_KILL_AFTER = Duration.seconds(3);
 const SESSION_CLOSE_TIMEOUT = Duration.seconds(3);
 const ACP_SUGGESTION_DEFAULT_MODE_ID = "ask";
@@ -67,6 +67,8 @@ export interface AcpWarmPromptSuggestionSampleInput {
   readonly prompt: string;
   readonly model: string | undefined;
   readonly options?: ReadonlyArray<ProviderOptionSelection>;
+  /** Only a timed-out request may try again, while the caller still wants it. */
+  readonly retryIf?: Effect.Effect<boolean>;
   /**
    * Optional eligibility gate rechecked after acquiring the sampler permit
    * (before booting a warm process or creating a session) so queued calls do
@@ -105,8 +107,19 @@ export interface MakeWarmAcpPromptSuggestionSamplerInput<Settings extends AcpPro
   readonly idleMs?: number;
   /** Maximum suggestion sessions served before recycling the process. Defaults to 50. */
   readonly maxSessions?: number;
-  /** Per-sample timeout in milliseconds. Defaults to 30 seconds. */
+  /** Each attempt gets its own timeout, excluding time waiting for the sampler. */
   readonly timeoutMs?: number;
+}
+
+interface SampleResult {
+  readonly text: string | undefined;
+  readonly reason?: string;
+}
+
+interface SampleAttempt {
+  readonly retrying: boolean;
+  sent?: ActiveSuggestionRun;
+  result?: SampleResult;
 }
 
 interface ActiveSuggestionRun {
@@ -588,9 +601,10 @@ export function makeWarmAcpPromptSuggestionSampler<Settings extends AcpProviderS
       proc: WarmAcpProcess,
       sampleInput: AcpWarmPromptSuggestionSampleInput,
       expectedGeneration: number,
-      onPromptSent?: () => void,
-    ): Effect.Effect<{ readonly text: string | undefined }, EffectAcpErrors.AcpError> =>
+      attempt: SampleAttempt,
+    ): Effect.Effect<SampleResult, EffectAcpErrors.AcpError> =>
       Effect.gen(function* () {
+        const skip = (reason: string) => ({ text: undefined, reason });
         const sessionCwd =
           proc.isolatedCwd ??
           (descriptor.resolveSessionCwd
@@ -738,7 +752,7 @@ export function makeWarmAcpPromptSuggestionSampler<Settings extends AcpProviderS
           if (run.modeState !== undefined && run.modeState.currentModeId !== targetMode) {
             if (availableModeIds.length > 0 && !availableModeIds.includes(targetMode)) {
               completedNormally = true;
-              return { text: undefined };
+              return skip("mode-unavailable");
             }
             const modeSwitched = yield* setMode(targetMode).pipe(
               Effect.as(true),
@@ -749,7 +763,7 @@ export function makeWarmAcpPromptSuggestionSampler<Settings extends AcpProviderS
             );
             if (!modeSwitched || run.modeState.currentModeId !== targetMode) {
               completedNormally = true;
-              return { text: undefined };
+              return skip("mode-rejected");
             }
           }
 
@@ -772,7 +786,7 @@ export function makeWarmAcpPromptSuggestionSampler<Settings extends AcpProviderS
                 !modelChoices.some((choice) => choice.value === resolvedModel))
             ) {
               completedNormally = true;
-              return { text: undefined };
+              return skip("model-unavailable");
             }
             yield* setModel(resolvedModel);
             const matchedChoice = modelChoices.find((choice) => choice.value === resolvedModel);
@@ -815,7 +829,7 @@ export function makeWarmAcpPromptSuggestionSampler<Settings extends AcpProviderS
               );
               if (!effortSet) {
                 completedNormally = true;
-                return { text: undefined };
+                return skip("effort-rejected");
               }
             }
           } else if ((sampleInput.options?.length ?? 0) > 0) {
@@ -840,18 +854,22 @@ export function makeWarmAcpPromptSuggestionSampler<Settings extends AcpProviderS
             const allowed = yield* sampleInput.allowLiveModel(resolvedLiveModel);
             if (!allowed) {
               completedNormally = true;
-              return { text: undefined };
+              return skip("eligibility");
             }
           } else if (sampleInput.shouldProceed !== undefined) {
             const allowed = yield* sampleInput.shouldProceed();
             if (!allowed) {
               completedNormally = true;
-              return { text: undefined };
+              return skip("eligibility");
             }
           }
 
+          if (attempt.retrying && sampleInput.retryIf && !(yield* sampleInput.retryIf)) {
+            completedNormally = true;
+            return skip("retry-ineligible");
+          }
           promptSent = true;
-          onPromptSent?.();
+          attempt.sent = run;
           const promptResult = yield* proc.acp.agent.prompt({
             sessionId: openedSessionId,
             prompt: [{ type: "text", text: sampleInput.prompt }],
@@ -859,13 +877,19 @@ export function makeWarmAcpPromptSuggestionSampler<Settings extends AcpProviderS
           stopReason = promptResult.stopReason;
           completedNormally = true;
           if (run.sawToolCall || promptResult.stopReason === "cancelled") {
-            return { text: undefined };
+            return skip(run.sawToolCall ? "tool-call" : "cancelled");
           }
           const raw = run.output.trim();
-          return { text: raw.length > 0 ? raw : undefined };
+          return raw.length > 0 ? { text: raw } : skip("empty");
         });
 
         return yield* body.pipe(
+          // A slow session close must not spend another request on a finished answer.
+          Effect.tap((result) =>
+            Effect.sync(() => {
+              attempt.result = result;
+            }),
+          ),
           Effect.ensuring(
             Effect.gen(function* () {
               proc.setActiveRun(undefined);
@@ -906,7 +930,7 @@ export function makeWarmAcpPromptSuggestionSampler<Settings extends AcpProviderS
                       sessionId: openedSessionId,
                       ...(descriptor.cancelMeta ? { _meta: { ...descriptor.cancelMeta } } : {}),
                     })
-                    .pipe(Effect.ignore);
+                    .pipe(Effect.interruptible, Effect.timeoutOption("500 millis"), Effect.ignore);
                 }
                 yield* closeProcess(proc);
               }
@@ -919,7 +943,7 @@ export function makeWarmAcpPromptSuggestionSampler<Settings extends AcpProviderS
         );
       });
 
-    const sample: AcpWarmPromptSuggestionSampler["sample"] = (sampleInput) =>
+    const attempt = (sampleInput: AcpWarmPromptSuggestionSampleInput, retryGeneration?: number) =>
       sampleLock
         .withPermits(1)(
           Effect.gen(function* () {
@@ -927,19 +951,39 @@ export function makeWarmAcpPromptSuggestionSampler<Settings extends AcpProviderS
             const myGeneration = generation;
             yield* cancelIdleTimer;
 
+            const retrying = retryGeneration !== undefined;
+            const record = (outcome: string) =>
+              Effect.annotateCurrentSpan(
+                retrying ? "suggestion.retry" : "suggestion.first",
+                outcome,
+              );
+            if (
+              retrying &&
+              (retryGeneration !== generation ||
+                !sampleInput.retryIf ||
+                !(yield* sampleInput.retryIf))
+            ) {
+              return yield* record("retry-ineligible").pipe(Effect.as(undefined));
+            }
             if (sampleInput.shouldProceed !== undefined && !(yield* sampleInput.shouldProceed())) {
-              return undefined;
+              return yield* record("eligibility").pipe(Effect.as(undefined));
             }
 
             const versionKey = input.getVersionKey
               ? yield* input.getVersionKey.pipe(Effect.catchCause(() => Effect.succeed(undefined)))
               : undefined;
 
+            if (generation !== myGeneration) {
+              return yield* record("closed").pipe(Effect.as(undefined));
+            }
+            const state: SampleAttempt = { retrying };
+            let recovered = false;
             const runWithinTimeout = Effect.gen(function* () {
               let proc = active;
               const stale =
                 proc !== undefined &&
-                (proc.hasExited() ||
+                (retrying ||
+                  proc.hasExited() ||
                   proc.fatalReason() !== undefined ||
                   proc.sessionsUsed >= maxSessions ||
                   proc.versionKey !== versionKey);
@@ -953,28 +997,25 @@ export function makeWarmAcpPromptSuggestionSampler<Settings extends AcpProviderS
                 proc = yield* bootWarmProcess(myGeneration, sampleInput.cwd, versionKey);
               }
 
-              let firstPromptSent = false;
               const firstAttempt = yield* Effect.exit(
-                runSessionOnProcess(proc, sampleInput, myGeneration, () => {
-                  firstPromptSent = true;
-                }),
+                runSessionOnProcess(proc, sampleInput, myGeneration, state),
               );
               if (Exit.isSuccess(firstAttempt)) {
-                return firstAttempt.value.text;
+                return firstAttempt.value;
               }
               // If a reused warm process died before `session/prompt` went out
               // (and the sampler was not closed externally), boot one fresh
               // process and retry once within the same sample timeout.
               if (
                 reused &&
-                !firstPromptSent &&
+                state.sent === undefined &&
                 generation === myGeneration &&
                 active === undefined &&
                 isRetryableWarmStartError(firstAttempt.cause)
               ) {
+                recovered = true;
                 const fresh = yield* bootWarmProcess(myGeneration, sampleInput.cwd, versionKey);
-                const retry = yield* runSessionOnProcess(fresh, sampleInput, myGeneration);
-                return retry.text;
+                return yield* runSessionOnProcess(fresh, sampleInput, myGeneration, state);
               }
               return yield* Effect.failCause(firstAttempt.cause);
             });
@@ -987,7 +1028,24 @@ export function makeWarmAcpPromptSuggestionSampler<Settings extends AcpProviderS
               ),
               Effect.timeoutOption(timeoutMs),
             );
-            return Option.isSome(outcome) ? outcome.value : undefined;
+            if (generation !== myGeneration)
+              return yield* record("closed").pipe(Effect.as(undefined));
+            const result = Option.getOrUndefined(outcome) ?? state.result;
+            if (result) {
+              yield* record(result.reason ?? "answered");
+              return result.text;
+            }
+            yield* record("timeout");
+            if (
+              !retrying &&
+              !recovered &&
+              !state.sent?.sawToolCall &&
+              sampleInput.retryIf &&
+              generation === myGeneration
+            ) {
+              return { retryGeneration: myGeneration };
+            }
+            return undefined;
           }).pipe(
             Effect.ensuring(
               Effect.suspend(() => {
@@ -1006,12 +1064,21 @@ export function makeWarmAcpPromptSuggestionSampler<Settings extends AcpProviderS
           Effect.catchCause((cause) =>
             Cause.hasInterruptsOnly(cause)
               ? Effect.interrupt
-              : Effect.logDebug("Warm ACP prompt suggestion failed", {
-                  provider: descriptor.driverKind,
-                  cause,
-                }).pipe(Effect.as(undefined)),
+              : Effect.annotateCurrentSpan(
+                  retryGeneration === undefined ? "suggestion.first" : "suggestion.retry",
+                  Option.getOrUndefined(Cause.findErrorOption(cause))?._tag ?? "defect",
+                ).pipe(Effect.as(undefined)),
           ),
         );
+
+    const sample: AcpWarmPromptSuggestionSampler["sample"] = (sampleInput) =>
+      Effect.gen(function* () {
+        const first = yield* attempt(sampleInput);
+        if (typeof first !== "object") return first;
+        // Let queued chats take the permit before retrying a stalled suggestion.
+        const retry = yield* attempt(sampleInput, first.retryGeneration);
+        return typeof retry === "string" ? retry : undefined;
+      });
 
     return {
       sample,
