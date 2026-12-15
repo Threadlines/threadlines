@@ -1,5 +1,6 @@
 import { ASSISTANT_STREAM_FLUSH_INTERVAL_MS } from "@threadlines/shared/threadLimits";
 import { useLayoutEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
 
@@ -40,6 +41,80 @@ function Harness({
 }
 
 describe("useStreamingTextReveal", () => {
+  it("discards old reveal deadlines when a shorter final render precedes a deferred suffix", async () => {
+    vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+    const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    try {
+      let api!: { push: (text: string, streaming: boolean) => void };
+      const screen = await render(
+        <Harness
+          onApi={(next) => {
+            api = next;
+          }}
+        />,
+      );
+      const body = screen.getByTestId("body").element();
+      const push = (length: number, live: boolean) => {
+        flushSync(() => api.push("x".repeat(length), live));
+      };
+      push(30, true);
+      vi.advanceTimersByTime(320);
+      expect(body.textContent).toHaveLength(30);
+      push(40, true);
+      push(10, false);
+      push(30, false);
+      vi.advanceTimersByTime(16);
+      expect(body.textContent).toHaveLength(12);
+      vi.advanceTimersByTime(120);
+      expect(body.textContent).toHaveLength(30);
+    } finally {
+      focus.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("reveals each burst within 200 ms plus one frame, even when another arrives", async () => {
+    vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] });
+    const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    try {
+      let api!: { push: (text: string, streaming: boolean) => void };
+      const screen = await render(
+        <Harness
+          onApi={(next) => {
+            api = next;
+          }}
+        />,
+      );
+      const paragraph = screen.getByTestId("body").element().querySelector("p")!;
+      const push = (length: number, live = true) => {
+        flushSync(() => api.push("x".repeat(length), live));
+      };
+      push(10);
+      vi.advanceTimersByTime(1_000);
+      push(110);
+      vi.advanceTimersByTime(100);
+      expect(paragraph.textContent.length).toBeGreaterThan(10);
+      expect(paragraph.textContent.length).toBeLessThan(110);
+      push(210);
+      vi.advanceTimersByTime(116);
+      expect(paragraph.textContent.length).toBeGreaterThanOrEqual(110);
+      vi.advanceTimersByTime(100);
+      expect(paragraph.textContent.length).toBe(210);
+
+      vi.advanceTimersByTime(2_000);
+      push(610);
+      vi.advanceTimersByTime(160);
+      push(611, false);
+      vi.advanceTimersByTime(56);
+      expect(paragraph.textContent.length).toBeGreaterThanOrEqual(610);
+      vi.advanceTimersByTime(100);
+      expect(paragraph.textContent.length).toBe(611);
+    } finally {
+      focus.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("reveals streamed text gradually and lands on the full text once streaming ends", async () => {
     // The reveal advances on animation frames timed by performance.now(). The
     // test drives both, so a busy machine that delays frames or folds the two
