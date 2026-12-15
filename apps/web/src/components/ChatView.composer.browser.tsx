@@ -38,6 +38,7 @@ import {
   THREAD_KEY,
   NOW_ISO,
   fixture,
+  rpcHarness,
   wsRequests,
   DEFAULT_VIEWPORT,
   WIDE_FOOTER_VIEWPORT,
@@ -1157,23 +1158,22 @@ describe("ChatView (full app): composer", () => {
       },
     });
     try {
-      const requests = () =>
-        wsRequests.filter((request) => request._tag === WS_METHODS.presenceSuggestionRetry);
+      const subscriptions = () =>
+        [...rpcHarness.activeStreams].filter(
+          (request) => request._tag === WS_METHODS.presenceSuggestionRetry,
+        );
+      const expected = {
+        _tag: WS_METHODS.presenceSuggestionRetry,
+        threadId: THREAD_ID,
+        turnId: "turn-prompt-suggestion",
+      };
       await waitForComposerEditor();
-      await vi.waitFor(() =>
-        expect(requests()).toEqual([
-          {
-            _tag: WS_METHODS.presenceSuggestionRetry,
-            threadId: THREAD_ID,
-            turnId: "turn-prompt-suggestion",
-          },
-        ]),
-      );
+      await vi.waitFor(() => expect(subscriptions()).toEqual([expected]));
       await page.getByTestId("composer-editor").fill("private draft");
       await waitForComposerText("private draft");
-      expect(requests()).toHaveLength(1);
+      await vi.waitFor(() => expect(subscriptions()).toHaveLength(0));
       useComposerDraftStore.getState().setPrompt(THREAD_REF, "");
-      await vi.waitFor(() => expect(requests()).toHaveLength(2));
+      await vi.waitFor(() => expect(subscriptions()).toEqual([expected]));
     } finally {
       await mounted.cleanup();
     }
