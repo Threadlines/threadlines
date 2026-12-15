@@ -246,7 +246,9 @@ describe("theme store, applied", () => {
             0,
           ),
         ),
+        true,
       );
+      expect(root().hasAttribute("data-glass-framed")).toBe(true);
       expect(alpha("title")).toBe(0);
       expect(alpha("column")).toBe(0);
       expect(alpha("home")).toBe(0);
@@ -261,7 +263,9 @@ describe("theme store, applied", () => {
             0,
           ),
         ),
+        true,
       );
+      expect(root().hasAttribute("data-glass-framed")).toBe(true);
       expect(alpha("column")).toBe(0);
 
       // The still image instead: each surface paints its floor, raised to the still's minimum.
@@ -269,7 +273,9 @@ describe("theme store, applied", () => {
         glassTintCss(
           cssGlassTints(floors, { kind: "still", reason: "motion", minimumTint: 0.65 }, false, 0),
         ),
+        false,
       );
+      expect(root().hasAttribute("data-glass-framed")).toBe(false);
       expect(alpha("title")).toBeCloseTo(0.7, 2);
       expect(alpha("column")).toBeCloseTo(0.65, 2);
       // The home screen's text keeps a tint over the still too.

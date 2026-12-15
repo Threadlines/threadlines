@@ -69,7 +69,10 @@ export function applyThemeToDocument(theme: ActiveTheme, options: { animate: boo
     root.removeAttribute("data-theme-version");
     root.removeAttribute("data-glass");
   }
-  if (!glass) document.getElementById?.(GLASS_STYLE_ID)?.remove();
+  if (!glass) {
+    document.getElementById?.(GLASS_STYLE_ID)?.remove();
+    root.removeAttribute?.("data-glass-framed");
+  }
   lastCss = css;
   lastBase = theme.base;
   if (changed && !animate) {
@@ -82,15 +85,18 @@ export function applyThemeToDocument(theme: ActiveTheme, options: { animate: boo
 }
 
 /** Sets the glass tints index.css's glass rules read (see glass.ts). */
-export function applyGlassTints(css: string | null): void {
+export function applyGlassTints(css: string | null, framed = false): void {
   if (typeof document === "undefined") return;
+  const root = document.documentElement;
   if (css === null) {
     document.getElementById(GLASS_STYLE_ID)?.remove();
+    root.removeAttribute("data-glass-framed");
     return;
   }
   const rule = `html:root[data-glass]{${css}}`;
   const style = styleElement(GLASS_STYLE_ID);
   if (style.textContent !== rule) style.textContent = rule;
+  root.toggleAttribute("data-glass-framed", framed);
 }
 
 /** Loads the theme's embedded fonts; resolves true once a face is ready to measure. */

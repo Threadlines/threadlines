@@ -53,7 +53,14 @@ import {
   type MeasuredBackdropLayout,
   sameBackdropZones,
 } from "./backdropZones";
-import { cssGlassTints, glassClarity, glassFloors, glassTextRatio, glassTintCss } from "./glass";
+import {
+  cssGlassTints,
+  glassClarity,
+  glassFloors,
+  glassTextRatio,
+  glassTintCss,
+  isGlassFramed,
+} from "./glass";
 import { useGlassLevel } from "./glassLevel";
 import { GLASS_PAGE_SELECTOR } from "./glassPage";
 import { applyGlassTints } from "./themeApply";
@@ -102,10 +109,11 @@ export function ThemeBackdropLayer(props: {
   const phone = useIsMobile();
 
   // The tints the surfaces paint themselves while the art isn't running.
+  const framed = isGlassFramed(status, tooHeavy);
   const tintCss = glassTintCss(cssGlassTints(floors, status, tooHeavy, clarity));
   useLayoutEffect(() => {
-    applyGlassTints(tintCss);
-  }, [tintCss]);
+    applyGlassTints(tintCss, framed);
+  }, [tintCss, framed]);
   // A layout cleanup: a theme switch unmounts this layer and mounts the next
   // in one commit, and this must run before the next one's setup, not after.
   // (The store clears the host's status itself whenever the theme changes.)

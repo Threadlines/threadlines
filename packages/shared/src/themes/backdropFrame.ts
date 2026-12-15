@@ -132,7 +132,7 @@ export const BACKDROP_RUNTIME_TIMING: BackdropRuntimeTiming = {
   energyMediumMsPerSecond: 15,
   energyHeavyMsPerSecond: 60,
   maxFrameDevicePixels: 3_840 * 2_160,
-  maxFrameDpr: 1.5,
+  maxFrameDpr: 1,
   minFps: 1,
 };
 

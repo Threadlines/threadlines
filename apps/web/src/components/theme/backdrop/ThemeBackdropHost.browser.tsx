@@ -445,17 +445,17 @@ describe("ThemeBackdropHost", () => {
       }
     };
 
-    await expectRenderedDpr(1.5);
-
-    // First transition: 150% -> 100% monitor.
-    triggerDprChange(1.5, 1);
-    expect(listenersByQuery.has("(resolution: 1dppx)")).toBe(true);
     await expectRenderedDpr(1);
 
-    // Second transition: 100% -> 125% monitor (previously dropped by one-shot matchMedia).
-    triggerDprChange(1, 1.25);
-    expect(listenersByQuery.has("(resolution: 1.25dppx)")).toBe(true);
-    await expectRenderedDpr(1.25);
+    // First transition: 150% -> 50% scale (tests matchMedia re-subscription under maxFrameDpr = 1).
+    triggerDprChange(1.5, 0.5);
+    expect(listenersByQuery.has("(resolution: 0.5dppx)")).toBe(true);
+    await expectRenderedDpr(0.5);
+
+    // Second transition: 50% -> 75% scale (previously dropped by one-shot matchMedia).
+    triggerDprChange(0.5, 0.75);
+    expect(listenersByQuery.has("(resolution: 0.75dppx)")).toBe(true);
+    await expectRenderedDpr(0.75);
   });
 
   it("exempts unfocused hold from the progress watchdog and clears hover on hold", async () => {

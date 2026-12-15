@@ -177,6 +177,50 @@ function useSwitchingMode(overlay: boolean): boolean {
   return switching;
 }
 
+/**
+ * True during the 220 ms slide while a floating (`overlay`) sidebar opens or
+ * closes on desktop, so glass mode can keep the panel's top-left corner clipped
+ * round across intermediate animation frames and drop back to zero panel-sized
+ * mask layers as soon as the drawer settles.
+ */
+function useOverlaySliding(
+  overlay: boolean,
+  state: "expanded" | "collapsed",
+  animateLayout: boolean,
+) {
+  const [slide, setSlide] = React.useState({ active: false, id: 0 });
+  const [prev, setPrev] = React.useState({ overlay, state });
+  if (prev.overlay !== overlay || prev.state !== state) {
+    const startedSlide = animateLayout && overlay && prev.overlay && prev.state !== state;
+    setPrev({ overlay, state });
+    setSlide((current) =>
+      startedSlide
+        ? { active: true, id: current.id + 1 }
+        : current.active
+          ? { active: false, id: current.id }
+          : current,
+    );
+  }
+  React.useEffect(() => {
+    if (!slide.active) return undefined;
+    const activeId = slide.id;
+    const timer = window.setTimeout(
+      () =>
+        setSlide((current) =>
+          current.active && current.id === activeId ? { active: false, id: current.id } : current,
+        ),
+      260,
+    );
+    return () => window.clearTimeout(timer);
+  }, [slide.active, slide.id]);
+  const onTransitionEnd = React.useCallback((event: React.TransitionEvent<HTMLDivElement>) => {
+    if (event.target === event.currentTarget && event.propertyName === "left") {
+      setSlide((current) => (current.active ? { active: false, id: current.id } : current));
+    }
+  }, []);
+  return { sliding: slide.active, onTransitionEnd };
+}
+
 function SidebarProvider({
   defaultOpen = true,
   open: openProp,
@@ -281,6 +325,7 @@ function Sidebar({
   motion = "animated",
   className,
   children,
+  onTransitionEnd,
   ...props
 }: React.ComponentProps<"div"> & {
   side?: "left" | "right";
@@ -296,6 +341,8 @@ function Sidebar({
   const rootRef = React.useRef<HTMLDivElement | null>(null);
   useFloatingListDismiss(rootRef, floatsOpen, setOpen);
   const switchingMode = useSwitchingMode(overlay);
+  const { sliding: overlaySliding, onTransitionEnd: handleOverlayTransitionEnd } =
+    useOverlaySliding(overlay, state, animateLayout);
   const resolvedResizable = React.useMemo<SidebarResolvedResizableOptions | null>(() => {
     if (isMobile || collapsible === "none" || !resizable) {
       return null;
@@ -383,6 +430,7 @@ function Sidebar({
         className="group peer hidden text-sidebar-foreground desktop:block"
         data-collapsible={state === "collapsed" ? collapsible : ""}
         data-overlay={overlay ? "" : undefined}
+        data-sliding={overlaySliding ? "" : undefined}
         data-mode-switch={switchingMode ? "" : undefined}
         data-side={side}
         data-slot="sidebar"
@@ -426,6 +474,10 @@ function Sidebar({
             className,
           )}
           data-slot="sidebar-container"
+          onTransitionEnd={(event) => {
+            handleOverlayTransitionEnd(event);
+            onTransitionEnd?.(event);
+          }}
           {...props}
         >
           <div
