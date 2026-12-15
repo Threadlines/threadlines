@@ -751,4 +751,250 @@ describe("buildRoomCatchUp", () => {
     expect(userAsked?.note).not.toContain("waits up to");
     expect(userAsked?.note).not.toContain("no longer waiting");
   });
+
+  it("reminds an agent of an earlier side answer that fell outside the join window", () => {
+    const sideTurnId = SideTurnId.make("side-answer-old-1");
+    const messages = [
+      message("u1", "user", "fix the reconnect bug"),
+      message("q1", "user", "what do you recommend?", astraId, { sideTurnId }),
+      message("s1", "assistant", "Cap the retry backoff at 30 seconds.", astraId, { sideTurnId }),
+      ...Array.from({ length: ROOM_JOIN_MESSAGE_COUNT }, (_, index) =>
+        message(`p${index}`, "assistant", `progress update ${index}`),
+      ),
+      message("now", "user", "what did you recommend earlier?", astraId),
+    ];
+    const withTools = buildRoomCatchUp({
+      thread: thread(messages),
+      participantId: astraId,
+      messageId: MessageId.make("now"),
+      hasHistoryTool: true,
+      ...main,
+    })?.note;
+
+    expect(withTools).not.toContain("You were just brought into this thread.");
+    expect(withTools).toContain(
+      "You already answered on the side once in this thread in a separate read-only session",
+    );
+    expect(withTools).toContain(
+      '(3 earlier messages left out, including 1 earlier side answer from you. Read it with room_history using messageId "s1".)',
+    );
+
+    const withoutTools = buildRoomCatchUp({
+      thread: thread(messages),
+      participantId: astraId,
+      messageId: MessageId.make("now"),
+      ...main,
+    })?.note;
+    expect(withoutTools).not.toContain("You were just brought into this thread.");
+    expect(withoutTools).toContain(
+      "(3 earlier messages left out, including 1 earlier side answer from you.)",
+    );
+    expect(withoutTools).not.toContain("room_history");
+  });
+
+  it("lists multiple omitted side answers and omits ones already shown in the recent window", () => {
+    const side1 = SideTurnId.make("side-1");
+    const side2 = SideTurnId.make("side-2");
+    const bothOmitted = [
+      message("q1", "user", "first side question", astraId, { sideTurnId: side1 }),
+      message("s1", "assistant", "First side answer.", astraId, { sideTurnId: side1 }),
+      message("q2", "user", "second side question", astraId, { sideTurnId: side2 }),
+      message("s2", "assistant", "Second side answer.", astraId, { sideTurnId: side2 }),
+      ...Array.from({ length: ROOM_JOIN_MESSAGE_COUNT + 2 }, (_, index) =>
+        message(`m${index}`, "assistant", `working message ${index}`),
+      ),
+      message("now", "user", "did both agents review the work?", astraId),
+    ];
+    const bothNote = buildRoomCatchUp({
+      thread: thread(bothOmitted),
+      participantId: astraId,
+      messageId: MessageId.make("now"),
+      hasHistoryTool: true,
+      ...main,
+    })?.note;
+
+    expect(bothNote).not.toContain("You were just brought into this thread.");
+    expect(bothNote).toContain(
+      "You already answered on the side 2 times in this thread in separate read-only sessions",
+    );
+    expect(bothNote).toContain(
+      '(6 earlier messages left out, including 2 earlier side answers from you. Read them with room_history using messageId "s1" and "s2".)',
+    );
+
+    const oneVisible = [
+      message("q1", "user", "first side question", astraId, { sideTurnId: side1 }),
+      message("s1", "assistant", "First side answer.", astraId, { sideTurnId: side1 }),
+      ...Array.from({ length: 3 }, (_, index) =>
+        message(`mid${index}`, "assistant", `middle update ${index}`),
+      ),
+      message("q2", "user", "second side question", astraId, { sideTurnId: side2 }),
+      message("s2", "assistant", "Second side answer.", astraId, { sideTurnId: side2 }),
+      ...Array.from({ length: 4 }, (_, index) =>
+        message(`late${index}`, "assistant", `late update ${index}`),
+      ),
+      message("now", "user", "summarize both reviews", astraId),
+    ];
+    const partialNote = buildRoomCatchUp({
+      thread: thread(oneVisible),
+      participantId: astraId,
+      messageId: MessageId.make("now"),
+      hasHistoryTool: true,
+      ...main,
+    })?.note;
+
+    expect(partialNote).toContain(
+      "You already answered on the side 2 times in this thread in separate read-only sessions",
+    );
+    expect(partialNote).toContain(
+      '(3 earlier messages left out, including 1 earlier side answer from you. Read it with room_history using messageId "s1".)',
+    );
+    expect(partialNote).toContain(
+      "You, answering on the side in a separate read-only session:\nSecond side answer.",
+    );
+    expect(partialNote).not.toContain('messageId "s2"');
+  });
+
+  it("does not say an agent just joined when its earlier side answer is inside the recent window", () => {
+    const sideTurnId = SideTurnId.make("side-recent");
+    const messages = [
+      message("u1", "user", "implement retry"),
+      message("q1", "user", "is 30s a good cap?", astraId, { sideTurnId }),
+      message("s1", "assistant", "Yes, 30s works well.", astraId, { sideTurnId }),
+      message("a1", "assistant", "Updated to 30s."),
+      message("now", "user", "take over from here", astraId),
+    ];
+    const note = buildRoomCatchUp({
+      thread: thread(messages),
+      participantId: astraId,
+      messageId: MessageId.make("now"),
+      hasHistoryTool: true,
+      ...main,
+    })?.note;
+
+    expect(note).not.toContain("You were just brought into this thread.");
+    expect(note).toContain(
+      "You already answered on the side once in this thread in a separate read-only session",
+    );
+    expect(note).toContain("Yes, 30s works well.");
+    expect(note).not.toContain("left out");
+  });
+
+  it("caps listed messageIds to the latest five when many side answers were left out", () => {
+    const sideMessages = Array.from({ length: 6 }, (_, index) => {
+      const sideTurnId = SideTurnId.make(`side-many-${index}`);
+      return [
+        message(`q${index}`, "user", `question ${index}`, astraId, { sideTurnId }),
+        message(`s${index}`, "assistant", `answer ${index}`, astraId, { sideTurnId }),
+      ];
+    }).flat();
+    const messages = [
+      ...sideMessages,
+      ...Array.from({ length: ROOM_JOIN_MESSAGE_COUNT }, (_, index) =>
+        message(`tail${index}`, "assistant", `tail ${index}`),
+      ),
+      message("now", "user", "recap your advice", astraId),
+    ];
+    const note = buildRoomCatchUp({
+      thread: thread(messages),
+      participantId: astraId,
+      messageId: MessageId.make("now"),
+      hasHistoryTool: true,
+      ...main,
+    })?.note;
+
+    const s1 = sideMessages.find((entry) => entry.id === MessageId.make("s1"))!;
+    expect(note).toContain(
+      `(12 earlier messages left out, including 6 earlier side answers from you. Read the latest 5 with room_history using messageId "s1", "s2", "s3", "s4", and "s5", or pass before ${s1.eventSequence} to room_history for older ones.)`,
+    );
+    expect(note).not.toContain('"s0"');
+  });
+
+  it("points to a side answer dropped by the character budget on a later catch-up", () => {
+    const sideTurnId = SideTurnId.make("side-budget-drop");
+    const u0 = message("u0", "user", "start", astraId);
+    const a0 = message("a0", "assistant", "Started.", astraId);
+    const messages = [
+      u0,
+      a0,
+      message("q1", "user", "quick check?", astraId, { sideTurnId }),
+      message("s1", "assistant", "Watch for stale cursors.", astraId, { sideTurnId }),
+      ...Array.from({ length: 10 }, (_, index) =>
+        message(`big${index}`, "assistant", `${"y".repeat(1_900)} ${index}`),
+      ),
+      message("now", "user", "what did you flag on the side?", astraId),
+    ];
+    const note = buildRoomCatchUp({
+      thread: thread(messages),
+      participantId: astraId,
+      messageId: MessageId.make("now"),
+      cursor: {
+        conversationId: "c1",
+        throughSequence: a0.eventSequence!,
+        partialMessageIds: [],
+      },
+      hasHistoryTool: true,
+      lane: "main",
+    })?.note;
+
+    expect(note).toContain("since you were last caught up");
+    expect(note).toContain(
+      'including 1 earlier side answer from you. Read it with room_history using messageId "s1".)',
+    );
+  });
+
+  it("frames a fresh session accurately when the agent already worked or answered on the side", () => {
+    const sideTurnId = SideTurnId.make("side-prior");
+    const withSideOnly = [
+      message("q1", "user", "first side ask", astraId, { sideTurnId }),
+      message("s1", "assistant", "First side answer.", astraId, { sideTurnId }),
+      ...Array.from({ length: ROOM_JOIN_MESSAGE_COUNT }, (_, index) =>
+        message(`m${index}`, "assistant", `update ${index}`),
+      ),
+      message("q2", "user", "second side ask", astraId, {
+        sideTurnId: SideTurnId.make("side-next"),
+      }),
+    ];
+    const sideNote = buildRoomCatchUp({
+      thread: thread(withSideOnly),
+      participantId: astraId,
+      messageId: MessageId.make("q2"),
+      cursor: null,
+      fresh: true,
+      hasHistoryTool: true,
+      lane: "side",
+      workingParticipantId: null,
+    })?.note;
+
+    expect(sideNote).not.toContain("You were just brought into this thread.");
+    expect(sideNote).toContain(
+      "You already answered on the side once in this thread in a separate read-only session",
+    );
+    expect(sideNote).toContain('Read it with room_history using messageId "s1".');
+
+    const withMainTurn = [
+      message("u1", "user", "fix it", astraId),
+      message("a1", "assistant", "Fixed it.", astraId),
+      ...Array.from({ length: ROOM_JOIN_MESSAGE_COUNT }, (_, index) =>
+        message(`w${index}`, "assistant", `later ${index}`),
+      ),
+      message("q3", "user", "side question after restart", astraId, {
+        sideTurnId: SideTurnId.make("side-fresh-main"),
+      }),
+    ];
+    const freshMainNote = buildRoomCatchUp({
+      thread: thread(withMainTurn),
+      participantId: astraId,
+      messageId: MessageId.make("q3"),
+      cursor: null,
+      fresh: true,
+      hasHistoryTool: true,
+      lane: "side",
+      workingParticipantId: null,
+    })?.note;
+
+    expect(freshMainNote).not.toContain("You were just brought into this thread.");
+    expect(freshMainNote).toContain(
+      "You already took part in this thread earlier, but this session starts fresh without your prior turns.",
+    );
+  });
 });
