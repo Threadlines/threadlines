@@ -2022,6 +2022,62 @@ describe("ChatView (full app): app shell", () => {
     }
   });
 
+  it("absorbs normal bottom padding into the bottom safe area in the chat bar and mobile sidebar footer", async () => {
+    const safeAreaBottom = 34;
+    document.documentElement.style.setProperty("--safe-area-bottom", `${safeAreaBottom}px`);
+    const mounted = await mountChatView({
+      viewport: { ...PHONE_VIEWPORT, width: 466, height: 678 },
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-safe-area-bottom" as MessageId,
+        targetText: "safe area bottom",
+      }),
+    });
+
+    try {
+      const workspaceLabel = await waitForElement(
+        () =>
+          Array.from(document.querySelectorAll<HTMLElement>("span")).find(
+            (element) => element.textContent?.trim() === "Local checkout",
+          ) ?? null,
+        "Unable to find branch toolbar row below the composer.",
+      );
+      const branchRow = workspaceLabel.parentElement as HTMLElement;
+      expect(Math.round(window.innerHeight - branchRow.getBoundingClientRect().bottom)).toBe(
+        safeAreaBottom,
+      );
+
+      // Opening the mobile sidebar keeps 34px below New thread instead of stacking 10px on top.
+      const trigger = await waitForElement(
+        () => document.querySelector<HTMLButtonElement>('button[data-sidebar="trigger"]'),
+        "Unable to find mobile sidebar trigger.",
+      );
+      trigger.click();
+      await waitForLayout();
+
+      const newThreadButton = await waitForElement(
+        () =>
+          document.querySelector<HTMLButtonElement>(
+            '[data-slot="sidebar-footer"] [data-testid="new-thread-button"]',
+          ),
+        "Unable to find New thread button in mobile sidebar footer.",
+      );
+      expect(Math.round(window.innerHeight - newThreadButton.getBoundingClientRect().bottom)).toBe(
+        safeAreaBottom,
+      );
+
+      // Dropping --safe-area-bottom to 0 (as when the keyboard opens) falls back to normal padding.
+      document.documentElement.style.setProperty("--safe-area-bottom", "0px");
+      await waitForLayout();
+      expect(Math.round(window.innerHeight - newThreadButton.getBoundingClientRect().bottom)).toBe(
+        10,
+      );
+      expect(Math.round(window.innerHeight - branchRow.getBoundingClientRect().bottom)).toBe(12);
+    } finally {
+      document.documentElement.style.removeProperty("--safe-area-bottom");
+      await mounted.cleanup();
+    }
+  });
+
   it("on a phone with the chats in Threads, opens the sheet on them from the old page's address", async () => {
     const chatId = "thread-phone-chat-section" as ThreadId;
     const base = addThreadToSnapshot(

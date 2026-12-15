@@ -596,7 +596,12 @@ const SidebarChromeFooter = memo(function SidebarChromeFooter({
 }) {
   const { isMobile } = useSidebar();
   return (
-    <SidebarFooter className={cn("p-2 empty:hidden", isMobile && "px-3 py-2.5")}>
+    <SidebarFooter
+      className={cn(
+        "empty:hidden",
+        isMobile && "px-3 pt-2.5 pb-[max(var(--safe-area-bottom),0.625rem)]",
+      )}
+    >
       <SidebarUpdatePill />
       {isMobile ? (
         <div className="flex items-center gap-2">
