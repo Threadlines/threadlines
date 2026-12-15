@@ -97,6 +97,7 @@ import {
   ANTIGRAVITY_CATALOG_VERSION,
   acquireAntigravityTempDir,
   recordAntigravityAgent,
+  antigravityAppDataDirArg,
   antigravityEnvironment,
   type AntigravityCatalogCache,
   type AntigravityInstancePaths,
@@ -1838,7 +1839,12 @@ export function makeAntigravityDescriptor(
         sessionEnv.GEMINI_HOME = effectiveProfileDir;
         return {
           command: executable,
-          args: [...antigravityLaunchArgs(effectiveProfileDir)],
+          args: [
+            ...antigravityLaunchArgs(
+              effectiveProfileDir,
+              antigravityAppDataDirArg(effectiveProfileDir, paths.profileDir, platform),
+            ),
+          ],
           cwd,
           env: sessionEnv,
           inheritEnv: false,

@@ -838,6 +838,10 @@ export async function materializeAntigravityProjectOverlay(input: {
 
   // 1. Always link `antigravity-acp` straight to the real profile (create it
   //    first if missing so sign-in/brain/swarms write directly into profileDir).
+  //    Overlay sessions also pass a relative `--app-data-dir` to `realAppDataDir`
+  //    so `agy acp` records permanent profile paths instead of ephemeral
+  //    `agy-tmp` paths. Keeping this link preserves cross-drive Windows
+  //    fallbacks and tools that read `$GEMINI_HOME/antigravity-acp` directly.
   const realAppDataDir = join(input.profileDir, ANTIGRAVITY_APP_DATA_DIR);
   await fs.mkdir(realAppDataDir, { recursive: true, mode: 0o700 });
   await linkOrCopyEntry({

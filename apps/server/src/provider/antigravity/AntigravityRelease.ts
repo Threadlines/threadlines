@@ -334,11 +334,17 @@ export function antigravityReleaseId(asset: Pick<AntigravityReleaseAsset, "sha51
 export const ANTIGRAVITY_APP_DATA_DIR = "antigravity-acp";
 
 /**
- * `agy acp` for one instance's profile. The CLI joins `--app-data-dir`
- * beneath `--gemini-dir`, so a bare name keeps the agent's state there.
+ * `agy acp` for one instance's profile. The CLI joins `--app-data-dir` beneath
+ * `--gemini-dir` with Go's `filepath.Join` without resolving symlinks. Plain
+ * launches pass the bare folder name. Overlay sessions pass a relative path
+ * back to `<profileDir>/antigravity-acp` so saved media and artifact paths stay
+ * valid after the ephemeral overlay dir is removed.
  */
-export function antigravityLaunchArgs(profileDir: string): ReadonlyArray<string> {
-  return ["acp", "--gemini-dir", profileDir, "--app-data-dir", ANTIGRAVITY_APP_DATA_DIR];
+export function antigravityLaunchArgs(
+  profileDir: string,
+  appDataDir: string = ANTIGRAVITY_APP_DATA_DIR,
+): ReadonlyArray<string> {
+  return ["acp", "--gemini-dir", profileDir, "--app-data-dir", appDataDir];
 }
 
 const PLAIN_VERSION = /^\d{1,4}\.\d{1,4}\.\d{1,6}$/u;

@@ -15,10 +15,16 @@ import {
   saveAntigravityMcpServer,
 } from "../antigravity/AntigravityExtensions.ts";
 import {
+  antigravityAppDataDirArg,
   antigravityEnvironment,
+  antigravityInstancePaths,
   readAntigravityCatalog,
   writeAntigravityCatalog,
 } from "../antigravity/AntigravityProfile.ts";
+import {
+  ANTIGRAVITY_APP_DATA_DIR,
+  antigravityLaunchArgs,
+} from "../antigravity/AntigravityRelease.ts";
 import { antigravityCredentialFingerprint } from "../antigravity/AntigravitySignInMethod.ts";
 import { removeAntigravitySessionFiles } from "../antigravity/AntigravitySessionLog.ts";
 import { supportedMcpServers } from "./AcpSessionRuntime.ts";
@@ -1528,5 +1534,263 @@ describe("Antigravity audit improvements", () => {
     } finally {
       await NodeFS.rm(root, { recursive: true, force: true });
     }
+  });
+
+  it("passes a relative --app-data-dir to the real profile for overlay sessions and bare name otherwise", async () => {
+    const root = await NodeFS.mkdtemp(path.join(os.tmpdir(), "agy-overlay-appdata-"));
+    try {
+      const paths = antigravityInstancePaths(path.join(root, "state"), "antigravity");
+      const cwd = path.join(root, "repo");
+      const fakeBin = path.join(root, "fake-agy");
+      await NodeFS.mkdir(paths.profileDir, { recursive: true });
+      await NodeFS.mkdir(cwd, { recursive: true });
+      await NodeFS.writeFile(fakeBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+      const descriptor = makeAntigravityDescriptor({
+        paths,
+        runtime: undefined,
+        releases: undefined,
+        signIn: { method: "oauth-personal", project: "", location: "", key: "" },
+      });
+      const settings = {
+        enabled: true,
+        binaryPath: fakeBin,
+        authMethod: "oauth-personal" as const,
+        gcpProject: "",
+        gcpLocation: "",
+        customModels: [] as ReadonlyArray<string>,
+      };
+
+      const spawnArgs = (launch?: { readonly disableAllMcpServers?: boolean }) =>
+        Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const spawned = descriptor.spawn(settings, cwd, process.env, launch);
+              const spec = Effect.isEffect(spawned) ? yield* spawned : spawned;
+              const geminiDirIdx = spec.args.indexOf("--gemini-dir");
+              const appDataDirIdx = spec.args.indexOf("--app-data-dir");
+              const geminiDir = geminiDirIdx >= 0 ? spec.args[geminiDirIdx + 1] : undefined;
+              const appDataDir = appDataDirIdx >= 0 ? spec.args[appDataDirIdx + 1] : undefined;
+              const linkRealPath =
+                geminiDir !== undefined
+                  ? yield* Effect.promise(() =>
+                      NodeFS.realpath(path.join(geminiDir, ANTIGRAVITY_APP_DATA_DIR)),
+                    )
+                  : undefined;
+              return {
+                geminiHome: spec.env?.GEMINI_HOME,
+                geminiDir,
+                appDataDir,
+                linkRealPath,
+              };
+            }),
+          ),
+        );
+
+      // Plain launch (no overrides or MCP servers): uses profileDir directly with bare app-data-dir.
+      const plain = await spawnArgs();
+      expect(plain.geminiHome).toBe(paths.profileDir);
+      expect(plain.geminiDir).toBe(paths.profileDir);
+      expect(plain.appDataDir).toBe(ANTIGRAVITY_APP_DATA_DIR);
+
+      // Overlay launch (disableAllMcpServers materializes an ephemeral gemini-home under agy-tmp):
+      // `--app-data-dir` traverses back to `<profileDir>/antigravity-acp` so Go's filepath.Join
+      // resolves directly to the permanent profile directory instead of ephemeral `agy-tmp`.
+      const overlay = await spawnArgs({ disableAllMcpServers: true });
+      const realAppDataDir = path.join(paths.profileDir, ANTIGRAVITY_APP_DATA_DIR);
+      expect(overlay.geminiHome).toBeTruthy();
+      expect(overlay.geminiHome).not.toBe(paths.profileDir);
+      expect(overlay.geminiDir).toBe(overlay.geminiHome);
+      expect(overlay.appDataDir).toBeTruthy();
+      expect(overlay.appDataDir).not.toBe(ANTIGRAVITY_APP_DATA_DIR);
+      expect(path.isAbsolute(overlay.appDataDir!)).toBe(false);
+      expect(path.basename(overlay.appDataDir!)).toBe(ANTIGRAVITY_APP_DATA_DIR);
+      const resolvedOverlayAppDataDir = path.join(overlay.geminiDir!, overlay.appDataDir!);
+      expect(resolvedOverlayAppDataDir).toBe(realAppDataDir);
+      expect(path.relative(root, resolvedOverlayAppDataDir)).not.toContain("agy-tmp");
+      expect(overlay.linkRealPath).toBe(await NodeFS.realpath(realAppDataDir));
+      // Plan edits under the resolved appDataDir match descriptor.planMode.isPlanFile.
+      const overlayPlanPath = path.join(resolvedOverlayAppDataDir, "brain", "s1", "plan.md");
+      expect(
+        descriptor.planMode?.isPlanFile?.(
+          {
+            toolCallId: "tc-plan",
+            kind: "edit",
+            status: "inProgress",
+            data: {
+              content: [{ type: "diff", path: overlayPlanPath, newText: "# Plan" }],
+              locations: [{ path: overlayPlanPath }],
+              rawInput: { Path: overlayPlanPath },
+            },
+          },
+          "s1",
+          "approval",
+        ),
+      ).toBe(true);
+    } finally {
+      await NodeFS.rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("antigravityAppDataDirArg and antigravityLaunchArgs", () => {
+  it("returns the bare app-data-dir when no overlay is active", () => {
+    expect(
+      antigravityAppDataDirArg(
+        "/state/providers/antigravity/abc",
+        "/state/providers/antigravity/abc",
+        "darwin",
+      ),
+    ).toBe(ANTIGRAVITY_APP_DATA_DIR);
+    expect(
+      antigravityAppDataDirArg(
+        "/state/providers/antigravity/abc/",
+        "/state/providers/antigravity/abc",
+        "linux",
+      ),
+    ).toBe(ANTIGRAVITY_APP_DATA_DIR);
+    expect(
+      antigravityAppDataDirArg(
+        "c:\\State\\Providers\\Antigravity\\abc\\",
+        "C:\\state\\providers\\antigravity\\abc",
+        "win32",
+      ),
+    ).toBe(ANTIGRAVITY_APP_DATA_DIR);
+  });
+
+  it("computes a clean relative path back to the real profile on POSIX", () => {
+    const profileDir = "/Users/will/.threadlines/userdata/providers/antigravity/ac0a3dfd6dddb209";
+    const overlayDir =
+      "/Users/will/.threadlines/userdata/agy-tmp/ac0a3dfd6ddd/run-5d423956/gemini-home";
+    const arg = antigravityAppDataDirArg(overlayDir, profileDir, "darwin");
+    expect(arg).toBe("../../../../providers/antigravity/ac0a3dfd6dddb209/antigravity-acp");
+    expect(path.posix.join(overlayDir, arg)).toBe(`${profileDir}/${ANTIGRAVITY_APP_DATA_DIR}`);
+    expect(path.posix.basename(arg)).toBe(ANTIGRAVITY_APP_DATA_DIR);
+  });
+
+  it("computes a clean relative path back to the real profile on Windows same-drive and UNC paths", () => {
+    const profileDir = "C:\\Users\\will\\.threadlines\\userdata\\providers\\antigravity\\abc123";
+    const overlayDir =
+      "C:\\Users\\will\\.threadlines\\userdata\\agy-tmp\\abc123\\run-1\\gemini-home";
+    const arg = antigravityAppDataDirArg(overlayDir, profileDir, "win32");
+    expect(arg).toBe("..\\..\\..\\..\\providers\\antigravity\\abc123\\antigravity-acp");
+    expect(path.win32.join(overlayDir, arg)).toBe(`${profileDir}\\${ANTIGRAVITY_APP_DATA_DIR}`);
+
+    // Forward-slash and drive-letter-case variants normalize cleanly.
+    const mixedArg = antigravityAppDataDirArg(
+      "c:/state/agy-tmp/abc/run-1/gemini-home",
+      "C:\\state\\providers\\antigravity\\abc",
+      "win32",
+    );
+    expect(mixedArg).toBe("..\\..\\..\\..\\providers\\antigravity\\abc\\antigravity-acp");
+
+    // Same UNC host and share resolves back to the profile.
+    const uncProfile = "\\\\fileserver\\team\\state\\providers\\antigravity\\abc";
+    const uncOverlay = "\\\\fileserver\\team\\state\\agy-tmp\\abc\\run-1\\gemini-home";
+    const uncArg = antigravityAppDataDirArg(uncOverlay, uncProfile, "win32");
+    expect(uncArg).toBe("..\\..\\..\\..\\providers\\antigravity\\abc\\antigravity-acp");
+    expect(path.win32.join(uncOverlay, uncArg)).toBe(`${uncProfile}\\${ANTIGRAVITY_APP_DATA_DIR}`);
+
+    // Same extended UNC host and share resolves back to the profile.
+    const extUncProfile = "\\\\?\\UNC\\fileserver\\team\\state\\providers\\antigravity\\abc";
+    const extUncOverlay = "\\\\?\\UNC\\fileserver\\team\\state\\agy-tmp\\abc\\run-1\\gemini-home";
+    const extUncArg = antigravityAppDataDirArg(extUncOverlay, extUncProfile, "win32");
+    expect(extUncArg).toBe("..\\..\\..\\..\\providers\\antigravity\\abc\\antigravity-acp");
+    expect(path.win32.join(extUncOverlay, extUncArg)).toBe(
+      `${extUncProfile}\\${ANTIGRAVITY_APP_DATA_DIR}`,
+    );
+  });
+
+  it("falls back to the bare app-data-dir when a safe relative path cannot be formed", () => {
+    // Different Windows drives.
+    expect(
+      antigravityAppDataDirArg(
+        "D:\\temp\\run-1\\gemini-home",
+        "C:\\state\\providers\\antigravity\\abc",
+        "win32",
+      ),
+    ).toBe(ANTIGRAVITY_APP_DATA_DIR);
+    // Different UNC shares on the same host (path.win32.relative produces a broken traversal).
+    expect(
+      antigravityAppDataDirArg(
+        "\\\\srv\\share1\\agy-tmp\\abc\\run-1\\gemini-home",
+        "\\\\srv\\share2\\providers\\antigravity\\abc",
+        "win32",
+      ),
+    ).toBe(ANTIGRAVITY_APP_DATA_DIR);
+    // Different extended UNC shares (`\\?\UNC\` and `\\.\UNC\`).
+    expect(
+      antigravityAppDataDirArg(
+        "\\\\?\\UNC\\srv\\share1\\agy-tmp\\abc\\run-1\\gemini-home",
+        "\\\\?\\UNC\\srv\\share2\\providers\\antigravity\\abc",
+        "win32",
+      ),
+    ).toBe(ANTIGRAVITY_APP_DATA_DIR);
+    expect(
+      antigravityAppDataDirArg(
+        "\\\\.\\UNC\\srv\\share1\\agy-tmp\\abc\\run-1\\gemini-home",
+        "\\\\.\\UNC\\srv\\share2\\providers\\antigravity\\abc",
+        "win32",
+      ),
+    ).toBe(ANTIGRAVITY_APP_DATA_DIR);
+    // Different UNC hosts.
+    expect(
+      antigravityAppDataDirArg(
+        "\\\\srv1\\share\\agy-tmp\\abc\\run-1\\gemini-home",
+        "\\\\srv2\\share\\providers\\antigravity\\abc",
+        "win32",
+      ),
+    ).toBe(ANTIGRAVITY_APP_DATA_DIR);
+    // Drive-relative Windows path or relative POSIX path.
+    expect(
+      antigravityAppDataDirArg("\\tmp\\gemini-home", "C:\\state\\providers\\abc", "win32"),
+    ).toBe(ANTIGRAVITY_APP_DATA_DIR);
+    expect(antigravityAppDataDirArg("overlay/gemini-home", "/state/profile", "linux")).toBe(
+      ANTIGRAVITY_APP_DATA_DIR,
+    );
+    // Extended-length prefix mismatch on Windows.
+    expect(
+      antigravityAppDataDirArg(
+        "\\\\?\\C:\\state\\agy-tmp\\abc\\run-1\\gemini-home",
+        "C:\\state\\providers\\antigravity\\abc",
+        "win32",
+      ),
+    ).toBe(ANTIGRAVITY_APP_DATA_DIR);
+    // Degenerate overlay nested inside real antigravity-acp (`..` basename would not be antigravity-acp).
+    expect(
+      antigravityAppDataDirArg(
+        "/state/providers/antigravity/abc/antigravity-acp/nested",
+        "/state/providers/antigravity/abc",
+        "darwin",
+      ),
+    ).toBe(ANTIGRAVITY_APP_DATA_DIR);
+  });
+
+  it("prefixes relative paths starting with a dash so CLI flags cannot misparse them", () => {
+    const arg = antigravityAppDataDirArg("/tmp", "/tmp/-dash-profile", "darwin");
+    expect(arg).toBe("./-dash-profile/antigravity-acp");
+    expect(path.posix.join("/tmp", arg)).toBe("/tmp/-dash-profile/antigravity-acp");
+  });
+
+  it("wires the app-data-dir override through antigravityLaunchArgs", () => {
+    expect(antigravityLaunchArgs("/state/profile")).toEqual([
+      "acp",
+      "--gemini-dir",
+      "/state/profile",
+      "--app-data-dir",
+      ANTIGRAVITY_APP_DATA_DIR,
+    ]);
+    expect(
+      antigravityLaunchArgs(
+        "/state/agy-tmp/h/run-1/gemini-home",
+        "../../../../providers/p/antigravity-acp",
+      ),
+    ).toEqual([
+      "acp",
+      "--gemini-dir",
+      "/state/agy-tmp/h/run-1/gemini-home",
+      "--app-data-dir",
+      "../../../../providers/p/antigravity-acp",
+    ]);
   });
 });
