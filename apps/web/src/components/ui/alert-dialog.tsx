@@ -108,6 +108,10 @@ function AlertDialogPopup({
     <AlertDialogPortal>
       <AlertDialogBackdrop />
       <AlertDialogViewport
+        onMouseDown={(event) => {
+          // A press outside the popup must not move focus to the page.
+          if (event.target === event.currentTarget) event.preventDefault();
+        }}
         className={cn(
           bottomStickOnMobile &&
             "max-sm:grid-rows-[1fr_auto] max-sm:p-0 max-sm:pt-[calc(3rem+var(--keyboard-inset-top))] max-sm:pb-(--keyboard-inset-bottom)",

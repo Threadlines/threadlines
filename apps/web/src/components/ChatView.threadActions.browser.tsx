@@ -14,7 +14,7 @@ import {
 import { DEFAULT_CLIENT_SETTINGS } from "@threadlines/contracts/settings";
 import { THREAD_ACTION_REQUESTED } from "@threadlines/shared/threadActionRequest";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { cdp, page } from "vite-plus/test/browser";
 
 import { APP_VERSION } from "../branding";
 import { CLIENT_SETTINGS_STORAGE_KEY } from "../clientPersistenceStorage";
@@ -195,6 +195,45 @@ function confirmArchive(confirmThreadArchive: boolean) {
 
 describe("ChatView thread action requests", () => {
   registerChatViewSuiteHooks();
+
+  it("keeps Cancel focused when the second click lands after the delete dialog opens", async () => {
+    confirmArchive(false);
+    await using _mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: snapshotFor("delete-self"),
+      configureFixture: sameRelease,
+    });
+    await waitForComposerEditor();
+    await expect.element(action("Delete this thread")).toBeVisible();
+
+    // Send both clicks to the same point, even after the dialog covers the button.
+    const session = cdp();
+    const rect = action("Delete this thread").element().getBoundingClientRect();
+    const point = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    const click = async (clickCount: number) => {
+      await session.send("Input.dispatchMouseEvent", {
+        ...point,
+        type: "mousePressed",
+        button: "left",
+        buttons: 1,
+        clickCount,
+      });
+      await session.send("Input.dispatchMouseEvent", {
+        ...point,
+        type: "mouseReleased",
+        button: "left",
+        buttons: 0,
+        clickCount,
+      });
+    };
+    await session.send("Input.dispatchMouseEvent", { ...point, type: "mouseMoved" });
+    await click(1);
+    await expect.element(action("Cancel")).toHaveFocus();
+    await click(2);
+    await expect.element(page.getByRole("alertdialog")).toBeVisible();
+    await expect.element(action("Cancel")).toHaveFocus();
+    expect(dispatches()).toEqual([]);
+  });
 
   it("requires a second confirmation for self-deletion even with manual prompts off", async () => {
     confirmArchive(false);
