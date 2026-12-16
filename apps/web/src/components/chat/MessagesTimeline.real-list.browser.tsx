@@ -2928,7 +2928,7 @@ const riseAgents = new Map(
       role: null,
       left: false,
       guest: false,
-      reasoning: null,
+      reasoning: name === "Astra" ? "High" : null,
       entry: undefined,
     },
   ]),
@@ -3086,6 +3086,15 @@ describe("side arrivals on the real list", () => {
   const arrival = '[data-timeline-row-kind="review-arrival"]';
   const box = () => document.querySelector<HTMLElement>("[data-side-box]");
   const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  it("shows a reviewer's reasoning level by its name", async () => {
+    const test = await start();
+    try {
+      const names = [...box()!.querySelectorAll(".side-name")].map((name) => name.textContent);
+      expect(names).toEqual(["Astra·High", "Neon"]);
+    } finally {
+      await test.close();
+    }
+  });
   it("stops only the selected live reviewer", async () => {
     const test = await start();
     try {
@@ -3216,7 +3225,7 @@ describe("side arrivals on the real list", () => {
       const test = await start();
       try {
         if (capped) {
-          box()!.style.maxHeight = "69px";
+          box()!.style.maxHeight = "73px";
           box()!.scrollTop = box()!.scrollHeight;
           await waitForListToSettle(test.list);
         }
@@ -3232,7 +3241,7 @@ describe("side arrivals on the real list", () => {
               1,
             );
           else {
-            expect(points.at(-1)! - points[0]!).toBeCloseTo(count === 1 ? -36 : 33, 0);
+            expect(points.at(-1)! - points[0]!).toBeCloseTo(count === 1 ? -36 : 37, 0);
             expectEased(points, times);
           }
         }
