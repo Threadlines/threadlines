@@ -240,6 +240,7 @@ export const SETTINGS_RESTORE_EXCLUDED_PLACES: ReadonlyArray<PlaceId> = [
   "general.phoneSettings",
   "general.downloadedModels",
   "general.clearBrowserData",
+  "browser.clearCachedFiles",
   // Restoring defaults must not change which builds install.
   "general.updateTrack",
   // Never covered. The last two are the desktop app's own settings.

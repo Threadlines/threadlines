@@ -783,6 +783,16 @@ const SECTIONS = [
     title: "Sites and sign-ins",
     about: "Which sites agents may open, how sign-ins are kept, and clearing them.",
   },
+  {
+    id: "browser.storage",
+    kind: "section",
+    parent: "settings.browser",
+    title: "Browser storage",
+    about:
+      "How much space cached pages, offline files and other browser data use on this computer.",
+    keywords: ["disk space", "site data", "service workers"],
+    appliesWhen: "desktop",
+  },
   // Appearance
   {
     id: "appearance.themes",
@@ -1764,6 +1774,15 @@ const ROWS = [
     title: "Clear all browser data",
     about: "Signs you out of every site in the built-in browser, in every project.",
     keywords: ["cookies", "sign out"],
+    appliesWhen: "desktop",
+  },
+  {
+    id: "browser.clearCachedFiles",
+    kind: "row",
+    parent: "browser.storage",
+    title: "Clear cached files",
+    about: "You stay signed in. Sites may need to download files again.",
+    keywords: ["clear cache", "offline files", "free up space"],
     appliesWhen: "desktop",
   },
   // General › Privacy & about (on a phone, Usage analytics sits under This computer)

@@ -49,7 +49,7 @@ function StorageSection({
   const result = clear.data;
   return (
     <SettingsSection
-      title="Browser storage"
+      place="browser.storage"
       headerAction={
         <Button
           size="sm"
@@ -84,8 +84,7 @@ function StorageSection({
         </dl>
       )}
       <SettingsRow
-        title="Clear cached files"
-        description="You stay signed in. Sites may need to download files again."
+        place="browser.clearCachedFiles"
         control={
           <AlertDialog>
             <AlertDialogTrigger

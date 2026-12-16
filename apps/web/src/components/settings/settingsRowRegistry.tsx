@@ -159,6 +159,7 @@ export const SETTINGS_ROWS = {
   "general.sitesAgentsCanVisit": live(AgentBrowserSitesRow),
   "general.browserSignIns": live(BrowserSignInsRow),
   "general.clearBrowserData": live(ClearBrowserDataRow),
+  "browser.clearCachedFiles": LINK,
   "general.version": live(VersionRow),
   "general.updateTrack": live(UpdateTrackRow),
   "general.usageAnalytics": live(UsageAnalyticsRow),
