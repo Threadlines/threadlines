@@ -54,7 +54,7 @@ import {
   AUTHORED_QUEUE_CHECKS_QUERY,
   decodeAuthoredQueueChecks,
   AUTO_MERGE_READINESS_GRAPHQL_QUERY,
-  BRANCH_PROTECTION_RULES_GRAPHQL_QUERY,
+  branchRulesRequest,
   buildCleanedGitHubMergeMessage,
   buildGitHubListBehindCheckRequest,
   buildGitHubRepositoryPullRequestsListQuery,
@@ -617,50 +617,45 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
 
   const readBranchRules = (
     input: ProviderRepositoryRef & { readonly fresh?: boolean },
-    row: Pick<GitHubPullRequestDetailRow, "state" | "baseBranch">,
-  ): Effect.Effect<GitHubBranchRules> =>
+    branches: ReadonlySet<string>,
+  ) =>
     Effect.gen(function* () {
-      if (row.state !== "open") {
-        return EMPTY_BRANCH_RULES;
-      }
-      const key = branchRulesKey({
-        ...(input.host === undefined ? {} : { host: input.host }),
-        repository: input.repository,
-        baseBranch: row.baseBranch,
-      });
+      const rules = new Map<string, GitHubBranchRules>();
+      const missing: string[] = [];
       const nowMs = yield* Clock.currentTimeMillis;
-      const held = heldBranchRules.get(key);
-      if (
-        input.fresh !== true &&
-        held !== undefined &&
-        nowMs - held.readAtMs < BRANCH_RULES_HOLD_MS
-      ) {
-        return held.rules;
+      for (const baseBranch of branches) {
+        const held = heldBranchRules.get(branchRulesKey({ ...input, baseBranch }));
+        if (input.fresh !== true && held && nowMs - held.readAtMs < BRANCH_RULES_HOLD_MS) {
+          rules.set(baseBranch, held.rules);
+        } else {
+          missing.push(baseBranch);
+        }
       }
+      if (missing.length === 0) return rules;
       const authGenBeforeRead = authGeneration;
       const { owner, name } = repositoryParts(input.repository);
       const read = yield* graphqlRead({
         operation: "detail",
         cwd: input.cwd,
         ...(input.host === undefined ? {} : { host: input.host }),
-        query: BRANCH_PROTECTION_RULES_GRAPHQL_QUERY,
-        variables: { owner, name, qualifiedBaseRef: `refs/heads/${row.baseBranch}` },
-        decode: decodeGitHubBranchRulesJson,
+        ...branchRulesRequest(owner, name, missing),
+        decode: (raw) => decodeGitHubBranchRulesJson(raw, missing),
       }).pipe(
-        Effect.map((rules) => ({ rules, answered: true })),
-        // Permission or schema errors on branch protection rules must never
-        // fail the detail read or drop base comparison / merge queue state.
-        Effect.catch(() => Effect.succeed({ rules: EMPTY_BRANCH_RULES, answered: false })),
+        // Missing permission to read rules must not hide the pull requests.
+        Effect.orElseSucceed(() => new Map<string, GitHubBranchRules>()),
       );
-      if (read.answered && authGeneration === authGenBeforeRead) {
+      for (const [baseBranch, value] of read) {
+        rules.set(baseBranch, value);
+        if (authGeneration !== authGenBeforeRead) continue;
+        const key = branchRulesKey({ ...input, baseBranch });
         heldBranchRules.delete(key);
-        heldBranchRules.set(key, { rules: read.rules, readAtMs: nowMs });
+        heldBranchRules.set(key, { rules: value, readAtMs: nowMs });
         if (heldBranchRules.size > HELD_BRANCH_RULES_MAX) {
           const oldest = heldBranchRules.keys().next().value;
           if (oldest !== undefined) heldBranchRules.delete(oldest);
         }
       }
-      return read.rules;
+      return rules;
     });
 
   const completeUnresolvedThreadCount = (
@@ -1028,11 +1023,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
       );
       if (blocked.length === 0 && waiting.length === 0) return rows;
       const baseBranches = new Set([...blocked, ...waiting].map((row) => row.baseBranch));
-      const rulesByBase = new Map<string, GitHubBranchRules>();
-      for (const baseBranch of baseBranches) {
-        const rules = yield* readBranchRules(input, { state: "open", baseBranch });
-        rulesByBase.set(baseBranch, rules);
-      }
+      const rulesByBase = yield* readBranchRules(input, baseBranches);
       const now = yield* Clock.currentTimeMillis;
       const checkedRows = rows.map((row) =>
         withQueueChecks(row, row.reportedChecks, rulesByBase.get(row.baseBranch), now),
@@ -1191,6 +1182,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
         }),
       ),
 
+    listIncludesWriteAccess: (host) => !graphqlListUnsupportedHosts.has(resolveHost(host)),
     listChangeRequests: (input) =>
       withValidatedRef("list", input, (validated) => {
         const host = resolveHost(validated.host);
@@ -1302,7 +1294,11 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
             Effect.all(
               [
                 readBaseState(validated, row),
-                readBranchRules(validated, row),
+                row.state === "open"
+                  ? readBranchRules(validated, new Set([row.baseBranch])).pipe(
+                      Effect.map((rules) => rules.get(row.baseBranch) ?? EMPTY_BRANCH_RULES),
+                    )
+                  : Effect.succeed(EMPTY_BRANCH_RULES),
                 Clock.currentTimeMillis,
               ],
               {

@@ -45,6 +45,67 @@ describe("pull request lookups", () => {
     vi.useRealTimers();
   });
 
+  it("bounds simultaneous repository reads and batches late arrivals with queued branches", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const inputs: PullRequestLookupInput[] = [];
+    const lookup = async (input: PullRequestLookupInput) => {
+      inputs.push(input);
+      if (input.projectId === PROJECT) await gate;
+      return {
+        supported: true,
+        answers: input.items.map((item) => ({
+          item,
+          answeredAt: new Date().toISOString(),
+          pullRequest: null,
+        })),
+      };
+    };
+    vi.mocked(ensureEnvironmentApi).mockReturnValue({ pullRequests: { lookup } } as never);
+    const client = new QueryClient();
+    const read = (repository: string, branch: string) =>
+      client.fetchQuery(
+        pullRequestLookupQueryOptions({
+          ...lookupRequest(1),
+          repository,
+          item: { branch },
+        }),
+      );
+    const reads = Array.from({ length: 28 }, (_, i) => read(`owner/repo${i}`, "feature"));
+    await vi.waitFor(() => expect(inputs).toHaveLength(4));
+    await client.fetchQuery(
+      pullRequestLookupQueryOptions({
+        ...lookupRequest(1),
+        environmentId: EnvironmentId.make("other"),
+        projectId: ProjectId.make("other"),
+      }),
+    );
+    expect(inputs).toHaveLength(5);
+    reads.push(read("Owner/Repo27", "feature"), read("owner/repo27", "Feature"));
+    release();
+    await Promise.all(reads);
+    expect(inputs).toHaveLength(29);
+    expect(inputs.at(-1)?.items).toEqual([{ branch: "feature" }, { branch: "Feature" }]);
+    await read("owner/repo27", "new");
+    expect(inputs).toHaveLength(30);
+  });
+
+  it("counts unique items against the wire limit and resolves every reader", async () => {
+    const sizes: number[] = [];
+    const lookup = async (input: PullRequestLookupInput) => {
+      sizes.push(input.items.length);
+      return { supported: false, answers: [] };
+    };
+    vi.mocked(ensureEnvironmentApi).mockReturnValue({ pullRequests: { lookup } } as never);
+    const reads = Array.from({ length: 52 }, (_, i) =>
+      new QueryClient().fetchQuery(pullRequestLookupQueryOptions(lookupRequest(i || 1))),
+    );
+    expect(await Promise.all(reads)).toHaveLength(52);
+    expect(sizes).toEqual([50, 1]);
+  });
+
   it("keeps only the remaining lifetime of a cached answer even when the clocks differ", async () => {
     const lookup = vi.fn(async (input: PullRequestLookupInput) => ({
       supported: true,

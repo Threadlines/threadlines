@@ -660,9 +660,15 @@ interface LookupClaim {
   readonly inFlight: ReadonlyMap<string, Deferred.Deferred<LookupCacheEntry | undefined>>;
 }
 
-/** Lookups are kept per project, host, and repository, like every other per-PR read. */
-const lookupRepositoryKey = (projectId: ProjectId, host: string, repository: string) =>
-  `${projectId}\u0000${host.toLowerCase()}\u0000${repository.toLowerCase()}`;
+// Each caller validates its own project first. GitHub uses one account per
+// host, so sibling checkouts can then share both pending and finished reads.
+const lookupRepositoryKey = (project: PullRequestProject, repository: string) =>
+  JSON.stringify([
+    project.provider,
+    project.provider === "github" ? null : project.projectId,
+    project.host.toLowerCase(),
+    repository.toLowerCase(),
+  ]);
 
 /** A NUL cannot appear in a branch name, so no branch can spell another item's key. */
 const lookupItemKey = (repositoryKey: string, item: PullRequestLookupItem) =>
@@ -940,7 +946,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
   };
 
   /**
-   * What lookups have answered, by project, repository and item, and the items
+   * What lookups have answered, by repository scope and item, and the items
    * a host read is out for. Every surface that tracks threads asks on its own
    * schedule; an item another caller is already reading is waited for rather
    * than read twice, and items nobody is reading go to the host at once, so
@@ -966,7 +972,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
   ) =>
     Ref.update(lookupStateRef, (state) => {
       if (generation !== listGeneration) return state;
-      const repository = lookupRepositoryKey(project.projectId, project.host, project.repository);
+      const repository = lookupRepositoryKey(project, project.repository);
       const answeredAtMs = Date.parse(observedAt);
       const answers = new Map<string, LookupCacheEntry>();
       for (const row of rows) {
@@ -1031,6 +1037,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
             fetchedAtMs: yield* Clock.currentTimeMillis,
           };
         }
+        const generation = listGeneration;
         const { result: rows, observedAt } = yield* observations.observe(
           providerApi.listChangeRequests({
             cwd: project.workspaceRoot,
@@ -1042,6 +1049,13 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           (found) =>
             found.map((row) => rowRead(project.provider, project.host, project.repository, row)),
         );
+        if (project.provider === "github" && state === "open" && generation === listGeneration) {
+          observations.rememberOpenList(
+            project.remoteKey,
+            rows[0]?.completeList ? rows : [],
+            observedAt,
+          );
+        }
         const fetchedAtMs = yield* Clock.currentTimeMillis;
         return { rows, observedAt, fetchedAtMs } satisfies CachedProjectListRead;
       }),
@@ -1092,6 +1106,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
               row,
               viewer,
               origin: "workspace",
+              ...(row.viewerCanWrite === undefined ? {} : { viewerCanWrite: row.viewerCanWrite }),
               observedAt,
             }),
           ),
@@ -1412,10 +1427,21 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           projects,
           (project, index) =>
             Effect.gen(function* () {
-              const [result, access] = yield* Effect.all(
-                [readProject({ project, state: key.state, generation }), readWriteAccess(project)],
+              const listing = readProject({ project, state: key.state, generation });
+              // GitHub includes viewerPermission in the list. Older servers
+              // and the CLI fallback still need the repository endpoint.
+              const includesAccess = registry
+                .get(project.provider)
+                ?.listIncludesWriteAccess?.(project.host);
+              const [result, parallelAccess] = yield* Effect.all(
+                [listing, includesAccess ? Effect.succeed(undefined) : readWriteAccess(project)],
                 { concurrency: 2 },
               );
+              const access =
+                includesAccess &&
+                result.entries.some((entry) => entry.viewerWriteAccess === undefined)
+                  ? yield* readWriteAccess(project)
+                  : parallelAccess;
               const entries = result.entries.map((entry) => withWriteAccess(entry, access));
               // Merged rows need all the release tracks before the page can filter them.
               if (key.state !== "merged" && entries.length > 0) {
@@ -1785,11 +1811,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
     if (host === undefined) {
       return { supported: false, answers: [] } satisfies PullRequestLookupResult;
     }
-    const repositoryKey = lookupRepositoryKey(
-      target.project.projectId,
-      target.project.host,
-      target.repository,
-    );
+    const repositoryKey = lookupRepositoryKey(target.project, target.repository);
     const items = [
       ...new Map(input.items.map((item) => [lookupItemKey(repositoryKey, item), item])).values(),
     ];
@@ -1983,6 +2005,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
         number,
       });
       listGeneration++;
+      observations.discardOpenLists();
       yield* Cache.invalidate(detailCache, key);
       yield* Cache.invalidate(activityCache, key);
       hostViewedFilesCache.delete(hostViewedFilesCacheKey(target, number));
@@ -1990,7 +2013,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
         ...state,
         answers: dropLookupAnswersFor(
           state.answers,
-          lookupRepositoryKey(target.project.projectId, target.project.host, target.repository),
+          lookupRepositoryKey(target.project, target.repository),
           number,
         ),
       }));
@@ -2122,6 +2145,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
             input.force === true
               ? Effect.gen(function* () {
                   listGeneration++;
+                  observations.discardOpenLists();
                   const projects = yield* readProjects(input.projectId).pipe(
                     Effect.orElseSucceed((): ReadonlyArray<PullRequestProject> => []),
                   );
@@ -2746,6 +2770,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
     invalidateAuthCaches: Effect.gen(function* () {
       authGeneration += 1;
       listGeneration++;
+      observations.discardOpenLists();
       activeLists.clear();
       hostViewedFilesCache.clear();
       viewerLookupCwdByKey.clear();

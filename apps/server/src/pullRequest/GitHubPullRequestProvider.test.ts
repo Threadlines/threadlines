@@ -630,6 +630,40 @@ describe("GitHubPullRequestProvider.listChangeRequests", () => {
     ...input.overrides,
   });
 
+  it.effect("batches uncached protection rules for different base branches", () =>
+    Effect.gen(function* () {
+      mockExecute.mockImplementation((input) => {
+        const repo = input.stdin?.includes("branchProtectionRule")
+          ? { ref: null, ref1: null }
+          : {
+              pullRequests: {
+                nodes: ["main", "release"].map((baseRefName, i) =>
+                  graphqlListNode({
+                    number: i + 1,
+                    author: { login: "octocat" },
+                    overrides: {
+                      baseRefName,
+                      headRefOid: "abc",
+                      mergeStateStatus: "BLOCKED",
+                      isMergeQueueEnabled: false,
+                    },
+                  }),
+                ),
+              },
+            };
+        return Effect.succeed(processOutput(JSON.stringify({ data: { repository: repo } })));
+      });
+      const provider = yield* GitHubPullRequestProvider.make();
+      const list = () => provider.listChangeRequests({ ...repository, state: "open", limit: 30 });
+      yield* list();
+      yield* list();
+      const rules = calls().filter((call) => call.stdin?.includes("branchProtectionRule"));
+      assert.lengthOf(rules, 1);
+      assert.include(rules[0]?.stdin ?? "", "refs/heads/main");
+      assert.include(rules[0]?.stdin ?? "", "refs/heads/release");
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect(
     "distinguishes queue failures and missing required checks from ordinary lag on a strict base in one list query",
     () =>
@@ -1153,6 +1187,8 @@ describe("GitHubPullRequestProvider.listChangeRequests", () => {
           ],
         );
 
+        assert.isFalse(provider.listIncludesWriteAccess?.("ghes.internal"));
+        assert.isTrue(provider.listIncludesWriteAccess?.("github.com"));
         // Second call on the same GHES host goes straight to `gh pr list` without retrying GraphQL.
         mockExecute.mockClear();
         const second = yield* provider.listChangeRequests({
