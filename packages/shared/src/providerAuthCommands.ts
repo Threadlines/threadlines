@@ -32,7 +32,10 @@ export const BROWSER_SIGN_IN_DRIVERS: ReadonlySet<string> = new Set([
  * (which provider to connect, then a key or a code), with the agent's own
  * terminal sign-in as the fallback (Pi).
  */
-export const GUIDED_SIGN_IN_DRIVERS: ReadonlySet<string> = new Set([PI_DRIVER_KIND]);
+export const GUIDED_SIGN_IN_DRIVERS: ReadonlySet<string> = new Set([
+  PI_DRIVER_KIND,
+  MUSE_DRIVER_KIND,
+]);
 
 /**
  * Drivers whose sign-in commands open the sign-in page in the browser

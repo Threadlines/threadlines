@@ -491,6 +491,7 @@ export interface ProviderServiceShape {
    */
   readonly getCapabilities: (
     instanceId: ProviderInstanceId,
+    goal?: Pick<RuntimeThreadGoalSnapshot, "checks"> | null,
   ) => Effect.Effect<ProviderAdapterCapabilities, ProviderServiceError>;
 
   readonly getInstanceInfo: (

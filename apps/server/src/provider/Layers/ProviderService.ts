@@ -1057,8 +1057,14 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     entry.turnPeakUsedTokens = 0;
   };
 
-  const usesManagedGoals = (adapter: ProviderAdapterShape<ProviderAdapterError>): boolean =>
-    adapter.capabilities.threadGoals !== "supported";
+  const usesManagedGoals = (
+    adapter: ProviderAdapterShape<ProviderAdapterError>,
+    threadId?: ThreadId,
+  ): boolean =>
+    adapter.capabilities.threadGoals !== "supported" ||
+    (adapter.needsManagedGoal !== undefined &&
+      threadId !== undefined &&
+      managedGoals.has(threadId));
 
   const managedGoalSupportsBudget = (
     adapter: ProviderAdapterShape<ProviderAdapterError>,
@@ -3549,8 +3555,39 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         "provider.kind": routed.adapter.provider,
         "provider.thread_id": input.threadId,
       });
-      let goal: RuntimeThreadGoalSnapshot;
-      if (usesManagedGoals(routed.adapter)) {
+      let goal: RuntimeThreadGoalSnapshot | undefined;
+      if (
+        !usesManagedGoals(routed.adapter, routed.threadId) &&
+        !(input.restore && routed.adapter.needsManagedGoal) &&
+        !routed.adapter.needsManagedGoal?.(routed.threadId, input.context, input.tokenBudget)
+      ) {
+        if (routed.adapter.setThreadGoal === undefined) {
+          return yield* toValidationError(
+            "ProviderService.setThreadGoal",
+            `Provider '${routed.adapter.provider}' does not support thread goals.`,
+          );
+        }
+        goal = yield* routed.adapter
+          .setThreadGoal({
+            threadId: routed.threadId,
+            origin: input.origin ?? "user",
+            ...(input.objective !== undefined ? { objective: input.objective } : {}),
+            ...(input.status !== undefined ? { status: input.status } : {}),
+            ...(input.tokenBudget !== undefined ? { tokenBudget: input.tokenBudget } : {}),
+            ...(input.modelSelection !== undefined ? { modelSelection: input.modelSelection } : {}),
+            ...(input.context !== undefined ? { context: input.context } : {}),
+          })
+          .pipe(
+            Effect.catchIf(
+              (error) =>
+                error._tag === "ProviderAdapterRequestError" &&
+                error.code === "nativeGoalUnavailable" &&
+                routed.adapter.needsManagedGoal?.(routed.threadId) === true,
+              () => Effect.succeed(undefined),
+            ),
+          );
+      }
+      if (goal === undefined) {
         const nowMs = yield* Clock.currentTimeMillis;
         const createdAt = yield* nowIso;
         const supportsTokenBudget = managedGoalSupportsBudget(routed.adapter);
@@ -3690,22 +3727,6 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           managedGoals.set(routed.threadId, nextState);
           goal = nextSnapshot;
         }
-      } else {
-        if (routed.adapter.setThreadGoal === undefined) {
-          return yield* toValidationError(
-            "ProviderService.setThreadGoal",
-            `Provider '${routed.adapter.provider}' does not support thread goals.`,
-          );
-        }
-        goal = yield* routed.adapter.setThreadGoal({
-          threadId: routed.threadId,
-          origin: input.origin ?? "user",
-          ...(input.objective !== undefined ? { objective: input.objective } : {}),
-          ...(input.status !== undefined ? { status: input.status } : {}),
-          ...(input.tokenBudget !== undefined ? { tokenBudget: input.tokenBudget } : {}),
-          ...(input.modelSelection !== undefined ? { modelSelection: input.modelSelection } : {}),
-          ...(input.context !== undefined ? { context: input.context } : {}),
-        });
       }
       // Project the authoritative response directly: goal notifications keep
       // later autonomous updates flowing, but the requester's own change must
@@ -3757,7 +3778,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         "provider.kind": routed.adapter.provider,
         "provider.thread_id": input.threadId,
       });
-      if (usesManagedGoals(routed.adapter)) {
+      if (usesManagedGoals(routed.adapter, routed.threadId)) {
         const existing = managedGoals.get(routed.threadId);
         if (existing !== undefined) {
           existing.revision = allocateManagedGoalRevision();
@@ -3812,7 +3833,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       if (!routed.isActive) {
         return null;
       }
-      if (usesManagedGoals(routed.adapter)) {
+      if (usesManagedGoals(routed.adapter, routed.threadId)) {
         const entry = managedGoals.get(routed.threadId);
         return entry !== undefined && entry.providerInstanceId === routed.instanceId
           ? entry.snapshot
@@ -3846,7 +3867,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     if (!routed.isActive) {
       return null;
     }
-    if (usesManagedGoals(routed.adapter)) {
+    if (usesManagedGoals(routed.adapter, routed.threadId)) {
       const entry = managedGoals.get(routed.threadId);
       if (entry === undefined || entry.providerInstanceId !== routed.instanceId) {
         return null;
@@ -3934,7 +3955,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           });
           if (
             !routed.isActive ||
-            !usesManagedGoals(routed.adapter) ||
+            !usesManagedGoals(routed.adapter, routed.threadId) ||
             entry.providerInstanceId !== routed.instanceId
           ) {
             return { dispatched: false };
@@ -4624,10 +4645,12 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     },
   );
 
-  const getCapabilities: ProviderServiceShape["getCapabilities"] = (instanceId) =>
+  const getCapabilities: ProviderServiceShape["getCapabilities"] = (instanceId, goal) =>
     registry.getByInstance(instanceId).pipe(
       Effect.map((adapter) =>
-        usesManagedGoals(adapter)
+        // The managed loop always saves a check count. Muse's native goals omit it.
+        usesManagedGoals(adapter) ||
+        (adapter.needsManagedGoal !== undefined && goal?.checks !== undefined)
           ? {
               ...adapter.capabilities,
               threadGoals: "supported" as const,

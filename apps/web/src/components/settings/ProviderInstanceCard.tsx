@@ -691,6 +691,11 @@ function browserSignOutCopy(
             description: "Ends this Google sign-in for Antigravity on this computer.",
           }
         : null;
+    case MUSE_DRIVER_KIND:
+      return {
+        command: "Sign out of Muse Code",
+        description: "Clears the saved Muse Code account or API key on this computer.",
+      };
     case CURSOR_DRIVER_KIND:
       return {
         command: "Sign out of Grok Build",
@@ -746,7 +751,9 @@ function ProviderAccountSignInSection(props: {
   // terminal. Where they can sign out, `signOut` says so.
   const browserSignIn =
     props.driverKind !== null && BROWSER_SIGN_IN_DRIVERS.has(String(props.driverKind));
-  const signOut = browserSignIn ? browserSignOutCopy(props.driverKind, props.instance) : null;
+  const isMuse = props.driverKind === MUSE_DRIVER_KIND;
+  const signOut =
+    browserSignIn || isMuse ? browserSignOutCopy(props.driverKind, props.instance) : null;
   const hasClaudeCredentialOverride =
     isClaude && hasClaudeCredentialOverrideEnvironment(props.environment);
   const hasLegacyClaudeToken = isClaude && hasSavedClaudeToken(props.environment);
@@ -827,8 +834,8 @@ function ProviderAccountSignInSection(props: {
             }
             command={props.terminalLoginCommand}
             autoShowTerminal={props.signInHandoffActive ?? false}
-            surface={browserSignIn || isPi || isOpenCode ? "browser" : "terminal"}
-            acceptsRedirect={!isPi}
+            surface={browserSignIn || isMuse || isPi || isOpenCode ? "browser" : "terminal"}
+            acceptsRedirect={!isPi && !isMuse}
             terminalFallback={
               isPi
                 ? {

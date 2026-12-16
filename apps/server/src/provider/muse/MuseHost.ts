@@ -468,3 +468,13 @@ export const startMuseHost = (
       pid: Number(child.pid),
     } satisfies MuseHost;
   });
+
+export function museMethodUnavailable(error: MuseHostError): boolean {
+  return (
+    error.code === -32601 ||
+    error.kind === "methodNotFound" ||
+    error.kind === "unsupported" ||
+    error.kind === "notSupported" ||
+    /method not found|unsupported method|method .*not supported/iu.test(error.detail)
+  );
+}

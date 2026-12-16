@@ -2,7 +2,7 @@
  * MuseTextGeneration — commit messages, PR text, branch names and thread
  * titles through Muse Code.
  *
- * Each request runs one turn on a throwaway host that can do nothing but
+ * Each request runs on a throwaway host that can do nothing but
  * answer: no session log (it never shows in the user's Muse history), no
  * shell, no file writes, and every approval denied. The host takes the
  * user's data-sharing choice like any other, since the prompt carries the
@@ -21,7 +21,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
 
-import { startMuseHost } from "../provider/muse/MuseHost.ts";
+import { museMethodUnavailable, startMuseHost, type MuseHost } from "../provider/muse/MuseHost.ts";
 import {
   describeMuseBillingRefusal,
   museBillingRefusal,
@@ -49,8 +49,69 @@ const decodeClosed = Schema.decodeUnknownOption(MuseSessionClosed);
 const decodeCompleted = Schema.decodeUnknownOption(MuseTurnCompleted);
 const decodeAccount = Schema.decodeUnknownOption(MuseAccountState);
 
+// The catalog default can differ from the configured startup model. Pin it
+// on the utility host because model/complete has no model parameter.
+export function museCompletionArgs(input: TextGenerationRequest, defaultModel: string | undefined) {
+  if (
+    !defaultModel ||
+    input.modelSelection.model !== defaultModel ||
+    (input.operation !== "generateBranchName" && input.operation !== "generateThreadTitle") ||
+    getModelSelectionStringOptionValue(input.modelSelection as never, "reasoningEffort")
+  )
+    return undefined;
+  return ["--provider", "meta", "--model", defaultModel];
+}
+
+export const museCompletion = (host: MuseHost, input: TextGenerationRequest) =>
+  Effect.gen(function* () {
+    const commandId = host.mintCommandId();
+    const failure = (detail: string) =>
+      new TextGenerationError({ operation: input.operation, detail });
+    const cancel = host
+      .request("model/cancel", { commandId }, { timeout: Duration.seconds(2) })
+      .pipe(Effect.ignore);
+    return yield* Effect.gen(function* () {
+      const ack = yield* host
+        .command(
+          "model/complete",
+          { messages: [{ role: "user", text: input.prompt }], maxTokens: 1024 },
+          { commandId, timeout: Duration.seconds(55) },
+        )
+        .pipe(
+          Effect.tapError((error) => (error.kind === "timeout" ? cancel : Effect.void)),
+          Effect.catchIf(museMethodUnavailable, () => Effect.succeed(undefined)),
+          Effect.mapError((error) => failure(error.detail)),
+        );
+      if (!ack) return undefined;
+      if (ack.status !== "accepted" || ack.commandId !== commandId)
+        return yield* failure("Muse Code returned an invalid completion receipt.");
+      const result = yield* host.notifications.pipe(
+        Stream.filter((n) => n.method === "model/completed" && n.params.commandId === commandId),
+        Stream.runHead,
+        Effect.raceFirst(host.exited.pipe(Effect.as(Option.none()))),
+      );
+      if (Option.isNone(result))
+        return yield* failure("Muse Code closed before completing the request.");
+      const { outcome, text, message } = result.value.params;
+      if (outcome === "completed" && typeof text === "string") return text;
+      if (outcome === "failed" && message === "this host has no default model") return undefined;
+      return yield* failure(
+        typeof message === "string"
+          ? message
+          : `Muse Code completion ended with ${String(outcome)}.`,
+      );
+    }).pipe(
+      Effect.onInterrupt(() => cancel),
+      Effect.timeoutOrElse({
+        duration: Duration.seconds(50),
+        orElse: () => Effect.fail(failure("Muse Code did not answer in time.")),
+      }),
+    );
+  });
+
 export interface MuseTextGenerationOptions {
   readonly binaryPath: () => string;
+  readonly completionModel: () => string | undefined;
   readonly environment: NodeJS.ProcessEnv;
   readonly instanceEnvironment: ProviderInstanceEnvironment | undefined;
   readonly allowApiKeyBilling: boolean;
@@ -80,9 +141,10 @@ export const makeMuseTextGeneration = (options: MuseTextGenerationOptions) =>
             contributorMode: yield* options.readContributorMode,
             sandboxAvailable: undefined,
           });
+          const completionArgs = museCompletionArgs(input, options.completionModel());
           const host = yield* startMuseHost({
             binaryPath: options.binaryPath(),
-            args: [...profile.args, "--disable-request-user-input"],
+            args: [...profile.args, "--disable-request-user-input", ...(completionArgs ?? [])],
             environment: options.environment,
             cwd: directory,
             experimentalApi: true,
@@ -104,6 +166,8 @@ export const makeMuseTextGeneration = (options: MuseTextGenerationOptions) =>
             });
             if (refusal) return yield* failure(describeMuseBillingRefusal(refusal));
           }
+          const completion = completionArgs ? yield* museCompletion(host, input) : undefined;
+          if (completion !== undefined) return completion;
           const started = yield* host
             .command("session/start", {
               workspaceRoot: museWorkspaceRoot(directory),

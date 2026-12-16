@@ -75,7 +75,11 @@ interface FakeHost {
 type Responder = (call: Call) => Record<string, unknown> | MuseHostError | undefined;
 
 /** A scripted host factory: each host the adapter starts is recorded in `hosts`. */
-function scriptedHosts(responder: Responder = () => undefined, agent?: TestAgentProcess) {
+function scriptedHosts(
+  responder: Responder = () => undefined,
+  agent?: TestAgentProcess,
+  version = "1.4.9",
+) {
   const hosts: Array<FakeHost> = [];
   let commandIds = 0;
   const startHost = (options: MuseHostOptions) =>
@@ -122,7 +126,7 @@ function scriptedHosts(responder: Responder = () => undefined, agent?: TestAgent
       );
       const host: MuseHost = {
         initialize: {
-          serverVersion: "1.4.9",
+          serverVersion: version,
           grantedCapabilities: ["sessionMcp"],
           experimentalApi: true,
           museHome: "/tmp/muse",
@@ -172,6 +176,7 @@ const workspace = () => realpathSync(mkdtempSync(join(tmpdir(), "threadlines-mus
 const setup = (
   input: {
     readonly responder?: Responder;
+    readonly version?: string;
     readonly suggestions?: boolean;
     readonly allowApiKeyBilling?: boolean;
     readonly binaryPath?: string;
@@ -180,7 +185,7 @@ const setup = (
   } = {},
 ) =>
   Effect.gen(function* () {
-    const scripted = scriptedHosts(input.responder, input.agent);
+    const scripted = scriptedHosts(input.responder, input.agent, input.version);
     const binaryPath = input.binaryPath ?? "muse";
     const adapter = yield* makeMuseAdapter({
       promptSuggestions: Effect.succeed(input.suggestions === true),
@@ -255,6 +260,228 @@ const shellApproval = (input: {
 });
 
 describe("MuseAdapter", () => {
+  it.effect("rechecks billing after switching a running session to an API key", () =>
+    Effect.gen(function* () {
+      let state = "accountLogin";
+      const { start, send, hosts } = yield* setup({
+        responder: (call) => (call.method === "account/read" ? { state } : undefined),
+      });
+      yield* start();
+      state = "apiKey";
+      expect((yield* Effect.flip(send("hello"))).message).toContain("bills per use");
+      expect(hosts[0]!.calls.some((c) => c.method === "turn/start")).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("keeps the plan host when Muse refuses a goal and rejects a busy rewind", () =>
+    Effect.gen(function* () {
+      const { adapter, hosts, threadId, send } = yield* setup({
+        version: "1.5.0",
+        responder: (call) =>
+          call.method === "goal/set"
+            ? new MuseHostError({ operation: call.method, detail: "refused", code: -32030 })
+            : undefined,
+      });
+      yield* adapter.startSession({
+        threadId,
+        cwd: workspace(),
+        interactionMode: "plan",
+        runtimeMode: "full-access",
+      });
+      yield* Effect.flip(adapter.setThreadGoal({ threadId, origin: "user", objective: "plan" }));
+      expect(hosts).toHaveLength(1);
+      expect(hosts[0]!.options.args).toContain("--disable-write");
+      yield* send("busy", "plan");
+      yield* Effect.flip(adapter.rollbackThread(threadId, 1));
+      expect(hosts[0]!.calls.some((c) => c.method === "session/rewindPoints")).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("projects every goal change and uses bare pause, resume and clear commands", () =>
+    Effect.gen(function* () {
+      const { hosts, start, adapter, threadId, nextEvent } = yield* setup({
+        version: "1.5.0",
+        responder: (call) => (call.method.startsWith("goal/") ? { status: "accepted" } : undefined),
+      });
+      yield* start();
+      const host = hosts[0]!;
+      const input = { threadId, origin: "user" as const };
+      for (const [method, objective, status] of [
+        ["goal/set", "one", "active"],
+        ["goal/edit", "two", "active"],
+        ["goal/pause", "two", "paused"],
+        ["goal/resume", "two", "active"],
+        ["goal/clear", "two", null],
+      ] as const) {
+        const writesText = method === "goal/set" || method === "goal/edit";
+        const action =
+          status === null
+            ? adapter.clearThreadGoal(threadId)
+            : adapter
+                .setThreadGoal({ ...input, ...(writesText ? { objective } : { status }) })
+                .pipe(Effect.asVoid);
+        const fiber = yield* Effect.forkChild(action);
+        for (let i = 0; i < 50 && host.calls.at(-1)?.method !== method; i++) yield* Effect.yieldNow;
+        expect(host.calls.at(-1)?.method).toBe(method);
+        expect(host.calls.at(-1)?.params).toEqual({
+          sessionId: SESSION,
+          commandId: expect.any(String),
+          ...(writesText ? { objective } : {}),
+        });
+        yield* host.notify("session/goalChanged", {
+          sessionId: SESSION,
+          goal:
+            status === null
+              ? null
+              : { objective, status, percentComplete: 30, createdAtMs: 1000, updatedAtMs: 2000 },
+        });
+        yield* Fiber.join(fiber);
+        const event = yield* nextEvent(
+          (e) => e.type === "goal.updated" || e.type === "goal.cleared",
+        );
+        const held = yield* adapter.getThreadGoal(threadId);
+        if (status === null) {
+          expect(event.type).toBe("goal.cleared");
+          expect(held).toBeNull();
+        } else {
+          expect(held).toMatchObject({
+            objective,
+            status,
+            createdAt: "1970-01-01T00:00:01.000Z",
+            lastCheck: "30%",
+          });
+          expect(event.payload).toEqual({ goal: held });
+        }
+      }
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("uses managed goals for older hosts and unsupported native commands", () =>
+    Effect.gen(function* () {
+      for (const version of ["1.4.28", "1.5.0"]) {
+        const { adapter, threadId } = yield* setup({
+          version,
+          responder: (call) =>
+            call.method === "goal/set"
+              ? new MuseHostError({
+                  operation: call.method,
+                  detail: "Method not found",
+                  code: -32601,
+                })
+              : undefined,
+        });
+        yield* adapter.startSession({
+          threadId,
+          cwd: workspace(),
+          runtimeMode: "approval-required",
+          resumeCursor: { schemaVersion: 1, sessionId: SESSION },
+        });
+        if (version === "1.5.0") {
+          expect(adapter.needsManagedGoal(threadId)).toBe(false);
+          expect(adapter.needsManagedGoal(threadId, "role")).toBe(true);
+          yield* Effect.flip(adapter.setThreadGoal({ threadId, objective: "one", origin: "user" }));
+        }
+        expect(adapter.needsManagedGoal(threadId)).toBe(true);
+      }
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("pages exact points, waits for publication and binds the attached child", () =>
+    Effect.gen(function* () {
+      let attempt: Record<string, unknown> = {};
+      let reads = 0;
+      const { adapter, threadId, start, hosts } = yield* setup({
+        responder: ({ method, params }) => {
+          if (method === "session/rewindPoints")
+            return {
+              sessionId: SESSION,
+              sourceInstanceId: "source",
+              candidates: [
+                {
+                  capability: "exact",
+                  selection: params.cursor ? "older" : "newest",
+                  unitId: "turn",
+                },
+              ],
+              nextCursor: params.cursor ? null : "second",
+            };
+          if (method === "session/rewind") {
+            attempt = params;
+            return { commandId: params.commandId, status: "accepted" };
+          }
+          if (method === "session/rewindRead")
+            return {
+              sessionId: SESSION,
+              sourceInstanceId: "source",
+              attempt: {
+                ...attempt,
+                phase: reads++ ? "ready" : "preparing",
+                publicationState: "published",
+              },
+            };
+          if (method === "session/rewindAttach")
+            return { session: { sessionId: attempt.childSessionId, modelId: "new" } };
+          return undefined;
+        },
+      });
+      yield* start();
+      const fiber = yield* Effect.forkChild(adapter.rollbackThread(threadId, 2));
+      yield* TestClock.adjust("1 second");
+      expect((yield* Fiber.join(fiber)).conversationRolledBack).toBe(true);
+      expect(reads).toBe(2);
+      expect(attempt).toMatchObject({
+        selection: "older",
+        backgroundTasks: "keep",
+        sessionId: SESSION,
+      });
+      expect(
+        hosts[0]!.calls.find((c) => c.method === "session/rewindAttach")?.params,
+      ).toMatchObject({
+        attemptId: attempt.commandId,
+        sessionId: SESSION,
+        permissionProfile: ":ask-me",
+      });
+      expect((yield* adapter.listSessions())[0]).toMatchObject({
+        providerThreadId: attempt.childSessionId,
+        resumeCursor: { sessionId: attempt.childSessionId },
+        model: "new",
+      });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("keeps the source when points are missing, unsafe or refused", () =>
+    Effect.gen(function* () {
+      for (const reason of ["empty", "blocked", "missing", "refused"]) {
+        const { start, adapter, threadId, hosts } = yield* setup({
+          responder: ({ method }) => {
+            if (method !== "session/rewindPoints") return undefined;
+            if (reason === "missing" || reason === "refused")
+              return new MuseHostError({
+                operation: method,
+                code: reason === "missing" ? -32601 : -32030,
+                detail: reason,
+              });
+            return {
+              sessionId: SESSION,
+              sourceInstanceId: "source",
+              nextCursor: null,
+              candidates:
+                reason === "empty"
+                  ? []
+                  : [{ unitId: "unit", selection: "unsafe", capability: "reviewRequired" }],
+            };
+          },
+        });
+        yield* start();
+        const action = adapter.rollbackThread(threadId, 1);
+        if (reason === "refused") yield* Effect.flip(action);
+        else expect((yield* action).conversationRolledBack).toBe(false);
+        expect(hosts[0]!.calls.some((call) => call.method === "session/rewind")).toBe(false);
+        expect((yield* adapter.listSessions())[0]?.providerThreadId).toBe(SESSION);
+      }
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it("retains the last completion's refusal on session reads and token usage events", () => {
     const completion = {
       turnId: "turn-1",

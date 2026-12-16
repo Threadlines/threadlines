@@ -37,6 +37,7 @@ import { planCliSpawn } from "../../cliSpawn.ts";
 import {
   detectMuseBinary,
   isSupportedMuseVersion,
+  supportsMuse15,
   MINIMUM_MUSE_VERSION,
   parseMuseVersion,
 } from "../muse/MuseBinary.ts";
@@ -69,7 +70,7 @@ export const MUSE_PRESENTATION = {
   // Plan mode runs on a read-only host.
   showInteractionModeToggle: true,
   supportedRuntimeModes: ["approval-required", "auto-accept-edits", "auto", "full-access"],
-  goalCapabilities: MANAGED_GOAL_CAPABILITIES_WITH_BUDGET,
+  goalCapabilities: { pause: true, tokenBudget: false, progress: "tokens" },
 } as const;
 
 const EFFORT_LABELS: Readonly<Record<string, string>> = {
@@ -286,6 +287,9 @@ const snapshot = (input: {
   const live = input.models !== undefined && input.models.length > 0;
   return buildServerProvider({
     presentation: MUSE_PRESENTATION,
+    goalCapabilities: supportsMuse15(input.probe.version)
+      ? MUSE_PRESENTATION.goalCapabilities
+      : MANAGED_GOAL_CAPABILITIES_WITH_BUDGET,
     enabled: input.settings.enabled,
     checkedAt: input.checkedAt,
     models: providerModelsFromSettings(
@@ -325,6 +329,7 @@ export const makePendingMuseProvider = (
   );
 
 export interface MuseProbeFacts {
+  readonly completionModel?: string | undefined;
   /** The host reported it can enforce the shell sandbox. */
   readonly sandboxAvailable: boolean | undefined;
   readonly models: ReadonlyArray<ServerProviderModel>;
@@ -572,6 +577,10 @@ export const checkMuseProviderStatus = (input: {
       yield* input.onFacts({
         sandboxAvailable: facts.success.sandboxAvailable,
         models: catalog,
+        completionModel:
+          supportsMuse15(version) && facts.success.models?.providerId === "meta"
+            ? catalog.find((row) => row.isDefault)?.slug
+            : undefined,
         ...(tierName ? { tierName } : {}),
         ...(usageResult.subscriptionActive !== undefined
           ? { subscriptionActive: usageResult.subscriptionActive }

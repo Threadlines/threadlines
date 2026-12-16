@@ -2670,6 +2670,54 @@ routing.layer("ProviderServiceLive routing", (it) => {
     }),
   );
 
+  it.effect("keeps a managed fallback on its thread and recognizes it on restart", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const threadId = asThreadId("hybrid-goal");
+      const adapter = routing.codex.adapter;
+      let unsupported = false;
+      Object.assign(adapter, { needsManagedGoal: () => unsupported });
+      try {
+        yield* provider.startSession(threadId, {
+          provider: CODEX_DRIVER,
+          providerInstanceId: codexInstanceId,
+          threadId,
+          cwd: "/tmp/hybrid",
+          runtimeMode: "full-access",
+        });
+        routing.codex.setThreadGoal.mockImplementationOnce(() =>
+          Effect.suspend(() => {
+            unsupported = true;
+            return Effect.fail(
+              new ProviderAdapterRequestError({
+                provider: CODEX_DRIVER,
+                method: "goal/set",
+                code: "nativeGoalUnavailable",
+                detail: "unsupported",
+              }),
+            );
+          }),
+        );
+        const goal = yield* provider.setThreadGoal({ threadId, objective: "test fallback" });
+        unsupported = false;
+        assert.equal(goal.checks, 0);
+        assert.equal(
+          (yield* provider.getCapabilities(codexInstanceId, goal)).managedThreadGoals,
+          true,
+        );
+        assert.isUndefined(
+          (yield* provider.getCapabilities(codexInstanceId, {})).managedThreadGoals,
+        );
+        assert.equal((yield* provider.getThreadGoal({ threadId }))?.objective, "test fallback");
+        assert.equal((yield* provider.pauseThreadGoalForStop({ threadId }))?.status, "paused");
+        yield* provider.clearThreadGoal({ threadId });
+        assert.isNull(yield* provider.getThreadGoal({ threadId }));
+      } finally {
+        Reflect.deleteProperty(adapter, "needsManagedGoal");
+      }
+    }),
+  );
+
   it.effect("pauses an active goal for stop without changing its objective or budget", () =>
     Effect.gen(function* () {
       const provider = yield* ProviderService;
