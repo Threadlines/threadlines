@@ -1258,126 +1258,342 @@ export const COMPARISONS: readonly Comparison[] = [
     slug: "claude-code-desktop",
     name: "Claude Code desktop",
     maker: "Anthropic",
-    title: "Claude Code desktop alternative that runs Codex too | Threadlines",
+    title: "Claude Code desktop alternative: Threadlines vs Claude Code desktop",
     description:
-      "Claude Code's desktop app is the Code tab in the Claude app. Threadlines is a free, open-source app that runs Claude Code with your sign-in, with Codex and other agents in the same thread.",
-    headline: "A Claude Code desktop alternative that runs other agents too",
+      "Comparing Claude Code desktop alternatives? Threadlines is a free, MIT-licensed Claude Code GUI for Mac, Windows and Linux that also runs Codex and 6 other agents in one room.",
+    headline: "A Claude Code desktop alternative with multi-agent rooms",
     summary:
-      "Anthropic's own app, inside Claude. Threadlines is open source and puts Claude Code and Codex in one thread.",
+      "Anthropic's Code tab inside Claude Desktop, with cloud sessions, Cowork and voice calls. Threadlines is MIT-licensed and puts Claude Code and Codex in one room.",
     intro:
-      "Claude Code's desktop app is the Code tab in the Claude app, with cloud sessions, computer use and auto-fix for pull requests. Threadlines runs the same Claude Code with your sign-in. It's free and open source, and Codex or another agent can work in the same thread.",
+      "Claude Code desktop is the Code tab inside Anthropic's Claude app, alongside Chat and Cowork. Threadlines is a free, MIT-licensed desktop GUI that runs the same Claude Code CLI on your sign-in or API key, plus Codex and six other providers in one room.",
     rows: [
       {
-        icon: "monitor",
-        label: "Platforms",
-        threadlines: THREADLINES_DESKTOP,
-        other: { mark: "yes", text: "macOS, Windows, Linux beta on Ubuntu and Debian" },
-      },
-      {
-        icon: "dollar",
-        label: "Price",
-        threadlines: { mark: "yes", text: "Free app, your Claude plan or an API key" },
-        other: { mark: "partial", text: "The Code tab needs a paid Claude plan" },
-      },
-      {
+        group: "Where they differ most",
         icon: "code",
-        label: "Open source",
-        threadlines: { mark: "yes", text: "MIT license" },
-        other: { mark: "no", text: "Closed source" },
+        label: "License and source",
+        threadlines: { mark: "yes", text: "Free, MIT-licensed open source" },
+        other: { mark: "no", text: "Closed source inside the Claude Desktop app" },
       },
       {
+        group: "Where they differ most",
         icon: "agents",
-        label: "Agents",
-        threadlines: THREADLINES_AGENTS,
-        other: { text: "Claude only" },
+        label: "Coding agents",
+        threadlines: {
+          mark: "yes",
+          text: "Claude Code, Codex, OpenCode, Muse Code, Antigravity, Grok Build, fx, Pi and community ACP agents",
+        },
+        other: { mark: "no", text: "Claude models only" },
       },
       {
+        group: "Where they differ most",
         icon: "message",
-        label: "Two agents in one chat",
-        threadlines: { mark: "yes", text: "Claude Code and Codex together" },
-        other: { mark: "no", text: "Claude sessions only" },
+        label: "Multi-agent rooms",
+        threadlines: {
+          mark: "yes",
+          text: "Invite Claude Code, Codex and other providers into one room; Claude and Codex answer side questions, and supported providers run fresh parallel diff reviews",
+        },
+        other: {
+          mark: "partial",
+          text: "One Claude session per thread, with /btw side chats, workflows and messaging across Desktop sessions",
+        },
       },
       {
+        group: "Where they differ most",
+        icon: "cloud",
+        label: "Cloud sessions",
+        threadlines: {
+          mark: "no",
+          text: "Local-first; agents run on your computers (no hosted cloud VMs)",
+        },
+        other: {
+          mark: "yes",
+          text: "Anthropic-managed or self-hosted cloud sessions keep running with your laptop closed",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "dollar",
+        label: "Plans, API keys and limits",
+        threadlines: {
+          mark: "yes",
+          text: "Claude plan or Anthropic API key out of the box, with 5-hour/weekly pace meters, multiple Claude logins and opt-in automatic account switching on single-agent threads",
+        },
+        other: {
+          mark: "partial",
+          text: "Requires a paid Claude plan (Pro, Max, Ultra, Team or Enterprise) by default; Claude Desktop on 3P supports API keys, Bedrock, Google Cloud and Foundry",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "branch",
+        label: "Version control",
+        threadlines: {
+          mark: "yes",
+          text: "Git and Jujutsu (jj), including standalone and colocated .jj repos",
+        },
+        other: {
+          mark: "partial",
+          text: "Git worktrees (off by default); non-Git VCS requires custom CLI hooks",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "sparkles",
+        label: "Chat, Cowork and voice",
+        threadlines: {
+          mark: "no",
+          text: "Dedicated coding workspace (no general consumer chat or Cowork)",
+        },
+        other: {
+          mark: "yes",
+          text: "Unified Chat, Cowork and Code tabs in one app, plus public-beta voice calls",
+        },
+      },
+      {
+        group: "Desktop, remote and testing",
+        icon: "monitor",
+        label: "Desktop platforms",
+        threadlines: { text: "macOS, Windows and Linux (x64 AppImage across distros)" },
+        other: {
+          text: "macOS (Intel and Apple Silicon), Windows (x64, ARM64 and WSL 2), Linux beta (.deb/apt on Ubuntu and Debian, x64 and ARM64)",
+        },
+      },
+      {
+        group: "Desktop, remote and testing",
         icon: "computers",
         label: "Your other computers",
-        threadlines: THREADLINES_COMPUTERS,
-        other: { mark: "yes", text: "SSH sessions and Remote Control" },
+        threadlines: {
+          mark: "yes",
+          text: "Fleet links Macs, Windows PCs and Linux over relay, LAN or SSH, and moves rooms and child families across computers (wait or stop if busy)",
+        },
+        other: {
+          mark: "yes",
+          text: "SSH sessions (can keep running disconnected), WSL 2 on Windows and Remote Control from any browser",
+        },
       },
       {
-        icon: "clock",
-        label: "Scheduled and event tasks",
-        threadlines: THREADLINES_TASKS,
-        other: { mark: "yes", text: "Schedules, plus GitHub and API triggers in the cloud" },
-      },
-      {
-        icon: "branch",
-        label: "Git worktree per task",
-        threadlines: { mark: "yes", text: "Per thread" },
-        other: { mark: "yes", text: "Optional per session" },
-      },
-      {
-        icon: "pullRequest",
-        label: "Pull requests and CI",
-        threadlines: { mark: "yes", text: "Beside the thread, with fix and merge switches" },
-        other: { mark: "yes", text: "With auto-fix and merge when ready" },
-      },
-      {
-        icon: "globe",
-        label: "Built-in browser",
-        threadlines: { mark: "yes", text: "Built in" },
-        other: { mark: "yes", text: "Built in, plus computer use" },
-      },
-      {
-        icon: "cloud",
-        label: "Cloud agents",
-        threadlines: { mark: "no", text: "Agents run on your computers" },
-        other: { mark: "yes", text: "Cloud sessions keep going" },
-      },
-      {
+        group: "Desktop, remote and testing",
         icon: "phone",
-        label: "Phone",
-        threadlines: THREADLINES_PHONE,
-        other: { mark: "yes", text: "The Claude app, with alerts" },
+        label: "Phone access",
+        threadlines: {
+          mark: "yes",
+          text: "Home Screen web app on iOS and Android with E2E encrypted push alerts and no Threadlines account",
+        },
+        other: {
+          mark: "yes",
+          text: "Native Claude app on iOS, iPad and Android for cloud sessions and local Remote Control, with push alerts",
+        },
+      },
+      {
+        group: "Desktop, remote and testing",
+        icon: "globe",
+        label: "Browser and desktop control",
+        threadlines: {
+          mark: "yes",
+          text: "Built-in browser with inline video clips across all platforms, plus approved real Chrome 144+ tabs (no extension) and native app control on macOS and Windows",
+        },
+        other: {
+          mark: "yes",
+          text: "Built-in tabbed Browser pane, Computer Use on macOS 14+ and Windows (not on Linux yet) and a Chrome extension for CLI and VS Code",
+        },
+      },
+      {
+        group: "Desktop, remote and testing",
+        icon: "device",
+        label: "Mobile simulators",
+        threadlines: {
+          mark: "yes",
+          text: "Live iOS Simulator and Android Emulator with markup, logs and visual diffs",
+        },
+        other: {
+          mark: "partial",
+          text: "Built-in iOS Simulator pane on macOS (public beta; no Android Emulator pane)",
+        },
+      },
+      {
+        group: "Desktop, remote and testing",
+        icon: "clock",
+        label: "Schedules and triggers",
+        threadlines: {
+          mark: "partial",
+          text: "Local schedules, GitHub issues, webhooks and cloud assistants (no account; schedules need the app running)",
+        },
+        other: {
+          mark: "yes",
+          text: "Local desktop schedules plus cloud scheduled tasks (formerly routines, research preview) for cron, API calls and GitHub events",
+        },
+      },
+      {
+        group: "Repositories, review and enterprise",
+        icon: "pullRequest",
+        label: "Git hosts and pull requests",
+        threadlines: {
+          mark: "yes",
+          text: "GitHub, GitLab, Bitbucket Cloud, Azure DevOps, Gitea, Forgejo and Codeberg with fix switches for checks and review comments, plus auto-merge on GitHub, GitLab and Azure DevOps",
+        },
+        other: {
+          mark: "partial",
+          text: "GitHub PR status, Auto-fix (CI and review comments) and Merge when ready via gh CLI; cloud cloning and PR creation require GitHub",
+        },
+      },
+      {
+        group: "Repositories, review and enterprise",
+        icon: "issue",
+        label: "Issue trackers",
+        threadlines: {
+          mark: "yes",
+          text: "GitHub, GitLab, Jira Cloud, Azure Boards, Gitea, Forgejo and Codeberg",
+        },
+        other: {
+          mark: "partial",
+          text: "External trackers like GitHub and Linear via MCP connectors (no built-in issue inbox)",
+        },
+      },
+      {
+        group: "Repositories, review and enterprise",
+        icon: "undo",
+        label: "Undo and checkpoints",
+        threadlines: {
+          mark: "yes",
+          text: "Undoes only that thread's changes, even when several threads share one folder",
+        },
+        other: {
+          mark: "partial",
+          text: "Automatic checkpoints via /rewind track Claude's file-editing tools (not Bash-only edits or background subagents); recommends separate worktrees for parallel edits",
+        },
+      },
+      {
+        group: "Repositories, review and enterprise",
+        icon: "eye",
+        label: "Diffs, folders and editing",
+        threadlines: {
+          text: "Side-by-side diffs, inline file editing with autosave, sandboxed inline HTML pages, one repo per project",
+        },
+        other: {
+          text: "Diff view with line comments sent to Claude, local file editor pane, integrated terminal and multi-folder sessions",
+        },
+      },
+      {
+        group: "Repositories, review and enterprise",
+        icon: "shield",
+        label: "Enterprise controls and compliance",
+        threadlines: {
+          mark: "no",
+          text: "Personal MIT desktop app; no hosted org admin console, MDM or HIPAA mode",
+        },
+        other: {
+          mark: "yes",
+          text: "Admin console toggles, server-managed settings, MDM policies, SSO, HIPAA mode, Code Review, PR Steward and 3P cloud gateways",
+        },
       },
     ],
     pickThreadlines: [
-      "You want Codex to check Claude's work in the same thread.",
-      "You want an open-source app.",
-      "You run Linux beyond Ubuntu and Debian, like Fedora or Arch.",
-      "You also use OpenCode, Grok Build, Pi or another agent.",
+      "You want Claude Code, Codex and other coding agents sharing one room, with side questions from Claude and Codex and fresh parallel diff reviews.",
+      "You want a free, MIT-licensed Claude Code GUI that runs on Linux distros beyond Ubuntu and Debian (x64 AppImage), as well as macOS and Windows.",
+      "You want direct Anthropic API key billing or multiple Claude logins with 5-hour/weekly pace meters and opt-in automatic account switching (single-agent threads).",
+      "You use Jujutsu (jj) alongside or instead of Git, or host code on GitLab, Bitbucket Cloud, Azure DevOps, Gitea, Forgejo or Codeberg.",
+      "You want agents to control approved real Chrome tabs (no extension) on macOS and Windows, run both iOS Simulator and Android Emulator, or move rooms across Fleet computers with no Threadlines account.",
     ],
     pickOther: [
-      "You want sessions to keep going in the cloud with your computer off.",
-      "You want computer use or the iOS Simulator pane.",
-      "You use Claude's chat and Cowork in the same app.",
+      "You want Cloud sessions and cloud scheduled tasks (routines) to keep running while your laptop is closed.",
+      "You want unified Claude Chat, Cowork, public-beta voice calls and native iOS, iPad and Android apps in one product.",
+      "You want built-in WSL 2 sessions on Windows, ARM64 Linux packages on Ubuntu or Debian, or multi-folder sessions.",
+      "You want line-level diff comments sent straight to Claude and a built-in local file editor pane.",
+      "You need enterprise governance like admin console toggles, server-managed settings, MDM policies, HIPAA mode, PR Steward or 3P cloud gateways.",
     ],
+    switching: {
+      heading: "Coming from Claude Code desktop",
+      steps: [
+        {
+          title: "Keep both apps installed",
+          text: "Threadlines stores its database and settings separately from Claude Desktop. You can run both side by side without touching your Claude Chat, Cowork or Cloud sessions.",
+        },
+        {
+          title: "Install Claude Code and connect your account",
+          text: "Open Settings › Providers to install the Claude Code CLI if it isn't installed yet, and sign in with your Claude account or configure an Anthropic API key (on headless machines, a one-year `claude setup-token` works via `CLAUDE_CODE_OAUTH_TOKEN` in your launch environment). Threadlines reuses `~/.claude.json`, `~/.claude/settings.json`, `.mcp.json`, `CLAUDE.md`, hooks and skills, and lets you add extra Claude logins with opt-in automatic account switching on single-agent threads (rooms stay on their chosen account).",
+        },
+        {
+          title: "Add your repositories and active worktrees",
+          text: "Click Add project at the top of the sidebar to open a Git or Jujutsu (`.jj`) repo. To pick up a worktree created in Claude Code desktop (stored under `.claude/worktrees/` by default), open the workspace picker under the message box and choose Existing worktree.",
+        },
+        {
+          title: "Keep .worktreeinclude and import Desktop-only MCP servers safely",
+          text: "Both Claude Code and Threadlines read `.worktreeinclude` with `.gitignore` syntax, so your existing rules carry over. If you configured MCP servers only in Claude Desktop's `claude_desktop_config.json`, run `claude mcp add-from-claude-desktop --scope user` on macOS or WSL, or add them in your private user config (`~/.claude.json`) or Settings › Plugins & Skills. Avoid putting personal API keys or credentials in a repo's tracked `.mcp.json`.",
+        },
+        {
+          title: "Invite a second agent into any thread",
+          text: "Open the model picker in any Claude Code thread to invite Codex or another provider into the room. Ask Claude or Codex side questions, or run fresh parallel diff reviews across supported reviewers.",
+        },
+      ],
+      leftBehindHeading: "What stays in Claude Desktop",
+      leftBehind: [
+        "Past Claude Desktop Code tab chats, Claude Chat conversations, Cowork tasks and Cloud sessions stay in Claude Desktop. Your Git branches, commits, `.worktreeinclude` rules and `CLAUDE.md` files stay in your repos.",
+        "Cloud scheduled tasks (routines), saved environments, line-level diff comments and MCP servers defined only in `claude_desktop_config.json`.",
+        "Organization controls (admin console toggles, server-managed settings, MDM policies, HIPAA mode) and Claude Desktop on 3P gateway settings.",
+      ],
+    },
     faq: [
       {
-        question: "Where is Claude Code's desktop app?",
+        question: "Where is Claude Code's desktop app, and does it need a paid plan?",
         answer:
-          "It's the Code tab in the Claude desktop app, which also holds chat and Cowork. The Code tab needs a Pro, Max, Team or Enterprise plan.",
+          "Claude Code desktop is the Code tab inside Anthropic's Claude Desktop app, alongside Chat and Cowork. By default, the Code tab requires a paid Claude plan (Pro, Max, Ultra, Team or Enterprise). Organizations using Claude Desktop on 3P can also route the Code tab to an Anthropic Console API key, Amazon Bedrock, Google Cloud's Agent Platform, Microsoft Foundry or a self-hosted gateway.",
       },
       {
-        question: "Does Threadlines use my Claude plan?",
+        question: "Does Threadlines work as a Claude Code GUI on Linux, Windows and Mac?",
         answer:
-          "Yes. It runs Claude Code with your sign-in, the same way a terminal does. An Anthropic API key works too, and that bills per token.",
+          "Yes. Threadlines ships a free, MIT-licensed Claude Code GUI for macOS, Windows and Linux (x64 AppImage across distros, including Fedora and Arch). Anthropic's Claude Desktop Linux beta covers Ubuntu 22.04+ and Debian 12+ on x64 and ARM64 via apt/.deb, without Computer Use on Linux yet.",
       },
       {
-        question: "Can I use both?",
+        question: "Does Threadlines use my Claude subscription or Anthropic API key?",
         answer:
-          "Yes. They're separate apps. Threadlines runs the Claude Code CLI on your computer, so the skills and MCP servers you set up for it come along.",
+          "Both work out of the box. Threadlines runs the Claude Code CLI with your Claude sign-in (sharing your plan's 5-hour and weekly limits) or an Anthropic API key (billed per token). You can also add multiple Claude accounts with pace meters, Continue at reset and opt-in automatic account switching on single-agent threads (rooms stay on their chosen account).",
+      },
+      {
+        question: "Can Claude Code and Codex work together in Threadlines?",
+        answer:
+          "Yes. Invite Claude Code, Codex and other providers into the same room. Participants share the conversation, Claude and Codex answer side questions, and supported providers run fresh parallel diff reviews without room history. Claude Desktop runs Claude models only.",
+      },
+      {
+        question: "What carries over if I switch from Claude Code desktop to Threadlines?",
+        answer:
+          "Your repositories, Git branches, active worktrees (via Existing worktree), .worktreeinclude rules, CLAUDE.md files, skills, hooks and CLI config in ~/.claude.json, ~/.claude/settings.json and .mcp.json all carry over. Past Desktop chats, Cloud sessions, Cowork tasks, routines and MCP servers defined only in claude_desktop_config.json stay in Claude Desktop.",
+      },
+      {
+        question: "How does Threadlines compare to other Claude Code desktop alternatives?",
+        answer:
+          "Threadlines is free and MIT-licensed, runs eight built-in coding agent providers plus community ACP agents in shared rooms, supports Jujutsu alongside Git, connects seven Git hosts and seven issue trackers, and links your computers over Fleet with zero-account phone push alerts. You can keep Claude Desktop installed alongside it whenever you want Cloud sessions, Cowork or Claude Chat.",
       },
     ],
-    checkedOn: "2026-10-29",
+    checkedOn: "2026-12-16",
     sources: [
       { label: "Claude Code desktop docs", url: "https://code.claude.com/docs/en/desktop" },
       { label: "desktop quickstart", url: "https://code.claude.com/docs/en/desktop-quickstart" },
       { label: "Linux beta", url: "https://code.claude.com/docs/en/desktop-linux" },
+      { label: "Windows WSL sessions", url: "https://code.claude.com/docs/en/desktop-wsl" },
+      { label: "iOS Simulator pane", url: "https://code.claude.com/docs/en/desktop-ios-simulator" },
+      {
+        label: "feature availability",
+        url: "https://code.claude.com/docs/en/feature-availability",
+      },
+      {
+        label: "Claude Desktop on 3P",
+        url: "https://claude.com/docs/third-party/claude-desktop/overview",
+      },
+      {
+        label: "cloud sessions",
+        url: "https://code.claude.com/docs/en/claude-code-on-the-web",
+      },
+      { label: "Remote Control", url: "https://code.claude.com/docs/en/remote-control" },
+      { label: "Claude Code on mobile", url: "https://code.claude.com/docs/en/mobile" },
       {
         label: "scheduled tasks",
         url: "https://code.claude.com/docs/en/desktop-scheduled-tasks",
       },
       { label: "routines", url: "https://code.claude.com/docs/en/routines" },
+      { label: "worktrees", url: "https://code.claude.com/docs/en/worktrees" },
+      { label: "checkpointing", url: "https://code.claude.com/docs/en/checkpointing" },
+      { label: "MCP servers", url: "https://code.claude.com/docs/en/mcp" },
+      { label: "Chrome extension", url: "https://code.claude.com/docs/en/chrome" },
       { label: "Claude pricing", url: "https://claude.com/pricing" },
     ],
   },
