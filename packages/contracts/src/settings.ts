@@ -583,8 +583,8 @@ export const ClaudeSettings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "Max parallel subagents",
         description:
-          "How many subagents a session can run at once. Blank uses the Claude Code default (20).",
-        providerSettingsForm: { placeholder: "20", clearWhenEmpty: "omit" },
+          "How many subagents a session can run at once. Blank uses the Claude Code default (64, or 32 with 4 GB of memory or less).",
+        providerSettingsForm: { placeholder: "64", clearWhenEmpty: "omit" },
       }),
     ),
     maxSubagentsPerSession: TrimmedString.pipe(
