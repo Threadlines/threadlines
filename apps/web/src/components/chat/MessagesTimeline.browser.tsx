@@ -724,7 +724,7 @@ describe("MessagesTimeline", () => {
     }
   });
 
-  it("groups parallel reviews and keeps each result in chat when the group folds", async () => {
+  it("shows a shared request, queued delivery and one arrival per review", async () => {
     await waitForProductionStyles();
     const now = Date.now();
     const at = (s: number) => new Date(now + s * 1000).toISOString();
@@ -871,7 +871,7 @@ describe("MessagesTimeline", () => {
                 ? {
                     messageId: MessageId.make(searchFor),
                     query: "retry logic",
-                    requestKey: "match",
+                    requestKey: searchFor,
                   }
                 : null
             }
@@ -885,67 +885,42 @@ describe("MessagesTimeline", () => {
     };
     const screen = await renderTimeline(timeline(0));
     try {
-      const group = page.getByRole("button", { name: /Independent reviews/u });
-      await expect.element(group).toHaveTextContent("Independent reviews · 0/3");
-      const container = document.querySelector<HTMLElement>("[data-review-group]")!;
-      expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth);
-      await page.getByRole("button", { name: "Stop review by Gemini 4 Neon" }).click();
-      expect(stop).toHaveBeenCalledExactlyOnceWith(SideTurnId.make("side2"));
-      await page.getByRole("button", { name: "Request", exact: true }).click();
       await expect.element(page.getByText(request)).toBeVisible();
-      await userEvent.keyboard("{Escape}");
-      await page.getByRole("button", { name: /GPT-6.3-Astra.*Reading/u }).click();
-      await expect
-        .element(page.getByRole("button", { name: /GPT-6.3-Astra.*Reading/u }))
-        .toHaveAttribute("aria-expanded", "true");
-      await group.click();
-      expect(document.querySelectorAll("[data-review-state]")).toHaveLength(0);
+      expect(document.querySelectorAll("[data-side-summary]")).toHaveLength(0);
       await screen.rerender(timeline(1, { queued: true }));
-      await expect.element(page.getByText(/Queued for Opus 5.5/u)).toBeVisible();
-      expect(page.getByText(/Sent to Opus 5.5/u).elements()).toHaveLength(0);
-      await screen.rerender(timeline(1));
-      await expect.element(page.getByText(/Sent to Opus 5.5/u)).toBeVisible();
-      await expect.element(group).toHaveTextContent("Independent reviews · 1/3");
-      await expect.element(page.getByText(/The lock stays held/u)).toBeVisible();
-      await group.click();
-      await expect
-        .element(page.getByRole("button", { name: "View review by GPT-6.3-Astra" }))
-        .toBeVisible();
+      await expect.element(page.getByText("queued for Opus 5.5")).toBeVisible();
       await screen.rerender(timeline(3));
-      await expect.element(group).toHaveTextContent("Independent reviews · 3/3");
-      expect(document.querySelectorAll('[data-review-state="answered"]')).toHaveLength(3);
+      expect(document.querySelectorAll("[data-side-summary]")).toHaveLength(3);
+      expect(page.getByText(/queued for|Sent to/u).elements()).toHaveLength(0);
       expect(
         document.querySelectorAll('[data-room-agent-message="side-answer-reply"]'),
       ).toHaveLength(0);
-      expect(page.getByText(/Sent to Opus 5.5/u).elements()).toHaveLength(3);
-      await page.getByRole("button", { name: "View review by Gemini 4 Neon" }).click();
-      await vi.waitFor(() => expect(scrollToRowSpy).toHaveBeenLastCalledWith("a2"));
-      await page
-        .getByText(/Sent to Opus 5.5/u)
-        .nth(1)
-        .click();
-      await vi.waitFor(() => expect(scrollToRowSpy).toHaveBeenLastCalledWith("review-group:batch"));
-      await group.click();
-      await expect.element(page.getByText(/The retry limit looks right/u)).toBeVisible();
-      await expect.element(page.getByText(/The test only covers timeouts/u)).toBeVisible();
-      // Search can name any of the original requests, even with the group closed.
       await screen.rerender(timeline(3, { searchFor: "q2" }));
-      await expect.element(page.getByText(request)).toBeVisible();
-      await page.getByRole("button", { name: "Hide request" }).click();
-      await expect.element(page.getByText(request)).not.toBeInTheDocument();
+      const result = () =>
+        document.querySelector<HTMLButtonElement>(
+          '[data-timeline-row-id="review-arrival:side2"] button',
+        )!;
+      expect(
+        document
+          .querySelector("[data-review-group] button[data-chat-find-body]")
+          ?.getAttribute("aria-expanded"),
+      ).toBe("true");
+      expect(result().getAttribute("aria-expanded")).toBe("false");
+      for (const searchFor of ["a2", "rep1"]) {
+        await screen.rerender(timeline(3, { searchFor }));
+        await vi.waitFor(() => expect(result().getAttribute("aria-expanded")).toBe("true"));
+        result().click();
+        await vi.waitFor(() => expect(result().getAttribute("aria-expanded")).toBe("false"));
+      }
       await screen.rerender(timeline(1, { interrupted: true }));
-      await expect
-        .element(group)
-        .toHaveTextContent("Independent reviews · 3/3 · 1 timed out · 1 cancelled");
-      await group.click();
-      await expect.element(page.getByText("No answer within 2 minutes.")).toBeVisible();
-      await expect.element(page.getByText("The reviewer left the room.")).toBeVisible();
+      await expect.element(page.getByText("Timed out").first()).toBeVisible();
+      await expect.element(page.getByText("Cancelled").first()).toBeVisible();
     } finally {
       await screen.unmount();
     }
   });
 
-  it("names the step a side answer is on, on its one line, without moving Stop", async () => {
+  it("keeps live controls out of the side question status", async () => {
     const astra = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
     await waitForProductionStyles();
     const sideTurnId = SideTurnId.make("side-live");
@@ -1025,36 +1000,12 @@ describe("MessagesTimeline", () => {
     const screen = await renderTimeline(timeline(reading("lock.ts")));
 
     try {
-      const line = () =>
-        document.querySelector<HTMLElement>('[data-side-answer-status="answering"] > div')!;
-      const stop = () => page.getByRole("button", { name: "Stop" }).element();
-      await expect.element(page.getByText("GPT-6-Astra · Reading lock.ts")).toBeVisible();
-      const stopAt = stop().getBoundingClientRect();
-
-      // A step too long for the line truncates: Stop stays where it was, on
-      // the same single line, and the timer stays in view.
-      await screen.rerender(timeline(reading(`${"retry".repeat(30)}.ts`)));
-      await expect.element(page.getByText(/GPT-6-Astra · Reading retryretry/u)).toBeVisible();
-      expect(line().getBoundingClientRect().height).toBeLessThanOrEqual(20);
-      expect(stop().getBoundingClientRect().right).toBe(stopAt.right);
-      expect(stop().getBoundingClientRect().top).toBe(stopAt.top);
-      expect(line().textContent).toMatch(/· \d+[smh]/u);
-
-      const review = {
-        ...reading("lock.ts"),
-        kind: "review" as const,
-        askedBy: { participantId: null },
-      };
-      await screen.rerender(timeline(review));
-      await expect.element(page.getByRole("button", { name: "Review", exact: true })).toBeVisible();
-      const toggle = page.getByRole("button", { name: /GPT-6-Astra · Reading/u }).element();
-      expect(toggle.querySelector("span svg")).not.toBeNull();
-      expect(toggle.textContent).toContain("W");
-      expect(
-        page.getByText("GPT-6-Astra · Reading lock.ts").element().getBoundingClientRect().width,
-      ).toBeGreaterThan(120);
-      await page.getByRole("button", { name: /GPT-6-Astra · Reading/u }).click();
-      await expect.element(page.getByText("Is the lock released on every path?")).toBeVisible();
+      await expect.element(page.getByText("GPT-6-Astra is answering")).toBeVisible();
+      expect(document.querySelector("[data-side-answer-status] button")).toBeNull();
+      await screen.rerender(timeline(reading("other.ts")));
+      expect(document.querySelector("[data-side-answer-status]")?.textContent).toBe(
+        "GPT-6-Astra is answering",
+      );
     } finally {
       await screen.unmount();
     }

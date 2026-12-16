@@ -39,7 +39,7 @@ function findDrawnPlace(placeId: PlaceId): HTMLElement | null {
  * Lays a tint over the place that fades once (`.place-arrival-overlay`).
  * Returns what takes it away early.
  */
-function playArrivalHighlight(element: HTMLElement): () => void {
+export function playArrivalHighlight(element: HTMLElement): () => void {
   const overlay = document.createElement("span");
   overlay.className = "place-arrival-overlay";
   overlay.setAttribute("aria-hidden", "true");

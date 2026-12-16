@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import { hasPeerDestination, peerDestinationPreview } from "@threadlines/shared/peerDestination";
 import { visiblePluginMentions } from "~/composerMentionPath";
 import {
@@ -241,7 +242,6 @@ import { summarizeLiveAgents } from "./chat/agentsPanel.logic";
 import { BranchToolbar } from "./BranchToolbar";
 import { GeneralChatRunsOn } from "./chat/GeneralChatRunsOn";
 import { resolveShortcutCommand, shortcutLabelForCommand } from "../keybindings";
-import { ChevronDownIcon } from "lucide-react";
 import { ComposerFollowUpQueue } from "./chat/ComposerFollowUpQueue";
 import { oppositeFollowUpDelivery, type ComposerSendOptions } from "./chat/ComposerPrimaryActions";
 import {
@@ -353,6 +353,8 @@ import {
 } from "./terminal/ManagedTerminalDrawer";
 import { useCommandHandlers } from "../commands/commandHandlers";
 import { openActiveFileViewer } from "../fileViewerStore";
+import { SideBox, ScrollToBottomButton } from "./chat/SideBox";
+import { useSideRise } from "./chat/useSideRise";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
 import { McpAppSidePanel } from "./chat/McpAppCard";
 import { ThreadActionRequestCard } from "./chat/ThreadActionRequestCard";
@@ -3147,6 +3149,8 @@ export default function ChatView(props: ChatViewProps) {
       derivationThreadKey,
     ],
   );
+  const [sideBoxHost, setSideBoxHost] = useState<HTMLDivElement | null>(null);
+  const rise = useSideRise(activeThreadId, sideAnswers, timelineEntries, legendListRef);
   const { turnDiffSummaries, inferredCheckpointTurnCountByTurnId } =
     useTurnDiffSummaries(activeThread);
   const turnDiffSummaryByAssistantMessageId = useMemo(
@@ -10335,10 +10339,11 @@ export default function ChatView(props: ChatViewProps) {
         {/* The expanded browser covers the chat; what it shows stops polling. */}
         <SurfaceShownContext value={!(browserOpen && browserFullWidth)}>
           <div
+            ref={rise.column}
             data-chat-column=""
             data-find-region="chat"
             className={cn(
-              "relative flex min-h-0 min-w-0 flex-col",
+              "@container/side-chat relative flex min-h-0 min-w-0 flex-col",
               browserOpen && browserFullWidth && "hidden",
             )}
             style={browserOpen ? { flex: `${splitChatFraction} 1 0%` } : { flex: "1 1 0%" }}
@@ -10373,6 +10378,8 @@ export default function ChatView(props: ChatViewProps) {
                   stickToBottomRequestKey={stickToBottomRequestKey}
                   timelineEntries={timelineEntries}
                   sideAnswers={sideAnswers}
+                  pendingSideTurnIds={rise.pending}
+                  onSideFollowingChange={rise.setFollowing}
                   queuedFollowUpIds={queuedFollowUpIds}
                   onStopSideAnswer={stopSideAnswer}
                   onInterrupt={onInterrupt}
@@ -10435,19 +10442,12 @@ export default function ChatView(props: ChatViewProps) {
               />
 
               {/* scroll to bottom button — shown when user has scrolled away from the bottom. */}
-              {showScrollToBottom && (
-                <div className="page-gutters pointer-events-none absolute inset-x-0 bottom-2 z-30 flex justify-center py-1.5 [--side-gutter:--spacing(3)] sm:[--side-gutter:--spacing(5)]">
-                  <button
-                    type="button"
-                    aria-label="Scroll to bottom"
-                    onClick={() => {
-                      void requestTimelineStickToBottom(true);
-                    }}
-                    className="pointer-events-auto flex size-8 items-center justify-center rounded-full border border-border/60 bg-card text-muted-foreground shadow-sm transition-colors hover:border-border hover:text-foreground hover:cursor-pointer"
-                  >
-                    <ChevronDownIcon className="size-4" />
-                  </button>
-                </div>
+              {(showScrollToBottom || rise.unseen.length > 0) && (
+                <ScrollToBottomButton
+                  views={rise.unseen}
+                  agents={roomAgentLabels}
+                  onClick={() => void requestTimelineStickToBottom(true)}
+                />
               )}
             </div>
 
@@ -10455,7 +10455,23 @@ export default function ChatView(props: ChatViewProps) {
             <div className="page-gutters pb-[max(var(--safe-area-bottom),0.75rem)] sm:pb-[max(var(--safe-area-bottom),1rem)] [--side-gutter:--spacing(3)] sm:[--side-gutter:--spacing(5)]">
               <div className="relative isolate mx-auto w-full">
                 <div className="relative z-10">
+                  {sideBoxHost && rise.visible.size > 0
+                    ? createPortal(
+                        <SideBox
+                          key={activeThreadId}
+                          views={sideAnswers}
+                          visible={rise.visible}
+                          agents={roomAgentLabels}
+                          names={roomAgentNames}
+                          timestampFormat={timestampFormat}
+                          stop={stopSideAnswer}
+                          changed={rise.changed}
+                        />,
+                        sideBoxHost,
+                      )
+                    : null}
                   <ChatComposer
+                    sideBoxHost={setSideBoxHost}
                     composerRef={composerRef}
                     composerDraftTarget={composerDraftTarget}
                     environmentId={environmentId}

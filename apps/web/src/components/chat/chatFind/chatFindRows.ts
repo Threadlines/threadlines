@@ -14,6 +14,7 @@ import type { InlineSkill } from "../../../lib/inlineMarkdownTokens";
 import { proposedPlanTitle, stripDisplayedPlanMarkdown } from "../../../proposedPlan";
 import type { ChatMessage } from "../../../types";
 import { type MessagesTimelineRow, timelineMessageView } from "../MessagesTimeline.logic";
+import { sideResult } from "../sideAnswers";
 import { findableMarkdownBlocks, findableUserMessageBlocks } from "./chatFindText";
 
 /** What the timeline draws rows with, beyond the rows themselves. */
@@ -179,6 +180,7 @@ export function findableRowBlocks(
   if (row.kind === "message") {
     return messageBlocks(row, context, contextKey);
   }
+  if (row.kind === "review-arrival" && !row.view.answer) return [sideResult(row.view)];
   if (row.kind === "review-group") return [row.members[0]!.view.question.text];
   if (row.kind === "proposed-plan") {
     const { planMarkdown } = row.proposedPlan;
@@ -203,5 +205,10 @@ export function findableRowBlocks(
 
 /** Whether a row is one find could still have to parse (not yet cached). */
 export function isFindableRowKind(row: MessagesTimelineRow): boolean {
-  return row.kind === "message" || row.kind === "proposed-plan" || row.kind === "review-group";
+  return (
+    row.kind === "message" ||
+    row.kind === "proposed-plan" ||
+    row.kind === "review-group" ||
+    (row.kind === "review-arrival" && !row.view.answer)
+  );
 }
