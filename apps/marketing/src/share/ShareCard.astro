@@ -26,7 +26,7 @@ interface Props {
 }
 
 const { card } = Astro.props;
-const focus = card.agent ? AGENTS.indexOf(card.agent) : -1;
+
 const themes = heroThemes();
 /** The row of logos: centres `PITCH` apart, the last one's right edge at `ROW_RIGHT`. */
 const PITCH = 56;
@@ -35,8 +35,8 @@ const CHIP = 46;
 const chips = AGENTS.map((agent, j) => ({
   agent,
   x: ROW_RIGHT - CHIP / 2 - (AGENTS.length - 1 - j) * PITCH,
-  focused: j === focus,
-  dimmed: focus >= 0 && j !== focus,
+  focused: card.focus.includes(agent.slug),
+  dimmed: card.focus.length > 0 && !card.focus.includes(agent.slug),
 }));
 ---
 
@@ -55,7 +55,7 @@ const chips = AGENTS.map((agent, j) => ({
     <style is:inline set:html={heroThemeCss(themes)}></style>
   </head>
   <body>
-    <div class="card" data-share-card data-focus={focus >= 0 ? String(focus) : undefined}>
+    <div class="card" data-share-card>
       <svg class="card-art" data-share-art aria-hidden="true"></svg>
 
       {

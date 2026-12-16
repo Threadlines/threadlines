@@ -1,3 +1,4 @@
+import { gamesGuide, gamesGuidePath } from "../lib/vibeCodingGamesGuide";
 import type { APIRoute } from "astro";
 import { getPublishedChangelog } from "../lib/publishedChangelog";
 
@@ -27,6 +28,7 @@ export const GET: APIRoute = async () => {
   const urls = [
     urlEntry("/"),
     urlEntry("/download"),
+    urlEntry(gamesGuidePath, new Date(gamesGuide.modified)),
     urlEntry("/agents"),
     ...AGENTS.map((agent) => urlEntry(agentPath(agent))),
     urlEntry("/compare"),

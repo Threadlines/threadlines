@@ -26,7 +26,11 @@ const PULSES = [0.4, 0.62, 0.2, 0.84, 0.5, 0.3, 0.72, 0.22, 0.55];
 
 const card = document.querySelector<HTMLElement>("[data-share-card]")!;
 const svg = card.querySelector<SVGSVGElement>("[data-share-art]")!;
-const focus = card.dataset.focus === undefined ? null : Number(card.dataset.focus);
+const focus = new Set(
+  [...card.querySelectorAll("[data-share-chip]")].flatMap((chip, index) =>
+    chip.classList.contains("focused") ? [index] : [],
+  ),
+);
 
 /** The point `d` along `pts`. */
 function pointAt(pts: ReadonlyArray<Pt>, d: number): Pt {
@@ -59,7 +63,7 @@ function fitHeadline() {
     if (fits) break;
   }
   const lines = Math.round(h1.offsetHeight / parseFloat(getComputedStyle(h1).lineHeight));
-  if (focus !== null && lines >= 3) h1.style.textWrap = "balance";
+  if (focus.size > 0 && lines >= 3) h1.style.textWrap = "balance";
 }
 
 function draw() {
@@ -82,24 +86,24 @@ function draw() {
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
   svg.replaceChildren();
   const content = mk("g", {}, svg);
-  const order = drawing.threads.map((thread) => thread.j).filter((j) => j !== focus);
-  if (focus !== null) order.push(focus);
+  const order = drawing.threads.map((thread) => thread.j).filter((j) => !focus.has(j));
+  order.push(...focus);
   const drawn = drawThreads(content, drawing, {
     W,
     H,
     id: "card",
-    weight: (j) => (j === focus ? FOCUS_WEIGHT : 1),
+    weight: (j) => (focus.has(j) ? FOCUS_WEIGHT : 1),
     order,
   });
 
   for (const { thread, all, parts } of drawn.threads) {
-    const lit = focus === null || thread.j === focus;
+    const lit = focus.size === 0 || focus.has(thread.j);
     if (!lit) for (const part of parts) part.setAttribute("opacity", String(DIMMED));
     // The pulse, held: a dot with its glow, sized as the heartbeat draws it.
     const at = PULSES[thread.j % PULSES.length]!;
     const head = lengthOf(thread.head);
     const p = pointAt(all, at <= 1 ? head * at : head + lengthOf(thread.tail) * (at - 1));
-    const core = dotWidth(1.7) * SCALE * (thread.j === focus ? FOCUS_WEIGHT : 1);
+    const core = dotWidth(1.7) * SCALE * (focus.has(thread.j) ? FOCUS_WEIGHT : 1);
     const color = threadColor(thread.j);
     const pulse = mk("g", { opacity: lit ? 1 : DIMMED }, drawn.pulseGroups[thread.band]);
     const glow = mk("circle", { cx: f(p[0]), cy: f(p[1]), r: (core * 2.3) / 2 }, pulse);

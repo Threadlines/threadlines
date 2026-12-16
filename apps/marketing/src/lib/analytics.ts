@@ -31,3 +31,16 @@ export function trackInstallerDownload(
     track("Download from link", { source, platform });
   }
 }
+
+export function trackGuidePlay(guide: string): void {
+  ensureAnalyticsQueue();
+  track("Play guide demo", { guide });
+}
+
+export function trackGuideDownload(
+  guide: string,
+  placement: "header" | "end" | "nav" | "footer",
+): void {
+  ensureAnalyticsQueue();
+  track("Click guide download", { guide, placement });
+}

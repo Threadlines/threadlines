@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { trackInstallerDownload, trackLinkArrival } from "./analytics";
+import {
+  trackGuidePlay,
+  trackGuideDownload,
+  trackInstallerDownload,
+  trackLinkArrival,
+} from "./analytics";
 import { captureLinkSource, type LinkSourceStorage } from "./linkSource";
 
 interface QueuedEvent {
@@ -41,6 +46,22 @@ describe("analytics", () => {
       storage: null,
     });
     vi.unstubAllGlobals();
+  });
+
+  it("keeps guide clicks separate from installer downloads", () => {
+    const guide = "/guides/vibe-coding-video-games";
+    trackGuidePlay(guide);
+    trackGuideDownload(guide, "header");
+    trackGuideDownload(guide, "end");
+    trackGuideDownload(guide, "nav");
+    trackGuideDownload(guide, "footer");
+    expect(queuedEvents()).toEqual([
+      { name: "Play guide demo", data: { guide } },
+      ...["header", "end", "nav", "footer"].map((placement) => ({
+        name: "Click guide download",
+        data: { guide, placement },
+      })),
+    ]);
   });
 
   it("tracks link arrivals with 2 properties", () => {
