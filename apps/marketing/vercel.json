@@ -4,6 +4,7 @@
   "outputDirectory": "dist",
   "redirects": [
     { "source": "/agents/cursor", "destination": "/agents/grok", "permanent": true },
-    { "source": "/agents/grok-build", "destination": "/agents/grok", "permanent": true }
+    { "source": "/agents/grok-build", "destination": "/agents/grok", "permanent": true },
+    { "source": "/compare/t3code", "destination": "/compare/t3-code", "permanent": true }
   ]
 }

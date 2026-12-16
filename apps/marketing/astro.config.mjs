@@ -67,6 +67,8 @@ export default defineConfig({
     // Cursor rebranded to Grok Build; keep old links working.
     "/agents/cursor": "/agents/grok",
     "/agents/grok-build": "/agents/grok",
+    // People often type t3code without a hyphen.
+    "/compare/t3code": "/compare/t3-code",
   },
   server: {
     port: Number(process.env.PORT ?? 4173),
