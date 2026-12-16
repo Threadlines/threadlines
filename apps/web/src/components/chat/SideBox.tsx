@@ -49,14 +49,15 @@ export function SideRow({ view, agents, names, queued, stop, open, toggle }: Row
     >
       {/* The hover backing is a layer of the button, drawn behind the row.
           The row's own box stays put, so the rise still measures it and the
-          text keeps its left edge under the heading. Above the composer the
-          backing reaches 8px past the text on each side, and a click there
-          opens the row too. */}
+          text keeps its left edge under the heading. The backing starts 8px
+          left of the agent's mark. In the chat that is where the branch line
+          ends. Above the composer it also reaches 8px past the text on the
+          right. A click on the backing opens the row too. */}
       <button
         type="button"
         aria-expanded={open}
         onClick={toggle}
-        className="flex h-full min-w-0 flex-1 cursor-pointer flex-wrap items-center gap-x-2 pr-1 text-left before:absolute before:inset-0 before:-z-10 before:rounded-md group-hover/side-row:before:bg-muted/60 in-data-side-box:before:-inset-x-2"
+        className="flex h-full min-w-0 flex-1 cursor-pointer flex-wrap items-center gap-x-2 pr-1 text-left before:absolute before:inset-y-0 before:right-0 before:-left-2 before:-z-10 before:rounded-md group-hover/side-row:before:bg-muted/60 in-data-side-box:before:-right-2"
       >
         <span className="side-name flex min-w-0 items-center gap-2 font-semibold">
           <span className="flex size-3.5 shrink-0">

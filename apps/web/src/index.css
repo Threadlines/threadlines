@@ -3068,14 +3068,16 @@ label:has(> select#reasoning-effort) select {
 [data-timeline-row-kind="review-arrival"] {
   --side-middle: 18px;
 }
+/* The branch ends at the left edge of the row's hover backing, 8px short of
+   the row's mark. */
 [data-side-branch] {
   position: absolute;
   top: calc(var(--side-middle) - 6px);
   left: 8px;
-  width: 24px;
+  width: 20px;
   height: 7px;
   background: var(--agent-line);
-  mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='7'><path d='M-.5 .5A6 6 0 0 0 5.5 6.5H24' fill='none' stroke='black'/></svg>")
+  mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='7'><path d='M-.5 .5A6 6 0 0 0 5.5 6.5H20' fill='none' stroke='black'/></svg>")
     no-repeat;
 }
 [data-timeline-row-kind="review-arrival"][data-agent-line="end"]::before {
@@ -3085,8 +3087,8 @@ label:has(> select#reasoning-effort) select {
 }
 [data-agent-line="end"] [data-side-branch] {
   left: 7px;
-  width: 25px;
-  mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='25' height='7'><path d='M.5 0V.5A6 6 0 0 0 6.5 6.5H25' fill='none' stroke='black'/></svg>")
+  width: 21px;
+  mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='21' height='7'><path d='M.5 0V.5A6 6 0 0 0 6.5 6.5H21' fill='none' stroke='black'/></svg>")
     no-repeat;
 }
 @container side-chat (width < 512px) {

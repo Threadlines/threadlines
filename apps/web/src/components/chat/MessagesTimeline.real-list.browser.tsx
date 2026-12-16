@@ -3095,6 +3095,25 @@ describe("side arrivals on the real list", () => {
       await test.close();
     }
   });
+  it("ends a landed row's branch at the edge of its hover backing", async () => {
+    const test = await start();
+    try {
+      await test.finish(1);
+      await vi.waitFor(
+        () => expect(document.querySelector(arrival + " [data-side-branch]")).toBeTruthy(),
+        { timeout: 4000 },
+      );
+      const row = document.querySelector<HTMLElement>(arrival + " [data-side-summary]")!;
+      const backing =
+        row.getBoundingClientRect().left +
+        parseFloat(getComputedStyle(row.querySelector("button")!, "::before").left);
+      const branch = document.querySelector(arrival + " [data-side-branch]")!;
+      expect(backing).toBeLessThan(row.getBoundingClientRect().left);
+      expect(branch.getBoundingClientRect().right).toBeCloseTo(backing, 0);
+    } finally {
+      await test.close();
+    }
+  });
   it("stops only the selected live reviewer", async () => {
     const test = await start();
     try {
