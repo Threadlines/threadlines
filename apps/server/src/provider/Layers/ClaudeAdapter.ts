@@ -3475,6 +3475,7 @@ function claudeCanForkCodeModeWithoutCodeMode(
 /** The oldest Claude Code that reads MCP servers from the initialize request over stdin. */
 const MINIMUM_CLAUDE_MCP_SERVERS_DELIVERY_INITIALIZE_VERSION = "2.1.326";
 const MINIMUM_CLAUDE_SETTINGS_DELIVERY_INITIALIZE_VERSION = "2.1.327";
+const MINIMUM_CLAUDE_ALLOW_ACCOUNT_SWITCH_VERSION = "2.1.341";
 
 /** The oldest Claude Code that takes `config` as a permission answer's classification. */
 const MINIMUM_CLAUDE_CONFIG_CLASSIFICATION_VERSION = "2.1.336";
@@ -11098,6 +11099,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             input.projectInstructions,
           )
         : normalQueryOptions;
+      // Side answers rebuild extraArgs, so apply the resume flag to the final query.
+      if (
+        existingResumeSessionId &&
+        launchVersion !== undefined &&
+        parseSemver(launchVersion) !== null &&
+        compareSemverVersions(launchVersion, MINIMUM_CLAUDE_ALLOW_ACCOUNT_SWITCH_VERSION) >= 0 &&
+        queryOptions.extraArgs?.["allow-account-switch"] === undefined
+      ) {
+        queryOptions.extraArgs = { ...queryOptions.extraArgs, "allow-account-switch": null };
+      }
 
       yield* Effect.annotateCurrentSpan({
         "provider.kind": PROVIDER,
@@ -11128,7 +11139,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         "claude.query.additional_directories": input.cwd ? [input.cwd] : [],
         "claude.query.setting_sources": [...CLAUDE_SETTING_SOURCES],
         "claude.query.settings_json": encodeJsonStringForDiagnostics(settings) ?? "",
-        "claude.query.extra_args_json": encodeJsonStringForDiagnostics(extraArgs) ?? "",
+        "claude.query.extra_args_json":
+          encodeJsonStringForDiagnostics(queryOptions.extraArgs) ?? "",
         "claude.query.path_to_executable": claudeBinaryPath,
       });
 

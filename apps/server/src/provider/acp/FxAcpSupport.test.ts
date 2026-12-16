@@ -24,7 +24,10 @@ import {
   probeFx,
 } from "./FxAcpSupport.ts";
 
-const fxConfigOptions = (provider: string): ReadonlyArray<EffectAcpSchema.SessionConfigOption> => [
+const fxConfigOptions = (
+  provider: string,
+  model = "moonshotai/kimi-k3",
+): ReadonlyArray<EffectAcpSchema.SessionConfigOption> => [
   {
     id: "provider",
     name: "Provider",
@@ -43,8 +46,8 @@ const fxConfigOptions = (provider: string): ReadonlyArray<EffectAcpSchema.Sessio
     name: "Model",
     category: "model",
     type: "select",
-    currentValue: "moonshotai/kimi-k3",
-    options: [{ value: "moonshotai/kimi-k3", name: "moonshotai/kimi-k3" }],
+    currentValue: model,
+    options: [{ value: model, name: model }],
   },
   {
     id: "effort",
@@ -72,22 +75,18 @@ describe("FX_MODEL_OPTION_MAPPING", () => {
     ]);
   });
 
-  it("skips stale Gateway ids only when fx offers a different catalog", () => {
-    const google = fxConfigOptions("google").map((option) =>
-      option.id === "model" && option.type === "select"
-        ? {
-            ...option,
-            currentValue: "gemini-4-hydrogen",
-            options: [{ value: "gemini-4-hydrogen", name: "Gemini" }],
-          }
-        : option,
-    );
+  it("falls back to the active provider's model after a catalog switch", () => {
+    const google = fxConfigOptions("google", "gemini-4-hydrogen");
+    const codex = fxConfigOptions("codex", "gpt-5.6-sol");
     const resolve = (
       model: string,
       configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
     ) => FX_ACP_DESCRIPTOR.resolveModelId!(model, { configOptions, selections: [] });
     expect(resolve("moonshotai/kimi-k3", google)).toBeUndefined();
     expect(resolve("gemini-4-hydrogen", google)).toBe("gemini-4-hydrogen");
+    expect(resolve("gemini-4-hydrogen", codex)).toBeUndefined();
+    expect(resolve("gpt-5.6-sol", codex)).toBe("gpt-5.6-sol");
+    expect(resolve("gemini-4-hydrogen", fxConfigOptions("gateway"))).toBeUndefined();
     expect(resolve("custom/model", fxConfigOptions("gateway"))).toBe("custom/model");
     expect(resolve("custom/model", [])).toBe("custom/model");
   });

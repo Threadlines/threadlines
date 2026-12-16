@@ -981,16 +981,15 @@ export const FX_ACP_DESCRIPTOR: AcpProviderDescriptor<FxSettings> = {
   modelOptions: FX_MODEL_OPTION_MAPPING,
   resolveModelId: (model, context) => {
     const id = model?.trim() || undefined;
-    if (!context || !id?.includes("/")) return id;
-    // Older threads saved Gateway ids like "moonshotai/kimi-k3". Keep fx's
-    // current model if the active provider no longer offers that id.
+    if (!context || !id) return id;
     const options = context.configOptions;
     const provider = selectConfigOptionCurrentValue(
       options.find((option) => option.id === FX_PROVIDER_CONFIG_ID),
     );
-    if (!provider || provider === "gateway") return id;
+    // Gateway also accepts custom org/model slugs outside its catalog.
+    if (!provider || (provider === "gateway" && id.includes("/"))) return id;
     const models = flattenSessionConfigSelectOptions(findModelConfigOption(options));
-    return models.length > 0 && !models.some((choice) => choice.value === id) ? undefined : id;
+    return models.some((choice) => choice.value === id) ? id : undefined;
   },
   agentCommands: { hidden: new Set(), slashSkills: false },
   // fx offers reasoning effort only on models whose catalog entry lists it.

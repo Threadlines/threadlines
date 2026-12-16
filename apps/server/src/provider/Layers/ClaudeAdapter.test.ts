@@ -11915,6 +11915,40 @@ describe("ClaudeAdapterLive", () => {
     );
   });
 
+  it.effect("adds the account switch flag only to supported native resumes", () => {
+    const sessionId = "550e8400-e29b-41d4-a716-446655440000";
+    const seeded = seedClaudeTranscript(sessionId);
+    const inspectLaunch = (version: string, launchArgs = "") => {
+      const harness = makeHarness({
+        environment: seeded.environment,
+        readLaunchVersion: () => Effect.succeed(version),
+        claudeConfig: { launchArgs },
+      });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({
+          threadId: RESUME_THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          resumeCursor: { threadId: RESUME_THREAD_ID, resume: sessionId, turnCount: 3 },
+          runtimeMode: "full-access",
+        });
+        const options = harness.getLastCreateQueryInput()!.options;
+        assert.equal(options.resume, sessionId);
+        assert.equal(options.env?.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG, "1");
+        return options.extraArgs?.["allow-account-switch"];
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    };
+    return Effect.gen(function* () {
+      assert.isUndefined(yield* inspectLaunch("2.1.340"));
+      assert.isNull(yield* inspectLaunch("2.1.341"));
+      assert.isNull(yield* inspectLaunch("2.1.348"));
+      assert.equal(yield* inspectLaunch("2.1.348", "--allow-account-switch=false"), "false");
+    }).pipe(Effect.ensuring(Effect.sync(seeded.cleanup)));
+  });
+
   it.effect("passes Claude resume ids without pinning a stale assistant checkpoint", () => {
     const seeded = seedClaudeTranscript("550e8400-e29b-41d4-a716-446655440000");
     const harness = makeHarness({ environment: seeded.environment });
@@ -11994,7 +12028,7 @@ describe("ClaudeAdapterLive", () => {
 
   it.effect("falls back to a fresh session when the resume transcript is missing", () => {
     const missingSessionId = "0f0e0d0c-0b0a-4908-8706-050403020100";
-    const harness = makeHarness();
+    const harness = makeHarness({ readLaunchVersion: () => Effect.succeed("2.1.348") });
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
@@ -12021,6 +12055,7 @@ describe("ClaudeAdapterLive", () => {
       assert.equal(typeof createInput?.options.sessionId, "string");
       assert.notEqual(createInput?.options.sessionId, missingSessionId);
       assert.isUndefined(createInput?.options.env?.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG);
+      assert.isUndefined(createInput?.options.extraArgs?.["allow-account-switch"]);
 
       const resumeCursor = session.resumeCursor as {
         readonly resume?: string;
