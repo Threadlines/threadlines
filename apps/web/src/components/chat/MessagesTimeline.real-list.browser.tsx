@@ -3411,12 +3411,20 @@ describe("side arrivals on the real list", () => {
       await test.finish(1);
       await vi.waitFor(() => expect(document.querySelector(arrival)).toBeTruthy(), FIND_JUMP_WAIT);
       const seat = box()!.querySelector<HTMLElement>("[data-side-seat]")!;
+      // The fade lasts 180ms, and a pointer move can take longer than that on
+      // a busy runner. Hold the hand-off clock so the return lands inside it.
+      const clock = vi.spyOn(performance, "now").mockReturnValue(performance.now());
       await userEvent.hover(page.getByText("Check the timeout for races.").first());
       await vi.waitFor(
         () => expect(seat.getAnimations().some((a) => a.id === "side-close")).toBe(true),
         { interval: 10 },
       );
       await userEvent.hover(page.getByRole("button", { name: /Neon.*Starting/u }));
+      await vi.waitFor(
+        () => expect(seat.getAnimations().some((a) => a.id === "side-close")).toBe(false),
+        { interval: 10 },
+      );
+      clock.mockRestore();
       await wait(210);
       expect(seat.isConnected).toBe(true);
       expect(getComputedStyle(seat).opacity).toBe("1");
