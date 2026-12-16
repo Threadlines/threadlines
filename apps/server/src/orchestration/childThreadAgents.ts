@@ -1,13 +1,12 @@
 /**
  * Which agents a child thread may run on (docs/design/child-threads.md).
  *
- * Any provider the user has ready can take a child, Codex and Claude or not,
- * with two exceptions the agent asking cannot see: a sign-in billed per use
- * (an API key), which an agent should never spend on its own, and a provider
- * that cannot work in plan mode when the asking thread is in it, since a
- * child never gets more access than its parent. `thread_agents` lists by
- * these rules, `thread_start` checks by them, and the user's approval is
- * re-checked by them before anything starts.
+ * A child needs a provider with a verified sign-in that isn't billed per use.
+ * A community agent can be ready even when its sign-in is unknown. If the
+ * parent is in plan mode, the provider must also support it so the child
+ * never gets more access than its parent. `thread_agents` lists by these
+ * rules, `thread_start` checks by them, and the user's approval is re-checked
+ * by them before anything starts.
  *
  * A child's reasoning is settled when it is asked for (settleChildReasoning)
  * and saved in its launch: a level the agent names, else the level the user
@@ -15,6 +14,7 @@
  * picks a model already in the room doesn't drop to the provider's default.
  */
 import {
+  ACP_REGISTRY_DRIVER_KIND,
   isProviderAvailable,
   type ModelCapabilities,
   type ModelSelection,
@@ -63,10 +63,18 @@ export function childAgentRefusal(
   provider: ServerProvider,
   interactionMode: ProviderInteractionMode,
 ): string | null {
+  const available = provider.enabled && provider.installed && isProviderAvailable(provider);
   if (
-    !provider.enabled ||
-    !provider.installed ||
-    !isProviderAvailable(provider) ||
+    available &&
+    provider.driver === ACP_REGISTRY_DRIVER_KIND &&
+    provider.status === "ready" &&
+    provider.runnable !== false &&
+    provider.auth.status === "unknown"
+  ) {
+    return "it is ready, but Threadlines can't verify its sign-in";
+  }
+  if (
+    !available ||
     provider.status === "error" ||
     provider.status === "disabled" ||
     provider.auth.status !== "authenticated"
