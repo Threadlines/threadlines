@@ -1,5 +1,7 @@
 import {
   DesktopPreviewAttachInputSchema,
+  DesktopPreviewClearCachesResultSchema,
+  DesktopPreviewStorageUsageSchema,
   DesktopPreviewClickInputSchema,
   DesktopPreviewColorSchemeInputSchema,
   DesktopPreviewDiagnosticsControlInputSchema,
@@ -63,6 +65,7 @@ import * as PreviewLoopbackProxy from "../../preview/PreviewLoopbackProxy.ts";
 import * as PreviewPermissionPrompts from "../../preview/PreviewPermissionPrompts.ts";
 import * as PreviewProfiles from "../../preview/PreviewProfiles.ts";
 import * as PreviewScopes from "../../preview/PreviewScopes.ts";
+import * as PreviewStorage from "../../preview/PreviewStorage.ts";
 import * as PreviewSession from "../../preview/PreviewSession.ts";
 import * as Option from "effect/Option";
 import * as IpcChannels from "../channels.ts";
@@ -413,6 +416,20 @@ export const previewClearCache = makeIpcMethod({
     const session = yield* PreviewSession.PreviewSession;
     yield* session.clearCache(input.partition);
   }),
+});
+
+export const previewStorageUsage = makeIpcMethod({
+  channel: IpcChannels.PREVIEW_STORAGE_USAGE_CHANNEL,
+  payload: Schema.Void,
+  result: DesktopPreviewStorageUsageSchema,
+  handler: () => PreviewStorage.inspect,
+});
+
+export const previewClearCaches = makeIpcMethod({
+  channel: IpcChannels.PREVIEW_CLEAR_CACHES_CHANNEL,
+  payload: Schema.Void,
+  result: DesktopPreviewClearCachesResultSchema,
+  handler: () => PreviewStorage.clearCaches,
 });
 
 export const previewClearAllBrowsingData = makeIpcMethod({
