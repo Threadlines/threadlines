@@ -82,14 +82,19 @@ export interface AgentSubagentBranch extends AgentBranchBase {
  *  The alias survives so branch consumers keep reading as "any branch". */
 export type AgentBranch = AgentSubagentBranch;
 
-export interface TurnAgentSummarySegment {
-  readonly id: string;
-  readonly status: AgentBranchStatus;
+/** How a part of the agents count reads: in the line's own tone, or in the
+ *  color of a state that asks for the user (`warning`) or went wrong. */
+export type TurnAgentSummaryTone = "default" | "warning" | "destructive";
+
+export interface TurnAgentSummaryPart {
+  readonly text: string;
+  readonly tone: TurnAgentSummaryTone;
 }
 
 export interface TurnAgentSummary {
-  /** One segment per subagent, in the same order the panel lists them. */
-  readonly segments: ReadonlyArray<TurnAgentSummarySegment>;
+  /** The count in order (`4 subagents`, `1 done`, `1 needs you`), each part
+   *  with its tone, so the UI colors a part without reading its words. */
+  readonly parts: ReadonlyArray<TurnAgentSummaryPart>;
   /** `4 subagents · 1 done · 1 needs you` */
   readonly text: string;
   readonly total: number;
@@ -371,12 +376,22 @@ export type LiveAgentBranchStatus = Extract<AgentBranchStatus, "running" | "wait
 
 export interface LiveAgentStatusRow {
   readonly id: string;
+  /** Who the line is while it lives. An agent's record starts as
+   *  "pending:<call>" and moves to its thread id once the provider names it;
+   *  the key stays the same across that move (liveAgentLineKey). */
+  readonly key: string;
   readonly agentThreadId: string | null;
   /** Its own name, else its task in a few words (formatSubagentListName). */
   readonly name: string;
-  /** The freshest thing the agent has said it is doing. */
-  readonly step: string;
+  /** The freshest thing the agent has said it is doing. Null only for an
+   *  agent waiting on the user that has said nothing, which the line words as
+   *  "Needs you" alone. */
+  readonly step: string | null;
   readonly status: LiveAgentBranchStatus;
+  /** When it started, for the line's elapsed clock. */
+  readonly startedAt: string;
+  /** Who runs it (resolveSubagentProvider), for the line's face. */
+  readonly provider: SubagentProviderRef | null;
 }
 
 export interface LiveAgentStatusRoster {
@@ -384,7 +399,8 @@ export interface LiveAgentStatusRoster {
   readonly hiddenCount: number;
 }
 
-const DEFAULT_LIVE_AGENT_STATUS_LIMIT = 3;
+/** How many live agents get a line of their own; the rest fold into "+N". */
+export const LIVE_AGENT_LINE_LIMIT = 3;
 
 /**
  * A stable, compact roster for the turn's live agents. It follows the panel's
@@ -393,25 +409,46 @@ const DEFAULT_LIVE_AGENT_STATUS_LIMIT = 3;
  */
 export function formatLiveAgentStatusRows(
   subagents: ReadonlyArray<SubagentProgressItem>,
-  limit: number = DEFAULT_LIVE_AGENT_STATUS_LIMIT,
+  limit: number = LIVE_AGENT_LINE_LIMIT,
 ): LiveAgentStatusRoster {
   const liveBranches = buildAgentBranches({ subagents }).filter((branch) =>
     isLiveAgentBranchStatus(branch.status),
   );
   const visibleLimit = Math.max(0, Math.trunc(limit));
+  const agentsBySpawnCall = new Map<string, number>();
+  for (const item of subagents) {
+    if (item.spawnCallId) {
+      agentsBySpawnCall.set(item.spawnCallId, (agentsBySpawnCall.get(item.spawnCallId) ?? 0) + 1);
+    }
+  }
 
   return {
     rows: liveBranches.slice(0, visibleLimit).map((branch) => ({
       id: branch.item.id,
+      key: liveAgentLineKey(branch.item, agentsBySpawnCall),
       agentThreadId: branch.item.agentThreadId,
       name: formatSubagentListName(branch.item),
       step:
         liveAgentStep(branch.item) ??
-        (branch.status === "waiting" ? "Needs input" : branch.statusLabel.trim() || "Working"),
+        (branch.status === "waiting" ? null : branch.statusLabel.trim() || "Working"),
       status: branch.status === "waiting" ? "waiting" : "running",
+      startedAt: branch.item.createdAt,
+      provider: resolveSubagentProvider(branch.item),
     })),
     hiddenCount: Math.max(0, liveBranches.length - visibleLimit),
   };
+}
+
+/** A live line's key: the call that spawned the agent when that call spawned
+ *  it alone, which holds from the pending record to the named one. A call
+ *  that spawned several agents can't tell them apart, so each keeps its id. */
+function liveAgentLineKey(
+  item: SubagentProgressItem,
+  agentsBySpawnCall: ReadonlyMap<string, number>,
+): string {
+  return item.spawnCallId && agentsBySpawnCall.get(item.spawnCallId) === 1
+    ? `spawn:${item.spawnCallId}`
+    : item.id;
 }
 
 /** The step a live agent reports, worded the way the conversation words
@@ -752,11 +789,9 @@ export function summarizeTurnAgents(
     return null;
   }
 
-  const statuses = subagents
-    .map((item) => ({ id: item.id, status: subagentBranchStatus(item.status) }))
-    .toSorted((left, right) => STATUS_ORDER[left.status] - STATUS_ORDER[right.status]);
+  const statuses = subagents.map((item) => subagentBranchStatus(item.status));
   const countOf = (status: AgentBranchStatus) =>
-    statuses.filter((candidate) => candidate.status === status).length;
+    statuses.filter((candidate) => candidate === status).length;
   const doneCount = countOf("completed");
   const failedCount = countOf("failed");
   const runningCount = countOf("running");
@@ -764,18 +799,22 @@ export function summarizeTurnAgents(
   const waitingCount = countOf("waiting");
   const hasMixedStates = doneCount + failedCount + stoppedCount + waitingCount > 0;
 
+  const part = (text: string, tone: TurnAgentSummaryTone = "default"): TurnAgentSummaryPart => ({
+    text,
+    tone,
+  });
   const parts = [
-    pluralize(statuses.length, "subagent"),
-    runningCount > 0 && hasMixedStates ? `${runningCount} running` : null,
-    doneCount > 0 ? `${doneCount} done` : null,
-    failedCount > 0 ? `${failedCount} failed` : null,
-    stoppedCount > 0 ? `${stoppedCount} stopped` : null,
-    waitingCount > 0 ? `${waitingCount} needs you` : null,
-  ].filter((part): part is string => part !== null);
+    part(pluralize(statuses.length, "subagent")),
+    runningCount > 0 && hasMixedStates ? part(`${runningCount} running`) : null,
+    doneCount > 0 ? part(`${doneCount} done`) : null,
+    failedCount > 0 ? part(`${failedCount} failed`, "destructive") : null,
+    stoppedCount > 0 ? part(`${stoppedCount} stopped`) : null,
+    waitingCount > 0 ? part(`${waitingCount} needs you`, "warning") : null,
+  ].filter((candidate): candidate is TurnAgentSummaryPart => candidate !== null);
 
   return {
-    segments: statuses,
-    text: parts.join(" · "),
+    parts,
+    text: parts.map((candidate) => candidate.text).join(" · "),
     total: statuses.length,
   };
 }

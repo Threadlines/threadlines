@@ -8,6 +8,7 @@ import {
   type OrchestrationAgentRequest,
   type OrchestrationAwaitedBackgroundTask,
   type OrchestrationCheckBack,
+  type OrchestrationLatestTurnState,
   type ProjectNoteSuggestion,
   type ProviderDriverKind,
   PROVIDER_DISPLAY_NAMES,
@@ -59,6 +60,15 @@ import {
 } from "../../session-logic";
 import { AgentFace } from "./AgentFace";
 import {
+  AgentLineClock,
+  AgentLineFace,
+  AgentLineGoArrow,
+  LiveAgentLines,
+  RAIL_HEAD_ICON_VIEWBOX,
+  TurnAgentCount,
+  useAgentLineEntrances,
+} from "./AgentLines";
+import {
   formatLiveAgentStatusRows,
   formatSubagentReceiptOutcome,
   formatSubagentReceiptSummary,
@@ -68,6 +78,7 @@ import {
   resolveSubagentProvider,
   selectTurnAgents,
   summarizeTurnAgents,
+  type AgentBranchStatus,
   type LiveAgentStatusRoster,
   type TurnAgentSummary,
 } from "./agentsPanel.logic";
@@ -107,7 +118,6 @@ import { ScheduledRunIcon } from "../scheduled/ScheduledRunIcon";
 import {
   ArrowDownIcon,
   ArrowUpIcon,
-  BotIcon,
   CheckIcon,
   ChevronRightIcon,
   CircleAlertIcon,
@@ -174,10 +184,12 @@ import {
   remoteChildStanding,
   remoteChildStatusText,
   resolveThreadStatusPill,
+  type ThreadStatusPill,
 } from "../Sidebar.logic";
 import { useComputerLabel } from "../sidebar/linkedComputers";
 import { useConnectedComputerCapability } from "../../environments/computerCapabilities";
-import { ThreadProviderGlyph, ThreadStatusText } from "../sidebar/InboxRows";
+import { ThreadStatusText, threadWorkingClockStartedAt } from "../sidebar/InboxRows";
+import { resolveSessionProviderRef } from "./providerIconUtils";
 import {
   computeStableMessagesTimelineRows,
   NO_STABLE_TIMELINE_ROWS,
@@ -4465,7 +4477,11 @@ function AssistantTurnFooter({
     parts.push({
       key: "agents",
       node: (
-        <TurnAgentTrackerButton summary={tracker.summary} onOpen={() => onOpenAgentsPanel(null)} />
+        <TurnAgentCount
+          summary={tracker.summary}
+          onOpen={() => onOpenAgentsPanel(null)}
+          className="hover:text-foreground/75"
+        />
       ),
     });
   }
@@ -4813,7 +4829,16 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
       takenAgents,
     ),
   );
-  const liveAgentRoster = formatLiveAgentStatusRows(liveSubagents);
+  // Every live agent: the lines cap themselves after holding their order.
+  const liveAgentRoster = formatLiveAgentStatusRows(liveSubagents, Number.POSITIVE_INFINITY);
+  // With live lines the count heads them on its own line; without, it stays
+  // on this row.
+  const countHeadsLines = onOpenAgentsPanel !== null && liveAgentRoster.rows.length > 0;
+  const spawner = use(TimelineAgentLabelCtx)(
+    row.agentLine?.agent ?? null,
+    row.agentLine?.turnId ?? null,
+    row.agentLine?.asWritten ?? null,
+  )?.entry;
   const liveAgentCount = liveSubagents.filter((item) => isActiveSubagentStatus(item.status)).length;
   const dotsState = workingDotsStateForLabel(row.label, liveAgentCount);
   const waitingOnUser = isWaitingOnUserState(dotsState);
@@ -4872,12 +4897,13 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
               </>
             ) : null}
           </span>
-          {agentSummary && onOpenAgentsPanel ? (
+          {agentSummary && onOpenAgentsPanel && !countHeadsLines ? (
             <>
               <span className="shrink-0 text-muted-foreground/35">·</span>
-              <TurnAgentTrackerButton
+              <TurnAgentCount
                 summary={agentSummary}
                 onOpen={() => onOpenAgentsPanel(null)}
+                className="hover:text-foreground/75"
               />
             </>
           ) : null}
@@ -4943,11 +4969,19 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
             ) : null}
           </p>
         ) : null}
-        {/* Each live agent keeps its own row, so concurrent updates change the
-            action text in place instead of replacing another agent's status. */}
-        <div className={agentSummary ? "min-h-4" : undefined}>
-          <LiveAgentRoster roster={liveAgentRoster} />
-        </div>
+        {/* Each live agent keeps its own line, so concurrent updates change the
+            step in place instead of replacing another agent's status. The
+            count heads them, on a line of its own. */}
+        {onOpenAgentsPanel ? (
+          <LiveAgentLines
+            roster={liveAgentRoster}
+            summary={agentSummary}
+            headingClassName="mt-1"
+            threadInstanceId={spawner?.instanceId}
+            threadDriverKind={spawner?.driverKind}
+            onOpenAgentsPanel={onOpenAgentsPanel}
+          />
+        ) : null}
       </div>
     </div>
   );
@@ -5399,6 +5433,11 @@ const WorkGroupSection = memo(function WorkGroupSection({
     [entriesById],
   );
   const turnAgentTracker = useTurnAgentTracker(row.trackerTurnIds, row.trackerAgentSpawnIds);
+  const groupSpawner = use(TimelineAgentLabelCtx)(
+    row.agentLine?.agent ?? null,
+    row.agentLine?.turnId ?? null,
+    row.agentLine?.asWritten ?? null,
+  )?.entry;
   // While the turn is live, the working row at the tail carries its agents.
   const showTracker =
     turnAgentTracker.summary !== null &&
@@ -5431,20 +5470,15 @@ const WorkGroupSection = memo(function WorkGroupSection({
           }
         />
       ) : null}
-      {showTracker && turnAgentTracker.summary ? (
-        <div
-          className="flex min-w-0 items-center gap-[7px] text-xs leading-5 text-muted-foreground/60"
-          data-turn-agents-line="true"
-        >
-          <BotIcon className="size-3 shrink-0 text-muted-foreground/45" aria-hidden="true" />
-          <TurnAgentTrackerButton
-            summary={turnAgentTracker.summary}
-            onOpen={() => onOpenAgentsPanel?.(null)}
-          />
-        </div>
-      ) : null}
-      {showTracker && !anchorOwnsLiveAgents ? (
-        <LiveAgentRoster roster={turnAgentTracker.liveRoster} />
+      {showTracker && onOpenAgentsPanel ? (
+        <LiveAgentLines
+          roster={anchorOwnsLiveAgents ? NO_LIVE_AGENT_LINES : turnAgentTracker.liveRoster}
+          summary={turnAgentTracker.summary}
+          headingWithoutLines
+          threadInstanceId={groupSpawner?.instanceId}
+          threadDriverKind={groupSpawner?.driverKind}
+          onOpenAgentsPanel={onOpenAgentsPanel}
+        />
       ) : null}
       {hasSettledSteps ? (
         <ActivityGroup
@@ -5502,6 +5536,7 @@ function StartedThreadsRecord({ entry }: { entry: TimelineWorkEntry }) {
   const requests = useChildRequestState(ctx.activeThreadEnvironmentId, ctx.activeThreadId);
   const remoteChildren = useRemoteChildren(ctx.activeThreadEnvironmentId, ctx.activeThreadId);
   const computerLabel = useComputerLabel();
+  const listRef = useRef<HTMLUListElement>(null);
   const record = useMemo(() => {
     const turnCalls = ctx.threadStartCallsByTurn.get(threadStartTurnKey(entry)) ?? [];
     const call = turnCalls.find((candidate) => candidate.id === entry.id) ?? {
@@ -5526,14 +5561,28 @@ function StartedThreadsRecord({ entry }: { entry: TimelineWorkEntry }) {
     startedInTurn,
     turnId,
   ]);
+  // A thread started after the record is on screen draws in; the rest don't.
+  useAgentLineEntrances(listRef, [
+    ...(record?.threads.map((thread) => thread.id) ?? []),
+    ...(record?.remoteThreads.map((child) => child.threadId) ?? []),
+  ]);
   if (record === null) {
     return null;
   }
   const { heading, outcome, threads, remoteThreads } = record;
+  const lineCount = threads.length + remoteThreads.length;
   return (
-    <div className="min-w-0" data-started-threads={entry.id}>
-      <div className="flex min-w-0 items-center gap-[7px] text-xs leading-5 text-foreground/80">
-        <GitForkIcon aria-hidden className="size-3 shrink-0 text-muted-foreground/60" />
+    // A container, so a narrow record drops each line's "on {computer}".
+    <div className="@container/started-threads min-w-0" data-started-threads={entry.id}>
+      <div
+        className="flex h-5 min-w-0 items-center gap-[7px] text-xs leading-5 text-foreground/80"
+        data-agent-rail-head={lineCount > 0 ? "true" : undefined}
+      >
+        <GitForkIcon
+          aria-hidden
+          viewBox={RAIL_HEAD_ICON_VIEWBOX}
+          className="size-3 shrink-0 text-muted-foreground/60"
+        />
         <span className="min-w-0 truncate" data-started-threads-heading>
           {heading}
         </span>
@@ -5546,20 +5595,98 @@ function StartedThreadsRecord({ entry }: { entry: TimelineWorkEntry }) {
           </>
         ) : null}
       </div>
-      {threads.length > 0 || remoteThreads.length > 0 ? (
-        <ul className="ml-[19px]">
-          {threads.map((thread) => (
-            <StartedThreadLine key={thread.id} thread={thread} />
+      {lineCount > 0 ? (
+        <ul ref={listRef}>
+          {threads.map((thread, index) => (
+            <StartedThreadLine key={thread.id} thread={thread} last={index === lineCount - 1} />
           ))}
-          {remoteThreads.map((child) => (
+          {remoteThreads.map((child, index) => (
             <RemoteStartedThreadLine
               key={`${child.environmentId}:${child.threadId}`}
               child={child}
+              last={threads.length + index === lineCount - 1}
             />
           ))}
         </ul>
       ) : null}
     </div>
+  );
+}
+
+/** A started thread's line, local or on a linked computer. */
+const STARTED_THREAD_LINE_CLASS =
+  "group/started-thread flex h-[22px] w-full min-w-0 cursor-pointer items-center gap-1.5 text-left text-xs leading-[22px] text-foreground/85 outline-none transition-colors duration-150 hover:text-foreground focus-ring disabled:cursor-default disabled:hover:text-foreground/85";
+
+/** A started thread's face ring: how the thread stands, in the colors a
+ *  subagent's face uses. */
+function startedThreadFaceStatus(
+  status: ThreadStatusPill | null,
+  latestTurnState: OrchestrationLatestTurnState | undefined,
+): AgentBranchStatus {
+  switch (status?.label) {
+    case "Working":
+    case "Starting":
+    case "Answering":
+    case "Switching accounts":
+    case "Waiting":
+      return "running";
+    case "Pending Approval":
+    case "Awaiting Input":
+    case "Plan Ready":
+    case "Goal Blocked":
+    case "Goal Budget":
+      return "waiting";
+    case "Failed":
+      return "failed";
+    case "Checking back":
+    case "Continues at reset":
+      return "stopped";
+    default:
+      // At rest: how its last turn ended. One that has not run a turn yet
+      // rests in the muted ring rather than claiming a finish.
+      return latestTurnState === "completed"
+        ? "completed"
+        : latestTurnState === "error"
+          ? "failed"
+          : "stopped";
+  }
+}
+
+/** A remote child's face ring, from the status word its parent last heard. */
+function remoteChildFaceStatus(phase: string): AgentBranchStatus {
+  switch (phase) {
+    case "working":
+    case "waiting":
+    case "sending":
+    case "accepted":
+    case "setting_up":
+      return "running";
+    case "needs the user":
+    case "awaiting_approval":
+      return "waiting";
+    case "failed":
+      return "failed";
+    default:
+      return "completed";
+  }
+}
+
+/** What a started thread's face shows, in words for a screen reader. */
+function StartedThreadStatusLabel({ label }: { label: string | undefined }) {
+  return (
+    <span className="sr-only" data-started-thread-status-label="true">
+      {label ?? "Finished"}
+    </span>
+  );
+}
+
+/** "on Studio PC": which computer a started thread runs on, dropped when the
+ *  record is too narrow to give it room. */
+function StartedThreadComputer({ computer }: { computer: string }) {
+  return (
+    <span className="min-w-0 shrink-[2] truncate text-muted-foreground transition-colors duration-150 group-hover/started-thread:text-foreground @max-[340px]/started-threads:hidden">
+      on {computer}
+    </span>
   );
 }
 
@@ -5570,7 +5697,7 @@ function StartedThreadsRecord({ entry }: { entry: TimelineWorkEntry }) {
  * thread's computer does that (LinkedThreadView). Either way it says which
  * computer.
  */
-function RemoteStartedThreadLine({ child }: { child: RemoteChildThread }) {
+function RemoteStartedThreadLine({ child, last }: { child: RemoteChildThread; last: boolean }) {
   const { activeThreadEnvironmentId, onOpenThread } = use(TimelineRowCtx);
   const computerLabel = useComputerLabel();
   const readsLinked = useConnectedComputerCapability(activeThreadEnvironmentId, "linkedThreadRead");
@@ -5580,29 +5707,32 @@ function RemoteStartedThreadLine({ child }: { child: RemoteChildThread }) {
   );
   const computer = computerLabel(child.environmentId, child.label);
   if (thread !== undefined) {
-    return <StartedThreadLine thread={thread} computer={computer} />;
+    return <StartedThreadLine thread={thread} computer={computer} last={last} />;
   }
   const entry = { ...remoteChildStanding(child), computerLabel: computer };
   return (
     <li>
       <button
         type="button"
-        className="flex w-full min-w-0 cursor-pointer items-center gap-1.5 text-left text-xs leading-5 text-foreground/85 transition-colors hover:text-foreground disabled:cursor-default disabled:hover:text-foreground/85"
+        className={STARTED_THREAD_LINE_CLASS}
         disabled={!readsLinked || onOpenThread === null}
         data-started-thread={child.threadId}
+        data-agent-line-id={child.threadId}
+        data-agent-rail-line={last ? "end" : "through"}
         onClick={() => onOpenThread?.(child.threadId, child.environmentId, "linked")}
       >
-        <span
-          aria-label={entry.status?.label ?? "Finished"}
-          className={cn(
-            "size-1.5 shrink-0 rounded-full",
-            entry.status ? entry.status.dotClass : "bg-muted-foreground/45",
-          )}
+        <AgentLineFace
+          status={entry.status ? remoteChildFaceStatus(entry.phase) : "completed"}
+          provider={null}
+          threadInstanceId={null}
+          threadDriverKind={null}
         />
-        <span className="min-w-0 truncate">{child.title}</span>
-        <span className="min-w-0 shrink-[2] truncate text-muted-foreground">on {computer}</span>
+        <StartedThreadStatusLabel label={entry.status?.label} />
+        <span className="min-w-0 truncate font-medium">{child.title}</span>
+        <StartedThreadComputer computer={computer} />
+        <AgentLineGoArrow groupClassName="group-hover/started-thread:opacity-100 group-disabled/started-thread:hidden" />
         {entry.status ? (
-          <span className="ms-auto shrink-0 text-muted-foreground">
+          <span className="ms-auto shrink-0 ps-1.5 text-muted-foreground transition-colors duration-150 group-hover/started-thread:text-foreground">
             {remoteChildStatusText(entry)}
           </span>
         ) : null}
@@ -5612,34 +5742,40 @@ function RemoteStartedThreadLine({ child }: { child: RemoteChildThread }) {
 }
 
 /**
- * One thread the agent started: its live dot, title and status, opening its
- * chat. `computer` names the linked computer it runs on, when it does.
+ * One thread the agent started: its face, title and status, opening its
+ * chat. `computer` names the linked computer it runs on, when it does. A
+ * thread at work shows its clock alone; the face already says it works.
  */
 function StartedThreadLine({
   thread,
   computer,
+  last,
 }: {
   thread: SidebarThreadSummary;
   computer?: string;
+  last: boolean;
 }) {
   const { onOpenThread, activeThreadEnvironmentId } = use(TimelineRowCtx);
   const status = resolveThreadStatusPill({
     thread: { ...thread, ...(thread.lastSeenAt ? { lastVisitedAt: thread.lastSeenAt } : {}) },
   });
-  const finished = status === null || status.label === "Completed";
   const resting =
     thread.latestTurn?.state === "completed"
       ? "finished"
       : thread.latestTurn?.state === "interrupted"
         ? "stopped"
         : undefined;
+  const clockStartedAt = threadWorkingClockStartedAt(thread, status);
+  const provider = resolveSessionProviderRef(thread.session);
   return (
     <li>
       <button
         type="button"
-        className="flex w-full min-w-0 cursor-pointer items-center gap-1.5 text-left text-xs leading-5 text-foreground/85 transition-colors hover:text-foreground disabled:cursor-default"
+        className={STARTED_THREAD_LINE_CLASS}
         disabled={onOpenThread === null}
         data-started-thread={thread.id}
+        data-agent-line-id={thread.id}
+        data-agent-rail-line={last ? "end" : "through"}
         onClick={() =>
           onOpenThread?.(
             thread.id,
@@ -5647,24 +5783,34 @@ function StartedThreadLine({
           )
         }
       >
-        <span
-          aria-label={status?.label ?? "Finished"}
-          className={cn(
-            "size-1.5 shrink-0 rounded-full",
-            finished ? "bg-muted-foreground/45" : status.dotClass,
-          )}
+        <AgentLineFace
+          status={startedThreadFaceStatus(status, thread.latestTurn?.state)}
+          provider={null}
+          threadInstanceId={provider.instanceId}
+          threadDriverKind={provider.driverKind}
+          environmentId={thread.environmentId}
         />
-        <span className="min-w-0 truncate">{thread.title}</span>
-        {computer !== undefined ? (
-          <span className="min-w-0 shrink-[2] truncate text-muted-foreground">on {computer}</span>
-        ) : null}
-        <span className="ms-auto flex shrink-0 items-center gap-1.5">
-          <ThreadStatusText
-            thread={thread}
-            status={status?.label === "Completed" ? null : status}
-            resting={resting}
-          />
-          <ThreadProviderGlyph thread={thread} />
+        <StartedThreadStatusLabel label={status?.label} />
+        <span className="min-w-0 truncate font-medium">{thread.title}</span>
+        {computer !== undefined ? <StartedThreadComputer computer={computer} /> : null}
+        <AgentLineGoArrow groupClassName="group-hover/started-thread:opacity-100 group-disabled/started-thread:hidden" />
+        <span
+          className="ms-auto flex shrink-0 items-center ps-1.5"
+          data-started-thread-status="true"
+        >
+          {clockStartedAt !== null ? (
+            <AgentLineClock
+              startedAt={clockStartedAt}
+              className="group-hover/started-thread:text-foreground"
+            />
+          ) : (
+            <ThreadStatusText
+              thread={thread}
+              status={status?.label === "Completed" ? null : status}
+              resting={resting}
+              restingClassName="text-muted-foreground/50 transition-colors duration-150 group-hover/started-thread:text-foreground"
+            />
+          )}
         </span>
       </button>
     </li>
@@ -5712,68 +5858,8 @@ function WorkEntryExtras({ entry }: { entry: TimelineWorkEntry }) {
   );
 }
 
-/** A flat, stable mini-roster for the live agents on this turn. Accent stays on
- *  the status dot; the neutral name and quieter action remain easy to separate.
- *  The rows share one grid, so the name column fits the longest name (often a
- *  task, formatSubagentListName) up to a cap and the steps line up beside it. */
-function LiveAgentRoster({ roster }: { roster: LiveAgentStatusRoster }) {
-  const { onOpenAgentsPanel } = use(TimelineRowCtx);
-  if (roster.rows.length === 0 || !onOpenAgentsPanel) {
-    return null;
-  }
-
-  return (
-    <div
-      ref={detailEntranceRef}
-      className="ml-1 grid min-w-0 grid-cols-[0.375rem_fit-content(min(16rem,45%))_minmax(0,1fr)] gap-x-1.5"
-      data-turn-live-agent-roster="true"
-    >
-      {roster.rows.map((row) => (
-        <button
-          key={row.id}
-          type="button"
-          className="group/live-agent col-span-full grid min-w-0 cursor-pointer grid-cols-subgrid items-center gap-x-1.5 text-left text-[11px] leading-4 outline-none focus-ring"
-          data-turn-live-agent-status="true"
-          data-turn-live-agent-state={row.status}
-          title={`${row.name}: ${row.step}`}
-          aria-label={`Open ${row.name}: ${row.step}`}
-          onClick={() => onOpenAgentsPanel(row.agentThreadId)}
-        >
-          <span
-            aria-hidden="true"
-            className={cn(
-              "size-1.5 rounded-full",
-              row.status === "waiting" ? "bg-amber-500" : "bg-primary-graph",
-            )}
-          />
-          <span
-            className="truncate font-medium text-muted-foreground transition-colors duration-150 group-hover/live-agent:text-foreground"
-            data-turn-live-agent-name="true"
-          >
-            {row.name}
-          </span>
-          <span
-            className="truncate text-muted-foreground transition-colors duration-150 group-hover/live-agent:text-foreground"
-            data-turn-live-agent-action="true"
-          >
-            {row.step}
-          </span>
-        </button>
-      ))}
-      {roster.hiddenCount > 0 ? (
-        <button
-          type="button"
-          className="col-span-full ml-3 cursor-pointer text-left text-[10px] leading-4 text-muted-foreground outline-none transition-colors duration-150 hover:text-foreground focus-ring"
-          data-turn-live-agent-overflow="true"
-          aria-label={`Open ${roster.hiddenCount.toLocaleString()} more active ${roster.hiddenCount === 1 ? "subagent" : "subagents"}`}
-          onClick={() => onOpenAgentsPanel(null)}
-        >
-          +{roster.hiddenCount.toLocaleString()} more active
-        </button>
-      ) : null}
-    </div>
-  );
-}
+/** No live lines: a group whose turn's working row draws them. */
+const NO_LIVE_AGENT_LINES: LiveAgentStatusRoster = { rows: [], hiddenCount: 0 };
 
 interface TurnAgentTracker {
   readonly summary: TurnAgentSummary | null;
@@ -5794,7 +5880,7 @@ function useTurnAgentTracker(
     // An empty selection summarizes to null on its own, so a turn that ran no
     // agents has no tracker whether or not the thread has agent state at all.
     summary: summarizeTurnAgents(turnSubagents),
-    liveRoster: formatLiveAgentStatusRows(turnSubagents),
+    liveRoster: formatLiveAgentStatusRows(turnSubagents, Number.POSITIVE_INFINITY),
   };
 }
 
@@ -5818,45 +5904,6 @@ function useTurnAgents(
           })
         : [],
     [turnAgents, turnIds, spawnCallIds],
-  );
-}
-
-/** The clickable turn-agents chip: one status dot per agent plus the count,
- *  shared by the settled receipt and the live working row so the tracker looks
- *  the same wherever it renders. The dots are the live roster's, so the chip
- *  and the agents' live lines read as the same agents. */
-function TurnAgentTrackerButton({
-  summary,
-  onOpen,
-}: {
-  summary: TurnAgentSummary;
-  onOpen: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      className="inline-flex min-w-0 items-center gap-1.5 transition-colors duration-150 hover:text-foreground/75"
-      aria-label={`${summary.text}. Open the agents panel.`}
-      data-turn-agents-summary="true"
-      onClick={onOpen}
-    >
-      <span aria-hidden="true" className="inline-flex shrink-0 items-center gap-[3px]">
-        {summary.segments.map((segment) => (
-          <span
-            key={segment.id}
-            className={cn(
-              "block size-1.5 rounded-full",
-              segment.status === "running" && "bg-primary-graph",
-              segment.status === "waiting" && "bg-amber-500",
-              segment.status === "failed" && "bg-destructive",
-              segment.status === "stopped" && "bg-muted-foreground/35",
-              segment.status === "completed" && "bg-muted-foreground/35",
-            )}
-          />
-        ))}
-      </span>
-      <span className="truncate">{summary.text}</span>
-    </button>
   );
 }
 

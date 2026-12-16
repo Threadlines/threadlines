@@ -3123,3 +3123,51 @@ label:has(> select#reasoning-effort) select {
 [data-review-detail][data-agent-nested-line]::after {
   left: 43px;
 }
+
+/* The lines under a turn for the agents it set going (AgentLines.tsx): a 1px
+   rail drops from the heading's 12px icon, and each 22px line hangs off it
+   with a 6px elbow (its outer edge; the stroke's middle turns on 5.5px)
+   that ends where its 16px face begins. Lines above the last carry the
+   rail straight down; the last one's elbow ends it. Every piece is one
+   element's own drawing, and a line's rail and elbow are one stroke in one
+   mask, so the partly transparent --agent-line never lies over itself. The
+   rail sits on the pixel column at 5px; the heading's icon is drawn half a
+   pixel left (RAIL_HEAD_ICON_VIEWBOX) so its stem lands on that column. */
+[data-agent-rail-head] {
+  position: relative;
+}
+[data-agent-rail-head]::after {
+  content: "";
+  position: absolute;
+  top: 17px;
+  bottom: 0;
+  left: 5px;
+  width: 1px;
+  background: var(--agent-line);
+  pointer-events: none;
+}
+[data-agent-rail-line] {
+  position: relative;
+}
+[data-agent-rail-line]::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 11px;
+  height: 22px;
+  background: var(--agent-line);
+  pointer-events: none;
+  mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='11' height='22'><path d='M5.5 0V5A5.5 5.5 0 0 0 11 10.5' fill='none' stroke='black'/></svg>")
+    no-repeat;
+}
+[data-agent-rail-line="through"]::before {
+  mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='11' height='22'><path d='M5.5 0V22M5.5 5A5.5 5.5 0 0 0 11 10.5' fill='none' stroke='black'/></svg>")
+    no-repeat;
+}
+/* The line's own parts draw over its elbow. A visually hidden label keeps
+   its own positioning: taken into the flow it would hold a flex slot and
+   push the title 5px right. */
+[data-agent-rail-line] > :not(.sr-only) {
+  position: relative;
+}

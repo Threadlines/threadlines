@@ -2163,11 +2163,12 @@ describe("MessagesTimeline", () => {
         name: "5 subagents · 2 running · 1 done · 1 stopped · 1 needs you. Open the agents panel.",
       });
       await expect.element(summary).toBeVisible();
-      // While its agents work, the turn's count sits beside "Agents working",
-      // and only there.
+      // While its agents work, the turn's count heads their live lines under
+      // "Agents working", and only there.
       expect(
         document.querySelector("[data-turn-working-anchor='true']")?.contains(summary.element()),
       ).toBe(true);
+      expect(summary.element().closest("[data-turn-agents-line='true']")).not.toBeNull();
       expect(document.querySelectorAll("[data-turn-agents-summary='true']")).toHaveLength(1);
 
       await summary.click();
@@ -2481,10 +2482,12 @@ describe("MessagesTimeline", () => {
 
       const name = statusLines[0]?.querySelector("[data-turn-live-agent-name='true']");
       const action = statusLines[0]?.querySelector("[data-turn-live-agent-action='true']");
-      // Solid secondary text, never faded below readable contrast.
-      expect(name?.className).toContain("text-muted-foreground");
+      // The name reads in the line's 85% foreground, the step in the solid
+      // muted tone, never faded below readable contrast.
+      expect(statusLines[0]?.className).toContain("text-foreground/85");
+      expect(name?.className).toContain("font-medium");
       expect(action?.className).toContain("text-muted-foreground");
-      expect(`${name?.className} ${action?.className}`).not.toMatch(/foreground\/\d/u);
+      expect(action?.className).not.toMatch(/muted-foreground\/\d/u);
 
       (statusLines[0] as HTMLElement).click();
       expect(onOpenAgentsPanel).toHaveBeenCalledWith("agent-router");
@@ -2551,9 +2554,9 @@ describe("MessagesTimeline", () => {
       expect(statusLines.length).toBe(3);
       expect(statusLines[2]?.textContent).toContain("Docs review");
       expect(statusLines[2]?.getAttribute("data-turn-live-agent-state")).toBe("waiting");
-      expect(statusLines[2]?.querySelector("[aria-hidden='true']")?.className).toContain(
-        "bg-amber-500",
-      );
+      expect(
+        statusLines[2]?.querySelector("[data-agent-face]")?.getAttribute("data-agent-face"),
+      ).toBe("waiting");
 
       const overflow = page.getByRole("button", { name: "Open 1 more active subagent" });
       await expect.element(overflow).toBeVisible();

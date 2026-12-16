@@ -541,6 +541,25 @@ function resolveRowStatusParts(thread: SidebarThreadSummary, status: ThreadStatu
   };
 }
 
+/**
+ * When the thread's working clock started, if its status slot would read
+ * "working · 4m" and nothing else: the slot a surface can shorten to the clock
+ * alone. Null while it says anything more (a word of its own, a check-back,
+ * starting, answering, waiting, or input it asks for).
+ */
+export function threadWorkingClockStartedAt(
+  thread: SidebarThreadSummary,
+  status: ThreadStatusPill | null,
+): string | null {
+  if (status?.label !== "Working" || status.hasPendingInput === true) {
+    return null;
+  }
+  const parts = resolveRowStatusParts(thread, status);
+  return parts.statusWord === null && parts.checkBackAt === null && parts.liveWord === "working"
+    ? parts.liveClockStartedAt
+    : null;
+}
+
 /** The jump shortcut a row shows in its status slot while the modifier is held. */
 function ThreadJumpLabel({ label }: { label: string }) {
   return (
