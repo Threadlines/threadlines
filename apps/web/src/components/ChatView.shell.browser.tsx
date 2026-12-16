@@ -1921,14 +1921,19 @@ describe("ChatView (full app): app shell", () => {
         window.innerWidth - (sheet?.getBoundingClientRect().width ?? 0),
       ).toBeGreaterThanOrEqual(44);
       // Reading a chat, the sheet lists the chats, not the project threads,
-      // and keeps New thread pinned in the bottom footer beside the version tag.
+      // and pins New chat in the bottom footer beside the version tag instead
+      // of New thread or a duplicate header icon.
       await expect
         .element(page.getByTestId("chats-list-row").filter({ hasText: "Reading this one" }))
         .toHaveAttribute("aria-current", "page");
       expect(document.querySelector(`[data-testid="thread-row-${THREAD_ID}"]`)).toBeNull();
       expect(
-        document.querySelector('[data-slot="sidebar-footer"] [data-testid="new-thread-button"]'),
+        document.querySelector('[data-slot="sidebar-footer"] [data-testid="chats-list-new-chat"]'),
       ).not.toBeNull();
+      expect(
+        document.querySelector('[data-slot="sidebar-footer"] [data-testid="new-thread-button"]'),
+      ).toBeNull();
+      expect(document.querySelectorAll('[data-testid="chats-list-new-chat"]')).toHaveLength(1);
 
       await page.getByTestId("chats-list-row").filter({ hasText: "Draft reply" }).click();
       await waitForURL(
@@ -2018,6 +2023,146 @@ describe("ChatView (full app): app shell", () => {
         document.querySelector('[data-testid="navigation-rail"] [data-testid="new-thread-button"]'),
       ).not.toBeNull();
     } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("on a phone, pins New chat in the General Chats sidebar footer and page footer", async () => {
+    const readingChatId = "thread-phone-footer-chat-reading" as ThreadId;
+    const base = addThreadToSnapshot(
+      createSnapshotForTargetUser({
+        targetMessageId: "msg-user-phone-footer-new-chat" as MessageId,
+        targetText: "phone footer new chat",
+      }),
+      readingChatId,
+    );
+    const safeAreaBottom = 34;
+    document.documentElement.style.setProperty("--safe-area-bottom", `${safeAreaBottom}px`);
+    const mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      initialPath: `/${LOCAL_ENVIRONMENT_ID}/${readingChatId}`,
+      snapshot: {
+        ...base,
+        projects: [
+          ...base.projects,
+          {
+            id: GENERAL_CHATS_PROJECT_ID,
+            kind: "general-chat" as const,
+            title: "General Chats",
+            workspaceRoot: "/repo/general-chats",
+            defaultModelSelection: null,
+            scripts: [],
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+            deletedAt: null,
+          },
+        ],
+        threads: base.threads.map((thread) =>
+          thread.id === readingChatId
+            ? { ...thread, projectId: GENERAL_CHATS_PROJECT_ID, title: "Reading chat" }
+            : thread,
+        ),
+      },
+    });
+
+    try {
+      // Opening the sheet while reading a general chat pins New chat in the footer beside the version chip.
+      const trigger = await waitForElement(
+        () => document.querySelector<HTMLButtonElement>('button[data-sidebar="trigger"]'),
+        "Unable to find mobile sidebar trigger.",
+      );
+      trigger.click();
+      await waitForLayout();
+
+      const footer = await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-slot="sidebar-footer"]'),
+        "Unable to find mobile sidebar footer.",
+      );
+      const sheetNewChatButton = await waitForElement(
+        () => footer.querySelector<HTMLButtonElement>('[data-testid="chats-list-new-chat"]'),
+        "Expected New chat button in the mobile General Chats sidebar footer.",
+      );
+      const versionChip = await waitForElement(
+        () => footer.querySelector<HTMLElement>('[data-testid="sidebar-version-chip"]'),
+        "Expected version chip beside New chat in the mobile sidebar footer.",
+      );
+
+      expect(document.querySelectorAll('[data-testid="chats-list-new-chat"]')).toHaveLength(1);
+      expect(footer.querySelector('[data-testid="new-thread-button"]')).toBeNull();
+      const sheetButtonRect = sheetNewChatButton.getBoundingClientRect();
+      const versionRect = versionChip.getBoundingClientRect();
+      const footerRect = footer.getBoundingClientRect();
+      expect(sheetButtonRect.height).toBeGreaterThanOrEqual(38);
+      expect(sheetButtonRect.right).toBeLessThanOrEqual(versionRect.left);
+      expect(versionRect.right).toBeLessThanOrEqual(footerRect.right);
+      expect(Math.round(window.innerHeight - sheetButtonRect.bottom)).toBe(safeAreaBottom);
+
+      // Tapping New chat in the sheet footer closes the sheet and starts a general chat draft.
+      sheetNewChatButton.click();
+      await waitForURL(
+        mounted.router,
+        (pathname) => pathname.startsWith("/draft/"),
+        "Footer New chat button should navigate to a new general chat draft.",
+      );
+      const sheetDraftId = mounted.router.state.location.pathname.split("/").at(-1)!;
+      expect(
+        useComposerDraftStore.getState().draftThreadsByThreadKey[sheetDraftId]?.projectId,
+      ).toBe(GENERAL_CHATS_PROJECT_ID);
+      await vi.waitFor(
+        () =>
+          expect(document.querySelector('[data-slot="sidebar"][data-mobile="true"]')).toBeNull(),
+        { timeout: 4_000, interval: 16 },
+      );
+
+      // On the mobile /chats page, New chat is pinned in the bottom footer (not the titlebar)
+      // and absorbs normal padding into the bottom safe area.
+      await mounted.router.navigate({ to: "/chats" });
+      await waitForLayout();
+      const pageFooter = await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-testid="chats-view-footer"]'),
+        "Expected bottom footer on the mobile General Chats page.",
+      );
+      const pageNewChatButton = await waitForElement(
+        () => pageFooter.querySelector<HTMLButtonElement>('[data-testid="chats-view-new-chat"]'),
+        "Expected New chat button inside the mobile General Chats page footer.",
+      );
+      expect(document.querySelectorAll('[data-testid="chats-view-new-chat"]')).toHaveLength(1);
+      expect(document.querySelector('header [data-testid="chats-view-new-chat"]')).toBeNull();
+      expect(pageNewChatButton.getBoundingClientRect().height).toBeGreaterThanOrEqual(38);
+      expect(
+        Math.round(window.innerHeight - pageNewChatButton.getBoundingClientRect().bottom),
+      ).toBe(safeAreaBottom);
+
+      document.documentElement.style.setProperty("--safe-area-bottom", "0px");
+      await waitForLayout();
+      expect(
+        Math.round(window.innerHeight - pageNewChatButton.getBoundingClientRect().bottom),
+      ).toBe(10);
+
+      pageNewChatButton.click();
+      await waitForURL(
+        mounted.router,
+        (pathname) => pathname.startsWith("/draft/"),
+        "Mobile /chats footer New chat button should open a new general chat draft.",
+      );
+      const pageDraftId = mounted.router.state.location.pathname.split("/").at(-1)!;
+      expect(useComposerDraftStore.getState().draftThreadsByThreadKey[pageDraftId]?.projectId).toBe(
+        GENERAL_CHATS_PROJECT_ID,
+      );
+
+      // On desktop, New chat moves back to the General chats list header and out of the footer.
+      await mounted.router.navigate({ to: "/chats" });
+      await mounted.setViewport(DEFAULT_VIEWPORT);
+      await waitForLayout();
+      expect(document.querySelectorAll('[data-testid="chats-list-new-chat"]')).toHaveLength(1);
+      expect(
+        document.querySelector('[data-slot="sidebar-footer"] [data-testid="chats-list-new-chat"]'),
+      ).toBeNull();
+      expect(
+        document.querySelector('[data-testid="navigation-rail"] [data-testid="new-thread-button"]'),
+      ).not.toBeNull();
+    } finally {
+      document.documentElement.style.removeProperty("--safe-area-bottom");
       await mounted.cleanup();
     }
   });
