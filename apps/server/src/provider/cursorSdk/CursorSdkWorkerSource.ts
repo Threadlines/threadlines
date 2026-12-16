@@ -83,13 +83,15 @@ if (!rawConfig) {
 }
 const bootConfig = JSON.parse(rawConfig);
 
-// Preserve inherited process API key only for the default instance, then ALWAYS strip both API key
-// env vars from process.env so child shells spawned by the SDK never inherit credentials.
+// Only the default instance can use an inherited inline API key.
 const inheritedProcessApiKey = bootConfig.isDefaultInstance
   ? (process.env.GROK_BUILD_API_KEY?.trim() || process.env.CURSOR_API_KEY?.trim() || undefined)
   : undefined;
 
+// Remove credentials before loading the SDK so its child shells cannot inherit them.
 delete process.env.CURSOR_API_KEY;
+delete process.env.CURSOR_API_KEY_FILE;
+delete process.env.CURSOR_SERVICE_ACCOUNT_KEY;
 delete process.env.GROK_BUILD_API_KEY;
 if (bootConfig.apiEndpoint) {
   process.env.CURSOR_BACKEND_URL = bootConfig.apiEndpoint;

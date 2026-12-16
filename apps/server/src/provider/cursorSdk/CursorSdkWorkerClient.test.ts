@@ -11,7 +11,11 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { managedNodeReleaseFor } from "../managedRuntime/ManagedNode.ts";
 import type { CursorSdkWorkerEvent } from "./CursorSdkProtocol.ts";
-import type { CursorSdkInstalled, CursorSdkManagedRuntime } from "./CursorSdkRuntime.ts";
+import {
+  CURSOR_SDK_PINNED_VERSION,
+  type CursorSdkInstalled,
+  type CursorSdkManagedRuntime,
+} from "./CursorSdkRuntime.ts";
 import { makeCursorSdkWorkerClient } from "./CursorSdkWorkerClient.ts";
 
 const tempDirs: Array<string> = [];
@@ -277,9 +281,7 @@ function makeAgentHandle(agentId, localStore, opts) {
         "|prewarms=" +
         prewarmCount +
         "|mcp=" +
-        Object.keys(sendOpts?.mcpServers ?? {}).join(",") +
-        "|envKeys=" +
-        [process.env.CURSOR_API_KEY ?? "", process.env.GROK_BUILD_API_KEY ?? ""].join(":");
+        Object.keys(sendOpts?.mcpServers ?? {}).join(",");
       sendOpts?.onDelta?.({ update: { type: "text-delta", text: reply } });
       return {
         id: runId,
@@ -307,7 +309,7 @@ function makeStubRuntime(sdkEntryPath: string): CursorSdkManagedRuntime {
     managedNodeReleaseFor(process.platform, process.arch) ??
     managedNodeReleaseFor("darwin", "arm64")!;
   const installed: CursorSdkInstalled = {
-    version: "1.5.4",
+    version: CURSOR_SDK_PINNED_VERSION,
     releaseId: "0123456789abcdef",
     payloadDir: NodePath.dirname(sdkEntryPath),
     sdkEntryPath,
@@ -321,8 +323,8 @@ function makeStubRuntime(sdkEntryPath: string): CursorSdkManagedRuntime {
     nodeRelease: release,
   };
   return {
-    installed: Effect.succeed("1.5.4"),
-    install: () => Effect.succeed("1.5.4"),
+    installed: Effect.succeed(CURSOR_SDK_PINNED_VERSION),
+    install: () => Effect.succeed(CURSOR_SDK_PINNED_VERSION),
     acquire: Effect.succeed(installed),
     prune: Effect.void,
     remove: Effect.void,
@@ -330,6 +332,49 @@ function makeStubRuntime(sdkEntryPath: string): CursorSdkManagedRuntime {
 }
 
 describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
+  it.each([true, false])(
+    "strips credentials before loading the SDK (default instance: %s)",
+    async (isDefaultInstance) => {
+      const tmp = await makeTempDir("cursor-worker-env-");
+      const sdkEntry = NodePath.join(tmp, "fake-sdk.mjs");
+      const environment = {
+        CURSOR_API_KEY: "cursor-key",
+        CURSOR_API_KEY_FILE: "/unused/key",
+        CURSOR_SERVICE_ACCOUNT_KEY: "service-key",
+        GROK_BUILD_API_KEY: "grok-key",
+      };
+      await NodeFS.writeFile(
+        sdkEntry,
+        `
+      for (const key of ${JSON.stringify(Object.keys(environment))}) {
+        if (key in process.env) throw new Error("Worker leaked " + key);
+      }
+      ${FAKE_SDK_MODULE}
+    `,
+      );
+
+      const status = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const client = yield* makeCursorSdkWorkerClient({
+              stateDir: tmp,
+              instanceId: isDefaultInstance ? "cursor" : "work",
+              isDefaultInstance,
+              apiEndpoint: "",
+              environment,
+              runtime: makeStubRuntime(sdkEntry),
+            });
+            return yield* client.request("auth.status", {});
+          }),
+        ),
+      );
+      expect(status).toEqual({
+        authenticated: isDefaultInstance,
+        source: isDefaultInstance ? "processEnv" : "none",
+      });
+    },
+  );
+
   it("survives SDK stdout noise and benign rejections, streams deltas, rewinds checkpoints, and cleans up disk state", async () => {
     const tmp = await makeTempDir("cursor-worker-test-");
     const sdkEntry = NodePath.join(tmp, "fake-sdk.mjs");
@@ -343,11 +388,7 @@ describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
           instanceId: "cursor",
           isDefaultInstance: true,
           apiEndpoint: "",
-          environment: {
-            ...process.env,
-            CURSOR_API_KEY: "leaked-cursor-key",
-            GROK_BUILD_API_KEY: "leaked-grok-key",
-          },
+          environment: {},
           instanceEnvApiKey: "test-key",
           runtime: makeStubRuntime(sdkEntry),
         }).pipe(Effect.provideService(Scope.Scope, scope)),
@@ -357,7 +398,7 @@ describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
       expect(await Effect.runPromise(client.pid)).toBeUndefined();
 
       const pong = await Effect.runPromise(client.request("ping", {}));
-      expect(pong).toEqual({ ok: true, sdkVersion: "1.5.4" });
+      expect(pong).toEqual({ ok: true, sdkVersion: CURSOR_SDK_PINNED_VERSION });
       expect(await Effect.runPromise(client.isRunning)).toBe(true);
       expect(typeof (await Effect.runPromise(client.pid))).toBe("number");
 
@@ -438,8 +479,7 @@ describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
           (e) =>
             e.type === "run.delta" &&
             e.update.type === "text-delta" &&
-            String(e.update.text).includes("mcp=threadlines_browser") &&
-            String(e.update.text).includes("envKeys=:"),
+            String(e.update.text).includes("mcp=threadlines_browser"),
         ),
       ).toBe(true);
 
@@ -518,7 +558,7 @@ describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
 
       // Next request respawns seamlessly
       const respawned = await Effect.runPromise(client.request("ping", {}));
-      expect(respawned).toEqual({ ok: true, sdkVersion: "1.5.4" });
+      expect(respawned).toEqual({ ok: true, sdkVersion: CURSOR_SDK_PINNED_VERSION });
     } finally {
       await Effect.runPromise(Scope.close(scope, Exit.void));
     }

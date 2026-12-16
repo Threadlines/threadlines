@@ -42,6 +42,7 @@ import {
 import type { UsageLedgerEntry } from "../../usage/usageLedger.ts";
 import { isCursorScheduledProbeDue } from "../Drivers/CursorDriver.ts";
 import {
+  classifyWireErrorCategory,
   cursorSdkUsageLimitFromError,
   extractTurnCostUsdFromAgentUsage,
   isCursorSdkPlanUsageLimitError,
@@ -705,6 +706,12 @@ describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
         }),
       ),
     );
+  });
+
+  it("classifies an invalid local model as a validation failure without an HTTP status", () => {
+    expect(
+      classifyWireErrorCategory({ name: "InvalidLocalModelError", message: "Unknown local model" }),
+    ).toBe("validation");
   });
 
   it("distinguishes plan usage limit exhaustion from ordinary 429 RPM throttles", () => {

@@ -232,7 +232,7 @@ function runtimeModeToSdkFlags(mode: RuntimeMode): {
   };
 }
 
-function classifyWireErrorCategory(
+export function classifyWireErrorCategory(
   error: CursorSdkWireError | undefined,
 ): ProviderFailureCategory | undefined {
   if (!error) return undefined;
@@ -242,7 +242,12 @@ function classifyWireErrorCategory(
   if (name.includes("ratelimit") || error.status === 429) return "rate_limit";
   if (name.includes("runlimitreached") || code === "run_limit_reached") return "execution_limit";
   if (name.includes("network") || error.status === 503 || error.status === 504) return "network";
-  if (name.includes("configuration") || error.status === 400 || error.status === 404) {
+  if (
+    name.includes("configuration") ||
+    name.includes("invalidlocalmodel") ||
+    error.status === 400 ||
+    error.status === 404
+  ) {
     return "validation";
   }
   if (error.status !== undefined && error.status >= 500) return "server_error";

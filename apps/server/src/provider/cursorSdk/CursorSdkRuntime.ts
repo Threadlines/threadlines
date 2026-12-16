@@ -63,7 +63,7 @@ import {
 import { cursorSdkToolsDir } from "./CursorSdkPaths.ts";
 
 export const CURSOR_SDK_PACKAGE_NAME = "@cursor/sdk";
-export const CURSOR_SDK_PINNED_VERSION = "1.5.4";
+export const CURSOR_SDK_PINNED_VERSION = "1.6.0";
 export const CURSOR_SDK_PEER_ZOD_VERSION = "4.6.7";
 export const CURSOR_SDK_UPDATE_LOCK = "cursor-sdk-runtime";
 
