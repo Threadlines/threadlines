@@ -18,6 +18,7 @@ import {
   SettingsPageHeader,
   SettingsSection,
 } from "./settingsLayout";
+import { BrowserStorage } from "./BrowserStorage";
 import { ShownPlace, useSettingsPlaceShown } from "./settingsPlaceAvailability";
 
 export function BrowserSettingsPanel() {
@@ -49,6 +50,7 @@ export function BrowserSettingsPanel() {
               <ClearBrowserDataRow />
             </ShownPlace>
           </SettingsSection>
+          <BrowserStorage />
         </>
       ) : (
         <SettingsGroup>

@@ -369,6 +369,7 @@ import type {
 import {
   EnvironmentId,
   IsoDateTime,
+  NonNegativeInt,
   ProjectId,
   ThreadId,
   TrimmedNonEmptyString,
@@ -1097,6 +1098,22 @@ export const DesktopPreviewProfileInputSchema = Schema.Struct({
   loopbackTunnel: Schema.optionalKey(Schema.Boolean),
 });
 export type DesktopPreviewProfileInput = typeof DesktopPreviewProfileInputSchema.Type;
+
+export const DesktopPreviewStorageUsageSchema = Schema.Struct({
+  httpCacheBytes: NonNegativeInt,
+  codeCacheBytes: NonNegativeInt,
+  siteCacheBytes: NonNegativeInt,
+  otherBytes: NonNegativeInt,
+  totalBytes: NonNegativeInt,
+});
+export type DesktopPreviewStorageUsage = typeof DesktopPreviewStorageUsageSchema.Type;
+
+export const DesktopPreviewClearCachesResultSchema = Schema.Struct({
+  usage: DesktopPreviewStorageUsageSchema,
+  freedBytes: NonNegativeInt,
+  failedSessions: NonNegativeInt,
+});
+export type DesktopPreviewClearCachesResult = typeof DesktopPreviewClearCachesResultSchema.Type;
 
 /** A browser partition, as handed out by `previewProfilePartition`. */
 export const DesktopPreviewPartitionSchema = Schema.Struct({
@@ -2140,6 +2157,9 @@ export interface DesktopBridge {
   /** Clears cookies and site storage, then reloads the partition's open tabs. */
   previewClearBrowsingData?: (input: DesktopPreviewPartition) => Promise<void>;
   previewClearCache?: (input: DesktopPreviewPartition) => Promise<void>;
+  previewStorageUsage?: () => Promise<DesktopPreviewStorageUsage>;
+  /** Clears browser and offline caches across sessions, keeping cookies and site databases. */
+  previewClearCaches?: () => Promise<DesktopPreviewClearCachesResult>;
   /** Clears every remembered profile, plus the profile all projects used to share. */
   previewClearAllBrowsingData?: () => Promise<void>;
   setTheme: (appearance: DesktopThemeAppearance) => Promise<void>;

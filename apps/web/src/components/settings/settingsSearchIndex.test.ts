@@ -107,6 +107,16 @@ describe("settings search", () => {
     expect(keysOf("cpu")).toContain("settings.diagnostics");
   });
 
+  it("finds the cache action under Browser storage only in the desktop app", () => {
+    const results = (desktopApp: boolean) =>
+      search("clear cache", {
+        shown: (id) => placeShown({ ...STATIC_SIGNALS, desktopApp }, id),
+      }).results.map(({ item }) => item.key);
+    expect(results(true)).toContain("browser.clearCachedFiles");
+    expect(results(false)).not.toContain("browser.clearCachedFiles");
+    expect(keysOf("browser storage")).toContain("browser.clearCachedFiles");
+  });
+
   it("offers the phone only what the phone app opens", () => {
     const phoneShown = (id: SettingsPlaceSearchId) =>
       placeShown(

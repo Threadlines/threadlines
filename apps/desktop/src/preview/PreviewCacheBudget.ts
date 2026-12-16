@@ -135,15 +135,36 @@ export class PreviewCacheBudget extends Context.Service<
   PreviewCacheBudgetShape
 >()("@threadlines/desktop/preview/PreviewCacheBudget") {}
 
-async function measureSubtree(rootPath: string): Promise<{
+export async function previewPartitionDirectories(partitionsRoot: string) {
+  try {
+    const stat = await NodeFs.lstat(partitionsRoot);
+    if (!stat.isDirectory()) return [];
+    const entries = await NodeFs.readdir(partitionsRoot, { withFileTypes: true });
+    return entries.filter(
+      (entry) => entry.isDirectory() && isPreviewPartition(`persist:${entry.name}`),
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+export async function measureSubtree(
+  rootPath: string,
+  mode: "budget" | "storage" = "budget",
+): Promise<{
   readonly bytes: number;
   readonly newestMtimeMs: number | null;
 }> {
   let rootStat;
   try {
     rootStat = await NodeFs.lstat(rootPath);
-  } catch {
+  } catch (error) {
+    if (mode === "storage" && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return { bytes: 0, newestMtimeMs: null };
+  }
+  if (mode === "storage" && rootStat.isFile()) {
+    return { bytes: rootStat.size, newestMtimeMs: rootStat.mtimeMs };
   }
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
     return { bytes: 0, newestMtimeMs: null };
@@ -158,7 +179,8 @@ async function measureSubtree(rootPath: string): Promise<{
     let entries;
     try {
       entries = await NodeFs.readdir(current, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      if (mode === "storage" && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       continue;
     }
     for (const entry of entries) {
@@ -182,7 +204,8 @@ async function measureSubtree(rootPath: string): Promise<{
         if (newestMtimeMs === null || stat.mtimeMs > newestMtimeMs) {
           newestMtimeMs = stat.mtimeMs;
         }
-      } catch {
+      } catch (error) {
+        if (mode === "storage" && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         // Files inside active Chromium caches can disappear mid-scan.
       }
     }
@@ -331,20 +354,10 @@ export const make = (options?: PreviewCacheBudgetOptions) =>
       const userDataPath = environment.userDataPath;
       const partitionsRoot = NodePath.join(userDataPath, "Partitions");
 
-      const [profiles, activePartitions, dirEntries, rootSession] = yield* Effect.all([
+      const [profiles, activePartitions, previewDirs, rootSession] = yield* Effect.all([
         previewProfiles.list,
         previewSession.activePartitions,
-        Effect.promise(async () => {
-          try {
-            const stat = await NodeFs.lstat(partitionsRoot);
-            if (stat.isSymbolicLink() || !stat.isDirectory()) {
-              return [];
-            }
-            return await NodeFs.readdir(partitionsRoot, { withFileTypes: true });
-          } catch {
-            return [];
-          }
-        }),
+        Effect.promise(() => previewPartitionDirectories(partitionsRoot).catch(() => [])),
         Effect.promise(() => measureSessionCacheDirectories(userDataPath)),
       ]);
 
@@ -355,13 +368,6 @@ export const make = (options?: PreviewCacheBudgetOptions) =>
           lastUsedByPartition.set(profile.partition, parsed);
         }
       }
-
-      const previewDirs = dirEntries.filter(
-        (entry) =>
-          !entry.isSymbolicLink() &&
-          entry.isDirectory() &&
-          isPreviewPartition(`persist:${entry.name}`),
-      );
 
       const partitions: PartitionCacheUsage[] = [];
       for (const entry of previewDirs) {
