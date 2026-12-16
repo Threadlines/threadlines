@@ -2,6 +2,7 @@ import {
   ChevronDownIcon,
   ChevronsUpIcon,
   CloudIcon,
+  MessageCirclePlusIcon,
   MonitorIcon,
   SearchIcon,
   SquarePenIcon,
@@ -586,15 +587,20 @@ const SidebarChromeHeader = memo(function SidebarChromeHeader() {
 /**
  * The list's footer: the Intel-build warning, only while it has something to
  * say, so the footer is usually gone on wide screens. On a phone (no rail),
- * New thread sits here beside the version tag where a thumb can reach it on
- * every tab. Agent updates report in a notice.
+ * New thread (or New chat on General chats) sits here beside the version tag
+ * where a thumb can reach it on every tab. Agent updates report in a notice.
  */
 const SidebarChromeFooter = memo(function SidebarChromeFooter({
-  onNewThread,
+  kind,
+  disabled = false,
+  onAction,
 }: {
-  readonly onNewThread: () => void;
+  readonly kind: "thread" | "chat";
+  readonly disabled?: boolean;
+  readonly onAction: () => void;
 }) {
   const { isMobile } = useSidebar();
+  const isChat = kind === "chat";
   return (
     <SidebarFooter
       className={cn(
@@ -607,13 +613,18 @@ const SidebarChromeFooter = memo(function SidebarChromeFooter({
         <div className="flex items-center gap-2">
           <Button
             className="min-w-0 flex-1 select-none"
-            data-testid="new-thread-button"
-            onClick={onNewThread}
+            data-testid={isChat ? "chats-list-new-chat" : "new-thread-button"}
+            disabled={disabled}
+            onClick={onAction}
             size="lg"
             variant="outline"
           >
-            <SquarePenIcon aria-hidden="true" />
-            New thread
+            {isChat ? (
+              <MessageCirclePlusIcon aria-hidden="true" />
+            ) : (
+              <SquarePenIcon aria-hidden="true" />
+            )}
+            {isChat ? "New chat" : "New thread"}
           </Button>
           <SidebarVersionTag />
         </div>
@@ -1576,7 +1587,7 @@ export default function Sidebar() {
   // chat, the way the list shows them. Where the chats are an open section
   // at the foot of this list, previous/next walk the whole list top to
   // bottom, chats last, as it reads.
-  const { chats: generalChats } = useGeneralChats(
+  const { chats: generalChats, startChat: startGeneralChat } = useGeneralChats(
     generalChatsInThreads ? { environmentId: scopedEnvironmentIdValue } : undefined,
   );
   const generalChatsSectionOpen = useUiStateStore((store) => store.inboxGeneralChatsOpen);
@@ -1951,6 +1962,12 @@ export default function Sidebar() {
     sidebarProjectByKey,
   ]);
 
+  const handleNewGeneralChatClick = useCallback(() => {
+    if (startGeneralChat === null) return;
+    closeSheet();
+    startGeneralChat();
+  }, [closeSheet, startGeneralChat]);
+
   // The rail's New thread is this button on a wide screen, where the list
   // header no longer draws its own.
   const setListNewThread = useListNewThreadStore((store) => store.setStart);
@@ -2184,7 +2201,13 @@ export default function Sidebar() {
           {destinationList?.ownFooter ? null : (
             <>
               <SidebarSeparator />
-              <SidebarChromeFooter onNewThread={handleComposeClick} />
+              <SidebarChromeFooter
+                kind={selectedDestination === "chats" ? "chat" : "thread"}
+                disabled={selectedDestination === "chats" && startGeneralChat === null}
+                onAction={
+                  selectedDestination === "chats" ? handleNewGeneralChatClick : handleComposeClick
+                }
+              />
             </>
           )}
         </>
@@ -2712,7 +2735,7 @@ export default function Sidebar() {
           </SidebarHoverCardGroup>
 
           <SidebarSeparator />
-          <SidebarChromeFooter onNewThread={handleComposeClick} />
+          <SidebarChromeFooter kind="thread" onAction={handleComposeClick} />
         </>
       )}
     </>

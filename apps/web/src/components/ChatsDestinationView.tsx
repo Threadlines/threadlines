@@ -86,103 +86,97 @@ function GeneralChatsPage() {
   const groups = useGeneralChatGroups(chats);
   const { handleRowSwipe, swipeUndo, dismissSwipeUndo } = useThreadRowSwipes();
 
-  const newChatButton = (
-    <button
-      type="button"
-      className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-xs text-muted-foreground/80 transition-colors hover:bg-muted hover:text-foreground focus-ring"
-      data-testid="chats-view-new-chat"
-      disabled={startChat === null}
-      onClick={() => startChat?.()}
-    >
-      <MessageCirclePlusIcon className="size-3.5" />
-      New chat
-    </button>
-  );
-
   return (
     <ThreadHoverCardProvider side="bottom">
-      {/* Positioned for the Undo bar a swipe leaves, which floats over the
-          bottom of the page. */}
-      <div
-        className="relative flex h-full min-h-0 w-full min-w-0 flex-col"
-        data-testid="chats-view"
-      >
-        {/* The strip names the page and holds its one action. */}
-        <PageTitlebar label="General chats">
-          <div className="ml-auto">{newChatButton}</div>
-        </PageTitlebar>
-        {/* The pane-wide element scrolls so the scrollbar hugs the pane's edge
-            (like Settings); the reading column centers inside it. */}
-        <div className="page-gutters min-h-0 flex-1 overflow-y-auto" {...glassPage.content}>
-          <div
-            className="mx-auto flex min-h-full w-full max-w-2xl flex-col px-6 py-6"
-            {...glassPage.column}
-          >
-            <p className="text-sm text-muted-foreground/70">
-              Conversations that aren&apos;t tied to a project.
-            </p>
+      <div className="flex h-full min-h-0 w-full min-w-0 flex-col" data-testid="chats-view">
+        <PageTitlebar label="General chats" />
+        {/* Positioned for the Undo bar a swipe leaves, which floats over the
+            bottom of the list above the pinned footer. */}
+        <div className="relative flex min-h-0 flex-1 flex-col">
+          {/* The pane-wide element scrolls so the scrollbar hugs the pane's edge
+              (like Settings); the reading column centers inside it. */}
+          <div className="page-gutters min-h-0 flex-1 overflow-y-auto" {...glassPage.content}>
+            <div
+              className="mx-auto flex min-h-full w-full max-w-2xl flex-col px-6 py-6"
+              {...glassPage.column}
+            >
+              <p className="text-sm text-muted-foreground/70">
+                Conversations that aren&apos;t tied to a project.
+              </p>
 
-            {chats.length === 0 ? (
-              <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center">
-                <div className="flex flex-col gap-1">
+              {chats.length === 0 ? (
+                <div className="flex flex-1 flex-col items-center justify-center gap-1 text-center">
                   <p className="text-sm text-muted-foreground/70">No general chats yet</p>
                   <p className="text-xs text-muted-foreground/50">
                     Start one for anything that doesn&apos;t belong to a project.
                   </p>
                 </div>
-                {newChatButton}
-              </div>
-            ) : (
-              <SidebarHoverCardGroup>
-                {groups.map((group) => (
-                  <section key={group.id} className="mt-8 first:mt-10">
-                    <h2 className="mb-1 font-mono text-[10px] uppercase tracking-wider text-muted-foreground/55 select-none">
-                      {CHAT_GROUP_LABELS[group.id]}
-                    </h2>
-                    <div className="flex flex-col divide-y divide-border/50">
-                      {group.chats.map((thread) => (
-                        <ChatRow
-                          key={`${thread.environmentId}:${thread.id}`}
-                          thread={thread}
-                          onSwipe={handleRowSwipe}
-                          onMenu={(position) =>
-                            void threadMenu.open(
-                              { threadRef: scopeThreadRef(thread.environmentId, thread.id) },
-                              position,
-                            )
-                          }
-                          status={
-                            resolveInboxThreadStatus(
-                              thread,
-                              scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
-                              seenSources,
-                            ).status
-                          }
-                          onOpen={() => {
-                            void navigate({
-                              to: "/$environmentId/$threadId",
-                              params: buildThreadRouteParams(
-                                scopeThreadRef(thread.environmentId, thread.id),
-                              ),
-                            });
-                          }}
-                        />
-                      ))}
-                    </div>
-                  </section>
-                ))}
-              </SidebarHoverCardGroup>
-            )}
+              ) : (
+                <SidebarHoverCardGroup>
+                  {groups.map((group) => (
+                    <section key={group.id} className="mt-8 first:mt-10">
+                      <h2 className="mb-1 font-mono text-[10px] uppercase tracking-wider text-muted-foreground/55 select-none">
+                        {CHAT_GROUP_LABELS[group.id]}
+                      </h2>
+                      <div className="flex flex-col divide-y divide-border/50">
+                        {group.chats.map((thread) => (
+                          <ChatRow
+                            key={`${thread.environmentId}:${thread.id}`}
+                            thread={thread}
+                            onSwipe={handleRowSwipe}
+                            onMenu={(position) =>
+                              void threadMenu.open(
+                                { threadRef: scopeThreadRef(thread.environmentId, thread.id) },
+                                position,
+                              )
+                            }
+                            status={
+                              resolveInboxThreadStatus(
+                                thread,
+                                scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+                                seenSources,
+                              ).status
+                            }
+                            onOpen={() => {
+                              void navigate({
+                                to: "/$environmentId/$threadId",
+                                params: buildThreadRouteParams(
+                                  scopeThreadRef(thread.environmentId, thread.id),
+                                ),
+                              });
+                            }}
+                          />
+                        ))}
+                      </div>
+                    </section>
+                  ))}
+                </SidebarHoverCardGroup>
+              )}
+            </div>
+          </div>
+          {swipeUndo ? (
+            <SwipeUndoBar key={swipeUndo.id} undo={swipeUndo} onDismiss={dismissSwipeUndo} />
+          ) : null}
+        </div>
+        <div
+          data-testid="chats-view-footer"
+          className="page-gutters shrink-0 border-t border-border pt-2.5 pb-[max(var(--safe-area-bottom),0.625rem)] [--side-gutter:--spacing(3)] sm:[--side-gutter:--spacing(5)]"
+          {...glassPage.header}
+        >
+          <div className="mx-auto w-full max-w-2xl">
+            <Button
+              className="w-full select-none"
+              data-testid="chats-view-new-chat"
+              disabled={startChat === null}
+              onClick={() => startChat?.()}
+              size="lg"
+              variant="outline"
+            >
+              <MessageCirclePlusIcon aria-hidden="true" />
+              New chat
+            </Button>
           </div>
         </div>
-        {swipeUndo ? (
-          <SwipeUndoBar
-            key={swipeUndo.id}
-            undo={swipeUndo}
-            onDismiss={dismissSwipeUndo}
-            clearsSafeArea
-          />
-        ) : null}
       </div>
     </ThreadHoverCardProvider>
   );

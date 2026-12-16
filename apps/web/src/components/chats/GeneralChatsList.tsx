@@ -9,7 +9,7 @@ import { SwipeUndoBar } from "../sidebar/SwipeUndoBar";
 import { SidebarHoverCardGroup } from "../sidebar/hoverCard";
 import { ThreadHoverCardProvider } from "../sidebar/ThreadHoverCard";
 import { ChromeIconButton, ChromeTooltip } from "../sidebar/ChromeIconButton";
-import { SidebarContent, useCloseSidebarSheet } from "../ui/sidebar";
+import { SidebarContent, useCloseSidebarSheet, useSidebar } from "../ui/sidebar";
 import { GeneralChatRows } from "./GeneralChatRows";
 import { useGeneralChatGroups, useGeneralChats } from "./useGeneralChats";
 
@@ -19,7 +19,9 @@ import { useGeneralChatGroups, useGeneralChats } from "./useGeneralChats";
  * chat button. The open chat shows in the main view beside it.
  */
 export function GeneralChatsList() {
-  // On a phone the list is a sheet over the page: opening a chat closes it.
+  // On a phone the list is a sheet over the page: opening a chat closes it,
+  // and New chat sits in the sheet footer instead of the header.
+  const { isMobile } = useSidebar();
   const closeSheet = useCloseSidebarSheet();
   const { chats, startChat } = useGeneralChats();
   const groups = useGeneralChatGroups(chats);
@@ -35,26 +37,28 @@ export function GeneralChatsList() {
       <DestinationListHeader
         title="General chats"
         action={
-          <ChromeIconButton
-            size="titlebar"
-            side="bottom"
-            label="New chat"
-            testId="chats-list-new-chat"
-            disabled={startChat === null}
-            tooltip={
-              <ChromeTooltip
-                label="New chat"
-                detail={startChat === null ? "No computer is connected yet." : null}
-              />
-            }
-            onClick={() => {
-              if (startChat === null) return;
-              closeSheet();
-              startChat();
-            }}
-          >
-            <MessageCirclePlusIcon aria-hidden="true" />
-          </ChromeIconButton>
+          isMobile ? undefined : (
+            <ChromeIconButton
+              size="titlebar"
+              side="bottom"
+              label="New chat"
+              testId="chats-list-new-chat"
+              disabled={startChat === null}
+              tooltip={
+                <ChromeTooltip
+                  label="New chat"
+                  detail={startChat === null ? "No computer is connected yet." : null}
+                />
+              }
+              onClick={() => {
+                if (startChat === null) return;
+                closeSheet();
+                startChat();
+              }}
+            >
+              <MessageCirclePlusIcon aria-hidden="true" />
+            </ChromeIconButton>
+          )
         }
       />
       {/* Positioned for the Undo bar a swipe leaves, which floats over the
