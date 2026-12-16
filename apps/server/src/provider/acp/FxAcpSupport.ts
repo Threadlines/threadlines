@@ -3,12 +3,8 @@
  * FxAcpSupport — the fx (`fx acp`, https://fx.sh) descriptor for the generic
  * ACP driver.
  *
- * fx authenticates outside ACP (`fx login`, `fx setup`, `AI_GATEWAY_API_KEY`)
- * and advertises no auth methods, so the runtime skips `authenticate`. Its
- * `configOptions` carry a `provider` picker (Gateway / Codex / Grok
- * subscription), the model catalog of the active provider, and a session
- * mode; `FX_MODEL_OPTION_MAPPING` pins the provider to Gateway and the mode
- * is driven by the runtime mode.
+ * fx authenticates outside ACP and advertises no auth methods. Its
+ * config options list models for the provider selected in fx.
  *
  * fx ships Linux/macOS binaries only. On Windows every fx invocation —
  * install, probe, login, update and the ACP session itself — runs inside
@@ -70,6 +66,7 @@ import {
   GENERIC_ACP_MODEL_OPTION_MAPPING,
   selectConfigOptionCurrentValue,
 } from "./AcpProviderModels.ts";
+import { findModelConfigOption } from "./AcpRuntimeModel.ts";
 import type { AcpSpawnInput } from "./AcpSessionRuntime.ts";
 import { enrichFxModelsWithGatewayCatalog } from "./FxGatewayModels.ts";
 
@@ -96,7 +93,6 @@ const FX_WSL_INSTALL: ProviderMaintenanceCommandDefinition = {
 };
 
 const FX_PROVIDER_CONFIG_ID = "provider";
-const FX_GATEWAY_PROVIDER = "gateway";
 const FX_EFFORT_CONFIG_ID = "effort";
 const FX_AUTO_EFFORT = "auto";
 
@@ -128,13 +124,8 @@ const isFlatSelectOptions = (
 ): choices is ReadonlyArray<EffectAcpSchema.SessionConfigSelectOption> =>
   choices.every((choice) => "value" in choice);
 
-/**
- * fx's `provider` option swaps the whole catalog (Vercel AI Gateway, or a
- * Codex / Grok subscription, each behind its own `fx login`), so it is not a
- * per-model setting. Threadlines lists the Gateway catalog only: the option
- * stays out of the model picker and every session is pinned to Gateway, even
- * when fx remembers another provider from its own terminal UI.
- */
+// Changing provider replaces the entire model catalog. Leave it to fx,
+// including when an old model selection still names a provider.
 export const FX_MODEL_OPTION_MAPPING: AcpModelOptionMapping = {
   capabilitiesFromConfigOptions: (configOptions) =>
     GENERIC_ACP_MODEL_OPTION_MAPPING.capabilitiesFromConfigOptions(
@@ -142,22 +133,11 @@ export const FX_MODEL_OPTION_MAPPING: AcpModelOptionMapping = {
         .filter((option) => option.id !== FX_PROVIDER_CONFIG_ID)
         .map(relabelFxAutoEffort),
     ),
-  configUpdatesFromSelections: (configOptions, selections) => {
-    const providerOption = configOptions.find((option) => option.id === FX_PROVIDER_CONFIG_ID);
-    const needsGatewayPin =
-      providerOption !== undefined &&
-      selectConfigOptionCurrentValue(providerOption) !== FX_GATEWAY_PROVIDER &&
-      flattenSessionConfigSelectOptions(providerOption).some(
-        (choice) => choice.value === FX_GATEWAY_PROVIDER,
-      );
-    return [
-      ...(needsGatewayPin ? [{ configId: FX_PROVIDER_CONFIG_ID, value: FX_GATEWAY_PROVIDER }] : []),
-      ...GENERIC_ACP_MODEL_OPTION_MAPPING.configUpdatesFromSelections(
-        configOptions.filter((option) => option.id !== FX_PROVIDER_CONFIG_ID),
-        selections,
-      ),
-    ];
-  },
+  configUpdatesFromSelections: (configOptions, selections) =>
+    GENERIC_ACP_MODEL_OPTION_MAPPING.configUpdatesFromSelections(
+      configOptions.filter((option) => option.id !== FX_PROVIDER_CONFIG_ID),
+      selections,
+    ),
 };
 
 export const runsFxThroughWsl = (platform: NodeJS.Platform = process.platform): boolean =>
@@ -180,7 +160,12 @@ export function buildFxCommand(
 }
 
 /** fx's own credential variables, which must cross into WSL to take effect. */
-const FX_CREDENTIAL_ENV = ["AI_GATEWAY_API_KEY", "FX_API_KEY", "VERCEL_OIDC_TOKEN"] as const;
+const FX_GATEWAY_CREDENTIAL_ENV = [
+  "AI_GATEWAY_API_KEY",
+  "FX_API_KEY",
+  "VERCEL_OIDC_TOKEN",
+] as const;
+const FX_CREDENTIAL_ENV = [...FX_GATEWAY_CREDENTIAL_ENV, "GEMINI_API_KEY"] as const;
 
 /** The environment for an fx process, forwarding its credentials through WSL on Windows. */
 export function fxEnvironment(
@@ -220,9 +205,18 @@ const FxStatusJson = Schema.Struct({
  * `fx status` names its credential source in fx's own terms ("fx login").
  * Say what it signs in to, and for Gateway, which Vercel team it bills.
  */
-function fxAuthLabel(source: string, team: string | undefined): string {
+function fxNonGatewayAuthLabel(source: string): string | undefined {
   if (/chatgpt|codex/iu.test(source)) return "Codex subscription";
   if (/grok|xai/iu.test(source)) return "Grok subscription";
+  if (/google|gemini/iu.test(source)) {
+    return /key|env/iu.test(source) ? "Gemini API key" : "Google AI Ultra";
+  }
+  return undefined;
+}
+
+function fxAuthLabel(source: string, team: string | undefined): string {
+  const providerLabel = fxNonGatewayAuthLabel(source);
+  if (providerLabel) return providerLabel;
   if (/key|env/iu.test(source)) return "Vercel AI Gateway API key";
   if (/login/iu.test(source)) return team ? `Vercel AI Gateway · ${team}` : "Vercel AI Gateway";
   return source;
@@ -238,8 +232,7 @@ export interface FxStatusResult {
 
 /**
  * `fx status --json` reports `auth` as `"missing"` when no credential is
- * usable, otherwise the label of the active credential source (Gateway
- * login, API key, Codex or Grok subscription).
+ * usable, otherwise the label of the active credential source.
  */
 export function parseFxStatusOutput(
   result: CommandResult,
@@ -261,13 +254,13 @@ export function parseFxStatusOutput(
   const defaultModel = status.model?.trim() || undefined;
   const team = status.team?.trim() || undefined;
   if (!authSource || authSource === "missing") {
-    // fx's own `auth_help` names terminal commands and an env var that, on
-    // Windows, only work inside WSL. Point at Threadlines' sign-in instead.
+    // On Windows the terminal command must run inside WSL.
+    const login = /google|gemini/iu.test(status.auth_help ?? "") ? "fx login google" : "fx login";
     return {
       auth: { status: "unauthenticated" },
       defaultModel,
-      message: `fx isn't signed in to Vercel AI Gateway. Use Sign in, or run \`${
-        runsFxThroughWsl(platform) ? "wsl fx login" : "fx login"
+      message: `fx isn't signed in. Use Sign in, or run \`${
+        runsFxThroughWsl(platform) ? `wsl ${login}` : login
       }\` in a terminal.`,
     };
   }
@@ -614,7 +607,7 @@ export function clearFxBillingCacheForTests(): void {
 }
 
 function isFxGatewayAuthSource(authSource: string): boolean {
-  return authSource.length > 0 && !/chatgpt|codex|grok|xai/iu.test(authSource);
+  return authSource.length > 0 && fxNonGatewayAuthLabel(authSource) === undefined;
 }
 
 /**
@@ -633,20 +626,24 @@ export function fxBillingIdentityKey(input: {
   if (!isFxGatewayAuthSource(input.authSource)) return undefined;
   const normalizedSource = input.authSource.trim();
   const upperSource = normalizedSource.toUpperCase();
-  const namedEnvVars = FX_CREDENTIAL_ENV.filter((name) => upperSource.includes(name));
+  const namedEnvVars = FX_GATEWAY_CREDENTIAL_ENV.filter((name) => upperSource.includes(name));
   const isGenericEnvSource =
     namedEnvVars.length === 0 && /\benv(?:ironment)?\b/iu.test(normalizedSource);
   const activeEnvValues =
     namedEnvVars.length > 0
       ? namedEnvVars.map((name) => `${name}=${input.environment[name]?.trim() ?? ""}`)
       : isGenericEnvSource
-        ? FX_CREDENTIAL_ENV.map((name) => `${name}=${input.environment[name]?.trim() ?? ""}`)
+        ? FX_GATEWAY_CREDENTIAL_ENV.map(
+            (name) => `${name}=${input.environment[name]?.trim() ?? ""}`,
+          )
         : [];
   const hasVerifiedEnvCredential =
     namedEnvVars.length > 0
       ? namedEnvVars.every((name) => (input.environment[name]?.trim() ?? "").length > 0)
       : isGenericEnvSource &&
-        FX_CREDENTIAL_ENV.some((name) => (input.environment[name]?.trim() ?? "").length > 0);
+        FX_GATEWAY_CREDENTIAL_ENV.some(
+          (name) => (input.environment[name]?.trim() ?? "").length > 0,
+        );
   if (!input.team && !hasVerifiedEnvCredential) {
     return undefined;
   }
@@ -982,6 +979,19 @@ export const FX_ACP_DESCRIPTOR: AcpProviderDescriptor<FxSettings> = {
   modelDiscoveryTimeoutMs: FX_MODEL_DISCOVERY_TIMEOUT_MS,
   enrichDiscoveredModels: (models) => enrichFxModelsWithGatewayCatalog(models),
   modelOptions: FX_MODEL_OPTION_MAPPING,
+  resolveModelId: (model, context) => {
+    const id = model?.trim() || undefined;
+    if (!context || !id) return id;
+    const options = context.configOptions;
+    const provider = selectConfigOptionCurrentValue(
+      options.find((option) => option.id === FX_PROVIDER_CONFIG_ID),
+    );
+    // Gateway also accepts custom org/model slugs outside its catalog.
+    if (!provider || (provider === "gateway" && id.includes("/"))) return id;
+    const models = flattenSessionConfigSelectOptions(findModelConfigOption(options));
+    return models.length > 0 && !models.some((choice) => choice.value === id) ? undefined : id;
+  },
+  agentCommands: { hidden: new Set(), slashSkills: false },
   // fx offers reasoning effort only on models whose catalog entry lists it.
   // Switching models takes ~10ms, so one session probes all ~150 in seconds.
   modelCapabilitiesVaryByModel: true,

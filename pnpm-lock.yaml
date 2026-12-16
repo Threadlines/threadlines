@@ -7,8 +7,8 @@ settings:
 catalogs:
   default:
     '@anthropic-ai/claude-agent-sdk':
-      specifier: ^0.3.340
-      version: 0.3.340
+      specifier: ^0.3.348
+      version: 0.3.348
     '@anthropic-ai/sdk':
       specifier: ^1.20.0
       version: 1.20.0
@@ -243,7 +243,7 @@ importers:
     dependencies:
       '@anthropic-ai/claude-agent-sdk':
         specifier: 'catalog:'
-        version: 0.3.340(@anthropic-ai/sdk@1.20.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(zod@4.6.7)
+        version: 0.3.348(@anthropic-ai/sdk@1.20.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(zod@4.6.7)
       '@anthropic-ai/sdk':
         specifier: 'catalog:'
         version: 1.20.0(zod@4.6.7)
@@ -291,8 +291,8 @@ importers:
         version: 4.6.7
     devDependencies:
       '@earendil-works/pi-coding-agent':
-        specifier: 1.9.1
-        version: 1.9.1(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.1)(zod@4.6.7)
+        specifier: 1.10.0
+        version: 1.10.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.1)(zod@4.6.7)
       '@effect/vitest':
         specifier: 4.1.2
         version: 4.1.2(effect@4.1.2)(vitest@5.1.1)
@@ -762,7 +762,7 @@ importers:
     dependencies:
       '@anthropic-ai/claude-agent-sdk':
         specifier: 'catalog:'
-        version: 0.3.340(@anthropic-ai/sdk@1.20.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(zod@4.6.7)
+        version: 0.3.348(@anthropic-ai/sdk@1.20.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(zod@4.6.7)
       '@anthropic-ai/sdk':
         specifier: 'catalog:'
         version: 1.20.0(zod@4.6.7)
@@ -806,52 +806,52 @@ importers:
 
 packages:
 
-  '@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.340':
-    resolution: {integrity: sha512-TSNaXqH/asaV8aNDXH9wrGMpN9USCOmX6fx0dLLOefR+EDViart0XFsmiIaca67gGZUAhieUYMq/TAI4S3VIjw==}
+  '@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.348':
+    resolution: {integrity: sha512-gfjtGlYeAXv1lqM7T3cSC0GWC3qVFdOd3nj66zCjRBo2PG40WdPZPS6aV+fJD6JdE+e8zKseI57qfVtotC1XYg==}
     cpu: [arm64]
     os: [darwin]
 
-  '@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.340':
-    resolution: {integrity: sha512-ddPy6xXsDVUmA5kkxaAvzztpnXRXZOUnwZlWcPJQEfTLdyHOq6JmSrlzboSfAKdomM6GFfW18CcH/UMA8b/A9Q==}
+  '@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.348':
+    resolution: {integrity: sha512-j+m6tNuhySpu+90anpq6txDGwB/q/FpAuWheEzsoDPEhT35qCpwlop+ba9elhlfhbm5kluhdYqQ4Rvy6rDZs0g==}
     cpu: [x64]
     os: [darwin]
 
-  '@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.340':
-    resolution: {integrity: sha512-xPkfAuJVJgbu+yDyR9XPwfBsJnVdIxRnvqjJbhOthsMR0BvwGlQkshZZGuqE5lj0oaUg3ZTkYIDeFYFCgWa6tQ==}
+  '@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.348':
+    resolution: {integrity: sha512-K9dTNnzc4b/8SKtJUNFtzT5dwTASoLl5Q2WF1ZbKm828hFkgfIY07KW74hKnYjh1a1n2WUTbWPMAJnXnk129sw==}
     cpu: [arm64]
     os: [linux]
     libc: [musl]
 
-  '@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.340':
-    resolution: {integrity: sha512-AL6AbsyXDhek5p7Q5Z+0bMjIvKsvql9nSo7xDe/7snn0f5Xf7EvsU39ktyXbFy9+Jx7ZBa1Sk6TYhP8vexSMYQ==}
+  '@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.348':
+    resolution: {integrity: sha512-4nRvsKowPJDvvJd93L8K8IR/nySN5IROp2LGZyflRz2TEs2PEY2MAs50yL5VdsibQ9eXQ0Z7FV+moRCeZMw5UQ==}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.340':
-    resolution: {integrity: sha512-EYzCFefCFN9t50TrP10pW3W7onJdljiE48MOj7DxbVu+HrWcmEfQYL1y/Y+PVmSkdgKoCDPChyiSB53ey7yfgA==}
+  '@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.348':
+    resolution: {integrity: sha512-/fSM7kmyWh+JmmVICleP5YEy+yJh7RgOdTATrMaprwqYSzj2tJy8kIC+Urvg6r9BtwAC2NGqspq9F/qEmrsneA==}
     cpu: [x64]
     os: [linux]
     libc: [musl]
 
-  '@anthropic-ai/claude-agent-sdk-linux-x64@0.3.340':
-    resolution: {integrity: sha512-iFSVt4yEaybDoc3/GvBwI39I3qyN3BVonILbKoA912GIihSeo9iC1nPL5o9ae77iH2RUKC9hNeQIKyqgfCDliQ==}
+  '@anthropic-ai/claude-agent-sdk-linux-x64@0.3.348':
+    resolution: {integrity: sha512-+ZI80H9r/FPMHdvYJXFK4pEUUFJYoiOPZoQTRuS1X5YailQn7FzvcFvdu5fHJw6OVHduPw3HE8QEPtU8a8nGZA==}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.340':
-    resolution: {integrity: sha512-ocVG1fnfzI9K4wpTYnlyO4OTATj07HD5RX3GClFxfb6+3ev6XW7f/yX0RQemOl+2ltovD5GVCKhiYebWDKoS9A==}
+  '@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.348':
+    resolution: {integrity: sha512-jpmQ84yA5og0zkHvMpP6kgGBI9Cr9jRBEHon5BGvdZlIp0avYg5sPhOk2HQPLKAbBtT/WRmfr55G8G5UdabYqA==}
     cpu: [arm64]
     os: [win32]
 
-  '@anthropic-ai/claude-agent-sdk-win32-x64@0.3.340':
-    resolution: {integrity: sha512-Y85yL974hcNp1//dCD0kJ9eKnQc4+yJOQbgwl0HmQ5gvskMmEJkb5YikvufJqijQ+KqtguSm+BqUfN6uWMxiJQ==}
+  '@anthropic-ai/claude-agent-sdk-win32-x64@0.3.348':
+    resolution: {integrity: sha512-Tp8BH91H4lX7ss6PL2S0gundpRDTcohi8E/Hyae3xIWFA/0pFACF2FrNzg0VsLdKVJb4zcL9QBJfOHLTtQbfBA==}
     cpu: [x64]
     os: [win32]
 
-  '@anthropic-ai/claude-agent-sdk@0.3.340':
-    resolution: {integrity: sha512-OAurm24Za35oxmE1MO8K95oEn+FwNwSLLdwALM71qMyHUg5AwdZ4pOPzvwh2XfkfTKMBOP0D/lEXrOArf8BLGA==}
+  '@anthropic-ai/claude-agent-sdk@0.3.348':
+    resolution: {integrity: sha512-AAZP9mU9n9QK+OxT2EOkEke7tpShD+Bo/S7TA+/+7BADBv4EQw6Co5eFPvqrUNQVZjN0TZhB4+XCaZpE9Dp4zw==}
     engines: {node: '>=18.14.0'}
     peerDependencies:
       '@anthropic-ai/sdk': '>=0.93.0'
@@ -1413,38 +1413,38 @@ packages:
     resolution: {integrity: sha512-IchNf6dN4tHoMFIn/7OE8LWZ19Y6q/67Bmf6vnGREv8RSbBVb9LPJxEcnwrcwX6ixSvaiGoomAUvu4YSxXrVgw==}
     engines: {node: '>=12'}
 
-  '@earendil-works/pi-agent-core@1.9.1':
-    resolution: {integrity: sha512-CYdxI3X4+q3SBQ4ry/hybpkTr/7SO+EwcWBYgd1pfxfsjazum/u580A/qVU80TC70urepi/h/BmEc0xKy8p6Bw==}
+  '@earendil-works/pi-agent-core@1.10.0':
+    resolution: {integrity: sha512-dxsOeeJIWmTJyWPFvQkfCZcQCLlmqcmRRNnxjzJ6RbgedqqPqs1XfxyXgKd1zllgk7oXAk54Iw6tFb+1F6GC5g==}
     engines: {node: '>=22.19.0'}
 
-  '@earendil-works/pi-ai@1.9.1':
-    resolution: {integrity: sha512-FggSmghKAXQ6eV+Miyh92BND/T8/4ovgffeQfdylMNHtu9Rfw06ziRUtPhByNKPGKnOphytIyrHzFZZl6pkLdQ==}
-    engines: {node: '>=22.19.0'}
-    hasBin: true
-
-  '@earendil-works/pi-codemode@1.9.1':
-    resolution: {integrity: sha512-hl5xmJAuHgJFcn/5L3TXqu3ylsJDyskHrwGEQXDt9YLE7PB6764hwUrkjyrc9XaD30Cs/bO+rwy99fFlW3Fg8w==}
-    engines: {node: '>=22.19.0'}
-
-  '@earendil-works/pi-coding-agent@1.9.1':
-    resolution: {integrity: sha512-IAzHs+gTRro5W8vYKXeiP2MX6XgfjcTdTO/bflQQRRdlYz5j3cQHAS1wpJne1/kBCOyTxnGMxqmk5DpQHZkmLw==}
+  '@earendil-works/pi-ai@1.10.0':
+    resolution: {integrity: sha512-hLqgzg3X5kNHgNAHo38LX/er0U3nDpsoO/bWRpGu79LcHzXv95oN1kuGx3xJBBIOu4TdEWhbZ0os2Bz7DEon8g==}
     engines: {node: '>=22.19.0'}
     hasBin: true
 
-  '@earendil-works/pi-mcp@1.9.1':
-    resolution: {integrity: sha512-Qn0CeWLMIGk6OZwZMiQQ7VOdZH81NkMvqVrHCmSVhmmZERbBTgc8xbSKQI/5Kb2/zbkjvRbn+yNReKP7Sr9/Kw==}
+  '@earendil-works/pi-codemode@1.10.0':
+    resolution: {integrity: sha512-IRnv8LrzH/6W7Eb84MZpOMZiMazBX6BrOvOeOGOoFVF09Aan7nAvv4RuFJ68PB33Jpt+GeZsdWKLqdA0ymXXBA==}
     engines: {node: '>=22.19.0'}
 
-  '@earendil-works/pi-schema@1.9.1':
-    resolution: {integrity: sha512-ytlBmE+JpuitEl0Hx41mMIt1h5T9yqBd89uF8Q4KLpvibXOa58VSGEBV6X6b3WNQ2lcLZ9fENT7Yt0upiTpzCg==}
+  '@earendil-works/pi-coding-agent@1.10.0':
+    resolution: {integrity: sha512-9300XHCA+1ZeRH8QeDhA2JVKhDhRAtyUZ5/goIzDMy0dfmNH+K4/wtLZczrSy10KyULW3c2a6E8XLmHqr6rArg==}
+    engines: {node: '>=22.19.0'}
+    hasBin: true
+
+  '@earendil-works/pi-mcp@1.10.0':
+    resolution: {integrity: sha512-GI0f3pUrA1i2wk3kVlMslHeRwc+euBygW2EiZTWrUxRdRxgVZUSy4Z8sq87YwDpzYnUd0y22Atmm9ZGvzQJyVA==}
     engines: {node: '>=22.19.0'}
 
-  '@earendil-works/pi-telemetry@1.9.1':
-    resolution: {integrity: sha512-9uywDQ+U8pa9HXTTVKHPZkOpNFMQDstflmORF+jCCWLmquYcxkXnm70HgmAvCYStoN8VF7ktvJv99+Bso2ne7g==}
+  '@earendil-works/pi-schema@1.10.0':
+    resolution: {integrity: sha512-G3moKAoiX9rrv6OXdT4JFyOuzJB7rqbqWE2iYFS+gu0brg+vttdL3iitEoTqztcmPBVMHwtmCSt0fDE1f7WCBQ==}
     engines: {node: '>=22.19.0'}
 
-  '@earendil-works/pi-tui@1.9.1':
-    resolution: {integrity: sha512-PPIjHWi/jsI1yqQYK+gCmozDvixuDB5A2tqP9kYI/xQp8wJnDYfDzVhtJ62pJSUknRrR/xPpdHJuGYwes2q/iA==}
+  '@earendil-works/pi-telemetry@1.10.0':
+    resolution: {integrity: sha512-70R8gy/oSRns1e58w1JJQiQjOtWcUdd7+uw5JJmtwRXkPZRsQGsJsmrZVs2qzlzadUKv8eNS9H7E4odUTXIqHw==}
+    engines: {node: '>=22.19.0'}
+
+  '@earendil-works/pi-tui@1.10.0':
+    resolution: {integrity: sha512-EGXnXCExtIJ8Zl0VjSyeFz64rJ7Zu4Myheknr53R2AsfcPOrnoKbC1NlrNFK5H92B8S9SInXbOQVCMOWcsPIdg==}
     engines: {node: '>=22.19.0'}
 
   '@effect/atom-react@4.1.2':
@@ -7236,44 +7236,44 @@ ignoredOptionalDependencies:
 
 snapshots:
 
-  '@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.340':
+  '@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.348':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.340':
+  '@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.348':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.340':
+  '@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.348':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.340':
+  '@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.348':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.340':
+  '@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.348':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-linux-x64@0.3.340':
+  '@anthropic-ai/claude-agent-sdk-linux-x64@0.3.348':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.340':
+  '@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.348':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-win32-x64@0.3.340':
+  '@anthropic-ai/claude-agent-sdk-win32-x64@0.3.348':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk@0.3.340(@anthropic-ai/sdk@1.20.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(zod@4.6.7)':
+  '@anthropic-ai/claude-agent-sdk@0.3.348(@anthropic-ai/sdk@1.20.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(zod@4.6.7)':
     dependencies:
       '@anthropic-ai/sdk': 1.20.0(zod@4.6.7)
       '@modelcontextprotocol/sdk': 1.32.2(zod@4.6.7)
       zod: 4.6.7
     optionalDependencies:
-      '@anthropic-ai/claude-agent-sdk-darwin-arm64': 0.3.340
-      '@anthropic-ai/claude-agent-sdk-darwin-x64': 0.3.340
-      '@anthropic-ai/claude-agent-sdk-linux-arm64': 0.3.340
-      '@anthropic-ai/claude-agent-sdk-linux-arm64-musl': 0.3.340
-      '@anthropic-ai/claude-agent-sdk-linux-x64': 0.3.340
-      '@anthropic-ai/claude-agent-sdk-linux-x64-musl': 0.3.340
-      '@anthropic-ai/claude-agent-sdk-win32-arm64': 0.3.340
-      '@anthropic-ai/claude-agent-sdk-win32-x64': 0.3.340
+      '@anthropic-ai/claude-agent-sdk-darwin-arm64': 0.3.348
+      '@anthropic-ai/claude-agent-sdk-darwin-x64': 0.3.348
+      '@anthropic-ai/claude-agent-sdk-linux-arm64': 0.3.348
+      '@anthropic-ai/claude-agent-sdk-linux-arm64-musl': 0.3.348
+      '@anthropic-ai/claude-agent-sdk-linux-x64': 0.3.348
+      '@anthropic-ai/claude-agent-sdk-linux-x64-musl': 0.3.348
+      '@anthropic-ai/claude-agent-sdk-win32-arm64': 0.3.348
+      '@anthropic-ai/claude-agent-sdk-win32-x64': 0.3.348
 
   '@anthropic-ai/sdk@0.129.0(zod@4.6.7)':
     dependencies:
@@ -7935,10 +7935,10 @@ snapshots:
     dependencies:
       '@jridgewell/trace-mapping': 0.3.9
 
-  '@earendil-works/pi-agent-core@1.9.1(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.3)(ws@8.23.1)(zod@4.6.7)':
+  '@earendil-works/pi-agent-core@1.10.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.3)(ws@8.23.1)(zod@4.6.7)':
     dependencies:
-      '@earendil-works/pi-ai': 1.9.1(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.3)(ws@8.23.1)(zod@4.6.7)
-      '@earendil-works/pi-schema': 1.9.1
+      '@earendil-works/pi-ai': 1.10.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.3)(ws@8.23.1)(zod@4.6.7)
+      '@earendil-works/pi-schema': 1.10.0
     transitivePeerDependencies:
       - '@modelcontextprotocol/sdk'
       - '@smithy/hash-node'
@@ -7952,13 +7952,13 @@ snapshots:
       - ws
       - zod
 
-  '@earendil-works/pi-ai@1.9.1(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.3)(ws@8.23.1)(zod@4.6.7)':
+  '@earendil-works/pi-ai@1.10.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.3)(ws@8.23.1)(zod@4.6.7)':
     dependencies:
       '@anthropic-ai/sdk': 0.129.0(zod@4.6.7)
       '@aws-sdk/client-bedrock-runtime': 3.1127.0
       '@aws-sdk/credential-provider-node': 3.972.82
-      '@earendil-works/pi-schema': 1.9.1
-      '@earendil-works/pi-telemetry': 1.9.1
+      '@earendil-works/pi-schema': 1.10.0
+      '@earendil-works/pi-telemetry': 1.10.0
       '@google/genai': 3.6.1(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
       '@smithy/node-http-handler': 4.12.1
       http-proxy-agent: 9.1.0
@@ -7978,18 +7978,18 @@ snapshots:
       - ws
       - zod
 
-  '@earendil-works/pi-codemode@1.9.1':
+  '@earendil-works/pi-codemode@1.10.0':
     dependencies:
       quickjs-wasi: 3.6.2
 
-  '@earendil-works/pi-coding-agent@1.9.1(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.1)(zod@4.6.7)':
+  '@earendil-works/pi-coding-agent@1.10.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.1)(zod@4.6.7)':
     dependencies:
-      '@earendil-works/pi-agent-core': 1.9.1(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.3)(ws@8.23.1)(zod@4.6.7)
-      '@earendil-works/pi-ai': 1.9.1(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.3)(ws@8.23.1)(zod@4.6.7)
-      '@earendil-works/pi-codemode': 1.9.1
-      '@earendil-works/pi-mcp': 1.9.1
-      '@earendil-works/pi-schema': 1.9.1
-      '@earendil-works/pi-tui': 1.9.1
+      '@earendil-works/pi-agent-core': 1.10.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.3)(ws@8.23.1)(zod@4.6.7)
+      '@earendil-works/pi-ai': 1.10.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.3)(ws@8.23.1)(zod@4.6.7)
+      '@earendil-works/pi-codemode': 1.10.0
+      '@earendil-works/pi-mcp': 1.10.0
+      '@earendil-works/pi-schema': 1.10.0
+      '@earendil-works/pi-tui': 1.10.0
       '@silvia-odwyer/photon-node': 0.3.4
       brace-expansion: 5.0.12(patch_hash=0e03496f6903d2d5279ca778c42ee3a5195a2d1f8f522bb39e87db16857f3674)
       chalk: 6.0.0
@@ -8019,16 +8019,16 @@ snapshots:
       - ws
       - zod
 
-  '@earendil-works/pi-mcp@1.9.1':
+  '@earendil-works/pi-mcp@1.10.0':
     dependencies:
-      '@earendil-works/pi-schema': 1.9.1
+      '@earendil-works/pi-schema': 1.10.0
       cross-spawn: 7.1.2
 
-  '@earendil-works/pi-schema@1.9.1': {}
+  '@earendil-works/pi-schema@1.10.0': {}
 
-  '@earendil-works/pi-telemetry@1.9.1': {}
+  '@earendil-works/pi-telemetry@1.10.0': {}
 
-  '@earendil-works/pi-tui@1.9.1':
+  '@earendil-works/pi-tui@1.10.0':
     dependencies:
       get-east-asian-width: 1.6.0
       marked: 18.0.11
@@ -13232,7 +13232,7 @@ snapshots:
 
   string-width@8.2.2:
     dependencies:
-      get-east-asian-width: 1.6.0
+      get-east-asian-width: 1.7.0
       strip-ansi: 7.2.0
 
   string_decoder@1.1.1:

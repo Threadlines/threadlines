@@ -135,31 +135,48 @@ describe("applyAcpModelSelection", () => {
     ]);
   });
 
-  it("applies options the agent lists before the model (fx provider) ahead of it", async () => {
-    // fx remembered the Codex catalog from its own terminal UI; the session is
-    // switched back to Gateway before the Gateway model is picked.
-    const { calls, runtime } = makeRecordingRuntime(
-      fxConfigOptions.map((option) =>
-        option.id === "provider" && option.type === "select"
-          ? { ...option, currentValue: "codex" }
-          : option,
-      ),
-    );
-
+  it("applies a selected option that precedes the model before setting the model", async () => {
+    const { calls, runtime } = makeRecordingRuntime(fxConfigOptions);
     await Effect.runPromise(
       applyAcpModelSelection({
-        descriptor: FX_ACP_DESCRIPTOR,
+        descriptor: {},
         runtime,
-        model: "moonshotai/kimi-k3",
+        model: "gpt-5.6-sol",
         selections: [{ id: "provider", value: "codex" }],
         mapError,
       }),
     );
 
     expect(calls).toEqual([
-      { type: "config", configId: "provider", value: "gateway" },
-      { type: "model", value: "moonshotai/kimi-k3" },
+      { type: "config", configId: "provider", value: "codex" },
+      { type: "model", value: "gpt-5.6-sol" },
     ]);
+  });
+
+  it("keeps the active fx provider when a saved selection names Gateway", async () => {
+    const { calls, runtime } = makeRecordingRuntime(
+      fxConfigOptions.map((option) =>
+        option.id === "provider" && option.type === "select"
+          ? { ...option, currentValue: "codex" }
+          : option.id === "model" && option.type === "select"
+            ? {
+                ...option,
+                currentValue: "gpt-5.6-sol",
+                options: [{ value: "gpt-5.6-sol", name: "gpt-5.6-sol" }],
+              }
+            : option,
+      ),
+    );
+    await Effect.runPromise(
+      applyAcpModelSelection({
+        descriptor: FX_ACP_DESCRIPTOR,
+        runtime,
+        model: "gpt-5.6-sol",
+        selections: [{ id: "provider", value: "gateway" }],
+        mapError,
+      }),
+    );
+    expect(calls).toEqual([{ type: "model", value: "gpt-5.6-sol" }]);
   });
 
   it("skips the model call when no model is selected", async () => {

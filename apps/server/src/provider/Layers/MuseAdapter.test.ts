@@ -25,6 +25,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { describe, expect } from "vite-plus/test";
@@ -46,8 +47,11 @@ import {
   type MuseServerRequest,
 } from "../muse/MuseHost.ts";
 import { museWorkspaceRoot } from "../muse/MuseLaunch.ts";
+import { MuseSessionResult, MuseTokenUsageEvent } from "../muse/MuseProtocol.ts";
 import { makeMuseAdapter } from "./MuseAdapter.ts";
 
+const decodeSessionResult = Schema.decodeUnknownSync(MuseSessionResult);
+const decodeTokenUsage = Schema.decodeUnknownSync(MuseTokenUsageEvent);
 const INSTANCE_ID = ProviderInstanceId.make("muse");
 const SESSION = "01a14000-0000-7000-8000-000000000001";
 
@@ -251,6 +255,146 @@ const shellApproval = (input: {
 });
 
 describe("MuseAdapter", () => {
+  it("retains the last completion's refusal on session reads and token usage events", () => {
+    const completion = {
+      turnId: "turn-1",
+      finishReason: "content_filter",
+      refusal: { category: "bio", replyHadOutput: true },
+    };
+    const lastTurn = { ...completion, terminal: "completed" };
+    expect(
+      decodeSessionResult({
+        session: { sessionId: SESSION },
+        lastTurn,
+      }).lastTurn,
+    ).toEqual(lastTurn);
+    expect(
+      decodeTokenUsage({
+        sessionId: SESSION,
+        ...completion,
+        usage: { inputTokens: 10 },
+      }),
+    ).toMatchObject(completion);
+  });
+
+  it.effect("reports a safety refusal even when Muse marks the turn completed", () =>
+    Effect.gen(function* () {
+      const { hosts, start, send, nextEvent } = yield* setup();
+      yield* start();
+      for (const [terminal, refusal, errorMessage] of [
+        [
+          "completed",
+          { category: "bio", replyHadOutput: true },
+          "Muse Code's safety filter cut the reply short (bio).",
+        ],
+        ["completed", { replyHadOutput: false }, "Muse Code's safety filter blocked the reply."],
+        ["completed", undefined, "Muse Code's safety filter blocked the reply."],
+        [
+          "failed",
+          { category: " test ", message: " Detailed reason. " },
+          "Muse Code's safety filter blocked the reply (test). Detailed reason.",
+        ],
+      ] as const) {
+        const turn = yield* send(errorMessage);
+        yield* hosts[0]!.notify("turn/completed", {
+          sessionId: SESSION,
+          turnId: turn.turnId,
+          terminal,
+          finishReason: "content_filter",
+          refusal,
+        });
+        expect(yield* nextEvent((event) => event.type === "turn.completed")).toMatchObject({
+          turnId: turn.turnId,
+          payload: { state: "failed", failureCategory: "refusal", errorMessage },
+        });
+      }
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("uses the turn result even if an earlier completion was filtered", () =>
+    Effect.gen(function* () {
+      const { hosts, start, send, nextEvent } = yield* setup();
+      yield* start();
+      const turn = yield* send("continue");
+      const ids = { sessionId: SESSION, turnId: turn.turnId };
+      yield* hosts[0]!.notify("session/tokenUsage", {
+        ...ids,
+        usage: { inputTokens: 50, outputTokens: 2 },
+        finishReason: "content_filter",
+        refusal: { replyHadOutput: true },
+      });
+      yield* hosts[0]!.notify("turn/completed", {
+        ...ids,
+        terminal: "completed",
+        finishReason: "new_reason",
+      });
+      expect(
+        yield* nextEvent(
+          (e) => e.type === "thread.token-usage.updated" || e.type === "turn.completed",
+        ),
+      ).toMatchObject({
+        type: "thread.token-usage.updated",
+        payload: { usage: { usedTokens: 52 } },
+      });
+      expect(yield* nextEvent((event) => event.type === "turn.completed")).toMatchObject({
+        payload: { state: "completed" },
+      });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("fails the active turn when Muse closes after a journal write error", () =>
+    Effect.gen(function* () {
+      const { hosts, start, send, nextEvent } = yield* setup();
+      yield* start();
+      const turn = yield* send("go");
+      yield* hosts[0]!.notify("session/closed", { sessionId: SESSION, reason: "journalError" });
+      expect(yield* nextEvent((event) => event.type === "turn.completed")).toMatchObject({
+        turnId: turn.turnId,
+        payload: {
+          state: "failed",
+          errorMessage: expect.stringContaining("could not write to its journal"),
+        },
+      });
+      expect(yield* nextEvent((event) => event.type === "session.exited")).toMatchObject({
+        payload: { exitKind: "error", reason: expect.stringContaining("journal") },
+      });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("includes the summarizer's usage on the completed compaction item", () =>
+    Effect.gen(function* () {
+      const { hosts, start, send, nextEvent } = yield* setup();
+      yield* start();
+      const turn = yield* send("continue");
+      const summarizerUsage = {
+        inputTokens: 120,
+        outputTokens: 30,
+        cachedTokens: 5,
+        reasoningTokens: 2,
+      };
+      yield* hosts[0]!.notify("item/completed", {
+        sessionId: SESSION,
+        item: {
+          itemId: "compact-1",
+          kind: "compaction",
+          revision: 1,
+          status: "completed",
+          outcome: "compacted",
+          trigger: "auto",
+          turnId: turn.turnId,
+          summarizerUsage,
+        },
+      });
+      expect(yield* nextEvent((event) => event.type === "item.completed")).toMatchObject({
+        payload: {
+          itemType: "context_compaction",
+          status: "completed",
+          data: { trigger: "auto", summarizerUsage },
+        },
+      });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("uses only a known Muse hint, without sending a second turn", () =>
     Effect.gen(function* () {
       let hintId = "test";
@@ -533,15 +677,18 @@ describe("MuseAdapter", () => {
       const host = hosts[0]!;
       yield* host.notify("turn/started", { sessionId: SESSION, turnId: turn.turnId });
       // The request and the notification carry the same approval: one card.
-      yield* host.serverRequest(
-        "approval/request",
-        shellApproval({ approvalId: "a-1", turnId: turn.turnId }),
-      );
-      yield* host.notify(
-        "approval/requested",
-        shellApproval({ approvalId: "a-1", turnId: turn.turnId }),
-      );
+      const approval = {
+        ...shellApproval({ approvalId: "a-1", turnId: turn.turnId }),
+        judgeEscalated: true,
+        reviewerReason: " This removes the build directory. ",
+      };
+      yield* host.serverRequest("approval/request", approval);
+      yield* host.notify("approval/requested", approval);
       const opened = yield* nextEvent((event) => event.type === "request.opened");
+      expect(opened.payload).toMatchObject({
+        detail: "rm -rf build",
+        reason: "This removes the build directory.",
+      });
       expect(opened.type === "request.opened" && opened.payload.availableDecisions).toEqual([
         "accept",
         "acceptForSession",

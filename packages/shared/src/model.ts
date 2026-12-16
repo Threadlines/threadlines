@@ -38,7 +38,7 @@ export function codexModelRetirementNotice(
   if (!retirement) return undefined;
   const retired = now >= retirement.at;
   return {
-    replacement: "gpt-5.6-sol",
+    replacement: DEFAULT_MODEL,
     retired,
     message: retired
       ? `${retirement.label} is no longer available with ChatGPT sign-in. Choose another model.`
@@ -65,6 +65,7 @@ const REASONING_LEVEL_RANK: ReadonlyMap<string, number> = new Map([
   ["extrahigh", 5],
   ["max", 6],
   ["ultra", 7],
+  ["persistent", 8],
 ]);
 
 const reasoningLevelRank = (id: string) =>

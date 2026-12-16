@@ -10,11 +10,43 @@ import {
 import { selectUsageAccount } from "@threadlines/shared/usageAccountSelection";
 
 import {
+  codexWorkspacesFromSessions,
   mergeCodexAccountUsageRateLimits,
   reconcileCodexSnapshotAccountUsage,
 } from "./CodexProvider.ts";
 
 const decodeAccountUsage = Schema.decodeUnknownSync(ServerProviderAccountUsage);
+
+describe("codexWorkspacesFromSessions", () => {
+  it("keeps the current workspace and only offers workspaces this session can use", () => {
+    expect(
+      codexWorkspacesFromSessions({
+        sessions: [
+          {
+            sessionId: "active",
+            isActive: true,
+            lastUsedAt: 1,
+            selectedWorkspaceAccountId: "current",
+            workspaces: [
+              { accountId: "current", isDeactivated: true, canAccessWithSession: false },
+              { accountId: "removed", isDeactivated: true },
+              { accountId: "blocked", canAccessWithSession: false },
+              { accountId: "government", isFedrampCompliantWorkspace: true },
+              { accountId: "legacy" },
+              { accountId: "unspecified", canAccessWithSession: null },
+              { accountId: "available", canAccessWithSession: true, name: " Work " },
+            ],
+          },
+        ],
+      }),
+    ).toEqual([
+      { id: "current", current: true },
+      { id: "legacy", current: false },
+      { id: "unspecified", current: false },
+      { id: "available", name: "Work", current: false },
+    ]);
+  });
+});
 
 describe("mergeCodexAccountUsageRateLimits", () => {
   const checkedAt = "2026-07-09T00:00:00.000Z";
@@ -221,6 +253,35 @@ describe("mergeCodexAccountUsageRateLimits", () => {
 
   it("returns undefined when the notification carries nothing usable", () => {
     expect(mergeCodexAccountUsageRateLimits(currentUsage, {}, checkedAt)).toBeUndefined();
+  });
+
+  it("keeps monthly spend for custom providers and gateways without a ChatGPT plan", () => {
+    for (const planType of [null, "unknown"]) {
+      const usage = mergeCodexAccountUsageRateLimits(
+        undefined,
+        {
+          limitId: "gateway",
+          planType,
+          spendControlReached: true,
+          individualLimit: {
+            limit: "25",
+            used: "25",
+            unit: "usd",
+            remainingPercent: 0,
+            resetsAt: 1_800_086_400,
+          },
+        },
+        checkedAt,
+      );
+      expect(usage?.limits[0]?.individualLimit).toEqual({
+        limit: "$25.00",
+        used: "$25.00",
+        remainingPercent: 0,
+        resetsAt: 1_800_086_400,
+        reached: true,
+        checkedAt,
+      });
+    }
   });
 
   it("formats spend controls by unit, handles unlimited caps, and inherits enterprise plan on sparse updates", () => {

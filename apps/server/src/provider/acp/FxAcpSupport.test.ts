@@ -1,29 +1,42 @@
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { FetchHttpClient } from "effect/http";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import type * as EffectAcpSchema from "effect-acp/schema";
 
+import * as providerSnapshot from "../providerSnapshot.ts";
+import { parseSessionUpdateEvent } from "./AcpRuntimeModel.ts";
 import {
   buildFxAccountUsage,
   buildFxAcpSpawnInput,
   buildFxCommand,
   clearFxBillingCacheForTests,
+  FX_ACP_DESCRIPTOR,
   FX_MODEL_OPTION_MAPPING,
   fxBillingIdentityKey,
+  fxEnvironment,
   mergeFxBillingReadings,
   parseFxCreditsOutput,
   parseFxStatusOutput,
   parseFxUsageOutput,
+  probeFx,
 } from "./FxAcpSupport.ts";
 
-const fxConfigOptions = (provider: string): ReadonlyArray<EffectAcpSchema.SessionConfigOption> => [
+const fxConfigOptions = (
+  provider: string,
+  model = "moonshotai/kimi-k3",
+): ReadonlyArray<EffectAcpSchema.SessionConfigOption> => [
   {
     id: "provider",
     name: "Provider",
-    category: "model",
+    category: "model_config",
     type: "select",
     currentValue: provider,
     options: [
       { value: "gateway", name: "Vercel AI Gateway" },
+      { value: "google", name: "Google" },
       { value: "codex", name: "Codex subscription" },
       { value: "grok", name: "Grok subscription" },
     ],
@@ -33,8 +46,8 @@ const fxConfigOptions = (provider: string): ReadonlyArray<EffectAcpSchema.Sessio
     name: "Model",
     category: "model",
     type: "select",
-    currentValue: "moonshotai/kimi-k3",
-    options: [{ value: "moonshotai/kimi-k3", name: "moonshotai/kimi-k3" }],
+    currentValue: model,
+    options: [{ value: model, name: model }],
   },
   {
     id: "effort",
@@ -62,21 +75,68 @@ describe("FX_MODEL_OPTION_MAPPING", () => {
     ]);
   });
 
-  it("pins sessions to Gateway and ignores a stale provider selection", () => {
-    const staleSelections = [
-      { id: "provider", value: "codex" },
-      { id: "effort", value: "high" },
-    ];
-    expect(
-      FX_MODEL_OPTION_MAPPING.configUpdatesFromSelections(fxConfigOptions("grok"), staleSelections),
-    ).toEqual([
-      { configId: "provider", value: "gateway" },
-      { configId: "effort", value: "high" },
-    ]);
-    expect(
-      FX_MODEL_OPTION_MAPPING.configUpdatesFromSelections(fxConfigOptions("gateway"), []),
-    ).toEqual([]);
+  it("falls back to the active provider's model after a catalog switch", () => {
+    const google = fxConfigOptions("google", "gemini-4-hydrogen");
+    const codex = fxConfigOptions("codex", "gpt-5.6-sol");
+    const resolve = (
+      model: string,
+      configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+    ) => FX_ACP_DESCRIPTOR.resolveModelId!(model, { configOptions, selections: [] });
+    expect(resolve("moonshotai/kimi-k3", google)).toBeUndefined();
+    expect(resolve("gemini-4-hydrogen", google)).toBe("gemini-4-hydrogen");
+    expect(resolve("gemini-4-hydrogen", codex)).toBeUndefined();
+    expect(resolve("gpt-5.6-sol", codex)).toBe("gpt-5.6-sol");
+    expect(resolve("gemini-4-hydrogen", fxConfigOptions("gateway"))).toBeUndefined();
+    expect(resolve("custom/model", fxConfigOptions("gateway"))).toBe("custom/model");
+    expect(resolve("custom/model", [])).toBe("custom/model");
   });
+
+  it.each(["google", "codex", "grok", "gateway"])(
+    "keeps %s active and ignores stale provider selections",
+    (provider) => {
+      const options = fxConfigOptions(provider);
+      expect(FX_MODEL_OPTION_MAPPING.configUpdatesFromSelections(options, [])).toEqual([]);
+      expect(
+        FX_MODEL_OPTION_MAPPING.configUpdatesFromSelections(options, [
+          { id: "provider", value: provider === "gateway" ? "google" : "gateway" },
+          { id: "effort", value: "high" },
+        ]),
+      ).toEqual([{ configId: "effort", value: "high" }]);
+    },
+  );
+});
+
+it("exposes the compact command advertised by fx without adding slash skills", () => {
+  const { events } = parseSessionUpdateEvent({
+    sessionId: "fx-session",
+    update: {
+      sessionUpdate: "available_commands_update",
+      availableCommands: [
+        { name: "compact", description: "Summarize context into a fresh window" },
+      ],
+    },
+  });
+  const commands = FX_ACP_DESCRIPTOR.agentCommands;
+  expect(commands?.slashSkills).toBe(false);
+  const update = events[0];
+  expect(
+    update?._tag === "AvailableCommandsUpdated" &&
+      update.commands.filter((command) => !commands?.hidden.has(command.name)),
+  ).toEqual([{ name: "compact", description: "Summarize context into a fresh window" }]);
+});
+
+it("forwards Gemini credentials to WSL alongside Gateway credentials", () => {
+  const env = { GEMINI_API_KEY: "gemini", AI_GATEWAY_API_KEY: "gateway", WSLENV: "KEEP/u" };
+  expect(fxEnvironment(env, "win32").WSLENV).toBe("KEEP/u:AI_GATEWAY_API_KEY/u:GEMINI_API_KEY/u");
+  expect(fxEnvironment(env, "darwin")).toBe(env);
+  expect(
+    fxBillingIdentityKey({
+      binaryPath: "fx",
+      authSource: "env",
+      team: undefined,
+      environment: { GEMINI_API_KEY: "gemini" },
+    }),
+  ).toBeUndefined();
 });
 
 describe("buildFxCommand", () => {
@@ -112,13 +172,22 @@ describe("parseFxStatusOutput", () => {
     expect(parseFxStatusOutput({ stdout: missingAuthLine, stderr: "", code: 0 }, "linux")).toEqual({
       auth: { status: "unauthenticated" },
       defaultModel: "moonshotai/kimi-k3",
-      message:
-        "fx isn't signed in to Vercel AI Gateway. Use Sign in, or run `fx login` in a terminal.",
+      message: "fx isn't signed in. Use Sign in, or run `fx login` in a terminal.",
     });
     // On Windows fx lives in WSL, so a bare `fx login` would not be found.
     expect(
       parseFxStatusOutput({ stdout: missingAuthLine, stderr: "", code: 0 }, "win32")?.message,
     ).toContain("`wsl fx login`");
+  });
+
+  it("points a signed-out Google user at the Google login in WSL", () => {
+    const stdout = JSON.stringify({
+      auth: "missing",
+      auth_help: "Gemini API key is unavailable. Set GEMINI_API_KEY.",
+    });
+    expect(parseFxStatusOutput({ stdout, stderr: "", code: 0 }, "win32")?.message).toContain(
+      "`wsl fx login google`",
+    );
   });
 
   it("treats any active credential source as authenticated", () => {
@@ -137,6 +206,39 @@ describe("parseFxStatusOutput", () => {
       defaultModel: "gpt-5.6-sol",
       message: undefined,
     });
+  });
+
+  it.each([
+    ["Google AI Ultra", "Google AI Ultra"],
+    ["fx login google", "Google AI Ultra"],
+    ["GEMINI_API_KEY", "Gemini API key"],
+    ["Gemini API key", "Gemini API key"],
+  ])("labels %s and skips both Gateway billing commands", async (auth, label) => {
+    const stdout = JSON.stringify({ auth, team: "unrelated", model: "gemini-4-hydrogen" });
+    const spawn = vi
+      .spyOn(providerSnapshot, "spawnAndCollect")
+      .mockReturnValueOnce(Effect.succeed({ stdout: "0.0.20", stderr: "", code: 0 }))
+      .mockReturnValue(Effect.succeed({ stdout, stderr: "", code: 0 }));
+    try {
+      const result = await Effect.runPromise(
+        probeFx(FX_ACP_DESCRIPTOR.defaultSettings(), { GEMINI_API_KEY: "gemini" }).pipe(
+          Effect.provide(Layer.merge(FetchHttpClient.layer, NodeServices.layer)),
+        ),
+      );
+      expect(result.auth).toEqual({ status: "authenticated", type: auth, label });
+      expect(result.accountUsage).toBeUndefined();
+      expect(spawn).toHaveBeenCalledTimes(2);
+      expect(
+        fxBillingIdentityKey({
+          binaryPath: "fx",
+          authSource: auth,
+          team: "unrelated",
+          environment: { GEMINI_API_KEY: "gemini" },
+        }),
+      ).toBeUndefined();
+    } finally {
+      spawn.mockRestore();
+    }
   });
 
   it("labels a Gateway login with the Vercel team it bills", () => {

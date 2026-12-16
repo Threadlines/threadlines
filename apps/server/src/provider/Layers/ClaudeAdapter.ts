@@ -16,6 +16,7 @@ import {
   type PermissionDecisionClassification,
   type PermissionResult,
   type PermissionUpdate,
+  type SDKAPIRetryMessage,
   type SDKAssistantMessageError,
   type SDKControlGetContextUsageResponse,
   type SDKMessage,
@@ -938,6 +939,7 @@ interface ClaudeQueryRuntime extends AsyncIterable<SDKMessage> {
   /** The end of a shell task's output (the last 8 KiB), running or ended.
    *  Optional: absent on CLIs that predate the get_task_output request. */
   readonly getTaskOutput?: (taskId: string) => Promise<{
+    readonly task_id?: string;
     readonly output: string;
     readonly total_bytes: number;
     readonly truncated: boolean;
@@ -1299,6 +1301,7 @@ export function lockDownClaudeQueryOptions(
       CLAUDE_CODE_SILENT_TURN_REMINDER: "0",
     },
     settings,
+    ...(base.settingsDelivery !== undefined ? { settingsDelivery: base.settingsDelivery } : {}),
     extraArgs: { "thinking-display": "summarized" },
     includePartialMessages: true,
     systemPrompt: {
@@ -1691,11 +1694,12 @@ function isApiErrorResult(result: SDKResultMessage, apiErrorSeen = false): boole
   if (result.subtype !== "success" || result.is_error !== true) {
     return false;
   }
-  // Skipped actions alone leave Claude's reply in the result; a service error
-  // in the same turn (a status, or the note in place of a reply) still fails it.
+  // Skipped actions alone leave Claude's reply in the result. A service error
+  // or a five-hour stop in the same turn still fails it.
   return (
     apiErrorSeen ||
     typeof result.api_error_status === "number" ||
+    result.terminal_reason === "five_hour_line_reached" ||
     claudeAutoModeUncheckedDenials(result).length === 0
   );
 }
@@ -1721,13 +1725,19 @@ export function claudeAutoModeUncheckedNotice(result: SDKResultMessage): string 
   };
   const noVerdict = skipped((reason) => reason === "no_verdict");
   const noCheck = skipped((reason) => reason === "no_check_in_session");
-  // Claude Code may add reasons; those still get a plain note.
-  const other = skipped((reason) => reason !== "no_verdict" && reason !== "no_check_in_session");
+  const nobodyToAsk = skipped((reason) => reason === "nobody_to_ask");
+  // Claude Code may add reasons. Those still get a plain note.
+  const other = skipped(
+    (reason) =>
+      reason !== "no_verdict" && reason !== "no_check_in_session" && reason !== "nobody_to_ask",
+  );
   return [
     noVerdict !== undefined &&
       `Auto mode's safety check didn't answer, so Claude skipped ${noVerdict}. Send the message again to retry.`,
     noCheck !== undefined &&
       `Auto mode's safety check doesn't run in this session, so Claude skipped ${noCheck}.`,
+    nobodyToAsk !== undefined &&
+      `Claude skipped ${nobodyToAsk} because it needed approval and had no one to ask.`,
     other !== undefined && `Auto mode couldn't check ${other}, so Claude skipped it.`,
     "Nothing was judged unsafe.",
   ]
@@ -2017,6 +2027,8 @@ export function claudeFailureCategory(
   if (fromApiError) return fromApiError;
   if (!result) return undefined;
   switch (result.terminal_reason) {
+    case "five_hour_line_reached":
+      return "rate_limit";
     case "prompt_too_long":
       return "context_length";
     case "max_turns":
@@ -3112,27 +3124,35 @@ function titleForToolName(toolName: string, itemType: CanonicalItemType): string
 
 /** Renders an SDK `api_retry` system message as a short status line, e.g.
  *  "Claude API rate limited, retrying in 4s (attempt 2/10)". */
-function describeApiRetry(message: unknown): string {
-  const record = message && typeof message === "object" ? (message as Record<string, unknown>) : {};
-  const status = typeof record.error_status === "number" ? record.error_status : null;
+function describeApiRetry(message: SDKAPIRetryMessage): string {
+  const { error_status: status, usage_limit: limit } = message;
+  const seconds = Math.max(1, Math.round(message.retry_delay_ms / 1000));
+  const delay = Number.isFinite(seconds) ? ` in ${Duration.format(Duration.seconds(seconds))}` : "";
+  const attempts =
+    Number.isFinite(message.attempt) && Number.isFinite(message.max_retries)
+      ? ` (attempt ${message.attempt}/${message.max_retries})`
+      : "";
+  if (limit) {
+    const name =
+      limit.rate_limit_type
+        ?.replace(/^five_hour/, "5-hour")
+        .replace(/^seven_day/, "weekly")
+        .replace("_opus", " Opus")
+        .replace("_sonnet", " Sonnet")
+        .replaceAll("_", " ") || "usage";
+    const reset = new Date(limit.resets_at * 1000);
+    const when = Number.isFinite(reset.getTime()) ? ` It resets at ${reset.toUTCString()}.` : "";
+    return `Claude reached its ${name} limit.${when} Claude will retry${delay}${attempts}.`;
+  }
   const reason =
     status === 429
       ? "Claude API rate limited"
       : status === 529
         ? "Claude API overloaded"
-        : status !== null
+        : typeof status === "number"
           ? `Claude API error ${status}`
           : "Claude API connection issue";
-  const delayMs = typeof record.retry_delay_ms === "number" ? record.retry_delay_ms : undefined;
-  const delay =
-    delayMs !== undefined
-      ? `, retrying in ${Math.max(1, Math.round(delayMs / 1000))}s`
-      : ", retrying";
-  const attempt = typeof record.attempt === "number" ? record.attempt : undefined;
-  const maxRetries = typeof record.max_retries === "number" ? record.max_retries : undefined;
-  const attempts =
-    attempt !== undefined && maxRetries !== undefined ? ` (attempt ${attempt}/${maxRetries})` : "";
-  return `${reason}${delay}${attempts}`;
+  return `${reason}, retrying${delay}${attempts}`;
 }
 
 /**
@@ -3369,11 +3389,8 @@ function supportsClaudeAppendOnly(cliVersion: string | undefined): boolean {
 const ASK_USER_QUESTION_UNANSWERED_CAPABILITY = "ask_user_question_unanswered_v1";
 
 /**
- * How each unanswered question went unanswered, as AskUserQuestion's
- * `annotations` (keyed by question text, like its answers). Claude doesn't
- * read these, its answers say it in words; they keep the transcript exact.
- * Only for a CLI that lists the capability: an older one refuses the whole
- * answer when it sees them.
+ * Older CLIs reject annotations. On newer ones, replied_in_chat tells Claude
+ * to wait for another user message. Threadlines already sent that text in answers.
  */
 function claudeUnansweredAnnotations(input: {
   readonly unanswered: UserInputUnanswered | undefined;
@@ -3388,7 +3405,9 @@ function claudeUnansweredAnnotations(input: {
   }
   const entries = input.questionIds.flatMap((id) => {
     const reason = input.unanswered?.[id];
-    return reason === undefined ? [] : [[id, { unanswered: reason }] as const];
+    return reason === undefined || reason === "replied_in_chat"
+      ? []
+      : [[id, { unanswered: reason }] as const];
   });
   return entries.length > 0 ? Object.fromEntries(entries) : undefined;
 }
@@ -3455,6 +3474,8 @@ function claudeCanForkCodeModeWithoutCodeMode(
 
 /** The oldest Claude Code that reads MCP servers from the initialize request over stdin. */
 const MINIMUM_CLAUDE_MCP_SERVERS_DELIVERY_INITIALIZE_VERSION = "2.1.326";
+const MINIMUM_CLAUDE_SETTINGS_DELIVERY_INITIALIZE_VERSION = "2.1.327";
+const MINIMUM_CLAUDE_ALLOW_ACCOUNT_SWITCH_VERSION = "2.1.341";
 
 /** The oldest Claude Code that takes `config` as a permission answer's classification. */
 const MINIMUM_CLAUDE_CONFIG_CLASSIFICATION_VERSION = "2.1.336";
@@ -3516,6 +3537,25 @@ function claudeMcpServersDelivery(
     compareSemverVersions(cliVersion, MINIMUM_CLAUDE_MCP_SERVERS_DELIVERY_INITIALIZE_VERSION) >= 0
     ? "initialize"
     : "argv";
+}
+
+/** These launch modes cannot read or confirm inline settings over stdin. */
+function claudeSettingsDelivery(
+  cliVersion: string | undefined,
+  extraArgs: Readonly<Record<string, string | null>>,
+): "initialize" | "argv" {
+  if (
+    cliVersion === undefined ||
+    parseSemver(cliVersion) === null ||
+    compareSemverVersions(cliVersion, MINIMUM_CLAUDE_SETTINGS_DELIVERY_INITIALIZE_VERSION) < 0 ||
+    extraArgs["sdk-url"] !== undefined ||
+    extraArgs.settings !== undefined ||
+    extraArgs.bg !== undefined ||
+    (extraArgs.worktree !== undefined && extraArgs.tmux !== undefined)
+  ) {
+    return "argv";
+  }
+  return "initialize";
 }
 
 /** A finished workflow's output file holds every agent's final entry and the
@@ -8868,11 +8908,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         return;
       }
       case "api_retry": {
-        // First-attempt retries are routine stream hiccups the SDK absorbs on
-        // its own; keep those in server diagnostics only. Cascades that reach
-        // attempt 2+ still surface as an activity warning.
-        const attempt = (message as { readonly attempt?: unknown }).attempt;
-        if (typeof attempt === "number" && attempt <= 1) {
+        // A usage limit can leave even the first retry waiting for hours.
+        if (message.attempt <= 1 && !message.usage_limit) {
           yield* Effect.logInfo("claude.api-retry.first-attempt", {
             threadId: context.session.threadId,
             message,
@@ -10893,6 +10930,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             : {}),
         },
         mcpServersDelivery,
+        settingsDelivery: claudeSettingsDelivery(launchVersion, extraArgs),
         ...(apiModelId ? { model: apiModelId } : {}),
         pathToClaudeCodeExecutable: claudeBinaryPath,
         systemPrompt: {
@@ -11027,7 +11065,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               : []),
           ],
         },
-        env: sdkEnvironment,
+        // Account folders share transcripts. Only a native resume needs the
+        // selected login to continue another account's session. Older CLIs
+        // ignore this variable but would reject --allow-account-switch.
+        env: existingResumeSessionId
+          ? { ...sdkEnvironment, CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: "1" }
+          : sdkEnvironment,
         ...(input.cwd || pageAssets !== undefined
           ? {
               additionalDirectories: [
@@ -11056,6 +11099,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             input.projectInstructions,
           )
         : normalQueryOptions;
+      // Side answers rebuild extraArgs, so apply the resume flag to the final query.
+      if (
+        existingResumeSessionId &&
+        launchVersion !== undefined &&
+        parseSemver(launchVersion) !== null &&
+        compareSemverVersions(launchVersion, MINIMUM_CLAUDE_ALLOW_ACCOUNT_SWITCH_VERSION) >= 0 &&
+        queryOptions.extraArgs?.["allow-account-switch"] === undefined
+      ) {
+        queryOptions.extraArgs = { ...queryOptions.extraArgs, "allow-account-switch": null };
+      }
 
       yield* Effect.annotateCurrentSpan({
         "provider.kind": PROVIDER,
@@ -11081,11 +11134,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         "claude.query.include_partial_messages": true,
         "claude.query.enable_file_checkpointing": true,
         "claude.query.prompt_suggestions": queryOptions.promptSuggestions === true,
+        "claude.query.settings_delivery": queryOptions.settingsDelivery ?? "argv",
         "claude.query.mcp_servers_delivery": queryOptions.mcpServersDelivery ?? "argv",
         "claude.query.additional_directories": input.cwd ? [input.cwd] : [],
         "claude.query.setting_sources": [...CLAUDE_SETTING_SOURCES],
         "claude.query.settings_json": encodeJsonStringForDiagnostics(settings) ?? "",
-        "claude.query.extra_args_json": encodeJsonStringForDiagnostics(extraArgs) ?? "",
+        "claude.query.extra_args_json":
+          encodeJsonStringForDiagnostics(queryOptions.extraArgs) ?? "",
         "claude.query.path_to_executable": claudeBinaryPath,
       });
 
@@ -11950,6 +12005,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       Effect.orElseSucceed(() => Option.none()),
     );
     if (Option.isNone(read)) return { status: "pending" } as const;
+    // Another client can reuse our request ID in a shared session.
+    if (read.value.task_id !== undefined && read.value.task_id !== taskId) {
+      return { status: "pending" } as const;
+    }
     const { output, total_bytes: totalBytes } = read.value;
     return {
       status: "running",
@@ -12242,6 +12301,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       return;
     }
 
+    // A real rewind includes failed backups in skippedLinks. Never add the counts.
+    const { skippedForFailedBackup = 0, skippedLinks = 0 } = result.value;
+    if (skippedForFailedBackup > 0 || skippedLinks > 0) {
+      yield* emitRuntimeWarning(
+        context,
+        "Claude could not restore all files. Check your changes before continuing.",
+        { userMessageId, skippedForFailedBackup, skippedLinks },
+        { warningKind: "partial-rewind" },
+      );
+    }
     if (!result.value.canRewind) {
       yield* Effect.logWarning("claude.rewind-files.unavailable", {
         threadId: context.session.threadId,

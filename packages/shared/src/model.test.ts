@@ -90,7 +90,7 @@ describe("codexModelRetirementNotice", () => {
   it("warns ChatGPT users at the retirement date without changing API models", () => {
     expect(
       codexModelRetirementNotice("gpt-5.5", "chatgpt", Date.parse("2026-09-18")),
-    ).toMatchObject({ retired: false, replacement: "gpt-5.6-sol" });
+    ).toMatchObject({ retired: false, replacement: "gpt-6.3-astra" });
     expect(
       codexModelRetirementNotice("gpt-5.5", "chatgpt", Date.parse("2026-10-14")),
     ).toMatchObject({ retired: true });
@@ -106,6 +106,9 @@ describe("codexModelRetirementNotice", () => {
 describe("normalizeModelSlug", () => {
   it("maps known aliases to canonical slugs", () => {
     const claude = ProviderDriverKind.make("claudeAgent");
+    for (const alias of ["6.3", "gpt-6.3", "astra", "6.3-astra"]) {
+      expect(normalizeModelSlug(alias)).toBe("gpt-6.3-astra");
+    }
     expect(normalizeModelSlug("5.6")).toBe("gpt-5.6-sol");
     expect(normalizeModelSlug("gpt-5.6")).toBe("gpt-5.6-sol");
     expect(normalizeModelSlug("sol")).toBe("gpt-5.6-sol");
@@ -339,7 +342,7 @@ describe("descriptor helpers", () => {
     );
   });
 
-  it("orders ultra above max in ascending reasoning levels", () => {
+  it("orders persistent above ultra and max in ascending reasoning levels", () => {
     const caps = createModelCapabilities({
       optionDescriptors: [
         {
@@ -347,6 +350,7 @@ describe("descriptor helpers", () => {
           label: "Reasoning",
           type: "select",
           options: [
+            { id: "persistent", label: "Persistent" },
             { id: "ultra", label: "Ultra" },
             { id: "low", label: "Low" },
             { id: "max", label: "Max" },
@@ -358,7 +362,7 @@ describe("descriptor helpers", () => {
     const descriptor = caps.optionDescriptors?.[0];
     expect(
       descriptor?.type === "select" ? descriptor.options.map((option) => option.id) : [],
-    ).toEqual(["low", "max", "ultra"]);
+    ).toEqual(["low", "max", "ultra", "persistent"]);
   });
 
   it("builds wire-format option selections from descriptors", () => {

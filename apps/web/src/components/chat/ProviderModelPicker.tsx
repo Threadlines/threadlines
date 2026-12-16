@@ -175,6 +175,9 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     activeEntry?.driverKind === "codex" && addressedAgent === null
       ? codexModelRetirementNotice(activeModel, activeEntry.snapshot.auth.type)
       : undefined;
+  const replacementOption = retirement
+    ? selectedInstanceOptions.find((option) => option.slug === retirement.replacement)
+    : undefined;
   // If the current slug belongs to a different instance (for example after
   // a provider switch or disable), prefer the active instance's first
   // option so the trigger icon and label stay in sync instead of showing
@@ -322,7 +325,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
         <span
           className={cn(
             "relative z-[1] flex min-w-0 w-full box-border items-center gap-2 overflow-hidden",
-            props.compact ? "max-w-36 sm:pl-1" : undefined,
+            props.compact ? "max-sm:gap-1.5 sm:max-w-36 sm:pl-1" : undefined,
           )}
         >
           {activeEntry ? (
@@ -396,17 +399,17 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
               role="status"
             >
               <p>{retirement.message}</p>
-              {selectedInstanceOptions.some((option) => option.slug === retirement.replacement) ? (
+              {replacementOption ? (
                 <Button
                   type="button"
                   size="xs"
                   variant="ghost"
                   className="mt-1"
                   onClick={() =>
-                    handleInstanceModelChange(activeInstanceId, retirement.replacement)
+                    handleInstanceModelChange(activeInstanceId, replacementOption.slug)
                   }
                 >
-                  Use GPT-5.6 Sol
+                  Use {replacementOption.name}
                 </Button>
               ) : null}
             </div>

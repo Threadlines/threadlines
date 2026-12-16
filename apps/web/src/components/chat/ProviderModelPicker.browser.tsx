@@ -1,4 +1,5 @@
 import {
+  DEFAULT_MODEL,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
@@ -402,8 +403,8 @@ describe("ProviderModelPicker", () => {
   it("offers a replacement for a retired ChatGPT model saved on a thread", async () => {
     const provider = buildCodexProvider([
       {
-        slug: "gpt-5.6-sol",
-        name: "GPT-5.6 Sol",
+        slug: DEFAULT_MODEL,
+        name: "GPT-6.3 Astra",
         isCustom: false,
         capabilities: createModelCapabilities({ optionDescriptors: [] }),
       },
@@ -423,8 +424,8 @@ describe("ProviderModelPicker", () => {
           ),
         )
         .toBeVisible();
-      await page.getByRole("button", { name: "Use GPT-5.6 Sol" }).click();
-      expect(mounted.onInstanceModelChange).toHaveBeenCalledWith(CODEX_INSTANCE_ID, "gpt-5.6-sol");
+      await page.getByRole("button", { name: "Use GPT-6.3 Astra" }).click();
+      expect(mounted.onInstanceModelChange).toHaveBeenCalledWith(CODEX_INSTANCE_ID, DEFAULT_MODEL);
     } finally {
       await mounted.cleanup();
     }

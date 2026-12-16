@@ -38,6 +38,24 @@ describe("composerProviderSlashList", () => {
     ).toEqual({ commands: provider.slashCommands, slashSkills: [] });
   });
 
+  it("lists fx's compact command only after the session advertises it, without slash skills", () => {
+    const input = {
+      provider: { slashCommands: [], skills: [skill("review")] },
+      threadlinesCommands: THREADLINES,
+    };
+    const compact = { name: "compact", description: "Summarize context into a fresh window" };
+    expect(composerProviderSlashList({ ...input, sessionCommands: undefined })).toEqual({
+      commands: [],
+      slashSkills: [],
+    });
+    expect(
+      composerProviderSlashList({ ...input, sessionCommands: [compact, { name: "model" }] }),
+    ).toEqual({
+      commands: [compact],
+      slashSkills: [],
+    });
+  });
+
   it("lists the status's skills, then the session's commands with the session's entry first", () => {
     const provider = {
       slashCommands: [],

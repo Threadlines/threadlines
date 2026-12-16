@@ -151,6 +151,7 @@ import {
   MuseReadOutputResult,
   museRequestType,
   MuseSessionClosed,
+  museSessionClosedMessage,
   type MuseSessionResult,
   MuseSessionResult as MuseSessionResultSchema,
   MuseSubscriptionUsage,
@@ -161,6 +162,7 @@ import {
   MuseTurnForegroundCompleted,
   MuseTurnRetry,
   MuseTurnStarted,
+  museTurnSucceeded,
   MuseTurnStartResult,
   MuseTurnUnqueued,
   type MuseUserInput,
@@ -456,16 +458,26 @@ const decodeReadOutput = decodeWith(MuseReadOutputResult);
 const decodeSubscriptionUsage = decodeWith(MuseSubscriptionUsage);
 const decodeAccountState = decodeWith(MuseAccountState);
 
-/** Why a Muse turn failed, when its error says so: a usage quota or a sign-in. */
+/** Why a Muse turn failed, when the provider tells us. */
 export function museFailureCategory(
   completed: MuseTurnCompleted,
 ): ProviderFailureCategory | undefined {
+  if (completed.finishReason === "content_filter") return "refusal";
   if (completed.error?.quota) return "rate_limit";
   return completed.error?.kind === "authRequired" ? "auth" : undefined;
 }
 
 /** A Muse turn error in the words the chat shows. */
 export function museTurnErrorMessage(completed: MuseTurnCompleted): string {
+  if (completed.finishReason === "content_filter") {
+    const refusal = completed.refusal;
+    const summary = refusal?.replyHadOutput
+      ? "Muse Code's safety filter cut the reply short"
+      : "Muse Code's safety filter blocked the reply";
+    const category = refusal?.category?.trim();
+    const message = refusal?.message?.trim();
+    return `${summary}${category ? ` (${category})` : ""}.${message ? ` ${message}` : ""}`;
+  }
   const error = completed.error;
   if (error?.quota) {
     const resets = new Date(error.quota.resetsAtMs);
@@ -1106,7 +1118,10 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
                   itemType: "context_compaction",
                   status: failed ? "failed" : "completed",
                   ...(failed ? { title: "Context compaction failed" } : {}),
-                  data: { trigger: item.trigger ?? "auto" },
+                  data: {
+                    trigger: item.trigger ?? "auto",
+                    ...(item.summarizerUsage ? { summarizerUsage: item.summarizerUsage } : {}),
+                  },
                 },
               });
               if (!failed) {
@@ -1673,6 +1688,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
         ctx.approvalIds.set(approval.approvalId, requestId);
         const requestType = museRequestType(approval.subject);
         const detail = museApprovalDetail(approval);
+        const reason = approval.reviewerReason?.trim();
         yield* emit({
           type: "request.opened",
           ...(yield* eventBase(ctx, turnId, approval.subagentOrigin?.childSessionId)),
@@ -1681,6 +1697,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           payload: {
             requestType,
             ...(detail ? { detail: detail.slice(0, 2_000) } : {}),
+            ...(reason ? { reason } : {}),
             availableDecisions: museAvailableDecisions(approval.availableChoices),
             args: {
               kind: approval.subject.kind,
@@ -1855,7 +1872,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             yield* finishTurn(
               ctx,
               turn,
-              value.terminal === "completed"
+              museTurnSucceeded(value)
                 ? { kind: "completed" }
                 : value.terminal === "cancelled" || turn.stopRequested
                   ? {
@@ -2029,7 +2046,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           case "session/closed": {
             const closed = decodeSessionClosed(params);
             if (Option.isSome(closed) && ctx.host && !ctx.host.closing) {
-              yield* onHostLost(ctx, ctx.host, "Muse Code closed this conversation.");
+              yield* onHostLost(ctx, ctx.host, museSessionClosedMessage(closed.value.reason));
             }
             return;
           }

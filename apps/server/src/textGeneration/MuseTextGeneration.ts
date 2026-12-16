@@ -31,7 +31,10 @@ import {
 import {
   MuseAccountState,
   MuseItemEvent,
+  MuseSessionClosed,
+  museSessionClosedMessage,
   MuseTurnCompleted,
+  museTurnSucceeded,
 } from "../provider/muse/MuseProtocol.ts";
 import type { ProviderInstanceEnvironment } from "@threadlines/contracts";
 import { museTurnErrorMessage } from "../provider/Layers/MuseAdapter.ts";
@@ -42,6 +45,7 @@ import {
 
 const GENERATION_TIMEOUT = Duration.seconds(180);
 const decodeItemEvent = Schema.decodeUnknownOption(MuseItemEvent);
+const decodeClosed = Schema.decodeUnknownOption(MuseSessionClosed);
 const decodeCompleted = Schema.decodeUnknownOption(MuseTurnCompleted);
 const decodeAccount = Schema.decodeUnknownOption(MuseAccountState);
 
@@ -128,10 +132,18 @@ export const makeMuseTextGeneration = (options: MuseTextGenerationOptions) =>
                   ) {
                     finalText = event.value.item.text;
                   }
+                } else if (notification.method === "session/closed") {
+                  const closed = decodeClosed(notification.params);
+                  if (Option.isSome(closed)) {
+                    yield* Deferred.fail(
+                      done,
+                      failure(museSessionClosedMessage(closed.value.reason)),
+                    );
+                  }
                 } else if (notification.method === "turn/completed") {
                   const completed = decodeCompleted(notification.params);
                   if (Option.isNone(completed) || completed.value.turnId !== turnId) return;
-                  if (completed.value.terminal === "completed") {
+                  if (museTurnSucceeded(completed.value)) {
                     yield* Deferred.succeed(done, finalText);
                   } else {
                     yield* Deferred.fail(done, failure(museTurnErrorMessage(completed.value)));
