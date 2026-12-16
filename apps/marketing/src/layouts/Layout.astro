@@ -144,18 +144,24 @@ const siteStructuredData = {
               </svg>
               <span class="nav-gh-label">GitHub</span>
             </a>
-            <!-- Light or dark: the same choice as the footer's, which also offers System. -->
-            <span class="theme-switch" role="radiogroup" aria-label="Appearance">
-              <button type="button" role="radio" aria-checked="false" tabindex="-1" data-scheme="light" aria-label="Light"
-                ><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"
+            <!-- Light or dark: one click toggles either way; the footer also offers System. -->
+            <button
+              type="button"
+              class="theme-switch"
+              role="switch"
+              aria-checked="false"
+              aria-label="Dark mode"
+            >
+              <span class="theme-opt" data-scheme="light" aria-hidden="true"
+                ><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
                   ><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path></svg
-                ></button
-              ><button type="button" role="radio" aria-checked="false" tabindex="-1" data-scheme="dark" aria-label="Dark"
-                ><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"
+                ></span
+              ><span class="theme-opt" data-scheme="dark" aria-hidden="true"
+                ><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
                   ><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"></path></svg
-                ></button
+                ></span
               >
-            </span>
+            </button>
             <a class="btn btn-sm" href="/download">Download</a>
           </nav>
         </div>
@@ -206,18 +212,18 @@ const siteStructuredData = {
       const themeColors = [...document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]')];
       const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
       const radios = [...document.querySelectorAll<HTMLInputElement>('input[name="tl-scheme"]')];
-      const switches = [...document.querySelectorAll<HTMLButtonElement>(".theme-switch [role=radio]")];
+      const themeSwitch = document.querySelector<HTMLButtonElement>(".theme-switch");
       const choice = () => (root.dataset.theme === "light" || root.dataset.theme === "dark" ? root.dataset.theme : "system");
+      const shownScheme = () => {
+        const current = choice();
+        return current === "system" ? (systemDark.matches ? "dark" : "light") : current;
+      };
       const sync = () => {
         const current = choice();
         for (const radio of radios) radio.checked = radio.value === current;
         // The nav's switch shows the scheme on screen, System included.
-        const shown = current === "system" ? (systemDark.matches ? "dark" : "light") : current;
-        for (const button of switches) {
-          const on = button.dataset.scheme === shown;
-          button.setAttribute("aria-checked", String(on));
-          button.tabIndex = on ? 0 : -1;
-        }
+        const shown = shownScheme();
+        themeSwitch?.setAttribute("aria-checked", String(shown === "dark"));
         // System: each tag keeps its own scheme's color; a choice sets both.
         for (const meta of themeColors) {
           const dark = current === "system" ? meta.media.includes("dark") : current === "dark";
@@ -240,7 +246,13 @@ const siteStructuredData = {
       window.addEventListener("pageshow", (event) => {
         if (event.persisted) restore();
       });
-      const choose = (value: string) => {
+      let fadeTimer = 0;
+      const choose = (value: string, animate = false) => {
+        if (animate) {
+          root.classList.add("tl-theme-fade");
+          window.clearTimeout(fadeTimer);
+          fadeTimer = window.setTimeout(() => root.classList.remove("tl-theme-fade"), 260);
+        }
         try {
           if (value === "light" || value === "dark") localStorage.setItem("tl-theme", value);
           else localStorage.removeItem("tl-theme");
@@ -252,23 +264,12 @@ const siteStructuredData = {
       };
       for (const radio of radios) {
         radio.addEventListener("change", () => {
-          if (radio.checked) choose(radio.value);
+          if (radio.checked) choose(radio.value, true);
         });
       }
-      // A radio group: click or Space picks, the arrow keys move to the other choice and pick it.
-      switches.forEach((button, i) => {
-        // Picking the scheme already on screen still pins it, so a later change on the computer doesn't move it.
-        button.addEventListener("click", () => {
-          const scheme = button.dataset.scheme ?? "light";
-          if (choice() !== scheme) choose(scheme);
-        });
-        button.addEventListener("keydown", (event) => {
-          if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
-          event.preventDefault();
-          const next = switches[(i + 1) % switches.length]!;
-          choose(next.dataset.scheme ?? "light");
-          next.focus();
-        });
+      // One click toggles between light and dark in either direction.
+      themeSwitch?.addEventListener("click", () => {
+        choose(shownScheme() === "dark" ? "light" : "dark", true);
       });
       systemDark.addEventListener("change", () => {
         sync();
@@ -384,6 +385,21 @@ const siteStructuredData = {
     border-radius: 4px;
   }
 
+  html.tl-theme-fade,
+  html.tl-theme-fade body,
+  html.tl-theme-fade .nav,
+  html.tl-theme-fade .footer,
+  html.tl-theme-fade .btn,
+  html.tl-theme-fade .k-table-compare thead th,
+  html.tl-theme-fade [data-compare-window],
+  html.tl-theme-fade [data-compare-window] * {
+    transition:
+      background-color 220ms var(--ease),
+      color 220ms var(--ease),
+      border-color 220ms var(--ease),
+      box-shadow 220ms var(--ease);
+  }
+
   @media (prefers-reduced-motion: reduce) {
     html {
       scroll-behavior: auto;
@@ -421,31 +437,39 @@ const siteStructuredData = {
     mask: var(--nt-weave-pattern) 0 0 / 8px 8px repeat;
   }
 
-  /* Light or dark, two parts. Its look follows the scheme on screen before any script runs. */
+  /* Light or dark, one click toggles either way. Its look follows the scheme on screen before any script runs. */
   .theme-switch {
     display: inline-flex;
     flex: none;
     gap: 2px;
     padding: 2px;
+    border: 0;
     border-radius: 999px;
     background: var(--surface-hover);
     box-shadow: inset 0 0 0 1px var(--border-strong);
+    font: inherit;
+    cursor: pointer;
+    transition:
+      background-color 180ms var(--ease),
+      box-shadow 180ms var(--ease);
   }
 
-  .theme-switch button {
+  .theme-switch:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .theme-opt {
     display: grid;
     place-items: center;
     width: 30px;
     height: 26px;
-    border: 0;
     border-radius: 999px;
     background: transparent;
     color: var(--fg-muted);
-    font: inherit;
-    cursor: pointer;
     transition:
-      background-color 0.18s var(--ease),
-      color 0.18s var(--ease);
+      background-color 180ms var(--ease),
+      color 180ms var(--ease);
   }
 
   .theme-switch svg {
@@ -453,35 +477,44 @@ const siteStructuredData = {
     height: 15px;
   }
 
-  .theme-switch button:hover {
+  /* Hover brightens only the inactive icon; active icons always keep contrasting var(--bg) on var(--fg). */
+  .theme-switch:hover .theme-opt {
     color: var(--fg);
   }
 
-  .theme-switch button:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 1px;
-  }
-
-  .theme-switch [data-scheme="light"],
-  :global(html[data-theme="dark"]) .theme-switch [data-scheme="dark"] {
+  .theme-switch .theme-opt[data-scheme="light"],
+  .theme-switch:hover .theme-opt[data-scheme="light"],
+  :global(html[data-theme="dark"]) .theme-switch .theme-opt[data-scheme="dark"],
+  :global(html[data-theme="dark"]) .theme-switch:hover .theme-opt[data-scheme="dark"] {
     background: var(--fg);
     color: var(--bg);
   }
 
-  :global(html[data-theme="dark"]) .theme-switch [data-scheme="light"] {
+  :global(html[data-theme="dark"]) .theme-switch .theme-opt[data-scheme="light"] {
     background: transparent;
     color: var(--fg-muted);
   }
 
+  :global(html[data-theme="dark"]) .theme-switch:hover .theme-opt[data-scheme="light"] {
+    background: transparent;
+    color: var(--fg);
+  }
+
   @media (prefers-color-scheme: dark) {
-    :global(html:not([data-theme="light"])) .theme-switch [data-scheme="dark"] {
+    :global(html:not([data-theme="light"])) .theme-switch .theme-opt[data-scheme="dark"],
+    :global(html:not([data-theme="light"])) .theme-switch:hover .theme-opt[data-scheme="dark"] {
       background: var(--fg);
       color: var(--bg);
     }
 
-    :global(html:not([data-theme="light"])) .theme-switch [data-scheme="light"] {
+    :global(html:not([data-theme="light"])) .theme-switch .theme-opt[data-scheme="light"] {
       background: transparent;
       color: var(--fg-muted);
+    }
+
+    :global(html:not([data-theme="light"])) .theme-switch:hover .theme-opt[data-scheme="light"] {
+      background: transparent;
+      color: var(--fg);
     }
   }
 

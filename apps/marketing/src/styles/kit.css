@@ -912,7 +912,7 @@ a.k-chip[data-name]:focus-visible::after {
 
 /* ---- Comparison table -------------------------------------------------------- */
 
-/* Ruled like the lists. Plain tables scroll sideways on phones; comparison tables (.k-table-compare) stack into a 2-up split. */
+/* Ruled like the lists. Plain tables scroll sideways on phones; comparison tables (.k-table-compare) stack by product. */
 .k-table-wrap {
   max-width: 980px;
   overflow-x: auto;
@@ -975,7 +975,7 @@ a.k-chip[data-name]:focus-visible::after {
   }
 }
 
-/* Comparison tables: sticky opaque column headers, tinted Threadlines column, optional groups, and stacked phone rows. */
+/* Comparison tables: sticky column headers, optional groups and stacked phone rows. */
 .k-table-compare {
   min-width: 0;
   border-collapse: separate;
@@ -997,11 +997,8 @@ a.k-chip[data-name]:focus-visible::after {
   padding-right: 0;
 }
 
-@media (width > 640px) {
-  .k-table-compare td:nth-of-type(1) {
-    background: var(--surface);
-    color: var(--fg);
-  }
+.k-table-compare td:nth-of-type(1) {
+  color: var(--fg);
 }
 
 .k-table-compare thead th {
@@ -1014,25 +1011,15 @@ a.k-chip[data-name]:focus-visible::after {
   background: var(--bg);
 }
 
-/* Fully opaque tint for the sticky Threadlines header so rows never bleed through behind it. */
-.k-table-compare thead th:nth-child(2) {
-  background: color-mix(in srgb, var(--bg) 97%, var(--fg) 3%);
-}
-
 /* Avoid doubling the bottom rule of thead with the first row's top rule. */
 .k-table-compare tbody:first-of-type > tr:first-child > * {
   border-top: 0;
 }
 
-/* Close each table group (and ungrouped tables) with a bottom hairline. */
-.k-table-compare tbody > tr:last-child > * {
-  border-bottom: 1px solid var(--border);
-}
-
 /* Optional section headings inside long comparison tables. */
 .k-table-compare tr.k-table-group-row > th {
   width: auto;
-  padding: 28px 0 10px;
+  padding: 36px 0 12px;
   border-top: 0;
   background: transparent;
   color: var(--fg);
@@ -1042,7 +1029,7 @@ a.k-chip[data-name]:focus-visible::after {
 }
 
 .k-table-compare tbody:first-of-type > tr.k-table-group-row:first-child > th {
-  padding-top: 18px;
+  padding-top: 22px;
 }
 
 @media (width <= 640px) {
@@ -1067,14 +1054,8 @@ a.k-chip[data-name]:focus-visible::after {
 
   .k-table-compare tbody > tr {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    column-gap: 14px;
-    row-gap: 8px;
-    padding: 14px 0;
-    border-top: 1px solid var(--border);
-  }
-
-  .k-table-compare tbody:first-of-type > tr:first-child:not(.k-table-group-row) {
+    row-gap: 10px;
+    padding: 18px 0;
     border-top: 1px solid var(--border);
   }
 
@@ -1084,7 +1065,7 @@ a.k-chip[data-name]:focus-visible::after {
 
   .k-table-compare tbody > tr.k-table-group-row {
     display: block;
-    padding: 24px 0 8px;
+    padding: 32px 0 12px;
     border-top: 0;
   }
 
@@ -1105,11 +1086,19 @@ a.k-chip[data-name]:focus-visible::after {
   }
 
   .k-table-compare tbody > tr > th[scope="row"] {
-    grid-column: 1 / -1;
+    font-size: 1rem;
     font-weight: 600;
   }
 
+  .k-table-compare tbody td {
+    display: grid;
+    grid-template-columns: max(5.25rem, 28%) minmax(0, 1fr);
+    column-gap: 12px;
+    overflow-wrap: anywhere;
+  }
+
   .k-table-compare tr.k-table-group-row > th {
+    font-size: 1.25rem;
     padding: 0;
   }
 }

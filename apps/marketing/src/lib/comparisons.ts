@@ -69,6 +69,8 @@ export interface Comparison {
   description: string;
   headline: string;
   intro: string;
+  /** The other app's version when checked, shown beside Threadlines' latest stable version. */
+  otherVersion?: string;
   /** One line for the /compare grid. */
   summary: string;
   status?: ComparisonStatus;
@@ -137,26 +139,24 @@ export const COMPARISONS: readonly Comparison[] = [
     slug: "conductor",
     name: "Conductor",
     maker: "Meta",
-    title: "Conductor app alternative for Claude Code and Codex | Threadlines",
+    title: "Conductor alternative: Threadlines vs Conductor",
     description:
-      "Conductor is a Mac app for coding agents, now part of Meta. Threadlines is a free, open-source app for Mac, Windows and Linux that runs Claude Code, Codex and more.",
-    headline: "A free, open-source Conductor alternative",
+      "Comparing Conductor alternatives? Threadlines is a free, MIT-licensed desktop app for Mac, Windows and Linux that puts Claude Code and Codex in one room.",
+    headline: "A Conductor alternative for Mac, Windows and Linux",
     summary:
-      "A closed-source Mac app, now part of Meta. Threadlines is free, open source, and runs on Mac, Windows and Linux.",
+      "Conductor runs on Mac and offers shared cloud workspaces. Threadlines is open source and lets multiple agents share one chat on Mac, Windows and Linux.",
     intro:
-      "Conductor (conductor.build) is a polished Mac app for running coding agents side by side, each in its own Git worktree. It joined Meta in November 2026. Threadlines works the same way, on Mac, Windows and Linux, and two agents can share one thread. It's free and MIT-licensed, so the code stays public whatever happens to the project.",
+      "Conductor is a closed-source Mac app for coding agents, now part of Meta. Threadlines is a free, MIT-licensed alternative for Mac, Windows and Linux that puts Claude Code and Codex in one room without a Threadlines account.",
+    otherVersion: "0.105.0",
     status: {
       heading: "Conductor joined Meta and kept going",
-      text: "On November 4, 2026, Conductor said it was joining Meta and would wind down. A week later it changed course. It's now part of Meta and still being developed, and its announcement no longer says Conductor Cloud is closing.",
+      text: "You can download Conductor for Mac again. The team reversed its shutdown plans and continues to ship updates at Meta.",
       timeline: [
         {
           date: "Nov 4",
-          text: "Joining Meta. New sign-ups and downloads stop, and Conductor Cloud is set to close.",
+          text: "Conductor announced the Meta deal and plans to wind down. It paused downloads.",
         },
-        {
-          date: "Nov 13",
-          text: "Version 0.94.2 says Conductor isn't shutting down. Work on it continues, and the Cloud shutdown notice is withdrawn.",
-        },
+        { date: "Nov 13", text: "The team called off the shutdown in the 0.94.2 release notes." },
       ],
       label: "Part of Meta",
       announcement: {
@@ -166,189 +166,311 @@ export const COMPARISONS: readonly Comparison[] = [
     },
     rows: [
       {
-        icon: "download",
-        label: "Availability",
-        threadlines: { mark: "yes", text: "Free download" },
-        other: { mark: "yes", text: "Open to new users again" },
-      },
-      {
+        group: "Where they differ most",
         icon: "monitor",
-        label: "Platforms",
+        label: "Desktop app",
         threadlines: THREADLINES_DESKTOP,
         other: { mark: "partial", text: "macOS only" },
       },
       {
+        group: "Where they differ most",
         icon: "code",
         label: "Open source",
         threadlines: { mark: "yes", text: "MIT license" },
-        other: { mark: "no", text: "Closed source" },
+        other: { mark: "no", text: "Closed source, part of Meta" },
       },
       {
-        icon: "agents",
-        label: "Agents",
-        threadlines: THREADLINES_AGENTS,
+        group: "Where they differ most",
+        icon: "message",
+        label: "Multi-agent rooms",
+        threadlines: { mark: "yes", text: "Agents share one chat and can review in parallel" },
         other: {
-          text: "Claude Code, Codex, OpenCode, Cursor, Pi. Local Cursor runs need a Cursor API key.",
+          mark: "no",
+          text: "One agent per tab. Local agents can start and manage other chats.",
         },
       },
       {
-        icon: "message",
-        label: "Two agents in one chat",
-        threadlines: { mark: "yes", text: "One can review the other's work" },
-        other: { mark: "no", text: "Each agent gets its own tab" },
-      },
-      {
+        group: "Where they differ most",
         icon: "computers",
-        label: "Your other computers",
-        threadlines: THREADLINES_COMPUTERS,
-        other: { mark: "no", text: "Its own cloud machines, not yours" },
+        label: "Your computers",
+        threadlines: {
+          mark: "yes",
+          text: "Fleet links your Macs, Windows PCs and Linux machines without an account",
+        },
+        other: {
+          mark: "partial",
+          text: "Experimental Remote Control from an iPhone while your Mac is awake",
+        },
       },
       {
-        icon: "clock",
-        label: "Scheduled and event tasks",
-        threadlines: THREADLINES_TASKS,
-        other: { mark: "partial", text: "Routines in the cloud" },
-      },
-      {
-        icon: "terminal",
-        label: "Agents in your terminal",
-        threadlines: THREADLINES_TERMINAL_AGENTS,
-        other: { mark: "partial", text: "MCP and a CLI for cloud work" },
-      },
-      {
-        icon: "branch",
-        label: "Git worktree per task",
-        threadlines: { mark: "yes", text: "Per thread" },
-        other: { mark: "yes", text: "Per workspace" },
-      },
-      {
-        icon: "sliders",
-        label: "Setup scripts",
-        threadlines: { mark: "yes", text: "Per project, in each new worktree" },
-        other: { mark: "yes", text: "Shared in a repo file, plus files to copy" },
-      },
-      {
-        icon: "pullRequest",
-        label: "Pull requests and CI",
-        threadlines: { mark: "yes", text: "Beside the thread, with fix and merge switches" },
-        other: { mark: "yes", text: "Plus GitHub stacks and Graphite" },
-      },
-      {
-        icon: "eye",
-        label: "Review in the diff",
-        threadlines: { mark: "partial", text: "Comment on pull requests, hand fixes to agents" },
-        other: { mark: "yes", text: "Edit and comment right in the diff" },
-      },
-      {
-        icon: "target",
-        label: "Start from an issue",
-        threadlines: { mark: "partial", text: "GitHub issue events start tasks" },
-        other: { mark: "yes", text: "GitHub and Linear issues" },
-      },
-      {
-        icon: "globe",
-        label: "Built-in browser",
-        threadlines: { mark: "yes", text: "Built in" },
-        other: { mark: "yes", text: "Built-in previews" },
-      },
-      {
+        group: "Where they differ most",
         icon: "cloud",
-        label: "Cloud agents",
-        threadlines: { mark: "no", text: "Agents run on your computers" },
-        other: { mark: "yes", text: "Conductor Cloud workspaces" },
+        label: "Hosted workspaces",
+        threadlines: { mark: "no", text: "Work runs on your computers" },
+        other: {
+          mark: "yes",
+          text: "GitHub repos only. Conductor stores cloud chats on its servers.",
+        },
       },
       {
+        group: "Where they differ most",
         icon: "accounts",
-        label: "Teams",
-        threadlines: { mark: "no", text: "Made for one person" },
-        other: { mark: "partial", text: "Shared cloud workspaces" },
+        label: "Team access",
+        threadlines: { mark: "no", text: "Personal workspaces" },
+        other: { mark: "yes", text: "Shared cloud workspaces and Slack" },
       },
       {
+        group: "Where they differ most",
+        icon: "branch",
+        label: "Version control",
+        threadlines: {
+          mark: "yes",
+          text: "Git and Jujutsu, including standalone and colocated jj repos",
+        },
+        other: { mark: "partial", text: "Git only" },
+      },
+      {
+        group: "Agents and workflow",
+        icon: "agents",
+        label: "Coding agents",
+        threadlines: {
+          text: "Claude Code, Codex, OpenCode, Muse Code, Antigravity, Grok Build, fx, Pi and community ACP agents",
+        },
+        other: { text: "Claude Code, Codex, OpenCode, Muse Code, Antigravity and Cursor" },
+      },
+      {
+        group: "Agents and workflow",
+        icon: "dollar",
+        label: "Cost",
+        threadlines: { text: "Free app. Use your provider plans or keys." },
+        other: {
+          text: "Free app. Use your plans or keys. Muse Ember 1.1 is free in local workspaces.",
+        },
+      },
+      {
+        group: "Agents and workflow",
+        icon: "gauge",
+        label: "Usage limits",
+        threadlines: {
+          text: "Usage meters, Continue at reset and manual account switching",
+        },
+        other: { text: "Spend and context meters, automatic resume for Claude Code and Codex" },
+      },
+      {
+        group: "Agents and workflow",
+        icon: "clock",
+        label: "Scheduled tasks",
+        threadlines: { text: "Schedules, GitHub issues and webhooks on your computers" },
+        other: { text: "Cloud routines on a schedule or via GitHub and webhooks" },
+      },
+      {
+        group: "Agents and workflow",
+        icon: "globe",
+        label: "Mac and Chrome control",
+        threadlines: {
+          mark: "yes",
+          text: "Approved Mac apps and Chrome 144+ tabs without an extension",
+        },
+        other: { mark: "no", text: "Built-in previews and Spotlight testing" },
+      },
+      {
+        group: "Agents and workflow",
+        icon: "device",
+        label: "Mobile testing",
+        threadlines: {
+          mark: "yes",
+          text: "iOS Simulator and Android Emulator with markup, logs and visual diffs",
+        },
+        other: { mark: "partial", text: "iOS Simulator previews" },
+      },
+      {
+        group: "Agents and workflow",
+        icon: "image",
+        label: "HTML in chat",
+        threadlines: {
+          text: "Sandboxed pages by default. Claude can publish to claude.ai if you enable it.",
+        },
+        other: { text: "Artifacts with shareable links and comments on elements" },
+      },
+      {
+        group: "Agents and workflow",
+        icon: "sliders",
+        label: "Themes",
+        threadlines: {
+          text: "Live art, VS Code imports and Showcase themes that sync to your phone",
+        },
+        other: { text: "Presets, custom palettes and themes agents can edit" },
+      },
+      {
+        group: "Agents and workflow",
         icon: "phone",
-        label: "Phone",
-        threadlines: THREADLINES_PHONE,
-        other: { mark: "yes", text: "iPhone app that controls your Mac" },
+        label: "Phone access",
+        threadlines: { text: "Home Screen web app with push alerts" },
+        other: { text: "Native iPhone app with iPhone Duo support" },
+      },
+      {
+        group: "Repositories and review",
+        icon: "folder",
+        label: "Git worktrees",
+        threadlines: { text: "One per thread" },
+        other: { text: "One per workspace" },
+      },
+      {
+        group: "Repositories and review",
+        icon: "fork",
+        label: "Multiple repos in one workspace",
+        threadlines: { mark: "no", text: "One repo per project" },
+        other: { mark: "yes", text: "Multiple repos in local workspaces" },
+      },
+      {
+        group: "Repositories and review",
+        icon: "terminal",
+        label: "Worktree setup",
+        threadlines: { text: "Project actions and .worktreeinclude" },
+        other: { text: "Shared scripts, Files to copy and .worktreeinclude" },
+      },
+      {
+        group: "Repositories and review",
+        icon: "pullRequest",
+        label: "Pull requests",
+        threadlines: {
+          mark: "yes",
+          text: "GitHub including Enterprise Server, GitLab, Bitbucket Cloud, Azure DevOps, Gitea, Forgejo and Codeberg",
+        },
+        other: {
+          mark: "partial",
+          text: "GitHub with stacks and Graphite. Other Git repos work locally.",
+        },
+      },
+      {
+        group: "Repositories and review",
+        icon: "issue",
+        label: "Issue trackers",
+        threadlines: {
+          text: "GitHub, GitLab, Azure Boards, Jira Cloud, Gitea, Forgejo and Codeberg",
+        },
+        other: { text: "GitHub and Linear" },
+      },
+      {
+        group: "Repositories and review",
+        icon: "eye",
+        label: "Edit in the diff",
+        threadlines: {
+          mark: "no",
+          text: "Comment on pull requests or ask an agent to make changes",
+        },
+        other: { mark: "yes", text: "Edit code and leave comments directly in the diff" },
       },
     ],
     pickThreadlines: [
-      "You want an app that's free and open source.",
-      "You want Codex to check Claude's work in the same thread.",
-      "You work on Windows or Linux, or move between computers.",
-      "You want your own Windows PC or Linux box to share the work.",
-      "You use Antigravity or fx.",
+      "You work on Windows or Linux, or want an app you can modify under the MIT license.",
+      "You want Claude Code and Codex to share context in one room.",
+      "You use Pi, fx or a community ACP agent.",
+      "You use Jujutsu or review pull requests outside GitHub.",
+      "You want agents to test a Mac app or use your open Chrome tabs with permission.",
+      "You want to move a room and its child threads between your computers with Fleet.",
     ],
     pickOther: [
-      "You already use it and like how focused it is.",
-      "You use GitHub stacks or Graphite.",
-      "You start work from Linear issues.",
-      "You like editing code right in the diff.",
+      "You want a hosted workspace your team can share.",
+      "You start work in Linear and use GitHub stacks or Graphite.",
+      "You edit code directly in the diff or work across several repos in one workspace.",
+      "You publish HTML Artifacts so others can comment on individual elements.",
+      "You want to use Muse Ember 1.1 for free in local workspaces without a Meta plan or API key.",
+      "You prefer a native iPhone app.",
     ],
     switching: {
       heading: "Coming from Conductor",
       steps: [
         {
-          title: "Bring cloud workspaces to your Mac",
-          text: "In Conductor, right-click a cloud workspace and choose Transfer to local. Settings › Account › Export data saves an archive of the rest.",
+          title: "Move cloud work to your Mac",
+          text: "For each cloud workspace you need, right-click it in Conductor and choose Transfer to local. For a copy of your chats, open Account in Settings and choose Export data.",
         },
         {
-          title: "Add your repo",
-          text: "Each Conductor workspace is a Git worktree on its own branch, so there's nothing to convert. In Threadlines, click Add project at the top of the sidebar and pick your repo's main folder.",
+          title: "Open your repo",
+          text: "In Threadlines, click Add project in the sidebar and select your repo's main folder. Don't archive or delete the workspace in Conductor while you use its worktree.",
         },
         {
-          title: "Pick up a workspace",
-          text: "If the line under the message box says a new worktree, switch it to Current checkout. Then click the branch name and choose the workspace's branch, marked worktree. The thread works in the worktree Conductor already made.",
+          title: "Pick up your worktrees",
+          text: "Under the message box, select your Conductor worktrees and add them as threads. Threadlines keeps your uncommitted changes. Nothing runs until you send a message.",
         },
         {
-          title: "Move your setup script",
-          text: "Click Add action in the top bar, paste the command and turn on Run automatically on worktree creation. Use `$THREADLINES_PROJECT_ROOT` where your local script used `$CONDUCTOR_ROOT_PATH`, and copy `.env` files in the script.",
+          title: "Reuse your setup",
+          text: "Click Add action in the top bar, paste your setup command and enable Run automatically on worktree creation. Replace `$CONDUCTOR_ROOT_PATH` with `$THREADLINES_PROJECT_ROOT`.",
         },
         {
-          title: "Sign in with the same accounts",
-          text: "Conductor ran its own copies of Claude Code and Codex. In Settings › Providers, install them if they're missing, then sign in with your Claude or ChatGPT account. If they're already signed in on this computer, Threadlines uses that.",
+          title: "Check which files carry over",
+          text: "Keep `.worktreeinclude` at the repo root. If you used Conductor's Files to copy setting, put those patterns in the file. Threadlines copies matching ignored files into new thread worktrees and skips pull request checkouts.",
+        },
+        {
+          title: "Connect your agents",
+          text: "Open Providers in Settings. Threadlines can reuse local Claude Code and Codex CLI sign-ins. If you only signed in through Conductor, sign in again when prompted. Antigravity and Grok Build use separate sign-ins for each app.",
         },
       ],
       leftBehindHeading: "What stays in Conductor",
       leftBehind: [
-        "Chats and their history. Export data in Conductor keeps a copy.",
-        "Workspaces as Conductor lists them. Their worktrees and branches stay in your repo.",
-        "Linear links, Graphite stacks and team sharing, which Threadlines doesn't have.",
+        "Threadlines opens your code and branches. It doesn't import chat history or workspace lists.",
+        "Shared cloud sessions, published Artifacts and their comments stay in Conductor.",
+        "Threadlines has no built-in support for Linear, GitHub stacks or Graphite.",
       ],
     },
     faq: [
       {
-        question: "Is Conductor shutting down?",
+        question: "Is Conductor shutting down after joining Meta?",
         answer:
-          "No. On November 4, 2026, Conductor announced it was joining Meta and winding down. On November 13 it said plans had changed: Conductor isn't shutting down, and it's still being developed as part of Meta.",
+          "No. Conductor announced plans to wind down on November 4, 2026, then reversed that decision on November 13. Mac downloads are open again.",
       },
       {
-        question: "Can I still download Conductor?",
+        question: "Is there a free Conductor alternative for Windows or Linux?",
         answer:
-          "Its website offers it to new users again. Sign-ups and downloads stopped on November 4, when it announced the Meta deal, and the Get Conductor button came back after it changed course.",
+          "Yes. Threadlines offers a Windows installer, a Linux AppImage and a Mac app under the MIT license. Conductor's desktop app runs only on macOS. Both apps are free, but your model provider may charge for usage.",
       },
       {
-        question: "Will my Conductor workspaces open in Threadlines?",
+        question: "Can Claude Code and Codex share one chat?",
         answer:
-          "Their code will. Each workspace is a Git worktree and branch in your repo, and a Threadlines thread set to Current checkout can work in it when you pick its branch under the message box. Chats stay in Conductor.",
+          "In Threadlines, invite both agents into one room. They can read the same conversation, answer side questions and review changes in parallel. In Conductor, each agent has a separate chat tab. Local agents can create and manage other chats and workspaces.",
       },
       {
-        question: "Does Threadlines use my Claude and ChatGPT plans, like Conductor?",
+        question: "Which agents can I keep if I switch?",
         answer:
-          "Yes. Both apps run the agents with your own sign-ins, and neither resells model usage.",
+          "Both apps run Claude Code, Codex, OpenCode, Muse Code and Antigravity. Conductor also offers Cursor with a Cursor API key and free access to Muse Ember 1.1 in local workspaces. Threadlines also runs Grok Build, fx, Pi and community ACP agents.",
       },
       {
-        question: "Does Threadlines run on Windows and Linux?",
+        question: "Can I keep my Conductor workspaces?",
         answer:
-          "Yes. Threadlines has a Mac app, a Windows installer and a Linux AppImage. Conductor runs only on macOS.",
+          "Yes. Transfer cloud workspaces to your Mac first. In Threadlines, open the workspace picker and look under Existing worktree. Your files and uncommitted changes stay in place. Your chats stay in Conductor.",
       },
       {
-        question: "Does Threadlines have cloud workspaces?",
+        question: "How does Threadlines compare to other Conductor competitors and alternatives?",
         answer:
-          "No. Threadlines runs agents on your own computer. You can reach it from your phone or another computer, but the work happens on your machine.",
+          "Most Conductor competitors run one agent per workspace or focus on a single platform. Threadlines is MIT-licensed, runs on Mac, Windows and Linux, puts multiple agents in one room to debug and review together, supports Jujutsu and seven Git hosts, and links your own machines without an account.",
+      },
+      {
+        question: "Can I work from my phone while my laptop is asleep?",
+        answer:
+          "Conductor Cloud can run work while your Mac sleeps. Its experimental Remote Control feature needs an awake Mac and a Conductor account on both devices. Threadlines needs an online computer running the app. You can reach another computer through Fleet without a Threadlines account. Cloud assistants like Grok Bot and Muse can also start threads on computers you approve.",
       },
     ],
-    checkedOn: "2026-11-15",
+    checkedOn: "2026-12-16",
     sources: [
       { label: "Conductor's announcement", url: "https://www.conductor.build/announcement" },
+      { label: "docs", url: "https://www.conductor.build/llms-full.txt" },
+      { label: "changelog", url: "https://www.conductor.build/changelog" },
+      {
+        label: "0.105.0 release notes",
+        url: "https://www.conductor.build/changelog/0.105.0-gpt-6-3-astra",
+      },
+      {
+        label: "0.104.0 release notes",
+        url: "https://www.conductor.build/changelog/0.104.0-free-muse-ember-1-1-through-conductor",
+      },
+      {
+        label: "0.103.0 release notes",
+        url: "https://www.conductor.build/changelog/0.103.0-antigravity-in-conductor",
+      },
+      {
+        label: "0.100.0 release notes",
+        url: "https://www.conductor.build/changelog/0.100.0-artifact-publishing-and-commenting",
+      },
       {
         label: "0.94.2 release notes",
         url: "https://www.conductor.build/changelog/0.94.2-conductor-is-back",
@@ -357,13 +479,6 @@ export const COMPARISONS: readonly Comparison[] = [
         label: "0.93.0 release notes",
         url: "https://www.conductor.build/changelog/0.93.0-conductor-is-joining-meta",
       },
-      {
-        label: "TechCrunch's report",
-        url: "https://techcrunch.com/2026/11/04/meta-acquires-ai-coding-startup-conductor/",
-      },
-      { label: "install guide", url: "https://www.conductor.build/docs/installation" },
-      { label: "docs", url: "https://www.conductor.build/llms-full.txt" },
-      { label: "changelog", url: "https://www.conductor.build/changelog" },
     ],
   },
   {
@@ -549,12 +664,7 @@ export const COMPARISONS: readonly Comparison[] = [
       "The open-source app Threadlines began from. Threadlines adds multi-agent rooms, Mac and Chrome control, Jujutsu, and zero-account Fleet; T3 Code adds native phone apps and Linear.",
     intro:
       "Threadlines began as a fork of T3 Code, and both are free, MIT-licensed apps for the agents you pay for. Threadlines adds multi-agent rooms, Mac app and Chrome control, Jujutsu, and zero-account Fleet. T3 Code goes further on native phone apps, Linear, and multi-repo projects.",
-    screenshot: {
-      src: "/Screenshots/app/two-agents.webp",
-      alt: "Threadlines with a full sidebar of projects and threads over a live-art theme, and two agents working on the same bug in one room",
-      caption:
-        "Two agents work in one room over a live-art theme. Claude's Opus keeps debugging while Codex's GPT-6.1-Sol answers on the side.",
-    },
+    otherVersion: "0.1.16",
     rows: [
       {
         group: "Where they differ most",
@@ -639,7 +749,7 @@ export const COMPARISONS: readonly Comparison[] = [
         label: "Usage limits and auto-resume",
         threadlines: {
           mark: "yes",
-          text: "Meters, pace, Continue at reset, optional account switch",
+          text: "Meters, pace, Continue at reset, manual account switch",
         },
         other: { mark: "yes", text: "Pooled across machines and hubs, banked resets" },
       },
