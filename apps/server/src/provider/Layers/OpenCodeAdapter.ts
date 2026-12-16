@@ -165,6 +165,9 @@ import {
   type OpenCodeToolIdentity,
   openCodeCommandOutput,
   openCodeSubagentReport,
+  openCodeMcpAppCall,
+  openCodeMcpAppResult,
+  openCodeMcpIdentity,
   openCodeToolData,
   openCodeToolDetail,
   openCodeToolOutputText,
@@ -1327,16 +1330,21 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             });
           }
         }
-        const detail = openCodeToolDetail(tool.identity, tool.input);
+        const mcpApp = outcome.failed
+          ? undefined
+          : openCodeMcpAppCall(tool.name, tool.input, outcome.metadata);
+        const identity = mcpApp ? openCodeMcpIdentity(mcpApp) : tool.identity;
+        const detail = openCodeToolDetail(identity, tool.input);
         const resultText = openCodeToolOutputText(outcome.content);
         yield* emit({
           type: "item.completed",
           ...(yield* eventBase(ctx, tool.sessionId, tool.turnId)),
           itemId: RuntimeItemId.make(tool.callId),
           payload: {
-            itemType: tool.identity.itemType,
+            itemType: identity.itemType,
+            ...(mcpApp ? { mcpApp } : {}),
             status: outcome.declined ? "declined" : outcome.failed ? "failed" : "completed",
-            title: tool.identity.title,
+            title: identity.title,
             ...(detail ? { detail } : {}),
             data:
               tool.identity.kind === "subagent"
@@ -1349,7 +1357,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 : {
                     ...openCodeToolData({
                       name: tool.name,
-                      identity: tool.identity,
+                      identity,
                       directory: ctx.directory,
                       toolInput: tool.input,
                       metadata: outcome.metadata,
@@ -4866,6 +4874,67 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
         yield* resolveQuestion(ctx, requestId, answers);
       });
 
+    const appRequest = <A>(method: string, request: (signal: AbortSignal) => Promise<A>) =>
+      runOpenCode(method, request, { timeoutMs: null }).pipe(
+        Effect.timeoutOrElse({
+          duration: Duration.seconds(30),
+          orElse: () => Effect.fail(new OpenCodeError({ operation: method, detail: "Timed out." })),
+        }),
+        Effect.mapError(toRequestError(method)),
+      );
+
+    const readMcpResource: NonNullable<OpenCodeAdapterShape["readMcpResource"]> = (
+      threadId,
+      input,
+    ) =>
+      Effect.gen(function* () {
+        const ctx = yield* requireSession(threadId);
+        return yield* appRequest("mcp.app.resource", async (signal) => {
+          const { data } = await ctx.client.experimental.mcp.app.resource(
+            {
+              sessionID: ctx.rootSessionId,
+              location: { directory: ctx.directory },
+              server: input.server,
+              uri: input.uri,
+            },
+            { signal },
+          );
+          if (
+            !Array.isArray(data?.contents) ||
+            !data.contents.every(
+              (part) =>
+                isRecord(part) &&
+                typeof part.uri === "string" &&
+                (part.mimeType === undefined || typeof part.mimeType === "string") &&
+                (part.type === "text"
+                  ? typeof part.text === "string"
+                  : part.type === "blob" && typeof part.blob === "string"),
+            )
+          )
+            throw new Error("Invalid MCP resource response.");
+          return data.contents;
+        });
+      });
+
+    const callMcpTool: NonNullable<OpenCodeAdapterShape["callMcpTool"]> = (threadId, input) =>
+      Effect.gen(function* () {
+        const ctx = yield* requireSession(threadId);
+        return yield* appRequest("mcp.app.call", async (signal) => {
+          const { data } = await ctx.client.experimental.mcp.app.call(
+            {
+              sessionID: ctx.rootSessionId,
+              location: { directory: ctx.directory },
+              server: input.server,
+              name: input.tool,
+              arguments: input.arguments,
+            },
+            { signal },
+          );
+          if (!Array.isArray(data?.content)) throw new Error("Invalid MCP tool response.");
+          return openCodeMcpAppResult(data);
+        });
+      });
+
     const compactContext: NonNullable<OpenCodeAdapterShape["compactContext"]> = (threadId) =>
       Effect.gen(function* () {
         const ctx = yield* requireSession(threadId);
@@ -5836,6 +5905,8 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
       steerTurn,
       interruptTurn,
       compactContext,
+      readMcpResource,
+      callMcpTool,
       releaseBackgroundCommands,
       noteExtensionsChanged,
       respondToRequest,

@@ -6,6 +6,7 @@
  *
  * @module providerAuthCommands
  */
+import type { ProviderAuthFlow } from "@threadlines/contracts";
 import { bashWord, wslCommand } from "./wsl.ts";
 
 export const CODEX_DRIVER_KIND = "codex";
@@ -32,7 +33,10 @@ export const BROWSER_SIGN_IN_DRIVERS: ReadonlySet<string> = new Set([
  * (which provider to connect, then a key or a code), with the agent's own
  * terminal sign-in as the fallback (Pi).
  */
-export const GUIDED_SIGN_IN_DRIVERS: ReadonlySet<string> = new Set([PI_DRIVER_KIND]);
+export const GUIDED_SIGN_IN_DRIVERS: ReadonlySet<string> = new Set([
+  PI_DRIVER_KIND,
+  MUSE_DRIVER_KIND,
+]);
 
 /**
  * Drivers whose sign-in commands open the sign-in page in the browser
@@ -75,13 +79,7 @@ export const CLAUDE_CREDENTIAL_OVERRIDE_ENV_NAMES = [
 /** A Claude sign-in token, as `claude setup-token` prints it. */
 export const CLAUDE_OAUTH_TOKEN_PATTERN = /sk-ant-oat01-[A-Za-z0-9_-]+/;
 
-/**
- * Which auth flow to run for an instance. `login` resolves to the driver's
- * interactive sign-in; `logout` signs out (browser sign-in drivers only, run
- * by the instance). `claude-setup-token` is no longer offered: older clients
- * may still ask for it, and no command answers it.
- */
-export type ProviderAuthFlow = "login" | "claude-setup-token" | "logout" | "switch-workspace";
+export type { ProviderAuthFlow };
 
 export interface ProviderAuthCommandInput {
   readonly driver: string;
@@ -238,8 +236,8 @@ export function buildOpenCodeLoginCommand(input: {
 export function buildProviderAuthCommand(
   input: ProviderAuthCommandInput,
 ): ProviderAuthCommand | null {
-  // Switching workspace runs inside the agent's own process, never as a command.
-  if (input.flow === "switch-workspace") return null;
+  // Codex manages saved logins and workspace switches through its app server.
+  if (input.flow === "switch-workspace" || input.flow === "add-account") return null;
   const binaryPath = input.binaryPath.trim();
   const homePath = input.homePath.trim();
   const shadowHomePath = input.shadowHomePath?.trim() ?? "";

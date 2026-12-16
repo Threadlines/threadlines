@@ -30,7 +30,8 @@ export const ProviderAuthFlow = Schema.Literals([
   "login",
   "claude-setup-token",
   "logout",
-  /** Codex: move the sign-in to another of its ChatGPT workspaces (`workspaceId`). */
+  /** Save another ChatGPT login in the same Codex home. */
+  "add-account",
   "switch-workspace",
 ]);
 export type ProviderAuthFlow = typeof ProviderAuthFlow.Type;
@@ -51,6 +52,8 @@ export const ProviderAuthStartInput = Schema.Struct({
    * when this is false or missing, as it is from older clients.
    */
   questions: Schema.optional(Schema.Boolean),
+  /** The saved login that owns the target workspace. Older clients use the active login. */
+  sessionId: Schema.optional(Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(512))),
   /** For `switch-workspace`: the workspace to switch to (ServerProviderWorkspace.id). */
   workspaceId: Schema.optional(Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(256))),
 });

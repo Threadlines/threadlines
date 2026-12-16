@@ -14,10 +14,13 @@ import type {
   ModelCapabilities,
   ServerProvider,
   ServerProviderAuth,
+  ServerProviderAccountUsage,
+  ServerProviderUsageLimit,
   ServerProviderDetection,
   ServerProviderModel,
   ServerProviderSkill,
 } from "@threadlines/contracts";
+import type * as AcpSchema from "effect-acp/schema";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -154,6 +157,127 @@ export function acpCatalogIdentity(input: {
     auth.email ?? "",
     activeWorkspaceId,
   ].join("\u0000");
+}
+
+function quotaUrl(value: string | null | undefined) {
+  if (!value || !URL.canParse(value)) return undefined;
+  const url = new URL(value);
+  return (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password
+    ? url.href
+    : undefined;
+}
+
+// Calendar months and years have no fixed minute count.
+function quotaWindowMinutes(value: string | null | undefined) {
+  if (!value) return undefined;
+  const parts = /^P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(value);
+  if (!parts) return undefined;
+  const [, weeks = "0", days = "0", hours = "0", minutes = "0", seconds = "0"] = parts;
+  const total =
+    (Number(weeks) * 7 + Number(days)) * 1440 +
+    Number(hours) * 60 +
+    Number(minutes) +
+    Number(seconds) / 60;
+  return total > 0 && Number.isSafeInteger(total) ? total : undefined;
+}
+
+function quotaWindow(meter: AcpSchema.QuotaMeter) {
+  const limit = meter.limit;
+  const used =
+    meter.used ?? (meter.remaining != null && limit != null ? limit - meter.remaining : undefined);
+  const percent =
+    meter.usedPercent ??
+    (used != null && limit != null && limit > 0 ? (100 * used) / limit : undefined);
+  if (percent == null || !Number.isFinite(percent)) return undefined;
+  const usedPercent = Math.max(0, Math.round(percent));
+  const resetsAt = meter.resetsAt ? Math.floor(Date.parse(meter.resetsAt) / 1000) : undefined;
+  const windowDurationMins = quotaWindowMinutes(meter.window);
+  return {
+    usedPercent,
+    remainingPercent: Math.max(0, 100 - usedPercent),
+    ...(resetsAt != null && resetsAt >= 0 ? { resetsAt } : {}),
+    ...(windowDurationMins ? { windowDurationMins } : {}),
+  };
+}
+
+export function acpQuotaUsage(
+  snapshot: AcpSchema.QuotaStatusResponse,
+  checkedAt: string,
+): ServerProviderAccountUsage {
+  const limits: ServerProviderUsageLimit[] = snapshot.pools.map((pool) => {
+    const url = quotaUrl(pool.url);
+    const limitName = pool.label?.trim() || pool.poolId.trim();
+    const windows = pool.meters.flatMap((meter) => {
+      const window = quotaWindow(meter);
+      return window ? [{ window, label: meter.label?.trim() || meter.meterId.trim() }] : [];
+    });
+    const [primary, secondary, ...extra] = windows;
+    const balance = pool.meters.find((meter) => meter.remaining != null && !quotaWindow(meter));
+    return {
+      limitId: "acp:" + JSON.stringify(pool.poolId),
+      ...(limitName ? { limitName } : {}),
+      ...(url ? { url } : {}),
+      ...(pool.state === "exhausted" || pool.meters.some((meter) => meter.status === "exceeded")
+        ? { rateLimitReachedType: "exhausted" }
+        : {}),
+      ...(primary ? { primary: primary.window } : {}),
+      ...(secondary ? { secondary: secondary.window } : {}),
+      ...(extra.length
+        ? {
+            scoped: extra.map(({ window, label }) => ({
+              ...window,
+              scopeLabel: label || limitName || "Quota",
+            })),
+          }
+        : {}),
+      ...(balance?.remaining != null
+        ? {
+            credits: {
+              hasCredits: balance.remaining > 0,
+              unlimited: false,
+              balance: [balance.remaining, balance.unit].join(" ").trim(),
+            },
+          }
+        : {}),
+    };
+  });
+  const primaryLimitId =
+    limits.find((limit, index) => {
+      const state = snapshot.pools[index]?.state;
+      return (
+        (state == null || state === "available" || state === "exhausted") &&
+        (limit.primary || limit.credits || limit.rateLimitReachedType)
+      );
+    })?.limitId ?? limits[0]?.limitId;
+  // The wire contract uses grok-billing for provider-labelled readings.
+  return {
+    source: "grok-billing",
+    checkedAt,
+    limits,
+    ...(primaryLimitId ? { primaryLimitId } : {}),
+  };
+}
+
+export function withAcpQuota<T extends ServerProviderDraft>(
+  provider: T,
+  usage: ServerProviderAccountUsage,
+  defaultUrl?: string,
+): T {
+  if (
+    provider.accountUsage?.limits.length &&
+    !provider.accountUsage.primaryLimitId?.startsWith("acp:")
+  )
+    return provider;
+  const planUpgradeUrl =
+    defaultUrl ??
+    usage.limits.find((limit) => limit.limitId === usage.primaryLimitId)?.url ??
+    usage.limits.find((limit) => limit.url)?.url;
+  const { accountUsage: _previous, planUpgradeUrl: _url, ...rest } = provider;
+  return {
+    ...rest,
+    accountUsage: usage,
+    ...(planUpgradeUrl ? { planUpgradeUrl } : {}),
+  } as T;
 }
 
 type ProbeEnv =
@@ -346,6 +470,7 @@ const discoverAcpModelsWithMeta = <Settings extends AcpProviderSettings>(
   settings: Settings,
   environment: NodeJS.ProcessEnv = process.env,
   budgetMs?: number,
+  readQuota = false,
 ) =>
   Effect.suspend(() => {
     const startedAtMs = Date.now();
@@ -470,7 +595,30 @@ const discoverAcpModelsWithMeta = <Settings extends AcpProviderSettings>(
             }),
             capabilitiesProbed: false,
           };
-        }),
+        }).pipe(
+          Effect.flatMap((catalog) =>
+            Effect.gen(function* () {
+              // Leave time to close the probe even if quota/status stalls.
+              const available = Math.min(
+                1500,
+                (budgetMs ?? 3000) - (Date.now() - startedAtMs) - 500,
+              );
+              const status =
+                readQuota && available > 0
+                  ? yield* acp.quotaStatus.pipe(
+                      Effect.timeout(available),
+                      Effect.orElseSucceed(() => undefined),
+                    )
+                  : undefined;
+              return {
+                ...catalog,
+                quota: status
+                  ? acpQuotaUsage(status, DateTime.formatIso(yield* DateTime.now))
+                  : undefined,
+              };
+            }),
+          ),
+        ),
       environment,
     );
   });
@@ -719,6 +867,7 @@ export const checkAcpProviderStatus = <Settings extends AcpProviderSettings>(
     }
 
     const probe = yield* descriptor.probe(settings, environment);
+    let quota: ServerProviderAccountUsage | undefined;
     const discoveryTimeoutMs = descriptor.modelDiscoveryTimeoutMs ?? ACP_MODEL_DISCOVERY_TIMEOUT_MS;
 
     // A probe that already knows the catalog (cached from the last session)
@@ -743,9 +892,13 @@ export const checkAcpProviderStatus = <Settings extends AcpProviderSettings>(
     } else if (readsCatalog) {
       let capabilitiesProbed = false;
       const discoveryExit = yield* Effect.exit(
-        discoverAcpModelsWithMeta(descriptor, settings, environment, discoveryTimeoutMs).pipe(
-          Effect.timeoutOption(discoveryTimeoutMs),
-        ),
+        discoverAcpModelsWithMeta(
+          descriptor,
+          settings,
+          environment,
+          discoveryTimeoutMs,
+          probe.accountUsage === undefined,
+        ).pipe(Effect.timeoutOption(discoveryTimeoutMs)),
       );
       if (Exit.isFailure(discoveryExit)) {
         yield* Effect.logWarning("ACP model discovery failed", {
@@ -755,10 +908,11 @@ export const checkAcpProviderStatus = <Settings extends AcpProviderSettings>(
         discoveryWarning = `${displayName} ACP model discovery failed. Check server logs for details.`;
       } else if (Option.isNone(discoveryExit.value)) {
         discoveryWarning = `${displayName} ACP model discovery timed out after ${discoveryTimeoutMs}ms.`;
-      } else if (discoveryExit.value.value.models.length === 0) {
-        discoveryWarning = `${displayName} ACP model discovery returned no built-in models.`;
       } else {
+        quota = discoveryExit.value.value.quota;
         discoveredModels = discoveryExit.value.value.models;
+        if (!discoveredModels.length)
+          discoveryWarning = `${displayName} ACP model discovery returned no built-in models.`;
         capabilitiesProbed = discoveryExit.value.value.capabilitiesProbed;
       }
       if (discoveredModels.length > 0) {
@@ -776,7 +930,7 @@ export const checkAcpProviderStatus = <Settings extends AcpProviderSettings>(
         ? yield* descriptor.listSkills(settings, environment)
         : undefined;
 
-    return buildAcpProviderSnapshot({
+    const provider = buildAcpProviderSnapshot({
       descriptor,
       checkedAt,
       settings,
@@ -785,6 +939,7 @@ export const checkAcpProviderStatus = <Settings extends AcpProviderSettings>(
       ...(discoveryWarning ? { discoveryWarning } : {}),
       ...(skills ? { skills } : {}),
     });
+    return quota ? withAcpQuota(provider, quota, provider.planUpgradeUrl) : provider;
   }).pipe(Effect.withSpan("checkAcpProviderStatus"));
 
 export function hasUncapturedAcpModels(snapshot: Pick<ServerProvider, "models">): boolean {

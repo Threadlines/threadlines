@@ -88,6 +88,57 @@ const setup = Effect.gen(function* () {
 
 describe.runIf(binaryPath !== undefined)("Muse Code live", () => {
   it.live(
+    "rewinds into an attached child and restores a paused goal on resume",
+    () =>
+      Effect.gen(function* () {
+        const { adapter, nextEvent } = yield* setup;
+        const threadId = ThreadId.make("muse-rewind");
+        const cwd = workspace();
+        const input = { threadId, cwd, runtimeMode: "approval-required" as const };
+        const original = yield* adapter.startSession(input);
+        yield* adapter.sendTurn({ threadId, messageId: MessageId.make("before"), input: "before" });
+        yield* nextEvent((e) => e.type === "turn.completed");
+        const rollback = yield* adapter.rollbackThread(threadId, 1);
+        expect(rollback.conversationRolledBack).toBe(true);
+        const child = (yield* adapter.listSessions())[0]!;
+        expect(child.providerThreadId).not.toBe(original.providerThreadId);
+        yield* adapter.stopSession(threadId);
+        const reopened = yield* adapter.startSession({
+          ...input,
+          resumeCursor: child.resumeCursor,
+        });
+        expect(reopened.providerThreadId).toBe(child.providerThreadId);
+        expect(adapter.needsManagedGoal(threadId)).toBe(true);
+        const sent = yield* adapter.sendTurn({
+          threadId,
+          messageId: MessageId.make("after"),
+          input: "after",
+        });
+        yield* nextEvent((e) => e.type === "turn.completed");
+        expect(adapter.needsManagedGoal(threadId)).toBe(false);
+        const goal = { threadId, origin: "user" as const };
+        expect(yield* adapter.setThreadGoal({ ...goal, objective: "Test the goal" })).toMatchObject(
+          { status: "active" },
+        );
+        yield* adapter.setThreadGoal({ ...goal, status: "paused" });
+        yield* adapter.stopSession(threadId);
+        const resumed = yield* adapter.startSession({ ...input, resumeCursor: sent.resumeCursor });
+        expect(resumed.providerThreadId).toBe(child.providerThreadId);
+        expect(yield* adapter.getThreadGoal(threadId)).toMatchObject({ status: "paused" });
+        expect(yield* adapter.setThreadGoal({ ...goal, objective: "Edit the goal" })).toMatchObject(
+          { objective: "Edit the goal" },
+        );
+        expect(yield* adapter.setThreadGoal({ ...goal, status: "active" })).toMatchObject({
+          status: "active",
+        });
+        yield* adapter.clearThreadGoal(threadId);
+        expect(yield* adapter.getThreadGoal(threadId)).toBeNull();
+        yield* adapter.stopAll();
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    120000,
+  );
+
+  it.live(
     "runs a turn, then resumes the conversation on a new host with another access level",
     () =>
       Effect.gen(function* () {

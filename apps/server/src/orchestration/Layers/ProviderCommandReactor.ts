@@ -6558,7 +6558,7 @@ const make = Effect.gen(function* () {
           : undefined) ??
         thread.participants.find((entry) => entry.id === goalHolderId)?.modelSelection.instanceId ??
         thread.modelSelection.instanceId;
-      const isManaged = yield* providerService.getCapabilities(ownerInstanceId).pipe(
+      const isManaged = yield* providerService.getCapabilities(ownerInstanceId, thread.goal).pipe(
         Effect.map((capabilities) => capabilities.managedThreadGoals === true),
         Effect.orElseSucceed(() => false),
       );
@@ -6846,7 +6846,7 @@ const make = Effect.gen(function* () {
             : Effect.succeed(null),
         ),
         Effect.flatMap((restored) =>
-          providerService.getCapabilities(goalModelSelection.instanceId).pipe(
+          providerService.getCapabilities(goalModelSelection.instanceId, thread.goal).pipe(
             Effect.map((capabilities) => capabilities.managedThreadGoals === true),
             Effect.orElseSucceed(() => false),
             Effect.map((isManaged) => ({ restored, isManaged })),
@@ -10357,7 +10357,7 @@ const make = Effect.gen(function* () {
             : undefined) ??
           thread.participants.find((entry) => entry.id === holderId)?.modelSelection.instanceId ??
           thread.modelSelection.instanceId;
-        const isManaged = yield* providerService.getCapabilities(ownerInstanceId).pipe(
+        const isManaged = yield* providerService.getCapabilities(ownerInstanceId, thread.goal).pipe(
           Effect.map((capabilities) => capabilities.managedThreadGoals === true),
           Effect.orElseSucceed(() => false),
         );

@@ -245,6 +245,13 @@ export interface ProviderAdapterShape<TError> {
    */
   readonly provider: ProviderDriverKind;
   readonly capabilities: ProviderAdapterCapabilities;
+  /** Some native goal commands cannot carry the context a new goal needs. */
+  readonly needsManagedGoal?: (
+    threadId: ThreadId,
+    context?: string,
+    tokenBudget?: number | null,
+  ) => boolean;
+
   /**
    * `sendTurn` and `steerTurn` send their input's `deviceNote` their own way.
    * Absent: the provider service puts the note in front of `input` before the

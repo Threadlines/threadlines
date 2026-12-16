@@ -339,6 +339,17 @@ export const MuseModelChanged = Schema.Struct({
   modelId: Schema.optional(Schema.NullOr(Schema.String)),
 });
 
+export const MuseGoal = Schema.Struct({
+  objective: NonEmptyString,
+  status: Schema.String,
+  percentComplete: Schema.Number,
+  createdAtMs: Schema.optional(Schema.Number),
+  updatedAtMs: Schema.optional(Schema.Number),
+  currentWork: Schema.optional(Schema.String),
+  nextWork: Schema.optional(Schema.String),
+});
+export type MuseGoal = typeof MuseGoal.Type;
+
 /** The session object lifecycle methods return. */
 export const MuseSession = Schema.Struct({
   sessionId: NonEmptyString,
@@ -362,6 +373,13 @@ export const MuseSessionResult = Schema.Struct({
     Schema.Struct({
       mode: Schema.optional(Schema.String),
       noneReason: Schema.optional(Schema.String),
+      snapshot: Schema.optional(
+        Schema.NullOr(
+          Schema.Struct({
+            state: Schema.Struct({ goal: Schema.optional(Schema.NullOr(MuseGoal)) }),
+          }),
+        ),
+      ),
       items: Schema.optional(Schema.NullOr(Schema.Array(MuseItem))),
     }),
   ),

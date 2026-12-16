@@ -35,6 +35,16 @@ const ACCOUNT_SESSIONS = {
         { accountId: "acct-acme", kind: "workspace", name: "Acme" },
       ],
     },
+    {
+      sessionId: "session-2",
+      isActive: false,
+      lastUsedAt: 2,
+      selectedWorkspaceAccountId: "acct-personal",
+      workspaces: [
+        { accountId: "acct-personal", kind: "personal" },
+        { accountId: "acct-gone", isDeactivated: true },
+      ],
+    },
   ],
 };
 
@@ -42,7 +52,7 @@ const ACCOUNT_SESSIONS = {
  * A stand-in `codex` that speaks just enough app-server for a switch, and
  * writes every request it gets to `requests.ndjson`.
  */
-const makeStandInCodex = (answer: SwitchAnswer) =>
+const makeStandInCodex = (answer: SwitchAnswer, multi: boolean) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -58,7 +68,7 @@ const makeStandInCodex = (answer: SwitchAnswer) =>
         // @effect-diagnostics-next-line preferSchemaOverJson:off
         `const answer = ${JSON.stringify(answer)};`,
         // @effect-diagnostics-next-line preferSchemaOverJson:off
-        `const sessions = ${JSON.stringify(ACCOUNT_SESSIONS)};`,
+        `const sessions = ${JSON.stringify({ ...ACCOUNT_SESSIONS, supportsChatgptAccountSwitching: multi })};`,
         // @effect-diagnostics-next-line preferSchemaOverJson:off
         `const requestsPath = ${JSON.stringify(requestsPath)};`,
         "const send = (message) => process.stdout.write(JSON.stringify(message) + '\\n');",
@@ -73,10 +83,12 @@ const makeStandInCodex = (answer: SwitchAnswer) =>
         "      return send({ id: message.id, result: sessions });",
         "    case 'account/login/cancel':",
         "      return send({ id: message.id, result: { status: 'canceled' } });",
+        "    case 'accountSession/add':",
         "    case 'accountSession/switch':",
         "      if (answer.kind === 'refused') return send({ id: message.id, error: { code: -32600, message: answer.message } });",
         "      if (answer.kind === 'switched') return send({ id: message.id, result: sessions });",
-        "      send({ id: message.id, result: { auth_url: 'https://auth.example.com/sso?state=1', login_id: 'login-1' } });",
+        "      if (message.method === 'accountSession/add') send({ id: message.id, result: { authUrl: 'https://auth.example.com/add', loginId: 'login-1' } });",
+        "      else send({ id: message.id, result: { auth_url: 'https://auth.example.com/sso?state=1', login_id: 'login-1' } });",
         "      if (answer.completes) setTimeout(() => {",
         "        send({ method: 'account/login/completed', params: { loginId: 'login-other', success: false, error: 'not this one' } });",
         "        send({ method: 'account/login/completed', params: { loginId: 'login-1', success: answer.completes.success, error: answer.completes.success ? null : 'Workspace validation failed' } });",
@@ -108,9 +120,14 @@ const makeStandInCodex = (answer: SwitchAnswer) =>
     return { binaryPath, requests };
   });
 
-const runSwitch = (answer: SwitchAnswer, workspaceId: string) =>
+const runSwitch = (
+  answer: SwitchAnswer,
+  workspaceId: string | null,
+  sessionId?: string,
+  multi = true,
+) =>
   Effect.gen(function* () {
-    const standIn = yield* makeStandInCodex(answer);
+    const standIn = yield* makeStandInCodex(answer, multi);
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const gate = makeLaunchGate();
     const lines: string[] = [];
@@ -125,8 +142,10 @@ const runSwitch = (answer: SwitchAnswer, workspaceId: string) =>
       }),
     });
     const run = flows.run({
-      flow: "switch-workspace",
-      workspaceId,
+      ...(workspaceId === null
+        ? { flow: "add-account" as const }
+        : { flow: "switch-workspace" as const, workspaceId }),
+      ...(sessionId ? { sessionId } : {}),
       report: (line) => Effect.sync(() => void lines.push(line)),
       requestPage: () => Effect.succeed(false),
       showCode: () => Effect.void,
@@ -140,7 +159,7 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("CodexWorkspaceSwitc
   describe.skipIf(process.platform === "win32")("switch-workspace", () => {
     it.effect("stops Codex chats, then has Codex switch the login to the workspace", () =>
       Effect.gen(function* () {
-        const harness = yield* runSwitch({ kind: "switched" }, "acct-acme");
+        const harness = yield* runSwitch({ kind: "switched" }, "acct-acme", undefined, false);
         yield* harness.run;
         expect(harness.stops()).toBeGreaterThan(0);
         expect(harness.gate.busy).toBe(false);
@@ -153,6 +172,73 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("CodexWorkspaceSwitc
           allowBrowserLogin: true,
         });
         expect(harness.lines.at(-1)).toBe("Switched to Acme.");
+      }),
+    );
+
+    it.effect("switches to the same workspace on another login directly or through SSO", () =>
+      Effect.gen(function* () {
+        for (const answer of [
+          { kind: "switched" },
+          { kind: "signOn", completes: { success: true } },
+        ] as const) {
+          const harness = yield* runSwitch(answer, "acct-personal", "session-2");
+          yield* harness.run;
+          expect((yield* harness.standIn.requests).at(-1)).toEqual({
+            method: "accountSession/switch",
+            params: { sessionId: "session-2", accountId: "acct-personal", allowBrowserLogin: true },
+          });
+          expect(harness.lines.includes("https://auth.example.com/sso?state=1")).toBe(
+            answer.kind === "signOn",
+          );
+          expect(harness.lines.at(-1)).toBe("Switched to your personal workspace.");
+          expect(harness.gate.busy).toBe(false);
+        }
+      }),
+    );
+
+    it.effect(
+      "rejects stale logins, inaccessible workspaces and unsupported flows before stopping chats",
+      () =>
+        Effect.gen(function* () {
+          for (const [id, sessionId, multi] of [
+            ["acct-personal", "missing", true],
+            ["acct-gone", "session-2", true],
+            ["acct-personal", "session-2", false],
+            [null, undefined, false],
+          ] as const) {
+            const harness = yield* runSwitch({ kind: "switched" }, id, sessionId, multi);
+            yield* Effect.flip(harness.run);
+            expect(harness.stops()).toBe(0);
+            expect((yield* harness.standIn.requests).at(-1)?.method).toBe("accountSession/list");
+          }
+        }),
+    );
+
+    it.effect(
+      "adds a login without switching or stopping chats and waits for its own completion",
+      () =>
+        Effect.gen(function* () {
+          const harness = yield* runSwitch({ kind: "signOn", completes: { success: true } }, null);
+          yield* harness.run;
+          expect(harness.stops()).toBe(0);
+          expect((yield* harness.standIn.requests).at(-1)).toEqual({
+            method: "accountSession/add",
+            params: { switchToAddedAccount: false },
+          });
+          expect(harness.lines).toContain("https://auth.example.com/add");
+          expect(harness.lines.at(-1)).toBe("Added ChatGPT account.");
+        }),
+    );
+
+    it.effect("reports both a refused add and a failed browser login", () =>
+      Effect.gen(function* () {
+        const refused = yield* runSwitch(
+          { kind: "refused", message: "Account limit reached" },
+          null,
+        );
+        expect((yield* Effect.flip(refused.run)).message).toContain("Account limit reached");
+        const failed = yield* runSwitch({ kind: "signOn", completes: { success: false } }, null);
+        expect((yield* Effect.flip(failed.run)).message).toBe("Workspace validation failed");
       }),
     );
 
@@ -176,21 +262,23 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("CodexWorkspaceSwitc
       }),
     );
 
-    it.effect("cancels Codex's sign-on when the switch is stopped", () =>
+    it.effect("cancels Codex's pending login when adding or switching is stopped", () =>
       Effect.gen(function* () {
-        const harness = yield* runSwitch({ kind: "signOn" }, "acct-acme");
-        const fiber = yield* Effect.forkChild(harness.run);
-        yield* Effect.sync(() => harness.lines.some((line) => line.startsWith("https://"))).pipe(
-          Effect.repeat({ until: (shown) => shown, schedule: Schedule.spaced("20 millis") }),
-          Effect.timeout("10 seconds"),
-        );
-        yield* Fiber.interrupt(fiber);
-        expect(
-          (yield* harness.standIn.requests).filter(
-            (request) => request.method === "account/login/cancel",
-          ),
-        ).toEqual([{ method: "account/login/cancel", params: { loginId: "login-1" } }]);
-        expect(harness.gate.busy).toBe(false);
+        for (const workspaceId of ["acct-acme", null]) {
+          const harness = yield* runSwitch({ kind: "signOn" }, workspaceId);
+          const fiber = yield* Effect.forkChild(harness.run);
+          yield* Effect.sync(() => harness.lines.some((line) => line.startsWith("https://"))).pipe(
+            Effect.repeat({ until: (shown) => shown, schedule: Schedule.spaced("20 millis") }),
+            Effect.timeout("10 seconds"),
+          );
+          yield* Fiber.interrupt(fiber);
+          expect(
+            (yield* harness.standIn.requests).filter(
+              (request) => request.method === "account/login/cancel",
+            ),
+          ).toEqual([{ method: "account/login/cancel", params: { loginId: "login-1" } }]);
+          expect(harness.gate.busy).toBe(false);
+        }
       }),
     );
 

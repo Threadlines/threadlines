@@ -11,6 +11,8 @@ import * as EffectAcpAgent from "effect-acp/agent";
 import * as AcpError from "effect-acp/errors";
 import type * as AcpSchema from "effect-acp/schema";
 
+const modern = process.env.T3_ACP_MODERN;
+let supportsRewind = false;
 const requestLogPath = process.env.T3_ACP_REQUEST_LOG_PATH;
 const exitLogPath = process.env.T3_ACP_EXIT_LOG_PATH;
 const emitToolCalls = process.env.T3_ACP_EMIT_TOOL_CALLS === "1";
@@ -282,6 +284,9 @@ const program = Effect.gen(function* () {
 
   yield* agent.handleInitialize((request) =>
     Effect.sync(() => {
+      supportsRewind =
+        request.clientCapabilities?.session?.cursors != null &&
+        request.clientCapabilities.session.rewind != null;
       parameterizedModelPicker =
         request.clientCapabilities?._meta?.parameterizedModelPicker === true;
       clientOpensPages =
@@ -295,6 +300,7 @@ const program = Effect.gen(function* () {
         ...(agentInfo ? { agentInfo: JSON.parse(agentInfo) as AcpSchema.Implementation } : {}),
         agentCapabilities: {
           loadSession: true,
+          ...(modern ? { quota: {}, sessionCapabilities: { title: {} } } : {}),
           ...(advertiseHttpMcp ? { mcpCapabilities: { http: true } } : {}),
           ...(advertiseResume || advertiseAdditionalDirectories || advertiseFork
             ? {
@@ -469,10 +475,78 @@ const program = Effect.gen(function* () {
     }),
   );
 
+  let turnNumber = 0;
+  if (modern) {
+    yield* agent.handleSetSessionTitle(({ title }) => Effect.succeed({ title: title.trim() }));
+    yield* agent.handleQuotaStatus(() =>
+      Effect.succeed({
+        pools: [
+          {
+            poolId: "plan",
+            url: "https://example.org/manage",
+            meters: [{ meterId: "week", usedPercent: 42 }],
+          },
+        ],
+      }),
+    );
+    yield* agent.handleRewindSession(({ sessionId, cursorId }) =>
+      cursorId === "point"
+        ? agent.client
+            .sessionUpdate({ sessionId, update: { sessionUpdate: "session_rewound", cursorId } })
+            .pipe(Effect.as({}))
+        : Effect.fail(AcpError.AcpRequestError.invalidParams("Invalid cursor")),
+    );
+  }
+
   yield* agent.handlePrompt((request) =>
     Effect.gen(function* () {
       const requestedSessionId = String(request.sessionId ?? sessionId);
 
+      if (modern === "cancel") return yield* AcpError.AcpRequestError.requestCancelled();
+      if (modern && supportsRewind) {
+        const send = (update: AcpSchema.SessionUpdate) =>
+          agent.client.sessionUpdate({ sessionId: requestedSessionId, update });
+        if (modern === "after") {
+          if (++turnNumber === 1) {
+            yield* send({
+              sessionUpdate: "agent_message_chunk",
+              messageId: "reply",
+              content: { type: "text", text: "response" },
+            });
+            yield* send({
+              sessionUpdate: "cursor_update",
+              cursorId: "after",
+              anchor: { type: "agent_message", messageId: "reply", position: "after" },
+            });
+            return { stopReason: "end_turn" as const };
+          }
+          yield* send({ sessionUpdate: "session_rewound", cursorId: "after" });
+          return yield* AcpError.AcpRequestError.requestCancelled();
+        }
+        yield* send({
+          sessionUpdate: "user_message_chunk",
+          messageId: "remote",
+          content: { type: "text", text: "hello" },
+        });
+        yield* send({
+          sessionUpdate: "cursor_update",
+          cursorId: "point",
+          anchor: { type: "user_message", messageId: "remote", position: "before" },
+          capabilities: { rewind: {} },
+        });
+        yield* send({
+          sessionUpdate: "cursor_update",
+          cursorId: "point",
+          ...(modern === "revoke" ? { capabilities: null } : {}),
+        });
+        yield* send({ sessionUpdate: "session_info_update", title: "New title" });
+        yield* agent.client.quotaStatusUpdate({ pools: [] });
+        if (modern === "autonomous") {
+          yield* send({ sessionUpdate: "session_rewound", cursorId: "point" });
+          return yield* AcpError.AcpRequestError.requestCancelled();
+        }
+        return { stopReason: "end_turn" as const };
+      }
       if (failFirstPrompt !== undefined) {
         const mode = failFirstPrompt;
         failFirstPrompt = undefined;

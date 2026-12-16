@@ -447,10 +447,8 @@ export const makeProviderAuthSessions = Effect.fn("makeProviderAuthSessions")(fu
   /** A flow the instance runs itself: progress lines in, its outcome as the status. */
   const startInstanceFlow = (
     instanceId: ProviderInstanceId,
-    flow: ProviderAuthFlow,
     instanceFlows: ProviderInstanceAuthFlows,
-    requestId: string | undefined,
-    workspaceId: string | undefined,
+    { flow, requestId, workspaceId, sessionId }: ProviderAuthStartInput,
   ) =>
     Effect.gen(function* () {
       const key = String(instanceId);
@@ -497,6 +495,7 @@ export const makeProviderAuthSessions = Effect.fn("makeProviderAuthSessions")(fu
         instanceFlows
           .run({
             flow,
+            ...(sessionId !== undefined ? { sessionId } : {}),
             ...(workspaceId !== undefined ? { workspaceId } : {}),
             report: (line) =>
               current() ? emitOutput(instanceId, session, `${line}\r\n`) : Effect.void,
@@ -670,15 +669,7 @@ export const makeProviderAuthSessions = Effect.fn("makeProviderAuthSessions")(fu
                   )
                 : undefined;
               if (!instanceTerminal) {
-                return yield* restore(
-                  startInstanceFlow(
-                    instanceId,
-                    input.flow,
-                    instanceFlows,
-                    input.requestId,
-                    input.workspaceId,
-                  ),
-                );
+                return yield* restore(startInstanceFlow(instanceId, instanceFlows, input));
               }
               return yield* startTerminal(instanceId, input, {
                 command: {

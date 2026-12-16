@@ -318,3 +318,8 @@ export const fetchLatestMuseVersion = Effect.fn("fetchLatestMuseVersion")(functi
   latestCache.set(channel, { expiresAt: now + LATEST_TTL_MS, version });
   return version;
 });
+
+export function supportsMuse15(raw: string | null | undefined): boolean {
+  const version = raw && parseMuseVersion(raw);
+  return !!version && compareSemverVersions(version, "1.5.0") >= 0;
+}

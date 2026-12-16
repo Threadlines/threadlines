@@ -22,6 +22,8 @@ import {
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
@@ -33,6 +35,7 @@ import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import { stageOpenCodePeerSend } from "../../mcp/openCodePeerMessages.ts";
 import { openCodeRoomServerName, openCodeThreadToolKey } from "../opencode/OpenCodeRules.ts";
 import type { OpenCodeClient } from "../opencode/OpenCodeClient.ts";
+import { openCodeServerEnvironment } from "../opencode/OpenCodeServer.ts";
 import { decodeOpenCodeFrame } from "../opencode/OpenCodeEvents.ts";
 import type {
   OpenCodeServerManagerShape,
@@ -89,7 +92,11 @@ function fakeClient(
     model: { list: call("model.list", () => ({ data: [] })) },
     mcp: { list: call("mcp.list", () => ({ data: [] })) },
     experimental: {
-      mcp: { add: call("mcp.add"), remove: call("mcp.remove") },
+      mcp: {
+        app: { resource: call("mcp.app.resource"), call: call("mcp.app.call") },
+        add: call("mcp.add"),
+        remove: call("mcp.remove"),
+      },
       session: { instructions: { entry: { put: call("instructions.put") } } },
     },
     command: { list: call("command.list", () => ({ data: [] })) },
@@ -264,6 +271,167 @@ const testLayer = ServerConfig.layerTest(process.cwd(), { prefix: "opencode-adap
 );
 
 describe("OpenCodeAdapter", () => {
+  it("enables apps on managed servers and respects explicit OpenCode flag overrides", () => {
+    const flags = (value: string) =>
+      openCodeServerEnvironment({ OPENCODE_FLAGS: value }, "pw").OPENCODE_FLAGS;
+    expect(flags("")).toBe("mcp_apps");
+    expect(flags("rich_media")).toBe("rich_media,mcp_apps");
+    expect(flags("mcp_apps")).toBe("mcp_apps");
+    expect(flags("rich_media, -mcp_apps")).toBe("rich_media,-mcp_apps");
+  });
+
+  it.live("keeps app data separate from the model output and ignores ordinary tool results", () =>
+    Effect.gen(function* () {
+      const { adapter, send, next, threadId, cwd } = yield* harnessWith({
+        "mcp.list": () => ({ data: [{ name: "charts" }] }),
+      });
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "full-access" });
+      yield* adapter.sendTurn({ threadId, messageId: MessageId.make("chart"), input: "plot" });
+      const input = { region: "east" };
+      const resourceUri = "ui://charts/view";
+      const content = [{ type: "text", text: "model" }];
+      const app = {
+        server: "charts\u{1F4C8}v2",
+        resourceUri,
+        content: [{ type: "text", text: "view" }],
+        structuredContent: { count: 5 },
+        meta: { label: "private" },
+      };
+      const play = (id: string, name: string, metadata: unknown) =>
+        Effect.gen(function* () {
+          const base = { sessionID: ROOT, assistantMessageID: "msg_a", id };
+          yield* send("session.tool.input.started", { ...base, name });
+          yield* send("session.tool.called", { ...base, input, executed: false });
+          yield* send("session.tool.success", { ...base, content, metadata });
+          return yield* next((e) => e.type === "item.completed" && e.itemId === id);
+        });
+      const event = yield* play("app", "charts__v2_show_chart", { mcpApp: app });
+      expect(event.payload).toMatchObject({
+        itemType: "mcp_tool_call",
+        data: { server: app.server, tool: "show_chart", result: { content } },
+        mcpApp: {
+          server: app.server,
+          tool: "show_chart",
+          arguments: input,
+          resourceUri,
+          result: {
+            content: app.content,
+            structuredContent: app.structuredContent,
+            _meta: app.meta,
+          },
+        },
+      });
+      for (const [id, metadata] of Object.entries({
+        ordinary: {},
+        wrongServer: { mcpApp: app },
+        invalidUri: { mcpApp: { ...app, server: "charts", resourceUri: "https://example.org" } },
+        resultOnly: { _meta: { ui: { resourceUri } } },
+      })) {
+        const ordinary = yield* play(id, "charts_show", metadata);
+        expect(ordinary.payload).not.toHaveProperty("mcpApp");
+      }
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("reads app documents and calls tools on the session's server without a turn", () =>
+    Effect.gen(function* () {
+      const server = "charts";
+      const uri = "ui://charts/view";
+      const contents = [
+        {
+          type: "text",
+          uri,
+          text: "<main/>",
+          mimeType: "text/html;profile=mcp-app",
+          _meta: { ui: { prefersBorder: true } },
+        },
+        { type: "blob", uri, blob: "YQ==" },
+      ];
+      const result = {
+        content: [{ type: "text", text: "failed" }],
+        structuredContent: { count: 1 },
+        _meta: { code: 42 },
+        isError: true,
+      };
+      const { adapter, calls, threadId, cwd } = yield* harnessWith({
+        "mcp.app.resource": () => ({ data: { server, uri, contents } }),
+        "mcp.app.call": () => ({ data: result }),
+      });
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "full-access" });
+      expect(yield* adapter.readMcpResource!(threadId, { server, uri })).toEqual(contents);
+      expect(
+        yield* adapter.callMcpTool!(threadId, { server, tool: "refresh", arguments: { page: 2 } }),
+      ).toEqual(result);
+      const target = { server, sessionID: ROOT, location: { directory: cwd } };
+      expect(
+        calls.filter((c) => c.method.startsWith("mcp.app.") || c.method === "session.prompt"),
+      ).toEqual([
+        { method: "mcp.app.resource", input: { ...target, uri } },
+        { method: "mcp.app.call", input: { ...target, name: "refresh", arguments: { page: 2 } } },
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("rejects malformed documents and drops invalid optional tool fields", () =>
+    Effect.gen(function* () {
+      const { adapter, threadId, cwd } = yield* harnessWith({
+        "mcp.app.resource": () => ({ data: { contents: [null] } }),
+        "mcp.app.call": () => ({
+          data: { content: [null, { type: "text", text: "ok" }], structuredContent: 7, _meta: [] },
+        }),
+      });
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "full-access" });
+      const server = "charts";
+      expect(
+        yield* Effect.flip(adapter.readMcpResource!(threadId, { server, uri: "ui://charts/view" })),
+      ).toMatchObject({
+        method: "mcp.app.resource",
+        detail: "Invalid MCP resource response.",
+      });
+      expect(
+        yield* adapter.callMcpTool!(threadId, { server, tool: "refresh", arguments: {} }),
+      ).toEqual({
+        content: [{ type: "text", text: "ok" }],
+      });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live("maps app request failures, rejects missing sessions and aborts stalled calls", () =>
+    Effect.gen(function* () {
+      let signal: AbortSignal | undefined;
+      const { adapter, threadId, cwd } = yield* harnessWith({
+        "mcp.app.resource": () => Promise.reject({ _tag: "AppRefused", message: "disabled" }),
+        "mcp.app.call": (_, options) => {
+          signal = options?.signal;
+          return new Promise(() => {});
+        },
+      });
+      const read = () =>
+        adapter.readMcpResource!(threadId, { server: "charts", uri: "ui://charts/view" });
+      expect((yield* Effect.flip(read()))._tag).toBe("ProviderAdapterSessionNotFoundError");
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "full-access" });
+      expect(yield* Effect.flip(read())).toMatchObject({
+        _tag: "ProviderAdapterRequestError",
+        method: "mcp.app.resource",
+        detail: "AppRefused: disabled",
+      });
+      yield* Effect.gen(function* () {
+        const request = yield* adapter.callMcpTool!(threadId, {
+          server: "charts",
+          tool: "refresh",
+          arguments: {},
+        }).pipe(Effect.flip, Effect.forkScoped);
+        yield* TestClock.adjust("31 seconds");
+        expect(yield* Fiber.join(request)).toMatchObject({
+          _tag: "ProviderAdapterRequestError",
+          method: "mcp.app.call",
+          detail: "Timed out.",
+        });
+        expect(signal?.aborted).toBe(true);
+      }).pipe(Effect.provide(TestClock.layer()));
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.live(
     "confirms a staged peer send only from the active root using its own tool, exact arguments, and unused receipt",
     () =>

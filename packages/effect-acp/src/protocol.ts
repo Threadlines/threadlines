@@ -35,6 +35,11 @@ export type AcpIncomingNotification =
       readonly params: AcpSchema.SessionNotification;
     }
   | {
+      readonly _tag: "QuotaStatusUpdate";
+      readonly method: typeof CLIENT_METHODS.quota_status_update;
+      readonly params: AcpSchema.QuotaStatusUpdateNotification;
+    }
+  | {
       readonly _tag: "ElicitationComplete";
       readonly method:
         | typeof CLIENT_METHODS.elicitation_complete
@@ -93,6 +98,7 @@ export interface AcpPatchedProtocol {
 }
 
 const decodeSessionUpdate = Schema.decodeUnknownEffect(AcpSchema.SessionNotification);
+const decodeQuotaStatusUpdate = Schema.decodeUnknownEffect(AcpSchema.QuotaStatusUpdateNotification);
 const decodeElicitationComplete = Schema.decodeUnknownEffect(
   AcpSchema.CompleteElicitationNotification,
 );
@@ -369,6 +375,26 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
             (cause) =>
               new AcpError.AcpProtocolParseError({
                 detail: `Invalid ${CLIENT_METHODS.session_update} notification payload`,
+                cause,
+              }),
+          ),
+          Effect.flatMap(dispatchNotification),
+        );
+      }
+      if (message.tag === CLIENT_METHODS.quota_status_update) {
+        return decodeQuotaStatusUpdate(message.payload).pipe(
+          Effect.map(
+            (params) =>
+              ({
+                _tag: "QuotaStatusUpdate",
+                method: CLIENT_METHODS.quota_status_update,
+                params,
+              }) satisfies AcpIncomingNotification,
+          ),
+          Effect.mapError(
+            (cause) =>
+              new AcpError.AcpProtocolParseError({
+                detail: `Invalid ${CLIENT_METHODS.quota_status_update} notification payload`,
                 cause,
               }),
           ),

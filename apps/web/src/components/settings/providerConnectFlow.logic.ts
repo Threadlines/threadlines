@@ -331,6 +331,7 @@ export function providerConnectStatusLine(input: {
         ? `Signing out of ${input.displayName}`
         : "Finish sign-in in your browser, then come back to this page.";
     case "succeeded":
+      if (input.flow === "add-account") return "ChatGPT login added";
       return isSignOut ? "Signed out" : "Signed in";
     case "failed": {
       if (input.state.detail && input.state.detail.trim().length > 0) {

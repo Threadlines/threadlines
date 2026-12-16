@@ -22,7 +22,11 @@ export function switchableWorkspaces(
 ): ReadonlyArray<ServerProviderWorkspace> | null {
   if (auth?.status !== "authenticated") return null;
   const workspaces = auth.workspaces;
-  return workspaces && workspaces.length >= 2 ? workspaces : null;
+  return workspaces &&
+    (workspaces.length >= 2 ||
+      (auth.supportsChatgptAccountSwitching && workspaces.some((workspace) => !workspace.current)))
+    ? workspaces
+    : null;
 }
 
 /** The workspace in use, named for the provider's row, when there are others to tell it from. */

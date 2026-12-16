@@ -10,6 +10,8 @@ import * as Scope from "effect/Scope";
 
 import { assert, it } from "@effect/vitest";
 
+import * as AcpClient from "./client.ts";
+import { AcpRequestError } from "./errors.ts";
 import * as AcpAgent from "./agent.ts";
 import * as AcpSchema from "./_generated/schema.gen.ts";
 import {
@@ -249,5 +251,73 @@ it.effect("effect-acp agent uses distinct ids for RPC calls and extension reques
       assert.equal(permission.outcome.outcome, "selected");
       assert.deepEqual(yield* Fiber.join(extFiber), { ok: true });
     }).pipe(Effect.provide(context), Effect.ensuring(Scope.close(scope, Exit.void)));
+  }),
+);
+
+it.effect("round trips quota, session titles, rewind and cancellation over JSON-RPC", () =>
+  Effect.gen(function* () {
+    const left = yield* makeInMemoryStdio();
+    const right = yield* makeInMemoryStdio();
+    for (const [from, to] of [
+      [left, right],
+      [right, left],
+    ] as const) {
+      yield* Effect.forever(
+        Effect.flatMap(Queue.take(from.output), (line) =>
+          Queue.offer(to.input, new TextEncoder().encode(line)),
+        ),
+      ).pipe(Effect.forkScoped);
+    }
+    const client = yield* AcpClient.make(left.stdio, { bufferNotifications: false });
+    const agent = yield* AcpAgent.make(right.stdio);
+    const pools = [
+      {
+        poolId: "plan",
+        url: "https://example.org/usage",
+        meters: [{ meterId: "weekly", usedPercent: 42 }],
+      },
+    ];
+    const updates: unknown[] = [];
+    yield* client.handleSessionUpdate(({ update }) =>
+      Effect.sync(() => {
+        updates.push(update);
+      }),
+    );
+    yield* agent.handleQuotaStatus(() => Effect.succeed({ pools }));
+    yield* agent.handleSetSessionTitle(({ title, sessionId }) =>
+      agent.client
+        .sessionUpdate({
+          sessionId,
+          update: { sessionUpdate: "session_info_update", title: title.trim() },
+        })
+        .pipe(Effect.as({ title: title.trim() })),
+    );
+    yield* agent.handleRewindSession(({ cursorId, sessionId }) =>
+      agent.client
+        .sessionUpdate({ sessionId, update: { sessionUpdate: "session_rewound", cursorId } })
+        .pipe(Effect.as({})),
+    );
+    yield* agent.handlePrompt(() => Effect.fail(AcpRequestError.requestCancelled()));
+    yield* agent.client.quotaStatusUpdate({ pools });
+    assert.deepEqual(yield* client.agent.quotaStatus({}), { pools });
+    yield* client.handleQuotaStatusUpdate((update) =>
+      Effect.sync(() => {
+        updates.push(update);
+      }),
+    );
+    const sessionId = "s";
+    assert.deepEqual(yield* client.agent.setSessionTitle({ sessionId, title: " Demo " }), {
+      title: "Demo",
+    });
+    assert.deepEqual(yield* client.agent.rewindSession({ sessionId, cursorId: "c" }), {});
+    assert.deepEqual(updates, [
+      { pools },
+      { sessionUpdate: "session_info_update", title: "Demo" },
+      { sessionUpdate: "session_rewound", cursorId: "c" },
+    ]);
+    const error = yield* Effect.flip(client.agent.prompt({ sessionId, prompt: [] }));
+    assert.instanceOf(error, AcpRequestError);
+    assert.equal(error.code, -32800);
+    assert.equal(error.errorMessage, "Request cancelled");
   }),
 );

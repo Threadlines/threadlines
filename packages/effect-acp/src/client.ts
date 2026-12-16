@@ -101,6 +101,27 @@ export interface AcpClientShape {
       payload: AcpSchema.ForkSessionRequest,
     ) => Effect.Effect<AcpSchema.ForkSessionResponse, AcpError.AcpError>;
     /**
+     * Rewinds a session to an advertised cursor.
+     * @see https://agentclientprotocol.com/protocol/schema#session/rewind
+     */
+    readonly rewindSession: (
+      payload: AcpSchema.RewindSessionRequest,
+    ) => Effect.Effect<AcpSchema.RewindSessionResponse, AcpError.AcpError>;
+    /**
+     * Sets a session title.
+     * @see https://agentclientprotocol.com/protocol/schema#session/set_title
+     */
+    readonly setSessionTitle: (
+      payload: AcpSchema.SetSessionTitleRequest,
+    ) => Effect.Effect<AcpSchema.SetSessionTitleResponse, AcpError.AcpError>;
+    /**
+     * Reads the agent's quota pools.
+     * @see https://agentclientprotocol.com/protocol/schema#quota/status
+     */
+    readonly quotaStatus: (
+      payload: AcpSchema.QuotaStatusRequest,
+    ) => Effect.Effect<AcpSchema.QuotaStatusResponse, AcpError.AcpError>;
+    /**
      * Resumes an ACP session.
      * @see https://agentclientprotocol.com/protocol/schema#session/resume
      */
@@ -234,6 +255,15 @@ export interface AcpClientShape {
     ) => Effect.Effect<void, AcpError.AcpError>,
   ) => Effect.Effect<void>;
   /**
+   * Registers a handler for `quota/status_update`.
+   * @see https://agentclientprotocol.com/protocol/schema#quota/status_update
+   */
+  readonly handleQuotaStatusUpdate: (
+    handler: (
+      notification: AcpSchema.QuotaStatusUpdateNotification,
+    ) => Effect.Effect<void, AcpError.AcpError>,
+  ) => Effect.Effect<void>;
+  /**
    * Registers a handler for `elicitation/complete`.
    * @see https://agentclientprotocol.com/protocol/schema#elicitation/complete
    */
@@ -312,6 +342,7 @@ interface AcpCoreRequestHandlers {
 
 interface AcpNotificationHandlers {
   readonly sessionUpdate: BufferedNotificationHandler<AcpSchema.SessionNotification>;
+  readonly quotaStatusUpdate: BufferedNotificationHandler<AcpSchema.QuotaStatusUpdateNotification>;
   readonly elicitationComplete: BufferedNotificationHandler<AcpSchema.CompleteElicitationNotification>;
 }
 
@@ -328,6 +359,7 @@ export const make = Effect.fn("effect-acp/AcpClient.make")(function* (
   const coreHandlers: AcpCoreRequestHandlers = {};
   const notificationHandlers: AcpNotificationHandlers = {
     sessionUpdate: { handlers: [], pending: [] },
+    quotaStatusUpdate: { handlers: [], pending: [] },
     elicitationComplete: { handlers: [], pending: [] },
   };
   const extRequestHandlers = new Map<
@@ -378,6 +410,13 @@ export const make = Effect.fn("effect-acp/AcpClient.make")(function* (
           return Effect.void;
         }
         return runNotificationHandlers(notificationHandlers.sessionUpdate, notification.params);
+      }
+      case "QuotaStatusUpdate": {
+        if (notificationHandlers.quotaStatusUpdate.handlers.length === 0) {
+          notificationHandlers.quotaStatusUpdate.pending.push(notification.params);
+          return Effect.void;
+        }
+        return runNotificationHandlers(notificationHandlers.quotaStatusUpdate, notification.params);
       }
       case "ElicitationComplete": {
         if (notificationHandlers.elicitationComplete.handlers.length === 0) {
@@ -488,6 +527,9 @@ export const make = Effect.fn("effect-acp/AcpClient.make")(function* (
       loadSession: (payload) => callRpc(rpc[AGENT_METHODS.session_load](payload)),
       listSessions: (payload) => callRpc(rpc[AGENT_METHODS.session_list](payload)),
       forkSession: (payload) => callRpc(rpc[AGENT_METHODS.session_fork](payload)),
+      rewindSession: (payload) => callRpc(rpc[AGENT_METHODS.session_rewind](payload)),
+      setSessionTitle: (payload) => callRpc(rpc[AGENT_METHODS.session_set_title](payload)),
+      quotaStatus: (payload) => callRpc(rpc[AGENT_METHODS.quota_status](payload)),
       resumeSession: (payload) => callRpc(rpc[AGENT_METHODS.session_resume](payload)),
       closeSession: (payload) => callRpc(rpc[AGENT_METHODS.session_close](payload)),
       setSessionModel: (payload) => callRpc(rpc[AcpRpcs.LEGACY_SESSION_SET_MODEL_METHOD](payload)),
@@ -545,6 +587,11 @@ export const make = Effect.fn("effect-acp/AcpClient.make")(function* (
       Effect.suspend(() => {
         notificationHandlers.sessionUpdate.handlers.push(handler);
         return flushBufferedNotifications(notificationHandlers.sessionUpdate);
+      }),
+    handleQuotaStatusUpdate: (handler) =>
+      Effect.suspend(() => {
+        notificationHandlers.quotaStatusUpdate.handlers.push(handler);
+        return flushBufferedNotifications(notificationHandlers.quotaStatusUpdate);
       }),
     handleElicitationComplete: (handler) =>
       Effect.suspend(() => {

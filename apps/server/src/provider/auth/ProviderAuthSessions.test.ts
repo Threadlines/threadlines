@@ -350,14 +350,16 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("ProviderAuthSession
   it.effect("runs the flows an instance lists itself and its sign-in command for the rest", () =>
     Effect.gen(function* () {
       // Codex: its workspace switch runs in the server, its sign-in as `codex login`.
-      const switchedTo: Array<string | undefined> = [];
+      const switchedTo: Array<[string | undefined, string | undefined]> = [];
       const flows: ProviderInstanceAuthFlows = {
-        flows: ["switch-workspace"],
+        flows: ["switch-workspace", "add-account"],
         describe: () => "Switch ChatGPT workspace",
-        run: ({ workspaceId, report }) =>
-          Effect.sync(() => void switchedTo.push(workspaceId)).pipe(
-            Effect.andThen(report("Switched to Acme.")),
-          ),
+        run: ({ flow, sessionId, workspaceId, report }) =>
+          flow === "add-account"
+            ? report("ChatGPT login added.")
+            : Effect.sync(() => void switchedTo.push([sessionId, workspaceId])).pipe(
+                Effect.andThen(report("Switched to Acme.")),
+              ),
         completeRedirect: () => Effect.void,
       };
       const harness = yield* createSessions(() => Effect.succeed(flows));
@@ -366,18 +368,24 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("ProviderAuthSession
       yield* harness.sessions.start({
         instanceId: CODEX_INSTANCE,
         flow: "switch-workspace",
+        sessionId: "saved",
         workspaceId: "acct-acme",
       });
       yield* waitFor(
         harness.getEvents.pipe(Effect.map((events) => statusesOf(events).includes("succeeded"))),
       );
-      expect(switchedTo).toEqual(["acct-acme"]);
+      expect(switchedTo).toEqual([["saved", "acct-acme"]]);
       expect(harness.ptyAdapter.spawnInputs).toEqual([]);
       expect((yield* harness.getEvents).find((event) => event.type === "command")).toMatchObject({
         flow: "switch-workspace",
         surface: "browser",
       });
       expect(outputOf(yield* harness.getEvents)).toBe("Switched to Acme.");
+
+      yield* harness.sessions.start({ instanceId: CODEX_INSTANCE, flow: "add-account" });
+      yield* waitFor(harness.getRefreshed.pipe(Effect.map((refreshed) => refreshed.length === 2)));
+      expect(yield* harness.getRefreshed).toEqual([CODEX_INSTANCE, CODEX_INSTANCE]);
+      expect(harness.ptyAdapter.spawnInputs).toEqual([]);
 
       yield* harness.sessions.start({ instanceId: CODEX_INSTANCE, flow: "login" });
       expect(harness.ptyAdapter.spawnInputs).toHaveLength(1);

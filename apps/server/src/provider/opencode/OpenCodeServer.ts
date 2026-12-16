@@ -91,7 +91,19 @@ export function openCodeServerEnvironment(
   password: string,
 ): NodeJS.ProcessEnv {
   const { OPENCODE_PASSWORD: _password, OPENCODE_SERVER_PASSWORD: _legacyPassword, ...rest } = base;
-  return { ...rest, OPENCODE_PASSWORD: password, OPENCODE_CLIENT: "threadlines" };
+  // OpenCode 2.5 gates both tool metadata and app requests on this flag.
+  // Set it only for our child process and keep explicit flag overrides.
+  const flags =
+    base.OPENCODE_FLAGS?.split(",")
+      .map((flag) => flag.trim())
+      .filter(Boolean) ?? [];
+  if (!flags.includes("mcp_apps") && !flags.includes("-mcp_apps")) flags.push("mcp_apps");
+  return {
+    ...rest,
+    OPENCODE_PASSWORD: password,
+    OPENCODE_CLIENT: "threadlines",
+    OPENCODE_FLAGS: flags.join(","),
+  };
 }
 
 function parseUrlLine(line: string): string | undefined {

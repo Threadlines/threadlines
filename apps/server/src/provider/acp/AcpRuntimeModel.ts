@@ -84,6 +84,10 @@ export interface AcpPermissionRequest {
 }
 
 export type AcpParsedSessionEvent =
+  | { readonly _tag: "SessionTitle"; readonly title: string | null }
+  | { readonly _tag: "UserMessage"; readonly messageId: string }
+  | { readonly _tag: "CursorUpdated"; readonly cursor: EffectAcpSchema.CursorUpdate }
+  | { readonly _tag: "SessionRewound"; readonly cursorId: string }
   | {
       readonly _tag: "ModeChanged";
       readonly modeId: string;
@@ -908,7 +912,18 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
       }
       break;
     }
+    case "user_message_chunk":
+      if (upd.messageId != null) events.push({ _tag: "UserMessage", messageId: upd.messageId });
+      break;
+    case "cursor_update":
+      events.push({ _tag: "CursorUpdated", cursor: upd });
+      break;
+    case "session_rewound":
+      events.push({ _tag: "SessionRewound", cursorId: upd.cursorId });
+      break;
     case "session_info_update": {
+      if (upd.title !== undefined)
+        events.push({ _tag: "SessionTitle", title: upd.title?.trim() || null });
       // fx reports mid-turn model recovery (rate limits, retries) through
       // vendor metadata here; without it a retried turn looks like a hang
       // and an exhausted retry looks like a model refusal.

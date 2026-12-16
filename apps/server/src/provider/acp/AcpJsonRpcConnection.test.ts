@@ -18,12 +18,44 @@ const mockAgentPath = path.join(__dirname, "../../../scripts/acp-mock-agent.ts")
 const nodeExe = process.execPath;
 
 describe("AcpSessionRuntime", () => {
+  it.effect("returns normalized titles and treats both prompt cancellation paths alike", () =>
+    Effect.gen(function* () {
+      const runtime = yield* AcpSessionRuntime;
+      yield* runtime.start();
+      expect(yield* runtime.setTitle("  New  ")).toEqual({ title: "New" });
+      const prompt = [{ type: "text", text: "hi" }] as const;
+      expect(yield* runtime.prompt({ prompt })).toEqual({ stopReason: "cancelled" });
+      yield* runtime.promptInOrder(1, { prompt });
+      const notes = Array.from(yield* Stream.runCollect(Stream.take(runtime.getEvents(), 2)));
+      expect(notes[1]).toMatchObject({
+        _tag: "PromptAnswered",
+        answer: { _tag: "Success", value: { stopReason: "cancelled" } },
+      });
+    }).pipe(
+      Effect.provide(
+        AcpSessionRuntime.layer({
+          spawn: { command: nodeExe, args: [mockAgentPath], env: { T3_ACP_MODERN: "cancel" } },
+          cwd: process.cwd(),
+          clientInfo: { name: "test", version: "0" },
+        }),
+      ),
+      Effect.scoped,
+      Effect.provide(NodeServices.layer),
+    ),
+  );
   it.effect("merges custom initialize client capabilities into the ACP handshake", () => {
     const requestEvents: Array<AcpSessionRequestLogEvent> = [];
     return Effect.gen(function* () {
       const runtime = yield* AcpSessionRuntime;
       yield* runtime.start();
 
+      expect(yield* runtime.quotaStatus).toBeUndefined();
+      expect(yield* Effect.flip(runtime.setTitle("Title"))).toMatchObject({ code: -32601 });
+      expect(
+        requestEvents.some(
+          (event) => event.method === "quota/status" || event.method === "session/set_title",
+        ),
+      ).toBe(false);
       const initializeStarted = requestEvents.find(
         (event) => event.method === "initialize" && event.status === "started",
       );

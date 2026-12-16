@@ -75,6 +75,7 @@ export interface AcpProviderRuntimeInput<Settings extends AcpProviderSettings> e
    * push predicted follow-up prompts. Only set for interactive chat sessions.
    */
   readonly advertisePromptSuggestions?: boolean;
+  readonly advertiseRewind?: boolean;
 }
 
 /** What a runtime that meets a sign-in prompt fails with. */
@@ -98,15 +99,17 @@ export const makeAcpProviderRuntime = <Settings extends AcpProviderSettings>(
       preloadedMcpServerNames,
       mcpElicitationBridge,
       advertisePromptSuggestions,
+      advertiseRewind,
       ...runtimeOptions
     } = input;
     const clientCapabilities =
-      advertisePromptSuggestions === true
+      advertisePromptSuggestions === true || advertiseRewind === true
         ? {
             ...descriptor.clientCapabilities,
             session: {
               ...descriptor.clientCapabilities?.session,
-              promptSuggestions: {},
+              ...(advertisePromptSuggestions ? { promptSuggestions: {} } : {}),
+              ...(advertiseRewind ? { cursors: {}, rewind: {} } : {}),
             },
           }
         : descriptor.clientCapabilities;

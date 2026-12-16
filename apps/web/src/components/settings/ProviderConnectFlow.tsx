@@ -99,6 +99,7 @@ export interface ProviderConnectFlowProps {
   readonly startErrorInline?: boolean;
   /** The workspace a `switch-workspace` run moves to. */
   readonly workspaceId?: string | undefined;
+  readonly sessionId?: string | undefined;
   /** Keeps the action off, e.g. while the picked workspace is the current one. */
   readonly actionDisabled?: boolean;
 }
@@ -309,6 +310,7 @@ export function ProviderConnectFlow({
   autoStart = false,
   startErrorInline = false,
   workspaceId,
+  sessionId,
   actionDisabled = false,
 }: ProviderConnectFlowProps) {
   const [showFallback, setShowFallback] = useState(false);
@@ -394,7 +396,11 @@ export function ProviderConnectFlow({
 
   const startFlow = (options?: { readonly terminal?: boolean }) => {
     setShowTerminal(false);
-    start({ ...options, ...(workspaceId ? { workspaceId } : {}) });
+    start({
+      ...options,
+      ...(workspaceId ? { workspaceId } : {}),
+      ...(sessionId ? { sessionId } : {}),
+    });
   };
 
   // Once per panel, even when the effect runs twice.
