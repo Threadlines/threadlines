@@ -17,6 +17,7 @@ import * as EffectAcpSchema from "effect-acp/schema";
 import type * as EffectAcpProtocol from "effect-acp/protocol";
 import { hideWindowsConsole, makeCommandWithShell } from "@threadlines/shared/childProcess";
 
+import { isAcpRequestCancelledError } from "./AcpAdapterSupport.ts";
 import { planCliSpawn } from "../../cliSpawn.ts";
 import { processExit, type TrackedAgentProcess } from "../agentProcessLedger.ts";
 import { httpMcpServerToStdioBridge } from "./acpMcpStdioBridge.ts";
@@ -42,6 +43,7 @@ function formatConfigOptionValue(value: string | boolean): string {
   return JSON.stringify(value);
 }
 
+const isAcpRequestError = Schema.is(EffectAcpErrors.AcpRequestError);
 const FORCE_KILL_AFTER = Duration.seconds(3);
 /** How long teardown waits on `session/close` before the process is ended anyway. */
 const SESSION_CLOSE_TIMEOUT = Duration.seconds(3);
@@ -419,6 +421,16 @@ export interface AcpSessionRuntimeShape {
     payload: Omit<EffectAcpSchema.PromptRequest, "sessionId">,
     beforeQueued?: Effect.Effect<void>,
   ) => Effect.Effect<void, EffectAcpErrors.AcpError>;
+  readonly setTitle: (
+    title: string,
+  ) => Effect.Effect<EffectAcpSchema.SetSessionTitleResponse, EffectAcpErrors.AcpError>;
+  readonly rewind: (
+    cursor: EffectAcpSchema.CursorUpdate,
+  ) => Effect.Effect<EffectAcpSchema.RewindSessionResponse, EffectAcpErrors.AcpError>;
+  readonly quotaStatus: Effect.Effect<
+    EffectAcpSchema.QuotaStatusResponse | undefined,
+    EffectAcpErrors.AcpError
+  >;
   readonly cancel: Effect.Effect<void, EffectAcpErrors.AcpError>;
   readonly setMode: (
     modeId: string,
@@ -492,6 +504,8 @@ export interface AcpSessionInOrderWork {
 
 export type AcpSessionRuntimeEvent =
   | AcpParsedSessionEvent
+  | { readonly _tag: "QuotaStatus"; readonly snapshot: EffectAcpSchema.QuotaStatusResponse }
+  | { readonly _tag: "CursorEntity"; readonly key: string }
   | AcpSessionEventStreamBarrier
   | AcpSessionInOrderWork
   | AcpSessionToolCallTracked
@@ -768,6 +782,8 @@ const makeAcpSessionRuntime = (
     // A resumed session restarts segment numbering at 0 in this process, so
     // its items would collide with the ones persisted by the previous run.
     let currentItemIdScope = options.resumeSessionId ? `:r${Date.now().toString(36)}` : "";
+    let quotaHandlerRegistered = false;
+    let lastEntity: string | undefined;
     yield* acp.handleSessionUpdate((received) =>
       Effect.gen(function* () {
         const notification = options.normalizeSessionUpdate?.(received) ?? received;
@@ -776,6 +792,18 @@ const makeAcpSessionRuntime = (
           const handler = yield* Ref.get(foreignUpdateHandlerRef);
           if (handler) yield* handler(notification);
           return;
+        }
+        // A cursor may arrive long after the entity it names. Associate the
+        // first chunk with its live turn, without replaying loaded history.
+        if (
+          options.clientCapabilities?.session?.cursors &&
+          (yield* Ref.get(promptsInFlightRef)) === 1
+        ) {
+          const key = cursorEntityKey(notification.update);
+          if (key !== undefined && key !== lastEntity) {
+            lastEntity = key;
+            yield* Queue.offer(eventQueue, { _tag: "CursorEntity", key });
+          }
         }
         const contextUsage = options.contextUsage;
         const usedTokens = contextUsage?.usedTokens(notification);
@@ -1157,6 +1185,17 @@ const makeAcpSessionRuntime = (
       );
 
       yield* Ref.set(initializeResultRef, initializeResult);
+      // Register after initialize so the client's buffer retains notifications
+      // read in the same batch as the initialize response.
+      if (!quotaHandlerRegistered) {
+        quotaHandlerRegistered = true;
+        yield* acp.handleQuotaStatusUpdate((snapshot) =>
+          Effect.gen(function* () {
+            if ((yield* Ref.get(initializeResultRef))?.agentCapabilities?.quota != null)
+              yield* Queue.offer(eventQueue, { _tag: "QuotaStatus", snapshot });
+          }),
+        );
+      }
       if (options.verifyInitialize) yield* options.verifyInitialize(initializeResult);
       options.onInitialized?.(initializeResult);
 
@@ -1356,7 +1395,7 @@ const makeAcpSessionRuntime = (
             const resumedAuthFailure =
               options.lazyAuthenticate === true &&
               Exit.isFailure(resumed) &&
-              ((Schema.is(EffectAcpErrors.AcpRequestError)(Cause.squash(resumed.cause)) &&
+              ((isAcpRequestError(Cause.squash(resumed.cause)) &&
                 (Cause.squash(resumed.cause) as EffectAcpErrors.AcpRequestError).code === -32000) ||
                 (resumeAuthAttempted && authStateAfterResume._tag !== "Authenticated"));
             if (Exit.isSuccess(resumed)) {
@@ -1571,6 +1610,40 @@ const makeAcpSessionRuntime = (
         ),
       ),
       getInitializeResult: Ref.get(initializeResultRef),
+      quotaStatus: Effect.gen(function* () {
+        if ((yield* Ref.get(initializeResultRef))?.agentCapabilities?.quota == null)
+          return undefined;
+        return yield* runLoggedRequest("quota/status", {}, acp.agent.quotaStatus({}));
+      }),
+      setTitle: (title) =>
+        Effect.gen(function* () {
+          const started = yield* getStartedState;
+          if (started.initializeResult.agentCapabilities?.sessionCapabilities?.title == null)
+            return yield* EffectAcpErrors.AcpRequestError.methodNotFound("session/set_title");
+          const payload = { sessionId: started.sessionId, title };
+          return yield* runLoggedRequest(
+            "session/set_title",
+            payload,
+            acp.agent.setSessionTitle(payload),
+          );
+        }),
+      rewind: (cursor) =>
+        Effect.gen(function* () {
+          const { sessionId } = yield* getStartedState;
+          if (
+            initializeClientCapabilities.session?.rewind == null ||
+            cursor.capabilities?.rewind == null
+          )
+            return yield* EffectAcpErrors.AcpRequestError.invalidParams(
+              "Cursor does not support rewind",
+            );
+          const payload = { sessionId, cursorId: cursor.cursorId };
+          return yield* runLoggedRequest(
+            "session/rewind",
+            payload,
+            acp.agent.rewindSession(payload),
+          );
+        }),
       getModeState: Ref.get(modeStateRef),
       getConfigOptions: readConfigOptions,
       prompt: (payload) =>
@@ -1590,7 +1663,14 @@ const makeAcpSessionRuntime = (
                   requestPayload,
                   acp.agent.prompt(requestPayload),
                 ),
-              ).pipe(Effect.ensuring(Ref.update(promptsInFlightRef, (count) => count - 1)));
+              ).pipe(
+                Effect.catch((error) =>
+                  isAcpRequestCancelledError(error)
+                    ? Effect.succeed({ stopReason: "cancelled" } as const)
+                    : Effect.fail(error),
+                ),
+                Effect.ensuring(Ref.update(promptsInFlightRef, (count) => count - 1)),
+              );
               // A turn the agent began before this answer already ended the
               // prompt's reply; the reply streaming now is that turn's. A
               // steered prompt's answer leaves the reply of the one that
@@ -1634,10 +1714,7 @@ const makeAcpSessionRuntime = (
             Effect.gen(function* () {
               // Only a reply from the agent (success or JSON-RPC error) proves
               // the prompt was written; a synthetic transport failure does not.
-              if (
-                Exit.isSuccess(answer) ||
-                Schema.is(EffectAcpErrors.AcpRequestError)(Cause.squash(answer.cause))
-              ) {
+              if (Exit.isSuccess(answer) || isAcpRequestError(Cause.squash(answer.cause))) {
                 yield* queueSent;
               }
               yield* Ref.update(promptsInFlightRef, (count) => count - 1);
@@ -1659,7 +1736,9 @@ const makeAcpSessionRuntime = (
                           cause: issue,
                         }),
                     )
-                  : Exit.failCause(answer.cause);
+                  : isAcpRequestCancelledError(Cause.squash(answer.cause))
+                    ? Exit.succeed({ stopReason: "cancelled" })
+                    : Exit.failCause(answer.cause);
               const failed = Exit.isFailure(decoded) ? decoded : undefined;
               const fatal = failed === undefined ? undefined : yield* Ref.get(fatalRef);
               const settled =
@@ -1777,6 +1856,24 @@ function configOptionCurrentValueMatches(
   return currentValue.trim() === String(value).trim();
 }
 
+function cursorEntityKey(update: EffectAcpSchema.SessionUpdate) {
+  switch (update.sessionUpdate) {
+    case "agent_message_chunk":
+    case "agent_thought_chunk":
+    case "session_message_chunk":
+    case "session_message":
+      return update.messageId != null
+        ? update.sessionUpdate.replace(/_chunk$/, "") + ":" + update.messageId
+        : undefined;
+    case "tool_call":
+      return "tool_call:" + update.toolCallId;
+    case "compaction_update":
+      return "compaction:" + update.compactionId;
+    default:
+      return undefined;
+  }
+}
+
 const isPromptContentEvent = (event: AcpParsedSessionEvent): boolean =>
   event._tag === "ContentDelta" ||
   event._tag === "ReasoningDelta" ||
@@ -1838,6 +1935,7 @@ const handleSessionUpdate = ({
     }
     const live = (yield* Ref.get(promptsInFlightRef)) > 0 || (yield* Ref.get(liveOutsidePromptRef));
     for (const event of parsed.events) {
+      if (event._tag === "UserMessage" && (yield* Ref.get(promptsInFlightRef)) !== 1) continue;
       if (!live && isPromptContentEvent(event)) {
         // History replay after session/load (or stray output between
         // turns): the transcript already holds it, so it must not be

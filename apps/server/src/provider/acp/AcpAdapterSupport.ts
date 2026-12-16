@@ -30,6 +30,10 @@ export function isAcpOverloadedError(error: unknown): boolean {
   return isAcpRequestError(error) && error.code === -32004;
 }
 
+export function isAcpRequestCancelledError(error: unknown): boolean {
+  return isAcpRequestError(error) && error.code === -32800;
+}
+
 export function mapAcpToAdapterError(
   provider: ProviderDriverKind,
   threadId: ThreadId,

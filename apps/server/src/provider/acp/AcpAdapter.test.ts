@@ -36,6 +36,7 @@ import { createModelSelection } from "@threadlines/shared/model";
 
 import {
   ApprovalRequestId,
+  MessageId,
   CursorSettings,
   ProviderDriverKind,
   type ProviderRuntimeEvent,
@@ -57,6 +58,7 @@ import {
   acpDiffFileChanges,
   buildAcpSystemPromptAppend,
   makeAcpAdapter,
+  parseAcpResumeCursor,
   PROJECT_BRIEF_SUPERSEDED_NOTE,
 } from "./AcpAdapter.ts";
 import {
@@ -609,6 +611,98 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
     }),
   );
 
+  it.effect("keeps only the earlier turn after an agent rewinds to its reply", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("agent-rewind");
+      const binaryPath = yield* Effect.promise(() =>
+        makeMockAgentWrapper({ T3_ACP_MODERN: "after" }),
+      );
+      const adapter = yield* makeAcpAdapter(
+        CURSOR_ACP_DESCRIPTOR,
+        decodeCursorSettings({ enabled: true, binaryPath }),
+      );
+      yield* adapter.startSession({
+        threadId,
+        provider: ProviderDriverKind.make("cursor"),
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+      });
+      for (const input of ["one", "two"]) {
+        const done = yield* adapter.streamEvents.pipe(
+          Stream.filter((e) => e.type === "turn.completed"),
+          Stream.runHead,
+          Effect.forkChild,
+        );
+        yield* adapter.sendTurn({
+          threadId,
+          input,
+          attachments: [],
+          messageId: MessageId.make(input),
+        });
+        yield* Fiber.join(done);
+      }
+      assert.lengthOf((yield* adapter.readThread(threadId)).turns, 1);
+      const [current] = yield* adapter.listSessions();
+      assert.deepEqual(
+        parseAcpResumeCursor(current?.resumeCursor)?.history.map((entry) => entry.messageId),
+        ["one"],
+      );
+      yield* adapter.stopSession(threadId);
+    }),
+  );
+  for (const mode of ["rewind", "revoke", "autonomous"]) {
+    it.effect("handles ACP cursor updates and title changes: " + mode, () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("modern-" + mode);
+        const binaryPath = yield* Effect.promise(() =>
+          makeMockAgentWrapper({ T3_ACP_MODERN: mode }),
+        );
+        const updates = yield* Queue.unbounded<number>();
+        const adapter = yield* makeAcpAdapter(
+          CURSOR_ACP_DESCRIPTOR,
+          decodeCursorSettings({ enabled: true, binaryPath }),
+          {
+            onQuotaStatus: (snapshot) =>
+              Queue.offer(updates, snapshot.pools.length).pipe(Effect.asVoid),
+          },
+        );
+        yield* adapter.startSession({
+          threadId,
+          provider: ProviderDriverKind.make("cursor"),
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+        });
+        assert.equal(yield* Queue.take(updates), 1);
+        const events = yield* adapter.streamEvents.pipe(
+          Stream.filter((e) => e.type === "thread.metadata.updated" || e.type === "turn.completed"),
+          Stream.take(2),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        const messageId = MessageId.make("local");
+        yield* adapter.sendTurn({ threadId, input: "hello", attachments: [], messageId });
+        const [title, done] = Array.from(yield* Fiber.join(events));
+        assert.deepEqual(title?.payload, { name: "New title" });
+        assert.equal(done?.type, "turn.completed");
+        assert.equal(yield* Queue.take(updates), 0);
+        if (mode === "autonomous") {
+          assert.deepEqual((yield* adapter.readThread(threadId)).turns, []);
+          const [current] = yield* adapter.listSessions();
+          assert.isFalse(Object.hasOwn(current?.resumeCursor ?? {}, "history"));
+          yield* adapter.stopSession(threadId);
+          return;
+        }
+        const result = yield* adapter.rollbackThread(threadId, 1, {
+          targetUserMessageId: messageId,
+        });
+        assert.equal(result.conversationRolledBack, mode === "rewind");
+        assert.equal(result.turns.length, 0);
+        const session = (yield* adapter.listSessions()).find((s) => s.threadId === threadId);
+        assert.equal(Object.hasOwn(session?.resumeCursor ?? {}, "history"), mode === "revoke");
+        yield* adapter.stopSession(threadId);
+      }),
+    );
+  }
   it.effect("starts a session and maps mock ACP prompt flow to runtime events", () =>
     Effect.gen(function* () {
       const adapter = yield* CursorAdapter;
@@ -965,7 +1059,8 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
           [],
         );
         const prompt = requests.find((entry) => entry.method === "session/prompt");
-        const text = (prompt?.params as { prompt: Array<{ text?: string }> }).prompt
+        assert.isDefined(prompt);
+        const text = (prompt.params as { prompt: Array<{ text?: string }> }).prompt
           .map((part) => part.text ?? "")
           .join("");
         assert.include(text, 'Project brief for "Demo".');
@@ -3701,7 +3796,7 @@ it.live(
 
       const readLatestRoomToken = Effect.gen(function* () {
         const logged = yield* Effect.promise(() => readJsonLines(requestLogPath));
-        const latestNew = logged.filter((entry) => entry.method === "session/new").at(-1);
+        const latestNew = logged.findLast((entry) => entry.method === "session/new");
         const servers =
           (
             latestNew?.params as {

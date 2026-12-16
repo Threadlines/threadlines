@@ -2,6 +2,8 @@ import * as Schema from "effect/Schema";
 
 import * as AcpSchema from "./schema.ts";
 
+const isJson = Schema.is(Schema.Json);
+
 export class AcpSpawnError extends Schema.TaggedError<AcpSpawnError>()("AcpSpawnError", {
   command: Schema.optional(Schema.String),
   cause: Schema.Defect(),
@@ -126,6 +128,14 @@ export class AcpRequestError extends Schema.TaggedError<AcpRequestError>()("AcpR
     });
   }
 
+  static requestCancelled(message = "Request cancelled", data?: unknown) {
+    return new AcpRequestError({
+      code: -32800,
+      errorMessage: message,
+      ...(data !== undefined ? { data } : {}),
+    });
+  }
+
   static resourceNotFound(message = "Resource not found", data?: unknown) {
     return new AcpRequestError({
       code: -32002,
@@ -151,7 +161,7 @@ export class AcpRequestError extends Schema.TaggedError<AcpRequestError>()("AcpR
   }
 
   toProtocolError() {
-    const data = Schema.is(Schema.Json)(this.data) ? this.data : undefined;
+    const data = isJson(this.data) ? this.data : undefined;
     return AcpSchema.Error.make({
       code: this.code,
       message: this.errorMessage,

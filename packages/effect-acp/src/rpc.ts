@@ -46,6 +46,24 @@ export const ForkSessionRpc = Rpc.make(AGENT_METHODS.session_fork, {
   error: AcpSchema.Error,
 });
 
+export const RewindSessionRpc = Rpc.make(AGENT_METHODS.session_rewind, {
+  payload: AcpSchema.RewindSessionRequest,
+  success: AcpSchema.RewindSessionResponse,
+  error: AcpSchema.Error,
+});
+
+export const SetSessionTitleRpc = Rpc.make(AGENT_METHODS.session_set_title, {
+  payload: AcpSchema.SetSessionTitleRequest,
+  success: AcpSchema.SetSessionTitleResponse,
+  error: AcpSchema.Error,
+});
+
+export const QuotaStatusRpc = Rpc.make(AGENT_METHODS.quota_status, {
+  payload: AcpSchema.QuotaStatusRequest,
+  success: AcpSchema.QuotaStatusResponse,
+  error: AcpSchema.Error,
+});
+
 export const ResumeSessionRpc = Rpc.make(AGENT_METHODS.session_resume, {
   payload: AcpSchema.ResumeSessionRequest,
   success: AcpSchema.ResumeSessionResponse,
@@ -140,6 +158,9 @@ export const AgentRpcs = RpcGroup.make(
   LoadSessionRpc,
   ListSessionsRpc,
   ForkSessionRpc,
+  RewindSessionRpc,
+  SetSessionTitleRpc,
+  QuotaStatusRpc,
   ResumeSessionRpc,
   CloseSessionRpc,
   PromptRpc,

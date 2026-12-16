@@ -58,6 +58,9 @@ import {
   checkAcpProviderStatus,
   enrichAcpSnapshot,
   makeAcpCatalogCache,
+  acpCatalogIdentity,
+  acpQuotaUsage,
+  withAcpQuota,
 } from "./AcpProvider.ts";
 import type { AcpProviderDescriptor, AcpProviderSettings } from "./AcpProviderDescriptor.ts";
 import { makeAcpTextGeneration } from "./AcpTextGeneration.ts";
@@ -334,6 +337,15 @@ export function makeAcpProviderDriver<Settings extends AcpProviderSettings, R = 
               }
             : {}),
           ...(promptSuggestions ? { promptSuggestions } : {}),
+          onQuotaStatus: (snapshot) =>
+            Effect.suspend(() => {
+              const usage = acpQuotaUsage(snapshot, new Date().toISOString());
+              return (
+                liveSnapshot?.patchSnapshot((current) =>
+                  withAcpQuota(current, usage, descriptor.presentation.planUpgradeUrl),
+                ) ?? Effect.void
+              );
+            }).pipe(Effect.ignoreCause({ log: true })),
           ...agentCommandHooks,
         });
         const textGeneration = yield* makeAcpTextGeneration(
@@ -377,9 +389,20 @@ export function makeAcpProviderDriver<Settings extends AcpProviderSettings, R = 
             ),
           checkProvider,
           scheduledCheckProvider: check(true),
-          ...(descriptor.reconcileSnapshot
-            ? { reconcileSnapshot: descriptor.reconcileSnapshot }
-            : {}),
+          reconcileSnapshot: (previous, next) => {
+            const checked = descriptor.reconcileSnapshot?.(previous, next) ?? next;
+            const usage = previous.accountUsage;
+            if (
+              !usage?.primaryLimitId?.startsWith("acp:") ||
+              !checked.enabled ||
+              !checked.installed ||
+              acpCatalogIdentity(previous) !== acpCatalogIdentity(checked)
+            )
+              return checked;
+            if (checked.accountUsage && checked.accountUsage.checkedAt >= usage.checkedAt)
+              return checked;
+            return withAcpQuota(checked, usage, descriptor.presentation.planUpgradeUrl);
+          },
           enrichSnapshot: ({
             settings,
             snapshot: currentSnapshot,

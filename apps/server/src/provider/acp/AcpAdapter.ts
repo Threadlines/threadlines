@@ -443,6 +443,7 @@ export interface AcpAdapterOptions<Settings extends AcpProviderSettings> {
    * ledger), for agents that keep no usage of their own on disk. Never fails.
    */
   readonly recordTurnUsage?: (entry: UsageLedgerEntry) => Effect.Effect<void>;
+  readonly onQuotaStatus?: (snapshot: EffectAcpSchema.QuotaStatusResponse) => Effect.Effect<void>;
   /**
    * For `agentCommands` descriptors: a session's own command list changed
    * (`undefined`: the session ended). The driver puts it on the provider
@@ -534,6 +535,8 @@ interface AcpSessionContext {
   readonly turns: Array<{ id: TurnId; items: Array<unknown> }>;
   /** This session's turns in order, for the agent's own rewind and fork. */
   history: Array<AcpHistoryEntry>;
+  readonly cursors: Map<string, EffectAcpSchema.CursorUpdate>;
+  readonly entityTurns: Map<string, string>;
   lastPlanFingerprint: string | undefined;
   activeTurnId: TurnId | undefined;
   /** Head of the current turn's assistant text, kept for plan-gate detection. */
@@ -894,6 +897,7 @@ interface AcpHistoryEntry {
   readonly turnId: string;
   /** The user message the turn sent. */
   readonly messageId?: string;
+  acpMessageId?: string;
   /** A turn the agent started itself: it sent no prompt, so it has no position. */
   readonly agentTurn?: true;
   position?: number;
@@ -904,6 +908,7 @@ function parseHistoryEntry(raw: unknown): AcpHistoryEntry | undefined {
   return {
     turnId: raw.turnId,
     ...(typeof raw.messageId === "string" && raw.messageId ? { messageId: raw.messageId } : {}),
+    ...(typeof raw.acpMessageId === "string" ? { acpMessageId: raw.acpMessageId } : {}),
     ...(raw.agentTurn === true ? { agentTurn: true as const } : {}),
     ...(typeof raw.position === "number" && Number.isInteger(raw.position) && raw.position >= 0
       ? { position: raw.position }
@@ -1455,6 +1460,44 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       });
     };
 
+    function cursorIndex(ctx: AcpSessionContext, cursor: EffectAcpSchema.CursorUpdate) {
+      const anchor = cursor.anchor;
+      if (!anchor) return -1;
+      if (anchor.type === "user_message" && "messageId" in anchor)
+        return ctx.history.findIndex(
+          (entry) => (entry.acpMessageId ?? entry.messageId) === anchor.messageId,
+        );
+      const id =
+        "messageId" in anchor
+          ? anchor.messageId
+          : "toolCallId" in anchor
+            ? anchor.toolCallId
+            : "compactionId" in anchor
+              ? anchor.compactionId
+              : undefined;
+      if (typeof id !== "string") return -1;
+      const turnId = ctx.entityTurns.get(anchor.type + ":" + id);
+      return ctx.history.findIndex((entry) => entry.turnId === turnId);
+    }
+
+    const trimHistory = (ctx: AcpSessionContext, index: number) => {
+      for (const [id, cursor] of ctx.cursors) {
+        const at = cursorIndex(ctx, cursor);
+        if (at < 0 || at >= index) ctx.cursors.delete(id);
+      }
+      const removed = new Set(ctx.history.splice(index).map((entry) => entry.turnId));
+      for (const [key, turnId] of ctx.entityTurns)
+        if (removed.has(turnId)) ctx.entityTurns.delete(key);
+      for (let i = ctx.turns.length - 1; i >= 0; i--) {
+        if (removed.has(ctx.turns[i]!.id)) ctx.turns.splice(i, 1);
+      }
+      ctx.recentMessages.length = 0;
+      ctx.newestPosition = ctx.history.at(-1)?.position;
+      if (ctx.projectBriefCarrier && removed.has(ctx.projectBriefCarrier.turnId))
+        requeueProjectBrief(ctx);
+      recordHistory(ctx);
+    };
+
     /**
      * Asks the agent where the prompt this turn sent sits in its history,
      * once the turn has ended, for a later revert or fork to rewind to.
@@ -1495,7 +1538,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               }).pipe(Effect.as(undefined)),
             ),
           );
-        if (placed === undefined) return;
+        if (placed === undefined || ctx.history[index] !== entry) return;
         if (placed.newest !== undefined) {
           ctx.newestPosition = Math.max(ctx.newestPosition ?? placed.newest, placed.newest);
         }
@@ -3128,6 +3171,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 mcpServers: sessionMcpServers,
                 ...(preloadedMcpServerNames.size > 0 ? { preloadedMcpServerNames } : {}),
                 ...(mcpElicitationBridge !== undefined ? { mcpElicitationBridge } : {}),
+                advertiseRewind: true,
                 ...(advertisePromptSuggestions ? { advertisePromptSuggestions: true } : {}),
                 resolveSessionSetup,
                 runtimeMode: input.runtimeMode,
@@ -4324,6 +4368,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             pendingApprovals,
             pendingUserInputs,
             turns: [],
+            cursors: new Map(),
+            entityTurns: new Map(),
             history,
             lastPlanFingerprint: undefined,
             activeTurnId: undefined,
@@ -4441,11 +4487,16 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             closed: yield* Deferred.make<void>(),
           };
 
+          let receivedQuotaUpdate = false;
           const notificationFiber = yield* Stream.runDrain(
             Stream.mapEffect(acp.getEvents(), (event) =>
               Effect.gen(function* () {
                 if (
                   ctx.suppressControlTurnOutput &&
+                  event._tag !== "QuotaStatus" &&
+                  event._tag !== "SessionTitle" &&
+                  event._tag !== "SessionRewound" &&
+                  event._tag !== "CursorUpdated" &&
                   event._tag !== "EventStreamBarrier" &&
                   event._tag !== "InOrder" &&
                   event._tag !== "PromptSent" &&
@@ -4479,6 +4530,69 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     const sent = ctx.machine?.prompts.get(event.key);
                     if (sent !== undefined) sent.exit = event.answer;
                     yield* answerMachinePrompt(ctx, event.key);
+                    return;
+                  }
+                  case "QuotaStatus":
+                    receivedQuotaUpdate = true;
+                    if (options?.onQuotaStatus) yield* options.onQuotaStatus(event.snapshot);
+                    return;
+                  case "SessionTitle":
+                    yield* offerRuntimeEvent({
+                      type: "thread.metadata.updated",
+                      ...(yield* makeEventStamp()),
+                      provider: PROVIDER,
+                      threadId: ctx.threadId,
+                      payload: event.title ? { name: event.title } : { metadata: { title: null } },
+                    });
+                    return;
+                  case "CursorEntity":
+                    if (ctx.activeTurnId && !ctx.entityTurns.has(event.key))
+                      ctx.entityTurns.set(event.key, ctx.activeTurnId);
+                    return;
+                  case "UserMessage": {
+                    const entry = ctx.history.at(-1);
+                    if (
+                      entry &&
+                      entry.turnId === ctx.activeTurnId &&
+                      entry.messageId &&
+                      entry.acpMessageId === undefined
+                    ) {
+                      entry.acpMessageId = event.messageId;
+                      recordHistory(ctx);
+                    }
+                    return;
+                  }
+                  case "CursorUpdated": {
+                    const { cursorId, anchor, capabilities } = event.cursor;
+                    const previous = ctx.cursors.get(cursorId);
+                    const fixed = previous?.anchor ?? anchor;
+                    if (fixed)
+                      ctx.cursors.set(cursorId, {
+                        cursorId,
+                        anchor: fixed,
+                        capabilities:
+                          capabilities === undefined
+                            ? (previous?.capabilities ?? null)
+                            : capabilities,
+                      });
+                    return;
+                  }
+                  case "SessionRewound": {
+                    const cursor = ctx.cursors.get(event.cursorId);
+                    ctx.cursors.delete(event.cursorId);
+                    const index = cursor ? cursorIndex(ctx, cursor) : -1;
+                    const position = cursor?.anchor?.position;
+                    if (index >= 0 && (position === "before" || position === "after")) {
+                      const beforePrompt =
+                        cursor?.anchor?.type === "user_message" && position === "before";
+                      trimHistory(ctx, beforePrompt ? index : index + 1);
+                    } else {
+                      // A partial turn has no safe Threadlines rollback boundary.
+                      ctx.cursors.clear();
+                      ctx.recentMessages.length = 0;
+                    }
+                    ctx.continuationSuggestion = undefined;
+                    yield* dropSuggestion(ctx);
                     return;
                   }
                   case "SessionStatus":
@@ -4849,6 +4963,17 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           ).pipe(Effect.forkIn(sessionScope));
 
           ctx.notificationFiber = notificationFiber;
+          const publishQuota = options?.onQuotaStatus;
+          if (publishQuota && started.initializeResult.agentCapabilities?.quota != null) {
+            yield* acp.quotaStatus.pipe(
+              Effect.flatMap((snapshot) =>
+                snapshot && !receivedQuotaUpdate ? publishQuota(snapshot) : Effect.void,
+              ),
+              Effect.timeoutOption("3 seconds"),
+              Effect.ignore,
+              Effect.forkIn(sessionScope),
+            );
+          }
           if (ctx.machine !== undefined) {
             ctx.machine.senderFiber = yield* runPromptSender(ctx, ctx.machine).pipe(
               Effect.forkIn(sessionScope),
@@ -5404,10 +5529,11 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               );
         if (exit !== undefined && Exit.isSuccess(exit)) {
           const result = exit.value;
-          ctx.turns.push({
-            id: sent.turnId,
-            items: [{ prompt: compactPromptPartsForHistory(sent.parts), result }],
-          });
+          if (ctx.history.some((entry) => entry.turnId === sent.turnId))
+            ctx.turns.push({
+              id: sent.turnId,
+              items: [{ prompt: compactPromptPartsForHistory(sent.parts), result }],
+            });
           ctx.session = {
             ...ctx.session,
             updatedAt: yield* nowIso,
@@ -6391,10 +6517,11 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           }
           if (Exit.isSuccess(exit)) {
             const result = exit.value;
-            ctx.turns.push({
-              id: turnId,
-              items: [{ prompt: compactPromptPartsForHistory(promptParts), result }],
-            });
+            if (ctx.history.some((entry) => entry.turnId === turnId))
+              ctx.turns.push({
+                id: turnId,
+                items: [{ prompt: compactPromptPartsForHistory(promptParts), result }],
+              });
             const planMarkdown = planMode ? ctx.planMarkdown?.trim() : undefined;
             if (planMarkdown && result.stopReason !== "cancelled") {
               yield* offerRuntimeEvent({
@@ -6695,8 +6822,36 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         }
         ctx.continuationSuggestion = undefined;
         yield* dropSuggestion(ctx);
-        ctx.turns.splice(Math.max(0, ctx.turns.length - numTurns));
         const conversationHistory = descriptor.conversationHistory;
+        const target = options?.targetUserMessageId;
+        if (target !== undefined && ctx.activeTurnId === undefined) {
+          yield* ctx.acp.flushEvents();
+          const index = ctx.history.findIndex((entry) => entry.messageId === target);
+          const cursor =
+            index < 0
+              ? undefined
+              : Array.from(ctx.cursors.values()).find(
+                  (candidate) =>
+                    candidate.capabilities?.rewind != null &&
+                    candidate.anchor?.type === "user_message" &&
+                    candidate.anchor.position === "before" &&
+                    cursorIndex(ctx, candidate) === index,
+                );
+          if (cursor && ctx.activeTurnId === undefined) {
+            const rewound = yield* ctx.acp.rewind(cursor).pipe(
+              Effect.timeout(ACP_HISTORY_POSITION_TIMEOUT),
+              Effect.as(true),
+              Effect.orElseSucceed(() => false),
+            );
+            // The agent may have committed the rewind before losing the response.
+            yield* ctx.acp.flushEvents();
+            if (rewound || ctx.history[index]?.messageId !== target) {
+              if (ctx.history[index]?.messageId === target) trimHistory(ctx, index);
+              return { threadId, turns: ctx.turns, conversationRolledBack: true };
+            }
+          }
+        }
+        ctx.turns.splice(Math.max(0, ctx.turns.length - numTurns));
         if (conversationHistory === undefined && descriptor.rollbackByNewSession === true) {
           yield* withThreadLock(
             threadId,
@@ -6712,7 +6867,6 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             Effect.timeoutOption(ACP_HISTORY_POSITION_TIMEOUT),
           );
         }
-        const target = options?.targetUserMessageId;
         const sessionId = parseAcpResumeCursor(ctx.session.resumeCursor)?.sessionId;
         const index =
           target === undefined ? -1 : ctx.history.findIndex((entry) => entry.messageId === target);
@@ -6739,16 +6893,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             ),
           );
         if (rewound) {
-          ctx.history.splice(index);
-          // The agent now lists only the prompts before this one.
+          trimHistory(ctx, index);
           ctx.newestPosition = position > 0 ? position - 1 : undefined;
-          const carrier = ctx.projectBriefCarrier;
-          if (
-            carrier !== undefined &&
-            !ctx.history.some((entry) => entry.turnId === carrier.turnId)
-          ) {
-            requeueProjectBrief(ctx);
-          }
           recordHistory(ctx);
         }
         return { threadId, turns: ctx.turns, conversationRolledBack: rewound };
@@ -7288,6 +7434,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 cwd: poolInfo.spawnCwd,
                 lazyAuthenticate: false,
                 clientInfo: THREADLINES_ACP_CLIENT_INFO,
+                advertiseRewind: true,
                 ...(advertisePromptSuggestions ? { advertisePromptSuggestions: true } : {}),
                 runtimeMode: input.runtimeMode,
                 ...(descriptor.agentTurns || descriptor.turnMachine
@@ -7513,6 +7660,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               mcpServers: sessionMcpServers,
               ...(preloadedMcpServerNames.size > 0 ? { preloadedMcpServerNames } : {}),
               ...(mcpElicitationBridge !== undefined ? { mcpElicitationBridge } : {}),
+              advertiseRewind: true,
               ...(advertisePromptSuggestions ? { advertisePromptSuggestions: true } : {}),
               resolveSessionSetup: makeResolveSessionSetup({
                 threadId: input.threadId,

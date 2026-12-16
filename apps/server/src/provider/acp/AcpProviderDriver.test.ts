@@ -231,6 +231,28 @@ describe("makeAcpProviderMaintenanceResolver", () => {
   });
 });
 
+it("reads ACP quota with the model catalog when the probe has no usage", async () => {
+  const descriptor = {
+    ...CURSOR_ACP_DESCRIPTOR,
+    spawn: () => ({
+      command: process.execPath,
+      args: [path.join(import.meta.dirname, "../../../scripts/acp-mock-agent.ts")],
+      env: { T3_ACP_MODERN: "quota" },
+    }),
+  };
+  const status = await Effect.runPromise(
+    checkAcpProviderStatus(descriptor, { ...descriptor.defaultSettings(), enabled: true }).pipe(
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make(() => Effect.die("Unexpected HTTP request")),
+      ),
+      Effect.provide(NodeServices.layer),
+    ),
+  );
+  expect(status.planUpgradeUrl).toBe("https://example.org/manage");
+  expect(status.accountUsage?.limits[0]?.primary?.usedPercent).toBe(42);
+});
+
 describe("checkAcpProviderStatus while turned off", () => {
   it("looks for the agent on disk without starting it, and leaves fx inside WSL alone", async () => {
     const binDir = mkdtempSync(path.join(os.tmpdir(), "acp-detect-bin-"));

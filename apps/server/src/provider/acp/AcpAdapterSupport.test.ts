@@ -6,11 +6,23 @@ import {
   acpAvailableDecisions,
   acpPermissionOptionId,
   isAcpOverloadedError,
+  isAcpRequestCancelledError,
   isAcpQuotaExceededError,
   mapAcpToAdapterError,
 } from "./AcpAdapterSupport.ts";
 
 describe("AcpAdapterSupport", () => {
+  it("recognizes request cancellation by code alone on ACP errors", () => {
+    expect(
+      isAcpRequestCancelledError(EffectAcpErrors.AcpRequestError.requestCancelled("Stopped")),
+    ).toBe(true);
+    expect(
+      isAcpRequestCancelledError(
+        EffectAcpErrors.AcpRequestError.invalidParams("Request cancelled"),
+      ),
+    ).toBe(false);
+    expect(isAcpRequestCancelledError({ code: -32800 })).toBe(false);
+  });
   it("answers a permission request with the option the agent offered", () => {
     // Antigravity's command approval, as recorded.
     const options = [

@@ -265,6 +265,8 @@ export const ServerProviderSpendControlLimit = Schema.Struct({
 export type ServerProviderSpendControlLimit = typeof ServerProviderSpendControlLimit.Type;
 
 export const ServerProviderUsageLimit = Schema.Struct({
+  /** Where the provider lets the user manage this limit. */
+  url: Schema.optional(TrimmedNonEmptyString),
   limitId: Schema.optional(TrimmedNonEmptyString),
   limitName: Schema.optional(TrimmedNonEmptyString),
   planType: Schema.optional(TrimmedNonEmptyString),
