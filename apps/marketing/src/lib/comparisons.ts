@@ -252,7 +252,7 @@ export const COMPARISONS: readonly Comparison[] = [
         icon: "gauge",
         label: "Usage limits",
         threadlines: {
-          text: "Usage meters, Continue at reset and manual account switching",
+          text: "Usage meters, Continue at reset and automatic account switching",
         },
         other: { text: "Spend and context meters, automatic resume for Claude Code and Codex" },
       },
@@ -266,10 +266,10 @@ export const COMPARISONS: readonly Comparison[] = [
       {
         group: "Agents and workflow",
         icon: "globe",
-        label: "Mac and Chrome control",
+        label: "Desktop and Chrome control",
         threadlines: {
           mark: "yes",
-          text: "Approved Mac apps and Chrome 144+ tabs without an extension",
+          text: "Approved Mac and Windows apps and Chrome 144+ tabs without an extension",
         },
         other: { mark: "no", text: "Built-in previews and Spotlight testing" },
       },
@@ -676,10 +676,10 @@ export const COMPARISONS: readonly Comparison[] = [
       {
         group: "Where they differ most",
         icon: "monitor",
-        label: "Mac app and Chrome control",
+        label: "Desktop app and Chrome control",
         threadlines: {
           mark: "yes",
-          text: "Approved Mac apps (OCR) and real Chrome tabs, no extension",
+          text: "Approved Mac and Windows apps and real Chrome tabs, no extension",
         },
         other: {
           mark: "partial",
@@ -749,7 +749,7 @@ export const COMPARISONS: readonly Comparison[] = [
         label: "Usage limits and auto-resume",
         threadlines: {
           mark: "yes",
-          text: "Meters, pace, Continue at reset, manual account switch",
+          text: "Meters, pace, Continue at reset, automatic account switching",
         },
         other: { mark: "yes", text: "Pooled across machines and hubs, banked resets" },
       },
@@ -913,124 +913,344 @@ export const COMPARISONS: readonly Comparison[] = [
     slug: "codex-app",
     name: "Codex app",
     maker: "OpenAI",
-    title: "Codex app alternative that runs Claude Code too | Threadlines",
+    title: "Codex app alternative: Threadlines vs OpenAI Codex app",
     description:
-      "OpenAI's Codex app now lives in the ChatGPT desktop app. Threadlines is a free, open-source app that runs Codex with your ChatGPT sign-in, with Claude Code and other agents in the same thread.",
-    headline: "A Codex app alternative that runs other agents too",
+      "Comparing Codex app alternatives? Threadlines is a free, MIT-licensed desktop GUI for Codex on Mac, Windows and Linux that puts Codex and Claude Code in one room.",
+    headline: "A Codex app alternative that runs Claude Code too",
     summary:
-      "OpenAI's own app, now inside ChatGPT. Threadlines is open source and puts Codex and Claude Code in one thread.",
+      "OpenAI's Codex mode inside the ChatGPT desktop app, with Codex Cloud and enterprise controls. Threadlines is MIT-licensed and puts Codex and Claude Code in one room.",
     intro:
-      "OpenAI's Codex app is now a mode in the ChatGPT desktop app, with Codex Cloud, computer use and a pull request inbox. Threadlines runs the same Codex with your ChatGPT sign-in. It's free and open source, and Claude Code or another agent can work in the same thread.",
+      "OpenAI's Codex app lives inside the closed-source ChatGPT desktop app, with Codex Cloud, Computer Use and mobile companion apps. Threadlines is a free, MIT-licensed desktop GUI that runs Codex with your ChatGPT sign-in alongside Claude Code and other agents in one room.",
     rows: [
       {
-        icon: "monitor",
-        label: "Platforms",
-        threadlines: THREADLINES_DESKTOP,
-        other: { mark: "yes", text: "macOS, Windows, Linux in preview" },
-      },
-      {
-        icon: "dollar",
-        label: "Price",
-        threadlines: { mark: "yes", text: "Free app, your ChatGPT plan" },
-        other: { mark: "yes", text: "Part of ChatGPT, from the free plan" },
-      },
-      {
+        group: "Where they differ most",
         icon: "code",
         label: "Open source",
         threadlines: { mark: "yes", text: "MIT license" },
-        other: { mark: "no", text: "Closed, the Codex CLI is open source" },
+        other: {
+          mark: "no",
+          text: "Closed desktop app and Cloud; Codex CLI, SDK and App Server are open source",
+        },
       },
       {
+        group: "Where they differ most",
         icon: "agents",
-        label: "Agents",
-        threadlines: THREADLINES_AGENTS,
-        other: { text: "Codex only" },
+        label: "Coding agents",
+        threadlines: {
+          mark: "yes",
+          text: "Codex, Claude Code, OpenCode, Muse Code, Antigravity, Grok Build, fx, Pi and community ACP agents",
+        },
+        other: {
+          mark: "partial",
+          text: "OpenAI Codex models only (GPT-6.3 Astra, GPT-6.2 Sol, GPT-6 Luna)",
+        },
       },
       {
+        group: "Where they differ most",
         icon: "message",
-        label: "Two agents in one chat",
-        threadlines: { mark: "yes", text: "Codex and Claude Code together" },
-        other: { mark: "no", text: "Codex subagents only" },
+        label: "Multi-agent rooms",
+        threadlines: {
+          mark: "yes",
+          text: "Invite Codex, Claude Code and others into one room with side questions and fresh parallel reviews",
+        },
+        other: { mark: "no", text: "Codex subagents only (no other providers in the same chat)" },
       },
       {
-        icon: "computers",
-        label: "Your other computers",
-        threadlines: THREADLINES_COMPUTERS,
-        other: { mark: "yes", text: "SSH hosts, hand a chat to another Mac or PC" },
-      },
-      {
-        icon: "clock",
-        label: "Scheduled and event tasks",
-        threadlines: THREADLINES_TASKS,
-        other: { mark: "yes", text: "Schedules, plus events on web and phone" },
-      },
-      {
-        icon: "branch",
-        label: "Git worktree per task",
-        threadlines: { mark: "yes", text: "Per thread" },
-        other: { mark: "yes", text: "Optional per chat" },
-      },
-      {
-        icon: "pullRequest",
-        label: "Pull requests and CI",
-        threadlines: { mark: "yes", text: "Beside the thread" },
-        other: { mark: "yes", text: "A pull request inbox with checks" },
-      },
-      {
-        icon: "globe",
-        label: "Built-in browser",
-        threadlines: { mark: "yes", text: "Built in" },
-        other: { mark: "yes", text: "Built in, plus computer use" },
-      },
-      {
+        group: "Where they differ most",
         icon: "cloud",
         label: "Cloud agents",
-        threadlines: { mark: "no", text: "Agents run on your computers" },
-        other: { mark: "yes", text: "Codex Cloud on Plus and up" },
+        threadlines: { mark: "no", text: "Agents run on your own computers" },
+        other: {
+          mark: "yes",
+          text: "Codex Cloud tasks (Plus and up) keep running while your computer sleeps; ChatGPT also offers separate always-on dots on Pro (rolling out to Plus)",
+        },
       },
       {
+        group: "Where they differ most",
+        icon: "shield",
+        label: "Enterprise controls",
+        threadlines: { mark: "no", text: "Personal desktop app" },
+        other: {
+          mark: "yes",
+          text: "RBAC, SCIM, Intune/SCCM rollout, Compliance API and Bedrock/Vertex gateways",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "branch",
+        label: "Version control",
+        threadlines: {
+          mark: "yes",
+          text: "Git and Jujutsu (standalone and colocated .jj repos), plus per-thread undo in a shared folder",
+        },
+        other: {
+          mark: "partial",
+          text: "Git only (Local checkout or Git worktree with Handoff between them)",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "pullRequest",
+        label: "Git hosts and pull requests",
+        threadlines: {
+          mark: "yes",
+          text: "GitHub (including Enterprise Server), GitLab, Bitbucket Cloud, Azure DevOps, Gitea, Forgejo and Codeberg",
+        },
+        other: {
+          mark: "partial",
+          text: "GitHub (GA) and GitLab merge request cloud review (beta, without desktop Create PR controls)",
+        },
+      },
+      {
+        group: "Desktop, remote and testing",
+        icon: "monitor",
+        label: "Desktop platforms",
+        threadlines: { mark: "yes", text: "macOS, Windows, Linux (x64 AppImage)" },
+        other: {
+          mark: "yes",
+          text: "macOS, Windows (native sandbox or WSL2), Linux preview (x64 and ARM64 for Ubuntu, Debian, Fedora, Arch)",
+        },
+      },
+      {
+        group: "Desktop, remote and testing",
+        icon: "computers",
+        label: "Your other computers",
+        threadlines: {
+          mark: "yes",
+          text: "Fleet links Macs, Windows PCs and Linux machines over relay, LAN or SSH, and moves rooms across them",
+        },
+        other: {
+          mark: "yes",
+          text: "Remote connections across Mac and Windows, cross-host Handoff and SSH projects",
+        },
+      },
+      {
+        group: "Desktop, remote and testing",
+        icon: "globe",
+        label: "Browser and desktop control",
+        threadlines: {
+          mark: "yes",
+          text: "Built-in browser (with video clips), real Chrome 144+ tabs with no extension, and native Mac and Windows apps",
+        },
+        other: {
+          mark: "yes",
+          text: "Built-in browser, browser extension (Chrome, Edge, Brave, Opera, Vivaldi), Mac and Windows Computer Use, and Skydive voice control on Mac",
+        },
+      },
+      {
+        group: "Desktop, remote and testing",
+        icon: "device",
+        label: "Mobile simulators",
+        threadlines: {
+          mark: "yes",
+          text: "Dedicated live iOS Simulator and Android Emulator tab with markup, logs and visual diffs",
+        },
+        other: {
+          mark: "partial",
+          text: "Drives macOS iOS Simulator windows through Computer Use (no built-in emulator panel)",
+        },
+      },
+      {
+        group: "Desktop, remote and testing",
         icon: "phone",
-        label: "Phone",
-        threadlines: THREADLINES_PHONE,
-        other: { mark: "yes", text: "The ChatGPT app, with alerts" },
+        label: "Phone access",
+        threadlines: {
+          mark: "yes",
+          text: "Home Screen web app on iOS and Android with end-to-end encrypted push alerts (no account)",
+        },
+        other: {
+          mark: "yes",
+          text: "Native ChatGPT iOS app (and Android for remote connections) with Codex Cloud and remote host control",
+        },
+      },
+      {
+        group: "Desktop, remote and testing",
+        icon: "clock",
+        label: "Scheduled and event tasks",
+        threadlines: {
+          mark: "yes",
+          text: "Schedules, GitHub issues, webhooks and cloud assistants on your computers",
+        },
+        other: {
+          mark: "yes",
+          text: "Local and cloud scheduled tasks, plus Slack, GitHub, GitLab and Linear integrations",
+        },
+      },
+      {
+        group: "Review, workspace and basics",
+        icon: "account",
+        label: "Accounts and usage limits",
+        threadlines: {
+          text: "No Threadlines account; supports Codex multi-login, pace meters, Continue at reset and automatic account switching",
+        },
+        other: {
+          text: "Uses your ChatGPT account (or API key for local Codex) with usage meters in Settings",
+        },
+      },
+      {
+        group: "Review, workspace and basics",
+        icon: "lock",
+        label: "Sandboxing and permissions",
+        threadlines: {
+          text: "Runs Codex inside its own sandbox (read-only, workspace-write, full access) with per-thread permission modes",
+        },
+        other: {
+          text: "Native Windows, macOS and Linux sandboxes with organization policy rules",
+        },
+      },
+      {
+        group: "Review, workspace and basics",
+        icon: "issue",
+        label: "Issue trackers",
+        threadlines: {
+          text: "GitHub, GitLab, Jira Cloud, Azure Boards, Gitea, Forgejo and Codeberg",
+        },
+        other: { text: "GitHub, GitLab and Linear (paid plans)" },
+      },
+      {
+        group: "Review, workspace and basics",
+        icon: "eye",
+        label: "Visuals and demos",
+        threadlines: {
+          text: "Diff view, sandboxed inline HTML pages and agent-recorded browser video clips",
+        },
+        other: {
+          text: "Code Review plugin, Capture demo recordings, ChatGPT Space pages/slides and visualizations",
+        },
+      },
+      {
+        group: "Review, workspace and basics",
+        icon: "sliders",
+        label: "Themes",
+        threadlines: {
+          text: "Live frosted-glass art, agent-built /theme designs, VS Code imports and Showcase",
+        },
+        other: {
+          text: "Base themes, custom accent/background/font colors, shareable themes and optional Pets",
+        },
+      },
+      {
+        group: "Review, workspace and basics",
+        icon: "dollar",
+        label: "Price",
+        threadlines: { mark: "yes", text: "Free app; uses your ChatGPT plan or OpenAI API key" },
+        other: {
+          mark: "yes",
+          text: "Included with ChatGPT (Free and Go get GPT-6 Luna in desktop; Plus from $20/mo adds Astra, Sol and Cloud)",
+        },
       },
     ],
     pickThreadlines: [
-      "You want Codex and Claude Code in the same thread.",
-      "You want an open-source app.",
-      "You also use OpenCode, Grok Build, Pi or another agent.",
-      "You want tasks that start from a GitHub issue or a webhook on your own computer.",
+      "You want Codex and Claude Code (or Antigravity, Grok Build, OpenCode, Pi) in the same room to debug and review each other's work.",
+      "You want a free, MIT-licensed Codex GUI for Mac, Windows and x64 Linux with no Threadlines account.",
+      "You use Jujutsu (jj) or review pull requests on Bitbucket, Azure DevOps, Gitea, Forgejo or Codeberg.",
+      "You juggle multiple Codex logins and want pace meters, Continue at reset and automatic account switching.",
+      "You want a live iOS Simulator and Android Emulator tab, or real Chrome tab control with no browser extension.",
+      "You want to move rooms and child threads across your Macs, Windows PCs and Linux boxes with Fleet.",
     ],
     pickOther: [
-      "You want tasks to keep going in Codex Cloud with your computer off.",
-      "You want computer use, or ChatGPT's chat in the same app.",
-      "You want a native phone app.",
+      "You want Codex Cloud tasks to keep working while your computer sleeps, or separate always-on dots on Pro.",
+      "You want unified ChatGPT chat, Space pages/slides, Skydive voice Mac control and native mobile apps in one product.",
+      "You want Codex integrated directly into Linear issues or Slack channels, or an ARM64 Linux desktop package.",
+      "You want a browser extension with side chat across Chrome, Edge, Brave, Opera and Vivaldi.",
+      "You need enterprise controls like RBAC, SCIM, Intune/SCCM rollout, Compliance API or Bedrock/Vertex gateways.",
     ],
+    switching: {
+      heading: "Coming from the Codex app",
+      steps: [
+        {
+          title: "Keep both apps installed",
+          text: "Threadlines stores its database and settings separately from the ChatGPT desktop app. You can run both side by side without touching your ChatGPT history or Codex Cloud environments.",
+        },
+        {
+          title: "Install Codex and connect your account",
+          text: "Open Settings › Providers to install the Codex CLI (`openai/codex`) if it isn't installed yet, and sign in with ChatGPT (or an OpenAI API key) if prompted. If you already use the Codex CLI, Threadlines reuses `~/.codex/config.toml`, MCP servers, skills and `AGENTS.md` files, and lets you add a second Codex login.",
+        },
+        {
+          title: "Add your repositories and active worktrees",
+          text: "Click Add project at the top of the sidebar to open a Git or Jujutsu (`.jj`) repo. To pick up a worktree created in the ChatGPT desktop app, open the workspace picker under the message box and choose Existing worktree.",
+        },
+        {
+          title: "Bring in local Codex conversations",
+          text: "Open the command palette and run Bring in Codex conversation to import local Codex app or CLI sessions into Threadlines so you can continue them in place.",
+        },
+        {
+          title: "Copy local environment setup scripts",
+          text: "Threadlines doesn't read `.codex/` local environment files directly, so they stay untouched in your repo for the ChatGPT desktop app. To reuse a setup script or top-bar action in Threadlines, click Add action in the top bar, paste the command and turn on Run automatically on worktree creation for setup scripts.",
+        },
+        {
+          title: "Invite a second agent into any thread",
+          text: "Open the model picker in any Codex thread and add Claude Code, Antigravity, Grok Build or another provider to run side questions or fresh parallel diff reviews in the same room.",
+        },
+      ],
+      leftBehindHeading: "What stays in the ChatGPT desktop app",
+      leftBehind: [
+        "Regular ChatGPT chats, Codex Cloud tasks, Computer History memories and ChatGPT Space pages or slides.",
+        "Codex Cloud environments, always-on dots, Linear and Slack cloud connectors, and Capture demo clips.",
+        "Enterprise workspace policies (RBAC, SCIM, managed gateways) and `.codex/` local environment files (which remain in your repo for ChatGPT).",
+      ],
+    },
     faq: [
       {
-        question: "Is the Codex app part of ChatGPT now?",
+        question: "Is the Codex app part of the ChatGPT desktop app now?",
         answer:
-          "Yes. On July 9 OpenAI merged the Codex app into the ChatGPT desktop app for macOS and Windows, where Codex is a mode beside chat. A Linux version has been in preview since August.",
+          "Yes. OpenAI merged the standalone Codex app into the ChatGPT desktop app for macOS, Windows and Linux (preview), where Codex sits in the sidebar alongside unified Chat and Work.",
       },
       {
-        question: "Does Threadlines use my ChatGPT plan?",
+        question: "Does Threadlines work as a Codex GUI on Linux, Windows and Mac?",
         answer:
-          "Yes. It runs the Codex CLI with your ChatGPT sign-in, so it counts against the same limits. An OpenAI API key works too, and that bills per token.",
+          "Yes. Threadlines ships a free, MIT-licensed desktop GUI for macOS, Windows and Linux (x64 AppImage across distros) that drives the Codex CLI with diffs, subagent rails, pull requests, a built-in browser and live simulators. OpenAI's own Linux desktop preview covers x64 and ARM64 packages for Ubuntu, Debian, Fedora and Arch.",
       },
       {
-        question: "Can I use both?",
+        question: "Does Threadlines use my ChatGPT plan and existing Codex config?",
         answer:
-          "Yes. They're separate apps. Threadlines runs the Codex CLI, which reads the same Codex config, so your MCP servers and settings come along.",
+          "Yes. Threadlines runs the Codex CLI with your ChatGPT sign-in (counting against the same limits) or an OpenAI API key, and reads ~/.codex/config.toml, MCP servers, skills and AGENTS.md files once Codex is installed from Settings › Providers. You can also connect multiple Codex accounts with pace meters and automatic switching.",
+      },
+      {
+        question: "Can I bring my local Codex conversations into Threadlines?",
+        answer:
+          "Yes. Open the command palette in Threadlines and choose Bring in Codex conversation to import local Codex app or Codex CLI sessions. Regular ChatGPT chats and Codex Cloud tasks stay in ChatGPT.",
+      },
+      {
+        question: "Can Codex and Claude Code work together in Threadlines?",
+        answer:
+          "Yes. Invite Claude Code, Codex, Antigravity, Grok Build or other providers into the same room. Participants share the conversation and answer side questions, while independent diff reviews start fresh without room history. OpenAI's desktop app runs OpenAI models and Codex subagents only.",
+      },
+      {
+        question: "How does Threadlines compare to other Codex app alternatives?",
+        answer:
+          "Threadlines is MIT-licensed, runs eight built-in agent providers plus community ACP agents in shared rooms, supports Jujutsu alongside Git, connects seven Git hosts and seven issue trackers, imports local Codex sessions, and links your own computers over Fleet with no Threadlines account. You can keep the ChatGPT desktop app installed alongside it for Codex Cloud or regular ChatGPT chat.",
       },
     ],
-    checkedOn: "2026-10-29",
+    checkedOn: "2026-12-16",
     sources: [
-      { label: "Codex app docs", url: "https://learn.chatgpt.com/docs/app" },
+      { label: "ChatGPT desktop app docs", url: "https://learn.chatgpt.com/docs/app" },
       { label: "what's new", url: "https://learn.chatgpt.com/docs/whats-new" },
       { label: "pricing", url: "https://learn.chatgpt.com/docs/pricing" },
+      { label: "authentication", url: "https://learn.chatgpt.com/docs/auth" },
       { label: "Linux app", url: "https://learn.chatgpt.com/docs/linux/linux-app" },
       { label: "remote connections", url: "https://learn.chatgpt.com/docs/remote-connections" },
-      { label: "automations", url: "https://learn.chatgpt.com/docs/automations" },
+      { label: "Codex on mobile", url: "https://learn.chatgpt.com/docs/mobile" },
+      { label: "scheduled tasks", url: "https://learn.chatgpt.com/docs/automations" },
+      { label: "Computer Use", url: "https://learn.chatgpt.com/docs/computer-use" },
+      { label: "browser extension", url: "https://learn.chatgpt.com/docs/chrome-extension" },
+      { label: "Code Review", url: "https://learn.chatgpt.com/docs/code-review" },
+      { label: "GitLab review", url: "https://learn.chatgpt.com/docs/third-party/gitlab" },
+      { label: "Linear integration", url: "https://learn.chatgpt.com/docs/third-party/linear" },
+      { label: "dots", url: "https://learn.chatgpt.com/docs/dots" },
+      { label: "desktop settings", url: "https://learn.chatgpt.com/docs/reference/settings" },
+      {
+        label: "enterprise deployments",
+        url: "https://learn.chatgpt.com/docs/enterprise/self-managed-overview",
+      },
+      {
+        label: "local environments",
+        url: "https://learn.chatgpt.com/docs/environments/local-environment",
+      },
+      {
+        label: "Capture in Codex",
+        url: "https://help.openai.com/en/articles/20001731-capturing-screenshots-and-videos-in-codex",
+      },
       { label: "open-source components", url: "https://learn.chatgpt.com/docs/open-source" },
     ],
   },
