@@ -3114,6 +3114,25 @@ describe("side arrivals on the real list", () => {
       await test.close();
     }
   });
+  it("keeps a row's hover highlight off its Stop button", async () => {
+    const test = await start();
+    try {
+      const row = box()!.querySelector<HTMLElement>("[data-side-summary]")!;
+      const toggle = row.querySelector<HTMLElement>("button")!;
+      const stop = row.querySelector<HTMLElement>(".side-stop")!;
+      const backing = () => getComputedStyle(toggle, "::before");
+      const clear = "rgba(0, 0, 0, 0)";
+      await page.getByRole("button", { name: "Stop review by Astra" }).hover();
+      expect(backing().backgroundColor).toBe(clear);
+      await userEvent.hover(row.querySelector<HTMLElement>(".side-name")!);
+      await vi.waitFor(() => expect(backing().backgroundColor).not.toBe(clear));
+      expect(stop.getBoundingClientRect().left).toBeGreaterThan(
+        toggle.getBoundingClientRect().right - parseFloat(backing().right),
+      );
+    } finally {
+      await test.close();
+    }
+  });
   it("stops only the selected live reviewer", async () => {
     const test = await start();
     try {
