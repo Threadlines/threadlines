@@ -485,20 +485,20 @@ export const COMPARISONS: readonly Comparison[] = [
     slug: "jules",
     name: "Jules",
     maker: "Google",
-    title: "Jules alternative with Gemini, Claude Code and Codex | Threadlines",
+    title: "Google Jules alternative: Threadlines vs Jules",
     description:
-      "Google's Jules winds down on December 31, 2026. Threadlines is a free, open-source app that runs Antigravity's Gemini agent, Claude Code and Codex on your computer.",
-    headline: "A Jules alternative that runs on your computer",
+      "Google Jules winds down on December 31, 2026. Threadlines is a free, MIT desktop app that runs Antigravity's Gemini agent, Claude Code and Codex locally.",
+    headline: "A Google Jules alternative that runs on your computer",
     summary:
-      "Google's cloud coding agent, winding down Dec 31. Threadlines runs Gemini, Claude Code and Codex on your own computers.",
+      "Google's cloud coding agent, read-only since Nov 11 and winding down Dec 31. Threadlines runs Antigravity's Gemini agent, Claude Code and Codex on your computers.",
     intro:
-      "Jules is Google's coding agent that works on your GitHub repos in its own cloud machines, and Google is winding it down. Threadlines runs agents on your own computer instead. That includes Antigravity's agent with Gemini models, next to Claude Code and Codex, and the app is free and MIT-licensed.",
+      "Jules is Google's cloud coding agent for GitHub repos, read-only since November 11 and winding down on December 31, 2026. Threadlines runs agents on your own computers instead, including Google Antigravity's Gemini agent alongside Claude Code and Codex, free and MIT-licensed.",
     status: {
       heading: "Jules is winding down",
-      text: "On October 29, 2026, Google said it's winding down Jules as part of its work to unify its agentic coding efforts. Google says what it learned from Jules is shaping products including Google Antigravity.",
+      text: "On October 29, 2026, Google announced it is winding down Jules to unify its agentic coding efforts into products including Google Antigravity. Export your Jules settings, setup scripts, memories and sessions before December 31.",
       timeline: [
         { date: "Nov 11", text: "Last day to finish sessions. Jules became read-only after that." },
-        { date: "Dec 31", text: "Jules winds down." },
+        { date: "Dec 31", text: "Jules winds down completely." },
       ],
       label: "Winding down Dec 31",
       announcement: {
@@ -508,147 +508,293 @@ export const COMPARISONS: readonly Comparison[] = [
     },
     rows: [
       {
+        group: "Where they differ most",
         icon: "download",
         label: "Availability",
-        threadlines: { mark: "yes", text: "Free download" },
-        other: { mark: "partial", text: "Read-only since Nov 11, ends Dec 31" },
+        threadlines: {
+          mark: "yes",
+          text: "Free MIT desktop app (macOS, Windows, Linux x64 AppImage)",
+        },
+        other: { mark: "no", text: "Read-only since Nov 11, 2026; winds down Dec 31, 2026" },
       },
       {
+        group: "Where they differ most",
         icon: "cloud",
-        label: "Cloud agents",
-        threadlines: { mark: "no", text: "Agents run on your computers" },
-        other: { mark: "partial", text: "Ran tasks in cloud machines (read-only since Nov 11)" },
+        label: "Where agents run",
+        threadlines: {
+          mark: "no",
+          text: "Local-first on your computers; Fleet links your Macs, Windows PCs and Linux machines (no hosted cloud VMs)",
+        },
+        other: {
+          mark: "yes",
+          text: "Ran in Google-managed cloud VMs while your laptop was off (read-only since Nov 11)",
+        },
       },
       {
-        icon: "monitor",
-        label: "Platforms",
-        threadlines: THREADLINES_DESKTOP,
-        other: { mark: "yes", text: "A web app, plus a CLI" },
-      },
-      {
-        icon: "dollar",
-        label: "Price",
-        threadlines: { mark: "yes", text: "Free app, your own plans" },
-        other: { mark: "yes", text: "Free tier, more with Google AI Pro or Ultra" },
-      },
-      {
-        icon: "code",
-        label: "Open source",
-        threadlines: { mark: "yes", text: "MIT license" },
-        other: { mark: "no", text: "Closed source" },
-      },
-      {
+        group: "Where they differ most",
         icon: "agents",
-        label: "Agents",
-        threadlines: THREADLINES_AGENTS,
-        other: { text: "Jules, on Gemini models" },
-      },
-      {
-        icon: "message",
-        label: "Two agents in one chat",
-        threadlines: { mark: "yes", text: "One can review the other's work" },
-        other: { mark: "partial", text: "Jules, checked by its own critic" },
-      },
-      {
-        icon: "folder",
-        label: "Repos",
-        threadlines: { mark: "yes", text: "Any Git repo on your computer" },
-        other: { mark: "partial", text: "GitHub repos" },
-      },
-      {
-        icon: "sliders",
-        label: "Setup scripts",
-        threadlines: { mark: "yes", text: "Per project, in each new worktree" },
-        other: { mark: "yes", text: "Per repo, in each cloud machine" },
-      },
-      {
-        icon: "clock",
-        label: "Scheduled and event tasks",
-        threadlines: THREADLINES_TASKS,
-        other: { mark: "partial", text: "Schedules and labeled GitHub issues (ended Nov 11)" },
-      },
-      {
-        icon: "pullRequest",
-        label: "Pull requests and CI",
-        threadlines: { mark: "yes", text: "Beside the thread, with fix and merge switches" },
+        label: "Models and coding agents",
+        threadlines: {
+          mark: "yes",
+          text: "Google Antigravity (Gemini models), Claude Code, Codex, OpenCode, Muse Code, Grok Build, fx, Pi and community ACP agents",
+        },
         other: {
           mark: "partial",
-          text: "Opened pull requests and fixed CI (read-only since Nov 11)",
+          text: "Jules on Gemini models only (Gemini 3 Flash and Gemini 3.1 Pro)",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "message",
+        label: "Multi-agent rooms and reviews",
+        threadlines: {
+          mark: "yes",
+          text: "Invite Antigravity, Claude Code, Codex and other providers into one room; Claude and Codex answer side questions, and supported providers run fresh parallel diff reviews",
+        },
+        other: {
+          mark: "partial",
+          text: "Single Jules agent checked by its built-in Critic and Planning Critic",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "code",
+        label: "License and price",
+        threadlines: {
+          text: "Free, MIT-licensed open source; uses your own Google, Claude, ChatGPT or API plans with no Threadlines account",
+        },
+        other: {
+          text: "Closed source; had a free tier with higher limits on Google AI Pro and Ultra",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "branch",
+        label: "Repositories and version control",
+        threadlines: {
+          mark: "yes",
+          text: "Any local Git or Jujutsu (jj) repo across GitHub, GitLab, Bitbucket Cloud, Azure DevOps, Gitea, Forgejo and Codeberg",
+        },
+        other: {
+          mark: "partial",
+          text: "GitHub repos (plus repoless tasks in the web app and REST API)",
+        },
+      },
+      {
+        group: "Automation, remote and testing",
+        icon: "clock",
+        label: "Scheduled and event tasks",
+        threadlines: {
+          mark: "yes",
+          text: "Local schedules (1 catch-up if missed within 7 days), GitHub issues, webhooks and cloud assistants, free with no account",
+        },
+        other: {
+          mark: "yes",
+          text: "Cloud schedules, proactive suggested tasks, labeled GitHub issues and Render auto-fixes (ended Nov 11)",
+        },
+      },
+      {
+        group: "Automation, remote and testing",
+        icon: "pullRequest",
+        label: "Pull requests and CI fixes",
+        threadlines: {
+          mark: "yes",
+          text: "Beside the thread across 7 Git hosts, with fix switches for failing checks and review comments, plus auto-merge on GitHub, GitLab and Azure DevOps",
+        },
+        other: {
+          mark: "yes",
+          text: "Opened GitHub PRs, acted on PR feedback and auto-fixed CI failures (read-only since Nov 11)",
+        },
+      },
+      {
+        group: "Automation, remote and testing",
+        icon: "issue",
+        label: "Issue trackers",
+        threadlines: {
+          mark: "yes",
+          text: "Built-in issue inbox for GitHub, GitLab, Jira Cloud, Azure Boards, Gitea, Forgejo and Codeberg",
+        },
+        other: {
+          mark: "partial",
+          text: "Native GitHub issue triggers (plus Linear and other tools via MCP)",
+        },
+      },
+      {
+        group: "Automation, remote and testing",
+        icon: "globe",
+        label: "Browser, desktop and mobile testing",
+        threadlines: {
+          mark: "yes",
+          text: "Built-in browser with inline video clips across all platforms, built-in real Chrome 144+ tab control (no extension) and native app control on macOS and Windows, plus live iOS Simulator and Android Emulator",
+        },
+        other: {
+          mark: "partial",
+          text: "Tested web apps inside cloud VMs and rendered visual diffs (read-only since Nov 11)",
+        },
+      },
+      {
+        group: "Automation, remote and testing",
+        icon: "phone",
+        label: "Phone access and alerts",
+        threadlines: {
+          mark: "yes",
+          text: "Free Home Screen web app on iOS and Android with E2E encrypted push alerts and no Threadlines account",
+        },
+        other: {
+          mark: "partial",
+          text: "Web app with browser notifications and Jules Tools CLI (no native mobile app)",
+        },
+      },
+      {
+        group: "Automation, remote and testing",
+        icon: "computers",
+        label: "Your other computers",
+        threadlines: {
+          mark: "yes",
+          text: "Fleet links Macs, Windows PCs and Linux over relay, LAN or SSH, and moves rooms and child families across computers (wait or stop if busy)",
+        },
+        other: {
+          mark: "partial",
+          text: "Reached from any browser or CLI via Google's cloud; no local machine linking",
+        },
+      },
+      {
+        group: "Workspace, setup and config",
+        icon: "sliders",
+        label: "Setup scripts and environments",
+        threadlines: {
+          mark: "yes",
+          text: "Per-project setup and run actions in each new worktree, plus .worktreeinclude with .gitignore syntax",
+        },
+        other: {
+          mark: "yes",
+          text: "Per-repo Ubuntu cloud VM setup scripts, snapshots and environment variables (scripts and env vars exportable until Dec 31)",
+        },
+      },
+      {
+        group: "Workspace, setup and config",
+        icon: "plan",
+        label: "Plans, memories and MCP",
+        threadlines: {
+          mark: "yes",
+          text: "Interactive plans, AGENTS.md and CLAUDE.md instructions, Project Notes, MCP servers and provider plugin catalogs",
+        },
+        other: {
+          mark: "yes",
+          text: "Interactive plans, AGENTS.md, Jules memories and MCP support (sessions and memories exportable until Dec 31)",
+        },
+      },
+      {
+        group: "Workspace, setup and config",
+        icon: "undo",
+        label: "Undo in a shared folder",
+        threadlines: {
+          mark: "yes",
+          text: "Undoes only that thread's changes, even when several threads share one folder",
+        },
+        other: {
+          mark: "partial",
+          text: "Isolated one-task cloud VMs with stacked diffs and downloadable patches",
+        },
+      },
+      {
+        group: "Workspace, setup and config",
+        icon: "terminal",
+        label: "CLI and API",
+        threadlines: {
+          mark: "yes",
+          text: "Built-in terminal plus threadlines CLI and MCP server so terminal agents can start and manage threads",
+        },
+        other: {
+          mark: "yes",
+          text: "Jules Tools CLI (@google/jules) and REST API (read-only until Dec 31)",
         },
       },
     ],
     pickThreadlines: [
-      "You want agents to work on your own computer, with your own tools.",
-      "You want Gemini, Claude Code and Codex in one app.",
-      "You want two agents in the same thread.",
-      "Your code isn't on GitHub.",
+      "You want to keep running Google's Gemini models through Antigravity alongside Claude Code, Codex and five other coding agents in one app.",
+      "You want an active, free, MIT-licensed desktop app for macOS, Windows and Linux that won't disappear when a hosted cloud service winds down.",
+      "You want multi-agent rooms, Jujutsu (jj), seven Git hosts and seven issue trackers instead of GitHub-only cloud VMs.",
+      "You want agents to run against your real local toolchain, live mobile simulators, or an always-on home or office machine linked via Fleet.",
     ],
     pickOther: [
-      "You still need to read or export past sessions before Jules winds down on December 31.",
+      "You still need to read or export past Jules sessions, setup scripts, environment variables and memories before December 31, 2026.",
     ],
     switching: {
       heading: "Coming from Jules",
       steps: [
         {
-          title: "Export what's in Jules",
-          text: "Google's notice has an export that saves setup scripts, environment variables, scheduled tasks, memories and every session to a folder on your computer.",
+          title: "Export your Jules data before December 31",
+          text: "Install Jules Tools (`npm install -g @google/jules`), run `jules login`, confirm your GitHub account is connected if you had linked repos, and start a CLI agent (such as Antigravity CLI) from your home directory, never inside a Git repo. Google's export script writes `./jules-export` containing settings, setup scripts, scheduled tasks, memories, sessions and `env-variables.json`. Check for any reported export errors before December 31, keep `./jules-export` private and out of Git, and rotate any secrets you don't want saved on disk.",
         },
         {
-          title: "Clone your repo and add it",
-          text: "Your code, branches and pull requests are on GitHub already. Clone the repo, then click Add project at the top of the Threadlines sidebar and pick its folder.",
+          title: "Clone your repos and add them to Threadlines",
+          text: "Your code, branches and pull requests already live on GitHub. Clone each repo locally, click Add project at the top of the Threadlines sidebar and pick its folder. Threadlines works with Git and Jujutsu (`.jj`) repos across seven Git hosts.",
         },
         {
-          title: "Move your setup script",
-          text: "Click Add action in the top bar, paste the script and turn on Run automatically on worktree creation. Put exported environment variables where your project reads them, like a `.env` file the script copies in.",
+          title: "Adapt setup scripts and environment variables",
+          text: "Jules scripts targeted Ubuntu VMs, while Threadlines runs project actions in POSIX shells on macOS and Linux and PowerShell on Windows. Click Add action in the top bar, adapt your exported setup script and test it locally before turning on Run automatically on worktree creation. Put exported secrets in a gitignored `.env` file, add `/.env` to `.worktreeinclude` for non-PR worktrees (PR worktrees skip secret copies), and load variables explicitly in scripts or your app.",
         },
         {
-          title: "Recreate scheduled tasks",
-          text: "Open Scheduled and add each task with its prompt and timing. Tasks run while Threadlines is running on that computer.",
+          title: "Move memories and recreate scheduled tasks",
+          text: "Copy the parts of your exported Jules memories you want agents to follow into `AGENTS.md` or `CLAUDE.md`, or edit them under Settings › Agent Instructions. Recreate recurring jobs on the Scheduled page; tasks missed within 7 days get one catch-up run when your computer comes back online.",
         },
         {
-          title: "Pick an agent",
-          text: "Install Antigravity from Settings › Providers to keep using Gemini models, or use Claude Code, Codex or another agent.",
+          title: "Install Antigravity and add a second agent",
+          text: "Open Settings › Providers and install Antigravity (Google's Antigravity CLI, run in ACP mode; no Antigravity IDE required) to keep using Gemini models with your Google account, Gemini Enterprise, an API key or Vertex AI. Add Claude Code, Codex or another provider whenever you want a second opinion in the same room.",
         },
       ],
       leftBehindHeading: "What stays in Jules",
       leftBehind: [
-        "Sessions, with their plans and logs. The export keeps a copy.",
-        "Memories. Put what matters in `AGENTS.md` or `CLAUDE.md`, under Settings › Agent Instructions.",
-        "Cloud machines. Agents in Threadlines work on your computer.",
+        "Past Jules sessions, plans, patches and activity logs stay read-only in Jules until December 31, 2026. The export prompt saves a local copy.",
+        "Jules memories and proactive suggested-task history. Copy durable project rules into `AGENTS.md`, `CLAUDE.md` or Settings › Agent Instructions.",
+        "Google-managed cloud VMs, VM snapshots, Jules MCP connections and the Jules REST API. In Threadlines, agents run on your own computers (or an always-on machine you link with Fleet).",
       ],
     },
     faq: [
       {
-        question: "When does Jules shut down?",
+        question: "When does Google Jules shut down?",
         answer:
-          "Google ended active sessions on November 11, 2026. Jules is read-only until it winds down on December 31, 2026.",
+          "Google announced the wind-down on October 29, 2026, ended active sessions on November 11, 2026, and shuts Jules down completely on December 31, 2026. Until then, Jules is read-only so you can export your history and configuration.",
       },
       {
-        question: "How do I export my Jules data?",
+        question: "How do I export my Google Jules data before December 31?",
         answer:
-          "Install Jules Tools, sign in, and paste the export prompt from Google's notice into a command-line agent like Claude Code. Your code, branches and pull requests are already on GitHub.",
+          "Install Jules Tools with npm install -g @google/jules, run jules login, verify your GitHub connection if you linked repos, and run the export prompt from Google's turndown notice in a CLI coding agent started from your home directory (never inside a Git repo). It writes ./jules-export with your settings, setup scripts, env-variables.json, scheduled tasks, memories and session logs. Check for reported errors before December 31 and keep that folder private.",
       },
       {
-        question: "Can Threadlines run Gemini models?",
+        question: "Can Threadlines run Gemini models without installing the Antigravity IDE?",
         answer:
-          "Yes. Threadlines installs Google Antigravity's agent from Settings › Providers. You sign in with a Google account, Gemini Enterprise, an API key or Vertex AI.",
+          "Yes. Threadlines installs Google's Antigravity CLI (agy, run in ACP mode) directly from Settings › Providers without installing the Antigravity IDE. You sign in with a Google account, Gemini Enterprise, a Gemini API key or Vertex AI, and you can also use Claude Code, Codex and five other providers in the same app.",
       },
       {
-        question: "Does Threadlines work while my computer is off?",
+        question: "Does Threadlines work while my computer is off like Jules did?",
         answer:
-          "No. Agents run on your own computers, so the computer has to be on with Threadlines running. A scheduled task missed in the last 7 days gets one catch-up run when it's back.",
+          "No. Agents in Threadlines run on your own computers, so at least one computer running Threadlines needs to be awake and online. You can link an always-on Mac mini, Windows PC or Linux server through Fleet without an account, and any scheduled task missed in the last 7 days gets one catch-up run when your machine returns.",
+      },
+      {
+        question: "What carries over when I migrate from Jules to Threadlines?",
+        answer:
+          "Your GitHub repositories, branches, pull requests and AGENTS.md files carry over immediately. Exported Ubuntu setup scripts can be adapted into Threadlines project actions (PowerShell on Windows, POSIX shells on macOS and Linux) and tested locally before turning on Run automatically on worktree creation, exported secrets go into gitignored .env files (copied into non-PR worktrees via .worktreeinclude and loaded by your app or script), and exported memories move into AGENTS.md, CLAUDE.md or Settings › Agent Instructions.",
+      },
+      {
+        question: "What are the best Google Jules alternatives after the shutdown?",
+        answer:
+          "Google notes that its learnings from Jules are shaping products including Google Antigravity. If you specifically want hosted cloud VMs that run while your laptop is closed, look at Claude Code cloud sessions, Codex Cloud or Paradev Cloud Workspaces. If you want a free, MIT-licensed desktop workspace that runs Antigravity's Gemini agent alongside Claude Code and Codex across macOS, Windows and Linux, Threadlines runs the workspace, tools and agent processes on your own computers (hosted models still receive the prompts and code you send them).",
       },
     ],
-    checkedOn: "2026-12-06",
+    checkedOn: "2026-12-16",
     sources: [
-      { label: "Google's notice", url: "https://jules.google/docs/changelog/2026-10-29/" },
+      { label: "Google's turndown notice", url: "https://jules.google/docs/changelog/2026-10-29/" },
+      { label: "Jules changelog", url: "https://jules.google/docs/changelog/" },
+      { label: "Jules docs", url: "https://jules.google/docs/" },
+      { label: "environment setup", url: "https://jules.google/docs/environment/" },
       { label: "Jules FAQ", url: "https://jules.google/docs/faq/" },
       { label: "limits and plans", url: "https://jules.google/docs/usage-limits/" },
       { label: "scheduled tasks", url: "https://jules.google/docs/scheduled-tasks/" },
-      {
-        label: "GitHub issues",
-        url: "https://jules.google/docs/changelog/2025-06-26/",
-      },
+      { label: "repoless tasks", url: "https://jules.google/docs/changelog/2025-11-20/" },
+      { label: "MCP support", url: "https://jules.google/docs/changelog/2026-02-02/" },
+      { label: "GitHub issues", url: "https://jules.google/docs/changelog/2025-06-26/" },
       { label: "CI fixes", url: "https://jules.google/docs/changelog/2026-02-19/" },
     ],
   },
