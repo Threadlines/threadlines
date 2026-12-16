@@ -16,8 +16,23 @@ export interface ComparisonCell {
 export interface ComparisonRow {
   icon: IconName;
   label: string;
+  /** Optional section subheading grouping consecutive rows in the comparison table. */
+  group?: string;
   threadlines: ComparisonCell;
   other: ComparisonCell;
+}
+
+export interface ComparisonRowGroup {
+  label?: string;
+  rows: readonly ComparisonRow[];
+}
+
+export interface ComparisonScreenshot {
+  src: string;
+  alt: string;
+  caption: string;
+  width?: number;
+  height?: number;
 }
 
 /**
@@ -57,6 +72,7 @@ export interface Comparison {
   /** One line for the /compare grid. */
   summary: string;
   status?: ComparisonStatus;
+  screenshot?: ComparisonScreenshot;
   rows: ComparisonRow[];
   pickThreadlines: string[];
   pickOther: string[];
@@ -69,6 +85,23 @@ export interface Comparison {
 
 export function comparisonPath(comparison: Pick<Comparison, "slug">): string {
   return `/compare/${comparison.slug}`;
+}
+
+/**
+ * Splits a comparison's rows into consecutive groups by their optional `group` label.
+ * Ungrouped comparisons come back as a single group with no label.
+ */
+export function groupComparisonRows(rows: readonly ComparisonRow[]): readonly ComparisonRowGroup[] {
+  const groups: { label?: string; rows: ComparisonRow[] }[] = [];
+  for (const row of rows) {
+    const current = groups.at(-1);
+    if (current && current.label === row.group) {
+      current.rows.push(row);
+    } else {
+      groups.push({ ...(row.group !== undefined ? { label: row.group } : {}), rows: [row] });
+    }
+  }
+  return groups;
 }
 
 const THREADLINES_AGENTS: ComparisonCell = {
@@ -510,152 +543,258 @@ export const COMPARISONS: readonly Comparison[] = [
     maker: "T3 Tools",
     title: "T3 Code alternative: Threadlines vs T3 Code",
     description:
-      "Threadlines began as a fork of T3 Code. Both are free and open source. Here's where they differ, including where T3 Code is ahead.",
-    headline: "A T3 Code alternative with several agents in one thread",
+      "Threadlines began as a fork of T3 Code. Compare both free, MIT-licensed apps across multi-agent rooms, Mac and Chrome control, Jujutsu, Fleet, and mobile apps.",
+    headline: "A T3 Code alternative with rooms, Jujutsu, and Mac control",
     summary:
-      "The open-source app Threadlines began from. T3 Code has phone apps, and Threadlines puts several agents in one thread.",
+      "The open-source app Threadlines began from. Threadlines adds multi-agent rooms, Mac and Chrome control, Jujutsu, and zero-account Fleet; T3 Code adds native phone apps and Linear.",
     intro:
-      "Threadlines began as a fork of T3 Code, and both are free, MIT-licensed apps for the agents you already pay for. Threadlines puts several agents in one thread. T3 Code puts more into phones and remote machines.",
+      "Threadlines began as a fork of T3 Code, and both are free, MIT-licensed apps for the agents you pay for. Threadlines adds multi-agent rooms, Mac app and Chrome control, Jujutsu, and zero-account Fleet. T3 Code goes further on native phone apps, Linear, and multi-repo projects.",
+    screenshot: {
+      src: "/Screenshots/app/two-agents.webp",
+      alt: "Threadlines with a full sidebar of projects and threads over a live-art theme, and two agents working on the same bug in one room",
+      caption:
+        "Two agents work in one room over a live-art theme. Claude's Opus keeps debugging while Codex's GPT-6.1-Sol answers on the side.",
+    },
     rows: [
       {
-        icon: "dollar",
-        label: "Price and license",
-        threadlines: { mark: "yes", text: "Free, MIT" },
-        other: { mark: "yes", text: "Free, MIT" },
+        group: "Where they differ most",
+        icon: "message",
+        label: "Several agents in one thread",
+        threadlines: { mark: "yes", text: "Rooms, side questions, parallel reviews, lead chats" },
+        other: { mark: "no", text: "Delegated child threads and separate side chats" },
       },
       {
+        group: "Where they differ most",
         icon: "monitor",
-        label: "Desktop",
-        threadlines: THREADLINES_DESKTOP,
-        other: { mark: "yes", text: "macOS, Windows, Linux" },
+        label: "Mac app and Chrome control",
+        threadlines: {
+          mark: "yes",
+          text: "Approved Mac apps (OCR) and real Chrome tabs, no extension",
+        },
+        other: {
+          mark: "partial",
+          text: "Window SnapShots and built-in browser with cookie import",
+        },
       },
       {
-        icon: "phone",
-        label: "Phone",
-        threadlines: THREADLINES_PHONE,
-        other: { mark: "yes", text: "iPhone and Android apps with alerts" },
+        group: "Where they differ most",
+        icon: "branch",
+        label: "Jujutsu (jj)",
+        threadlines: { mark: "yes", text: "Pure and colocated .jj repos alongside Git" },
+        other: { mark: "no", text: "Git only" },
       },
       {
+        group: "Where they differ most",
         icon: "account",
-        label: "Account for phone alerts",
-        threadlines: { mark: "yes", text: "None needed" },
-        other: { mark: "partial", text: "A T3 Connect sign-in" },
+        label: "Account for push and relay",
+        threadlines: { mark: "yes", text: "None needed for alerts, Fleet, or cloud assistants" },
+        other: {
+          mark: "partial",
+          text: "Direct LAN and Tailscale need none; T3 Connect for push and relay (3 free hosts)",
+        },
       },
       {
+        group: "Where they differ most",
+        icon: "phone",
+        label: "Phone and web",
+        threadlines: THREADLINES_PHONE,
+        other: { mark: "yes", text: "Native iOS and Android apps, widgets, app.t3.codes" },
+      },
+      {
+        group: "Where they differ most",
+        icon: "computers",
+        label: "Move threads across computers",
+        threadlines: {
+          mark: "yes",
+          text: "Start moves while busy (wait or stop), with rooms and child families",
+        },
+        other: { mark: "partial", text: "Idle threads only; subagents stay behind" },
+      },
+      {
+        group: "Where they differ most",
+        icon: "undo",
+        label: "Undo in a shared folder",
+        threadlines: { mark: "yes", text: "Undoes only that thread's changes" },
+        other: { mark: "partial", text: "Worktrees only, restores your edits too" },
+      },
+      {
+        group: "Agents and automation",
         icon: "agents",
         label: "Agents",
         threadlines: THREADLINES_AGENTS,
         other: {
-          text: "Nine built-in, plus ACP registry agents",
+          text: "Nine built-in (adds Kiro), plus ACP registry agents",
         },
       },
       {
-        icon: "message",
-        label: "Several agents in one thread",
-        threadlines: { mark: "yes", text: "One can review the other's work" },
-        other: { mark: "no", text: "Agents hand tasks to child threads" },
-      },
-      {
-        icon: "fork",
-        label: "Agents start threads",
-        threadlines: { mark: "yes", text: "Yes" },
-        other: { mark: "yes", text: "Yes" },
-      },
-      {
-        icon: "computers",
-        label: "Your other computers",
-        threadlines: THREADLINES_COMPUTERS,
-        other: { mark: "yes", text: "Linked machines in beta, plus SSH" },
-      },
-      {
-        icon: "clock",
-        label: "Scheduled and event tasks",
-        threadlines: THREADLINES_TASKS,
-        other: { mark: "yes", text: "On a schedule or a webhook" },
-      },
-      {
-        icon: "terminal",
-        label: "Agents in your terminal",
-        threadlines: THREADLINES_TERMINAL_AGENTS,
-        other: { mark: "yes", text: "An MCP server and a t3 command" },
-      },
-      {
+        group: "Agents and automation",
         icon: "refresh",
         label: "Switch agents mid-thread",
         threadlines: { mark: "yes", text: "With a recap and your working tree" },
-        other: { mark: "yes", text: "With a selection of past messages" },
+        other: { mark: "yes", text: "Portable handoff with recent messages" },
       },
       {
-        icon: "undo",
-        label: "Undo in a shared folder",
-        threadlines: { mark: "yes", text: "Undoes only that thread's changes" },
-        other: { mark: "partial", text: "Puts the folder back, your edits too" },
+        group: "Agents and automation",
+        icon: "gauge",
+        label: "Usage limits and auto-resume",
+        threadlines: {
+          mark: "yes",
+          text: "Meters, pace, Continue at reset, optional account switch",
+        },
+        other: { mark: "yes", text: "Pooled across machines and hubs, banked resets" },
       },
       {
+        group: "Agents and automation",
+        icon: "clock",
+        label: "Scheduled and event tasks",
+        threadlines: THREADLINES_TASKS,
+        other: { mark: "yes", text: "Schedules, webhooks, TypeScript workflows (Labs)" },
+      },
+      {
+        group: "Agents and automation",
+        icon: "terminal",
+        label: "Outside agents and assistants",
+        threadlines: { mark: "yes", text: "Terminal CLIs, scripts, cloud assistants (no account)" },
+        other: { mark: "yes", text: "MCP server, t3 CLI, ChatGPT or Claude via T3 Connect" },
+      },
+      {
+        group: "Code, workspace, and basics",
         icon: "pullRequest",
         label: "Git hosts",
-        threadlines: { mark: "partial", text: "GitHub, GitLab, Bitbucket, Azure DevOps" },
-        other: { mark: "yes", text: "Those, plus Forgejo, Gitea and more" },
+        threadlines: {
+          mark: "yes",
+          text: "GitHub, GitLab, Bitbucket, Azure, Gitea, Forgejo, Codeberg",
+        },
+        other: { mark: "yes", text: "Those, plus GitCafe, Cursor Origin, TanStack Source (beta)" },
       },
       {
+        group: "Code, workspace, and basics",
+        icon: "issue",
+        label: "Issues",
+        threadlines: {
+          mark: "partial",
+          text: "7 trackers, including GitHub, GitLab, Jira, Azure, Forgejo",
+        },
+        other: { mark: "yes", text: "Those, plus Linear and TanStack Source (beta)" },
+      },
+      {
+        group: "Code, workspace, and basics",
+        icon: "device",
+        label: "Mobile simulators",
+        threadlines: { mark: "yes", text: "Live iOS and Android simulators, markup, logs, diffs" },
+        other: { mark: "yes", text: "Simulators, plus physical Android, SSH and Simlock" },
+      },
+      {
+        group: "Code, workspace, and basics",
         icon: "globe",
-        label: "Built-in browser",
-        threadlines: { mark: "yes", text: "Built in" },
-        other: { mark: "yes", text: "Built in" },
+        label: "Built-in browser and visuals",
+        threadlines: { mark: "yes", text: "Built-in browser and inline HTML pages" },
+        other: { mark: "yes", text: "Browser with remote streaming, HTML pages, MCP Apps" },
       },
       {
-        icon: "gauge",
-        label: "Usage limits",
-        threadlines: { mark: "partial", text: "Meters where the agent reports limits" },
-        other: { mark: "yes", text: "Pooled across accounts, auto-resume" },
+        group: "Code, workspace, and basics",
+        icon: "sparkles",
+        label: "Themes",
+        threadlines: { mark: "yes", text: "Live frosted-glass art, agent-built themes, Showcase" },
+        other: { mark: "yes", text: "Custom palettes, custom CSS, VS Code imports" },
+      },
+      {
+        group: "Code, workspace, and basics",
+        icon: "dollar",
+        label: "Price, license, and desktop",
+        threadlines: { mark: "yes", text: "Free, MIT · macOS, Windows, Linux" },
+        other: { mark: "yes", text: "Free, MIT · macOS, Windows, Linux" },
       },
     ],
     pickThreadlines: [
-      "You want two agents in the same thread.",
-      "You want to ask Codex or Claude something while another agent works.",
-      "You want phone alerts without signing in to anything.",
-      "Your threads share a folder, and undo should touch only one thread's work.",
+      "You want multiple agents sharing one room to debug, answer side questions, and review each other's work.",
+      "You want agents to control approved native Mac apps or real Chrome tabs with no browser extension.",
+      "You use Jujutsu (jj) alongside or instead of Git.",
+      "You want phone alerts, cloud assistants, and Fleet across your computers with no account or host cap.",
+      "You want to move rooms and child thread families across computers (starting even while busy), or undo one thread's work in a shared folder.",
     ],
     pickOther: [
-      "You want native phone apps or a hosted web app.",
-      "Your code lives on Forgejo or Gitea.",
-      "You want usage limits pooled across accounts.",
-      "You'd rather use the bigger project, with about 90,000 stars.",
+      "You want native iOS and Android apps with widgets, Live Activities, or a hosted web client (app.t3.codes).",
+      "You work from Linear issues, multi-repo projects, or durable TypeScript workflows.",
+      "You want pooled subscription limits across machines and hubs, or 1Password secrets integration.",
+      "You drive physical Android devices, Simlock pools, or host code on GitCafe or Cursor Origin.",
+      "You'd rather use the bigger project, with over 102,000 GitHub stars.",
     ],
+    switching: {
+      heading: "Coming from T3 Code",
+      steps: [
+        {
+          title: "Keep both installed while you try it",
+          text: "Threadlines stores its own database and settings separately from T3 Code. Installing it won't touch your T3 Code threads, config, or server.",
+        },
+        {
+          title: "Add your existing repositories",
+          text: "Click Add project at the top of the sidebar and pick a repo folder, or create a project from a name. Existing Git branches and worktrees work as they are, and Threadlines detects Jujutsu (`.jj`) repos automatically.",
+        },
+        {
+          title: "Keep your CLI sign-ins",
+          text: "Threadlines reuses existing Claude Code, Codex, OpenCode, Pi, Muse Code, and fx sign-ins on your computer. Open Settings › Providers to turn them on, and sign in once inside Threadlines if you use Antigravity or Grok Build.",
+        },
+        {
+          title: "Move your setup scripts",
+          text: "If a repo uses a setup command from `t3.json`, click Add action in the top bar, paste the command, and turn on Run automatically on worktree creation.",
+        },
+        {
+          title: "Pair your phone or other computers",
+          text: "Open Settings › Connections to pair a phone or link a Mac, Windows PC, or Linux machine in Fleet. No account is required, and there's no machine limit.",
+        },
+      ],
+      leftBehindHeading: "What stays in T3 Code",
+      leftBehind: [
+        "Past T3 Code chats and thread history. Your Git branches, commits, and worktrees stay in your repos.",
+        "Repo config in `t3.json` and durable TypeScript workflows.",
+        "T3 Connect links, native mobile widgets, Linear issue bindings, and multi-repo project layouts.",
+      ],
+    },
     faq: [
       {
         question: "Is Threadlines a fork of T3 Code?",
         answer:
-          "Yes. Threadlines started from T3 Code and keeps its MIT license and Git history. It has its own direction now, and improvements still flow back when they fit.",
+          "Yes. Threadlines started from T3 Code and keeps its MIT license and Git history. Both apps have moved in different directions since, and improvements still flow back when they fit.",
       },
       {
-        question: "Can I use both?",
+        question: "Can I use Threadlines and T3 Code side by side?",
         answer:
-          "Yes. They're separate apps with separate data, and both run the agents with the sign-ins already on your computer.",
+          "Yes. They're separate apps with separate databases and settings, and both share your local CLI sign-ins for agents like Claude Code and Codex. You can try Threadlines on the same repos without migrating first.",
+      },
+      {
+        question: "Do I need an account for phone access or Fleet?",
+        answer:
+          "No. Threadlines pairs your phone, connects cloud assistants like the Claude connector, and links your other computers in Fleet with no account and no host cap. T3 Code supports direct LAN and Tailscale pairing without an account, while T3 Connect requires one for relay access and push notifications (with 3 free hosts).",
+      },
+      {
+        question: "What carries over from T3 Code?",
+        answer:
+          "Your repos, Git branches, worktrees, personal skills, and shared CLI sign-ins (Claude Code, Codex, OpenCode, Pi, Muse Code, and fx) carry over right away. Antigravity and Grok Build sign in separately per app, old chats stay in T3 Code, and setup commands from t3.json are added as project actions in Threadlines.",
       },
     ],
-    checkedOn: "2026-10-29",
+    checkedOn: "2026-12-16",
     sources: [
       { label: "T3 Code's README", url: "https://github.com/pingdotgg/t3code" },
+      {
+        label: "v0.1.16 release notes",
+        url: "https://github.com/pingdotgg/t3code/releases/tag/v0.1.16",
+      },
+      {
+        label: "source control docs",
+        url: "https://github.com/pingdotgg/t3code/blob/main/docs/user/source-control.md",
+      },
       {
         label: "remote access docs",
         url: "https://github.com/pingdotgg/t3code/blob/main/docs/user/remote-access.md",
       },
       {
-        label: "outside agents docs",
-        url: "https://github.com/pingdotgg/t3code/blob/main/docs/user/outside-agents.md",
+        label: "devices docs",
+        url: "https://github.com/pingdotgg/t3code/blob/main/docs/user/devices.md",
       },
       {
-        label: "composer docs",
-        url: "https://github.com/pingdotgg/t3code/blob/main/docs/user/composer.md",
-      },
-      {
-        label: "phone alerts docs",
-        url: "https://github.com/pingdotgg/t3code/blob/main/docs/user/mobile-notifications.md",
-      },
-      {
-        label: "v0.1.0 release notes",
-        url: "https://github.com/pingdotgg/t3code/releases/tag/v0.1.0",
+        label: "usage docs",
+        url: "https://github.com/pingdotgg/t3code/blob/main/docs/user/usage.md",
       },
       { label: "user docs", url: "https://github.com/pingdotgg/t3code/tree/main/docs/user" },
     ],

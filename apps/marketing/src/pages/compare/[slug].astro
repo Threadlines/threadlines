@@ -1,5 +1,6 @@
 ---
 import Faq from "../../components/Faq.astro";
+import KitEnd from "../../components/kit/KitEnd.astro";
 import KitFrame from "../../components/kit/KitFrame.astro";
 import KitHeading from "../../components/kit/KitHeading.astro";
 import Icon from "../../components/Icon.astro";
@@ -9,6 +10,7 @@ import { agentPath, AGENTS, type AgentSlug } from "../../lib/agents";
 import {
   comparisonPath,
   COMPARISONS,
+  groupComparisonRows,
   type Comparison,
   type ComparisonCell,
   type ComparisonMark,
@@ -33,6 +35,7 @@ const others = COMPARISONS.filter((other) => other.slug !== comparison.slug);
 const RELATED_AGENT_SLUGS: Partial<Record<string, readonly AgentSlug[]>> = {
   conductor: ["claude-code", "codex", "opencode", "grok"],
   jules: ["antigravity", "claude-code", "codex"],
+  "t3-code": ["claude-code", "codex", "antigravity", "opencode"],
   "codex-app": ["codex", "claude-code"],
   "claude-code-desktop": ["claude-code", "codex"],
 };
@@ -47,6 +50,12 @@ const checkedOn = new Intl.DateTimeFormat("en-US", {
 }).format(new Date(comparison.checkedOn));
 
 const { status, switching } = comparison;
+const rowGroups = groupComparisonRows(comparison.rows);
+const screenshot = comparison.screenshot ?? {
+  src: "/Screenshots/app/two-agents.webp",
+  alt: "Threadlines with a full sidebar of projects and threads, and two agents working on the same bug in one thread",
+  caption: "Claude's Opus keeps working while Codex's GPT-6.1-Sol answers a question on the side.",
+};
 
 /** Splits text on backticks so the code inside them can be set in mono. */
 const codeSpans = (text: string) =>
@@ -54,7 +63,12 @@ const codeSpans = (text: string) =>
 
 const markIcon: Record<ComparisonMark, IconName> = { yes: "check", partial: "partial", no: "minus" };
 const markLabel: Record<ComparisonMark, string> = { yes: "Yes", partial: "Partly", no: "No" };
-const cells = (row: Comparison["rows"][number]): ComparisonCell[] => [row.threadlines, row.other];
+const cells = (
+  row: Comparison["rows"][number],
+): { brand: string; ours: boolean; cell: ComparisonCell }[] => [
+  { brand: "Threadlines", ours: true, cell: row.threadlines },
+  { brand: comparison.name, ours: false, cell: row.other },
+];
 
 const structuredData = [
   {
@@ -114,36 +128,39 @@ const structuredData = [
       </p>
       <h1 class="k-h1 k-rise" style="--d: 60ms" data-k-node data-k-start>{comparison.headline}</h1>
       <p class="k-lede k-rise" style="--d: 120ms">{comparison.intro}</p>
-      <div class="k-actions k-rise" style="--d: 180ms">
+      <div class="k-actions k-rise hero-actions" style="--d: 180ms">
         <a class="btn" href="/download">
           <Icon name="download" /> Download Threadlines
         </a>
         {
-          switching && (
+          switching ? (
             <a class="k-link" href="#switching">
               How to move from {comparison.name} <span aria-hidden="true">↓</span>
             </a>
+          ) : (
+            <a class="k-link" href={SITE_GITHUB_URL} target="_blank" rel="noopener noreferrer">
+              View the source on GitHub <span aria-hidden="true">↗</span>
+            </a>
           )
         }
-        <a class="k-link" href={SITE_GITHUB_URL} target="_blank" rel="noopener noreferrer">
-          View the source on GitHub <span aria-hidden="true">↗</span>
-        </a>
       </div>
+      <p class="k-note k-rise hero-facts" style="--d: 210ms">
+        Free, MIT-licensed · macOS, Windows, Linux · No account needed
+      </p>
     </header>
 
-    <figure class="k-shot k-rise" style="--d: 240ms">
+    <figure class="k-shot k-rise hero-shot" style="--d: 240ms">
       <div class="k-still">
         <img
-          src="/Screenshots/app/two-agents.webp"
-          alt="Threadlines with a full sidebar of projects and threads, and two agents working on the same bug in one thread"
-          width="2400"
-          height="1401"
+          src={screenshot.src}
+          alt={screenshot.alt}
+          width={screenshot.width ?? 2400}
+          height={screenshot.height ?? 1401}
+          fetchpriority="high"
           decoding="async"
         />
       </div>
-      <figcaption class="k-cap">
-        Claude's Opus keeps working while Codex's GPT-6.1-Sol answers a question on the side.
-      </figcaption>
+      <figcaption class="k-cap">{screenshot.caption}</figcaption>
     </figure>
 
     {
@@ -173,8 +190,8 @@ const structuredData = [
 
     <section class="k-sec">
       <KitHeading>Feature by feature</KitHeading>
-      <div class="k-table-wrap">
-        <table class="k-table">
+      <div class="k-table-wrap k-table-wrap-compare">
+        <table class="k-table k-table-compare">
           <thead>
             <tr>
               <th scope="col"><span class="sr-only">Feature</span></th>
@@ -187,33 +204,45 @@ const structuredData = [
               <th scope="col">{comparison.name}</th>
             </tr>
           </thead>
-          <tbody>
-            {
-              comparison.rows.map((row) => (
-                <tr>
-                  <th scope="row">
-                    <span class="label">
-                      <Icon name={row.icon} class="label-icon" />
-                      {row.label}
-                    </span>
-                  </th>
-                  {cells(row).map((cell) => (
-                    <td>
-                      <span class="cell">
-                        {cell.mark && (
-                          <span class={`mark mark-${cell.mark}`}>
-                            <Icon name={markIcon[cell.mark]} />
-                            <span class="sr-only">{markLabel[cell.mark]}:</span>
-                          </span>
-                        )}
-                        <span>{cell.text}</span>
+          {
+            rowGroups.map((group) => (
+              <tbody>
+                {group.label && (
+                  <tr class="k-table-group-row">
+                    <th scope="rowgroup" colspan="3">
+                      {group.label}
+                    </th>
+                  </tr>
+                )}
+                {group.rows.map((row) => (
+                  <tr>
+                    <th scope="row">
+                      <span class="label">
+                        <Icon name={row.icon} class="label-icon" />
+                        {row.label}
                       </span>
-                    </td>
-                  ))}
-                </tr>
-              ))
-            }
-          </tbody>
+                    </th>
+                    {cells(row).map(({ brand, ours, cell }) => (
+                      <td>
+                        <span class:list={["cell-brand", { "cell-brand-ours": ours }]} aria-hidden="true">
+                          {brand}
+                        </span>
+                        <span class="cell">
+                          {cell.mark && (
+                            <span class={`mark mark-${cell.mark}`}>
+                              <Icon name={markIcon[cell.mark]} />
+                              <span class="sr-only">{markLabel[cell.mark]}:</span>
+                            </span>
+                          )}
+                          <span>{cell.text}</span>
+                        </span>
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            ))
+          }
         </table>
       </div>
     </section>
@@ -332,11 +361,12 @@ const structuredData = [
         }
         .
       </p>
-      <p class="k-small">
-        {comparison.name} is made by {comparison.maker}. Threadlines is an independent open-source
-        project and isn't affiliated with or endorsed by {comparison.maker}.
-      </p>
     </section>
+
+    <KitEnd slot="end" href="/download" label="Download Threadlines">
+      {comparison.name} is made by {comparison.maker}. Threadlines is an independent open-source
+      project and isn't affiliated with or endorsed by {comparison.maker}.
+    </KitEnd>
   </KitFrame>
 </Layout>
 
@@ -345,13 +375,25 @@ const structuredData = [
     display: flex;
     align-items: center;
     gap: 10px;
-    margin-top: 28px;
+    margin-top: 20px;
     font-weight: 600;
     letter-spacing: -0.01em;
   }
 
   .lockup + :global(.k-h1) {
-    margin-top: 16px;
+    margin-top: 14px;
+  }
+
+  .hero-actions {
+    margin-top: 22px;
+  }
+
+  .hero-facts {
+    margin-top: 14px;
+  }
+
+  .hero-shot {
+    margin-top: clamp(36px, 5vw, 56px);
   }
 
   .lockup :global(.lockup-glyph) {
@@ -427,6 +469,10 @@ const structuredData = [
     display: flex;
     align-items: flex-start;
     gap: 8px;
+  }
+
+  .cell-brand {
+    display: none;
   }
 
   .mark {
@@ -506,6 +552,18 @@ const structuredData = [
   @media (width <= 640px) {
     .k-table :global(.label-icon) {
       display: none;
+    }
+
+    .cell-brand {
+      display: block;
+      margin-bottom: 4px;
+      color: var(--fg-muted);
+      font-size: 0.8125rem;
+      font-weight: 600;
+    }
+
+    .cell-brand-ours {
+      color: var(--fg);
     }
 
     .dates li {

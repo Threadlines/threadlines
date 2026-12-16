@@ -912,11 +912,15 @@ a.k-chip[data-name]:focus-visible::after {
 
 /* ---- Comparison table -------------------------------------------------------- */
 
-/* Ruled like the lists. On a phone it scrolls sideways and the first column stays put. */
+/* Ruled like the lists. Plain tables scroll sideways on phones; comparison tables (.k-table-compare) stack into a 2-up split. */
 .k-table-wrap {
   max-width: 980px;
   overflow-x: auto;
   overscroll-behavior-x: contain;
+}
+
+.k-table-wrap-compare {
+  overflow-x: visible;
 }
 
 .k-table {
@@ -960,14 +964,153 @@ a.k-chip[data-name]:focus-visible::after {
 }
 
 @media (width <= 640px) {
-  .k-table tbody th,
-  .k-table thead th:first-child {
+  .k-table:not(.k-table-compare) tbody th,
+  .k-table:not(.k-table-compare) thead th:first-child {
     position: sticky;
     left: 0;
     z-index: 1;
     width: 9.5rem;
     min-width: 9.5rem;
     background: var(--bg);
+  }
+}
+
+/* Comparison tables: sticky opaque column headers, tinted Threadlines column, optional groups, and stacked phone rows. */
+.k-table-compare {
+  min-width: 0;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.k-table-compare th,
+.k-table-compare td {
+  padding: 14px 16px;
+}
+
+.k-table-compare tbody th,
+.k-table-compare thead th:first-child {
+  padding-left: 0;
+}
+
+.k-table-compare td:last-child,
+.k-table-compare thead th:last-child {
+  padding-right: 0;
+}
+
+@media (width > 640px) {
+  .k-table-compare td:nth-of-type(1) {
+    background: var(--surface);
+    color: var(--fg);
+  }
+}
+
+.k-table-compare thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding-top: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+
+/* Fully opaque tint for the sticky Threadlines header so rows never bleed through behind it. */
+.k-table-compare thead th:nth-child(2) {
+  background: color-mix(in srgb, var(--bg) 97%, var(--fg) 3%);
+}
+
+/* Avoid doubling the bottom rule of thead with the first row's top rule. */
+.k-table-compare tbody:first-of-type > tr:first-child > * {
+  border-top: 0;
+}
+
+/* Close each table group (and ungrouped tables) with a bottom hairline. */
+.k-table-compare tbody > tr:last-child > * {
+  border-bottom: 1px solid var(--border);
+}
+
+/* Optional section headings inside long comparison tables. */
+.k-table-compare tr.k-table-group-row > th {
+  width: auto;
+  padding: 28px 0 10px;
+  border-top: 0;
+  background: transparent;
+  color: var(--fg);
+  font-size: var(--k-b);
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+.k-table-compare tbody:first-of-type > tr.k-table-group-row:first-child > th {
+  padding-top: 18px;
+}
+
+@media (width <= 640px) {
+  .k-table-compare,
+  .k-table-compare tbody {
+    display: block;
+    width: 100%;
+  }
+
+  /* Keep the header accessible to screen readers while mobile rows label each column inline. */
+  .k-table-compare thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .k-table-compare tbody > tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 14px;
+    row-gap: 8px;
+    padding: 14px 0;
+    border-top: 1px solid var(--border);
+  }
+
+  .k-table-compare tbody:first-of-type > tr:first-child:not(.k-table-group-row) {
+    border-top: 1px solid var(--border);
+  }
+
+  .k-table-compare tbody > tr:last-child {
+    border-bottom: 1px solid var(--border);
+  }
+
+  .k-table-compare tbody > tr.k-table-group-row {
+    display: block;
+    padding: 24px 0 8px;
+    border-top: 0;
+  }
+
+  .k-table-compare tbody:first-of-type > tr.k-table-group-row:first-child {
+    padding-top: 4px;
+  }
+
+  .k-table-compare tbody th,
+  .k-table-compare tbody td {
+    width: auto;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+
+  .k-table-compare tbody > tr:last-child > * {
+    border-bottom: 0;
+  }
+
+  .k-table-compare tbody > tr > th[scope="row"] {
+    grid-column: 1 / -1;
+    font-weight: 600;
+  }
+
+  .k-table-compare tr.k-table-group-row > th {
+    padding: 0;
   }
 }
 
