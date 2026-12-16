@@ -792,6 +792,7 @@ const RequestOpenedPayload = Schema.Struct({
 export type RequestOpenedPayload = typeof RequestOpenedPayload.Type;
 
 const RequestResolvedPayload = Schema.Struct({
+  reason: Schema.optional(TrimmedNonEmptyStringSchema),
   requestType: CanonicalRequestType,
   decision: Schema.optional(TrimmedNonEmptyStringSchema),
   resolution: Schema.optional(Schema.Unknown),

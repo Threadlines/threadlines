@@ -48,3 +48,19 @@ describe("shownRuntimeMode", () => {
     expect(shownRuntimeMode({ providers: [], mode: "auto", options: options(null) })).toBe("auto");
   });
 });
+
+it("describes Smart Auto prompts only when Grok Build supports approvals", () => {
+  const cursor = ProviderDriverKind.make("cursor");
+  const options = (modes: ReadonlyArray<RuntimeMode>) =>
+    deriveRuntimeModeOptions({
+      providers: [],
+      provider: cursor,
+      snapshot: { ...provider("cursor", modes), driver: cursor },
+      models: [],
+      model: null,
+    });
+  expect(options(["auto", "full-access"])[0]?.description).toContain("reviews risky actions");
+  expect(options(["approval-required", "auto", "full-access"])[1]?.description).toContain(
+    "asks to run actions it would block",
+  );
+});

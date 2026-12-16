@@ -21,7 +21,12 @@ import * as NodeFS from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import {
+  ApprovalRequestId,
+  type CanonicalRequestType,
   type ChatAttachment,
+  type ProviderApprovalDecision,
+  type RequestOpenedPayload,
+  RuntimeRequestId,
   type CursorSettings,
   EventId,
   ProviderDriverKind,
@@ -41,6 +46,10 @@ import {
   renderThreadContextSeed,
   withContextSeedPreamble,
 } from "@threadlines/shared/contextSeed";
+import {
+  PENDING_REQUEST_EXPIRED_REASON,
+  PENDING_REQUEST_INTERRUPTED_REASON,
+} from "@threadlines/shared/pendingRequests";
 import { parseSessionKey } from "@threadlines/shared/threadParticipants";
 import { usageResetTimeMs } from "@threadlines/shared/usageLimits";
 import { randomUUIDv4 } from "@threadlines/shared/uuid";
@@ -59,7 +68,11 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
-import { resolveAttachmentPath } from "../../attachmentStore.ts";
+import {
+  isPlainFile,
+  resolveAttachmentPath,
+  stagedAttachmentPathKey,
+} from "../../attachmentStore.ts";
 import { ServerConfig } from "../../config.ts";
 import {
   BROWSER_MCP_SERVER_NAME,
@@ -114,6 +127,8 @@ import type {
   CursorSdkMcpServerConfig,
   CursorSdkModelListItem,
   CursorSdkTokenUsage,
+  CursorSdkToolApprovalDecision,
+  CursorSdkToolApprovalRequest,
   CursorSdkUsageCost,
   CursorSdkWireError,
   CursorSdkWorkerEvent,
@@ -126,6 +141,7 @@ import {
   identifyCursorSdkToolCall,
   isCursorSdkToolCallError,
 } from "../cursorSdk/CursorSdkToolItems.ts";
+import { cursorSdkSupportsToolApprovals } from "../cursorSdk/CursorSdkRuntime.ts";
 import type {
   CursorSdkWorkerClientShape,
   CursorSdkWorkerError,
@@ -144,6 +160,7 @@ export interface CursorSdkAdapterOptions {
   readonly instanceId: ProviderInstanceId;
   readonly settings: CursorSettings;
   readonly worker: CursorSdkWorkerClientShape;
+  readonly sdkVersion?: () => string | undefined;
   readonly catalog: () => ReadonlyArray<CursorSdkModelListItem>;
   readonly recordTurnUsage?: ((entry: UsageLedgerEntry) => Effect.Effect<void>) | undefined;
   readonly nativeEventLogger?: EventNdjsonLogger | undefined;
@@ -177,6 +194,16 @@ interface ActiveRunState {
   readonly tools: Map<string, ToolTracker>;
 }
 
+type RunEvent = Extract<CursorSdkWorkerEvent, { readonly runId: string }>;
+
+interface PendingApproval {
+  readonly approvalId: string;
+  readonly requestType: CanonicalRequestType;
+  readonly turnId: TurnId;
+  readonly itemId?: RuntimeItemId;
+  responding?: ProviderApprovalDecision;
+}
+
 interface SessionState {
   readonly threadId: ThreadId;
   readonly scope: Scope.Closeable;
@@ -186,6 +213,12 @@ interface SessionState {
   readonly runtimeMode: RuntimeMode;
   readonly autoReview: boolean;
   readonly sandboxEnabled: boolean;
+  readonly toolApprovalEnabled: boolean;
+  readonly pendingApprovals: Map<ApprovalRequestId, PendingApproval>;
+  readonly approvalIdToRequestId: Map<string, ApprovalRequestId>;
+  // Like Claude, a new session asks before reading attachments from older sessions.
+  readonly stagedAttachmentPaths: Set<string>;
+  readonly stagedPathsByRun: Map<string, ReadonlyArray<string>>;
   readonly mcpToken: string;
   readonly roomEndpoint: boolean;
   readonly agentPageAssetsDir: string | undefined;
@@ -206,12 +239,8 @@ interface SessionState {
   instructionsDelivered: boolean;
   hasCompletedAnySend: boolean;
   activeRun: ActiveRunState | undefined;
-  readonly pendingRunEvents: Array<
-    Extract<
-      CursorSdkWorkerEvent,
-      { readonly type: "run.delta" | "run.sdk_message" | "run.completed" }
-    >
-  >;
+  readonly pendingRunEvents: Array<RunEvent>;
+  attachingRun: boolean;
   stopped: boolean;
   closing: boolean;
 }
@@ -219,17 +248,93 @@ interface SessionState {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-function runtimeModeToSdkFlags(mode: RuntimeMode): {
-  readonly autoReview: boolean;
-  readonly sandboxEnabled: boolean;
-} {
-  if (mode === "full-access") {
-    return { autoReview: false, sandboxEnabled: false };
-  }
+export function runtimeModeToSdkFlags(mode: RuntimeMode, sdkVersion: string | undefined) {
+  const toolApprovalEnabled = mode !== "full-access" && cursorSdkSupportsToolApprovals(sdkVersion);
+  const autoReview = mode === "auto" || (mode !== "full-access" && !toolApprovalEnabled);
   return {
-    autoReview: true,
-    sandboxEnabled: process.platform !== "win32",
+    autoReview,
+    sandboxEnabled: autoReview && process.platform !== "win32",
+    toolApprovalEnabled,
   };
+}
+
+function approvalPayload(request: CursorSdkToolApprovalRequest): RequestOpenedPayload {
+  const common = {
+    availableDecisions: ["accept", "decline", "cancel"] as const,
+    ...(request.reason?.trim() ? { reason: request.reason.trim() } : {}),
+  };
+  const { kind } = request;
+  switch (kind) {
+    case "shell": {
+      const { command, workingDirectory } = request;
+      const detail = command.trim();
+      return {
+        ...common,
+        requestType: "command_execution_approval",
+        detail: detail.length > 600 ? detail.slice(0, 599) + "…" : detail || "Run command",
+        args: { kind, command, cwd: workingDirectory, workingDirectory },
+      };
+    }
+    case "write": {
+      const { path, isNewFile, diff } = request;
+      return {
+        ...common,
+        requestType: "file_change_approval",
+        detail: (isNewFile ? "Create " : "Edit ") + path,
+        args: { kind, path, isNewFile, diff },
+      };
+    }
+    case "delete":
+      return {
+        ...common,
+        requestType: "file_change_approval",
+        detail: "Delete " + request.path,
+        args: { kind, path: request.path },
+      };
+    case "read":
+      return {
+        ...common,
+        requestType: "file_read_approval",
+        detail: request.path,
+        blockedPath: request.path,
+        args: { kind, path: request.path },
+      };
+    case "mcp": {
+      const toolName = request.serverName + "/" + request.toolName;
+      return {
+        ...common,
+        requestType: "dynamic_tool_call",
+        detail: toolName,
+        args: {
+          kind,
+          serverName: request.serverName,
+          toolName,
+          tool: request.toolName,
+          input: request.args,
+        },
+      };
+    }
+    case "unknown":
+      return {
+        ...common,
+        requestType: "permissions_approval",
+        defaultToNo: true,
+        detail: "Allow Grok Build to use " + String(request.original.kind) + "?",
+        args: request.original,
+      };
+  }
+}
+
+function approvalDecision(decision: ProviderApprovalDecision): CursorSdkToolApprovalDecision {
+  switch (decision) {
+    case "accept":
+    case "acceptForSession":
+      return { kind: "approved" };
+    case "decline":
+      return { kind: "rejected", reason: "Rejected by user." };
+    case "cancel":
+      return { kind: "rejected", reason: "Cancelled by user.", interrupt: true };
+  }
 }
 
 export function classifyWireErrorCategory(
@@ -566,6 +671,103 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           providerThreadId: ctx.agentId,
         },
       };
+    });
+
+  const resolveApproval = (
+    ctx: SessionState,
+    requestId: ApprovalRequestId,
+    outcome: {
+      readonly decision?: ProviderApprovalDecision;
+      readonly reason?: string;
+    },
+  ) =>
+    Effect.gen(function* () {
+      const pending = ctx.pendingApprovals.get(requestId);
+      if (!pending) return;
+      ctx.pendingApprovals.delete(requestId);
+      ctx.approvalIdToRequestId.delete(pending.approvalId);
+      yield* emit({
+        type: "request.resolved",
+        ...(yield* eventBase(ctx, pending.turnId)),
+        requestId: RuntimeRequestId.make(requestId),
+        ...(pending.itemId ? { itemId: pending.itemId } : {}),
+        payload: { requestType: pending.requestType, ...outcome },
+      });
+    });
+
+  const closeApprovals = (ctx: SessionState, reason: string) =>
+    Effect.forEach([...ctx.pendingApprovals.keys()], (id) => resolveApproval(ctx, id, { reason }), {
+      discard: true,
+    });
+
+  const sendApproval = (
+    ctx: SessionState,
+    approvalId: string,
+    decision: CursorSdkToolApprovalDecision,
+  ) =>
+    options.worker
+      .request(
+        "agent.approval.respond",
+        {
+          sessionKey: String(ctx.threadId),
+          approvalId,
+          decision,
+        },
+        { timeout: CONTROL_TIMEOUT },
+      )
+      .pipe(Effect.mapError(toAdapterRequestError("agent.approval.respond")));
+
+  const rejectApproval = (ctx: SessionState, approvalId: string) =>
+    sendApproval(ctx, approvalId, { kind: "rejected", reason: "Approval unavailable." }).pipe(
+      Effect.ignore,
+    );
+
+  const openApproval = (
+    ctx: SessionState,
+    run: ActiveRunState,
+    event: Extract<RunEvent, { type: "run.approval_request" }>,
+  ) =>
+    Effect.gen(function* () {
+      const { approvalId, request } = event;
+      if (ctx.approvalIdToRequestId.has(approvalId)) return;
+      if (ctx.stopped || run.stopRequested) return yield* rejectApproval(ctx, approvalId);
+      // Only attached Threadlines servers enforce their own grants. A familiar
+      // name on an unattached server still needs the user's approval.
+      if (
+        (request.kind === "mcp" &&
+          Object.hasOwn(buildSessionMcpServers(ctx), request.serverName)) ||
+        (request.kind === "read" &&
+          NodePath.isAbsolute(request.path) &&
+          !request.path.split(/[\\/]/u).includes("..") &&
+          ctx.stagedAttachmentPaths.has(stagedAttachmentPathKey(request.path)) &&
+          isPlainFile(request.path))
+      ) {
+        const sent = yield* sendApproval(ctx, approvalId, { kind: "approved" }).pipe(Effect.result);
+        if (sent._tag === "Success") return;
+        // If delivery failed, leave the user a card they can retry.
+      }
+      const requestId = ApprovalRequestId.make(yield* randomUUIDv4);
+      const payload = approvalPayload(request);
+      const tracker = request.toolCallId ? run.tools.get(request.toolCallId) : undefined;
+      const item = tracker && !tracker.completed ? { itemId: tracker.itemId } : {};
+      const base = yield* eventBase(ctx, run.turnId);
+      if (ctx.stopped || run.stopRequested || ctx.activeRun !== run) {
+        return yield* rejectApproval(ctx, approvalId);
+      }
+      ctx.pendingApprovals.set(requestId, {
+        approvalId,
+        requestType: payload.requestType,
+        turnId: run.turnId,
+        ...item,
+      });
+      ctx.approvalIdToRequestId.set(approvalId, requestId);
+      yield* emit({
+        type: "request.opened",
+        ...base,
+        ...item,
+        requestId: RuntimeRequestId.make(requestId),
+        payload,
+      });
     });
 
   const logNativeEvent = (
@@ -1088,6 +1290,10 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
 
       const wasInterrupted = run.stopRequested || event.status === "cancelled";
       const failed = !wasInterrupted && event.status === "error";
+      yield* closeApprovals(
+        ctx,
+        wasInterrupted ? PENDING_REQUEST_INTERRUPTED_REASON : PENDING_REQUEST_EXPIRED_REASON,
+      );
 
       if (run.isCompaction) {
         const compactionItemId = run.assistantItemId ?? RuntimeItemId.make(yield* randomUUIDv4);
@@ -1173,24 +1379,27 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       yield* Deferred.succeed(run.done, undefined);
     });
 
-  const dispatchRunEvent = (
-    ctx: SessionState,
-    event: Extract<
-      CursorSdkWorkerEvent,
-      { readonly type: "run.delta" | "run.sdk_message" | "run.completed" }
-    >,
-  ) =>
+  const dispatchRunEvent = (ctx: SessionState, event: RunEvent) =>
     Effect.gen(function* () {
       if (ctx.stopped && !ctx.closing) return;
       const run = ctx.activeRun;
-      if (!run) {
-        if (!ctx.closing && ctx.pendingRunEvents.length < 512) {
-          ctx.pendingRunEvents.push(event);
-        }
+      if (!run || run.runId !== event.runId) return;
+      if (event.type === "run.approval_request") {
+        yield* openApproval(ctx, run, event).pipe(
+          Effect.catchCause((cause) =>
+            Effect.gen(function* () {
+              yield* Effect.logWarning("Could not open a Grok Build approval", { cause });
+              yield* rejectApproval(ctx, event.approvalId);
+            }),
+          ),
+        );
         return;
       }
-      if (run.runId !== event.runId) return;
-
+      if (event.type === "run.approval_aborted") {
+        const id = ctx.approvalIdToRequestId.get(event.approvalId);
+        if (id) yield* resolveApproval(ctx, id, { reason: PENDING_REQUEST_INTERRUPTED_REASON });
+        return;
+      }
       if (event.type === "run.delta") {
         yield* handleDeltaUpdate(ctx, run, event.update);
         return;
@@ -1208,14 +1417,26 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       yield* handleRunCompleted(ctx, event);
     });
 
-  const drainPendingRunEvents = (ctx: SessionState) =>
+  const attachRun = (ctx: SessionState, run: ActiveRunState, emitStart: Effect.Effect<unknown>) =>
     Effect.gen(function* () {
-      if (ctx.pendingRunEvents.length === 0) return;
-      const queued = ctx.pendingRunEvents.splice(0, ctx.pendingRunEvents.length);
-      for (const ev of queued) {
-        yield* dispatchRunEvent(ctx, ev);
+      ctx.attachingRun = true;
+      ctx.startedRunCount += 1;
+      ctx.activeRun = run;
+      yield* emitStart;
+      // A response to an automatic approval can produce more events while
+      // this fiber drains the queue. Keep them behind the earlier events.
+      while (ctx.pendingRunEvents.length > 0) {
+        const queued = ctx.pendingRunEvents.splice(0);
+        for (const event of queued) yield* dispatchRunEvent(ctx, event);
       }
-    });
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          ctx.attachingRun = false;
+        }),
+      ),
+      Effect.uninterruptible,
+    );
 
   // Subscribe to all events from the shared worker and dispatch by sessionKey.
   const workerSub = yield* options.worker.subscribeEvents;
@@ -1224,6 +1445,8 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       Effect.gen(function* () {
         if (event.type === "worker.exited") {
           for (const ctx of Array.from(sessions.values())) {
+            ctx.stopped = true;
+            yield* closeApprovals(ctx, PENDING_REQUEST_EXPIRED_REASON);
             const run = ctx.activeRun;
             if (run) {
               ctx.activeRun = undefined;
@@ -1242,7 +1465,6 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
               });
               yield* Deferred.succeed(run.done, undefined);
             }
-            ctx.stopped = true;
             sessions.delete(ctx.threadId);
             yield* emit({
               type: "session.exited",
@@ -1273,13 +1495,18 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           return;
         }
 
-        if (
-          event.type === "run.delta" ||
-          event.type === "run.sdk_message" ||
-          event.type === "run.completed"
-        ) {
-          yield* dispatchRunEvent(ctx, event);
+        if (!ctx.activeRun || ctx.attachingRun) {
+          // Never drop a waiting approval or a terminal event behind a burst of deltas.
+          if (
+            !ctx.closing &&
+            (ctx.pendingRunEvents.length < 512 ||
+              (event.type !== "run.delta" && event.type !== "run.sdk_message"))
+          ) {
+            ctx.pendingRunEvents.push(event);
+          }
+          return;
         }
+        yield* dispatchRunEvent(ctx, event);
       }).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("CursorSdkAdapter event handler failed", { cause }),
@@ -1308,6 +1535,8 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       if (activeRun) {
         activeRun.stopRequested = true;
       }
+
+      yield* closeApprovals(ctx, PENDING_REQUEST_EXPIRED_REASON);
 
       // Clean up unused speculative early agents from the local JSONL store so
       // abandoned drafts leave zero session files on disk. Keep `ctx` in
@@ -1379,13 +1608,15 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
   ): Effect.Effect<{
     readonly images: ReadonlyArray<CursorSdkImageInput>;
     readonly fileNotes: ReadonlyArray<string>;
+    readonly stagedPaths: ReadonlyArray<string>;
   }> =>
     Effect.gen(function* () {
       if (!attachments || attachments.length === 0) {
-        return { images: [], fileNotes: [] };
+        return { images: [], fileNotes: [], stagedPaths: [] };
       }
       const images: Array<CursorSdkImageInput> = [];
       const fileNotes: Array<string> = [];
+      const stagedPaths: Array<string> = [];
 
       for (const attachment of attachments) {
         const attachmentPath = resolveAttachmentPath({
@@ -1393,6 +1624,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           attachment,
         });
         if (!attachmentPath) continue;
+        stagedPaths.push(stagedAttachmentPathKey(attachmentPath));
 
         if (attachment.type === "image") {
           const bytes = yield* Effect.tryPromise(() => NodeFS.readFile(attachmentPath)).pipe(
@@ -1409,7 +1641,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         fileNotes.push(buildFileAttachmentNote(attachment, attachmentPath));
       }
 
-      return { images, fileNotes };
+      return { images, fileNotes, stagedPaths };
     });
 
   const buildInstructionsPrefix = (input: {
@@ -1480,7 +1712,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
   ) =>
     Effect.gen(function* () {
       if (!options.settings.enabled) return;
-      const flags = runtimeModeToSdkFlags(input.runtimeMode ?? "auto");
+      const flags = runtimeModeToSdkFlags(input.runtimeMode ?? "auto", options.sdkVersion?.());
       const bridgeUrls = stableHostMcpBridgeUrls();
       if (!input.cwd?.trim()) {
         // Provider-level hint (`poolOnly: true` without cwd): just ensure the worker is booted.
@@ -1616,7 +1848,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
 
         const model = resolveCursorSdkModelSelection(input.modelSelection, options.catalog());
         const runtimeMode = input.runtimeMode;
-        const flags = runtimeModeToSdkFlags(runtimeMode);
+        const flags = runtimeModeToSdkFlags(runtimeMode, options.sdkVersion?.());
         const planMode = input.interactionMode === "plan";
         const hostMcpBridgeUrls = stableHostMcpBridgeUrls();
 
@@ -1636,8 +1868,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
                 cwd: directory,
                 model,
                 mode: planMode ? "plan" : "agent",
-                autoReview: flags.autoReview,
-                sandboxEnabled: flags.sandboxEnabled,
+                ...flags,
                 hostMcpBridgeUrls,
               },
               { timeout: START_TIMEOUT },
@@ -1665,8 +1896,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
                   cwd: directory,
                   model,
                   mode: planMode ? "plan" : "agent",
-                  autoReview: flags.autoReview,
-                  sandboxEnabled: flags.sandboxEnabled,
+                  ...flags,
                   hostMcpBridgeUrls,
                 },
                 { timeout: START_TIMEOUT },
@@ -1693,8 +1923,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
                 cwd: directory,
                 model,
                 mode: planMode ? "plan" : "agent",
-                autoReview: flags.autoReview,
-                sandboxEnabled: flags.sandboxEnabled,
+                ...flags,
                 hostMcpBridgeUrls,
               },
               { timeout: START_TIMEOUT },
@@ -1748,8 +1977,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           usageFetchLock,
           directory,
           runtimeMode,
-          autoReview: flags.autoReview,
-          sandboxEnabled: flags.sandboxEnabled,
+          ...flags,
           mcpToken: credential.token,
           roomEndpoint: roomGrant.attach,
           agentPageAssetsDir,
@@ -1771,6 +1999,11 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           hasCompletedAnySend: resumed,
           activeRun: undefined,
           pendingRunEvents: [],
+          attachingRun: false,
+          pendingApprovals: new Map(),
+          approvalIdToRequestId: new Map(),
+          stagedAttachmentPaths: new Set(),
+          stagedPathsByRun: new Map(),
           stopped: false,
           closing: false,
         };
@@ -1810,7 +2043,9 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             });
           }
 
-          const { images, fileNotes } = yield* encodeAttachmentsForSdk(input.attachments);
+          const { images, fileNotes, stagedPaths } = yield* encodeAttachmentsForSdk(
+            input.attachments,
+          );
           const promptParts: Array<string> = [];
           const sendingInstructions =
             !ctx.instructionsDelivered && ctx.instructionsPrefix.length > 0;
@@ -1860,6 +2095,10 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           // Mark instructions and context seed delivered ONLY after agent.send accepted them.
           if (sendingInstructions) ctx.instructionsDelivered = true;
           if (sendingSeed !== undefined) ctx.pendingContextSeed = undefined;
+          if (stagedPaths.length > 0) {
+            ctx.stagedPathsByRun.set(sendResult.runId, stagedPaths);
+            for (const path of stagedPaths) ctx.stagedAttachmentPaths.add(path);
+          }
           ctx.hasCompletedAnySend = true;
           ctx.turns.push({
             turnId: String(turnId),
@@ -1885,29 +2124,32 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             usageRecorded: false,
             tools: new Map(),
           };
-          ctx.startedRunCount += 1;
-          ctx.activeRun = activeRun;
 
           const resumeCursor = makeCursorSdkResumeCursor({
             agentId: ctx.agentId,
             stateRoot: instancePaths.sessionsDir,
             turns: ctx.turns,
           });
-          ctx.session = {
-            ...ctx.session,
-            status: "running",
-            model: modelSlug,
-            activeTurnId: turnId,
-            resumeCursor,
-            updatedAt: yield* nowIso,
-          };
+          yield* attachRun(
+            ctx,
+            activeRun,
+            Effect.gen(function* () {
+              ctx.session = {
+                ...ctx.session,
+                status: "running",
+                model: modelSlug,
+                activeTurnId: turnId,
+                resumeCursor,
+                updatedAt: yield* nowIso,
+              };
 
-          yield* emit({
-            type: "turn.started",
-            ...(yield* eventBase(ctx, turnId)),
-            payload: { model: modelSlug },
-          });
-          yield* drainPendingRunEvents(ctx);
+              yield* emit({
+                type: "turn.started",
+                ...(yield* eventBase(ctx, turnId)),
+                payload: { model: modelSlug },
+              });
+            }),
+          );
 
           return {
             threadId: ctx.threadId,
@@ -1982,8 +2224,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             )
             .pipe(Effect.mapError(toAdapterRequestError("agent.summarize")));
           const compactionItemId = RuntimeItemId.make(yield* randomUUIDv4);
-          ctx.startedRunCount += 1;
-          ctx.activeRun = {
+          const activeRun: ActiveRunState = {
             turnId,
             runId: result.runId,
             modelSlug: ctx.session.model ?? "default",
@@ -2001,22 +2242,27 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             usageRecorded: false,
             tools: new Map(),
           };
-          yield* emit({
-            type: "turn.started",
-            ...(yield* eventBase(ctx, turnId)),
-            payload: {},
-          });
-          yield* emit({
-            type: "item.started",
-            ...(yield* eventBase(ctx, turnId)),
-            itemId: compactionItemId,
-            payload: {
-              itemType: "context_compaction",
-              status: "inProgress",
-              title: "Compacting context",
-            },
-          });
-          yield* drainPendingRunEvents(ctx);
+          yield* attachRun(
+            ctx,
+            activeRun,
+            Effect.gen(function* () {
+              yield* emit({
+                type: "turn.started",
+                ...(yield* eventBase(ctx, turnId)),
+                payload: {},
+              });
+              yield* emit({
+                type: "item.started",
+                ...(yield* eventBase(ctx, turnId)),
+                itemId: compactionItemId,
+                payload: {
+                  itemType: "context_compaction",
+                  status: "inProgress",
+                  title: "Compacting context",
+                },
+              });
+            }),
+          );
           yield* Deferred.await(done).pipe(Effect.timeoutOption(Duration.minutes(2)));
         }),
       );
@@ -2076,7 +2322,11 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             };
           }
 
-          ctx.turns = ctx.turns.slice(0, targetIndex);
+          for (const turn of ctx.turns.splice(targetIndex)) ctx.stagedPathsByRun.delete(turn.runId);
+          ctx.stagedAttachmentPaths.clear();
+          for (const paths of ctx.stagedPathsByRun.values()) {
+            for (const path of paths) ctx.stagedAttachmentPaths.add(path);
+          }
           if (rewindResult.clearedAll) {
             ctx.instructionsDelivered = false;
             ctx.hasCompletedAnySend = false;
@@ -2098,6 +2348,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
                 mode: ctx.planMode ? "plan" : "agent",
                 autoReview: ctx.autoReview,
                 sandboxEnabled: ctx.sandboxEnabled,
+                toolApprovalEnabled: ctx.toolApprovalEnabled,
                 hostMcpBridgeUrls: ctx.hostMcpBridgeUrls,
               },
               { timeout: START_TIMEOUT },
@@ -2146,14 +2397,44 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       },
     );
 
-  const respondToRequest: ProviderAdapterShape<ProviderAdapterError>["respondToRequest"] = () =>
-    Effect.fail(
-      new ProviderAdapterRequestError({
+  const respondToRequest: ProviderAdapterShape<ProviderAdapterError>["respondToRequest"] = (
+    threadId,
+    requestId,
+    decision,
+  ) =>
+    Effect.gen(function* () {
+      const ctx = sessions.get(threadId);
+      const pending = ctx?.pendingApprovals.get(requestId);
+      const stale = new ProviderAdapterRequestError({
         provider: PROVIDER,
         method: "request/respond",
-        detail: "Cursor SDK sessions do not emit interactive tool approval requests.",
-      }),
-    );
+        detail: "Unknown pending approval request: " + requestId,
+      });
+      if (!ctx || ctx.stopped || !pending) return yield* stale;
+      if (pending.responding) {
+        // The first attempt may still fail. Keep the card available for a retry.
+        return yield* new ProviderAdapterRequestError({
+          provider: PROVIDER,
+          method: "request/respond",
+          detail: "An answer to this approval request is already being sent.",
+        });
+      }
+      pending.responding = decision;
+      const result = yield* sendApproval(ctx, pending.approvalId, approvalDecision(decision)).pipe(
+        Effect.onExit((exit) =>
+          Effect.sync(() => {
+            if (Exit.isFailure(exit)) delete pending.responding;
+          }),
+        ),
+      );
+      if (!result.resolved) {
+        yield* resolveApproval(ctx, requestId, { reason: PENDING_REQUEST_EXPIRED_REASON });
+        return yield* stale;
+      }
+      if (decision === "cancel" && ctx.activeRun?.turnId === pending.turnId)
+        ctx.activeRun.stopRequested = true;
+      yield* resolveApproval(ctx, requestId, { decision });
+    });
 
   const respondToUserInput: ProviderAdapterShape<ProviderAdapterError>["respondToUserInput"] = () =>
     Effect.fail(

@@ -673,6 +673,7 @@ export function projectRuntimeEventToActivities(
             ...(requestKind ? { requestKind } : {}),
             requestType: event.payload.requestType,
             ...(event.payload.decision ? { decision: event.payload.decision } : {}),
+            ...(event.payload.reason ? { reason: event.payload.reason } : {}),
           },
         }),
       ];
