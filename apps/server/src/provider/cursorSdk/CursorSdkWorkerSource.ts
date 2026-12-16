@@ -14,6 +14,7 @@ import * as NodeFS from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import { cursorSdkWorkersDir } from "./CursorSdkPaths.ts";
+import { MINIMUM_CURSOR_TOOL_APPROVAL_VERSION } from "./CursorSdkRuntime.ts";
 
 /** Startup configuration env var; read once and deleted from `process.env` at boot. */
 export const CURSOR_SDK_WORKER_CONFIG_ENV = "THREADLINES_CURSOR_SDK_CONFIG_JSON";
@@ -680,7 +681,103 @@ const touchPrewarmTimer = (key, entry) => {
 
 const SETTING_SOURCES = ["project", "user", "team", "mdm", "plugins"];
 
-const buildStableAgentOptions = ({ cwd, apiKey, model, mode, autoReview, sandboxEnabled, hostMcpBridgeUrls, name, onConnectionStateChange }) => ({
+// Check the version this worker actually loaded. A driver snapshot may already
+// describe a newer installation while an old worker still holds its lease.
+const sdkVersion = /^(\\d+)\\.(\\d+)\\.(\\d+)(-[^+]+)?(?:\\+.+)?$/.exec(bootConfig.sdkVersion);
+const workerSupportsToolApprovals = (() => {
+  if (!sdkVersion) return false;
+  const minimum = ${JSON.stringify(MINIMUM_CURSOR_TOOL_APPROVAL_VERSION.split(".").map(Number))};
+  for (const [index, required] of minimum.entries()) {
+    const actual = Number(sdkVersion[index + 1]);
+    if (actual !== required) return actual > required;
+  }
+  return !sdkVersion[4]; // A prerelease precedes the corresponding stable SDK.
+})();
+
+const pendingApprovals = new Map();
+
+const wireApproval = (request) => {
+  switch (request.kind) {
+    case "shell":
+    case "read":
+    case "delete":
+    case "mcp":
+      return request;
+    case "write": {
+      const limit = 64 * 1024;
+      if (Buffer.byteLength(request.diff) <= limit) return request;
+      const bytes = Buffer.alloc(limit);
+      const length = bytes.write(request.diff, 0, limit - 3);
+      return { ...request, diff: bytes.toString("utf8", 0, length) + "…" };
+    }
+    default:
+      return {
+        kind: "unknown",
+        original: request,
+        ...(typeof request.toolCallId === "string" ? { toolCallId: request.toolCallId } : {}),
+        ...(typeof request.reason === "string" ? { reason: request.reason } : {}),
+      };
+  }
+};
+
+const rejectCancelled = { kind: "rejected", reason: "Run cancelled." };
+
+// Keep the callback tied to this agent handle even if its session key is reused.
+const makeRunEvents = (sessionKey) => {
+  let current = null;
+  const finish = () => {
+    const turn = current;
+    current = null;
+    if (!turn) return;
+    for (const pending of pendingApprovals.values()) {
+      if (pending.turn === turn) pending.abort();
+    }
+  };
+  const begin = () => {
+    finish();
+    const buffer = [];
+    const turn = {
+      runId: null,
+      publish(event) {
+        if (turn.runId === null) buffer.push(event);
+        else emitEvent({ ...event, sessionKey, runId: turn.runId });
+      },
+      attach(runId) {
+        turn.runId = runId;
+        for (const event of buffer) turn.publish(event);
+        buffer.length = 0;
+      },
+    };
+    current = turn;
+    return turn;
+  };
+  const onToolApproval = async (request, { signal }) => {
+    const turn = current;
+    if (!turn || signal.aborted) return rejectCancelled;
+    const approvalId = NodeCrypto.randomUUID();
+    const payload = wireApproval(request);
+    return new Promise((resolve) => {
+      const cleanup = () => {
+        pendingApprovals.delete(approvalId);
+        signal.removeEventListener("abort", abort);
+      };
+      const abort = () => {
+        cleanup();
+        turn.publish({ type: "run.approval_aborted", approvalId });
+        resolve(rejectCancelled);
+      };
+      pendingApprovals.set(approvalId, { sessionKey, turn, cleanup, abort, resolve });
+      signal.addEventListener("abort", abort, { once: true });
+      turn.publish({ type: "run.approval_request", approvalId, request: payload });
+    });
+  };
+  return { begin, finish, onToolApproval };
+};
+
+const buildStableAgentOptions = ({
+  cwd, apiKey, model, mode, autoReview, sandboxEnabled, toolApprovalEnabled,
+  hostMcpBridgeUrls, name, onConnectionStateChange,
+}, events) => ({
   model,
   apiKey,
   ...(teamId !== undefined ? { teamId } : {}),
@@ -690,8 +787,11 @@ const buildStableAgentOptions = ({ cwd, apiKey, model, mode, autoReview, sandbox
     cwd,
     store: wrappedStore,
     settingSources: SETTING_SOURCES,
-    autoReview,
-    sandboxOptions: { enabled: sandboxEnabled && process.platform !== "win32" },
+    autoReview: Boolean(autoReview || (toolApprovalEnabled && !workerSupportsToolApprovals)),
+    sandboxOptions: {
+      enabled: Boolean(sandboxEnabled || (toolApprovalEnabled && !workerSupportsToolApprovals)) && process.platform !== "win32",
+    },
+    ...(toolApprovalEnabled && workerSupportsToolApprovals ? { onToolApproval: events.onToolApproval } : {}),
     enableAgentRetries: true,
     ...(hostMcpBridgeUrls && hostMcpBridgeUrls.length > 0 ? { hostMcpBridgeUrls: [...hostMcpBridgeUrls] } : {}),
     ...(onConnectionStateChange ? { onConnectionStateChange } : {}),
@@ -713,14 +813,10 @@ const makeConnectionListener = (sessionKey) => (state) => {
   });
 };
 
-const attachRunLifecycle = (sessionKey, sessionState, run, pendingDeltas) => {
+const attachRunLifecycle = (sessionKey, sessionState, run, turn) => {
   const runId = run.id;
   sessionState.activeRun = run;
-
-  for (const update of pendingDeltas) {
-    emitEvent({ type: "run.delta", sessionKey, runId, update });
-  }
-  pendingDeltas.length = 0;
+  turn.attach(runId);
 
   // Pump stream messages (usage, summary, status, task) without blocking agent.send return.
   // Capture any rich SDK error thrown by run.stream() (e.g. RateLimitError with retryAfterMs/rateLimit)
@@ -774,6 +870,7 @@ const attachRunLifecycle = (sessionKey, sessionState, run, pendingDeltas) => {
       });
     } finally {
       if (sessionState.activeRun === run) {
+        sessionState.events.finish();
         sessionState.activeRun = null;
       }
     }
@@ -968,30 +1065,18 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
       const apiKey = await requireApiKey();
       const existing = sessions.get(params.sessionKey);
       if (existing) {
+        existing.events.finish();
         try { existing.agent.close(); } catch {}
         sessions.delete(params.sessionKey);
       }
+      const events = makeRunEvents(params.sessionKey);
       const opts = buildStableAgentOptions({
-        cwd: params.cwd,
+        ...params,
         apiKey,
-        model: params.model,
-        mode: params.mode,
-        autoReview: Boolean(params.autoReview),
-        sandboxEnabled: Boolean(params.sandboxEnabled),
-        hostMcpBridgeUrls: params.hostMcpBridgeUrls,
-        name: params.name,
         onConnectionStateChange: makeConnectionListener(params.sessionKey),
-      });
+      }, events);
       const agent = await platform.createAgent(opts);
-      sessions.set(params.sessionKey, {
-        agent,
-        agentId: agent.agentId,
-        cwd: params.cwd,
-        autoReview: Boolean(params.autoReview),
-        sandboxEnabled: Boolean(params.sandboxEnabled),
-        hostMcpBridgeUrls: params.hostMcpBridgeUrls,
-        activeRun: null,
-      });
+      sessions.set(params.sessionKey, { agent, agentId: agent.agentId, events, activeRun: null });
       return { agentId: agent.agentId };
     }
 
@@ -1003,30 +1088,19 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
       }
       const existing = sessions.get(params.sessionKey);
       if (existing) {
+        existing.events.finish();
         try { existing.agent.close(); } catch {}
         sessions.delete(params.sessionKey);
       }
+      const events = makeRunEvents(params.sessionKey);
       const opts = buildStableAgentOptions({
-        cwd: params.cwd,
+        ...params,
         apiKey,
-        model: params.model,
-        mode: params.mode,
-        autoReview: Boolean(params.autoReview),
-        sandboxEnabled: Boolean(params.sandboxEnabled),
-        hostMcpBridgeUrls: params.hostMcpBridgeUrls,
         onConnectionStateChange: makeConnectionListener(params.sessionKey),
-      });
+      }, events);
       try {
         const agent = await platform.resumeAgent(params.agentId, opts);
-        sessions.set(params.sessionKey, {
-          agent,
-          agentId: agent.agentId,
-          cwd: params.cwd,
-          autoReview: Boolean(params.autoReview),
-          sandboxEnabled: Boolean(params.sandboxEnabled),
-          hostMcpBridgeUrls: params.hostMcpBridgeUrls,
-          activeRun: null,
-        });
+        sessions.set(params.sessionKey, { agent, agentId: agent.agentId, events, activeRun: null });
         return { resumed: true, agentId: agent.agentId };
       } catch (err) {
         if (err instanceof sdk.AgentNotFoundError || err?.code === "agent_not_found") {
@@ -1045,30 +1119,30 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
         params.images && params.images.length > 0
           ? { text: params.text, images: params.images }
           : params.text;
-      let responseEmitted = false;
-      let resolvedRunId = null;
-      const pendingDeltas = [];
-      const run = await state.agent.send(message, {
-        ...(params.model ? { model: params.model } : {}),
-        ...(params.mode ? { mode: params.mode } : {}),
-        ...(params.mcpServers ? { mcpServers: params.mcpServers } : {}),
-        ...(params.force ? { local: { force: true } } : {}),
-        onDelta: ({ update }) => {
-          if (!responseEmitted || resolvedRunId === null) {
-            pendingDeltas.push(update);
-          } else {
-            emitEvent({ type: "run.delta", sessionKey: params.sessionKey, runId: resolvedRunId, update });
-          }
-        },
-      });
-      resolvedRunId = run.id;
-      // Attach and flush buffered deltas AFTER the RPC response frame hits stdout so the adapter
-      // always receives { runId } before any run.delta or run.completed frames.
-      onAfterResponse(() => {
-        responseEmitted = true;
-        attachRunLifecycle(params.sessionKey, state, run, pendingDeltas);
-      });
-      return { runId: run.id, ...(run.requestId ? { requestId: run.requestId } : {}) };
+      const turn = state.events.begin();
+      try {
+        const run = await state.agent.send(message, {
+          ...(params.model ? { model: params.model } : {}),
+          ...(params.mode ? { mode: params.mode } : {}),
+          ...(params.mcpServers ? { mcpServers: params.mcpServers } : {}),
+          ...(params.force ? { local: { force: true } } : {}),
+          onDelta: ({ update }) => turn.publish({ type: "run.delta", update }),
+        });
+        // Publish early deltas and approvals in order after the run id reaches the adapter.
+        onAfterResponse(() => attachRunLifecycle(params.sessionKey, state, run, turn));
+        return { runId: run.id, ...(run.requestId ? { requestId: run.requestId } : {}) };
+      } catch (error) {
+        state.events.finish();
+        throw error;
+      }
+    }
+
+    case "agent.approval.respond": {
+      const pending = pendingApprovals.get(params.approvalId);
+      if (!pending || pending.sessionKey !== params.sessionKey) return { resolved: false };
+      pending.cleanup();
+      onAfterResponse(() => pending.resolve(params.decision));
+      return { resolved: true };
     }
 
     case "agent.steer": {
@@ -1097,10 +1171,12 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
       if (!state) {
         throw new sdk.AgentNotFoundError("Session is not active in worker: " + params.sessionKey);
       }
-      const run = await state.agent.summarize();
-      onAfterResponse(() => {
-        attachRunLifecycle(params.sessionKey, state, run, []);
+      const turn = state.events.begin();
+      const run = await state.agent.summarize().catch((error) => {
+        state.events.finish();
+        throw error;
       });
+      onAfterResponse(() => attachRunLifecycle(params.sessionKey, state, run, turn));
       return { runId: run.id, ...(run.requestId ? { requestId: run.requestId } : {}) };
     }
 
@@ -1136,6 +1212,7 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
       });
       const existing = sessions.get(params.sessionKey);
       if (existing) {
+        existing.events.finish();
         try { existing.agent.close(); } catch {}
         sessions.delete(params.sessionKey);
       }
@@ -1146,6 +1223,7 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
       const state = sessions.get(params.sessionKey);
       if (!state) return { closed: false };
       sessions.delete(params.sessionKey);
+      state.events.finish();
       try {
         if (state.activeRun) {
           await state.activeRun.cancel().catch(() => {});
@@ -1255,6 +1333,7 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
       activeLogins.clear();
       await releaseAllPrewarms();
       for (const state of sessions.values()) {
+        state.events.finish();
         try { state.agent.close(); } catch {}
       }
       sessions.clear();

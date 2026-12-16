@@ -3,18 +3,22 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import {
+  ApprovalRequestId,
   CursorSettings,
+  type ProviderApprovalDecision,
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderRuntimeEvent,
   ThreadId,
 } from "@threadlines/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -33,6 +37,7 @@ import type {
   CursorSdkMethod,
   CursorSdkModelListItem,
   CursorSdkRequestMap,
+  CursorSdkToolApprovalRequest,
   CursorSdkWorkerEvent,
 } from "../cursorSdk/CursorSdkProtocol.ts";
 import {
@@ -40,13 +45,14 @@ import {
   type CursorSdkWorkerClientShape,
 } from "../cursorSdk/CursorSdkWorkerClient.ts";
 import type { UsageLedgerEntry } from "../../usage/usageLedger.ts";
-import { isCursorScheduledProbeDue } from "../Drivers/CursorDriver.ts";
+import { cursorPresentation, isCursorScheduledProbeDue } from "../Drivers/CursorDriver.ts";
 import {
   classifyWireErrorCategory,
   cursorSdkUsageLimitFromError,
   extractTurnCostUsdFromAgentUsage,
   isCursorSdkPlanUsageLimitError,
   makeCursorSdkAdapter,
+  runtimeModeToSdkFlags,
 } from "./CursorSdkAdapter.ts";
 
 const decodeCursorSettings = Schema.decodeSync(CursorSettings);
@@ -154,6 +160,393 @@ const CATALOG: ReadonlyArray<CursorSdkModelListItem> = [
     ],
   },
 ];
+
+describe("Grok Build tool approvals", () => {
+  it("only offers Supervised when the installed or next SDK supports it", () => {
+    const supported = ["approval-required", "auto", "full-access"];
+    expect(cursorPresentation(undefined).supportedRuntimeModes).toEqual(supported);
+    for (const version of ["1.5.4", "1.6.0-beta.1", "invalid"]) {
+      expect(cursorPresentation(version).supportedRuntimeModes).toEqual(["auto", "full-access"]);
+    }
+    const smart = { autoReview: true, sandboxEnabled: process.platform !== "win32" };
+    for (const version of ["1.5.4", undefined]) {
+      expect(runtimeModeToSdkFlags("approval-required", version)).toEqual({
+        ...smart,
+        toolApprovalEnabled: false,
+      });
+      expect(runtimeModeToSdkFlags("auto", version)).toEqual({
+        ...smart,
+        toolApprovalEnabled: false,
+      });
+    }
+    for (const version of ["1.6.0", "1.10.0", "2.0.0"]) {
+      expect(cursorPresentation(version).supportedRuntimeModes).toEqual(supported);
+      expect(runtimeModeToSdkFlags("auto", version)).toEqual({
+        ...smart,
+        toolApprovalEnabled: true,
+      });
+      const supervised = { autoReview: false, sandboxEnabled: false, toolApprovalEnabled: true };
+      expect(runtimeModeToSdkFlags("approval-required", version)).toEqual(supervised);
+      expect(runtimeModeToSdkFlags("auto-accept-edits", version)).toEqual(supervised);
+      expect(runtimeModeToSdkFlags("full-access", version)).toEqual({
+        ...supervised,
+        toolApprovalEnabled: false,
+      });
+    }
+  });
+
+  const start = (cwd: string) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("approval-thread");
+      const run = { sessionKey: threadId, runId: "run" };
+      let runNumber = 0;
+      const releaseReply = yield* Deferred.make<void>();
+      let failReply = true;
+      const worker = yield* makeFakeWorker({
+        pid: 12345,
+        onRequest: (method, params, emit) => {
+          if (method === "agent.create") return Effect.succeed({ agentId: "agent" } as never);
+          if (method === "agent.rewind") return Effect.succeed({ rolledBack: true } as never);
+          if (method === "agent.resume")
+            return Effect.succeed({ resumed: true, agentId: "agent" } as never);
+          if (method === "agent.send") {
+            run.runId = "run-" + ++runNumber;
+            if (runNumber > 1) return Effect.succeed({ runId: run.runId } as never);
+            emit({
+              ...run,
+              type: "run.delta",
+              update: {
+                type: "tool-call-started",
+                callId: "call",
+                toolCall: { type: "shell", args: { command: "pwd" } },
+              },
+            });
+            emit({
+              ...run,
+              type: "run.approval_request",
+              approvalId: "early",
+              request: {
+                kind: "shell",
+                command: "pwd",
+                workingDirectory: cwd,
+                reason: "Check directory",
+                toolCallId: "call",
+              },
+            });
+            return Effect.yieldNow.pipe(Effect.as({ runId: run.runId } as never));
+          }
+          if (method === "agent.approval.respond") {
+            const { approvalId } =
+              params as CursorSdkRequestMap["agent.approval.respond"]["params"];
+            if (approvalId === "retry" && failReply) {
+              failReply = false;
+              return Deferred.await(releaseReply).pipe(
+                Effect.andThen(
+                  Effect.fail(new CursorSdkWorkerError({ method, message: "Timed out" })),
+                ),
+              );
+            }
+            return Effect.succeed({ resolved: approvalId !== "stale" } as never);
+          }
+          return Effect.succeed({} as never);
+        },
+      });
+      const adapter = yield* makeCursorSdkAdapter({
+        instanceId: ProviderInstanceId.make("cursor"),
+        settings: decodeCursorSettings({ enabled: true }),
+        worker: worker.client,
+        catalog: () => CATALOG,
+        sdkVersion: () => "1.6.0",
+      });
+      const queue = yield* Queue.unbounded<ProviderRuntimeEvent>();
+      yield* adapter.streamEvents.pipe(
+        Stream.runForEach((event) => Queue.offer(queue, event)),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      const next = <T extends ProviderRuntimeEvent["type"]>(type: T) =>
+        Effect.gen(function* () {
+          while (true) {
+            const event = yield* Queue.take(queue);
+            if (event.type === type) return event as Extract<ProviderRuntimeEvent, { type: T }>;
+            expect(event.type).not.toMatch(/^request[.]/);
+          }
+        }).pipe(Effect.timeout("2 seconds"));
+      const { attachmentsDir } = yield* ServerConfig;
+      const path = NodePath.join(attachmentsDir, "staged.txt");
+      yield* Effect.promise(async () => {
+        await NodeFS.mkdir(attachmentsDir, { recursive: true });
+        await NodeFS.writeFile(path, "notes");
+      });
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "approval-required" });
+      expect(worker.calls.find((c) => c.method === "agent.create")?.params).toMatchObject({
+        autoReview: false,
+        sandboxEnabled: false,
+        toolApprovalEnabled: true,
+      });
+      yield* adapter.sendTurn({
+        threadId,
+        input: "test",
+        attachments: [
+          {
+            type: "file",
+            kind: "text",
+            id: "staged",
+            name: "notes.txt",
+            mimeType: "text/plain",
+            sizeBytes: 5,
+          },
+        ],
+      });
+      const ask = (approvalId: string, request: CursorSdkToolApprovalRequest) =>
+        worker.emit({ ...run, type: "run.approval_request", approvalId, request });
+      const reply = (requestId: string, decision: ProviderApprovalDecision) =>
+        adapter.respondToRequest(threadId, ApprovalRequestId.make(requestId), decision);
+      return { adapter, worker, threadId, run, next, path, ask, reply, releaseReply };
+    });
+
+  const testLayer = (dir: string) =>
+    ServerConfig.layerTest(dir, { prefix: "cursor-approvals-" }).pipe(
+      Layer.provideMerge(NodeServices.layer),
+    );
+
+  it("links early approvals, passes decisions once and limits automatic grants to attached servers and files", async () => {
+    const cwd = await makeTempDir("cursor-approval-");
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { worker, run, next, path, ask, reply } = yield* start(cwd);
+        const responses = () =>
+          worker.calls.filter((c) => c.method === "agent.approval.respond").map((c) => c.params);
+        const check = (
+          approvalId: string,
+          requestType: string,
+          detail: string,
+          decision: ProviderApprovalDecision,
+          expected: unknown,
+        ) =>
+          Effect.gen(function* () {
+            const event = yield* next("request.opened");
+            expect(event.payload).toMatchObject({
+              requestType,
+              detail,
+              availableDecisions: ["accept", "decline", "cancel"],
+            });
+            expect(event.requestId).toBeTruthy();
+            yield* reply(event.requestId!, decision);
+            expect(responses().at(-1)).toEqual({
+              sessionKey: run.sessionKey,
+              approvalId,
+              decision: expected,
+            });
+            expect(yield* next("request.resolved")).toMatchObject({
+              requestId: event.requestId,
+              payload: { requestType, decision },
+            });
+            return event;
+          });
+        const approved = { kind: "approved" };
+        const rejected = { kind: "rejected", reason: "Rejected by user." };
+        const shell = yield* check(
+          "early",
+          "command_execution_approval",
+          "pwd",
+          "accept",
+          approved,
+        );
+        expect(shell).toMatchObject({
+          itemId: "call",
+          payload: {
+            reason: "Check directory",
+            args: { kind: "shell", cwd, workingDirectory: cwd, command: "pwd" },
+          },
+        });
+        expect(yield* reply(shell.requestId!, "accept").pipe(Effect.flip)).toMatchObject({
+          detail: expect.stringContaining("Unknown pending approval request"),
+        });
+        const mcp = { kind: "mcp", toolName: "query", args: { key: "value" } } as const;
+        ask("browser", { ...mcp, serverName: "threadlines_browser" });
+        ask("file", { kind: "read", path });
+        ask("external", { ...mcp, serverName: "other" });
+        const external = yield* check(
+          "external",
+          "dynamic_tool_call",
+          "other/query",
+          "decline",
+          rejected,
+        );
+        expect(external.payload.args).toMatchObject({
+          toolName: "other/query",
+          tool: "query",
+          input: mcp.args,
+        });
+        expect(responses().slice(1, 3)).toEqual(
+          ["browser", "file"].map((approvalId) => ({
+            sessionKey: run.sessionKey,
+            approvalId,
+            decision: approved,
+          })),
+        );
+        ask("unattached", { ...mcp, serverName: "threadlines_device" });
+        yield* check(
+          "unattached",
+          "dynamic_tool_call",
+          "threadlines_device/query",
+          "decline",
+          rejected,
+        );
+        const write = { kind: "write", path, isNewFile: true, diff: "+hello" } as const;
+        ask("create", write);
+        expect(
+          (yield* check(
+            "create",
+            "file_change_approval",
+            "Create " + path,
+            "acceptForSession",
+            approved,
+          )).payload.args,
+        ).toEqual(write);
+        ask("edit", { ...write, isNewFile: false });
+        yield* check("edit", "file_change_approval", "Edit " + path, "decline", rejected);
+        ask("delete", { kind: "delete", path });
+        yield* check("delete", "file_change_approval", "Delete " + path, "decline", rejected);
+        yield* Effect.promise(async () => {
+          await NodeFS.unlink(path);
+          if (process.platform !== "win32") await NodeFS.symlink(cwd, path);
+        });
+        ask("read", { kind: "read", path });
+        expect(
+          (yield* check("read", "file_read_approval", path, "decline", rejected)).payload
+            .blockedPath,
+        ).toBe(path);
+        ask("future", { kind: "unknown", original: { kind: "future" } });
+        yield* check(
+          "future",
+          "permissions_approval",
+          "Allow Grok Build to use future?",
+          "cancel",
+          { kind: "rejected", reason: "Cancelled by user.", interrupt: true },
+        );
+        ask("late", { kind: "delete", path });
+        worker.emit({ ...run, type: "run.completed", status: "finished" });
+        expect((yield* next("turn.completed")).payload.state).toBe("interrupted");
+        expect(responses().at(-1)).toMatchObject({
+          approvalId: "late",
+          decision: { kind: "rejected" },
+        });
+      }).pipe(Effect.scoped, Effect.provide(testLayer(cwd))),
+    );
+  });
+
+  it("keeps an approval retryable after overlapping responses and a failed delivery", async () => {
+    const cwd = await makeTempDir("cursor-approval-retry-");
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { next, ask, reply, releaseReply } = yield* start(cwd);
+        yield* reply((yield* next("request.opened")).requestId!, "accept");
+        yield* next("request.resolved");
+        ask("retry", { kind: "delete", path: "file" });
+        const id = (yield* next("request.opened")).requestId!;
+        const first = yield* reply(id, "decline").pipe(
+          Effect.flip,
+          Effect.forkChild({ startImmediately: true }),
+        );
+        expect(yield* reply(id, "accept").pipe(Effect.flip)).toMatchObject({
+          detail: expect.stringContaining("already being sent"),
+        });
+        yield* Deferred.succeed(releaseReply, undefined);
+        expect(yield* Fiber.join(first)).toMatchObject({ detail: "Timed out" });
+        yield* reply(id, "decline");
+        expect(yield* next("request.resolved")).toMatchObject({
+          requestId: id,
+          payload: { decision: "decline" },
+        });
+      }).pipe(Effect.scoped, Effect.provide(testLayer(cwd))),
+    );
+  });
+
+  it("keeps only the staged file grants from turns retained by rollback", async () => {
+    const cwd = await makeTempDir("cursor-approval-rollback-");
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { adapter, threadId, worker, run, next, path, ask, reply } = yield* start(cwd);
+        yield* reply((yield* next("request.opened")).requestId!, "accept");
+        yield* next("request.resolved");
+        const complete = () => {
+          worker.emit({ ...run, type: "run.completed", status: "finished" });
+          return next("turn.completed");
+        };
+        yield* complete();
+        const removed = NodePath.join(NodePath.dirname(path), "removed.txt");
+        yield* Effect.promise(() => NodeFS.writeFile(removed, "more"));
+        yield* adapter.sendTurn({
+          threadId,
+          input: "second",
+          attachments: [
+            {
+              type: "file",
+              kind: "text",
+              id: "removed",
+              name: "removed.txt",
+              mimeType: "text/plain",
+              sizeBytes: 4,
+            },
+          ],
+        });
+        yield* complete();
+        expect((yield* adapter.rollbackThread(threadId, 1)).conversationRolledBack).toBe(true);
+        yield* adapter.sendTurn({ threadId, input: "again" });
+        ask("kept", { kind: "read", path });
+        ask("removed", { kind: "read", path: removed });
+        expect((yield* next("request.opened")).payload.blockedPath).toBe(removed);
+        expect(
+          worker.calls.findLast((c) => c.method === "agent.approval.respond")?.params,
+        ).toMatchObject({ approvalId: "kept", decision: { kind: "approved" } });
+      }).pipe(Effect.scoped, Effect.provide(testLayer(cwd))),
+    );
+  });
+
+  it.each(["abort", "complete", "stop", "exit", "stale"])(
+    "closes pending approvals on %s",
+    async (action) => {
+      const cwd = await makeTempDir("cursor-approval-close-");
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const { worker, threadId, adapter, run, next, ask, reply } = yield* start(cwd);
+          let event = yield* next("request.opened");
+          switch (action) {
+            case "abort":
+              worker.emit({ ...run, type: "run.approval_aborted", approvalId: "early" });
+              break;
+            case "complete":
+              worker.emit({ ...run, type: "run.completed", status: "finished" });
+              break;
+            case "stop":
+              yield* adapter.stopSession(threadId);
+              break;
+            case "exit":
+              worker.emit({ type: "worker.exited", detail: "Exited" });
+              break;
+            case "stale":
+              yield* reply(event.requestId!, "accept");
+              yield* next("request.resolved");
+              ask("stale", { kind: "delete", path: "notes.txt" });
+              event = yield* next("request.opened");
+              expect(yield* reply(event.requestId!, "accept").pipe(Effect.flip)).toMatchObject({
+                detail: expect.stringContaining("Unknown pending approval request"),
+              });
+              break;
+          }
+          expect(yield* next("request.resolved")).toMatchObject({
+            requestId: event.requestId,
+            payload: { reason: action === "abort" ? "turn-interrupted" : "session-stopped" },
+          });
+          expect(yield* reply(event.requestId!, "accept").pipe(Effect.flip)).toMatchObject({
+            detail: expect.stringContaining("Unknown pending approval request"),
+          });
+        }).pipe(Effect.scoped, Effect.provide(testLayer(cwd))),
+      );
+    },
+  );
+});
 
 describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
   it("handles startSession, legacy ACP cursor rejection, warmUpStandby, streaming turn, steer, compact, rollback, deleteStoredSession, and listProcesses", async () => {
@@ -327,6 +720,7 @@ describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
             instanceId,
             settings: decodeCursorSettings({ enabled: true }),
             worker: worker.client,
+            sdkVersion: () => "1.6.0",
             catalog: () => CATALOG,
           });
 
@@ -439,6 +833,10 @@ describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
           // 6. Native rollback calls agent.rewind and re-resumes
           const rolledBack = yield* adapter.rollbackThread(threadId, 1);
           expect(rolledBack.conversationRolledBack).toBe(true);
+          expect(worker.calls.findLast((c) => c.method === "agent.resume")?.params).toMatchObject({
+            autoReview: true,
+            toolApprovalEnabled: true,
+          });
           expect(worker.calls.some((c) => c.method === "agent.rewind")).toBe(true);
 
           // Stopping a used session keeps it on disk (deleteFromStore: false) and releases worker lease

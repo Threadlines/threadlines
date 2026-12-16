@@ -56,7 +56,7 @@ export const runtimeModeConfig: Record<RuntimeMode, RuntimeModePresentation> = {
     descriptionByDriver: {
       claudeAgent: "No routine prompts; a classifier blocks risky actions.",
       codex: "Runs in the workspace; a reviewer agent rules on escalations.",
-      cursor: "Smart Auto reviews risky actions; runs in a sandbox on Mac and Linux.",
+      cursor: "Smart Auto asks to run actions it would block. It uses a sandbox on Mac and Linux.",
     },
     icon: ShieldCheckIcon,
   },
@@ -103,6 +103,13 @@ export function deriveRuntimeModeOptions(input: {
       description: presentation.descriptionByDriver?.[input.provider] ?? presentation.description,
       icon: presentation.icon,
     };
+    if (
+      input.provider === "cursor" &&
+      mode === "auto" &&
+      !providerModes.includes("approval-required")
+    ) {
+      option.description = "Smart Auto reviews risky actions. It uses a sandbox on Mac and Linux.";
+    }
     if (disabled) {
       option.disabled = true;
       option.disabledReason = `Not supported by ${input.modelName ?? "this model"}.`;

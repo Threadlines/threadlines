@@ -41,6 +41,7 @@ import {
   CURSOR_SDK_PINNED_VERSION,
   CURSOR_SDK_UPDATE_LOCK,
   cursorSdkManagedRuntime,
+  cursorSdkSupportsToolApprovals,
   isCursorSdkPlatformSupported,
 } from "../cursorSdk/CursorSdkRuntime.ts";
 import { makeCursorSdkWorkerClient } from "../cursorSdk/CursorSdkWorkerClient.ts";
@@ -103,11 +104,15 @@ export type CursorDriverEnv =
   | ProviderEventLoggers
   | ServerConfig;
 
-const PRESENTATION: ServerProviderPresentation = {
-  displayName: "Grok Build",
+const DISPLAY_NAME = "Grok Build";
+export const cursorPresentation = (version: string | undefined): ServerProviderPresentation => ({
+  displayName: DISPLAY_NAME,
   showInteractionModeToggle: true,
-  supportedRuntimeModes: ["auto", "full-access"],
-};
+  supportedRuntimeModes:
+    version === undefined || cursorSdkSupportsToolApprovals(version)
+      ? ["approval-required", "auto", "full-access"]
+      : ["auto", "full-access"],
+});
 
 const NO_MAINTENANCE: ProviderMaintenanceCapabilities = {
   provider: CURSOR_DRIVER_KIND,
@@ -145,7 +150,7 @@ const withInstanceIdentity =
 export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
   driverKind: CURSOR_DRIVER_KIND,
   metadata: {
-    displayName: PRESENTATION.displayName,
+    displayName: DISPLAY_NAME,
     supportsMultipleInstances: true,
   },
   configSchema: CursorSettings,
@@ -194,6 +199,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
         runtime,
       });
 
+      let liveSdkVersion: string | undefined;
       let liveCatalog: ReadonlyArray<CursorSdkModelListItem> = [];
       let liveServerModels: ReadonlyArray<ServerProviderModel> = [];
       // Scheduled ticks reuse the last check while the installed SDK version
@@ -253,6 +259,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
                 const installedVersion = yield* runtime
                   .install(targetVersion)
                   .pipe(Effect.mapError((error) => ({ message: error.message })));
+                liveSdkVersion = installedVersion;
                 cachedProbe = undefined;
                 consecutiveProbeFailures = 0;
                 // Restart any live worker so it acquires the newly activated version.
@@ -286,21 +293,26 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
         instanceId,
         settings,
         worker,
+        sdkVersion: () => liveSdkVersion,
         catalog: () => liveCatalog,
         recordTurnUsage,
         ...(eventLoggers.native ? { nativeEventLogger: eventLoggers.native } : {}),
       });
 
       const textGeneration = yield* makeCursorSdkTextGeneration({
-        label: PRESENTATION.displayName,
+        label: DISPLAY_NAME,
         worker,
         catalog: () => liveCatalog,
       });
 
       const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
+      const readInstalledVersion = Effect.gen(function* () {
+        liveSdkVersion = runtime ? yield* runtime.installed : undefined;
+        return liveSdkVersion;
+      });
       const detectDisabledSdk = Effect.gen(function* () {
-        const installedVersion = runtime ? yield* runtime.installed : undefined;
+        const installedVersion = yield* readInstalledVersion;
         return installedVersion !== undefined
           ? ({ status: "found", path: cursorSdkToolsDir(serverConfig.stateDir) } as const)
           : ({ status: "notFound" } as const);
@@ -313,7 +325,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
             const detection = yield* detectDisabledSdk;
             return stampIdentity(
               buildServerProvider({
-                presentation: PRESENTATION,
+                presentation: cursorPresentation(liveSdkVersion),
                 enabled: false,
                 checkedAt,
                 models: [],
@@ -329,10 +341,10 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
               }),
             );
           }
-          const installedVersion = runtime ? yield* runtime.installed : undefined;
+          const installedVersion = yield* readInstalledVersion;
           return stampIdentity(
             buildServerProvider({
-              presentation: PRESENTATION,
+              presentation: cursorPresentation(liveSdkVersion),
               enabled: true,
               checkedAt,
               models: [],
@@ -355,7 +367,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
           const detection = yield* detectDisabledSdk;
           return stampIdentity(
             buildServerProvider({
-              presentation: PRESENTATION,
+              presentation: cursorPresentation(liveSdkVersion),
               enabled: false,
               checkedAt,
               models: [],
@@ -376,7 +388,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
           maintenance = NO_MAINTENANCE;
           return stampIdentity(
             buildServerProvider({
-              presentation: PRESENTATION,
+              presentation: cursorPresentation(liveSdkVersion),
               enabled: true,
               checkedAt,
               models: [],
@@ -392,7 +404,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
           );
         }
 
-        const installedVersion = yield* runtime.installed;
+        const installedVersion = yield* readInstalledVersion;
         if (!installedVersion) {
           maintenance = {
             ...NO_MAINTENANCE,
@@ -400,7 +412,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
           };
           const result = stampIdentity(
             buildServerProvider({
-              presentation: PRESENTATION,
+              presentation: cursorPresentation(liveSdkVersion),
               enabled: true,
               checkedAt,
               models: [],
@@ -451,7 +463,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
                 expiresAtMs: undefined,
                 snapshot: stampIdentity(
                   buildServerProvider({
-                    presentation: PRESENTATION,
+                    presentation: cursorPresentation(liveSdkVersion),
                     enabled: true,
                     checkedAt,
                     models: liveServerModels,
@@ -478,7 +490,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
                 expiresAtMs: undefined,
                 snapshot: stampIdentity(
                   buildServerProvider({
-                    presentation: PRESENTATION,
+                    presentation: cursorPresentation(liveSdkVersion),
                     enabled: true,
                     checkedAt,
                     models: [],
@@ -533,7 +545,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
               expiresAtMs: authStatus.apiKeyExpiresAtMs,
               snapshot: stampIdentity(
                 buildServerProvider({
-                  presentation: PRESENTATION,
+                  presentation: cursorPresentation(liveSdkVersion),
                   enabled: true,
                   checkedAt,
                   models: [...liveServerModels, ...customModels],
@@ -643,7 +655,7 @@ export const CursorDriver: ProviderDriver<CursorSettings, CursorDriverEnv> = {
       );
 
       const authFlows = makeCursorSdkAuthFlows({
-        label: PRESENTATION.displayName,
+        label: DISPLAY_NAME,
         settings,
         environment,
         worker,

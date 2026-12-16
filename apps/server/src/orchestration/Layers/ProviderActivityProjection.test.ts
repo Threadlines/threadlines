@@ -40,6 +40,22 @@ function mcpStatusEvent(
 }
 
 describe("ProviderActivityProjection", () => {
+  it("keeps the close reason on an interrupted approval", () => {
+    const [activity] = projectRuntimeEventToActivities({
+      type: "request.resolved",
+      eventId: EventId.make("evt-approval"),
+      requestId: RuntimeRequestId.make("approval"),
+      provider: ProviderDriverKind.make("cursor"),
+      threadId: ThreadId.make("thread-1"),
+      createdAt: "2026-08-13T20:00:00.000Z",
+      payload: { requestType: "file_read_approval", reason: "turn-interrupted" },
+    });
+    expect(activity).toMatchObject({
+      kind: "approval.resolved",
+      payload: { requestId: "approval", reason: "turn-interrupted" },
+    });
+  });
+
   it("projects provider-authored subagent metadata for durable roster updates", () => {
     const activities = projectRuntimeEventToActivities({
       type: "subagent.metadata.updated",

@@ -18,6 +18,7 @@ import { createHash } from "node:crypto";
 import * as NodeFS from "node:fs/promises";
 import * as NodePath from "node:path";
 
+import { compareSemverVersions, parseSemver } from "@threadlines/shared/semver";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -64,8 +65,18 @@ import { cursorSdkToolsDir } from "./CursorSdkPaths.ts";
 
 export const CURSOR_SDK_PACKAGE_NAME = "@cursor/sdk";
 export const CURSOR_SDK_PINNED_VERSION = "1.6.0";
+export const MINIMUM_CURSOR_TOOL_APPROVAL_VERSION = "1.6.0";
+
 export const CURSOR_SDK_PEER_ZOD_VERSION = "4.6.7";
 export const CURSOR_SDK_UPDATE_LOCK = "cursor-sdk-runtime";
+
+export function cursorSdkSupportsToolApprovals(version: string | undefined): boolean {
+  return (
+    version !== undefined &&
+    parseSemver(version) !== null &&
+    compareSemverVersions(version, MINIMUM_CURSOR_TOOL_APPROVAL_VERSION) >= 0
+  );
+}
 
 /** Platforms for which `@cursor/sdk` publishes a native platform package. */
 const CURSOR_SDK_PLATFORM_PACKAGES: Readonly<Record<string, string>> = {
