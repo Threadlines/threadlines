@@ -21,7 +21,7 @@ import {
 } from "@threadlines/contracts";
 import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import { WorkflowRunCard, type WorkflowRunActions } from "./WorkflowRunCard";
-import { TickingText } from "../ui/TickingText";
+import { SideRow, WorkingTimer, RoomAgentIcon, formatWorkingDuration } from "./SideBox";
 import {
   createContext,
   Fragment,
@@ -273,7 +273,7 @@ import {
   formatTranscriptHighlightContextPreview,
   transcriptHighlightRoleWord,
 } from "~/lib/transcriptHighlightContext";
-import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
+
 import {
   type AgentModelLabeler,
   describeRoomAgentMessage,
@@ -289,7 +289,7 @@ import {
 import { useKept, useStableHandlers } from "../../hooks/useStableIdentity";
 import { shallow } from "zustand/vanilla/shallow";
 import { RoomReviewTag } from "./RoomReviewTag";
-import { foldedAnsweringSideTurnIds, type SideAnswerView } from "./sideAnswers";
+import { foldedReviews, sideResult, type SideAnswerView } from "./sideAnswers";
 import { ChatFind } from "./chatFind/ChatFind";
 import { TranscriptSelectionLayer } from "./TranscriptSelectionPopover";
 import type { ChatFindRowContext } from "./chatFind/chatFindRows";
@@ -302,7 +302,6 @@ import {
 } from "../pull-requests/PullRequestHoverCard";
 import { useChatFindStore } from "../../chatFindStore";
 import { detailEntranceRef, rowEntranceRef } from "./timelineEntrance";
-import { type ProviderInstanceEntry, providerInstanceShowsBadge } from "../../providerInstances";
 
 // ---------------------------------------------------------------------------
 // Context — shared state consumed by every row component via Context.
@@ -365,7 +364,7 @@ interface TimelineRowSharedState {
   onAddTranscriptHighlightContext?:
     | ((selection: TranscriptHighlightContextSelection) => void)
     | undefined;
-  /** Opens or closes a side answer's one-line status to watch it written. */
+  /** Opens or closes a landed review. */
   onToggleSideAnswer: (sideTurnId: SideTurnId) => void;
   /** Scrolls to a message: a side answer posted below, or its question. */
   onRevealMessage: (messageId: MessageId) => void;
@@ -640,14 +639,21 @@ interface SearchHighlightConstructor {
 // Search and links name stored messages. A group draws its shared request
 // once, and the review header can carry its delivery receipt.
 function timelineMessageIndex(rows: ReadonlyArray<TimelineRow>, id: MessageId) {
-  return rows.findIndex((row) =>
+  const message = rows.findIndex((row) =>
     row.kind === "review-group"
       ? row.members.some(({ view }) => view.question.id === id)
-      : row.kind === "message" && (row.message.id === id || row.sideDelivery?.id === id),
+      : row.kind === "message" && row.message.id === id,
+  );
+  if (message >= 0) return message;
+  return rows.findIndex(
+    (row) =>
+      row.kind === "review-arrival" &&
+      (row.view.question.id === id || row.delivery?.id === id || row.view.answer?.id === id),
   );
 }
 
 function renderedMessageId(row: TimelineRow | undefined) {
+  if (row?.kind === "review-arrival") return row.id as MessageId;
   if (row?.kind === "review-group") return row.members[0]!.view.question.id;
   return row?.kind === "message" ? row.message.id : undefined;
 }
@@ -932,6 +938,8 @@ interface MessagesTimelineProps {
   timelineEntries: ReturnType<typeof deriveTimelineEntries>;
   /** Side answers, placed among the working turn's rows; see sideAnswers.ts. */
   sideAnswers?: ReadonlyArray<SideAnswerView>;
+  pendingSideTurnIds?: ReadonlySet<SideTurnId>;
+  onSideFollowingChange?: (value: boolean) => void;
   onStopSideAnswer?: (sideTurnId: SideTurnId) => void;
   /** Interrupts the active turn (wired to the foreground shell stall nudge). */
   onInterrupt?: () => void;
@@ -1058,6 +1066,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   stickToBottomRequestKey = 0,
   timelineEntries,
   sideAnswers = EMPTY_SIDE_ANSWERS,
+  pendingSideTurnIds,
+  onSideFollowingChange,
   onStopSideAnswer: onStopSideAnswerProp,
   onInterrupt: onInterruptProp,
   turnDiffSummaryByAssistantMessageId: turnDiffSummaryByAssistantMessageIdProp,
@@ -1209,6 +1219,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       turnDiffSummaryByAssistantMessageId,
       revertTurnCountByUserMessageId,
       sideAnswers,
+      pendingSideTurnIds,
       expandedSideTurnIds,
       openAgentRequestByMessageId,
       workingParticipantId,
@@ -1220,6 +1231,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       workingParticipantId,
       roomAgentNames,
       sideAnswers,
+      pendingSideTurnIds,
       openAgentRequestByMessageId,
       expandedSideTurnIds,
       timelineEntries,
@@ -1252,11 +1264,10 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     threadStartCallsByTurn,
     resolvedProviderAuthReconnectIds,
   } = rowsShared;
-  // Find in chat searches the rows as drawn, plus answers still being written
-  // under a folded side question: they open where they already sit.
+  // Index the full text of folded reviews once they land.
   const findOpen = useChatFindStore((state) => state.open);
   const findRows = useMemo(() => {
-    const folded = findOpen ? foldedAnsweringSideTurnIds(sideAnswers, expandedSideTurnIds) : [];
+    const folded = findOpen ? foldedReviews(sideAnswers, expandedSideTurnIds) : [];
     return folded.length === 0
       ? rows
       : deriveMessagesTimelineRows({
@@ -1325,7 +1336,21 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     () => (searchTarget ? timelineMessageIndex(rows, searchTarget.messageId) : -1),
     [rows, searchTarget],
   );
-  const searchMessageId = renderedMessageId(rows[searchTargetRowIndex]);
+  const searchRow = rows[searchTargetRowIndex];
+  // Resolve each jump once, before committing the list. Folding the review
+  // later changes the matched row without creating another jump.
+  const [openedReviewJump, setOpenedReviewJump] = useState<string | null>(null);
+  if (!searchTarget && openedReviewJump !== null) setOpenedReviewJump(null);
+  if (searchTarget && searchRow && searchTarget.requestKey !== openedReviewJump) {
+    setOpenedReviewJump(searchTarget.requestKey);
+    if (searchRow.kind === "review-arrival") onFindOpenSideExchange(searchRow.view.sideTurnId);
+  }
+  // Wait for the answer body before scrolling. If the reader folds it again
+  // the header must not become a second scroll target for the same jump.
+  const searchMessageId =
+    searchRow?.kind === "review-arrival" && searchRow.view.answer?.id === searchTarget?.messageId
+      ? undefined
+      : renderedMessageId(searchRow);
   // Where this chat opens (threadScrollMemory), decided as it mounts, before
   // opening it marks the thread seen. Something new to show drops the place.
   const [opensAtRememberedPlace] = useState(() => {
@@ -1726,6 +1751,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       // steps loading on the way can move the row: once there, the row is put
       // where it was meant to go, or found again and aimed at anew.
       cancelMessageRevealRef.current?.();
+      const arrival =
+        rowsForRevealRef.current[timelineMessageIndex(rowsForRevealRef.current, messageId)];
+      if (arrival?.kind === "review-arrival") onFindOpenSideExchange(arrival.view.sideTurnId);
       let targetId = messageId;
       cancelMessageRevealRef.current = revealTimelineRow({
         getList: () => listRef.current,
@@ -1752,7 +1780,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         },
       });
     },
-    [listRef, markUserScrollIntent],
+    [listRef, markUserScrollIntent, onFindOpenSideExchange],
   );
 
   // A message jump still on its way ends when the reader takes the list
@@ -1854,6 +1882,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   // was on, so catch up in this render: the scroll lands where the reader
   // already is, or brings in what streamed during a hold.
   const followsEnd = autoStickToBottom && !listHeld;
+  useLayoutEffect(() => {
+    onSideFollowingChange?.(followsEnd && !findHoldsPositionRef.current);
+  });
   const followedEndRef = useRef(followsEnd);
   useLayoutEffect(() => {
     const turnedOn = followsEnd && !followedEndRef.current;
@@ -2757,6 +2788,7 @@ type TimelineImagePreviewItem = {
  * adds the other half. Your messages and plans keep a full gap.
  */
 function rowBottomPadding(row: TimelineRow): string {
+  if (row.kind === "review-arrival") return "";
   switch (row.kind) {
     case "message":
       if (row.message.role !== "assistant") {
@@ -2830,10 +2862,17 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       className={cn(
         rowBottomPadding(row),
         row.padTop && "pt-2",
-        agentLine?.nested ? "pl-10" : "pl-5",
+        agentLine?.nested
+          ? (row.kind === "work" || row.kind === "message") && row.sideReview
+            ? "pl-14"
+            : "pl-10"
+          : "pl-5",
         "[&:not(:has(*))]:p-0",
         isActiveSearchTarget && "thread-search-target-pulse",
       )}
+      data-review-detail={
+        (row.kind === "work" || row.kind === "message") && row.sideReview ? "" : undefined
+      }
       data-agent-line={agentLine?.placement}
       data-agent-nested-line={agentLine?.nested ?? undefined}
       style={agentLine ? agentLineOffsets(row) : undefined}
@@ -2856,6 +2895,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       {row.kind === "working" ? <WorkingTimelineRow row={row} /> : null}
       {row.kind === "check-back" ? <CheckBackTimelineRow row={row} /> : null}
       {row.kind === "note-suggestion" ? <NoteSuggestionTimelineRow row={row} /> : null}
+      {row.kind === "review-arrival" ? <ReviewArrival row={row} /> : null}
       {row.kind === "review-group" ? <ReviewGroupTimelineRow row={row} /> : null}
       {row.kind === "side-status" ? <SideStatusTimelineRow row={row} /> : null}
     </div>
@@ -4323,11 +4363,13 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
                 null
               }
               onTheSide={row.message.sideTurnId !== undefined}
-              review={row.sideReview}
-              delivery={row.sideDelivery}
+
               replyTo={row.sideReplyTo}
             />
           ) : null}
+          {row.sideReview && (
+            <RoomReviewTag request={row.sideReview} timestampFormat={ctx.timestampFormat} />
+          )}
           <FallbackAssistantResponseContainer row={row}>
             <div
               ref={revealRef}
@@ -5073,278 +5115,93 @@ function CheckBackTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "chec
   );
 }
 
-function RoomAgentIcon({ entry, className }: { entry: ProviderInstanceEntry; className?: string }) {
-  return (
-    <ProviderInstanceIcon
-      instanceId={entry.instanceId}
-      driverKind={entry.driverKind}
-      displayName={entry.displayName}
-      accentColor={entry.accentColor}
-      showBadge={providerInstanceShowsBadge(entry)}
-      badgeClassName="right-[-0.3rem] bottom-[-0.2rem] h-2.5 min-w-2.5 px-0 text-[6px] shadow-none"
-      className={cn("size-3.5", className)}
-      iconClassName="size-3.5"
-    />
-  );
-}
-
 type ReviewGroupRow = Extract<TimelineRow, { kind: "review-group" }>;
 
-function reviewStatus({ view, liveStep }: ReviewGroupRow["members"][number]) {
-  if (view.state === "answering") return liveStep ?? "Reviewing";
-  if (view.state === "stopping") return "Stopping";
-  if (view.question.requestOutcome === "timeout") return "Timed out";
-  if (view.question.requestOutcome === "cancelled") return "Cancelled";
-  if (view.state === "answered") return "Reviewed";
-  return view.state === "failed" ? "Failed" : "Stopped";
-}
-
 function ReviewGroupTimelineRow({ row }: { row: ReviewGroupRow }) {
-  const { timestampFormat, onToggleSideAnswer, routeThreadKey } = use(TimelineRowCtx);
-  // Review groups start open. Remember the inverse across list unmounts.
-  const showRequest = useAgentMessageOpened(routeThreadKey, row.id);
-  const foldKey = `collapsed:${row.id}`;
-  const folded = useAgentMessageOpened(routeThreadKey, foldKey);
-  // Find in chat can open a streaming answer while the group is folded.
-  const open = !folded || row.members.some((member) => member.expanded);
-  const settled = row.members.filter(
-    ({ view }) => view.state !== "answering" && view.state !== "stopping",
+  const { timestampFormat, roomAgents, agentModelLabeler, routeThreadKey } = use(TimelineRowCtx);
+  const open = useAgentMessageOpened(routeThreadKey, row.id);
+  const question = row.members[0]!.view.question;
+  const names = row.members.map(
+    ({ view }) =>
+      messageAgentLabels(roomAgents, view.question, agentModelLabeler)?.get(
+        roomAgentKey(view.participantId),
+      )?.name ?? "Former agent",
   );
-  const exceptions = new Map<string, number>();
-  for (const member of settled) {
-    const status = reviewStatus(member);
-    if (status !== "Reviewed") exceptions.set(status, (exceptions.get(status) ?? 0) + 1);
-  }
   return (
     <div
-      className="@container/reviews px-1 pt-1 text-xs text-muted-foreground"
       data-review-group=""
+      className={cn("px-1 pt-1 text-muted-foreground", !question.fromAgent && "text-right")}
     >
-      <div className="flex min-w-0 items-center gap-2 @lg/reviews:pl-5">
-        <button
-          type="button"
-          aria-expanded={open}
-          className="flex min-h-7 min-w-0 flex-1 cursor-pointer items-center gap-1 text-left hover:text-foreground"
-          onClick={() => {
-            if (open) {
-              for (const member of row.members) {
-                if (member.expanded) onToggleSideAnswer(member.view.sideTurnId);
-              }
-            }
-            setAgentMessageOpened(routeThreadKey, foldKey, open);
-          }}
-        >
-          <ChevronRightIcon aria-hidden className={cn("size-3 shrink-0", open && "rotate-90")} />
-          <span>
-            <span className="font-medium text-foreground">Independent reviews</span>
-            <span className="tabular-nums">
-              {" "}
-              · {settled.length}/{row.members.length}
-            </span>
-            {Array.from(exceptions, ([status, count]) => (
-              <span
-                key={status}
-                className={status === "Failed" ? "text-destructive-foreground" : undefined}
-              >
-                {" "}
-                · {count} {status.toLowerCase()}
-              </span>
-            ))}
-          </span>
-        </button>
+      <div
+        className={cn(
+          "flex items-center gap-2 font-mono text-[11px] leading-5",
+          !question.fromAgent && "justify-end",
+        )}
+      >
+        <span className="truncate">to {new Intl.ListFormat("en-GB").format(names)}</span>
         <RoomReviewTag
-          request={row.members[0]!.view.question}
+          request={question}
           timestampFormat={timestampFormat}
-          label="Request"
+          label="independent review"
         />
       </div>
-      {showRequest ? (
-        <div className="py-2 @lg/reviews:pl-5">
-          <p
-            data-chat-find-body=""
-            data-transcript-message-body="true"
-            className="text-sm whitespace-pre-wrap wrap-anywhere text-foreground"
-          >
-            {row.members[0]!.view.question.text}
-          </p>
-          <button
-            type="button"
-            className="mt-1 cursor-pointer hover:text-foreground"
-            onClick={() => setAgentMessageOpened(routeThreadKey, row.id, false)}
-          >
-            Hide request
-          </button>
-        </div>
-      ) : (
-        <span hidden data-chat-find-folded="" />
-      )}
-      {open
-        ? row.members.map((member) => <ReviewMember key={member.view.sideTurnId} member={member} />)
-        : null}
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setAgentMessageOpened(routeThreadKey, row.id, !open)}
+        className={cn(
+          "block w-full cursor-pointer text-[13px] leading-5 whitespace-pre-wrap wrap-anywhere hover:text-foreground",
+          question.fromAgent ? "text-left" : "text-right",
+          !open && "line-clamp-2",
+        )}
+        data-chat-find-body=""
+        data-transcript-message-body="true"
+      >
+        {question.text}
+      </button>
+      {!open && <span hidden data-chat-find-folded="" />}
     </div>
   );
 }
 
-function ReviewMember({ member }: { member: ReviewGroupRow["members"][number] }) {
-  const {
-    roomAgents,
-    agentModelLabeler,
-    roomAgentNames,
-    onToggleSideAnswer,
-    onStopSideAnswer,
-    onRevealMessage,
-  } = use(TimelineRowCtx);
-  const { view, expanded } = member;
-  const { question, answer, state, sideTurnId } = view;
-  const labels = messageAgentLabels(roomAgents, question, agentModelLabeler);
-  const agent = labels?.get(roomAgentKey(view.participantId));
-  const name = agent?.name ?? "Former agent";
-  const live = state === "answering" || state === "stopping";
-  const status = reviewStatus(member);
-  const reason =
-    !live && (question.requestOutcome === "timeout" || question.requestOutcome === "cancelled")
-      ? (question.requestError ??
-        describeRoomAgentMessage({ message: question, labels, openStatus: null })?.outcomeNote)
-      : state === "failed"
-        ? (question.requestError ?? view.error ?? "No review came back.")
-        : null;
-  const details = expanded
-    ? view.steps.flatMap((entry) => {
-        const step = activityStepFromWorkLogEntry(entry, { roomAgentNames });
-        return step ? [step] : [];
-      })
-    : [];
+function ReviewArrival({ row }: { row: Extract<TimelineRow, { kind: "review-arrival" }> }) {
+  const ctx = use(TimelineRowCtx);
+  const view = row.view;
+  const agents = messageAgentLabels(ctx.roomAgents, view.question, ctx.agentModelLabeler);
   return (
-    <div data-review-state={state}>
-      <div className="flex min-h-8 min-w-0 items-baseline gap-2 py-1 @lg/reviews:pl-5">
-        <button
-          type="button"
-          aria-expanded={expanded}
-          onClick={() => onToggleSideAnswer(sideTurnId)}
-          className="grid min-w-0 flex-1 cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0.5 text-left hover:text-foreground @lg/reviews:grid-cols-[minmax(7rem,18%)_minmax(0,1fr)_auto]"
-        >
-          <span className="flex min-w-0 items-center gap-1.5 font-medium text-foreground">
-            {agent?.entry ? (
-              <RoomAgentIcon
-                entry={agent.entry}
-                className={cn(providerInstanceShowsBadge(agent.entry) && "mr-1")}
-              />
-            ) : null}
-            <span className="truncate">{name}</span>
-          </span>
-          <span
-            className={cn(
-              "flex min-w-0 items-center gap-1 @max-lg/reviews:col-span-2 @max-lg/reviews:row-start-2 @max-lg/reviews:pl-5",
-              state === "failed" && "text-destructive-foreground",
-            )}
-          >
-            <ChevronRightIcon
-              aria-hidden
-              className={cn("size-3 shrink-0", expanded && "rotate-90")}
-            />
-            <span className="truncate">{status}</span>
-          </span>
-          {live ? (
-            <span className="tabular-nums">
-              <WorkingTimer createdAt={question.createdAt} />
-            </span>
-          ) : null}
-        </button>
-        {state === "answering" && onStopSideAnswer ? (
-          <button
-            type="button"
-            className="shrink-0 cursor-pointer hover:text-foreground"
-            aria-label={`Stop review by ${name}`}
-            onClick={() => onStopSideAnswer(sideTurnId)}
-          >
-            Stop
-          </button>
-        ) : null}
-        {!live && answer ? (
-          <button
-            type="button"
-            className="inline-flex shrink-0 cursor-pointer items-center gap-1 hover:text-foreground"
-            aria-label={`View review by ${name}`}
-            onClick={() => onRevealMessage(answer.id)}
-          >
-            View <ArrowDownIcon aria-hidden className="size-3" />
-          </button>
-        ) : null}
-      </div>
-      {reason ? (
-        <p
-          className={cn(
-            "pb-1 pl-5 wrap-anywhere @lg/reviews:pl-10",
-            state === "failed" && "text-destructive-foreground",
-          )}
-        >
-          {reason}
-        </p>
-      ) : null}
-      {expanded ? (
-        <div className="max-h-48 overflow-y-auto pb-2 pl-5 leading-5 wrap-anywhere @lg/reviews:pl-10">
-          {details.map((step) => (
-            <p key={step.id}>{step.running && live ? step.liveLabel : step.label}</p>
-          ))}
-          {details.length === 0 ? <p>{live ? "No steps yet." : "No steps recorded."}</p> : null}
-        </div>
-      ) : null}
+    <div className={row.agentLine ? "pl-4" : "-ml-5"}>
+      {row.expanded && (view.answer || view.steps.length > 0) && (
+        <span data-review-stem="" className={row.agentLine ? "left-[43px]" : "left-[7px]"} />
+      )}
+      {row.agentLine && <span data-side-branch="" aria-hidden />}
+      <SideRow
+        view={view}
+        agents={agents ?? null}
+        names={ctx.roomAgentNames}
+        open={row.expanded}
+        queued={!!row.delivery && ctx.queuedFollowUpIds.has(row.delivery.id)}
+        toggle={() => ctx.onToggleSideAnswer(view.sideTurnId)}
+      />
+      {row.expanded && !view.answer && (
+        <p className="pb-2 pl-6 text-xs wrap-anywhere">{sideResult(view)}</p>
+      )}
     </div>
   );
 }
 
-/**
- * Where a side answer stands when it is not simply answered: still going
- * (with its own Stop, which leaves the working agent alone), stopping,
- * stopped, or failed.
- */
 function SideStatusTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "side-status" }> }) {
   const {
     roomAgents,
     agentModelLabeler,
     openAgentRequestByMessageId,
     onStopSideAnswer,
-    onToggleSideAnswer,
     onRevealMessage,
-    timestampFormat,
   } = use(TimelineRowCtx);
   // The question names its answerer as it was asked.
   const labels = messageAgentLabels(roomAgents, row.question, agentModelLabeler);
   const agent = labels?.get(roomAgentKey(row.participantId));
   const name = agent?.name ?? "The agent";
-  const reviewIcon =
-    row.review && agent?.entry ? (
-      <RoomAgentIcon
-        entry={agent.entry}
-        className={cn("text-foreground", providerInstanceShowsBadge(agent.entry) && "mr-1")}
-      />
-    ) : null;
-  // The line under your side question sits under it, at the right: the
-  // working agent's line runs on at the left.
   const underYourQuestion = row.question.fromAgent === undefined;
-  if (row.state === "answered") {
-    // Opened to watch it, the answer stayed under its question; folding it
-    // posts it where it was done instead.
-    return (
-      <div
-        className={cn("py-1", underYourQuestion && "flex justify-end")}
-        data-side-answer-status={row.state}
-      >
-        <button
-          type="button"
-          aria-expanded
-          className="inline-flex max-w-full cursor-pointer items-center gap-1 pl-1 text-xs leading-4 text-muted-foreground/70 transition-colors hover:text-foreground"
-          onClick={() => onToggleSideAnswer(row.sideTurnId)}
-        >
-          {reviewIcon}
-          <span className="min-w-0 truncate">
-            {name} {row.review ? "reviewed" : "answered"}
-          </span>
-          <ChevronRightIcon aria-hidden className="size-3 shrink-0 rotate-90" />
-        </button>
-      </div>
-    );
-  }
   if (row.state === "answered-below") {
     // The working agent went on while this was answered: the answer was
     // posted where the chat had got to, and this line leads to it.
@@ -5363,93 +5220,48 @@ function SideStatusTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "sid
           }}
         >
           <ArrowDownIcon aria-hidden className="size-3 shrink-0" />
-          {reviewIcon}
-          <span className="min-w-0 truncate">
-            {name}&rsquo;s {row.review ? "review" : "answer"} is below
-          </span>
+
+          <span className="min-w-0 truncate">{name}&rsquo;s answer is below</span>
         </button>
       </div>
     );
   }
   if (row.state === "answering" || row.state === "stopping") {
     const stopping = row.state === "stopping";
-    // The step it is on, unless the working row already says it.
-    const doing = stopping
-      ? "stopping"
-      : (row.liveStep ?? (row.review ? "reviewing independently" : "answering"));
-    // The caller gets background replies as messages.
-    const goesTo =
-      !stopping && openAgentRequestByMessageId.get(row.question.id)?.replyAsMessage === true
-        ? (labels?.get(roomAgentKey(row.question.fromAgent?.participantId))?.name ?? null)
-        : null;
-    const activity = (
-      <>
-        {reviewIcon}
-        <span className="min-w-0 truncate">
-          {name} · {doing}
-          {goesTo !== null ? ` · goes to ${goesTo} when done` : null}
-        </span>
-      </>
-    );
-    return (
-      <div className="@container/side-status py-1" data-side-answer-status={row.state}>
-        <div
-          className={cn(
-            "flex min-w-0 items-center gap-x-1.5 gap-y-0.5 pl-1 text-xs leading-4 text-muted-foreground/70",
-            // One line that names the step the answer is on: a long step
-            // truncates rather than wrapping Stop onto a line of its own.
-            row.compact ? "flex-nowrap" : "flex-wrap",
-            underYourQuestion && "justify-end",
-          )}
+    if (row.compact)
+      return (
+        <p
+          data-side-answer-status={row.state}
+          className="py-1 text-right text-xs leading-4 text-muted-foreground"
         >
-          {!reviewIcon && (
-            <WorkingAnchorDots state="working" className="relative -top-px -mr-0.5 shrink-0" />
-          )}
-          {row.compact ? (
-            // The working agent goes on meanwhile: one line, which opens to
-            // show the answer being written. It sits at the right, so as the
-            // step changes the words grow to the left and Stop stays put.
+          {name} is {stopping ? "stopping" : "answering"}
+        </p>
+      );
+    return (
+      <div
+        className="flex flex-wrap items-center gap-1.5 py-1 pl-1 text-xs leading-4 text-muted-foreground/70"
+        data-side-answer-status={row.state}
+      >
+        <WorkingAnchorDots state="working" className="relative -top-px -mr-0.5 shrink-0" />
+        <span className="min-w-0 truncate">
+          {name} · {stopping ? "stopping" : (row.liveStep ?? "answering")}
+          {!stopping &&
+            openAgentRequestByMessageId.get(row.question.id)?.replyAsMessage &&
+            labels?.get(roomAgentKey(row.question.fromAgent?.participantId)) &&
+            ` · goes to ${labels.get(roomAgentKey(row.question.fromAgent?.participantId))!.name} when done`}
+        </span>
+        {!stopping && onStopSideAnswer && (
+          <>
+            <span className="text-muted-foreground/35">·</span>
             <button
               type="button"
-              aria-expanded={row.expanded}
-              className="inline-flex min-w-0 cursor-pointer items-center gap-1 transition-colors hover:text-foreground"
-              onClick={() => onToggleSideAnswer(row.sideTurnId)}
+              className="hover:text-foreground"
+              onClick={() => onStopSideAnswer(row.sideTurnId)}
             >
-              {activity}
-              <span className="shrink-0">
-                · <WorkingTimer createdAt={row.question.createdAt} />
-              </span>
-              <ChevronRightIcon
-                aria-hidden
-                className={cn("size-3 shrink-0", row.expanded && "rotate-90")}
-              />
+              Stop
             </button>
-          ) : (
-            activity
-          )}
-          {row.review ? (
-            <>
-              <span className="shrink-0 text-muted-foreground/35">·</span>
-              <RoomReviewTag
-                request={row.question}
-                timestampFormat={timestampFormat}
-                compact={row.compact}
-              />
-            </>
-          ) : null}
-          {!stopping && onStopSideAnswer ? (
-            <>
-              {row.compact ? null : <span className="shrink-0 text-muted-foreground/35">·</span>}
-              <button
-                type="button"
-                className="shrink-0 text-muted-foreground transition-colors hover:text-foreground"
-                onClick={() => onStopSideAnswer(row.sideTurnId)}
-              >
-                Stop
-              </button>
-            </>
-          ) : null}
-        </div>
+          </>
+        )}
       </div>
     );
   }
@@ -5473,23 +5285,12 @@ function SideStatusTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "sid
       )}
       data-side-answer-status={row.state}
     >
-      {reviewIcon ? <span className="mr-1.5 inline-flex align-middle">{reviewIcon}</span> : null}
       {outcomeNote ??
         (row.state === "failed"
           ? `${name} couldn't answer${row.error ? `: ${row.error}` : "."}`
           : `Stopped before ${name} finished.`)}
     </p>
   );
-}
-
-// ---------------------------------------------------------------------------
-// Self-ticking labels — update their own text nodes so elapsed-time display
-// does not create a React commit every second while a response is streaming.
-// ---------------------------------------------------------------------------
-
-/** Live elapsed label for the active turn. */
-function WorkingTimer({ createdAt }: { createdAt: string }) {
-  return <TickingText active compute={() => formatWorkingTimerNow(createdAt)} />;
 }
 
 /**
@@ -5623,14 +5424,6 @@ const WorkGroupSection = memo(function WorkGroupSection({
           turnId={row.agentLine.turnId}
           asWritten={row.agentLine.asWritten}
           onTheSide={row.sideTurnId !== undefined}
-          review={
-            row.sideTurnId !== undefined ? sideAnswerContext.get(row.sideTurnId)?.review : undefined
-          }
-          delivery={
-            row.sideTurnId !== undefined
-              ? sideAnswerContext.get(row.sideTurnId)?.delivery
-              : undefined
-          }
           replyTo={
             row.sideTurnId !== undefined
               ? sideAnswerContext.get(row.sideTurnId)?.replyTo
@@ -6806,28 +6599,6 @@ function useStableRows(rows: MessagesTimelineRow[]): StableMessagesTimelineRowsS
 // ---------------------------------------------------------------------------
 
 /** "45s", "3m 35s", "1h 12m". */
-function formatWorkingDuration(elapsedMs: number): string {
-  const elapsedSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
-  if (elapsedSeconds < 60) {
-    return `${elapsedSeconds}s`;
-  }
-
-  const hours = Math.floor(elapsedSeconds / 3600);
-  const minutes = Math.floor((elapsedSeconds % 3600) / 60);
-  const seconds = elapsedSeconds % 60;
-
-  if (hours > 0) {
-    return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
-  }
-
-  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
-}
-
-function formatWorkingTimerNow(startIso: string): string {
-  const startedAtMs = Date.parse(startIso);
-  return Number.isFinite(startedAtMs) ? formatWorkingDuration(Date.now() - startedAtMs) : "0s";
-}
-
 function normalizeDiffMatchPath(filePath: string): string {
   return filePath
     .replaceAll("\\", "/")
@@ -7080,8 +6851,7 @@ function AgentAuthorLine({
   turnId,
   asWritten,
   onTheSide = false,
-  review,
-  delivery,
+
   replyTo,
   children,
 }: {
@@ -7095,20 +6865,11 @@ function AgentAuthorLine({
   children?: ReactNode;
   /** A read-only answer given while another agent worked. */
   onTheSide?: boolean;
-  /** An independent review's answer: the request, for its tag. */
-  review?: ChatMessage | undefined;
-  delivery?: ChatMessage | undefined;
   /** A side answer posted below the work that went on after its question:
    *  the question, to go back to. */
   replyTo?: ChatMessage | undefined;
 }) {
-  const { timestampFormat, onRevealMessage, roomAgents, agentModelLabeler, queuedFollowUpIds } =
-    use(TimelineRowCtx);
-  const recipient = delivery
-    ? messageAgentLabels(roomAgents, delivery, agentModelLabeler)?.get(
-        roomAgentKey(delivery.participantId),
-      )?.name
-    : null;
+  const { onRevealMessage } = use(TimelineRowCtx);
   const label = use(TimelineAgentLabelCtx)(agent, turnId, asWritten);
   if (!label) {
     // The thread's own agent with no name to give (MessagesTimeline's
@@ -7132,31 +6893,8 @@ function AgentAuthorLine({
         </>
       ) : null}
       {children}
-      {(review || onTheSide) && label.reasoning ? (
-        <span className="text-muted-foreground/50">·</span>
-      ) : null}
-      {review ? (
-        <>
-          <RoomReviewTag
-            request={review}
-            timestampFormat={timestampFormat}
-            {...(delivery ? { label: "Independent review" } : {})}
-          />
-          {recipient ? (
-            <button
-              type="button"
-              title="Back to reviews"
-              className="min-w-0 cursor-pointer truncate text-muted-foreground hover:text-foreground"
-              onClick={() => onRevealMessage(review.id)}
-            >
-              · {delivery && queuedFollowUpIds.has(delivery.id) ? "Queued for" : "Sent to"}{" "}
-              {recipient}
-            </button>
-          ) : null}
-        </>
-      ) : onTheSide ? (
-        <span className="text-muted-foreground">on the side</span>
-      ) : null}
+      {onTheSide && label.reasoning ? <span className="text-muted-foreground/50">·</span> : null}
+      {onTheSide ? <span className="text-muted-foreground">on the side</span> : null}
       {replyTo ? (
         <button
           type="button"
@@ -7164,9 +6902,7 @@ function AgentAuthorLine({
           onClick={() => onRevealMessage(replyTo.id)}
         >
           <ArrowUpIcon aria-hidden className="size-3 shrink-0" />
-          <span className="min-w-0 truncate">
-            {review ? "for the review asked above" : `answering “${questionSnippet(replyTo.text)}”`}
-          </span>
+          <span className="min-w-0 truncate">{`answering “${questionSnippet(replyTo.text)}”`}</span>
         </button>
       ) : null}
     </div>

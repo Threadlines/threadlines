@@ -662,6 +662,28 @@ describe("ChatView (full app): first sends and worktree setup", () => {
     },
   );
 
+  it("stops a live reviewer from the box attached to the composer", async () => {
+    const mounted = await reviewRoom("running");
+    try {
+      const button = await waitForElement(
+        () =>
+          document.querySelector<HTMLButtonElement>(
+            '[data-chat-composer-form] [data-side-box] button[aria-label="Stop review by gpt-5.6-sol"]',
+          ),
+        "Missing live review",
+      );
+      button.click();
+      await vi.waitFor(() =>
+        expect(wsRequests.filter((r) => r.type === "thread.side-turn.interrupt")).toMatchObject([
+          { sideTurnId: "side-0" },
+        ]),
+      );
+      expect(wsRequests.some((r) => r.type === "thread.turn.interrupt")).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("can stop one independent review without stopping the thread", async () => {
     const mounted = await reviewRoom("running");
     try {

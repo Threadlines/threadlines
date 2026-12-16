@@ -1,3 +1,7 @@
+import { CommandId } from "@threadlines/contracts";
+import { ScrollToBottomButton, SideBox } from "./SideBox";
+import { useSideRise } from "./useSideRise";
+import type { SideAnswerView } from "./sideAnswers";
 import "../../index.css";
 
 import {
@@ -2903,6 +2907,624 @@ describe("text selection popover with the real virtual list", () => {
       await vi.waitFor(() => expect(selectionPopover()).toBeNull());
     } finally {
       await screen.unmount();
+    }
+  });
+});
+async function waitForProductionStyles() {
+  await vi.waitFor(() =>
+    expect(
+      getComputedStyle(document.documentElement).getPropertyValue("--background").trim(),
+    ).not.toBe(""),
+  );
+  await document.fonts.ready;
+}
+
+const riseAgents = new Map(
+  ["Opus", "Astra", "Neon"].map((name, i) => [
+    i ? "agent" + i : "primary",
+    {
+      name,
+      modelName: name,
+      role: null,
+      left: false,
+      guest: false,
+      reasoning: null,
+      entry: undefined,
+    },
+  ]),
+);
+function reviewViews(count: number): SideAnswerView[] {
+  return [1, 2].map((i) => {
+    const id = SideTurnId.make("test-" + i);
+    const participantId = ThreadParticipantId.make("agent" + i);
+    const askedBy = { participantId: null };
+    const done = i <= count;
+    const question = {
+      ...chatMessage("question-" + i, "user", "Check the timeout for races.", 85),
+      requestKind: "review" as const,
+      fromAgent: askedBy,
+      sideTurnId: id,
+      participantId,
+      reviewInput: {
+        batchId: CommandId.make("two"),
+        basis: {
+          kind: "uncommitted" as const,
+          files: 2,
+          capturedAt: "2026-04-13T12:00:05.000Z",
+          truncated: false,
+        },
+        diff: "+test",
+      },
+    };
+    const answer = done
+      ? {
+          ...chatMessage(
+            "answer-" + i,
+            "assistant",
+            i === 1
+              ? "A delayed timer fires twice.\n\nTest the pelican case."
+              : "The cleanup looks good.",
+            92,
+          ),
+          sideTurnId: id,
+          participantId,
+        }
+      : null;
+    return {
+      sideTurnId: id,
+      participantId,
+      askedBy,
+      question,
+      answer,
+      kind: "review",
+      steps: [],
+      state: done ? "answered" : "answering",
+      error: null,
+    };
+  });
+}
+const riseWork: WorkLogEntry = {
+  id: "work-land",
+  createdAt: chatMessage("step", "assistant", "", 88).createdAt,
+  turnId: ACTIVE_TURN_ID,
+  label: "Read file",
+  detail: "src/timer.ts",
+  tone: "tool",
+  executionState: "completed",
+  activityKind: "tool.completed",
+  itemType: "dynamic_tool_call",
+  toolTitle: "Read file",
+};
+const riseEntries: TimelineEntry[] = [
+  ...messageEntries(
+    Array.from({ length: 80 }, (_, i) =>
+      chatMessage(
+        "prior-" + i,
+        i % 2 ? "user" : "assistant",
+        i === 22 ? "Please prioritize the timeout" : FILLER,
+        i,
+      ),
+    ),
+  ),
+  { id: riseWork.id, kind: "work", entry: riseWork, createdAt: riseWork.createdAt },
+];
+function RiseList({ count, stop }: { count: number; stop: (id: SideTurnId) => void }) {
+  const [props] = useState(buildProps);
+  const [atEnd, setAtEnd] = useState(true);
+  const views = reviewViews(count);
+  const { column, pending, visible, changed, unseen, setFollowing } = useSideRise(
+    "test",
+    views,
+    riseEntries,
+    props.listRef,
+  );
+  return (
+    <div
+      ref={column}
+      className="@container/side-chat relative flex flex-col"
+      style={{ height: 520, width: 700 }}
+    >
+      <div className="relative min-h-0 flex-1">
+        <MessagesTimeline
+          {...props}
+          onIsAtEndChange={setAtEnd}
+          timelineEntries={riseEntries}
+          roomAgents={riseAgents}
+          sideAnswers={views}
+          pendingSideTurnIds={pending}
+          onSideFollowingChange={setFollowing}
+        />
+        {(!atEnd || unseen.length > 0) && (
+          <ScrollToBottomButton
+            views={unseen}
+            agents={riseAgents}
+            onClick={() => void props.listRef.current?.scrollToEnd({ animated: false })}
+          />
+        )}
+      </div>
+      <div className="flow-root">
+        {" "}
+        {visible.size > 0 && (
+          <SideBox
+            views={views}
+            agents={riseAgents}
+            timestampFormat="24-hour"
+            names={null}
+            stop={stop}
+            visible={visible}
+            changed={changed}
+          />
+        )}
+      </div>
+      <div data-test-composer="" className="h-8 shrink-0" />{" "}
+    </div>
+  );
+}
+
+describe("side arrivals on the real list", () => {
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    useChatFindStore.setState({ available: false, open: false, query: "" });
+    queryClient.clear();
+    await resetTestPage();
+  });
+  async function start(count = 0) {
+    await waitForProductionStyles();
+    const stop = vi.fn();
+    const renderList = (n: number) => <RiseList count={n} stop={stop} />;
+    const screen = await renderTimeline(renderList(count));
+    const list = document.querySelector<HTMLElement>("[data-chat-messages-list]")!;
+    await userEvent.hover(page.getByText("Check the timeout for races.").first());
+    await waitForListToSettle(list);
+    return {
+      stop,
+      list,
+      finish: (n: number) => screen.rerender(renderList(n)),
+      close: () => screen.unmount(),
+    };
+  }
+  const arrival = '[data-timeline-row-kind="review-arrival"]';
+  const box = () => document.querySelector<HTMLElement>("[data-side-box]");
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  it("stops only the selected live reviewer", async () => {
+    const test = await start();
+    try {
+      expect(box()?.querySelectorAll("[data-side-seat]")).toHaveLength(2);
+      await page.getByRole("button", { name: "Stop review by Neon" }).click();
+      expect(test.stop).toHaveBeenCalledExactlyOnceWith("test-2");
+    } finally {
+      await test.close();
+    }
+  });
+  // At the steepest point the easing curve covers 0.61 / 0.215 times
+  // the linear distance. A busy browser can skip more than one refresh.
+  function expectEased(points: number[], times: number[]) {
+    const distance = Math.abs(points.at(-1)! - points[0]!);
+    expect(new Set(points).size).toBeGreaterThan(3);
+    for (let i = 1; i < points.length; i++) {
+      const elapsed = times[i]! - times[i - 1]!;
+      const limit = (distance * (0.61 / 0.215) * elapsed) / 300;
+      expect(
+        Math.abs(points[i]! - points[i - 1]!),
+        JSON.stringify({ points, times, i }),
+      ).toBeLessThanOrEqual(limit + 1);
+    }
+  }
+  // Measuring a descendant alone misses a transform cropped by the list's
+  // paint containment. Check the clip, hit target and composer seam every frame.
+  function watchLanding(list: HTMLElement) {
+    const work = document.querySelector<HTMLElement>('[data-timeline-row-id="work-land"]')!;
+    const composer = document.querySelector<HTMLElement>("[data-test-composer]")!;
+    const lower = box()!.querySelector<HTMLElement>('[data-side-seat="test-2"]')!;
+    const initialLower = lower.getBoundingClientRect().top;
+    const hiddenTop = box()!.scrollTop;
+    const headerTops: number[] = [];
+    const times: number[] = [];
+    const initialBottom = composer.getBoundingClientRect().top;
+    const failures = new Set<string>();
+    const points: number[] = [];
+    let moves = 0;
+    const sample = () => {
+      points.push(work.getBoundingClientRect().top);
+      times.push(Number(document.timeline.currentTime));
+      const bounds = list.getBoundingClientRect();
+      for (const clone of document.querySelectorAll<HTMLElement>("[data-side-flight]")) {
+        const target = list.querySelector<HTMLElement>(
+          `[data-timeline-row-id="review-arrival:${clone.dataset.sideFlight}"] [data-side-summary]`,
+        );
+        if (
+          target &&
+          Number(getComputedStyle(clone).opacity) > 0 &&
+          Number(getComputedStyle(target).opacity) > 0
+        )
+          failures.add("duplicate result");
+      }
+      const panel = box();
+      const shell = document.querySelector("[data-side-shell]");
+      const edge = (panel ?? shell)?.getBoundingClientRect();
+      const bottom = composer.getBoundingClientRect().top;
+      if (bottom !== initialBottom || (edge && Math.abs(edge.bottom - bottom) > 0.1))
+        failures.add("detached box");
+      if (shell && getComputedStyle(shell).overflow !== "hidden") failures.add("unclipped shell");
+      if (shell) {
+        const header = shell.querySelector("[data-side-header]");
+        if (!header?.textContent?.includes("Independent reviews"))
+          failures.add("empty closing shell");
+        else if (
+          Math.abs(
+            header.getBoundingClientRect().top -
+              shell.firstElementChild!.getBoundingClientRect().top -
+              1,
+          ) > 1
+        )
+          failures.add("detached closing header");
+      }
+      if (panel && edge) {
+        const header = panel.querySelector("[data-side-header]")!.getBoundingClientRect();
+        headerTops.push(header.top);
+        if (!hiddenTop && Math.abs(header.top - edge.top - 1) > 1)
+          failures.add("header left the top edge");
+        if (lower.isConnected && Math.abs(lower.getBoundingClientRect().top - initialLower) > 0.1)
+          failures.add("lower row moved");
+      }
+      for (const row of list.querySelectorAll<HTMLElement>("[data-timeline-row-id]")) {
+        const r = row.getBoundingClientRect();
+        const x = r.left + r.width / 2;
+        const y = r.top + r.height / 2;
+        if (!r.height || y < bounds.top || y >= Math.min(bounds.bottom, edge?.top ?? bottom))
+          continue;
+        if (!document.elementsFromPoint(x, y).some((element) => row.contains(element)))
+          failures.add("clipped " + row.dataset.timelineRowId);
+        for (
+          let element: HTMLElement | null = row;
+          element && element !== list;
+          element = element.parentElement
+        ) {
+          if (
+            !element
+              .getAnimations()
+              .some(
+                (a) =>
+                  a.id === "side-rise" &&
+                  (a.effect as KeyframeEffect).getKeyframes().some((f) => f.transform),
+              )
+          )
+            continue;
+          moves++;
+          if (
+            getComputedStyle(element).position !== "absolute" ||
+            !element.style.contain.includes("paint")
+          )
+            failures.add("moved inside the clip");
+        }
+      }
+    };
+    sample();
+    const end = readAfterEachPaint(sample);
+    return () => {
+      end();
+      expect(points.length).toBeGreaterThan(10);
+      expect([...failures]).toEqual([]);
+      expect(moves).toBeGreaterThan(0);
+      if (hiddenTop && headerTops[0] !== headerTops.at(-1)) expectEased(headerTops, times);
+      return { points, times };
+    };
+  }
+  it.each([false, true])(
+    "paints every row through a swap and the last header closing (capped %s)",
+    async (capped) => {
+      const test = await start();
+      try {
+        if (capped) {
+          box()!.style.maxHeight = "69px";
+          box()!.scrollTop = box()!.scrollHeight;
+          await waitForListToSettle(test.list);
+        }
+        for (const count of [1, 2]) {
+          const finish = watchLanding(test.list);
+          await test.finish(count);
+          await wait(1240);
+          const { points, times } = finish();
+          expect(document.querySelectorAll(arrival)).toHaveLength(count);
+          expect(document.querySelectorAll("[data-side-branch]")).toHaveLength(count);
+          if (count === 1 && !capped)
+            expect(Math.max(...points) - Math.min(...points), points.join(",")).toBeLessThanOrEqual(
+              1,
+            );
+          else {
+            expect(points.at(-1)! - points[0]!).toBeCloseTo(count === 1 ? -36 : 33, 0);
+            expectEased(points, times);
+          }
+        }
+      } finally {
+        await test.close();
+      }
+    },
+  );
+  it("publishes simultaneous reviews together in box order", async () => {
+    const test = await start();
+    try {
+      const finish = watchLanding(test.list);
+      await test.finish(2);
+      expect(box()?.textContent).toContain("2 of 2 in");
+      expect(document.querySelector(arrival)).toBeNull();
+      await vi.waitFor(
+        () => expect(document.querySelectorAll("[data-side-flight]")).toHaveLength(2),
+        { timeout: 2000, interval: 20 },
+      );
+      expect(box()).toBeNull();
+      const rows = [...document.querySelectorAll(arrival)];
+      expect(rows.map((r) => r.getAttribute("data-timeline-row-id"))).toEqual([
+        "review-arrival:test-1",
+        "review-arrival:test-2",
+      ]);
+      expect(getComputedStyle(rows[0]!.querySelector("[data-side-summary]")!).opacity).toBe("0");
+      await wait(550);
+      const { points, times } = finish();
+      expectEased(points, times);
+      expect(document.querySelector("[data-side-flight]")).toBeNull();
+    } finally {
+      await test.close();
+    }
+  });
+  it.each(["near the top", "midway"])(
+    "counts unseen reviews without moving the reader %s and tints them at the end",
+    async (place) => {
+      const test = await start();
+      let stopReading: (() => void) | undefined;
+      try {
+        const measured = place === "near the top";
+        wheelScroll(test.list, measured ? 320 - test.list.scrollTop : -1800);
+        await waitForListToSettle(test.list);
+        // Once every preceding row is measured, the raw offset must hold too.
+        // Farther down, LegendList adjusts it as it revises estimates above
+        // the viewport. In either case the same text must stay in place.
+        const before = test.list.scrollTop;
+        const bounds = test.list.getBoundingClientRect();
+        const anchor = [...test.list.querySelectorAll<HTMLElement>("[data-timeline-row-id]")].find(
+          (el) => {
+            const r = el.getBoundingClientRect();
+            return r.top >= bounds.top && r.bottom <= bounds.bottom;
+          },
+        )!;
+        const key = anchor.dataset.timelineRowId;
+        const top = anchor.getBoundingClientRect().top;
+        const shifts: number[] = [];
+        const offsets: number[] = [];
+        const button = document.querySelector<HTMLButtonElement>("[data-side-bottom]")!;
+        const failures = new Set<string>();
+        const widths: number[] = [];
+        const resizes: KeyframeEffect[] = [];
+        const sampleButton = () => {
+          if (!resizes.length) {
+            const effect = button.getAnimations().find((a) => a.id === "side-rise")?.effect;
+            if (effect instanceof KeyframeEffect) resizes.push(new KeyframeEffect(effect));
+          }
+          const style = getComputedStyle(button);
+          const rect = button.getBoundingClientRect();
+          const icon = button.querySelector(":scope > svg")!.getBoundingClientRect();
+          widths.push(rect.width);
+          if (style.transform !== "none" || style.scale !== "none") failures.add("scaled button");
+          if (
+            rect.height !== 32 ||
+            rect.width < 32 ||
+            [
+              style.borderTopLeftRadius,
+              style.borderTopRightRadius,
+              style.borderBottomLeftRadius,
+              style.borderBottomRightRadius,
+            ].some((radius) => parseFloat(radius) < 16)
+          )
+            failures.add("lost round ends");
+          if (
+            icon.width !== 16 ||
+            icon.height !== 16 ||
+            Math.abs(rect.right - icon.right - 8) > 0.1
+          )
+            failures.add("deformed chevron");
+          const label = button.querySelector("[data-unseen-replies]");
+          if (
+            label &&
+            (getComputedStyle(label).whiteSpace !== "nowrap" ||
+              getComputedStyle(label).overflow !== "hidden")
+          )
+            failures.add("unclipped label");
+          const flight = document.querySelector<HTMLElement>("[data-side-flight]");
+          if (flight) {
+            const opacity = Number(getComputedStyle(flight).opacity);
+            if (opacity > 0 && opacity < 1 && flight.getBoundingClientRect().width > rect.width + 1)
+              failures.add("clone overhang");
+          }
+        };
+        stopReading = readAfterEachPaint(() => {
+          sampleButton();
+          const row = test.list.querySelector(`[data-timeline-row-id="${key}"]`);
+          shifts.push(Math.abs((row?.getBoundingClientRect().top ?? Infinity) - top));
+          offsets.push(test.list.scrollTop);
+        });
+        for (const count of [1, 2]) {
+          widths.length = 0;
+          resizes.length = 0;
+          sampleButton();
+          await test.finish(count);
+          await vi.waitFor(
+            () =>
+              expect(document.querySelector("[data-side-bottom]")?.textContent).toContain(
+                count === 1 ? "A delayed timer" : "2 new reviews",
+              ),
+            { timeout: 2500 },
+          );
+          expect(document.querySelector("[data-side-bottom]")?.getAttribute("aria-label")).toBe(
+            count === 1
+              ? "Scroll to bottom, Astra, A delayed timer fires twice."
+              : "Scroll to bottom, 2 new reviews",
+          );
+          await vi.waitFor(
+            () => expect(document.querySelector("[data-side-flight]")).toBeNull(),
+            FIND_JUMP_WAIT,
+          );
+          sampleButton();
+          expect([...failures]).toEqual([]);
+          const direction = count === 1 ? 1 : -1;
+          expect((widths.at(-1)! - widths[0]!) * direction).toBeGreaterThan(20);
+          expect(
+            widths.slice(1).every((w, i) => (w - widths[i]!) * direction >= -0.1),
+            widths.join(","),
+          ).toBe(true);
+          // A busy browser can skip most of the 204ms resize. Also inspect
+          // the actual effect between paints at fixed points in both directions.
+          const effect = resizes[0];
+          if (!effect) throw new Error("Missing button resize animation");
+          const replay = new Animation(effect, document.timeline);
+          const { delay, duration } = effect.getComputedTiming();
+          widths.length = 0;
+          for (const fraction of [0, 0.25, 0.5, 0.75]) {
+            replay.currentTime = (delay ?? 0) + Number(duration) * fraction;
+            sampleButton();
+          }
+          replay.cancel();
+          sampleButton();
+          expect([...failures]).toEqual([]);
+          expect(widths.slice(1).every((w, i) => (w - widths[i]!) * direction > 0)).toBe(true);
+        }
+        stopReading();
+        stopReading = undefined;
+        expect(shifts.length).toBeGreaterThan(10);
+        expect(Math.max(...shifts)).toBeLessThanOrEqual(1);
+        if (measured) expect(new Set(offsets)).toEqual(new Set([before]));
+        document.querySelector<HTMLButtonElement>("[data-side-bottom]")!.click();
+        await vi.waitFor(() =>
+          expect(document.querySelectorAll(arrival + " .place-arrival-overlay")).toHaveLength(2),
+        );
+        expect(document.querySelector("[data-side-bottom]")).toBeNull();
+      } finally {
+        stopReading?.();
+        await test.close();
+      }
+    },
+  );
+  it("cancels the close fade on reentry over the other reviewer", async () => {
+    const test = await start();
+    try {
+      await userEvent.hover(page.getByRole("button", { name: /Astra.*Starting/u }));
+      await test.finish(1);
+      await vi.waitFor(() => expect(document.querySelector(arrival)).toBeTruthy(), FIND_JUMP_WAIT);
+      const seat = box()!.querySelector<HTMLElement>("[data-side-seat]")!;
+      await userEvent.hover(page.getByText("Check the timeout for races.").first());
+      await vi.waitFor(
+        () => expect(seat.getAnimations().some((a) => a.id === "side-close")).toBe(true),
+        { interval: 10 },
+      );
+      await userEvent.hover(page.getByRole("button", { name: /Neon.*Starting/u }));
+      await wait(210);
+      expect(seat.isConnected).toBe(true);
+      expect(getComputedStyle(seat).opacity).toBe("1");
+    } finally {
+      await test.close();
+    }
+  });
+  it("ignores sticky hover and tap focus on touch screens", async () => {
+    const original = window.matchMedia.bind(window);
+    vi.spyOn(window, "matchMedia").mockImplementation((q) =>
+      q.includes("hover: hover") ? original("not all") : original(q),
+    );
+    const test = await start();
+    try {
+      const row = page.getByRole("button", { name: /Astra.*Starting/u });
+      await row.click();
+      await row.click();
+      await test.finish(2);
+      await vi.waitFor(() => expect(box()).toBeNull(), FIND_JUMP_WAIT);
+      expect(document.querySelectorAll("[data-side-flight]")).toHaveLength(2);
+    } finally {
+      await test.close();
+    }
+  });
+  it.each(["window", "column"])("finishes both flights on a %s resize", async (target) => {
+    const test = await start();
+    try {
+      await test.finish(2);
+      await vi.waitFor(
+        () => expect(document.querySelectorAll("[data-side-flight]")).toHaveLength(2),
+        FIND_JUMP_WAIT,
+      );
+      if (target === "window") window.dispatchEvent(new Event("resize"));
+      else {
+        document.querySelector<HTMLElement>("[data-test-composer]")!.parentElement!.style.width =
+          "600px";
+        await nextFrames(2);
+      }
+      expect(document.querySelector("[data-side-flight]")).toBeNull();
+      expect(document.getAnimations().filter((a) => a.id === "side-rise")).toHaveLength(0);
+      expect(document.querySelectorAll(arrival)).toHaveLength(2);
+    } finally {
+      await test.close();
+    }
+  });
+  it("skips travel for reduced motion", async () => {
+    const original = window.matchMedia.bind(window);
+    vi.spyOn(window, "matchMedia").mockImplementation((q) =>
+      q.includes("prefers-reduced-motion") ? original("all") : original(q),
+    );
+    const test = await start();
+    try {
+      await test.finish(2);
+      await vi.waitFor(() => expect(document.querySelectorAll(arrival)).toHaveLength(2), {
+        timeout: 2000,
+      });
+      const effects = document.getAnimations().filter((a) => a.id === "side-rise");
+      expect(effects.length).toBeGreaterThan(0);
+      for (const a of effects)
+        expect((a.effect as KeyframeEffect).getKeyframes().some((f) => f.transform)).toBe(false);
+    } finally {
+      await test.close();
+    }
+  });
+  it("keeps a find match in place while another review lands", async () => {
+    const test = await start(1);
+    try {
+      await openFind("prioritize");
+      await vi.waitFor(
+        () => expect(currentFindHighlight()?.text).toBe("prioritize"),
+        FIND_JUMP_WAIT,
+      );
+      await waitForListToSettle(test.list);
+      const top = currentFindHighlight()!.rect.top;
+      await test.finish(2);
+      await vi.waitFor(() => expect(box()).toBeNull(), FIND_JUMP_WAIT);
+      await waitForListToSettle(test.list);
+      expect(currentFindHighlight()?.rect.top).toBeCloseTo(top, 0);
+    } finally {
+      await test.close();
+    }
+  });
+  it("leaves a watched result in the box until it closes and loses focus", async () => {
+    const test = await start();
+    try {
+      const row = page.getByRole("button", { name: /Astra.*Starting/u });
+      await row.click();
+      await test.finish(1);
+      await vi.waitFor(() => expect(document.querySelector(arrival)).toBeTruthy(), FIND_JUMP_WAIT);
+      expect(document.querySelector("[data-side-flight]")).toBeNull();
+      const seat = box()!.querySelector<HTMLButtonElement>("[data-side-seat] button")!;
+      expect(seat.getAttribute("aria-expanded")).toBe("true");
+      seat.click();
+      await page.getByText("Check the timeout for races.").first().click();
+      await vi.waitFor(() => expect(box()?.querySelectorAll("[data-side-seat]")).toHaveLength(1));
+    } finally {
+      await test.close();
+    }
+  });
+  it("loads finished reviews without a box and opens a match inside one", async () => {
+    const test = await start(2);
+    try {
+      expect(box()).toBeNull();
+      expect(document.querySelectorAll(arrival)).toHaveLength(2);
+      expect(document.querySelector('[data-timeline-row-id="answer-1"]')).toBeNull();
+      await openFind("pelican");
+      await vi.waitFor(() => expect(currentFindHighlight()?.text).toBe("pelican"), FIND_JUMP_WAIT);
+    } finally {
+      await test.close();
     }
   });
 });

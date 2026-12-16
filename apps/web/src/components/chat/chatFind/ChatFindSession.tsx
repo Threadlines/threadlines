@@ -227,9 +227,10 @@ export default function ChatFindSession(props: ChatFindSessionProps) {
       if (!painter || !findRow) return;
       const callbacks = callbacksRef.current;
       callbacks.onStopFollowing();
+      if (findRow.kind === "review-arrival") callbacks.onOpenSideExchange(findRow.view.sideTurnId);
       const drawnIndex = rowsRef.current.findIndex((row) => row.id === match.rowId);
       if (drawnIndex < 0) {
-        // Folded out of the list (a side answer still being written): open
+        // Folded out of the list (a landed review): open
         // its exchange, and jump once the list draws it.
         if (findRow.kind === "message" && findRow.message.sideTurnId !== undefined) {
           callbacks.onOpenSideExchange(findRow.message.sideTurnId);

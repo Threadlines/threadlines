@@ -588,6 +588,7 @@ export interface ChatComposerProps {
    * render inside the composer form, above the input.
    */
   stackedAbove?: ReactNode;
+  sideBoxHost?: (node: HTMLDivElement | null) => void;
 
   // Misc
   resolvedTheme: "light" | "dark";
@@ -733,6 +734,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     notices,
     pullRequests,
     stackedAbove,
+    sideBoxHost,
     resolvedTheme,
     settings,
     roomsEnabled,
@@ -2722,7 +2724,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         hasWideActions: composerFooterHasWideActions,
       });
 
-    composerFormHeightRef.current = composerForm.getBoundingClientRect().height;
+    // Side arrivals trade height with the list. Only an editor resize requests a scroll.
+    const boxHeight = () =>
+      composerForm.querySelector("[data-side-slot]")?.getBoundingClientRect().height ?? 0;
+    composerFormHeightRef.current = composerForm.getBoundingClientRect().height - boxHeight();
     setIsComposerPrimaryActionsCompact(measurePrimaryActionsCompact());
     if (typeof ResizeObserver === "undefined") return;
 
@@ -2730,7 +2735,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       const [entry] = entries;
       if (!entry) return;
       setIsComposerPrimaryActionsCompact(measurePrimaryActionsCompact());
-      const nextHeight = entry.contentRect.height;
+      const nextHeight = entry.contentRect.height - boxHeight();
       const previousHeight = composerFormHeightRef.current;
       composerFormHeightRef.current = nextHeight;
       if (previousHeight > 0 && Math.abs(nextHeight - previousHeight) < 0.5) return;
@@ -4080,10 +4085,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           />
         </div>
       ) : null}
+      <div ref={sideBoxHost} data-side-slot="" className="peer/side flow-root" />
       {!isComposerCollapsedMobile && goalBarVisible && goalControls ? (
         <div
           data-glass-surface="goal"
-          className="mx-auto w-[calc(100%-1.5rem)] overflow-hidden rounded-t-xl border border-b-0 border-border bg-card"
+          className={cn(
+            "mx-auto w-[calc(100%-1.5rem)] overflow-hidden border border-b-0 border-border bg-card",
+            "peer-empty/side:rounded-t-xl",
+          )}
         >
           <ComposerGoalBar
             goal={threadGoal}

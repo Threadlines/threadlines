@@ -2036,7 +2036,7 @@ describe("MessagesTimeline", () => {
       ],
     ]);
 
-    it("tags every part of an independent review, and keeps the tag once it is over", async () => {
+    it("keeps the request tag and the result after a review ends", async () => {
       const { MessagesTimeline } = await import("./MessagesTimeline");
       const { deriveSideAnswers } = await import("./sideAnswers");
       const sideTurnId = SideTurnId.make("side-review");
@@ -2077,13 +2077,10 @@ describe("MessagesTimeline", () => {
         />,
       );
 
-      expect(markup).toContain("Opus 5.5 → GPT-6 Astra 2");
-      // On the request and on the answer's author line.
-      expect(markup.split("Independent review · no room context")).toHaveLength(3);
-      // The answer names how hard the reviewer reasoned.
-      expect(markup).toContain(">Extra High</span>");
-      // Never read as the user's own message.
-      expect(markup).not.toContain("to GPT-6 Astra 2");
+      expect(markup).toContain("to GPT-6 Astra 2");
+      expect(markup).toContain('data-timeline-row-kind="review-arrival"');
+      expect(markup).toContain("It leaks when the write fails.");
+      expect(markup).toContain("independent review");
     });
 
     it("says where an answer that outran its call goes, then sends it there in one line", async () => {

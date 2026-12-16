@@ -3051,3 +3051,75 @@ label:has(> select#reasoning-effort) select {
     color: var(--foreground);
   }
 }
+
+[data-side-box] {
+  max-height: var(--side-cap, 50dvh);
+}
+.side-row {
+  height: 36px;
+  line-height: 20px;
+}
+.side-name {
+  flex: 0 0 min(35%, 10.5rem);
+}
+.side-tail {
+  flex: 1;
+}
+[data-timeline-row-kind="review-arrival"] {
+  --side-middle: 18px;
+}
+[data-side-branch] {
+  position: absolute;
+  top: calc(var(--side-middle) - 6px);
+  left: 8px;
+  width: 24px;
+  height: 7px;
+  background: var(--agent-line);
+  mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='7'><path d='M-.5 .5A6 6 0 0 0 5.5 6.5H24' fill='none' stroke='black'/></svg>")
+    no-repeat;
+}
+[data-timeline-row-kind="review-arrival"][data-agent-line="end"]::before {
+  height: calc(var(--side-middle) - 6px);
+  border-bottom: none;
+  border-radius: 0;
+}
+[data-agent-line="end"] [data-side-branch] {
+  left: 7px;
+  width: 25px;
+  mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='25' height='7'><path d='M.5 0V.5A6 6 0 0 0 6.5 6.5H25' fill='none' stroke='black'/></svg>")
+    no-repeat;
+}
+@container side-chat (width < 512px) {
+  .side-row {
+    height: 56px;
+    padding-block: 6px;
+  }
+  .side-name {
+    flex: 1;
+  }
+  .side-tail {
+    order: 1;
+    flex: 0 0 100%;
+    padding-left: 22px;
+  }
+  .side-stop {
+    position: absolute;
+    top: 3px;
+    right: 0;
+  }
+  .side-row:has(.side-stop) .side-chevron {
+    margin-right: 40px;
+  }
+  [data-timeline-row-kind="review-arrival"] {
+    --side-middle: 17px;
+  }
+}
+[data-review-stem] {
+  position: absolute;
+  top: calc(var(--side-middle) + 11px);
+  bottom: 0;
+  border-left: 1px solid var(--agent-line);
+}
+[data-review-detail][data-agent-nested-line]::after {
+  left: 43px;
+}
