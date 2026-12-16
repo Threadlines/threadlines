@@ -150,7 +150,50 @@
       "threadTitle": "Double charges at checkout",
       "sourceControlOpen": false,
       "expectedLabels": ["Double charges at checkout"],
-      "story": "The site's compare pages: Opus 5.5 asks GPT-6.1-Sol on the side while it keeps working (the Rooms story held after Sol answers)."
+      "story": "Opus 5.5 asks GPT-6.1-Sol on the side while it keeps working (the Rooms story held after Sol answers)."
+    },
+    {
+      "id": "still-child-threads-dark",
+      "kind": "still",
+      "audience": "evergreen",
+      "windowMode": "neutral",
+      "theme": "dark",
+      "stagedStory": "child-threads",
+      "cursorMode": "hidden",
+      "project": "Orbit",
+      "threadTitle": "Checkout got slow",
+      "sourceControlOpen": false,
+      "expectedLabels": ["Checkout got slow"],
+      "story": "The site's compare pages (default dark): Opus 5.5 spawns three child threads across Claude and Codex hanging off the thread rail with agent faces."
+    },
+    {
+      "id": "still-child-threads-light",
+      "kind": "still",
+      "audience": "evergreen",
+      "windowMode": "neutral",
+      "theme": "light",
+      "stagedStory": "child-threads",
+      "cursorMode": "hidden",
+      "project": "Orbit",
+      "threadTitle": "Checkout got slow",
+      "sourceControlOpen": false,
+      "expectedLabels": ["Checkout got slow"],
+      "story": "The site's compare pages (default light): Opus 5.5 spawns three child threads across Claude and Codex hanging off the thread rail with agent faces."
+    },
+    {
+      "id": "still-child-threads-live",
+      "kind": "still",
+      "audience": "evergreen",
+      "windowMode": "neutral",
+      "theme": "sommarstuga",
+      "glass": 80,
+      "stagedStory": "child-threads",
+      "cursorMode": "hidden",
+      "project": "Orbit",
+      "threadTitle": "Checkout got slow",
+      "sourceControlOpen": false,
+      "expectedLabels": ["Checkout got slow"],
+      "story": "The site's compare pages (live-art preview): Opus 5.5 spawns three child threads across Claude and Codex hanging off the thread rail with agent faces."
     },
     {
       "id": "still-codex-checks-claude",
