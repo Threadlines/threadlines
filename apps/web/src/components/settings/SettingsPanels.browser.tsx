@@ -416,7 +416,12 @@ const providerAuthHarness = vi.hoisted(() => {
     readonly instanceId: string;
     readonly listener: (event: AuthEvent) => void;
   }>();
-  const startCalls: Array<{ instanceId: string; flow: string; workspaceId?: string }> = [];
+  const startCalls: Array<{
+    instanceId: string;
+    flow: string;
+    sessionId?: string;
+    workspaceId?: string;
+  }> = [];
   /** Whether each start said its client answers questions. */
   const startQuestions: Array<boolean | undefined> = [];
   /** Each start's `requestId`: a command event echoing it is that client's own run. */
@@ -454,11 +459,13 @@ const providerAuthHarness = vi.hoisted(() => {
         flow: string;
         questions?: boolean;
         requestId?: string;
+        sessionId?: string;
         workspaceId?: string;
       }) => {
         startCalls.push({
           instanceId: input.instanceId,
           flow: input.flow,
+          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
           ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
         });
         startQuestions.push(input.questions);
@@ -467,7 +474,7 @@ const providerAuthHarness = vi.hoisted(() => {
       },
       write: () => Promise.resolve(),
       resize: () => Promise.resolve(),
-      stop: () => Promise.resolve(),
+      stop: vi.fn(async (_input: { instanceId: string; flowId?: string }) => {}),
       respond: (input: {
         instanceId: string;
         flowId: string;
@@ -3652,14 +3659,17 @@ describe("GeneralSettingsPanel observability", () => {
     });
   });
 
-  it("switches Codex to another ChatGPT workspace from its Account tab", async () => {
+  async function renderCodexWorkspaces(
+    options: Pick<ServerProvider["auth"], "workspaces" | "supportsChatgptAccountSwitching">,
+  ) {
+    const openExternal = vi.fn().mockResolvedValue(undefined);
     window.nativeApi = {
       persistence: {
         getClientSettings: vi.fn().mockResolvedValue(null),
         updateClientSettings: vi.fn(async (patch: object) => patch),
         subscribeClientSettings: () => () => undefined,
       },
-      shell: { openExternal: vi.fn().mockResolvedValue(undefined) },
+      shell: { openExternal },
       server: {},
     } as unknown as LocalApi;
     setServerConfigSnapshot({
@@ -3672,10 +3682,7 @@ describe("GeneralSettingsPanel observability", () => {
             type: "chatgpt",
             email: "will@example.com",
             label: "ChatGPT Business",
-            workspaces: [
-              { id: "acct-personal", kind: "personal", current: true },
-              { id: "acct-acme", name: "Acme", kind: "workspace", current: false },
-            ],
+            ...options,
           },
         },
       ],
@@ -3687,9 +3694,121 @@ describe("GeneralSettingsPanel observability", () => {
       </TestAppProviders>,
     );
 
+    return openExternal;
+  }
+
+  it("switches saved ChatGPT logins even when they share a workspace", async () => {
+    await renderCodexWorkspaces({
+      supportsChatgptAccountSwitching: true,
+      workspaces: [
+        {
+          id: "personal",
+          kind: "personal",
+          sessionId: "one",
+          loginLabel: "will@example.com",
+          current: true,
+        },
+        {
+          id: "acct-acme",
+          name: "Acme",
+          sessionId: "one",
+          loginLabel: "will@example.com",
+          current: false,
+        },
+        {
+          id: "acct-acme",
+          name: "Acme",
+          sessionId: "two",
+          loginLabel: "dev@example.com",
+          current: false,
+        },
+      ],
+    });
+    await openProviderDetails("Codex");
+    const switchButton = page.getByRole("button", { name: "Switch", exact: true });
+    await expect.element(switchButton).toBeDisabled();
+    await page.getByRole("combobox", { name: "Workspace" }).click();
+    await page.getByRole("option", { name: /Acme.*dev@example.com/ }).click();
+    await expect
+      .element(page.getByRole("combobox", { name: "Workspace" }))
+      .toHaveTextContent("Acme · dev@example.com");
+    await switchButton.click();
+    await vi.waitFor(() => {
+      expect(providerAuthHarness.startCalls).toEqual([
+        {
+          instanceId: "codex",
+          flow: "switch-workspace",
+          workspaceId: "acct-acme",
+          sessionId: "two",
+        },
+      ]);
+    });
+  });
+
+  it("opens and cancels a saved ChatGPT login with only one workspace", async () => {
+    const openExternal = await renderCodexWorkspaces({
+      supportsChatgptAccountSwitching: true,
+      workspaces: [
+        {
+          id: "personal",
+          kind: "personal",
+          sessionId: "one",
+          loginLabel: "will@example.com",
+          current: true,
+        },
+      ],
+    });
+    await openProviderDetails("Codex");
+    await expect.element(page.getByRole("combobox", { name: "Workspace" })).not.toBeInTheDocument();
+    await page.getByRole("button", { name: "Add ChatGPT login" }).click();
+    await vi.waitFor(() =>
+      expect(providerAuthHarness.startCalls).toEqual([
+        { instanceId: "codex", flow: "add-account" },
+      ]),
+    );
+    const base = { instanceId: "codex", createdAt: "2026-11-06T00:00:00.000Z" };
+    providerAuthHarness.emit({
+      ...base,
+      type: "command",
+      flow: "add-account",
+      command: "Add ChatGPT account",
+      flowId: "add-one",
+      requestId: providerAuthHarness.startRequestIds[0]!,
+      surface: "browser",
+    });
+    providerAuthHarness.emit({
+      ...base,
+      type: "status",
+      status: "running",
+      exitCode: null,
+      detail: null,
+    });
+    const url = "https://auth.example.com/chatgpt?state=add";
+    providerAuthHarness.emit({ ...base, type: "output", data: `${url}\r\n` });
+    await vi.waitFor(() => expect(openExternal).toHaveBeenCalledWith(url));
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    expect(providerAuthHarness.client.stop).toHaveBeenCalledWith({
+      instanceId: "codex",
+      flowId: "add-one",
+    });
+    await expect
+      .element(page.getByRole("button", { name: "Open sign-in page" }))
+      .not.toBeInTheDocument();
+  });
+
+  it("switches Codex to another ChatGPT workspace from its Account tab", async () => {
+    await renderCodexWorkspaces({
+      workspaces: [
+        { id: "acct-personal", kind: "personal", current: true },
+        { id: "acct-acme", name: "Acme", kind: "workspace", current: false },
+      ],
+    });
     // The row says which workspace Codex is in.
     await expect.element(page.getByText("· Personal", { exact: true })).toBeVisible();
     await openProviderDetails("Codex");
+    await expect
+      .element(page.getByRole("button", { name: "Add ChatGPT login" }))
+      .not.toBeInTheDocument();
     const switchButton = page.getByRole("button", { name: "Switch", exact: true });
     await expect.element(switchButton).toBeDisabled();
 

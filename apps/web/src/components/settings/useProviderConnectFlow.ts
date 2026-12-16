@@ -98,6 +98,7 @@ const OUTPUT_BUFFER_CHARS = 64_000;
 export interface ProviderConnectFlowStartOptions {
   readonly terminal?: boolean;
   readonly workspaceId?: string;
+  readonly sessionId?: string;
 }
 
 export interface ProviderConnectFlowController {
@@ -363,6 +364,7 @@ export function useProviderConnectFlow(input: {
           rows: PROVIDER_CONNECT_TERMINAL_ROWS,
           requestId,
           questions: options?.terminal !== true,
+          ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
           ...(options?.workspaceId ? { workspaceId: options.workspaceId } : {}),
         })
         .then(

@@ -18,6 +18,52 @@ import {
 const decodeAccountUsage = Schema.decodeUnknownSync(ServerProviderAccountUsage);
 
 describe("codexWorkspacesFromSessions", () => {
+  it("includes other logins only with explicit support and marks one workspace current", () => {
+    const sessions = [
+      {
+        sessionId: "other",
+        isActive: false,
+        lastUsedAt: 1,
+        email: " other@example.com ",
+        selectedWorkspaceAccountId: "same",
+        workspaces: [
+          { accountId: "same" },
+          { accountId: "blocked", canAccessWithSession: false },
+          { accountId: "gone", isDeactivated: true },
+          { accountId: "gov", isFedrampCompliantWorkspace: true },
+        ],
+      },
+      {
+        sessionId: "active",
+        isActive: false,
+        lastUsedAt: 2,
+        displayName: "Work",
+        selectedWorkspaceAccountId: "same",
+        workspaces: [{ accountId: "same", isFedrampCompliantWorkspace: true }],
+      },
+      {
+        sessionId: "unnamed",
+        isActive: false,
+        lastUsedAt: 3,
+        selectedWorkspaceAccountId: "blocked",
+        workspaces: [{ accountId: "blocked", canAccessWithSession: false }, { accountId: "other" }],
+      },
+    ];
+    const list = { activeSessionId: "active", sessions };
+    const legacy = [{ id: "same", current: true }];
+    expect(codexWorkspacesFromSessions(list)).toEqual(legacy);
+    expect(
+      codexWorkspacesFromSessions({ ...list, supportsChatgptAccountSwitching: false }),
+    ).toEqual(legacy);
+    expect(codexWorkspacesFromSessions({ ...list, supportsChatgptAccountSwitching: true })).toEqual(
+      [
+        { id: "same", sessionId: "other", loginLabel: "other@example.com", current: false },
+        { id: "same", sessionId: "active", loginLabel: "Work", current: true },
+        { id: "other", sessionId: "unnamed", loginLabel: "Account 3", current: false },
+      ],
+    );
+  });
+
   it("keeps the current workspace and only offers workspaces this session can use", () => {
     expect(
       codexWorkspacesFromSessions({

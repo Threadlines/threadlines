@@ -116,6 +116,9 @@ export type ServerProviderSignInEnds = typeof ServerProviderSignInEnds.Type;
  * Codex): its own, or a team's. `current` is the one in use.
  */
 export const ServerProviderWorkspace = Schema.Struct({
+  /** A saved ChatGPT login. Two logins can share the same workspace id. */
+  sessionId: Schema.optional(TrimmedNonEmptyString),
+  loginLabel: Schema.optional(TrimmedNonEmptyString),
   id: TrimmedNonEmptyString,
   name: Schema.optional(TrimmedNonEmptyString),
   /** "personal" or "workspace" for Codex; any other word reads as a workspace. */
@@ -169,6 +172,7 @@ export const ServerProviderAuth = Schema.Struct({
   accountId: Schema.optional(TrimmedNonEmptyString),
   capabilities: Schema.optional(ServerProviderAuthCapabilities),
   signInEnds: Schema.optional(ServerProviderSignInEnds),
+  supportsChatgptAccountSwitching: Schema.optional(Schema.Boolean),
   /** The workspaces this sign-in can switch between (the `switch-workspace` sign-in flow). */
   workspaces: Schema.optional(Schema.Array(ServerProviderWorkspace)),
   /** Set only when chats run somewhere other than the provider's own service. */

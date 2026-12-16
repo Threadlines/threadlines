@@ -898,8 +898,8 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
         snapshot,
         adapter,
         textGeneration,
-        // Its sign-in stays the `codex login` command; only the workspace
-        // switch runs here (ProviderAuthSessions falls back for the rest).
+        // The first sign-in still uses `codex login`. Codex manages additional
+        // logins and workspace switches through its app server.
         authFlows: makeCodexWorkspaceSwitchFlows({
           settings: effectiveConfig,
           environment: processEnv,

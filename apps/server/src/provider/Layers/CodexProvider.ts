@@ -1593,42 +1593,54 @@ export function codexSecurityNoticeForCheck(
   return notice;
 }
 
-/**
- * The workspaces of the login in use, for the snapshot: the active session's,
- * with the one it has selected marked current. None when there is no active
- * login or it lists no workspace.
- */
+export function activeCodexSession(sessions: CodexSchema.V2AccountSessionsResponse) {
+  return (
+    sessions.sessions.find((session) => session.sessionId === sessions.activeSessionId) ??
+    sessions.sessions.find((session) => session.isActive)
+  );
+}
+
+/** Only the active login's selected workspace is in use, even when logins share it. */
 export function codexWorkspacesFromSessions(
   sessions: CodexSchema.V2AccountSessionsResponse | undefined,
 ): ReadonlyArray<ServerProviderWorkspace> | undefined {
-  const active = sessions?.sessions.find(
-    (session) => session.isActive || session.sessionId === sessions.activeSessionId,
-  );
-  if (!active || active.workspaces.length === 0) return undefined;
-  return active.workspaces.flatMap((workspace) => {
-    const id = workspace.accountId.trim();
-    if (!id) return [];
-    const current = id === active.selectedWorkspaceAccountId;
-    // Government workspaces require a separate sign-in.
-    if (
-      !current &&
-      (workspace.isDeactivated ||
-        workspace.canAccessWithSession === false ||
-        workspace.isFedrampCompliantWorkspace)
-    )
-      return [];
-    const name = workspace.name?.trim();
-    const kind = workspace.kind?.trim();
-    return [
-      {
-        id,
-        ...(name ? { name } : {}),
-        ...(kind ? { kind } : {}),
-        current,
-      },
-    ];
+  if (!sessions) return undefined;
+  const active = activeCodexSession(sessions);
+  const multi = sessions.supportsChatgptAccountSwitching === true;
+  const logins = multi ? sessions.sessions : active ? [active] : [];
+  if (!logins.some((login) => login.workspaces.length > 0)) return undefined;
+  return logins.flatMap((login, index) => {
+    const loginLabel = login.email?.trim() || login.displayName?.trim() || `Account ${index + 1}`;
+    return login.workspaces.flatMap((workspace) => {
+      const id = workspace.accountId.trim();
+      if (!id) return [];
+      const current = login === active && id === login.selectedWorkspaceAccountId;
+      if (
+        !current &&
+        (workspace.isDeactivated ||
+          workspace.canAccessWithSession === false ||
+          workspace.isFedrampCompliantWorkspace)
+      )
+        return [];
+      const name = workspace.name?.trim();
+      const kind = workspace.kind?.trim();
+      return [
+        {
+          id,
+          ...(multi ? { sessionId: login.sessionId, loginLabel } : {}),
+          ...(name ? { name } : {}),
+          ...(kind ? { kind } : {}),
+          current,
+        },
+      ];
+    });
   });
 }
+
+type CodexWorkspaceStatus = Pick<
+  ServerProvider["auth"],
+  "workspaces" | "supportsChatgptAccountSwitching"
+>;
 
 /**
  * The last workspace list a status check read, for the checks that can't read
@@ -1640,7 +1652,8 @@ export interface CodexWorkspaceMemory {
   last?:
     | {
         readonly email: string;
-        readonly workspaces: ReadonlyArray<ServerProviderWorkspace>;
+        readonly activeSessionId: string | undefined;
+        readonly status: CodexWorkspaceStatus;
       }
     | undefined;
 }
@@ -1651,27 +1664,50 @@ export interface CodexWorkspaceMemory {
  */
 function codexWorkspacesForCheck(
   account: CodexAppServerProviderSnapshot["account"],
-  read: ReadonlyArray<ServerProviderWorkspace> | undefined,
+  sessions: CodexAppServerProviderSnapshot["accountSessions"],
   memory: CodexWorkspaceMemory | undefined,
-): ReadonlyArray<ServerProviderWorkspace> | undefined {
+): CodexWorkspaceStatus {
   if (account.account?.type !== "chatgpt") {
     if (memory) memory.last = undefined;
-    return undefined;
+    return {};
   }
   const email = account.account.email ?? "";
-  if (read) {
-    if (memory) memory.last = { email, workspaces: read };
-    return read;
+  const workspaces = codexWorkspacesFromSessions(sessions);
+  // Keep the previous active-only list on empty legacy reads. A fresh
+  // capability change must always replace the cached logins.
+  if (
+    sessions &&
+    (workspaces ||
+      sessions.supportsChatgptAccountSwitching === true ||
+      memory?.last?.status.supportsChatgptAccountSwitching)
+  ) {
+    const status = {
+      ...(workspaces ? { workspaces } : {}),
+      ...(sessions.supportsChatgptAccountSwitching === true
+        ? { supportsChatgptAccountSwitching: true }
+        : {}),
+    };
+    if (memory) {
+      memory.last = { email, activeSessionId: activeCodexSession(sessions)?.sessionId, status };
+    }
+    return status;
   }
   const last = memory?.last;
   if (!last || last.email !== email) {
     if (memory) memory.last = undefined;
-    return undefined;
+    return {};
   }
   const selectedId = account.workspaceRouting?.chatgptAccountId;
-  return selectedId
-    ? last.workspaces.map((workspace) => ({ ...workspace, current: workspace.id === selectedId }))
-    : last.workspaces;
+  if (!selectedId || !last.status.workspaces) return last.status;
+  return {
+    ...last.status,
+    workspaces: last.status.workspaces.map((workspace) => ({
+      ...workspace,
+      current:
+        workspace.id === selectedId &&
+        (!workspace.sessionId || workspace.sessionId === last.activeSessionId),
+    })),
+  };
 }
 
 export const consumeCodexRateLimitResetCredit = Effect.fn("consumeCodexRateLimitResetCredit")(
@@ -1773,11 +1809,6 @@ function accountProbeStatus(
   const { account, accountSessions } = snapshot;
   const authLabel = codexAccountAuthLabel(account.account);
   const authEmail = codexAccountEmail(account.account);
-  const workspaces = codexWorkspacesForCheck(
-    account,
-    account.account?.type === "chatgpt" ? codexWorkspacesFromSessions(accountSessions) : undefined,
-    workspaceMemory,
-  );
   const modelProvider = codexModelProviderForCheck(account, snapshot.modelProviders);
   const accountType = account.account?.type;
   const modelProviderUnknown =
@@ -1795,7 +1826,7 @@ function accountProbeStatus(
     ...(account.account?.type ? { type: account.account?.type } : {}),
     ...(authLabel ? { label: authLabel } : {}),
     ...(authEmail ? { email: authEmail } : {}),
-    ...(workspaces ? { workspaces } : {}),
+    ...codexWorkspacesForCheck(account, accountSessions, workspaceMemory),
     ...(modelProvider ? { modelProvider } : {}),
     ...(modelProviderUnknown ? { modelProviderUnknown: true as const } : {}),
     ...(securityNotice ? { securityNotice } : {}),

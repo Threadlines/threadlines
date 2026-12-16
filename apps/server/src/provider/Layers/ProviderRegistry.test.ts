@@ -478,6 +478,58 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
         }),
       );
 
+      it.effect(
+        "keeps the saved login selection through a slow check and clears it on downgrade",
+        () =>
+          Effect.gen(function* () {
+            const memory: CodexWorkspaceMemory = {};
+            const check = (accountSessions?: CodexAppServerProviderSnapshot["accountSessions"]) =>
+              checkCodexProviderStatus(
+                defaultCodexSettings,
+                () =>
+                  Effect.succeed(
+                    makeCodexProbeSnapshot({
+                      account: {
+                        ...makeCodexProbeSnapshot().account,
+                        workspaceRouting: {
+                          chatgptAccountId: "shared",
+                          backendOrigin: "https://chatgpt.com",
+                          accountRoutingOverride: "NO_CONSTRAINT",
+                        },
+                      },
+                      ...(accountSessions ? { accountSessions } : {}),
+                    }),
+                  ),
+                process.env,
+                memory,
+              );
+            const sessions = ["one", "two"].map((sessionId) => ({
+              sessionId,
+              isActive: sessionId === "two",
+              lastUsedAt: 1,
+              selectedWorkspaceAccountId: "shared",
+              workspaces: [{ accountId: "shared" }],
+            }));
+            const { auth } = yield* check({ sessions, supportsChatgptAccountSwitching: true });
+            assert.strictEqual(auth.supportsChatgptAccountSwitching, true);
+            assert.deepStrictEqual(
+              auth.workspaces?.map((workspace) => workspace.current),
+              [false, true],
+            );
+            const slow = yield* check();
+            assert.deepStrictEqual(slow.auth.workspaces, auth.workspaces);
+            assert.strictEqual(slow.auth.supportsChatgptAccountSwitching, true);
+            const disabled = yield* check({ sessions: [], supportsChatgptAccountSwitching: false });
+            assert.strictEqual(disabled.auth.workspaces, undefined);
+            assert.strictEqual(disabled.auth.supportsChatgptAccountSwitching, undefined);
+            const legacy = yield* check({ sessions });
+            assert.strictEqual(legacy.auth.supportsChatgptAccountSwitching, undefined);
+            assert.deepStrictEqual(legacy.auth.workspaces, [{ id: "shared", current: true }]);
+            const empty = yield* check({ sessions: [] });
+            assert.deepStrictEqual(empty.auth.workspaces, legacy.auth.workspaces);
+          }),
+      );
+
       it.effect("names the gateway Codex runs on beside the ChatGPT sign-in it still holds", () =>
         Effect.gen(function* () {
           const providers = (defaultProviderId: string) => ({
