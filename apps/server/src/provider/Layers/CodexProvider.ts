@@ -1645,14 +1645,19 @@ type CodexWorkspaceStatus = Pick<
 /**
  * The last workspace list a status check read, for the checks that can't read
  * one (OpenAI slow to answer): the Workspace setting, and a switch it is
- * running, stay put instead of blinking out. One per Codex instance; a check
- * that finds another account, or none, forgets it.
+ * running, stay put instead of blinking out. Each Codex instance forgets its
+ * list on sign-out or when it sees an account outside the saved logins.
  */
 export interface CodexWorkspaceMemory {
   last?:
     | {
         readonly email: string;
         readonly activeSessionId: string | undefined;
+        readonly savedLogins: ReadonlyArray<{
+          readonly email: string;
+          readonly sessionId: string;
+          readonly selectedId: string | undefined;
+        }>;
         readonly status: CodexWorkspaceStatus;
       }
     | undefined;
@@ -1660,7 +1665,7 @@ export interface CodexWorkspaceMemory {
 
 /**
  * The workspaces for a check: the ones it read, else the remembered ones of
- * the same account, re-marked with the workspace Codex says is selected now.
+ * a known login, re-marked with the workspace Codex says is selected now.
  */
 function codexWorkspacesForCheck(
   account: CodexAppServerProviderSnapshot["account"],
@@ -1671,7 +1676,7 @@ function codexWorkspacesForCheck(
     if (memory) memory.last = undefined;
     return {};
   }
-  const email = account.account.email ?? "";
+  const email = account.account.email?.trim().toLowerCase() ?? "";
   const workspaces = codexWorkspacesFromSessions(sessions);
   // Keep the previous active-only list on empty legacy reads. A fresh
   // capability change must always replace the cached logins.
@@ -1688,24 +1693,41 @@ function codexWorkspacesForCheck(
         : {}),
     };
     if (memory) {
-      memory.last = { email, activeSessionId: activeCodexSession(sessions)?.sessionId, status };
+      memory.last = {
+        email,
+        activeSessionId: activeCodexSession(sessions)?.sessionId,
+        // A display name can look like an email. Only match actual login addresses.
+        savedLogins: sessions.supportsChatgptAccountSwitching
+          ? sessions.sessions.map((login) => ({
+              email: login.email?.trim().toLowerCase() ?? "",
+              sessionId: login.sessionId,
+              selectedId: login.selectedWorkspaceAccountId ?? undefined,
+            }))
+          : [],
+        status,
+      };
     }
     return status;
   }
   const last = memory?.last;
-  if (!last || last.email !== email) {
+  const switched =
+    email && last?.email !== email
+      ? last?.savedLogins.find((login) => login.email === email)
+      : undefined;
+  if (!last || (last.email !== email && !switched)) {
     if (memory) memory.last = undefined;
     return {};
   }
-  const selectedId = account.workspaceRouting?.chatgptAccountId;
-  if (!selectedId || !last.status.workspaces) return last.status;
+  const selectedId = account.workspaceRouting?.chatgptAccountId ?? switched?.selectedId;
+  if ((!selectedId && !switched) || !last.status.workspaces) return last.status;
+  const activeSessionId = switched?.sessionId ?? last.activeSessionId;
   return {
     ...last.status,
     workspaces: last.status.workspaces.map((workspace) => ({
       ...workspace,
       current:
         workspace.id === selectedId &&
-        (!workspace.sessionId || workspace.sessionId === last.activeSessionId),
+        (!workspace.sessionId || workspace.sessionId === activeSessionId),
     })),
   };
 }

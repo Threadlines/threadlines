@@ -4542,7 +4542,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                       ...(yield* makeEventStamp()),
                       provider: PROVIDER,
                       threadId: ctx.threadId,
-                      payload: event.title ? { name: event.title } : { metadata: { title: null } },
+                      payload: { metadata: { title: event.title } },
                     });
                     return;
                   case "CursorEntity":

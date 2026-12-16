@@ -17,7 +17,7 @@ const title = {
   cwd: "/",
   prompt: "title",
 } as const;
-const setup = (error?: MuseHostError, version = "1.5.0") =>
+const setup = (error?: MuseHostError, version = "1.5.0", allowApiKeyBilling = true) =>
   Effect.gen(function* () {
     const calls = yield* Queue.unbounded<{
       method: string;
@@ -56,7 +56,9 @@ const setup = (error?: MuseHostError, version = "1.5.0") =>
       hasExited: Effect.succeed(false),
       stderrTail: () => "",
     };
+    const questions: string[] = [];
     const auth = museSignIn({
+      allowApiKeyBilling,
       binaryPath: () => "muse",
       environment: {},
       version: Effect.succeed(version),
@@ -66,7 +68,11 @@ const setup = (error?: MuseHostError, version = "1.5.0") =>
     const login = (type: "apiKey" | "deviceCode" | "logout") =>
       auth.run({
         flow: type === "logout" ? "logout" : "login",
-        ask: (q) => Effect.succeed(q.kind === "secret" ? "test-secret" : type),
+        ask: (q) => {
+          questions.push(q.kind);
+          if (q.kind === "secret") return Effect.succeed("test-secret");
+          return Effect.succeed(q.options?.find((option) => option.id === type)?.id ?? null);
+        },
         requestPage: () => Effect.succeed(false),
         report: () => Effect.void,
         showCode: (params) =>
@@ -77,6 +83,7 @@ const setup = (error?: MuseHostError, version = "1.5.0") =>
     return {
       exit: Deferred.succeed(exit, undefined),
       auth,
+      questions,
       host,
       login,
       notify,
@@ -161,6 +168,29 @@ it.effect("cancels the same completion on interruption and timeout", () =>
         });
       } else yield* Fiber.interrupt(fiber);
       expect(yield* next).toEqual({ method: "model/cancel", params: { commandId: "command" } });
+    }
+  }),
+);
+
+it.effect("starts device sign-in directly unless API key billing is enabled", () =>
+  Effect.gen(function* () {
+    for (const allowApiKeyBilling of [false, true]) {
+      const { login, notify, next, questions } = yield* setup(
+        undefined,
+        "1.5.0",
+        allowApiKeyBilling,
+      );
+      const fiber = yield* Effect.forkChild(login("apiKey"));
+      expect(yield* next).toMatchObject({
+        method: "account/loginStart",
+        params: { type: allowApiKeyBilling ? "apiKey" : "deviceCode" },
+      });
+      expect(questions).toEqual(allowApiKeyBilling ? ["choice", "secret"] : []);
+      if (!allowApiKeyBilling) {
+        expect((yield* next).method).toBe("showCode");
+        yield* notify("account/loginCompleted", { outcome: "granted" });
+      }
+      yield* Fiber.join(fiber);
     }
   }),
 );

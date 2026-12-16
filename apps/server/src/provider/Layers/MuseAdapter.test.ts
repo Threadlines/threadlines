@@ -273,7 +273,7 @@ describe("MuseAdapter", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect("keeps the plan host when Muse refuses a goal and rejects a busy rewind", () =>
+  it.effect("keeps the plan host when Muse refuses a goal and skips rewind during a turn", () =>
     Effect.gen(function* () {
       const { adapter, hosts, threadId, send } = yield* setup({
         version: "1.5.0",
@@ -292,7 +292,7 @@ describe("MuseAdapter", () => {
       expect(hosts).toHaveLength(1);
       expect(hosts[0]!.options.args).toContain("--disable-write");
       yield* send("busy", "plan");
-      yield* Effect.flip(adapter.rollbackThread(threadId, 1));
+      expect((yield* adapter.rollbackThread(threadId, 1)).conversationRolledBack).toBe(false);
       expect(hosts[0]!.calls.some((c) => c.method === "session/rewindPoints")).toBe(false);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
@@ -386,67 +386,86 @@ describe("MuseAdapter", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect("pages exact points, waits for publication and binds the attached child", () =>
-    Effect.gen(function* () {
-      let attempt: Record<string, unknown> = {};
-      let reads = 0;
-      const { adapter, threadId, start, hosts } = yield* setup({
-        responder: ({ method, params }) => {
-          if (method === "session/rewindPoints")
-            return {
-              sessionId: SESSION,
-              sourceInstanceId: "source",
-              candidates: [
-                {
-                  capability: "exact",
-                  selection: params.cursor ? "older" : "newest",
-                  unitId: "turn",
+  it.effect.each(["applied", "profile mismatch", "approval mode refused"])(
+    "pages exact points and waits for publication before checking child permissions (%s)",
+    (permissions) =>
+      Effect.gen(function* () {
+        let attempt: Record<string, unknown> = {};
+        let reads = 0;
+        const { adapter, threadId, start, hosts } = yield* setup({
+          version: "1.5.0",
+          responder: ({ method, params }) => {
+            if (method === "session/rewindPoints")
+              return {
+                sessionId: SESSION,
+                sourceInstanceId: "source",
+                candidates: [
+                  {
+                    capability: "exact",
+                    selection: params.cursor ? "older" : "newest",
+                    unitId: "turn",
+                  },
+                ],
+                nextCursor: params.cursor ? null : "second",
+              };
+            if (method === "session/rewind") {
+              attempt = params;
+              return { commandId: params.commandId, status: "accepted" };
+            }
+            if (method === "session/rewindRead")
+              return {
+                sessionId: SESSION,
+                sourceInstanceId: "source",
+                attempt: {
+                  ...attempt,
+                  phase: reads++ ? "ready" : "preparing",
+                  publicationState: "published",
                 },
-              ],
-              nextCursor: params.cursor ? null : "second",
-            };
-          if (method === "session/rewind") {
-            attempt = params;
-            return { commandId: params.commandId, status: "accepted" };
-          }
-          if (method === "session/rewindRead")
-            return {
-              sessionId: SESSION,
-              sourceInstanceId: "source",
-              attempt: {
-                ...attempt,
-                phase: reads++ ? "ready" : "preparing",
-                publicationState: "published",
-              },
-            };
-          if (method === "session/rewindAttach")
-            return { session: { sessionId: attempt.childSessionId, modelId: "new" } };
-          return undefined;
-        },
-      });
-      yield* start();
-      const fiber = yield* Effect.forkChild(adapter.rollbackThread(threadId, 2));
-      yield* TestClock.adjust("1 second");
-      expect((yield* Fiber.join(fiber)).conversationRolledBack).toBe(true);
-      expect(reads).toBe(2);
-      expect(attempt).toMatchObject({
-        selection: "older",
-        backgroundTasks: "keep",
-        sessionId: SESSION,
-      });
-      expect(
-        hosts[0]!.calls.find((c) => c.method === "session/rewindAttach")?.params,
-      ).toMatchObject({
-        attemptId: attempt.commandId,
-        sessionId: SESSION,
-        permissionProfile: ":ask-me",
-      });
-      expect((yield* adapter.listSessions())[0]).toMatchObject({
-        providerThreadId: attempt.childSessionId,
-        resumeCursor: { sessionId: attempt.childSessionId },
-        model: "new",
-      });
-    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+              };
+            if (method === "session/rewindAttach")
+              return {
+                session: {
+                  sessionId: attempt.childSessionId,
+                  modelId: "new",
+                  permissionState: {
+                    profileId: permissions === "profile mismatch" ? ":read-only" : ":ask-me",
+                  },
+                },
+              };
+            if (method === "session/setApprovalMode" && permissions === "approval mode refused")
+              return new MuseHostError({ operation: method, detail: "refused" });
+            return undefined;
+          },
+        });
+        yield* start();
+        const fiber = yield* Effect.forkChild(adapter.rollbackThread(threadId, 2));
+        yield* TestClock.adjust("1 second");
+        expect((yield* Fiber.join(fiber)).conversationRolledBack).toBe(permissions === "applied");
+        expect(reads).toBe(2);
+        expect(attempt).toMatchObject({
+          selection: "older",
+          backgroundTasks: "keep",
+          sessionId: SESSION,
+        });
+        expect(
+          hosts[0]!.calls.find((c) => c.method === "session/rewindAttach")?.params,
+        ).toMatchObject({
+          attemptId: attempt.commandId,
+          sessionId: SESSION,
+          permissionProfile: ":ask-me",
+        });
+        if (permissions !== "applied") {
+          expect(yield* hosts[0]!.closed).toBe(true);
+          expect((yield* adapter.listSessions())[0]?.providerThreadId).toBe(SESSION);
+          expect((yield* adapter.rollbackThread(threadId, 1)).conversationRolledBack).toBe(false);
+          return;
+        }
+        expect((yield* adapter.listSessions())[0]).toMatchObject({
+          providerThreadId: attempt.childSessionId,
+          resumeCursor: { sessionId: attempt.childSessionId },
+          model: "new",
+        });
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   it.effect("keeps the source when points are missing, unsafe or refused", () =>
@@ -473,9 +492,7 @@ describe("MuseAdapter", () => {
           },
         });
         yield* start();
-        const action = adapter.rollbackThread(threadId, 1);
-        if (reason === "refused") yield* Effect.flip(action);
-        else expect((yield* action).conversationRolledBack).toBe(false);
+        expect((yield* adapter.rollbackThread(threadId, 1)).conversationRolledBack).toBe(false);
         expect(hosts[0]!.calls.some((call) => call.method === "session/rewind")).toBe(false);
         expect((yield* adapter.listSessions())[0]?.providerThreadId).toBe(SESSION);
       }
@@ -1230,10 +1247,12 @@ describe("MuseAdapter", () => {
   );
 
   it.effect(
-    "moves to a read-only host for plan mode, but not while background work runs, nor restarts",
+    "waits for background work before switching to plan mode, restarting or rewinding the host",
     () =>
       Effect.gen(function* () {
-        const { hosts, nextEvent, start, send } = yield* setup();
+        const { adapter, threadId, hosts, nextEvent, start, send } = yield* setup({
+          version: "1.5.0",
+        });
         yield* start("full-access");
         const turn = yield* send("go");
         const host = hosts[0]!;
@@ -1256,6 +1275,12 @@ describe("MuseAdapter", () => {
           terminal: "completed",
         });
         yield* nextEvent((event) => event.type === "turn.completed");
+        expect(yield* adapter.rollbackThread(threadId, 1)).toEqual({
+          threadId,
+          turns: [{ id: turn.turnId, items: [] }],
+          conversationRolledBack: false,
+        });
+        expect(host.calls.some((call) => call.method === "session/rewindPoints")).toBe(false);
         const refused = yield* send("plan it", "plan").pipe(Effect.flip);
         expect(refused.message).toContain("still finishing background work");
         // An access change restarts the session, and waits the same way.
@@ -1314,9 +1339,9 @@ describe("MuseAdapter", () => {
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
-  it.effect("fails a running turn and ends the session when the host dies", () =>
+  it.effect("fails the running turn and reports rewind unavailable after the host dies", () =>
     Effect.gen(function* () {
-      const { hosts, nextEvent, start, send } = yield* setup();
+      const { adapter, threadId, hosts, nextEvent, start, send } = yield* setup();
       yield* start();
       const turn = yield* send("go");
       const host = hosts[0]!;
@@ -1326,6 +1351,11 @@ describe("MuseAdapter", () => {
       expect(completed.type === "turn.completed" && completed.payload.state).toBe("failed");
       const exited = yield* nextEvent((event) => event.type === "session.exited");
       expect(exited.type === "session.exited" && exited.payload.exitKind).toBe("error");
+      expect(yield* adapter.rollbackThread(threadId, 1)).toEqual({
+        threadId,
+        turns: [],
+        conversationRolledBack: false,
+      });
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 

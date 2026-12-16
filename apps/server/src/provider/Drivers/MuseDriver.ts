@@ -668,6 +668,7 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv> = {
         adapter,
         textGeneration,
         authFlows: museSignIn({
+          allowApiKeyBilling: settings.allowApiKeyBilling,
           binaryPath: currentBinary,
           environment: processEnv,
           version: snapshot.getSnapshot.pipe(

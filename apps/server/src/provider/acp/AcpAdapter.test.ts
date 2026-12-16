@@ -682,7 +682,7 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
         const messageId = MessageId.make("local");
         yield* adapter.sendTurn({ threadId, input: "hello", attachments: [], messageId });
         const [title, done] = Array.from(yield* Fiber.join(events));
-        assert.deepEqual(title?.payload, { name: "New title" });
+        assert.deepEqual(title?.payload, { metadata: { title: "New title" } });
         assert.equal(done?.type, "turn.completed");
         assert.equal(yield* Queue.take(updates), 0);
         if (mode === "autonomous") {

@@ -9,6 +9,7 @@ import type * as Scope from "effect/Scope";
 
 export function museSignIn(options: {
   readonly binaryPath: () => string;
+  readonly allowApiKeyBilling: boolean;
   readonly environment: NodeJS.ProcessEnv;
   readonly version: Effect.Effect<string | null | undefined>;
   readonly start: Effect.Effect<MuseHost, MuseHostError, Scope.Scope>;
@@ -43,14 +44,16 @@ export function museSignIn(options: {
           const type =
             flow === "logout"
               ? "logout"
-              : yield* ask({
-                  kind: "choice",
-                  message: "How do you want to sign in to Muse Code?",
-                  options: [
-                    { id: "deviceCode", label: "Meta account" },
-                    { id: "apiKey", label: "API key", detail: "Meta bills API keys per use." },
-                  ],
-                });
+              : !options.allowApiKeyBilling
+                ? "deviceCode"
+                : yield* ask({
+                    kind: "choice",
+                    message: "How do you want to sign in to Muse Code?",
+                    options: [
+                      { id: "deviceCode", label: "Meta account" },
+                      { id: "apiKey", label: "API key", detail: "Meta bills API keys per use." },
+                    ],
+                  });
           if (flow !== "logout" && type !== "deviceCode" && type !== "apiKey")
             return yield* Effect.fail({ message: "Sign-in cancelled." });
           const key =

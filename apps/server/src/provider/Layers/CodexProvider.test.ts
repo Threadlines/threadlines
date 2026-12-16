@@ -1,7 +1,10 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  CodexSettings,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
@@ -10,11 +13,15 @@ import {
 import { selectUsageAccount } from "@threadlines/shared/usageAccountSelection";
 
 import {
+  checkCodexProviderStatus,
+  type CodexAppServerProviderSnapshot,
+  type CodexWorkspaceMemory,
   codexWorkspacesFromSessions,
   mergeCodexAccountUsageRateLimits,
   reconcileCodexSnapshotAccountUsage,
 } from "./CodexProvider.ts";
 
+const defaultCodexSettings = Schema.decodeSync(CodexSettings)({});
 const decodeAccountUsage = Schema.decodeUnknownSync(ServerProviderAccountUsage);
 
 describe("codexWorkspacesFromSessions", () => {
@@ -92,6 +99,74 @@ describe("codexWorkspacesFromSessions", () => {
       { id: "available", name: "Work", current: false },
     ]);
   });
+});
+
+it("keeps saved logins through a failed workspace read after switching accounts", async () => {
+  const memory: CodexWorkspaceMemory = {};
+  const routing = {
+    chatgptAccountId: "shared",
+    backendOrigin: "https://chatgpt.com",
+    accountRoutingOverride: "NO_CONSTRAINT",
+  } as const;
+  const check = (
+    email: string,
+    accountSessions?: CodexAppServerProviderSnapshot["accountSessions"],
+    workspaceRouting: typeof routing | null = routing,
+  ) => {
+    const snapshot: CodexAppServerProviderSnapshot = {
+      version: "0.178.0",
+      account: {
+        account: { type: "chatgpt", email, planType: "pro" },
+        requiresOpenaiAuth: false,
+        workspaceRouting,
+      },
+      ...(accountSessions ? { accountSessions } : {}),
+      models: [],
+      skills: [],
+    };
+    return Effect.runPromise(
+      checkCodexProviderStatus(
+        defaultCodexSettings,
+        () => Effect.succeed(snapshot),
+        process.env,
+        memory,
+      ).pipe(Effect.provide(NodeServices.layer)),
+    );
+  };
+
+  const sessions = ["one", "two"].map((sessionId) => ({
+    sessionId,
+    email: sessionId + "@example.com",
+    isActive: sessionId === "one",
+    lastUsedAt: 1,
+    selectedWorkspaceAccountId: "shared",
+    workspaces: [{ accountId: "shared" }],
+  }));
+  await check("one@example.com", {
+    sessions: [
+      ...sessions,
+      {
+        sessionId: "unnamed",
+        displayName: "unrelated@example.com",
+        isActive: false,
+        lastUsedAt: 1,
+        workspaces: [],
+      },
+    ],
+    supportsChatgptAccountSwitching: true,
+  });
+  for (const route of [routing, null]) {
+    const { auth } = await check("two@example.com", undefined, route);
+    expect(auth.supportsChatgptAccountSwitching).toBe(true);
+    expect(auth.workspaces).toMatchObject([
+      { sessionId: "one", current: false },
+      { sessionId: "two", current: true },
+    ]);
+  }
+  const { auth } = await check("unrelated@example.com");
+  expect(auth.supportsChatgptAccountSwitching).toBeUndefined();
+  expect(auth.workspaces).toBeUndefined();
+  expect(memory.last).toBeUndefined();
 });
 
 describe("mergeCodexAccountUsageRateLimits", () => {

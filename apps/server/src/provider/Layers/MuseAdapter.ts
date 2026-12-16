@@ -3411,45 +3411,59 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
       );
 
     const rollbackThread: MuseAdapterShape["rollbackThread"] = (threadId, numTurns) =>
-      Effect.flatMap(requireSession(threadId), (ctx) =>
-        ctx.lifecycle.withPermit(
+      Effect.gen(function* () {
+        if (!Number.isInteger(numTurns) || numTurns < 1) {
+          return yield* new ProviderAdapterValidationError({
+            provider: PROVIDER,
+            operation: "rollbackThread",
+            issue: "numTurns must be an integer >= 1.",
+          });
+        }
+
+        // Checkpoint revert already restored the files. Report what Muse still
+        // remembers so the revert can finish even if the host exited.
+        const ctx = sessions.get(threadId);
+        const snapshot = (conversationRolledBack: boolean) => ({
+          threadId,
+          conversationRolledBack,
+          turns: ctx?.turns.map((turn) => ({ id: turn.id, items: [] })) ?? [],
+        });
+        if (!ctx) return snapshot(false);
+        return yield* ctx.lifecycle.withPermit(
           Effect.gen(function* () {
-            if (!Number.isInteger(numTurns) || numTurns < 1 || !canRecycle(ctx)) {
-              return yield* new ProviderAdapterValidationError({
-                provider: PROVIDER,
-                operation: "rollbackThread",
-                issue: !canRecycle(ctx)
-                  ? "Stop active and background Muse work before rewinding."
-                  : "numTurns must be an integer >= 1.",
-              });
-            }
-            const { host, profile } = yield* requireHost(ctx, "session/rewind");
+            const state = ctx.host;
+            if (!state || state.closing || ctx.stopped || !canRecycle(ctx)) return snapshot(false);
+            const { host, profile } = state;
             const config = mcpConfig(ctx, host.initialize.grantedCapabilities);
             const child = yield* rewindMuse(host, ctx.museSessionId, numTurns, ctx.turns, {
               ...(profile.permissionProfile
                 ? { permissionProfile: profile.permissionProfile }
                 : {}),
               ...(config ? { config } : {}),
-            }).pipe(Effect.mapError(requestError("session/rewind")));
+            }).pipe(Effect.orElseSucceed(() => undefined));
             if (child) {
+              if (ctx.host !== state || ctx.stopped) return snapshot(false);
               if (
                 profile.permissionProfile &&
                 child.session.permissionState?.profileId &&
                 child.session.permissionState.profileId !== profile.permissionProfile
               ) {
-                return yield* new ProviderAdapterRequestError({
-                  provider: PROVIDER,
-                  method: "session/rewindAttach",
-                  detail: "Muse Code did not apply the requested permission profile.",
-                });
+                // A child with different permissions must not serve the next turn.
+                yield* closeHost(ctx);
+                return snapshot(false);
               }
               if (child.session.approvalMode?.mode !== profile.approvalMode) {
-                yield* host
+                const changed = yield* host
                   .command("session/setApprovalMode", {
                     sessionId: child.session.sessionId,
                     mode: profile.approvalMode,
                   })
-                  .pipe(Effect.mapError(requestError("session/setApprovalMode")));
+                  .pipe(Effect.result);
+                if (ctx.host !== state || ctx.stopped) return snapshot(false);
+                if (changed._tag === "Failure") {
+                  yield* closeHost(ctx);
+                  return snapshot(false);
+                }
               }
               ctx.museSessionId = child.session.sessionId;
               ctx.model = child.session.modelId ?? undefined;
@@ -3479,17 +3493,13 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
               };
               const goal = child.history?.snapshot?.state.goal;
               if (goal || ctx.goal) yield* applyGoal(ctx, goal ?? null);
+              ctx.suggestionTurnId = undefined;
+              ctx.turns.splice(Math.max(0, ctx.turns.length - numTurns));
             }
-            ctx.suggestionTurnId = undefined;
-            ctx.turns.splice(Math.max(0, ctx.turns.length - numTurns));
-            return {
-              threadId,
-              conversationRolledBack: !!child,
-              turns: ctx.turns.map((turn) => ({ id: turn.id, items: [] })),
-            };
+            return snapshot(!!child);
           }),
-        ),
-      );
+        );
+      });
 
     /** A subagent's conversation, when Muse can read its session; else its brief and result. */
     const readSubagentTranscript: NonNullable<MuseAdapterShape["readSubagentTranscript"]> = (
