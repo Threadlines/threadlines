@@ -1241,6 +1241,30 @@ describe("deriveProviderBackgroundRuns", () => {
     };
   }
 
+  it("scans unchanged replies once and finds a PID added to the streaming message", () => {
+    const text = vi.fn(() => "A previous reply.");
+    const previous = {
+      ...assistantMessage(""),
+      id: MessageId.make("previous"),
+      get text() {
+        return text();
+      },
+    };
+    const pids = (reply: string) =>
+      deriveProviderBackgroundRuns({
+        activities: [],
+        messages: [previous, { ...assistantMessage(reply), streaming: true }],
+        pendingBackgroundTaskCount: 0,
+      }).detectionSeeds.pids;
+
+    expect(pids("Starting")).toEqual([]);
+    const reads = text.mock.calls.length;
+    expect(reads).toBeGreaterThan(0);
+    expect(pids("Starting a server")).toEqual([]);
+    expect(text).toHaveBeenCalledTimes(reads);
+    expect(pids("Starting a server with PID 4321")).toEqual([4321]);
+  });
+
   it("reconstructs active provider task rows from persisted task activity", () => {
     const { runs, detectionSeeds } = deriveProviderBackgroundRuns({
       activities: [
