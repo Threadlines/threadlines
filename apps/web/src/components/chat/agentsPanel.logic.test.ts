@@ -513,17 +513,23 @@ describe("formatLiveAgentStatusRows", () => {
       rows: [
         {
           id: "first",
+          key: "first",
           agentThreadId: "agent-first",
           name: "Router sweep",
           step: "Reading the router",
           status: "running",
+          startedAt: "2026-08-11T10:00:00.000Z",
+          provider: null,
         },
         {
           id: "second",
+          key: "second",
           agentThreadId: "agent-second",
           name: "Agent panel tests",
           step: "reading AgentsPanel.browser.tsx",
           status: "running",
+          startedAt: "2026-08-11T10:00:30.000Z",
+          provider: null,
         },
       ],
       hiddenCount: 0,
@@ -607,7 +613,7 @@ describe("formatLiveAgentStatusRows", () => {
     expect(roster.hiddenCount).toBe(1);
   });
 
-  it("falls back to a useful state label and omits settled agents", () => {
+  it("falls back to a useful state label, leaves a silent waiting agent's step empty, and omits settled agents", () => {
     expect(
       formatLiveAgentStatusRows([
         buildSubagent({
@@ -628,7 +634,50 @@ describe("formatLiveAgentStatusRows", () => {
         buildSubagent({ status: "running", statusLabel: "Running" }),
         buildSubagent({ id: "waiting", status: "waiting", statusLabel: "Waiting" }),
       ]).rows.map((row) => row.step),
-    ).toEqual(["Running", "Needs input"]);
+    ).toEqual(["Running", null]);
+  });
+
+  it("keys a line by its spawn call, so it stays the same line when the agent's id arrives", () => {
+    const pending = buildSubagent({
+      id: "pending:call-solo",
+      agentThreadId: null,
+      spawnCallId: "call-solo",
+    });
+    const named = buildSubagent({
+      id: "agent-solo",
+      agentThreadId: "agent-solo",
+      spawnCallId: "call-solo",
+    });
+    const before = formatLiveAgentStatusRows([pending]).rows[0];
+    const after = formatLiveAgentStatusRows([named]).rows[0];
+
+    expect(after?.key).toBe(before?.key);
+    // The click still opens the agent by its own id.
+    expect(after?.agentThreadId).toBe("agent-solo");
+  });
+
+  it("keeps two agents from one spawn call apart", () => {
+    const roster = formatLiveAgentStatusRows([
+      buildSubagent({ id: "agent-a", agentThreadId: "agent-a", spawnCallId: "call-pair" }),
+      buildSubagent({ id: "agent-b", agentThreadId: "agent-b", spawnCallId: "call-pair" }),
+      buildSubagent({ id: "agent-c", agentThreadId: "agent-c" }),
+    ]);
+
+    expect(roster.rows.map((row) => row.key)).toEqual(["agent-a", "agent-b", "agent-c"]);
+  });
+
+  it("carries who runs each agent for its face", () => {
+    const roster = formatLiveAgentStatusRows([
+      buildSubagent({
+        sessionProvider: ProviderDriverKind.make("claudeAgent"),
+        sessionProviderInstanceId: ProviderInstanceId.make("claude-work"),
+      }),
+    ]);
+
+    expect(roster.rows[0]?.provider).toEqual({
+      driverKind: "claudeAgent",
+      instanceId: "claude-work",
+    });
   });
 });
 
@@ -718,11 +767,11 @@ describe("summarizeTurnAgents", () => {
 
     expect(summary?.text).toBe("4 subagents · 2 running · 1 done · 1 needs you");
     expect(summary?.total).toBe(4);
-    expect(summary?.segments.map((segment) => segment.status)).toEqual([
-      "running",
-      "running",
-      "waiting",
-      "completed",
+    expect(summary?.parts).toEqual([
+      { text: "4 subagents", tone: "default" },
+      { text: "2 running", tone: "default" },
+      { text: "1 done", tone: "default" },
+      { text: "1 needs you", tone: "warning" },
     ]);
   });
 
@@ -740,10 +789,11 @@ describe("summarizeTurnAgents", () => {
     ]);
 
     expect(summary?.text).toBe("3 subagents · 1 done · 1 failed · 1 stopped");
-    expect(summary?.segments.map((segment) => segment.status)).toEqual([
-      "failed",
-      "stopped",
-      "completed",
+    expect(summary?.parts.map((part) => part.tone)).toEqual([
+      "default",
+      "default",
+      "destructive",
+      "default",
     ]);
   });
 });

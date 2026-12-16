@@ -135,6 +135,8 @@ export const AgentProviderGlyph = memo(function AgentProviderGlyph(props: {
   agentProvider: SubagentProviderRef | null;
   threadInstanceId: ProviderInstanceId | null | undefined;
   threadDriverKind: string | null | undefined;
+  /** Where the instance runs, when the caller knows it (ProviderGlyph). */
+  environmentId?: EnvironmentId | null | undefined;
   className?: string | undefined;
 }) {
   const { agentProvider } = props;
@@ -142,6 +144,7 @@ export const AgentProviderGlyph = memo(function AgentProviderGlyph(props: {
     <ProviderGlyph
       instanceId={agentProvider === null ? props.threadInstanceId : agentProvider.instanceId}
       driverKind={agentProvider === null ? props.threadDriverKind : agentProvider.driverKind}
+      environmentId={props.environmentId}
       className={props.className}
     />
   );
