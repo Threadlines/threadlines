@@ -297,7 +297,8 @@ const CODEX_SPEND_CONTROL_PLANS: ReadonlySet<string> = new Set([
 function supportsCodexSpendControlLimit(
   planType: CodexSchema.V2GetAccountRateLimitsResponse__PlanType | null | undefined,
 ): boolean {
-  return typeof planType === "string" && CODEX_SPEND_CONTROL_PLANS.has(planType);
+  // Custom providers and gateways can report a monthly cap without a ChatGPT plan.
+  return planType == null || planType === "unknown" || CODEX_SPEND_CONTROL_PLANS.has(planType);
 }
 
 function formatCodexSpendControlAmount(rawValue: string, unit: string | undefined): string {
@@ -1607,6 +1608,15 @@ export function codexWorkspacesFromSessions(
   return active.workspaces.flatMap((workspace) => {
     const id = workspace.accountId.trim();
     if (!id) return [];
+    const current = id === active.selectedWorkspaceAccountId;
+    // Government workspaces require a separate sign-in.
+    if (
+      !current &&
+      (workspace.isDeactivated ||
+        workspace.canAccessWithSession === false ||
+        workspace.isFedrampCompliantWorkspace)
+    )
+      return [];
     const name = workspace.name?.trim();
     const kind = workspace.kind?.trim();
     return [
@@ -1614,7 +1624,7 @@ export function codexWorkspacesFromSessions(
         id,
         ...(name ? { name } : {}),
         ...(kind ? { kind } : {}),
-        current: id === active.selectedWorkspaceAccountId,
+        current,
       },
     ];
   });

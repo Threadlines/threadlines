@@ -95,6 +95,7 @@ import {
   type CodexSessionRuntimeError,
   type CodexSessionRuntimeOptions,
   type CodexSessionRuntimeShape,
+  type CodexStoredThread,
 } from "./CodexSessionRuntime.ts";
 import {
   borrowCodexSignIn,
@@ -148,7 +149,6 @@ const CODEX_EXTERNAL_THREAD_SOURCE_KINDS = [
   "unknown",
 ] as const;
 
-type CodexStoredThread = EffectCodexSchema.V2ThreadReadResponse["thread"];
 type CodexStoredThreadItem = CodexStoredThread["turns"][number]["items"][number];
 type CodexPaginatedThreadItem = EffectCodexSchema.V2ThreadItemsListResponse["data"][number]["item"];
 type CodexListedThread = EffectCodexSchema.V2ThreadListResponse["data"][number];
@@ -200,6 +200,7 @@ function codexUserInputText(
         case "text":
           return part.text;
         case "image":
+          if ("imageRef" in part) return "[image]";
           return `[Image attachment: ${"url" in part ? part.url : part.fileId}]`;
         case "localImage":
           return `[Image attachment: ${part.path}]`;
@@ -571,9 +572,7 @@ function mapCodexPaginatedTranscriptEntries(
   items: ReadonlyArray<CodexPaginatedThreadItem>,
 ): ReadonlyArray<ProviderSubagentTranscriptEntry> {
   return items.flatMap((item) => {
-    // The generated item unions for thread/read and thread/items/list are the
-    // same protocol shape but carry response-scoped TypeScript aliases.
-    const mapped = mapCodexStoredItem(item as CodexStoredThreadItem);
+    const mapped = mapCodexStoredItem(item);
     return mapped === undefined ? [] : [{ ...mapped, id: item.id }];
   });
 }
@@ -612,6 +611,10 @@ export function codexFailureCategory(info: unknown): ProviderFailureCategory | u
       case "sessionBudgetExceeded":
         return "execution_limit";
       case "usageLimitExceeded":
+      case "apiKeySpendLimitExceeded":
+      case "projectSpendLimitExceeded":
+      case "organizationSpendLimitExceeded":
+      case "gatewaySpendLimitExceeded":
       case "rateLimitExceeded":
         return "rate_limit";
       case "serverOverloaded":
@@ -1017,7 +1020,7 @@ function toCanonicalItemType(raw: string | undefined | null): CanonicalItemType 
   if (type.includes("file change") || type.includes("patch") || type.includes("edit"))
     return "file_change";
   if (type.includes("mcp")) return "mcp_tool_call";
-  if (type.includes("dynamic tool")) return "dynamic_tool_call";
+  if (type === "sleep" || type.includes("dynamic tool")) return "dynamic_tool_call";
   if (type.includes("sub agent activity")) return "collab_agent_tool_call";
   if (type.includes("collab")) return "collab_agent_tool_call";
   if (type.includes("web search")) return "web_search";
@@ -1123,6 +1126,7 @@ function completedItemStatus(item: CodexLifecycleItem): "completed" | "failed" |
 }
 
 function itemDetail(item: CodexLifecycleItem): string | undefined {
+  if (item.type === "sleep") return `sleep ${item.durationMs} ms`;
   if (item.type === "webSearch") return trimText(item.query);
   const candidates = [
     "command" in item ? item.command : undefined,
@@ -4724,6 +4728,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           const page = yield* context.runtime
             .readStoredThreadItems({
               threadId: candidate.id,
+              deferImages: true,
               sortDirection: "desc",
               limit: limit - descendingEntries.length,
               ...(cursor !== undefined ? { cursor } : {}),

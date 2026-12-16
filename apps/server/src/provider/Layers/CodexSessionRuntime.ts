@@ -233,6 +233,9 @@ type CodexServiceTierOverride = CodexServiceTier | null;
 type CodexThreadTurn =
   | EffectCodexSchema.V2ThreadReadResponse["thread"]["turns"][number]
   | EffectCodexSchema.V2ThreadTurnsListResponse["data"][number];
+export type CodexStoredThread = Omit<EffectCodexSchema.V2ThreadReadResponse["thread"], "turns"> & {
+  readonly turns: ReadonlyArray<CodexThreadTurn>;
+};
 type CodexThreadItem = CodexThreadTurn["items"][number];
 
 export interface CodexSessionRuntimeOptions {
@@ -475,7 +478,7 @@ export interface CodexSessionRuntimeShape {
    * must authorize the provider thread before exposing its contents. */
   readonly readStoredThread: (
     providerThreadId: string,
-  ) => Effect.Effect<EffectCodexSchema.V2ThreadReadResponse["thread"], CodexSessionRuntimeError>;
+  ) => Effect.Effect<CodexStoredThread, CodexSessionRuntimeError>;
   /** Read thread identity and ancestry without materializing its turns. */
   readonly readStoredThreadMetadata: (
     providerThreadId: string,
@@ -3817,7 +3820,7 @@ const makeCodexSessionRuntimeIn = (
       }),
       readStoredThread: (providerThreadId) =>
         readCodexThreadTurns({ client, threadId: providerThreadId, itemsView: "full" }).pipe(
-          Effect.map(({ thread, turns }) => ({ ...thread, turns: [...turns] })),
+          Effect.map(({ thread, turns }) => ({ ...thread, turns })),
         ),
       readStoredThreadMetadata: (providerThreadId) =>
         client

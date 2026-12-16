@@ -13,6 +13,7 @@ import { describe, it } from "vite-plus/test";
 import type * as EffectCodexSchema from "effect-codex-app-server/schema";
 
 import {
+  codexFailureCategory,
   mapCodexSubagentTranscript,
   mapToRuntimeEvents,
   readCodexSubagentParentThreadId,
@@ -22,6 +23,47 @@ import { projectSubagentActivity } from "@threadlines/shared/subagentProjection"
 import { readCollabChildTurnStatus, type CodexServerNotification } from "./CodexSessionRuntime.ts";
 
 describe("CodexAdapter item mapping", () => {
+  it("reports spend limits as rate limits", () => {
+    for (const code of [
+      "gatewaySpendLimitExceeded",
+      "apiKeySpendLimitExceeded",
+      "projectSpendLimitExceeded",
+      "organizationSpendLimitExceeded",
+    ]) {
+      assert.equal(codexFailureCategory(code), "rate_limit");
+    }
+  });
+
+  it("tracks sleep from start to completion", () => {
+    const threadId = ThreadId.make("thread-1");
+    for (const phase of ["started", "completed"] as const) {
+      const [event] = mapToRuntimeEvents(
+        {
+          id: EventId.make(`sleep-${phase}`),
+          kind: "notification",
+          provider: ProviderDriverKind.make("codex"),
+          createdAt: "2026-10-18T00:00:00.000Z",
+          method: `item/${phase}`,
+          threadId,
+          turnId: TurnId.make("turn-1"),
+          itemId: ProviderItemId.make("sleep-1"),
+          payload: {
+            threadId,
+            turnId: "turn-1",
+            [`${phase}AtMs`]: 1_792_281_600_000,
+            item: { type: "sleep", id: "sleep-1", durationMs: 5000 },
+          },
+        },
+        threadId,
+      );
+      assert.equal(event?.type, `item.${phase}`);
+      assert.ok(event?.type === "item.started" || event?.type === "item.completed");
+      assert.equal(event.payload.itemType, "dynamic_tool_call");
+      assert.equal(event.payload.detail, "sleep 5000 ms");
+      assert.equal(event.payload.status, phase === "started" ? "inProgress" : "completed");
+    }
+  });
+
   it("projects tool confirmations into durable pending inputs", () => {
     const elicitation = {
       mode: "url",

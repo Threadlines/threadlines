@@ -352,7 +352,7 @@ describe("instance-scoped model selection", () => {
     const providers = [
       provider({
         instanceId: "codex",
-        models: ["gpt-5.6-terra", "gpt-5.5", "gpt-5.6-sol"],
+        models: ["gpt-5.6-terra", "gpt-5.5", "gpt-6.3-astra"],
       }),
     ];
 
@@ -363,7 +363,7 @@ describe("instance-scoped model selection", () => {
         providers,
         undefined,
       ),
-    ).toBe("gpt-5.6-sol");
+    ).toBe("gpt-6.3-astra");
   });
 
   it("falls back instead of resolving a custom slug against the wrong instance", () => {

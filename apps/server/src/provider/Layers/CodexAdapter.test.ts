@@ -916,12 +916,18 @@ transcriptLayer("CodexAdapterLive subagent transcripts", (it) => {
                     item: {
                       id: "child-user-1",
                       type: "userMessage",
-                      content: [{ type: "text", text: "Earlier instruction" }],
+                      content: [
+                        { type: "text", text: "Earlier instruction" },
+                        {
+                          type: "image",
+                          imageRef: { index: 0, itemId: "child-user-1", turnId: "child-turn" },
+                        },
+                      ],
                     },
                   },
                 ],
                 nextCursor: "page-3",
-              } as unknown as EffectCodexSchema.V2ThreadItemsListResponse)
+              } satisfies EffectCodexSchema.V2ThreadItemsListResponse)
             : ({
                 data: [
                   {
@@ -934,7 +940,7 @@ transcriptLayer("CodexAdapterLive subagent transcripts", (it) => {
                   },
                 ],
                 nextCursor: "page-2",
-              } as unknown as EffectCodexSchema.V2ThreadItemsListResponse),
+              } satisfies EffectCodexSchema.V2ThreadItemsListResponse),
         ),
       );
 
@@ -952,7 +958,7 @@ transcriptLayer("CodexAdapterLive subagent transcripts", (it) => {
           {
             id: "child-user-1",
             role: "user",
-            text: "Earlier instruction",
+            text: "Earlier instruction\n[image]",
             toolUses: [],
           },
           {
@@ -971,6 +977,7 @@ transcriptLayer("CodexAdapterLive subagent transcripts", (it) => {
         [
           {
             threadId: "child-provider-thread",
+            deferImages: true,
             sortDirection: "desc",
             limit: 2,
           },
@@ -978,6 +985,7 @@ transcriptLayer("CodexAdapterLive subagent transcripts", (it) => {
         [
           {
             threadId: "child-provider-thread",
+            deferImages: true,
             sortDirection: "desc",
             limit: 1,
             cursor: "page-2",
