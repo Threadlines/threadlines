@@ -1006,7 +1006,9 @@ const story = createStory({
     async clickStart() {
       const responded = nextCommand("thread.child-request.respond");
       await click(
-        page.locator('[data-testid="child-threads-panel"] button').filter({ hasText: /^Start$/ }),
+        page
+          .locator('[data-testid="child-threads-panel"] button')
+          .filter({ hasText: /^Start(?: all)?$/ }),
         { duration: 1100, hover: 700, hold: 250 },
       );
       await responded;

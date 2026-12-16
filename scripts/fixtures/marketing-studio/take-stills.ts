@@ -41,7 +41,9 @@ interface Picture {
   /** The file name the site uses, without `.webp`. */
   readonly name: string;
   readonly scene: string;
-  /** Hold the Rooms story at this mark (take.ts `PROMO_HOLD_AT`). */
+  /** Which staged story take.ts runs (defaults to "rooms"). */
+  readonly story?: "rooms" | "child-threads";
+  /** Hold the story at this mark (take.ts `PROMO_HOLD_AT`). */
   readonly holdAt?: string;
   /** Open the model picker on the tab whose name starts with this. */
   readonly pickerTab?: string;
@@ -54,6 +56,27 @@ interface Picture {
 export const PICTURES: ReadonlyArray<Picture> = [
   // Sol has answered on the side and Opus works on: the old picture's moment.
   { name: "two-agents", scene: "still-two-agents", holdAt: "repro", quality: 60 },
+  {
+    name: "child-threads-dark",
+    scene: "still-child-threads-dark",
+    story: "child-threads",
+    holdAt: "report-payments",
+    quality: 74,
+  },
+  {
+    name: "child-threads-light",
+    scene: "still-child-threads-light",
+    story: "child-threads",
+    holdAt: "report-payments",
+    quality: 74,
+  },
+  {
+    name: "child-threads-live",
+    scene: "still-child-threads-live",
+    story: "child-threads",
+    holdAt: "report-payments",
+    quality: 60,
+  },
   {
     name: "codex-checks-claude",
     scene: "still-codex-checks-claude",
@@ -140,13 +163,18 @@ async function rendererPage(): Promise<{ browser: Browser; page: Page }> {
  * Starts the Rooms story with no agent running (take.ts) and waits until it
  * holds at `mark`. Returns the take, to be released after the picture.
  */
-async function holdStory(mark: string): Promise<ChildProcess.ChildProcess> {
+async function holdStory(
+  mark: string,
+  story: "rooms" | "child-threads" = "rooms",
+): Promise<ChildProcess.ChildProcess> {
   FileSystem.rmSync(HOLD_FILE, { force: true });
-  const take = ChildProcess.spawn(
-    process.execPath,
-    ["take.ts", `still-${mark}`, "--rehearse", "--keep-theme"],
-    { cwd: STORY_DIR, env: { ...process.env, PROMO_HOLD_AT: mark }, stdio: "inherit" },
-  );
+  const args = ["take.ts", `still-${mark}`, "--rehearse", "--keep-theme"];
+  if (story !== "rooms") args.push(`--story=${story}`);
+  const take = ChildProcess.spawn(process.execPath, args, {
+    cwd: STORY_DIR,
+    env: { ...process.env, PROMO_HOLD_AT: mark },
+    stdio: "inherit",
+  });
   for (let waited = 0; !FileSystem.existsSync(HOLD_FILE); waited += 250) {
     if (take.exitCode !== null) throw new Error(`The story ended before ${mark}.`);
     if (waited > 180_000) throw new Error(`The story never reached ${mark}.`);
@@ -284,7 +312,7 @@ async function take(picture: Picture): Promise<void> {
   const { browser, page } = await rendererPage();
   let story: ChildProcess.ChildProcess | null = null;
   try {
-    if (picture.holdAt !== undefined) story = await holdStory(picture.holdAt);
+    if (picture.holdAt !== undefined) story = await holdStory(picture.holdAt, picture.story);
     if (picture.pickerTab !== undefined) await openPicker(page, picture.pickerTab);
     if (picture.setup) await openSetup(page);
     await cleanFrame(page);

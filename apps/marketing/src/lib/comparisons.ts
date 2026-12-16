@@ -1164,120 +1164,336 @@ export const COMPARISONS: readonly Comparison[] = [
   {
     slug: "orca",
     name: "Orca",
-    maker: "Stably",
-    title: "Orca alternative with several agents in one thread | Threadlines",
+    maker: "Stably AI",
+    title: "Orca alternative: Threadlines vs Orca",
     description:
-      "Orca and Threadlines are both free, open-source apps for running coding agents in Git worktrees. Here's where they differ, including where Orca is ahead.",
-    headline: "An Orca alternative with several agents in one thread",
+      "Comparing Orca alternatives? Both apps are free and MIT-licensed. Threadlines puts Claude Code and Codex in one room with Jujutsu, zero-account Fleet, and real Chrome control.",
+    headline: "An Orca alternative with rooms, Jujutsu and Fleet",
     summary:
-      "A fast-moving open-source app with phone apps and dozens of agents. Threadlines puts several agents in one thread.",
+      "An open-source agent IDE with bots, Monaco, plugins, and native phone apps. Threadlines focuses on multi-agent rooms, Jujutsu, real Chrome control, and zero-account Fleet.",
     intro:
-      "Orca is a free, MIT-licensed app that runs dozens of coding agents, each in its own Git worktree, with phone apps and remote servers. Threadlines is free and MIT-licensed too. It puts several agents in one thread, and an agent on one of your computers can start a thread on another.",
+      "Orca is a free, MIT-licensed agent IDE with bots, Monaco, plugins, and native phone apps. Threadlines is free and MIT-licensed too, built around multi-agent rooms, Jujutsu, real Chrome tab control, and Fleet across your computers with no account.",
+    otherVersion: "1.4.312",
     rows: [
       {
-        icon: "dollar",
-        label: "Price and license",
-        threadlines: { mark: "yes", text: "Free, MIT" },
-        other: { mark: "yes", text: "Free, MIT" },
-      },
-      {
-        icon: "monitor",
-        label: "Desktop",
-        threadlines: THREADLINES_DESKTOP,
-        other: { mark: "yes", text: "macOS, Windows, Linux" },
-      },
-      {
-        icon: "phone",
-        label: "Phone",
-        threadlines: THREADLINES_PHONE,
-        other: { mark: "yes", text: "iPhone and Android apps in beta, with alerts" },
-      },
-      {
-        icon: "agents",
-        label: "Agents",
-        threadlines: THREADLINES_AGENTS,
-        other: { text: "About 40 agents, plus any CLI agent" },
-      },
-      {
+        group: "Where they differ most",
         icon: "message",
-        label: "Several agents in one thread",
-        threadlines: { mark: "yes", text: "One can review the other's work" },
-        other: { mark: "no", text: "Each chat runs one agent" },
+        label: "Multi-agent rooms",
+        threadlines: {
+          mark: "yes",
+          text: "Invite Claude Code, Codex and others into one chat with side questions and fresh parallel reviews",
+        },
+        other: {
+          mark: "partial",
+          text: "One agent per coding chat. Bot groups let separate bots answer mentions, hosted from desktop.",
+        },
       },
       {
-        icon: "computers",
-        label: "Your other computers",
-        threadlines: THREADLINES_COMPUTERS,
-        other: { mark: "yes", text: "SSH, and remote servers in beta" },
+        group: "Where they differ most",
+        icon: "account",
+        label: "Account for relay and integrations",
+        threadlines: {
+          mark: "yes",
+          text: "No account needed for phone alerts, Fleet or cloud assistants",
+        },
+        other: {
+          mark: "partial",
+          text: "LAN, Tailscale, standard GitHub/Linear tools, Telegram and Google need none. Orca account for Relay and cloud Bot connectors (Slack, Discord, GitHub, Linear, webhooks).",
+        },
       },
       {
-        icon: "clock",
-        label: "Scheduled and event tasks",
-        threadlines: THREADLINES_TASKS,
-        other: { mark: "partial", text: "Schedules" },
-      },
-      {
-        icon: "terminal",
-        label: "Agents in your terminal",
-        threadlines: THREADLINES_TERMINAL_AGENTS,
-        other: { mark: "yes", text: "An orca command and skills" },
-      },
-      {
+        group: "Where they differ most",
         icon: "branch",
-        label: "Git worktree per task",
-        threadlines: { mark: "yes", text: "Per thread" },
-        other: { mark: "yes", text: "Per task" },
+        label: "Version control",
+        threadlines: {
+          mark: "yes",
+          text: "Git and Jujutsu, including standalone and colocated .jj repos",
+        },
+        other: { mark: "partial", text: "Git worktrees and plain folders (no Jujutsu)" },
       },
       {
-        icon: "pullRequest",
-        label: "Pull requests and CI",
-        threadlines: { mark: "yes", text: "Beside the thread, with fix and merge switches" },
-        other: { mark: "yes", text: "Fix broken checks, auto-merge, stacked PRs" },
+        group: "Where they differ most",
+        icon: "computers",
+        label: "Move threads across computers",
+        threadlines: {
+          mark: "yes",
+          text: "Move rooms and child families across Fleet computers, starting even while busy (wait or stop)",
+        },
+        other: {
+          mark: "no",
+          text: "Worktrees stay on the desktop, SSH host or Remote Orca Server that created them",
+        },
       },
       {
+        group: "Where they differ most",
+        icon: "undo",
+        label: "Undo in a shared folder",
+        threadlines: {
+          mark: "yes",
+          text: "Undoes only that thread's changes, even in a shared checkout",
+        },
+        other: {
+          mark: "partial",
+          text: "Chat rewind leaves files alone by default; optional Also rewind workspace files restores agent and manual edits and needs other chats stopped",
+        },
+      },
+      {
+        group: "Where they differ most",
         icon: "globe",
-        label: "Built-in browser",
-        threadlines: { mark: "yes", text: "Built in" },
-        other: { mark: "yes", text: "Built in, plus Design Mode" },
+        label: "Chrome and desktop control",
+        threadlines: {
+          mark: "yes",
+          text: "Approved real Chrome 144+ tabs (no extension) and native Mac and Windows apps",
+        },
+        other: {
+          mark: "partial",
+          text: "Embedded Chromium (cookie import, except Google) and beta Computer Use on macOS, Windows and Linux",
+        },
       },
       {
+        group: "Where they differ most",
+        icon: "code",
+        label: "Editor and plugins",
+        threadlines: {
+          mark: "partial",
+          text: "Inline file editing with autosave and provider plugin catalogs, plus open in your own editor",
+        },
+        other: {
+          mark: "yes",
+          text: "Built-in Monaco editor, split panes, Vim mode, file viewers and app plugin catalog",
+        },
+      },
+      {
+        group: "Agents and automation",
+        icon: "agents",
+        label: "Coding agents",
+        threadlines: {
+          text: "Claude Code, Codex, OpenCode, Muse Code, Antigravity, Grok Build, fx, Pi and community ACP agents",
+        },
+        other: {
+          text: "40+ preconfigured CLI agents (structured chat for 20), plus any CLI agent in a terminal",
+        },
+      },
+      {
+        group: "Agents and automation",
+        icon: "gauge",
+        label: "Usage limits and accounts",
+        threadlines: {
+          text: "Usage meters, pace, Continue at reset and automatic account switching",
+        },
+        other: {
+          text: "Live usage meters, hot-swap accounts and automatic account switching",
+        },
+      },
+      {
+        group: "Agents and automation",
+        icon: "clock",
+        label: "Bots, schedules and triggers",
+        threadlines: {
+          text: "Schedules, GitHub issues, webhooks and cloud assistants (no account)",
+        },
+        other: {
+          text: "Schedules, CLI automations and persistent Bots for Slack, Discord, Telegram, GitHub, Linear and Google",
+        },
+      },
+      {
+        group: "Agents and automation",
         icon: "cloud",
-        label: "Cloud agents",
-        threadlines: { mark: "no", text: "Agents run on your computers" },
-        other: { mark: "partial", text: "Experimental VMs on your own cloud account" },
+        label: "Remote machines and cloud",
+        threadlines: {
+          mark: "partial",
+          text: "Fleet links your Macs, Windows PCs and Linux machines over relay, LAN or SSH (no BYO cloud VMs)",
+        },
+        other: {
+          mark: "yes",
+          text: "Per-worktree SSH hosts, Remote Orca Servers (orca serve) and BYO cloud VMs",
+        },
+      },
+      {
+        group: "Agents and automation",
+        icon: "phone",
+        label: "Phone access",
+        threadlines: {
+          mark: "yes",
+          text: "Home Screen web app with end-to-end encrypted push alerts",
+        },
+        other: {
+          mark: "yes",
+          text: "Native iOS and Android apps (beta) with terminal, file editing and push alerts",
+        },
+      },
+      {
+        group: "Agents and automation",
+        icon: "device",
+        label: "Mobile simulators",
+        threadlines: {
+          mark: "yes",
+          text: "Live iOS Simulator and Android Emulator with markup, logs and visual diffs",
+        },
+        other: {
+          mark: "yes",
+          text: "Built-in iOS Simulator and Android emulator beside the worktree",
+        },
+      },
+      {
+        group: "Repositories, review and basics",
+        icon: "pullRequest",
+        label: "Git hosts and pull requests",
+        threadlines: {
+          mark: "yes",
+          text: "GitHub, GitLab, Bitbucket Cloud, Azure DevOps, Gitea, Forgejo and Codeberg",
+        },
+        other: {
+          mark: "yes",
+          text: "GitHub (with stacked PRs), GitLab, Bitbucket Cloud, Azure DevOps and Gitea",
+        },
+      },
+      {
+        group: "Repositories, review and basics",
+        icon: "issue",
+        label: "Issue trackers",
+        threadlines: {
+          text: "GitHub, GitLab, Jira Cloud, Azure Boards, Gitea, Forgejo and Codeberg",
+        },
+        other: { text: "GitHub, GitLab, Linear and Jira (Cloud and self-hosted)" },
+      },
+      {
+        group: "Repositories, review and basics",
+        icon: "fork",
+        label: "Multiple repos in one workspace",
+        threadlines: { mark: "no", text: "One repo per project" },
+        other: {
+          mark: "yes",
+          text: "Multi-repo task folders with aligned worktrees and unified source control",
+        },
+      },
+      {
+        group: "Repositories, review and basics",
+        icon: "eye",
+        label: "Diffs and browser tools",
+        threadlines: {
+          text: "Diff view, built-in browser with video clips and sandboxed inline HTML pages",
+        },
+        other: {
+          text: "Inline diff annotations, AI attribution, browser Design Mode and MCP apps",
+        },
+      },
+      {
+        group: "Repositories, review and basics",
+        icon: "sliders",
+        label: "Themes",
+        threadlines: {
+          text: "Live frosted-glass art, agent-built /theme designs, VS Code imports and Showcase",
+        },
+        other: { text: "Plugin themes plus Ghostty and Warp terminal theme imports" },
+      },
+      {
+        group: "Repositories, review and basics",
+        icon: "dollar",
+        label: "Price, license and desktop",
+        threadlines: { mark: "yes", text: "Free, MIT · macOS, Windows, Linux" },
+        other: { mark: "yes", text: "Free, MIT · macOS, Windows, Linux (plus Enterprise support)" },
       },
     ],
     pickThreadlines: [
-      "You want two agents in the same thread.",
-      "You want Codex to check Claude's work without leaving the chat.",
-      "You want tasks that start from a GitHub issue or a webhook.",
+      "You want Claude Code, Codex and other agents sharing one room to debug, answer side questions and run fresh parallel reviews.",
+      "You want phone push alerts, Fleet across your computers and cloud assistants without creating an account.",
+      "You use Jujutsu (jj) alongside or instead of Git, or host code on Forgejo or Codeberg.",
+      "You want agents to control approved tabs in your real Chrome browser without an extension, or native Mac and Windows apps.",
+      "You want to move a room and its child threads between your computers, or undo one thread's edits in a shared folder.",
+      "You prefer a quieter workspace focused on agent threads, diffs and previews rather than a full split-pane IDE.",
     ],
     pickOther: [
-      "You use one of the many agents only Orca runs.",
-      "You want an Android app.",
-      "You want stacked pull requests or Design Mode.",
+      "You want a built-in Monaco editor, Vim mode, split panes, file viewers and an app plugin catalog inside every worktree.",
+      "You want persistent Bots that teammates can message from Slack, Discord, Telegram, GitHub or Linear.",
+      "You use per-worktree SSH hosts, headless Remote Orca Servers, BYO cloud VMs or multi-repo task folders.",
+      "You want native iOS and Android companion apps (beta) with terminal input and file editing.",
+      "You use Linear issues, GitHub stacked PRs, Design Mode or inline diff annotations.",
+      "You rely on one of the 40+ preconfigured CLI agents or prefer switching between Chat UI and raw terminal.",
     ],
+    switching: {
+      heading: "Coming from Orca",
+      steps: [
+        {
+          title: "Keep both installed while you try it",
+          text: "Threadlines stores its own database and settings separately from Orca. Installing it won't touch your Orca workspaces, bots, plugins or config.",
+        },
+        {
+          title: "Add your repositories",
+          text: "Click Add project at the top of the sidebar and select your repo's main folder. Threadlines works with existing Git repos and detects Jujutsu (`.jj`) repos automatically.",
+        },
+        {
+          title: "Pick up active worktrees",
+          text: "Under the message box, open the workspace picker and look under Existing worktree to add active Orca worktrees as threads. Your uncommitted changes stay untouched; don't delete the worktree in Orca while you still use it.",
+        },
+        {
+          title: "Check .worktreeinclude and translate setup scripts",
+          text: "Threadlines reads `.worktreeinclude` with `.gitignore` syntax, so an unanchored `.env` can also match nested files like `apps/api/.env`. Prefix root-only paths with `/` (like `/.env`). If your repo uses `scripts.setup` in `orca.yaml`, click Add action in the top bar, paste the command, replace `$ORCA_ROOT_PATH` with `$THREADLINES_PROJECT_ROOT` and `$ORCA_WORKTREE_PATH` with `$THREADLINES_WORKTREE_PATH`, and turn on Run automatically on worktree creation.",
+        },
+        {
+          title: "Connect your agents",
+          text: "Open Settings › Providers. Threadlines reuses local Claude Code, Codex, OpenCode, Pi, Muse Code and fx CLI sign-ins. Sign in inside Threadlines if you use Antigravity, Grok Build or an isolated per-account profile from Orca.",
+        },
+        {
+          title: "Pair your phone or other computers",
+          text: "Open Settings › Connections to pair your phone or link another Mac, Windows PC or Linux computer in Fleet over relay, LAN or SSH. No account is needed.",
+        },
+      ],
+      leftBehindHeading: "What stays in Orca",
+      leftBehind: [
+        "Past Orca chats, Bot definitions (`SOUL.md`, `MEMORY.md`), Bot connectors and scheduled automations stay in Orca. Your Git branches, commits and worktrees stay in your repos.",
+        "Orca plugins, `orca.yaml` tab layouts, per-worktree SSH targets, Remote Orca Server pairings and BYO cloud VM recipes.",
+        "Multi-repo task folders, Linear issue links, GitHub stacks and inline diff annotations.",
+      ],
+    },
     faq: [
       {
-        question: "Is Orca open source?",
-        answer: "Yes. Orca is MIT-licensed, like Threadlines, and both are free.",
+        question: "Is Orca open source, and how does it compare to Threadlines on price?",
+        answer:
+          "Both Threadlines and Orca are free and MIT-licensed on macOS, Windows and Linux, and both run coding agents on your own provider subscriptions or API keys. Orca also offers paid Enterprise support and requires an Orca account for Orca Relay and cloud Bot connectors like Slack, Discord, GitHub, Linear and webhooks. Threadlines has no account.",
       },
       {
-        question: "Can I use both?",
+        question: "Can I use Threadlines and Orca side by side?",
         answer:
-          "Yes. They're separate apps, and both run the agent CLIs already on your computer with your own sign-ins.",
+          "Yes. They are separate apps with separate databases and settings. Both can open the same repositories and reuse your local CLI sign-ins for agents like Claude Code, Codex, OpenCode, Pi, Muse Code and fx.",
+      },
+      {
+        question:
+          "How do multi-agent rooms in Threadlines differ from Orca's Bots and orchestration?",
+        answer:
+          "In Threadlines, any thread can hold multiple agents like Claude Code and Codex in one room: participants see the shared conversation and answer side questions, while independent diff reviews start fresh without room history. In Orca, normal coding chats run one agent per tab, while Bots can run supervised workers in separate worktrees or answer mentions in a desktop-hosted Bot group.",
+      },
+      {
+        question: "How does Threadlines compare to other Orca alternatives and competitors?",
+        answer:
+          "Among Orca competitors, apps like Conductor focus on macOS and hosted cloud workspaces, T3 Code focuses on native phone apps and Linear, and Orca itself builds a full split-pane agent IDE with Monaco, plugins and team bots. Threadlines takes a quieter route: multi-agent rooms, Jujutsu support, real Chrome tab control with no extension, moving rooms across Fleet computers and zero-account phone alerts.",
+      },
+      {
+        question: "What carries over if I switch from Orca to Threadlines?",
+        answer:
+          "Your repositories, Git branches, active worktrees (via Existing worktree), personal skills and shared local CLI sign-ins carry over right away. Keep .worktreeinclude with leading slashes (like /.env) for root-only paths, and translate scripts.setup from orca.yaml to a Threadlines project action using $THREADLINES_PROJECT_ROOT and $THREADLINES_WORKTREE_PATH. Chat history, Bots, plugins and SSH targets stay in Orca.",
+      },
+      {
+        question: "Does Threadlines have native iOS and Android apps like Orca?",
+        answer:
+          "Threadlines uses a Home Screen web app on iOS and Android with end-to-end encrypted push alerts and no account required. Orca offers native iOS and Android companion apps in beta (pairing over LAN or Tailscale without an account, or through Orca Relay with an Orca account).",
       },
     ],
-    checkedOn: "2026-10-29",
+    checkedOn: "2026-12-16",
     sources: [
       { label: "Orca's README", url: "https://github.com/stablyai/orca" },
-      { label: "supported agents", url: "https://www.onorca.dev/docs/agents/supported" },
-      { label: "chat docs", url: "https://www.onorca.dev/docs/agents/native-chat" },
-      { label: "mobile", url: "https://www.onorca.dev/docs/mobile" },
-      { label: "remote servers", url: "https://www.onorca.dev/docs/remote-servers" },
-      { label: "automations", url: "https://www.onorca.dev/docs/cli/automations" },
-      { label: "GitHub review", url: "https://www.onorca.dev/docs/review/github" },
-      { label: "ways to run", url: "https://www.onorca.dev/docs/ways-to-run" },
+      {
+        label: "v1.4.312 release notes",
+        url: "https://github.com/stablyai/orca/releases/tag/v1.4.312",
+      },
+      { label: "supported agents", url: "https://orca.dev/docs/agents/supported" },
+      { label: "Chat UI docs", url: "https://orca.dev/docs/agents/native-chat" },
+      { label: "Bots and connectors", url: "https://orca.dev/docs/bots/connectors" },
+      { label: "mobile companion", url: "https://orca.dev/docs/mobile" },
+      { label: "ways to run", url: "https://orca.dev/docs/ways-to-run" },
+      { label: "hosted reviews", url: "https://orca.dev/docs/review/github" },
+      { label: "Computer Use docs", url: "https://orca.dev/docs/cli/computer-use" },
+      { label: "orca.yaml reference", url: "https://orca.dev/docs/model/orca-yaml" },
     ],
   },
   {
