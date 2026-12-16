@@ -5,6 +5,7 @@ import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
 import { cn } from "~/lib/utils";
 import { type ProviderInstanceEntry, providerInstanceShowsBadge } from "../../providerInstances";
 import { roomAgentKey, type RoomAgentLabel, type RoomAgentNames } from "../../rooms";
+import { Button } from "../ui/button";
 import { TickingText } from "../ui/TickingText";
 import { activityStepFromWorkLogEntry } from "./activitySteps";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
@@ -44,20 +45,24 @@ export function SideRow({ view, agents, names, queued, stop, open, toggle }: Row
   const canStop = stop && view.state === "answering";
   return (
     <div
-      className="side-row group/side-row relative isolate flex min-w-0 items-center text-[13px]"
+      className="side-row relative isolate flex min-w-0 items-center text-[13px]"
       data-side-summary=""
     >
-      {/* The hover backing is a layer of the button, drawn behind the row.
-          The row's own box stays put, so the rise still measures it and the
-          text keeps its left edge under the heading. The backing starts 8px
-          left of the agent's mark. In the chat that is where the branch line
-          ends. Above the composer it also reaches 8px past the text on the
-          right. A click on the backing opens the row too. */}
+      {/* The hover backing is a layer of this button, drawn behind it. The
+          row's own box stays put, so the rise still measures it and the text
+          keeps its left edge under the heading. The backing starts 8px left
+          of the agent's mark. In the chat that is where the branch line ends.
+          It stops short of Stop, which is a button of its own with its own
+          hover. Above the composer a row with no Stop reaches 8px past its
+          text on the right instead. */}
       <button
         type="button"
         aria-expanded={open}
         onClick={toggle}
-        className="flex h-full min-w-0 flex-1 cursor-pointer flex-wrap items-center gap-x-2 pr-1 text-left before:absolute before:inset-y-0 before:right-0 before:-left-2 before:-z-10 before:rounded-md group-hover/side-row:before:bg-muted/60 in-data-side-box:before:-right-2"
+        className={cn(
+          "relative flex h-full min-w-0 flex-1 cursor-pointer flex-wrap items-center gap-x-2 pr-2 text-left before:absolute before:inset-y-0 before:right-0 before:-left-2 before:-z-10 before:rounded-md hover:before:bg-muted/60",
+          !canStop && "in-data-side-box:pr-0 in-data-side-box:before:-right-2",
+        )}
       >
         <span className="side-name flex min-w-0 items-center gap-2 font-semibold">
           <span className="flex size-3.5 shrink-0">
@@ -114,14 +119,15 @@ export function SideRow({ view, agents, names, queued, stop, open, toggle }: Row
         />
       </button>
       {canStop && (
-        <button
-          type="button"
+        <Button
+          variant="ghost"
+          size="xs"
           aria-label={`Stop ${view.kind === "review" ? "review" : "answer"} by ${name}`}
-          className="side-stop -mr-1 h-7 shrink-0 cursor-pointer px-1 text-xs text-muted-foreground hover:text-foreground"
+          className="side-stop -mr-2 ml-1 text-muted-foreground hover:text-foreground"
           onClick={() => stop(view.sideTurnId)}
         >
           Stop
-        </button>
+        </Button>
       )}
     </div>
   );

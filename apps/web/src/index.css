@@ -3094,6 +3094,8 @@ label:has(> select#reasoning-effort) select {
 @container side-chat (width < 512px) {
   .side-row {
     height: 56px;
+  }
+  .side-row > button:first-child {
     padding-block: 6px;
   }
   .side-name {
@@ -3104,13 +3106,11 @@ label:has(> select#reasoning-effort) select {
     flex: 0 0 100%;
     padding-left: 22px;
   }
+  /* Stop sits beside the first of the row's two lines. */
   .side-stop {
-    position: absolute;
-    top: 3px;
-    right: 0;
-  }
-  .side-row:has(.side-stop) .side-chevron {
-    margin-right: 36px;
+    align-self: flex-start;
+    height: 28px;
+    margin-top: 3px;
   }
   [data-timeline-row-kind="review-arrival"] {
     --side-middle: 17px;
