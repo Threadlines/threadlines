@@ -21,6 +21,7 @@ import {
   toSortableTimestamp,
   type ThreadSortInput,
 } from "../lib/threadSort";
+import { keyedMemo } from "../lib/derivationMemo";
 import { compareNames } from "../lib/nameSort";
 import type { SidebarThreadSummary, Thread } from "../types";
 import { isLatestTurnSettled, isWaitingOnBackgroundTasks } from "../sessionShellLogic";
@@ -612,64 +613,75 @@ export function sortProjectsForSidebar<
     return [...projects];
   }
 
-  const threadsByProjectId = new Map<string, TThread[]>();
-  for (const thread of threads) {
-    const existing = threadsByProjectId.get(thread.projectId) ?? [];
-    existing.push(thread);
-    threadsByProjectId.set(thread.projectId, existing);
-  }
-
-  return [...projects].toSorted((left, right) => {
-    const rightTimestamp = getProjectSortTimestamp(
-      right,
-      threadsByProjectId.get(right.id) ?? [],
-      sortOrder,
-    );
-    const leftTimestamp = getProjectSortTimestamp(
-      left,
-      threadsByProjectId.get(left.id) ?? [],
-      sortOrder,
-    );
-    const byTimestamp =
-      rightTimestamp === leftTimestamp ? 0 : rightTimestamp > leftTimestamp ? 1 : -1;
-    if (byTimestamp !== 0) return byTimestamp;
-    return left.name.localeCompare(right.name) || left.id.localeCompare(right.id);
-  });
+  const timestamps = latestThreadTimestamps(threads, sortOrder, (thread) => thread.projectId);
+  return sortByActivity(projects, timestamps, sortOrder, (project) => project.id);
 }
 
-/** `sortProjectsForSidebar` for environment-scoped inputs: threads attribute
-    to projects by `environment:project` key so same-id projects from
-    different environments stay distinct. Archived threads are ignored. */
+function latestThreadTimestamps<T extends ThreadSortInput>(
+  threads: readonly T[],
+  sortOrder: Exclude<SidebarProjectSortOrder, "manual">,
+  projectKey: (thread: T) => string | null,
+) {
+  const timestamps = new Map<string, number>();
+  for (const thread of threads) {
+    const key = projectKey(thread);
+    if (key === null) continue;
+    const timestamp = getThreadSortTimestamp(thread, sortOrder);
+    timestamps.set(key, Math.max(timestamps.get(key) ?? Number.NEGATIVE_INFINITY, timestamp));
+  }
+  return timestamps;
+}
+
+function sortByActivity<T extends SidebarProject>(
+  projects: readonly T[],
+  timestamps: ReadonlyMap<string, number>,
+  sortOrder: Exclude<SidebarProjectSortOrder, "manual">,
+  projectKey: (project: T) => string,
+): T[] {
+  return projects
+    .map((project) => {
+      const key = projectKey(project);
+      const timestamp = timestamps.get(key) ?? getProjectSortTimestamp(project, [], sortOrder);
+      return { project, key, timestamp };
+    })
+    .sort((left, right) => {
+      if (right.timestamp !== left.timestamp) return right.timestamp > left.timestamp ? 1 : -1;
+      return (
+        left.project.name.localeCompare(right.project.name) || left.key.localeCompare(right.key)
+      );
+    })
+    .map(({ project }) => project);
+}
+
+type ScopedSortThread = ThreadSortInput & {
+  environmentId: string;
+  projectId: string;
+  archivedAt: string | null;
+};
+
+// The project pickers read the same immutable list several times per store
+// update. Share the scan without copying thread summaries into scoped rows.
+const scopedThreadTimestamps = keyedMemo(
+  (threads: readonly ScopedSortThread[], sortOrder: Exclude<SidebarProjectSortOrder, "manual">) =>
+    latestThreadTimestamps(threads, sortOrder, (thread) =>
+      thread.archivedAt === null ? `${thread.environmentId}:${thread.projectId}` : null,
+    ),
+);
+
 export function sortScopedProjectsByActivity<
   TProject extends SidebarProject & { environmentId: string },
-  TThread extends ThreadSortInput & {
-    environmentId: string;
-    projectId: string;
-    archivedAt: string | null;
-  },
 >(
   projects: readonly TProject[],
-  threads: readonly TThread[],
+  threads: readonly ScopedSortThread[],
   sortOrder: Exclude<SidebarProjectSortOrder, "manual">,
 ): TProject[] {
-  const scopedKey = (environmentId: string, id: string) => `${environmentId}:${id}`;
-  const projectByScopedKey = new Map(
-    projects.map((project) => [scopedKey(project.environmentId, project.id), project]),
+  if (projects.length < 2) return [...projects];
+  return sortByActivity(
+    projects,
+    scopedThreadTimestamps(threads, sortOrder),
+    sortOrder,
+    (project) => `${project.environmentId}:${project.id}`,
   );
-  const sortableProjects = projects.map((project) => ({
-    ...project,
-    id: scopedKey(project.environmentId, project.id),
-  }));
-  const sortableThreads = threads
-    .filter((thread) => thread.archivedAt === null)
-    .map((thread) => ({
-      ...thread,
-      projectId: scopedKey(thread.environmentId, thread.projectId) as Thread["projectId"],
-    }));
-  return sortProjectsForSidebar(sortableProjects, sortableThreads, sortOrder).flatMap((sorted) => {
-    const project = projectByScopedKey.get(sorted.id);
-    return project ? [project] : [];
-  });
 }
 
 // ── Inbox lifecycle ──────────────────────────────────────────────────

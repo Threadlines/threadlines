@@ -20,6 +20,7 @@ import {
   threadHasNewsForUser,
   shouldClearThreadSelectionOnMouseDown,
   sortProjectsForSidebar,
+  sortScopedProjectsByActivity,
   THREAD_JUMP_HINT_SHOW_DELAY_MS,
 } from "./Sidebar.logic";
 import {
@@ -989,6 +990,41 @@ function makeThread(overrides: Partial<Thread> = {}): Thread {
     ...overrides,
   };
 }
+
+describe("sortScopedProjectsByActivity", () => {
+  it("shares the thread scan across pickers and refreshes it for new activity or sort order", () => {
+    const local = makeProject();
+    const remote = makeProject({ environmentId: EnvironmentId.make("remote") });
+    const projects = [local, remote];
+    const updatedAt = vi.fn(() => "2026-03-10T10:00:00.000Z");
+    const threads = [
+      {
+        ...makeThread(),
+        get updatedAt() {
+          return updatedAt();
+        },
+      },
+      makeThread({ environmentId: remote.environmentId, createdAt: "2026-03-09T11:00:00.000Z" }),
+      makeThread({
+        environmentId: remote.environmentId,
+        updatedAt: "2026-03-12T10:00:00.000Z",
+        archivedAt: "2026-03-12T11:00:00.000Z",
+      }),
+    ];
+    expect(sortScopedProjectsByActivity(projects, threads, "updated_at")).toEqual([local, remote]);
+    expect(sortScopedProjectsByActivity([...projects], threads, "updated_at")[0]).toBe(local);
+    expect(updatedAt).toHaveBeenCalledTimes(1);
+    expect(sortScopedProjectsByActivity(projects, threads, "created_at")).toEqual([remote, local]);
+    expect(sortScopedProjectsByActivity(projects, threads, "updated_at")).toEqual([local, remote]);
+    const newer = makeThread({
+      environmentId: remote.environmentId,
+      updatedAt: "2026-03-11T10:00:00.000Z",
+    });
+    expect(sortScopedProjectsByActivity(projects, [...threads, newer], "updated_at")[0]).toBe(
+      remote,
+    );
+  });
+});
 
 describe("sortProjectsForSidebar", () => {
   it("sorts projects by the most recent user message across their threads", () => {

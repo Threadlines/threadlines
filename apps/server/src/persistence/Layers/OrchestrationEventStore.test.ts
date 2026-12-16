@@ -69,6 +69,59 @@ layer("OrchestrationEventStore", (it) => {
     }),
   );
 
+  it.effect("streams bounded pages in sequence order and stops at the requested limit", () =>
+    Effect.gen(function* () {
+      const store = yield* OrchestrationEventStore;
+      const sql = yield* SqlClient.SqlClient;
+      const now = "2026-01-01T00:00:00.000Z";
+      const threadId = ThreadId.make("thread-paged");
+      yield* Effect.addFinalizer(() =>
+        sql`DELETE FROM orchestration_events WHERE stream_id = ${threadId}`.pipe(Effect.orDie),
+      );
+      const sequences: number[] = [];
+      for (let i = 0; i < 70; i++) {
+        const event = yield* store.append({
+          type: "thread.message-sent",
+          eventId: EventId.make(`evt-page-${i}`),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: now,
+          commandId: null,
+          causationEventId: null,
+          correlationId: null,
+          metadata: {},
+          payload: {
+            threadId,
+            messageId: MessageId.make(`msg-page-${i}`),
+            role: "assistant",
+            text: String(i),
+            turnId: null,
+            streaming: false,
+            createdAt: now,
+            updatedAt: now,
+          },
+        });
+        sequences.push(event.sequence);
+      }
+      const read = (limit = 67) => store.readFromSequence(sequences[0]!, limit);
+      assert.deepEqual(
+        (yield* Stream.runCollect(read(64))).map((event) => event.sequence),
+        sequences.slice(1, 65),
+      );
+      const events = yield* Stream.runCollect(read());
+      assert.deepEqual(
+        events.map((event) => event.sequence),
+        sequences.slice(1, 68),
+      );
+
+      // A consumer that stops after one event must not decode a later page.
+      yield* sql`UPDATE orchestration_events SET payload_json = '{' WHERE sequence = ${sequences[33]!}`;
+      const first = yield* Stream.runCollect(read().pipe(Stream.take(1)));
+      assert.deepEqual(first, events.slice(0, 1));
+      assert.equal((yield* Effect.result(Stream.runDrain(read())))._tag, "Failure");
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("fails with PersistenceDecodeError when stored json is invalid", () =>
     Effect.gen(function* () {
       const eventStore = yield* OrchestrationEventStore;

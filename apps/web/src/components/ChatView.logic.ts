@@ -59,7 +59,7 @@ import type { TranscriptHighlightContextDraft } from "../lib/transcriptHighlight
 import type { DraftThreadEnvMode } from "../composerDraftStore";
 import { ownAgentSession } from "../rooms";
 import { hasActiveContextCompactionActivity } from "../lib/contextCompactionActivities";
-import { threadMemo } from "../lib/derivationMemo";
+import { keyedMemo, threadMemo } from "../lib/derivationMemo";
 import {
   deriveForkContextEntries,
   deriveMovedInEntries,
@@ -1563,6 +1563,15 @@ function deriveActivityBackgroundRunsCore(input: {
   return { baseSnapshot, knownUrls, knownPids, baseCommandHints };
 }
 
+// A streamed reply replaces one message. Keep the result of scanning each
+// unchanged message so a chat with no preview only scans the new text.
+const mentionsBackgroundRun = keyedMemo(
+  (message: ChatMessage) =>
+    (/\b(localhost|127\.0\.0\.1|\[::1\])\b/i.test(message.text) &&
+      /\b(started|running|preview|server|localhost)\b/i.test(message.text)) ||
+    extractBackgroundPidHints(message.text).length > 0,
+);
+
 function applyMessageBackgroundRunSeeds(
   core: ActivityBackgroundRunsCore,
   messages: ReadonlyArray<ChatMessage>,
@@ -1575,12 +1584,7 @@ function applyMessageBackgroundRunSeeds(
   let previewMessage: ChatMessage | undefined;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]!;
-    if (
-      message.role === "assistant" &&
-      ((/\b(localhost|127\.0\.0\.1|\[::1\])\b/i.test(message.text) &&
-        /\b(started|running|preview|server|localhost)\b/i.test(message.text)) ||
-        extractBackgroundPidHints(message.text).length > 0)
-    ) {
+    if (message.role === "assistant" && mentionsBackgroundRun(message)) {
       previewMessage = message;
       break;
     }
