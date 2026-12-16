@@ -2668,119 +2668,341 @@ export const COMPARISONS: readonly Comparison[] = [
     slug: "synara",
     name: "Synara",
     maker: "Emanuele-web04",
-    title: "Synara alternative with several agents in one thread | Threadlines",
+    title: "Synara alternative: Threadlines vs Synara",
     description:
-      "Synara and Threadlines are both free, MIT-licensed apps that grew from T3 Code. Here's where they differ, including where Synara is ahead.",
-    headline: "A Synara alternative with several agents in one thread",
+      "Comparing Synara alternatives? Both are MIT apps that grew from T3 Code. Threadlines adds multi-agent rooms, Jujutsu, 7 Git hosts, and free Fleet and phone alerts.",
+    headline: "A Synara alternative with multi-agent rooms and free Fleet",
     summary:
-      "Another app that grew from T3 Code, with hubs and a shared browser. Threadlines puts several agents in one thread.",
+      "MIT desktop app that grew from T3 Code, with Hubs, iOS Simulator and paid Synara Alto for remote and iPhone. Threadlines adds rooms, Jujutsu, 7 Git hosts and free Fleet.",
     intro:
-      "Synara began as a clone of T3 Code in March, and Threadlines grew from T3 Code too. Both are free and MIT-licensed. Synara adds hubs, where a coordinator runs workers on different agents, and a browser it shares with the agent. Threadlines lets two agents work in one thread at the same time.",
+      "Synara began as a clone of T3 Code in March 2026, and Threadlines grew from T3 Code too. Synara adds Hubs, a code editor with a debugger, and paid Synara Alto for remote and iPhone. Threadlines adds multi-agent rooms, Jujutsu, seven Git hosts, and free Fleet and phone alerts.",
+    otherVersion: "2.4.1",
     rows: [
       {
-        icon: "dollar",
-        label: "Price and license",
-        threadlines: { mark: "yes", text: "Free, MIT" },
-        other: { mark: "yes", text: "Free, MIT" },
-      },
-      {
-        icon: "monitor",
-        label: "Desktop",
-        threadlines: THREADLINES_DESKTOP,
-        other: { mark: "yes", text: "macOS, Windows, Linux" },
-      },
-      {
-        icon: "phone",
-        label: "Phone",
-        threadlines: THREADLINES_PHONE,
-        other: { mark: "yes", text: "Web client, iPhone app in early access" },
-      },
-      {
-        icon: "agents",
-        label: "Agents",
-        threadlines: THREADLINES_AGENTS,
-        other: { text: "Ten, including Devin and Factory Droid" },
-      },
-      {
+        group: "Where they differ most",
         icon: "message",
-        label: "Two agents in a thread at once",
-        threadlines: { mark: "yes", text: "One can review the other's work" },
-        other: { mark: "no", text: "One at a time, by handoff" },
+        label: "Multi-agent rooms",
+        threadlines: {
+          mark: "yes",
+          text: "Invite Claude Code, Codex and other providers into one room; Claude and Codex answer side questions, and supported providers run fresh parallel diff reviews",
+        },
+        other: {
+          mark: "partial",
+          text: "One agent per chat with provider handoffs, plus Hubs where a coordinator delegates worker chats across providers and repos",
+        },
       },
       {
+        group: "Where they differ most",
+        icon: "dollar",
+        label: "Price, license and accounts",
+        threadlines: {
+          mark: "yes",
+          text: "100% free (MIT) including Fleet, phone alerts, moving rooms, schedules and webhooks; no Threadlines account",
+        },
+        other: {
+          mark: "partial",
+          text: "Free local MIT app (no account); Synara Alto ($9.99/mo or $79.99/yr, Synara account) unlocks Remote Connections, iPhone/iPad beta, Mac Notch island, Design canvas and Mates (Beta)",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "fork",
+        label: "Multiple folders per project",
+        threadlines: { mark: "no", text: "One repo per project" },
+        other: {
+          mark: "yes",
+          text: "Multi-folder projects and Hubs coordinating work across multiple repositories",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "code",
+        label: "Built-in editor and debugger",
+        threadlines: {
+          mark: "partial",
+          text: "Side-by-side diffs, inline file editing with autosave, sandboxed inline HTML pages, plus open in your own editor",
+        },
+        other: {
+          mark: "yes",
+          text: "Built-in code editor with JavaScript debugger, Mac Quick chat, Notch island and Design canvas (Alto), background compaction and zoomable Mermaid diagrams",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "branch",
+        label: "Version control",
+        threadlines: {
+          mark: "yes",
+          text: "Git and Jujutsu (jj), including standalone and colocated .jj repos",
+        },
+        other: {
+          mark: "partial",
+          text: "Git worktrees per task (no Jujutsu)",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "pullRequest",
+        label: "Git hosts and pull requests",
+        threadlines: {
+          mark: "yes",
+          text: "GitHub, GitLab, Bitbucket Cloud, Azure DevOps, Gitea, Forgejo and Codeberg with fix switches for checks and review comments, plus auto-merge on GitHub, GitLab and Azure DevOps",
+        },
+        other: {
+          mark: "partial",
+          text: "GitHub PRs via gh CLI with stacked PRs, Code review approval and CI auto-fix (read-only GitLab issue preview via glab)",
+        },
+      },
+      {
+        group: "Desktop, testing and automation",
         icon: "computers",
         label: "Your other computers",
-        threadlines: THREADLINES_COMPUTERS,
-        other: { mark: "yes", text: "Headless server, Remote in early access" },
+        threadlines: {
+          mark: "yes",
+          text: "Free Fleet links Macs, Windows PCs and Linux over relay, LAN or SSH (no account) and moves rooms and child families even while busy (wait or stop)",
+        },
+        other: {
+          mark: "yes",
+          text: "Headless server and SSH runtimes locally, plus Remote Connections and Continue on another computer (settled single chats) with Synara Alto",
+        },
       },
       {
+        group: "Desktop, testing and automation",
+        icon: "phone",
+        label: "Phone access and alerts",
+        threadlines: {
+          mark: "yes",
+          text: "Free Home Screen web app on iOS and Android with E2E encrypted push alerts and no Threadlines account",
+        },
+        other: {
+          mark: "yes",
+          text: "Web client via headless server, plus native iPhone and iPad app (TestFlight beta) with offline cache, setup actions and alerts on Synara Alto",
+        },
+      },
+      {
+        group: "Desktop, testing and automation",
+        icon: "globe",
+        label: "Browser and desktop control",
+        threadlines: {
+          mark: "yes",
+          text: "Built-in browser with inline video clips across all platforms, plus built-in real Chrome 144+ tab control (no extension) and native app control on macOS and Windows",
+        },
+        other: {
+          mark: "partial",
+          text: "Shared in-app Chromium browser (docked or floating, WebMCP tools) and Computer Use beta on macOS only (Linux coming soon; no Windows Computer Use)",
+        },
+      },
+      {
+        group: "Desktop, testing and automation",
+        icon: "device",
+        label: "Mobile simulators",
+        threadlines: {
+          mark: "yes",
+          text: "Live iOS Simulator and Android Emulator with markup, logs and visual diffs",
+        },
+        other: {
+          mark: "partial",
+          text: "Built-in iOS Simulator pane on macOS (no Android Emulator pane)",
+        },
+      },
+      {
+        group: "Desktop, testing and automation",
         icon: "clock",
-        label: "Scheduled and event tasks",
-        threadlines: THREADLINES_TASKS,
-        other: { mark: "partial", text: "Schedules" },
+        label: "Schedules and event triggers",
+        threadlines: {
+          mark: "yes",
+          text: "Local schedules (1 catch-up within 7 days), GitHub issues, webhooks and cloud assistants, free with no account",
+        },
+        other: {
+          mark: "partial",
+          text: "Recurring Automations and Studio schedules (no webhook triggers)",
+        },
       },
       {
+        group: "Desktop, testing and automation",
         icon: "terminal",
         label: "Agents in your terminal",
-        threadlines: THREADLINES_TERMINAL_AGENTS,
-        other: { mark: "yes", text: "An MCP server for Codex or Claude Code" },
+        threadlines: {
+          mark: "yes",
+          text: "Built-in terminal plus threadlines CLI and MCP server so terminal agents can start and manage threads",
+        },
+        other: {
+          mark: "yes",
+          text: "Built-in terminal panels, External MCP server for Codex and Claude Code, Agent Gateway and headless server",
+        },
       },
       {
-        icon: "branch",
-        label: "Git worktree per task",
-        threadlines: { mark: "yes", text: "Per thread" },
-        other: { mark: "yes", text: "Per task" },
+        group: "Workspace, agents and platforms",
+        icon: "download",
+        label: "Import past agent chats",
+        threadlines: {
+          mark: "partial",
+          text: "Imports local Codex and OpenCode conversations (no Claude Code chat import yet)",
+        },
+        other: {
+          mark: "yes",
+          text: "Imports both Claude Code and Codex conversation history",
+        },
       },
       {
-        icon: "pullRequest",
-        label: "Pull requests and CI",
-        threadlines: { mark: "yes", text: "Beside the thread" },
-        other: { mark: "yes", text: "Stacked PRs and auto-fix for CI" },
+        group: "Workspace, agents and platforms",
+        icon: "agents",
+        label: "Coding agents",
+        threadlines: {
+          text: "Claude Code, Codex, OpenCode, Muse Code, Antigravity, Grok Build, fx, Pi and community ACP agents",
+        },
+        other: {
+          text: "Ten built-in providers: Claude Code, Codex, Cursor, OpenCode, Antigravity, Grok Build, Devin CLI, Pi, Oh My Pi and Factory Droid",
+        },
       },
       {
-        icon: "globe",
-        label: "Built-in browser",
-        threadlines: { mark: "yes", text: "Built in" },
-        other: { mark: "yes", text: "Shared with the agent, computer use on macOS" },
+        group: "Workspace, agents and platforms",
+        icon: "gauge",
+        label: "Usage limits and accounts",
+        threadlines: {
+          text: "5-hour/weekly pace meters, Continue at reset, multiple Claude and Codex accounts and opt-in automatic account switching on single-agent threads",
+        },
+        other: {
+          text: "Multiple accounts per provider with per-account model tabs, favorites and usage analytics (manual per-chat selection)",
+        },
+      },
+      {
+        group: "Workspace, agents and platforms",
+        icon: "issue",
+        label: "Issue trackers",
+        threadlines: {
+          mark: "yes",
+          text: "Built-in inbox for GitHub, GitLab, Jira Cloud, Azure Boards, Gitea, Forgejo and Codeberg",
+        },
+        other: {
+          mark: "partial",
+          text: "GitHub issues and read-only GitLab issue preview via glab",
+        },
+      },
+      {
+        group: "Workspace, agents and platforms",
+        icon: "undo",
+        label: "Undo in a shared folder",
+        threadlines: {
+          mark: "yes",
+          text: "Undoes only that thread's changes, including reverting non-overlapping hunks within a shared file",
+        },
+        other: {
+          mark: "partial",
+          text: "Git worktrees isolate parallel tasks; no per-thread hunk-level undo inside a shared checkout",
+        },
+      },
+      {
+        group: "Workspace, agents and platforms",
+        icon: "monitor",
+        label: "Desktop platforms",
+        threadlines: {
+          text: "macOS, Windows and Linux (x64 AppImage across distros)",
+        },
+        other: {
+          text: "macOS (Intel and Apple Silicon), Windows (x64) and Linux x64 and ARM64 (AppImage)",
+        },
       },
     ],
     pickThreadlines: [
-      "You want two agents working in the same thread at once.",
-      "You want phone alerts without signing in to anything.",
+      "You want Claude Code, Codex and other providers sharing one room, with side questions from Claude and Codex and fresh parallel diff reviews.",
+      "You want remote computer access (Fleet), moving rooms across machines, and phone push alerts on iOS and Android completely free with no account.",
+      "You use Jujutsu (jj), or manage pull requests and issues on GitLab, Bitbucket Cloud, Azure DevOps, Gitea, Forgejo or Codeberg.",
+      "You want built-in real Chrome tab control (no extension) and native app control on both macOS and Windows, plus Android Emulator alongside iOS Simulator.",
     ],
     pickOther: [
-      "You want hubs, where a coordinator runs workers on different agents.",
-      "You want the iOS Simulator, or computer use on macOS, beside the chat.",
-      "You want a built-in code editor with a JavaScript debugger.",
+      "You want Hubs (a coordinator delegating worker chats across providers and repos with shared memory and a versioned Library) or multi-folder projects.",
+      "You want a built-in code editor with a JavaScript debugger, Mac Quick chat, Notch island (Alto), Synara Design canvas (Alto) or native iPhone/iPad TestFlight beta.",
+      "You want to import Claude Code chat history, need Linux ARM64 AppImage builds, or want stacked GitHub PRs and background compaction.",
+      "You rely on Devin CLI, Factory Droid or Oh My Pi as built-in providers.",
     ],
+    switching: {
+      heading: "Coming from Synara",
+      steps: [
+        {
+          title: "Keep both apps installed while you try it",
+          text: "Threadlines and Synara store their databases and settings separately, even though both grew from T3 Code. Installing Threadlines won't touch your Synara threads, Hubs or Alto pairing.",
+        },
+        {
+          title: "Add your repositories",
+          text: "Click Add project at the top of the sidebar and select your repo's main folder. Threadlines works with existing Git repos and detects Jujutsu (`.jj`) repos automatically.",
+        },
+        {
+          title: "Pick up active worktrees",
+          text: "Open the workspace picker under the message box and look under Existing worktree to add active Synara worktrees as threads without touching uncommitted work. Don't delete the worktree in Synara while you still use it.",
+        },
+        {
+          title: "Connect your agents and bring in Codex chats",
+          text: "Open Settings › Providers. Threadlines reuses local Claude Code, Codex, OpenCode, Pi, Muse Code and fx CLI sign-ins (sign in inside Threadlines for Antigravity or Grok Build). To continue local Codex CLI or Codex app sessions stored in your standard Codex folder, open the command palette and run Bring in Codex conversation.",
+        },
+        {
+          title: "Link your phone or other computers without a subscription",
+          text: "Open Settings › Connections to pair your phone or link Macs, Windows PCs and Linux boxes in Fleet over relay, LAN or SSH with no account or subscription. To turn on phone push alerts, open Settings › Alerts on the phone (on iOS, add Threadlines to your Home Screen first).",
+        },
+      ],
+      leftBehindHeading: "What stays in Synara",
+      leftBehind: [
+        "Past Synara threads, Hubs, Library files, Mates, Tasks/Kanban boards and Synara Design canvases stay in Synara. Your Git branches, commits and worktrees stay in your repos.",
+        "Synara Alto subscriptions, Mac Notch island integration, published `trysynara.com/@handle` Artifacts and native iPhone/iPad TestFlight pairings.",
+        "Multi-folder project setups, the built-in JavaScript debugger, stacked GitHub PR metadata and built-in support for Devin CLI, Factory Droid and Oh My Pi.",
+      ],
+    },
     faq: [
       {
-        question: "Is Synara a fork of T3 Code?",
+        question: "Did both Synara and Threadlines grow from T3 Code?",
         answer:
-          "Its changelog says it started as a clone of T3 Code in March 2026. Threadlines also grew from T3 Code, and all three are MIT-licensed.",
+          "Yes. Synara's changelog notes it began as a clone of T3 Code in March 2026, and Threadlines grew from T3 Code as well. All three desktop apps are MIT-licensed, and they have since diverged significantly in architecture and features.",
       },
       {
-        question: "Can I use both?",
+        question: "Is Synara free, and what does Synara Alto cost?",
         answer:
-          "Yes. They're separate apps, and both run the agent CLIs already on your computer with your own sign-ins.",
+          "Synara's local desktop app is free and MIT-licensed with no account. Synara Alto costs $9.99/month or $79.99/year (plus tax, with a Synara account) and unlocks Remote Connections, the iPhone and iPad TestFlight beta, Mac Notch island, Synara Design canvas, published Artifacts and Mates (Beta). Threadlines includes Fleet remote access, moving rooms across computers and phone push alerts free with no account.",
+      },
+      {
+        question: "How do Threadlines rooms differ from Synara Hubs?",
+        answer:
+          "In Threadlines, multiple agents like Claude Code and Codex can join the same conversation room: participants see the shared chat, Claude and Codex answer side questions, and supported providers run fresh parallel diff reviews without room history. Synara runs one agent per chat and uses Hubs when you want a coordinator chat to delegate separate worker chats across providers and repos.",
+      },
+      {
+        question: "How do browser, desktop control and simulators compare?",
+        answer:
+          "Synara includes a shared in-app Chromium browser (with WebMCP tools), an iOS Simulator pane on macOS, and Computer Use beta on macOS only. Threadlines includes a built-in browser with inline video clips across all platforms, built-in real Chrome 144+ tab control (no extension) and native app control on both macOS and Windows, plus live iOS Simulator and Android Emulator panes.",
+      },
+      {
+        question: "Can I use Synara and Threadlines side by side?",
+        answer:
+          "Yes. They use separate databases and settings folders, and both can open the same Git repositories using your installed local CLI sign-ins for Claude Code, Codex, OpenCode and Pi.",
       },
     ],
-    checkedOn: "2026-10-29",
+    checkedOn: "2026-12-16",
     sources: [
       { label: "Synara's README", url: "https://github.com/Emanuele-web04/synara" },
-      { label: "website", url: "https://trysynara.com" },
-      { label: "handoffs", url: "https://trysynara.com/docs/workflows/handoffs" },
-      { label: "hubs", url: "https://trysynara.com/docs/features/hubs" },
-      { label: "pull requests", url: "https://trysynara.com/docs/workflows/pull-requests" },
+      { label: "website", url: "https://www.trysynara.com/" },
+      { label: "Synara Alto pricing", url: "https://www.trysynara.com/pricing" },
+      {
+        label: "v2.4.1 release",
+        url: "https://github.com/Emanuele-web04/synara/releases/tag/v2.4.1",
+      },
+      { label: "handoffs", url: "https://www.trysynara.com/docs/workflows/handoffs" },
+      { label: "hubs", url: "https://www.trysynara.com/docs/features/hubs" },
+      {
+        label: "remote connections",
+        url: "https://www.trysynara.com/docs/features/remote-connections",
+      },
+      {
+        label: "provider accounts",
+        url: "https://www.trysynara.com/docs/features/provider-accounts",
+      },
+      { label: "pull requests", url: "https://www.trysynara.com/docs/workflows/pull-requests" },
       {
         label: "browser verification",
-        url: "https://trysynara.com/docs/workflows/browser-verification",
+        url: "https://www.trysynara.com/docs/workflows/browser-verification",
       },
-      { label: "automations", url: "https://trysynara.com/docs/workflows/automations" },
-      { label: "external MCP", url: "https://trysynara.com/docs/workflows/external-mcp" },
-      { label: "headless server", url: "https://trysynara.com/docs/workflows/headless-server" },
-      { label: "computer use", url: "https://trysynara.com/docs/features/computer-use" },
-      { label: "releases", url: "https://github.com/Emanuele-web04/synara/releases" },
+      { label: "automations", url: "https://www.trysynara.com/docs/workflows/automations" },
+      { label: "iOS Simulator", url: "https://www.trysynara.com/docs/features/ios-simulator" },
+      { label: "external MCP", url: "https://www.trysynara.com/docs/workflows/external-mcp" },
+      { label: "headless server", url: "https://www.trysynara.com/docs/workflows/headless-server" },
+      { label: "computer use", url: "https://www.trysynara.com/docs/features/computer-use" },
       {
         label: "changelog",
         url: "https://github.com/Emanuele-web04/synara/blob/main/CHANGELOG.md",
