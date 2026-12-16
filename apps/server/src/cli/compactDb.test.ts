@@ -6,18 +6,281 @@ import { DatabaseSync } from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import * as NetService from "@threadlines/shared/Net";
+import * as ConfigProvider from "effect/ConfigProvider";
+import { Command } from "effect/cli";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 
 import { makeSqlitePersistenceLive } from "../persistence/Layers/Sqlite.ts";
-import { compactDatabase } from "./compactDb.ts";
+import { StorageMaintenanceLive } from "../persistence/Layers/StorageMaintenance.ts";
+import { StorageMaintenance } from "../persistence/Services/StorageMaintenance.ts";
+import { compactDatabase, compactDbCommand, inspectDatabase } from "./compactDb.ts";
 
 const NOW_ISO = "2026-07-03T00:00:00.000Z";
 
+const legacyFixture = Effect.gen(function* () {
+  const dir = yield* Effect.promise(() =>
+    NodeFs.mkdtemp(NodePath.join(NodeOs.tmpdir(), "threadlines-freelist-")),
+  );
+  yield* Effect.addFinalizer(() =>
+    Effect.promise(() => NodeFs.rm(dir, { recursive: true, force: true })),
+  );
+  const dbPath = NodePath.join(dir, "state.sqlite");
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`
+      PRAGMA auto_vacuum = NONE;
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE records (id INTEGER PRIMARY KEY, value BLOB CHECK(length(value) > 0));
+      INSERT INTO records VALUES (1, randomblob(128)), (3, randomblob(128));
+      INSERT INTO records VALUES (2, zeroblob(4194304));
+      DELETE FROM records WHERE id = 2;
+    `);
+    const rows = db.prepare("SELECT * FROM records ORDER BY id").all();
+    const freePages = Number(db.prepare("PRAGMA freelist_count").get()?.freelist_count);
+    const pageSize = Number(db.prepare("PRAGMA page_size").get()?.page_size);
+    assert.isAbove(freePages, 0);
+    return {
+      dbPath,
+      serverRuntimeStatePath: NodePath.join(dir, "server-runtime.json"),
+      rows,
+      freePages,
+      pageSize,
+    };
+  } finally {
+    db.close();
+  }
+});
+
 it.layer(NodeServices.layer)("compact-db", (it) => {
+  it.effect("reports stranded bytes without migrating or modifying the database", () =>
+    Effect.gen(function* () {
+      const fixture = yield* legacyFixture;
+      const original = yield* Effect.promise(() => NodeFs.readFile(fixture.dbPath));
+      const stats = yield* inspectDatabase(fixture.dbPath);
+      assert.equal(stats.autoVacuumMode, 0);
+      assert.equal(stats.freePages, fixture.freePages);
+      assert.equal(stats.strandedBytes, fixture.freePages * fixture.pageSize);
+      assert.equal(stats.requiredFreeBytes, original.length + 512 * 1024 * 1024);
+      assert.equal(
+        stats.requiredTempBytes,
+        original.length - stats.strandedBytes + 512 * 1024 * 1024,
+      );
+      const error = yield* Effect.flip(
+        compactDatabase({ ...fixture, availableBytesOverride: stats.requiredFreeBytes - 1 }),
+      );
+      assert.match(String(error), /Not enough free disk space/);
+      assert.isTrue(original.equals(yield* Effect.promise(() => NodeFs.readFile(fixture.dbPath))));
+    }),
+  );
+
+  it.effect("accepts the database size plus margin when most pages are free", () =>
+    Effect.gen(function* () {
+      const fixture = yield* legacyFixture;
+      const stats = yield* inspectDatabase(fixture.dbPath);
+      const result = yield* compactDatabase({
+        ...fixture,
+        skipPrune: true,
+        availableBytesOverride: stats.databaseBytes + 512 * 1024 * 1024,
+      });
+      assert.equal(result.autoVacuumAfter, 2);
+      const packed = yield* inspectDatabase(fixture.dbPath);
+      assert.equal(packed.freePages, 0);
+      assert.equal(
+        packed.requiredFreeBytes,
+        (packed.sharedVolume ? 2 : 1) * packed.databaseBytes + 512 * 1024 * 1024,
+      );
+    }),
+  );
+
+  it.effect("refuses before pruning when only the temporary directory lacks space", () =>
+    Effect.gen(function* () {
+      const fixture = yield* legacyFixture;
+      const stats = yield* inspectDatabase(fixture.dbPath);
+      const original = yield* Effect.promise(() => NodeFs.readFile(fixture.dbPath));
+      const error = yield* Effect.flip(
+        compactDatabase({
+          ...fixture,
+          readAvailableBytes: async (directory) =>
+            directory === stats.tempDirectory ? stats.requiredTempBytes - 1 : 2 ** 40,
+        }),
+      );
+      assert.match(String(error), /Not enough free disk space/);
+      assert.include(String(error), stats.tempDirectory);
+      assert.isTrue(original.equals(yield* Effect.promise(() => NodeFs.readFile(fixture.dbPath))));
+    }),
+  );
+
+  it.effect("checks and compacts a stopped server with committed rows still in the WAL", () =>
+    Effect.gen(function* () {
+      const fixture = yield* legacyFixture;
+      const baseDir = NodePath.dirname(fixture.dbPath);
+      const dbPath = NodePath.join(baseDir, "userdata", "state.sqlite");
+      yield* Effect.promise(() => NodeFs.mkdir(NodePath.dirname(dbPath)));
+      const source = new DatabaseSync(fixture.dbPath);
+      try {
+        source.exec("PRAGMA wal_autocheckpoint = 0; INSERT INTO records VALUES (4, 'only in WAL')");
+        // Copy a stationary snapshot before close checkpoints the new row.
+        yield* Effect.promise(() => NodeFs.copyFile(fixture.dbPath, dbPath));
+        yield* Effect.promise(() => NodeFs.copyFile(fixture.dbPath + "-wal", dbPath + "-wal"));
+      } finally {
+        source.close();
+      }
+      const run = Command.runWith(compactDbCommand, { version: "0.0.0" });
+      yield* run(["--base-dir", baseDir, "--check"]);
+      assert.equal((yield* inspectDatabase(dbPath)).autoVacuumMode, 0);
+      yield* run(["--base-dir", baseDir, "--skip-prune"]);
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        assert.equal(
+          db.prepare("SELECT value FROM records WHERE id = 4").get()?.value,
+          "only in WAL",
+        );
+        assert.equal(db.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum, 2);
+        assert.equal(
+          db
+            .prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'effect_sql_migrations'")
+            .get()?.n,
+          0,
+        );
+      } finally {
+        db.close();
+      }
+    }).pipe(
+      Effect.provide(
+        Layer.merge(NetService.layer, ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} }))),
+      ),
+    ),
+  );
+
+  it.effect("refuses a busy WAL database even when no server PID was recorded", () =>
+    Effect.gen(function* () {
+      const fixture = yield* legacyFixture;
+      const reader = new DatabaseSync(fixture.dbPath);
+      try {
+        reader.exec("BEGIN; SELECT * FROM records;");
+        const error = yield* Effect.flip(compactDatabase(fixture));
+        assert.match(String(error), /Could not lock/);
+        assert.deepEqual(reader.prepare("SELECT * FROM records ORDER BY id").all(), fixture.rows);
+      } finally {
+        reader.close();
+      }
+      assert.equal((yield* inspectDatabase(fixture.dbPath)).autoVacuumMode, 0);
+    }),
+  );
+
+  it.effect("rechecks free space under the exclusive lock before VACUUM", () =>
+    Effect.gen(function* () {
+      const fixture = yield* legacyFixture;
+      const stats = yield* inspectDatabase(fixture.dbPath);
+      let probes = 0;
+      const error = yield* Effect.flip(
+        compactDatabase({
+          ...fixture,
+          skipPrune: true,
+          readAvailableBytes: async (directory) => {
+            if (directory !== stats.dbDirectory || ++probes === 1) return 2 ** 40;
+            const reader = new DatabaseSync(fixture.dbPath);
+            try {
+              assert.throws(() => reader.prepare("SELECT * FROM records").all(), /locked/);
+            } finally {
+              reader.close();
+            }
+            return 0;
+          },
+        }),
+      );
+      assert.match(String(error), /Not enough free disk space/);
+      assert.equal(probes, 2);
+      assert.equal((yield* inspectDatabase(fixture.dbPath)).autoVacuumMode, 0);
+    }),
+  );
+
+  it.effect("refuses to rebuild a database that fails quick_check", () =>
+    Effect.gen(function* () {
+      const fixture = yield* legacyFixture;
+      const db = new DatabaseSync(fixture.dbPath);
+      try {
+        db.exec(
+          "PRAGMA ignore_check_constraints = ON; INSERT INTO records VALUES (4, zeroblob(0))",
+        );
+      } finally {
+        db.close();
+      }
+      const error = yield* Effect.flip(compactDatabase(fixture));
+      assert.match(String(error), /pre-compaction check/);
+      assert.equal((yield* inspectDatabase(fixture.dbPath)).autoVacuumMode, 0);
+    }),
+  );
+
+  it.effect("preserves surviving rows and enables subsequent live reclamation", () =>
+    Effect.gen(function* () {
+      const fixture = yield* legacyFixture;
+      const { dbPath } = fixture;
+      const runMaintenance = Effect.gen(function* () {
+        const maintenance = yield* StorageMaintenance;
+        return yield* maintenance.runOnce;
+      }).pipe(
+        Effect.provide(
+          StorageMaintenanceLive.pipe(
+            Layer.provideMerge(
+              makeSqlitePersistenceLive(dbPath, { backgroundWalCheckpoint: false }),
+            ),
+          ),
+        ),
+      );
+      const legacy = yield* runMaintenance;
+      assert.equal(legacy.autoVacuumMode, 0);
+      assert.equal(legacy.reclaimedPages, 0);
+      assert.equal(legacy.strandedBytes, legacy.reusableBytes);
+      assert.isAbove(legacy.strandedBytes, 1024 * 1024);
+
+      const before = (yield* Effect.promise(() => NodeFs.stat(dbPath))).size;
+      const result = yield* compactDatabase({ ...fixture, skipPrune: true });
+      const after = (yield* Effect.promise(() => NodeFs.stat(dbPath))).size;
+      assert.isAbove(before - after, 1024 * 1024);
+      assert.equal(result.autoVacuumBefore, 0);
+      assert.equal(result.autoVacuumAfter, 2);
+      assert.equal(result.maintenanceReport, null);
+      assert.equal((yield* inspectDatabase(dbPath)).databaseBytes, after);
+      const db = new DatabaseSync(dbPath);
+      try {
+        assert.equal(db.prepare("PRAGMA integrity_check").get()?.integrity_check, "ok");
+        assert.equal(db.prepare("PRAGMA auto_vacuum").get()?.auto_vacuum, 2);
+        assert.deepEqual(db.prepare("SELECT * FROM records ORDER BY id").all(), fixture.rows);
+        db.exec(
+          "INSERT INTO records VALUES (4, zeroblob(4194304)); DELETE FROM records WHERE id = 4;",
+        );
+      } finally {
+        db.close();
+      }
+      const pending = yield* inspectDatabase(dbPath);
+      assert.equal(pending.strandedBytes, 0);
+      assert.isAbove(pending.freePages, 256);
+      let checkpoints = 0;
+      const maintenance = yield* runMaintenance.pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          if (statement.compile()[0].includes("wal_checkpoint(PASSIVE)")) checkpoints++;
+          return Effect.succeed(statement);
+        }),
+      );
+      assert.equal(checkpoints, 1);
+      assert.equal(maintenance.autoVacuumMode, 2);
+      assert.equal(maintenance.reclaimedPages, pending.freePages);
+      assert.equal(maintenance.freePages, 0);
+      assert.isBelow(
+        (yield* Effect.promise(() => NodeFs.stat(dbPath))).size,
+        pending.databaseBytes,
+      );
+    }),
+  );
+
   it.effect(
     "converts a mode-0 database to incremental auto-vacuum, prunes, and shrinks file size",
     () =>
@@ -98,30 +361,6 @@ it.layer(NodeServices.layer)("compact-db", (it) => {
           compactDatabase({
             dbPath,
             serverRuntimeStatePath: runtimeStatePath,
-          }),
-        );
-        assert.isTrue(Exit.isFailure(exit));
-      } finally {
-        yield* Effect.promise(() => NodeFs.rm(tmpDir, { recursive: true, force: true }));
-      }
-    }),
-  );
-
-  it.effect("refuses to VACUUM when free disk space is below the safety margin", () =>
-    Effect.gen(function* () {
-      const tmpDir = yield* Effect.promise(() =>
-        NodeFs.mkdtemp(NodePath.join(NodeOs.tmpdir(), "threadlines-compact-space-")),
-      );
-      try {
-        const dbPath = NodePath.join(tmpDir, "state.sqlite");
-        const runtimeStatePath = NodePath.join(tmpDir, "server-runtime.json");
-        yield* Effect.promise(() => NodeFs.writeFile(dbPath, "placeholder"));
-
-        const exit = yield* Effect.exit(
-          compactDatabase({
-            dbPath,
-            serverRuntimeStatePath: runtimeStatePath,
-            availableBytesOverride: 1024,
           }),
         );
         assert.isTrue(Exit.isFailure(exit));

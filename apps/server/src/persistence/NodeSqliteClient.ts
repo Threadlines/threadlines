@@ -126,7 +126,9 @@ const makeWithDatabase = Effect.fn("makeWithDatabase")(function* (
       const statement = timeDatabaseCall(() => db.prepare(sql));
       return {
         statement,
-        hasRows: statement.columns().length > 0,
+        // incremental_vacuum yields a zero-column row per page. run() stops
+        // after the first page, so drain the whole bounded batch with all().
+        hasRows: statement.columns().length > 0 || /^\s*PRAGMA\s+incremental_vacuum\b/i.test(sql),
         isWrite: onWrite !== undefined && WRITE_STATEMENT_PATTERN.test(sql),
         readBigInts: false,
         expiresAt,

@@ -218,6 +218,27 @@ export function partitionPayloadCompactionBatches<T extends { readonly payloadBy
   return batches;
 }
 
+export const readDatabasePageStats = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const row = yield* sql<{
+    readonly autoVacuumMode: number;
+    readonly freePages: number;
+    readonly totalPages: number;
+    readonly pageSize: number;
+  }>`
+    SELECT auto_vacuum AS "autoVacuumMode", freelist_count AS "freePages",
+           page_count AS "totalPages", page_size AS "pageSize"
+    FROM pragma_auto_vacuum, pragma_freelist_count, pragma_page_count, pragma_page_size
+  `.pipe(Effect.head);
+  const reusableBytes = row.freePages * row.pageSize;
+  return {
+    ...row,
+    databaseBytes: row.totalPages * row.pageSize,
+    reusableBytes,
+    strandedBytes: row.autoVacuumMode === 0 ? reusableBytes : 0,
+  };
+});
+
 const makeStorageMaintenance = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const projectionStateRepository = yield* ProjectionStateRepository;
@@ -2398,6 +2419,8 @@ const makeStorageMaintenance = Effect.gen(function* () {
           } | null = null;
           let maxScannedSequence = startCursor;
           for (;;) {
+            // Give SQLite a lower index bound outside the tie breaker so later
+            // pages skip earlier events even when sequence can be NULL.
             const pageRows: ReadonlyArray<SequencedScanRow> =
               cursor === null
                 ? yield* sql.unsafe<SequencedScanRow>(
@@ -2427,6 +2450,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
                          ${byteLenExpr} AS "payloadBytes"
                        FROM projection_thread_activities
                        WHERE thread_id = ?
+                         AND event_sequence >= ?
                          AND event_sequence <= ?
                          AND (
                            event_sequence > ?
@@ -2448,6 +2472,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
                        LIMIT ?`,
                       [
                         thread.threadId,
+                        cursor.eventSequence,
                         minAppliedSequence,
                         cursor.eventSequence,
                         cursor.eventSequence,
@@ -2467,6 +2492,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
                          ${byteLenExpr} AS "payloadBytes"
                        FROM projection_thread_activities
                        WHERE thread_id = ?
+                         AND event_sequence >= ?
                          AND event_sequence <= ?
                          AND (
                            event_sequence > ?
@@ -2488,6 +2514,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
                        LIMIT ?`,
                       [
                         thread.threadId,
+                        cursor.eventSequence,
                         minAppliedSequence,
                         cursor.eventSequence,
                         cursor.eventSequence,
@@ -2557,29 +2584,18 @@ const makeStorageMaintenance = Effect.gen(function* () {
       };
     });
 
-  const readPageStats = Effect.gen(function* () {
-    const freeRows = yield* sql<{ readonly pages: number }>`
-      SELECT freelist_count AS "pages" FROM pragma_freelist_count
-    `;
-    const totalRows = yield* sql<{ readonly pages: number; readonly pageSize: number }>`
-      SELECT page_count AS "pages", page_size AS "pageSize" FROM pragma_page_count, pragma_page_size
-    `;
-    return {
-      freePages: freeRows[0]?.pages ?? 0,
-      totalPages: totalRows[0]?.pages ?? 0,
-      pageSize: totalRows[0]?.pageSize ?? 0,
-    };
-  }).pipe(
-    // Purely informational; a build without pragma table-valued functions
-    // must not fail the maintenance pass.
-    Effect.orElseSucceed(() => ({ freePages: 0, totalPages: 0, pageSize: 0 })),
-  );
-
   const readAutoVacuumMode = sql<{ readonly mode: number }>`
     SELECT auto_vacuum AS "mode" FROM pragma_auto_vacuum
   `.pipe(
     Effect.map((rows) => rows[0]?.mode ?? null),
     Effect.orElseSucceed(() => null),
+  );
+
+  const readFreePages = sql<{ readonly pages: number }>`
+    SELECT freelist_count AS "pages" FROM pragma_freelist_count
+  `.pipe(
+    Effect.map((rows) => rows[0]?.pages ?? 0),
+    Effect.orElseSucceed(() => 0),
   );
 
   /**
@@ -2602,7 +2618,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
           embeddedCheckpointDurationMillis: 0,
         };
       }
-      const initialFreePages = (yield* readPageStats).freePages;
+      const initialFreePages = yield* readFreePages;
       if (initialFreePages <= 0) {
         return {
           reclaimedPages: 0,
@@ -2616,12 +2632,12 @@ const makeStorageMaintenance = Effect.gen(function* () {
       const runVacuumBatches = Effect.gen(function* () {
         let reclaimed = 0;
         for (let batch = 0; batch < INCREMENTAL_VACUUM_MAX_BATCHES; batch += 1) {
-          const before = (yield* readPageStats).freePages;
+          const before = yield* readFreePages;
           if (before <= 0) {
             break;
           }
           yield* sql.unsafe(`PRAGMA incremental_vacuum(${INCREMENTAL_VACUUM_PAGES_PER_BATCH});`);
-          const after = (yield* readPageStats).freePages;
+          const after = yield* readFreePages;
           const delta = Math.max(0, before - after);
           reclaimed += delta;
           yield* Effect.yieldNow;
@@ -2885,9 +2901,18 @@ const makeStorageMaintenance = Effect.gen(function* () {
         stageDurations.walCheckpoint += Math.max(0, checkpointEnd - checkpointStart);
       }
 
-      const pageStats = yield* readPageStats;
-      const databaseBytes = pageStats.totalPages * pageStats.pageSize;
-      const reusableBytes = pageStats.freePages * pageStats.pageSize;
+      // Missing pragma table functions must not fail a maintenance pass.
+      const pageStats = yield* readDatabasePageStats.pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+        Effect.orElseSucceed(() => ({
+          autoVacuumMode,
+          freePages: 0,
+          totalPages: 0,
+          databaseBytes: 0,
+          reusableBytes: 0,
+          strandedBytes: 0,
+        })),
+      );
       const durationMillis = Math.max(0, (yield* Clock.currentTimeMillis) - startedAtMillis);
       const madeProgress =
         anythingChanged ||
@@ -2910,8 +2935,10 @@ const makeStorageMaintenance = Effect.gen(function* () {
         reclaimedPages,
         freePages: pageStats.freePages,
         totalPages: pageStats.totalPages,
-        databaseBytes,
-        reusableBytes,
+        databaseBytes: pageStats.databaseBytes,
+        reusableBytes: pageStats.reusableBytes,
+        autoVacuumMode: pageStats.autoVacuumMode,
+        strandedBytes: pageStats.strandedBytes,
         historicalThreadsChecked,
         prunedCursorThreadsAdvanced,
         compactedCursorThreadsAdvanced,
@@ -2923,16 +2950,16 @@ const makeStorageMaintenance = Effect.gen(function* () {
 
       if (
         !loggedCompactDbHint &&
-        autoVacuumMode === 0 &&
-        reusableBytes >= COMPACT_DB_HINT_MIN_FREELIST_BYTES
+        !skipIncrementalVacuum &&
+        pageStats.strandedBytes >= COMPACT_DB_HINT_MIN_FREELIST_BYTES
       ) {
         loggedCompactDbHint = true;
         yield* Effect.logInfo(
-          "SQLite database has stranded freelist pages on auto_vacuum=NONE; quit Threadlines and run `threadlines compact-db` to reclaim disk space and enable incremental auto-vacuum",
+          `SQLite can reuse ${(pageStats.strandedBytes / 1024 ** 2).toFixed(1)} MiB internally (auto_vacuum=NONE). Run \`threadlines compact-db --check\` for offline compaction instructions.`,
         ).pipe(
           Effect.annotateLogs({
-            databaseBytes,
-            reusableBytes,
+            databaseBytes: pageStats.databaseBytes,
+            strandedBytes: pageStats.strandedBytes,
             freePages: pageStats.freePages,
           }),
         );
