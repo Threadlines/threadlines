@@ -2082,134 +2082,352 @@ export const COMPARISONS: readonly Comparison[] = [
     slug: "paradev",
     name: "Paradev",
     maker: "Paradev, formerly Superset",
-    title: "Paradev (Superset) alternative for Windows and Linux | Threadlines",
+    title: "Paradev (Superset) alternative for Windows and Linux: Threadlines vs Paradev",
     description:
-      "Paradev, formerly Superset, supports macOS, with Linux experimental and Windows planned. Threadlines is a free, open-source app for Mac, Windows and Linux that puts several coding agents in one thread.",
+      "Comparing Paradev (Superset) alternatives? Both are MIT. Threadlines adds Windows and Linux builds, multi-agent rooms, Jujutsu, and free Fleet and phone alerts.",
     headline: "A Paradev (Superset) alternative for Windows and Linux",
     summary:
-      "Formerly Superset. A Mac app with paid plans. Threadlines also runs on Windows and Linux, and it's MIT-licensed.",
+      "Formerly Superset. MIT-licensed Mac app with paid Pro plans for cloud workspaces, mobile and automations. Threadlines adds Windows, multi-agent rooms and free Fleet.",
     intro:
-      "Paradev, called Superset until October, runs coding agents side by side on the Mac, with automations, cloud workspaces and team plans. Threadlines runs agents side by side on Mac, Windows and Linux. It's free and MIT-licensed, and it puts several agents in one thread.",
+      "Paradev, formerly Superset, is an MIT-licensed Mac app with paid plans for cloud workspaces, remote access, automations and mobile apps. Threadlines is MIT-licensed too, adding Windows and Linux builds, multi-agent rooms, Jujutsu, and free Fleet and phone alerts.",
+    otherVersion: "2.0.19",
     rows: [
       {
+        group: "Where they differ most",
         icon: "monitor",
-        label: "Platforms",
-        threadlines: THREADLINES_DESKTOP,
-        other: { mark: "partial", text: "macOS, Linux experimental, Windows planned" },
-      },
-      {
-        icon: "dollar",
-        label: "Price",
-        threadlines: { mark: "yes", text: "Free" },
-        other: { mark: "partial", text: "Free, Pro is $20 a month" },
-      },
-      {
-        icon: "code",
-        label: "License",
-        threadlines: { mark: "yes", text: "MIT" },
-        other: { mark: "partial", text: "Source-available, Elastic License 2.0" },
-      },
-      {
-        icon: "agents",
-        label: "Agents",
-        threadlines: THREADLINES_AGENTS,
+        label: "Desktop platforms",
+        threadlines: {
+          mark: "yes",
+          text: "macOS, Windows and Linux (x64 AppImage across distros)",
+        },
         other: {
-          text: "Claude, Codex, Gemini, Copilot and more, plus any CLI agent",
+          mark: "partial",
+          text: "macOS supported; experimental, untested Linux x64 AppImage and .deb; Windows planned with no date",
         },
       },
       {
-        icon: "message",
-        label: "Several agents in one thread",
-        threadlines: { mark: "yes", text: "One can review the other's work" },
-        other: { mark: "no", text: "One agent per session" },
+        group: "Where they differ most",
+        icon: "dollar",
+        label: "Price and paid features",
+        threadlines: {
+          mark: "yes",
+          text: "100% free (MIT) including Fleet, phone push alerts, schedules and webhooks; no Threadlines account",
+        },
+        other: {
+          mark: "partial",
+          text: "Free for 1 user locally (MIT); Pro ($20/user/mo, $16 yearly, up to 5 users), Team ($60/user/mo, $54 yearly), Ultra ($200/user/mo) and Enterprise unlock cloud workspaces, remote access, mobile, automations, Linear and Slack",
+        },
       },
       {
+        group: "Where they differ most",
+        icon: "message",
+        label: "Multi-agent rooms",
+        threadlines: {
+          mark: "yes",
+          text: "Invite Claude Code, Codex and other providers into one room; Claude and Codex answer side questions, and supported providers run fresh parallel diff reviews",
+        },
+        other: {
+          mark: "partial",
+          text: "One agent per session; split panes and Continue with another agent handoff seed a new session with recent context",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "cloud",
+        label: "Cloud workspaces",
+        threadlines: {
+          mark: "no",
+          text: "Local-first; agents run on your computers (no hosted cloud VMs)",
+        },
+        other: {
+          mark: "yes",
+          text: "Hosted cloud workspaces on Pro, Team and Ultra (up to 20 GitHub repos per environment) plus Bring Your Own Cloud on Linux",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "branch",
+        label: "Version control",
+        threadlines: {
+          mark: "yes",
+          text: "Git and Jujutsu (jj), including standalone and colocated .jj repos",
+        },
+        other: {
+          mark: "partial",
+          text: "Git worktrees for projects and scratch sessions without a repo (no Jujutsu)",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "phone",
+        label: "Phone access and alerts",
+        threadlines: {
+          mark: "yes",
+          text: "Free Home Screen web app on iOS and Android with E2E encrypted push alerts today and no account",
+        },
+        other: {
+          mark: "partial",
+          text: "Native iPhone/iPad (iOS/iPadOS 26+) and Android apps on Pro+; push notifications listed as coming",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "clock",
+        label: "Automations and triggers",
+        threadlines: {
+          mark: "partial",
+          text: "Free local schedules, GitHub issues, webhooks and cloud assistants (no account; schedules need the app running)",
+        },
+        other: {
+          mark: "yes",
+          text: "On Pro+ (Microsoft Teams triggers need Enterprise): schedules plus GitHub, Slack, Linear, Sentry, Notion, Microsoft Teams and webhooks on local hosts or cloud",
+        },
+      },
+      {
+        group: "Remote, agents and testing",
         icon: "computers",
         label: "Your other computers",
-        threadlines: THREADLINES_COMPUTERS,
-        other: { mark: "partial", text: "Remote Access on Pro" },
+        threadlines: {
+          mark: "yes",
+          text: "Free Fleet links Macs, Windows PCs and Linux over relay, LAN or SSH, and moves rooms and child families across computers (wait or stop if busy)",
+        },
+        other: {
+          mark: "partial",
+          text: "Paradev Relay, SSH host setup and port forwarding on Pro+; workspaces stay on the host machine",
+        },
       },
       {
-        icon: "clock",
-        label: "Scheduled and event tasks",
-        threadlines: THREADLINES_TASKS,
-        other: { mark: "yes", text: "Schedules, GitHub, Slack, Linear and more, on Pro" },
+        group: "Remote, agents and testing",
+        icon: "agents",
+        label: "Coding agents",
+        threadlines: {
+          text: "Claude Code, Codex, OpenCode, Muse Code, Antigravity, Grok Build, fx, Pi and community ACP agents",
+        },
+        other: {
+          text: "20+ built-in CLI agents including Claude Code, Codex, Amp, Gemini CLI, Copilot, OpenCode, Cursor Agent, Droid, Devin and Kiro (CLI/Chat toggle over ACP for Claude Code, Codex, OpenCode, Antigravity and Pi)",
+        },
       },
       {
-        icon: "terminal",
-        label: "Agents in your terminal",
-        threadlines: THREADLINES_TERMINAL_AGENTS,
-        other: { mark: "yes", text: "A CLI, an SDK and an MCP server" },
+        group: "Remote, agents and testing",
+        icon: "gauge",
+        label: "Usage limits and accounts",
+        threadlines: {
+          text: "5-hour/weekly pace meters, Continue at reset, multiple Claude and Codex accounts and opt-in automatic account switching on single-agent threads",
+        },
+        other: {
+          text: "Token-cost analytics, subscription quota meters, ordered multiple accounts (picks first available account at launch; manual Switch account on limit cards)",
+        },
       },
       {
-        icon: "branch",
-        label: "Git worktree per task",
-        threadlines: { mark: "yes", text: "Per thread" },
-        other: { mark: "yes", text: "Per workspace" },
-      },
-      {
-        icon: "pullRequest",
-        label: "Pull requests and CI",
-        threadlines: { mark: "yes", text: "Beside the thread" },
-        other: { mark: "yes", text: "Every check, and merge" },
-      },
-      {
+        group: "Remote, agents and testing",
         icon: "globe",
-        label: "Built-in browser",
-        threadlines: { mark: "yes", text: "Built in" },
-        other: { mark: "yes", text: "Built in, plus Design Mode" },
+        label: "Browser and desktop control",
+        threadlines: {
+          mark: "yes",
+          text: "Built-in browser with inline video clips across all platforms, plus built-in real Chrome 144+ tab control (no extension) and native app control on macOS and Windows",
+        },
+        other: {
+          mark: "yes",
+          text: "Built-in browser with DevTools, Design Mode and extensions, plus optional third-party Browser Use (real Chrome) and Cua Driver or Peekaboo (native apps)",
+        },
       },
       {
-        icon: "cloud",
-        label: "Cloud agents",
-        threadlines: { mark: "no", text: "Agents run on your computers" },
-        other: { mark: "partial", text: "Early access on Team" },
+        group: "Remote, agents and testing",
+        icon: "device",
+        label: "Mobile simulators",
+        threadlines: {
+          mark: "yes",
+          text: "Live iOS Simulator and Android Emulator with markup, logs and visual diffs",
+        },
+        other: {
+          mark: "no",
+          text: "No built-in iOS Simulator or Android Emulator pane",
+        },
       },
       {
-        icon: "phone",
-        label: "Phone",
-        threadlines: THREADLINES_PHONE,
-        other: { mark: "partial", text: "iPhone and iPad app on Pro, alerts coming" },
+        group: "Remote, agents and testing",
+        icon: "terminal",
+        label: "Terminal, CLI and SDK",
+        threadlines: {
+          mark: "yes",
+          text: "Built-in terminal plus threadlines CLI and MCP server so terminal agents can start and manage threads",
+        },
+        other: {
+          mark: "yes",
+          text: "Daemon-backed terminals that survive restarts, paradev/superset CLI, SDK and MCP server",
+        },
+      },
+      {
+        group: "Repositories, review and teams",
+        icon: "pullRequest",
+        label: "Git hosts and pull requests",
+        threadlines: {
+          mark: "yes",
+          text: "GitHub, GitLab, Bitbucket Cloud, Azure DevOps, Gitea, Forgejo and Codeberg with fix switches for checks and review comments, plus auto-merge on GitHub, GitLab and Azure DevOps",
+        },
+        other: {
+          mark: "partial",
+          text: "Full GitHub PR split-view via gh CLI with checks, review threads and stacked PRs; non-GitHub repos work locally without cross-machine identity",
+        },
+      },
+      {
+        group: "Repositories, review and teams",
+        icon: "issue",
+        label: "Issue trackers and plugins",
+        threadlines: {
+          text: "Built-in issue inbox for GitHub, GitLab, Jira Cloud, Azure Boards, Gitea, Forgejo and Codeberg, plus provider plugin catalogs",
+        },
+        other: {
+          text: "MCP plugins for GitHub, GitLab.com, Linear, Sentry, Slack, Notion, Stripe, Supabase, Gmail and more (Linear and Slack integrations on Pro+)",
+        },
+      },
+      {
+        group: "Repositories, review and teams",
+        icon: "undo",
+        label: "Undo in a shared folder",
+        threadlines: {
+          mark: "yes",
+          text: "Undoes only that thread's changes, even when several threads share one folder",
+        },
+        other: {
+          mark: "partial",
+          text: "One branch per Git worktree workspace; no per-thread undo inside a shared checkout",
+        },
+      },
+      {
+        group: "Repositories, review and teams",
+        icon: "eye",
+        label: "Editor, diffs and pages",
+        threadlines: {
+          text: "Side-by-side diffs, inline file editing with autosave, sandboxed inline HTML pages, live frosted-glass /theme art and VS Code theme imports",
+        },
+        other: {
+          text: "Built-in file editor with auto-save, split/unified diffs, publishable Pages and custom JSON themes",
+        },
+      },
+      {
+        group: "Repositories, review and teams",
+        icon: "shield",
+        label: "Teams and enterprise",
+        threadlines: {
+          mark: "no",
+          text: "Personal MIT desktop app; no hosted team billing, SAML SSO, SCIM or SOC 2 Type II",
+        },
+        other: {
+          mark: "yes",
+          text: "Pro, Team, Ultra and Enterprise plans with org workspaces, shared cloud pools, SAML SSO, SCIM, audit logs and SOC 2 Type II",
+        },
       },
     ],
     pickThreadlines: [
-      "You work on Windows or Linux.",
-      "You want a free, MIT-licensed app.",
-      "You want two agents in the same thread.",
-      "You want phone alerts today.",
+      "You work on Windows or Linux and want a supported desktop app, not an experimental build.",
+      "You want Claude Code, Codex and other providers sharing one room, with side questions from Claude and Codex and fresh parallel diff reviews.",
+      "You want remote access across your computers (Fleet), phone push alerts today, schedules and webhooks free with no account.",
+      "You use Jujutsu (jj) alongside or instead of Git, or host code on GitLab, Bitbucket Cloud, Azure DevOps, Gitea, Forgejo or Codeberg.",
+      "You want built-in iOS Simulator and Android Emulator testing, built-in real Chrome tab control (no extension or separate CLI) on macOS and Windows, or moving rooms between computers.",
     ],
     pickOther: [
-      "You want automations that start from Slack, Linear or Sentry.",
-      "Your team wants hosted cloud workspaces and organization features.",
-      "You want a native iPad app.",
+      "You want hosted Cloud Workspaces (with up to 20 GitHub repos per environment) or Bring Your Own Cloud on a Linux server.",
+      "You want automations triggered by Slack, Linear, Sentry, Notion or Microsoft Teams, or MCP plugins for services like Stripe and Supabase.",
+      "You want native iPhone, iPad and Android apps, browser Design Mode, stacked GitHub PRs or daemon-backed terminals that survive restarts.",
+      "You rely on one of Paradev's 20+ built-in CLI agents like Amp, Copilot, Cursor Agent, Droid, Devin or Kiro, or switching a live session between CLI and Chat.",
+      "Your team needs shared cloud usage pools, SAML SSO, SCIM provisioning, audit logs or a SOC 2 Type II report.",
     ],
+    switching: {
+      heading: "Coming from Paradev (Superset)",
+      steps: [
+        {
+          title: "Keep both apps installed while you try it",
+          text: "Threadlines stores its database and settings separately from `~/.paradev` (and `~/.superset`). Installing it won't touch your Paradev workspaces, cloud environments or automations.",
+        },
+        {
+          title: "Add your repositories",
+          text: "Click Add project at the top of the sidebar and select your repo's main folder. Threadlines works with existing Git repos and detects Jujutsu (`.jj`) repos automatically.",
+        },
+        {
+          title: "Pick up active Paradev worktrees",
+          text: "Paradev stores local worktrees under `~/.paradev/worktrees/` (or `~/.superset/worktrees/`). Open the workspace picker under the message box and look under Existing worktree to add active ones as threads without touching uncommitted work. Don't delete the workspace in Paradev while you still use it.",
+        },
+        {
+          title: "Translate .paradev/config.json lifecycle scripts",
+          text: "If your repo uses `setup` or `run` commands in `.paradev/config.json` (or `.superset/config.json`), click Add action in the top bar and paste each command. Replace `$SUPERSET_ROOT_PATH` or `$PARADEV_ROOT_PATH` with `$THREADLINES_PROJECT_ROOT`. For worktree setup scripts, replace `$SUPERSET_WORKSPACE_PATH` or `$PARADEV_WORKSPACE_PATH` with `$THREADLINES_WORKTREE_PATH` and turn on Run automatically on worktree creation; for `run` commands that also run in your main checkout, use `$PWD` or `${THREADLINES_WORKTREE_PATH:-$THREADLINES_PROJECT_ROOT}` instead, because `$THREADLINES_WORKTREE_PATH` is only set in worktrees. Scripts that depend on `$SUPERSET_WORKSPACE_NAME` or `$PARADEV_WORKSPACE_NAME` need a manual replacement, since Threadlines doesn't set an equivalent variable.",
+        },
+        {
+          title: "Connect your agents",
+          text: "Open Settings › Providers. Threadlines reuses local Claude Code, Codex, OpenCode, Pi, Muse Code and fx CLI sign-ins. Sign in inside Threadlines if you use Grok Build or Antigravity (if you used Antigravity through a Paradev Managed key, sign in with your own Google account in Threadlines).",
+        },
+        {
+          title: "Link your phone or other computers without an account",
+          text: "Open Settings › Connections to pair your phone for push alerts or link Macs, Windows PCs and Linux boxes in Fleet over relay, LAN or SSH. No account or subscription is needed.",
+        },
+      ],
+      leftBehindHeading: "What stays in Paradev",
+      leftBehind: [
+        "Past Paradev sessions, terminal scrollback, published Pages and scratch sessions in `~/.paradev/sessions/`. Your Git branches, commits and worktrees stay in your repos.",
+        "Cloud Workspaces, Bring Your Own Cloud hosts, Paradev Relay pairings, Paradev MCP plugins and Pro/Enterprise automations (Slack, Linear, Sentry, Notion, Teams).",
+        "`.paradev/config.json` (or `.superset/config.json`) teardown hooks, browser Design Mode state and custom Paradev JSON themes.",
+      ],
+    },
     faq: [
       {
         question: "Is Paradev the same as Superset?",
         answer:
-          "Yes. Superset renamed itself Paradev in October 2026, and its command-line tool is still called superset.",
+          "Yes. Superset renamed itself Paradev in October 2026. Existing .superset/ repo configs still work, ~/.superset migrates to ~/.paradev with a symlink, and both paradev and superset CLI commands are supported.",
       },
       {
-        question: "Is Paradev open source?",
+        question: "Is Paradev open source, and how does it compare to Threadlines on price?",
         answer:
-          "Its code is public under the Elastic License 2.0, which isn't an OSI-approved open-source license. Threadlines is MIT-licensed.",
+          "Both Threadlines and Paradev are MIT-licensed. Threadlines is 100% free with no account, including Fleet remote access, phone push alerts, schedules and webhooks. Paradev's desktop app and local workspaces are free for 1 user, while Pro ($20/user/month or $16 billed yearly, up to 5 users), Team ($60/user/month or $54 billed yearly), Ultra ($200/user/month) and Enterprise unlock Cloud Workspaces, Remote Access, mobile apps, automations, Linear and Slack integrations.",
       },
       {
-        question: "Does Paradev run on Windows?",
+        question: "Does Paradev run on Windows or Linux?",
         answer:
-          "Not yet. Its FAQ lists Windows as planned with no date, and Linux as experimental. Threadlines has a Windows installer and a Linux AppImage today.",
+          "Paradev supports macOS (Apple Silicon and Intel). It ships an experimental, untested Linux x64 AppImage and .deb with each release, and its FAQ lists Windows as planned with no date. Threadlines ships supported desktop builds for macOS, Windows and Linux (x64 AppImage across distros) today.",
+      },
+      {
+        question: "How do multi-agent rooms in Threadlines differ from Paradev?",
+        answer:
+          "In Threadlines, you can invite Claude Code, Codex and other providers into the same room: participants share the conversation, Claude and Codex answer side questions, and supported providers run fresh parallel diff reviews without room history. Paradev runs one agent per session, with split panes or a Continue with another agent handoff that seeds a fresh session with recent context.",
+      },
+      {
+        question: "What carries over if I switch from Paradev (Superset) to Threadlines?",
+        answer:
+          "Your repositories, Git branches, active worktrees in ~/.paradev/worktrees/ (via Existing worktree) and local CLI sign-ins for Claude Code, Codex, OpenCode, Pi, Muse Code and fx carry over. Translate setup and run commands from .paradev/config.json (or .superset/config.json) to Threadlines project actions using $THREADLINES_PROJECT_ROOT and $THREADLINES_WORKTREE_PATH (or $PWD for local run actions). Cloud Workspaces, automations, Paradev MCP plugins and past sessions stay in Paradev.",
+      },
+      {
+        question: "How does Threadlines compare to other Paradev (Superset) alternatives?",
+        answer:
+          "Among Paradev alternatives, Conductor focuses on macOS and cloud workspaces, Orca focuses on a split-pane IDE with Monaco and bots, and T3 Code focuses on native mobile apps and Linear. Threadlines focuses on cross-platform Mac, Windows and Linux support, multi-agent rooms, Jujutsu, seven Git hosts, live mobile simulators, built-in real Chrome tab control with no extension on macOS and Windows, and free Fleet and phone push alerts with no account.",
       },
     ],
-    checkedOn: "2026-10-29",
+    checkedOn: "2026-12-16",
     sources: [
+      { label: "Paradev's README", url: "https://github.com/ParadevAI/Paradev" },
+      {
+        label: "MIT license",
+        url: "https://github.com/ParadevAI/Paradev/blob/main/LICENSE.md",
+      },
+      {
+        label: "v2.0.19 release",
+        url: "https://github.com/ParadevAI/Paradev/releases/tag/desktop-v2.0.19",
+      },
       { label: "Paradev's FAQ", url: "https://docs.paradev.com/faq" },
       { label: "pricing", url: "https://paradev.com/pricing" },
-      { label: "GitHub repository", url: "https://github.com/ParadevAI/Paradev" },
+      { label: "AI agents", url: "https://docs.paradev.com/agent-integration" },
+      { label: "chat interface", url: "https://docs.paradev.com/chat" },
       { label: "agent sessions", url: "https://docs.paradev.com/agent-sessions" },
+      { label: "usage and accounts", url: "https://docs.paradev.com/usage" },
       { label: "automations", url: "https://docs.paradev.com/automations" },
       { label: "remote access", url: "https://docs.paradev.com/remote-access" },
-      { label: "MCP server", url: "https://docs.paradev.com/mcp-server" },
       { label: "cloud workspaces", url: "https://docs.paradev.com/cloud-workspaces" },
+      { label: "Bring Your Own Cloud", url: "https://docs.paradev.com/bring-your-own-cloud" },
+      { label: "mobile app", url: "https://docs.paradev.com/mobile" },
+      { label: "in-app browser", url: "https://docs.paradev.com/browser" },
+      { label: "computer control", url: "https://docs.paradev.com/computer" },
+      { label: "pull requests", url: "https://docs.paradev.com/pull-requests" },
+      { label: "plugins", url: "https://docs.paradev.com/plugins/available" },
+      { label: "lifecycle scripts", url: "https://docs.paradev.com/setup-teardown-scripts" },
+      { label: "MCP server", url: "https://docs.paradev.com/mcp-server" },
     ],
   },
   {
