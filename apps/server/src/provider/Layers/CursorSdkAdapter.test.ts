@@ -161,7 +161,7 @@ const CATALOG: ReadonlyArray<CursorSdkModelListItem> = [
   },
 ];
 
-describe("Grok Build tool approvals", () => {
+describe("Grok Build tool approvals and URL prompts", () => {
   it("only offers Supervised when the installed or next SDK supports it", () => {
     const supported = ["approval-required", "auto", "full-access"];
     expect(cursorPresentation(undefined).supportedRuntimeModes).toEqual(supported);
@@ -195,7 +195,20 @@ describe("Grok Build tool approvals", () => {
     }
   });
 
-  const start = (cwd: string) =>
+  const elicitation = {
+    serverName: "calendar",
+    toolCallId: "call",
+    toolName: "list",
+    mode: "url" as const,
+    elicitationId: "server-id",
+    host: "example.org",
+    url: "https://example.org/login",
+    message: "Sign in",
+  };
+  const start = (
+    cwd: string,
+    runtimeMode: "approval-required" | "full-access" = "approval-required",
+  ) =>
     Effect.gen(function* () {
       const threadId = ThreadId.make("approval-thread");
       const run = { sessionKey: threadId, runId: "run" };
@@ -211,6 +224,15 @@ describe("Grok Build tool approvals", () => {
             return Effect.succeed({ resumed: true, agentId: "agent" } as never);
           if (method === "agent.send") {
             run.runId = "run-" + ++runNumber;
+            if (runtimeMode === "full-access") {
+              emit({
+                ...run,
+                type: "run.elicitation_request",
+                elicitationRequestId: "early",
+                request: elicitation,
+              });
+              return Effect.yieldNow.pipe(Effect.as({ runId: run.runId } as never));
+            }
             if (runNumber > 1) return Effect.succeed({ runId: run.runId } as never);
             emit({
               ...run,
@@ -235,10 +257,13 @@ describe("Grok Build tool approvals", () => {
             });
             return Effect.yieldNow.pipe(Effect.as({ runId: run.runId } as never));
           }
-          if (method === "agent.approval.respond") {
-            const { approvalId } =
-              params as CursorSdkRequestMap["agent.approval.respond"]["params"];
-            if (approvalId === "retry" && failReply) {
+          if (method === "agent.approval.respond" || method === "agent.elicitation.respond") {
+            const id =
+              method === "agent.approval.respond"
+                ? (params as CursorSdkRequestMap["agent.approval.respond"]["params"]).approvalId
+                : (params as CursorSdkRequestMap["agent.elicitation.respond"]["params"])
+                    .elicitationRequestId;
+            if (id === "retry" && failReply) {
               failReply = false;
               return Deferred.await(releaseReply).pipe(
                 Effect.andThen(
@@ -246,7 +271,7 @@ describe("Grok Build tool approvals", () => {
                 ),
               );
             }
-            return Effect.succeed({ resolved: approvalId !== "stale" } as never);
+            return Effect.succeed({ resolved: id !== "stale" } as never);
           }
           return Effect.succeed({} as never);
         },
@@ -268,7 +293,7 @@ describe("Grok Build tool approvals", () => {
           while (true) {
             const event = yield* Queue.take(queue);
             if (event.type === type) return event as Extract<ProviderRuntimeEvent, { type: T }>;
-            expect(event.type).not.toMatch(/^request[.]/);
+            expect(event.type).not.toMatch(/^(request|user-input)[.]/);
           }
         }).pipe(Effect.timeout("2 seconds"));
       const { attachmentsDir } = yield* ServerConfig;
@@ -277,11 +302,11 @@ describe("Grok Build tool approvals", () => {
         await NodeFS.mkdir(attachmentsDir, { recursive: true });
         await NodeFS.writeFile(path, "notes");
       });
-      yield* adapter.startSession({ threadId, cwd, runtimeMode: "approval-required" });
+      yield* adapter.startSession({ threadId, cwd, runtimeMode });
       expect(worker.calls.find((c) => c.method === "agent.create")?.params).toMatchObject({
         autoReview: false,
         sandboxEnabled: false,
-        toolApprovalEnabled: true,
+        toolApprovalEnabled: runtimeMode === "approval-required",
       });
       yield* adapter.sendTurn({
         threadId,
@@ -308,6 +333,188 @@ describe("Grok Build tool approvals", () => {
     ServerConfig.layerTest(dir, { prefix: "cursor-approvals-" }).pipe(
       Layer.provideMerge(NodeServices.layer),
     );
+
+  it("routes early URL prompts in Full Access and declines unsafe links", async () => {
+    const cwd = await makeTempDir("cursor-url-");
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { worker, adapter, threadId, run, next } = yield* start(cwd, "full-access");
+        const replies = () =>
+          worker.calls.filter((c) => c.method === "agent.elicitation.respond").map((c) => c.params);
+        const ask = (id: string, url = elicitation.url) =>
+          worker.emit({
+            ...run,
+            type: "run.elicitation_request",
+            elicitationRequestId: id,
+            request: { ...elicitation, url },
+          });
+        ask("unsafe", "file:///etc/passwd");
+        ask("second");
+        ask("third");
+        const prompts = yield* Effect.forEach(["early", "second", "third"], (id) =>
+          Effect.gen(function* () {
+            const opened = yield* next("user-input.requested");
+            expect(opened).toMatchObject({
+              requestId: id,
+              payload: {
+                questions: [],
+                isBlocking: true,
+                elicitation: {
+                  mode: "url",
+                  serverName: "calendar",
+                  message: "Sign in",
+                  url: elicitation.url,
+                },
+              },
+            });
+            expect(opened.turnId).toBeDefined();
+            return opened;
+          }),
+        );
+        for (const [opened, action] of [
+          [prompts[2]!, "cancel"],
+          [prompts[0]!, "accept"],
+          [prompts[1]!, "decline"],
+        ] as const) {
+          const id = opened.requestId!;
+          const answers = action === "cancel" ? {} : { action };
+          yield* adapter.respondToUserInput(threadId, ApprovalRequestId.make(id), answers);
+          expect(replies()).toContainEqual({
+            sessionKey: threadId,
+            elicitationRequestId: id,
+            response: { action },
+          });
+          expect(yield* next("user-input.resolved")).toMatchObject({
+            requestId: id,
+            turnId: opened.turnId,
+            payload: { answers },
+          });
+        }
+        expect(replies()).toContainEqual({
+          sessionKey: threadId,
+          elicitationRequestId: "unsafe",
+          response: { action: "decline" },
+        });
+        expect(replies()).toHaveLength(4);
+      }).pipe(Effect.scoped, Effect.provide(testLayer(cwd))),
+    );
+  });
+
+  it("keeps URL prompts retryable after invalid, overlapping and failed responses", async () => {
+    const cwd = await makeTempDir("cursor-url-retry-");
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { worker, adapter, threadId, run, next, releaseReply } = yield* start(
+          cwd,
+          "full-access",
+        );
+        const reply = (id: string, action: string) =>
+          adapter.respondToUserInput(threadId, ApprovalRequestId.make(id), { action });
+        yield* next("user-input.requested");
+        yield* reply("early", "cancel");
+        yield* next("user-input.resolved");
+        worker.emit({
+          ...run,
+          type: "run.elicitation_request",
+          elicitationRequestId: "retry",
+          request: elicitation,
+        });
+        yield* next("user-input.requested");
+        expect(yield* reply("retry", "bad").pipe(Effect.flip)).toMatchObject({
+          detail: "Choose Accept, Decline, or Cancel.",
+        });
+        const first = yield* reply("retry", "accept").pipe(
+          Effect.flip,
+          Effect.forkChild({ startImmediately: true }),
+        );
+        expect(yield* reply("retry", "decline").pipe(Effect.flip)).toMatchObject({
+          detail: expect.stringContaining("already being sent"),
+        });
+        yield* Deferred.succeed(releaseReply, undefined);
+        expect(yield* Fiber.join(first)).toMatchObject({ detail: "Timed out" });
+        yield* reply("retry", "decline");
+        expect(yield* next("user-input.resolved")).toMatchObject({
+          requestId: "retry",
+          payload: { answers: { action: "decline" } },
+        });
+        expect(worker.calls.filter((c) => c.method === "agent.elicitation.respond")).toHaveLength(
+          3,
+        );
+      }).pipe(Effect.scoped, Effect.provide(testLayer(cwd))),
+    );
+  });
+
+  it.each(["abort", "complete", "stop", "exit", "interrupt", "stale"])(
+    "closes URL prompts on %s",
+    async (action) => {
+      const cwd = await makeTempDir("cursor-url-close-");
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const { worker, adapter, threadId, run, next } = yield* start(cwd, "full-access");
+          const reply = (id: string) =>
+            adapter.respondToUserInput(threadId, ApprovalRequestId.make(id), { action: "accept" });
+          let id = (yield* next("user-input.requested")).requestId!;
+          switch (action) {
+            case "abort":
+              worker.emit({ ...run, type: "run.elicitation_aborted", elicitationRequestId: id });
+              break;
+            case "complete":
+              worker.emit({ ...run, type: "run.completed", status: "finished" });
+              break;
+            case "stop":
+              yield* adapter.stopSession(threadId);
+              break;
+            case "exit":
+              worker.emit({ type: "worker.exited", detail: "Exited" });
+              break;
+            case "interrupt":
+              yield* adapter.interruptTurn(threadId);
+              worker.emit({
+                ...run,
+                type: "run.elicitation_request",
+                elicitationRequestId: "late",
+                request: elicitation,
+              });
+              worker.emit({ ...run, type: "run.completed", status: "cancelled" });
+              break;
+            case "stale":
+              yield* reply(id);
+              yield* next("user-input.resolved");
+              worker.emit({
+                ...run,
+                type: "run.elicitation_request",
+                elicitationRequestId: "stale",
+                request: elicitation,
+              });
+              id = (yield* next("user-input.requested")).requestId!;
+              expect(yield* reply(id).pipe(Effect.flip)).toMatchObject({
+                detail: "Unknown pending user-input request: stale",
+              });
+              break;
+          }
+          expect(yield* next("user-input.resolved")).toMatchObject({
+            requestId: id,
+            payload: {
+              answers: {},
+              reason:
+                action === "abort" || action === "interrupt"
+                  ? "turn-interrupted"
+                  : "session-stopped",
+            },
+          });
+          expect(yield* reply(id).pipe(Effect.flip)).toMatchObject({
+            detail: "Unknown pending user-input request: " + id,
+          });
+          if (action === "interrupt") {
+            yield* next("turn.completed");
+            expect(
+              worker.calls.find((c) => c.method === "agent.elicitation.respond")?.params,
+            ).toMatchObject({ elicitationRequestId: "late", response: { action: "cancel" } });
+          }
+        }).pipe(Effect.scoped, Effect.provide(testLayer(cwd))),
+      );
+    },
+  );
 
   it("links early approvals, passes decisions once and limits automatic grants to attached servers and files", async () => {
     const cwd = await makeTempDir("cursor-approval-");

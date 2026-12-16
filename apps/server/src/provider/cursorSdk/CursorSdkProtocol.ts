@@ -111,6 +111,21 @@ export interface CursorSdkWorkspacePrewarmParams {
   readonly hostMcpBridgeUrls?: ReadonlyArray<string>;
 }
 
+export interface CursorSdkMcpElicitationRequest {
+  readonly serverName: string;
+  readonly toolCallId: string;
+  readonly toolName?: string;
+  readonly mode: "url";
+  readonly elicitationId: string;
+  readonly url: string;
+  readonly host: string;
+  readonly message: string;
+}
+
+export interface CursorSdkMcpElicitationResponse {
+  readonly action: "accept" | "decline" | "cancel";
+}
+
 export type CursorSdkToolApprovalRequest = {
   readonly toolCallId?: string;
   readonly reason?: string;
@@ -250,6 +265,14 @@ export interface CursorSdkRequestMap {
     readonly params: CursorSdkAgentSendParams;
     readonly result: { readonly runId: string; readonly requestId?: string };
   };
+  readonly "agent.elicitation.respond": {
+    readonly params: {
+      readonly sessionKey: string;
+      readonly elicitationRequestId: string;
+      readonly response: CursorSdkMcpElicitationResponse;
+    };
+    readonly result: { readonly resolved: boolean };
+  };
   readonly "agent.approval.respond": {
     readonly params: {
       readonly sessionKey: string;
@@ -310,6 +333,19 @@ export type CursorSdkWorkerEvent =
       readonly type: "auth.login.url";
       readonly loginRequestId: string;
       readonly url: string;
+    }
+  | {
+      readonly type: "run.elicitation_request";
+      readonly sessionKey: string;
+      readonly runId: string;
+      readonly elicitationRequestId: string;
+      readonly request: CursorSdkMcpElicitationRequest;
+    }
+  | {
+      readonly type: "run.elicitation_aborted";
+      readonly sessionKey: string;
+      readonly runId: string;
+      readonly elicitationRequestId: string;
     }
   | {
       readonly type: "run.approval_request";

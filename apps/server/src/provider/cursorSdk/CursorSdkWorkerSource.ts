@@ -684,7 +684,7 @@ const SETTING_SOURCES = ["project", "user", "team", "mdm", "plugins"];
 // Check the version this worker actually loaded. A driver snapshot may already
 // describe a newer installation while an old worker still holds its lease.
 const sdkVersion = /^(\\d+)\\.(\\d+)\\.(\\d+)(-[^+]+)?(?:\\+.+)?$/.exec(bootConfig.sdkVersion);
-const workerSupportsToolApprovals = (() => {
+const workerSupportsInteractiveCallbacks = (() => {
   if (!sdkVersion) return false;
   const minimum = ${JSON.stringify(MINIMUM_CURSOR_TOOL_APPROVAL_VERSION.split(".").map(Number))};
   for (const [index, required] of minimum.entries()) {
@@ -695,6 +695,7 @@ const workerSupportsToolApprovals = (() => {
 })();
 
 const pendingApprovals = new Map();
+const pendingElicitations = new Map();
 
 const wireApproval = (request) => {
   switch (request.kind) {
@@ -732,6 +733,9 @@ const makeRunEvents = (sessionKey) => {
     for (const pending of pendingApprovals.values()) {
       if (pending.turn === turn) pending.abort();
     }
+    for (const pending of pendingElicitations.values()) {
+      if (pending.turn === turn) pending.abort();
+    }
   };
   const begin = () => {
     finish();
@@ -766,12 +770,28 @@ const makeRunEvents = (sessionKey) => {
         turn.publish({ type: "run.approval_aborted", approvalId });
         resolve(rejectCancelled);
       };
-      pendingApprovals.set(approvalId, { sessionKey, turn, cleanup, abort, resolve });
+      pendingApprovals.set(approvalId, { sessionKey, turn, cleanup, abort, resolve, finish });
       signal.addEventListener("abort", abort, { once: true });
       turn.publish({ type: "run.approval_request", approvalId, request: payload });
     });
   };
-  return { begin, finish, onToolApproval };
+  const onMcpElicitation = async (request) => {
+    const turn = current;
+    if (!turn) return { action: "cancel" };
+    if (request.mode !== "url") return { action: "decline" };
+    // Server-provided elicitation ids can repeat across servers and subagents.
+    const elicitationRequestId = NodeCrypto.randomUUID();
+    return new Promise((resolve) => {
+      const abort = () => {
+        pendingElicitations.delete(elicitationRequestId);
+        turn.publish({ type: "run.elicitation_aborted", elicitationRequestId });
+        resolve({ action: "cancel" });
+      };
+      pendingElicitations.set(elicitationRequestId, { sessionKey, turn, abort, resolve });
+      turn.publish({ type: "run.elicitation_request", elicitationRequestId, request });
+    });
+  };
+  return { begin, finish, onToolApproval, onMcpElicitation };
 };
 
 const buildStableAgentOptions = ({
@@ -787,11 +807,13 @@ const buildStableAgentOptions = ({
     cwd,
     store: wrappedStore,
     settingSources: SETTING_SOURCES,
-    autoReview: Boolean(autoReview || (toolApprovalEnabled && !workerSupportsToolApprovals)),
+    autoReview: Boolean(autoReview || (toolApprovalEnabled && !workerSupportsInteractiveCallbacks)),
     sandboxOptions: {
-      enabled: Boolean(sandboxEnabled || (toolApprovalEnabled && !workerSupportsToolApprovals)) && process.platform !== "win32",
+      enabled: Boolean(sandboxEnabled || (toolApprovalEnabled && !workerSupportsInteractiveCallbacks)) && process.platform !== "win32",
     },
-    ...(toolApprovalEnabled && workerSupportsToolApprovals ? { onToolApproval: events.onToolApproval } : {}),
+    // Sign-in can require user input even in Full Access. Prewarms have no run events.
+    ...(events && workerSupportsInteractiveCallbacks ? { onMcpElicitation: events.onMcpElicitation } : {}),
+    ...(toolApprovalEnabled && workerSupportsInteractiveCallbacks ? { onToolApproval: events.onToolApproval } : {}),
     enableAgentRetries: true,
     ...(hostMcpBridgeUrls && hostMcpBridgeUrls.length > 0 ? { hostMcpBridgeUrls: [...hostMcpBridgeUrls] } : {}),
     ...(onConnectionStateChange ? { onConnectionStateChange } : {}),
@@ -1128,7 +1150,7 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
           ...(params.force ? { local: { force: true } } : {}),
           onDelta: ({ update }) => turn.publish({ type: "run.delta", update }),
         });
-        // Publish early deltas and approvals in order after the run id reaches the adapter.
+        // Publish early events in order after the run id reaches the adapter.
         onAfterResponse(() => attachRunLifecycle(params.sessionKey, state, run, turn));
         return { runId: run.id, ...(run.requestId ? { requestId: run.requestId } : {}) };
       } catch (error) {
@@ -1137,11 +1159,23 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
       }
     }
 
+    case "agent.elicitation.respond": {
+      const pending = pendingElicitations.get(params.elicitationRequestId);
+      if (!pending || pending.sessionKey !== params.sessionKey) return { resolved: false };
+      pendingElicitations.delete(params.elicitationRequestId);
+      onAfterResponse(() => pending.resolve(params.response));
+      return { resolved: true };
+    }
+
     case "agent.approval.respond": {
       const pending = pendingApprovals.get(params.approvalId);
       if (!pending || pending.sessionKey !== params.sessionKey) return { resolved: false };
       pending.cleanup();
-      onAfterResponse(() => pending.resolve(params.decision));
+      onAfterResponse(() => {
+        pending.resolve(params.decision);
+        // Cancelling an approval interrupts the run without an agent.cancel RPC.
+        if (params.decision.interrupt) pending.finish();
+      });
       return { resolved: true };
     }
 
@@ -1161,6 +1195,7 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
     case "agent.cancel": {
       const state = sessions.get(params.sessionKey);
       const run = state?.activeRun;
+      state?.events.finish();
       if (!run) return { cancelled: false };
       await run.cancel();
       return { cancelled: true };

@@ -24,6 +24,8 @@ import {
   ApprovalRequestId,
   type CanonicalRequestType,
   type ChatAttachment,
+  type McpElicitation,
+  type UserInputResolvedPayload,
   type ProviderApprovalDecision,
   type RequestOpenedPayload,
   RuntimeRequestId,
@@ -119,11 +121,13 @@ import {
   makeCursorSdkResumeCursor,
   parseCursorSdkResumeCursor,
 } from "../cursorSdk/CursorSdkCursor.ts";
+import { mcpElicitationPrompt, mcpElicitationResponse } from "../mcpElicitation.ts";
 import { resolveCursorSdkModelSelection } from "../cursorSdk/CursorSdkModels.ts";
 import { cursorSdkInstancePaths } from "../cursorSdk/CursorSdkPaths.ts";
 import type {
   CursorSdkAgentUsage,
   CursorSdkImageInput,
+  CursorSdkMcpElicitationResponse,
   CursorSdkMcpServerConfig,
   CursorSdkModelListItem,
   CursorSdkTokenUsage,
@@ -196,6 +200,12 @@ interface ActiveRunState {
 
 type RunEvent = Extract<CursorSdkWorkerEvent, { readonly runId: string }>;
 
+interface PendingUserInput {
+  readonly elicitation: McpElicitation;
+  readonly turnId: TurnId;
+  responding: boolean;
+}
+
 interface PendingApproval {
   readonly approvalId: string;
   readonly requestType: CanonicalRequestType;
@@ -214,6 +224,7 @@ interface SessionState {
   readonly autoReview: boolean;
   readonly sandboxEnabled: boolean;
   readonly toolApprovalEnabled: boolean;
+  readonly pendingUserInputs: Map<ApprovalRequestId, PendingUserInput>;
   readonly pendingApprovals: Map<ApprovalRequestId, PendingApproval>;
   readonly approvalIdToRequestId: Map<string, ApprovalRequestId>;
   // Like Claude, a new session asks before reading attachments from older sessions.
@@ -695,9 +706,82 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       });
     });
 
-  const closeApprovals = (ctx: SessionState, reason: string) =>
-    Effect.forEach([...ctx.pendingApprovals.keys()], (id) => resolveApproval(ctx, id, { reason }), {
-      discard: true,
+  const resolveUserInput = (
+    ctx: SessionState,
+    requestId: ApprovalRequestId,
+    payload: UserInputResolvedPayload,
+  ) =>
+    Effect.gen(function* () {
+      const pending = ctx.pendingUserInputs.get(requestId);
+      if (!pending) return;
+      ctx.pendingUserInputs.delete(requestId);
+      yield* emit({
+        type: "user-input.resolved",
+        ...(yield* eventBase(ctx, pending.turnId)),
+        requestId: RuntimeRequestId.make(requestId),
+        payload,
+      });
+    });
+
+  const closeUserInputs = (ctx: SessionState, reason: string) =>
+    Effect.forEach(
+      [...ctx.pendingUserInputs.keys()],
+      (id) => resolveUserInput(ctx, id, { answers: {}, reason }),
+      {
+        discard: true,
+      },
+    );
+
+  const sendElicitation = (
+    ctx: SessionState,
+    elicitationRequestId: string,
+    response: CursorSdkMcpElicitationResponse,
+  ) =>
+    options.worker
+      .request(
+        "agent.elicitation.respond",
+        {
+          sessionKey: String(ctx.threadId),
+          elicitationRequestId,
+          response,
+        },
+        { timeout: CONTROL_TIMEOUT },
+      )
+      .pipe(Effect.mapError(toAdapterRequestError("agent.elicitation.respond")));
+
+  const openElicitation = (
+    ctx: SessionState,
+    run: ActiveRunState,
+    event: Extract<RunEvent, { type: "run.elicitation_request" }>,
+  ) =>
+    Effect.gen(function* () {
+      const requestId = ApprovalRequestId.make(event.elicitationRequestId);
+      if (ctx.pendingUserInputs.has(requestId)) return;
+      const elicitation = mcpElicitationPrompt(event.request);
+      const base = yield* eventBase(ctx, run.turnId);
+      if (ctx.stopped || run.stopRequested || ctx.activeRun !== run || !elicitation) {
+        yield* sendElicitation(ctx, requestId, { action: elicitation ? "cancel" : "decline" });
+        return;
+      }
+      ctx.pendingUserInputs.set(requestId, { elicitation, turnId: run.turnId, responding: false });
+      yield* emit({
+        type: "user-input.requested",
+        ...base,
+        requestId: RuntimeRequestId.make(requestId),
+        payload: { questions: [], isBlocking: true, elicitation },
+      });
+    });
+
+  const closePendingRequests = (ctx: SessionState, reason: string) =>
+    Effect.gen(function* () {
+      yield* closeUserInputs(ctx, reason);
+      yield* Effect.forEach(
+        [...ctx.pendingApprovals.keys()],
+        (id) => resolveApproval(ctx, id, { reason }),
+        {
+          discard: true,
+        },
+      );
     });
 
   const sendApproval = (
@@ -1290,7 +1374,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
 
       const wasInterrupted = run.stopRequested || event.status === "cancelled";
       const failed = !wasInterrupted && event.status === "error";
-      yield* closeApprovals(
+      yield* closePendingRequests(
         ctx,
         wasInterrupted ? PENDING_REQUEST_INTERRUPTED_REASON : PENDING_REQUEST_EXPIRED_REASON,
       );
@@ -1384,6 +1468,17 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       if (ctx.stopped && !ctx.closing) return;
       const run = ctx.activeRun;
       if (!run || run.runId !== event.runId) return;
+      if (event.type === "run.elicitation_request") {
+        yield* openElicitation(ctx, run, event);
+        return;
+      }
+      if (event.type === "run.elicitation_aborted") {
+        yield* resolveUserInput(ctx, ApprovalRequestId.make(event.elicitationRequestId), {
+          answers: {},
+          reason: PENDING_REQUEST_INTERRUPTED_REASON,
+        });
+        return;
+      }
       if (event.type === "run.approval_request") {
         yield* openApproval(ctx, run, event).pipe(
           Effect.catchCause((cause) =>
@@ -1446,7 +1541,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         if (event.type === "worker.exited") {
           for (const ctx of Array.from(sessions.values())) {
             ctx.stopped = true;
-            yield* closeApprovals(ctx, PENDING_REQUEST_EXPIRED_REASON);
+            yield* closePendingRequests(ctx, PENDING_REQUEST_EXPIRED_REASON);
             const run = ctx.activeRun;
             if (run) {
               ctx.activeRun = undefined;
@@ -1536,7 +1631,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         activeRun.stopRequested = true;
       }
 
-      yield* closeApprovals(ctx, PENDING_REQUEST_EXPIRED_REASON);
+      yield* closePendingRequests(ctx, PENDING_REQUEST_EXPIRED_REASON);
 
       // Clean up unused speculative early agents from the local JSONL store so
       // abandoned drafts leave zero session files on disk. Keep `ctx` in
@@ -2000,6 +2095,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
           activeRun: undefined,
           pendingRunEvents: [],
           attachingRun: false,
+          pendingUserInputs: new Map(),
           pendingApprovals: new Map(),
           approvalIdToRequestId: new Map(),
           stagedAttachmentPaths: new Set(),
@@ -2198,6 +2294,8 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       yield* options.worker
         .request("agent.cancel", { sessionKey: String(ctx.threadId) }, { timeout: CONTROL_TIMEOUT })
         .pipe(Effect.mapError(toAdapterRequestError("agent.cancel")));
+      if (ctx.activeRun === activeRun)
+        yield* closeUserInputs(ctx, PENDING_REQUEST_INTERRUPTED_REASON);
     });
 
   const compactContext: NonNullable<
@@ -2436,14 +2534,48 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
       yield* resolveApproval(ctx, requestId, { decision });
     });
 
-  const respondToUserInput: ProviderAdapterShape<ProviderAdapterError>["respondToUserInput"] = () =>
-    Effect.fail(
-      new ProviderAdapterRequestError({
-        provider: PROVIDER,
-        method: "userInput/respond",
-        detail: "Cursor SDK sessions do not emit interactive user-input requests.",
-      }),
-    );
+  const respondToUserInput: ProviderAdapterShape<ProviderAdapterError>["respondToUserInput"] = (
+    threadId,
+    requestId,
+    answers,
+  ) =>
+    Effect.gen(function* () {
+      const ctx = sessions.get(threadId);
+      const pending = ctx?.pendingUserInputs.get(requestId);
+      const error = (detail: string) =>
+        new ProviderAdapterRequestError({
+          provider: PROVIDER,
+          method: "userInput/respond",
+          detail,
+        });
+      const stale = error("Unknown pending user-input request: " + requestId);
+      if (!ctx || ctx.stopped || !pending) return yield* stale;
+      if (pending.responding)
+        return yield* error("An answer to this user-input request is already being sent.");
+      let response: CursorSdkMcpElicitationResponse;
+      try {
+        const { action } = mcpElicitationResponse(pending.elicitation, answers);
+        response = { action };
+      } catch (cause) {
+        return yield* error(cause instanceof Error ? cause.message : String(cause));
+      }
+      pending.responding = true;
+      const result = yield* sendElicitation(ctx, requestId, response).pipe(
+        Effect.onExit((exit) =>
+          Effect.sync(() => {
+            if (Exit.isFailure(exit)) pending.responding = false;
+          }),
+        ),
+      );
+      if (!result.resolved) {
+        yield* resolveUserInput(ctx, requestId, {
+          answers: {},
+          reason: PENDING_REQUEST_EXPIRED_REASON,
+        });
+        return yield* stale;
+      }
+      yield* resolveUserInput(ctx, requestId, { answers });
+    });
 
   const deleteStoredSession: NonNullable<
     ProviderAdapterShape<ProviderAdapterError>["deleteStoredSession"]

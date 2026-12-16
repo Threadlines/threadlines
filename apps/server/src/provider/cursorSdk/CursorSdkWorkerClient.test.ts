@@ -138,6 +138,7 @@ export const Agent = {
 export async function createAgentPlatform({ localStore }) {
   return {
     prewarmLocalWorkspace: async (opts) => {
+      if (opts?.local?.onMcpElicitation) throw new Error("Unexpected prewarm handler");
       // Ignore internal empty-source preload from counting against repo prewarms.
       if (opts?.local?.settingSources?.length > 0) {
         prewarmCount += 1;
@@ -212,6 +213,7 @@ function makeAgentHandle(agentId, localStore, opts) {
             const result = text === "APPROVAL_FLAGS" ? {
               autoReview: opts.local.autoReview, sandboxEnabled: opts.local.sandboxOptions.enabled,
               handler: typeof opts.local.onToolApproval === "function",
+              elicitation: typeof opts.local.onMcpElicitation === "function",
             } : await (early ?? ask());
             return { status: "finished", result: JSON.stringify(result) };
           },
@@ -297,6 +299,25 @@ function makeAgentHandle(agentId, localStore, opts) {
         },
       });
 
+      if (text.startsWith("ELICIT")) {
+        const ask = () => opts.local.onMcpElicitation({
+          serverName: "calendar", toolCallId: "call", toolName: "list", mode: "url",
+          elicitationId: "server-id", host: "example.org", url: "https://example.org/login", message: "Sign in",
+        });
+        const early = text === "ELICIT_LATE" ? null : ask();
+        if (text === "ELICIT_APPROVAL") {
+          void opts.local.onToolApproval({ kind: "read", path: "notes" }, { signal: new AbortController().signal });
+        }
+        return {
+          id: runId,
+          async *stream() {},
+          wait: async () => ({
+            status: "finished",
+            result: text === "ELICIT_COMPLETE" ? "done" : JSON.stringify(await (early ?? ask())),
+          }),
+          cancel: async () => { await early; },
+        };
+      }
       const reply =
         "echo:" +
         text +
@@ -394,6 +415,7 @@ describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
             if (flags.type !== "run.completed") throw new Error(flags.type);
             expect(JSON.parse(flags.result!)).toEqual({
               handler: version === "1.6.0",
+              elicitation: version === "1.6.0",
               autoReview: version === "1.5.4",
               sandboxEnabled: version === "1.5.4" && process.platform !== "win32",
             });
@@ -462,6 +484,148 @@ describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
       );
     },
   );
+
+  it("routes URL prompts without tool approvals and cancels outstanding callbacks", async () => {
+    const tmp = await makeTempDir("cursor-worker-url-");
+    const sdkEntry = NodePath.join(tmp, "fake-sdk.mjs");
+    await NodeFS.writeFile(sdkEntry, FAKE_SDK_MODULE);
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const client = yield* makeCursorSdkWorkerClient({
+            stateDir: tmp,
+            instanceId: "cursor",
+            isDefaultInstance: true,
+            apiEndpoint: "",
+            environment: {},
+            instanceEnvApiKey: "test-key",
+            runtime: makeStubRuntime(sdkEntry, "1.6.0"),
+          });
+          const events = yield* client.subscribeEvents;
+          const next = PubSub.take(events).pipe(Effect.timeout("3 seconds"));
+          const sessionKey = "thread";
+          const params = {
+            sessionKey,
+            cwd: tmp,
+            model: { id: "default" },
+            mode: "agent" as const,
+            autoReview: false,
+            sandboxEnabled: false,
+          };
+          const { agentId } = yield* client.request("agent.create", params);
+          for (const action of [
+            "accept",
+            "decline",
+            "cancel",
+            "complete",
+            "interrupt",
+            "rewind",
+            "approval",
+            "close",
+            "shutdown",
+          ] as const) {
+            if (action === "decline" || action === "approval" || action === "shutdown") {
+              expect(
+                yield* client.request("agent.resume", {
+                  ...params,
+                  agentId,
+                  toolApprovalEnabled: action === "approval",
+                }),
+              ).toMatchObject({
+                resumed: true,
+              });
+            }
+            const text =
+              action === "complete"
+                ? "ELICIT_COMPLETE"
+                : action === "decline"
+                  ? "ELICIT_LATE"
+                  : action === "approval"
+                    ? "ELICIT_APPROVAL"
+                    : "ELICIT";
+            const { runId } = yield* client.request("agent.send", { sessionKey, text });
+            const opened = yield* next;
+            if (opened.type !== "run.elicitation_request") throw new Error(opened.type);
+            expect(opened).toMatchObject({
+              sessionKey,
+              runId,
+              request: {
+                mode: "url",
+                elicitationId: "server-id",
+                url: "https://example.org/login",
+                serverName: "calendar",
+              },
+            });
+            const { elicitationRequestId } = opened;
+            const respond = (key: string, answer: "accept" | "decline" | "cancel") =>
+              client.request("agent.elicitation.respond", {
+                sessionKey: key,
+                elicitationRequestId,
+                response: { action: answer },
+              });
+            if (action === "accept" || action === "decline" || action === "cancel") {
+              expect(yield* respond("other", action)).toEqual({ resolved: false });
+              expect(yield* respond(sessionKey, action)).toEqual({ resolved: true });
+            } else {
+              switch (action) {
+                case "complete":
+                  expect(yield* next).toMatchObject({
+                    type: "run.completed",
+                    runId,
+                    result: "done",
+                  });
+                  break;
+                case "approval": {
+                  const approval = yield* next;
+                  if (approval.type !== "run.approval_request") throw new Error(approval.type);
+                  yield* client.request("agent.approval.respond", {
+                    sessionKey,
+                    approvalId: approval.approvalId,
+                    decision: { kind: "rejected", reason: "Cancelled by user.", interrupt: true },
+                  });
+                  break;
+                }
+                case "interrupt":
+                  yield* client.request("agent.cancel", { sessionKey });
+                  break;
+                case "rewind":
+                  expect(
+                    yield* client.request("agent.rewind", {
+                      sessionKey,
+                      agentId,
+                      targetRunId: runId,
+                    }),
+                  ).toMatchObject({ rolledBack: true });
+                  break;
+                case "close":
+                  yield* client.request("agent.close", { sessionKey });
+                  break;
+                case "shutdown":
+                  yield* client.request("shutdown", {});
+                  break;
+              }
+              expect(yield* next).toEqual({
+                type: "run.elicitation_aborted",
+                sessionKey,
+                runId,
+                elicitationRequestId,
+              });
+            }
+            if (action !== "shutdown")
+              expect(yield* respond(sessionKey, "accept")).toEqual({ resolved: false });
+            if (action !== "complete")
+              expect(yield* next).toMatchObject({
+                type: "run.completed",
+                runId,
+                result: JSON.stringify({
+                  action: action === "accept" || action === "decline" ? action : "cancel",
+                }),
+              });
+          }
+        }),
+      ),
+    );
+  });
 
   it.each([true, false])(
     "strips credentials before loading the SDK (default instance: %s)",
