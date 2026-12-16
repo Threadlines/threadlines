@@ -84,6 +84,7 @@ import {
 import {
   claudeAutoModeUncheckedNotice,
   claudeCommandAllowedDomains,
+  claudeFailureCategory,
   claudeStartFailureCategory,
   lockDownClaudeQueryOptions,
   makeClaudeAdapter,
@@ -252,10 +253,16 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
 
   public readonly backgroundTasksCalls: Array<string | undefined> = [];
   public taskOutputs = new Map<string, string>();
+  public taskOutputId?: string;
 
   readonly getTaskOutput = async (taskId: string) => {
     const output = this.taskOutputs.get(taskId) ?? "";
-    return { output, total_bytes: Buffer.byteLength(output), truncated: false };
+    return {
+      output,
+      total_bytes: Buffer.byteLength(output),
+      truncated: false,
+      ...(this.taskOutputId !== undefined ? { task_id: this.taskOutputId } : {}),
+    };
   };
 
   /** What `mcpServerStatus()` answers, as a test sets it. */
@@ -2791,6 +2798,10 @@ describe("ClaudeAdapterLive", () => {
         output: "line 1\nline 2\n",
         totalBytes: 14,
       });
+      harness.query.taskOutputId = "another-client-task";
+      assert.deepEqual(yield* read("tool-run"), { status: "pending" });
+      harness.query.taskOutputId = "task-run";
+      assert.equal((yield* read("tool-run")).status, "running");
 
       const taskEnded = yield* nextEvent("task.completed");
       harness.query.emit({
@@ -4059,6 +4070,16 @@ describe("ClaudeAdapterLive", () => {
       session_id: "sdk-session-api-error",
       uuid: input.uuid ?? "c0891134-a8d0-4355-951b-9b7a759260e9",
     }) as unknown as SDKMessage;
+
+  it("classifies the five-hour terminal reason without a preceding API error", () => {
+    assert.equal(
+      claudeFailureCategory(
+        { terminal_reason: "five_hour_line_reached" } as SDKResultMessage,
+        undefined,
+      ),
+      "rate_limit",
+    );
+  });
 
   it.effect("fails a turn the service ended with an API error, in the service's words", () => {
     const authStates: Array<"verified" | "unauthenticated"> = [];
@@ -10367,12 +10388,13 @@ describe("ClaudeAdapterLive", () => {
     },
   );
 
-  it.effect("surfaces api_retry warnings only once retries escalate past attempt 1", () => {
+  it.effect("shows the first retry for usage limits and later retries for other errors", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
       const adapter = yield* ClaudeAdapter;
 
-      const runtimeEventsFiber = yield* Stream.take(adapter.streamEvents, 7).pipe(
+      const runtimeEventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.takeUntil((event) => event.type === "turn.completed"),
         Stream.runCollect,
         Effect.forkChild,
       );
@@ -10389,7 +10411,7 @@ describe("ClaudeAdapterLive", () => {
         attachments: [],
       });
 
-      // First-attempt retries are diagnostics-only and never reach the feed.
+      // Ordinary first-attempt retries are diagnostics-only and never reach the feed.
       harness.query.emit({
         type: "system",
         subtype: "api_retry",
@@ -10401,6 +10423,25 @@ describe("ClaudeAdapterLive", () => {
         session_id: "sdk-session-api-retry",
         uuid: "api-retry-0",
       } as unknown as SDKMessage);
+
+      for (const usage_limit of [
+        { rate_limit_type: "five_hour", resets_at: 1_800_000_000 },
+        { rate_limit_type: "seven_day_opus", resets_at: 1_800_000_000 },
+        { resets_at: 1_800_000_000 },
+      ]) {
+        harness.query.emit({
+          type: "system",
+          subtype: "api_retry",
+          attempt: 1,
+          max_retries: 10,
+          retry_delay_ms: 60_000,
+          error_status: 429,
+          error: "rate_limit",
+          usage_limit,
+          session_id: "sdk-session-api-retry",
+          uuid: `api-retry-limit-${usage_limit.rate_limit_type ?? "unknown"}`,
+        } as unknown as SDKMessage);
+      }
 
       harness.query.emit({
         type: "system",
@@ -10434,15 +10475,17 @@ describe("ClaudeAdapterLive", () => {
 
       const runtimeEvents = Array.from(yield* Fiber.join(runtimeEventsFiber));
       const warnings = runtimeEvents.filter((event) => event.type === "runtime.warning");
-      assert.equal(warnings.length, 1);
-      const warning = warnings[0];
-      if (warning?.type === "runtime.warning") {
-        assert.equal(
-          warning.payload.message,
+      assert.deepEqual(
+        warnings.map((event) => event.payload.message),
+        [
+          ...["5-hour", "weekly Opus", "usage"].map(
+            (name) =>
+              `Claude reached its ${name} limit. It resets at Fri, 15 Jan 2027 08:00:00 GMT. Claude will retry in 1m (attempt 1/10).`,
+          ),
           "Claude API rate limited, retrying in 4s (attempt 2/10)",
-        );
-        assert.equal(warning.payload.warningKind, "api-retry");
-      }
+        ],
+      );
+      for (const warning of warnings) assert.equal(warning.payload.warningKind, "api-retry");
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
@@ -11911,6 +11954,7 @@ describe("ClaudeAdapterLive", () => {
 
       const createInput = harness.getLastCreateQueryInput();
       assert.equal(createInput?.options.resume, "550e8400-e29b-41d4-a716-446655440000");
+      assert.equal(createInput?.options.env?.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG, "1");
       assert.equal(createInput?.options.sessionId, undefined);
       assert.equal(createInput?.options.resumeSessionAt, undefined);
     }).pipe(
@@ -11987,6 +12031,7 @@ describe("ClaudeAdapterLive", () => {
       assert.equal(createInput?.options.resume, undefined);
       assert.equal(typeof createInput?.options.sessionId, "string");
       assert.notEqual(createInput?.options.sessionId, missingSessionId);
+      assert.isUndefined(createInput?.options.env?.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG);
 
       const resumeCursor = session.resumeCursor as {
         readonly resume?: string;
@@ -12148,6 +12193,10 @@ describe("ClaudeAdapterLive", () => {
           runtimeMode: "full-access",
           projectInstructions: brief,
         });
+        assert.equal(
+          harness.getLastCreateQueryInput()!.options.env?.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG,
+          "1",
+        );
         const sideAppend = appendOf(harness.getLastCreateQueryInput()!.options);
         assert.include(sideAppend, "<threadlines_file_links>");
         assert.notInclude(sideAppend, "<threadlines_browser>");
@@ -12350,7 +12399,7 @@ describe("ClaudeAdapterLive", () => {
   });
 
   it.effect(
-    "delivers MCP servers over initialize only on Claude Code 2.1.326+ and enables agentProgressSummaries on normal sessions",
+    "chooses MCP and settings delivery by launch version and flags and limits agent summaries to normal sessions",
     () => {
       const inspectLaunch = (
         launchCliVersion: string | undefined,
@@ -12372,6 +12421,7 @@ describe("ClaudeAdapterLive", () => {
           const queryOptions = harness.getLastCreateQueryInput()!.options;
           return {
             mcpServersDelivery: queryOptions.mcpServersDelivery,
+            settingsDelivery: queryOptions.settingsDelivery,
             agentProgressSummaries: queryOptions.agentProgressSummaries,
           };
         }).pipe(
@@ -12383,29 +12433,54 @@ describe("ClaudeAdapterLive", () => {
       return Effect.gen(function* () {
         assert.deepEqual(yield* inspectLaunch(undefined), {
           mcpServersDelivery: "argv",
+          settingsDelivery: "argv",
           agentProgressSummaries: true,
         });
         assert.deepEqual(yield* inspectLaunch("2.1.325"), {
           mcpServersDelivery: "argv",
+          settingsDelivery: "argv",
           agentProgressSummaries: true,
         });
         assert.deepEqual(yield* inspectLaunch("2.1.326"), {
           mcpServersDelivery: "initialize",
+          settingsDelivery: "argv",
+          agentProgressSummaries: true,
+        });
+        assert.deepEqual(yield* inspectLaunch("2.1.327"), {
+          mcpServersDelivery: "initialize",
+          settingsDelivery: "initialize",
           agentProgressSummaries: true,
         });
         assert.deepEqual(
           yield* inspectLaunch("2.1.335", { launchArgs: "--sdk-url https://example.test" }),
           {
             mcpServersDelivery: "argv",
+            settingsDelivery: "argv",
             agentProgressSummaries: true,
           },
         );
+        for (const launchArgs of ["--settings=other.json", "--bg", "--worktree foo --tmux"]) {
+          assert.equal(
+            (yield* inspectLaunch("2.1.348", { launchArgs })).settingsDelivery,
+            "argv",
+            launchArgs,
+          );
+        }
+        for (const launchArgs of ["--worktree foo", "--tmux"]) {
+          assert.equal(
+            (yield* inspectLaunch("2.1.348", { launchArgs })).settingsDelivery,
+            "initialize",
+            launchArgs,
+          );
+        }
         assert.deepEqual(yield* inspectLaunch("2.1.325", { lockdown: "side-review" }), {
           mcpServersDelivery: "argv",
+          settingsDelivery: "argv",
           agentProgressSummaries: undefined,
         });
         assert.deepEqual(yield* inspectLaunch("2.1.335", { lockdown: "side-review" }), {
           mcpServersDelivery: "initialize",
+          settingsDelivery: "initialize",
           agentProgressSummaries: undefined,
         });
       });
@@ -12979,6 +13054,37 @@ describe("ClaudeAdapterLive", () => {
       Effect.provide(harness.layer),
     );
   });
+
+  for (const field of ["skippedForFailedBackup", "skippedLinks"] as const) {
+    it.effect(`warns when a file rewind reports ${field}`, () => {
+      const harness = makeHarness();
+      harness.query.rewindFilesResult = { canRewind: true, [field]: 1 };
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+        });
+        const warning = yield* Stream.filter(
+          adapter.streamEvents,
+          (event) =>
+            event.type === "runtime.warning" && event.payload.warningKind === "partial-rewind",
+        ).pipe(Stream.runHead, Effect.forkChild);
+        yield* adapter.rollbackThread(session.threadId, 1, {
+          targetUserMessageId: MessageId.make("55555555-5555-4555-8555-555555555555"),
+        });
+        const event = yield* Fiber.join(warning);
+        assert.equal(event._tag, "Some");
+        if (event._tag === "Some" && event.value.type === "runtime.warning") {
+          assert.include(event.value.payload.detail, { [field]: 1 });
+        }
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+  }
 
   it.effect(
     "supports rollbackThread by trimming in-memory turns and preserving earlier turns",
@@ -13912,7 +14018,11 @@ describe("ClaudeAdapterLive", () => {
         runtimeMode: "full-access",
       });
       const canUseTool = harness.getLastCreateQueryInput()!.options.canUseTool!;
-      const skip = (question: string) =>
+      const respond = (
+        question: string,
+        reason: "skipped" | "dismissed" | "replied_in_chat" = "skipped",
+        answer = "The user skipped this question.",
+      ) =>
         Effect.gen(function* () {
           const seen = events.length;
           const result = canUseTool(
@@ -13941,8 +14051,8 @@ describe("ClaudeAdapterLive", () => {
           yield* adapter.respondToUserInput(
             session.threadId,
             ApprovalRequestId.make(String(requested.requestId)),
-            { [question]: "The user skipped this question." },
-            { [question]: "skipped" },
+            { [question]: answer },
+            { [question]: reason },
           );
           const permission = yield* Effect.promise(() => result);
           return (permission as { updatedInput: Record<string, unknown> }).updatedInput;
@@ -13950,7 +14060,7 @@ describe("ClaudeAdapterLive", () => {
 
       // Before the CLI lists the capability: an older CLI refuses the whole
       // answer when it carries annotations, so only the words go.
-      const before = yield* skip("Before init?");
+      const before = yield* respond("Before init?");
       assert.deepEqual(before.answers, { "Before init?": "The user skipped this question." });
       assert.isUndefined(before.annotations);
 
@@ -13962,8 +14072,17 @@ describe("ClaudeAdapterLive", () => {
       while (events.filter((event) => event.type === "session.configured").length === configured) {
         yield* Effect.yieldNow;
       }
-      const after = yield* skip("After init?");
+      const after = yield* respond("After init?");
       assert.deepEqual(after.annotations, { "After init?": { unanswered: "skipped" } });
+      const dismissed = yield* respond(
+        "Dismiss?",
+        "dismissed",
+        "The user dismissed this question.",
+      );
+      assert.deepEqual(dismissed.annotations, { "Dismiss?": { unanswered: "dismissed" } });
+      const reply = yield* respond("Which?", "replied_in_chat", "I prefer A.");
+      assert.deepEqual(reply.answers, { "Which?": "I prefer A." });
+      assert.isUndefined(reply.annotations);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
@@ -15365,6 +15484,12 @@ describe("Claude Code 2.1.336 and 2.1.337 changes", () => {
         uncheckedResult([{ tool_name: "Bash", auto_mode_unchecked: "no_check_in_session" }]),
       ),
       "Auto mode's safety check doesn't run in this session, so Claude skipped Bash. Nothing was judged unsafe.",
+    );
+    assert.equal(
+      claudeAutoModeUncheckedNotice(
+        uncheckedResult([{ tool_name: "Read", auto_mode_unchecked: "nobody_to_ask" }]),
+      ),
+      "Claude skipped Read because it needed approval and had no one to ask. Nothing was judged unsafe.",
     );
     // Each tool keeps its own reason; a reason added later still gets a note.
     assert.equal(
