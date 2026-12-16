@@ -11,11 +11,15 @@
  * @module ProviderUpdatePopover
  */
 import type { ServerProvider } from "@threadlines/contracts";
-import { AlertCircleIcon, DownloadIcon, LoaderIcon, XIcon } from "lucide-react";
+import { AlertCircleIcon, DownloadIcon, LoaderIcon } from "lucide-react";
 import type { ReactElement } from "react";
 
 import { cn } from "../../lib/utils";
 import { CopyIconButton } from "../CopyButton";
+import {
+  formatProviderUpdateProcessLockMessage,
+  isProviderUpdateProcessLockMessage,
+} from "../ProviderUpdateLaunchNotification.logic";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { ScrollArea } from "../ui/scroll-area";
@@ -31,16 +35,6 @@ function truncateProviderUpdateOutput(value: string): string {
     return trimmed;
   }
   return `${trimmed.slice(0, PROVIDER_UPDATE_OUTPUT_PREVIEW_CHARS).trimEnd()}...`;
-}
-
-function isProviderUpdateProcessLockMessage(value: string): boolean {
-  const normalized = value.toLowerCase();
-  return (
-    normalized.includes("claude") &&
-    normalized.includes("windows") &&
-    normalized.includes("replace") &&
-    normalized.includes("executable")
-  );
 }
 
 export function ProviderUpdatePopover({
@@ -65,12 +59,23 @@ export function ProviderUpdatePopover({
   const updateState = liveProvider?.updateState ?? null;
   const updateMessage = updateState?.message?.trim() ?? "";
   const updateOutput = updateState?.output?.trim() ?? "";
+  const isResolvingBlockers = controls?.isResolvingBlockers === true;
+  const isUpdating = !isResolvingBlockers && controls?.isUpdating === true;
   const isProcessLock =
     updateState?.status === "failed" && isProviderUpdateProcessLockMessage(updateMessage);
-  const panelMessage = isProcessLock
-    ? "Claude is running in the background, so Windows cannot replace claude.exe. Stop those Claude processes, then run the update again."
-    : updateMessage;
   const canResolveBlockers = isProcessLock && controls?.resolveBlockers !== undefined;
+  const showProcessLockNotice = isProcessLock || isResolvingBlockers;
+  const panelMessage = isProcessLock
+    ? formatProviderUpdateProcessLockMessage(updateMessage, { canResolve: canResolveBlockers })
+    : updateMessage;
+  const primaryAction = canResolveBlockers ? controls.resolveBlockers : controls?.runUpdate;
+  const primaryLabel = isResolvingBlockers
+    ? "Stopping Claude"
+    : isUpdating
+      ? "Updating"
+      : canResolveBlockers
+        ? "Stop Claude and update"
+        : "Update now";
 
   return (
     <Popover>
@@ -104,7 +109,7 @@ export function ProviderUpdatePopover({
             <div
               className={cn(
                 "grid gap-2 rounded-md border px-2.5 py-2 text-xs leading-snug",
-                isProcessLock
+                showProcessLockNotice
                   ? "border-warning/35 bg-warning/8 text-warning"
                   : updateState?.status === "failed"
                     ? "border-destructive/35 bg-destructive/8 text-destructive"
@@ -117,46 +122,33 @@ export function ProviderUpdatePopover({
                 <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden />
                 <p className="min-w-0">{panelMessage}</p>
               </div>
-              {updateState?.status === "failed" && updateOutput && !isProcessLock ? (
+              {updateState?.status === "failed" && updateOutput && !showProcessLockNotice ? (
                 <ScrollArea scrollFade className="max-h-24 min-w-0 rounded-sm">
                   <code className="block whitespace-pre-wrap break-words rounded-sm bg-background/55 p-2 font-mono text-[10px] leading-snug text-foreground/80">
                     {truncateProviderUpdateOutput(updateOutput)}
                   </code>
                 </ScrollArea>
               ) : null}
-              {canResolveBlockers ? (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  className="w-full border-warning/35 bg-background/45 text-warning hover:bg-warning/10 hover:text-warning"
-                  disabled={controls.isResolvingBlockers || controls.isUpdating}
-                  onClick={controls.resolveBlockers}
-                >
-                  {controls.isResolvingBlockers ? (
-                    <LoaderIcon className="animate-spin" />
-                  ) : (
-                    <XIcon />
-                  )}
-                  {controls.isResolvingBlockers ? "Stopping Claude" : "Stop Claude processes"}
-                </Button>
-              ) : null}
             </div>
           ) : null}
-          {controls?.runUpdate ? (
+          {primaryAction ? (
             <Button
               type="button"
               size="xs"
               variant="default"
               className="w-full"
-              disabled={controls.isUpdating || controls.isResolvingBlockers}
-              onClick={controls.runUpdate}
+              disabled={isUpdating || isResolvingBlockers}
+              onClick={primaryAction}
             >
-              {controls.isUpdating ? <LoaderIcon className="animate-spin" /> : <DownloadIcon />}
-              {controls.isUpdating ? "Updating" : "Update now"}
+              {isUpdating || isResolvingBlockers ? (
+                <LoaderIcon className="animate-spin" />
+              ) : (
+                <DownloadIcon />
+              )}
+              {primaryLabel}
             </Button>
           ) : null}
-          {controls?.runUpdate && updateCommand ? (
+          {primaryAction && updateCommand ? (
             <div className="flex items-center gap-2 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
               <span aria-hidden className="h-px flex-1 bg-border" />
               or, update manually using

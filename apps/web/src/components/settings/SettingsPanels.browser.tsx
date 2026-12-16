@@ -4619,27 +4619,26 @@ describe("GeneralSettingsPanel observability", () => {
     });
   });
 
-  it("offers a recovery action for Windows Claude update process locks", async () => {
+  it("stops blocking Windows Claude processes and immediately starts updating", async () => {
     const provider = createClaudeUpdateLockFailedProvider();
+    let finishStop!: (
+      result: Awaited<ReturnType<LocalApi["server"]["resolveProviderUpdateBlockers"]>>,
+    ) => void;
     const resolveProviderUpdateBlockers = vi
       .fn<LocalApi["server"]["resolveProviderUpdateBlockers"]>()
-      .mockResolvedValue({
-        providers: [
-          {
-            ...provider,
-            updateState: {
-              status: "unchanged",
-              startedAt: "2026-05-04T10:02:00.000Z",
-              finishedAt: "2026-05-04T10:02:01.000Z",
-              message: "Stopped 1 process running Claude. Run the update again.",
-              output: null,
-            },
-          },
-        ],
-        stoppedProcessCount: 1,
-        remainingProcessCount: 0,
-        message: "Stopped 1 process running Claude. Run the update again.",
-      });
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finishStop = resolve;
+          }),
+      );
+    let finishUpdate!: (result: Awaited<ReturnType<LocalApi["server"]["updateProvider"]>>) => void;
+    const updateProvider = vi.fn<LocalApi["server"]["updateProvider"]>().mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finishUpdate = resolve;
+        }),
+    );
     window.nativeApi = {
       persistence: {
         getClientSettings: vi.fn().mockResolvedValue(null),
@@ -4648,6 +4647,7 @@ describe("GeneralSettingsPanel observability", () => {
       },
       server: {
         resolveProviderUpdateBlockers,
+        updateProvider,
       },
     } as unknown as LocalApi;
 
@@ -4666,19 +4666,99 @@ describe("GeneralSettingsPanel observability", () => {
 
     await expect
       .element(
-        page.getByText(
-          "Claude is running in the background, so Windows cannot replace claude.exe. Stop those Claude processes, then run the update again.",
-        ),
+        page.getByText("Claude is running in the background, so Windows can't replace claude.exe."),
       )
       .toBeInTheDocument();
     await expect.element(page.getByText("#< CLIXML")).not.toBeInTheDocument();
+    await expect.element(page.getByRole("button", { name: "Update now" })).not.toBeInTheDocument();
 
-    await page.getByRole("button", { name: "Stop Claude processes" }).click();
+    await page.getByRole("button", { name: "Stop Claude and update" }).click();
 
+    // While stopping blockers, the button clearly says "Stopping Claude" and never spins "Updating".
+    await expect.element(page.getByRole("button", { name: "Stopping Claude" })).toBeDisabled();
+    await expect.element(page.getByRole("button", { name: "Updating" })).not.toBeInTheDocument();
     expect(resolveProviderUpdateBlockers).toHaveBeenCalledWith({
       provider: ProviderDriverKind.make("claudeAgent"),
       instanceId: ProviderInstanceId.make("claudeAgent"),
     });
+    expect(updateProvider).not.toHaveBeenCalled();
+
+    // Once blockers are cleared, the update starts right away and the button transitions to "Updating".
+    const clearedProvider = { ...provider };
+    delete clearedProvider.updateState;
+    finishStop({
+      providers: [clearedProvider],
+      stoppedProcessCount: 1,
+      remainingProcessCount: 0,
+      message: "Stopped 1 process running Claude. Run the update again.",
+    });
+
+    await vi.waitFor(() =>
+      expect(updateProvider).toHaveBeenCalledWith({
+        provider: ProviderDriverKind.make("claudeAgent"),
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+      }),
+    );
+    await expect.element(page.getByRole("button", { name: "Updating" })).toBeDisabled();
+
+    finishUpdate({ providers: [clearedProvider] });
+  });
+
+  it("keeps the process-lock retry action without updating when Claude processes remain", async () => {
+    const provider = createClaudeUpdateLockFailedProvider();
+    const remainingMessage =
+      "Claude still has 1 process running. Close remaining Claude sessions and try again.";
+    const resolveProviderUpdateBlockers = vi
+      .fn<LocalApi["server"]["resolveProviderUpdateBlockers"]>()
+      .mockResolvedValue({
+        providers: [
+          {
+            ...provider,
+            updateState: {
+              status: "failed",
+              startedAt: "2026-05-04T10:02:00.000Z",
+              finishedAt: "2026-05-04T10:02:01.000Z",
+              message: remainingMessage,
+              output: null,
+            },
+          },
+        ],
+        stoppedProcessCount: 1,
+        remainingProcessCount: 1,
+        message: remainingMessage,
+      });
+    const updateProvider = vi.fn<LocalApi["server"]["updateProvider"]>();
+    window.nativeApi = {
+      persistence: {
+        getClientSettings: vi.fn().mockResolvedValue(null),
+        updateClientSettings: vi.fn(async (patch: object) => patch),
+        subscribeClientSettings: () => () => undefined,
+      },
+      server: {
+        resolveProviderUpdateBlockers,
+        updateProvider,
+      },
+    } as unknown as LocalApi;
+
+    setServerConfigSnapshot({
+      ...createBaseServerConfig(),
+      providers: [provider],
+    });
+
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <ProviderSettingsPanel />
+      </TestAppProviders>,
+    );
+
+    await page.getByRole("button", { name: /^Update (Codex|Claude) to / }).click();
+    await page.getByRole("button", { name: "Stop Claude and update" }).click();
+
+    await expect.element(page.getByText(remainingMessage).first()).toBeInTheDocument();
+    await expect
+      .element(page.getByRole("button", { name: "Stop Claude and update" }))
+      .toBeEnabled();
+    expect(updateProvider).not.toHaveBeenCalled();
   });
 
   it("keeps long provider update commands inside the fixed-width popover", async () => {

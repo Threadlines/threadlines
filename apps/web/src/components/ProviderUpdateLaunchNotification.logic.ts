@@ -89,6 +89,57 @@ export function isProviderUpdateActive(provider: Pick<ServerProvider, "updateSta
   return provider.updateState?.status === "queued" || provider.updateState?.status === "running";
 }
 
+const PROCESS_LOCK_COUNT_PATTERN = /\((\d+)\s+process(?:es)?\s+found\)/i;
+
+function isRemainingClaudeProcessesMessage(normalized: string): boolean {
+  return (
+    normalized.includes("claude") &&
+    normalized.includes("still has") &&
+    normalized.includes("running") &&
+    normalized.includes("close remaining")
+  );
+}
+
+/**
+ * True when an update failed because running Windows Claude processes are
+ * holding `claude.exe` open and can be stopped before retrying.
+ */
+export function isProviderUpdateProcessLockMessage(value: string | null | undefined): boolean {
+  if (!value) return false;
+  const normalized = value.toLowerCase();
+  const initialLock =
+    normalized.includes("claude") &&
+    normalized.includes("windows") &&
+    normalized.includes("replace") &&
+    normalized.includes("executable");
+  return initialLock || isRemainingClaudeProcessesMessage(normalized);
+}
+
+/**
+ * Concise copy for the Windows Claude executable lock, preserving the process
+ * count when reported and omitting manual stop instructions when an in-app
+ * stop-and-update action sits right beneath it.
+ */
+export function formatProviderUpdateProcessLockMessage(
+  value: string,
+  options?: { readonly canResolve?: boolean },
+): string {
+  const trimmed = value.trim();
+  if (isRemainingClaudeProcessesMessage(trimmed.toLowerCase())) {
+    return trimmed;
+  }
+  const countMatch = PROCESS_LOCK_COUNT_PATTERN.exec(trimmed);
+  const count = countMatch ? Number.parseInt(countMatch[1] ?? "", 10) : Number.NaN;
+  const subject =
+    Number.isFinite(count) && count > 0
+      ? `${count} Claude ${count === 1 ? "process is" : "processes are"}`
+      : "Claude is";
+  const base = `${subject} running in the background, so Windows can't replace claude.exe.`;
+  return options?.canResolve
+    ? base
+    : `${base} Stop those Claude processes, then run the update again.`;
+}
+
 export function collectProviderUpdateCandidates(
   providers: ReadonlyArray<ServerProvider>,
 ): ProviderUpdateCandidate[] {
@@ -287,6 +338,8 @@ export type ProviderUpdateRunView = ProviderUpdateRunTitle & {
   /** One line under the title; a run of several agents shows its rows instead. */
   readonly detail: string | null;
   readonly items: readonly ProviderUpdateProgressItem[];
+  /** Present on a failed run when stopping Windows Claude processes can unblock a retry. */
+  readonly processLockCandidate?: ProviderUpdateCandidate | undefined;
 };
 
 function updateStateKey(state: ServerProvider["updateState"]): string {
@@ -352,6 +405,20 @@ function isRunMemberDone(member: ProviderUpdateRunMember, provider: ServerProvid
   return member.seenActive || updateStateKey(state) !== member.baseline;
 }
 
+/** True while `key` is part of `run` on `environmentId` and has not finished yet. */
+export function isProviderUpdateRunMemberActive(
+  run: ProviderUpdateRun | null,
+  environmentId: string | null,
+  key: string,
+  providers: ReadonlyArray<ServerProvider>,
+): boolean {
+  if (!run || !environmentId || run.environmentId !== environmentId) return false;
+  const member = run.members.find((candidate) => candidate.key === key);
+  if (!member) return false;
+  const groups = selectProviderUpdateGroups(providers);
+  return !isRunMemberDone(member, groups.get(key));
+}
+
 /**
  * The run after a new provider snapshot: agents now updating join it (opening
  * one if none is open), and members are marked once seen updating. Returns the
@@ -361,18 +428,30 @@ export function advanceProviderUpdateRun(
   run: ProviderUpdateRun | null,
   environmentId: string,
   providers: ReadonlyArray<ServerProvider>,
+  ignoredActiveKeys?: ReadonlySet<string>,
 ): ProviderUpdateRun | null {
   const current = run?.environmentId === environmentId ? run : null;
   const groups = selectProviderUpdateGroups(providers);
   let changed = current !== run;
   const members = (current?.members ?? []).map((member) => {
     const provider = groups.get(member.key);
-    if (member.seenActive || !provider || !isProviderUpdateActive(provider)) return member;
+    if (
+      member.seenActive ||
+      !provider ||
+      ignoredActiveKeys?.has(member.key) ||
+      !isProviderUpdateActive(provider)
+    ) {
+      return member;
+    }
     changed = true;
     return { ...member, seenActive: true };
   });
   for (const [key, provider] of groups) {
-    if (isProviderUpdateActive(provider) && !members.some((member) => member.key === key)) {
+    if (
+      !ignoredActiveKeys?.has(key) &&
+      isProviderUpdateActive(provider) &&
+      !members.some((member) => member.key === key)
+    ) {
       members.push(newRunMember(key, provider));
       changed = true;
     }
@@ -442,7 +521,11 @@ export function failProviderUpdateRunStart(
 function describeRunMember(
   member: ProviderUpdateRunMember,
   provider: ServerProvider | undefined,
-): ProviderUpdateProgressItem & { readonly done: boolean } {
+  providers: ReadonlyArray<ServerProvider>,
+): ProviderUpdateProgressItem & {
+  readonly done: boolean;
+  readonly processLockCandidate: ProviderUpdateCandidate | null;
+} {
   const label = provider ? getProviderDisplayName(provider) : member.key;
   const done = isRunMemberDone(member, provider);
   const state = provider?.updateState;
@@ -458,10 +541,24 @@ function describeRunMember(
       : state && state.status !== "queued" && state.status !== "running" && state.status !== "idle"
         ? state.status
         : "unchanged";
-  const message =
+  const rawMessage =
     status === "failed" || status === "unchanged"
       ? (startFailure?.message ?? state?.message ?? null)
       : null;
+  const isProcessLock = status === "failed" && isProviderUpdateProcessLockMessage(rawMessage);
+  const processLockCandidate =
+    isProcessLock &&
+    provider !== undefined &&
+    isProviderUpdateCandidate(provider) &&
+    hasOneClickUpdateProviderCandidate(provider, providers)
+      ? provider
+      : null;
+  const message =
+    isProcessLock && rawMessage
+      ? formatProviderUpdateProcessLockMessage(rawMessage, {
+          canResolve: processLockCandidate !== null,
+        })
+      : rawMessage;
   const statusLabel = startFailure?.uncertain
     ? "Unconfirmed"
     : status === "queued"
@@ -481,7 +578,7 @@ function describeRunMember(
             : member.installing
               ? "Not installed"
               : "Not updated";
-  return { key: member.key, label, status, statusLabel, message, done };
+  return { key: member.key, label, status, statusLabel, message, done, processLockCandidate };
 }
 
 function nameAgents(labels: ReadonlyArray<string>): string {
@@ -499,9 +596,11 @@ export function describeProviderUpdateRun(
   const described = run.members.map((member) => ({
     member,
     provider: groups.get(member.key),
-    item: describeRunMember(member, groups.get(member.key)),
+    item: describeRunMember(member, groups.get(member.key), providers),
   }));
-  const items = described.map(({ item: { done: _done, ...item } }) => item);
+  const items = described.map(
+    ({ item: { done: _done, processLockCandidate: _processLockCandidate, ...item } }) => item,
+  );
   const activeCount = described.filter(({ item }) => !item.done).length;
   const allInstalling = run.members.every((member) => member.installing);
   const single = described.length === 1 ? described[0]! : null;
@@ -528,6 +627,9 @@ export function describeProviderUpdateRun(
   const singleMessage = single?.item.message ?? null;
   if (failed.length > 0) {
     const only = failed.length === 1 ? failed[0]! : null;
+    const processLockCandidate =
+      failed.find(({ item }) => item.processLockCandidate !== null)?.item.processLockCandidate ??
+      undefined;
     return {
       phase: "failed",
       title: only
@@ -535,6 +637,7 @@ export function describeProviderUpdateRun(
         : `Couldn't update ${failed.length} agents`,
       detail: single ? (singleMessage ?? "The update stopped before it finished.") : null,
       items,
+      ...(processLockCandidate ? { processLockCandidate } : {}),
     };
   }
   if (unchanged.length > 0) {
