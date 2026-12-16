@@ -2548,107 +2548,304 @@ export const COMPARISONS: readonly Comparison[] = [
     slug: "monocode",
     name: "MonoCode",
     maker: "hardbeat920",
-    title: "MonoCode alternative with several agents in one thread | Threadlines",
+    title: "MonoCode alternative: Threadlines vs MonoCode",
     description:
-      "MonoCode and Threadlines are both free, MIT-licensed apps for running coding agents on Mac, Windows and Linux. Here's where they differ, including where MonoCode is ahead.",
-    headline: "A MonoCode alternative with several agents in one thread",
+      "Comparing MonoCode alternatives? Both are free and MIT-licensed. Threadlines adds multi-agent rooms, Jujutsu, real Chrome control, simulators and Fleet.",
+    headline: "A MonoCode alternative with multi-agent rooms and Fleet",
     summary:
-      "A fast-moving MIT app with eleven agents and an inbox for automations. Threadlines puts several agents in one thread.",
+      "Free, MIT-licensed Tauri app (plus experimental Rust/GPUI Native preview) with eleven agents, Monos and an Inbox. Threadlines adds rooms, Jujutsu, Chrome control and Fleet.",
     intro:
-      "MonoCode is a free, MIT-licensed app that runs eleven coding agents in tabs and split panes, with an inbox for pull requests and issues. Threadlines is free and MIT-licensed too. It puts several agents in one thread, and an agent on one of your computers can start a thread on another.",
+      "MonoCode is a free, MIT-licensed desktop app (React/Tauri, plus an experimental Rust + GPUI Native preview) with eleven agents, Monos and a pull-request Inbox. Threadlines is free and MIT-licensed too, adding multi-agent rooms, Jujutsu, real Chrome control, mobile simulators and Fleet.",
+    otherVersion: "0.16.0",
     rows: [
       {
-        icon: "dollar",
-        label: "Price and license",
-        threadlines: { mark: "yes", text: "Free, MIT" },
-        other: { mark: "yes", text: "Free, MIT" },
-      },
-      {
-        icon: "monitor",
-        label: "Desktop",
-        threadlines: THREADLINES_DESKTOP,
-        other: { mark: "yes", text: "macOS, Windows, Linux" },
-      },
-      {
-        icon: "phone",
-        label: "Phone",
-        threadlines: THREADLINES_PHONE,
-        other: { mark: "partial", text: "iPhone app in beta" },
-      },
-      {
-        icon: "agents",
-        label: "Agents",
-        threadlines: THREADLINES_AGENTS,
-        other: { text: "Eleven, including Hermes Agent and Devin" },
-      },
-      {
+        group: "Where they differ most",
         icon: "message",
-        label: "Two agents in a thread at once",
-        threadlines: { mark: "yes", text: "One can review the other's work" },
-        other: { mark: "no", text: "One at a time, by handoff" },
+        label: "Multi-agent rooms",
+        threadlines: {
+          mark: "yes",
+          text: "Invite Claude Code, Codex and other providers into one room; Claude and Codex answer side questions, and supported providers run fresh parallel diff reviews",
+        },
+        other: {
+          mark: "partial",
+          text: "One agent per session tab, with split panes, handoffs, lead-agent delegation (up to 4 workers across providers), /operator and experimental Monos",
+        },
       },
       {
+        group: "Where they differ most",
+        icon: "globe",
+        label: "Browser and desktop control",
+        threadlines: {
+          mark: "yes",
+          text: "Built-in browser with inline video clips across all platforms, plus built-in real Chrome 144+ tab control (no extension) and native app control on macOS and Windows",
+        },
+        other: {
+          mark: "no",
+          text: "No built-in browser, real Chrome tab control or native app control (links open in your external browser)",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "device",
+        label: "Mobile simulators",
+        threadlines: {
+          mark: "yes",
+          text: "Live iOS Simulator and Android Emulator with markup, logs and visual diffs",
+        },
+        other: {
+          mark: "no",
+          text: "No built-in iOS Simulator or Android Emulator pane",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "branch",
+        label: "Version control",
+        threadlines: {
+          mark: "yes",
+          text: "Git and Jujutsu (jj), including standalone and colocated .jj repos",
+        },
+        other: {
+          mark: "partial",
+          text: "Git worktrees and a searchable Git history graph (no Jujutsu)",
+        },
+      },
+      {
+        group: "Where they differ most",
         icon: "computers",
         label: "Your other computers",
-        threadlines: THREADLINES_COMPUTERS,
-        other: { mark: "partial", text: "SSH hosts, experimental" },
+        threadlines: {
+          mark: "yes",
+          text: "Fleet links Macs, Windows PCs and Linux over relay, LAN or SSH (no account) and moves rooms and child families across computers (wait or stop if busy)",
+        },
+        other: {
+          mark: "partial",
+          text: "Experimental SSH remote hosts for macOS, Linux and Windows with auto-installed host services (sessions stay on that host)",
+        },
       },
       {
-        icon: "clock",
-        label: "Scheduled and event tasks",
-        threadlines: THREADLINES_TASKS,
-        other: { mark: "yes", text: "Schedules, plus GitHub, GitLab and Linear events" },
-      },
-      {
+        group: "Where they differ most",
         icon: "terminal",
         label: "Agents in your terminal",
-        threadlines: THREADLINES_TERMINAL_AGENTS,
-        other: { mark: "partial", text: "Only agents inside MonoCode" },
+        threadlines: {
+          mark: "yes",
+          text: "Built-in terminal plus threadlines CLI and MCP server so terminal agents can start and manage threads",
+        },
+        other: {
+          mark: "partial",
+          text: "In-app /operator CLI lets sessions inside MonoCode spawn and manage sibling sessions (not external terminal agents)",
+        },
       },
       {
-        icon: "branch",
-        label: "Git worktree per task",
-        threadlines: { mark: "yes", text: "Per thread" },
-        other: { mark: "yes", text: "For parallel tasks" },
+        group: "Where they differ most",
+        icon: "phone",
+        label: "Phone access and alerts",
+        threadlines: {
+          mark: "yes",
+          text: "Free Home Screen web app on iOS and Android with E2E encrypted push alerts today and no account",
+        },
+        other: {
+          mark: "partial",
+          text: "Expo iPhone app (invite-only TestFlight beta, Android build from source) paired over QUIC; iPhone push alerts in experimental Native preview (Android stays in-app)",
+        },
       },
       {
+        group: "Agents, automation and accounts",
+        icon: "agents",
+        label: "Coding agents",
+        threadlines: {
+          text: "Claude Code, Codex, OpenCode, Muse Code, Antigravity, Grok Build, fx, Pi and community ACP agents",
+        },
+        other: {
+          text: "Eleven built-in CLIs: Claude Code, Codex, Cursor, Grok Build, OpenCode, Antigravity (macOS/Linux), Pi, omp, fx, Hermes Agent and Devin",
+        },
+      },
+      {
+        group: "Agents, automation and accounts",
+        icon: "clock",
+        label: "Schedules and event tasks",
+        threadlines: {
+          mark: "yes",
+          text: "Local schedules (1 catch-up within 7 days), GitHub issues, webhooks and cloud assistants, free with no account",
+        },
+        other: {
+          mark: "yes",
+          text: "Schedules, Monos recurring habits and background Inbox automations for GitHub, GitLab, Linear and Azure DevOps events",
+        },
+      },
+      {
+        group: "Agents, automation and accounts",
+        icon: "gauge",
+        label: "Usage limits and accounts",
+        threadlines: {
+          mark: "yes",
+          text: "5-hour/weekly pace meters, Continue at reset, multiple Claude and Codex accounts and opt-in automatic account switching on single-agent threads",
+        },
+        other: {
+          mark: "yes",
+          text: "Continue on another provider account when hitting a usage limit (copies Claude/Codex sessions or hands off), plus Resource pressure process monitor",
+        },
+      },
+      {
+        group: "Agents, automation and accounts",
+        icon: "undo",
+        label: "Undo in a shared folder",
+        threadlines: {
+          mark: "yes",
+          text: "Undoes only that thread's changes, including reverting non-overlapping hunks within a shared file",
+        },
+        other: {
+          mark: "partial",
+          text: "Per-session checkpoints undo one session's files without touching another session's edits to separate files (conflicting edits to the same file aren't split)",
+        },
+      },
+      {
+        group: "Agents, automation and accounts",
+        icon: "code",
+        label: "Architecture and editor",
+        threadlines: {
+          text: "Electron desktop app with side-by-side diffs, inline file editing with autosave, sandboxed inline HTML pages and live frosted-glass /theme art",
+        },
+        other: {
+          text: "React/Tauri app (plus experimental Rust + GPUI Native preview) with built-in VS Code Dark+/Light+ file editor, sliding split panes and Git history graph",
+        },
+      },
+      {
+        group: "Repositories, platforms and license",
         icon: "pullRequest",
-        label: "Pull requests and CI",
-        threadlines: { mark: "yes", text: "Beside the thread" },
-        other: { mark: "yes", text: "An inbox with checks, fixes and merge" },
+        label: "Git hosts and pull requests",
+        threadlines: {
+          mark: "yes",
+          text: "GitHub, GitLab, Bitbucket Cloud, Azure DevOps, Gitea, Forgejo and Codeberg with fix switches for checks and review comments, plus auto-merge on GitHub, GitLab and Azure DevOps",
+        },
+        other: {
+          mark: "partial",
+          text: "Unified Inbox with checks, fixes and merge for GitHub, plus PR details, comments and diffs for GitLab (including self-hosted) and Azure Repos",
+        },
+      },
+      {
+        group: "Repositories, platforms and license",
+        icon: "issue",
+        label: "Issue trackers",
+        threadlines: {
+          text: "GitHub, GitLab, Jira Cloud, Azure Boards, Gitea, Forgejo and Codeberg",
+        },
+        other: {
+          text: "GitHub, GitLab, Linear, Jira Cloud and Azure Boards in the Inbox",
+        },
+      },
+      {
+        group: "Repositories, platforms and license",
+        icon: "monitor",
+        label: "Desktop platforms",
+        threadlines: {
+          text: "macOS, Windows and Linux (x64 AppImage across distros)",
+        },
+        other: {
+          text: "macOS (Intel and Apple Silicon), Windows (x64 installer) and Linux x64 (.deb, .rpm, AppImage)",
+        },
+      },
+      {
+        group: "Repositories, platforms and license",
+        icon: "dollar",
+        label: "Price, license and accounts",
+        threadlines: { mark: "yes", text: "Free, MIT-licensed, no account needed" },
+        other: { mark: "yes", text: "Free, MIT-licensed, no account needed" },
       },
     ],
     pickThreadlines: [
-      "You want two agents working in the same thread at once.",
-      "You want Claude Code or Codex in your terminal to start threads in the app.",
+      "You want Claude Code, Codex and other providers working together in one room, with side questions from Claude and Codex and fresh parallel diff reviews.",
+      "You want a built-in browser with video clips, real Chrome tab control (no extension) and native app control on macOS and Windows, or live iOS Simulator and Android Emulator panes.",
+      "You want Jujutsu (jj), Bitbucket Cloud, Gitea, Forgejo or Codeberg PR support, or to move rooms across Fleet computers.",
+      "You want external agents in your terminal to start and manage threads through a CLI and MCP server, or zero-account phone push alerts today.",
     ],
     pickOther: [
-      "You use Hermes Agent, omp or Devin.",
-      "You want a lead agent that hands work to agents from other providers.",
-      "You start work from GitLab, Jira or Azure DevOps issues.",
+      "You use Hermes Agent, omp, Cursor CLI or Devin alongside Claude Code and Codex.",
+      "You want lead-agent delegation across up to four workers, experimental cross-project Monos with persistent memory, or Linear and GitLab/Azure DevOps event automations in an Inbox.",
+      "You prefer a Tauri app (or want to test an experimental Rust + GPUI Native preview) with sliding split panes, a Git history graph and a Resource pressure process monitor.",
+      "You want an open-source Expo iPhone/Android companion paired directly over QUIC.",
     ],
+    switching: {
+      heading: "Coming from MonoCode",
+      steps: [
+        {
+          title: "Keep both apps installed while you try it",
+          text: "Threadlines stores its database and settings separately from MonoCode. Installing it won't touch your MonoCode database, Monos, or any Monocode Native preview data.",
+        },
+        {
+          title: "Add your repositories",
+          text: "Click Add project at the top of the sidebar and select your repo's main folder. Threadlines works with existing Git repos and detects Jujutsu (`.jj`) repos automatically.",
+        },
+        {
+          title: "Pick up active worktrees",
+          text: "Open the workspace picker under the message box and look under Existing worktree to add active MonoCode worktrees as threads without touching uncommitted work. Don't delete the worktree in MonoCode while you still use it.",
+        },
+        {
+          title: "Connect your agents",
+          text: "Open Settings › Providers. Threadlines reuses local Claude Code, Codex, OpenCode, Pi, Muse Code and fx CLI sign-ins. Sign in inside Threadlines if you use Antigravity or Grok Build.",
+        },
+        {
+          title: "Pair your phone or link other computers",
+          text: "Open Settings › Connections to pair your phone or link Macs, Windows PCs and Linux boxes in Fleet over relay, LAN or SSH with no account. To turn on phone push alerts, open Settings › Alerts on the phone (on iOS, add Threadlines to your Home Screen first).",
+        },
+      ],
+      leftBehindHeading: "What stays in MonoCode",
+      leftBehind: [
+        "Past MonoCode sessions, Mono memories and recurring habits, Inbox automation rules and project notes stay in MonoCode. Your Git branches, commits and worktrees stay in your repos.",
+        "MonoCode SSH host service pairings, QUIC mobile pairings and Linear Inbox connections.",
+        "Support for Hermes Agent, omp, Cursor CLI and Devin (which Threadlines doesn't bundle as built-in providers).",
+      ],
+    },
     faq: [
       {
-        question: "Is MonoCode open source?",
+        question: "Are MonoCode and Threadlines both free and open source?",
         answer:
-          "Yes. MonoCode is MIT-licensed, like Threadlines. Both are free and use the agent sign-ins you already have.",
+          "Yes. Both MonoCode and Threadlines are free and MIT-licensed on macOS, Windows and Linux, with no account required. Both run the coding agent CLIs on your own provider subscriptions or API keys.",
       },
       {
-        question: "Does MonoCode run on Windows?",
-        answer: "Yes. MonoCode has a Windows installer, plus builds for Mac and Linux.",
+        question: "What is Monocode Native preview?",
+        answer:
+          "Alongside its production React/Tauri app (v0.16.0), MonoCode publishes an experimental Rust + GPUI Native preview that shares MonoCode's local database. Threadlines is a single Electron desktop app across macOS, Windows and Linux.",
       },
       {
-        question: "Can I use both?",
+        question:
+          "How do multi-agent rooms in Threadlines differ from MonoCode's lead agents, /operator and Monos?",
         answer:
-          "Yes. They're separate apps, and both run the agent CLIs already on your computer with your own sign-ins.",
+          "In Threadlines, you can invite Claude Code, Codex and other providers into the same room: participants share the conversation, Claude and Codex answer side questions, and supported providers run fresh parallel diff reviews without room history. MonoCode runs one agent per session tab, using lead-agent delegation (up to four workers across providers), /operator sibling sessions or experimental Monos to coordinate work across separate sessions.",
+      },
+      {
+        question: "Does MonoCode have a built-in browser or mobile simulators like Threadlines?",
+        answer:
+          "No. MonoCode opens web links in your external browser and focuses on code tabs, diffs, terminals and its Inbox. Threadlines includes a built-in browser with inline video clips, real Chrome 144+ tab control (no extension) and native app control on macOS and Windows, plus live iOS Simulator and Android Emulator panes.",
+      },
+      {
+        question: "Can I use MonoCode and Threadlines side by side?",
+        answer:
+          "Yes. They use separate databases and settings folders, and both reuse your local CLI sign-ins for Claude Code, Codex, OpenCode, Pi and fx on the same repositories.",
       },
     ],
-    checkedOn: "2026-10-29",
+    checkedOn: "2026-12-16",
     sources: [
       { label: "MonoCode's README", url: "https://github.com/hardbeat920/monocode" },
       {
+        label: "v0.16.0 release",
+        url: "https://github.com/hardbeat920/monocode/releases/tag/v0.16.0",
+      },
+      {
+        label: "Native preview release",
+        url: "https://github.com/hardbeat920/monocode/releases/tag/native-v0.16.0-preview.14",
+      },
+      {
         label: "changelog",
         url: "https://github.com/hardbeat920/monocode/blob/main/CHANGELOG.md",
+      },
+      {
+        label: "providers",
+        url: "https://github.com/hardbeat920/monocode/blob/main/docs/providers.md",
+      },
+      {
+        label: "Native parity",
+        url: "https://github.com/hardbeat920/monocode/blob/main/docs/native/parity.md",
       },
       {
         label: "remote access",
@@ -2659,7 +2856,7 @@ export const COMPARISONS: readonly Comparison[] = [
         url: "https://github.com/hardbeat920/monocode/blob/main/docs/agent-access.md",
       },
       {
-        label: "iPhone app",
+        label: "mobile app",
         url: "https://github.com/hardbeat920/monocode/blob/main/mobile/README.md",
       },
     ],
