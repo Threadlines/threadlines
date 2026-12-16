@@ -85,7 +85,8 @@ export function sessionSlashCommands(
  * running session put on the status, else the status's own, and the status's
  * skills less any the commands already name, so the session's entry wins.
  * Commands Threadlines answers itself (`/model`, `/plan`…) stay Threadlines'.
- * Every other provider keeps its status's commands, as before.
+ * Other providers keep their status commands when present. Some, like fx,
+ * only advertise commands once a session starts.
  */
 export function composerProviderSlashList(input: {
   readonly provider: Pick<ServerProvider, "slashCommands" | "skills" | "slashSkills"> | null;
@@ -99,12 +100,13 @@ export function composerProviderSlashList(input: {
   readonly threadlinesCommands: ReadonlySet<string>;
 }): ComposerProviderSlashList {
   const provider = input.provider;
-  if (provider?.slashSkills !== true) {
+  if (!provider || (!provider.slashSkills && provider.slashCommands.length > 0)) {
     return { commands: provider?.slashCommands ?? [], slashSkills: NO_SKILLS };
   }
   const commands = (input.sessionCommands ?? provider.slashCommands).filter(
     (command) => !input.threadlinesCommands.has(command.name),
   );
+  if (!provider.slashSkills) return { commands, slashSkills: NO_SKILLS };
   const named = new Set(commands.map((command) => command.name));
   const candidateSkills = input.projectSkills ?? provider.skills;
   const slashSkills = candidateSkills.filter(

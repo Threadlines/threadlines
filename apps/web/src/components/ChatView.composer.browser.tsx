@@ -1872,6 +1872,65 @@ describe("ChatView (full app): composer", () => {
     }
   });
 
+  it("inserts /compact from the active fx session", async () => {
+    const snapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-fx" as MessageId,
+      targetText: "fx commands",
+    });
+    const instanceId = ProviderInstanceId.make("fx");
+    const model = "gemini-4-hydrogen";
+    const mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      snapshot: {
+        ...snapshot,
+        threads: snapshot.threads.map((thread) => ({
+          ...thread,
+          modelSelection: { instanceId, model },
+          session: thread.session && { ...thread.session, providerName: "fx" },
+        })),
+      },
+      configureFixture: (nextFixture) => {
+        nextFixture.serverConfig = {
+          ...nextFixture.serverConfig,
+          providers: [
+            ...nextFixture.serverConfig.providers,
+            {
+              ...CLAUDE_TEST_PROVIDER,
+              driver: ProviderDriverKind.make("fx"),
+              instanceId,
+              version: "0.0.20",
+              models: [
+                {
+                  slug: model,
+                  name: model,
+                  isCustom: false,
+                  capabilities: createModelCapabilities({ optionDescriptors: [] }),
+                },
+              ],
+              sessionCommands: [
+                {
+                  sessions: [THREAD_ID],
+                  commands: [
+                    { name: "compact", description: "Summarize context into a fresh window" },
+                  ],
+                },
+              ],
+            },
+          ],
+        };
+      },
+    });
+    try {
+      await waitForComposerEditor();
+      await page.getByTestId("composer-editor").fill("/comp");
+      const item = await waitForComposerMenuItem("provider-slash-command:fx:compact");
+      await item.click();
+      await waitForComposerText("/compact ");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("opens the model picker when selecting /model", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,

@@ -24,6 +24,17 @@ export const MuseTokenUsage = Schema.Struct({
 });
 export type MuseTokenUsage = typeof MuseTokenUsage.Type;
 
+const completionFields = {
+  finishReason: Schema.optional(Schema.String),
+  refusal: Schema.optional(
+    Schema.Struct({
+      category: Schema.optional(Schema.String),
+      replyHadOutput: Schema.optional(Schema.Boolean),
+      message: Schema.optional(Schema.String),
+    }),
+  ),
+};
+
 export const MuseOutputRef = Schema.Struct({
   id: NonEmptyString,
   availability: Schema.optional(Schema.String),
@@ -95,6 +106,7 @@ export const MuseItem = Schema.Struct({
   finalSummary: Schema.optional(Schema.String),
   message: Schema.optional(Schema.String),
   // compaction
+  summarizerUsage: Schema.optional(MuseTokenUsage),
   outcome: Schema.optional(Schema.String),
   trigger: Schema.optional(Schema.String),
   reason: Schema.optional(Schema.String),
@@ -157,6 +169,7 @@ export const MuseApproval = Schema.Struct({
   rawArgs: Schema.optional(Schema.String),
   protectedWrite: Schema.optional(Schema.Boolean),
   judgeEscalated: Schema.optional(Schema.Boolean),
+  reviewerReason: Schema.optional(Schema.String),
   subagentOrigin: Schema.optional(
     Schema.Struct({
       subagentId: Schema.optional(Schema.String),
@@ -232,6 +245,7 @@ export const MuseTurnError = Schema.Struct({
 export type MuseTurnError = typeof MuseTurnError.Type;
 
 export const MuseTurnCompleted = Schema.Struct({
+  ...completionFields,
   sessionId: NonEmptyString,
   turnId: NonEmptyString,
   terminal: NonEmptyString,
@@ -240,6 +254,10 @@ export const MuseTurnCompleted = Schema.Struct({
   usage: Schema.optional(MuseTokenUsage),
 });
 export type MuseTurnCompleted = typeof MuseTurnCompleted.Type;
+
+export function museTurnSucceeded(turn: MuseTurnCompleted): boolean {
+  return turn.terminal === "completed" && turn.finishReason !== "content_filter";
+}
 
 export const MuseTurnUnqueued = Schema.Struct({
   sessionId: NonEmptyString,
@@ -266,6 +284,7 @@ export const MuseTurnRetry = Schema.Struct({
 });
 
 export const MuseTokenUsageEvent = Schema.Struct({
+  ...completionFields,
   sessionId: NonEmptyString,
   turnId: Schema.optional(Schema.String),
   modelId: Schema.optional(Schema.NullOr(Schema.String)),
@@ -302,6 +321,12 @@ export const MuseSessionClosed = Schema.Struct({
   sessionId: NonEmptyString,
   reason: Schema.optional(Schema.String),
 });
+
+export function museSessionClosedMessage(reason: string | undefined): string {
+  return reason === "journalError"
+    ? "Muse Code closed this conversation because it could not write to its journal. Check disk space and file permissions."
+    : "Muse Code closed this conversation.";
+}
 
 export const MuseViewHealth = Schema.Struct({
   sessionId: NonEmptyString,
@@ -342,6 +367,7 @@ export const MuseSessionResult = Schema.Struct({
   ),
   lastTurn: Schema.optional(
     Schema.Struct({
+      ...completionFields,
       turnId: NonEmptyString,
       terminal: Schema.String,
       reason: Schema.optional(Schema.String),
