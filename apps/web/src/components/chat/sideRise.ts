@@ -184,13 +184,20 @@ export function playRise(
       slide.effect?.updateTiming({ fill: "both" });
       cleanup.push(() => clip.remove());
     }
-    const started = performance.now();
     const flips = new Map<HTMLElement, { top: number; anim: Animation }>();
+    // Retargeted rows continue on one animation clock that starts with the
+    // first painted frame. A wall clock from this effect would make them
+    // skip ahead by however long a slow commit took to paint.
+    let origin: number | null = null;
+    const pin = requestAnimationFrame(() => {
+      origin = Number(document.timeline.currentTime);
+      for (const { anim } of flips.values()) if (anim.playState !== "idle") anim.startTime = origin;
+    });
+    cleanup.push(() => cancelAnimationFrame(pin));
     // LegendList clips each positioned row. Move its own container so
     // the clip travels with the text.
     const align = () => {
-      const elapsed = performance.now() - started;
-      if (elapsed >= 300) return;
+      if (origin !== null && Number(document.timeline.currentTime) - origin >= 300) return;
       const state = list?.getState();
       if (!state) return;
       // Each inserted segment of the caller's line grows from the seam
@@ -210,9 +217,10 @@ export function playRise(
             { transformOrigin: "top", transform: "translateY(0) scaleY(1)" },
           ],
           300,
-          -elapsed,
+          0,
           easing,
         );
+        if (origin !== null) anim.startTime = origin;
         flips.set(layer, { top: delta, anim });
       };
       const seams = new Map<number, number>();

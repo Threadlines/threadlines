@@ -3396,7 +3396,8 @@ describe("side arrivals on the real list", () => {
         await vi.waitFor(() =>
           expect(document.querySelectorAll(arrival + " .place-arrival-overlay")).toHaveLength(2),
         );
-        expect(document.querySelector("[data-side-bottom]")).toBeNull();
+        // The button leaves once the list reports its end, a tick after the tint.
+        await vi.waitFor(() => expect(document.querySelector("[data-side-bottom]")).toBeNull());
       } finally {
         stopReading?.();
         await test.close();
