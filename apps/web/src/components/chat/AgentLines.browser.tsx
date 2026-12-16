@@ -48,6 +48,13 @@ const heading = () => document.querySelector<HTMLElement>("[data-turn-agents-lin
 const lines = () => [
   ...document.querySelectorAll<HTMLElement>("[data-turn-live-agent-status='true']"),
 ];
+// Hover targets whose words hold still. The roster's and the record's own
+// text carry live clocks, and the locator built from that text misses when a
+// second ticks over before the pointer gets there.
+const hoverLines = () =>
+  userEvent.hover(document.querySelector<HTMLElement>("[data-turn-live-agent-name='true']")!);
+const hoverStartedThreads = () =>
+  userEvent.hover(document.querySelector<HTMLElement>("[data-started-threads-heading]")!);
 const lineMotion = () =>
   document.getAnimations().filter((animation) => animation.id === AGENT_LINE_ANIMATION_ID);
 const motionTargets = () =>
@@ -350,8 +357,7 @@ describe("agent lines", () => {
       const names = () =>
         lines().map((line) => line.querySelector("[data-turn-live-agent-name]")?.textContent);
       const before = names();
-      const roster = document.querySelector<HTMLElement>("[data-turn-live-agent-roster]")!;
-      await userEvent.hover(roster);
+      await hoverLines();
       await rerender({
         turnAgents: {
           subagents: [
@@ -365,7 +371,7 @@ describe("agent lines", () => {
       expect(names()).toEqual(before);
       expect(lines()[0]?.dataset.turnLiveAgentState).toBe("waiting");
 
-      await userEvent.hover(document.querySelector<HTMLElement>("[data-started-threads]")!);
+      await hoverStartedThreads();
       await vi.waitFor(() => expect(names()[2]).toBe(before[0]));
     } finally {
       await screen.unmount();
@@ -387,14 +393,14 @@ describe("agent lines", () => {
       const before = ids();
       expect(overflow()?.textContent).toContain("+2 more active");
 
-      await userEvent.hover(document.querySelector<HTMLElement>("[data-turn-live-agent-roster]")!);
+      await hoverLines();
       await rerender({ turnAgents: { subagents: five("waiting") } });
       // Waiting sorts last, past the cap. Under the pointer it keeps its line.
       expect(ids()).toEqual(before);
       expect(lines()[0]?.dataset.turnLiveAgentState).toBe("waiting");
       expect(overflow()?.textContent).toContain("+2 more active");
 
-      await userEvent.hover(document.querySelector<HTMLElement>("[data-started-threads]")!);
+      await hoverStartedThreads();
       await vi.waitFor(() => expect(ids()).not.toContain(before[0]));
       expect(overflow()?.textContent).toContain("+2 more active");
     } finally {
@@ -579,7 +585,7 @@ describe("agent lines", () => {
       const ids = () => lines().map((line) => line.dataset.agentLineId);
       const before = ids();
       expect(before[0]).toBe("spawn:call-0");
-      await userEvent.hover(document.querySelector<HTMLElement>("[data-turn-live-agent-roster]")!);
+      await hoverLines();
       await rerender({ turnAgents: { subagents: [named, ...others] } });
       expect(ids()).toEqual(before);
       expect(lineMotion()).toHaveLength(0);
