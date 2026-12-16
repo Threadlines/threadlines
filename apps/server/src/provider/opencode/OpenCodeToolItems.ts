@@ -12,7 +12,12 @@
  *
  * @module provider/opencode/OpenCodeToolItems
  */
-import type { CanonicalItemType } from "@threadlines/contracts";
+import type {
+  CanonicalItemType,
+  McpAppToolResult,
+  RuntimeMcpAppCall,
+} from "@threadlines/contracts";
+import { isMcpAppResourceUri } from "@threadlines/shared/mcpApps";
 
 import { BROWSER_MCP_SERVER_NAME } from "../../mcp/McpHttpServer.ts";
 import { ROOM_MCP_SERVER_NAME } from "../../mcp/roomToolAccess.ts";
@@ -86,6 +91,13 @@ function threadlinesMcpTool(name: string): OpenCodeToolIdentity["mcp"] | undefin
   };
 }
 
+export function openCodeMcpIdentity({
+  server,
+  tool,
+}: NonNullable<OpenCodeToolIdentity["mcp"]>): OpenCodeToolIdentity {
+  return { kind: "mcp", itemType: "mcp_tool_call", title: "MCP tool call", mcp: { server, tool } };
+}
+
 /**
  * Classifies a tool by its OpenCode name. `mcpServers` are the tool servers
  * registered for the session's directory; an MCP tool is `<server>_<tool>`,
@@ -120,18 +132,13 @@ export function identifyOpenCodeTool(
   }
   const threadlines = threadlinesMcpTool(name);
   if (threadlines) {
-    return { kind: "mcp", itemType: "mcp_tool_call", title: "MCP tool call", mcp: threadlines };
+    return openCodeMcpIdentity(threadlines);
   }
   const server = mcpServers
     .filter((candidate) => name.startsWith(`${candidate}_`))
     .toSorted((left, right) => right.length - left.length)[0];
   if (server) {
-    return {
-      kind: "mcp",
-      itemType: "mcp_tool_call",
-      title: "MCP tool call",
-      mcp: { server, tool: name.slice(server.length + 1) },
-    };
+    return openCodeMcpIdentity({ server, tool: name.slice(server.length + 1) });
   }
   return { kind: "other", itemType: "dynamic_tool_call", title: name };
 }
@@ -269,6 +276,41 @@ export function openCodeFileChanges(input: {
     ];
   }
   return [{ path: relativeToDirectory(input.directory, path), kind: "update" }];
+}
+
+/** OpenCode sends view-only blocks separately from the model's tool output.
+ * SSE calls the result metadata `meta`, while app/call uses `_meta`. */
+export function openCodeMcpAppResult(result: Record<string, unknown>): McpAppToolResult {
+  const meta = result._meta ?? result.meta;
+  return {
+    content: Array.isArray(result.content) ? result.content.filter(isRecord) : [],
+    ...(isRecord(result.structuredContent) ? { structuredContent: result.structuredContent } : {}),
+    ...(isRecord(meta) ? { _meta: meta } : {}),
+    ...(result.isError === true ? { isError: true } : {}),
+  };
+}
+
+export function openCodeMcpAppCall(
+  name: string,
+  input: unknown,
+  metadata: unknown,
+): RuntimeMcpAppCall | undefined {
+  const app = isRecord(metadata) ? metadata.mcpApp : undefined;
+  if (!isRecord(app) || !isMcpAppResourceUri(app.resourceUri)) return undefined;
+  const server = stringField(app, "server")?.trim();
+  if (!server) return undefined;
+  // The server catalog may still be loading. OpenCode prefixes the tool
+  // name with the sanitized server name but routes requests by its real name.
+  // OpenCode replaces each UTF-16 code unit, including both halves of a surrogate pair.
+  const prefix = server.replace(/[^a-zA-Z0-9_-]/g, "_") + "_";
+  if (!name.startsWith(prefix) || name.length === prefix.length) return undefined;
+  return {
+    server,
+    tool: name.slice(prefix.length),
+    resourceUri: app.resourceUri,
+    ...(isRecord(input) ? { arguments: input } : {}),
+    result: openCodeMcpAppResult(app),
+  };
 }
 
 /** `data` for a tool item, by kind. */
