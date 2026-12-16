@@ -10,6 +10,7 @@ import { useEffect, useRef, type ReactNode } from "react";
 
 import {
   endProviderUpdateRun,
+  stopProviderUpdateBlockersAndUpdate,
   syncProviderUpdateRun,
   takeProviderUpdateNotice,
   useProviderUpdateRunStore,
@@ -17,6 +18,9 @@ import {
 import { useServerConfig, useServerProviders } from "../rpc/serverState";
 import {
   describeProviderUpdateRun,
+  isProviderUpdateCandidate,
+  providerUpdateGroupKey,
+  selectProviderUpdateGroups,
   type ProviderUpdateProgressItem,
   type ProviderUpdateProgressStatus,
   type ProviderUpdateRunView,
@@ -99,7 +103,11 @@ function describeNotice(view: ProviderUpdateRunView): ReactNode {
  */
 function noticeForRun(
   view: ProviderUpdateRunView,
-  input: { readonly onClose: (() => void) | undefined; readonly openSettings: () => void },
+  input: {
+    readonly onClose: (() => void) | undefined;
+    readonly openSettings: () => void;
+    readonly onStopAndUpdate?: (() => void) | undefined;
+  },
 ): NoticeAddOptions {
   const description = describeNotice(view);
   // Every phase sets its own timing and close callback: a launch prompt taken
@@ -137,12 +145,29 @@ function noticeForRun(
     case "unchanged":
       return notice(
         view.phase === "failed"
-          ? failureNotice({
-              title: view.title,
-              reason: description,
-              actionProps: { children: "Settings", onClick: input.openSettings },
-              actionVariant: "outline",
-            })
+          ? input.onStopAndUpdate
+            ? failureNotice({
+                title: view.title,
+                reason: description,
+                actionProps: {
+                  children: view.items.length === 1 ? "Stop and update" : "Stop Claude and update",
+                  onClick: input.onStopAndUpdate,
+                },
+                actionVariant: "default",
+                data: {
+                  secondaryActionProps: {
+                    children: "Settings",
+                    onClick: input.openSettings,
+                  },
+                  secondaryActionVariant: "outline",
+                },
+              })
+            : failureNotice({
+                title: view.title,
+                reason: description,
+                actionProps: { children: "Settings", onClick: input.openSettings },
+                actionVariant: "outline",
+              })
           : stackedThreadToast({
               type: "warning",
               title: view.title,
@@ -170,6 +195,7 @@ export function ProviderUpdateProgress() {
   // Changes when a caller starts an update; with a snapshot to apply, the
   // effect takes the run as that snapshot leaves it instead.
   const storedRun = useProviderUpdateRunStore((state) => state.run);
+  const resolvingBlockers = useProviderUpdateRunStore((state) => state.resolvingBlockers);
   const onSetupScreen = useLocation({
     select: (location) => location.pathname === SETUP_ROUTE_PATH,
   });
@@ -182,6 +208,21 @@ export function ProviderUpdateProgress() {
   } | null>(null);
   /** Every notice shown for a run, with its computer, so a switch can retire them. */
   const shownRef = useRef(new Map<string, string>());
+  /**
+   * Settled failure/warning notices still on screen, keyed by toast id, with
+   * each unresolved agent and whether it was an update candidate when shown.
+   * Used to retire stale notices once every unresolved agent is retried or up
+   * to date without dismissing another agent's recovery action.
+   */
+  const settledNoticesRef = useRef(
+    new Map<
+      string,
+      {
+        readonly environmentId: string;
+        readonly groups: ReadonlyMap<string, { readonly wasUpdateCandidate: boolean }>;
+      }
+    >(),
+  );
 
   useEffect(() => {
     // Notices about another computer no longer apply once the window shows this one.
@@ -189,38 +230,97 @@ export function ProviderUpdateProgress() {
       if (shownEnvironmentId === environmentId) continue;
       toastManager.close(id);
       shownRef.current.delete(id);
+      settledNoticesRef.current.delete(id);
     }
     if (noticeRef.current && noticeRef.current.environmentId !== environmentId) {
       noticeRef.current = null;
     }
+
+    const activeResolvingGroups = new Set(
+      environmentId === null
+        ? []
+        : resolvingBlockers
+            .filter((entry) => entry.environmentId === environmentId)
+            .map((entry) => entry.group),
+    );
+    const groupsByKey = selectProviderUpdateGroups(providers);
     // Apply this snapshot first, so a member that joined in it isn't lost to
     // another member finishing in it.
     const run =
       environmentId === null ? storedRun : syncProviderUpdateRun(environmentId, providers);
-    if (!run || run.environmentId !== environmentId) {
+    const view =
+      run && run.environmentId === environmentId ? describeProviderUpdateRun(run, providers) : null;
+    const activeRunGroups =
+      view?.phase === "running" && run
+        ? new Set(run.members.map((member) => member.key))
+        : new Set<string>();
+
+    // Retire a settled failure/warning notice only once EVERY unresolved agent
+    // it reported has been retried, is stopping blockers, or is now up to date
+    // (so retrying another agent never drops Claude's recovery action).
+    if (environmentId !== null) {
+      const isGroupResolved = (group: string, entry: { readonly wasUpdateCandidate: boolean }) => {
+        if (activeResolvingGroups.has(group) || activeRunGroups.has(group)) return true;
+        const live = groupsByKey.get(group);
+        if (!live) return false;
+        if (live.updateState?.status === "succeeded") return true;
+        return entry.wasUpdateCandidate && !isProviderUpdateCandidate(live);
+      };
+      for (const [id, settled] of settledNoticesRef.current) {
+        if (settled.environmentId !== environmentId) continue;
+        if (
+          settled.groups.size > 0 &&
+          [...settled.groups.entries()].every(([group, entry]) => isGroupResolved(group, entry))
+        ) {
+          toastManager.close(id);
+          settledNoticesRef.current.delete(id);
+          shownRef.current.delete(id);
+        }
+      }
+    }
+
+    if (!run || run.environmentId !== environmentId || !view) {
       noticeRef.current = null;
       return;
     }
 
-    const view = describeProviderUpdateRun(run, providers);
-    const openSettings = () => void navigate({ to: "/settings/providers" });
     const remember = (id: string) => {
       shownRef.current.set(id, run.environmentId);
       return id;
+    };
+    const closeAndOpenSettings = (toastId: string | null) => {
+      if (toastId !== null) {
+        toastManager.close(toastId);
+        shownRef.current.delete(toastId);
+        settledNoticesRef.current.delete(toastId);
+      }
+      void navigate({ to: "/settings/providers" });
     };
 
     if (view.phase === "running") {
       const notice = noticeRef.current;
       if (notice?.id) {
+        // Another update already owns the progress toast (e.g. Codex was
+        // updating while Claude stopped blockers): close any extra toast
+        // handed over by the joining agent so it never spins forever.
+        const orphanedAdoptedId = takeProviderUpdateNotice();
+        if (orphanedAdoptedId !== null && orphanedAdoptedId !== notice.id) {
+          toastManager.close(orphanedAdoptedId);
+          shownRef.current.delete(orphanedAdoptedId);
+        }
         if (!notice.closed) {
           toastManager.update(
             notice.id,
-            noticeForRun(view, { onClose: notice.onClose, openSettings }),
+            noticeForRun(view, {
+              onClose: notice.onClose,
+              openSettings: () => closeAndOpenSettings(notice.id),
+            }),
           );
         }
         return;
       }
-      if (onSetupScreen) return;
+      const adoptedId = takeProviderUpdateNotice();
+      if (adoptedId === null && onSetupScreen) return;
       const handle = {
         id: null as string | null,
         environmentId: run.environmentId,
@@ -230,8 +330,10 @@ export function ProviderUpdateProgress() {
           if (handle.id !== null) shownRef.current.delete(handle.id);
         },
       };
-      const options = noticeForRun(view, { onClose: handle.onClose, openSettings });
-      const adoptedId = takeProviderUpdateNotice();
+      const options = noticeForRun(view, {
+        onClose: handle.onClose,
+        openSettings: () => closeAndOpenSettings(handle.id),
+      });
       if (adoptedId !== null) toastManager.update(adoptedId, options);
       handle.id = remember(adoptedId ?? toastManager.add(options));
       noticeRef.current = handle;
@@ -241,17 +343,174 @@ export function ProviderUpdateProgress() {
     // Finished. A run can end before it was ever seen running; the prompt it
     // started from then shows the result directly.
     const notice = noticeRef.current;
-    const openNoticeId = notice ? (notice.closed ? null : notice.id) : takeProviderUpdateNotice();
-    const options = noticeForRun(view, { onClose: undefined, openSettings });
+    const adoptedId = takeProviderUpdateNotice();
+    const openNoticeId = notice ? (notice.closed ? null : notice.id) : adoptedId;
+    if (adoptedId !== null && adoptedId !== openNoticeId) {
+      toastManager.close(adoptedId);
+      shownRef.current.delete(adoptedId);
+    }
+    let settledToastId: string | null = openNoticeId;
+    const clearSettled = () => {
+      if (settledToastId !== null) {
+        shownRef.current.delete(settledToastId);
+        settledNoticesRef.current.delete(settledToastId);
+      }
+    };
+    const openSettings = () => closeAndOpenSettings(settledToastId);
+    const processLockCandidate = view.processLockCandidate;
+    const onStopAndUpdate = processLockCandidate
+      ? () => {
+          const candidateGroup = providerUpdateGroupKey(processLockCandidate);
+          const toastId = settledToastId;
+          if (toastId !== null) {
+            settledNoticesRef.current.delete(toastId);
+          }
+          let activeToastId = toastId;
+          let stoppingClosed = false;
+          const runStopAndUpdate = () => {
+            void stopProviderUpdateBlockersAndUpdate(processLockCandidate, {
+              onStale: () => {
+                if (activeToastId !== null) {
+                  toastManager.close(activeToastId);
+                  shownRef.current.delete(activeToastId);
+                  settledNoticesRef.current.delete(activeToastId);
+                }
+              },
+              onStopping: () => {
+                stoppingClosed = false;
+                const stoppingOptions: NoticeAddOptions = {
+                  ...stackedThreadToast({
+                    type: "loading",
+                    title: "Stopping Claude",
+                    description: "Stopping background Claude processes before updating.",
+                    data: { hideCopyButton: true },
+                  }),
+                  actionProps: undefined,
+                  timeout: undefined,
+                  onClose: () => {
+                    stoppingClosed = true;
+                    if (activeToastId !== null) {
+                      shownRef.current.delete(activeToastId);
+                    }
+                  },
+                };
+                if (activeToastId !== null) {
+                  toastManager.update(activeToastId, stoppingOptions);
+                  remember(activeToastId);
+                } else {
+                  activeToastId = remember(toastManager.add(stoppingOptions));
+                }
+              },
+              getNoticeId: () => (stoppingClosed ? undefined : (activeToastId ?? undefined)),
+              onRemaining: (result) => {
+                const retryOptions: NoticeAddOptions = {
+                  ...failureNotice({
+                    title: "Couldn't stop Claude",
+                    reason: result.message,
+                    actionProps: {
+                      children: "Stop and update",
+                      onClick: () => {
+                        if (activeToastId !== null) {
+                          settledNoticesRef.current.delete(activeToastId);
+                        }
+                        runStopAndUpdate();
+                      },
+                    },
+                    actionVariant: "default",
+                    data: {
+                      secondaryActionProps: {
+                        children: "Settings",
+                        onClick: () => closeAndOpenSettings(activeToastId),
+                      },
+                      secondaryActionVariant: "outline",
+                    },
+                  }),
+                  timeout: undefined,
+                  onClose: () => {
+                    if (activeToastId !== null) {
+                      shownRef.current.delete(activeToastId);
+                      settledNoticesRef.current.delete(activeToastId);
+                    }
+                  },
+                };
+                if (activeToastId !== null && !stoppingClosed) {
+                  toastManager.update(activeToastId, retryOptions);
+                  remember(activeToastId);
+                } else {
+                  activeToastId = remember(toastManager.add(retryOptions));
+                }
+                settledNoticesRef.current.set(activeToastId, {
+                  environmentId: run.environmentId,
+                  groups: new Map([[candidateGroup, { wasUpdateCandidate: true }]]),
+                });
+              },
+              onError: (error) => {
+                const errorOptions: NoticeAddOptions = {
+                  ...failureNotice({
+                    title: "Couldn't stop Claude processes",
+                    error,
+                    actionProps: {
+                      children: "Settings",
+                      onClick: () => closeAndOpenSettings(activeToastId),
+                    },
+                    actionVariant: "outline",
+                  }),
+                  timeout: undefined,
+                  onClose: () => {
+                    if (activeToastId !== null) {
+                      shownRef.current.delete(activeToastId);
+                      settledNoticesRef.current.delete(activeToastId);
+                    }
+                  },
+                };
+                if (activeToastId !== null && !stoppingClosed) {
+                  toastManager.update(activeToastId, errorOptions);
+                  remember(activeToastId);
+                } else {
+                  activeToastId = remember(toastManager.add(errorOptions));
+                }
+                settledNoticesRef.current.set(activeToastId, {
+                  environmentId: run.environmentId,
+                  groups: new Map([[candidateGroup, { wasUpdateCandidate: true }]]),
+                });
+              },
+            });
+          };
+          runStopAndUpdate();
+        }
+      : undefined;
+
+    const options = noticeForRun(view, {
+      onClose: view.phase === "succeeded" ? undefined : clearSettled,
+      openSettings,
+      onStopAndUpdate,
+    });
     if (openNoticeId !== null) {
       toastManager.update(openNoticeId, options);
-      remember(openNoticeId);
+      settledToastId = remember(openNoticeId);
     } else if (view.phase !== "succeeded") {
-      remember(toastManager.add(options));
+      settledToastId = remember(toastManager.add(options));
+    }
+    if (view.phase !== "succeeded" && settledToastId !== null) {
+      const unresolvedGroups = new Map(
+        view.items
+          .filter((item) => item.status === "failed" || item.status === "unchanged")
+          .map((item) => {
+            const live = groupsByKey.get(item.key);
+            return [
+              item.key,
+              { wasUpdateCandidate: live !== undefined && isProviderUpdateCandidate(live) },
+            ] as const;
+          }),
+      );
+      settledNoticesRef.current.set(settledToastId, {
+        environmentId: run.environmentId,
+        groups: unresolvedGroups,
+      });
     }
     noticeRef.current = null;
     endProviderUpdateRun();
-  }, [environmentId, navigate, onSetupScreen, providers, storedRun]);
+  }, [environmentId, navigate, onSetupScreen, providers, resolvingBlockers, storedRun]);
 
   return null;
 }

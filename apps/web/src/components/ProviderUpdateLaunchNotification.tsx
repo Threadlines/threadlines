@@ -109,7 +109,9 @@ export function ProviderUpdateLaunchNotification() {
   // Setup owns the screen while it is pending or open, and an update already
   // running (started anywhere) has its own notice: this prompt waits for both.
   const heldForSetup = useHoldLaunchPromptsForSetup();
-  const updateRunning = useProviderUpdateRunStore((state) => state.run !== null);
+  const updateRunning = useProviderUpdateRunStore(
+    (state) => state.run !== null || state.resolvingBlockers.length > 0,
+  );
   const held = heldForSetup || updateRunning;
 
   // Community agents are left out of this prompt: a version Threadlines

@@ -11,9 +11,11 @@ import {
   collectProviderUpdateCandidates,
   describeProviderUpdateRun,
   failProviderUpdateRunStart,
+  formatProviderUpdateProcessLockMessage,
   getProviderUpdatePromptView,
   hasOneClickUpdateProviderCandidate,
   isProviderUpdateCandidate,
+  isProviderUpdateProcessLockMessage,
   joinProviderUpdateRun,
   providerUpdateNotificationKey,
   shouldOpenProviderUpdatePrompt,
@@ -524,5 +526,63 @@ describe("provider update runs", () => {
     expect(
       advanceProviderUpdateRun(run, "environment-b", [provider({ driver: driver("codex") })]),
     ).toBeNull();
+  });
+
+  it("ignores active updates for groups currently stopping blockers", () => {
+    const providers = [provider({ driver: driver("claudeAgent"), updateState: state("running") })];
+    expect(
+      advanceProviderUpdateRun(null, environmentId, providers, new Set(["claudeAgent"])),
+    ).toBeNull();
+  });
+
+  it("recognizes and formats Windows Claude process lock failures for toast recovery", () => {
+    const lockMessage =
+      "Claude is still running (2 processes found), so Windows cannot replace its executable. Stop Claude processes, close other Claude windows, or end terminal Claude sessions and try again.";
+    const remainingMessage =
+      "Claude still has 1 process running. Close remaining Claude sessions and try again.";
+
+    expect(isProviderUpdateProcessLockMessage(lockMessage)).toBe(true);
+    expect(isProviderUpdateProcessLockMessage(remainingMessage)).toBe(true);
+    expect(isProviderUpdateProcessLockMessage("npm ERR! EACCES: permission denied")).toBe(false);
+
+    expect(formatProviderUpdateProcessLockMessage(lockMessage, { canResolve: true })).toBe(
+      "2 Claude processes are running in the background, so Windows can't replace claude.exe.",
+    );
+    expect(formatProviderUpdateProcessLockMessage(lockMessage, { canResolve: false })).toBe(
+      "2 Claude processes are running in the background, so Windows can't replace claude.exe. Stop those Claude processes, then run the update again.",
+    );
+    expect(formatProviderUpdateProcessLockMessage(remainingMessage, { canResolve: true })).toBe(
+      remainingMessage,
+    );
+
+    const lockedClaude = provider({
+      driver: driver("claudeAgent"),
+      updateState: state("failed", { message: lockMessage }),
+    });
+    const run = joinProviderUpdateRun(
+      null,
+      environmentId,
+      [provider({ driver: driver("claudeAgent") })],
+      ["claudeAgent"],
+    );
+    const view = describeProviderUpdateRun(run, [lockedClaude]);
+    expect(view).toMatchObject({
+      phase: "failed",
+      title: "Couldn't update Claude",
+      detail:
+        "2 Claude processes are running in the background, so Windows can't replace claude.exe.",
+    });
+    expect(view.processLockCandidate?.instanceId).toBe(lockedClaude.instanceId);
+
+    const manualClaude = provider({
+      driver: driver("claudeAgent"),
+      canUpdate: false,
+      updateState: state("failed", { message: lockMessage }),
+    });
+    const manualView = describeProviderUpdateRun(run, [manualClaude]);
+    expect(manualView.processLockCandidate).toBeUndefined();
+    expect(manualView.detail).toBe(
+      "2 Claude processes are running in the background, so Windows can't replace claude.exe. Stop those Claude processes, then run the update again.",
+    );
   });
 });

@@ -813,7 +813,18 @@ describe("providerMaintenanceRunner", () => {
     return withProcessPlatform(
       "win32",
       Effect.gen(function* () {
-        const { registry } = yield* makeRegistry(baseClaudeProvider);
+        const failedClaudeProvider: ServerProvider = {
+          ...baseClaudeProvider,
+          updateState: {
+            status: "failed",
+            startedAt: "2026-04-06T10:00:00.000Z",
+            finishedAt: "2026-04-06T10:00:01.000Z",
+            message:
+              "Claude is still running (2 processes found), so Windows cannot replace its executable.",
+            output: null,
+          },
+        };
+        const { registry, updateStatesRef } = yield* makeRegistry(failedClaudeProvider);
         const updater = yield* makeTestRunner({
           ...registry,
           getProviderMaintenanceCapabilitiesForInstance: () =>
@@ -822,12 +833,16 @@ describe("providerMaintenanceRunner", () => {
 
         const result = yield* updater.resolveUpdateBlockers(CLAUDE_DRIVER);
         const updateState = result.providers[0]?.updateState;
+        const publishedStates = yield* Ref.get(updateStatesRef);
 
         assert.deepStrictEqual(calls, ["command:powershell.exe stop"]);
         assert.strictEqual(result.stoppedProcessCount, 2);
         assert.strictEqual(result.remainingProcessCount, 0);
-        assert.strictEqual(updateState?.status, "unchanged");
-        assert.include(updateState?.message ?? "", "Stopped 2 processes");
+        assert.strictEqual(updateState, undefined);
+        assert.include(result.message, "Stopped 2 processes");
+        assert.isFalse(
+          publishedStates.some((state) => state.status === "running" || state.status === "queued"),
+        );
       }),
     ).pipe(
       Effect.provide(
@@ -847,6 +862,45 @@ describe("providerMaintenanceRunner", () => {
       ),
     );
   });
+
+  it.effect("records a failure without publishing running when Claude processes remain", () =>
+    withProcessPlatform(
+      "win32",
+      Effect.gen(function* () {
+        const { registry, updateStatesRef } = yield* makeRegistry(baseClaudeProvider);
+        const updater = yield* makeTestRunner({
+          ...registry,
+          getProviderMaintenanceCapabilitiesForInstance: () =>
+            Effect.succeed(claudeWindowsUpdateCapabilities()),
+        });
+
+        const result = yield* updater.resolveUpdateBlockers(CLAUDE_DRIVER);
+        const updateState = result.providers[0]?.updateState;
+        const publishedStates = yield* Ref.get(updateStatesRef);
+
+        assert.strictEqual(result.stoppedProcessCount, 1);
+        assert.strictEqual(result.remainingProcessCount, 1);
+        assert.strictEqual(updateState?.status, "failed");
+        assert.include(updateState?.message ?? "", "Claude still has 1 process running");
+        assert.isFalse(
+          publishedStates.some((state) => state.status === "running" || state.status === "queued"),
+        );
+      }),
+    ).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          latestVersionHttpClient("0.0.0"),
+          mockSpawnerLayer(() => ({
+            stdout: JSON.stringify({
+              StoppedProcessCount: 1,
+              RemainingProcessCount: 1,
+              Remaining: [{ ProcessId: 9999 }],
+            }),
+          })),
+        ),
+      ),
+    ),
+  );
 
   it.effect("keeps the stop command's output when Claude processes cannot be stopped", () =>
     withProcessPlatform(
@@ -872,6 +926,46 @@ describe("providerMaintenanceRunner", () => {
         Layer.mergeAll(
           latestVersionHttpClient("0.0.0"),
           mockSpawnerLayer(() => ({ stderr: "Access is denied", code: 1 })),
+        ),
+      ),
+    ),
+  );
+
+  it.effect("does not emit the native auto-stop lock message for npm-managed Windows Claude", () =>
+    withProcessPlatform(
+      "win32",
+      Effect.gen(function* () {
+        const { registry } = yield* makeRegistry(baseClaudeProvider);
+        const updater = yield* makeTestRunner({
+          ...registry,
+          getProviderMaintenanceCapabilitiesForInstance: () =>
+            Effect.succeed(
+              makeProviderMaintenanceCapabilities({
+                provider: CLAUDE_DRIVER,
+                packageName: "@anthropic-ai/claude-code",
+                updateExecutable: "npm",
+                updateArgs: ["install", "-g", "@anthropic-ai/claude-code@latest"],
+                updateLockKey: "npm-global",
+              }),
+            ),
+        });
+
+        const result = yield* updater.updateProvider(CLAUDE_DRIVER);
+        const updateState = result.providers[0]?.updateState;
+
+        assert.strictEqual(updateState?.status, "failed");
+        assert.notInclude((updateState?.message ?? "").toLowerCase(), "replace its executable");
+        assert.include(updateState?.message ?? "", "Close running sessions and try again.");
+      }),
+    ).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          latestVersionHttpClient("0.0.0"),
+          mockSpawnerLayer(() => ({
+            stderr:
+              "The process cannot access the file because it is being used by another process.",
+            code: 1,
+          })),
         ),
       ),
     ),

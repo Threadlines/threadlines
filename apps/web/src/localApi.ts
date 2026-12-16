@@ -274,7 +274,9 @@ export function ensureLocalApi(): LocalApi {
 export async function __resetLocalApiForTests() {
   cachedApi = undefined;
   const { __resetClientSettingsPersistenceForTests } = await import("./hooks/useSettings");
+  const { resetProviderUpdateRunStoreForTests } = await import("./providerUpdateRunStore");
   __resetClientSettingsPersistenceForTests();
+  resetProviderUpdateRunStoreForTests();
   await resetEnvironmentServiceForTests();
   resetGitStatusStateForTests();
   resetSourceControlDiscoveryStateForTests();

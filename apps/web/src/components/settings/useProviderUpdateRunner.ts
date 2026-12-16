@@ -10,16 +10,23 @@
  *
  * @module useProviderUpdateRunner
  */
-import { type ProviderInstanceId, type ServerProvider } from "@threadlines/contracts";
+import { type ServerProvider } from "@threadlines/contracts";
 import { useCallback, useMemo, useState } from "react";
 
 import { ensureLocalApi } from "../../localApi";
-import { trackProviderUpdates } from "../../providerUpdateRunStore";
+import {
+  isResolvingProviderUpdateBlockers,
+  stopProviderUpdateBlockersAndUpdate,
+  trackProviderUpdates,
+  useProviderUpdateRunStore,
+} from "../../providerUpdateRunStore";
+import { useServerConfig } from "../../rpc/serverState";
 import {
   canOneClickUpdateProviderCandidate,
   collectProviderUpdateCandidates,
   hasOneClickUpdateProviderCandidate,
   isProviderUpdateActive,
+  isProviderUpdateRunMemberActive,
   type ProviderUpdateCandidate,
   providerUpdateGroupKey,
 } from "../ProviderUpdateLaunchNotification.logic";
@@ -45,6 +52,7 @@ export interface ProviderUpdateControls {
   readonly isUpdating: boolean;
   readonly isResolvingBlockers: boolean;
   readonly runUpdate: (() => void) | undefined;
+  /** Stops blocking processes and immediately runs the update when clear. */
   readonly resolveBlockers: (() => void) | undefined;
 }
 
@@ -55,12 +63,12 @@ export interface ProviderUpdateRunner {
 export function useProviderUpdateRunner(
   providers: ReadonlyArray<ServerProvider>,
 ): ProviderUpdateRunner {
+  const environmentId = useServerConfig()?.environment.environmentId ?? null;
+  const storedRun = useProviderUpdateRunStore((state) => state.run);
+  const resolvingBlockers = useProviderUpdateRunStore((state) => state.resolvingBlockers);
   // By update group: a driver's instances share one program and one update;
   // a community agent is its own.
   const [startingGroups, setStartingGroups] = useState<ReadonlySet<string>>(() => new Set());
-  const [resolvingInstances, setResolvingInstances] = useState<ReadonlySet<ProviderInstanceId>>(
-    () => new Set(),
-  );
 
   const candidateByInstanceId = useMemo(
     () =>
@@ -100,35 +108,24 @@ export function useProviderUpdateRunner(
     }
   }, []);
 
-  const resolveBlockers = useCallback(async (candidate: ProviderUpdateCandidate) => {
-    let started = false;
-    setResolvingInstances((previous) => {
-      if (previous.has(candidate.instanceId)) return previous;
-      started = true;
-      return withMember(previous, candidate.instanceId);
+  const resolveBlockers = useCallback((candidate: ProviderUpdateCandidate) => {
+    void stopProviderUpdateBlockersAndUpdate(candidate, {
+      onRemaining: (result) => {
+        toastManager.add({
+          type: "warning",
+          title: "Claude is still running",
+          description: result.message,
+        });
+      },
+      onError: (error) => {
+        toastManager.add(
+          failureNotice({
+            title: "Couldn't stop Claude processes",
+            error,
+          }),
+        );
+      },
     });
-    if (!started) return;
-    try {
-      const result = await ensureLocalApi().server.resolveProviderUpdateBlockers({
-        provider: candidate.driver,
-        instanceId: candidate.instanceId,
-      });
-      toastManager.add({
-        type: result.remainingProcessCount > 0 ? "warning" : "success",
-        title:
-          result.remainingProcessCount > 0 ? "Claude is still running" : "Claude processes stopped",
-        description: result.message,
-      });
-    } catch (error) {
-      toastManager.add(
-        failureNotice({
-          title: "Couldn't stop Claude processes",
-          error,
-        }),
-      );
-    } finally {
-      setResolvingInstances((previous) => withoutMember(previous, candidate.instanceId));
-    }
   }, []);
 
   const controlsFor = useCallback(
@@ -148,13 +145,19 @@ export function useProviderUpdateRunner(
       }
       const oneClick = hasOneClickUpdateProviderCandidate(candidate, providers);
       const group = providerUpdateGroupKey(candidate);
+      const isResolvingBlockers = isResolvingProviderUpdateBlockers(
+        resolvingBlockers,
+        environmentId,
+        group,
+      );
       const isUpdating =
-        startingGroups.has(group) ||
-        providers.some(
-          (provider) =>
-            providerUpdateGroupKey(provider) === group && isProviderUpdateActive(provider),
-        );
-      const isResolvingBlockers = resolvingInstances.has(candidate.instanceId);
+        !isResolvingBlockers &&
+        (startingGroups.has(group) ||
+          isProviderUpdateRunMemberActive(storedRun, environmentId, group, providers) ||
+          providers.some(
+            (provider) =>
+              providerUpdateGroupKey(provider) === group && isProviderUpdateActive(provider),
+          ));
       return {
         candidate,
         oneClick,
@@ -163,6 +166,7 @@ export function useProviderUpdateRunner(
         runUpdate: oneClick
           ? () => {
               if (
+                isResolvingBlockers ||
                 !canOneClickUpdateProviderCandidate(candidate, providers) ||
                 startingGroups.has(group)
               ) {
@@ -173,19 +177,21 @@ export function useProviderUpdateRunner(
           : undefined,
         resolveBlockers: oneClick
           ? () => {
-              if (isResolvingBlockers) return;
-              void resolveBlockers(candidate);
+              if (isResolvingBlockers || isUpdating) return;
+              resolveBlockers(candidate);
             }
           : undefined,
       };
     },
     [
       candidateByInstanceId,
+      environmentId,
       providers,
       resolveBlockers,
-      resolvingInstances,
+      resolvingBlockers,
       runUpdate,
       startingGroups,
+      storedRun,
     ],
   );
 
