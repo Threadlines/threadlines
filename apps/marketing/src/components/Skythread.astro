@@ -1,0 +1,217 @@
+---
+import Icon from "./Icon.astro";
+import { gamesGuide } from "../lib/vibeCodingGamesGuide";
+
+const { game, facts } = gamesGuide;
+---
+
+<figure class="k-shot" id="demo" tabindex="-1">
+  <div id="skythread" data-mode="ready">
+    <div class="hud">
+      <strong>{game.name}</strong>
+      <span>{game.score} <b id="score">0</b></span>
+      <span>{game.best} <b id="best">0</b></span>
+      <span>{game.lives} <b id="lives">3</b></span>
+    </div>
+    <div class="sky">
+      <canvas tabindex="-1" aria-label={game.name} aria-describedby="flight-controls"></canvas>
+      <div class="prompt">
+        <span role="status"></span>
+        <button class="btn" id="launch" type="button"><Icon name="play" /><span>{game.start}</span></button>
+      </div>
+      <noscript><style is:inline>#skythread .sky {height:auto;} #skythread canvas, #skythread .prompt, #skythread .controls {display:none;}</style>{game.fallback}</noscript>
+    </div>
+    <div class="controls">
+      <p id="flight-controls">{game.controls}</p>
+      <button id="pause" type="button" aria-label={game.pause} disabled>
+        <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true" fill="currentColor">
+          <path d="M4 2h3v14H4zm7 0h3v14h-3z"></path>
+        </svg>
+      </button>
+      <button id="restart" type="button" aria-label={game.restart} disabled><Icon name="refresh" size={18} /></button>
+    </div>
+  </div>
+  <figcaption>
+    <dl>
+      {facts.map(([key, value]) => (
+        <div>
+          <dt>{key}</dt>
+          <dd>{value}</dd>
+        </div>
+      ))}
+    </dl>
+  </figcaption>
+</figure>
+
+<script>
+  import "../scripts/skythread/play";
+</script>
+<style>
+  #demo {
+    margin-top: clamp(26px, 3vw, 44px);
+    scroll-margin-top: 16px;
+  }
+  #skythread {
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .hud,
+  .controls,
+  dl,
+  dl div {
+    display: flex;
+    align-items: center;
+    color: var(--fg-muted);
+    font-size: var(--k-s);
+  }
+  .hud {
+    border-top: 1px solid var(--border);
+    min-height: 54px;
+    gap: clamp(10px, 3vw, 34px);
+  }
+  .hud strong {
+    margin-right: auto;
+    font-size: var(--k-b);
+    font-weight: 600;
+    color: var(--fg);
+  }
+  .hud b {
+    color: var(--fg);
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-weight: 500;
+  }
+  .sky {
+    position: relative;
+    height: clamp(270px, 34vw, 410px);
+    overflow: hidden;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    outline: none;
+    -webkit-touch-callout: none;
+  }
+  [data-mode="playing"] canvas {
+    touch-action: none;
+    cursor: crosshair;
+  }
+  .prompt {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    background: color-mix(in srgb, var(--bg) 50%, transparent);
+  }
+  [data-mode="ready"] .prompt {
+    justify-content: flex-end;
+    padding-bottom: 4%;
+    background: none;
+  }
+  [data-mode="playing"] .prompt {
+    display: none;
+  }
+  [role="status"] {
+    font-size: var(--k-h2);
+    font-weight: 600;
+    letter-spacing: -0.03em;
+  }
+  button {
+    border: none;
+    cursor: pointer;
+    font-family: inherit;
+    touch-action: manipulation;
+  }
+  #launch {
+    height: 46px;
+    padding-inline: 20px;
+    font-size: 1rem;
+  }
+  .controls {
+    padding-block: 5px;
+  }
+  .controls p {
+    flex: 1;
+    padding-block: 6px;
+  }
+  .controls button {
+    flex: none;
+    width: 44px;
+    height: 44px;
+    display: grid;
+    place-items: center;
+    color: var(--fg);
+    background: none;
+  }
+  .controls button:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+  .controls button:enabled:hover {
+    background: var(--surface-hover);
+  }
+  .controls button:enabled:active {
+    color: var(--accent);
+  }
+  dl {
+    flex-wrap: wrap;
+    gap: 6px 34px;
+    padding-block: 14px;
+    border-block: 1px solid var(--border);
+  }
+  dl div {
+    gap: 10px;
+  }
+  dd {
+    color: var(--fg);
+  }
+  #skythread:fullscreen {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    padding-inline: 16px;
+    background: var(--bg);
+  }
+  #skythread:fullscreen .sky {
+    height: min(80vh, 70vw);
+  }
+  @media (width<=640px) {
+    .hud,
+    .controls,
+    dl div {
+      font-size: 13px;
+    }
+    dl {
+      display: grid;
+    }
+    dl div {
+      justify-content: space-between;
+    }
+    .hud strong {
+      font-size: 1rem;
+    }
+    .hud {
+      min-height: 48px;
+    }
+    .sky {
+      height: clamp(180px, 54vw, 305px);
+    }
+    .controls {
+      align-items: flex-start;
+    }
+    #launch {
+      height: 44px;
+      font-size: var(--k-s);
+      padding-inline: 14px;
+    }
+  }
+  @media (width<390px) {
+    .hud span:nth-child(3) {
+      display: none;
+    }
+  }
+</style>

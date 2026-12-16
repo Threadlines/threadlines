@@ -1,4 +1,5 @@
 ---
+import { gamesGuide, gamesGuidePath } from "../../lib/vibeCodingGamesGuide";
 import { getPublishedChangelog } from "../../lib/publishedChangelog";
 
 import AgentChip from "../../components/kit/AgentChip.astro";
@@ -185,6 +186,9 @@ const structuredData = [
     <section class="k-sec">
       <KitHeading>In every thread</KitHeading>
       <KitRules items={everyThread} />
+      {(agent.slug === "claude-code" || agent.slug === "codex") && (
+        <p class="k-small agent-compare"><a href={gamesGuidePath}>{gamesGuide.link}</a></p>
+      )}
     </section>
 
     <section class="k-sec">

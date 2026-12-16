@@ -1,0 +1,255 @@
+---
+import Faq from "../../components/Faq.astro";
+import Icon from "../../components/Icon.astro";
+import KitEnd from "../../components/kit/KitEnd.astro";
+import KitFrame from "../../components/kit/KitFrame.astro";
+import KitHeading from "../../components/kit/KitHeading.astro";
+import KitSteps from "../../components/kit/KitSteps.astro";
+import Skythread from "../../components/Skythread.astro";
+import Layout from "../../layouts/Layout.astro";
+import { GAMES_GUIDE_CARD, shareImage } from "../../lib/shareImages";
+import {
+  absoluteSiteUrl,
+  APPLICATION_ID,
+  ORGANIZATION_ID,
+  SITE_GITHUB_URL,
+} from "../../lib/site";
+import { gamesGuide as guide, gamesGuidePath } from "../../lib/vibeCodingGamesGuide";
+
+const image = shareImage(GAMES_GUIDE_CARD);
+const article = {
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  url: absoluteSiteUrl(gamesGuidePath),
+  headline: guide.heading,
+  description: guide.description,
+  datePublished: guide.published,
+  dateModified: guide.modified,
+  author: { "@id": ORGANIZATION_ID },
+  publisher: { "@id": ORGANIZATION_ID },
+  about: { "@id": APPLICATION_ID, "@type": "SoftwareApplication", name: "Threadlines" },
+  image: absoluteSiteUrl(image.path),
+};
+---
+
+<Layout
+  title={guide.title}
+  description={guide.description}
+  canonicalPath={gamesGuidePath}
+  structuredData={[article]}
+  shareImage={image}
+>
+  <KitFrame line="ink">
+    <header class="k-head">
+      <h1 class="k-h1" data-k-start data-k-node>{guide.heading}</h1>
+      <p class="k-lede">{guide.lede}</p>
+      <div class="k-actions">
+        <a class="btn" href="#demo"><Icon name="play" />{guide.play}</a>
+        <a class="download" href="/download"><Icon name="download" /><span>{guide.download}</span><span>{guide.shortDownload}</span></a>
+        <a
+          class="k-link"
+          href={`${SITE_GITHUB_URL}/tree/main/apps/marketing/src/scripts/skythread`}
+          target="_blank"
+          rel="noopener noreferrer"
+        >{guide.source} <span aria-hidden="true">↗</span></a>
+      </div>
+    </header>
+    <Skythread />
+    <section class="k-sec">
+      <KitHeading>{guide.setup.heading}</KitHeading>
+      <KitSteps steps={guide.setup.steps} />
+    </section>
+    <section class="k-sec">
+      <KitHeading>{guide.loop.heading}</KitHeading>
+      <p class="k-lede">{guide.loop.body}</p>
+      <blockquote>
+        <p id="prompt">{guide.loop.prompt}</p>
+        <button
+          type="button"
+          class="k-link"
+          id="copy"
+          data-copied={guide.loop.copied}
+          data-failed={guide.loop.failed}
+          aria-live="polite"
+        >{guide.loop.copy}</button>
+      </blockquote>
+    </section>
+    <section class="k-sec">
+      <KitHeading>{guide.preview.heading}</KitHeading>
+      <p class="k-lede">{guide.preview.body}</p>
+      <img
+        src="/Screenshots/app/browser.webp"
+        width="2400"
+        height="1401"
+        alt={guide.preview.alt}
+        loading="lazy"
+        decoding="async"
+      />
+    </section>
+    <section class="k-sec">
+      <KitHeading>{guide.room.heading}</KitHeading>
+      <p class="k-lede">{guide.room.body}</p>
+      <div class="fix">
+        <div><s><code>if (ring.x !== 0) return;</code></s><p class="k-small">{guide.room.bug}</p></div>
+        <div><code>if (ring.x &gt; 0) return;</code><p class="k-small">{guide.room.fix}</p></div>
+      </div>
+    </section>
+    <section class="k-sec">
+      <KitHeading>{guide.recovery.heading}</KitHeading>
+      <p class="k-lede">{guide.recovery.body}</p>
+    </section>
+    <section class="k-sec">
+      <KitHeading>{guide.stacks.heading}</KitHeading>
+      <div class="k-table-wrap">
+        <table class="k-table">
+          <thead>
+            <tr>{guide.stacks.columns.map((label) => <th scope="col">{label}</th>)}</tr>
+          </thead>
+          <tbody>
+            {guide.stacks.rows.map(([stack, fit, test]) => (
+              <tr>
+                <th scope="row">{stack}</th>
+                <td>{fit}</td>
+                <td>{test}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+    <section class="k-sec">
+      <KitHeading>{guide.questions}</KitHeading>
+      <Faq items={guide.faq} />
+    </section>
+    <KitEnd slot="end" href="/download" label={guide.download}>
+      {guide.links.map(([text, url], i) => <>{i > 0 && " · "}<a href={url}>{text}</a></>)}
+    </KitEnd>
+  </KitFrame>
+</Layout>
+
+<script>
+  import { trackGuideDownload } from "../../lib/analytics";
+  import { gamesGuidePath } from "../../lib/vibeCodingGamesGuide";
+
+  for (const link of document.querySelectorAll('a[href="/download"]')) {
+    const placement = link.hasAttribute("data-k-end")
+      ? "end"
+      : link.closest(".k-head")
+        ? "header"
+        : link.closest("footer")
+          ? "footer"
+          : "nav";
+    link.addEventListener("click", () => trackGuideDownload(gamesGuidePath, placement));
+  }
+  document.querySelector('a[href="#demo"]')!.addEventListener("click", () => {
+    requestAnimationFrame(() => {
+      const target =
+        document.querySelector<HTMLElement>('#skythread[data-mode="playing"] canvas') ??
+        document.getElementById("launch");
+      target?.focus({ preventScroll: true });
+    });
+  });
+  const copy = document.querySelector<HTMLButtonElement>("#copy")!;
+  const prompt = document.getElementById("prompt")!;
+  const copyLabel = copy.textContent;
+  let resetCopy: number;
+  copy.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(prompt.textContent!);
+      copy.textContent = copy.dataset.copied!;
+    } catch {
+      window.getSelection()?.selectAllChildren(prompt);
+      copy.textContent = copy.dataset.failed!;
+    }
+    window.clearTimeout(resetCopy);
+    resetCopy = window.setTimeout(() => {
+      copy.textContent = copyLabel;
+    }, 3000);
+  });
+</script>
+<style>
+  .k-h1 {
+    max-width: 32ch;
+  }
+  .download {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 500;
+    min-height: 44px;
+  }
+  .download span:last-child {
+    display: none;
+  }
+  .download:hover {
+    color: var(--accent);
+  }
+  .k-sec .k-lede {
+    margin-top: 16px;
+    max-width: 65ch;
+  }
+  blockquote,
+  .fix {
+    margin-top: 24px;
+    max-width: 65ch;
+    border-block: 1px solid var(--border);
+  }
+  blockquote {
+    padding-top: 20px;
+  }
+  #copy {
+    border: none;
+    background: none;
+    font: inherit;
+    font-size: var(--k-s);
+    cursor: pointer;
+    min-height: 44px;
+    margin-bottom: 8px;
+  }
+  img {
+    width: 100%;
+    height: auto;
+    max-width: 880px;
+    margin-top: 28px;
+  }
+  .fix {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 32px;
+    padding-block: 20px;
+  }
+  code {
+    font-family: var(--font-mono);
+    font-size: var(--k-s);
+  }
+  s {
+    color: var(--fg-muted);
+  }
+  .fix p {
+    margin-top: 10px;
+  }
+  @media (width<=640px) {
+    .download span:first-of-type {
+      display: none;
+    }
+    .download span:last-child {
+      display: inline;
+    }
+    .fix {
+      grid-template-columns: 1fr;
+      gap: 18px;
+    }
+    .k-actions {
+      gap: 4px 12px;
+      margin-top: 20px;
+    }
+    .k-actions .btn {
+      padding-inline: 10px;
+      height: 44px;
+      font-size: var(--k-s);
+    }
+    .k-actions .k-link {
+      padding-block: 6px;
+    }
+  }
+</style>
