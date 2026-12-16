@@ -5,6 +5,7 @@ import { getPublishedChangelog, getPublishedReleaseVersion } from "../lib/publis
 import HelpFeatures, { type HelpIdea } from "../components/HelpFeatures.astro";
 import HeroAgents from "../components/HeroAgents.astro";
 import HeroWindow from "../components/HeroWindow.astro";
+import Icon from "../components/Icon.astro";
 import Layout from "../layouts/Layout.astro";
 import { AGENTS, isInStableRelease } from "../lib/agents";
 import {
@@ -260,12 +261,14 @@ const linuxIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="tru
       </p>
       <div class="hero-cta rise" style="--d: 180ms">
         <a class="btn" id="pv-download" href="/download" data-stable-version={publishedVersion}
-          ><span class="btn-ico" id="pv-dl-mac" hidden set:html={appleIcon} /><span
+          ><span class="btn-ico" id="pv-dl-default"><Icon name="download" /></span><span
             class="btn-ico"
-            id="pv-dl-win"
+            id="pv-dl-mac"
             hidden
-            set:html={windowsIcon}
-          /><span id="pv-dl-label">Download Threadlines</span></a
+            set:html={appleIcon}
+          /><span class="btn-ico" id="pv-dl-win" hidden set:html={windowsIcon} /><span id="pv-dl-label"
+            >Download Threadlines</span
+          ></a
         >
         <a class="release" href={changelogEntryPath(latestRelease)}
           >New in {latestRelease.data.version}{latestRelease.data.headline ? `: ${latestRelease.data.headline}` : ""}</a
@@ -351,7 +354,7 @@ const linuxIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="tru
             pay for. You don't need a Threadlines account. The code is MIT-licensed and began as a fork of
             T3&nbsp;Code.
           </p>
-          <a class="btn" href="/download">Download Threadlines</a>
+          <a class="btn" href="/download"><Icon name="download" /> Download Threadlines</a>
         </div>
         <dl class="facts">
           <div>
@@ -460,8 +463,11 @@ const linuxIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="tru
       }
     };
 
+    const defaultIcon = document.getElementById("pv-dl-default");
+
     if (device === "windows") {
       label.textContent = "Download for Windows";
+      if (defaultIcon) defaultIcon.hidden = true;
       document.getElementById("pv-dl-win")!.hidden = false;
       linkInstaller();
     } else if (device === "linux") {
@@ -474,6 +480,7 @@ const linuxIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="tru
         linkInstaller(linuxArch);
       });
     } else if (device === "mac") {
+      if (defaultIcon) defaultIcon.hidden = true;
       document.getElementById("pv-dl-mac")!.hidden = false;
       // Only Chromium says which chip a Mac has; elsewhere the visitor chooses on /download.
       detectMacArch(navigator).then((macArch) => {
