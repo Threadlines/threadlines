@@ -1,4 +1,5 @@
 ---
+import ComparePreview from "../../components/ComparePreview.astro";
 import Faq from "../../components/Faq.astro";
 import KitEnd from "../../components/kit/KitEnd.astro";
 import KitFrame from "../../components/kit/KitFrame.astro";
@@ -7,6 +8,7 @@ import Icon from "../../components/Icon.astro";
 import ThreadlinesGlyph from "../../components/ThreadlinesGlyph.astro";
 import Layout from "../../layouts/Layout.astro";
 import { agentPath, AGENTS, type AgentSlug } from "../../lib/agents";
+import { latestStableVersion } from "../../lib/changelog";
 import {
   comparisonPath,
   COMPARISONS,
@@ -16,6 +18,7 @@ import {
   type ComparisonMark,
 } from "../../lib/comparisons";
 import type { IconName } from "../../lib/icons";
+import { getPublishedChangelog } from "../../lib/publishedChangelog";
 import { absoluteSiteUrl, APPLICATION_ID, ORGANIZATION_ID, SITE_GITHUB_URL } from "../../lib/site";
 
 export function getStaticPaths() {
@@ -31,9 +34,10 @@ interface Props {
 
 const { comparison } = Astro.props;
 const canonicalPath = comparisonPath(comparison);
+const stableVersion = latestStableVersion(await getPublishedChangelog());
 const others = COMPARISONS.filter((other) => other.slug !== comparison.slug);
 const RELATED_AGENT_SLUGS: Partial<Record<string, readonly AgentSlug[]>> = {
-  conductor: ["claude-code", "codex", "opencode", "grok"],
+  conductor: ["claude-code", "codex", "opencode", "pi", "fx"],
   jules: ["antigravity", "claude-code", "codex"],
   "t3-code": ["claude-code", "codex", "antigravity", "opencode"],
   "codex-app": ["codex", "claude-code"],
@@ -49,13 +53,8 @@ const checkedOn = new Intl.DateTimeFormat("en-US", {
   timeZone: "UTC",
 }).format(new Date(comparison.checkedOn));
 
-const { status, switching } = comparison;
+const { status, switching, screenshot } = comparison;
 const rowGroups = groupComparisonRows(comparison.rows);
-const screenshot = comparison.screenshot ?? {
-  src: "/Screenshots/app/two-agents.webp",
-  alt: "Threadlines with a full sidebar of projects and threads, and two agents working on the same bug in one thread",
-  caption: "Claude's Opus keeps working while Codex's GPT-6.1-Sol answers a question on the side.",
-};
 
 /** Splits text on backticks so the code inside them can be set in mono. */
 const codeSpans = (text: string) =>
@@ -120,12 +119,6 @@ const structuredData = [
   <KitFrame line="ink">
     <header class="k-head">
       <a class="k-back k-rise" href="/compare"><span aria-hidden="true">←</span> All comparisons</a>
-      <p class="lockup k-rise" style="--d: 40ms">
-        <ThreadlinesGlyph class="lockup-glyph" />
-        <span>Threadlines</span>
-        <span class="lockup-vs">vs</span>
-        <span>{comparison.name}</span>
-      </p>
       <h1 class="k-h1 k-rise" style="--d: 60ms" data-k-node data-k-start>{comparison.headline}</h1>
       <p class="k-lede k-rise" style="--d: 120ms">{comparison.intro}</p>
       <div class="k-actions k-rise hero-actions" style="--d: 180ms">
@@ -135,7 +128,7 @@ const structuredData = [
         {
           switching ? (
             <a class="k-link" href="#switching">
-              How to move from {comparison.name} <span aria-hidden="true">↓</span>
+              Switching from {comparison.name} <span aria-hidden="true">↓</span>
             </a>
           ) : (
             <a class="k-link" href={SITE_GITHUB_URL} target="_blank" rel="noopener noreferrer">
@@ -145,29 +138,53 @@ const structuredData = [
         }
       </div>
       <p class="k-note k-rise hero-facts" style="--d: 210ms">
-        Free, MIT-licensed · macOS, Windows, Linux · No account needed
+        {
+          comparison.otherVersion ? (
+            <>
+              {`Threadlines ${stableVersion} vs ${comparison.name} ${comparison.otherVersion}`}<span class="checked">Checked {checkedOn}</span>
+            </>
+          ) : (
+            "Free, MIT-licensed · macOS, Windows, Linux · No account needed"
+          )
+        }
       </p>
     </header>
 
-    <figure class="k-shot k-rise hero-shot" style="--d: 240ms">
-      <div class="k-still">
-        <img
-          src={screenshot.src}
-          alt={screenshot.alt}
-          width={screenshot.width ?? 2400}
-          height={screenshot.height ?? 1401}
-          fetchpriority="high"
-          decoding="async"
-        />
-      </div>
-      <figcaption class="k-cap">{screenshot.caption}</figcaption>
-    </figure>
+    {
+      screenshot ? (
+        <figure class="k-shot k-rise hero-shot" style="--d: 240ms">
+          <div class="k-still">
+            <img
+              src={screenshot.src}
+              alt={screenshot.alt}
+              width={screenshot.width ?? 2400}
+              height={screenshot.height ?? 1401}
+              fetchpriority="high"
+              decoding="async"
+            />
+          </div>
+          <figcaption class="k-cap">{screenshot.caption}</figcaption>
+        </figure>
+      ) : (
+        <ComparePreview />
+      )
+    }
 
     {
       status && (
-        <section class="k-sec">
-          <KitHeading>{status.heading}</KitHeading>
-          <p class="status-text">{status.text}</p>
+        <section class="k-sec status">
+          <div>
+            <KitHeading>{status.heading}</KitHeading>
+            <p class="status-text">{status.text}</p>
+            <a
+              class="k-link status-link"
+              href={status.announcement.url}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {status.announcement.label} <span aria-hidden="true">↗</span>
+            </a>
+          </div>
           <ol class="dates">
             {status.timeline.map((item) => (
               <li>
@@ -176,25 +193,17 @@ const structuredData = [
               </li>
             ))}
           </ol>
-          <a
-            class="k-link status-link"
-            href={status.announcement.url}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            {status.announcement.label} <span aria-hidden="true">↗</span>
-          </a>
         </section>
       )
     }
 
     <section class="k-sec">
-      <KitHeading>Feature by feature</KitHeading>
+      <KitHeading>Threadlines vs {comparison.name}</KitHeading>
       <div class="k-table-wrap k-table-wrap-compare">
         <table class="k-table k-table-compare">
           <thead>
             <tr>
-              <th scope="col"><span class="sr-only">Feature</span></th>
+              <th scope="col">Feature</th>
               <th scope="col">
                 <span class="column-brand">
                   <ThreadlinesGlyph class="column-glyph" />
@@ -248,7 +257,7 @@ const structuredData = [
     </section>
 
     <!-- The two lists stand side by side from 820px: one stop on the line for the pair. -->
-    <section class="k-sec k-pair">
+    <section class="k-sec k-pair choices">
       <div>
         <KitHeading>Pick Threadlines if</KitHeading>
         <ul class="k-ticks">
@@ -293,19 +302,21 @@ const structuredData = [
               </li>
             ))}
           </ol>
-          <h3 class="k-h3 left-heading">{switching.leftBehindHeading}</h3>
-          <ul class="k-ticks left">
-            {switching.leftBehind.map((item) => (
-              <li>
-                <Icon name="minus" />
-                <span>
-                  {codeSpans(item).map((span) =>
-                    span.code ? <code class="k-code">{span.text}</code> : span.text,
-                  )}
-                </span>
-              </li>
-            ))}
-          </ul>
+          <div class="left-behind">
+            <h3 class="k-h3">{switching.leftBehindHeading}</h3>
+            <ul class="k-ticks">
+              {switching.leftBehind.map((item) => (
+                <li>
+                  <Icon name="minus" />
+                  <span>
+                    {codeSpans(item).map((span) =>
+                      span.code ? <code class="k-code">{span.text}</code> : span.text,
+                    )}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
         </section>
       )
     }
@@ -371,52 +382,51 @@ const structuredData = [
 </Layout>
 
 <style>
-  .lockup {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin-top: 20px;
-    font-weight: 600;
-    letter-spacing: -0.01em;
-  }
-
-  .lockup + :global(.k-h1) {
-    margin-top: 14px;
+  .k-head .k-h1 {
+    max-width: 27ch;
   }
 
   .hero-actions {
-    margin-top: 22px;
+    margin-top: 24px;
   }
 
   .hero-facts {
-    margin-top: 14px;
+    text-wrap: balance;
+  }
+
+  .checked {
+    display: inline-block;
+  }
+
+  @media (width > 640px) {
+    .checked::before {
+      content: " · ";
+      white-space: pre;
+    }
   }
 
   .hero-shot {
-    margin-top: clamp(36px, 5vw, 56px);
+    margin-top: clamp(32px, 4vw, 48px);
   }
 
-  .lockup :global(.lockup-glyph) {
-    width: auto;
-    height: 18px;
-  }
-
-  .lockup-vs {
-    color: var(--fg-muted);
-    font-family: var(--font-mono);
-    font-size: var(--k-s);
-    font-weight: 400;
+  .status {
+    display: grid;
+    gap: 24px;
+    align-items: start;
+    max-width: 980px;
   }
 
   .status-text {
-    max-width: 64ch;
+    margin-block: 14px;
     color: var(--fg-muted);
     text-wrap: pretty;
   }
 
+  .status-link {
+    font-size: var(--k-s);
+  }
+
   .dates {
-    max-width: 64ch;
-    margin: 20px 0 18px;
     list-style: none;
     border-bottom: 1px solid var(--border);
   }
@@ -425,11 +435,12 @@ const structuredData = [
     display: grid;
     grid-template-columns: 7rem minmax(0, 1fr);
     gap: 16px;
-    padding: 12px 0;
+    padding: 14px 0;
     border-top: 1px solid var(--border);
     color: var(--fg-muted);
     font-size: var(--k-s);
     line-height: 1.55;
+    text-wrap: pretty;
   }
 
   .dates-when {
@@ -437,8 +448,11 @@ const structuredData = [
     font-family: var(--font-mono);
   }
 
-  .status-link {
-    font-size: var(--k-s);
+  @media (width >= 820px) {
+    .status {
+      grid-template-columns: 2fr 3fr;
+      gap: 6%;
+    }
   }
 
   .column-brand {
@@ -494,28 +508,42 @@ const structuredData = [
     color: var(--fg-faint);
   }
 
-  /* Our reasons carry the accent; theirs stay muted, so the two lists read apart. */
-  .k-pair :global(.pick-ours) {
+  .choices .k-ticks {
+    margin-top: 20px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+    border-bottom: 0;
+  }
+
+  .choices .k-ticks li {
+    padding-block: 8px;
+    border: 0;
+  }
+
+  .choices :global(.pick-ours) {
     color: var(--accent);
   }
 
-  /* The hero's jump link lands here; keep the heading clear of the nav. */
   .switching {
+    max-width: 980px;
     scroll-margin-top: 24px;
   }
 
   .moves {
-    max-width: 68ch;
     list-style: none;
     counter-reset: move;
-    border-bottom: 1px solid var(--border);
+  }
+
+  .moves li,
+  .left-behind {
+    display: grid;
+    grid-template-columns: 2ch minmax(0, 1fr);
+    gap: 4px 14px;
+    padding-block: 20px;
+    border-top: 1px solid var(--border);
   }
 
   .moves li {
-    display: grid;
-    grid-template-columns: 28px minmax(0, 1fr);
-    padding: 16px 0 18px;
-    border-top: 1px solid var(--border);
     counter-increment: move;
   }
 
@@ -524,23 +552,47 @@ const structuredData = [
     color: var(--fg-muted);
     font-family: var(--font-mono);
     font-size: var(--k-s);
-    line-height: 1.7;
-    content: counter(move);
+    line-height: 1.85;
+    content: counter(move, decimal-leading-zero);
   }
 
   .moves p {
-    margin-top: 2px;
     color: var(--fg-muted);
     text-wrap: pretty;
   }
 
-  .left-heading {
-    margin-top: 40px;
+  .left-behind {
+    grid-template-columns: 1fr;
+    gap: 12px;
+    border-bottom: 1px solid var(--border);
   }
 
-  .left {
-    max-width: 68ch;
-    margin-top: 14px;
+  .left-behind .k-ticks {
+    display: grid;
+    gap: 10px;
+    border: 0;
+  }
+
+  .left-behind .k-ticks li {
+    padding: 0;
+    border: 0;
+  }
+
+  @media (width >= 820px) {
+    .moves li,
+    .left-behind {
+      grid-template-columns: 2ch 26% minmax(0, 1fr);
+      column-gap: 20px;
+      padding-block: 24px;
+    }
+
+    .moves li::before {
+      grid-row: auto;
+    }
+
+    .left-behind h3 {
+      grid-column: 2;
+    }
   }
 
   .sources {
@@ -554,20 +606,33 @@ const structuredData = [
       display: none;
     }
 
-    .cell-brand {
-      display: block;
-      margin-bottom: 4px;
-      color: var(--fg-muted);
-      font-size: 0.8125rem;
-      font-weight: 600;
+    .k-head .k-h1 {
+      margin-top: 16px;
+      font-size: 2.125rem;
     }
 
-    .cell-brand-ours {
-      color: var(--fg);
+    .checked {
+      display: block;
+    }
+
+    .hero-actions .btn {
+      width: 100%;
+      padding-inline: 16px;
     }
 
     .dates li {
       grid-template-columns: 5.5rem minmax(0, 1fr);
+    }
+
+    .cell-brand {
+      display: block;
+      font-size: 0.8125rem;
+      font-weight: 600;
+      line-height: 1.62;
+    }
+
+    .cell-brand-ours {
+      color: var(--fg);
     }
   }
 </style>
