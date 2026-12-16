@@ -938,6 +938,80 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    it.effect(
+      "shares one status fetch across linked branches and refreshes both tracking refs",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const remote = yield* makeTmpDir("git-vcs-driver-remote-");
+          const sibling = (yield* Path.Path).join(yield* makeTmpDir(), "linked");
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          yield* git(remote, ["init", "--bare"]);
+          yield* git(cwd, ["remote", "add", "origin", remote]);
+          yield* git(cwd, ["push", "-u", "origin", initialBranch]);
+          yield* git(cwd, ["worktree", "add", "-b", "feature/linked", sibling]);
+          yield* git(sibling, ["push", "-u", "origin", "feature/linked"]);
+          const third = (yield* Path.Path).join(yield* makeTmpDir(), "third");
+          yield* git(cwd, ["worktree", "add", "-b", "third", third]);
+          yield* git(third, ["push", "-u", "origin", "third"]);
+          yield* git(cwd, ["commit", "--allow-empty", "-m", "advance both"]);
+          yield* git(cwd, ["push", "origin", initialBranch, "HEAD:feature/linked"]);
+          // Simulate tracking refs that have not seen either push.
+          for (const branch of [initialBranch, "feature/linked"]) {
+            yield* git(cwd, ["update-ref", "refs/remotes/origin/" + branch, "HEAD~1"]);
+          }
+          let fetches = 0;
+          const tracer = Tracer.make({
+            span: (options) => {
+              if (options.name === "GitVcsDriver.fetchRemoteForStatus") fetches++;
+              return new Tracer.NativeSpan(options);
+            },
+          });
+          const read = (root: string) =>
+            driver
+              .statusDetailsRemote(root, { upstreamMaxAgeMs: 30_000 })
+              .pipe(Effect.withTracer(tracer));
+          const together = () => Effect.all([read(cwd), read(sibling)], { concurrency: 2 });
+          const [main, linked] = yield* together();
+          assert.equal(main.aheadCount, 0);
+          assert.equal(linked.behindCount, 1);
+          assert.equal(fetches, 1);
+          yield* read(sibling);
+          assert.equal(fetches, 1);
+          yield* TestClock.adjust("31 seconds");
+          yield* together();
+          assert.equal(fetches, 2);
+
+          // A remote outage shares one failed fetch and one cooldown.
+          yield* git(cwd, ["remote", "set-url", "origin", remote + "/not-found"]);
+          yield* TestClock.adjust("31 seconds");
+          yield* together();
+          assert.equal(fetches, 3);
+          yield* together();
+          assert.equal(fetches, 3);
+          yield* git(cwd, ["remote", "set-url", "origin", remote]);
+          yield* TestClock.adjust("11 minutes");
+
+          // A deleted upstream makes Git reject a multi-ref fetch. The other
+          // branch still advances, and unrelated remote branches stay absent.
+          yield* git(remote, ["update-ref", "-d", "refs/heads/feature/linked"]);
+          yield* git(remote, ["update-ref", "refs/heads/unrelated", "refs/heads/" + initialBranch]);
+          yield* git(cwd, ["update-ref", "refs/remotes/origin/" + initialBranch, "HEAD~1"]);
+          yield* TestClock.adjust("31 seconds");
+          const [refreshed, other] = yield* Effect.all([read(cwd), read(third)], {
+            concurrency: 2,
+          });
+          assert.equal(refreshed.aheadCount, 0);
+          assert.equal(other.hasUpstream, true);
+          assert.equal(fetches, 5);
+          assert.equal(
+            (yield* git(cwd, ["branch", "-r", "--list", "origin/unrelated"])).trim(),
+            "",
+          );
+        }),
+    );
+
     it.effect("force-refreshes remote refs even while the background fetch cache is warm", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();

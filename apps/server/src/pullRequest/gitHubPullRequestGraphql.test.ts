@@ -304,11 +304,12 @@ describe("decodeGitHubBranchRulesJson", () => {
             },
           },
         }),
+        ["main"],
       ),
       "branch rules",
     );
 
-    assert.deepStrictEqual(rules, {
+    assert.deepStrictEqual(rules.get("main"), {
       requiresUpToDateBranch: true,
       requiresConversationResolution: true,
       requiredStatusChecks: [

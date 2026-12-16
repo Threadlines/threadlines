@@ -54,6 +54,10 @@ export const GITHUB_PULL_REQUEST_LIST_MERGE_COMMIT_FIELD = "mergeCommit";
 
 /** One decoded `gh pr list` row. Project and viewer context is added by the caller. */
 export interface GitHubPullRequestListRow {
+  /** The listing included every row, so a head can be checked for uniqueness. */
+  readonly completeList?: boolean;
+  readonly viewerCanWrite?: boolean;
+  readonly isCrossRepository?: boolean;
   readonly id?: string;
   readonly number: number;
   readonly title: string;

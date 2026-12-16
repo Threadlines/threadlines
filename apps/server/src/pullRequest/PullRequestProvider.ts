@@ -74,6 +74,10 @@ export interface ProviderRepositoryRef {
  * project it belongs to and how it relates to the viewer.
  */
 export interface ProviderChangeRequest {
+  /** The listing included every row, so a head can be checked for uniqueness. */
+  readonly completeList?: boolean;
+  /** Present when the listing includes the viewer's permission on the repository. */
+  readonly viewerCanWrite?: boolean;
   readonly number: number;
   readonly title: string;
   readonly url: string;
@@ -126,13 +130,6 @@ export interface ProviderChangeRequest {
 export interface ProviderAuthoredChangeRequest extends ProviderChangeRequest {
   /** Host-native repository identity, the same spelling a listing takes. */
   readonly repository: string;
-  /**
-   * Whether the viewer may push to that repository, where the search says so.
-   * A workspace row learns the same thing from {@link ProviderRepositoryAccess};
-   * a search covers repositories nobody here has checked out, so it has to
-   * carry the answer itself. Absent where the host named no permission.
-   */
-  readonly viewerCanWrite?: boolean;
 }
 
 /** What a lookup needs to say about one change request. */
@@ -236,6 +233,8 @@ export interface PullRequestProviderApi {
     readonly host?: string;
   }) => Effect.Effect<string | null, PullRequestProviderError>;
 
+  /** When absent or false, the service reads repository permissions in parallel. */
+  readonly listIncludesWriteAccess?: (host: string) => boolean;
   readonly listChangeRequests: (
     input: ProviderRepositoryRef & {
       readonly state: PullRequestListState;

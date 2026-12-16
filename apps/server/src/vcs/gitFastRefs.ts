@@ -24,7 +24,7 @@ const SAFE_CHECKPOINT_REF_PATTERN = new RegExp(
 const SAFE_BRANCH_SEGMENT_PATTERN = /^[A-Za-z0-9._-]+$/;
 const stripLineEnding = (value: string): string => value.replace(/\r?\n$/u, "");
 
-const isSafeBranchName = (branchName: string): boolean => {
+export const isSafeBranchName = (branchName: string): boolean => {
   if (branchName.length === 0 || branchName.startsWith("/") || branchName.endsWith("/")) {
     return false;
   }

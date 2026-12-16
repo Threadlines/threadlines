@@ -52,7 +52,8 @@ const PULL_REQUEST_LOOKUP_STALE_TIME_MS = PULL_REQUEST_LOOKUP_SHARED_TTL_MS;
 const PULL_REQUEST_LOOKUP_GC_TIME_MS = 30 * 60_000;
 
 /** Lookups asked for within this long of each other travel in one request. */
-const PULL_REQUEST_LOOKUP_BATCH_WINDOW_MS = 10;
+const PULL_REQUEST_LOOKUP_BATCH_WINDOW_MS = 25;
+const MAX_ACTIVE_LOOKUP_BATCHES = 4;
 
 /**
  * How soon an answer is asked for again: an open pull request at the open
@@ -117,6 +118,7 @@ const itemKey = (item: PullRequestLookupItem) =>
   "number" in item ? `n\u0000${item.number}` : `b\u0000${item.branch}`;
 
 const pendingLookupBatches = new Map<string, PendingLookupBatch>();
+const activeLookupBatches = new Map<EnvironmentId, number>();
 let pendingLookupFlush: ReturnType<typeof setTimeout> | null = null;
 
 /**
@@ -131,7 +133,7 @@ function requestPullRequestLookup(
 ): Promise<PullRequestLookupData> {
   return new Promise((resolve, reject) => {
     const hostKey = canonicalSourceControlHost(request.host) ?? "";
-    const batchKey = `${request.environmentId}\u0000${request.projectId}\u0000${hostKey}\u0000${request.repository}`;
+    const batchKey = `${request.environmentId}\u0000${request.projectId}\u0000${hostKey}\u0000${request.repository.toLowerCase()}`;
     const batch = pendingLookupBatches.get(batchKey) ?? {
       environmentId: request.environmentId,
       projectId: request.projectId,
@@ -147,15 +149,32 @@ function requestPullRequestLookup(
 
 function flushPullRequestLookups(): void {
   pendingLookupFlush = null;
-  const batches = [...pendingLookupBatches.values()];
-  pendingLookupBatches.clear();
-  for (const batch of batches) {
-    for (let start = 0; start < batch.lookups.length; start += PULL_REQUEST_LOOKUP_LIMIT) {
-      void sendPullRequestLookups(
-        batch,
-        batch.lookups.slice(start, start + PULL_REQUEST_LOOKUP_LIMIT),
-      );
+  // Focus and watch timers can make every repository due at once. Keep
+  // waiting items in the same map so later arrivals can still join them.
+  for (const [key, batch] of pendingLookupBatches) {
+    const active = activeLookupBatches.get(batch.environmentId) ?? 0;
+    if (active >= MAX_ACTIVE_LOOKUP_BATCHES) continue;
+    pendingLookupBatches.delete(key);
+    const items = new Map<string, PullRequestLookupItem>();
+    const lookups: PendingLookup[] = [];
+    const remaining: PendingLookup[] = [];
+    for (const lookup of batch.lookups) {
+      const id = itemKey(lookup.item);
+      if (items.size < PULL_REQUEST_LOOKUP_LIMIT || items.has(id)) {
+        items.set(id, lookup.item);
+        lookups.push(lookup);
+      } else {
+        remaining.push(lookup);
+      }
     }
+    if (remaining.length > 0) pendingLookupBatches.set(key, { ...batch, lookups: remaining });
+    activeLookupBatches.set(batch.environmentId, active + 1);
+    void sendPullRequestLookups(batch, lookups, [...items.values()]).finally(() => {
+      const count = activeLookupBatches.get(batch.environmentId)!;
+      if (count === 1) activeLookupBatches.delete(batch.environmentId);
+      else activeLookupBatches.set(batch.environmentId, count - 1);
+      if (pendingLookupFlush === null) flushPullRequestLookups();
+    });
   }
 }
 
@@ -166,6 +185,7 @@ function flushPullRequestLookups(): void {
 async function sendPullRequestLookups(
   batch: PendingLookupBatch,
   lookups: readonly PendingLookup[],
+  items: PullRequestLookupItem[],
 ): Promise<void> {
   try {
     const hostScoped = supportsHostScopedPullRequests(batch.environmentId);
@@ -181,7 +201,7 @@ async function sendPullRequestLookups(
       projectId: batch.projectId,
       ...(hostScoped && canonicalHost !== null ? { host: canonicalHost } : {}),
       repository: wireRepository,
-      items: lookups.map((lookup) => lookup.item),
+      items,
     });
     if (!result.supported) {
       for (const lookup of lookups) lookup.resolve({ supported: false });

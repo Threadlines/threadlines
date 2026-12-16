@@ -189,9 +189,14 @@ export const REVIEW_THREAD_RESOLUTION_PAGE_GRAPHQL_QUERY = `query($owner: String
  * permission or schema failure on protection fields never drops base comparison
  * or merge-queue state.
  */
-export const BRANCH_PROTECTION_RULES_GRAPHQL_QUERY = `query($owner: String!, $name: String!, $qualifiedBaseRef: String!) {
-  repository(owner: $owner, name: $name) {
-    ref(qualifiedName: $qualifiedBaseRef) {
+export function branchRulesRequest(owner: string, name: string, branches: readonly string[]) {
+  const variables: Record<string, GitHubGraphQlVariable> = { owner, name };
+  const definitions = ["$owner: String!", "$name: String!"];
+  const fields = branches.map((branch, index) => {
+    const variable = `base${index}`;
+    variables[variable] = `refs/heads/${branch}`;
+    definitions.push(`$${variable}: String!`);
+    return `${branchRulesAlias(index)}: ref(qualifiedName: $${variable}) {
       branchProtectionRule {
         requiresStrictStatusChecks
         requiresConversationResolution
@@ -204,9 +209,15 @@ export const BRANCH_PROTECTION_RULES_GRAPHQL_QUERY = `query($owner: String!, $na
         requiredStatusCheckContexts
         requiresConversationResolution
       }
-    }
-  }
-}`;
+    }`;
+  });
+  return {
+    query: `query(${definitions.join(", ")}) { repository(owner: $owner, name: $name) { ${fields.join(" ")} } }`,
+    variables,
+  };
+}
+
+const branchRulesAlias = (index: number) => (index === 0 ? "ref" : `ref${index}`);
 
 /** Best-effort org teams lookup for reviewer suggestions; isolated from assignableUsers so missing `read:org` never breaks user suggestions. */
 export const ORG_TEAMS_GRAPHQL_QUERY = `query($owner: String!, $name: String!) {
@@ -370,7 +381,9 @@ export function buildGitHubRepositoryPullRequestsListQuery(state: PullRequestLis
   const mergedFields = state === "merged" ? "\n        mergeCommit { oid }" : "";
   return `query($owner: String!, $name: String!, $first: Int!) {
   repository(owner: $owner, name: $name) {
+    viewerPermission
     pullRequests(first: $first, states: [${REPOSITORY_LIST_STATE[state]}], orderBy: { field: CREATED_AT, direction: DESC }) {
+      pageInfo { hasNextPage }
       nodes {
         id
         number
@@ -386,6 +399,7 @@ export function buildGitHubRepositoryPullRequestsListQuery(state: PullRequestLis
         closedAt
         headRefName
         headRefOid
+        isCrossRepository
         baseRefName
         mergeable
         mergeStateStatus
@@ -1376,11 +1390,7 @@ const BaseRules = Schema.Struct({
 
 const RawBranchRulesSchema = Schema.Struct({
   data: Schema.Struct({
-    repository: Schema.NullOr(
-      Schema.Struct({
-        ref: Schema.optional(Schema.NullOr(BaseRules)),
-      }),
-    ),
+    repository: Schema.NullOr(Schema.Record(Schema.String, Schema.NullOr(BaseRules))),
   }),
 });
 
@@ -1395,12 +1405,16 @@ export interface GitHubBranchRules {
 
 export function decodeGitHubBranchRulesJson(
   raw: string,
-): Result.Result<GitHubBranchRules, DecodeFailure> {
+  branches: readonly string[],
+): Result.Result<ReadonlyMap<string, GitHubBranchRules>, DecodeFailure> {
   const decoded = decodeBranchRules(raw);
-  if (!Result.isSuccess(decoded)) {
-    return Result.fail(decoded.failure);
-  }
-  return Result.succeed(branchRules(decoded.success.data.repository?.ref));
+  if (!Result.isSuccess(decoded)) return Result.fail(decoded.failure);
+  const rules = new Map<string, GitHubBranchRules>();
+  branches.forEach((branch, index) => {
+    const ref = decoded.success.data.repository?.[branchRulesAlias(index)];
+    if (ref !== undefined) rules.set(branch, branchRules(ref));
+  });
+  return Result.succeed(rules);
 }
 
 function branchRules(ref: typeof BaseRules.Type | null | undefined): GitHubBranchRules {
@@ -1930,6 +1944,7 @@ const RawRepositoryListNodeSchema = Schema.Struct({
   createdAt: Schema.optional(Schema.NullOr(Schema.String)),
   updatedAt: Schema.optional(Schema.NullOr(Schema.String)),
   headRefName: Schema.optional(Schema.NullOr(Schema.String)),
+  isCrossRepository: Schema.optional(Schema.NullOr(Schema.Boolean)),
   headRefOid: Schema.optional(Schema.NullOr(Schema.String)),
   baseRefName: Schema.optional(Schema.NullOr(Schema.String)),
   additions: Schema.optional(Schema.NullOr(Schema.Number)),
@@ -2024,8 +2039,10 @@ const RawRepositoryPullRequestsListSchema = Schema.Struct({
   data: Schema.Struct({
     repository: Schema.NullOr(
       Schema.Struct({
+        viewerPermission: Schema.optional(Schema.NullOr(Schema.String)),
         pullRequests: Schema.NullOr(
           Schema.Struct({
+            pageInfo: Schema.optional(Schema.Struct({ hasNextPage: Schema.Boolean })),
             nodes: Schema.Array(Schema.NullOr(RawRepositoryListNodeSchema)),
           }),
         ),
@@ -2057,6 +2074,7 @@ export function decodeGitHubRepositoryPullRequestsListJson(
     return Result.succeed(null);
   }
 
+  const viewerCanWrite = toViewerCanWrite(repository.viewerPermission);
   const rows: GitHubPullRequestListRow[] = [];
   for (const node of repository.pullRequests?.nodes ?? []) {
     if (node === null) {
@@ -2158,10 +2176,15 @@ export function decodeGitHubRepositoryPullRequestsListJson(
       : row;
     rows.push({
       ...baseRow,
+      ...(viewerCanWrite === null ? {} : { viewerCanWrite }),
+      ...(node.isCrossRepository == null ? {} : { isCrossRepository: node.isCrossRepository }),
       ...(mergeQueueStatus === undefined ? {} : { mergeQueueStatus }),
     });
   }
-  return Result.succeed(rows);
+  const complete =
+    repository.pullRequests?.pageInfo?.hasNextPage === false &&
+    rows.length === repository.pullRequests.nodes.length;
+  return Result.succeed(complete ? rows.map((row) => ({ ...row, completeList: true })) : rows);
 }
 
 const RawPullRequestNodeIdSchema = Schema.Struct({

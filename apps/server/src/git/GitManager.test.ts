@@ -729,6 +729,7 @@ function recordingSpawnerLayer(started: Array<ReadonlyArray<string>>) {
 }
 
 function makeManager(input?: {
+  githubOrigin?: string;
   ghScenario?: FakeGhScenario;
   textGeneration?: Partial<FakeGitTextGeneration>;
   setupScriptRunner?: ProjectSetupScriptRunnerShape;
@@ -776,7 +777,21 @@ function makeManager(input?: {
           : baseProvider;
         return SourceControlProviderRegistry.SourceControlProviderRegistry.of({
           get: () => Effect.succeed(provider),
-          resolveHandle: () => Effect.succeed({ provider, context: null }),
+          resolveHandle: () =>
+            Effect.succeed({
+              provider,
+              context: input?.githubOrigin
+                ? {
+                    provider: {
+                      kind: "github" as const,
+                      name: "GitHub",
+                      baseUrl: "https://github.com",
+                    },
+                    remoteName: "origin",
+                    remoteUrl: input.githubOrigin,
+                  }
+                : null,
+            }),
           resolve: () => Effect.succeed(provider),
           discover: Effect.succeed([]),
         });
@@ -801,10 +816,11 @@ function makeManager(input?: {
     Layer.provideMerge(NodeServices.layer),
   );
 
-  return makeGitManager().pipe(
+  return Effect.all([makeGitManager(), PullRequestObservations.PullRequestObservations]).pipe(
     Effect.provide(managerLayer),
-    Effect.map((manager) => ({
+    Effect.map(([manager, observations]) => ({
       manager,
+      observations,
       ghCalls,
       createdPrRepositories,
       createdPrInputs,
@@ -1210,6 +1226,42 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         expect(startedProcesses.some((args) => args.includes("fetch"))).toBe(false);
       }).pipe(Effect.provide(layer));
     }),
+  );
+
+  it.effect(
+    "uses an open GitHub list for a matching checkout and bypasses it on a fresh read",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTempDir("threadlines-git-manager-");
+        yield* initRepo(cwd);
+        const githubOrigin = "https://github.com/owner/repo.git";
+        yield* runGit(cwd, ["remote", "add", "origin", githubOrigin]);
+        yield* runGit(cwd, ["checkout", "-b", "topic"]);
+        yield* runGit(cwd, ["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+        yield* runGit(cwd, ["branch", "--set-upstream-to", "origin/topic"]);
+        const headSha = (yield* runGit(cwd, ["rev-parse", "HEAD"])).stdout.trim();
+        const { manager, ghCalls, observations } = yield* makeManager({ githubOrigin });
+        const row = {
+          provider: "github" as const,
+          repository: "owner/repo",
+          number: 42,
+          title: "Topic",
+          url: "https://github.com/owner/repo/pull/42",
+          state: "open" as const,
+          headBranch: "topic",
+          baseBranch: "stack",
+          isCrossRepository: false,
+          headSha,
+        };
+        const { observedAt } = yield* observations.observe(Effect.succeed([row]), (rows) => rows);
+        observations.rememberOpenList("github.com/owner/repo", [row], observedAt);
+        const status = (allowRecentPullRequest: boolean) =>
+          manager.remoteStatus({ cwd }, { skipUpstreamFetch: true, allowRecentPullRequest });
+        expect((yield* status(true))?.pr).toMatchObject({ number: 42, baseRef: "stack" });
+        expect(ghCalls).toHaveLength(0);
+        yield* status(false);
+        expect(ghCalls.filter((call) => call.startsWith("pr list "))).toHaveLength(1);
+      }),
   );
 
   it.effect("a screen refresh reuses the pull request answer until its inputs change", () =>

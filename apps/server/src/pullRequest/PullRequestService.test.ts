@@ -137,7 +137,7 @@ const hostClientsLayer = Layer.mergeAll(
 );
 
 const layer = PullRequestService.layer.pipe(
-  Layer.provide(
+  Layer.provideMerge(
     Layer.mergeAll(
       PullRequestProviderRegistryLayer.layer,
       projectionsLayer,
@@ -566,7 +566,7 @@ describe("PullRequestService.list", () => {
         .pipe(Effect.forkChild);
       yield* TestClock.adjust("150 millis");
       assert.deepStrictEqual(events, []);
-      yield* TestClock.adjust("50 millis");
+      yield* TestClock.adjust("150 millis");
       assert.deepStrictEqual(events, ["octocat/fast/denied"]);
       const second = yield* service
         .list({ state: "open" }, (event) => events.push("second/" + event.index))
@@ -779,6 +779,52 @@ describe("PullRequestService.list", () => {
         prListCalls().map((input) => listCallRepository(input)),
         ["octocat/example-app"],
       );
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("uses GitHub list permissions without a separate repository command", () =>
+    Effect.gen(function* () {
+      onlyGitHubProject();
+      let hasNextPage = false;
+      mockExecute.mockImplementation((input) => {
+        if (input.args[0] === "auth") return Effect.succeed(authStatusOutput("octocat"));
+        const node = {
+          ...pullRequestRow({ number: 1, author: "hubot" }),
+          author: null,
+          headRefOid: "abc",
+          isCrossRepository: false,
+          labels: { nodes: [] },
+          reviewRequests: { nodes: [] },
+        };
+        return Effect.succeed(
+          processOutput(
+            JSON.stringify({
+              data: {
+                repository: {
+                  viewerPermission: "READ",
+                  pullRequests: { nodes: [node], pageInfo: { hasNextPage } },
+                },
+              },
+            }),
+          ),
+        );
+      });
+      const service = yield* PullRequestService.PullRequestService;
+      const result = yield* service.list({ state: "open", includeAuthored: false });
+      assert.equal(result.entries[0]?.viewerWriteAccess, "denied");
+      assert.include(prListCalls()[0]?.stdin ?? "", "viewerPermission");
+      assert.equal(mockExecute.mock.calls.length, 2);
+      const observations = yield* PullRequestObservations.PullRequestObservations;
+      const matchingHead = observations.listedPullRequest({
+        repositoryKey: "github.com/octocat/example-app",
+        branch: "feature/1",
+        headSha: "abc",
+        sinceMs: -1,
+      });
+      assert.equal((yield* matchingHead)?.number, 1);
+      hasNextPage = true;
+      yield* service.list({ state: "open", includeAuthored: false, force: true });
+      assert.isNull(yield* matchingHead);
     }).pipe(Effect.provide(layer)),
   );
 
@@ -1587,6 +1633,30 @@ const lookupTarget = {
 
 describe("PullRequestService.lookup", () => {
   const merged545 = lookupNode({ number: 545, headRefName: "fix/agent-env", state: "MERGED" });
+
+  it.effect("shares GitHub branch reads across validated sibling projects", () =>
+    Effect.gen(function* () {
+      withProjects(
+        ["project-app", "sibling"].map((id) =>
+          project({ id, title: id, provider: "github", repository: lookupTarget.repository }),
+        ),
+      );
+      lookupHost([merged545]);
+      const service = yield* PullRequestService.PullRequestService;
+      const read = (id: string) =>
+        service.lookup({
+          ...lookupTarget,
+          projectId: ProjectId.make(id),
+          items: [{ branch: "fix/agent-env" }],
+        });
+      const results = yield* Effect.all([read("project-app"), read("sibling")], { concurrency: 2 });
+      assert.deepStrictEqual(
+        results.map((result) => result.answers[0]?.pullRequest?.number),
+        [545, 545],
+      );
+      assert.equal(mockExecute.mock.calls.length, 1);
+    }).pipe(Effect.provide(layer)),
+  );
 
   it.effect("answers what the listings no longer carry, and keeps only a merge for good", () =>
     Effect.gen(function* () {

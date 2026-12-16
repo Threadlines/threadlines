@@ -59,7 +59,7 @@ import { resolveEffectiveSourceControlSettings } from "@threadlines/shared/serve
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import { checkoutPresence } from "./CheckoutPresence.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
-import { makeGitFastRefs } from "./gitFastRefs.ts";
+import { isSafeBranchName, makeGitFastRefs } from "./gitFastRefs.ts";
 import { makeCheckoutProjectResolver } from "./resolveProjectForCheckout.ts";
 import { makeScratchIndexes } from "./scratchIndex.ts";
 import { resolveGitLaunch, spawnGitWithFallback } from "./gitLaunch.ts";
@@ -276,14 +276,10 @@ type TraceTailState = {
   remainder: string;
 };
 
-function statusRemoteRefreshKeyString(key: StatusRemoteRefreshCacheKey): string {
-  return `${key.gitCommonDir}\u0000${key.remoteName}\u0000${key.branchName}`;
-}
-
 class StatusRemoteRefreshCacheKey extends Data.Class<{
   gitCommonDir: string;
   remoteName: string;
-  branchName: string;
+  branches: string;
 }> {}
 
 class RemoteRefsRefreshCacheKey extends Data.Class<{
@@ -1728,7 +1724,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   const fetchRemoteForStatus = (
     gitCommonDir: string,
-    upstream: { readonly remoteName: string; readonly branchName: string },
+    upstream: StatusRemoteRefreshCacheKey,
   ): Effect.Effect<void, GitCommandError> => {
     const fetchCwd =
       path.basename(gitCommonDir) === ".git" ? path.dirname(gitCommonDir) : gitCommonDir;
@@ -1742,13 +1738,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       "--quiet",
       "--no-tags",
       upstream.remoteName,
-      remoteBranchFetchRefspec(upstream.remoteName, upstream.branchName),
+      ...upstream.branches
+        .split("\0")
+        .map((branch) => remoteBranchFetchRefspec(upstream.remoteName, branch)),
     ];
     return withGitMutationPermitForCommonDir(
       gitCommonDir,
       executeGit("GitVcsDriver.fetchRemoteForStatus", fetchCwd, fetchArgs, {
         allowNonZeroExit: true,
-        env: BACKGROUND_GIT_FETCH_ENV,
+        env: { ...BACKGROUND_GIT_FETCH_ENV, LC_ALL: "C" },
         timeoutMs: Duration.toMillis(STATUS_UPSTREAM_REFRESH_TIMEOUT),
       }).pipe(
         Effect.flatMap((result) =>
@@ -1790,41 +1788,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   // finished after it took its reads.
   let finishedStatusFetches = 0;
 
-  /** Fetches one upstream; answers the fetch's place in finishedStatusFetches. */
-  // When each upstream last fetched, and last failed to, by
-  // statusRemoteRefreshKeyString: what a caller asking for a fresher fetch
-  // than the cache keeps (upstreamMaxAgeMs) weighs.
-  const upstreamFetchedAtMs = new Map<string, number>();
-  const upstreamFailedAtMs = new Map<string, number>();
-  /** Keeps one of those times, the most recent last, as many as the fetch cache holds. */
-  const rememberUpstreamTime = (times: Map<string, number>, key: string, atMs: number) => {
-    times.delete(key);
-    times.set(key, atMs);
-    while (times.size > STATUS_UPSTREAM_REFRESH_CACHE_CAPACITY) {
-      const oldest = times.keys().next().value;
-      if (oldest === undefined) break;
-      times.delete(oldest);
-    }
-  };
-
   const refreshStatusRemoteCacheEntry = Effect.fn("refreshStatusRemoteCacheEntry")(function* (
     cacheKey: StatusRemoteRefreshCacheKey,
   ) {
-    const keyString = statusRemoteRefreshKeyString(cacheKey);
-    yield* fetchRemoteForStatus(cacheKey.gitCommonDir, {
-      remoteName: cacheKey.remoteName,
-      branchName: cacheKey.branchName,
-    }).pipe(
-      Effect.tapError(() =>
-        Clock.currentTimeMillis.pipe(
-          Effect.map((nowMs) => rememberUpstreamTime(upstreamFailedAtMs, keyString, nowMs)),
-        ),
-      ),
-    );
-    const fetchedAtMs = yield* Clock.currentTimeMillis;
-    rememberUpstreamTime(upstreamFetchedAtMs, keyString, fetchedAtMs);
-    upstreamFailedAtMs.delete(keyString);
-    return yield* Effect.sync(() => ++finishedStatusFetches);
+    yield* fetchRemoteForStatus(cacheKey.gitCommonDir, cacheKey);
+    return { fetchedAtMs: yield* Clock.currentTimeMillis, fetchNumber: ++finishedStatusFetches };
   });
 
   const statusRemoteRefreshCache = yield* Cache.makeWith(refreshStatusRemoteCacheEntry, {
@@ -1836,64 +1804,84 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         : STATUS_UPSTREAM_REFRESH_FAILURE_COOLDOWN,
   });
 
-  /**
-   * Lets the next look fetch an upstream whose last fetch is older than
-   * `maxAgeMs`, though the cache would keep it for its two minutes. A fetch
-   * that failed within the cooldown is left to it.
-   */
-  const expireUpstreamFetchOlderThan = Effect.fn("expireUpstreamFetchOlderThan")(function* (
-    reads: StatusReads,
-    maxAgeMs: number,
-  ) {
-    const upstream = yield* reads.upstream;
-    if (!upstream) return;
-    const cacheKey = new StatusRemoteRefreshCacheKey({
-      gitCommonDir: yield* reads.gitCommonDir,
-      remoteName: upstream.remoteName,
-      branchName: upstream.branchName,
-    });
-    const keyString = statusRemoteRefreshKeyString(cacheKey);
-    const nowMs = yield* Clock.currentTimeMillis;
-    const failedAtMs = upstreamFailedAtMs.get(keyString);
-    if (
-      failedAtMs !== undefined &&
-      nowMs - failedAtMs < Duration.toMillis(STATUS_UPSTREAM_REFRESH_FAILURE_COOLDOWN)
-    ) {
-      return;
-    }
-    const fetchedAtMs = upstreamFetchedAtMs.get(keyString);
-    if (fetchedAtMs !== undefined && nowMs - fetchedAtMs > maxAgeMs) {
-      yield* Cache.invalidate(statusRemoteRefreshCache, cacheKey);
-    }
+  // Read only worktree HEAD files. A brief snapshot keeps concurrent callers
+  // from each walking the same directory. Always include the caller's actual
+  // upstream, even when a branch just switched or a HEAD was unreadable.
+  const checkedOutBranches = yield* Cache.make<string, readonly string[]>({
+    capacity: 64,
+    timeToLive: Duration.seconds(5),
+    lookup: (commonDir) =>
+      Effect.gen(function* () {
+        const dir = path.join(commonDir, "worktrees");
+        const names = yield* fileSystem.readDirectory(dir).pipe(Effect.orElseSucceed(() => []));
+        if (names.length === 0) return [];
+        const heads = yield* Effect.forEach(
+          [commonDir, ...names.map((name) => path.join(dir, name))],
+          (root) =>
+            fileSystem.readFileString(path.join(root, "HEAD")).pipe(Effect.orElseSucceed(() => "")),
+          { concurrency: 16 },
+        );
+        return heads.flatMap((head) => {
+          const branch = /^ref: refs\/heads\/(.+)/u.exec(head)?.[1];
+          return branch && isSafeBranchName(branch) ? [branch] : [];
+        });
+      }),
   });
 
-  /**
-   * Fetches the upstream when its last fetch is stale. True when the fetch
-   * finished after `reads` were made, whether this call started it or joined
-   * one already running: those reads may predate the refs it moved.
-   */
   const refreshStatusUpstreamIfStale = Effect.fn("refreshStatusUpstreamIfStale")(function* (
-    cwd: string,
     reads: StatusReads,
+    maxAgeMs?: number,
   ) {
     const upstream = yield* reads.upstream;
     if (!upstream) return false;
-    const fetchNumber = yield* Cache.get(
-      statusRemoteRefreshCache,
-      new StatusRemoteRefreshCacheKey({
-        gitCommonDir: yield* reads.gitCommonDir,
-        remoteName: upstream.remoteName,
-        branchName: upstream.branchName,
-      }),
-    );
-    return fetchNumber > reads.fetchesFinishedBefore;
+    const gitCommonDir = yield* reads.gitCommonDir;
+    const { remoteName, branchName } = upstream;
+    const branches = new Set([branchName]);
+    const config = yield* reads.config.pipe(Effect.orElseSucceed(() => null));
+    if (config?.get(`remote.${remoteName}.fetch`) === remoteBranchFetchRefspec(remoteName, "*")) {
+      for (const branch of yield* Cache.get(checkedOutBranches, gitCommonDir)) {
+        if (config.get(`branch.${branch}.remote`) !== remoteName) continue;
+        const merge = config.get(`branch.${branch}.merge`);
+        if (!merge?.startsWith("refs/heads/")) continue;
+        const target = merge.slice("refs/heads/".length);
+        if (isSafeBranchName(target)) branches.add(target);
+      }
+    }
+    const fetch = (names: string) =>
+      Effect.gen(function* () {
+        const key = new StatusRemoteRefreshCacheKey({ gitCommonDir, remoteName, branches: names });
+        if (maxAgeMs !== undefined) {
+          const nowMs = yield* Clock.currentTimeMillis;
+          // Only expire a finished success. Concurrent callers join a replacement
+          // already in progress and failed fetches keep their cooldown.
+          yield* Cache.invalidateWhen(
+            statusRemoteRefreshCache,
+            key,
+            ({ fetchedAtMs }) => nowMs - fetchedAtMs > maxAgeMs,
+          );
+        }
+        return yield* Cache.get(statusRemoteRefreshCache, key);
+      });
+    // A deleted upstream rejects the whole fetch. Each caller drops the
+    // same missing ref from the cached failure and joins the smaller fetch.
+    // A network or login failure keeps its cooldown without retrying.
+    while (true) {
+      const result = yield* Effect.result(fetch([...branches].sort().join("\0")));
+      if (Result.isSuccess(result)) return result.success.fetchNumber > reads.fetchesFinishedBefore;
+      const missing = /couldn't find remote ref refs\/heads\/(\S+)/u.exec(
+        result.failure.detail,
+      )?.[1];
+      if (!missing || missing === branchName || !branches.delete(missing)) {
+        return yield* result.failure;
+      }
+    }
   });
 
   const refreshStatusUpstreamInBackgroundBestEffort = Effect.fn(
     "refreshStatusUpstreamInBackgroundBestEffort",
   )(function* (cwd: string) {
     yield* makeStatusReads(cwd).pipe(
-      Effect.flatMap((reads) => refreshStatusUpstreamIfStale(cwd, reads)),
+      Effect.flatMap((reads) => refreshStatusUpstreamIfStale(reads)),
       Effect.catchIf(isMissingGitCwdError, () => Effect.void),
       Effect.ignoreCause({ log: true }),
       Effect.forkIn(backgroundScope),
@@ -3122,12 +3110,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       return yield* readStatusDetailsRemote(cwd, reads);
     }
     const headBefore = yield* readCheckoutHeadContents(cwd);
-    if (options?.upstreamMaxAgeMs !== undefined) {
-      yield* expireUpstreamFetchOlderThan(reads, options.upstreamMaxAgeMs).pipe(
-        Effect.catchIf(isMissingGitCwdError, () => Effect.void),
-      );
-    }
-    const fetched = yield* refreshStatusUpstreamIfStale(cwd, reads).pipe(
+    const fetched = yield* refreshStatusUpstreamIfStale(reads, options?.upstreamMaxAgeMs).pipe(
       Effect.catchIf(isMissingGitCwdError, () => Effect.succeed(false)),
       Effect.tapCause((cause) => Effect.logError(cause)),
       // A failed fetch moved no refs, but one that ran long may have outlasted

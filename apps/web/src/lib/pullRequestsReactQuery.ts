@@ -172,7 +172,7 @@ export const pullRequestQueryKeys = {
       environmentId,
       projectId,
       normalizedHostKey(host),
-      repository,
+      repository.toLowerCase(),
       ...("number" in item
         ? (["number", item.number] as const)
         : (["branch", item.branch] as const)),
@@ -623,9 +623,8 @@ export interface PullRequestWriteInput {
  * out of the open listing too, and this covers that without naming it.
  *
  * Only this pull request's own affected reads are awaited before the mutation
- * settles: listings and lookups across the workspace still invalidate and
- * refresh in the background rather than holding buttons or checkboxes disabled
- * while every repository re-lists.
+ * settles. Listings and lookups for the affected repository refresh in the
+ * background. Another computer may show the same repository.
  */
 function pullRequestWriteBase(
   input: PullRequestWriteInput,
@@ -664,7 +663,18 @@ function pullRequestWriteBase(
       void input.queryClient
         .invalidateQueries({
           queryKey: pullRequestQueryKeys.all,
-          predicate: (query) => !isAwaitedKey(query.queryKey),
+          predicate: ({ queryKey }) => {
+            if (queryKey[1] !== "lookup") return !isAwaitedKey(queryKey);
+            const host = normalizedHostKey(input.reference.host);
+            if (host && queryKey[4] && queryKey[4] !== host) return false;
+            // Older Azure servers can address the same repository by bare name.
+            const repo = input.reference.repository.toLowerCase();
+            return (
+              queryKey[5] === repo ||
+              ((host === "dev.azure.com" || queryKey[4] === "dev.azure.com") &&
+                String(queryKey[5]).split("/").at(-1) === repo.split("/").at(-1))
+            );
+          },
         })
         .catch(() => undefined);
       await ownRefresh;
@@ -1436,12 +1446,15 @@ export function startPullRequestAttentionRefresh(queryClient: QueryClient): () =
     const wasAttended = attended;
     attended = isPageAttended();
     if (attended && !wasAttended) {
-      void queryClient.refetchQueries({
-        queryKey: pullRequestQueryKeys.all,
-        type: "active",
-        stale: true,
-        predicate: saysPullRequestState,
-      });
+      void queryClient.refetchQueries(
+        {
+          queryKey: pullRequestQueryKeys.all,
+          type: "active",
+          stale: true,
+          predicate: saysPullRequestState,
+        },
+        { cancelRefetch: false },
+      );
     }
   });
 }

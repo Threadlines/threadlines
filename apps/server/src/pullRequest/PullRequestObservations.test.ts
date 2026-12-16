@@ -30,6 +30,39 @@ const after = (
   atMs: number,
 ) => recordPullRequestRead(previous, next, atMs);
 
+it.effect("only shares a fresh, unambiguous open head from the same host, repo and commit", () =>
+  Effect.gen(function* () {
+    const service = yield* make;
+    const row = { ...read(), isCrossRepository: false, baseBranch: "main", headSha: "abc" };
+    const { observedAt } = yield* service.observe(Effect.succeed([row]), (rows) => rows);
+    const input = {
+      repositoryKey: "github.com/owner/repo",
+      headSha: "abc",
+      branch: "fix-it",
+      sinceMs: -1,
+    };
+    const list = (rows: readonly (typeof row)[]) =>
+      service.rememberOpenList(input.repositoryKey, rows, observedAt);
+    list([{ ...row, isCrossRepository: true }]);
+    assert.isNull(yield* service.listedPullRequest(input));
+    list([row, { ...row, number: 43 }]);
+    assert.isNull(yield* service.listedPullRequest(input));
+    list([row]);
+    assert.equal((yield* service.listedPullRequest(input))?.number, 42);
+    assert.isNull(yield* service.listedPullRequest({ ...input, headSha: "def" }));
+    assert.isNull(yield* service.listedPullRequest({ ...input, sinceMs: Date.parse(observedAt) }));
+    assert.isNull(
+      yield* service.listedPullRequest({
+        ...input,
+        repositoryKey: "github.example.com/owner/repo",
+      }),
+    );
+    yield* TestClock.adjust("1 second");
+    yield* service.observe(Effect.succeed([read({ state: "merged" })]), (rows) => rows);
+    assert.isNull(yield* service.listedPullRequest(input));
+  }),
+);
+
 describe("recordPullRequestRead", () => {
   it("keeps the newer state when a read that began earlier lands later", () => {
     const merged = after(undefined, read({ state: "merged" }), 2_000).record;

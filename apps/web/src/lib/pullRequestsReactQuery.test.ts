@@ -146,6 +146,36 @@ describe("refreshing a pull request", () => {
 });
 
 describe("pull request action invalidation", () => {
+  it("refreshes the same repository across computers and leaves unrelated lookups alone", async () => {
+    const queryClient = new QueryClient();
+    const environmentId = EnvironmentId.make("local");
+    const remote = EnvironmentId.make("remote");
+    const key = (host: string, repo: string) =>
+      pullRequestQueryKeys.lookup(remote, REFERENCE.projectId, repo, { branch: "topic" }, host);
+    const keys = [
+      key("github.com", "Owner/Repo"),
+      key("github.com", "owner/other"),
+      key("github.example.com", "owner/repo"),
+    ];
+    for (const lookup of keys) queryClient.setQueryData(lookup, {});
+    const options = pullRequestActionMutationOptions({
+      environmentId,
+      reference: { ...REFERENCE, host: "github.com" },
+      queryClient,
+    });
+    await options.onSuccess!(
+      { state: "open", isDraft: false },
+      { action: "enable-auto-merge", mergeMethod: "squash" },
+      undefined,
+      undefined as never,
+    );
+    expect(keys.map((lookup) => queryClient.getQueryState(lookup)?.isInvalidated)).toEqual([
+      true,
+      false,
+      false,
+    ]);
+  });
+
   it("settles as soon as the pull request's own detail refreshes, without waiting on workspace listings", async () => {
     const environmentId = EnvironmentId.make("environment-a");
     let finishList = () => {};
