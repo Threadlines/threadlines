@@ -84,7 +84,6 @@ import {
 import {
   claudeAutoModeUncheckedNotice,
   claudeCommandAllowedDomains,
-  claudeFailureCategory,
   claudeStartFailureCategory,
   lockDownClaudeQueryOptions,
   makeClaudeAdapter,
@@ -4070,16 +4069,6 @@ describe("ClaudeAdapterLive", () => {
       session_id: "sdk-session-api-error",
       uuid: input.uuid ?? "c0891134-a8d0-4355-951b-9b7a759260e9",
     }) as unknown as SDKMessage;
-
-  it("classifies the five-hour terminal reason without a preceding API error", () => {
-    assert.equal(
-      claudeFailureCategory(
-        { terminal_reason: "five_hour_line_reached" } as SDKResultMessage,
-        undefined,
-      ),
-      "rate_limit",
-    );
-  });
 
   it.effect("fails a turn the service ended with an API error, in the service's words", () => {
     const authStates: Array<"verified" | "unauthenticated"> = [];
@@ -15696,9 +15685,14 @@ describe("Claude Code 2.1.336 and 2.1.337 changes", () => {
       Effect.provide(harness.layer),
     );
   });
-  it.effect(
-    "still fails a turn the service ended with an error after auto mode skipped an action",
-    () => {
+  for (const [reason, fields] of [
+    ["an HTTP 429", { api_error_status: 429, result: "API Error: 429 rate limited" }],
+    [
+      "a five-hour stop",
+      { terminal_reason: "five_hour_line_reached", result: "Session limit reached." },
+    ],
+  ] as const) {
+    it.effect(`still reports ${reason} after auto mode skipped an action`, () => {
       const harness = makeHarness();
       return Effect.gen(function* () {
         const context = yield* Effect.context<never>();
@@ -15722,8 +15716,7 @@ describe("Claude Code 2.1.336 and 2.1.337 changes", () => {
           ...(uncheckedResult([
             { tool_name: "Bash", auto_mode_unchecked: "no_verdict" },
           ]) as object),
-          result: "API Error: 429 rate limited",
-          api_error_status: 429,
+          ...fields,
         } as unknown as SDKMessage);
 
         yield* Effect.yieldNow;
@@ -15735,14 +15728,15 @@ describe("Claude Code 2.1.336 and 2.1.337 changes", () => {
         assert.equal(completed?.type, "turn.completed");
         if (completed?.type === "turn.completed") {
           assert.equal(completed.payload.state, "failed");
-          assert.equal(completed.payload.errorMessage, "API Error: 429 rate limited");
+          assert.equal(completed.payload.errorMessage, fields.result);
+          assert.equal(completed.payload.failureCategory, "rate_limit");
         }
       }).pipe(
         Effect.provideService(Random.Random, makeDeterministicRandomService()),
         Effect.provide(harness.layer),
       );
-    },
-  );
+    });
+  }
 
   it.effect("marks an ended organization sign-in as an authentication error", () => {
     const harness = makeHarness();

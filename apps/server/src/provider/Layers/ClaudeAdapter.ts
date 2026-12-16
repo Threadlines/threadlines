@@ -1694,11 +1694,12 @@ function isApiErrorResult(result: SDKResultMessage, apiErrorSeen = false): boole
   if (result.subtype !== "success" || result.is_error !== true) {
     return false;
   }
-  // Skipped actions alone leave Claude's reply in the result; a service error
-  // in the same turn (a status, or the note in place of a reply) still fails it.
+  // Skipped actions alone leave Claude's reply in the result. A service error
+  // or a five-hour stop in the same turn still fails it.
   return (
     apiErrorSeen ||
     typeof result.api_error_status === "number" ||
+    result.terminal_reason === "five_hour_line_reached" ||
     claudeAutoModeUncheckedDenials(result).length === 0
   );
 }
