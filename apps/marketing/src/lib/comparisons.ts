@@ -2216,105 +2216,330 @@ export const COMPARISONS: readonly Comparison[] = [
     slug: "emdash",
     name: "Emdash",
     maker: "General Action",
-    title: "Emdash alternative with several agents in one thread | Threadlines",
+    title: "Emdash alternative: Threadlines vs Emdash Classic",
     description:
-      "Emdash and Threadlines are both free, open-source desktop apps for running coding agents on Mac, Windows and Linux. Here's where they differ.",
-    headline: "An Emdash alternative with several agents in one thread",
+      "Comparing Emdash alternatives? Both apps are free and open source. Threadlines stays desktop-first with multi-agent rooms, Jujutsu, phone alerts and Fleet.",
+    headline: "An Emdash alternative with multi-agent rooms and Fleet",
     summary:
-      "A free, open-source app that starts tasks from your issue tracker. Threadlines puts several agents in one thread.",
+      "Apache-2.0 desktop app now receiving fixes as Emdash Classic while new work moves to Emdash 2.0. Threadlines adds rooms, Jujutsu, phone alerts and Fleet.",
     intro:
-      "Emdash is a free, Apache-licensed app that runs dozens of coding agents, each task in its own Git worktree, and starts tasks from Linear, Jira or GitHub issues. Threadlines is free and MIT-licensed. It puts several agents in one thread, and an agent on one of your computers can start a thread on another.",
+      "Emdash Classic is a free, Apache-2.0 desktop app with 35 agent CLIs, 12 issue trackers and SSH remote servers, while new development has moved to Emdash 2.0 (early access). Threadlines is free, MIT-licensed and actively built on desktop, adding multi-agent rooms, Jujutsu, phone alerts and Fleet.",
+    otherVersion: "1.2.19",
+    status: {
+      heading: "Emdash Classic vs Emdash 2.0",
+      text: "On November 5, 2026, General Action renamed the open-source desktop app to Emdash Classic and opened early access for Emdash 2.0, a team product that runs agents on your own infrastructure or Emdash cloud. Emdash Classic stays Apache-2.0 and still gets fixes, while new development has moved to Emdash 2.0.",
+      timeline: [
+        {
+          date: "Nov 5",
+          text: "Emdash 2.0 announced (early access); desktop app renamed Emdash Classic.",
+        },
+        { date: "Dec 10", text: "Emdash Classic v1.2.19 released with bug fixes." },
+      ],
+      label: "New work moved to 2.0",
+      announcement: {
+        label: "Read Emdash's post",
+        url: "https://emdash.com/blog/whats-next-for-emdash",
+      },
+    },
     rows: [
       {
-        icon: "dollar",
-        label: "Price and license",
-        threadlines: { mark: "yes", text: "Free, MIT" },
-        other: { mark: "yes", text: "Free, Apache 2.0" },
-      },
-      {
-        icon: "monitor",
-        label: "Desktop",
-        threadlines: THREADLINES_DESKTOP,
-        other: { mark: "yes", text: "macOS, Windows, Linux" },
-      },
-      {
-        icon: "agents",
-        label: "Agents",
-        threadlines: THREADLINES_AGENTS,
-        other: { text: "35 agent CLIs" },
-      },
-      {
+        group: "Where they differ most",
         icon: "message",
-        label: "Several agents in one thread",
-        threadlines: { mark: "yes", text: "One can review the other's work" },
-        other: { mark: "partial", text: "Several chats per task, one agent each" },
+        label: "Multi-agent rooms",
+        threadlines: {
+          mark: "yes",
+          text: "Invite Claude Code, Codex and other providers into one room; Claude and Codex answer side questions, and supported providers run fresh parallel diff reviews",
+        },
+        other: {
+          mark: "partial",
+          text: "Several chats per task, one agent each",
+        },
       },
       {
+        group: "Where they differ most",
+        icon: "issue",
+        label: "Issue trackers",
+        threadlines: {
+          mark: "partial",
+          text: "Built-in inbox for 7 trackers: GitHub, GitLab, Jira Cloud, Azure Boards, Gitea, Forgejo and Codeberg",
+        },
+        other: {
+          mark: "yes",
+          text: "Create tasks from 12 trackers: Linear, Asana, Monday.com, Trello, GitHub, Jira, GitLab, Plane, Forgejo, Featurebase, Plain and Notion",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "branch",
+        label: "Version control",
+        threadlines: {
+          mark: "yes",
+          text: "Git and Jujutsu (jj), including standalone and colocated .jj repos",
+        },
+        other: {
+          mark: "partial",
+          text: "Git worktrees (on by default) or repo root; no Jujutsu",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "phone",
+        label: "Phone access and alerts",
+        threadlines: {
+          mark: "yes",
+          text: "Free Home Screen web app on iOS and Android with E2E encrypted push alerts and no Threadlines account",
+        },
+        other: {
+          mark: "no",
+          text: "Desktop-only in Emdash Classic (phone handoff advertised for Emdash 2.0 early access)",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "code",
+        label: "Built-in editor and LSPs",
+        threadlines: {
+          mark: "partial",
+          text: "Side-by-side diffs, inline file editing with autosave, sandboxed inline HTML pages, plus open in your own editor",
+        },
+        other: {
+          mark: "yes",
+          text: "Built-in code editor with file tree, preview tabs, CSV viewer and bundled LSP language intelligence locally and over SSH",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "globe",
+        label: "Browser and desktop control",
+        threadlines: {
+          mark: "yes",
+          text: "Built-in browser with inline video clips across all platforms, plus built-in real Chrome 144+ tab control (no extension) and native app control on macOS and Windows",
+        },
+        other: {
+          mark: "partial",
+          text: "In-app tabbed browser with dev-server detection and remote SSH port forwarding; no real Chrome or native app control",
+        },
+      },
+      {
+        group: "Where they differ most",
+        icon: "device",
+        label: "Mobile simulators",
+        threadlines: {
+          mark: "yes",
+          text: "Live iOS Simulator and Android Emulator with markup, logs and visual diffs",
+        },
+        other: {
+          mark: "no",
+          text: "No built-in iOS Simulator or Android Emulator pane",
+        },
+      },
+      {
+        group: "Remote, agents and automation",
         icon: "computers",
         label: "Your other computers",
-        threadlines: THREADLINES_COMPUTERS,
-        other: { mark: "yes", text: "Over SSH, with a server on the other machine" },
+        threadlines: {
+          mark: "yes",
+          text: "Fleet links Macs, Windows PCs and Linux over relay, LAN or SSH (no account) and moves rooms and child families across computers (wait or stop if busy)",
+        },
+        other: {
+          mark: "yes",
+          text: "SSH/SFTP Workspace Server with no public port, remote LSPs, port forwarding and tmux persistence; tasks stay on the host machine",
+        },
       },
       {
+        group: "Remote, agents and automation",
         icon: "clock",
-        label: "Scheduled and event tasks",
-        threadlines: THREADLINES_TASKS,
-        other: { mark: "partial", text: "Schedules, and tasks from issue trackers" },
+        label: "Schedules and event triggers",
+        threadlines: {
+          mark: "partial",
+          text: "Local schedules (1 catch-up within 7 days), GitHub issues, webhooks and cloud assistants (no account; schedules need the app running)",
+        },
+        other: {
+          mark: "partial",
+          text: "Cron schedules on local or remote machines (remote Workspace Server runs schedules with desktop closed); no webhook triggers",
+        },
       },
       {
-        icon: "branch",
-        label: "Git worktree per task",
-        threadlines: { mark: "yes", text: "Per thread" },
-        other: { mark: "yes", text: "Per task, on by default" },
+        group: "Remote, agents and automation",
+        icon: "agents",
+        label: "Coding agents",
+        threadlines: {
+          text: "Claude Code, Codex, OpenCode, Muse Code, Antigravity, Grok Build, fx, Pi and community ACP agents",
+        },
+        other: {
+          text: "Auto-detects 35 coding agent CLIs (Claude Code, Codex, Cursor, OpenCode, Amp, Devin, Qwen Code, Droid, Copilot, Antigravity and more) in Chat UI or terminal",
+        },
       },
       {
+        group: "Remote, agents and automation",
+        icon: "gauge",
+        label: "Usage limits and accounts",
+        threadlines: {
+          mark: "yes",
+          text: "5-hour/weekly pace meters, Continue at reset, multiple Claude and Codex accounts and opt-in automatic account switching on single-agent threads",
+        },
+        other: {
+          mark: "partial",
+          text: "Multiple GitHub accounts selectable per project; agent CLIs use local CLI sign-ins without built-in multi-account switching",
+        },
+      },
+      {
+        group: "Remote, agents and automation",
+        icon: "undo",
+        label: "Undo in a shared folder",
+        threadlines: {
+          mark: "yes",
+          text: "Undoes only that thread's changes, even when several threads share one folder",
+        },
+        other: {
+          mark: "partial",
+          text: "Git worktrees isolate parallel tasks by default; no per-thread undo inside a shared checkout",
+        },
+      },
+      {
+        group: "Repositories, platforms and license",
         icon: "pullRequest",
-        label: "Pull requests and CI",
-        threadlines: { mark: "yes", text: "Beside the thread" },
-        other: { mark: "yes", text: "A checks tab for GitHub Actions" },
+        label: "Git hosts and pull requests",
+        threadlines: {
+          mark: "yes",
+          text: "GitHub, GitLab, Bitbucket Cloud, Azure DevOps, Gitea, Forgejo and Codeberg with fix switches for checks and review comments, plus auto-merge on GitHub, GitLab and Azure DevOps",
+        },
+        other: {
+          mark: "partial",
+          text: "GitHub PR files, commits, Actions checks, review comments and merge, with per-project GitHub accounts",
+        },
       },
       {
-        icon: "globe",
-        label: "Built-in browser",
-        threadlines: { mark: "yes", text: "Built in" },
-        other: { mark: "yes", text: "Built in, with remote ports" },
+        group: "Repositories, platforms and license",
+        icon: "monitor",
+        label: "Desktop platforms",
+        threadlines: {
+          text: "macOS, Windows and Linux (x64 AppImage across distros)",
+        },
+        other: {
+          text: "macOS (Intel, Apple Silicon, Homebrew), Windows (x64 .exe/.msi), Linux x64 and ARM64 (AppImage, .deb, .rpm)",
+        },
       },
       {
-        icon: "account",
-        label: "Accounts",
-        threadlines: { mark: "yes", text: "None needed" },
-        other: { mark: "yes", text: "None needed" },
+        group: "Repositories, platforms and license",
+        icon: "dollar",
+        label: "Price, license and accounts",
+        threadlines: { mark: "yes", text: "Free, MIT-licensed, no account needed" },
+        other: {
+          mark: "yes",
+          text: "Free, Apache 2.0, no account needed locally (optional Emdash account or GitHub CLI/device flow for GitHub features)",
+        },
+      },
+      {
+        group: "Repositories, platforms and license",
+        icon: "sliders",
+        label: "Development status",
+        threadlines: { mark: "yes", text: "Actively developed open-source desktop app" },
+        other: {
+          mark: "partial",
+          text: "Emdash Classic still receives fixes; new development moved to Emdash 2.0 (early access)",
+        },
       },
     ],
     pickThreadlines: [
-      "You want two agents in the same thread.",
-      "You want Codex to check Claude's work without leaving the chat.",
-      "You want tasks that start from a webhook.",
+      "You want an actively developed open-source desktop app rather than waiting on Emdash 2.0.",
+      "You want Claude Code, Codex and other providers sharing one room, with side questions from Claude and Codex and fresh parallel diff reviews.",
+      "You want phone access with E2E encrypted push alerts today, webhooks, and moving rooms across Fleet computers with no account.",
+      "You use Jujutsu (jj), GitLab, Bitbucket Cloud, Azure DevOps, Gitea or Codeberg for pull requests, or want built-in real Chrome tab control (no extension) and live mobile simulators.",
     ],
     pickOther: [
-      "You start most work from Linear, Jira or Asana issues.",
-      "You want schedules that keep running on a remote machine with the app closed.",
-      "You use one of the agents only Emdash runs.",
+      "You start most tasks from Linear, Asana, Monday.com, Trello, Plane, Featurebase, Plain or Notion issues.",
+      "You want a built-in code editor with bundled LSP language intelligence (including over SSH) and tmux session persistence on remote servers.",
+      "You want remote schedules that run on an SSH Workspace Server even while your laptop app is closed, or per-project multi-GitHub account switching.",
+      "You need Linux ARM64 packages (.AppImage, .deb, .rpm) or rely on one of Emdash Classic's 35 agent CLIs like Amp, Qwen Code, Copilot or Junie.",
     ],
+    switching: {
+      heading: "Coming from Emdash Classic",
+      steps: [
+        {
+          title: "Keep both apps installed while you try it",
+          text: "Threadlines stores its own SQLite database and settings separately from Emdash Classic, so installing it won't touch your Emdash tasks, worktrees or config.",
+        },
+        {
+          title: "Add your repositories",
+          text: "Click Add project at the top of the sidebar and select your repo's main folder. Threadlines works with existing Git repos and detects Jujutsu (`.jj`) repos automatically.",
+        },
+        {
+          title: "Pick up active Emdash worktrees",
+          text: "Emdash Classic stores task worktrees under `~/emdash/worktrees` by default (unless overridden in Project Settings). Open the workspace picker under the message box and choose Existing worktree to add active ones as threads without touching uncommitted work. Don't delete the task in Emdash while you still use its worktree.",
+        },
+        {
+          title: "Move .emdash.json scripts, env vars and preserve patterns",
+          text: "If your repo uses `.emdash.json` or Project Settings for `prepare`, `setup` or `run` commands, click Add action in the top bar, combine any `prepare`/`setup` steps you need on new worktrees, test locally and turn on Run automatically on worktree creation. Move preserve patterns (like `.env`) into `.worktreeinclude` using `.gitignore` syntax with leading slashes for root-only paths (like `/.env`); files must be gitignored to be copied, and PR worktrees skip secret copies. Move any per-project environment variables from Emdash Project Settings into a gitignored `.env` file or your shell.",
+        },
+        {
+          title: "Connect your agents",
+          text: "Open Settings › Providers. Threadlines reuses local Claude Code, Codex, OpenCode, Pi, Muse Code and fx CLI sign-ins. Sign in inside Threadlines if you use Antigravity or Grok Build.",
+        },
+        {
+          title: "Pair your phone or link other computers",
+          text: "Open Settings › Connections to pair your phone for E2E encrypted push alerts or link Macs, Windows PCs and Linux boxes in Fleet over relay, LAN or SSH with no account.",
+        },
+      ],
+      leftBehindHeading: "What stays in Emdash Classic",
+      leftBehind: [
+        "Past Emdash Classic chats, task lists, Prompt Library entries and local SQLite state. Your Git branches, commits and worktrees stay in your repos.",
+        "Emdash Classic's SSH Workspace Server pairings, remote cron schedules, tmux session management, per-project environment variables and multi-GitHub account mappings.",
+        "`.emdash.json` teardown scripts, shell setup overrides and connections to trackers Threadlines doesn't integrate natively (Linear, Asana, Monday.com, Trello, Plane, Featurebase, Plain, Notion).",
+      ],
+    },
     faq: [
       {
-        question: "Is Emdash open source?",
+        question: "What happened to Emdash, and what is Emdash Classic?",
         answer:
-          "Yes. Emdash is Apache 2.0 and Threadlines is MIT. Both are free and need no account.",
+          "On November 5, 2026, General Action renamed its open-source Apache-2.0 desktop app to Emdash Classic and opened early access for Emdash 2.0, a team product that runs agents on your own infrastructure or Emdash cloud. Emdash Classic stays open source and continues receiving fixes, while new feature development moved to Emdash 2.0.",
       },
       {
-        question: "Can I use both?",
+        question: "Are Emdash Classic and Threadlines both free and open source?",
         answer:
-          "Yes. They're separate apps, and both run the agent CLIs already on your computer with your own sign-ins.",
+          "Yes. Emdash Classic is free and Apache-2.0 licensed, and Threadlines is free and MIT-licensed. Both run local coding agents on your own provider subscriptions or API keys with no account required locally.",
+      },
+      {
+        question: "How do multi-agent rooms in Threadlines compare to Emdash tasks?",
+        answer:
+          "In Threadlines, you can invite Claude Code, Codex and other providers into the same room: participants share the conversation, Claude and Codex answer side questions, and supported providers run fresh parallel diff reviews without room history. In Emdash Classic, a task can hold several separate chats, one agent per chat.",
+      },
+      {
+        question: "How does remote development compare between Threadlines Fleet and Emdash SSH?",
+        answer:
+          "Emdash Classic runs a Workspace Server on remote hosts over SSH/SFTP with remote LSPs, tmux persistence and remote cron schedules that run while your laptop app is closed. Threadlines Fleet links Macs, Windows PCs and Linux machines over relay, LAN or SSH with no account, lets you move rooms and child families across computers, and adds Home Screen phone push alerts.",
+      },
+      {
+        question: "What carries over if I switch from Emdash Classic to Threadlines?",
+        answer:
+          "Your repositories, Git branches, active worktrees in ~/emdash/worktrees (via Existing worktree) and local CLI sign-ins for Claude Code, Codex, OpenCode, Pi, Muse Code and fx carry over. Move prepare, setup and run scripts from .emdash.json into Threadlines project actions and gitignored preserve patterns into .worktreeinclude. Past chats, per-project env settings, remote Workspace Server schedules and Linear/Asana/Notion links stay in Emdash Classic.",
+      },
+      {
+        question: "Can I run Threadlines and Emdash Classic side by side?",
+        answer:
+          "Yes. They use separate databases and settings folders, and both can open the same Git repositories using your installed agent CLIs.",
       },
     ],
-    checkedOn: "2026-10-29",
+    checkedOn: "2026-12-16",
     sources: [
-      { label: "Emdash's README", url: "https://github.com/generalaction/emdash" },
+      { label: "Emdash Classic README", url: "https://github.com/generalaction/emdash" },
+      {
+        label: "v1.2.19 release",
+        url: "https://github.com/generalaction/emdash/releases/tag/v1.2.19",
+      },
+      { label: "What's next for Emdash", url: "https://emdash.com/blog/whats-next-for-emdash" },
+      { label: "Emdash homepage", url: "https://emdash.com" },
       { label: "installation", url: "https://emdash.com/docs/installation" },
       { label: "tasks", url: "https://emdash.com/docs/tasks" },
+      { label: "passing issues", url: "https://emdash.com/docs/issues" },
       { label: "providers", url: "https://emdash.com/docs/providers" },
+      { label: "project settings", url: "https://emdash.com/docs/project-config" },
+      { label: "file editor", url: "https://emdash.com/docs/file-editor" },
+      { label: "in-app browser", url: "https://emdash.com/docs/in-app-browser" },
+      { label: "diff view", url: "https://emdash.com/docs/diff-view" },
+      { label: "GitHub accounts", url: "https://emdash.com/docs/github-accounts" },
       { label: "remote development", url: "https://emdash.com/docs/remote-development" },
+      { label: "tmux sessions", url: "https://emdash.com/docs/tmux-sessions" },
       { label: "automations", url: "https://emdash.com/docs/automations" },
       { label: "CI checks", url: "https://emdash.com/docs/ci-checks" },
     ],
