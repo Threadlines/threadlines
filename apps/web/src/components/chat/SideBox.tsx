@@ -44,20 +44,34 @@ export function SideRow({ view, agents, names, queued, stop, open, toggle }: Row
   const canStop = stop && view.state === "answering";
   return (
     <div
-      className="side-row relative flex min-w-0 items-center rounded-md text-[13px] hover:bg-muted/60"
+      className="side-row group/side-row relative isolate flex min-w-0 items-center text-[13px]"
       data-side-summary=""
     >
+      {/* The hover backing is a layer of the button, drawn behind the row.
+          The row's own box stays put, so the rise still measures it and the
+          text keeps its left edge under the heading. Above the composer the
+          backing reaches 8px past the text on each side, and a click there
+          opens the row too. */}
       <button
         type="button"
         aria-expanded={open}
         onClick={toggle}
-        className="flex h-full min-w-0 flex-1 cursor-pointer flex-wrap items-center gap-x-2 pr-1 text-left"
+        className="flex h-full min-w-0 flex-1 cursor-pointer flex-wrap items-center gap-x-2 pr-1 text-left before:absolute before:inset-0 before:-z-10 before:rounded-md group-hover/side-row:before:bg-muted/60 in-data-side-box:before:-inset-x-2"
       >
         <span className="side-name flex min-w-0 items-center gap-2 font-semibold">
           <span className="flex size-3.5 shrink-0">
             {agent?.entry && <RoomAgentIcon entry={agent.entry} />}
           </span>
           <span className="truncate">{name}</span>
+          {agent?.reasoning && (
+            <span
+              className="-ml-0.5 flex shrink-0 gap-1.5 font-normal text-muted-foreground"
+              data-room-agent-reasoning=""
+            >
+              <span aria-hidden>·</span>
+              {agent.reasoning}
+            </span>
+          )}
         </span>
         <span
           className={cn(
@@ -102,7 +116,7 @@ export function SideRow({ view, agents, names, queued, stop, open, toggle }: Row
         <button
           type="button"
           aria-label={`Stop ${view.kind === "review" ? "review" : "answer"} by ${name}`}
-          className="side-stop h-7 shrink-0 cursor-pointer px-1 text-xs text-muted-foreground hover:text-foreground"
+          className="side-stop -mr-1 h-7 shrink-0 cursor-pointer px-1 text-xs text-muted-foreground hover:text-foreground"
           onClick={() => stop(view.sideTurnId)}
         >
           Stop
@@ -173,7 +187,7 @@ export function SideBox({
   return (
     <div
       data-side-box=""
-      className="mx-auto flex w-[calc(100%-1.5rem)] flex-col overflow-y-auto overscroll-contain rounded-t-xl border border-b-0 border-border bg-card"
+      className="mx-auto flex w-[calc(100%-1.5rem)] flex-col overflow-y-auto overscroll-contain rounded-t-xl border border-b-0 border-border bg-card pb-1"
       onPointerEnter={changed}
       onPointerLeave={changed}
       onFocus={changed}
@@ -184,7 +198,11 @@ export function SideBox({
         if (!shown.length) return null;
         const first = group[0]!;
         return (
-          <div key={key} className="shrink-0 px-3 first:mt-auto">
+          // A group with no heading keeps its first row's backing off the edge above.
+          <div
+            key={key}
+            className={cn("shrink-0 px-3 first:mt-auto", first.kind !== "review" && "pt-1")}
+          >
             {first.kind === "review" && (
               <div
                 data-side-header={key}

@@ -3060,7 +3060,7 @@ label:has(> select#reasoning-effort) select {
   line-height: 20px;
 }
 .side-name {
-  flex: 0 0 min(35%, 10.5rem);
+  flex: 0 0 min(40%, 13rem);
 }
 .side-tail {
   flex: 1;
@@ -3108,7 +3108,7 @@ label:has(> select#reasoning-effort) select {
     right: 0;
   }
   .side-row:has(.side-stop) .side-chevron {
-    margin-right: 40px;
+    margin-right: 36px;
   }
   [data-timeline-row-kind="review-arrival"] {
     --side-middle: 17px;
