@@ -158,7 +158,13 @@ describe("applyAcpModelSelection", () => {
       fxConfigOptions.map((option) =>
         option.id === "provider" && option.type === "select"
           ? { ...option, currentValue: "codex" }
-          : option,
+          : option.id === "model" && option.type === "select"
+            ? {
+                ...option,
+                currentValue: "gpt-5.6-sol",
+                options: [{ value: "gpt-5.6-sol", name: "gpt-5.6-sol" }],
+              }
+            : option,
       ),
     );
     await Effect.runPromise(

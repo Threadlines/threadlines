@@ -989,7 +989,7 @@ export const FX_ACP_DESCRIPTOR: AcpProviderDescriptor<FxSettings> = {
     // Gateway also accepts custom org/model slugs outside its catalog.
     if (!provider || (provider === "gateway" && id.includes("/"))) return id;
     const models = flattenSessionConfigSelectOptions(findModelConfigOption(options));
-    return models.some((choice) => choice.value === id) ? id : undefined;
+    return models.length > 0 && !models.some((choice) => choice.value === id) ? undefined : id;
   },
   agentCommands: { hidden: new Set(), slashSkills: false },
   // fx offers reasoning effort only on models whose catalog entry lists it.
