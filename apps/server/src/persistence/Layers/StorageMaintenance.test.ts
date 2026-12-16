@@ -2128,6 +2128,49 @@ layer("StorageMaintenance", (it) => {
   );
 });
 
+layer("Payload compaction pagination", (it) => {
+  it.effect("compacts tied events across pages with both null and numeric sequences", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const maintenance = yield* StorageMaintenance;
+      const payload = JSON.stringify({
+        itemType: "command_execution",
+        data: { item: { stdout: "x".repeat(4000) } },
+      });
+      yield* sql`
+        INSERT INTO projection_threads (thread_id, project_id, title, created_at, updated_at, model_selection_json)
+        VALUES ('payload-pages', 'proj', 'Pages', ${NOW_ISO}, ${NOW_ISO}, '{}')
+      `;
+      yield* sql`
+        INSERT INTO storage_maintenance_thread_cursors (thread_id, pruned_through_event_sequence, updated_at)
+        VALUES ('payload-pages', 410003, ${NOW_ISO})
+      `;
+      // Rows 501 and 1001 share an event with the last row of the previous page.
+      yield* sql`
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1002)
+        INSERT INTO projection_thread_activities (
+          activity_id, thread_id, tone, kind, summary, payload_json, sequence, created_at, event_sequence
+        )
+        SELECT printf('payload-%04d', i), 'payload-pages', 'tool', 'tool.completed', 'Run',
+          CASE WHEN i IN (501, 1001, 1002) THEN ${payload} ELSE '{}' END,
+          CASE WHEN i > 501 THEN i END, ${NOW_ISO},
+          CASE WHEN i <= 501 THEN 410001 WHEN i <= 1001 THEN 410002 ELSE 410003 END
+        FROM n
+      `;
+      yield* setProjectorCheckpoint(sql, 410002);
+      yield* maintenance.run({ maxDurationMillis: Number.POSITIVE_INFINITY });
+      const rows = yield* sql<{ readonly activityId: string }>`
+        SELECT activity_id AS "activityId" FROM projection_thread_activities
+        WHERE thread_id = 'payload-pages' AND payload_json = ${payload}
+      `;
+      assert.deepEqual(
+        rows.map((row) => row.activityId),
+        ["payload-1002"],
+      );
+    }),
+  );
+});
+
 it.layer(NodeServices.layer)("Sqlite incremental auto_vacuum on disk", (it) => {
   it.effect(
     "separates embedded post-vacuum WAL checkpoint timing from incrementalVacuum duration",

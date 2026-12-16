@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import os from "node:os";
 
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -75,7 +76,7 @@ type RuntimeSqliteLayerConfig = {
   readonly spanAttributes?: Record<string, unknown>;
 };
 
-const makeRuntimeSqliteLayer = Effect.fn("makeRuntimeSqliteLayer")(function* (
+export const makeRuntimeSqliteLayer = Effect.fn("makeRuntimeSqliteLayer")(function* (
   config: RuntimeSqliteLayerConfig,
 ) {
   if (process.versions.bun !== undefined) {
@@ -117,13 +118,15 @@ const makeDirectWalCheckpointer = (
 
   return {
     checkpointNow,
-    withMmapSuspended: (body) =>
+    withMmapSuspended: (body, options) =>
       Effect.gen(function* () {
         if (defaultMmapBytes > 0) {
           yield* sql.unsafe("PRAGMA mmap_size = 0;").pipe(Effect.ignore);
         }
         const value = yield* body;
-        yield* checkpointNow;
+        const start = yield* Clock.currentTimeMillis;
+        const result = yield* checkpointNow;
+        options?.onCheckpoint?.(result, Math.max(0, (yield* Clock.currentTimeMillis) - start));
         return value;
       }).pipe(
         Effect.ensuring(

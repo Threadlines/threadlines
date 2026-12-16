@@ -7,6 +7,7 @@
  * pages return to the filesystem without risking Electron's startup deadlines.
  */
 import * as NodeFs from "node:fs/promises";
+import * as NodeOs from "node:os";
 import * as NodePath from "node:path";
 
 import * as Console from "effect/Console";
@@ -17,15 +18,20 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Command, Flag, GlobalFlag } from "effect/cli";
 
-import { makeSqlitePersistenceLive } from "../persistence/Layers/Sqlite.ts";
-import { StorageMaintenanceLive } from "../persistence/Layers/StorageMaintenance.ts";
+import { makeRuntimeSqliteLayer } from "../persistence/Layers/Sqlite.ts";
+import { assertOwnMigrationHistory } from "../persistence/MigrationHistory.ts";
+import { runMigrations, DEFAULT_SQLITE_CACHE_SIZE_KIB } from "../persistence/Migrations.ts";
+import {
+  readDatabasePageStats,
+  StorageMaintenanceLive,
+} from "../persistence/Layers/StorageMaintenance.ts";
 import {
   StorageMaintenance,
   type StorageMaintenanceReport,
 } from "../persistence/Services/StorageMaintenance.ts";
 import { baseDirFlag, resolveCliAuthConfig } from "./config.ts";
 
-/** Minimum extra free-space headroom above 1.25x DB size required before VACUUM. */
+// VACUUM can need two copies for the temporary database and the WAL.
 const VACUUM_HEADROOM_BYTES = 512 * 1024 * 1024;
 
 export class CompactDbError extends Data.TaggedError("CompactDbError")<{
@@ -64,7 +70,9 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-function formatMiB(bytes: number): string {
+function formatBytes(bytes: number): string {
+  if (bytes === 0) return "0 bytes";
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   const mib = bytes / (1024 * 1024);
   if (mib >= 1024) {
     return `${(mib / 1024).toFixed(2)} GiB`;
@@ -76,8 +84,9 @@ async function readFileBytesIfPresent(filePath: string): Promise<number> {
   try {
     const stat = await NodeFs.stat(filePath);
     return stat.size;
-  } catch {
-    return 0;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    throw error;
   }
 }
 
@@ -158,89 +167,225 @@ const assertServerNotRunning = (
     }
   });
 
-export const compactDatabase = (input: CompactDatabaseInput) =>
-  Effect.gen(function* () {
-    yield* assertServerNotRunning(input.serverRuntimeStatePath);
+// Mirror SQLite's temporary file search without changing process-wide settings.
+// https://www.sqlite.org/tempfiles.html#temporary_file_storage_locations
+async function sqliteTempDirectory(): Promise<string> {
+  if (process.platform === "win32") {
+    // GetTempPath checks TMP before TEMP.
+    return process.env.TMP || process.env.TEMP || process.env.USERPROFILE || NodeOs.tmpdir();
+  }
+  for (const dir of [
+    process.env.SQLITE_TMPDIR,
+    process.env.TMPDIR,
+    "/var/tmp",
+    "/usr/tmp",
+    "/tmp",
+    ".",
+  ]) {
+    if (!dir) continue;
+    try {
+      if (!(await NodeFs.stat(dir)).isDirectory()) continue;
+      await NodeFs.access(dir, NodeFs.constants.W_OK | NodeFs.constants.X_OK);
+      return dir;
+    } catch {
+      // SQLite skips inaccessible directories.
+    }
+  }
+  throw new Error("No writable SQLite temporary directory.");
+}
 
+const vacuumSpace = (dbPath: string, stats: { databaseBytes: number; reusableBytes: number }) =>
+  Effect.tryPromise({
+    try: async () => {
+      const dbDirectory = NodePath.dirname(await NodeFs.realpath(dbPath));
+      const tempDirectory = await sqliteTempDirectory();
+      const [database, temp] = await Promise.all([NodeFs.stat(dbPath), NodeFs.stat(tempDirectory)]);
+      const sharedVolume = database.dev === temp.dev;
+      // The temporary database and WAL each hold the rebuilt data. Keep at
+      // least one full database of headroom even on a mostly empty database.
+      const liveBytes = stats.databaseBytes - stats.reusableBytes;
+      const requiredFreeBytes =
+        Math.max(database.size, stats.databaseBytes, sharedVolume ? 2 * liveBytes : liveBytes) +
+        VACUUM_HEADROOM_BYTES;
+      return {
+        dbDirectory,
+        requiredFreeBytes,
+        tempDirectory,
+        requiredTempBytes: liveBytes + VACUUM_HEADROOM_BYTES,
+        sharedVolume,
+      };
+    },
+    catch: () =>
+      new CompactDbError({
+        message:
+          "Could not locate the database or SQLite temporary directory for the free space check.",
+      }),
+  });
+
+const readFootprint = (dbPath: string) =>
+  Effect.tryPromise({
+    try: () => readDatabaseFootprintBytes(dbPath),
+    catch: () => new CompactDbError({ message: `Could not measure the database at ${dbPath}.` }),
+  });
+
+const requireDatabase = (dbPath: string) =>
+  Effect.gen(function* () {
     const dbExists = yield* Effect.promise(() =>
-      NodeFs.stat(input.dbPath).then(
+      NodeFs.stat(dbPath).then(
         (stat) => stat.isFile(),
         () => false,
       ),
     );
     if (!dbExists) {
       return yield* new CompactDbError({
-        message: `Database not found at ${input.dbPath}.`,
+        message: `Database not found at ${dbPath}.`,
       });
     }
+  });
 
-    const sizeBeforeBytes = yield* Effect.promise(() => readDatabaseFootprintBytes(input.dbPath));
-    const requiredFreeBytes = Math.ceil(sizeBeforeBytes * 1.25) + VACUUM_HEADROOM_BYTES;
+const checkDirectorySpace = (
+  input: CompactDatabaseInput,
+  directory: string,
+  requiredFreeBytes: number,
+) =>
+  Effect.gen(function* () {
     const probeAvailableBytes = input.readAvailableBytes ?? readAvailableDiskBytes;
     const availableBytes =
       input.availableBytesOverride !== undefined
         ? input.availableBytesOverride
         : yield* Effect.tryPromise({
-            try: () => probeAvailableBytes(NodePath.dirname(input.dbPath)),
+            try: () => probeAvailableBytes(directory),
             catch: () =>
               new CompactDbError({
-                message: `Could not determine free disk space for ${NodePath.dirname(input.dbPath)}; refusing to VACUUM safely.`,
+                message: `Could not determine free disk space for ${directory}.`,
               }),
           });
     if (!Number.isFinite(availableBytes) || availableBytes < requiredFreeBytes) {
       return yield* new CompactDbError({
-        message: `Not enough free disk space to VACUUM safely: need at least ${formatMiB(requiredFreeBytes)}, only ${formatMiB(availableBytes)} available.`,
+        message: `Not enough free disk space in ${directory}. VACUUM needs at least ${formatBytes(requiredFreeBytes)}. Only ${formatBytes(availableBytes)} is available.`,
       });
     }
+  });
 
-    const sqliteLayer = StorageMaintenanceLive.pipe(
-      Layer.provideMerge(
-        makeSqlitePersistenceLive(input.dbPath, { backgroundWalCheckpoint: false }),
-      ),
+const checkDiskSpace = (
+  input: CompactDatabaseInput,
+  space: Effect.Success<ReturnType<typeof vacuumSpace>>,
+) =>
+  Effect.gen(function* () {
+    yield* checkDirectorySpace(input, space.dbDirectory, space.requiredFreeBytes);
+    yield* checkDirectorySpace(input, space.tempDirectory, space.requiredTempBytes);
+  });
+
+export const inspectDatabase = (dbPath: string) =>
+  Effect.gen(function* () {
+    yield* requireDatabase(dbPath);
+    const stats = yield* assertOwnMigrationHistory(dbPath).pipe(
+      Effect.andThen(readDatabasePageStats),
+      Effect.provide(makeRuntimeSqliteLayer({ filename: dbPath, readonly: true })),
     );
+    return { ...stats, ...(yield* vacuumSpace(dbPath, stats)) };
+  });
 
+const truncateWal = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const [row] = yield* sql<{
+    readonly busy: number;
+    readonly log: number;
+    readonly checkpointed: number;
+  }>`
+    PRAGMA wal_checkpoint(TRUNCATE)
+  `;
+  if (row?.busy !== 0 || row.log !== 0 || row.checkpointed !== 0) {
+    return yield* new CompactDbError({
+      message:
+        "SQLite could not finish the WAL checkpoint. Quit Threadlines and close other database connections.",
+    });
+  }
+});
+
+export const compactDatabase = (input: CompactDatabaseInput) =>
+  Effect.gen(function* () {
+    yield* assertServerNotRunning(input.serverRuntimeStatePath);
+    const sizeBeforeBytes = yield* readFootprint(input.dbPath);
+    yield* checkDiskSpace(input, yield* inspectDatabase(input.dbPath));
+
+    // A dedicated connection avoids startup migrations, mmap and checkpoint workers
+    // before we hold the lock. SQLite keeps the exclusive lock until close.
+    const sqliteLayer = StorageMaintenanceLive.pipe(
+      Layer.provideMerge(makeRuntimeSqliteLayer({ filename: input.dbPath })),
+    );
     const { autoVacuumBefore, autoVacuumAfter, maintenanceReport } = yield* Effect.gen(
       function* () {
         const sql = yield* SqlClient.SqlClient;
         const storageMaintenance = yield* StorageMaintenance;
+        const [lock] = yield* sql<{
+          readonly locking_mode: string;
+        }>`PRAGMA locking_mode = EXCLUSIVE`;
+        if (lock?.locking_mode !== "exclusive") {
+          return yield* new CompactDbError({
+            message: "SQLite could not enable exclusive locking.",
+          });
+        }
+        yield* sql`BEGIN EXCLUSIVE`.pipe(
+          Effect.mapError(
+            () =>
+              new CompactDbError({
+                message:
+                  "Could not lock the database for compaction. Quit Threadlines and close other database connections.",
+              }),
+          ),
+        );
+        yield* sql`COMMIT`;
+        yield* sql`PRAGMA mmap_size = 0`;
+        yield* sql`PRAGMA synchronous = FULL`;
+        yield* sql`PRAGMA temp_store = FILE`;
+        yield* sql`PRAGMA foreign_keys = ON`;
+        yield* sql.unsafe(`PRAGMA cache_size = -${DEFAULT_SQLITE_CACHE_SIZE_KIB}`);
+        yield* sql`PRAGMA journal_mode = WAL`;
+        yield* truncateWal;
+        const before = yield* readDatabasePageStats;
+        const [check] = yield* sql<{ readonly quick_check: string }>`PRAGMA quick_check(1)`;
+        if (check?.quick_check !== "ok") {
+          return yield* new CompactDbError({
+            message: "SQLite failed its pre-compaction check. No rows were pruned.",
+          });
+        }
 
-        const beforeModeRows = yield* sql<{ readonly mode: number }>`
-        SELECT auto_vacuum AS "mode" FROM pragma_auto_vacuum
-      `;
-        const beforeMode = beforeModeRows[0]?.mode ?? 0;
-
-        const report =
-          input.skipPrune === true
-            ? null
-            : yield* storageMaintenance.run({
-                historicalThreadLimit: Number.POSITIVE_INFINITY,
-                compactionThreadLimit: Number.POSITIVE_INFINITY,
-                skipIncrementalVacuum: true,
-                maxDurationMillis: Number.POSITIVE_INFINITY,
-              });
-
-        // Convert mode-0 databases to incremental auto-vacuum (mode 2) and
-        // rewrite the database cleanly so freed pages return to the OS.
-        // Release memory-mapped views first so Windows NTFS handles VACUUM cleanly.
-        yield* sql.unsafe("PRAGMA mmap_size = 0;").pipe(Effect.ignore);
-        yield* sql`PRAGMA auto_vacuum = INCREMENTAL;`;
-        yield* sql`VACUUM;`;
-        yield* sql`PRAGMA wal_checkpoint(TRUNCATE);`;
-
-        const afterModeRows = yield* sql<{ readonly mode: number }>`
-        SELECT auto_vacuum AS "mode" FROM pragma_auto_vacuum
-      `;
-        const afterMode = afterModeRows[0]?.mode ?? beforeMode;
-
+        let report: StorageMaintenanceReport | null = null;
+        if (!input.skipPrune) {
+          yield* runMigrations();
+          report = yield* storageMaintenance.run({
+            historicalThreadLimit: Number.POSITIVE_INFINITY,
+            compactionThreadLimit: Number.POSITIVE_INFINITY,
+            skipIncrementalVacuum: true,
+            maxDurationMillis: Number.POSITIVE_INFINITY,
+          });
+          yield* truncateWal;
+        }
+        // Migrations and pruning can change both database size and free space.
+        const space = yield* vacuumSpace(input.dbPath, yield* readDatabasePageStats);
+        yield* checkDiskSpace(input, space);
+        yield* sql`PRAGMA auto_vacuum = INCREMENTAL`;
+        yield* sql`VACUUM`;
+        yield* truncateWal;
+        const after = yield* readDatabasePageStats;
+        const [integrity] = yield* sql<{
+          readonly integrity_check: string;
+        }>`PRAGMA integrity_check(1)`;
+        if (integrity?.integrity_check !== "ok" || after.autoVacuumMode !== 2) {
+          return yield* new CompactDbError({
+            message: "SQLite failed integrity or auto-vacuum verification after compaction.",
+          });
+        }
         return {
-          autoVacuumBefore: beforeMode,
-          autoVacuumAfter: afterMode,
+          autoVacuumBefore: before.autoVacuumMode,
+          autoVacuumAfter: after.autoVacuumMode,
           maintenanceReport: report,
         };
       },
     ).pipe(Effect.provide(sqliteLayer));
 
-    const sizeAfterBytes = yield* Effect.promise(() => readDatabaseFootprintBytes(input.dbPath));
+    const sizeAfterBytes = yield* readFootprint(input.dbPath);
     return {
       dbPath: input.dbPath,
       sizeBeforeBytes,
@@ -260,6 +405,12 @@ const skipPruneFlag = Flag.Boolean("skip-prune").pipe(
 export const compactDbCommand = Command.make("compact-db", {
   baseDir: baseDirFlag,
   skipPrune: skipPruneFlag,
+  check: Flag.Boolean("check").pipe(
+    Flag.withDefault(false),
+    Flag.withDescription(
+      "Show reusable space and offline compaction instructions without changing the database.",
+    ),
+  ),
 }).pipe(
   Command.withDescription(
     "Offline maintenance: prune superseded rows, enable incremental auto-vacuum, and VACUUM state.sqlite.",
@@ -268,6 +419,30 @@ export const compactDbCommand = Command.make("compact-db", {
     Effect.gen(function* () {
       const cliLogLevel = yield* GlobalFlag.LogLevel;
       const config = yield* resolveCliAuthConfig({ baseDir: flags.baseDir }, cliLogLevel);
+      if (flags.check) {
+        const stats = yield* inspectDatabase(config.dbPath);
+        const mode = ["NONE", "FULL", "INCREMENTAL"][stats.autoVacuumMode];
+        return yield* Console.log(
+          [
+            config.dbPath,
+            `Database size: ${formatBytes(stats.databaseBytes)} (auto_vacuum=${mode})`,
+            `Reusable inside SQLite: ${formatBytes(stats.reusableBytes)} (${stats.freePages} free pages)`,
+            `Space requiring offline compaction: ${formatBytes(stats.strandedBytes)}`,
+            `Free space required on the database drive: ${formatBytes(stats.requiredFreeBytes)}`,
+            ...(stats.sharedVolume
+              ? []
+              : [
+                  `Free space required in ${stats.tempDirectory}: ${formatBytes(stats.requiredTempBytes)}`,
+                ]),
+            ...(stats.autoVacuumMode === 0
+              ? [
+                  "Quit Threadlines and stop its server. Run `threadlines compact-db --skip-prune` with the same base directory to reclaim space and enable incremental vacuum.",
+                  "Omit --skip-prune to also prune old rows. Wait for the command to finish before restarting Threadlines.",
+                ]
+              : ["SQLite already supports automatic space reclamation."]),
+          ].join("\n"),
+        );
+      }
       const result = yield* compactDatabase({
         dbPath: config.dbPath,
         serverRuntimeStatePath: config.serverRuntimeStatePath,
@@ -276,14 +451,14 @@ export const compactDbCommand = Command.make("compact-db", {
       yield* Console.log(
         [
           `Compacted ${result.dbPath}`,
-          `  Size: ${formatMiB(result.sizeBeforeBytes)} -> ${formatMiB(result.sizeAfterBytes)} (reclaimed ${formatMiB(result.reclaimedBytes)})`,
+          `  Size: ${formatBytes(result.sizeBeforeBytes)} -> ${formatBytes(result.sizeAfterBytes)} (reclaimed ${formatBytes(result.reclaimedBytes)})`,
           `  auto_vacuum: ${result.autoVacuumBefore} -> ${result.autoVacuumAfter}`,
           ...(result.maintenanceReport
             ? [
                 `  Pruned: ${result.maintenanceReport.deletedProjectedMessages} messages, ${result.maintenanceReport.deletedProjectedActivities} activities, ${result.maintenanceReport.deletedProjectedThreadRows} thread rows, ${result.maintenanceReport.deletedProjectedMedia} media, ${result.maintenanceReport.deletedActivityEvents + result.maintenanceReport.deletedThreadEvents} events, ${result.maintenanceReport.deletedReceipts} receipts`,
                 ...(result.maintenanceReport.compactedProjectedActivities > 0
                   ? [
-                      `  Compacted: ${result.maintenanceReport.compactedProjectedActivities} activity payloads (reclaimed ${formatMiB(result.maintenanceReport.compactedActivityBytes)})`,
+                      `  Compacted: ${result.maintenanceReport.compactedProjectedActivities} activity payloads (reclaimed ${formatBytes(result.maintenanceReport.compactedActivityBytes)})`,
                     ]
                   : []),
               ]

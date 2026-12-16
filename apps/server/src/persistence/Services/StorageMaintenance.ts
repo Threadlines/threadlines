@@ -67,6 +67,9 @@ export interface StorageMaintenanceReport {
   /** Main database and reusable space. Excludes the write-ahead log. */
   readonly databaseBytes: number;
   readonly reusableBytes: number;
+  readonly autoVacuumMode: number | null;
+  /** Free pages that require offline compaction to return space to the OS. */
+  readonly strandedBytes: number;
   readonly historicalThreadsChecked: number;
   /** Threads whose superseded-activity pruning cursor advanced during this pass. */
   readonly prunedCursorThreadsAdvanced: number;
