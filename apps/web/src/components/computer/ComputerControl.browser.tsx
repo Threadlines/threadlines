@@ -893,6 +893,7 @@ describe("Computer & Chrome", () => {
       const card = page.getByTestId("computer-approval-card").element();
       expect(card.querySelectorAll("button")).toHaveLength(local ? 3 : 1);
       expect(card.textContent?.includes(path)).toBe(local);
+      expect(card.textContent?.includes("reopen the app")).toBe(local);
       if (local) {
         await expect.element(page.getByText(/replace existing text/)).toBeVisible();
         await expect.element(page.getByText(/Move your mouse/)).toBeVisible();
@@ -949,6 +950,7 @@ describe("Computer & Chrome", () => {
           .element(page.getByText(/click, type and scroll in the background/))
           .toBeVisible();
         await expect.element(page.getByText(/all windows of this app/)).toBeVisible();
+        await expect.element(page.getByText(/the agent can also reopen/)).toBeVisible();
         await waitForProductionStyles();
         const card = page.getByTestId("computer-approval-card").element();
         expect(card.querySelector("bdi")?.textContent).toBe(

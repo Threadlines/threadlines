@@ -81,8 +81,17 @@ export class DesktopOverlayCoordinator {
     }
   }
 
+  private rememberedWindowsAccess = false;
+
+  setRememberedWindowsAccess(active: boolean) {
+    this.rememberedWindowsAccess = active;
+    this.syncPanicShortcut();
+  }
+
   private syncPanicShortcut(): void {
-    const shouldRegister = !this.disposed && (this.activeGrantCount > 0 || this.transportActive);
+    const shouldRegister =
+      !this.disposed &&
+      (this.activeGrantCount > 0 || this.transportActive || this.rememberedWindowsAccess);
     if (shouldRegister) {
       if (!this.shortcutRegistered) {
         this.shortcutRegistered = true;
@@ -248,11 +257,15 @@ export class DesktopOverlayCoordinator {
    * when the thread currently displayed on the pill finishes its turn, while
    * keeping `allow_thread` permissions intact for follow-up turns.
    */
-  async hideOverlayForIdleThread(threadId: string): Promise<void> {
-    if (this.visual?.grant.caller.threadId === threadId) this.hideVisual();
+  async hideOverlayForIdleThread(threadId: string, ended?: ReadonlySet<string>): Promise<void> {
+    // A follow-up turn can acquire its own grant before the old idle notice arrives.
+    const belongsToTurn = (grant: ComputerGrantRecord) =>
+      grant.caller.threadId === threadId &&
+      (!grant.inspection || !ended || ended.has(grant.grantId));
+    if (this.visual && belongsToTurn(this.visual.grant)) this.hideVisual();
     for (const [id, row] of this.visibleWindowsGrants) {
-      if (row.grant.caller.threadId !== threadId) continue;
-      if (!row.grant.inspection && row.grant.status !== "paused")
+      if (!belongsToTurn(row.grant)) continue;
+      if (row.grant.inspection || row.grant.status !== "paused")
         this.visibleWindowsGrants.delete(id);
       else row.action = "";
     }

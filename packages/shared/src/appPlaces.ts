@@ -2868,7 +2868,7 @@ const ROWS = [
     kind: "row",
     parent: "computer.windows",
     title: "Launch Windows apps",
-    about: "Approve each launch on the Windows PC, even for apps you always allow.",
+    about: "Approve apps on this PC. A thread can reopen a signed app you allow here.",
     keywords: ["Windows", "launch", "open installed apps", "computer_app"],
     value: onOff((s) => s.enableWindowsAppLaunch),
     widensAgents: true,

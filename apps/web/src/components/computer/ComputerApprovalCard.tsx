@@ -163,7 +163,10 @@ function AppApprovalCard({
               <span className="font-medium">Launch only</span> opens the app without granting
               access.
             </p>
-            <p className="font-medium">Access in this thread covers one new window.</p>
+            <p className="font-medium">
+              Allowing this thread lets the agent reopen the app and use one new window without
+              asking again.
+            </p>
             <ul className="list-disc space-y-1 pl-4">
               <li>Read controls and take screenshots.</li>
               {launch.includesInteraction ? (
@@ -328,6 +331,15 @@ function AppApprovalCard({
           </p>
         ) : (
           <>
+            {canSave ? (
+              <p>
+                <span className="font-medium">Allow in this thread</span> still applies if you
+                reopen this app with one window.
+                {localDesktopClient
+                  ? " If app launching is on, the agent can also reopen it without asking again."
+                  : null}
+              </p>
+            ) : null}
             {canSave ? (
               <p className="text-muted-foreground">
                 <span className="font-medium">Always allow</span> applies to all windows of this app

@@ -517,7 +517,7 @@ const launchTool = (foreground: boolean) =>
   loadedOnDemand(
     Tool.make(COMPUTER_APP_TOOL_NAME, {
       description:
-        "Launch a signed app by launchId only. Each launch requires approval on the PC. No arguments." +
+        "Launch a signed app by launchId only. Reuse local thread approval to reopen. No arguments." +
         (foreground
           ? " For focus or restore use mode=foreground, bundleId, pid, windowId and grantId."
           : ""),

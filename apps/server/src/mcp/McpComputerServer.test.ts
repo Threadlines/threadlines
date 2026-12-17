@@ -206,7 +206,14 @@ async function startFakeDesktopBridge(
           kind: String(body.kind ?? "app"),
           paused: false,
         });
-        reply({ ok: true, result: { grantId, expiresAtMs: Date.now() + 15_000 } });
+        reply({
+          ok: true,
+          result: {
+            grantId,
+            expiresAtMs: Date.now() + 15_000,
+            threadToken: body.threadToken ?? (body.remember ? "receipt" : undefined),
+          },
+        });
         return;
       }
       case "/v1/grants/renew": {
@@ -806,7 +813,7 @@ describe("McpComputerServer & ComputerControlService", () => {
             }
   });
 
-  it("requires fresh local consent for every launch and only grants the selected scope", async () => {
+  it("requires local consent before reusing a signed app launch in a thread", async () => {
     const app = {
       launchId: "opaque",
       bundleId: "win:package:Example!Notes",
@@ -836,10 +843,12 @@ describe("McpComputerServer & ComputerControlService", () => {
         },
         bridgeOverrides: {
           "/v1/computer/apps": async () => ok({ apps: [] }),
-          "/v1/grants/pending-windows": async () => ok({ pickerIds: ["ticket"] }),
+          "/v1/grants/pending-windows": async () =>
+            ok({ pickerIds: ["ticket"], threadTokens: ["receipt"] }),
           "/v1/computer/installed_apps": async () =>
             ok({ apps: [app, { ...app, blockId: "win:exe:blocked" }] }),
-          "/v1/computer/launch_info": async () => ok({ ...app, launchTicket: "ticket", access }),
+          "/v1/computer/launch_info": async () =>
+            ok({ ...app, launchTicket: "ticket", access, reuseToken: "receipt" }),
           "/v1/computer/launch_app": async ({ bind }) => {
             if (stall) {
               dispatched.resolve();
@@ -960,6 +969,14 @@ describe("McpComputerServer & ComputerControlService", () => {
             grantId: expect.any(String),
           });
           expect((await status()).activeGrants).toMatchObject([{ inspection: "snapshot" }]);
+          await Effect.runPromise(service.notifyThreadTurnEnded(THREAD));
+          expect((await status()).activeGrants).toHaveLength(0);
+          const reopened = await launch();
+          expect(reopened.structuredContent).toMatchObject({ launched: true, bound: true });
+          expect(JSON.stringify(reopened)).not.toContain("receipt");
+          expect(
+            bridge.calls.findLast((c) => c.route === "/v1/computer/launch_app")?.body,
+          ).toMatchObject({ reuseToken: "receipt", access: "snapshot" });
           await Effect.runPromise(service.stopAll({}));
           await Effect.runPromise(
             settingsService.updateSettings({
@@ -1015,6 +1032,151 @@ describe("McpComputerServer & ComputerControlService", () => {
           );
           expect((await stale).isError).toBe(true);
           expect(await schema()).not.toContain("includeInstalled");
+        } finally {
+          await Effect.runPromise(mcpSessionRegistry.revoke(THREAD, cred.generation));
+        }
+      },
+    );
+  });
+
+  it("remembers a local Windows approval after exit, but never after Stop, Pause or a settings downgrade", async () => {
+    const app = { bundleId: "win:package:Demo!Notes", appName: "Notes", publisher: "Demo" };
+    let pid = 42,
+      multiple = false;
+    let ended = "",
+      requiresConfirmation = false;
+    const ok = (result: object) => ({ payload: { ok: true, result } });
+    await withComputerTestHarness(
+      {
+        windowsAppInspection: true,
+        windowsAppLaunch: true,
+        windowsAppInteraction: true,
+        serviceOptions: { platform: "win32", heartbeatInterval: Duration.millis(60) },
+        settings: {
+          enableWindowsAppInspection: true,
+          enableWindowsAppLaunch: true,
+          enableWindowsAppInteraction: true,
+        },
+        bridgeOverrides: {
+          "/v1/grants/renew": async ({ grantId }) =>
+            grantId === ended
+              ? { payload: { ok: false, error: { message: "Closed", code: "TARGET_EXITED" } } }
+              : ok({}),
+          "/v1/grants/pending-windows": async () =>
+            ok({ threadTokens: ["receipt"], pickerIds: ["offer", "ticket"] }),
+          "/v1/computer/app_windows": async ({ threadToken }) =>
+            ok({
+              ...app,
+              threadToken,
+              requiresConfirmation,
+              pickerId: "offer",
+              windows: [
+                { windowId: pid, title: "First" },
+                ...(multiple ? [{ windowId: 11, title: "Second" }] : []),
+              ],
+            }),
+          "/v1/computer/launch_info": async () =>
+            ok({
+              ...app,
+              launchId: "notes",
+              launchTicket: "ticket",
+              reuseToken: "receipt",
+              access: "interact",
+              resolvedTarget: "Notes.exe",
+              source: "package",
+            }),
+          "/v1/computer/launch_app": async () =>
+            ok({ ...app, launched: true, bound: true, pid, windowId: pid, title: "Notes" }),
+        },
+      },
+      async ({ mcpUrl, service, settingsService }) => {
+        const cred = await Effect.runPromise(
+          mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: true,
+            room: false,
+            computer: true,
+          }),
+        );
+        const state = () => Effect.runPromise(service.getState(DESKTOP_CLIENT, { refresh: false }));
+        const read = () =>
+          callMcpTool(mcpUrl, cred.token, "computer_snapshot", { bundleId: app.bundleId, pid });
+        const launch = () =>
+          callMcpTool(mcpUrl, cred.token, "computer_app", { action: "launch", launchId: "notes" });
+        const respond = async (allow: boolean, client = DESKTOP_CLIENT) => {
+          await waitFor(async () => !!(await state()).pendingApprovals.length);
+          const req = (await state()).pendingApprovals[0]!;
+          await Effect.runPromise(
+            service.respondApproval(
+              client,
+              allow
+                ? {
+                    requestId: req.requestId,
+                    decision: "allow_thread",
+                    windowId: pid,
+                    confirmWindow: true,
+                    confirmInteraction: true,
+                  }
+                : { requestId: req.requestId, decision: "deny" },
+            ),
+          );
+        };
+        const approve = async (client = DESKTOP_CLIENT) => {
+          const call = read();
+          await respond(true, client);
+          const result = await call;
+          expect(result.isError).not.toBe(true);
+          return result.structuredContent!.grantId as string;
+        };
+        const turn = () => Effect.runPromise(service.notifyThreadTurnEnded(THREAD));
+        try {
+          ended = await approve();
+          await waitFor(async () => (await state()).activeGrants.length === 0);
+          pid++;
+          expect((await read()).isError).not.toBe(true);
+          expect((await state()).activeGrants).toHaveLength(1);
+          await turn();
+          pid++;
+          expect((await launch()).structuredContent).toMatchObject({
+            launched: true,
+            bound: true,
+            pid,
+          });
+          await turn();
+          pid++;
+          multiple = true;
+          const ambiguity = read();
+          await respond(false);
+          expect((await ambiguity).isError).toBe(true);
+          multiple = false;
+          requiresConfirmation = true;
+          const takeover = read();
+          await respond(false);
+          expect((await takeover).isError).toBe(true);
+          requiresConfirmation = false;
+          const one = await read();
+          await turn();
+          await Effect.runPromise(
+            service.stopGrant({ grantId: one.structuredContent!.grantId as string }),
+          );
+          const paused = await approve();
+          await Effect.runPromise(
+            service.pauseGrant(DESKTOP_CLIENT, { grantId: paused, paused: true }),
+          );
+          await turn();
+          expect((await state()).activeGrants).toHaveLength(0);
+          await approve(REMOTE_PHONE_CLIENT);
+          await turn();
+          const remoteLaunch = launch();
+          await respond(false);
+          expect((await remoteLaunch).isError).toBe(true);
+          await Effect.runPromise(
+            settingsService.updateSettings({ enableWindowsAppInteraction: false }),
+          );
+          await waitFor(() => !service.windowsTools?.()?.interaction);
+          const after = read();
+          await respond(false);
+          expect((await after).isError).toBe(true);
         } finally {
           await Effect.runPromise(mcpSessionRegistry.revoke(THREAD, cred.generation));
         }
@@ -1079,7 +1241,10 @@ describe("McpComputerServer & ComputerControlService", () => {
             },
           }),
           "/v1/grants/pending-windows": async () => ({
-            payload: { ok: true, result: { pickerIds: pickerActive ? ["picker"] : [] } },
+            payload: {
+              ok: true,
+              result: { pickerIds: pickerActive ? ["picker"] : [], threadTokens: ["receipt"] },
+            },
           }),
           "/v1/computer/action": async (body) => {
             if (body.action === "click" && (body.params as { frameId?: string }).frameId)
@@ -1127,11 +1292,12 @@ describe("McpComputerServer & ComputerControlService", () => {
               },
             },
           }),
-          "/v1/computer/app_windows": async () => ({
+          "/v1/computer/app_windows": async ({ threadToken }) => ({
             payload: {
               ok: true,
               result: {
                 pickerId: "picker",
+                threadToken,
                 appName: "Notes",
                 publisher: signer,
                 windows: [
@@ -1242,8 +1408,14 @@ describe("McpComputerServer & ComputerControlService", () => {
           await Effect.runPromise(service.notifyThreadTurnEnded(THREAD));
           const follow = { ...app, grantId, windowId: 101 };
           const ocrRead = () => read("computer_snapshot", { ...follow, ocr: true });
-          expect((await ocrRead()).structuredContent).toMatchObject({
-            grantId,
+          expect(
+            (await Effect.runPromise(service.getState(DESKTOP_CLIENT, { refresh: false })))
+              .activeGrants,
+          ).toHaveLength(0);
+          const reacquired = await ocrRead();
+          expect(reacquired.structuredContent?.grantId).not.toBe(grantId);
+          expect(reacquired.structuredContent).toMatchObject({
+            grantId: expect.any(String),
             ocrItems,
             snapshotId: "snap",
           });
@@ -1643,7 +1815,16 @@ describe("McpComputerServer & ComputerControlService", () => {
               service.pauseGrant(REMOTE_PHONE_CLIENT, { grantId: savedId, paused: false }),
             ),
           ).rejects.toThrow(/no longer active/);
-          await Effect.runPromise(service.stopGrant({ grantId: replacement }));
+          await Effect.runPromise(service.notifyThreadTurnEnded(THREAD));
+          const savedNext = await read("computer_snapshot", {
+            ...app,
+            windowId: 101,
+            grantId: replacement,
+          });
+          expect(savedNext.isError).toBe(false);
+          const renewedId = savedNext.structuredContent!.grantId as string;
+          expect(renewedId).not.toBe(replacement);
+          await Effect.runPromise(service.stopGrant({ grantId: renewedId }));
           extraWindows = true;
           expect((await read("computer_snapshot", app)).structuredContent?.code).toBe(
             "WINDOW_REQUIRED",
