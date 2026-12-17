@@ -414,7 +414,7 @@ export const COMPUTER_TOOLS = [
 ];
 
 const pickerHelp =
-  "Omit windowId and grantId to let the user pick a window. For a thread approval, reuse both IDs only for the same operation.";
+  "Pass a listed windowId or omit it for the picker. Reuse windowId and grantId across approved actions and reads on that window.";
 const windowsActionTarget = {
   bundleId: ComputerClickToolInput.fields.bundleId,
   pid: Schema.Int,
@@ -424,7 +424,7 @@ const windowsActionTarget = {
   grantId: ComputerClickToolInput.fields.grantId,
 };
 const interactionHelp =
-  " Use a fresh snapshot ref. Omit grantId for window interaction approval. Reuse only an interaction grant for the same window. Inspect after acting and never replay an uncertain action.";
+  " Use a fresh snapshot ref. Reuse the grantId for this approved window. Inspect after acting and never replay an uncertain action.";
 const foregroundDescriptions = {
   click: "Click a ref in the background. Foreground allows a point, right-click or double-click.",
   type: "Fill an empty field in the background. Foreground inserts at the focused caret. Use clear=true only to replace text. No submit or control characters.",
@@ -440,9 +440,9 @@ const windowsForegroundTools = Object.entries(WindowsActionInputs).map(([action,
     Tool.make(`computer_${action}`, {
       description:
         foregroundDescriptions[action as keyof typeof foregroundDescriptions] +
-        " Foreground requires mode=foreground and Allow once on the Windows PC. Omit grantId. Never auto-escalate or replay." +
+        " Reuse the window grantId. Foreground requires mode=foreground and local approval. Never auto-escalate or replay." +
         (["click", "type", "scroll"].includes(action)
-          ? " Background requires a fresh snapshot ref. For background only, reuse an interaction grant for this window or omit grantId for approval."
+          ? " Background requires a fresh snapshot ref."
           : "") +
         (["click", "scroll", "drag"].includes(action)
           ? " For points use snapshotId with window coordinates or frameId with screenshot pixels."
@@ -505,7 +505,7 @@ const windowsInspectionTools = [
   loadedUpFront(
     Tool.make(COMPUTER_APPS_TOOL_NAME, {
       description:
-        "List running Windows apps with their app identifier, PID, publisher and window count. Titles stay private.",
+        "List running Windows apps with their app identifier, PID, publisher and window count. Always allowed apps include eligible windows and IDs.",
       parameters: ComputerAppsToolInput,
       success: GenericResult,
     })
@@ -523,9 +523,7 @@ const windowsInspectionTools = [
   ),
   loadedOnDemand(
     Tool.make(COMPUTER_SCREENSHOT_TOOL_NAME, {
-      description:
-        "Capture one approved Windows window. Screenshots require separate permission. " +
-        pickerHelp,
+      description: "Capture one approved Windows window. " + pickerHelp,
       parameters: ComputerScreenshotToolInput,
       success: GenericResult,
     })

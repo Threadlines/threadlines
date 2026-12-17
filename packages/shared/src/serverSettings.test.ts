@@ -545,3 +545,28 @@ describe("serverSettings helpers", () => {
     expect(effectiveRestored.agentGitBlockAiTrailers).toBe(true);
   });
 });
+
+it("deduplicates signed Windows approvals and gives blocks priority", () => {
+  const signed = {
+    bundleId: "win:exe:" + "a".repeat(64),
+    appName: "Notes",
+    publisher: "Example",
+    access: "foreground" as const,
+  };
+  const allowed = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+    windowsAllowedApps: [
+      signed,
+      signed,
+      { ...signed, bundleId: "win:session:unsigned" },
+      { ...signed, publisher: " " },
+    ],
+  });
+  expect(allowed.windowsAllowedApps).toEqual([signed]);
+  const block = { bundleId: signed.bundleId, appName: "Notes" };
+  const blocked = applyServerSettingsPatch(allowed, { windowsBlockedApps: [block, block] });
+  expect(blocked.windowsBlockedApps).toEqual([block]);
+  expect(blocked.windowsAllowedApps).toEqual([]);
+  expect(applyServerSettingsPatch(blocked, { windowsBlockedApps: [] }).windowsAllowedApps).toEqual(
+    [],
+  );
+});

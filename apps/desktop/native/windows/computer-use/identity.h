@@ -9,7 +9,7 @@
 
 namespace tl {
 struct Metadata {
-    Text filename, original, product, publisher, family, aumid;
+    Text filename, original, product, publisher, family, aumid, description;
 };
 inline bool protectedApp(Metadata const& m) {
     // A verified publisher can identify a vendor. Never ban all Microsoft or Google apps.
@@ -109,6 +109,16 @@ inline Text verifiedPublisher(Text const& path, HANDLE file) {
     return name;
 }
 
+inline Text appLabel(Metadata const& m) {
+    // Unsigned executables can put any name in their version resources.
+    if (m.publisher.empty()) return m.filename;
+    auto product = lower(m.product);
+    std::erase(product, L'\u00ae');
+    if (!m.description.empty() && (product.empty() || product == L"microsoft windows operating system"))
+        return m.description;
+    return m.product.empty() ? m.filename : m.product;
+}
+
 inline void readVersion(Text const& path, Metadata& m) {
     DWORD unused{};
     DWORD size = GetFileVersionInfoSizeW(path.c_str(), &unused);
@@ -134,6 +144,7 @@ inline void readVersion(Text const& path, Metadata& m) {
         };
         m.original = read(L"OriginalFilename");
         m.product = read(L"ProductName");
+        m.description = read(L"FileDescription");
         if (protectedApp(m)) blocked();
     }
 }
@@ -216,7 +227,7 @@ inline Identity identify(DWORD pid, DWORD owner, Parents const& parents, Text co
                  std::to_wstring(fileInfo.nFileIndexHigh) + L":" +
                  std::to_wstring(fileInfo.nFileIndexLow) + L":" + hash;
     if (WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT) stale();
-    auto label = m.publisher.empty() || m.product.empty() ? m.filename : m.product;
+    auto label = appLabel(m);
     auto id = appId(m, path, session, hash);
     // A content block lasts across worker restarts. Only the session ID authorizes reads.
     auto blockId = id.starts_with(L"win:session:") ? L"win:content:" + hash : id;

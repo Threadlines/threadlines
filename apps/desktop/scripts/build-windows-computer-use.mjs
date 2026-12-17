@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -67,8 +68,9 @@ export function buildWindowsComputerUseHelper({
       hash.update(name).update(fs.readFileSync(path.join(sources, name)));
   }
   const digest = hash.digest("hex");
-  function build(source, name) {
-    const binary = path.join(out, name + ".exe");
+  function build(source, name, addon = false) {
+    const filename = name + (addon ? ".node" : ".exe");
+    const binary = path.join(out, filename);
     const stamp = binary + ".sha256";
     if (
       !force &&
@@ -94,12 +96,13 @@ export function buildWindowsComputerUseHelper({
           "/DUNICODE",
           "/D_UNICODE",
           path.join(sources, source),
-          "/Fe:" + name + ".exe",
+          ...(addon ? ["/LD"] : []),
+          "/Fe:" + filename,
           "/link",
           "/DYNAMICBASE",
           "/NXCOMPAT",
           "/MANIFEST:EMBED",
-          "/MANIFESTUAC:level='asInvoker' uiAccess='false'",
+          addon ? "/MANIFESTUAC:NO" : "/MANIFESTUAC:level='asInvoker' uiAccess='false'",
           "windowsapp.lib",
           "advapi32.lib",
           "user32.lib",
@@ -115,7 +118,7 @@ export function buildWindowsComputerUseHelper({
         ],
         { cwd: scratch, env, stdio: "inherit" },
       );
-      fs.renameSync(path.join(scratch, name + ".exe"), binary);
+      fs.renameSync(path.join(scratch, filename), binary);
       fs.writeFileSync(stamp, digest + "\n");
     } finally {
       fs.rmSync(scratch, { recursive: true, force: true });
@@ -123,7 +126,10 @@ export function buildWindowsComputerUseHelper({
     return { cached: false, binaryPath: binary };
   }
   const result = build("main.cpp", "threadlines-computer-use");
+  const focus = build("focus.cpp", "threadlines-win32-focus", true);
   if (test) {
+    const handoff = createRequire(import.meta.url)(focus.binaryPath);
+    if (handoff(0) !== false) throw new Error("Invalid foreground handoff addon");
     const tests = build("tests.cpp", "inspection-tests");
     execFileSync(tests.binaryPath, [], { stdio: "inherit", timeout: 60_000 });
   }

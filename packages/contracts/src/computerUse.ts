@@ -100,6 +100,17 @@ export const ComputerApprovalDecision = Schema.Literals([
 ]);
 export type ComputerApprovalDecision = typeof ComputerApprovalDecision.Type;
 
+export type WindowsWindowAccess = "snapshot" | "interact" | "foreground";
+
+export function windowsAccessAllows(access: WindowsWindowAccess, operation: string) {
+  return (
+    operation === "snapshot" ||
+    operation === "screenshot" ||
+    (operation === "interact" && access !== "snapshot") ||
+    (operation === "foreground" && access === "foreground")
+  );
+}
+
 export const ComputerAppApprovalRequest = Schema.Struct({
   windows: Schema.optionalKey(
     Schema.Struct({
@@ -107,6 +118,9 @@ export const ComputerAppApprovalRequest = Schema.Struct({
       publisher: Schema.String,
       pid: Schema.Int,
       operation: Schema.Literals(["snapshot", "screenshot", "interact", "foreground"]),
+      includesInteraction: Schema.optionalKey(Schema.Boolean),
+      includesForeground: Schema.optionalKey(Schema.Boolean),
+      canAlwaysAllow: Schema.optionalKey(Schema.Boolean),
       actionSummary: Schema.optionalKey(Schema.String),
       overwriteWarning: Schema.optionalKey(Schema.Boolean),
       candidates: Schema.Array(Schema.Struct({ windowId: Schema.Int, title: Schema.String })),
@@ -237,6 +251,7 @@ export type ComputerGetStateInput = typeof ComputerGetStateInput.Type;
 
 export const ComputerRespondApprovalInput = Schema.Struct({
   /** Only clients that displayed the write permission can approve it. */
+  confirmWindow: Schema.optionalKey(Schema.Boolean),
   confirmInteraction: Schema.optionalKey(Schema.Boolean),
   confirmForeground: Schema.optionalKey(Schema.Boolean),
   windowId: Schema.optionalKey(Schema.Int),
@@ -616,7 +631,11 @@ export const ChromeReleaseToolInput = Schema.Struct({
 // Windows has a separate schema so Mac tools never advertise Windows-only modes.
 const windowsWindow = { bundleId: TrimmedNonEmptyString, pid: Schema.Int, windowId: Schema.Int };
 const windowsMode = Schema.optionalKey(Schema.Literals(["background", "foreground"]));
-const windowsForeground = { ...windowsWindow, mode: Schema.Literal("foreground") };
+const windowsForeground = {
+  ...windowsWindow,
+  grantId: Schema.optionalKey(TrimmedNonEmptyString),
+  mode: Schema.Literal("foreground"),
+};
 const windowsRef = { snapshotId: TrimmedNonEmptyString, ref: TrimmedNonEmptyString };
 const windowsFrame = {
   snapshotId: Schema.optionalKey(TrimmedNonEmptyString),
@@ -686,7 +705,7 @@ export function validWindowsAction(
   const basic = action === "click" || action === "type" || action === "scroll";
   if (!foreground)
     return basic && ref && !p.doubleClick && (p.button === undefined || p.button === "left");
-  if (!foregroundEnabled || p.grantId !== undefined) return false;
+  if (!foregroundEnabled) return false;
   if (action === "app") return p.action === "focus" || p.action === "restore";
   if (action === "press")
     return (

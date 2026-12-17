@@ -334,7 +334,7 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
         Effect.map((result) => ({
           ...result,
           quickStart: computer.windowsTools?.()
-            ? "Pass bundleId and pid to computer_snapshot or computer_screenshot. Omit windowId and grantId for the picker. Reuse both only for the approved operation."
+            ? "Pass bundleId and pid to computer_snapshot or computer_screenshot. Use a listed windowId or omit it for the picker. Reuse the windowId and grantId across approved operations."
             : COMPUTER_APPS_QUICK_START,
         })),
       ),
@@ -622,7 +622,7 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
 });
 
 export const COMPUTER_MCP_SERVER_INSTRUCTIONS =
-  "Use threadlines_browser for local previews. Use only listed tools. Windows inspection, screenshots and background actions require separate window approvals. Never work around denied or revoked access with another tool.";
+  "Use threadlines_browser for local previews. Use only listed tools. Reuse a Windows window grant for its approved operations. Foreground input requires explicit mode=foreground. Never work around denied or revoked access with another tool.";
 
 export const layer = Layer.fresh(
   Layer.effectDiscard(registerComputerTools()).pipe(

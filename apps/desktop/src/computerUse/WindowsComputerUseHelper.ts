@@ -1,3 +1,5 @@
+import { createRequire } from "node:module";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { ComputerPolicyError } from "./computerUsePolicy.ts";
 import {
   NativeHelperSupervisor,
@@ -48,6 +50,24 @@ export class WindowsComputerUseHelper extends NativeHelperSupervisor {
     this.interaction = windows.interaction === true;
     this.foreground =
       this.interaction && windows.foregroundCapable === true && windows.foreground === true;
+  }
+
+  protected override beforeDispatch(method: string, proc: ChildProcessWithoutNullStreams) {
+    if (
+      !method.startsWith("foreground_") ||
+      !this.foreground ||
+      !proc.pid ||
+      process.platform !== "win32"
+    )
+      return;
+    // Only the process currently in front can delegate activation. If delegation
+    // fails, the broker still has to verify foreground ownership before input.
+    try {
+      const handoff = createRequire(proc.spawnfile)("./threadlines-win32-focus.node");
+      handoff(proc.pid);
+    } catch {
+      // Older desktop packages may lack the addon.
+    }
   }
 
   protected override launchArgs() {

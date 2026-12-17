@@ -10,6 +10,8 @@
 import { WindowsComputerUseHelper } from "./WindowsComputerUseHelper.ts";
 import {
   validWindowsAction,
+  windowsAccessAllows,
+  type WindowsWindowAccess,
   FleetDesktopCommand,
   type FleetDesktopStatus,
 } from "@threadlines/contracts";
@@ -166,6 +168,7 @@ export class DesktopControlRuntime {
   private managedWorkers = false;
   private interactionEpoch = 0;
   private foregroundEpoch = 0;
+  private foregroundTakenOver = false;
   private readonly pickers = new Map<
     string,
     {
@@ -174,6 +177,7 @@ export class DesktopControlRuntime {
       pid: number;
       bundleId: string;
       operation: "snapshot" | "screenshot" | "interact" | "foreground";
+      unified: boolean;
       ids: number[];
       expires: number;
     }
@@ -235,6 +239,7 @@ export class DesktopControlRuntime {
           coordinator?.onGrantRevoked(grant.grantId);
         },
         onGrantPausedChanged(grant) {
+          if (grant.inspection?.unified) coordinator?.syncWindowsStop();
           if (grant.kind === "chrome_tab") {
             liveChrome?.handleGrantPausedChanged(grant);
           }
@@ -246,8 +251,8 @@ export class DesktopControlRuntime {
             );
           }
         },
-        onAbortInFlightNeeded(_reason, grant) {
-          if (grant.inspection?.operation === "foreground")
+        onAbortInFlightNeeded(_reason, grant, foreground) {
+          if (grant.inspection && foreground)
             void threads.get(grant.caller.threadId)?.cancelForeground();
           else if (grant.inspection) void threads.get(grant.caller.threadId)?.abortInFlight();
           else if (!windows) void helper.abortInFlight();
@@ -425,6 +430,7 @@ export class DesktopControlRuntime {
       foregroundCapable: this.windowsForegroundReady,
       foreground: this.registry.getFeatureFlags().enableWindowsForegroundControl === true,
       onTakeover: () => {
+        this.foregroundTakenOver = true;
         this.registry.cancelQueuedForeground();
         this.foregroundEpoch++;
         for (const [id, p] of this.pickers)
@@ -818,6 +824,7 @@ export class DesktopControlRuntime {
           : {}),
       });
       if (this.windowsHelper) {
+        this.overlay.syncWindowsStop();
         for (const [id, p] of this.pickers)
           if (
             !enableWindowsAppInspection ||
@@ -897,7 +904,20 @@ export class DesktopControlRuntime {
       }
       if (route === "/v1/computer/app_windows" || route === "/v1/computer/window_info") {
         const { pid, bundleId, operation, windowId } = body;
-        const epoch = operation === "foreground" ? this.foregroundEpoch : this.interactionEpoch;
+        const unified = body.access !== undefined;
+        const access = body.access;
+        if (
+          unified &&
+          ((access !== "snapshot" && access !== "interact" && access !== "foreground") ||
+            typeof operation !== "string" ||
+            !windowsAccessAllows(access, operation) ||
+            (access === "foreground" && !flags.enableWindowsForegroundControl) ||
+            (access !== "snapshot" && !flags.enableWindowsAppInteraction))
+        )
+          return refused("Invalid access for this window.");
+        const ceiling = unified ? (access as WindowsWindowAccess) : undefined;
+        const epoch =
+          (ceiling ?? operation) === "foreground" ? this.foregroundEpoch : this.interactionEpoch;
         const interact = route === "/v1/computer/window_info";
         if (
           typeof pid !== "number" ||
@@ -932,14 +952,19 @@ export class DesktopControlRuntime {
         if (!current.enableWindowsAppInspection)
           return refused("Inspection stopped.", "USER_STOPPED");
         if (
-          interact &&
-          (epoch !== (operation === "foreground" ? this.foregroundEpoch : this.interactionEpoch) ||
-            !current.enableWindowsAppInteraction ||
-            (operation === "foreground" && !current.enableWindowsForegroundControl) ||
-            res.result.windowId !== windowId ||
-            res.result.pid !== pid ||
-            res.result.bundleId !== bundleId ||
-            typeof res.result.title !== "string")
+          (ceiling === "foreground" && epoch !== this.foregroundEpoch) ||
+          (ceiling === "interact" && epoch !== this.interactionEpoch) ||
+          (interact &&
+            (epoch !==
+              ((ceiling ?? operation) === "foreground"
+                ? this.foregroundEpoch
+                : this.interactionEpoch) ||
+              !current.enableWindowsAppInteraction ||
+              (operation === "foreground" && !current.enableWindowsForegroundControl) ||
+              res.result.windowId !== windowId ||
+              res.result.pid !== pid ||
+              res.result.bundleId !== bundleId ||
+              typeof res.result.title !== "string"))
         )
           return refused("Window interaction is unavailable.");
         const windows = interact
@@ -951,6 +976,7 @@ export class DesktopControlRuntime {
           return refused("App blocked.", "TARGET_BLOCKED");
         for (const [key, p] of this.pickers) if (p.expires < Date.now()) this.pickers.delete(key);
         if (!windows.length) return refused("No eligible windows are open.", "TARGET_NOT_FOUND");
+        if (body.listOnly === true) return { ok: true, result: res.result };
         if (this.pickers.size >= 128) return refused("Too many pending window requests.", "BUSY");
         const pickerId = crypto.randomUUID();
         this.pickers.set(pickerId, {
@@ -958,11 +984,20 @@ export class DesktopControlRuntime {
           caller,
           pid,
           bundleId,
-          operation,
+          operation: ceiling ?? operation,
+          unified,
           ids: windows.map((w) => w.windowId),
           expires: Date.now() + 125000,
         });
-        return { ok: true, result: { ...res.result, windows, pickerId } };
+        return {
+          ok: true,
+          result: {
+            ...res.result,
+            windows,
+            pickerId,
+            requiresConfirmation: ceiling === "foreground" && this.foregroundTakenOver,
+          },
+        };
       }
       if (route === "/v1/computer/action") {
         const { action, params, grantId } = body;
@@ -995,6 +1030,8 @@ export class DesktopControlRuntime {
             if (once) grant.consumed = true;
             const worker = this.windowsThreads.get(caller.threadId);
             if (!worker) return refused("Window access ended.", "GRANT_REVOKED");
+            const pauseEpoch = grant.pauseEpoch;
+            if (foreground && grant.inspection?.unified) this.overlay.syncWindowsStop();
             const reply = await worker.call(foreground ? "foreground_" + action : action, {
               pid,
               windowId,
@@ -1003,7 +1040,10 @@ export class DesktopControlRuntime {
             });
             this.registry.sweepExpiredLeases();
             if (
-              grant.status !== "active" ||
+              ((grant.status !== "active" || grant.pauseEpoch !== pauseEpoch) &&
+                (reply.ok || reply.error.code !== "USER_TOOK_CONTROL")) ||
+              (foreground && grant.inspection?.operation !== "foreground") ||
+              grant.inspection?.operation === "snapshot" ||
               (!reply.ok &&
                 ["TIMEOUT", "HELPER_DISCONNECTED", "ABORTED"].includes(reply.error.code))
             )
@@ -1020,6 +1060,8 @@ export class DesktopControlRuntime {
           },
         });
         if (once) this.registry.revokeGrant(grantId, "ALLOW_ONCE_COMPLETED");
+        else if (foreground && this.registry.getGrant(grantId)?.inspection?.unified)
+          this.overlay.syncWindowsStop();
         return result;
       }
       const operation =
@@ -1047,13 +1089,14 @@ export class DesktopControlRuntime {
       const g = auth.grant;
       if (this.reading.has(g.grantId)) return refused("A read is in progress.", "BUSY");
       if (g.inspection?.once) g.consumed = true;
+      const pauseEpoch = g.pauseEpoch;
       this.reading.add(g.grantId);
       try {
         const worker = this.windowsThreads.get(caller.threadId);
         if (!worker) return refused("Inspection stopped.", "GRANT_REVOKED");
         const result = await worker.call(operation, params);
         this.registry.sweepExpiredLeases();
-        return g.status === "active"
+        return g.status === "active" && pauseEpoch === g.pauseEpoch
           ? result
           : refused("Window access stopped. Do not retry through another tool.", "GRANT_REVOKED");
       } finally {
@@ -1092,10 +1135,14 @@ export class DesktopControlRuntime {
         )
           return refused("This window picker is no longer active.", "PICKER_EXPIRED");
         if (
-          picker.operation === "foreground" &&
-          (body.once !== true ||
-            body.confirmForeground !== true ||
-            this.registry.foregroundMutex.currentHolder())
+          (picker.unified &&
+            (body.confirmWindow !== true ||
+              (picker.operation !== "snapshot" && body.confirmInteraction !== true))) ||
+          (picker.operation === "foreground" &&
+            ((!picker.unified && body.once !== true) ||
+              body.confirmForeground !== true ||
+              (body.savedApproval === true && this.foregroundTakenOver) ||
+              this.registry.foregroundMutex.currentHolder()))
         )
           return refused(
             "Foreground control requires a fresh local approval while idle.",
@@ -1103,6 +1150,7 @@ export class DesktopControlRuntime {
           );
         this.pickers.delete(String(body.pickerId));
         inspection = {
+          unified: picker.unified,
           blockId: picker.blockId,
           pid: picker.pid,
           windowId: body.windowId,
@@ -1129,6 +1177,8 @@ export class DesktopControlRuntime {
         leaseMs: typeof body.leaseMs === "number" ? body.leaseMs : undefined,
       });
       if (!res.ok) return res;
+      if (inspection?.operation === "foreground" && body.savedApproval !== true)
+        this.foregroundTakenOver = false;
       void this.overlay.showGrantOnPill(res.grant);
       return { ok: true, result: res.grant };
     }
@@ -1150,7 +1200,15 @@ export class DesktopControlRuntime {
         caller,
         typeof body.leaseMs === "number" ? body.leaseMs : undefined,
       );
-      return res.ok ? { ok: true, result: { expiresAtMs: res.expiresAtMs } } : res;
+      return res.ok
+        ? {
+            ok: true,
+            result: {
+              expiresAtMs: res.expiresAtMs,
+              paused: this.registry.getGrant(body.grantId)?.status === "paused",
+            },
+          }
+        : res;
     }
 
     if (route === "/v1/grants/revoke") {
@@ -1204,6 +1262,18 @@ export class DesktopControlRuntime {
           },
         };
       }
+      const resumeForeground =
+        !body.paused &&
+        this.registry.getGrant(body.grantId)?.inspection?.operation === "foreground";
+      if (resumeForeground && body.localDesktopClient !== true)
+        return {
+          ok: false,
+          error: {
+            code: "UNTRUSTED_APPROVAL_CLIENT",
+            message: "Resume mouse and keyboard access on the Windows PC.",
+            retryable: false,
+          },
+        };
       const updated = this.registry.setPaused(body.grantId, body.paused);
       if (!updated) {
         return {
@@ -1215,6 +1285,7 @@ export class DesktopControlRuntime {
           },
         };
       }
+      if (resumeForeground) this.foregroundTakenOver = false;
       return { ok: true, result: { grantId: body.grantId, paused: body.paused } };
     }
 

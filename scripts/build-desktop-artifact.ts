@@ -901,6 +901,7 @@ export function resolveDesktopBuildIconAssets(_version: string): DesktopBuildIco
 }
 
 export const WINDOWS_HELPER = "bin/threadlines-computer-use.exe";
+export const WINDOWS_BINARIES = [WINDOWS_HELPER, "bin/threadlines-win32-focus.node"];
 export function windowsHelperSignatureScript(sign: boolean) {
   return [
     "$ErrorActionPreference = 'Stop'",
@@ -1114,7 +1115,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     buildConfig.asarUnpack = ["**/node_modules/node-pty/**"];
     buildConfig.extraResources = [
       ...(targetArch === "x64"
-        ? [{ from: stageResourcePath(WINDOWS_HELPER), to: WINDOWS_HELPER }]
+        ? WINDOWS_BINARIES.map((to) => ({ from: stageResourcePath(to), to }))
         : []),
       {
         from: "apps/desktop/resources/icon.ico",
@@ -1393,13 +1394,15 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
         { cwd: repoRoot, ...commandOutputOptions(options.verbose) },
       ),
     );
-    const staged = path.join(stageResourcesDir, WINDOWS_HELPER);
-    yield* fs.makeDirectory(path.dirname(staged), { recursive: true });
-    yield* fs.copyFile(
-      path.join(repoRoot, "apps/desktop/dist-native/threadlines-computer-use.exe"),
-      staged,
-    );
-    yield* checkWindowsHelper(staged, options.signed, true);
+    for (const file of WINDOWS_BINARIES) {
+      const staged = path.join(stageResourcesDir, file);
+      yield* fs.makeDirectory(path.dirname(staged), { recursive: true });
+      yield* fs.copyFile(
+        path.join(repoRoot, "apps/desktop/dist-native", path.basename(file)),
+        staged,
+      );
+      yield* checkWindowsHelper(staged, options.signed, true);
+    }
   }
 
   const stageDependencies = {
@@ -1570,11 +1573,12 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
 
   const stageEntries = yield* fs.readDirectory(stageDistDir);
   if (options.platform === "win" && options.arch === "x64") {
-    yield* checkWindowsHelper(
-      path.join(stageDistDir, "win-unpacked", "resources", WINDOWS_HELPER),
-      options.signed,
-      false,
-    );
+    for (const file of WINDOWS_BINARIES)
+      yield* checkWindowsHelper(
+        path.join(stageDistDir, "win-unpacked", "resources", file),
+        options.signed,
+        false,
+      );
   }
 
   if (options.platform === "mac") {

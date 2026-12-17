@@ -74,6 +74,69 @@ describe("computerUsePolicy security and concurrency invariants", () => {
       registry.authorizeCall({ caller, grantId, inspection, expectedBundleId: bundleId }).ok,
     ).toBe(false);
   });
+  it("pauses reusable foreground grants on takeover and never promotes a downgraded window", async () => {
+    const flags = {
+      enableComputerUse: false,
+      enableChromeControl: false,
+      enableWindowsAppInspection: true,
+      enableWindowsAppInteraction: true,
+      enableWindowsForegroundControl: true,
+    };
+    let now = 0;
+    const registry = new ComputerGrantRegistry({ initialFlags: flags, now: () => now });
+    const caller = makeCaller(),
+      bundleId = "win:package:Demo!Notes";
+    const inspection = { pid: 33, windowId: 7, operation: "foreground" as const };
+    const reg = registry.registerGrant({
+      kind: "app",
+      caller,
+      bundleId,
+      agentLabel: "Agent",
+      targetLabel: "Notes",
+      inspection: { ...inspection, unified: true, once: false, blockId: bundleId },
+    });
+    if (!reg.ok) throw Error(reg.error.code);
+    const grantId = reg.grant.grantId;
+    const request = { caller, grantId, expectedBundleId: bundleId, inspection };
+    const can = (operation: string) =>
+      registry.authorizeCall({ ...request, inspection: { ...inspection, operation } }).ok;
+    for (now = 5000; now <= 30000; now += 5000)
+      expect(registry.renewLease(grantId, caller).ok).toBe(true);
+    const run = (
+      execute: () => Promise<
+        | { ok: true; result: string }
+        | { ok: false; error: { code: string; message: string; retryable: boolean } }
+      >,
+    ) => registry.runSerializedMutation({ ...request, isForeground: true, execute });
+    const sent = vi.fn(async () => ({ ok: true as const, result: "sent" }));
+    await run(sent);
+    await run(sent);
+    const interrupted = run(async () => ({
+      ok: false,
+      error: { code: "USER_TOOK_CONTROL", message: "Stop", retryable: false },
+    }));
+    const queued = run(sent);
+    expect((await interrupted).ok).toBe(false);
+    expect((await queued).ok).toBe(false);
+    expect(sent).toHaveBeenCalledTimes(2);
+    expect(can("snapshot")).toBe(false);
+    expect(registry.setPaused(grantId, false)).toBe(true);
+    expect(can("foreground")).toBe(true);
+    registry.setFeatureFlags({ ...flags, enableWindowsForegroundControl: false });
+    expect(can("foreground")).toBe(false);
+    expect(can("interact")).toBe(true);
+    registry.setFeatureFlags({
+      ...flags,
+      enableWindowsForegroundControl: false,
+      enableWindowsAppInteraction: false,
+    });
+    registry.setFeatureFlags(flags);
+    expect(can("interact")).toBe(false);
+    expect(can("screenshot")).toBe(true);
+    expect(can("snapshot")).toBe(true);
+    registry.setFeatureFlags({ ...flags, windowsBlockedApps: [bundleId] });
+    expect(can("snapshot")).toBe(false);
+  });
   it("shares background access across processes, then cancels both lock queues on takeover", async () => {
     const registry = new ComputerGrantRegistry({
       initialFlags: {
@@ -516,6 +579,6 @@ describe("computerUsePolicy security and concurrency invariants", () => {
     expect(r2.ok).toBe(false);
     if (!r2.ok) expect(r2.error.code).toBe("GRANT_REVOKED");
     expect(secondRan).not.toHaveBeenCalled();
-    expect(onAbort).toHaveBeenCalledWith("PANIC_SHORTCUT", g.grant);
+    expect(onAbort).toHaveBeenCalledWith("PANIC_SHORTCUT", g.grant, true);
   });
 });

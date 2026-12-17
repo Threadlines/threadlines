@@ -3117,6 +3117,34 @@ const makeCoreRpcLayer = (
                     });
                   }
                 }
+                // Settings may remove a saved approval. Only the native window picker
+                // can attest to a publisher or expand the approved capabilities.
+                if (patch.windowsAllowedApps !== undefined) {
+                  const requested = patch.windowsAllowedApps;
+                  return yield* serverSettings
+                    .updateSettingsWith((current) => {
+                      if (
+                        requested.some(
+                          (row) =>
+                            !current.windowsAllowedApps.some(
+                              (saved) =>
+                                saved.bundleId === row.bundleId &&
+                                saved.appName === row.appName &&
+                                saved.publisher === row.publisher &&
+                                saved.access === row.access,
+                            ),
+                        )
+                      )
+                        return Effect.fail(
+                          new ServerSettingsError({
+                            settingsPath: "<policy>",
+                            detail: "Approve signed Windows apps from the window picker.",
+                          }),
+                        );
+                      return Effect.succeed(patch);
+                    })
+                    .pipe(Effect.map(redactServerSettingsForClient));
+                }
               }
               return yield* serverSettings
                 .updateSettings(patch)
