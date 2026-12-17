@@ -239,7 +239,7 @@ export class DesktopControlRuntime {
           coordinator?.onGrantRevoked(grant.grantId);
         },
         onGrantPausedChanged(grant) {
-          if (grant.inspection?.unified) coordinator?.syncWindowsStop();
+          if (windows) coordinator?.syncWindowsStop();
           if (grant.kind === "chrome_tab") {
             liveChrome?.handleGrantPausedChanged(grant);
           }
@@ -275,6 +275,7 @@ export class DesktopControlRuntime {
       helper: this.helper,
       hooks: {
         ...overlayHooks,
+        hideWindowsOverlay: (id) => threads.get(id)?.hideOverlay(),
         onFocusThread: (id) => {
           if (!windows || !this.registry.foregroundMutex.currentHolder())
             overlayHooks?.onFocusThread?.(id);
@@ -419,6 +420,42 @@ export class DesktopControlRuntime {
     });
   }
 
+  pauseFromWindowsPill(grantId: string, paused: boolean) {
+    this.registry.sweepExpiredLeases();
+    if (this.overlay.canToggleWindowsGrant(grantId, paused)) this.pauseGrant(grantId, paused, true);
+  }
+
+  private pauseGrant(
+    grantId: string,
+    paused: boolean,
+    localDesktopClient: boolean,
+  ): ComputerOpOutcome {
+    const resumeForeground =
+      !paused && this.registry.getGrant(grantId)?.inspection?.operation === "foreground";
+    if (resumeForeground && localDesktopClient !== true)
+      return {
+        ok: false,
+        error: {
+          code: "UNTRUSTED_APPROVAL_CLIENT",
+          message: "Resume mouse and keyboard access on the Windows PC.",
+          retryable: false,
+        },
+      };
+    const updated = this.registry.setPaused(grantId, paused);
+    if (!updated) {
+      return {
+        ok: false,
+        error: {
+          code: "GRANT_NOT_FOUND",
+          message: "No active grant matches grantId.",
+          retryable: false,
+        },
+      };
+    }
+    if (resumeForeground) this.foregroundTakenOver = false;
+    return { ok: true, result: { grantId, paused } };
+  }
+
   // The native worker owns its window IDs. Aborting a blocked read must not
   // invalidate another thread's grants or its pending window picker.
   private inspectionWorker(threadId: string) {
@@ -429,6 +466,7 @@ export class DesktopControlRuntime {
       managed: this.managedWorkers,
       foregroundCapable: this.windowsForegroundReady,
       foreground: this.registry.getFeatureFlags().enableWindowsForegroundControl === true,
+      onMonitor: (id, point) => this.overlay.setWindowsMonitor(id, point),
       onTakeover: () => {
         this.foregroundTakenOver = true;
         this.registry.cancelQueuedForeground();
@@ -1031,13 +1069,28 @@ export class DesktopControlRuntime {
             const worker = this.windowsThreads.get(caller.threadId);
             if (!worker) return refused("Window access ended.", "GRANT_REVOKED");
             const pauseEpoch = grant.pauseEpoch;
-            if (foreground && grant.inspection?.unified) this.overlay.syncWindowsStop();
-            const reply = await worker.call(foreground ? "foreground_" + action : action, {
-              pid,
-              windowId,
-              bundleId,
-              ...options,
-            });
+            const labels: Record<string, string> = {
+              click: "Clicking",
+              type: "Typing",
+              drag: "Dragging",
+              scroll: "Scrolling",
+              press: "Pressing a key",
+              app: "Focusing window",
+            };
+            const overlayId = this.overlay.beginWindowsAction(
+              grant,
+              labels[action] ?? "Working",
+              foreground,
+            );
+            const reply = await worker
+              .call(foreground ? "foreground_" + action : action, {
+                pid,
+                windowId,
+                bundleId,
+                ...options,
+                overlayId,
+              })
+              .finally(() => this.overlay.finishWindowsAction(overlayId));
             this.registry.sweepExpiredLeases();
             if (
               ((grant.status !== "active" || grant.pauseEpoch !== pauseEpoch) &&
@@ -1094,7 +1147,13 @@ export class DesktopControlRuntime {
       try {
         const worker = this.windowsThreads.get(caller.threadId);
         if (!worker) return refused("Inspection stopped.", "GRANT_REVOKED");
-        const result = await worker.call(operation, params);
+        const overlayId = this.overlay.beginWindowsAction(
+          g,
+          operation === "snapshot" ? "Reading controls" : "Taking screenshot",
+        );
+        const result = await worker
+          .call(operation, { ...params, overlayId })
+          .finally(() => this.overlay.finishWindowsAction(overlayId));
         this.registry.sweepExpiredLeases();
         return g.status === "active" && pauseEpoch === g.pauseEpoch
           ? result
@@ -1262,31 +1321,7 @@ export class DesktopControlRuntime {
           },
         };
       }
-      const resumeForeground =
-        !body.paused &&
-        this.registry.getGrant(body.grantId)?.inspection?.operation === "foreground";
-      if (resumeForeground && body.localDesktopClient !== true)
-        return {
-          ok: false,
-          error: {
-            code: "UNTRUSTED_APPROVAL_CLIENT",
-            message: "Resume mouse and keyboard access on the Windows PC.",
-            retryable: false,
-          },
-        };
-      const updated = this.registry.setPaused(body.grantId, body.paused);
-      if (!updated) {
-        return {
-          ok: false,
-          error: {
-            code: "GRANT_NOT_FOUND",
-            message: "No active grant matches grantId.",
-            retryable: false,
-          },
-        };
-      }
-      if (resumeForeground) this.foregroundTakenOver = false;
-      return { ok: true, result: { grantId: body.grantId, paused: body.paused } };
+      return this.pauseGrant(body.grantId, body.paused, body.localDesktopClient === true);
     }
 
     if (route === "/v1/chrome/probe") {
@@ -1843,9 +1878,12 @@ export const layer = Layer.effect(
 
     const showStop =
       environment.platform === "win32"
-        ? createWindowsBrowserStop(() => {
-            void runtime.overlay.stopAll("USER_STOPPED_PILL").catch(() => undefined);
-          })
+        ? createWindowsBrowserStop(
+            () => {
+              void runtime.overlay.stopAll("USER_STOPPED_PILL").catch(() => undefined);
+            },
+            (id, paused) => runtime.pauseFromWindowsPill(id, paused),
+          )
         : undefined;
     const runtime: DesktopControlRuntime = new DesktopControlRuntime({
       helperOptions: {

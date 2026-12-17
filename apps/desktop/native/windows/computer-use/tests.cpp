@@ -174,7 +174,7 @@ struct Fixture {
     std::promise<HWND> ready;
     std::thread gui;
     HWND hwnd;
-    explicit Fixture(DWORD style) : gui([this, style] {
+    explicit Fixture(DWORD style, bool covered = true) : gui([this, style, covered] {
         WNDCLASSW wc{};
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.lpfnWndProc = DefWindowProcW;
@@ -190,6 +190,11 @@ struct Fixture {
             10, 60, 140, 40, window, nullptr, wc.hInstance, nullptr);
         auto cover = CreateWindowExW(WS_EX_TOPMOST, L"STATIC", L"", WS_POPUP | WS_VISIBLE | SS_BLACKRECT,
             200, 60, 150, 160, nullptr, nullptr, wc.hInstance, nullptr);
+        if (!covered) {
+            ShowWindow(cover, SW_HIDE);
+            SetWindowPos(window,HWND_TOPMOST,0,0,0,0,SWP_NOSIZE|SWP_NOMOVE);
+            SetForegroundWindow(window);
+        }
         UpdateWindow(window);
         UpdateWindow(cover);
         ready.set_value(window);
@@ -589,6 +594,86 @@ int blockedWorker() {
     return 1;
 }
 
+std::vector<HWND> visibleLayers() {
+    std::vector<HWND> layers;
+    EnumWindows([](HWND h, LPARAM data) -> BOOL {
+        DWORD pid{};
+        GetWindowThreadProcessId(h,&pid);
+        if (pid == GetCurrentProcessId() && IsWindowVisible(h) &&
+            (GetWindowLongW(h,GWL_EXSTYLE) & WS_EX_LAYERED))
+            reinterpret_cast<std::vector<HWND>*>(data)->push_back(h);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&layers));
+    return layers;
+}
+
+void overlayTests() {
+    Fixture f(WS_POPUP,false);
+    auto b = boundsOf(f.hwnd);
+    POINT point{b.x+230,b.y+100};
+    auto pid = GetCurrentProcessId();
+    auto waitLayers = [&](size_t n) {
+        for (int i=0; i<200 && visibleLayers().size()!=n; ++i) Sleep(10);
+        if (visibleLayers().size()!=n) {
+            std::cerr << "Overlay layers=" << visibleLayers().size()
+                      << " front=" << (GetForegroundWindow()==f.hwnd)
+                      << " hit=" << (WindowFromPoint(point)==f.hwnd) << std::endl;
+            OverlayLayer probe;
+            bool drawn = probe.draw(point.x,point.y,16,16,[](int,int){return 0xffffffffu;});
+            auto error = GetLastError();
+            std::cerr << "Overlay probe drawn=" << drawn << " error=" << error << std::endl;
+        }
+        require(visibleLayers().size()==n, n ? "missing overlay" : "overlay still visible");
+    };
+    std::vector<HWND> windows;
+    {
+        Broker broker(pid,true);
+        broker.running = L"busy";
+        broker.pending.push_back({L"queued","",false});
+        Cue cue{f.hwnd,pid,point,true};
+        auto ticket = broker.overlay.epoch.load();
+        broker.overlay.show(ticket,cue);
+        waitLayers(5);
+        for (auto window : visibleLayers()) {
+            DWORD affinity{};
+            require((GetWindowLongW(window,GWL_EXSTYLE)&overlayStyles)==overlayStyles, "layer styles");
+            require(GetWindowDisplayAffinity(window,&affinity) && affinity==WDA_EXCLUDEFROMCAPTURE,
+                    "overlay capture exclusion");
+        }
+        require(WindowFromPoint(point)==f.hwnd, "pointer intercepted input");
+        require(WindowFromPoint({b.x+1,b.y+100})==f.hwnd, "border intercepted input");
+        if (GraphicsCaptureSession::IsSupported()) {
+            auto pixels = captureWindow(f.hwnd,b,{220,90,40,40});
+            require(pixels.size()==6400, "overlay sample");
+            for (size_t i=0;i<pixels.size();i+=4)
+                require(pixels[i]<50 && pixels[i+1]>125 && pixels[i+2]<50, "overlay pixel in WGC");
+        }
+        broker.overlay.finish(ticket);
+        waitLayers(0);
+        broker.overlay.finish(ticket); // The next request failed before dispatch.
+        Sleep(50);
+        require(visibleLayers().empty(), "expired cue revived");
+        broker.overlay.show(ticket,cue);
+        waitLayers(5);
+        bool answered = false;
+        broker.dispatch(R"({"id":"hide","method":"overlay_hide"})",[&](Object const& response){
+            answered = response.GetNamedBoolean(L"ok");
+        });
+        require(answered && broker.pending.size()==1 && broker.running==L"busy", "hide queued behind worker");
+        broker.overlay.show(ticket,cue);
+        waitLayers(0);
+        broker.overlay.show(broker.overlay.epoch.load(),cue);
+        waitLayers(5);
+        broker.cancel(cancelled,[](Object const&){});
+        waitLayers(0);
+        broker.overlay.show(broker.overlay.epoch.load(),cue);
+        waitLayers(5);
+        windows = visibleLayers();
+    }
+    for (auto window : windows) require(!IsWindow(window), "overlay leaked after shutdown");
+    std::cout << "Live overlay, hit testing, capture exclusion, cancellation and teardown passed" << std::endl;
+}
+
 void cancellationTests() {
     Broker broker(GetCurrentProcessId(), true);
     auto worker = std::make_shared<Worker>(broker.owner, true);
@@ -633,6 +718,7 @@ int wmain(int argc, wchar_t** argv) {
         liveTests(WS_POPUP);
         liveTests(WS_OVERLAPPEDWINDOW);
         actionTests();
+        overlayTests();
         cancellationTests();
         return 0;
     } catch (tl::Failure const& e) {

@@ -188,6 +188,7 @@ public:
             revalidate(t);
             return info;
         }
+        markTarget(t.hwnd);
         auto bounds = boundsOf(t.hwnd);
         Object result;
         if (method == L"snapshot") {

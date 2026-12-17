@@ -1,5 +1,6 @@
 #pragma once
 #include "snapshot.h"
+#include <numeric>
 
 namespace tl {
 [[noreturn]] inline void expired() {
@@ -194,6 +195,17 @@ inline void scrollControl(Path const& path, Ref const& saved, Object const& para
     foreground();
 }
 
+// Only the private worker pipe carries native handles. Send the live
+// rectangle before a provider call that may block.
+inline void (*publishTarget)(HWND, std::optional<POINT>){};
+inline void markTarget(HWND hwnd, IUIAutomationElement* element = nullptr) {
+    if (!publishTarget) return;
+    RECT r{};
+    if (element && SUCCEEDED(element->get_CurrentBoundingRectangle(&r)) && !IsRectEmpty(&r))
+        publishTarget(hwnd, POINT{std::midpoint(r.left,r.right), std::midpoint(r.top,r.bottom)});
+    else publishTarget(hwnd, std::nullopt);
+}
+
 inline Object performAction(HWND hwnd, DWORD pid, History& history, Request const& req,
                             std::function<void()> const& revalidate) {
     validateOptions(req.method, req.params);
@@ -205,6 +217,7 @@ inline Object performAction(HWND hwnd, DWORD pid, History& history, Request cons
         revalidate();
         refreshPath(tree, path);
         auto const& node = path.back();
+        markTarget(hwnd, node.element.get());
         if (req.method == L"click") activate(node, saved, dispatch);
         else if (req.method == L"type") replaceValue(node, saved, req.params, dispatch);
         else scrollControl(path, saved, req.params, dispatch);

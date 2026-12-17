@@ -120,7 +120,11 @@ struct ForegroundTarget {
             checkLive(path.back());
             if (typing && (!saved->writable || saved->key.type != UIA_EditControlTypeId)) throw unsupported;
             if (typing) flag(result, L"selectAll", clear && !saved->original.empty);
-            if (!keyboard) {
+            if (keyboard) {
+                RECT box{};
+                if (SUCCEEDED(path.back().element->get_CurrentBoundingRectangle(&box)) && !IsRectEmpty(&box))
+                    coordinates(result, {std::midpoint(box.left, box.right), std::midpoint(box.top, box.bottom)});
+            } else {
                 RECT box{};
                 check_hresult(path.back().element->get_CurrentBoundingRectangle(&box));
                 if (IsRectEmpty(&box)) expired();

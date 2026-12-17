@@ -173,11 +173,13 @@ public:
         std::lock_guard guard(gate);
         return releaseLocked();
     }
-    void poll() {
+    bool poll() {
         std::lock_guard guard(gate);
-        if (!current) return;
+        if (!current) return false;
         if (current->armed && !current->healthy(GetTickCount64())) current->failed = true;
-        if (current->taken || current->failed) releaseLocked();
+        if (!current->taken && !current->failed) return false;
+        releaseLocked();
+        return true;
     }
     bool finish() {
         std::lock_guard guard(gate);

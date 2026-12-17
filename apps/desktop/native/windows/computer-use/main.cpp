@@ -23,6 +23,12 @@ int wmain(int argc, wchar_t** argv) {
     if (Text(argv[1]) == L"--worker") {
         // Only the dedicated MTA worker calls UI Automation or graphics APIs.
         Inspection inspector(owner, interact, managed || dormant, fg || dormant);
+        publishTarget = [](HWND hwnd, std::optional<POINT> point) {
+            Object event;
+            put(event, L"hwnd", std::to_wstring(reinterpret_cast<UINT_PTR>(hwnd)));
+            if (point) coordinates(event, *point);
+            if (!writeLine(GetStdHandle(STD_OUTPUT_HANDLE), "@" + to_string(event.Stringify()))) exitHelper(1);
+        };
         while (input.line(line, maxRequest)) reply(respond(inspector, line));
         return 0;
     }

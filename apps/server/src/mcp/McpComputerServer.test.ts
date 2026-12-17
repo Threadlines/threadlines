@@ -218,7 +218,14 @@ async function startFakeDesktopBridge(
           );
           return;
         }
-        reply({ ok: true, result: { grantId, expiresAtMs: Date.now() + 15_000 } });
+        reply({
+          ok: true,
+          result: {
+            grantId,
+            expiresAtMs: Date.now() + 15_000,
+            paused: grants.get(grantId)?.paused,
+          },
+        });
         return;
       }
       case "/v1/grants/revoke": {
@@ -1276,6 +1283,12 @@ describe("McpComputerServer & ComputerControlService", () => {
             (await read("computer_scroll", { ...target, deltaY: 1 })).structuredContent?.grantId,
           ).toBe(savedId);
           expect((await status()).activeGrants).toHaveLength(1);
+          // Local Windows pill actions reach the server on lease renewal.
+          const localGrant = bridge.grants.get(savedId)!;
+          localGrant.paused = true;
+          await waitFor(async () => (await status()).activeGrants[0]?.status === "paused");
+          localGrant.paused = false;
+          await waitFor(async () => (await status()).activeGrants[0]?.status === "active");
           await Effect.runPromise(
             service.pauseGrant(REMOTE_PHONE_CLIENT, { grantId: savedId, paused: true }),
           );

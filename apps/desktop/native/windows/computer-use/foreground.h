@@ -89,6 +89,8 @@ struct ForegroundRun {
     Text cls;
     Bounds bounds{};
     bool dragging = false;
+    std::function<void(std::optional<POINT>)> indicate;
+    std::optional<POINT> keyTarget;
 
     void check() const { state.check(ticket, activity); }
     void pin(DWORD target, Object const& info) {
@@ -174,6 +176,7 @@ struct ForegroundRun {
         }
         if (guard(nullptr, true) != focus) throw lostFocus;
         state.send(ticket, std::move(batch));
+        if (indicate) indicate(keyTarget);
     }
     POINT pointer(POINT at, Batch batch, bool move = false) {
         guard(&at, false);
@@ -186,9 +189,13 @@ struct ForegroundRun {
             if (!GetCursorPos(&cursor) || cursor.x != at.x || cursor.y != at.y) throw covered;
         }
         state.send(ticket, std::move(batch));
-        if (!move) return at;
+        if (!move) {
+            if (indicate) indicate(at);
+            return at;
+        }
         auto landed = waitForCursor(at, bounds, [&]{ check(); }, GetCursorPos);
         guard(&landed, false);
+        if (dragging && indicate) indicate(landed);
         return landed;
     }
     void type(Object const& p, bool clear) {
@@ -214,7 +221,11 @@ struct ForegroundRun {
     void run(Request const& r, Object const& info) {
         auto& p = r.params;
         activate(r.method == L"foreground_app" && p.GetNamedString(L"action") == L"restore");
-        if (r.method == L"foreground_app") return;
+        if (r.method == L"foreground_app") {
+            if (indicate) indicate(std::nullopt);
+            return;
+        }
+        if (info.HasKey(L"x")) keyTarget = readCoordinates(info);
         if (r.method == L"foreground_press") return keys(shortcut(Text(p.GetNamedString(L"key"))));
         if (r.method == L"foreground_type") return type(p, info.GetNamedBoolean(L"selectAll"));
         auto start = readCoordinates(info);

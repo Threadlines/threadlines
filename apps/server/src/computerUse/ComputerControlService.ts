@@ -356,6 +356,7 @@ interface TrackedGrant {
   readonly approvedOrigin?: string | undefined;
   readonly allowOnce: boolean;
   allowOnceClaimed: boolean;
+  pausingForTakeover?: boolean;
   status: "active" | "paused";
   lastActionSeq: number;
   lastMode?: ComputerControlMode | undefined;
@@ -1707,6 +1708,7 @@ export const makeComputerControlService = (
           }).pipe(Effect.ignore);
           continue;
         }
+        const statusBeforeRenew = grant.pausingForTakeover ? undefined : grant.status;
         const renewed = yield* postBridge<{ readonly expiresAtMs?: number; paused?: boolean }>(
           "/v1/grants/renew",
           {
@@ -1716,8 +1718,17 @@ export const makeComputerControlService = (
           },
         ).pipe(Effect.result);
         if (renewed._tag === "Success") {
-          if (grant.inspection && renewed.success.paused && grant.status !== "paused") {
-            grant.status = "paused";
+          // The local pill can change either state without a server round trip.
+          // Ignore an older renewal if a chat control changed it in the meantime.
+          const paused = renewed.success.paused;
+          if (
+            (isWindows || grant.inspection) &&
+            typeof paused === "boolean" &&
+            !grant.pausingForTakeover &&
+            grant.status === statusBeforeRenew &&
+            paused !== (grant.status === "paused")
+          ) {
+            grant.status = paused ? "paused" : "active";
             changed = true;
           }
           if (typeof renewed.success.expiresAtMs === "number") {
@@ -4137,10 +4148,15 @@ export const makeComputerControlService = (
                 for (const g of grantsById.values())
                   if (g.inspection?.operation === "foreground" && !g.allowOnce) {
                     g.status = "paused";
-                    yield* postBridge("/v1/grants/pause", {
-                      grantId: g.grantId,
-                      paused: true,
-                    }).pipe(Effect.ignore);
+                    g.pausingForTakeover = true;
+                    try {
+                      yield* postBridge("/v1/grants/pause", {
+                        grantId: g.grantId,
+                        paused: true,
+                      }).pipe(Effect.ignore);
+                    } finally {
+                      g.pausingForTakeover = false;
+                    }
                   }
                 yield* publishStatus;
               } else if (
