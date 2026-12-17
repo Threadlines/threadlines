@@ -265,3 +265,69 @@ it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invar
     "Keep docs/design/polish-checklist.md under 4 KB",
   );
 });
+
+it("authenticates Windows release signing with Azure OIDC instead of a client secret", () => {
+  const releaseWorkflowRaw = readFileSync(
+    fileURLToPath(new URL("../.github/workflows/release.yml", import.meta.url)),
+    "utf8",
+  );
+  assert.notInclude(
+    releaseWorkflowRaw,
+    "AZURE_CLIENT_SECRET",
+    "release.yml must use Azure OIDC instead of an expiring AZURE_CLIENT_SECRET",
+  );
+
+  type ReleaseStep = {
+    name?: string;
+    uses?: string;
+    with?: Record<string, unknown>;
+    env?: Record<string, unknown>;
+    run?: string;
+  };
+  const releaseWorkflow = parseYaml(releaseWorkflowRaw) as {
+    jobs: {
+      windows: {
+        environment?: string;
+        permissions?: Record<string, string>;
+        steps: ReleaseStep[];
+      };
+    };
+  };
+  const { windows } = releaseWorkflow.jobs;
+
+  assert.equal(
+    windows.environment,
+    "windows-signing",
+    "windows job must use the windows-signing environment so main dispatches and v*.*.* tags share one OIDC subject",
+  );
+  assert.equal(windows.permissions?.contents, "write");
+  assert.equal(windows.permissions?.["id-token"], "write");
+
+  const loginIndex = windows.steps.findIndex((step) =>
+    /^azure\/login@[0-9a-f]{40}$/.test(step.uses ?? ""),
+  );
+  assert.isAtLeast(loginIndex, 0, "windows job must pin azure/login to a full commit SHA");
+  const loginStep = windows.steps[loginIndex];
+  assert.equal(loginStep?.with?.["client-id"], "${{ secrets.AZURE_CLIENT_ID }}");
+  assert.equal(loginStep?.with?.["tenant-id"], "${{ secrets.AZURE_TENANT_ID }}");
+  assert.equal(loginStep?.with?.["allow-no-subscriptions"], true);
+
+  const warmTokenIndex = windows.steps.findIndex((step) =>
+    (step.run ?? "").includes(
+      "az account get-access-token --resource https://codesigning.azure.net --output none",
+    ),
+  );
+  const buildIndex = windows.steps.findIndex((step) =>
+    (step.run ?? "").includes("dist:desktop:artifact"),
+  );
+  assert.isAbove(
+    warmTokenIndex,
+    loginIndex,
+    "windows job must warm the signing access token after azure/login",
+  );
+  assert.isAbove(
+    buildIndex,
+    warmTokenIndex,
+    "windows job must warm the signing access token before building the installer",
+  );
+});
