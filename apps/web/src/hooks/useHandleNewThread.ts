@@ -329,7 +329,7 @@ function createThreadContextSelector(
 }
 
 /**
- * Projects in the order the project pickers list them: pinned ones first, then
+ * Project order for Home and the default new thread: pinned ones first, then
  * the rest, each part by the user's dragged order or by activity. Sorting by
  * activity reads every thread, but the result changes only when the order
  * does, so a streaming reply bumping its thread's activity does not redraw

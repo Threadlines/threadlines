@@ -413,7 +413,7 @@ export function DraftEmptyState({
             What's next in{" "}
             <ProjectPickerMenu
               align="start"
-              label={home !== null ? "Aim at a project" : "Switch project"}
+              surface={home !== null ? "home" : "draft"}
               trigger={
                 <InlinePickerTrigger>
                   {isGeneralChat ? (

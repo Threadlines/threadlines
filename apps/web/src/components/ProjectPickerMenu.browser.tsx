@@ -42,7 +42,7 @@ function Harness(props: { onPick: (key: string) => void; trailing?: boolean }) {
   return (
     <ProjectPickerMenu
       align="start"
-      label="Switch project"
+      surface="draft"
       trigger={<MenuTrigger data-testid="picker-trigger">Projects</MenuTrigger>}
       rows={pinnedProjectsFirst(ordered, pinnedProjectCwds).map((project) => ({
         key: project.key,
@@ -122,13 +122,13 @@ describe("ProjectPickerMenu", () => {
       await userEvent.hover(page.getByTestId("project-picker-search"));
       // Neither name says "apis"; their folder does.
       await page.getByTestId("project-picker-search").fill("apis");
-      await expect.poll(shownNames).toEqual(["gateway", "billing"]);
+      await expect.poll(shownNames).toEqual(["billing", "gateway"]);
       // Enter picks the first match once the search has highlighted it.
       await expect
-        .element(page.getByRole("menuitem", { name: "gateway" }))
+        .element(page.getByRole("menuitem", { name: "billing" }))
         .toHaveAttribute("data-highlighted");
       await userEvent.keyboard("{Enter}");
-      await expect.poll(() => onPick.mock.calls).toEqual([[PROJECTS[1]!.key]]);
+      await expect.poll(() => onPick.mock.calls).toEqual([[PROJECTS[2]!.key]]);
     } finally {
       await mounted.unmount();
     }
@@ -138,28 +138,46 @@ describe("ProjectPickerMenu", () => {
     const mounted = await renderHarness();
     try {
       await page.getByTestId("picker-trigger").click();
+      const automatic = [
+        "billing",
+        "cli",
+        "design",
+        "docs",
+        "gateway",
+        "infra",
+        "mobile",
+        "scratch",
+        "web",
+      ];
+      await expect.poll(shownNames).toEqual(automatic);
+      // web is the top pinned project, even though billing sorts ahead of it.
+      const pins = ["/work/web", "/work/apis/billing"];
+      useUiStateStore.getState().setProjectPinned(pins, true);
+      await expect.poll(shownNames).toEqual(["web", ...automatic.slice(0, -1)]);
       await userEvent.dragAndDrop(
         page.getByRole("menuitem", { name: "mobile" }),
         page.getByRole("menuitem", { name: "gateway" }),
       );
 
-      // Into gateway's place; everything else stays where it was shown.
-      await expect
-        .poll(shownNames)
-        .toEqual([
-          "web",
-          "mobile",
-          "gateway",
-          "billing",
-          "docs",
-          "infra",
-          "design",
-          "cli",
-          "scratch",
-        ]);
+      // The drag saves the whole order as shown, even after the pins are removed.
+      const manual = [
+        "web",
+        "billing",
+        "cli",
+        "design",
+        "docs",
+        "mobile",
+        "gateway",
+        "infra",
+        "scratch",
+      ];
+      await expect.poll(shownNames).toEqual(manual);
+      useUiStateStore.getState().setProjectPinned(pins, false);
+      await expect.element(page.getByText("Pinned", { exact: true })).not.toBeInTheDocument();
+      await expect.poll(shownNames).toEqual(manual);
 
       await page.getByTestId("project-picker-reset-order").click();
-      await expect.poll(shownNames).toEqual(PROJECTS.map((project) => project.name));
+      await expect.poll(shownNames).toEqual(automatic);
       await expect.element(page.getByTestId("project-picker-reset-order")).not.toBeInTheDocument();
     } finally {
       await mounted.unmount();

@@ -1,11 +1,12 @@
 import { DEFAULT_SIDEBAR_PROJECT_SORT_ORDER } from "@threadlines/contracts/settings";
 import type { EnvironmentId } from "@threadlines/contracts";
 import { GripVerticalIcon, PinIcon, PinOffIcon, RotateCcwIcon } from "lucide-react";
-import { useRef, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { dragReorderVisual, usePointerDragReorder } from "../hooks/usePointerDragReorder";
 import { useSettings, useUpdateSettings } from "../hooks/useSettings";
+import { sortByName } from "../lib/nameSort";
 import { cn } from "../lib/utils";
 import { isProjectPinned, moveAmongPeers } from "../projectPickerOrder";
 import { useUiStateStore } from "../uiStateStore";
@@ -68,24 +69,20 @@ function folderTail(cwd: string): string {
 }
 
 /**
- * The project list for starting a thread somewhere: the new-thread screen's
- * "What's next in …?" and the empty home screen's "New thread in…". Pinned
+ * The project list in "What's next in …?" on a new thread and on Home. Pinned
  * projects sit in their own group on top. A long list gets a search line that
  * matches names and folders. Rows drag to reorder within their group, by mouse
  * or pen anywhere on the row, by finger on the grip, or with Alt and the arrow
- * keys; Alt+P pins the highlighted row. The first drag switches the order from
- * activity to the user's own; "Reset to automatic order" switches it back.
- * Pins and order are kept on this device and shared by every project picker
- * that reads `useHandleNewThread().orderedProjects`.
+ * keys; Alt+P pins the highlighted row. Both menus share pins and a dragged
+ * order on this device. Reset restores each menu's automatic order.
  */
 export function ProjectPickerMenu(props: {
   /** A MenuTrigger. */
   readonly trigger: ReactNode;
   readonly align: "start" | "center" | "end";
-  /** Every project, already in picker order (`useHandleNewThread().orderedProjects`). */
+  /** Grouped projects in the order used for Home and new-thread defaults. */
   readonly rows: readonly ProjectPickerRow[];
-  /** Names the list while nothing is pinned. */
-  readonly label: string;
+  readonly surface: "home" | "draft";
   /** Rows above the projects, such as General chat. Hidden while a search is typed. */
   readonly header?: ReactNode;
   readonly onPick: (row: ProjectPickerRow) => void;
@@ -103,17 +100,26 @@ export function ProjectPickerMenu(props: {
   const sortOrder = useSettings((settings) => settings.sidebarProjectSortOrder);
   const { updateSettings } = useUpdateSettings();
 
+  // Keep pins in the order used to pick the default project. A first drag
+  // saves both groups, even when the user moves only an unpinned row.
+  const byName = props.surface === "draft" && sortOrder === DEFAULT_SIDEBAR_PROJECT_SORT_ORDER;
+  const [allPinned, allOther] = useMemo(() => {
+    const pinned: ProjectPickerRow[] = [];
+    const others: ProjectPickerRow[] = [];
+    for (const row of rows) {
+      const group = isProjectPinned(row.cwds, pinnedProjectCwds) ? pinned : others;
+      group.push(row);
+    }
+    return [pinned, byName ? sortByName(others) : others] as const;
+  }, [byName, pinnedProjectCwds, rows]);
+  const label = props.surface === "home" ? "Aim at a project" : "Switch project";
   const needle = normalized(query.trim());
   const matchesName = (row: ProjectPickerRow) => normalized(row.name).includes(needle);
-  const shown = searching
-    ? rows.filter(
-        (row) =>
-          matchesName(row) ||
-          [row.cwd, ...row.cwds].some((cwd) => normalized(cwd).includes(needle)),
-      )
-    : rows;
-  const pinnedRows = shown.filter((row) => isProjectPinned(row.cwds, pinnedProjectCwds));
-  const otherRows = shown.filter((row) => !isProjectPinned(row.cwds, pinnedProjectCwds));
+  const matches = (row: ProjectPickerRow) =>
+    matchesName(row) || [row.cwd, ...row.cwds].some((cwd) => normalized(cwd).includes(needle));
+  const pinnedRows = searching ? allPinned.filter(matches) : allPinned;
+  const otherRows = searching ? allOther.filter(matches) : allOther;
+  const shown = [...pinnedRows, ...otherRows];
   /** The rows a row swaps with: its own group, as shown. */
   const peersOf = (key: string) =>
     pinnedRows.some((row) => row.key === key) ? pinnedRows : otherRows;
@@ -126,7 +132,8 @@ export function ProjectPickerMenu(props: {
     // The whole list as shown, with only the shown rows of this group trading
     // places: a row a search hid, or one in the other group, keeps its slot,
     // and a project's checkouts stay together.
-    setProjectOrder(moveAmongPeers(rows, peers, from, toIndex).flatMap((row) => row.orderKeys));
+    const order = moveAmongPeers([...allPinned, ...allOther], peers, from, toIndex);
+    setProjectOrder(order.flatMap((row) => row.orderKeys));
     if (sortOrder !== "manual") {
       updateSettings({ sidebarProjectSortOrder: "manual" });
     }
@@ -340,7 +347,7 @@ export function ProjectPickerMenu(props: {
         ) : null}
         {otherRows.length > 0 ? (
           <MenuGroup>
-            <MenuGroupLabel>{pinnedRows.length > 0 ? "Projects" : props.label}</MenuGroupLabel>
+            <MenuGroupLabel>{pinnedRows.length > 0 ? "Projects" : label}</MenuGroupLabel>
             {otherRows.map(renderRow)}
           </MenuGroup>
         ) : null}

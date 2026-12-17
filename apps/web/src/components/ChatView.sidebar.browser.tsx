@@ -213,7 +213,7 @@ describe("ChatView (full app): sidebar", () => {
     };
   }
 
-  it("lists projects A to Z in the sidebar and keeps recent activity first in the new-thread picker", async () => {
+  it("lists projects A to Z in the sidebar and Switch project, keeping recent activity first on Home", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
       snapshot: withProjectRepository(
@@ -236,11 +236,7 @@ describe("ChatView (full app): sidebar", () => {
       }
       await userEvent.keyboard("{Escape}");
 
-      await mounted.router.navigate({ to: "/" });
-      // "Project" is still the most recently active, even though Alpha sorts first.
       const target = page.getByRole("heading", { name: /What's next in/ }).getByRole("button");
-      await expect.element(target).toHaveAccessibleName("Project");
-      await target.click();
       const folders = () =>
         Array.from(document.querySelectorAll("[data-project-picker-row]"), (row) =>
           row.getAttribute("title"),
@@ -249,6 +245,19 @@ describe("ChatView (full app): sidebar", () => {
       const project = "/repo/project";
       const two = "/repo/quiet/studio 2";
       const ten = "/repo/quiet/Studio 10";
+
+      // The draft still starts in Project, even though Alpha sorts first.
+      await page.getByTestId("new-thread-button").click();
+      await expect.element(target).toHaveAccessibleName("Project");
+      await target.click();
+      await expect.element(page.getByText("Switch project", { exact: true })).toBeVisible();
+      await expect.poll(folders).toEqual([alpha, project, two, ten]);
+      await page.getByRole("menuitem", { name: "studio 2", exact: true }).click();
+      await expect.element(target).toHaveAccessibleName("studio 2");
+
+      await mounted.router.navigate({ to: "/" });
+      await expect.element(target).toHaveAccessibleName("Project");
+      await target.click();
       await expect.poll(folders).toEqual([project, alpha, ten, two]);
 
       await userEvent.dragAndDrop(

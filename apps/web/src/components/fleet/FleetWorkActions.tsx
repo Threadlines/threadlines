@@ -5,6 +5,7 @@ import { useShallow } from "zustand/react/shallow";
 
 import { useEnvironmentApiAvailable } from "../../environmentApi";
 import { useHandleNewThread } from "../../hooks/useHandleNewThread";
+import { sortByName } from "../../lib/nameSort";
 import { selectProjectsForEnvironment, useStore } from "../../store";
 import { selectTerminalTabs, useTerminalStateStore } from "../../terminalStateStore";
 import { openAddProject } from "../addProject/addProjectStore";
@@ -69,7 +70,7 @@ export function FleetWorkActions({
         <Menu>
           <MenuTrigger render={<Button size="xs" variant="outline" />}>New thread</MenuTrigger>
           <MenuPopup align="end" className="max-w-[min(22rem,85vw)]">
-            {projects.map((project) => (
+            {sortByName(projects).map((project) => (
               <MenuItem
                 key={project.id}
                 onClick={() => start(scopeProjectRef(environmentId, project.id))}
