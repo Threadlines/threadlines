@@ -43,6 +43,7 @@ import { useAgentsPanelStore } from "../agentsPanelStore";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { useRoomRecipientStore } from "../rooms";
 import { composerAcceptsImages } from "./chat/composerImageSupport";
+import { PeerMessageReceiptLine } from "./chat/ComposerPeerMessages";
 import {
   makeBrowserTab,
   registerPreviewWebview,
@@ -3022,7 +3023,7 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
           await vi.waitFor(() => expect(card.isConnected).toBe(false));
           const destination = cross ? "Releases / Release review" : "Release review";
           const receiptText = {
-            allowSession: `Message queued for a turn in ${destination}. ${cross ? "Session approval saved for this destination chat." : "Session approval saved."}`,
+            allowSession: `Message sent to ${destination}. ${cross ? "Session approval saved for this destination chat." : "Session approval saved."}`,
             allowOnce: `Message added to the quiet inbox for ${destination}.`,
             deny: `Quiet message to ${destination} denied.`,
           }[decision];
@@ -3111,10 +3112,9 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
       try {
         await expect
           .element(
-            page.getByText(
-              "Message queued for a turn in Release review. Sent using this session’s approval.",
-              { exact: true },
-            ),
+            page.getByText("Message sent to Release review. Used this session’s approval.", {
+              exact: true,
+            }),
           )
           .toBeVisible();
         expect(
@@ -3123,6 +3123,27 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
       } finally {
         await mounted.cleanup();
       }
+    });
+
+    it("keeps a dismissed receipt hidden on reopen and shows the next one", async () => {
+      const receipt = { proposal: proposed, decision: "allowSession" as const, createdAt: NOW_ISO };
+      const line = <PeerMessageReceiptLine threadKey={THREAD_KEY} receipt={receipt} />;
+      const first = await render(line);
+      const dismiss = page.getByRole("button", { name: "Dismiss message receipt" });
+      await dismiss.click();
+      await expect.element(page.getByRole("status")).not.toBeInTheDocument();
+      await first.unmount();
+
+      const reopened = await render(line);
+      await expect.element(page.getByRole("status")).not.toBeInTheDocument();
+      await reopened.rerender(
+        <PeerMessageReceiptLine
+          threadKey={THREAD_KEY}
+          receipt={{ ...receipt, proposal: { ...proposed, requestId: "peer-next" } }}
+        />,
+      );
+      await expect.element(page.getByRole("status")).toBeVisible();
+      await reopened.unmount();
     });
 
     it("tells the user when another decision reached the host before their tap", async () => {
