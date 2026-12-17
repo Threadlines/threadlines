@@ -68,6 +68,15 @@ class ForegroundFixture extends WindowsComputerUseHelper {
     return this.sendRpc(method, params, timeout);
   }
 }
+class LaunchFixture extends WindowsComputerUseHelper {
+  protected override launchArgs() {
+    return ["--interaction", "--launch"];
+  }
+  rpc<T>(method: string, params?: unknown) {
+    return this.sendRpc<T>(method, params, 20_000);
+  }
+}
+
 let helper: WindowsComputerUseHelper;
 afterEach(async () => {
   await helper?.stop();
@@ -91,6 +100,11 @@ describe("Windows inspection helper", () => {
         "foreground_drag",
         "foreground_app",
         "_verify",
+        "installed_apps",
+        "launch_info",
+        "launch_app",
+        "_prepare_launch",
+        "_bind_launch",
       ]) {
         expect(await helper.call(name)).toMatchObject({
           ok: false,
@@ -300,6 +314,58 @@ describe("Windows inspection helper", () => {
     ).trim();
   const liveBinary = resolveWindowsHelperBinaryPath({});
   const live = process.platform === "win32" && process.arch === "x64" && liveBinary !== null;
+  it.skipIf(!live)(
+    "keeps launch opt-in and rejects private calls, paths and unknown IDs",
+    async () => {
+      const ordinary = new ForegroundFixture({ binaryPath: liveBinary! });
+      helper = ordinary;
+      expect(await ordinary.call("probe")).toMatchObject({ result: { canLaunch: false } });
+      expect(await ordinary.rpc("installed_apps")).toMatchObject({
+        ok: false,
+        error: { code: "UNSUPPORTED_ACTION" },
+      });
+      await ordinary.stop();
+      const launch = new LaunchFixture({ binaryPath: liveBinary! });
+      helper = launch;
+      const probe = await launch.call<{ canLaunch: boolean; canInspect: boolean }>("probe");
+      expect(probe).toMatchObject({
+        ok: true,
+        result: { protocolVersion: 4, canLaunch: expect.any(Boolean) },
+      });
+      if (!probe.ok) throw new Error("Failed launch probe");
+      expect(probe.result.canLaunch).toBe(probe.result.canInspect);
+      for (const method of ["_prepare_launch", "_bind_launch"]) {
+        expect(await launch.rpc(method)).toMatchObject({
+          ok: false,
+          error: { code: "UNSUPPORTED_ACTION" },
+        });
+      }
+      const launchId = "00000000-0000-0000-0000-000000000000";
+      for (const params of [
+        { path: "app.exe" },
+        { launchId, args: ["file"] },
+        { launchId, timeoutMs: 8001 },
+      ]) {
+        expect(await launch.rpc("launch_app", params)).toMatchObject({
+          ok: false,
+          error: { code: "INVALID_REQUEST" },
+        });
+      }
+      for (const method of ["launch_info", "launch_app"]) {
+        expect(await launch.rpc(method, { launchId })).toMatchObject({
+          ok: false,
+          error: { code: probe.result.canLaunch ? "TARGET_NOT_FOUND" : "TARGET_ELEVATED" },
+        });
+      }
+      if (probe.result.canLaunch) {
+        expect(await launch.rpc("installed_apps", { query: launchId })).toMatchObject({
+          ok: true,
+          result: { apps: [] },
+        });
+      }
+    },
+    30_000,
+  );
   it.skipIf(!live)(
     "cancels and disables foreground without replacing the native worker",
     async () => {

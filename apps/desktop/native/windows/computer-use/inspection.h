@@ -1,5 +1,6 @@
 #pragma once
 #include "ocr.h"
+#include "launch.h"
 #include "foregroundTarget.h"
 
 namespace tl {
@@ -87,6 +88,21 @@ class Inspection {
         return result;
     }
 
+    uint32_t registerWindow(HWND hwnd, Identity const& app, Text const& cls) {
+        auto it = std::find_if(targets.begin(), targets.end(), [&](auto const& pair) {
+            auto const& t = pair.second;
+            return t.hwnd == hwnd && t.app == app && t.cls == cls;
+        });
+        if (it == targets.end()) {
+            if (targets.size() >= 512) targets.erase(targets.begin());
+            uint32_t id{};
+            do { id = CryptographicBuffer::GenerateRandomNumber() & 0x7fffffff; }
+            while (!id || targets.contains(id));
+            it = targets.emplace(id, Target{hwnd, app, cls, {}}).first;
+        }
+        return it->first;
+    }
+
     Object windows(Object const& p) {
         auto app = resolve(integer(p, L"pid"));
         if (p.GetNamedString(L"bundleId") != app.bundleId) stale();
@@ -101,19 +117,8 @@ class Inspection {
                 GetWindowTextW(hwnd, title, 512);
                 auto bounds = boundsOf(hwnd);
                 checkWindow(hwnd, app.pid);
-                auto it = std::find_if(targets.begin(), targets.end(), [&](auto const& pair) {
-                    auto const& t = pair.second;
-                    return t.hwnd == hwnd && t.app == app && t.cls == cls;
-                });
-                if (it == targets.end()) {
-                    if (targets.size() >= 512) targets.erase(targets.begin());
-                    uint32_t id{};
-                    do { id = CryptographicBuffer::GenerateRandomNumber() & 0x7fffffff; }
-                    while (!id || targets.contains(id));
-                    it = targets.emplace(id, Target{hwnd, app, cls, {}}).first;
-                }
                 Object row;
-                number(row, L"windowId", it->first);
+                number(row, L"windowId", registerWindow(hwnd,app,cls));
                 put(row, L"title", title);
                 flag(row, L"isOnScreen", !IsIconic(hwnd));
                 row.SetNamedValue(L"bounds", bounds.logical());
@@ -129,12 +134,102 @@ class Inspection {
         return result;
     }
 
+    struct BeforeLaunch {
+        Parents processes;
+        std::vector<HWND> windows;
+    };
+    std::optional<BeforeLaunch> before;
+    bool canLaunch;
+
+    Object bindLaunch(Object const& p) {
+        if (!before) invalid();
+        auto prior = std::move(*before);
+        before.reset();
+        auto expected = integer(p,L"pid"), explorer = integer(p,L"explorer");
+        auto start = std::stoull(Text(p.GetNamedString(L"started")));
+        Text path(p.GetNamedString(L"path"));
+        using Clock = std::chrono::steady_clock;
+        auto end = Clock::now() + std::chrono::milliseconds(std::min(integer(p,L"timeoutMs"),8000u));
+        std::vector<HWND> previous;
+        auto stable = Clock::now();
+        handle pinned;
+        std::optional<Identity> match;
+        while (Clock::now() < end) {
+            auto parents = processParents();
+            auto visible = visibleWindows();
+            if (visible.size() >= 4096) break;
+            std::vector<HWND> found;
+            for (auto hwnd : visible) {
+                try {
+                    DWORD pid = windowPid(hwnd);
+                    if (!newLaunchProcess(pid,expected,explorer,parents,prior.processes) ||
+                        std::find(prior.windows.begin(),prior.windows.end(),hwnd)!=prior.windows.end()) continue;
+                    checkWindow(hwnd,pid);
+                    if (IsIconic(hwnd) || GetWindow(hwnd,GW_OWNER) || !IsWindowEnabled(hwnd) ||
+                        (GetWindowLongPtrW(hwnd,GWL_EXSTYLE) & (WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE)) ||
+                        !(GetWindowLongPtrW(hwnd,GWL_STYLE) & WS_CAPTION) ||
+                        lower(windowClass(hwnd)).find(L"splash")!=Text::npos) continue;
+                    boundsOf(hwnd);
+                    if (!match || pid!=match->pid) {
+                        handle process{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid)};
+                        wchar_t image[32768]{};
+                        DWORD size = DWORD(std::size(image));
+                        if (!process || !QueryFullProcessImageNameW(process.get(),0,image,&size) ||
+                            lower(image)!=lower(path)) continue;
+                        auto app = identify(pid,owner,parents,session);
+                        if (app.started < start || app.bundleId != p.GetNamedString(L"bundleId") ||
+                            app.publisher != p.GetNamedString(L"publisher")) continue;
+                        if (match) return launchResult(L"UNBOUND");
+                        pinned = std::move(process);
+                        match = app;
+                    }
+                    found.push_back(hwnd);
+                } catch (Failure const&) {}
+            }
+            if (match && WaitForSingleObject(pinned.get(),0)!=WAIT_TIMEOUT) break;
+            if (previous!=found) { previous = found; stable = Clock::now(); }
+            if (!found.empty() && Clock::now()-stable >= 600ms && Clock::now()<end) {
+                if (found.size()>100 || resolve(match->pid)!=*match) break;
+                Array windows;
+                auto result = launchResult(found.size()==1 ? nullptr : L"MULTIPLE_WINDOWS");
+                number(result,L"pid",match->pid);
+                put(result,L"bundleId",match->bundleId);
+                put(result,L"publisher",match->publisher);
+                put(result,L"appName",match->appName);
+                put(result,L"blockId",match->blockId);
+                for (auto hwnd : found) {
+                    checkWindow(hwnd,match->pid);
+                    auto id = registerWindow(hwnd,*match,windowClass(hwnd));
+                    auto const& target = targets.at(id);
+                    auto row = windowInfo(target,id);
+                    revalidate(target);
+                    if (found.size()==1) {
+                        flag(row,L"launched",true);
+                        flag(row,L"bound",true);
+                        return row;
+                    }
+                    windows.Append(row);
+                }
+                result.SetNamedValue(L"windows",windows);
+                return result;
+            }
+            Sleep(100);
+        }
+        return launchResult(L"UNBOUND");
+    }
+
 public:
-    explicit Inspection(DWORD pid, bool enabled = false, bool dynamic = false, bool fg = false)
-        : owner(pid), interact(enabled), managed(dynamic || enabled), foregroundEnabled(fg) {}
+    explicit Inspection(DWORD pid, bool enabled = false, bool dynamic = false, bool fg = false, bool launch = false)
+        : owner(pid), interact(enabled), managed(dynamic || enabled), foregroundEnabled(fg), canLaunch(launch) {}
     Object run(Request const& request) {
         auto const& method = request.method;
         auto const& p = request.params;
+        if (canLaunch && method == L"_prepare_launch") {
+            checkIntegrity(GetCurrentProcess());
+            before = BeforeLaunch{processParents(),visibleWindows()};
+            return Object{};
+        }
+        if (canLaunch && method == L"_bind_launch") return bindLaunch(p);
         if (method == L"_verify" && active && interact && foregroundEnabled) {
             active->verify(p);
             return Object{};
@@ -153,6 +248,7 @@ public:
             bool canInspect = true;
             try { checkIntegrity(GetCurrentProcess()); } catch (Failure const&) { canInspect = false; }
             flag(result, L"canInspect", canInspect);
+            flag(result, L"canLaunch", canLaunch && canInspect);
             flag(result, L"ocrReady", bool(tryOcrEngine()));
             put(result, L"accessibility", automation() ? L"ready" : L"unavailable");
             put(result, L"screenRecording", capture ? L"ready" : L"unavailable");

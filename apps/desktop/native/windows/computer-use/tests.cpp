@@ -792,12 +792,15 @@ void cancellationTests() {
     std::cout << "Native cancellation during a live edit passed" << std::endl;
 }
 #include "foregroundTests.h"
+#include "launchTests.h"
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
     try {
+        if (argc == 4 && Text(argv[1]) == L"--worker" && Text(argv[3]) == L"--launch")
+            return launchTestWorker(wcstoul(argv[2], nullptr, 10));
         if (argc == 3 && Text(argv[1]) == L"--worker") return coverProcess();
         if (argc == 4 && Text(argv[1]) == L"--worker" && Text(argv[3]) == L"--foreground")
             return foregroundClient(wcstoul(argv[2], nullptr, 10));
@@ -810,6 +813,10 @@ int wmain(int argc, wchar_t** argv) {
             return embeddedFixture(wcstoul(argv[2], nullptr, 10));
         if (argc == 4 && Text(argv[1]) == L"--worker") return blockedWorker();
         policyTests();
+        launchPolicyTests();
+        launchDiscoveryTest();
+        launchCancelTest();
+        liveLaunchTest();
         installedWebViewTest();
         childWindowTest();
         ocrTests();
