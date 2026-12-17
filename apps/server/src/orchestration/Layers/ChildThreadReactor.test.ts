@@ -11,7 +11,9 @@ import {
   type OrchestrationEvent,
   type OrchestrationThread,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  type ServerProvider,
   ThreadId,
   TurnId,
 } from "@threadlines/contracts";
@@ -28,6 +30,7 @@ import {
   ProjectionTurnRepository,
   type ProjectionTurnRepositoryShape,
 } from "../../persistence/Services/ProjectionTurns.ts";
+import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import {
   OrchestrationEngineService,
@@ -46,6 +49,29 @@ const CHILD = ThreadId.make("child");
 const REQUEST = ChildRequestId.make("request-1");
 const CHILD_MESSAGE = MessageId.make("child-message-1");
 const model = { instanceId: ProviderInstanceId.make("claudeAgent"), model: "opus-5-5" };
+
+const provider = (patch: Partial<ServerProvider> = {}): ServerProvider =>
+  ({
+    instanceId: model.instanceId,
+    driver: ProviderDriverKind.make("claudeAgent"),
+    enabled: true,
+    installed: true,
+    status: "ready",
+    auth: { status: "authenticated", type: "max", label: "Claude Max Subscription" },
+    models: [],
+    ...patch,
+  }) as unknown as ServerProvider;
+
+/** A provider whose first check after a restart hasn't finished. */
+const uncheckedProvider = provider({
+  installed: false,
+  status: "warning",
+  statusReason: "provider_probe_pending",
+  auth: { status: "unknown" },
+});
+
+/** The same, showing the sign-in it had before the restart. */
+const rememberedProvider = provider({ statusReason: "provider_probe_pending" });
 
 function thread(id: ThreadId, overrides: Partial<OrchestrationThread> = {}): OrchestrationThread {
   return {
@@ -126,6 +152,7 @@ interface Harness {
   readonly startChildCalls: ChildRequestId[];
   readonly startChildRuntimeModes: string[];
   readonly events: PubSub.PubSub<OrchestrationEvent>;
+  readonly providerChecks: ProviderInstanceId[];
 }
 
 /** The reactor over fakes: threads in a map, dispatches recorded, setup scripted. */
@@ -143,6 +170,10 @@ function withReactor<A, E>(
     }>;
     /** "Threads can share a checkout" (default off, as the setting is). */
     readonly shareWorktrees?: boolean;
+    /** The providers at startup (default: the launch's own, signed in to a plan). */
+    readonly providers?: ReadonlyArray<ServerProvider>;
+    /** What a check asked for finds, after 30 seconds (default: it never ends). */
+    readonly checkedProviders?: ReadonlyArray<ServerProvider>;
   },
   body: (harness: Harness) => Effect.Effect<A, E>,
 ) {
@@ -154,6 +185,7 @@ function withReactor<A, E>(
       startChildCalls: [],
       startChildRuntimeModes: [],
       events: yield* PubSub.unbounded<OrchestrationEvent>(),
+      providerChecks: [],
     };
     const layers = Layer.mergeAll(
       Layer.succeed(OrchestrationEngineService, {
@@ -232,6 +264,16 @@ function withReactor<A, E>(
                   ],
           ),
       } as unknown as ProjectionTurnRepositoryShape),
+      Layer.mock(ProviderRegistry)({
+        getProviders: Effect.succeed(options.providers ?? [provider()]),
+        refreshInstance: (instanceId) =>
+          Effect.suspend(() => {
+            harness.providerChecks.push(instanceId);
+            return options.checkedProviders === undefined
+              ? Effect.never
+              : Effect.succeed(options.checkedProviders).pipe(Effect.delay("30 seconds"));
+          }),
+      }),
       ServerSettingsService.layerTest(
         options.shareWorktrees === true ? { agentThreadsShareWorktrees: true } : {},
       ),
@@ -899,6 +941,135 @@ describe("ChildThreadReactor", () => {
       });
     },
   );
+
+  describe("checks the agent again when the child is set up", () => {
+    const starting = () => parentWith([request({ status: "starting" })]);
+    const apiKey = provider({ auth: { status: "authenticated", type: "apiKey" } });
+
+    const refused: ReadonlyArray<
+      readonly [string, ReadonlyArray<ServerProvider>, OrchestrationThread, string]
+    > = [
+      ["is billed per use now", [apiKey], starting(), "it is billed per use"],
+      [
+        "was signed out",
+        [provider({ status: "error", auth: { status: "unauthenticated" } })],
+        starting(),
+        "signed out",
+      ],
+      ["was turned off", [provider({ enabled: false })], starting(), "turned off"],
+      ["was removed", [], starting(), 'No provider called "claudeAgent" is set up'],
+      [
+        "can't plan, and its parent plans now",
+        [provider({ driver: ProviderDriverKind.make("cursor") })],
+        { ...starting(), interactionMode: "plan" },
+        "it cannot work in plan mode",
+      ],
+    ];
+    for (const [what, providers, parent, reason] of refused) {
+      it.effect(`starts nothing on an agent that ${what}`, () =>
+        withReactor([parent], { providers }, (harness) =>
+          Effect.gen(function* () {
+            yield* settle;
+            expect(harness.startChildCalls).toEqual([]);
+            expect(settles(harness)).toMatchObject([{ requestId: REQUEST, outcome: "failed" }]);
+            expect(settles(harness)[0]?.reply?.text).toContain(
+              "Couldn't start 'Write the changelog': ",
+            );
+            expect(settles(harness)[0]?.reply?.text).toContain(reason);
+          }),
+        ),
+      );
+    }
+
+    it.effect("leaves a child that already exists alone", () =>
+      withReactor([starting(), thread(CHILD)], { providers: [apiKey] }, (harness) =>
+        Effect.gen(function* () {
+          yield* settle;
+          expect(harness.startChildCalls).toEqual([REQUEST]);
+          expect(settles(harness)).toEqual([]);
+        }),
+      ),
+    );
+
+    it.effect("starts at once on an agent that is already checked", () =>
+      withReactor([starting()], {}, (harness) =>
+        Effect.gen(function* () {
+          yield* settle;
+          expect(harness.startChildCalls).toEqual([REQUEST]);
+          expect(harness.providerChecks).toEqual([]);
+        }),
+      ),
+    );
+
+    // Not every provider says that its check timed out.
+    const timedOutProvider = provider({ status: "warning", auth: { status: "unknown" } });
+    for (const [what, unchecked] of [
+      ["hasn't been checked since a restart", uncheckedProvider],
+      ["timed out when it was checked", timedOutProvider],
+    ] as const) {
+      it.effect(`checks an agent that ${what}, and then starts`, () =>
+        withReactor(
+          [starting()],
+          { providers: [unchecked], checkedProviders: [provider()] },
+          (harness) =>
+            Effect.gen(function* () {
+              yield* settle;
+              expect(harness.providerChecks).toEqual([model.instanceId]);
+              expect(harness.startChildCalls).toEqual([]);
+
+              yield* TestClock.adjust("30 seconds");
+              yield* settle;
+              expect(harness.startChildCalls).toEqual([REQUEST]);
+              expect(settles(harness)).toEqual([]);
+            }),
+        ),
+      );
+    }
+
+    it.effect("after a restart, starts nothing when the check finds billing per use", () =>
+      withReactor(
+        [starting()],
+        { providers: [rememberedProvider], checkedProviders: [apiKey] },
+        (harness) =>
+          Effect.gen(function* () {
+            yield* settle;
+            yield* TestClock.adjust("30 seconds");
+            yield* settle;
+            expect(harness.startChildCalls).toEqual([]);
+            expect(settles(harness)[0]?.reply?.text).toContain("it is billed per use");
+          }),
+      ),
+    );
+
+    it.effect("gives up on a check that never ends, whatever sign-in still shows", () =>
+      withReactor([starting()], { providers: [rememberedProvider] }, (harness) =>
+        Effect.gen(function* () {
+          yield* settle;
+          yield* TestClock.adjust("2 minutes");
+          yield* settle;
+          expect(harness.startChildCalls).toEqual([]);
+          expect(settles(harness)).toMatchObject([{ requestId: REQUEST, outcome: "failed" }]);
+          expect(settles(harness)[0]?.reply?.text).toContain("could not be checked");
+        }),
+      ),
+    );
+
+    it.effect("starts nothing when the request was stopped during the check", () =>
+      withReactor(
+        [starting()],
+        { providers: [uncheckedProvider], checkedProviders: [provider()] },
+        (harness) =>
+          Effect.gen(function* () {
+            yield* settle;
+            harness.threads.set(PARENT, parentWith([]));
+            yield* TestClock.adjust("30 seconds");
+            yield* settle;
+            expect(harness.startChildCalls).toEqual([]);
+            expect(settles(harness)).toEqual([]);
+          }),
+      ),
+    );
+  });
 
   it.effect("after a restart, sends a report that was queued but never sent", () =>
     withReactor(

@@ -7,6 +7,8 @@ import {
   type OrchestrationCommand,
   type OrchestrationEvent,
   type OrchestrationThread,
+  type ProviderInstanceId,
+  type ServerProvider,
   type ThreadId,
   type TurnId,
 } from "@threadlines/contracts";
@@ -25,9 +27,12 @@ import { ProjectionThreadRepositoryLive } from "../../persistence/Layers/Project
 import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/ProjectionTurns.ts";
 import { ProjectionThreadRepository } from "../../persistence/Services/ProjectionThreads.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
+import { freshOrCurrentSnapshot } from "../../provider/freshProviderSnapshot.ts";
+import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { effectiveRequestCeiling, narrowerModeCeiling } from "@threadlines/shared/childThreads";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
+import { childModelRefusal } from "../childThreadAgents.ts";
 import {
   childHasLiveWork,
   childReportMessageId,
@@ -76,6 +81,27 @@ const STOP_GRACE = Duration.seconds(5);
  */
 const LATE_TURN_END_GRACE = Duration.seconds(20);
 
+/**
+ * How long a child waits for its provider to be checked before it starts: a
+ * check already running, and the one asked for after it, up to a minute each.
+ */
+const PROVIDER_CHECK_WAIT = Duration.minutes(2);
+
+/**
+ * Whether a provider's sign-in and billing aren't known yet. After a restart
+ * the last ones seen still show until its first check ends.
+ */
+const isUnchecked = (
+  providers: ReadonlyArray<ServerProvider>,
+  instanceId: ProviderInstanceId,
+): boolean => {
+  const provider = providers.find((entry) => entry.instanceId === instanceId);
+  return (
+    provider?.enabled === true &&
+    (provider.statusReason === "provider_probe_pending" || provider.auth.status === "unknown")
+  );
+};
+
 type ReactorEvent = Extract<
   OrchestrationEvent,
   { type: "thread.child-request-submitted" | "thread.child-request-updated" | "thread.session-set" }
@@ -107,6 +133,7 @@ export const makeChildThreadReactor = Effect.gen(function* () {
   const snapshots = yield* ProjectionSnapshotQuery;
   const bootstrap = yield* ThreadBootstrap;
   const settingsService = yield* ServerSettingsService;
+  const providerRegistry = yield* ProviderRegistry;
   const threads = yield* ProjectionThreadRepository;
   const turns = yield* ProjectionTurnRepository;
 
@@ -197,6 +224,22 @@ export const makeChildThreadReactor = Effect.gen(function* () {
       return null;
     });
 
+  /** The parent and its request, while the request's child may still be set up here. */
+  const readStarting = (parentId: ThreadId, requestId: ChildRequestId) =>
+    Effect.gen(function* () {
+      const parent = yield* readThread(parentId);
+      const request = parent?.childRequests.open.find((entry) => entry.requestId === requestId);
+      // A child on a linked computer is set up there (RemoteChildReactor).
+      // A parent whose move stopped its agent starts nothing.
+      return parent === undefined ||
+        request === undefined ||
+        request.status !== "starting" ||
+        request.remote !== undefined ||
+        familyWorkStopped(parent)
+        ? undefined
+        : { parent, request };
+    });
+
   // One setup per request at a time: the same request seen twice (its event
   // replayed, a restart resuming it) never runs two. Likewise one pending
   // quiet check per request and one stop check per child, however many
@@ -218,19 +261,28 @@ export const makeChildThreadReactor = Effect.gen(function* () {
       }
       settingUp.add(requestId);
       yield* Effect.gen(function* () {
-        const parent = yield* readThread(parentId);
-        const request = parent?.childRequests.open.find((entry) => entry.requestId === requestId);
-        // A child on a linked computer is set up there (RemoteChildReactor).
-        // A parent whose move stopped its agent starts nothing.
-        if (
-          parent === undefined ||
-          request === undefined ||
-          request.status !== "starting" ||
-          request.remote !== undefined ||
-          familyWorkStopped(parent)
-        ) {
+        let starting = yield* readStarting(parentId, requestId);
+        if (starting === undefined) {
           return;
         }
+        // Checked once, before the child exists: a setup resumed after its
+        // start landed must not fail a thread that is already working.
+        const isNew = (yield* readThread(starting.request.childThreadId)) === undefined;
+        const instanceId = starting.request.launch?.modelSelection.instanceId;
+        let providers = yield* providerRegistry.getProviders;
+        if (isNew && instanceId !== undefined && isUnchecked(providers, instanceId)) {
+          providers = yield* freshOrCurrentSnapshot(
+            providerRegistry.refreshInstance(instanceId),
+            providerRegistry.getProviders,
+            PROVIDER_CHECK_WAIT,
+          );
+          // The request may have been stopped during the wait.
+          starting = yield* readStarting(parentId, requestId);
+          if (starting === undefined) {
+            return;
+          }
+        }
+        const { parent, request } = starting;
         const launch = request.launch;
         if (launch === undefined) {
           yield* settle(parent, request, {
@@ -240,13 +292,27 @@ export const makeChildThreadReactor = Effect.gen(function* () {
           });
           return;
         }
-        // Checked once, before the child exists: a setup resumed after its
-        // start landed must not fail a thread that is already working.
-        if (
-          launch.checkout !== undefined &&
-          (yield* readThread(request.childThreadId)) === undefined
-        ) {
-          const blocked = yield* lentCheckoutBlock(parent, launch.checkout);
+        // Never more access than the parent has now, whatever it had when it
+        // asked (an approval can come much later).
+        const allowedLaunch = clampLaunchToCeiling(launch, parent);
+        if (isNew) {
+          // The agent was checked when it was asked for. Since then it may have
+          // been signed out, or moved to a login that is billed per use.
+          const agentBlocked = isUnchecked(providers, launch.modelSelection.instanceId)
+            ? "its agent's sign-in could not be checked. Try again in a few minutes."
+            : childModelRefusal({
+                selection: launch.modelSelection,
+                providers,
+                interactionMode: allowedLaunch.interactionMode,
+                // Only its provider: the asking agent's own model may be a
+                // custom one its provider doesn't list.
+                knownModel: false,
+              });
+          const blocked =
+            agentBlocked ??
+            (launch.checkout !== undefined
+              ? yield* lentCheckoutBlock(parent, launch.checkout)
+              : null);
           if (blocked !== null) {
             yield* settle(parent, request, {
               outcome: "failed",
@@ -267,9 +333,7 @@ export const makeChildThreadReactor = Effect.gen(function* () {
             requestId,
             childThreadId: request.childThreadId,
             childMessageId: request.childMessageId,
-            // Never more access than the parent has now, whatever it had
-            // when it asked (an approval can come much later).
-            launch: clampLaunchToCeiling(launch, parent),
+            launch: allowedLaunch,
             fromThread: { threadId: parent.id, requestId, kind: "request" },
             requestCeiling: narrowerModeCeiling(
               request.requestCeiling,
