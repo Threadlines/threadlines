@@ -294,6 +294,8 @@ it.effect("runs allowlisted Homebrew install and update recipes on macOS", () =>
         ["az", "extension", "add", "--name", "azure-devops"],
       ],
     );
+    assert.deepStrictEqual(calls[0]?.env, { HOMEBREW_API_AUTO_UPDATE_SECS: "0" });
+    assert.strictEqual(calls[1]?.env, undefined);
   }).pipe(Effect.provide(layer));
 });
 

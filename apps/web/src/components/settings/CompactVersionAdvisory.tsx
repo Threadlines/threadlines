@@ -285,7 +285,7 @@ export function CompactVersionAdvisory({
                   ? "This tool is up to date."
                   : advisory.status === "install_available"
                     ? "Threadlines cannot run this install automatically yet. Use the official install guide on this environment's host."
-                    : "Threadlines cannot run this update automatically yet. Use the official release link or check again after WinGet publishes it."}
+                    : "Threadlines cannot run this update automatically yet. Use the official release link or check again later."}
           </p>
         </div>
       </PopoverPopup>

@@ -1034,3 +1034,82 @@ it.effect(
     });
   },
 );
+
+it.effect("gates Homebrew GitHub CLI update actions on the Homebrew catalog version", () => {
+  let homebrewFormulaVersion: string | null = "2.107.0";
+  const hasGhAndBrew = (command: string) => command === "gh" || command === "brew";
+  const processMock = {
+    run: (input: VcsProcess.VcsProcessInput) => {
+      if (input.command === "gh" && input.args[0] === "--version") {
+        return Effect.succeed(processOutput("gh version 2.107.0 (2026-12-10)\n"));
+      }
+      if (input.command === "gh" && input.args.join(" ") === "auth status --json hosts") {
+        return Effect.succeed(processOutput('{"hosts":{}}'));
+      }
+      return Effect.fail(
+        new VcsProcessSpawnError({
+          operation: input.operation,
+          command: input.command,
+          cwd: input.cwd,
+          cause: new Error(`${input.command} not found`),
+        }),
+      );
+    },
+  } satisfies Partial<VcsProcess.VcsProcessShape>;
+  const testLayer = Layer.effect(
+    SourceControlDiscovery.SourceControlDiscovery,
+    SourceControlDiscovery.make({
+      commandAvailable: hasGhAndBrew,
+      platform: "darwin",
+      homebrewManagedExecutable: (executable) => executable === "gh",
+      latestVersionResolver: (target) => Effect.succeed(target === "github-cli" ? "2.108.0" : null),
+      homebrewVersionResolver: () => Effect.succeed(homebrewFormulaVersion),
+    }),
+  ).pipe(
+    Layer.provide(
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-source-control-brew-catalog-" }),
+    ),
+    Layer.provide(Layer.mock(VcsProcess.VcsProcess)(processMock)),
+    Layer.provide(
+      sourceControlProviderRegistryTestLayer({
+        process: processMock,
+        commandAvailable: hasGhAndBrew,
+        bitbucket: {
+          probeAuth: Effect.succeed({
+            status: "unauthenticated",
+            account: Option.none(),
+            host: Option.none(),
+            detail: Option.none(),
+          }),
+        },
+      }),
+    ),
+    Layer.provideMerge(NodeServices.layer),
+  );
+
+  return Effect.gen(function* () {
+    const discovery = yield* SourceControlDiscovery.SourceControlDiscovery;
+    const beforeHomebrewPublishes = yield* discovery.discover;
+    const waitingGitHub = beforeHomebrewPublishes.sourceControlProviders.find(
+      (item) => item.kind === "github",
+    );
+    assert.strictEqual(waitingGitHub?.versionAdvisory?.status, "behind_latest");
+    assert.strictEqual(waitingGitHub?.versionAdvisory?.notificationKey, null);
+    assert.strictEqual(
+      waitingGitHub?.versionAdvisory?.actions.some((action) => action.kind === "runUpdate"),
+      false,
+    );
+
+    homebrewFormulaVersion = "2.108.0";
+    const afterHomebrewPublishes = yield* discovery.discover;
+    const readyGitHub = afterHomebrewPublishes.sourceControlProviders.find(
+      (item) => item.kind === "github",
+    );
+    assert.strictEqual(readyGitHub?.versionAdvisory?.status, "behind_latest");
+    assert.strictEqual(readyGitHub?.versionAdvisory?.notificationKey, "github-cli:2.108.0");
+    assert.strictEqual(
+      readyGitHub?.versionAdvisory?.actions.some((action) => action.kind === "runUpdate"),
+      true,
+    );
+  }).pipe(Effect.provide(testLayer));
+});
