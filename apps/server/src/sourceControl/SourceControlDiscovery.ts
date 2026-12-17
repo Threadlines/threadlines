@@ -82,6 +82,7 @@ export interface SourceControlDiscoveryOptions {
   readonly commandAvailable?: SourceControlProviderDiscovery.CommandAvailability;
   readonly latestVersionResolver?: SourceControlToolVersionAdvisory.LatestVersionResolver;
   readonly winGetVersionResolver?: SourceControlWinGet.LatestWinGetVersionResolver;
+  readonly homebrewVersionResolver?: SourceControlToolVersionAdvisory.LatestHomebrewVersionResolver;
   readonly platform?: NodeJS.Platform;
   /** Test seam for the "is this executable a Homebrew keg" check, which
    *  otherwise reads the real filesystem. */
@@ -354,6 +355,9 @@ export const make = Effect.fn("makeSourceControlDiscovery")(function* (
       ...(options?.winGetVersionResolver
         ? { winGetVersionResolver: options.winGetVersionResolver }
         : {}),
+      ...(options?.homebrewVersionResolver
+        ? { homebrewVersionResolver: options.homebrewVersionResolver }
+        : {}),
       canRunUpdate: canRunToolUpdateFor(item),
       packageManager: sourceControlToolPackageManager,
       canRunInstall:
@@ -404,6 +408,9 @@ export const layer = Layer.effect(
       winGetVersionResolver: SourceControlWinGet.makeLatestWinGetVersionResolver({
         cwd: config.cwd,
         vcsProcess,
+      }),
+      homebrewVersionResolver: SourceControlToolVersionAdvisory.makeLatestHomebrewVersionResolver({
+        httpClient,
       }),
     });
   }),

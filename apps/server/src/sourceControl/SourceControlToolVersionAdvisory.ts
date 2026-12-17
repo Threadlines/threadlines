@@ -11,6 +11,7 @@ import { HttpClient, HttpClientRequest } from "effect/http";
 
 import {
   gitForWindowsUpdateRecipe,
+  homebrewFormulaName,
   sourceControlToolLabel,
   sourceControlToolPackageRecipe,
   TOOL_RELEASE_URLS,
@@ -21,6 +22,9 @@ import type { LatestWinGetVersionResolver } from "./SourceControlWinGet.ts";
 const LATEST_VERSION_TIMEOUT_MS = 5_000;
 const LATEST_VERSION_CACHE_TTL_MS = 12 * 60 * 60_000;
 const LATEST_VERSION_FAILURE_CACHE_TTL_MS = 30 * 60_000;
+const HOMEBREW_VERSION_CACHE_TTL_MS = 5 * 60_000;
+const HOMEBREW_VERSION_FAILURE_CACHE_TTL_MS = 60_000;
+const HOMEBREW_FORMULA_API_BASE_URL = "https://formulae.brew.sh/api/formula";
 
 // v2.93.0 first shipped cli/cli#13353, which suppresses the Windows tzutil console flash.
 const GH_TERMINAL_FLASH_FIXED_VERSION = "2.93.0";
@@ -38,6 +42,10 @@ export type LatestVersionResolver = (
   target: SourceControlToolVersionTarget,
 ) => Effect.Effect<string | null>;
 
+export type LatestHomebrewVersionResolver = (
+  target: SourceControlToolUpdateTarget,
+) => Effect.Effect<string | null>;
+
 interface CachedLatestVersion {
   readonly expiresAt: number;
   readonly version: string | null;
@@ -51,6 +59,12 @@ export function clearSourceControlToolVersionAdvisoryCacheForTests(): void {
 
 const LatestGitHubReleaseResponse = Schema.Struct({
   tag_name: Schema.String,
+});
+
+const HomebrewFormulaResponse = Schema.Struct({
+  versions: Schema.Struct({
+    stable: Schema.NullOr(Schema.String),
+  }),
 });
 
 // The client keys toast dismissals on this. Keying on the latest release
@@ -173,6 +187,60 @@ export const resolveLatestToolVersion = Effect.fn("resolveLatestSourceControlToo
     return version;
   },
 );
+
+export function homebrewFormulaApiUrl(target: SourceControlToolUpdateTarget): string {
+  return `${HOMEBREW_FORMULA_API_BASE_URL}/${encodeURIComponent(homebrewFormulaName(target))}.json`;
+}
+
+function parseStableHomebrewVersion(value: string | null): string | null {
+  if (value === null) return null;
+  const candidate = nonEmpty(stripVersionPrefix(value));
+  return candidate !== null && /^\d+(?:\.\d+)+$/u.test(candidate) ? candidate : null;
+}
+
+export function makeLatestHomebrewVersionResolver(input: {
+  readonly httpClient: HttpClient.HttpClient;
+}): LatestHomebrewVersionResolver {
+  const cache = new Map<SourceControlToolUpdateTarget, CachedLatestVersion>();
+
+  return Effect.fn("resolveLatestHomebrewToolVersion")(function* (
+    target: SourceControlToolUpdateTarget,
+  ) {
+    const now = Date.now();
+    const cached = cache.get(target);
+    if (cached && cached.expiresAt > now) {
+      return cached.version;
+    }
+
+    const request = HttpClientRequest.get(homebrewFormulaApiUrl(target)).pipe(
+      HttpClientRequest.setHeaders({
+        accept: "application/json",
+        "user-agent": "threadlines-source-control-advisory",
+      }),
+    );
+    const resolved = yield* input.httpClient.execute(request).pipe(
+      Effect.flatMap((response) => {
+        if (response.status < 200 || response.status >= 300) {
+          return Effect.succeed(null);
+        }
+        return response.json.pipe(
+          Effect.flatMap(Schema.decodeUnknownEffect(HomebrewFormulaResponse)),
+          Effect.map((payload) => parseStableHomebrewVersion(payload.versions.stable)),
+        );
+      }),
+      Effect.timeoutOption(LATEST_VERSION_TIMEOUT_MS),
+      Effect.catch(() => Effect.succeed(Option.none())),
+    );
+    const version = Option.getOrElse(resolved, () => null);
+    cache.set(target, {
+      expiresAt:
+        now +
+        (version === null ? HOMEBREW_VERSION_FAILURE_CACHE_TTL_MS : HOMEBREW_VERSION_CACHE_TTL_MS),
+      version,
+    });
+    return version;
+  });
+}
 
 function advisory(input: {
   readonly status: SourceControlToolVersionAdvisory["status"];
@@ -382,11 +450,12 @@ function createMissingToolAdvisory(input: {
   });
 }
 
-function winGetAvailabilityNote(input: {
+function packageManagerAvailabilityNote(input: {
+  readonly managerLabel: "WinGet" | "Homebrew";
   readonly label: string;
   readonly currentVersion: string | null;
   readonly targetVersion: string | null;
-  readonly winGetVersion: string | null;
+  readonly catalogVersion: string | null;
 }): string | null {
   if (
     input.currentVersion === null ||
@@ -396,27 +465,41 @@ function winGetAvailabilityNote(input: {
     return null;
   }
 
-  if (input.winGetVersion === null) {
-    return `Threadlines could not verify ${input.label} ${input.targetVersion} in WinGet; use the official release link or check again later.`;
+  if (input.catalogVersion === null) {
+    return `Threadlines could not verify ${input.label} ${input.targetVersion} in ${input.managerLabel}; use the official release link or check again later.`;
   }
-  if (compareToolVersions(input.winGetVersion, input.targetVersion) >= 0) {
+  if (compareToolVersions(input.catalogVersion, input.targetVersion) >= 0) {
     return null;
   }
-  if (compareToolVersions(input.currentVersion, input.winGetVersion) < 0) {
-    return `WinGet currently offers ${input.winGetVersion}, but ${input.label} ${input.targetVersion} has not reached WinGet yet.`;
+  if (compareToolVersions(input.currentVersion, input.catalogVersion) < 0) {
+    return `${input.managerLabel} currently offers ${input.catalogVersion}, but ${input.label} ${input.targetVersion} has not reached ${input.managerLabel} yet.`;
   }
-  return `${input.label} ${input.targetVersion} has not reached WinGet yet; use the official release link or check again later.`;
+  return `${input.label} ${input.targetVersion} has not reached ${input.managerLabel} yet; use the official release link or check again later.`;
 }
 
 function createGitHubCliAdvisory(input: {
   readonly currentVersion: string | null;
   readonly latestVersion: string | null;
   readonly winGetVersion: string | null;
+  readonly homebrewVersion: string | null;
   readonly platform: NodeJS.Platform;
   readonly checkedAt: string;
   readonly canRunUpdate: boolean;
   readonly packageManager: SourceControlToolPackageManager | null | undefined;
 }): SourceControlToolVersionAdvisory | undefined {
+  const winGetUpdateAvailable =
+    input.currentVersion !== null &&
+    input.winGetVersion !== null &&
+    compareToolVersions(input.currentVersion, input.winGetVersion) < 0;
+  const homebrewUpdateAvailable =
+    input.currentVersion !== null &&
+    input.homebrewVersion !== null &&
+    compareToolVersions(input.currentVersion, input.homebrewVersion) < 0;
+  const isHomebrewManaged = input.platform !== "win32" && input.packageManager === "homebrew";
+  const waitingForPackageManager =
+    (input.platform === "win32" && input.canRunUpdate && !winGetUpdateAvailable) ||
+    (isHomebrewManaged && input.canRunUpdate && !homebrewUpdateAvailable);
+
   const actions: SourceControlToolVersionAdvisory["actions"] =
     input.platform === "win32"
       ? windowsUpdateActions({
@@ -432,7 +515,7 @@ function createGitHubCliAdvisory(input: {
       : updateActions({
           target: "github-cli",
           packageManager: input.packageManager ?? null,
-          canRun: input.canRunUpdate,
+          canRun: input.canRunUpdate && (!isHomebrewManaged || homebrewUpdateAvailable),
           openLabel: "Open releases",
           openUrl: GITHUB_CLI_RELEASES_URL,
         });
@@ -441,9 +524,34 @@ function createGitHubCliAdvisory(input: {
   // a version manager) gets no update actions, so the message has to say why
   // and point at the path that does work.
   const outsideHomebrewNote =
-    input.platform !== "win32" && input.packageManager === "homebrew" && !input.canRunUpdate
+    isHomebrewManaged && !input.canRunUpdate
       ? "This GitHub CLI was not installed with Homebrew, so Threadlines cannot update it here. Update it with the tool that installed it, or use the release link."
       : null;
+
+  const availabilityNoteFor = (targetVersion: string): string | null => {
+    if (input.platform === "win32") {
+      return packageManagerAvailabilityNote({
+        managerLabel: "WinGet",
+        label: "GitHub CLI",
+        currentVersion: input.currentVersion,
+        targetVersion,
+        catalogVersion: input.winGetVersion,
+      });
+    }
+    if (isHomebrewManaged) {
+      if (!input.canRunUpdate) {
+        return outsideHomebrewNote;
+      }
+      return packageManagerAvailabilityNote({
+        managerLabel: "Homebrew",
+        label: "GitHub CLI",
+        currentVersion: input.currentVersion,
+        targetVersion,
+        catalogVersion: input.homebrewVersion,
+      });
+    }
+    return null;
+  };
 
   if (
     input.currentVersion !== null &&
@@ -455,15 +563,7 @@ function createGitHubCliAdvisory(input: {
     const baseMessage = hasWindowsTerminalFlashRisk
       ? "This GitHub CLI version can briefly open terminal windows during background telemetry on Windows and is below the recommended security-fix release."
       : "This GitHub CLI version is below the recommended security-fix release.";
-    const availabilityNote =
-      input.platform === "win32"
-        ? winGetAvailabilityNote({
-            label: "GitHub CLI",
-            currentVersion: input.currentVersion,
-            targetVersion: GH_SECURITY_VERSION,
-            winGetVersion: input.winGetVersion,
-          })
-        : outsideHomebrewNote;
+    const availabilityNote = availabilityNoteFor(GH_SECURITY_VERSION);
     return advisory({
       status: "recommended_update",
       severity: "warning",
@@ -486,15 +586,7 @@ function createGitHubCliAdvisory(input: {
     input.latestVersion !== null &&
     compareToolVersions(input.currentVersion, input.latestVersion) < 0
   ) {
-    const availabilityNote =
-      input.platform === "win32"
-        ? winGetAvailabilityNote({
-            label: "GitHub CLI",
-            currentVersion: input.currentVersion,
-            targetVersion: input.latestVersion,
-            winGetVersion: input.winGetVersion,
-          })
-        : outsideHomebrewNote;
+    const availabilityNote = availabilityNoteFor(input.latestVersion);
     return advisory({
       status: "behind_latest",
       severity: "info",
@@ -503,11 +595,9 @@ function createGitHubCliAdvisory(input: {
       recommendedVersion: input.latestVersion,
       checkedAt: input.checkedAt,
       message: availabilityNote ?? "A newer GitHub CLI version is available for this environment.",
-      notificationKey: updateNotificationKey(
-        "github-cli",
-        input.latestVersion,
-        input.latestVersion,
-      ),
+      notificationKey: waitingForPackageManager
+        ? null
+        : updateNotificationKey("github-cli", input.latestVersion, input.latestVersion),
       actions,
     });
   }
@@ -615,6 +705,7 @@ export function withSourceControlToolVersionAdvisory<
   readonly platform: NodeJS.Platform;
   readonly latestVersionResolver: LatestVersionResolver;
   readonly winGetVersionResolver?: LatestWinGetVersionResolver;
+  readonly homebrewVersionResolver?: LatestHomebrewVersionResolver;
   readonly canRunUpdate?: boolean;
   readonly packageManager?: SourceControlToolPackageManager | null;
   readonly canRunInstall?: boolean;
@@ -638,24 +729,52 @@ export function withSourceControlToolVersionAdvisory<
 
   if ("auth" in input.item && input.item.kind === "github") {
     const currentVersion = parseGitHubCliVersion(versionLine);
-    return Effect.all({
-      latestVersion: resolver("github-cli"),
-      winGetVersion:
-        input.platform === "win32" && input.winGetVersionResolver
-          ? input.winGetVersionResolver("github-cli")
-          : Effect.succeed(null),
-    }).pipe(
-      Effect.map(({ latestVersion, winGetVersion }) => {
-        const versionAdvisory = createGitHubCliAdvisory({
-          currentVersion,
-          latestVersion,
-          winGetVersion,
-          platform: input.platform,
-          checkedAt,
-          canRunUpdate: input.canRunUpdate === true,
-          packageManager: input.packageManager,
-        });
-        return versionAdvisory ? ({ ...input.item, versionAdvisory } as Item) : input.item;
+    return resolver("github-cli").pipe(
+      Effect.flatMap((latestVersion) => {
+        const needsUpdate =
+          currentVersion !== null &&
+          (compareToolVersions(currentVersion, GH_SECURITY_VERSION) < 0 ||
+            (latestVersion !== null && compareToolVersions(currentVersion, latestVersion) < 0));
+        const catalogLookup: Effect.Effect<{
+          readonly winGetVersion: string | null;
+          readonly homebrewVersion: string | null;
+        }> = !needsUpdate
+          ? Effect.succeed({ winGetVersion: null, homebrewVersion: null })
+          : input.platform === "win32"
+            ? input.winGetVersionResolver
+              ? input.winGetVersionResolver("github-cli").pipe(
+                  Effect.map((winGetVersion) => ({
+                    winGetVersion,
+                    homebrewVersion: null,
+                  })),
+                )
+              : Effect.succeed({ winGetVersion: null, homebrewVersion: null })
+            : input.packageManager === "homebrew" &&
+                input.canRunUpdate === true &&
+                input.homebrewVersionResolver
+              ? input.homebrewVersionResolver("github-cli").pipe(
+                  Effect.map((homebrewVersion) => ({
+                    winGetVersion: null,
+                    homebrewVersion,
+                  })),
+                )
+              : Effect.succeed({ winGetVersion: null, homebrewVersion: null });
+
+        return catalogLookup.pipe(
+          Effect.map(({ winGetVersion, homebrewVersion }) => {
+            const versionAdvisory = createGitHubCliAdvisory({
+              currentVersion,
+              latestVersion,
+              winGetVersion,
+              homebrewVersion,
+              platform: input.platform,
+              checkedAt,
+              canRunUpdate: input.canRunUpdate === true,
+              packageManager: input.packageManager,
+            });
+            return versionAdvisory ? ({ ...input.item, versionAdvisory } as Item) : input.item;
+          }),
+        );
       }),
       Effect.catch(() => Effect.succeed(input.item)),
     );

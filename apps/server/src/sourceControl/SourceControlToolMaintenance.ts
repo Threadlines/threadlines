@@ -296,12 +296,17 @@ export const make = Effect.fn("makeSourceControlToolMaintenance")(function* (
           });
           let updaterStarted = false;
           for (const step of recipe.steps) {
+            const homebrewRefreshEnv =
+              packageManager === "homebrew" && operation === "update" && step.command === "brew"
+                ? { HOMEBREW_API_AUTO_UPDATE_SECS: "0" }
+                : undefined;
             const output = yield* vcsProcess
               .run({
                 operation: `source-control.tool.${operation}`,
                 command: step.command,
                 args: step.args,
                 cwd: config.cwd,
+                ...(homebrewRefreshEnv !== undefined ? { env: homebrewRefreshEnv } : {}),
                 timeoutMs: UPDATE_TIMEOUT_MS,
                 maxOutputBytes: UPDATE_OUTPUT_MAX_BYTES,
                 appendTruncationMarker: true,

@@ -61,6 +61,10 @@ export function sourceControlToolLabel(target: SourceControlToolUpdateTarget): s
   return TOOL_LABELS[target];
 }
 
+export function homebrewFormulaName(target: SourceControlToolUpdateTarget): string {
+  return HOMEBREW_FORMULAE[target];
+}
+
 export function winGetPackageId(target: SourceControlToolUpdateTarget): string {
   return WINGET_PACKAGE_IDS[target];
 }

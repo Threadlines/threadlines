@@ -1,13 +1,17 @@
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { HttpClient, HttpClientResponse } from "effect/http";
+import * as TestClock from "effect/testing/TestClock";
 import type { SourceControlProviderDiscoveryItem, VcsDiscoveryItem } from "@threadlines/contracts";
 
 import {
   clearSourceControlToolVersionAdvisoryCacheForTests,
   compareToolVersions,
+  homebrewFormulaApiUrl,
+  makeLatestHomebrewVersionResolver,
   parseGitHubCliVersion,
   parseGitVersion,
   resolveLatestToolVersion,
@@ -235,6 +239,7 @@ it.effect("offers one-click Homebrew updates for an outdated GitHub CLI on macOS
       packageManager: "homebrew",
       canRunUpdate: true,
       latestVersionResolver: () => Effect.succeed("2.98.0"),
+      homebrewVersionResolver: () => Effect.succeed("2.98.0"),
       item,
     });
 
@@ -267,11 +272,16 @@ it.effect("withholds Homebrew update actions from a gh that Homebrew does not ma
         detail: Option.none(),
       },
     };
+    let homebrewResolverCalls = 0;
     const enriched = yield* withSourceControlToolVersionAdvisory({
       platform: "darwin",
       packageManager: "homebrew",
       canRunUpdate: false,
       latestVersionResolver: () => Effect.succeed("2.98.0"),
+      homebrewVersionResolver: () => {
+        homebrewResolverCalls += 1;
+        return Effect.succeed("2.98.0");
+      },
       item,
     });
 
@@ -283,7 +293,280 @@ it.effect("withholds Homebrew update actions from a gh that Homebrew does not ma
     assert.ok(!enriched.versionAdvisory?.actions.some((action) => action.kind === "copyCommand"));
     assert.ok(enriched.versionAdvisory?.actions.some((action) => action.kind === "openUrl"));
     assert.match(enriched.versionAdvisory?.message ?? "", /not installed with Homebrew/i);
+    assert.strictEqual(homebrewResolverCalls, 0);
   }),
+);
+
+it.effect("waits for Homebrew to publish a newer gh release before offering one-click update", () =>
+  Effect.gen(function* () {
+    const item = (version: string): SourceControlProviderDiscoveryItem => ({
+      kind: "github",
+      label: "GitHub",
+      executable: "gh",
+      status: "available",
+      version: Option.some(`gh version ${version} (2026-12-10)`),
+      installHint: "Install GitHub CLI.",
+      detail: Option.none(),
+      auth: {
+        status: "authenticated",
+        account: Option.some("octocat"),
+        host: Option.some("github.com"),
+        detail: Option.none(),
+      },
+    });
+
+    // Routine release behind GitHub, but Homebrew is still on the installed version.
+    const waiting = yield* withSourceControlToolVersionAdvisory({
+      platform: "darwin",
+      packageManager: "homebrew",
+      canRunUpdate: true,
+      latestVersionResolver: () => Effect.succeed("2.108.0"),
+      homebrewVersionResolver: () => Effect.succeed("2.107.0"),
+      item: item("2.107.0"),
+    });
+    assert.strictEqual(waiting.versionAdvisory?.status, "behind_latest");
+    assert.strictEqual(waiting.versionAdvisory?.notificationKey, null);
+    assert.match(
+      waiting.versionAdvisory?.message ?? "",
+      /GitHub CLI 2\.108\.0 has not reached Homebrew yet/i,
+    );
+    assert.ok(!waiting.versionAdvisory?.actions.some((action) => action.kind === "runUpdate"));
+    assert.ok(!waiting.versionAdvisory?.actions.some((action) => action.kind === "copyCommand"));
+    assert.ok(waiting.versionAdvisory?.actions.some((action) => action.kind === "openUrl"));
+
+    // Homebrew has a newer formula than installed, though still behind the latest GitHub release.
+    const partial = yield* withSourceControlToolVersionAdvisory({
+      platform: "darwin",
+      packageManager: "homebrew",
+      canRunUpdate: true,
+      latestVersionResolver: () => Effect.succeed("2.108.0"),
+      homebrewVersionResolver: () => Effect.succeed("2.107.0"),
+      item: item("2.106.0"),
+    });
+    assert.strictEqual(partial.versionAdvisory?.status, "behind_latest");
+    assert.strictEqual(partial.versionAdvisory?.notificationKey, "github-cli:2.108.0");
+    assert.match(
+      partial.versionAdvisory?.message ?? "",
+      /Homebrew currently offers 2\.107\.0, but GitHub CLI 2\.108\.0 has not reached Homebrew yet/i,
+    );
+    assert.ok(partial.versionAdvisory?.actions.some((action) => action.kind === "runUpdate"));
+    assert.ok(partial.versionAdvisory?.actions.some((action) => action.kind === "copyCommand"));
+
+    // Homebrew lookup failed: do not offer a blind upgrade, and explain why.
+    const unverifiable = yield* withSourceControlToolVersionAdvisory({
+      platform: "darwin",
+      packageManager: "homebrew",
+      canRunUpdate: true,
+      latestVersionResolver: () => Effect.succeed("2.108.0"),
+      homebrewVersionResolver: () => Effect.succeed(null),
+      item: item("2.107.0"),
+    });
+    assert.strictEqual(unverifiable.versionAdvisory?.status, "behind_latest");
+    assert.strictEqual(unverifiable.versionAdvisory?.notificationKey, null);
+    assert.match(
+      unverifiable.versionAdvisory?.message ?? "",
+      /could not verify GitHub CLI 2\.108\.0 in Homebrew/i,
+    );
+    assert.ok(!unverifiable.versionAdvisory?.actions.some((action) => action.kind === "runUpdate"));
+    assert.ok(
+      !unverifiable.versionAdvisory?.actions.some((action) => action.kind === "copyCommand"),
+    );
+
+    // Below security floor: still notify even if Homebrew has not caught up yet.
+    const securityWaiting = yield* withSourceControlToolVersionAdvisory({
+      platform: "darwin",
+      packageManager: "homebrew",
+      canRunUpdate: true,
+      latestVersionResolver: () => Effect.succeed("2.108.0"),
+      homebrewVersionResolver: () => Effect.succeed("2.96.0"),
+      item: item("2.96.0"),
+    });
+    assert.strictEqual(securityWaiting.versionAdvisory?.status, "recommended_update");
+    assert.strictEqual(securityWaiting.versionAdvisory?.notificationKey, "github-cli:2.108.0");
+    assert.match(
+      securityWaiting.versionAdvisory?.message ?? "",
+      /GitHub CLI 2\.97\.0 has not reached Homebrew yet/i,
+    );
+    assert.ok(
+      !securityWaiting.versionAdvisory?.actions.some((action) => action.kind === "runUpdate"),
+    );
+  }),
+);
+
+it.effect("skips Homebrew and WinGet catalog lookups when GitHub CLI is already current", () =>
+  Effect.gen(function* () {
+    let homebrewCalls = 0;
+    let winGetCalls = 0;
+    const item: SourceControlProviderDiscoveryItem = {
+      kind: "github",
+      label: "GitHub",
+      executable: "gh",
+      status: "available",
+      version: Option.some("gh version 2.108.0 (2026-12-16)"),
+      installHint: "Install GitHub CLI.",
+      detail: Option.none(),
+      auth: {
+        status: "authenticated",
+        account: Option.some("octocat"),
+        host: Option.some("github.com"),
+        detail: Option.none(),
+      },
+    };
+
+    const mac = yield* withSourceControlToolVersionAdvisory({
+      platform: "darwin",
+      packageManager: "homebrew",
+      canRunUpdate: true,
+      latestVersionResolver: () => Effect.succeed("2.108.0"),
+      homebrewVersionResolver: () => {
+        homebrewCalls += 1;
+        return Effect.succeed("2.108.0");
+      },
+      item,
+    });
+    const win = yield* withSourceControlToolVersionAdvisory({
+      platform: "win32",
+      canRunUpdate: true,
+      latestVersionResolver: () => Effect.succeed("2.108.0"),
+      winGetVersionResolver: () => {
+        winGetCalls += 1;
+        return Effect.succeed("2.108.0");
+      },
+      item,
+    });
+
+    assert.strictEqual(mac.versionAdvisory?.status, "current");
+    assert.strictEqual(win.versionAdvisory?.status, "current");
+    assert.strictEqual(homebrewCalls, 0);
+    assert.strictEqual(winGetCalls, 0);
+  }),
+);
+
+it.effect("suppresses behind_latest launch notifications while WinGet is still catching up", () =>
+  Effect.gen(function* () {
+    const item: SourceControlProviderDiscoveryItem = {
+      kind: "github",
+      label: "GitHub",
+      executable: "gh",
+      status: "available",
+      version: Option.some("gh version 2.107.0"),
+      installHint: "Install GitHub CLI.",
+      detail: Option.none(),
+      auth: {
+        status: "authenticated",
+        account: Option.some("octocat"),
+        host: Option.some("github.com"),
+        detail: Option.none(),
+      },
+    };
+
+    const enriched = yield* withSourceControlToolVersionAdvisory({
+      platform: "win32",
+      canRunUpdate: true,
+      latestVersionResolver: () => Effect.succeed("2.108.0"),
+      winGetVersionResolver: () => Effect.succeed("2.107.0"),
+      item,
+    });
+
+    assert.strictEqual(enriched.versionAdvisory?.status, "behind_latest");
+    assert.strictEqual(enriched.versionAdvisory?.notificationKey, null);
+    assert.ok(!enriched.versionAdvisory?.actions.some((action) => action.kind === "runUpdate"));
+    assert.match(
+      enriched.versionAdvisory?.message ?? "",
+      /GitHub CLI 2\.108\.0 has not reached WinGet yet/i,
+    );
+  }),
+);
+
+it.effect("resolves and caches Homebrew formula stable versions", () => {
+  const requestedUrls: Array<string> = [];
+  const httpClient = HttpClient.make((request) => {
+    requestedUrls.push(request.url);
+    return Effect.succeed(
+      HttpClientResponse.fromWeb(
+        request,
+        Response.json(
+          { versions: { stable: "2.108.0", head: "HEAD", bottle: true } },
+          { headers: { "content-type": "application/json" } },
+        ),
+      ),
+    );
+  });
+
+  return Effect.gen(function* () {
+    const resolver = makeLatestHomebrewVersionResolver({ httpClient });
+    const first = yield* resolver("github-cli");
+    const second = yield* resolver("github-cli");
+
+    assert.strictEqual(first, "2.108.0");
+    assert.strictEqual(second, "2.108.0");
+    assert.deepStrictEqual(requestedUrls, [homebrewFormulaApiUrl("github-cli")]);
+  });
+});
+
+it.effect("turns Homebrew formula lookup failures into a cached null version", () => {
+  let requestCount = 0;
+  const httpClient = HttpClient.make((request) => {
+    requestCount += 1;
+    return Effect.succeed(HttpClientResponse.fromWeb(request, new Response("", { status: 503 })));
+  });
+
+  return Effect.gen(function* () {
+    const resolver = makeLatestHomebrewVersionResolver({ httpClient });
+    const first = yield* resolver("github-cli");
+    const second = yield* resolver("github-cli");
+
+    assert.strictEqual(first, null);
+    assert.strictEqual(second, null);
+    assert.strictEqual(requestCount, 1);
+  });
+});
+
+it.effect("rejects malformed or prerelease Homebrew stable versions", () =>
+  Effect.gen(function* () {
+    for (const stable of ["2.108.bogus", "2.108.0-rc.1", "HEAD", ""]) {
+      const httpClient = HttpClient.make((request) =>
+        Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            Response.json(
+              { versions: { stable } },
+              { headers: { "content-type": "application/json" } },
+            ),
+          ),
+        ),
+      );
+      const resolver = makeLatestHomebrewVersionResolver({ httpClient });
+      assert.strictEqual(yield* resolver("github-cli"), null);
+    }
+  }),
+);
+
+it.effect("times out when a Homebrew formula response body stalls", () =>
+  Effect.gen(function* () {
+    const httpClient = HttpClient.make((request) => {
+      const stalledBody = new ReadableStream<Uint8Array>({
+        start() {
+          // Intentionally never enqueue or close.
+        },
+      });
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          new Response(stalledBody, {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        ),
+      );
+    });
+    const resolver = makeLatestHomebrewVersionResolver({ httpClient });
+    const fiber = yield* Effect.forkChild(resolver("github-cli"));
+    yield* TestClock.adjust("5 seconds");
+    const version = yield* Fiber.join(fiber);
+
+    assert.strictEqual(version, null);
+  }).pipe(Effect.provide(TestClock.layer())),
 );
 
 it.effect("offers one-click Homebrew installs for missing macOS source control tools", () =>
@@ -398,6 +681,7 @@ it.effect("keys update notifications on the latest release, security floor or no
         packageManager: "homebrew",
         canRunUpdate: true,
         latestVersionResolver: () => Effect.succeed("2.98.0"),
+        homebrewVersionResolver: () => Effect.succeed("2.98.0"),
         item: item(version),
       });
 
