@@ -143,6 +143,7 @@ export function applyServerSettingsPatch(
     automaticGitFetchInterval,
     computerAlwaysAllowedApps,
     windowsAllowedApps,
+    removeWindowsAllowedApp,
     windowsBlockedApps,
     computerBlockedApps,
     newThreadModelSelection,
@@ -163,7 +164,10 @@ export function applyServerSettingsPatch(
     (windowsAllowedApps ?? current.windowsAllowedApps)
       .filter(
         (app) =>
-          stableWindowsAppId(app.bundleId) && app.publisher?.trim() && !blocked.has(app.bundleId),
+          app.bundleId !== removeWindowsAllowedApp &&
+          stableWindowsAppId(app.bundleId) &&
+          app.publisher?.trim() &&
+          !blocked.has(app.bundleId),
       )
       .map((app) => [app.bundleId, app]),
   );

@@ -562,6 +562,15 @@ it("deduplicates signed Windows approvals and gives blocks priority", () => {
     ],
   });
   expect(allowed.windowsAllowedApps).toEqual([signed]);
+  const newer = { ...signed, bundleId: "win:package:Example!Mail", appName: "Mail" };
+  const removed = applyServerSettingsPatch(
+    { ...allowed, windowsAllowedApps: [signed, newer] },
+    {
+      removeWindowsAllowedApp: signed.bundleId,
+    },
+  );
+  expect(removed.windowsAllowedApps).toEqual([newer]);
+  expect(removed).not.toHaveProperty("removeWindowsAllowedApp");
   const block = { bundleId: signed.bundleId, appName: "Notes" };
   const blocked = applyServerSettingsPatch(allowed, { windowsBlockedApps: [block, block] });
   expect(blocked.windowsBlockedApps).toEqual([block]);

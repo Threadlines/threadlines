@@ -671,6 +671,9 @@ describe("trustedApprovalClient & policy guards", () => {
     expect(patchTouchesComputerControlSettings({ enableWindowsAppInteraction: true })).toBe(true);
     expect(patchTouchesComputerControlSettings({ enableWindowsAppInspection: true })).toBe(true);
     expect(patchTouchesComputerControlSettings({ windowsAllowedApps: [] })).toBe(true);
+    expect(
+      patchTouchesComputerControlSettings({ removeWindowsAllowedApp: "win:package:Example!Mail" }),
+    ).toBe(true);
     expect(patchTouchesComputerControlSettings({ windowsBlockedApps: [] })).toBe(true);
     expect(patchTouchesComputerControlSettings({ enableChromeControl: true })).toBe(true);
     expect(

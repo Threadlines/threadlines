@@ -1757,6 +1757,8 @@ export const ServerSettingsPatch = Schema.Struct({
   enableWindowsForegroundControl: Schema.optionalKey(Schema.Boolean),
   enableWindowsAppInspection: Schema.optionalKey(Schema.Boolean),
   windowsAllowedApps: Schema.optionalKey(Schema.Array(WindowsAllowedApp)),
+  // Remove by ID so a stale client cannot drop other approvals saved since its last refresh.
+  removeWindowsAllowedApp: Schema.optionalKey(TrimmedNonEmptyString),
   windowsBlockedApps: Schema.optionalKey(
     Schema.Array(
       Schema.Struct({ bundleId: TrimmedNonEmptyString, appName: TrimmedNonEmptyString }),

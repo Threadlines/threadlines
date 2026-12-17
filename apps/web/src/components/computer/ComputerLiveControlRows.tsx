@@ -45,6 +45,22 @@ export function grantTargetText(grant: ComputerActiveGrantSummary): string {
   return grant.targetLabel;
 }
 
+function grantLead(grant: ComputerActiveGrantSummary) {
+  const target = grantTargetText(grant);
+  if (!grant.inspection) return `${grant.agentLabel} controls ${target}`;
+  if (grant.status === "paused") return `${grant.agentLabel} · ${target}`;
+  switch (grant.inspection) {
+    case "snapshot":
+      return `${grant.agentLabel} can read and capture ${target}`;
+    case "screenshot":
+      return `${grant.agentLabel} can capture ${target}`;
+    case "interact":
+      return `${grant.agentLabel} can control ${target} in the background`;
+    case "foreground":
+      return `${grant.agentLabel} can use the mouse and keyboard in ${target}`;
+  }
+}
+
 function plural(count: number, one: string, many: string) {
   return `${count} ${count === 1 ? one : many}`;
 }
@@ -93,6 +109,8 @@ export function ComputerLiveControlRows({
     <div data-testid="computer-live-control">
       {grants.map((grant, index) => {
         const paused = grant.status === "paused";
+        const localResumeOnly =
+          paused && grant.inspection === "foreground" && control.state.localDesktopClient !== true;
         const last = index === grants.length - 1;
         const badgeLabel = paused
           ? "Paused"
@@ -112,20 +130,12 @@ export function ComputerLiveControlRows({
             dot={paused ? "paused" : "active"}
             divided={!last || hasElsewhereRow || hasWaitingRow}
             data-grant-id={grant.grantId}
-            lead={
-              grant.inspection
-                ? grant.agentLabel +
-                  (grant.inspection === "foreground"
-                    ? " is using the mouse and keyboard in "
-                    : grant.inspection === "interact"
-                      ? " can interact with "
-                      : grant.inspection === "screenshot"
-                        ? " can capture "
-                        : " can read ") +
-                  grant.targetLabel
-                : `${grant.agentLabel} controls ${grantTargetText(grant)}`
+            lead={grantLead(grant)}
+            detail={
+              localResumeOnly
+                ? "Resume mouse and keyboard access on the Windows PC."
+                : grant.lastAction
             }
-            detail={grant.lastAction}
             pill={
               <Badge variant={badgeVariant} size="sm">
                 {badgeLabel}
@@ -133,7 +143,7 @@ export function ComputerLiveControlRows({
             }
             actions={
               <>
-                {paused && !trusted ? null : (
+                {paused && (!trusted || localResumeOnly) ? null : (
                   <Button
                     size="xs"
                     variant="outline"
@@ -239,16 +249,25 @@ function ControlRow({
       )}
     >
       <span aria-hidden="true" className={cn("size-[7px] shrink-0 rounded-full", DOT_CLASS[dot])} />
-      <span className="flex min-w-0 flex-1 items-baseline gap-1.5 max-sm:flex-col max-sm:gap-0">
+      <span
+        className={cn(
+          "flex min-w-0 flex-1 items-baseline gap-1.5 max-sm:flex-col max-sm:gap-0",
+          dot === "paused" && "flex-col gap-0",
+        )}
+      >
         <span className="truncate font-medium text-foreground max-sm:w-full max-sm:whitespace-normal max-sm:break-words">
           {lead}
         </span>
         {detail ? (
           <span
-            className="max-w-full truncate text-muted-foreground"
+            className={cn(
+              "max-w-full text-muted-foreground",
+              dot === "paused" ? "wrap-anywhere" : "truncate",
+            )}
             data-testid="computer-live-control-action"
           >
-            · {detail}
+            {dot === "paused" ? null : "· "}
+            {detail}
           </span>
         ) : null}
       </span>
