@@ -239,78 +239,183 @@ export const discovery = {
     "Install the GitHub command-line tool (`gh`) via https://cli.github.com/ or your package manager (for example `brew install gh`).",
 } satisfies SourceControlProviderDiscovery.SourceControlCliDiscoverySpec;
 
+// Match gh pr list's creation order. GitManager ranks the resulting candidates by update time.
+const branchQuery = `query($owner: String!, $name: String!, $head: String!, $first: Int!, $states: [PullRequestState!]!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(headRefName: $head, states: $states, first: $first, orderBy: {field: CREATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage }
+      nodes {
+        number title url baseRefName headRefName state mergedAt updatedAt
+        isCrossRepository headRepository { nameWithOwner } headRepositoryOwner { login }
+        autoMergeRequest { enabledAt } isInMergeQueue mergeQueueEntry { position }
+      }
+    }
+  }
+}`;
+
+const encodeBranchRequest = Schema.encodeSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      query: Schema.String,
+      variables: Schema.Struct({
+        owner: Schema.String,
+        name: Schema.String,
+        head: Schema.String,
+        first: Schema.Number,
+        states: Schema.Array(Schema.String),
+      }),
+    }),
+  ),
+);
+
+// A token can read pull requests without permission to read their queue fields.
+function isBranchFieldPermissionError(error: GitHubCli.GitHubCliError): boolean {
+  const status = GitHubCli.gitHubHttpStatus(error);
+  if (status === 401 || status === 429 || /rate limit/iu.test(error.detail)) return false;
+  return (
+    /resource not accessible|insufficient[_ ]scopes?|requires one of the following scopes|does not have permission|graphql: forbidden/iu.test(
+      error.detail,
+    ) ||
+    (/(?:mergeQueueEntry|isInMergeQueue)/iu.test(error.detail) &&
+      /forbidden|permission|access denied|not authorized/iu.test(error.detail))
+  );
+}
+
 export const make = Effect.fn("makeGitHubSourceControlProvider")(function* () {
   const github = yield* GitHubCli.GitHubCli;
 
+  const listViaCli: SourceControlProvider.SourceControlProviderShape["listChangeRequests"] = (
+    input,
+  ) => {
+    const remote = remoteFromContext(input.context);
+    if (input.state === "open") {
+      return github
+        .listOpenPullRequests({
+          cwd: input.cwd,
+          ...(remote !== undefined ? { host: remote.host, repository: remote.repoArg } : {}),
+          headSelector: input.headSelector,
+          ...(input.limit !== undefined ? { limit: input.limit } : {}),
+        })
+        .pipe(
+          Effect.map((items) => items.map(toChangeRequest)),
+          Effect.mapError((error) => providerError("listChangeRequests", error)),
+        );
+    }
+
+    const stateArg: ChangeRequestState | "all" = input.state;
+    return github
+      .execute({
+        cwd: input.cwd,
+        ...(remote !== undefined ? { host: remote.host } : {}),
+        args: [
+          "pr",
+          "list",
+          ...repositoryFlagArgs(remote?.repoArg),
+          "--head",
+          input.headSelector,
+          "--state",
+          stateArg,
+          "--limit",
+          String(input.limit ?? 20),
+          "--json",
+          "id,number,title,url,baseRefName,headRefName,state,mergedAt,updatedAt,autoMergeRequest,isCrossRepository,headRepository,headRepositoryOwner",
+        ],
+      })
+      .pipe(
+        Effect.flatMap((result) => {
+          const raw = result.stdout.trim();
+          if (raw.length === 0) {
+            return Effect.succeed([]);
+          }
+          return Effect.sync(() => GitHubPullRequests.decodeGitHubPullRequestListJson(raw)).pipe(
+            Effect.flatMap((decoded) =>
+              Result.isSuccess(decoded)
+                ? withGitHubMergeQueue(github.execute, input.cwd, decoded.success).pipe(
+                    Effect.map((rows) =>
+                      rows.map((item) => ({
+                        ...toChangeRequest(item),
+                        updatedAt: item.updatedAt,
+                      })),
+                    ),
+                  )
+                : Effect.fail(
+                    new SourceControlProviderError({
+                      provider: "github",
+                      operation: "listChangeRequests",
+                      detail: "GitHub CLI returned invalid change request JSON.",
+                      cause: decoded.failure,
+                    }),
+                  ),
+            ),
+          );
+        }),
+        Effect.mapError((error) =>
+          isSourceControlProviderError(error) ? error : providerError("listChangeRequests", error),
+        ),
+      );
+  };
+
+  const unsupportedBranchHosts = new Set<string>();
   const listChangeRequests: SourceControlProvider.SourceControlProviderShape["listChangeRequests"] =
     (input) => {
       const remote = remoteFromContext(input.context);
-      if (input.state === "open") {
-        return github
-          .listOpenPullRequests({
-            cwd: input.cwd,
-            ...(remote !== undefined ? { host: remote.host, repository: remote.repoArg } : {}),
-            headSelector: input.headSelector,
-            ...(input.limit !== undefined ? { limit: input.limit } : {}),
-          })
-          .pipe(
-            Effect.map((items) => items.map(toChangeRequest)),
-            Effect.mapError((error) => providerError("listChangeRequests", error)),
-          );
+      const limit = input.limit ?? (input.state === "open" ? 1 : 20);
+      // The single-result preflight before creating a PR uses the CLI's head selector.
+      if (
+        !remote ||
+        (input.state === "open" && limit === 1) ||
+        unsupportedBranchHosts.has(remote.host) ||
+        limit > 100 ||
+        (input.state !== "open" && input.state !== "all")
+      ) {
+        return listViaCli(input);
       }
-
-      const stateArg: ChangeRequestState | "all" = input.state;
+      const [owner, name] = remote.repository.split("/");
+      if (!owner || !name) return listViaCli(input);
+      const source = SourceControlProvider.parseSourceControlOwnerRef(input.headSelector);
+      const head = source?.refName ?? input.headSelector;
+      const states = input.state === "open" ? ["OPEN"] : ["OPEN", "MERGED", "CLOSED"];
       return github
         .execute({
           cwd: input.cwd,
-          ...(remote !== undefined ? { host: remote.host } : {}),
-          args: [
-            "pr",
-            "list",
-            ...repositoryFlagArgs(remote?.repoArg),
-            "--head",
-            input.headSelector,
-            "--state",
-            stateArg,
-            "--limit",
-            String(input.limit ?? 20),
-            "--json",
-            "id,number,title,url,baseRefName,headRefName,state,mergedAt,updatedAt,autoMergeRequest,isCrossRepository,headRepository,headRepositoryOwner",
-          ],
+          host: remote.host,
+          args: ["api", "graphql", "--hostname", remote.host, "--input", "-"],
+          stdin: encodeBranchRequest({
+            query: branchQuery,
+            variables: { owner, name, head, first: source ? 100 : limit, states },
+          }),
         })
         .pipe(
-          Effect.flatMap((result) => {
-            const raw = result.stdout.trim();
-            if (raw.length === 0) {
-              return Effect.succeed([]);
-            }
-            return Effect.sync(() => GitHubPullRequests.decodeGitHubPullRequestListJson(raw)).pipe(
-              Effect.flatMap((decoded) =>
-                Result.isSuccess(decoded)
-                  ? withGitHubMergeQueue(github.execute, input.cwd, decoded.success).pipe(
-                      Effect.map((rows) =>
-                        rows.map((item) => ({
-                          ...toChangeRequest(item),
-                          updatedAt: item.updatedAt,
-                        })),
-                      ),
-                    )
-                  : Effect.fail(
-                      new SourceControlProviderError({
-                        provider: "github",
-                        operation: "listChangeRequests",
-                        detail: "GitHub CLI returned invalid change request JSON.",
-                        cause: decoded.failure,
-                      }),
-                    ),
-              ),
-            );
-          }),
-          Effect.mapError((error) =>
-            isSourceControlProviderError(error)
-              ? error
-              : providerError("listChangeRequests", error),
+          Effect.tap((output) =>
+            Effect.annotateCurrentSpan({ responseBytes: Buffer.byteLength(output.stdout) }),
           ),
+          Effect.map((output) => {
+            const decoded = GitHubPullRequests.decodeBranchListingJson(output.stdout);
+            if (Result.isFailure(decoded)) return null;
+            const { rows, more } = decoded.success;
+            const matches = source
+              ? rows.filter(
+                  (row) =>
+                    row.headRepositoryOwnerLogin?.toLowerCase() === source.owner?.toLowerCase(),
+                )
+              : rows;
+            // A fork with the same branch name can push a matching row past this page.
+            if (source && more && matches.length < limit) return null;
+            return matches.slice(0, limit).map(toChangeRequest);
+          }),
+          Effect.withSpan("GitHub.branchPullRequests", {
+            attributes: { state: input.state, fork: !!source },
+          }),
+          // Older Enterprise schemas can lack the queue fields. Preserve the CLI's best effort.
+          Effect.catch((error) => {
+            if (GitHubPullRequests.isGraphQlListSchemaFallbackDetail(error.detail)) {
+              unsupportedBranchHosts.add(remote.host);
+            } else if (!isBranchFieldPermissionError(error)) {
+              return Effect.fail(providerError("listChangeRequests", error));
+            }
+            return Effect.succeed(null);
+          }),
+          Effect.flatMap((rows) => (rows === null ? listViaCli(input) : Effect.succeed(rows))),
         );
     };
 

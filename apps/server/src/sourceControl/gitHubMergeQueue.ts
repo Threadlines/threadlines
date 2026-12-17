@@ -132,6 +132,12 @@ export function withGitHubMergeQueue<
             variables: { ids: allIds.slice(offset, offset + 100) },
           }),
         }).pipe(
+          Effect.tap((output) =>
+            Effect.annotateCurrentSpan({ responseBytes: Buffer.byteLength(output.stdout) }),
+          ),
+          Effect.withSpan("GitHub.mergeQueueLookup", {
+            attributes: { count: Math.min(100, allIds.length - offset) },
+          }),
           Effect.flatMap((output) => decodeResponse(output.stdout)),
           Effect.map((response) => response.data.nodes),
           Effect.catch(() => Effect.succeed([])),

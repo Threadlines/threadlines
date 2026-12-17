@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Tracer from "effect/Tracer";
 import { TestClock } from "effect/testing";
 import { ChildProcessSpawner } from "effect/process";
 import {
@@ -535,6 +536,76 @@ afterEach(() => {
 });
 
 describe("PullRequestService.list", () => {
+  it.effect("starts both GraphQL reads without auth and traces only operation metadata", () =>
+    Effect.gen(function* () {
+      onlyGitHubProject();
+      const spans: Tracer.NativeSpan[] = [];
+      const tracer = Tracer.make({
+        span: (options) => {
+          const span = new Tracer.NativeSpan(options);
+          spans.push(span);
+          return span;
+        },
+      });
+      mockExecute.mockImplementation((input) => {
+        assert.equal(input.args[1], "graphql");
+        const body = JSON.parse(input.stdin ?? "{}");
+        assert.include(body.query, "viewer { login }");
+        const authored = body.query.includes("search(query:");
+        if (authored)
+          assert.equal(body.variables.q, "is:pr author:@me is:open -repo:octocat/example-app");
+        const data = authored
+          ? {
+              viewer: { login: "signed-in" },
+              search: {
+                nodes: [
+                  authoredSearchNode({ number: 1, repository: "Octocat/Example-App" }),
+                  authoredSearchNode({ number: 2, repository: "other/repo", author: "signed-in" }),
+                ],
+              },
+            }
+          : {
+              viewer: { login: "signed-in" },
+              repository: { viewerPermission: "READ", pullRequests: { nodes: [] } },
+            };
+        return Effect.succeed(processOutput(JSON.stringify({ data }))).pipe(
+          Effect.delay("1 second"),
+        );
+      });
+      const service = yield* PullRequestService.PullRequestService;
+      const pending = yield* service
+        .list({ state: "open" })
+        .pipe(Effect.withTracer(tracer), Effect.forkChild);
+      yield* TestClock.adjust("10 millis");
+      assert.lengthOf(mockExecute.mock.calls, 2);
+      yield* TestClock.adjust("1 second");
+      const result = yield* Fiber.join(pending);
+      assert.equal(result.viewer, "signed-in");
+      assert.deepStrictEqual(
+        result.entries.map((entry) => [entry.number, entry.viewerIsAuthor]),
+        [[2, true]],
+      );
+      assert.lengthOf(mockExecute.mock.calls, 2);
+      for (const name of [
+        "GitHubPullRequestProvider.repositoryList",
+        "GitHubPullRequestProvider.authoredSearch",
+      ]) {
+        const span = spans.find((candidate) => candidate.name === name);
+        assert.equal(span?.attributes.get("state"), "open");
+        assert.isAbove(Number(span?.attributes.get("responseBytes")), 0);
+        assert.isNumber(span?.attributes.get("count"));
+        assert.notMatch(
+          JSON.stringify([...span!.attributes]),
+          /signed-in|octocat|example-app|other\/repo/,
+        );
+      }
+      assert.equal(
+        spans.find((span) => span.name === "PullRequestService.viewer")?.attributes.get("cacheHit"),
+        true,
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("shares the first finished repository with late viewers while a slower one loads", () =>
     Effect.gen(function* () {
       withProjects(
@@ -628,6 +699,12 @@ describe("PullRequestService.list", () => {
       listAnswers({
         list: () => oneOpenRow().pipe(Effect.delay("1 second")),
         repository: () => Effect.succeed(processOutput(repositoryJson())),
+        authored: () =>
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({ data: { viewer: { login: "old-account" }, search: { nodes: [] } } }),
+            ),
+          ).pipe(Effect.delay("500 millis")),
       });
       const service = yield* PullRequestService.PullRequestService;
       const onProject = vi.fn();
@@ -639,6 +716,13 @@ describe("PullRequestService.list", () => {
       yield* TestClock.adjust("1 second");
       assert.match((yield* Fiber.join(first)).detail, /account changed/);
       expect(onProject).not.toHaveBeenCalled();
+      // The old search finished after sign-out. Its login must not survive in the host cache.
+      listAnswers({
+        list: oneOpenRow,
+        repository: () => Effect.succeed(processOutput(repositoryJson())),
+      });
+      const next = yield* service.list({ state: "open", includeAuthored: false });
+      assert.equal(next.viewer, "octocat");
     }).pipe(Effect.provide(layer)),
   );
 
@@ -1135,6 +1219,74 @@ describe("PullRequestService.list", () => {
       assert.strictEqual(known[0]?.mergeQueueStatus, "failed");
       assert.strictEqual(known[0]?.needsBranchUpdate, false);
     }).pipe(Effect.provide(Layer.mergeAll(layer, PullRequestObservations.layer))),
+  );
+
+  it.effect("reuses the authored login when a slower workspace list omits its viewer", () =>
+    Effect.gen(function* () {
+      onlyGitHubProject();
+      listAnswers({
+        list: () => oneOpenRow().pipe(Effect.delay("1 second")),
+        authored: () =>
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({ data: { viewer: { login: "hubot" }, search: { nodes: [] } } }),
+            ),
+          ),
+        repository: () => Effect.succeed(processOutput(repositoryJson())),
+      });
+      const service = yield* PullRequestService.PullRequestService;
+      const pending = yield* service.list({ state: "open" }).pipe(Effect.forkChild);
+      yield* TestClock.adjust("1 second");
+      const result = yield* Fiber.join(pending);
+      assert.equal(result.entries[0]?.viewerIsAuthor, true);
+      assert.isFalse(mockExecute.mock.calls.some(([input]) => input.args[0] === "auth"));
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("uses the search login when the workspace repository no longer exists", () =>
+    Effect.gen(function* () {
+      onlyGitHubProject();
+      listAnswers({
+        list: () =>
+          Effect.fail(
+            new GitHubCli.GitHubCliError({ operation: "execute", detail: "Repository not found" }),
+          ),
+        authored: () =>
+          Effect.succeed(
+            processOutput(
+              JSON.stringify({
+                data: { viewer: { login: "viewer-from-search" }, search: { nodes: [] } },
+              }),
+            ),
+          ),
+      });
+      const service = yield* PullRequestService.PullRequestService;
+      const result = yield* service.list({ state: "open" });
+      assert.equal(result.viewer, "viewer-from-search");
+      assert.lengthOf(result.errors, 1);
+      assert.isFalse(mockExecute.mock.calls.some(([input]) => input.args[0] === "auth"));
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("keeps the workspace sign-in failure as the only notice on a signed-out host", () =>
+    Effect.gen(function* () {
+      onlyGitHubProject();
+      mockExecute.mockImplementation(() =>
+        Effect.fail(
+          new GitHubCli.GitHubCliError({
+            operation: "execute",
+            detail: "Run gh auth login",
+          }),
+        ),
+      );
+      const service = yield* PullRequestService.PullRequestService;
+      const result = yield* service.list({ state: "open" });
+      assert.equal(result.viewer, null);
+      assert.deepStrictEqual(
+        result.errors.map((error) => [error.repository, error.reason]),
+        [["octocat/example-app", "unauthenticated"]],
+      );
+    }).pipe(Effect.provide(layer)),
   );
 
   it.effect("keeps the listing when the account-wide search fails", () =>
@@ -2168,13 +2320,19 @@ describe("PullRequestService viewed files", () => {
             ]),
           listAuthoredChangeRequests: (input) => {
             authoredHosts.push(input.host ?? "github.com");
+            assert.deepStrictEqual(input.excludeRepositories, ["acme/app"]);
+            input.onViewer?.(input.host === "github.acme.internal" ? "corp-user" : "oss-user");
             return Effect.succeed([
               {
                 repository: "other/repo",
                 number: 9,
                 title: `Authored on ${input.host}`,
                 url: `https://${input.host}/other/repo/pull/9`,
-                author: { login: input.viewer, avatarUrl: null, isBot: false },
+                author: {
+                  login: input.host === "github.acme.internal" ? "corp-user" : "oss-user",
+                  avatarUrl: null,
+                  isBot: false,
+                },
                 headBranch: "feat/authored",
                 baseBranch: "main",
                 state: "open",
@@ -2233,6 +2391,11 @@ describe("PullRequestService viewed files", () => {
 
           assert.deepStrictEqual(authoredHosts.toSorted(), ["github.acme.internal", "github.com"]);
           assert.equal(listed.entries.length, 4);
+          assert.ok(
+            listed.entries
+              .filter((entry) => entry.origin === "authored")
+              .every((entry) => entry.viewerIsAuthor),
+          );
 
           const cloudEntry = listed.entries.find(
             (entry) => entry.host === "github.com" && entry.origin === "workspace",

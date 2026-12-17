@@ -237,6 +237,8 @@ export interface PullRequestProviderApi {
   readonly listIncludesWriteAccess?: (host: string) => boolean;
   readonly listChangeRequests: (
     input: ProviderRepositoryRef & {
+      /** Report the signed-in login when the same response includes it, even for empty lists. */
+      readonly onViewer?: (login: string) => void;
       readonly state: PullRequestListState;
       readonly limit: number;
     },
@@ -253,7 +255,8 @@ export interface PullRequestProviderApi {
     readonly includeRepository?: (repository: string) => boolean;
     readonly cwd: string;
     readonly host?: string;
-    readonly viewer: string;
+    readonly onViewer?: (login: string) => void;
+    readonly excludeRepositories?: readonly string[];
     readonly state: PullRequestListState;
     readonly limit: number;
   }) => Effect.Effect<ReadonlyArray<ProviderAuthoredChangeRequest>, PullRequestProviderError>;

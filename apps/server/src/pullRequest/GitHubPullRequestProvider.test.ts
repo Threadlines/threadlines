@@ -1240,7 +1240,6 @@ describe("GitHubPullRequestProvider.listAuthoredChangeRequests", () => {
         const provider = yield* GitHubPullRequestProvider.make();
         const rows = yield* provider.listAuthoredChangeRequests!({
           cwd: repository.cwd,
-          viewer: "octocat",
           state: "open",
           limit: 30,
           includeRepository: (name) => name !== "octocat/workspace",
@@ -1263,7 +1262,7 @@ describe("GitHubPullRequestProvider.listAuthoredChangeRequests", () => {
         return assert.fail("GitHub can search for the viewer's own pull requests");
       }
 
-      yield* search({ cwd: repository.cwd, viewer: "octocat", state: "closed", limit: 30 });
+      yield* search({ cwd: repository.cwd, state: "closed", limit: 30 });
 
       const call = calls()[0];
       assert.deepStrictEqual(call?.args, ["api", "graphql", "--input", "-"]);
@@ -1274,7 +1273,7 @@ describe("GitHubPullRequestProvider.listAuthoredChangeRequests", () => {
       // GitHub counts a merged pull request as closed as well, so the closed
       // slice has to ask for the unmerged half of that.
       assert.deepStrictEqual(body.variables, {
-        q: "is:pr author:octocat is:closed is:unmerged",
+        q: "is:pr author:@me is:closed is:unmerged",
         first: 30,
       });
       assert.equal(body.query.includes("search(query: $q, type: ISSUE, first: $first)"), true);

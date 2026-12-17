@@ -20,7 +20,12 @@ import {
   type PullRequestState,
 } from "@threadlines/contracts";
 
+import {
+  receivePullRequestRecord,
+  clearPullRequestRecordsForEnvironment,
+} from "../environments/pullRequests/pullRequestRecordsStore";
 import { ensureEnvironmentApi } from "../environmentApi";
+import { pullRequestQueryKeys } from "./pullRequestsReactQuery";
 import { pullRequestLookupQueryOptions } from "./pullRequestLookups";
 
 const ENVIRONMENT = EnvironmentId.make("environment-a");
@@ -43,6 +48,7 @@ describe("pull request lookups", () => {
   });
   afterEach(() => {
     vi.useRealTimers();
+    clearPullRequestRecordsForEnvironment(ENVIRONMENT);
   });
 
   it("bounds simultaneous repository reads and batches late arrivals with queued branches", async () => {
@@ -90,6 +96,106 @@ describe("pull request lookups", () => {
     expect(inputs.at(-1)?.items).toEqual([{ branch: "feature" }, { branch: "Feature" }]);
     await read("owner/repo27", "new");
     expect(inputs).toHaveLength(30);
+  });
+
+  it("rechecks queued numbers without inferring branch, missing, stale or cross-host answers", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const inputs: PullRequestLookupInput[] = [];
+    const lookup = async (input: PullRequestLookupInput) => {
+      inputs.push(input);
+      await gate;
+      return {
+        supported: true,
+        answers: input.items.map((item) => ({
+          item,
+          answeredAt: new Date().toISOString(),
+          pullRequest: null,
+        })),
+      };
+    };
+    vi.mocked(ensureEnvironmentApi).mockReturnValue({ pullRequests: { lookup } } as never);
+    const client = new QueryClient();
+    const read = (number: number, repository = "owner/repo") =>
+      pullRequestLookupQueryOptions({ ...lookupRequest(number), repository, host: "github.com" });
+    const blockers = Array.from({ length: 4 }, (_, i) =>
+      client.fetchQuery(read(1, "owner/busy" + i)),
+    );
+    const queued = [1, 2, 3, 4, 5, 6, 7, 9, 10].map((n) => client.fetchQuery(read(n)));
+    const branch = client.fetchQuery(
+      pullRequestLookupQueryOptions({
+        ...lookupRequest(1),
+        host: "github.com",
+        item: { branch: "main" },
+      }),
+    );
+    const cached = client.fetchQuery(read(8, "owner/cached"));
+    await vi.waitFor(() => expect(inputs).toHaveLength(4));
+    const row = {
+      provider: "github",
+      repository: "Owner/Repo",
+      projectId: PROJECT,
+      host: "github.com",
+      headBranch: "main",
+      number: 1,
+      url: "https://github.com/owner/repo/pull/1",
+      observedAt: new Date(Date.now() - 5000).toISOString(),
+      state: "open",
+      autoMergeEnabled: true,
+      mergeQueueStatus: "queued",
+      origin: "workspace",
+    };
+    client.setQueryData(pullRequestQueryKeys.list(ENVIRONMENT, "open"), {
+      entries: [
+        row,
+        { ...row, number: 2, host: "other.host" },
+        { ...row, number: 3, observedAt: new Date(Date.now() - 60_000).toISOString() },
+        { ...row, number: 4, mergeQueueStatus: undefined },
+        { ...row, number: 5, repository: "owner/different" },
+        { ...row, number: 9, origin: "authored" },
+        { ...row, number: 10, url: "https://github.com/owner/repo/pull/10" },
+      ],
+    });
+    client.setQueryData(pullRequestQueryKeys.list(ENVIRONMENT, "merged"), {
+      entries: [{ ...row, number: 6, state: "merged" }],
+    });
+    receivePullRequestRecord(ENVIRONMENT, {
+      ...row,
+      number: 10,
+      provider: "github",
+      url: "https://github.com/owner/repo/pull/10",
+      title: "Already closed",
+      state: "closed",
+      sequence: 1,
+      mergeQueueStatus: "disabled",
+      observedAt: new Date().toISOString(),
+    });
+    client.setQueryData(read(8, "owner/cached").queryKey, {
+      supported: true,
+      pullRequest: null,
+      answeredAt: row.observedAt,
+    });
+    release();
+    const answers = await Promise.all(queued);
+    await Promise.all([...blockers, branch, cached]);
+    expect(answers[0]).toMatchObject({
+      cacheAgeMs: 5000,
+      pullRequest: { number: 1, autoMergeEnabled: true },
+    });
+    expect(answers[5]).toMatchObject({ pullRequest: { number: 6, state: "merged" } });
+    expect(inputs).toHaveLength(5);
+    expect(inputs[4]?.items).toEqual([
+      { number: 2 },
+      { number: 3 },
+      { number: 4 },
+      { number: 5 },
+      { number: 7 },
+      { number: 9 },
+      { number: 10 },
+      { branch: "main" },
+    ]);
   });
 
   it("counts unique items against the wire limit and resolves every reader", async () => {
