@@ -4,11 +4,17 @@ import {
   PULL_REQUEST_LOOKUP_SHARED_TTL_MS,
   type EnvironmentId,
   type ProjectId,
+  type PullRequestListResult,
   type PullRequestLookupEntry,
   type PullRequestLookupItem,
 } from "@threadlines/contracts";
 import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
-import { queryOptions, useQueries, type UseQueryResult } from "@tanstack/react-query";
+import {
+  queryOptions,
+  useQueries,
+  type QueryClient,
+  type UseQueryResult,
+} from "@tanstack/react-query";
 import { useCallback } from "react";
 
 import {
@@ -18,6 +24,7 @@ import {
   type PullRequestLookupRequest,
 } from "~/components/pull-requests/pullRequests.logic";
 import { ensureEnvironmentApi } from "~/environmentApi";
+import { readPullRequestRecord } from "~/environments/pullRequests/pullRequestRecordsStore";
 import { useKept } from "~/hooks/useStableIdentity";
 
 import {
@@ -101,6 +108,8 @@ function lookupStaleTimeMs(
 
 interface PendingLookup {
   readonly item: PullRequestLookupItem;
+  readonly signal: AbortSignal;
+  readonly recheck: () => PullRequestLookupData | undefined;
   readonly resolve: (data: PullRequestLookupData) => void;
   readonly reject: (error: Error) => void;
 }
@@ -121,6 +130,82 @@ const pendingLookupBatches = new Map<string, PendingLookupBatch>();
 const activeLookupBatches = new Map<EnvironmentId, number>();
 let pendingLookupFlush: ReturnType<typeof setTimeout> | null = null;
 
+// Only reuse answers that arrived while this request was waiting. A poll or
+// explicit refresh must never satisfy itself with the value it set out to replace.
+function queuedAnswer(client: QueryClient, request: PullRequestLookupRequest) {
+  const { environmentId, projectId, repository, item, host } = request;
+  const key = pullRequestQueryKeys.lookup(environmentId, projectId, repository, item, host);
+  const before = client.getQueryState(key)?.dataUpdateCount ?? 0;
+  const canonicalHost = canonicalSourceControlHost(host);
+  const repositoryKey = repository.toLowerCase();
+  const lists =
+    "number" in item
+      ? (["merged", "open"] as const).map((state) => {
+          const listKey = pullRequestQueryKeys.list(environmentId, state);
+          return { listKey, updates: client.getQueryState(listKey)?.dataUpdateCount ?? 0 };
+        })
+      : [];
+  return (): PullRequestLookupData | undefined => {
+    const current = client.getQueryState<PullRequestLookupData>(key);
+    if (current?.isInvalidated) return;
+    if (current?.data && current.dataUpdateCount > before) {
+      const elapsed = Date.now() - current.dataUpdatedAt;
+      if (elapsed < lookupStaleTimeMs(item, current.data)) {
+        return current.data.supported
+          ? { ...current.data, cacheAgeMs: (current.data.cacheAgeMs ?? 0) + elapsed }
+          : current.data;
+      }
+    }
+    // A capped list cannot tell which fork owns a branch. When a list covers
+    // the thread, useQueries drops that observer and aborts its pending read.
+    if (!("number" in item) || canonicalHost === null) return;
+    for (const { listKey, updates } of lists) {
+      const list = client.getQueryState<PullRequestListResult>(listKey);
+      if (!list?.data || list.isInvalidated || list.dataUpdateCount <= updates) continue;
+      const row = list.data.entries.find(
+        (entry) =>
+          entry.number === item.number &&
+          entry.origin === "workspace" &&
+          canonicalSourceControlHost(entry.host) === canonicalHost &&
+          entry.repository.toLowerCase() === repositoryKey,
+      );
+      if (!row?.observedAt) continue;
+      const observedAt = Date.parse(row.observedAt);
+      const age = Date.now() - observedAt;
+      if (!Number.isFinite(age)) continue;
+      if (row.state !== "merged") {
+        if (
+          row.state !== "open" ||
+          row.provider !== "github" ||
+          row.autoMergeEnabled === undefined ||
+          row.mergeQueueStatus === undefined ||
+          age < 0 ||
+          age >= PULL_REQUEST_LOOKUP_STALE_TIME_MS
+        ) {
+          continue;
+        }
+        const record = readPullRequestRecord(environmentId, row);
+        if (record && Date.parse(record.observedAt) > observedAt) continue;
+        const previous = current?.data;
+        if (
+          previous?.supported &&
+          (previous.pullRequest?.state === "merged" ||
+            Date.parse(previous.observedAt ?? previous.answeredAt) >= observedAt)
+        ) {
+          continue;
+        }
+      }
+      return {
+        supported: true,
+        answeredAt: row.observedAt,
+        observedAt: row.observedAt,
+        cacheAgeMs: Math.max(0, age),
+        pullRequest: { ...row, autoMergeEnabled: row.autoMergeEnabled === true },
+      };
+    }
+  };
+}
+
 /**
  * Each pull request is its own query, so an answer keeps its identity however
  * the set of threads changes around it, and follows its own schedule. The
@@ -130,6 +215,8 @@ let pendingLookupFlush: ReturnType<typeof setTimeout> | null = null;
  */
 function requestPullRequestLookup(
   request: PullRequestLookupRequest,
+  client: QueryClient,
+  signal: AbortSignal,
 ): Promise<PullRequestLookupData> {
   return new Promise((resolve, reject) => {
     const hostKey = canonicalSourceControlHost(request.host) ?? "";
@@ -141,7 +228,13 @@ function requestPullRequestLookup(
       repository: request.repository,
       lookups: [],
     };
-    batch.lookups.push({ item: request.item, resolve, reject });
+    batch.lookups.push({
+      item: request.item,
+      signal,
+      recheck: queuedAnswer(client, request),
+      resolve,
+      reject,
+    });
     pendingLookupBatches.set(batchKey, batch);
     pendingLookupFlush ??= setTimeout(flushPullRequestLookups, PULL_REQUEST_LOOKUP_BATCH_WINDOW_MS);
   });
@@ -159,6 +252,15 @@ function flushPullRequestLookups(): void {
     const lookups: PendingLookup[] = [];
     const remaining: PendingLookup[] = [];
     for (const lookup of batch.lookups) {
+      if (lookup.signal.aborted) {
+        lookup.reject(new Error("Pull request lookup cancelled."));
+        continue;
+      }
+      const answer = lookup.recheck();
+      if (answer) {
+        lookup.resolve(answer);
+        continue;
+      }
       const id = itemKey(lookup.item);
       if (items.size < PULL_REQUEST_LOOKUP_LIMIT || items.has(id)) {
         items.set(id, lookup.item);
@@ -168,6 +270,7 @@ function flushPullRequestLookups(): void {
       }
     }
     if (remaining.length > 0) pendingLookupBatches.set(key, { ...batch, lookups: remaining });
+    if (items.size === 0) continue;
     activeLookupBatches.set(batch.environmentId, active + 1);
     void sendPullRequestLookups(batch, lookups, [...items.values()]).finally(() => {
       const count = activeLookupBatches.get(batch.environmentId)!;
@@ -239,7 +342,7 @@ export function pullRequestLookupQueryOptions(request: PullRequestLookupRequest)
       request.item,
       request.host,
     ),
-    queryFn: () => requestPullRequestLookup(request),
+    queryFn: ({ client, signal }) => requestPullRequestLookup(request, client, signal),
     staleTime: (query) => lookupStaleTimeMs(request.item, query.state.data),
     gcTime: PULL_REQUEST_LOOKUP_GC_TIME_MS,
     refetchInterval: (query) => lookupRefetchIntervalMs(request.item, query.state.data),

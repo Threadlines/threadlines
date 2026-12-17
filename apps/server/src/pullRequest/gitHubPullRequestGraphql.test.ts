@@ -4,6 +4,10 @@ import * as Result from "effect/Result";
 
 import {
   buildGitHubReviewSubmissionJson,
+  buildGitHubAuthoredPullRequestsQuery,
+  buildGitHubRepositoryPullRequestsListQuery,
+  gitHubAuthoredSearchQuery,
+  gitHubPullRequestLookupRequest,
   decodeGitHubAuthoredPullRequestsJson,
   decodeGitHubBranchRulesJson,
   decodeGitHubDetailBaseStateJson,
@@ -421,6 +425,65 @@ describe("decodeGitHubSubjectScopeJson", () => {
       ),
       false,
     );
+  });
+});
+
+describe("GitHub list query budgets", () => {
+  it("bounds exclusions and ignores malformed or oversized repository names", () => {
+    const query = gitHubAuthoredSearchQuery({
+      state: "closed",
+      excludeRepositories: [
+        "x/y is:open",
+        "owner/" + "x".repeat(240),
+        "Owner/Repo0",
+        ...Array.from({ length: 9 }, (_, index) => "owner/repo" + index),
+      ],
+    });
+    assert.equal(
+      query,
+      "is:pr author:@me is:closed is:unmerged -repo:Owner/Repo0 -repo:owner/repo1 -repo:owner/repo2 -repo:owner/repo3 -repo:owner/repo4",
+    );
+    const long = gitHubAuthoredSearchQuery({
+      state: "open",
+      excludeRepositories: Array.from({ length: 5 }, (_, i) => "owner/" + "x".repeat(90) + i),
+    });
+    assert.isAtMost(long.length, 256);
+    assert.lengthOf(long.match(/-repo:/g) ?? [], 2);
+  });
+
+  it("keeps checks and queue timelines on open rows only", () => {
+    for (const build of [
+      buildGitHubAuthoredPullRequestsQuery,
+      buildGitHubRepositoryPullRequestsListQuery,
+    ]) {
+      for (const state of ["merged", "closed"] as const) {
+        const query = build(state);
+        assert.include(query, "viewer { login }");
+        assert.notMatch(
+          query,
+          /commits\(|statusCheckRollup|timelineItems|isInMergeQueue|headRefOid/,
+        );
+        assert.match(query, /labels\(first:/);
+        assert.include(query, "reviewDecision");
+      }
+      const open = build("open");
+      assert.include(open, "statusCheckRollup");
+      assert.include(open, "timelineItems");
+    }
+    const open = buildGitHubRepositoryPullRequestsListQuery("open");
+    assert.include(open, "contexts(first: 100)");
+    assert.include(open, "detailsUrl");
+    assert.include(open, "headRefOid");
+    assert.include(buildGitHubRepositoryPullRequestsListQuery("merged"), "mergeCommit { oid }");
+    const request = gitHubPullRequestLookupRequest({
+      owner: "test",
+      name: "repo",
+      numbers: [1],
+      branches: [],
+    });
+    assert.notInclude(request.query, "defaultBranchRef");
+    assert.notInclude(request.query, "isCrossRepository");
+    assert.include(request.query, "isInMergeQueue");
   });
 });
 

@@ -942,7 +942,10 @@ export const make = Effect.fn("makePullRequestService")(function* () {
   const readViewer = (project: PullRequestProject) => {
     const key = viewerCacheKey(project.provider, project.host, project.workspaceRoot);
     viewerLookupCwdByKey.set(key, project.workspaceRoot);
-    return Cache.get(viewerCache, key);
+    return Effect.gen(function* () {
+      yield* Effect.annotateCurrentSpan({ cacheHit: yield* Cache.has(viewerCache, key) });
+      return yield* Cache.get(viewerCache, key);
+    }).pipe(Effect.withSpan("PullRequestService.viewer"));
   };
 
   /**
@@ -1038,8 +1041,13 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           };
         }
         const generation = listGeneration;
+        const account = authGeneration;
+        let login: string | undefined;
         const { result: rows, observedAt } = yield* observations.observe(
           providerApi.listChangeRequests({
+            onViewer: (viewer) => {
+              login = viewer;
+            },
             cwd: project.workspaceRoot,
             host: project.host,
             repository: project.repository,
@@ -1049,6 +1057,13 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           (found) =>
             found.map((row) => rowRead(project.provider, project.host, project.repository, row)),
         );
+        if (login && account === authGeneration) {
+          yield* Cache.set(
+            viewerCache,
+            viewerCacheKey(project.provider, project.host, project.workspaceRoot),
+            login,
+          );
+        }
         if (project.provider === "github" && state === "open" && generation === listGeneration) {
           observations.rememberOpenList(
             project.remoteKey,
@@ -1092,12 +1107,30 @@ export const make = Effect.fn("makePullRequestService")(function* () {
         input.state,
       );
       projectListLookupInputByKey.set(key, { project: input.project, state: input.state });
-      const listing = Cache.get(projectListCache, key).pipe(
+      const listing = Effect.gen(function* () {
+        yield* Effect.annotateCurrentSpan({
+          state: input.state,
+          cacheHit: yield* Cache.has(projectListCache, key),
+        });
+        return yield* Cache.get(projectListCache, key);
+      }).pipe(
+        Effect.withSpan("PullRequestService.repositoryList"),
         Effect.tap(({ rows, observedAt }) =>
           rememberListedNumbers(input.project, rows, observedAt, input.generation),
         ),
       );
-      return yield* Effect.all([listing, readViewer(input.project)], { concurrency: 2 }).pipe(
+      // GitHub's list fills the host viewer cache, including when there are no rows.
+      const viewer = readViewer(input.project);
+      const read =
+        input.project.provider === "github" &&
+        providerApi.listIncludesWriteAccess?.(input.project.host)
+          ? listing.pipe(
+              Effect.flatMap((result) =>
+                viewer.pipe(Effect.map((login) => [result, login] as const)),
+              ),
+            )
+          : Effect.all([listing, viewer], { concurrency: 2 });
+      return yield* read.pipe(
         Effect.map(([{ rows, observedAt, fetchedAtMs }, viewer]): PullRequestProjectRead => ({
           project: input.project,
           entries: rows.map((row) =>
@@ -1159,6 +1192,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
    */
   const fetchAuthored = (input: {
     readonly covered: ReadonlySet<string>;
+    readonly excludeRepositories: readonly string[];
     readonly anchor: PullRequestProject;
     readonly state: PullRequestListState;
   }): Effect.Effect<RawAuthoredRead> =>
@@ -1174,47 +1208,50 @@ export const make = Effect.fn("makePullRequestService")(function* () {
       if (search === undefined) {
         return Effect.succeed(empty);
       }
-      return readViewer(input.anchor).pipe(
-        Effect.flatMap((viewer) => {
-          // Without a login there is nobody to search for; the workspace rows
-          // still stand, which is what they did before this existed.
-          if (viewer === null || viewer.trim().length === 0) {
-            return Effect.succeed(empty);
-          }
-          const includeRepository = (repository: string) =>
-            !input.covered.has(
-              repositoryScopeKey(input.anchor.provider, input.anchor.host, repository),
-            );
-          return observations
-            .observe(
-              search({
-                cwd: input.anchor.workspaceRoot,
-                host: input.anchor.host,
-                viewer,
-                includeRepository,
-                state: input.state,
-                limit: input.state === "open" ? OPEN_LIST_LIMIT : PULL_REQUEST_SETTLED_LIST_LIMIT,
-              }).pipe(
-                Effect.map((rows) => rows.filter((row) => includeRepository(row.repository))),
-              ),
-              (rows) =>
-                rows.map((row) =>
-                  rowRead(input.anchor.provider, input.anchor.host, row.repository, row),
-                ),
-            )
-            .pipe(
-              Effect.map(({ result: rows, observedAt }): RawAuthoredRead => ({
-                anchor: input.anchor,
-                viewer,
-                rows,
-                observedAt,
-                error: null,
-              })),
-              Effect.catch((error) =>
-                Effect.succeed<RawAuthoredRead>({
-                  anchor: input.anchor,
-                  viewer,
-                  rows: [],
+      const account = authGeneration;
+      let login: string | undefined;
+      const includeRepository = (repository: string) =>
+        !input.covered.has(
+          repositoryScopeKey(input.anchor.provider, input.anchor.host, repository),
+        );
+      return observations
+        .observe(
+          search({
+            cwd: input.anchor.workspaceRoot,
+            host: input.anchor.host,
+            onViewer: (viewer) => {
+              login = viewer;
+            },
+            excludeRepositories: input.excludeRepositories,
+            includeRepository,
+            state: input.state,
+            limit: input.state === "open" ? OPEN_LIST_LIMIT : PULL_REQUEST_SETTLED_LIST_LIMIT,
+          }).pipe(Effect.map((rows) => rows.filter((row) => includeRepository(row.repository)))),
+          (rows) =>
+            rows.map((row) =>
+              rowRead(input.anchor.provider, input.anchor.host, row.repository, row),
+            ),
+        )
+        .pipe(
+          Effect.flatMap(({ result: rows, observedAt }) =>
+            Effect.gen(function* (): Effect.fn.Return<RawAuthoredRead> {
+              if (login && account === authGeneration) {
+                const { provider, host, workspaceRoot } = input.anchor;
+                yield* Cache.set(viewerCache, viewerCacheKey(provider, host, workspaceRoot), login);
+              }
+              const viewer = login ?? (rows.length ? yield* readViewer(input.anchor) : null);
+              return { ...empty, viewer, rows, observedAt };
+            }),
+          ),
+          Effect.withSpan("PullRequestService.authoredSearch", {
+            attributes: { state: input.state },
+          }),
+          Effect.catch((error) =>
+            // Workspace rows already report sign-in and missing CLI failures.
+            error.reason === "unauthenticated" || error.reason === "missing-tool"
+              ? Effect.succeed(empty)
+              : Effect.succeed<RawAuthoredRead>({
+                  ...empty,
                   error: {
                     projectId: input.anchor.projectId,
                     projectTitle: input.anchor.title,
@@ -1225,10 +1262,8 @@ export const make = Effect.fn("makePullRequestService")(function* () {
                     detail: error.detail,
                   },
                 }),
-              ),
-            );
-        }),
-      );
+          ),
+        );
     });
 
   /**
@@ -1420,9 +1455,9 @@ export const make = Effect.fn("makePullRequestService")(function* () {
     );
     const authoredAnchors = key.includeAuthored ? firstProjectPerHost(projects) : [];
     const listViewer = yield* Effect.cached(readViewer(first));
-    const [viewer, results, rawAuthored, initialReleaseStates] = yield* Effect.all(
+    yield* Effect.annotateCurrentSpan({ state: key.state, count: projects.length });
+    const [results, rawAuthored, initialReleaseStates] = yield* Effect.all(
       [
-        listViewer,
         Effect.forEach(
           projects,
           (project, index) =>
@@ -1460,7 +1495,18 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           ? Effect.succeed<ReadonlyArray<RawAuthoredRead>>([])
           : Effect.forEach(
               authoredAnchors,
-              (anchor) => fetchAuthored({ anchor, state: key.state, covered }),
+              (anchor) =>
+                fetchAuthored({
+                  anchor,
+                  state: key.state,
+                  covered,
+                  excludeRepositories: projects
+                    .filter(
+                      (project) =>
+                        project.provider === anchor.provider && project.host === anchor.host,
+                    )
+                    .map((project) => project.repository),
+                }),
               { concurrency: PROJECT_CONCURRENCY },
             ),
         key.state === "merged"
@@ -1473,13 +1519,20 @@ export const make = Effect.fn("makePullRequestService")(function* () {
                     workspaceRoot: project.workspaceRoot,
                     remoteName: project.remoteName,
                   })
-                  .pipe(Effect.map((state) => [project.projectId, state] as const)),
+                  .pipe(
+                    Effect.withSpan("PullRequestService.releaseLookup", {
+                      attributes: { refresh: false },
+                    }),
+                    Effect.map((state) => [project.projectId, state] as const),
+                  ),
               { concurrency: PROJECT_CONCURRENCY },
             ).pipe(Effect.map((pairs) => new Map(pairs)))
           : Effect.succeed(new Map<ProjectId, ResolvedProjectReleaseState | null>()),
       ],
-      { concurrency: 4 },
+      { concurrency: 3 },
     );
+    // A missing workspace repository can still have a successful search on its host.
+    const viewer = rawAuthored[0]?.viewer ?? (yield* listViewer);
 
     const projectReleases: PullRequestProjectReleaseTrack[] = [];
     const classifiedResults =
@@ -1536,14 +1589,20 @@ export const make = Effect.fn("makePullRequestService")(function* () {
                   return [];
                 });
                 if (missingShas.length > 0) {
-                  const refreshed = yield* releaseTracker.resolveForProject(
-                    {
-                      projectId: result.project.projectId,
-                      workspaceRoot: result.project.workspaceRoot,
-                      remoteName: result.project.remoteName,
-                    },
-                    { expectedShas: missingShas },
-                  );
+                  const refreshed = yield* releaseTracker
+                    .resolveForProject(
+                      {
+                        projectId: result.project.projectId,
+                        workspaceRoot: result.project.workspaceRoot,
+                        remoteName: result.project.remoteName,
+                      },
+                      { expectedShas: missingShas },
+                    )
+                    .pipe(
+                      Effect.withSpan("PullRequestService.releaseLookup", {
+                        attributes: { refresh: true, count: missingShas.length },
+                      }),
+                    );
                   if (refreshed !== null) {
                     releaseState = refreshed;
                     enriched = yield* classifyAll(releaseState);

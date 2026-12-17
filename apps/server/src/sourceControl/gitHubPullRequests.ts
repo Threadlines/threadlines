@@ -35,6 +35,8 @@ const GitHubPullRequestSchema = Schema.Struct({
   updatedAt: Schema.optional(Schema.OptionFromNullOr(Schema.DateTimeUtcFromString)),
   /** Null while nothing is armed; an object (its fields unread here) while auto-merge is on. */
   autoMergeRequest: Schema.optional(Schema.NullOr(Schema.Struct({}))),
+  isInMergeQueue: Schema.optional(Schema.Boolean),
+  mergeQueueEntry: Schema.optional(Schema.NullOr(Schema.Struct({ position: Schema.Number }))),
   isCrossRepository: Schema.optional(Schema.Boolean),
   headRepository: Schema.optional(
     Schema.NullOr(
@@ -94,7 +96,12 @@ function normalizeGitHubPullRequestRecord(
     state: normalizeGitHubPullRequestState(raw),
     updatedAt: raw.updatedAt ?? Option.none(),
     ...(raw.autoMergeRequest !== undefined
-      ? { autoMergeEnabled: raw.autoMergeRequest !== null }
+      ? {
+          autoMergeEnabled:
+            raw.isInMergeQueue === true ||
+            raw.mergeQueueEntry != null ||
+            raw.autoMergeRequest !== null,
+        }
       : {}),
     ...(typeof raw.isCrossRepository === "boolean"
       ? { isCrossRepository: raw.isCrossRepository }
@@ -140,3 +147,33 @@ export function decodeGitHubPullRequestJson(
   }
   return Result.fail(result.failure);
 }
+
+const decodeBranchListing = decodeJsonResult(
+  Schema.Struct({
+    data: Schema.Struct({
+      repository: Schema.Struct({
+        pullRequests: Schema.Struct({
+          nodes: Schema.Array(Schema.NullOr(GitHubPullRequestSchema)),
+          pageInfo: Schema.Struct({ hasNextPage: Schema.Boolean }),
+        }),
+      }),
+    }),
+  }),
+);
+
+export function decodeBranchListingJson(raw: string) {
+  return Result.map(decodeBranchListing(raw), ({ data }) => ({
+    more: data.repository.pullRequests.pageInfo.hasNextPage,
+    rows: data.repository.pullRequests.nodes.flatMap((node) =>
+      node ? [normalizeGitHubPullRequestRecord(node)] : [],
+    ),
+  }));
+}
+
+export const isGraphQlListSchemaFallbackDetail = (detail: string): boolean =>
+  /Field '[^']+' doesn't exist on type/iu.test(detail) ||
+  /Unknown type '[^']+'/iu.test(detail) ||
+  /No such type \S+, so it can't be a fragment condition/iu.test(detail) ||
+  /Fragment cannot be spread here/iu.test(detail) ||
+  /Field '[^']+' cannot be selected/iu.test(detail) ||
+  /Unknown argument '[^']+' on field/iu.test(detail);

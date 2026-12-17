@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { ChildProcessSpawner } from "effect/process";
+import { VcsProcessExitError } from "@threadlines/contracts";
 
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as GitHubCli from "./GitHubCli.ts";
@@ -149,6 +150,189 @@ it.effect("uses gh json listing for non-open change request state queries", () =
       Option.some(DateTime.makeUnsafe("2026-01-02T00:00:00.000Z")),
     );
   }),
+);
+
+const enterpriseContext = {
+  provider: {
+    kind: "github" as const,
+    name: "GitHub Self-Hosted",
+    baseUrl: "https://git.corp.internal",
+  },
+  remoteName: "upstream",
+  remoteUrl: "ssh://git@git.corp.internal:2222/Acme/App.git",
+};
+
+it.effect(
+  "reads branch and queue together, matching fork owners and restricting default branch reads",
+  () =>
+    Effect.gen(function* () {
+      let calls = 0;
+      const provider = yield* makeProvider({
+        execute: (input) => {
+          calls++;
+          assert.deepStrictEqual(input.args, [
+            "api",
+            "graphql",
+            "--hostname",
+            "git.corp.internal",
+            "--input",
+            "-",
+          ]);
+          const { query, variables } = JSON.parse(input.stdin ?? "{}");
+          assert.include(query, "isInMergeQueue");
+          assert.include(query, "mergeQueueEntry");
+          assert.include(query, "headRefName: $head");
+          assert.deepStrictEqual(variables, {
+            owner: "Acme",
+            name: "App",
+            head: "main",
+            first: calls === 1 ? 100 : 20,
+            states: calls === 1 ? ["OPEN", "MERGED", "CLOSED"] : ["OPEN"],
+          });
+          const nodes = ["Other", "Fork"].map((owner, index) => ({
+            number: index + 1,
+            title: "Queued",
+            url: "https://git.corp.internal/Acme/App/pull/" + (index + 1),
+            baseRefName: "release",
+            headRefName: "main",
+            state: "OPEN",
+            updatedAt: "2026-01-02T00:00:00.000Z",
+            isCrossRepository: true,
+            headRepository: { nameWithOwner: owner + "/App" },
+            headRepositoryOwner: { login: owner },
+            isInMergeQueue: index === 1,
+            mergeQueueEntry: index === 1 ? { position: 1 } : null,
+            autoMergeRequest: null,
+          }));
+          return Effect.succeed(
+            processResult(
+              JSON.stringify({
+                data: { repository: { pullRequests: { pageInfo: { hasNextPage: false }, nodes } } },
+              }),
+            ),
+          );
+        },
+      });
+      const input = { cwd: "/repo", context: enterpriseContext, limit: 20 };
+      const rows = yield* provider.listChangeRequests({
+        ...input,
+        headSelector: "fork:main",
+        state: "all",
+      });
+      assert.equal(calls, 1);
+      assert.deepStrictEqual(
+        rows.map((row) => [row.number, row.autoMergeEnabled, row.headRepositoryNameWithOwner]),
+        [[2, true, "Fork/App"]],
+      );
+      const open = yield* provider.listChangeRequests({
+        ...input,
+        headSelector: "main",
+        state: "open",
+      });
+      assert.equal(calls, 2);
+      assert.deepStrictEqual(
+        open.map((row) => row.autoMergeEnabled),
+        [false, true],
+      );
+    }),
+);
+
+it.effect("falls back to the CLI on an old queue schema and remembers the host", () =>
+  Effect.gen(function* () {
+    const commands: string[] = [];
+    const provider = yield* makeProvider({
+      execute: (input) => {
+        commands.push(input.args[0]!);
+        return input.args[0] === "api"
+          ? Effect.fail(
+              new GitHubCli.GitHubCliError({
+                operation: "execute",
+                detail: "Field 'isInMergeQueue' doesn't exist on type 'PullRequest'",
+              }),
+            )
+          : Effect.succeed(processResult("[]"));
+      },
+    });
+    for (const headSelector of ["one", "two"]) {
+      yield* provider.listChangeRequests({
+        cwd: "/repo",
+        context: enterpriseContext,
+        headSelector,
+        state: "all",
+      });
+    }
+    assert.deepStrictEqual(commands, ["api", "pr", "pr"]);
+  }),
+);
+
+it.effect("skips CLI fallback for missing gh, auth, rate limits and connection failures", () =>
+  Effect.gen(function* () {
+    for (const detail of [
+      "GitHub CLI (`gh`) is required but not available on PATH.",
+      "GitHub CLI is not authenticated. Run `gh auth login` and retry.",
+      "gh: API rate limit exceeded (HTTP 403)",
+      "gh: Too Many Requests (HTTP 429)",
+      "error connecting to api.github.com",
+      "VcsProcessTimeoutError: command timed out",
+    ]) {
+      const commands: string[] = [];
+      const provider = yield* makeProvider({
+        execute: (input) => {
+          commands.push(input.args[0]!);
+          return Effect.fail(new GitHubCli.GitHubCliError({ operation: "execute", detail }));
+        },
+      });
+      const error = yield* provider
+        .listChangeRequests({
+          cwd: "/repo",
+          context: enterpriseContext,
+          headSelector: "feature",
+          state: "all",
+        })
+        .pipe(Effect.flip);
+      assert.equal(error.operation, "listChangeRequests");
+      assert.equal(error.detail, detail);
+      assert.deepStrictEqual(commands, ["api"], detail);
+    }
+  }),
+);
+
+it.effect(
+  "falls back for a queue field permission error without disabling GraphQL for the host",
+  () =>
+    Effect.gen(function* () {
+      const commands: string[] = [];
+      const cli = GitHubCli.layer.pipe(
+        Layer.provide(
+          Layer.mock(VcsProcess.VcsProcess)({
+            run: (input) => {
+              commands.push(input.args[0]!);
+              if (input.args[0] === "pr") return Effect.succeed(processResult("[]"));
+              return Effect.fail(
+                new VcsProcessExitError({
+                  operation: "GitHubCli.execute",
+                  command: "gh api graphql",
+                  cwd: "/repo",
+                  exitCode: 1,
+                  detail:
+                    "GraphQL: Resource not accessible by integration (repository.pullRequests.nodes.0.mergeQueueEntry)",
+                }),
+              );
+            },
+          }),
+        ),
+      );
+      const provider = yield* GitHubSourceControlProvider.make().pipe(Effect.provide(cli));
+      for (const headSelector of ["one", "two"]) {
+        yield* provider.listChangeRequests({
+          cwd: "/repo",
+          context: enterpriseContext,
+          headSelector,
+          state: "all",
+        });
+      }
+      assert.deepStrictEqual(commands, ["api", "pr", "api", "pr"]);
+    }),
 );
 
 it.effect("includes queue membership for open PRs in an all-state branch listing", () =>

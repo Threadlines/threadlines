@@ -345,6 +345,7 @@ export function buildGitHubRepositoryPullRequestsListQuery(state: PullRequestLis
   const openFields =
     state === "open"
       ? `
+        headRefOid
         isInMergeQueue
         ${LIST_QUEUE_FIELDS}
         commits(last: 1) {
@@ -368,7 +369,6 @@ export function buildGitHubRepositoryPullRequestsListQuery(state: PullRequestLis
                     ... on StatusContext {
                       context
                       state
-                      description
                       targetUrl
                     }
                   }
@@ -380,12 +380,12 @@ export function buildGitHubRepositoryPullRequestsListQuery(state: PullRequestLis
       : "";
   const mergedFields = state === "merged" ? "\n        mergeCommit { oid }" : "";
   return `query($owner: String!, $name: String!, $first: Int!) {
+  viewer { login }
   repository(owner: $owner, name: $name) {
     viewerPermission
     pullRequests(first: $first, states: [${REPOSITORY_LIST_STATE[state]}], orderBy: { field: CREATED_AT, direction: DESC }) {
       pageInfo { hasNextPage }
       nodes {
-        id
         number
         title
         url
@@ -395,10 +395,8 @@ export function buildGitHubRepositoryPullRequestsListQuery(state: PullRequestLis
         deletions
         createdAt
         updatedAt
-        mergedAt
-        closedAt
+        ${state === "merged" ? "mergedAt" : state === "closed" ? "closedAt" : ""}
         headRefName
-        headRefOid
         isCrossRepository
         baseRefName
         mergeable
@@ -436,17 +434,26 @@ const AUTHORED_CONNECTION_PAGE_SIZE = 20;
  * of its last commit, since a search cannot be asked for `statusCheckRollup`
  * the way `gh pr list` is.
  */
-export const AUTHORED_PULL_REQUESTS_GRAPHQL_QUERY = `query($q: String!, $first: Int!) {
+export function buildGitHubAuthoredPullRequestsQuery(state: PullRequestListState): string {
+  const openFields =
+    state === "open"
+      ? `
+        id
+        isInMergeQueue
+        ${LIST_QUEUE_FIELDS}
+        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }`
+      : "";
+  return `query($q: String!, $first: Int!) {
+  viewer { login }
   search(query: $q, type: ISSUE, first: $first) {
     nodes {
       ... on PullRequest {
-        id
         number
         title
         url
         isDraft
         state
-        mergedAt
+        ${state === "merged" ? "mergedAt" : ""}
         createdAt
         updatedAt
         headRefName
@@ -457,19 +464,17 @@ export const AUTHORED_PULL_REQUESTS_GRAPHQL_QUERY = `query($q: String!, $first: 
         mergeStateStatus
         reviewDecision
         autoMergeRequest { enabledAt }
-        isInMergeQueue
-        ${LIST_QUEUE_FIELDS}
         author { login avatarUrl }
         repository { nameWithOwner viewerPermission }
         labels(first: ${AUTHORED_CONNECTION_PAGE_SIZE}) { nodes { name color } }
         reviewRequests(first: ${AUTHORED_CONNECTION_PAGE_SIZE}) {
           nodes { requestedReviewer { ... on User { login } } }
-        }
-        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+        }${openFields}
       }
     }
   }
 }`;
+}
 
 /**
  * GitHub counts a merged pull request as closed as well, so the closed slice
@@ -481,12 +486,26 @@ const AUTHORED_SEARCH_STATE: Readonly<Record<PullRequestListState, string>> = {
   closed: "is:closed is:unmerged",
 };
 
-/** The search phrase {@link AUTHORED_PULL_REQUESTS_GRAPHQL_QUERY} runs. */
+/** The search phrase {@link buildGitHubAuthoredPullRequestsQuery} runs. */
 export function gitHubAuthoredSearchQuery(input: {
-  readonly viewer: string;
+  readonly excludeRepositories?: readonly string[];
   readonly state: PullRequestListState;
 }): string {
-  return `is:pr author:${input.viewer.trim()} ${AUTHORED_SEARCH_STATE[input.state]}`;
+  let query = `is:pr author:@me ${AUTHORED_SEARCH_STATE[input.state]}`;
+  // Budget each exclusion as a NOT and count even qualifiers toward the length limit.
+  // The service still filters every covered repository before publishing observations.
+  const excluded = new Set<string>();
+  for (const repository of input.excludeRepositories ?? []) {
+    if (excluded.size === 5) break;
+    if (!/^[a-z0-9_-]+\/[a-z0-9_.-]+$/iu.test(repository)) continue;
+    const key = repository.toLowerCase();
+    if (excluded.has(key)) continue;
+    const term = ` -repo:${repository}`;
+    if (query.length + term.length > 256) continue;
+    query += term;
+    excluded.add(key);
+  }
+  return query;
 }
 
 /**
@@ -496,7 +515,7 @@ export function gitHubAuthoredSearchQuery(input: {
  * costs GitHub about one point however many pull requests it names.
  */
 const LOOKUP_PULL_REQUEST_FIELDS =
-  "number title url state isDraft headRefName baseRefName additions deletions createdAt updatedAt mergedAt closedAt isCrossRepository isInMergeQueue autoMergeRequest { enabledAt }";
+  "number title url state isDraft headRefName baseRefName additions deletions createdAt updatedAt mergedAt closedAt autoMergeRequest { enabledAt }";
 
 /**
  * How many candidates a branch is asked for, open and settled separately so a
@@ -519,15 +538,17 @@ export function gitHubPullRequestLookupRequest(input: {
   readonly variables: Readonly<Record<string, GitHubGraphQlVariable>>;
 } {
   const declarations = ["$owner: String!", "$name: String!"];
-  const selections = ["defaultBranchRef { name }"];
+  const selections = input.branches.length ? ["defaultBranchRef { name }"] : [];
   const variables: Record<string, GitHubGraphQlVariable> = { owner: input.owner, name: input.name };
   input.numbers.forEach((number, index) => {
     declarations.push(`$n${index}: Int!`);
     variables[`n${index}`] = number;
-    selections.push(`n${index}: pullRequest(number: $n${index}) { ...LookupFields }`);
+    selections.push(
+      `n${index}: pullRequest(number: $n${index}) { ...LookupFields isInMergeQueue }`,
+    );
   });
   const candidates = (alias: string, index: number, states: string) =>
-    `${alias}${index}: pullRequests(headRefName: $b${index}, states: [${states}], first: ${LOOKUP_BRANCH_CANDIDATES}, orderBy: { field: CREATED_AT, direction: DESC }) { pageInfo { hasNextPage } nodes { ...LookupFields } }`;
+    `${alias}${index}: pullRequests(headRefName: $b${index}, states: [${states}], first: ${LOOKUP_BRANCH_CANDIDATES}, orderBy: { field: CREATED_AT, direction: DESC }) { pageInfo { hasNextPage } nodes { ...LookupFields isCrossRepository ${alias === "bo" ? "isInMergeQueue" : ""} } }`;
   input.branches.forEach((branch, index) => {
     declarations.push(`$b${index}: String!`);
     variables[`b${index}`] = branch;
@@ -1779,6 +1800,7 @@ type RawAuthoredNode = typeof RawAuthoredNodeSchema.Type;
 
 const RawAuthoredSearchSchema = Schema.Struct({
   data: Schema.Struct({
+    viewer: Schema.optional(Schema.Struct({ login: Schema.String })),
     search: Schema.NullOr(
       Schema.Struct({ nodes: Schema.Array(Schema.NullOr(RawAuthoredNodeSchema)) }),
     ),
@@ -1860,11 +1882,14 @@ function toGitHubListRowShape(node: RawAuthoredNode): unknown {
  */
 export function decodeGitHubAuthoredPullRequestsJson(
   raw: string,
+  onViewer?: (login: string) => void,
 ): Result.Result<ReadonlyArray<GitHubAuthoredPullRequestRow>, DecodeFailure> {
   const decoded = decodeAuthoredSearch(raw);
   if (!Result.isSuccess(decoded)) {
     return Result.fail(decoded.failure);
   }
+  const login = nonEmptyText(decoded.success.data.viewer?.login);
+  if (login) onViewer?.(login);
 
   const rows: GitHubAuthoredPullRequestRow[] = [];
   for (const node of decoded.success.data.search?.nodes ?? []) {
@@ -2037,6 +2062,7 @@ const RawRepositoryListNodeSchema = Schema.Struct({
 
 const RawRepositoryPullRequestsListSchema = Schema.Struct({
   data: Schema.Struct({
+    viewer: Schema.optional(Schema.Struct({ login: Schema.String })),
     repository: Schema.NullOr(
       Schema.Struct({
         viewerPermission: Schema.optional(Schema.NullOr(Schema.String)),
@@ -2064,11 +2090,14 @@ const decodeRepositoryPullRequestsList = decodeJsonResult(RawRepositoryPullReque
  */
 export function decodeGitHubRepositoryPullRequestsListJson(
   raw: string,
+  onViewer?: (login: string) => void,
 ): Result.Result<ReadonlyArray<GitHubPullRequestListRow> | null, DecodeFailure> {
   const decoded = decodeRepositoryPullRequestsList(raw);
   if (!Result.isSuccess(decoded)) {
     return Result.fail(decoded.failure);
   }
+  const login = nonEmptyText(decoded.success.data.viewer?.login);
+  if (login) onViewer?.(login);
   const repository = decoded.success.data.repository;
   if (repository === null) {
     return Result.succeed(null);

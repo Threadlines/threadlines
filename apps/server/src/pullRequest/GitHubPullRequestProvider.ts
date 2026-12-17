@@ -7,6 +7,7 @@ import * as Result from "effect/Result";
 import type * as Schema from "effect/Schema";
 
 import { pullRequestChecksInMotion } from "@threadlines/shared/pullRequestPolling";
+import { isGraphQlListSchemaFallbackDetail } from "../sourceControl/gitHubPullRequests.ts";
 import { withGitHubMergeQueue } from "../sourceControl/gitHubMergeQueue.ts";
 import type {
   PullRequestAction,
@@ -50,7 +51,7 @@ import {
 } from "./gitHubPullRequestDetail.ts";
 import {
   ADD_REACTION_GRAPHQL_MUTATION,
-  AUTHORED_PULL_REQUESTS_GRAPHQL_QUERY,
+  buildGitHubAuthoredPullRequestsQuery,
   AUTHORED_QUEUE_CHECKS_QUERY,
   decodeAuthoredQueueChecks,
   AUTO_MERGE_READINESS_GRAPHQL_QUERY,
@@ -380,6 +381,9 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
       ...(input.maxOutputBytes === undefined ? {} : { maxOutputBytes: input.maxOutputBytes }),
     });
 
+  const recordBytes = (output: { readonly stdout: string }) =>
+    Effect.annotateCurrentSpan({ responseBytes: Buffer.byteLength(output.stdout) });
+
   const graphqlRead = <A>(input: {
     readonly operation: string;
     readonly cwd: string;
@@ -387,9 +391,11 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
     readonly query: string;
     readonly variables: Readonly<Record<string, GitHubGraphQlVariable>>;
     readonly maxOutputBytes?: number;
+    readonly traceResponse?: boolean;
     readonly decode: (raw: string) => Result.Result<A, Cause.Cause<Schema.SchemaError>>;
   }) =>
     graphql(input).pipe(
+      Effect.tap((output) => (input.traceResponse ? recordBytes(output) : Effect.void)),
       Effect.flatMap((output) => {
         const decoded = input.decode(output.stdout.trim());
         return Result.isSuccess(decoded)
@@ -631,6 +637,11 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
           missing.push(baseBranch);
         }
       }
+      yield* Effect.annotateCurrentSpan({
+        count: branches.size,
+        cacheHit: missing.length === 0,
+        missingCount: missing.length,
+      });
       if (missing.length === 0) return rules;
       const authGenBeforeRead = authGeneration;
       const { owner, name } = repositoryParts(input.repository);
@@ -638,6 +649,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
         operation: "detail",
         cwd: input.cwd,
         ...(input.host === undefined ? {} : { host: input.host }),
+        traceResponse: true,
         ...branchRulesRequest(owner, name, missing),
         decode: (raw) => decodeGitHubBranchRulesJson(raw, missing),
       }).pipe(
@@ -656,7 +668,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
         }
       }
       return rules;
-    });
+    }).pipe(Effect.withSpan("GitHubPullRequestProvider.branchRules"));
 
   const completeUnresolvedThreadCount = (
     input: ProviderRepositoryRef & { readonly number: number },
@@ -824,6 +836,10 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
             stdin: encodeGraphQlRequestJson(request),
           })
           .pipe(
+            Effect.tap(recordBytes),
+            Effect.withSpan("GitHubPullRequestProvider.branchLookup", {
+              attributes: { branchCount: input.branches.length, numberCount: input.numbers.length },
+            }),
             Effect.catch((error) =>
               GitHubCli.isGitHubPullRequestNotFound(error) && input.numbers.length > 0
                 ? Effect.succeed(null)
@@ -1047,8 +1063,14 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
         ...(input.host === undefined ? {} : { host: input.host }),
         query: request.query,
         variables: request.variables,
+        traceResponse: true,
         decode: (raw) => decodeGitHubListBehindCheckJson(raw, numbers),
-      }).pipe(Effect.catch(() => Effect.succeed<ReadonlySet<number>>(new Set())));
+      }).pipe(
+        Effect.withSpan("GitHubPullRequestProvider.behindChecks", {
+          attributes: { count: numbers.length },
+        }),
+        Effect.catch(() => Effect.succeed<ReadonlySet<number>>(new Set())),
+      );
       if (behindNumbers.size === 0) {
         return checkedRows;
       }
@@ -1066,14 +1088,6 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
 
   /** Hosts (such as older GHES) whose GraphQL schema lacks fields in the unified list query. */
   const graphqlListUnsupportedHosts = new Set<string>();
-
-  const isGraphQlListSchemaFallbackDetail = (detail: string): boolean =>
-    /Field '[^']+' doesn't exist on type/iu.test(detail) ||
-    /Unknown type '[^']+'/iu.test(detail) ||
-    /No such type \S+, so it can't be a fragment condition/iu.test(detail) ||
-    /Fragment cannot be spread here/iu.test(detail) ||
-    /Field '[^']+' cannot be selected/iu.test(detail) ||
-    /Unknown argument '[^']+' on field/iu.test(detail);
 
   const listChangeRequestsViaCli = (
     validated: ProviderRepositoryRef & {
@@ -1098,6 +1112,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
         listFieldsFor(validated.state),
       ],
     }).pipe(
+      Effect.tap(recordBytes),
       Effect.flatMap((output) => {
         const raw = output.stdout.trim();
         if (raw.length === 0) {
@@ -1113,6 +1128,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
 
   const listChangeRequestsViaGraphql = (
     validated: ProviderRepositoryRef & {
+      readonly onViewer?: (login: string) => void;
       readonly state: PullRequestListState;
       readonly limit: number;
     },
@@ -1133,6 +1149,7 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
         maxOutputBytes: LIST_MAX_OUTPUT_BYTES,
       })
       .pipe(
+        Effect.tap(recordBytes),
         Effect.matchEffect({
           onFailure: (error) => {
             const providerError = toProviderError("list", error);
@@ -1145,7 +1162,10 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
             return Effect.fail(providerError);
           },
           onSuccess: (output) => {
-            const decoded = decodeGitHubRepositoryPullRequestsListJson(output.stdout.trim());
+            const decoded = decodeGitHubRepositoryPullRequestsListJson(
+              output.stdout.trim(),
+              validated.onViewer,
+            );
             if (!Result.isSuccess(decoded)) {
               return Effect.fail(decodeError("list", "GraphQL", decoded.failure));
             }
@@ -1175,6 +1195,8 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
         cwd: input.cwd,
         args: ["auth", "status", "--json", "hosts"],
       }).pipe(
+        Effect.tap(recordBytes),
+        Effect.withSpan("GitHubPullRequestProvider.viewer"),
         Effect.map((output): string | null => {
           const status = parseGitHubAuthStatus(output.stdout);
           const account = findAuthenticatedGitHubAccount(status.accounts, resolveHost(input.host));
@@ -1198,6 +1220,10 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
               }),
             );
         return readRows.pipe(
+          Effect.tap((rows) => Effect.annotateCurrentSpan({ count: rows.length })),
+          Effect.withSpan("GitHubPullRequestProvider.repositoryList", {
+            attributes: { state: validated.state },
+          }),
           Effect.flatMap((rows) =>
             withAuthorAvatars({
               operation: "list",
@@ -1217,13 +1243,18 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
         operation: "listAuthored",
         cwd: input.cwd,
         ...(input.host === undefined ? {} : { host: input.host }),
-        query: AUTHORED_PULL_REQUESTS_GRAPHQL_QUERY,
+        query: buildGitHubAuthoredPullRequestsQuery(input.state),
         variables: {
-          q: gitHubAuthoredSearchQuery({ viewer: input.viewer, state: input.state }),
+          q: gitHubAuthoredSearchQuery(input),
           first: input.limit,
         },
-        decode: decodeGitHubAuthoredPullRequestsJson,
+        traceResponse: true,
+        decode: (raw) => decodeGitHubAuthoredPullRequestsJson(raw, input.onViewer),
       }).pipe(
+        Effect.tap((rows) => Effect.annotateCurrentSpan({ count: rows.length })),
+        Effect.withSpan("GitHubPullRequestProvider.authoredSearch", {
+          attributes: { state: input.state },
+        }),
         Effect.flatMap((rows) =>
           Effect.gen(function* () {
             const ids = rows.flatMap((row) =>
@@ -1241,8 +1272,14 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
               ...(input.host === undefined ? {} : { host: input.host }),
               query: AUTHORED_QUEUE_CHECKS_QUERY,
               variables: { ids },
+              traceResponse: true,
               decode: decodeAuthoredQueueChecks,
-            }).pipe(Effect.catch(() => Effect.succeed(null)));
+            }).pipe(
+              Effect.withSpan("GitHubPullRequestProvider.mergeQueueChecks", {
+                attributes: { count: ids.length },
+              }),
+              Effect.catch(() => Effect.succeed(null)),
+            );
             if (!byId) return rows;
             const now = yield* Clock.currentTimeMillis;
             return rows.map((row) => {
@@ -1755,8 +1792,10 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
                   ...(validated.host === undefined ? {} : { host: validated.host }),
                   query: MERGE_QUEUE_STANDING_GRAPHQL_QUERY,
                   variables: graphQlVariables(validated),
+                  traceResponse: true,
                   decode: decodeGitHubMergeQueueStandingJson,
                 }).pipe(
+                  Effect.withSpan("GitHubPullRequestProvider.mergeQueueLookup"),
                   Effect.flatMap((queuedId) =>
                     queuedId === null
                       ? action(null)

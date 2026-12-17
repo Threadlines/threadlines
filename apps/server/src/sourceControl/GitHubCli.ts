@@ -233,7 +233,7 @@ function normalizeGitHubCliError(
 
   if (
     lower.includes("could not resolve to a pullrequest") ||
-    lower.includes("repository.pullrequest") ||
+    /repository\.pullrequest\b/u.test(lower) ||
     lower.includes("no pull requests found for branch") ||
     lower.includes("pull request not found")
   ) {
