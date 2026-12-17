@@ -413,6 +413,10 @@ jobs:
     if: ${{ needs.preflight.outputs.build_windows == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 30
+    environment: windows-signing
+    permissions:
+      contents: write
+      id-token: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -461,7 +465,6 @@ jobs:
           AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ vars.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME }}
           AZURE_TRUSTED_SIGNING_ACCOUNT_NAME: ${{ vars.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
         run: |
           if ($env:THREADLINES_DESKTOP_SIGNED -ne "true") {
@@ -474,7 +477,6 @@ jobs:
             "AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME",
             "AZURE_TRUSTED_SIGNING_ACCOUNT_NAME",
             "AZURE_CLIENT_ID",
-            "AZURE_CLIENT_SECRET",
             "AZURE_TENANT_ID"
           )
           $missing = $required | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) }
@@ -505,6 +507,24 @@ jobs:
           Import-Module TrustedSigning -RequiredVersion $moduleVersion -Force
           Get-Command Invoke-TrustedSigning -ErrorAction Stop | Out-Null
 
+      - name: Log in to Azure via OIDC
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Warm Azure Trusted Signing token cache
+        shell: pwsh
+        run: |
+          # GitHub OIDC assertions expire after 5 minutes, while the NSIS build
+          # signs files past that mark. Fetch the 1-hour signing access token
+          # into the Azure CLI MSAL cache now so DefaultAzureCredential reuses it.
+          az account get-access-token --resource https://codesigning.azure.net --output none
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to acquire an Azure Trusted Signing access token via Azure CLI OIDC."
+          }
+
       - name: Build Windows installer
         env:
           THREADLINES_DESKTOP_SIGNED: ${{ vars.THREADLINES_DESKTOP_SIGNED == 'true' && 'true' || 'false' }}
@@ -512,9 +532,6 @@ jobs:
           AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ vars.AZURE_TRUSTED_SIGNING_ENDPOINT }}
           AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ vars.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME }}
           AZURE_TRUSTED_SIGNING_ACCOUNT_NAME: ${{ vars.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           THREADLINES_POSTHOG_KEY: ${{ secrets.THREADLINES_POSTHOG_KEY }}
           THREADLINES_POSTHOG_HOST: ${{ vars.THREADLINES_POSTHOG_HOST }}
           THREADLINES_TELEMETRY_ENABLED: ${{ vars.THREADLINES_TELEMETRY_ENABLED }}

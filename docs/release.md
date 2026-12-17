@@ -399,9 +399,27 @@ Apple, waits for acceptance, staples the ticket, and validates the staple.
 
 ## Windows Signing
 
-The release workflow requires Windows signing before upload. Configure
-`THREADLINES_DESKTOP_SIGNED=true` and the Azure Trusted Signing variables and
-secrets used by `.github/workflows/release.yml`.
+The release workflow requires Windows signing before upload. Set repository
+variable `THREADLINES_DESKTOP_SIGNED=true`, configure the Azure Trusted Signing
+variables (`AZURE_TRUSTED_SIGNING_PUBLISHER_NAME`,
+`AZURE_TRUSTED_SIGNING_ENDPOINT`, `AZURE_TRUSTED_SIGNING_ACCOUNT_NAME`, and
+`AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME`), and set the `AZURE_CLIENT_ID`
+and `AZURE_TENANT_ID` secrets used by `.github/workflows/release.yml`.
+
+The `windows` job runs in the `windows-signing` GitHub environment, logs in to
+Azure with GitHub Actions OIDC (`id-token: write`) instead of a client secret,
+and warms the Azure CLI token cache for `https://codesigning.azure.net` before
+packaging starts so later signing calls reuse the 1-hour access token.
+
+To configure Windows OIDC signing:
+
+- In GitHub repository settings, create the `windows-signing` environment and
+  limit its deployment branches and tags to `main` and `v*.*.*`.
+- On the Entra ID app registration, add a federated identity credential for
+  `Threadlines/threadlines` targeting environment `windows-signing` (subject
+  `repo:Threadlines/threadlines:environment:windows-signing`, audience
+  `api://AzureADTokenExchange`). Using an environment lets both `main`
+  dispatches and `v*.*.*` tag pushes match the same credential.
 
 ## Linux AppImage
 
