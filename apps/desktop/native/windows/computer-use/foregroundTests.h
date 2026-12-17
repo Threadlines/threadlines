@@ -107,6 +107,8 @@ void foregroundTests() {
         require(anyKeyDown([&](int key) { return key == held ? 0x8000 : 0; }), "held input");
     require(!anyKeyDown([](int){return 1;}), "ignore old key transitions");
     Activity a;
+    require((a.tag & ~ULONG_PTR(UINT32_MAX)) == 0 && (a.tag & 1) == 1 && a.own(true, DWORD(a.tag)),
+            "32-bit SendInput tag");
     a.armed = true;
     a.radius = 18;
     RAWINPUT raw{};
@@ -213,36 +215,47 @@ void foregroundTests() {
 int foregroundClient(DWORD parent) {
     if (!GetEnvironmentVariableW(L"GITHUB_ACTIONS", nullptr, 0) ||
         processParents().at(GetCurrentProcessId()) != parent) return 1;
-    checkIntegrity(GetCurrentProcess());
-    checkDesktop();
-    auto owner = GetCurrentProcessId();
-    auto app = identify(parent, owner, processParents(), uuid());
-    auto window = FindWindowW(L"InspectionFixture", L"Fixture title");
-    require(window && windowPid(window) == parent, "disposable target");
-    auto bounds = boundsOf(window);
-    History history;
-    auto snapshot = TreeReader(Object{}, bounds, parent).read(window, 1, history);
-    Object p;
-    number(p, L"pid", parent);
-    put(p, L"snapshotId", snapshot.GetNamedString(L"snapshotId"));
-    for (auto& [ref, saved] : history.snapshots.back().refs)
-        if (saved.key.name == L"Read fixture") put(p, L"ref", ref);
-    Request r{L"foreground_click", p};
-    ForegroundTarget target;
-    auto info = target.prepare(window, app, history, r);
-    InputState input;
-    auto activity = std::make_shared<Activity>();
-    input.begin(0, activity);
-    InputMonitor monitor(*activity);
-    ForegroundRun action{owner, input, 0, *activity, [&](Object const& args){ target.verify(args); }};
-    action.pin(parent, info);
-    monitor.waitForPause([&]{ action.check(); });
-    action.activate(false);
-    POINT coveredPoint{250, 120};
-    fails(L"WINDOW_OCCLUDED", [&]{ action.guard(&coveredPoint, false); });
-    action.run(r, info);
-    require(input.sent && input.finish(), "live SendInput");
-    return 0;
+    try {
+        checkIntegrity(GetCurrentProcess());
+        checkDesktop();
+        auto owner = GetCurrentProcessId();
+        auto app = identify(parent, owner, processParents(), uuid());
+        auto window = FindWindowW(L"InspectionFixture", L"Fixture title");
+        require(window && windowPid(window) == parent, "disposable target");
+        auto bounds = boundsOf(window);
+        History history;
+        auto snapshot = TreeReader(Object{}, bounds, parent).read(window, 1, history);
+        Object p;
+        number(p, L"pid", parent);
+        put(p, L"snapshotId", snapshot.GetNamedString(L"snapshotId"));
+        for (auto& [ref, saved] : history.snapshots.back().refs)
+            if (saved.key.name == L"Read fixture") put(p, L"ref", ref);
+        Request r{L"foreground_click", p};
+        ForegroundTarget target;
+        auto info = target.prepare(window, app, history, r);
+        InputState input;
+        auto activity = std::make_shared<Activity>();
+        input.begin(0, activity);
+        InputMonitor monitor(*activity);
+        ForegroundRun action{owner, input, 0, *activity, [&](Object const& args){ target.verify(args); }};
+        action.pin(parent, info);
+        monitor.waitForPause([&]{ action.check(); });
+        action.activate(false);
+        POINT coveredPoint{250, 120};
+        fails(L"WINDOW_OCCLUDED", [&]{ action.guard(&coveredPoint, false); });
+        action.run(r, info);
+        require(input.sent && input.finish(), "live SendInput");
+        return 0;
+    } catch (Failure const& e) {
+        std::cout << to_string(e.code) << ": " << to_string(e.message) << std::endl;
+        return 1;
+    } catch (std::exception const& e) {
+        std::cout << e.what() << std::endl;
+        return 1;
+    } catch (hresult_error const& e) {
+        std::cout << to_string(e.message()) << std::endl;
+        return 1;
+    }
 }
 void liveForegroundTests() {
     if (!GetEnvironmentVariableW(L"GITHUB_ACTIONS", nullptr, 0)) return;
@@ -254,7 +267,13 @@ void liveForegroundTests() {
     Fixture f(WS_POPUP);
     Worker client(GetCurrentProcessId(), true, false, true);
     DWORD code{};
-    require(WaitForSingleObject(client.process.get(), 10000) == WAIT_OBJECT_0 &&
-            GetExitCodeProcess(client.process.get(), &code) && code == 0, "live foreground client");
+    bool exited = WaitForSingleObject(client.process.get(), 10000) == WAIT_OBJECT_0 &&
+                  GetExitCodeProcess(client.process.get(), &code);
+    if (!exited || code != 0) {
+        std::string diag;
+        if (exited && client.reader.line(diag, 4096))
+            std::cerr << "live foreground client: " << diag << std::endl;
+        require(false, "live foreground client");
+    }
     std::cout << "Live foreground SendInput and occlusion passed" << std::endl;
 }

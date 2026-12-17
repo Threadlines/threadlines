@@ -8,9 +8,10 @@ inline const Failure takeover{L"USER_TOOK_CONTROL", L"Input stopped because some
 inline const Failure monitorLost{L"MONITOR_UNAVAILABLE", L"Windows input monitoring is unavailable."};
 inline const Failure cancelled{L"ABORTED", L"Foreground control stopped."};
 
+// Windows truncates SendInput dwExtraInfo to 32 bits in MOUSE_INPUT_DATA and
+// KEYBOARD_INPUT_DATA before delivering it to low-level hooks.
 inline ULONG_PTR inputTag() {
-    static const auto tag = (ULONG_PTR(CryptographicBuffer::GenerateRandomNumber()) << 32) |
-                             CryptographicBuffer::GenerateRandomNumber() | 1;
+    static const auto tag = ULONG_PTR(CryptographicBuffer::GenerateRandomNumber() | 1);
     return tag;
 }
 
