@@ -3059,11 +3059,15 @@ label:has(> select#reasoning-effort) select {
   height: 36px;
   line-height: 20px;
 }
+/* The name takes the width it needs, so the step follows straight after it.
+   A long name gives way before it can starve the step. */
 .side-name {
-  flex: 0 0 min(40%, 13rem);
+  flex: 0 1 auto;
+  max-width: min(45%, 20rem);
 }
 .side-tail {
   flex: 1;
+  margin-left: 4px;
 }
 [data-timeline-row-kind="review-arrival"] {
   --side-middle: 18px;
@@ -3100,10 +3104,12 @@ label:has(> select#reasoning-effort) select {
   }
   .side-name {
     flex: 1;
+    max-width: none;
   }
   .side-tail {
     order: 1;
     flex: 0 0 100%;
+    margin-left: 0;
     padding-left: 22px;
   }
   /* Stop sits beside the first of the row's two lines. */
