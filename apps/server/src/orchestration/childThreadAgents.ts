@@ -63,15 +63,31 @@ export function childAgentRefusal(
   provider: ServerProvider,
   interactionMode: ProviderInteractionMode,
 ): string | null {
+  // An unfinished check says nothing yet about the install or the sign-in, and
+  // some providers count as not installed until it finishes. A sign-in that is
+  // known decides below, even when a later check timed out.
+  if (provider.enabled && isProviderAvailable(provider) && provider.auth.status === "unknown") {
+    if (provider.statusReason === "provider_probe_pending") {
+      return "it is still being checked, so try again in a moment";
+    }
+    if (provider.statusReason === "provider_probe_timeout") {
+      return "its last check timed out, so try again in a minute";
+    }
+  }
   const available = provider.enabled && provider.installed && isProviderAvailable(provider);
   if (
     available &&
     provider.driver === ACP_REGISTRY_DRIVER_KIND &&
-    provider.status === "ready" &&
     provider.runnable !== false &&
     provider.auth.status === "unknown"
   ) {
-    return "it is ready, but Threadlines can't verify its sign-in";
+    if (provider.status === "ready") {
+      return "it is ready, but Threadlines can't verify its sign-in";
+    }
+    // Installed, but its health check couldn't open a session (AcpRegistrySupport).
+    if (provider.status === "warning") {
+      return "it couldn't open a chat when Threadlines last checked it";
+    }
   }
   if (
     !available ||
