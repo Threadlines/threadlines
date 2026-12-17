@@ -68,21 +68,35 @@ function folderTail(cwd: string): string {
   return parts.length <= 2 ? cwd : `…/${parts.slice(-2).join("/")}`;
 }
 
+function rankInOrder(orderKeys: readonly string[], rankByKey: ReadonlyMap<string, number>): number {
+  let earliest = Number.POSITIVE_INFINITY;
+  for (const key of orderKeys) {
+    const rank = rankByKey.get(key);
+    if (rank !== undefined && rank < earliest) {
+      earliest = rank;
+    }
+  }
+  return earliest;
+}
+
 /**
  * The project list in "What's next in …?" on a new thread and on Home. Pinned
- * projects sit in their own group on top. A long list gets a search line that
- * matches names and folders. Rows drag to reorder within their group, by mouse
- * or pen anywhere on the row, by finger on the grip, or with Alt and the arrow
- * keys; Alt+P pins the highlighted row. Both menus share pins and a dragged
- * order on this device. Reset restores each menu's automatic order.
+ * projects sit in their own group on top, and both groups sort A to Z by
+ * default. A long list gets a search line that matches names and folders. Rows
+ * drag to reorder within their group, by mouse or pen anywhere on the row, by
+ * finger on the grip, or with Alt and the arrow keys; Alt+P pins the
+ * highlighted row. Both menus share pins and a dragged order on this device
+ * without changing Home's workspace map or the default new-thread project.
+ * Reset restores A to Z.
  */
 export function ProjectPickerMenu(props: {
   /** A MenuTrigger. */
   readonly trigger: ReactNode;
   readonly align: "start" | "center" | "end";
-  /** Grouped projects in the order used for Home and new-thread defaults. */
+  /** Grouped projects to list. */
   readonly rows: readonly ProjectPickerRow[];
-  readonly surface: "home" | "draft";
+  /** Names the list while nothing is pinned. */
+  readonly label: string;
   /** Rows above the projects, such as General chat. Hidden while a search is typed. */
   readonly header?: ReactNode;
   readonly onPick: (row: ProjectPickerRow) => void;
@@ -94,15 +108,13 @@ export function ProjectPickerMenu(props: {
   const showSearch = !isCoarsePointer && rows.length >= PROJECT_SEARCH_MIN_PROJECTS;
   const searching = showSearch && query.trim().length > 0;
 
+  const projectOrder = useUiStateStore((store) => store.projectOrder);
   const pinnedProjectCwds = useUiStateStore((store) => store.pinnedProjectCwds);
   const setProjectPinned = useUiStateStore((store) => store.setProjectPinned);
   const setProjectOrder = useUiStateStore((store) => store.setProjectOrder);
   const sortOrder = useSettings((settings) => settings.sidebarProjectSortOrder);
   const { updateSettings } = useUpdateSettings();
 
-  // Keep pins in the order used to pick the default project. A first drag
-  // saves both groups, even when the user moves only an unpinned row.
-  const byName = props.surface === "draft" && sortOrder === DEFAULT_SIDEBAR_PROJECT_SORT_ORDER;
   const [allPinned, allOther] = useMemo(() => {
     const pinned: ProjectPickerRow[] = [];
     const others: ProjectPickerRow[] = [];
@@ -110,9 +122,17 @@ export function ProjectPickerMenu(props: {
       const group = isProjectPinned(row.cwds, pinnedProjectCwds) ? pinned : others;
       group.push(row);
     }
-    return [pinned, byName ? sortByName(others) : others] as const;
-  }, [byName, pinnedProjectCwds, rows]);
-  const label = props.surface === "home" ? "Aim at a project" : "Switch project";
+    if (sortOrder !== "manual") {
+      return [sortByName(pinned), sortByName(others)] as const;
+    }
+    const rankByKey = new Map(projectOrder.map((key, index) => [key, index] as const));
+    const byManualOrder = (group: readonly ProjectPickerRow[]) =>
+      sortByName(group).toSorted(
+        (left, right) =>
+          rankInOrder(left.orderKeys, rankByKey) - rankInOrder(right.orderKeys, rankByKey),
+      );
+    return [byManualOrder(pinned), byManualOrder(others)] as const;
+  }, [pinnedProjectCwds, projectOrder, rows, sortOrder]);
   const needle = normalized(query.trim());
   const matchesName = (row: ProjectPickerRow) => normalized(row.name).includes(needle);
   const matches = (row: ProjectPickerRow) =>
@@ -347,7 +367,7 @@ export function ProjectPickerMenu(props: {
         ) : null}
         {otherRows.length > 0 ? (
           <MenuGroup>
-            <MenuGroupLabel>{pinnedRows.length > 0 ? "Projects" : label}</MenuGroupLabel>
+            <MenuGroupLabel>{pinnedRows.length > 0 ? "Projects" : props.label}</MenuGroupLabel>
             {otherRows.map(renderRow)}
           </MenuGroup>
         ) : null}
