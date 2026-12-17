@@ -788,6 +788,22 @@ describe("other steps", () => {
     ).toMatchObject({ label, liveLabel });
   });
 
+  it("names a launch without guessing the OS", () => {
+    expect(
+      activityStepFromWorkLogEntry(
+        entry({
+          itemType: "mcp_tool_call",
+          executionState: "running",
+          mcpCall: {
+            server: "threadlines_computer",
+            tool: "computer_app",
+            arguments: { action: "launch", launchId: "opaque" },
+          },
+        }),
+      ),
+    ).toMatchObject({ label: "Launched an app", liveLabel: "Launching an app" });
+  });
+
   it("words every Threadlines MCP tool in plain English", () => {
     for (const [server, tools] of Object.entries(THREADLINES_MCP_TOOL_INVENTORY)) {
       for (const tool of tools) {

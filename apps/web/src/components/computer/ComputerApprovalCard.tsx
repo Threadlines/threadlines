@@ -130,6 +130,98 @@ function AppApprovalCard({
   const { responding, error, respond } = useApprovalAnswer(environmentId, request.requestId);
   const appName = request.appName.trim() || request.bundleId;
   const [selectedWindowId, selectWindow] = useState<number>();
+  const launch = request.launch;
+  if (launch) {
+    const local = localDesktopClient === true && Boolean(launch.resolvedTarget);
+    return (
+      <div
+        className="@container max-h-[72dvh] space-y-2 overflow-y-auto px-4 py-3 text-[13px] leading-snug wrap-anywhere sm:px-5 sm:py-4"
+        data-testid="computer-approval-card"
+        data-kind="launch"
+      >
+        <CardHeading
+          heading={request.agentLabel + " wants to launch " + appName}
+          position={position}
+          count={count}
+        />
+        <p className="text-muted-foreground">
+          <bdi>{launch.computerName}</bdi> · Verified publisher · <bdi>{launch.publisher}</bdi>
+        </p>
+        {local ? (
+          <p className="rounded-md bg-muted px-2 py-1.5 font-mono text-xs">
+            <bdi dir="ltr">{launch.resolvedTarget}</bdi>
+          </p>
+        ) : null}
+        {request.reason ? (
+          <p>
+            <bdi>{request.reason}</bdi>
+          </p>
+        ) : null}
+        {local ? (
+          <>
+            <p>
+              <span className="font-medium">Launch only</span> opens the app without granting
+              access.
+            </p>
+            <p className="font-medium">Access in this thread covers one new window.</p>
+            <ul className="list-disc space-y-1 pl-4">
+              <li>Read controls and take screenshots.</li>
+              {launch.includesInteraction ? (
+                <li>Click, type and scroll in the background. Typing can replace existing text.</li>
+              ) : null}
+              {launch.includesForeground ? (
+                <li>
+                  Bring the window forward and use your mouse and keyboard. Move your mouse or press
+                  a key to stop.
+                </li>
+              ) : null}
+            </ul>
+          </>
+        ) : (
+          <p className="font-medium">
+            Approve on <bdi>{launch.computerName}</bdi>.
+          </p>
+        )}
+        <CardError error={error} />
+        <div className="grid grid-cols-2 gap-2 @xl:flex @xl:flex-wrap @xl:justify-end">
+          <Button
+            size="sm"
+            variant="destructive-outline"
+            disabled={responding}
+            onClick={() => void respond("deny")}
+          >
+            Deny
+          </Button>
+          {local ? (
+            <>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={responding}
+                onClick={() => void respond("launch_only", { confirmLaunch: true })}
+              >
+                Launch only
+              </Button>
+              <Button
+                size="sm"
+                className="col-span-2 h-auto min-h-8 whitespace-normal"
+                disabled={responding}
+                onClick={() =>
+                  void respond("launch_thread", {
+                    confirmLaunch: true,
+                    ...(launch.includesInteraction ? { confirmInteraction: true } : {}),
+                    ...(launch.includesForeground ? { confirmForeground: true } : {}),
+                  })
+                }
+              >
+                Launch and allow in this thread
+              </Button>
+            </>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
   const w = request.windows;
   if (w) {
     // Older linked PCs request a single operation and only allow foreground access once.

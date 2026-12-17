@@ -39,6 +39,19 @@ it("requires both Windows prerequisites and never restores foreground on re-enab
     );
   }
 });
+it("allows launch without interaction and clears it when inspection stops", () => {
+  const on = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+    enableWindowsAppInspection: true,
+    enableWindowsAppLaunch: true,
+  });
+  expect(on).toMatchObject({ enableWindowsAppLaunch: true, enableWindowsAppInteraction: false });
+  const off = applyServerSettingsPatch(on, { enableWindowsAppInspection: false });
+  expect(off.enableWindowsAppLaunch).toBe(false);
+  expect(
+    applyServerSettingsPatch(off, { enableWindowsAppLaunch: true }).enableWindowsAppLaunch,
+  ).toBe(false);
+});
+
 it("turns off interaction when Windows inspection is disabled", () => {
   expect(DEFAULT_SERVER_SETTINGS.enableWindowsAppInteraction).toBe(false);
   const both = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {

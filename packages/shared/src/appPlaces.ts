@@ -2864,6 +2864,16 @@ const ROWS = [
     widensAgents: true,
   },
   {
+    id: "computer.enableWindowsLaunch",
+    kind: "row",
+    parent: "computer.windows",
+    title: "Launch Windows apps",
+    about: "Approve each launch on the Windows PC, even for apps you always allow.",
+    keywords: ["Windows", "launch", "open installed apps", "computer_app"],
+    value: onOff((s) => s.enableWindowsAppLaunch),
+    widensAgents: true,
+  },
+  {
     id: "computer.enableWindowsInteraction",
     kind: "row",
     parent: "computer.windows",

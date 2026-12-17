@@ -418,6 +418,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    */
   windowsAppInspection: Schema.optionalKey(Schema.Boolean),
   windowsAppInteraction: Schema.optionalKey(Schema.Boolean),
+  windowsAppLaunch: Schema.optionalKey(Schema.Boolean),
   windowsForegroundControl: Schema.optionalKey(Schema.Boolean),
   computerControl: Schema.optionalKey(Schema.Boolean),
   /**

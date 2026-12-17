@@ -3,6 +3,8 @@
 
 int wmain(int argc, wchar_t** argv) {
     using namespace tl;
+    bool launch = argc >= 4 && Text(argv[argc-1]) == L"--launch";
+    if (launch) --argc;
     // Managed brokers can start with the foreground gate closed while
     // retaining the same worker's opaque window IDs across setting changes.
     bool gated = argc == 5 && Text(argv[1]) == L"--owner-pid" &&
@@ -22,7 +24,7 @@ int wmain(int argc, wchar_t** argv) {
     std::string line;
     if (Text(argv[1]) == L"--worker") {
         // Only the dedicated MTA worker calls UI Automation or graphics APIs.
-        Inspection inspector(owner, interact, managed || dormant, fg || dormant);
+        Inspection inspector(owner, interact, managed || dormant, fg || dormant, launch);
         publishTarget = [](HWND hwnd, std::optional<POINT> point) {
             Object event;
             put(event, L"hwnd", std::to_wstring(reinterpret_cast<UINT_PTR>(hwnd)));
@@ -35,7 +37,7 @@ int wmain(int argc, wchar_t** argv) {
     if (Text(argv[1]) != L"--owner-pid") return 2;
     handle parent{OpenProcess(SYNCHRONIZE, FALSE, owner)};
     if (!parent) return 2;
-    Broker broker(owner, interact, managed, fg);
+    Broker broker(owner, interact, managed, fg, launch);
     if (gated) broker.foregroundEnabled = false;
     brokerInput = &broker.input;
     std::thread(&Broker::watch, &broker, parent.get()).detach();

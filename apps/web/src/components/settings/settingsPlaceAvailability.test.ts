@@ -35,6 +35,14 @@ describe("Computer & Chrome settings", () => {
     expect(placeShown({ ...windows, windowsAppInspection: true }, "computer.enableWindows")).toBe(
       true,
     );
+    const launch = "computer.enableWindowsLaunch";
+    const capable = { ...windows, windowsAppLaunch: true };
+    expect(placeShown(capable, launch)).toBe(false);
+    expect(placeShown({ ...capable, windowsAppInspection: true }, launch)).toBe(true);
+    expect(placeShown({ ...windows, windowsAppInspection: true }, launch)).toBe(false);
+    expect(
+      placeShown({ ...capable, windowsAppInspection: true, computerControl: "darwin" }, launch),
+    ).toBe(false);
     const interaction = "computer.enableWindowsInteraction";
     expect(placeShown({ ...windows, windowsAppInspection: true }, interaction)).toBe(false);
     expect(placeShown({ ...windows, windowsAppInteraction: true }, interaction)).toBe(false);

@@ -1100,13 +1100,17 @@ function mcpDraft(rawCall: ResolvedMcpCall, options: StepWordingOptions = {}): S
   }
   if (call.server === "threadlines_computer") {
     const computer = COMPUTER_TOOL_WORDING[tool];
+    const launching =
+      tool === "computer_app" &&
+      (isRecord(call.structuredArgs) ? call.structuredArgs : parseJsonObject(call.args ?? ""))
+        ?.action === "launch";
     if (computer) {
       return {
         routine: computer.routine,
         ...(computer.routine ? { tallies: [{ tally: computer.tally ?? "tool" }] } : {}),
         icon: computer.icon,
-        label: computer.past,
-        liveLabel: computer.live,
+        label: launching ? "Launched an app" : computer.past,
+        liveLabel: launching ? "Launching an app" : computer.live,
         detail: { call: callText },
       };
     }

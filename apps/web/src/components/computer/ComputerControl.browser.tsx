@@ -305,6 +305,7 @@ describe("Computer & Chrome", () => {
             ...config.environment.capabilities,
             windowsAppInspection: true,
             windowsAppInteraction: true,
+            windowsAppLaunch: true,
             windowsForegroundControl: true,
           },
         };
@@ -325,6 +326,7 @@ describe("Computer & Chrome", () => {
           ...BASE_STATUS,
           windowsHelperReady: true,
           windowsInteractionReady: true,
+          windowsLaunchReady: true,
           windowsForegroundReady: true,
         }));
         __setEnvironmentApiOverrideForTests(remote, {
@@ -357,6 +359,11 @@ describe("Computer & Chrome", () => {
         await expect
           .element(page.getByRole("button", { name: "Remove Editor" }))
           .not.toBeInTheDocument();
+        const launch = page.getByRole("switch", { name: "Launch Windows apps" });
+        await launch.click();
+        await expect.element(launch).toBeChecked();
+        expect(update).toHaveBeenCalledWith({ enableWindowsAppLaunch: true });
+        expect(getServerConfig()?.settings.enableWindowsAppLaunch).not.toBe(true);
         const toggle = page.getByRole("switch", { name: "Interact with Windows apps" });
         await expect.element(toggle).toBeEnabled();
         await toggle.click();
@@ -393,6 +400,7 @@ describe("Computer & Chrome", () => {
           ...config.environment.capabilities,
           windowsAppInspection: true,
           windowsAppInteraction: true,
+          windowsAppLaunch: true,
           windowsForegroundControl: true,
         },
       };
@@ -408,6 +416,8 @@ describe("Computer & Chrome", () => {
         </SettingsAvailabilityProvider>,
       );
       const inspect = page.getByRole("switch", { name: "Inspect Windows apps" });
+      const launch = page.getByRole("switch", { name: "Launch Windows apps" });
+      await expect.element(launch).toBeDisabled();
       const interact = page.getByRole("switch", { name: "Interact with Windows apps" });
       const refresh = page.getByRole("button", { name: "Check again" });
       const foreground = page.getByRole("switch", {
@@ -420,13 +430,23 @@ describe("Computer & Chrome", () => {
       await inspect.click();
       await expect.element(page.getByText(/Interaction is unavailable/)).toBeVisible();
       await expect.element(interact).toBeDisabled();
-      status = { ...status, windowsInteractionReady: true, trustedClient: false };
+      await expect.element(launch).toBeDisabled();
+      status = {
+        ...status,
+        windowsLaunchReady: true,
+        windowsInteractionReady: true,
+        trustedClient: false,
+      };
       await refresh.click();
       await expect.element(inspect).toBeDisabled();
+      await expect.element(launch).toBeDisabled();
       await expect.element(interact).toBeDisabled();
       status = { ...status, trustedClient: true };
       await refresh.click();
       await expect.element(interact).toBeEnabled();
+      await launch.click();
+      await expect.element(launch).toBeChecked();
+      expect(updateServerSettings).toHaveBeenLastCalledWith({ enableWindowsAppLaunch: true });
       await expect.element(foreground).toBeDisabled();
       await interact.click();
       await expect.element(interact).toBeChecked();
@@ -447,7 +467,7 @@ describe("Computer & Chrome", () => {
       expect(updateServerSettings).toHaveBeenLastCalledWith({
         enableWindowsForegroundControl: true,
       });
-      status = { ...status, windowsForegroundReady: false };
+      status = { ...status, windowsForegroundReady: false, windowsLaunchReady: false };
       await refresh.click();
       await expect
         .element(page.getByText(/Mouse and keyboard control is unavailable/))
@@ -469,13 +489,16 @@ describe("Computer & Chrome", () => {
       await expect.element(interact).toBeChecked();
       await foreground.click();
       await expect.element(foreground).toBeChecked();
+      await expect.element(launch).toBeEnabled();
       await inspect.click();
+      await expect.element(launch).not.toBeChecked();
       await expect.element(foreground).not.toBeChecked();
       await expect.element(foreground).toBeDisabled();
       await expect.element(interact).not.toBeChecked();
       await expect.element(interact).toBeDisabled();
       expect(updateServerSettings).toHaveBeenLastCalledWith({
         enableWindowsAppInspection: false,
+        enableWindowsAppLaunch: false,
         enableWindowsAppInteraction: false,
         enableWindowsForegroundControl: false,
       });
@@ -834,6 +857,61 @@ describe("Computer & Chrome", () => {
         overwriteWarning: true,
       },
     } satisfies ComputerApprovalRequest;
+
+    it.each([
+      ["Launch and allow in this thread", "launch_thread", true],
+      ["Launch only", "launch_only", true],
+      ["Deny", "deny", false],
+    ] as const)("offers %s for a signed launch", async (label, decision, local) => {
+      const path = "C:\\Program Files\\" + "Example".repeat(16) + "\\Notes.exe";
+      const screen = await mountInRouter(
+        <div style={{ width: 300 }}>
+          <ComputerApprovalCard
+            environmentId={MAC}
+            localDesktopClient={local}
+            position={1}
+            count={1}
+            request={{
+              ...foregroundRequest,
+              requestId: "open",
+              reason: "Read notes",
+              launch: {
+                computerName: "Office PC",
+                source: "package",
+                publisher: "Example Inc.",
+                resolvedTarget: path,
+                includesInteraction: true,
+                includesForeground: true,
+                overwriteWarning: true,
+              },
+            }}
+          />
+        </div>,
+      );
+      await expect.element(page.getByText("Claude wants to launch Notes")).toBeVisible();
+      await expect.element(page.getByText("Read notes")).toBeVisible();
+      const card = page.getByTestId("computer-approval-card").element();
+      expect(card.querySelectorAll("button")).toHaveLength(local ? 3 : 1);
+      expect(card.textContent?.includes(path)).toBe(local);
+      if (local) {
+        await expect.element(page.getByText(/replace existing text/)).toBeVisible();
+        await expect.element(page.getByText(/Move your mouse/)).toBeVisible();
+      } else expect(card.textContent).toContain("Approve on Office PC.");
+      await waitForProductionStyles();
+      expect(card.scrollWidth).toBeLessThanOrEqual(card.clientWidth);
+      await page.getByRole("button", { name: label, exact: true }).click();
+      await vi.waitFor(() =>
+        expect(computerApi.respondApproval).toHaveBeenCalledWith({
+          requestId: "open",
+          decision,
+          ...(local ? { confirmLaunch: true } : {}),
+          ...(decision === "launch_thread"
+            ? { confirmInteraction: true, confirmForeground: true }
+            : {}),
+        }),
+      );
+      await screen.unmount();
+    });
 
     it.each([
       ["Allow once", "allow_once"],

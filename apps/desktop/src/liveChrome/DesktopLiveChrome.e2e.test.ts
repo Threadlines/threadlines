@@ -89,6 +89,7 @@ const windowsTestArgs =
     : [];
 // Keep macOS SingletonSocket paths short and use the user's temp directory on Windows.
 const profileRoot = process.platform === "darwin" ? "/tmp" : os.tmpdir();
+const startupPortTimeoutMs = process.platform === "win32" ? 45_000 : 15_000;
 
 const testCaller = {
   desktopLaunchId: "launch_chrome_e2e",
@@ -376,7 +377,10 @@ describe(`DesktopLiveChrome live ${browserLabel} e2e`, () => {
 
         let activePortRaw = "";
         try {
-          activePortRaw = await waitForFile(path.join(userDataDir, "DevToolsActivePort"), 15_000);
+          activePortRaw = await waitForFile(
+            path.join(userDataDir, "DevToolsActivePort"),
+            startupPortTimeoutMs,
+          );
         } catch (err) {
           throw new Error(
             `${err instanceof Error ? err.message : String(err)} (exitCode=${String(chromeProc.exitCode)}, stderr=${chromeStderr})`,
@@ -1237,7 +1241,7 @@ describe(`DesktopLiveChrome live ${browserLabel} e2e`, () => {
         );
         chromeProc.stdout?.resume();
         chromeProc.stderr?.resume();
-        await waitForFile(path.join(userDataDir, "DevToolsActivePort"), 15_000);
+        await waitForFile(path.join(userDataDir, "DevToolsActivePort"), startupPortTimeoutMs);
 
         runtime = new DesktopControlRuntime({
           initialFlags: { enableComputerUse: true, enableChromeControl: true },

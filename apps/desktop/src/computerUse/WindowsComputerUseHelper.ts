@@ -20,6 +20,8 @@ const METHODS = new Set([
 ]);
 
 export interface WindowsHelperOptions extends Omit<NativeHelperOptions, "hasActiveGrants"> {
+  readonly launchCapable?: boolean;
+  readonly launchEnabled?: boolean;
   readonly foregroundCapable?: boolean;
   readonly foreground?: boolean;
   readonly onMonitor?: (id: string, point: Electron.Point & { avoid?: Electron.Point[] }) => void;
@@ -37,6 +39,8 @@ export function resolveWindowsHelperBinaryPath(
 }
 
 export class WindowsComputerUseHelper extends NativeHelperSupervisor {
+  private launchEnabled: boolean;
+  private launchProcess: ChildProcessWithoutNullStreams | undefined;
   private interaction: boolean;
   private foreground: boolean;
   private readonly windows: WindowsHelperOptions;
@@ -48,12 +52,18 @@ export class WindowsComputerUseHelper extends NativeHelperSupervisor {
       "build-windows-computer-use.mjs",
     );
     this.windows = windows;
+    this.launchEnabled = windows.launchCapable === true && windows.launchEnabled === true;
     this.interaction = windows.interaction === true;
     this.foreground =
       this.interaction && windows.foregroundCapable === true && windows.foreground === true;
   }
 
   protected override beforeDispatch(method: string, proc: ChildProcessWithoutNullStreams) {
+    if (this.windows.launchCapable && this.launchProcess !== proc) {
+      this.launchProcess = proc;
+      // sendRpc writes synchronously. The broker processes the gate before the first request.
+      if (this.launchEnabled && method !== "set_launch") void this.setLaunch(true);
+    }
     if (
       !method.startsWith("foreground_") ||
       !this.foreground ||
@@ -72,6 +82,9 @@ export class WindowsComputerUseHelper extends NativeHelperSupervisor {
   }
 
   protected override launchArgs() {
+    return [...this.controlArgs(), ...(this.windows.launchCapable ? ["--launch"] : [])];
+  }
+  private controlArgs() {
     if (this.windows.foregroundCapable)
       return this.foreground
         ? ["--foreground"]
@@ -101,6 +114,23 @@ export class WindowsComputerUseHelper extends NativeHelperSupervisor {
   hideOverlay() {
     if (this.isRunning()) void this.sendRpc("overlay_hide", undefined, 1000);
   }
+  async setLaunch(enabled: boolean) {
+    this.launchEnabled = this.windows.launchCapable === true && enabled;
+    if (
+      this.windows.launchCapable &&
+      this.isRunning() &&
+      !(await this.sendRpc("set_launch", { enabled: this.launchEnabled }, 1000)).ok
+    )
+      await this.stop();
+  }
+  async cancelLaunch() {
+    if (
+      this.windows.launchCapable &&
+      this.isRunning() &&
+      !(await this.sendRpc("cancel_launch", undefined, 1000)).ok
+    )
+      await this.stop();
+  }
   async cancelForeground() {
     if (!this.windows.foregroundCapable || !this.isRunning()) return;
     const reply = await this.sendRpc<{ released: boolean }>("cancel_foreground", undefined, 500);
@@ -128,6 +158,7 @@ export class WindowsComputerUseHelper extends NativeHelperSupervisor {
   protected override validate(method: string): ComputerPolicyError | undefined {
     if (
       !METHODS.has(method) &&
+      !(this.launchEnabled && ["installed_apps", "launch_info", "launch_app"].includes(method)) &&
       !(
         this.foreground &&
         this.interaction &&

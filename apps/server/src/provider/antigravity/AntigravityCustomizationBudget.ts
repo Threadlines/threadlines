@@ -215,6 +215,7 @@ export function measureThreadlinesEagerMcpTools(
         flags.inspection,
         flags.interaction,
         flags.foreground,
+        flags.launch,
       );
       for (const tool of computerToolsForPlatform("win32", {
         ...selected,

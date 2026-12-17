@@ -230,6 +230,7 @@ function ComputerSettingsPage() {
       {shown("computer.windows") ? (
         <SettingsSection place="computer.windows">
           <InspectWindowsRow />
+          {shown("computer.enableWindowsLaunch") ? <WindowsLaunchRow /> : null}
           {shown("computer.enableWindowsInteraction") ? <InteractWindowsRow /> : null}
           {shown("computer.enableWindowsForeground") ? <WindowsForegroundRow /> : null}
           <WindowsAllowedApps />
@@ -358,6 +359,9 @@ export function InspectWindowsRow() {
               write({
                 enableWindowsAppInspection: Boolean(checked),
                 ...(!checked && interaction ? { enableWindowsAppInteraction: false } : {}),
+                ...(!checked && settings.enableWindowsAppLaunch
+                  ? { enableWindowsAppLaunch: false }
+                  : {}),
                 ...(!checked && settings.enableWindowsForegroundControl
                   ? { enableWindowsForegroundControl: false }
                   : {}),
@@ -405,6 +409,41 @@ export function InteractWindowsRow() {
                   : {}),
               })
             }
+          />
+          {target}
+        </>
+      }
+    />
+  );
+}
+
+export function WindowsLaunchRow() {
+  const { settings, trusted, state, target, error, pending, write } = useComputerSetting();
+  const on = settings.enableWindowsAppLaunch;
+  const hint = !settings.enableWindowsAppInspection
+    ? "Turn on inspection to launch apps."
+    : !state
+      ? "Checking helper"
+      : !state.windowsLaunchReady
+        ? "App launching is unavailable. Select Check again to retry."
+        : null;
+  return (
+    <SettingsRow
+      place="computer.enableWindowsLaunch"
+      status={
+        error ? (
+          <SettingError error={error} />
+        ) : hint ? (
+          <span className="text-xs text-muted-foreground">{hint}</span>
+        ) : null
+      }
+      control={
+        <>
+          <Switch
+            aria-label="Launch Windows apps"
+            checked={on}
+            disabled={!trusted || pending || (!on && hint !== null)}
+            onCheckedChange={(checked) => write({ enableWindowsAppLaunch: Boolean(checked) })}
           />
           {target}
         </>

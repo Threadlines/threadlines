@@ -1411,6 +1411,7 @@ export const ServerSettings = Schema.Struct({
    */
   enableComputerUse: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Windows users approve one window at a time. No persistent allow list. */
+  enableWindowsAppLaunch: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   enableWindowsForegroundControl: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
@@ -1754,6 +1755,7 @@ export const ServerSettingsPatch = Schema.Struct({
   enableDevices: Schema.optionalKey(Schema.Boolean),
   agentDeviceAccess: Schema.optionalKey(Schema.Boolean),
   enableWindowsAppInteraction: Schema.optionalKey(Schema.Boolean),
+  enableWindowsAppLaunch: Schema.optionalKey(Schema.Boolean),
   enableWindowsForegroundControl: Schema.optionalKey(Schema.Boolean),
   enableWindowsAppInspection: Schema.optionalKey(Schema.Boolean),
   windowsAllowedApps: Schema.optionalKey(Schema.Array(WindowsAllowedApp)),

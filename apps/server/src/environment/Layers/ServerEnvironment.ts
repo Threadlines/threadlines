@@ -1,5 +1,6 @@
 import {
   windowsInteractionAvailable,
+  windowsLaunchAvailable,
   windowsForegroundAvailable,
   windowsInspectionAvailable,
 } from "../../computerUse/platform.ts";
@@ -149,6 +150,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       devices: true,
       deviceLogs: true,
       computerControl: true,
+      ...(windowsLaunchAvailable(serverConfig) ? { windowsAppLaunch: true } : {}),
       ...(windowsForegroundAvailable(serverConfig) ? { windowsForegroundControl: true } : {}),
       ...(windowsInteractionAvailable(serverConfig) ? { windowsAppInteraction: true } : {}),
       ...(windowsInspectionAvailable(serverConfig) ? { windowsAppInspection: true } : {}),

@@ -111,6 +111,7 @@ export interface ComputerGrantRecord {
 }
 
 export interface ComputerControlFeatureFlags {
+  readonly enableWindowsAppLaunch?: boolean;
   readonly enableWindowsForegroundControl?: boolean;
   readonly enableWindowsAppInteraction?: boolean;
   readonly enableWindowsAppInspection?: boolean;
@@ -169,6 +170,10 @@ export class ForegroundInputMutex {
   private readers = new Set<string>();
   private holderGrantId: string | null = null;
   private readonly waiters: ForegroundWaiter[] = [];
+
+  isIdle() {
+    return !this.holderGrantId && !this.readers.size && !this.waiters.length;
+  }
 
   currentHolder(): string | null {
     return this.holderGrantId;

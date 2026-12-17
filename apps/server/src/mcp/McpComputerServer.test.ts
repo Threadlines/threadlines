@@ -489,6 +489,7 @@ const withComputerTestHarness = async <A>(
   options: {
     readonly settings?: Parameters<typeof ServerSettingsService.layerTest>[0];
     readonly windowsAppInteraction?: boolean;
+    readonly windowsAppLaunch?: boolean;
     readonly windowsForegroundControl?: boolean;
     readonly windowsAppInspection?: boolean;
     readonly serviceOptions?: MakeComputerControlServiceOptions;
@@ -531,6 +532,7 @@ const withComputerTestHarness = async <A>(
             desktopControlToken: bridge.token,
             windowsAppInspection: options.windowsAppInspection,
             windowsAppInteraction: options.windowsAppInteraction,
+            windowsAppLaunch: options.windowsAppLaunch,
             windowsForegroundControl: options.windowsForegroundControl,
             desktopLaunchId: "launch-test-1",
           } as never);
@@ -744,58 +746,280 @@ describe("McpComputerServer & ComputerControlService", () => {
     for (const browser of [false, true])
       for (const inspection of [false, true])
         for (const interaction of [false, true])
-          for (const foreground of [false, true]) {
-            const flags = windowsTools(
-              {
-                enableChromeControl: browser,
-                enableWindowsAppInspection: inspection,
-                enableWindowsAppInteraction: interaction,
-                enableWindowsForegroundControl: foreground,
-              },
-              true,
-              true,
-              true,
-            );
-            expect(flags.foreground).toBe(inspection && interaction && foreground);
-            expect(flags.interaction).toBe(inspection && interaction);
-            if (process.platform === "win32") {
-              try {
-                setProviderWindowsTools(flags);
-                expect(computerStandbyKey(true)).toEqual(flags);
-                const base = {
-                  ...DEFAULT_SERVER_SETTINGS,
-                  enableChromeControl: false,
-                  enableWindowsAppInspection: false,
-                  enableWindowsAppInteraction: false,
-                };
-                const measured = measureThreadlinesEagerMcpTools({
-                  ...base,
+          for (const foreground of [false, true])
+            for (const launch of [false, true]) {
+              const flags = windowsTools(
+                {
                   enableChromeControl: browser,
                   enableWindowsAppInspection: inspection,
                   enableWindowsAppInteraction: interaction,
                   enableWindowsForegroundControl: foreground,
-                });
-                expect(measured.count - measureThreadlinesEagerMcpTools(base).count).toBe(
-                  computerToolsForPlatform("win32", flags).length,
-                );
-              } finally {
-                setProviderWindowsTools(undefined);
+                  enableWindowsAppLaunch: launch,
+                },
+                true,
+                true,
+                true,
+                true,
+              );
+              expect(flags.launch).toBe(inspection && launch);
+              expect(flags.foreground).toBe(inspection && interaction && foreground);
+              expect(flags.interaction).toBe(inspection && interaction);
+              if (process.platform === "win32") {
+                try {
+                  setProviderWindowsTools(flags);
+                  expect(computerStandbyKey(true)).toEqual(flags);
+                  const base = {
+                    ...DEFAULT_SERVER_SETTINGS,
+                    enableChromeControl: false,
+                    enableWindowsAppInspection: false,
+                    enableWindowsAppInteraction: false,
+                  };
+                  const measured = measureThreadlinesEagerMcpTools({
+                    ...base,
+                    enableChromeControl: browser,
+                    enableWindowsAppInspection: inspection,
+                    enableWindowsAppInteraction: interaction,
+                    enableWindowsForegroundControl: foreground,
+                    enableWindowsAppLaunch: launch,
+                  });
+                  expect(measured.count - measureThreadlinesEagerMcpTools(base).count).toBe(
+                    computerToolsForPlatform("win32", flags).length,
+                  );
+                } finally {
+                  setProviderWindowsTools(undefined);
+                }
               }
+              const instructions = buildComputerInstructions("", "win32", flags);
+              expect(instructions.includes("includeInstalled")).toBe(inspection && launch);
+              expect(instructions.includes("chrome_connect")).toBe(browser);
+              expect(instructions.includes("computer_snapshot")).toBe(inspection);
+              expect(instructions.includes("ocr=true")).toBe(inspection);
+              expect(instructions.includes("verified WebView2")).toBe(inspection);
+              expect(instructions.includes("computer_press")).toBe(
+                inspection && interaction && foreground,
+              );
+              expect(instructions.includes("computer_click")).toBe(inspection && interaction);
+              const tools = computerToolsForPlatform("win32", flags);
+              expect(claudeComputerToolIds("win32", flags).sort()).toEqual(
+                tools.map((tool) => "mcp__threadlines_computer__" + tool.name).sort(),
+              );
             }
-            const instructions = buildComputerInstructions("", "win32", flags);
-            expect(instructions.includes("chrome_connect")).toBe(browser);
-            expect(instructions.includes("computer_snapshot")).toBe(inspection);
-            expect(instructions.includes("ocr=true")).toBe(inspection);
-            expect(instructions.includes("verified WebView2")).toBe(inspection);
-            expect(instructions.includes("computer_press")).toBe(
-              inspection && interaction && foreground,
+  });
+
+  it("requires fresh local consent for every launch and only grants the selected scope", async () => {
+    const app = {
+      launchId: "opaque",
+      bundleId: "win:package:Example!Notes",
+      publisher: "Example",
+      appName: "Notes",
+      source: "package",
+      resolvedTarget: "C:\\Private\\Notes.exe",
+    };
+    const target = { pid: 623, bundleId: app.bundleId, windowId: 101, title: "Notes" };
+    const dispatched = Promise.withResolvers<void>(),
+      release = Promise.withResolvers<void>();
+    let stall = false;
+    let access = "snapshot",
+      multiple = false;
+    const ok = (result: object) => ({ payload: { ok: true, result } });
+    await withComputerTestHarness(
+      {
+        windowsAppInspection: true,
+        windowsAppLaunch: true,
+        windowsAppInteraction: true,
+        windowsForegroundControl: true,
+        serviceOptions: { platform: "win32" },
+        settings: {
+          enableWindowsAppInspection: true,
+          windowsAllowedApps: [{ ...app, access: "snapshot" }],
+          windowsBlockedApps: [{ bundleId: "win:exe:blocked", appName: "Blocked" }],
+        },
+        bridgeOverrides: {
+          "/v1/computer/apps": async () => ok({ apps: [] }),
+          "/v1/grants/pending-windows": async () => ok({ pickerIds: ["ticket"] }),
+          "/v1/computer/installed_apps": async () =>
+            ok({ apps: [app, { ...app, blockId: "win:exe:blocked" }] }),
+          "/v1/computer/launch_info": async () => ok({ ...app, launchTicket: "ticket", access }),
+          "/v1/computer/launch_app": async ({ bind }) => {
+            if (stall) {
+              dispatched.resolve();
+              await release.promise;
+            }
+            return ok({
+              launched: true,
+              ...(bind
+                ? {
+                    ...target,
+                    bound: !multiple,
+                    ...(multiple
+                      ? { reason: "MULTIPLE_WINDOWS", windows: [{ title: "private" }] }
+                      : {}),
+                  }
+                : { bound: false }),
+            });
+          },
+        },
+      },
+      async ({ mcpUrl, settingsService, service, bridge }) => {
+        const cred = await Effect.runPromise(
+          mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: true,
+            room: false,
+            computer: true,
+          }),
+        );
+        try {
+          const opened = await openMcpSession(mcpUrl, cred.token);
+          if (!("session" in opened)) throw Error("session");
+          const schema = async () => {
+            const response = await postMcp(
+              mcpUrl,
+              cred.token,
+              { jsonrpc: "2.0", id: 2, method: "tools/list" },
+              opened.session,
             );
-            expect(instructions.includes("computer_click")).toBe(inspection && interaction);
-            const tools = computerToolsForPlatform("win32", flags);
-            expect(claudeComputerToolIds("win32", flags).sort()).toEqual(
-              tools.map((tool) => "mcp__threadlines_computer__" + tool.name).sort(),
+            return JSON.stringify(((await response.json()) as { result: unknown }).result);
+          };
+          const list = () =>
+            callMcpTool(mcpUrl, cred.token, "computer_apps", {
+              includeInstalled: true,
+              query: "Notes",
+            });
+          const launch = (extra = {}) =>
+            callMcpTool(mcpUrl, cred.token, "computer_app", {
+              action: "launch",
+              launchId: app.launchId,
+              reason: "Read\nnotes",
+              ...extra,
+            });
+          const status = (client = DESKTOP_CLIENT) =>
+            Effect.runPromise(service.getState(client, { refresh: false }));
+          const requested = async () => {
+            await waitFor(async () => !!(await status()).pendingApprovals.length);
+            const req = (await status()).pendingApprovals[0]!;
+            expect(req).toMatchObject({
+              launch: { resolvedTarget: app.resolvedTarget, publisher: app.publisher },
+              reason: "Read notes",
+            });
+            const remote = await status(REMOTE_PHONE_CLIENT);
+            expect(remote.pendingApprovals).toHaveLength(1);
+            expect(JSON.stringify(remote)).not.toContain("Private");
+            return req.requestId;
+          };
+          expect(await schema()).not.toContain("includeInstalled");
+          expect((await list()).isError).toBe(true);
+          await Effect.runPromise(settingsService.updateSettings({ enableWindowsAppLaunch: true }));
+          await waitFor(() => service.windowsTools?.()?.launch === true);
+          expect(await schema()).toContain("includeInstalled");
+          expect((await list()).structuredContent).toMatchObject({
+            apps: [],
+            installedApps: [{ ...app, resolvedTarget: "Notes.exe" }],
+          });
+          for (const extra of [{ args: ["file"] }, { path: "x" }, { action: "focus" }])
+            expect((await launch(extra)).isError).toBe(true);
+          const denied = launch();
+          const requestId = await requested();
+          const consent = { requestId, decision: "launch_only" as const, confirmLaunch: true };
+          await expect(
+            Effect.runPromise(service.respondApproval(REMOTE_PHONE_CLIENT, consent)),
+          ).rejects.toThrow();
+          await expect(
+            Effect.runPromise(
+              service.respondApproval(DESKTOP_CLIENT, { ...consent, decision: "always_allow" }),
+            ),
+          ).rejects.toThrow();
+          await expect(
+            Effect.runPromise(
+              service.respondApproval(DESKTOP_CLIENT, { ...consent, confirmLaunch: false }),
+            ),
+          ).rejects.toThrow();
+          await Effect.runPromise(
+            service.respondApproval(REMOTE_PHONE_CLIENT, { requestId, decision: "deny" }),
+          );
+          expect((await denied).isError).toBe(true);
+          expect(bridge.calls.some((c) => c.route === "/v1/computer/launch_app")).toBe(false);
+          const only = launch();
+          await Effect.runPromise(
+            service.respondApproval(DESKTOP_CLIENT, { ...consent, requestId: await requested() }),
+          );
+          expect((await only).structuredContent).toEqual({ launched: true, bound: false });
+          expect((await status()).activeGrants).toHaveLength(0);
+          const read = launch();
+          await Effect.runPromise(
+            service.respondApproval(DESKTOP_CLIENT, {
+              ...consent,
+              requestId: await requested(),
+              decision: "launch_thread",
+            }),
+          );
+          expect((await read).structuredContent).toEqual({
+            ...target,
+            launched: true,
+            bound: true,
+            grantId: expect.any(String),
+          });
+          expect((await status()).activeGrants).toMatchObject([{ inspection: "snapshot" }]);
+          await Effect.runPromise(service.stopAll({}));
+          await Effect.runPromise(
+            settingsService.updateSettings({
+              enableWindowsAppInteraction: true,
+              enableWindowsForegroundControl: true,
+            }),
+          );
+          await waitFor(() => service.windowsTools?.()?.foreground === true);
+          access = "foreground";
+          multiple = true;
+          const multi = launch();
+          const full = {
+            ...consent,
+            requestId: await requested(),
+            decision: "launch_thread" as const,
+            confirmInteraction: true,
+            confirmForeground: true,
+          };
+          for (const patch of [{ confirmInteraction: false }, { confirmForeground: false }])
+            await expect(
+              Effect.runPromise(service.respondApproval(DESKTOP_CLIENT, { ...full, ...patch })),
+            ).rejects.toThrow();
+          await Effect.runPromise(service.respondApproval(DESKTOP_CLIENT, full));
+          expect((await multi).structuredContent).toEqual({
+            launched: true,
+            bound: false,
+            pid: 623,
+            reason: "MULTIPLE_WINDOWS",
+            appName: app.appName,
+            bundleId: app.bundleId,
+          });
+          expect((await status()).activeGrants).toHaveLength(0);
+          stall = true;
+          const cancelled = launch();
+          try {
+            await Effect.runPromise(
+              service.respondApproval(DESKTOP_CLIENT, { ...full, requestId: await requested() }),
             );
+            await dispatched.promise;
+            await Effect.runPromise(service.stopAll({}));
+            expect((await cancelled).structuredContent).toMatchObject({
+              code: "OUTCOME_UNKNOWN",
+              retryable: false,
+              inspectBeforeRetry: true,
+            });
+          } finally {
+            release.resolve();
           }
+          const stale = launch();
+          await requested();
+          await Effect.runPromise(
+            settingsService.updateSettings({ enableWindowsAppLaunch: false }),
+          );
+          expect((await stale).isError).toBe(true);
+          expect(await schema()).not.toContain("includeInstalled");
+        } finally {
+          await Effect.runPromise(mcpSessionRegistry.revoke(THREAD, cred.generation));
+        }
+      },
+    );
   });
 
   it("changes Windows tools live and limits one window grant to the approved capabilities", async () => {
