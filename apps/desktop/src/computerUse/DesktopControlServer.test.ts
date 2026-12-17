@@ -46,6 +46,169 @@ async function postJson(
 }
 
 describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
+  it("binds launch tickets to the caller and verified file and consumes them once", async () => {
+    const runtime = new DesktopControlRuntime({ helperOptions: { platform: "win32" } });
+    const caller = testCaller;
+    const app = {
+      launchId: "opaque",
+      bundleId: "win:package:Example!Notes",
+      appName: "Notes",
+      publisher: "Demo",
+      source: "package",
+      resolvedTarget: "C:\\Private\\Notes.exe",
+    };
+    const bind = {
+      ...app,
+      launched: true,
+      bound: true,
+      pid: 55,
+      windowId: 7,
+      title: "New",
+      blockId: app.bundleId,
+    };
+    let info = app;
+    const started = Promise.withResolvers<void>(),
+      finish = Promise.withResolvers<void>();
+    let stall = false;
+    const cancel = vi.spyOn(WindowsComputerUseHelper.prototype, "cancelLaunch").mockResolvedValue();
+    const call = vi
+      .spyOn(WindowsComputerUseHelper.prototype, "call")
+      .mockImplementation(async (method) => {
+        if (method === "launch_app" && stall) {
+          started.resolve();
+          await finish.promise;
+        }
+        return {
+          ok: true,
+          result:
+            method === "probe"
+              ? {
+                  canInspect: true,
+                  accessibility: "ready",
+                  canLaunch: true,
+                  canForeground: true,
+                  launchEnabled: false,
+                  protocolVersion: 4,
+                }
+              : method === "installed_apps"
+                ? { apps: [app, { ...app, blockId: "win:exe:blocked" }] }
+                : method === "launch_info"
+                  ? info
+                  : bind,
+        };
+      });
+    const { url, token, windowsAppLaunch } = await runtime.start();
+    const post = async (route: string, body: Record<string, unknown>) =>
+      (await postJson(url, "/v1/" + route, token, body)).json;
+    const sync = (on: boolean) =>
+      post("settings/sync", {
+        enableWindowsAppInspection: true,
+        enableWindowsAppLaunch: on,
+        windowsBlockedApps: ["win:exe:blocked"],
+      });
+    const ticket = async () => ({
+      caller,
+      launchId: app.launchId,
+      bundleId: app.bundleId,
+      bind: true,
+      confirmLaunch: true,
+      ...((await post("computer/launch_info", { caller, launchId: app.launchId })).result as {
+        launchTicket: string;
+        access: string;
+      }),
+    });
+    const run = (input: Record<string, unknown>) => post("computer/launch_app", input);
+    try {
+      expect(windowsAppLaunch).toBe(true);
+      await sync(false);
+      expect(await post("computer/installed_apps", { caller })).toMatchObject({ ok: false });
+      await sync(true);
+      expect(await post("computer/installed_apps", { caller })).toMatchObject({
+        result: { apps: [{ resolvedTarget: "Notes.exe" }] },
+      });
+      const t = await ticket();
+      expect(t.access).toBe("snapshot");
+      for (const patch of [
+        { caller: { ...caller, threadId: "other" } },
+        { launchId: "fake" },
+        { launchTicket: "fake" },
+        { confirmLaunch: false, localDesktopClient: true },
+      ])
+        expect(await run({ ...t, ...patch })).toMatchObject({ ok: false });
+      info = { ...app, resolvedTarget: "changed" };
+      expect(await run(t)).toMatchObject({ ok: false });
+      info = app;
+      expect(await run(t)).toMatchObject({ ok: false });
+      expect(call.mock.calls.filter(([m]) => m === "launch_app")).toHaveLength(0);
+      const fresh = await ticket();
+      const mutex = runtime.registry.foregroundMutex;
+      await mutex.acquire("background", true);
+      const pendingTicket = runtime["launches"].get(fresh.launchTicket)!;
+      const waiting = run(fresh);
+      try {
+        await vi.waitFor(() => expect(pendingTicket.running).toBe(true));
+        await post("grants/revoke-session", { sessionKey: "unrelated", sessionGeneration: 1 });
+        expect(call.mock.calls.filter(([m]) => m === "launch_app")).toHaveLength(0);
+      } finally {
+        mutex.release("background");
+      }
+      expect(await waiting).toMatchObject({ result: { bound: true, windowId: 7 } });
+      expect(await run(fresh)).toMatchObject({ ok: false });
+      const grant = {
+        caller,
+        kind: "app",
+        bundleId: app.bundleId,
+        once: false,
+        windowId: 7,
+        pickerId: fresh.launchTicket,
+        confirmLaunch: true,
+        confirmWindow: true,
+        targetLabel: "Notes",
+        agentLabel: "Agent",
+      };
+      expect(await post("grants/register", grant)).toMatchObject({ ok: true });
+      expect(await post("grants/register", grant)).toMatchObject({ ok: false });
+      const stale = await ticket();
+      stall = true;
+      const pending = run(await ticket());
+      await started.promise;
+      expect([...runtime["launches"].values()].find((t) => t.running)?.expires).toBe(Infinity);
+      await sync(false);
+      expect(cancel).toHaveBeenCalledOnce();
+      finish.resolve();
+      expect(await pending).toMatchObject({ ok: false });
+      await sync(true);
+      expect(await run(stale)).toMatchObject({ ok: false });
+      await post("settings/sync", {
+        enableWindowsAppLaunch: true,
+        enableWindowsAppInspection: true,
+        enableWindowsAppInteraction: true,
+        enableWindowsForegroundControl: true,
+      });
+      const full = await ticket();
+      expect(full.access).toBe("foreground");
+      runtime["windowsThreads"].get(caller.threadId)!["onEvent"]({ event: "takeover" });
+      expect(
+        await run({ ...full, confirmInteraction: true, confirmForeground: true }),
+      ).toMatchObject({ ok: false });
+      const limited = await ticket();
+      expect(limited.access).toBe("interact");
+      expect(await run({ ...limited, confirmInteraction: true })).toMatchObject({
+        result: { bound: true },
+      });
+      const stopped = await ticket();
+      await post("grants/revoke-session", {
+        sessionKey: caller.sessionKey,
+        sessionGeneration: caller.sessionGeneration,
+      });
+      expect(await run(stopped)).toMatchObject({ ok: false });
+    } finally {
+      finish.resolve();
+      await runtime.close();
+      vi.restoreAllMocks();
+    }
+  });
+
   it("binds unified consent to one window and cancels foreground input without losing read access", async () => {
     const stopMode = vi.fn();
     const runtime = new DesktopControlRuntime({

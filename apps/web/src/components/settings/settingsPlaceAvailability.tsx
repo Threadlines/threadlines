@@ -101,6 +101,7 @@ export interface PlaceSignals {
   readonly devices: boolean;
   readonly windowsAppInspection?: boolean;
   readonly windowsAppInteraction?: boolean;
+  readonly windowsAppLaunch?: boolean;
   readonly windowsForegroundControl?: boolean;
   readonly computerControl: ReturnType<typeof controlPlatform>;
   readonly suggestionProviders: ReadonlySet<string>;
@@ -171,6 +172,10 @@ const SHOWN_WHEN: Partial<Record<SettingsPlaceSearchId, (signals: PlaceSignals) 
   // Both desktops offer Chrome. Only Macs offer native app control.
   "settings.computer": (s) => s.computerControl !== null,
   "computer.windows": (s) => s.computerControl === "windows" && s.windowsAppInspection === true,
+  "computer.enableWindowsLaunch": (s) =>
+    s.computerControl === "windows" &&
+    s.windowsAppInspection === true &&
+    s.windowsAppLaunch === true,
   "computer.enableWindowsInteraction": (s) =>
     s.computerControl === "windows" &&
     s.windowsAppInspection === true &&
@@ -345,6 +350,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
   const devices = capabilities?.devices === true;
   const computer = useComputerSettingsDescriptor();
   const computerControl = controlPlatform(computer);
+  const windowsAppLaunch = computer?.capabilities.windowsAppLaunch === true;
   const windowsForegroundControl = computer?.capabilities.windowsForegroundControl === true;
   const windowsAppInteraction = computer?.capabilities.windowsAppInteraction === true;
   const windowsAppInspection = computer?.capabilities.windowsAppInspection === true;
@@ -379,6 +385,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       computerControl,
       windowsAppInspection,
       windowsAppInteraction,
+      windowsAppLaunch,
       windowsForegroundControl,
       suggestionProviders,
     }),
@@ -396,6 +403,7 @@ function usePlaceSignals(phone: boolean, host: SettingsSearchHost): PlaceSignals
       computerControl,
       windowsAppInspection,
       windowsAppInteraction,
+      windowsAppLaunch,
       windowsForegroundControl,
       customWorktreesDirectory,
       desktopReach,

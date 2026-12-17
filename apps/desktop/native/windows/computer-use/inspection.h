@@ -143,6 +143,8 @@ class Inspection {
 
     Object bindLaunch(Object const& p) {
         if (!before) invalid();
+        handle stop{OpenEventW(SYNCHRONIZE,FALSE,p.GetNamedString(L"stopEvent").c_str())};
+        if (!stop) blocked();
         auto prior = std::move(*before);
         before.reset();
         auto expected = integer(p,L"pid"), explorer = integer(p,L"explorer");
@@ -154,7 +156,7 @@ class Inspection {
         auto stable = Clock::now();
         handle pinned;
         std::optional<Identity> match;
-        while (Clock::now() < end) {
+        while (Clock::now() < end && WaitForSingleObject(stop.get(),0)==WAIT_TIMEOUT) {
             auto parents = processParents();
             auto visible = visibleWindows();
             if (visible.size() >= 4096) break;
@@ -213,7 +215,7 @@ class Inspection {
                 result.SetNamedValue(L"windows",windows);
                 return result;
             }
-            Sleep(100);
+            if (WaitForSingleObject(stop.get(),100)!=WAIT_TIMEOUT) break;
         }
         return launchResult(L"UNBOUND");
     }
@@ -248,7 +250,8 @@ public:
             bool canInspect = true;
             try { checkIntegrity(GetCurrentProcess()); } catch (Failure const&) { canInspect = false; }
             flag(result, L"canInspect", canInspect);
-            flag(result, L"canLaunch", canLaunch && canInspect);
+            flag(result, L"canLaunch", canInspect);
+            flag(result, L"launchEnabled", false);
             flag(result, L"ocrReady", bool(tryOcrEngine()));
             put(result, L"accessibility", automation() ? L"ready" : L"unavailable");
             put(result, L"screenRecording", capture ? L"ready" : L"unavailable");

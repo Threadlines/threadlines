@@ -127,11 +127,21 @@ struct Task {
 struct LaunchJob {
     enum Phase { preparing, activating, stopped };
     std::atomic<Phase> phase{preparing};
+    Text eventName = L"Local\\Threadlines-bind-" + uuid();
+    handle stopEvent{CreateEventW(nullptr,TRUE,FALSE,eventName.c_str())};
+    // The broker lock serializes stop calls. Keep the activation result across repeat cancellations.
+    bool dispatched = false;
+    bool stop() {
+        if (phase.exchange(stopped) == activating) dispatched = true;
+        SetEvent(stopEvent.get());
+        return dispatched;
+    }
     DWORD owner;
     Task task;
     LaunchCatalog catalog;
     std::shared_ptr<Worker> pipe;
     bool connected = true;
+    std::atomic<bool> inPipe{false};
 
     LaunchJob(DWORD pid, Task const& request, LaunchCatalog const& current, std::shared_ptr<Worker> worker)
         : owner(pid), task(request), catalog(current), pipe(request.writes ? worker : nullptr) {}
@@ -142,6 +152,8 @@ struct LaunchJob {
     }
     std::string run() {
         auto send = [&](const wchar_t* method, Object const& params) {
+            // Once stop() has run, no new IPC can start on a detached launch job.
+            inPipe = true;
             check();
             auto& child = *pipe;
             Object o, result{nullptr};
@@ -154,6 +166,7 @@ struct LaunchJob {
                 connected = false;
                 throw cancelled;
             }
+            inPipe = false;
             if (!result.GetNamedBoolean(L"ok")) return launchResult(L"UNBOUND");
             return result.GetNamedObject(L"result");
         };
@@ -161,6 +174,7 @@ struct LaunchJob {
             hstring id;
             auto r = parse(task.line,id);
             validateLaunch(r);
+            if (!stopEvent) blocked();
             check();
             checkIntegrity(GetCurrentProcess());
             checkDesktop();
@@ -186,6 +200,7 @@ struct LaunchJob {
             check();
             if (!bind) return launchResult();
             Object params;
+            put(params,L"stopEvent",eventName);
             put(params,L"path",entry.target.path);
             put(params,L"bundleId",entry.bundleId);
             put(params,L"publisher",entry.publisher);
@@ -208,6 +223,7 @@ struct Broker {
     DWORD owner;
     const bool foregroundCapable, launchCapable;
     LaunchCatalog catalog;
+    bool launchEnabled = false;
     std::shared_ptr<LaunchJob> launch;
     std::weak_ptr<LaunchJob> draining;
     bool foregroundEnabled, inForeground = false, interrupting = false;
@@ -232,9 +248,9 @@ struct Broker {
         input.cancel();
         // An idle abort must preserve the other grants' window IDs and session.
         if (!running.empty()) {
-            bool reset = !launch || launch->pipe;
-            bool sent = launch ? launch->phase.exchange(LaunchJob::stopped) == LaunchJob::activating
+            bool sent = launch ? launch->stop()
                                : writing || (inForeground && input.sent);
+            bool reset = !launch || launch->inPipe.load();
             if (reset && worker) TerminateJobObject(worker->job.get(), 1);
             if (reset) worker.reset();
             auto response = error(running, sent ? uncertain : f);
@@ -278,15 +294,27 @@ struct Broker {
             }
             std::lock_guard guard(lock);
             bool fg = foregroundMethod(r.method);
-            if (downgrade) {
-                foregroundEnabled = false;
-                if (launch && writing && !running.empty()) cancel(cancelled,send);
-                std::erase_if(pending,[&](Task const& task) {
-                    if (!task.launch || !task.writes) return false;
-                    send(error(task.id,cancelled));
-                    return true;
-                });
+            if (launchCapable && (r.method == L"set_launch" || r.method == L"cancel_launch")) {
+                if (r.method == L"set_launch") launchEnabled = r.params.GetNamedBoolean(L"enabled");
+                if (!launchEnabled || r.method == L"cancel_launch") {
+                    if (launch && !running.empty()) {
+                        auto activated = launch->stop();
+                        // A blocked Explorer call owns no worker state. Keep the inspection queue moving.
+                        if (!launch->inPipe.load()) {
+                            send(cancelledLaunch(running,activated));
+                            running.clear();
+                            wake.notify_one();
+                        }
+                    }
+                    std::erase_if(pending,[&](Task const& task) {
+                        if (!task.launch) return false;
+                        send(cancelledLaunch(task.id));
+                        return true;
+                    });
+                }
+                return send(success(id));
             }
+            if (downgrade) foregroundEnabled = false;
             if (downgrade || (foregroundCapable && control && !enable)) interruptForeground();
             if (abort || shutdown || (control && foregroundCapable)) {
                 if (abort && interruptForeground()) {
@@ -304,7 +332,7 @@ struct Broker {
             } else if (r.params.HasKey(L"mode") ||
                        (!readMethod(r.method) && !(interact && mutation(r.method)) &&
                         !(managed && r.method == L"set_interaction") &&
-                        !(launchCapable && launchMethod(r.method) && (interact || r.method != L"launch_app")) &&
+                        !(launchCapable && launchEnabled && launchMethod(r.method)) &&
                         !(fg && interact && foregroundEnabled))) {
                 send(error(id, unsupported));
             } else if (pending.size() >= 32) {
@@ -450,11 +478,16 @@ struct Broker {
         response = to_string(outcome.Stringify());
         return connected;
     }
+    static Object cancelledLaunch(hstring const& id, bool activated = false) {
+        auto reply = error(id, activated ? uncertain : cancelled);
+        flag(reply, L"workerReset", false);
+        return reply;
+    }
     // The caller holds lock. Never join a stuck COM provider on the RPC thread.
     // Limit detached work to one call and keep the ordinary inspection FIFO usable.
     bool runLaunch(Task const& task, std::unique_lock<std::mutex>& guard, std::string& response) {
-        if (task.ticket != input.epoch.load() || (task.writes && !interact)) {
-            response = to_string(error(task.id,cancelled).Stringify());
+        if (!launchEnabled) {
+            response = to_string(cancelledLaunch(task.id).Stringify());
             return true;
         }
         if (!draining.expired()) {
@@ -477,6 +510,8 @@ struct Broker {
             if (running.empty()) draining = job;
             else {
                 response = result.get();
+                if (job->phase==LaunchJob::stopped)
+                    response = to_string(cancelledLaunch(task.id,job->dispatched).Stringify());
                 ok = job->connected;
                 if (ok) catalog = std::move(job->catalog);
             }
@@ -522,12 +557,14 @@ struct Broker {
                 cancel({L"HELPER_DISCONNECTED", L"The inspection worker exited."});
                 continue;
             }
-            if (foregroundCapable && !task.foreground) {
+            if ((foregroundCapable || launchCapable) && !task.foreground && !task.launch) {
                 hstring id;
                 if (parse(task.line, id).method == L"probe") {
                     auto o = Object::Parse(to_hstring(response));
-                    if (o.GetNamedBoolean(L"ok"))
+                    if (o.GetNamedBoolean(L"ok")) {
                         flag(o.GetNamedObject(L"result"), L"foregroundEnabled", foregroundEnabled);
+                        flag(o.GetNamedObject(L"result"), L"launchEnabled", launchEnabled);
+                    }
                     response = to_string(o.Stringify());
                 }
             }

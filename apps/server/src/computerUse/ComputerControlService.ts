@@ -27,6 +27,7 @@ import { hostname } from "node:os";
 import {
   setProviderWindowsTools,
   windowsInteractionAvailable,
+  windowsLaunchAvailable,
   windowsForegroundAvailable,
   windowsInspectionAvailable,
   windowsTools,
@@ -396,6 +397,7 @@ interface PendingApprovalEntry {
 interface ProbeCache {
   windowsHelperReady?: boolean;
   windowsInteractionReady?: boolean;
+  windowsLaunchReady?: boolean;
   windowsForegroundReady?: boolean;
   accessibility: ComputerPermissionStatus;
   screenRecording: ComputerPermissionStatus;
@@ -446,7 +448,15 @@ export interface ComputerControlServiceShape {
   // MCP tool operations
   readonly listApps: (
     caller: McpInvocationScope,
-    input: { readonly includeHidden?: boolean | undefined },
+    input: {
+      readonly includeHidden?: boolean | undefined;
+      readonly includeInstalled?: boolean;
+      readonly query?: string;
+    },
+  ) => Effect.Effect<Record<string, unknown>, ComputerControlError>;
+  readonly launchWindowsApp: (
+    caller: McpInvocationScope,
+    input: { readonly launchId: string; readonly reason?: string },
   ) => Effect.Effect<Record<string, unknown>, ComputerControlError>;
   readonly snapshotWindow: (
     caller: McpInvocationScope,
@@ -864,12 +874,13 @@ export const makeComputerControlService = (
       config,
       options.platform ?? process.platform,
     );
+    const launchAvailable = windowsLaunchAvailable(config, options.platform ?? process.platform);
     const foregroundAvailable = windowsForegroundAvailable(
       config,
       options.platform ?? process.platform,
     );
     let enabled: WindowsTools | undefined = isWindows
-      ? { browser: false, inspection: false, interaction: false, foreground: false }
+      ? { browser: false, inspection: false, interaction: false, foreground: false, launch: false }
       : undefined;
     const inspectionError = (detail: string, code = "TARGET_MISMATCH") =>
       new ComputerControlError({
@@ -1172,6 +1183,12 @@ export const makeComputerControlService = (
                       : {}),
                   }
                 : {}),
+              ...(launchAvailable
+                ? {
+                    enableWindowsAppLaunch: enabled?.launch === true,
+                    windowsLaunchReady: probeCache.windowsLaunchReady ?? true,
+                  }
+                : {}),
               windowsHelperReady: probeCache.windowsHelperReady ?? true,
             }
           : {}),
@@ -1183,7 +1200,9 @@ export const makeComputerControlService = (
         chromeBrowsers: [...probeCache.chromeBrowsers],
         connectedChromeBrowsers: [...probeCache.connectedChromeBrowsers],
         activeGrants,
-        pendingApprovals: [...pendingApprovals.values()].map((entry) => entry.request),
+        pendingApprovals: [...pendingApprovals.values()]
+          .filter((p) => !(p.resolving && p.request.kind === "app" && p.request.launch))
+          .map((entry) => entry.request),
       } satisfies ComputerControlStatus;
     });
 
@@ -1281,6 +1300,7 @@ export const makeComputerControlService = (
     const syncFlagsToDesktop = (flags: {
       readonly enableWindowsAppInspection?: boolean;
       readonly enableWindowsAppInteraction?: boolean;
+      readonly enableWindowsAppLaunch?: boolean;
       readonly enableWindowsForegroundControl?: boolean;
       readonly windowsAllowedApps?: ServerSettings["windowsAllowedApps"];
       readonly windowsBlockedApps?: readonly { bundleId: string }[];
@@ -1295,6 +1315,7 @@ export const makeComputerControlService = (
             inspectionAvailable,
             interactionAvailable,
             foregroundAvailable,
+            launchAvailable,
           );
           if (options.platform === undefined) setProviderWindowsTools(enabled);
         }
@@ -1308,6 +1329,7 @@ export const makeComputerControlService = (
                 enableWindowsAppInspection: enabled?.inspection === true,
                 enableWindowsAppInteraction: enabled?.interaction === true,
                 enableWindowsForegroundControl: enabled?.foreground === true,
+                enableWindowsAppLaunch: enabled?.launch === true,
                 windowsBlockedApps: blockedWindows,
               }
             : {}),
@@ -1349,6 +1371,27 @@ export const makeComputerControlService = (
             w.operation = reduced;
             changed = true;
           }
+        }
+        for (const [id, pending] of pendingApprovals) {
+          if (pending.request.kind !== "app") continue;
+          const launch = pending.request.launch;
+          if (
+            !launch ||
+            (enabled?.launch &&
+              (!launch.includesForeground || enabled.foreground) &&
+              (!launch.includesInteraction || enabled.interaction) &&
+              !blockedSet.has(pending.request.bundleId))
+          )
+            continue;
+          pending.cancelled = true;
+          pending.abortConnect?.();
+          pendingApprovals.delete(id);
+          yield* Deferred.succeed(pending.deferred, {
+            approved: false,
+            code: "USER_STOPPED",
+            detail: "Launch access changed.",
+          });
+          changed = true;
         }
         for (const operation of ["interact", "foreground"] as const) {
           if (operation === "interact" ? enabled?.interaction : enabled?.foreground) continue;
@@ -1568,6 +1611,7 @@ export const makeComputerControlService = (
             : postBridge<{
                 readonly canInspect?: boolean;
                 readonly protocolVersion?: number;
+                readonly canLaunch?: boolean;
                 readonly canForeground?: boolean;
                 readonly accessibility?: unknown;
                 readonly screenRecording?: unknown;
@@ -1585,6 +1629,11 @@ export const makeComputerControlService = (
           probeRes?._tag === "Success" &&
           probeRes.success.canInspect === true &&
           probeRes.success.accessibility === "ready";
+      if (launchAvailable)
+        probeCache.windowsLaunchReady =
+          probeCache.windowsHelperReady === true &&
+          probeRes?._tag === "Success" &&
+          probeRes.success.canLaunch === true;
       if (interactionAvailable)
         probeCache.windowsInteractionReady =
           probeCache.windowsHelperReady === true &&
@@ -2165,7 +2214,18 @@ export const makeComputerControlService = (
       session: ComputerApprovalClientSession,
     ): ComputerControlStatus =>
       isTrustedComputerApprovalClient(session)
-        ? { ...status, trustedClient: true, localDesktopClient: isLocalDesktopApproval(session) }
+        ? {
+            ...status,
+            trustedClient: true,
+            localDesktopClient: isLocalDesktopApproval(session),
+            pendingApprovals: isLocalDesktopApproval(session)
+              ? status.pendingApprovals
+              : status.pendingApprovals.map((request) => {
+                  if (request.kind !== "app" || !request.launch) return request;
+                  const { resolvedTarget: _, ...launch } = request.launch;
+                  return { ...request, launch };
+                }),
+          }
         : {
             ...status,
             trustedClient: false,
@@ -2213,6 +2273,39 @@ export const makeComputerControlService = (
             retryable: false,
           });
         }
+        const launch = pending.request.kind === "app" && pending.request.launch;
+        const launchChoice = input.decision === "launch_thread" || input.decision === "launch_only";
+        if (launch && input.decision !== "deny") {
+          if (!isLocalDesktopApproval(session))
+            return yield* inspectionError(
+              "Approve on the Windows PC.",
+              "UNTRUSTED_APPROVAL_CLIENT",
+            );
+          if (pending.resolving)
+            return yield* inspectionError("Launch already confirmed.", "APPROVAL_ALREADY_PENDING");
+          if (
+            !launchChoice ||
+            input.confirmLaunch !== true ||
+            (input.decision === "launch_thread" &&
+              ((launch.includesInteraction && input.confirmInteraction !== true) ||
+                (launch.includesForeground && input.confirmForeground !== true)))
+          )
+            return yield* inspectionError(
+              "Confirm the launch and requested access.",
+              "INVALID_APPROVAL_DECISION",
+            );
+          if (foregroundBatches > 0)
+            return yield* inspectionError("Another foreground action is active.", "BUSY");
+          pending.resolving = true;
+          yield* Deferred.succeed(pending.deferred, { approved: true, decision: input.decision });
+          yield* publishStatus;
+          return { requestId: input.requestId, decision: input.decision };
+        }
+        if (launchChoice)
+          return yield* inspectionError(
+            "This request cannot launch an app.",
+            "INVALID_APPROVAL_DECISION",
+          );
         if (pending.request.kind === "app" && pending.request.windows?.includesForeground) {
           if (!isLocalDesktopApproval(session))
             return yield* inspectionError(
@@ -3517,6 +3610,22 @@ export const makeComputerControlService = (
         const active = grantsById.get(input.grantId);
         const ended = recentEndedAppGrants.get(input.grantId);
         if (active !== undefined) {
+          for (const [id, pending] of pendingApprovals) {
+            if (
+              pending.request.kind !== "app" ||
+              !pending.request.launch ||
+              !sameDesktopCaller(active.caller, pending.caller)
+            )
+              continue;
+            pending.cancelled = true;
+            pending.abortConnect?.();
+            pendingApprovals.delete(id);
+            yield* Deferred.succeed(pending.deferred, {
+              approved: false,
+              code: "USER_STOPPED",
+              detail: "Launch stopped.",
+            });
+          }
           dropThreadApprovalForGrant(active);
           if (!active.inspection && active.kind === "app" && active.bundleId !== undefined) {
             for (const [otherId, otherGrant] of Array.from(grantsById.entries())) {
@@ -4184,6 +4293,266 @@ export const makeComputerControlService = (
           ),
         );
       });
+    type InstalledApp = {
+      appName: string;
+      publisher: string;
+      bundleId: string;
+      blockId?: string;
+      launchId: string;
+      source: string;
+      resolvedTarget: string;
+    };
+    const launchBlocked = (settings: ServerSettings, app: InstalledApp) =>
+      !stableWindowsAppId(app.bundleId) ||
+      !app.publisher?.trim() ||
+      settings.windowsBlockedApps.some(
+        (b) => b.bundleId === app.bundleId || b.bundleId === app.blockId,
+      );
+
+    const launchWindowsApp: ComputerControlServiceShape["launchWindowsApp"] = (scope, input) =>
+      Effect.gen(function* () {
+        const caller = toDesktopCaller(scope);
+        const epoch = stopAllEpoch;
+        const check = (app?: InstalledApp, access?: WindowsWindowAccess) =>
+          Effect.gen(function* () {
+            const settings = yield* inspectionSettings;
+            if (
+              !enabled?.launch ||
+              !settings.enableWindowsAppInspection ||
+              !settings.enableWindowsAppLaunch
+            )
+              return yield* inspectionError(
+                "Turn on Launch Windows apps in Settings.",
+                "COMPUTER_USE_DISABLED",
+              );
+            if (app && launchBlocked(settings, app))
+              return yield* inspectionError("This app is blocked.", "TARGET_BLOCKED");
+            if (access && windowAccess(settings, access) !== access)
+              return yield* inspectionError("Window access changed.", "GRANT_REVOKED");
+            if (
+              !(yield* registry.isLive(scope.sessionKey, scope.generation)) ||
+              epoch !== stopAllEpoch
+            )
+              return yield* inspectionError("Launch stopped.", "USER_STOPPED");
+            return settings;
+          });
+        yield* check();
+        const { launchId } = input;
+        if (
+          !launchId ||
+          Object.keys(input).some((key) => !["launchId", "reason", "action"].includes(key))
+        )
+          return yield* inspectionError("Choose an installed app.", "INVALID_REQUEST");
+        const app = yield* postBridge<
+          InstalledApp & { launchTicket: string; access: WindowsWindowAccess }
+        >("/v1/computer/launch_info", { caller, launchId });
+        const pickerId = app.launchTicket;
+        if (!pickerId) return yield* inspectionError("Launch information is unavailable.");
+        const requestId = "cappr_" + crypto.randomUUID();
+        const deferred = yield* Deferred.make<PendingApprovalOutcome>();
+        const reason = input.reason
+          ?.replace(/[\p{Cc}\p{Cf}]+/gu, " ")
+          .trim()
+          .slice(0, 240);
+        const access = app.access;
+        const controller = new AbortController();
+        const entry: PendingApprovalEntry = {
+          caller,
+          pickerId,
+          deferred,
+          resolving: false,
+          cancelled: false,
+          abortConnect: () => controller.abort(),
+          request: {
+            kind: "app",
+            agentLabel: agentLabelFor(scope),
+            requestId,
+            threadId: scope.threadId,
+            participantId: scope.participantId,
+            bundleId: app.bundleId,
+            appName: app.appName,
+            isBrowser: false,
+            allowWholeWindowBrowser: false,
+            createdAt: new Date().toISOString(),
+            ...(reason ? { reason } : {}),
+            launch: {
+              computerName: hostname(),
+              publisher: app.publisher,
+              source: app.source,
+              resolvedTarget: app.resolvedTarget,
+              includesInteraction: access !== "snapshot",
+              includesForeground: access === "foreground",
+              overwriteWarning: access !== "snapshot",
+            },
+          },
+        };
+        if (app.blockId) blockIds.set(app.bundleId, app.blockId);
+        const valid = () =>
+          !entry.cancelled && pendingApprovals.get(requestId) === entry && epoch === stopAllEpoch;
+        return yield* Effect.gen(function* () {
+          if (
+            app.launchId !== launchId ||
+            !app.resolvedTarget ||
+            !["snapshot", "interact", "foreground"].includes(access)
+          )
+            return yield* inspectionError("Launch information is unavailable.");
+          yield* check(app, access);
+          pendingApprovals.set(requestId, entry);
+          yield* publishStatus;
+          const answer = yield* Deferred.await(deferred).pipe(
+            Effect.timeoutOption(approvalTimeout),
+          );
+          if (answer._tag === "None")
+            return yield* inspectionError("Launch approval timed out.", "APPROVAL_TIMED_OUT");
+          if (!answer.value.approved)
+            return yield* inspectionError(answer.value.detail, answer.value.code);
+          const bind = answer.value.decision === "launch_thread";
+          if (!bind && answer.value.decision !== "launch_only")
+            return yield* inspectionError("Launch denied.", "APPROVAL_DENIED");
+          const verify = Effect.gen(function* () {
+            yield* check(app, bind ? access : undefined);
+            if (!valid() || (bind && access === "foreground" && foregroundBatches > 0))
+              return yield* inspectionError("Launch stopped.", "USER_STOPPED");
+          });
+          yield* verify;
+          const confirmation = {
+            confirmLaunch: true,
+            ...(bind && access !== "snapshot" ? { confirmInteraction: true } : {}),
+            ...(bind && access === "foreground" ? { confirmForeground: true } : {}),
+          };
+          const uncertain = () =>
+            new ComputerControlError({
+              code: "OUTCOME_UNKNOWN",
+              detail: "The app may have opened. Check before retrying.",
+              retryable: false,
+              inspectBeforeRetry: true,
+            });
+          const result = yield* postBridge<{
+            launched: boolean;
+            bound: boolean;
+            reason?: string;
+            pid: number;
+            bundleId: string;
+            windowId: number;
+            title: string;
+          }>(
+            "/v1/computer/launch_app",
+            {
+              caller,
+              launchId,
+              launchTicket: pickerId,
+              bundleId: app.bundleId,
+              access,
+              bind,
+              ...confirmation,
+            },
+            controller.signal,
+          ).pipe(
+            Effect.mapError((error) =>
+              [
+                "CONNECT_CANCELLED",
+                "DESKTOP_BRIDGE_UNREACHABLE",
+                "TIMEOUT",
+                "HELPER_DISCONNECTED",
+                "OUTCOME_UNKNOWN",
+              ].includes(error.code)
+                ? uncertain()
+                : error,
+            ),
+          );
+          yield* verify.pipe(Effect.mapError(uncertain));
+          if (result.launched !== true) return yield* uncertain();
+          if (!bind) return { launched: true, bound: false };
+          const identity = { bundleId: app.bundleId, pid: result.pid };
+          if (
+            !result.bound ||
+            result.bundleId !== app.bundleId ||
+            !Number.isSafeInteger(result.pid) ||
+            result.pid <= 0 ||
+            !Number.isSafeInteger(result.windowId) ||
+            result.windowId <= 0 ||
+            typeof result.title !== "string"
+          ) {
+            if (
+              result.reason === "MULTIPLE_WINDOWS" &&
+              result.bundleId === app.bundleId &&
+              Number.isSafeInteger(result.pid)
+            )
+              return {
+                launched: true,
+                bound: false,
+                reason: "MULTIPLE_WINDOWS",
+                ...identity,
+                appName: app.appName,
+              };
+            return { launched: true, bound: false, reason: "UNBOUND" };
+          }
+          const { windowId, title } = result;
+          return yield* Effect.uninterruptible(
+            Effect.gen(function* () {
+              const reg = yield* postBridge<{ grantId: string; expiresAtMs?: number }>(
+                "/v1/grants/register",
+                {
+                  caller,
+                  kind: "app",
+                  pickerId,
+                  windowId,
+                  bundleId: app.bundleId,
+                  once: false,
+                  confirmWindow: true,
+                  ...confirmation,
+                  targetLabel: app.appName,
+                  agentLabel: entry.request.agentLabel,
+                  leaseMs: LEASE_TTL_MS,
+                },
+              ).pipe(Effect.mapError(uncertain));
+              const final = yield* verify.pipe(Effect.result);
+              if (final._tag === "Failure" || !valid()) {
+                yield* postBridge("/v1/grants/revoke", {
+                  grantId: reg.grantId,
+                  reason: "USER_STOPPED",
+                }).pipe(Effect.ignore);
+                return yield* uncertain();
+              }
+              grantsById.set(reg.grantId, {
+                grantId: reg.grantId,
+                kind: "app",
+                caller,
+                agentLabel: entry.request.agentLabel,
+                targetLabel: app.appName,
+                bundleId: app.bundleId,
+                inspection: { pid: result.pid, windowId, operation: access },
+                status: "active",
+                allowOnce: false,
+                allowOnceClaimed: false,
+                lastActionSeq: 0,
+                expiresAtMs: reg.expiresAtMs ?? Date.now() + LEASE_TTL_MS,
+              });
+              threadsWithOverlay.add(caller.threadId);
+              return {
+                launched: true,
+                bound: true,
+                ...identity,
+                windowId,
+                title,
+                grantId: reg.grantId,
+              };
+            }),
+          );
+        }).pipe(
+          Effect.ensuring(
+            Effect.gen(function* () {
+              controller.abort();
+              pendingApprovals.delete(requestId);
+              yield* postBridge("/v1/computer/cancel_picker", { caller, pickerId }).pipe(
+                Effect.ignore,
+              );
+              yield* publishStatus;
+            }),
+          ),
+        );
+      });
+
     const listApps: ComputerControlServiceShape["listApps"] = (scope, input) =>
       Effect.gen(function* () {
         if (isWindows) {
@@ -4192,6 +4561,21 @@ export const makeComputerControlService = (
             return yield* inspectionError("Windows inspection is off.", "COMPUTER_USE_DISABLED");
           const caller = toDesktopCaller(scope);
           const epoch = stopAllEpoch;
+          if (
+            (input.includeInstalled !== undefined || input.query !== undefined) &&
+            (!enabled?.launch || !settings.enableWindowsAppLaunch)
+          )
+            return yield* inspectionError(
+              "Windows launch discovery is off.",
+              "COMPUTER_USE_DISABLED",
+            );
+          const installed =
+            input.includeInstalled || input.query !== undefined
+              ? (yield* postBridge<{ apps: InstalledApp[] }>("/v1/computer/installed_apps", {
+                  caller,
+                  ...(input.query ? { query: input.query } : {}),
+                })).apps
+              : undefined;
           const result = yield* postBridge<{
             apps: { bundleId: string; blockId?: string; pid: number; publisher: string }[];
           }>("/v1/computer/apps", { caller });
@@ -4237,7 +4621,25 @@ export const makeComputerControlService = (
             )
           )
             return yield* inspectionError("Window access changed.", "GRANT_REVOKED");
-          return { apps };
+          if (installed && (!enabled?.launch || !current.enableWindowsAppLaunch))
+            return yield* inspectionError("Launch stopped.", "USER_STOPPED");
+          return {
+            apps,
+            ...(installed
+              ? {
+                  installedApps: installed
+                    .filter((app) => !launchBlocked(settings, app) && !launchBlocked(current, app))
+                    .map(({ launchId, bundleId, appName, publisher, resolvedTarget, source }) => ({
+                      launchId,
+                      bundleId,
+                      appName,
+                      publisher,
+                      source,
+                      resolvedTarget: resolvedTarget.split(/[\\/]/u).pop(),
+                    })),
+                }
+              : {}),
+          };
         }
         yield* requireNativeApps;
         const settings = yield* settingsService.getSettings.pipe(
@@ -5512,6 +5914,7 @@ export const makeComputerControlService = (
       updateAppList,
       notifyThreadTurnEnded,
       listApps,
+      launchWindowsApp,
       snapshotWindow,
       screenshotWindow,
       runComputerAction,

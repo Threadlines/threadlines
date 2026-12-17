@@ -19,6 +19,8 @@ import {
   ChromeSnapshotToolInput,
   ChromeStatusToolInput,
   ChromeTypeToolInput,
+  WindowsAppsToolInput,
+  WindowsLaunchInput,
   WindowsActionInputs,
   ComputerAppsToolInput,
   ComputerAppToolInput,
@@ -501,6 +503,42 @@ const windowsBackgroundTools = [
       .annotate(Tool.Idempotent, false),
   ),
 ];
+const launchApps = loadedUpFront(
+  Tool.make(COMPUTER_APPS_TOOL_NAME, {
+    description:
+      "List running Windows apps. Set includeInstalled=true and optional query to find signed apps and launchIds.",
+    parameters: WindowsAppsToolInput,
+    success: GenericResult,
+  })
+    .annotate(Tool.Title, "List Windows apps")
+    .annotate(Tool.Readonly, true),
+);
+const launchTool = (foreground: boolean) =>
+  loadedOnDemand(
+    Tool.make(COMPUTER_APP_TOOL_NAME, {
+      description:
+        "Launch a signed app by launchId only. Each launch requires approval on the PC. No arguments." +
+        (foreground
+          ? " For focus or restore use mode=foreground, bundleId, pid, windowId and grantId."
+          : ""),
+      parameters: foreground
+        ? Schema.Struct({
+            action: Schema.Literals(["launch", "focus", "restore"]),
+            launchId: Schema.optionalKey(Schema.NonEmptyString),
+            reason: WindowsLaunchInput.fields.reason,
+            bundleId: Schema.optionalKey(Schema.NonEmptyString),
+            pid: Schema.optionalKey(Schema.Int),
+            windowId: Schema.optionalKey(Schema.Int),
+            grantId: WindowsActionInputs.app.fields.grantId,
+            mode: Schema.optionalKey(Schema.Literal("foreground")),
+          })
+        : WindowsLaunchInput,
+      success: GenericResult,
+    })
+      .annotate(Tool.Readonly, false)
+      .annotate(Tool.Destructive, true)
+      .annotate(Tool.Idempotent, false),
+  );
 const windowsInspectionTools = [
   loadedUpFront(
     Tool.make(COMPUTER_APPS_TOOL_NAME, {
@@ -539,8 +577,13 @@ export function computerToolsForPlatform(
 ) {
   if (platform !== "win32") return COMPUTER_TOOLS;
   return [
-    ...(flags.foreground ? windowsForegroundTools : windowsBackgroundTools),
+    ...(flags.foreground ? windowsForegroundTools : windowsBackgroundTools).filter(
+      (t) => !flags.launch || t.name !== COMPUTER_APP_TOOL_NAME,
+    ),
     ...windowsInspectionTools,
+    ...(flags.launch ? [launchTool(flags.foreground)] : []),
     ...COMPUTER_TOOLS.filter((t) => t.name.startsWith("chrome_")),
-  ].filter((t) => enabledWindowsTool(t.name, flags));
+  ]
+    .filter((t) => enabledWindowsTool(t.name, flags))
+    .map((t) => (flags.launch && t.name === COMPUTER_APPS_TOOL_NAME ? launchApps : t));
 }

@@ -17,6 +17,7 @@ import { AgentDeviceAccessRow, UseDevicesRow } from "./DevicesSettings";
 import {
   InspectWindowsRow,
   InteractWindowsRow,
+  WindowsLaunchRow,
   WindowsForegroundRow,
   ControlMacAppsRow,
   ControlRealChromeRow,
@@ -254,6 +255,7 @@ export const SETTINGS_ROWS = {
   // Computer & Chrome
   "computer.enableWindows": live(InspectWindowsRow),
   "computer.enableWindowsInteraction": live(InteractWindowsRow),
+  "computer.enableWindowsLaunch": live(WindowsLaunchRow),
   "computer.enableWindowsForeground": live(WindowsForegroundRow),
   "computer.enableMac": live(ControlMacAppsRow),
   "computer.enableChrome": live(ControlRealChromeRow),

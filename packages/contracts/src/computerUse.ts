@@ -92,6 +92,8 @@ export const ComputerActiveGrantSummary = Schema.Struct({
 export type ComputerActiveGrantSummary = typeof ComputerActiveGrantSummary.Type;
 
 export const ComputerApprovalDecision = Schema.Literals([
+  "launch_thread",
+  "launch_only",
   "allow_once",
   "allow_thread",
   "block",
@@ -112,6 +114,17 @@ export function windowsAccessAllows(access: WindowsWindowAccess, operation: stri
 }
 
 export const ComputerAppApprovalRequest = Schema.Struct({
+  launch: Schema.optionalKey(
+    Schema.Struct({
+      computerName: Schema.String,
+      publisher: TrimmedNonEmptyString,
+      source: Schema.String,
+      resolvedTarget: Schema.optionalKey(Schema.String),
+      includesInteraction: Schema.Boolean,
+      includesForeground: Schema.Boolean,
+      overwriteWarning: Schema.Boolean,
+    }),
+  ),
   windows: Schema.optionalKey(
     Schema.Struct({
       computer: Schema.String,
@@ -218,8 +231,10 @@ export type ComputerApprovalRequest = typeof ComputerApprovalRequest.Type;
 export const ComputerControlStatus = Schema.Struct({
   enableWindowsAppInspection: Schema.optionalKey(Schema.Boolean),
   enableWindowsAppInteraction: Schema.optionalKey(Schema.Boolean),
+  enableWindowsAppLaunch: Schema.optionalKey(Schema.Boolean),
   enableWindowsForegroundControl: Schema.optionalKey(Schema.Boolean),
   windowsInteractionReady: Schema.optionalKey(Schema.Boolean),
+  windowsLaunchReady: Schema.optionalKey(Schema.Boolean),
   windowsForegroundReady: Schema.optionalKey(Schema.Boolean),
   windowsHelperReady: Schema.optionalKey(Schema.Boolean),
   desktopBridgeAvailable: Schema.Boolean,
@@ -251,6 +266,7 @@ export type ComputerGetStateInput = typeof ComputerGetStateInput.Type;
 
 export const ComputerRespondApprovalInput = Schema.Struct({
   /** Only clients that displayed the write permission can approve it. */
+  confirmLaunch: Schema.optionalKey(Schema.Boolean),
   confirmWindow: Schema.optionalKey(Schema.Boolean),
   confirmInteraction: Schema.optionalKey(Schema.Boolean),
   confirmForeground: Schema.optionalKey(Schema.Boolean),
@@ -649,6 +665,16 @@ const windowsPointer = {
   point: Schema.optionalKey(ComputerPointSchema),
   grantId: Schema.optionalKey(TrimmedNonEmptyString),
 };
+export const WindowsAppsToolInput = Schema.Struct({
+  ...ComputerAppsToolInput.fields,
+  includeInstalled: Schema.optionalKey(Schema.Boolean),
+  query: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export const WindowsLaunchInput = Schema.Struct({
+  action: Schema.Literal("launch"),
+  launchId: TrimmedNonEmptyString,
+  reason: Schema.optionalKey(Schema.String),
+});
 export const WindowsActionInputs = {
   click: Schema.Struct({
     ...windowsPointer,

@@ -20,11 +20,13 @@ vi.mock("node:child_process", async (importOriginal) => {
       if (file !== process.execPath) return original.spawn(file, args, options);
       const script = `
         const lines = require("node:readline").createInterface({input: process.stdin});
-        let pending;
+        let pending,launchEnabled=false;
         const send = msg => process.stdout.write(JSON.stringify(msg) + "\\n");
         lines.on("line", line => {
           const req = JSON.parse(line);
           if (req.method === "foreground_type") return;
+          if(req.method==="set_launch") launchEnabled=req.params.enabled;
+          if(req.method==="installed_apps")return send({id:req.id,ok:true,result:{launchEnabled,owner:process.argv.slice(1)}});
           if (req.method === "cancel_foreground" || req.method==="set_foreground") {
             send({id:req.id,ok:true,result:{released:true}});
             return;
@@ -70,7 +72,7 @@ class ForegroundFixture extends WindowsComputerUseHelper {
 }
 class LaunchFixture extends WindowsComputerUseHelper {
   protected override launchArgs() {
-    return ["--interaction", "--launch"];
+    return ["--managed", "--launch"];
   }
   rpc<T>(method: string, params?: unknown) {
     return this.sendRpc<T>(method, params, 20_000);
@@ -83,6 +85,25 @@ afterEach(async () => {
 });
 
 describe("Windows inspection helper", () => {
+  it("opens the launch gate before discovery on cold start and after a restart", async () => {
+    helper = new WindowsComputerUseHelper({
+      ...helperOptions,
+      launchCapable: true,
+      launchEnabled: true,
+      managed: true,
+    });
+    const list = () => helper.call("installed_apps");
+    expect(await list()).toMatchObject({
+      result: { launchEnabled: true, owner: expect.arrayContaining(["--launch", "--managed"]) },
+    });
+    const pid = helper.getPid();
+    await helper.setLaunch(false);
+    expect(await list()).toMatchObject({ ok: false });
+    await helper.setLaunch(true);
+    expect(helper.getPid()).toBe(pid);
+    await helper.stop();
+    expect(await list()).toMatchObject({ result: { launchEnabled: true } });
+  });
   it("keeps production launches and method validation foreground-off", async () => {
     for (const interaction of [false, true]) {
       helper = new WindowsComputerUseHelper({ ...helperOptions, managed: true, interaction });
@@ -319,7 +340,9 @@ describe("Windows inspection helper", () => {
     async () => {
       const ordinary = new ForegroundFixture({ binaryPath: liveBinary! });
       helper = ordinary;
-      expect(await ordinary.call("probe")).toMatchObject({ result: { canLaunch: false } });
+      expect(await ordinary.call("probe")).toMatchObject({
+        result: { canLaunch: expect.any(Boolean), launchEnabled: false },
+      });
       expect(await ordinary.rpc("installed_apps")).toMatchObject({
         ok: false,
         error: { code: "UNSUPPORTED_ACTION" },
@@ -334,6 +357,12 @@ describe("Windows inspection helper", () => {
       });
       if (!probe.ok) throw new Error("Failed launch probe");
       expect(probe.result.canLaunch).toBe(probe.result.canInspect);
+      expect(probe.result).toMatchObject({ launchEnabled: false, canInteract: false });
+      expect(await launch.rpc("installed_apps")).toMatchObject({ ok: false });
+      expect(await launch.rpc("set_launch", { enabled: true })).toMatchObject({ ok: true });
+      expect(await launch.call("probe")).toMatchObject({
+        result: { launchEnabled: true, canInteract: false },
+      });
       for (const method of ["_prepare_launch", "_bind_launch"]) {
         expect(await launch.rpc(method)).toMatchObject({
           ok: false,

@@ -101,6 +101,7 @@ import { CheckpointDiffQuery } from "./checkpointing/Services/CheckpointDiffQuer
 import { ProjectMedia } from "./media/ProjectMedia.ts";
 import { CheckpointRevert } from "./checkpointing/Services/CheckpointRevert.ts";
 import {
+  windowsLaunchAvailable,
   windowsForegroundAvailable,
   windowsInteractionAvailable,
   windowsInspectionAvailable,
@@ -3084,6 +3085,12 @@ const makeCoreRpcLayer = (
                   (process.platform !== "darwin" && patch.enableComputerUse === true) ||
                   (patch.enableWindowsAppInspection === true &&
                     !windowsInspectionAvailable(config)) ||
+                  (patch.enableWindowsAppLaunch === true &&
+                    (!windowsLaunchAvailable(config) ||
+                      !(
+                        patch.enableWindowsAppInspection ??
+                        (yield* serverSettings.getSettings).enableWindowsAppInspection
+                      ))) ||
                   (patch.enableWindowsForegroundControl === true &&
                     (!windowsForegroundAvailable(config) ||
                       !(

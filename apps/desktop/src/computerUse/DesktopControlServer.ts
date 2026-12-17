@@ -9,6 +9,7 @@
  */
 import { WindowsComputerUseHelper } from "./WindowsComputerUseHelper.ts";
 import {
+  stableWindowsAppId,
   isWindowsOcrRef,
   validWindowsAction,
   windowsAccessAllows,
@@ -70,9 +71,26 @@ const VALID_CHROME_BROWSER_IDS = new Set<string>([
   "custom",
 ]);
 
+interface LaunchInfo {
+  launchId: string;
+  bundleId: string;
+  blockId?: string;
+  resolvedTarget: string;
+  source: string;
+  publisher: string;
+  appName: string;
+}
+interface LaunchTicket {
+  caller: ComputerCallerIdentity;
+  info: LaunchInfo;
+  access: WindowsWindowAccess;
+  expires: number;
+  running: boolean;
+}
 export interface DesktopControlEndpointInfo {
   readonly windowsAppInspection?: boolean;
   readonly windowsAppInteraction?: boolean;
+  readonly windowsAppLaunch?: boolean;
   readonly windowsForegroundControl?: boolean;
   readonly url: string;
   readonly token: string;
@@ -166,6 +184,22 @@ export class DesktopControlRuntime {
   private windowsReady = false;
   private windowsInteractionReady = false;
   private windowsForegroundReady = false;
+  private windowsLaunchReady = false;
+  private launchEpoch = 0;
+  // Track requests that have not received a ticket yet. A session can end during verification.
+  private readonly launchPreflights = new Set<ComputerCallerIdentity>();
+  private readonly launches = new Map<string, LaunchTicket>();
+  private cancelLaunches(matches: (ticket: LaunchTicket, id: string) => boolean) {
+    for (const [id, ticket] of this.launches) {
+      if (!matches(ticket, id)) continue;
+      this.launches.delete(id);
+      const worker = this.windowsThreads.get(ticket.caller.threadId);
+      const lock = "launch:" + id;
+      this.registry.foregroundMutex.cancelWaitersForGrant(lock);
+      if (this.registry.foregroundMutex.currentHolder() === lock) void worker?.cancelLaunch();
+      worker?.scheduleIdleCheck();
+    }
+  }
   private managedWorkers = false;
   private interactionEpoch = 0;
   private foregroundEpoch = 0;
@@ -178,6 +212,7 @@ export class DesktopControlRuntime {
       pid: number;
       bundleId: string;
       operation: "snapshot" | "screenshot" | "interact" | "foreground";
+      fromLaunch?: boolean;
       unified: boolean;
       ids: number[];
       expires: number;
@@ -352,6 +387,7 @@ export class DesktopControlRuntime {
           this.pickers.delete(id);
           this.windowsThreads.get(picker.caller.threadId)?.scheduleIdleCheck();
         }
+      this.cancelLaunches((t) => t.expires <= Date.now());
       this.registry.sweepExpiredLeases();
     }, LEASE_SWEEP_INTERVAL_MS);
     this.sweepTimer.unref?.();
@@ -359,6 +395,8 @@ export class DesktopControlRuntime {
     if (this.windowsHelper) {
       const probe = await this.windowsHelper.call<{
         canInspect: boolean;
+        canLaunch?: boolean;
+        launchEnabled?: boolean;
         canForeground?: boolean;
         accessibility: string;
         protocolVersion?: number;
@@ -373,6 +411,11 @@ export class DesktopControlRuntime {
         version >= 4 &&
         probe.ok &&
         probe.result.canForeground === true;
+      this.windowsLaunchReady =
+        this.windowsReady &&
+        probe.ok &&
+        probe.result.canLaunch === true &&
+        probe.result.launchEnabled === false;
       this.managedWorkers = this.windowsInteractionReady && version >= 3;
     }
     return this.endpointInfo();
@@ -465,20 +508,27 @@ export class DesktopControlRuntime {
     const worker = new WindowsComputerUseHelper({
       ...this.helperOptions,
       managed: this.managedWorkers,
+      launchCapable: this.windowsLaunchReady,
+      launchEnabled: this.registry.getFeatureFlags().enableWindowsAppLaunch === true,
       foregroundCapable: this.windowsForegroundReady,
       foreground: this.registry.getFeatureFlags().enableWindowsForegroundControl === true,
       onMonitor: (id, point) => this.overlay.setWindowsMonitor(id, point),
       onTakeover: () => {
         this.foregroundTakenOver = true;
+        this.launchEpoch++;
+        this.cancelLaunches(() => true);
         this.registry.cancelQueuedForeground();
         this.foregroundEpoch++;
         for (const [id, p] of this.pickers)
-          if (p.operation === "foreground") this.pickers.delete(id);
+          if (p.fromLaunch || p.operation === "foreground") this.pickers.delete(id);
       },
       interaction: this.registry.getFeatureFlags().enableWindowsAppInteraction === true,
       onWorkerReset: () => {
         if (this.windowsThreads.get(threadId) !== worker) return;
         if (!worker.isRunning()) this.windowsThreads.delete(threadId);
+        for (const caller of this.launchPreflights)
+          if (caller.threadId === threadId) this.launchPreflights.delete(caller);
+        this.cancelLaunches((t) => t.caller.threadId === threadId);
         for (const [id, picker] of this.pickers)
           if (picker.caller.threadId === threadId) this.pickers.delete(id);
         for (const grant of this.registry.listActiveGrants()) {
@@ -488,6 +538,7 @@ export class DesktopControlRuntime {
         }
       },
       hasActiveNativeGrants: () =>
+        Array.from(this.launches.values()).some((t) => t.caller.threadId === threadId) ||
         Array.from(this.pickers.values()).some((p) => p.caller.threadId === threadId) ||
         this.registry
           .listActiveGrants()
@@ -498,6 +549,8 @@ export class DesktopControlRuntime {
   }
 
   private async stopWindowsInspection() {
+    this.launchEpoch++;
+    this.cancelLaunches(() => true);
     this.pickers.clear();
     const workers = [...this.windowsThreads.values()];
     this.windowsThreads.clear();
@@ -509,6 +562,7 @@ export class DesktopControlRuntime {
       url: `http://127.0.0.1:${this.port}`,
       token: this.token,
       port: this.port,
+      ...(this.windowsLaunchReady ? { windowsAppLaunch: true } : {}),
       ...(this.windowsReady ? { windowsAppInspection: true } : {}),
       ...(this.windowsForegroundReady ? { windowsForegroundControl: true } : {}),
       ...(this.windowsInteractionReady ? { windowsAppInteraction: true } : {}),
@@ -839,6 +893,10 @@ export class DesktopControlRuntime {
           : current.enableChromeControl;
       const enableWindowsAppInspection =
         this.windowsReady && body.enableWindowsAppInspection === true;
+      const enableWindowsAppLaunch =
+        enableWindowsAppInspection &&
+        this.windowsLaunchReady &&
+        body.enableWindowsAppLaunch === true;
       const enableWindowsAppInteraction =
         enableWindowsAppInspection &&
         this.windowsInteractionReady &&
@@ -856,6 +914,7 @@ export class DesktopControlRuntime {
         ...(this.windowsHelper
           ? {
               enableWindowsAppInspection,
+              enableWindowsAppLaunch,
               enableWindowsAppInteraction,
               enableWindowsForegroundControl,
               windowsBlockedApps,
@@ -864,9 +923,29 @@ export class DesktopControlRuntime {
       });
       if (this.windowsHelper) {
         this.overlay.syncWindowsStop();
+        if (!!current.enableWindowsAppLaunch !== enableWindowsAppLaunch) this.launchEpoch++;
+        this.cancelLaunches(
+          (t) =>
+            !enableWindowsAppLaunch ||
+            windowsBlockedApps.includes(t.info.bundleId) ||
+            windowsBlockedApps.includes(t.info.blockId ?? t.info.bundleId) ||
+            (t.running &&
+              ((t.access !== "snapshot" && !enableWindowsAppInteraction) ||
+                (t.access === "foreground" && !enableWindowsForegroundControl))),
+        );
+        if (
+          !!current.enableWindowsAppLaunch !== enableWindowsAppLaunch &&
+          enableWindowsAppInspection
+        )
+          await Promise.all(
+            [...this.windowsThreads.values()].map((worker) =>
+              worker.setLaunch(enableWindowsAppLaunch),
+            ),
+          );
         for (const [id, p] of this.pickers)
           if (
             !enableWindowsAppInspection ||
+            (p.fromLaunch && !enableWindowsAppLaunch) ||
             (p.operation === "interact" && !enableWindowsAppInteraction) ||
             (p.operation === "foreground" && !enableWindowsForegroundControl) ||
             windowsBlockedApps.includes(p.blockId)
@@ -915,6 +994,234 @@ export class DesktopControlRuntime {
         (this.activeBackendLaunchId && caller.desktopLaunchId !== this.activeBackendLaunchId)
       )
         return refused("Invalid inspection caller.");
+      if (
+        route === "/v1/computer/installed_apps" ||
+        route === "/v1/computer/launch_info" ||
+        route === "/v1/computer/launch_app"
+      ) {
+        if (!flags.enableWindowsAppLaunch)
+          return refused("Windows app launching is off.", "COMPUTER_USE_DISABLED");
+        const epoch = this.launchEpoch;
+        const worker = this.inspectionWorker(caller.threadId);
+        const live = () =>
+          !requestSignal.aborted &&
+          epoch === this.launchEpoch &&
+          this.windowsThreads.get(caller.threadId) === worker &&
+          this.registry.getFeatureFlags().enableWindowsAppLaunch;
+        const eligible = (app: LaunchInfo) => {
+          const blocked = this.registry.getFeatureFlags().windowsBlockedApps;
+          return (
+            stableWindowsAppId(app.bundleId) &&
+            !!app.publisher?.trim() &&
+            !blocked?.includes(app.bundleId) &&
+            !blocked?.includes(app.blockId ?? app.bundleId)
+          );
+        };
+        if (route === "/v1/computer/installed_apps") {
+          const result = await worker.call<{ apps: LaunchInfo[] }>(
+            "installed_apps",
+            typeof body.query === "string" ? { query: body.query } : {},
+            22_000,
+          );
+          if (!result.ok) return result;
+          if (!live()) return refused("Discovery stopped.", "USER_STOPPED");
+          return {
+            ok: true,
+            result: {
+              apps: result.result.apps
+                .filter(eligible)
+                .map(
+                  ({
+                    launchId,
+                    bundleId,
+                    appName,
+                    publisher,
+                    resolvedTarget,
+                    source,
+                    blockId,
+                  }) => ({
+                    launchId,
+                    bundleId,
+                    appName,
+                    publisher,
+                    source,
+                    blockId,
+                    resolvedTarget: resolvedTarget.split(/[\\/]/u).pop(),
+                  }),
+                ),
+            },
+          };
+        }
+        const launchId = body.launchId;
+        if (typeof launchId !== "string" || !launchId) return refused("Choose an installed app.");
+        if (route === "/v1/computer/launch_info") {
+          this.launchPreflights.add(caller);
+          const info = await worker.call<LaunchInfo>("launch_info", { launchId }, 22_000);
+          if (!this.launchPreflights.delete(caller))
+            return refused("Launch stopped.", "USER_STOPPED");
+          if (!info.ok) return info;
+          if (
+            !live() ||
+            info.result.launchId !== launchId ||
+            !info.result.resolvedTarget ||
+            !eligible(info.result)
+          )
+            return refused("This app cannot be launched.", "TARGET_BLOCKED");
+          if (this.launches.size >= 64) return refused("Too many launch requests.", "BUSY");
+          const launchTicket = crypto.randomUUID();
+          const current = this.registry.getFeatureFlags();
+          const access =
+            current.enableWindowsForegroundControl && !this.foregroundTakenOver
+              ? "foreground"
+              : current.enableWindowsAppInteraction
+                ? "interact"
+                : "snapshot";
+          this.launches.set(launchTicket, {
+            caller,
+            info: info.result,
+            access,
+            running: false,
+            expires: Date.now() + 125_000,
+          });
+          return { ok: true, result: { ...info.result, launchTicket, access } };
+        }
+        const id = typeof body.launchTicket === "string" ? body.launchTicket : "";
+        const ticket = this.launches.get(id);
+        if (
+          !ticket ||
+          ticket.running ||
+          !this.registry.callerMatches(ticket.caller, caller) ||
+          ticket.info.launchId !== launchId ||
+          ticket.info.bundleId !== body.bundleId ||
+          ticket.expires <= Date.now()
+        )
+          return refused("Launch approval expired.", "PICKER_EXPIRED");
+        const { info, access } = ticket;
+        const bind = body.bind;
+        const canBind = () => {
+          const current = this.registry.getFeatureFlags();
+          return (
+            access === "snapshot" ||
+            (current.enableWindowsAppInteraction &&
+              body.confirmInteraction === true &&
+              (access !== "foreground" ||
+                (current.enableWindowsForegroundControl &&
+                  body.confirmForeground === true &&
+                  !this.foregroundTakenOver)))
+          );
+        };
+        if (
+          typeof bind !== "boolean" ||
+          body.confirmLaunch !== true ||
+          (bind && (!canBind() || access !== body.access))
+        )
+          return refused(
+            "Confirm the launch and window access on this PC.",
+            "INVALID_APPROVAL_DECISION",
+          );
+        if (this.registry.foregroundMutex.currentHolder())
+          return refused("Another action is active.", "BUSY");
+        ticket.running = true;
+        // The approval deadline only limits when a launch may start. Bound queue time separately.
+        ticket.expires = Date.now() + 25_000;
+        const abort = () => this.cancelLaunches((t) => t === ticket);
+        requestSignal.addEventListener("abort", abort, { once: true });
+        const valid = () =>
+          live() &&
+          this.launches.get(id) === ticket &&
+          ticket.expires > Date.now() &&
+          eligible(info) &&
+          (!bind || canBind());
+        // Opening an app can take focus. Hold the same lock as foreground input.
+        const lock = "launch:" + id;
+        try {
+          if (!(await this.registry.foregroundMutex.acquire(lock)) || !valid())
+            return refused("Launch stopped.", "USER_STOPPED");
+          // The two native RPCs have their own deadlines once dispatched.
+          ticket.expires = Number.POSITIVE_INFINITY;
+          const fresh = await worker.call<LaunchInfo>("launch_info", { launchId }, 22_000);
+          if (!fresh.ok) return fresh;
+          if (
+            !valid() ||
+            fresh.result.launchId !== launchId ||
+            fresh.result.bundleId !== info.bundleId ||
+            fresh.result.publisher !== info.publisher ||
+            fresh.result.resolvedTarget !== info.resolvedTarget ||
+            fresh.result.blockId !== info.blockId ||
+            fresh.result.source !== info.source ||
+            !eligible(fresh.result)
+          )
+            return refused("Launch target changed.", "TARGET_MISMATCH");
+          const opened = await worker.call<
+            LaunchInfo & {
+              launched: boolean;
+              bound: boolean;
+              pid: number;
+              reason?: string;
+              title: string;
+              windowId: number;
+            }
+          >("launch_app", { launchId, bind }, 22_000);
+          if (!opened.ok) return opened;
+          const app = opened.result;
+          if (!valid() || app.launched !== true)
+            return refused("Launch stopped. Check the app before retrying.", "OUTCOME_UNKNOWN");
+          if (!bind) return { ok: true, result: { launched: true, bound: false } };
+          const unbound = {
+            ok: true as const,
+            result: { launched: true, bound: false, reason: "UNBOUND" },
+          };
+          if (
+            app.bundleId !== info.bundleId ||
+            app.publisher !== info.publisher ||
+            !eligible(app) ||
+            (app.blockId ?? app.bundleId) !== (info.blockId ?? info.bundleId) ||
+            !Number.isSafeInteger(app.pid) ||
+            app.pid <= 0
+          )
+            return unbound;
+          const identity = { pid: app.pid, bundleId: info.bundleId, appName: info.appName };
+          if (!app.bound)
+            return app.reason === "MULTIPLE_WINDOWS"
+              ? {
+                  ok: true,
+                  result: { ...identity, launched: true, bound: false, reason: app.reason },
+                }
+              : unbound;
+          if (
+            !Number.isSafeInteger(app.windowId) ||
+            app.windowId <= 0 ||
+            typeof app.title !== "string"
+          )
+            return unbound;
+          this.pickers.set(id, {
+            caller,
+            fromLaunch: true,
+            unified: true,
+            operation: access,
+            blockId: info.blockId ?? info.bundleId,
+            bundleId: info.bundleId,
+            pid: app.pid,
+            ids: [app.windowId],
+            expires: Date.now() + 10_000,
+          });
+          return {
+            ok: true,
+            result: {
+              ...identity,
+              launched: true,
+              bound: true,
+              windowId: app.windowId,
+              title: app.title,
+            },
+          };
+        } finally {
+          this.registry.foregroundMutex.release(lock);
+          this.launches.delete(id);
+          requestSignal.removeEventListener("abort", abort);
+          worker.scheduleIdleCheck();
+        }
+      }
       if (route === "/v1/computer/apps") {
         const result = await this.inspectionWorker(caller.threadId).call<{
           apps: { blockId: string }[];
@@ -934,6 +1241,9 @@ export class DesktopControlRuntime {
       }
       if (route === "/v1/computer/cancel_picker") {
         const id = typeof body.pickerId === "string" ? body.pickerId : "";
+        this.cancelLaunches(
+          (t, key) => key === id && this.registry.callerMatches(t.caller, caller),
+        );
         const picker = this.pickers.get(id);
         if (picker && this.registry.callerMatches(picker.caller, caller)) {
           this.pickers.delete(id);
@@ -1171,7 +1481,7 @@ export class DesktopControlRuntime {
       }
     }
     if (this.windowsHelper && route === "/v1/grants/pending-windows") {
-      return { ok: true, result: { pickerIds: Array.from(this.pickers.keys()) } };
+      return { ok: true, result: { pickerIds: [...this.pickers.keys(), ...this.launches.keys()] } };
     }
     if (route === "/v1/grants/register") {
       const caller = parseCallerIdentity(body.caller);
@@ -1201,6 +1511,12 @@ export class DesktopControlRuntime {
         )
           return refused("This window picker is no longer active.", "PICKER_EXPIRED");
         if (
+          (picker.fromLaunch &&
+            (!this.registry.getFeatureFlags().enableWindowsAppLaunch ||
+              body.confirmLaunch !== true ||
+              body.once !== false ||
+              (picker.operation === "foreground" &&
+                (this.foregroundTakenOver || !this.registry.foregroundMutex.isIdle())))) ||
           (picker.unified &&
             (body.confirmWindow !== true ||
               (picker.operation !== "snapshot" && body.confirmInteraction !== true))) ||
@@ -1302,6 +1618,13 @@ export class DesktopControlRuntime {
           },
         };
       }
+      const sameSession = (c: ComputerCallerIdentity) =>
+        c.sessionKey === body.sessionKey && c.sessionGeneration === body.sessionGeneration;
+      for (const caller of this.launchPreflights)
+        if (sameSession(caller)) this.launchPreflights.delete(caller);
+      this.cancelLaunches((t) => sameSession(t.caller));
+      for (const [id, p] of this.pickers)
+        if (p.fromLaunch && sameSession(p.caller)) this.pickers.delete(id);
       const revokedCount = this.registry.revokeSession(
         body.sessionKey,
         body.sessionGeneration,

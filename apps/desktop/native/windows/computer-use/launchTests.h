@@ -128,9 +128,33 @@ int launchTestWorker(DWORD owner) {
 void launchCancelTest() {
     // Use a worker blocked in its pipe read. Even a worker which never answers
     // the private bind request must not hold up abort.
-    Broker broker(GetCurrentProcessId(),true,false,false,true);
+    Broker broker(GetCurrentProcessId(),false,true,false,true);
+    std::vector<Object> replies;
+    auto send = [&](Object const& o){ replies.push_back(o); };
+    broker.dispatch(R"({"id":"off","method":"launch_app"})",send);
+    require(!replies.back().GetNamedBoolean(L"ok"),"launch starts disabled");
+    broker.dispatch(R"({"id":"on","method":"set_launch","params":{"enabled":true}})",send);
+    require(broker.launchEnabled && !broker.interact,"independent launch");
+    replies.clear();
     auto child = std::make_shared<Worker>(broker.owner,false,false,false,true);
     broker.worker = child;
+    broker.running = L"binding";
+    broker.launch = std::make_shared<LaunchJob>(broker.owner,Task{L"binding","",true},broker.catalog,child);
+    broker.launch->commitActivation();
+    broker.launch->inPipe = true;
+    broker.dispatch(R"({"id":"off","method":"set_launch","params":{"enabled":false}})",send);
+    require(broker.worker==child && WaitForSingleObject(child->process.get(),0)==WAIT_TIMEOUT &&
+            WaitForSingleObject(broker.launch->stopEvent.get(),0)==WAIT_OBJECT_0,
+            "disabling launch must interrupt binding without resetting inspection");
+    broker.dispatch(R"({"id":"on","method":"set_launch","params":{"enabled":true}})",send);
+    replies.clear();
+    broker.running = L"verify";
+    broker.launch = std::make_shared<LaunchJob>(broker.owner,Task{L"verify","",true},broker.catalog,child);
+    broker.dispatch(R"({"id":"stop","method":"cancel_launch"})",send);
+    require(broker.running.empty() && replies.size()==2 && !replies[0].GetNamedBoolean(L"workerReset") &&
+            replies[0].GetNamedObject(L"error").GetNamedString(L"code")==cancelled.code,
+            "interrupt stalled verification before activation without resetting inspection");
+    replies.clear();
     broker.running = L"listing";
     broker.launch = std::make_shared<LaunchJob>(broker.owner,Task{L"listing","",false},broker.catalog,child);
     broker.cancel({L"TIMEOUT",L""},[](Object const& o){
@@ -142,22 +166,21 @@ void launchCancelTest() {
     broker.running = L"binding";
     broker.launch = std::make_shared<LaunchJob>(broker.owner,Task{L"binding","",true},broker.catalog,child);
     broker.launch->commitActivation();
+    broker.launch->inPipe = true;
     broker.writing = true;
     broker.dispatch(R"({"id":"next","method":"launch_app","params":{}})");
-    std::vector<Object> replies;
     broker.dispatch(R"({"id":"stop","method":"abort"})",[&](Object const& o){ replies.push_back(o); });
     require(replies.size()==3 && replies[0].GetNamedObject(L"error").GetNamedString(L"code")==L"OUTCOME_UNKNOWN" &&
             !replies[1].GetNamedBoolean(L"ok") && replies[2].GetNamedBoolean(L"ok") &&
             WaitForSingleObject(child->process.get(),2000)==WAIT_OBJECT_0,"cancel launch and queued activation");
     broker.launch.reset();
     replies.clear();
-    auto send = [&](Object const& o){ replies.push_back(o); };
     broker.dispatch(R"({"id":"queued","method":"launch_app"})",send);
-    broker.dispatch(R"({"id":"disable","method":"set_interaction","params":{"enabled":false}})",send);
+    broker.dispatch(R"({"id":"disable","method":"set_launch","params":{"enabled":false}})",send);
     broker.dispatch(R"({"id":"denied","method":"launch_app"})",send);
-    require(replies.size()==2 && replies.front().GetNamedString(L"id")==L"queued" &&
+    require(replies.size()==3 && replies.front().GetNamedString(L"id")==L"queued" &&
             !replies.front().GetNamedBoolean(L"ok") && !replies.back().GetNamedBoolean(L"ok") &&
-            broker.pending.size()==1 && broker.pending.front().id==L"disable","interaction downgrade");
+            broker.pending.empty(),"launch downgrade");
 }
 
 void liveLaunchTest() {
@@ -203,6 +226,7 @@ void liveLaunchTest() {
         flag(params,L"bind",true);
         request.SetNamedValue(L"params",params);
         std::string output;
+        broker.launchEnabled = true;
         broker.running = L"test";
         std::unique_lock guard(broker.lock);
         require(broker.runLaunch({L"test",to_string(request.Stringify()),true},guard,output),"live launch pipe");

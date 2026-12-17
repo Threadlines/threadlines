@@ -30,6 +30,7 @@ export function computerToolsEnabled(
   settings:
     | {
         readonly enableWindowsAppInspection?: boolean;
+        readonly enableWindowsAppLaunch?: boolean;
         readonly enableWindowsForegroundControl?: boolean;
         readonly enableWindowsAppInteraction?: boolean;
         readonly enableComputerUse?: boolean;
@@ -79,7 +80,18 @@ export function windowsForegroundAvailable(
 ) {
   return windowsInteractionAvailable(config, platform) && config?.windowsForegroundControl === true;
 }
+export function windowsLaunchAvailable(
+  config:
+    | (Parameters<typeof windowsInspectionAvailable>[0] & {
+        windowsAppLaunch?: boolean | undefined;
+      })
+    | undefined,
+  platform: NodeJS.Platform = process.platform,
+) {
+  return windowsInspectionAvailable(config, platform) && config?.windowsAppLaunch === true;
+}
 export type WindowsTools = {
+  launch: boolean;
   foreground: boolean;
   browser: boolean;
   inspection: boolean;
@@ -90,6 +102,7 @@ export function windowsTools(
     | {
         enableChromeControl?: boolean;
         enableWindowsAppInspection?: boolean;
+        enableWindowsAppLaunch?: boolean;
         enableWindowsForegroundControl?: boolean;
         enableWindowsAppInteraction?: boolean;
       }
@@ -97,6 +110,7 @@ export function windowsTools(
   available: boolean,
   interactionAvailable: boolean,
   foregroundAvailable = false,
+  launchAvailable = false,
 ): WindowsTools {
   const interaction =
     available &&
@@ -104,6 +118,11 @@ export function windowsTools(
     settings?.enableWindowsAppInspection === true &&
     settings.enableWindowsAppInteraction === true;
   return {
+    launch:
+      available &&
+      launchAvailable &&
+      settings?.enableWindowsAppInspection === true &&
+      settings.enableWindowsAppLaunch === true,
     foreground:
       interaction && foregroundAvailable && settings?.enableWindowsForegroundControl === true,
     browser: settings?.enableChromeControl === true,
@@ -120,7 +139,13 @@ export function setProviderWindowsTools(next: WindowsTools | undefined) {
 }
 export function providerWindowsTools() {
   return (
-    providerSelection ?? { browser: true, inspection: false, interaction: false, foreground: false }
+    providerSelection ?? {
+      launch: false,
+      browser: true,
+      inspection: false,
+      interaction: false,
+      foreground: false,
+    }
   );
 }
 // A warm provider may already have cached its MCP tool list.
@@ -133,6 +158,7 @@ export function enabledWindowsTool(name: string, flags: WindowsTools) {
     ? flags.browser
     : flags.inspection &&
         (["computer_apps", "computer_snapshot", "computer_screenshot"].includes(name) ||
+          (name === "computer_app" && flags.launch) ||
           (flags.interaction &&
             (["computer_click", "computer_type", "computer_scroll"].includes(name) ||
               (flags.foreground &&

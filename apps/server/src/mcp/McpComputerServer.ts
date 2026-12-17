@@ -24,6 +24,8 @@ import {
   ChromeSnapshotToolInput,
   ChromeStatusToolInput,
   ChromeTypeToolInput,
+  WindowsAppsToolInput,
+  WindowsLaunchInput,
   WindowsActionInputs,
   validWindowsAction,
   ComputerAppsToolInput,
@@ -95,16 +97,7 @@ export class McpComputerInvocation extends Context.Service<
 const authenticate = Effect.gen(function* () {
   const limits = yield* makeOutsideToolLimits;
   const computer = yield* ComputerControlService;
-  const background = new Map(
-    computerToolsForPlatform("win32", {
-      inspection: true,
-      interaction: true,
-      foreground: false,
-      browser: false,
-    })
-      .filter((t) => Object.hasOwn(WindowsActionInputs, t.name.slice("computer_".length)))
-      .map((t) => [t.name, describe(t)] as const),
-  );
+  const descriptors = new Map<string, Map<string, McpSchema.Tool>>();
   return Effect.fn("McpComputerServer.authenticate")(function* (
     handler: Effect.Effect<
       HttpServerResponse.HttpServerResponse,
@@ -127,14 +120,17 @@ const authenticate = Effect.gen(function* () {
       Effect.map(normalizeMcpHttpResponse),
       Effect.map((response) => {
         const flags = computer.windowsTools?.();
-        if (!flags || flags.foreground || !flags.interaction) return response;
-        // MCP copies descriptors on registration. Replace the three shared
-        // action schemas when foreground permission is off.
-        return listOnlyGrantedTools(
-          response,
-          new Set(computerToolsForPlatform("win32", flags).map((t) => t.name)),
-          background,
-        );
+        if (!flags) return response;
+        // Registration uses the widest schema. Narrow the shared tools for every live permission combination.
+        const key = JSON.stringify(flags);
+        let current = descriptors.get(key);
+        if (!current) {
+          current = new Map(
+            computerToolsForPlatform("win32", flags).map((tool) => [tool.name, describe(tool)]),
+          );
+          descriptors.set(key, current);
+        }
+        return listOnlyGrantedTools(response, new Set(current.keys()), current);
       }),
     );
   });
@@ -325,19 +321,22 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
   const decodeComputerScreenshot = Schema.decodeUnknownEffect(ComputerScreenshotToolInput);
   const decodeChromeScreenshot = Schema.decodeUnknownEffect(ChromeScreenshotToolInput);
 
+  const windows = computer.windowsTools?.() !== undefined;
   const handlers: Record<
     string,
     (caller: McpInvocationScope, payload: unknown) => Effect.Effect<McpSchema.CallToolResult>
   > = {
-    [COMPUTER_APPS_TOOL_NAME]: jsonHandler(ComputerAppsToolInput, (caller, input) =>
-      computer.listApps(caller, input).pipe(
-        Effect.map((result) => ({
-          ...result,
-          quickStart: computer.windowsTools?.()
-            ? "Pass bundleId and pid to computer_snapshot or computer_screenshot. Use a listed windowId or omit it for the picker. Reuse the windowId and grantId across approved operations."
-            : COMPUTER_APPS_QUICK_START,
-        })),
-      ),
+    [COMPUTER_APPS_TOOL_NAME]: jsonHandler(
+      windows ? WindowsAppsToolInput : ComputerAppsToolInput,
+      (caller, input) =>
+        computer.listApps(caller, input).pipe(
+          Effect.map((result) => ({
+            ...result,
+            quickStart: computer.windowsTools?.()
+              ? "Pass bundleId and pid to computer_snapshot or computer_screenshot. Use a listed windowId or omit it for the picker. Reuse the windowId and grantId across approved operations."
+              : COMPUTER_APPS_QUICK_START,
+          })),
+        ),
     ),
     [COMPUTER_SNAPSHOT_TOOL_NAME]: jsonHandler(ComputerSnapshotToolInput, (caller, input) =>
       computer.snapshotWindow(caller, input),
@@ -556,7 +555,6 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
     keyOf: ({ tool, outcome }) => `${tool}\u0000${outcome}`,
   });
 
-  const windows = computer.windowsTools?.() !== undefined;
   if (windows)
     for (const [name, schema] of Object.entries(WindowsActionInputs)) {
       const action = name as keyof typeof WindowsActionInputs;
@@ -565,32 +563,53 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
         return computer.runComputerAction(caller, action, { bundleId, params });
       });
     }
+  const launch = jsonHandler(WindowsLaunchInput, (caller, input) =>
+    computer.launchWindowsApp(caller, input),
+  );
+  const validCall = (name: string, payload: unknown) => {
+    const flags = computer.windowsTools?.();
+    if (!flags) return true;
+    const args = (payload ?? {}) as Record<string, unknown>;
+    if (name === COMPUTER_APPS_TOOL_NAME)
+      return (
+        (flags.launch || (args.includeInstalled === undefined && args.query === undefined)) &&
+        (typeof args.query !== "string" || args.query.length <= 128)
+      );
+    if (name === COMPUTER_APP_TOOL_NAME && args.action === "launch")
+      return (
+        flags.launch && Object.keys(args).every((k) => ["action", "launchId", "reason"].includes(k))
+      );
+    const action = name.slice("computer_".length);
+    return (
+      !Object.hasOwn(WindowsActionInputs, action) ||
+      (args.launchId === undefined && validWindowsAction(action, args, flags.foreground))
+    );
+  };
   for (const tool of windows
     ? computerToolsForPlatform("win32", {
         browser: true,
         inspection: true,
         interaction: true,
         foreground: true,
+        launch: true,
       })
     : COMPUTER_TOOLS) {
     if (!windows && !computer.supportsNativeApps && !tool.name.startsWith("chrome_")) continue;
     const enabled = () => !windows || enabledWindowsTool(tool.name, computer.windowsTools!()!);
-    const handle = handlers[tool.name]!;
+    const handler = handlers[tool.name]!;
+    const handle = (caller: McpInvocationScope, payload: unknown) =>
+      windows &&
+      tool.name === COMPUTER_APP_TOOL_NAME &&
+      (payload as { action?: unknown } | null)?.action === "launch"
+        ? launch(caller, payload)
+        : handler(caller, payload);
     yield* server.addTool({
       tool: describe(tool),
       annotations: windows
         ? Context.add(tool.annotations, McpSchema.EnabledWhen, enabled)
         : tool.annotations,
       handle: (payload) =>
-        windows &&
-        Object.hasOwn(WindowsActionInputs, tool.name.slice("computer_".length)) &&
-        (!payload ||
-          typeof payload !== "object" ||
-          !validWindowsAction(
-            tool.name.slice("computer_".length),
-            payload as Record<string, unknown>,
-            computer.windowsTools?.()?.foreground === true,
-          ))
+        windows && !validCall(tool.name, payload)
           ? Effect.succeed(
               textResult("Unsupported Windows action.", true, {
                 code: "UNSUPPORTED_ACTION",

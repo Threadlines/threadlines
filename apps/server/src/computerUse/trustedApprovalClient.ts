@@ -58,6 +58,7 @@ export function patchTouchesComputerControlSettings(patch: ServerSettingsPatch):
   return (
     patch.enableWindowsAppInspection !== undefined ||
     patch.enableWindowsAppInteraction !== undefined ||
+    patch.enableWindowsAppLaunch !== undefined ||
     patch.enableWindowsForegroundControl !== undefined ||
     patch.windowsAllowedApps !== undefined ||
     patch.removeWindowsAllowedApp !== undefined ||
