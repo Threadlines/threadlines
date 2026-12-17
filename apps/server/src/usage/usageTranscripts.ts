@@ -73,27 +73,31 @@ export function totalTokens(totals: UsageTokenTotals): number {
  * the lines that do not are frequently the largest. Skipping them without
  * parsing is worth roughly an order of magnitude on a 30-day window.
  */
-export function mightCarryUsage(line: string, provider: UsageProviderKind): boolean {
+export function usageMarkers(provider: UsageProviderKind): readonly string[] {
   switch (provider) {
     case "claude":
-      return line.includes('"usage"');
+      return ['"usage"'];
     case "codex":
-      return line.includes('"token_count"');
+      return ['"token_count"'];
     case "grok":
-      return line.includes('"turn_completed"');
+      return ['"turn_completed"'];
     case "pi":
-      return line.includes('"usage"');
+      return ['"usage"'];
     case "muse":
       // Model calls, plus the status lines that name an approval check's model.
-      return line.includes('"model_completed"') || line.includes('"kind":"status"');
+      return ['"model_completed"', '"kind":"status"'];
     case "opencode":
       // A database, read by `usageOpenCode`, never a transcript.
-      return false;
+      return [];
     case "fx":
     case "antigravity":
       // Threadlines' own ledger: every line is a turn.
-      return true;
+      return [""];
   }
+}
+
+export function mightCarryUsage(line: string, provider: UsageProviderKind): boolean {
+  return usageMarkers(provider).some((marker) => line.includes(marker));
 }
 
 /* -------------------------------------------------------------------------- */

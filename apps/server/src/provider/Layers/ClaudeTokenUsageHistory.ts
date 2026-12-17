@@ -19,6 +19,7 @@ import type {
   ServerProviderAccountTokenUsage,
   ServerProviderAccountTokenUsageDailyBucket,
 } from "@threadlines/contracts";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -34,25 +35,19 @@ import {
   summarizeProviderTokenUsageBuckets,
 } from "../providerTokenUsageHistory.ts";
 import { makeProviderTokenUsageStore, mergeTokenUsageDays } from "../providerTokenUsageStore.ts";
-import { UsageAggregator } from "../../usage/usageAggregation.ts";
-import { dedupeWithinFile } from "../../usage/usageScanCache.ts";
+import {
+  aggregateClaudeDays,
+  makeClaudeTranscriptCache,
+  summarizeClaudeFile,
+  type ClaudeCachedFile,
+} from "./ClaudeTranscriptCache.ts";
 import {
   listTranscriptFiles,
   readClaudeTranscriptRecordsFromOffset,
 } from "../../usage/usageTranscriptReader.ts";
-import { totalTokens, type UsageRecord } from "../../usage/usageTranscripts.ts";
 
 const MTIME_SLACK_MS = 36 * 60 * 60 * 1000;
-const TRANSCRIPT_READ_CONCURRENCY = 8;
-
-interface ClaudeCachedFile {
-  readonly size: number;
-  readonly mtimeMs: number;
-  readonly ino: number | undefined;
-  readonly parsedOffset: number;
-  readonly tailSignature: string;
-  readonly records: readonly UsageRecord[];
-}
+const TRANSCRIPT_READ_CONCURRENCY = 4;
 
 interface ClaudeStatsTokenUsageHistory {
   readonly dailyBuckets: ReadonlyArray<ServerProviderAccountTokenUsageDailyBucket>;
@@ -189,7 +184,7 @@ export const makeClaudeTokenUsageHistoryReader = Effect.fn("ClaudeTokenUsageHist
     const statsCachePath = path.join(dataDir, "stats-cache.json");
     const claudeSettingsPath = path.join(dataDir, "settings.json");
     const transcriptDir = path.join(dataDir, "projects");
-    const fileCache = new Map<string, ClaudeCachedFile>();
+    let fileCache: Map<string, ClaudeCachedFile> | undefined;
     const store = options.stateDir
       ? yield* makeProviderTokenUsageStore({
           stateDir: options.stateDir,
@@ -221,122 +216,90 @@ export const makeClaudeTokenUsageHistoryReader = Effect.fn("ClaudeTokenUsageHist
       Effect.catchCause(() => Effect.succeed(undefined)),
     );
 
-    const scanTranscripts = (
+    // Keep rebuildable checkpoints separate from saved history. Bump the
+    // directory version if the Claude parser or summary format changes.
+    const checkpoints =
+      store && options.stateDir
+        ? yield* makeClaudeTranscriptCache(
+            path.join(options.stateDir, "claude-transcripts-v1", path.basename(store.filePath)),
+          )
+        : undefined;
+
+    const scanTranscripts = Effect.fn("ClaudeTokenUsageHistory.scanTranscripts")(function* (
       sinceDay: string,
       untilDay: string,
-    ): Effect.Effect<TranscriptHistoryScan> =>
-      Effect.promise(async () => {
-        const sinceMs = parseProviderTokenUsageDateKey(sinceDay);
-        if (sinceMs === null) return { buckets: [], complete: false };
-        let folderUnreadable = false;
-        const files = await listTranscriptFiles(
-          transcriptDir,
-          sinceMs - MTIME_SLACK_MS,
-          undefined,
-          () => {
-            folderUnreadable = true;
-          },
-        );
-        const livePaths = new Set(files.map((file) => file.path));
-        const aggregator = new UsageAggregator({
-          timeZone: "UTC",
-          sinceDay,
-          untilDay,
-          rates: new Map(),
-        });
-        let complete = !folderUnreadable;
-
-        const perFileRecords = Array.from<readonly UsageRecord[] | undefined>({
-          length: files.length,
-        });
-        let nextIndex = 0;
-        const workerCount = Math.min(TRANSCRIPT_READ_CONCURRENCY, files.length);
-        await Promise.all(
-          Array.from({ length: workerCount }, async () => {
-            while (nextIndex < files.length) {
-              const index = nextIndex++;
-              const file = files[index]!;
-              const cached = fileCache.get(file.path);
-              const fileIno = file.ino ?? 0;
-              const sameInode = cached !== undefined && fileIno > 0 && cached.ino === fileIno;
-              if (
-                cached &&
-                cached.size === file.size &&
-                cached.mtimeMs === file.mtimeMs &&
-                (fileIno === 0 || cached.ino === fileIno)
-              ) {
-                perFileRecords[index] = cached.records;
-                continue;
-              }
-              if (
-                cached &&
-                sameInode &&
-                file.size > cached.size &&
-                file.mtimeMs >= cached.mtimeMs
-              ) {
-                const delta = await readClaudeTranscriptRecordsFromOffset(
-                  file.path,
-                  cached.parsedOffset,
-                  cached.tailSignature,
-                );
-                if (delta !== null) {
-                  const records =
-                    delta.records.length > 0
-                      ? dedupeWithinFile([...cached.records, ...delta.records])
-                      : cached.records;
-                  fileCache.set(file.path, {
-                    size: file.size,
-                    mtimeMs: file.mtimeMs,
-                    ino: file.ino,
-                    parsedOffset: delta.nextOffset,
-                    tailSignature: delta.tailSignature,
-                    records,
-                  });
-                  perFileRecords[index] = records;
-                  continue;
-                }
-              }
-              const full = await readClaudeTranscriptRecordsFromOffset(file.path, 0);
-              if (full === null) {
-                complete = false;
-                continue;
-              }
-              const records = dedupeWithinFile(full.records);
-              fileCache.set(file.path, {
-                size: file.size,
-                mtimeMs: file.mtimeMs,
-                ino: file.ino,
-                parsedOffset: full.nextOffset,
-                tailSignature: full.tailSignature,
-                records,
-              });
-              perFileRecords[index] = records;
+    ): Effect.fn.Return<TranscriptHistoryScan> {
+      const sinceMs = parseProviderTokenUsageDateKey(sinceDay);
+      if (sinceMs === null) return { buckets: [], complete: false };
+      const started = yield* Clock.currentTimeMillis;
+      const before = process.memoryUsage();
+      const metrics = { bytesRead: 0, maxLineBytes: 0, filesCacheHit: 0 };
+      const previous =
+        fileCache ?? (checkpoints ? yield* checkpoints.load : new Map<string, ClaudeCachedFile>());
+      let complete = true;
+      const files = yield* Effect.promise(() =>
+        listTranscriptFiles(transcriptDir, sinceMs - MTIME_SLACK_MS, undefined, () => {
+          complete = false;
+        }),
+      );
+      // forEach preserves path order even when reads finish out of order.
+      const entries = yield* Effect.forEach(
+        files,
+        (file) =>
+          Effect.promise(async () => {
+            const cached = previous.get(file.path);
+            if (
+              cached &&
+              file.ino !== undefined &&
+              file.ino > 0 &&
+              cached.ino === file.ino &&
+              cached.size === file.size &&
+              cached.mtimeMs === file.mtimeMs &&
+              cached.ctimeMs === file.ctimeMs
+            ) {
+              metrics.filesCacheHit++;
+              return cached;
             }
+            // A rewrite followed by an append can leave the old tail intact.
+            // Rebuild changed files before saving their counts across restarts.
+            const read = await readClaudeTranscriptRecordsFromOffset(
+              file.path,
+              0,
+              undefined,
+              metrics,
+            );
+            if (!read) {
+              complete = false;
+              return undefined;
+            }
+            return { ...file, days: summarizeClaudeFile(read.records) };
           }),
-        );
-        for (const records of perFileRecords) {
-          if (!records) continue;
-          for (const record of records) aggregator.add(record);
-        }
-
-        for (const cachedPath of fileCache.keys()) {
-          if (!livePaths.has(cachedPath)) fileCache.delete(cachedPath);
-        }
-
-        const tokensByDay = new Map<string, number>();
-        for (const bucket of aggregator.finish().buckets) {
-          tokensByDay.set(
-            bucket.day,
-            (tokensByDay.get(bucket.day) ?? 0) + totalTokens(bucket.totals),
-          );
-        }
-        return {
-          complete,
-          buckets: [...tokensByDay.entries()]
-            .map(([startDate, tokens]) => ({ startDate, tokens }))
-            .toSorted((left, right) => left.startDate.localeCompare(right.startDate)),
-        };
+        { concurrency: TRANSCRIPT_READ_CONCURRENCY },
+      );
+      const current = entries.filter((entry) => entry !== undefined);
+      const buckets = aggregateClaudeDays(current, sinceDay, untilDay);
+      // A partial scan cannot prove that an unseen transcript was deleted.
+      const nextCache = new Map(complete ? undefined : previous);
+      for (const entry of current) nextCache.set(entry.path, entry);
+      const updated = current.length > metrics.filesCacheHit;
+      const removed = complete && nextCache.size < previous.size;
+      if (checkpoints && (updated || removed)) {
+        yield* checkpoints.save(nextCache.values());
+      }
+      fileCache = nextCache;
+      const after = process.memoryUsage();
+      yield* Effect.annotateCurrentSpan({
+        ...metrics,
+        filesScanned: files.length - metrics.filesCacheHit,
+        complete,
+        durationMs: (yield* Clock.currentTimeMillis) - started,
+        rssDeltaBytes: after.rss - before.rss,
+        heapUsedDeltaBytes: after.heapUsed - before.heapUsed,
+        arrayBuffersDeltaBytes: after.arrayBuffers - before.arrayBuffers,
+        processMaxRssBytes: process.resourceUsage().maxRSS * 1024,
       });
+      return { complete, buckets };
+    });
 
     return Effect.gen(function* () {
       const checkedAt = DateTime.formatIso(yield* DateTime.now);
