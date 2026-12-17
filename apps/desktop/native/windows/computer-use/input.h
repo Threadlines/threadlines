@@ -97,12 +97,17 @@ class InputState {
     void cancelDrag() const {
         if (!dragRoot) return;
         GUITHREADINFO gui{sizeof(GUITHREADINFO)};
-        auto thread = GetWindowThreadProcessId(dragRoot, nullptr);
-        auto source = thread && GetGUIThreadInfo(thread, &gui) && gui.hwndCapture ?
+        auto thread = GetWindowThreadProcessId(dragSource, nullptr);
+        auto belongs = [&](HWND window) {
+            DWORD pid{};
+            return window && GetWindowThreadProcessId(window, &pid) && pid == dragPid &&
+                   GetAncestor(window, GA_ROOT) == dragRoot;
+        };
+        // A drag loop may transfer capture to a separate top-level window.
+        // Keep cancellation inside the approved host even then.
+        auto source = thread && GetGUIThreadInfo(thread, &gui) && belongs(gui.hwndCapture) ?
                       gui.hwndCapture : dragSource;
-        DWORD pid{};
-        if (source && GetWindowThreadProcessId(source, &pid) && pid == dragPid &&
-            GetAncestor(source, GA_ROOT) == dragRoot) {
+        if (belongs(source)) {
             // Ask the original control to abandon capture before releasing
             // the button. Never send Escape to an unrelated foreground app.
             DWORD_PTR result{};
@@ -173,11 +178,13 @@ public:
         std::lock_guard guard(gate);
         return releaseLocked();
     }
-    void poll() {
+    bool poll() {
         std::lock_guard guard(gate);
-        if (!current) return;
+        if (!current) return false;
         if (current->armed && !current->healthy(GetTickCount64())) current->failed = true;
-        if (current->taken || current->failed) releaseLocked();
+        if (!current->taken && !current->failed) return false;
+        releaseLocked();
+        return true;
     }
     bool finish() {
         std::lock_guard guard(gate);

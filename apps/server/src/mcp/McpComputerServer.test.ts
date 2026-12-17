@@ -218,7 +218,14 @@ async function startFakeDesktopBridge(
           );
           return;
         }
-        reply({ ok: true, result: { grantId, expiresAtMs: Date.now() + 15_000 } });
+        reply({
+          ok: true,
+          result: {
+            grantId,
+            expiresAtMs: Date.now() + 15_000,
+            paused: grants.get(grantId)?.paused,
+          },
+        });
         return;
       }
       case "/v1/grants/revoke": {
@@ -778,6 +785,8 @@ describe("McpComputerServer & ComputerControlService", () => {
             const instructions = buildComputerInstructions("", "win32", flags);
             expect(instructions.includes("chrome_connect")).toBe(browser);
             expect(instructions.includes("computer_snapshot")).toBe(inspection);
+            expect(instructions.includes("ocr=true")).toBe(inspection);
+            expect(instructions.includes("verified WebView2")).toBe(inspection);
             expect(instructions.includes("computer_press")).toBe(
               inspection && interaction && foreground,
             );
@@ -794,6 +803,10 @@ describe("McpComputerServer & ComputerControlService", () => {
     let pickerActive = true;
     let signer = "Example";
     let extraWindows = false;
+    let ocrReady = true;
+    const ocrItems = [
+      { ref: "t1", text: "PRIVATE OCR", bounds: { x: 4, y: 6, width: 24, height: 16 } },
+    ];
     const dispatched = Promise.withResolvers<void>();
     const releasePress = Promise.withResolvers<void>();
     await withComputerTestHarness(
@@ -807,6 +820,25 @@ describe("McpComputerServer & ComputerControlService", () => {
         serviceOptions: { platform: "win32", heartbeatInterval: Duration.millis(75) },
         settings: { enableWindowsAppInspection: true },
         bridgeOverrides: {
+          "/v1/computer/snapshot": async ({ params }) => {
+            const requested = (params as { ocr?: boolean }).ocr;
+            return {
+              payload:
+                requested && !ocrReady
+                  ? {
+                      ok: false,
+                      error: {
+                        code: "OCR_UNAVAILABLE",
+                        message: "Use an approved screenshot.",
+                        retryable: false,
+                      },
+                    }
+                  : {
+                      ok: true,
+                      result: { snapshotId: "snap", nodes: [], ...(requested ? { ocrItems } : {}) },
+                    },
+            };
+          },
           "/v1/computer/apps": async () => ({
             payload: {
               ok: true,
@@ -826,6 +858,17 @@ describe("McpComputerServer & ComputerControlService", () => {
             payload: { ok: true, result: { pickerIds: pickerActive ? ["picker"] : [] } },
           }),
           "/v1/computer/action": async (body) => {
+            if (body.action === "click" && (body.params as { frameId?: string }).frameId)
+              return {
+                payload: {
+                  ok: false,
+                  error: {
+                    code: "TARGET_DISABLED",
+                    message: "The control is disabled.",
+                    retryable: false,
+                  },
+                },
+              };
             if (body.action === "drag") {
               pickerActive = false;
               return {
@@ -900,6 +943,10 @@ describe("McpComputerServer & ComputerControlService", () => {
             expect(JSON.stringify(body.result.tools)).not.toMatch(
               /macOS|Apple Vision|ScreenCaptureKit/,
             );
+            if (service.windowsTools?.()?.inspection)
+              expect(body.result.tools.find((t) => t.name === "computer_snapshot")).toMatchObject({
+                inputSchema: { properties: { ocr: { type: "boolean" } } },
+              });
             clickSchema = JSON.stringify(
               body.result.tools.find((t) => t.name === "computer_click") ?? {},
             );
@@ -970,6 +1017,19 @@ describe("McpComputerServer & ComputerControlService", () => {
           expect(grantId).toBeTruthy();
           await Effect.runPromise(service.notifyThreadTurnEnded(THREAD));
           const follow = { ...app, grantId, windowId: 101 };
+          const ocrRead = () => read("computer_snapshot", { ...follow, ocr: true });
+          expect((await ocrRead()).structuredContent).toMatchObject({
+            grantId,
+            ocrItems,
+            snapshotId: "snap",
+          });
+          const currentState = await Effect.runPromise(
+            service.getState(DESKTOP_CLIENT, { refresh: false }),
+          );
+          expect(JSON.stringify([analytics, currentState])).not.toContain("PRIVATE OCR");
+          ocrReady = false;
+          expect((await ocrRead()).structuredContent?.code).toBe("OCR_UNAVAILABLE");
+          ocrReady = true;
           expect((await read("computer_snapshot", follow)).isError).toBe(false);
           expect((await read("computer_snapshot", { ...follow, windowId: 102 })).isError).toBe(
             true,
@@ -986,6 +1046,14 @@ describe("McpComputerServer & ComputerControlService", () => {
           const target = { ...app, windowId: 101, snapshotId: "snap", ref: "e2" };
           for (const patch of [{ grantId }, { grantId: "forged" }, { point: { x: 1, y: 2 } }])
             expect((await read("computer_click", { ...target, ...patch })).isError).toBe(true);
+          const ocrTarget = { ...target, ref: "t1" };
+          for (const name of ["computer_click", "computer_scroll"])
+            expect((await read(name, { ...ocrTarget, deltaY: 12 })).structuredContent?.code).toBe(
+              "NEEDS_FOREGROUND",
+            );
+          expect(
+            (await read("computer_type", { ...ocrTarget, text: "x" })).structuredContent?.code,
+          ).toBe("UNSUPPORTED_ACTION");
           const secret = "PRIVATE FIELD CONTENTS";
           expect(
             (await read("computer_type", { ...target, text: secret, submit: true })).isError,
@@ -1266,6 +1334,33 @@ describe("McpComputerServer & ComputerControlService", () => {
             [{ bundleId: app.bundleId, publisher: signer, appName: "Notes", access: "foreground" }],
           );
           const savedTarget = { ...fgTarget, grantId: savedId };
+          const textRef = { ...savedTarget, ref: "t1" };
+          const pointTarget = {
+            ...app,
+            windowId: 101,
+            grantId: savedId,
+            mode: "foreground",
+            frameId: "frame",
+            point: { x: 80, y: 40 },
+          };
+          expect((await read("computer_click", pointTarget)).structuredContent?.code).toBe(
+            "TARGET_DISABLED",
+          );
+          expect(
+            (await read("computer_scroll", { ...pointTarget, deltaY: 60 })).structuredContent,
+          ).toMatchObject({ grantId: savedId, performed: true });
+          expect(
+            (await read("computer_press", { ...textRef, key: "Home" })).structuredContent?.code,
+          ).toBe("UNSUPPORTED_ACTION");
+          expect(
+            (await read("computer_type", { ...textRef, text: "x" })).structuredContent?.code,
+          ).toBe("UNSUPPORTED_ACTION");
+          expect(
+            (await read("computer_scroll", { ...textRef, deltaY: 120 })).structuredContent,
+          ).toMatchObject({ grantId: savedId, performed: true });
+          expect((await read("computer_click", textRef)).structuredContent?.code).toBe(
+            "STALE_SNAPSHOT",
+          );
           expect((await read("computer_app", { ...savedTarget, action: "focus" })).isError).toBe(
             false,
           );
@@ -1276,6 +1371,12 @@ describe("McpComputerServer & ComputerControlService", () => {
             (await read("computer_scroll", { ...target, deltaY: 1 })).structuredContent?.grantId,
           ).toBe(savedId);
           expect((await status()).activeGrants).toHaveLength(1);
+          // Local Windows pill actions reach the server on lease renewal.
+          const localGrant = bridge.grants.get(savedId)!;
+          localGrant.paused = true;
+          await waitFor(async () => (await status()).activeGrants[0]?.status === "paused");
+          localGrant.paused = false;
+          await waitFor(async () => (await status()).activeGrants[0]?.status === "active");
           await Effect.runPromise(
             service.pauseGrant(REMOTE_PHONE_CLIENT, { grantId: savedId, paused: true }),
           );

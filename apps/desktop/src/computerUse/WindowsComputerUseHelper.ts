@@ -22,6 +22,7 @@ const METHODS = new Set([
 export interface WindowsHelperOptions extends Omit<NativeHelperOptions, "hasActiveGrants"> {
   readonly foregroundCapable?: boolean;
   readonly foreground?: boolean;
+  readonly onMonitor?: (id: string, point: Electron.Point & { avoid?: Electron.Point[] }) => void;
   readonly onTakeover?: () => void;
   readonly interaction?: boolean;
   readonly managed?: boolean;
@@ -78,7 +79,27 @@ export class WindowsComputerUseHelper extends NativeHelperSupervisor {
     return this.interaction ? ["--interaction"] : this.windows.managed ? ["--managed"] : [];
   }
   protected override onEvent(event: Record<string, unknown>) {
+    if (
+      event.event === "monitor" &&
+      typeof event.overlayId === "string" &&
+      typeof event.x === "number" &&
+      typeof event.y === "number" &&
+      Number.isSafeInteger(event.x) &&
+      Number.isSafeInteger(event.y)
+    )
+      this.windows.onMonitor?.(event.overlayId, {
+        x: event.x,
+        y: event.y,
+        ...(Array.isArray(event.avoid) &&
+        event.avoid.length <= 13 &&
+        event.avoid.every((p) => Number.isSafeInteger(p?.x) && Number.isSafeInteger(p?.y))
+          ? { avoid: event.avoid }
+          : {}),
+      });
     if (event.event === "takeover") this.windows.onTakeover?.();
+  }
+  hideOverlay() {
+    if (this.isRunning()) void this.sendRpc("overlay_hide", undefined, 1000);
   }
   async cancelForeground() {
     if (!this.windows.foregroundCapable || !this.isRunning()) return;

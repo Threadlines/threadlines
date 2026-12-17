@@ -1,5 +1,6 @@
 #pragma once
 #include "foreground.h"
+#include "overlay.h"
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -115,12 +116,16 @@ struct Task {
     bool writes;
     bool foreground = false;
     uint64_t ticket = 0;
+    uint64_t visual = 0;
+    hstring overlayId;
+
 };
 struct Broker {
     DWORD owner;
     const bool foregroundCapable;
     bool foregroundEnabled, inForeground = false, interrupting = false;
     InputState input;
+    WindowsOverlay overlay{owner};
     bool interact, managed, writing = false;
     std::mutex lock;
     std::condition_variable wake;
@@ -136,6 +141,7 @@ struct Broker {
     // The caller holds the lock. Drop replies from a cancelled worker even
     // if it completed its last read just as Stop arrived.
     void cancel(Failure const& f, std::function<void(Object const&)> const& send = reply) {
+        overlay.hide();
         input.cancel();
         // An idle abort must preserve the other grants' window IDs and session.
         if (!running.empty()) {
@@ -154,6 +160,7 @@ struct Broker {
     bool interruptForeground() {
         if (!inForeground || running.empty()) return false;
         input.cancel();
+        overlay.hide();
         if (!interrupting) {
             interrupting = true;
             deadline = std::chrono::steady_clock::now() + 1500ms;
@@ -169,7 +176,15 @@ struct Broker {
             bool enable = r.method == L"set_foreground" && r.params.GetNamedBoolean(L"enabled");
             bool downgrade = managed && r.method == L"set_interaction" && !r.params.GetNamedBoolean(L"enabled");
             // Invalidate tickets before waiting for the FIFO or its reply lock.
-            if (abort || shutdown || downgrade || (foregroundCapable && control && !enable)) input.cancel();
+            if (abort || shutdown || downgrade || (foregroundCapable && control && !enable)) {
+                overlay.hide();
+                input.cancel();
+            }
+            if (r.method == L"overlay_hide") {
+                overlay.hide();
+                std::lock_guard guard(lock);
+                return send(success(id));
+            }
             std::lock_guard guard(lock);
             bool fg = foregroundMethod(r.method);
             if (downgrade) foregroundEnabled = false;
@@ -197,13 +212,66 @@ struct Broker {
             } else {
                 // Settings changes share the worker FIFO so refs survive a downgrade.
                 if (r.method == L"set_interaction") interact = r.params.GetNamedBoolean(L"enabled");
-                pending.push_back({id, line, mutation(r.method), fg, input.epoch.load()});
+                pending.push_back({id, line, mutation(r.method), fg, input.epoch.load(),
+                                   overlay.epoch.load(), r.params.GetNamedString(L"overlayId", L"")});
                 wake.notify_one();
             }
         } catch (...) {
             std::lock_guard guard(lock);
             send(error(id, {L"INVALID_REQUEST", L"Invalid helper request."}));
         }
+    }
+    Cue cueFor(Task const& task, Request const& r, HWND hwnd, Object const& target) {
+        Cue cue{hwnd, integer(r.params,L"pid")};
+        if (task.overlayId.empty() || task.visual != overlay.epoch) return cue;
+        cue.click = r.method == L"click" || r.method == L"foreground_click";
+        cue.drag = r.method == L"foreground_drag";
+        if (r.method == L"scroll" || r.method == L"foreground_scroll") {
+            auto direction = [](double n){ return (n>0)-(n<0); };
+            cue.dx = direction(r.params.GetNamedNumber(L"deltaX",0));
+            cue.dy = direction(r.params.GetNamedNumber(L"deltaY",0));
+        }
+        MONITORINFO info{sizeof(info)};
+        if (GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&info)) {
+            Object e;
+            put(e,L"event",L"monitor");
+            put(e,L"overlayId",task.overlayId);
+            coordinates(e,{std::midpoint(info.rcMonitor.left,info.rcMonitor.right),
+                           std::midpoint(info.rcMonitor.top,info.rcMonitor.bottom)});
+            // Let Electron move the pill away before the human-inactivity wait.
+            // Only screen points go to the desktop. Never forward the target object.
+            if (target.HasKey(L"x")) {
+                auto from = readCoordinates(target);
+                auto to = cue.drag ? readCoordinates(target.GetNamedObject(L"end")) : from;
+                Array path;
+                for (int i=0; i <= (cue.drag ? 12 : 0); ++i) {
+                    Object point;
+                    coordinates(point,{from.x+MulDiv(to.x-from.x,i,12),from.y+MulDiv(to.y-from.y,i,12)});
+                    path.Append(point);
+                }
+                e.SetNamedValue(L"avoid",path);
+            }
+            std::lock_guard guard(lock);
+            if (task.visual == overlay.epoch) reply(e);
+        }
+        return cue;
+    }
+    bool executeWorker(Task const& task, Worker& child, std::string& response) {
+        if (!writeLine(child.input.get(),task.line)) return false;
+        while (child.reader.line(response,maxReply)) {
+            if (!response.starts_with('@')) return true;
+            if (task.overlayId.empty() || task.visual != overlay.epoch) continue;
+            try {
+                hstring id;
+                auto r = parse(task.line,id);
+                auto target = Object::Parse(to_hstring(response.substr(1)));
+                auto hwnd = reinterpret_cast<HWND>(UINT_PTR(std::stoull(Text(target.GetNamedString(L"hwnd")))));
+                auto cue = cueFor(task,r,hwnd,target);
+                if (target.HasKey(L"x")) cue.point = readCoordinates(target);
+                overlay.show(task.visual,cue);
+            } catch (...) {} // A visual failure must not affect the worker reply.
+        }
+        return false;
     }
     // This exchange is private to the worker pipes. Only the broker can
     // inject input, and worker geometry never appears in a public reply.
@@ -223,15 +291,19 @@ struct Broker {
             }
             return o.GetNamedObject(L"result");
         };
-        auto verify = [&](Object const& params) {
+        auto workerCall = [&](const wchar_t* method, Object const& params) {
             Object call;
             put(call, L"id", task.id);
-            put(call, L"method", L"_verify");
+            put(call, L"method", method);
             call.SetNamedValue(L"params", params);
             exchange(to_string(call.Stringify()));
         };
         Object outcome;
+        bool prepared = false;
         auto a = std::make_shared<Activity>();
+        ForegroundRun action{owner, input, task.ticket, *a, [&](Object const& params) {
+            workerCall(L"_verify", params);
+        }};
         try {
             hstring id;
             auto request = parse(task.line, id);
@@ -239,11 +311,18 @@ struct Broker {
             input.begin(task.ticket, a);
             checkIntegrity(GetCurrentProcess());
             checkDesktop();
+            prepared = true;
             auto info = exchange(task.line);
             input.check(task.ticket, *a);
-            ForegroundRun action{owner, input, task.ticket, *a, verify};
             InputMonitor monitor(*a);
             action.pin(integer(request.params, L"pid"), info);
+            if (!task.overlayId.empty()) {
+                auto cue = cueFor(task,request,action.hwnd,info);
+                action.indicate = [&,cue](std::optional<POINT> point) mutable {
+                    cue.point = point;
+                    overlay.show(task.visual,cue);
+                };
+            }
             monitor.waitForPause([&]{ action.check(); });
             action.run(request, info);
             action.check();
@@ -255,7 +334,13 @@ struct Broker {
             outcome = error(task.id, input.sent ? uncertain : unsupported);
         }
         if (!input.finish()) outcome = error(task.id, uncertain);
+        // Release the worker's UIA objects and verified process handles even on cancellation.
+        if (prepared && connected) {
+            try { workerCall(L"_finish", Object{}); }
+            catch (...) { connected = false; }
+        }
         if (a->taken || a->failed) {
+            overlay.hide();
             input.cancel();
             outcome = error(task.id, input.sent ? uncertain : a->taken ? takeover : monitorLost);
             if (a->taken) flag(outcome, L"userTookControl", true);
@@ -290,7 +375,8 @@ struct Broker {
             guard.unlock();
             std::string response;
             bool ok = task.foreground ? executeForeground(task, *current, response) :
-                writeLine(current->input.get(), task.line) && current->reader.line(response, maxReply);
+                executeWorker(task,*current,response);
+            if (!task.overlayId.empty()) overlay.finish(task.visual);
             guard.lock();
             if (worker != current) continue;
             if (!ok) {
@@ -313,7 +399,7 @@ struct Broker {
     void watch(HANDLE parent) {
         init_apartment(apartment_type::multi_threaded);
         for (;;) {
-            if (foregroundCapable) input.poll();
+            if (foregroundCapable && input.poll()) overlay.hide();
             if (WaitForSingleObject(parent, foregroundCapable ? 10 : 100) != WAIT_TIMEOUT) exitHelper(0);
             std::unique_lock guard(lock, std::try_to_lock);
             if (guard && !running.empty() && std::chrono::steady_clock::now() >= deadline) {

@@ -59,25 +59,32 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
     const cancel = vi
       .spyOn(WindowsComputerUseHelper.prototype, "cancelForeground")
       .mockResolvedValue();
-    vi.spyOn(WindowsComputerUseHelper.prototype, "call").mockImplementation(async (method) => {
-      if (method === "foreground_press") {
-        started.resolve();
-        return late.promise;
-      }
-      return {
-        ok: true,
-        result:
-          method === "probe"
-            ? { canInspect: true, accessibility: "ready", canForeground: true, protocolVersion: 4 }
-            : {
-                ...app,
-                appName: "Notes",
-                blockId: app.bundleId,
-                publisher: "Demo",
-                windows: [{ windowId: 7, title: "Live" }],
-              },
-      };
-    });
+    const call = vi
+      .spyOn(WindowsComputerUseHelper.prototype, "call")
+      .mockImplementation(async (method) => {
+        if (method === "foreground_press") {
+          started.resolve();
+          return late.promise;
+        }
+        return {
+          ok: true,
+          result:
+            method === "probe"
+              ? {
+                  canInspect: true,
+                  accessibility: "ready",
+                  canForeground: true,
+                  protocolVersion: 4,
+                }
+              : {
+                  ...app,
+                  appName: "Notes",
+                  blockId: app.bundleId,
+                  publisher: "Demo",
+                  windows: [{ windowId: 7, title: "Live" }],
+                },
+        };
+      });
     const { url, token } = await runtime.start();
     const post = async (route: string, body: Record<string, unknown>) =>
       (await postJson(url, "/v1/" + route, token, body)).json;
@@ -112,13 +119,43 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
         });
       const { grantId } = (await post("grants/register", consent)).result as { grantId: string };
       const params = { ...app, windowId: 7 };
-      expect(stopMode).toHaveBeenLastCalledWith("interaction", true);
+      expect(stopMode).toHaveBeenLastCalledWith(
+        expect.objectContaining({ mode: "Background" }),
+        true,
+      );
       const read = { caller, grantId, params };
       expect(await post("grants/pause", { grantId, paused: true })).toMatchObject({ ok: true });
       expect(await post("grants/pause", { grantId, paused: false })).toMatchObject({ ok: false });
       expect(
         await post("grants/pause", { grantId, paused: false, localDesktopClient: true }),
       ).toMatchObject({ ok: true });
+      const worker = runtime["windowsThreads"].get(caller.threadId)!;
+      const hide = vi.spyOn(worker, "hideOverlay");
+      const grant = runtime.registry.getGrant(grantId)!;
+      const before = runtime.overlay.beginWindowsAction(grant, "Reading controls");
+      const after = runtime.overlay.beginWindowsAction(grant, "Taking screenshot");
+      worker["onEvent"]({ event: "monitor", overlayId: after, x: -960, y: 540 });
+      worker["onEvent"]({ event: "monitor", overlayId: before, x: 500, y: 500 });
+      expect(stopMode).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          action: "Taking screenshot",
+          monitor: { x: -960, y: 540 },
+        }),
+        false,
+      );
+      hide.mockClear();
+      worker["onEvent"]({ event: "takeover" });
+      expect(hide).toHaveBeenCalled();
+      expect(runtime["foregroundTakenOver"]).toBe(true);
+      expect(stopMode).toHaveBeenLastCalledWith(
+        expect.objectContaining({ paused: true, canPause: true }),
+        false,
+      );
+      runtime.pauseFromWindowsPill(grantId, false);
+      expect(runtime["foregroundTakenOver"]).toBe(false);
+      expect((await post("grants/renew", { grantId, caller })).result).toMatchObject({
+        paused: false,
+      });
       for (const route of ["snapshot", "screenshot"])
         expect(await post("computer/" + route, read)).toMatchObject({ ok: true });
       expect(
@@ -130,11 +167,84 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
         action: "press",
         params: { ...params, mode: "foreground", snapshotId: "s", ref: "e2", key: "Enter" },
       };
+      const point = { x: 23, y: 48 };
+      for (const [action, coordinates] of [
+        ["click", { frameId: "frame", point }],
+        ["scroll", { snapshotId: "snap", point, deltaY: 120 }],
+        ["drag", { frameId: "frame", from: point, to: { x: 60, y: 48 } }],
+      ] as const) {
+        const pointer = { ...params, ...coordinates };
+        expect(await post("computer/action", { ...read, action, params: pointer })).toMatchObject({
+          ok: false,
+          error: { code: "UNSUPPORTED_ACTION" },
+        });
+        expect(
+          await post("computer/action", {
+            ...read,
+            action,
+            params: { ...pointer, mode: "foreground" },
+          }),
+        ).toMatchObject({ ok: true });
+        expect(call).toHaveBeenLastCalledWith(
+          "foreground_" + action,
+          expect.objectContaining(pointer),
+        );
+      }
+      const ocrTarget = { ...params, ref: "t1", snapshotId: "ocr-snapshot" };
+      for (const action of ["click", "scroll"]) {
+        const input = {
+          ...read,
+          action,
+          params: { ...ocrTarget, ...(action === "scroll" ? { deltaY: 120 } : {}) },
+        };
+        expect(await post("computer/action", input)).toMatchObject({
+          ok: false,
+          error: { code: "NEEDS_FOREGROUND" },
+        });
+        expect(
+          await post("computer/action", {
+            ...input,
+            params: { ...input.params, mode: "foreground" },
+          }),
+        ).toMatchObject({ ok: true });
+        expect(call).toHaveBeenLastCalledWith(
+          "foreground_" + action,
+          expect.objectContaining(ocrTarget),
+        );
+      }
+      expect(
+        await post("computer/action", { ...press, params: { ...press.params, ref: "t1" } }),
+      ).toMatchObject({ ok: false, error: { code: "UNSUPPORTED_ACTION" } });
+      const reading = Promise.withResolvers<void>();
+      const recognized = Promise.withResolvers<{
+        ok: true;
+        result: { ocrItems: { text: string }[] };
+      }>();
+      call.mockImplementationOnce(async () => {
+        reading.resolve();
+        return recognized.promise;
+      });
+      const ocrRead = post("computer/snapshot", { ...read, params: { ...params, ocr: true } });
+      await reading.promise;
+      expect(call).toHaveBeenLastCalledWith("snapshot", expect.objectContaining({ ocr: true }));
+      runtime.pauseFromWindowsPill(grantId, true);
+      runtime.pauseFromWindowsPill(grantId, false);
+      recognized.resolve({ ok: true, result: { ocrItems: [{ text: "PRIVATE OCR" }] } });
+      const discarded = await ocrRead;
+      expect(discarded).toMatchObject({ ok: false, error: { code: "GRANT_REVOKED" } });
+      expect(JSON.stringify([discarded, stopMode.mock.calls])).not.toContain("PRIVATE OCR");
       const pending = post("computer/action", press);
       await started.promise;
-      expect(stopMode).toHaveBeenLastCalledWith("foreground", false);
+      expect(runtime.overlay.beginWindowsAction(grant, "Reading controls")).toBe("");
+      expect(stopMode).toHaveBeenLastCalledWith(
+        expect.objectContaining({ mode: "Foreground", action: "Pressing a key" }),
+        true,
+      );
       await sync(false);
-      expect(stopMode).toHaveBeenLastCalledWith("interaction", false);
+      expect(stopMode).toHaveBeenLastCalledWith(
+        expect.objectContaining({ mode: "Background" }),
+        false,
+      );
       expect(cancel).toHaveBeenCalledOnce();
       late.resolve({ ok: true, result: "late" });
       expect(await pending).toMatchObject({ ok: false, error: { code: "OUTCOME_UNKNOWN" } });
@@ -221,14 +331,20 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
           confirmForeground: false,
         }),
       ).toMatchObject({ ok: true });
-      expect(stopMode).toHaveBeenLastCalledWith("interaction", true);
+      expect(stopMode).toHaveBeenLastCalledWith(
+        expect.objectContaining({ mode: "Background" }),
+        true,
+      );
       const p = await offer(),
         second = await offer();
       for (const patch of [{ once: false }, { confirmForeground: false }]) {
         expect(await post("grants/register", { ...p, ...patch })).toMatchObject({ ok: false });
       }
       const { grantId } = (await post("grants/register", p)).result as { grantId: string };
-      expect(stopMode).toHaveBeenLastCalledWith("foreground", true);
+      expect(stopMode).toHaveBeenLastCalledWith(
+        expect.objectContaining({ mode: "Foreground" }),
+        true,
+      );
       const params = { ...app, snapshotId: "s", ref: "e1", mode: "foreground", key: "Enter" };
       const request = { caller, grantId, params, action: "press" };
       expect(
@@ -245,7 +361,10 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       expect(await post("grants/register", second)).toMatchObject({ ok: false });
       await sync(false);
       expect(cancel).toHaveBeenCalledOnce();
-      expect(stopMode).toHaveBeenLastCalledWith("interaction", false);
+      expect(stopMode).toHaveBeenLastCalledWith(
+        expect.objectContaining({ mode: "Background" }),
+        false,
+      );
       expect(await pending).toMatchObject({
         ok: false,
         error: { code: "OUTCOME_UNKNOWN", inspectBeforeRetry: true },
@@ -320,7 +439,10 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       await sync(true);
       const params = { ...app, ref: "e1", snapshotId: "s1" };
       const snapshot = await register(await prepare("snapshot"));
-      expect(stopMode).toHaveBeenLastCalledWith("control", true);
+      expect(stopMode).toHaveBeenLastCalledWith(
+        expect.objectContaining({ mode: "Background" }),
+        true,
+      );
       const action = { caller, action: "click", params, grantId: snapshot };
       expect(await post("computer/action", action)).toMatchObject({ ok: false });
       const offer = await prepare("interact");
@@ -333,11 +455,17 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
         ok: false,
       });
       const grantId = await register(await prepare("interact"));
-      expect(stopMode).toHaveBeenLastCalledWith("interaction", true);
+      expect(stopMode).toHaveBeenLastCalledWith(
+        expect.objectContaining({ mode: "Background" }),
+        true,
+      );
       const other = { ...caller, threadId: "reader" };
       await register(await prepare("screenshot", other));
       await runtime.overlay.hideOverlayForIdleThread(caller.threadId);
-      expect(stopMode).toHaveBeenLastCalledWith("interaction", false);
+      expect(stopMode).toHaveBeenLastCalledWith(
+        expect.objectContaining({ mode: "Background" }),
+        false,
+      );
       const body = { ...action, grantId };
       for (const patch of [
         { params: { ...params, windowId: 8 } },
@@ -351,7 +479,10 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
         expect(await post("computer/" + op, body)).toMatchObject({ ok: false });
       const pending = await prepare("interact");
       await sync(false);
-      expect(stopMode).toHaveBeenLastCalledWith("control", false);
+      expect(stopMode).toHaveBeenLastCalledWith(
+        expect.objectContaining({ mode: "Background" }),
+        false,
+      );
       expect(await post("grants/register", pending)).toMatchObject({ ok: false });
       expect(await post("computer/snapshot", action)).toMatchObject({ ok: true });
       await sync(true);
@@ -460,7 +591,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
         started.resolve();
         return pending.promise;
       });
-      const late = post("computer/snapshot", body);
+      const late = post("computer/snapshot", { ...body, params: { ...params, ocr: true } });
       await started.promise;
       expect(call.mock.instances.at(-1)).not.toBe(otherWorker);
       await post("grants/pause", { grantId, paused: true });
@@ -502,9 +633,29 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       const second = tab("two");
       await runtime.overlay.showGrantOnPill(first);
       await runtime.overlay.showGrantOnPill(second);
-      runtime.registry.setPaused(second.grantId, true);
+      expect(visible).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          grantId: second.grantId,
+          grants: [first.grantId, second.grantId],
+          canPause: true,
+        }),
+        true,
+      );
+      runtime.pauseFromWindowsPill(first.grantId, true);
+      expect(first.status).toBe("active");
+      runtime.pauseFromWindowsPill(second.grantId, true);
+      await runtime.overlay.hideOverlayForIdleThread("two");
       await runtime.overlay.hideOverlayForIdleThread("one");
-      expect(visible).toHaveBeenLastCalledWith("control", false);
+      expect(visible).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          grantId: second.grantId,
+          mode: "Browser tab",
+          paused: true,
+        }),
+        false,
+      );
+      runtime.pauseFromWindowsPill(second.grantId, false);
+      expect(second.status).toBe("active");
       runtime.registry.revokeGrant(second.grantId, "USER_STOP");
       expect(visible).toHaveBeenLastCalledWith(null, false);
       expect(runtime.registry.listActiveGrants()).toEqual([first]);
@@ -513,7 +664,10 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       runtime.registry.setPaused(first.grantId, false);
       expect(visible).toHaveBeenLastCalledWith(null, false);
       await runtime.overlay.showGrantOnPill(first);
-      expect(visible).toHaveBeenLastCalledWith("control", true);
+      expect(visible).toHaveBeenLastCalledWith(
+        expect.objectContaining({ mode: "Browser tab" }),
+        true,
+      );
       await runtime.overlay.stopAll("USER_STOPPED_PILL");
       expect(visible).toHaveBeenLastCalledWith(null, false);
       expect(runtime.registry.listActiveGrants()).toEqual([]);

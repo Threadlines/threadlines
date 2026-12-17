@@ -73,7 +73,62 @@ void selectionTests() {
               << (text ? "passed" : "unavailable") << std::endl;
 }
 
+void embeddedPolicyTests() {
+    const Text exe = L"msedgewebview2.exe", publisher = L"Microsoft Corporation";
+    require(webViewIdentity(exe, publisher, {exe, L"MSEDGEWEBVIEW2.EXE"}), "WebView2 identity");
+    require(!webViewIdentity(exe, publisher, {L"msedge.exe"}) &&
+            !webViewIdentity(exe, publisher, {exe, L"msedge.exe"}) &&
+            !webViewIdentity(exe, publisher, {exe, L""}) &&
+            !webViewIdentity(exe, publisher, {}) &&
+            !webViewIdentity(L"other.exe", publisher, {exe}) &&
+            !webViewIdentity(exe, L"", {exe}) &&
+            !webViewIdentity(exe, publisher + L" Test", {exe}), "reject renamed or unsigned runtimes");
+    require(protectedApp({exe}), "no standalone WebView2 approval");
+    requireNormalIntegrity(SECURITY_MANDATORY_LOW_RID, 0);
+    fails(L"TARGET_ELEVATED", []{ requireNormalIntegrity(SECURITY_MANDATORY_HIGH_RID, 0); });
+    fails(L"TARGET_ELEVATED", []{ requireNormalIntegrity(SECURITY_MANDATORY_MEDIUM_RID, 1); });
+    Parents parents{{1,0}, {2,1}, {3,2}, {4,5}, {5,0}, {6,7}, {7,6}};
+    auto chain = webViewChain(3, 1, 9, parents);
+    require(chain == std::vector<DWORD>{2,3} && webViewChain(2,1,9,parents) == std::vector<DWORD>{2},
+            "browser and renderer ancestry");
+    for (DWORD pid : {4,6,8}) fails(L"TARGET_BLOCKED", [&]{ webViewChain(pid,1,9,parents); });
+    fails(L"TARGET_BLOCKED", [&]{ webViewChain(3,1,2,parents); });
+    for (DWORD i = 10; i <= 18; ++i) parents[i] = i == 10 ? 1 : i-1;
+    fails(L"TARGET_BLOCKED", [&]{ webViewChain(18,1,9,parents); });
+    checkWebViewChain(chain, 1, [](DWORD pid){ return pid; });
+    fails(L"TARGET_BLOCKED", [&]{ checkWebViewChain(chain, 4, [](DWORD pid){ return pid; }); });
+    fails(L"TARGET_BLOCKED", [&]{ checkWebViewChain(chain, 1, [](DWORD pid){ return 5-pid; }); });
+    fails(L"TARGET_BLOCKED", [&]{
+        checkWebViewChain(chain, 1, [&](DWORD pid) {
+            if (!webViewIdentity(pid == 2 ? L"other.exe" : exe, publisher, {exe})) blocked();
+            return pid;
+        });
+    });
+
+    Node node;
+    node.valid = node.enabled = true;
+    HitPath deep;
+    for (int i = 0; i <= 96; ++i) {
+        node.key.runtime = {42, i};
+        deep.visit(node);
+    }
+    deep.complete();
+    node.key.runtime = {42, 97};
+    fails(L"TARGET_BLOCKED", [&]{ deep.visit(node); });
+    HitPath cycle;
+    cycle.visit(node);
+    fails(L"TARGET_BLOCKED", [&]{ cycle.visit(node); });
+    node.enabled = false;
+    HitPath disabled;
+    disabled.visit(node);
+    fails(L"TARGET_DISABLED", [&]{ disabled.complete(); });
+    node.hidden = true;
+    fails(L"TARGET_BLOCKED", [&]{ HitPath{}.visit(node); });
+    std::cout << "WebView2 ancestry, signer, integrity and deep hit path tests passed" << std::endl;
+}
+
 void foregroundTests() {
+    embeddedPolicyTests();
     landingTests();
     selectionTests();
     for (int x : {-1920, -128, 0, 2559}) {
@@ -232,7 +287,7 @@ int foregroundClient(DWORD parent) {
             if (saved.key.name == L"Read fixture") put(p, L"ref", ref);
         Request r{L"foreground_click", p};
         ForegroundTarget target;
-        auto info = target.prepare(window, app, history, r);
+        auto info = target.prepare(window, app, history, r, owner);
         InputState input;
         auto activity = std::make_shared<Activity>();
         input.begin(0, activity);
@@ -276,4 +331,126 @@ void liveForegroundTests() {
         require(false, "live foreground client");
     }
     std::cout << "Live foreground SendInput and occlusion passed" << std::endl;
+}
+
+// A second process puts a real child HWND in the disposable host. No input is sent.
+LRESULT CALLBACK embeddedProc(HWND window, UINT message, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    if (message == WM_CANCELMODE) SetPropW(window, L"ReceivedCancel", reinterpret_cast<HANDLE>(1));
+    if (message == WM_APP) {
+        auto popup = CreateWindowExW(WS_EX_NOACTIVATE, L"STATIC", L"Capture fixture", WS_POPUP,
+            0, 0, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!popup) return FALSE;
+        SetCapture(popup);
+        return GetCapture() == popup;
+    }
+    return DefSubclassProc(window, message, w, l);
+}
+
+int embeddedFixture(DWORD parent) {
+    auto host = FindWindowW(L"InspectionFixture", L"Fixture title");
+    if (!host || windowPid(host) != parent || processParents().at(GetCurrentProcessId()) != parent) return 1;
+    auto child = CreateWindowExW(0, L"EDIT", L"Embedded fixture", WS_POPUP,
+                                 0, 0, 130, 42, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!child || !SetWindowSubclass(child, embeddedProc, 1, 0)) return 2;
+    SetWindowLongPtrW(child, GWL_STYLE, WS_CHILD);
+    SetParent(child, host);
+    if (GetAncestor(child, GA_ROOT) != host) return 3;
+    SetWindowPos(child, HWND_TOP, 160, 100, 130, 42, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    SetFocus(child);
+    if (GetFocus() != child) return 4;
+    writeLine(GetStdHandle(STD_OUTPUT_HANDLE), "ready");
+    MSG message{};
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    return 0;
+}
+
+void childWindowTest() {
+    Fixture host(WS_POPUP, false);
+    auto pid = GetCurrentProcessId();
+    Worker child(pid, false, true);
+    std::string message;
+    require(child.reader.line(message, 64) && message == "ready", "cross-process SetParent fixture");
+    auto bounds = boundsOf(host.hwnd);
+    auto pane = WindowFromPoint({bounds.x + 170, bounds.y + 110});
+    auto childPid = GetProcessId(child.process.get());
+    require(pane && windowPid(pane) == childPid && GetAncestor(pane, GA_ROOT) == host.hwnd, "child hit");
+    GUITHREADINFO gui{sizeof(GUITHREADINFO)};
+    require(GetGUIThreadInfo(0, &gui) && GetForegroundWindow() == host.hwnd &&
+            gui.hwndActive == host.hwnd && gui.hwndFocus == pane, "cross-process focus");
+    // Model the desktop as a sibling, so the owner exclusion cannot mask a failed image check.
+    Worker desktop(pid, false, false, true);
+    auto owner = GetProcessId(desktop.process.get());
+    require(webViewChain(childPid, pid, owner, processParents()) == std::vector<DWORD>{childPid},
+            "independent desktop owner");
+    wchar_t image[32768]{};
+    DWORD n = static_cast<DWORD>(std::size(image));
+    require(QueryFullProcessImageNameW(child.process.get(), 0, image, &n), "read child path");
+    fails(L"TARGET_BLOCKED", [&]{ verifyWebViewImage(image); });
+    InputState input(fakeInput);
+    Activity activity;
+    ForegroundRun run{owner, input, 0, activity, [](Object const&){}};
+    run.hwnd = host.hwnd;
+    run.pid = pid;
+    run.embedded.emplace(owner, pid, 1);
+    require(run.inside(host.hwnd, false) && !run.inside(pane, false) && !run.inside(pane, true),
+            "unverified embedded process");
+    History history;
+    history.frame = Frame{L"frame", bounds, {0, 0, bounds.width, bounds.height},
+                          UINT(bounds.width), UINT(bounds.height)};
+    Object params, point;
+    put(params, L"frameId", L"frame");
+    coordinates(point, {170, 110});
+    params.SetNamedValue(L"point", point);
+    ForegroundTarget target;
+    auto info = target.prepare(host.hwnd, Identity{pid, 1}, history, {L"foreground_click", params}, owner);
+    fails(L"TARGET_BLOCKED", [&]{ target.verify(info); });
+    std::cout << "Cross-process SetParent: active host, child focus, unverified child blocked" << std::endl;
+    // Simulate an out-of-root drag loop. Never send real mouse input from this fixture.
+    require(SendMessageW(pane, WM_APP, 0, 0) && GetGUIThreadInfo(0, &gui) &&
+            gui.hwndCapture && GetAncestor(gui.hwndCapture, GA_ROOT) != host.hwnd &&
+            !run.inside(gui.hwndCapture, true), "separate capture window blocked");
+    input.begin(0, std::make_shared<Activity>());
+    input.setDragSource(host.hwnd, childPid, pane);
+    injected.clear();
+    input.send(0, {mouseInput(MOUSEEVENTF_LEFTDOWN)});
+    require(input.cancel() && GetPropW(pane, L"ReceivedCancel") && injected.size() == 2 &&
+            injected.back().mi.dwFlags == MOUSEEVENTF_LEFTUP, "cancel the original child on capture transfer");
+    std::cout << "Cross-process drag cancellation reached the original child" << std::endl;
+}
+
+void installedWebViewTest() {
+    bool edge = false, webView = false;
+    for (auto base : {L"C:\\Program Files (x86)\\Microsoft\\", L"C:\\Program Files\\Microsoft\\"}) {
+        auto edgePath = Text(base) + L"Edge\\Application\\msedge.exe";
+        if (GetFileAttributesW(edgePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            fails(L"TARGET_BLOCKED", [&]{ verifyWebViewImage(edgePath); });
+            edge = true;
+        }
+        auto runtime = Text(base) + L"EdgeWebView\\Application\\";
+        WIN32_FIND_DATAW entry{};
+        auto search = FindFirstFileW((runtime + L"*").c_str(), &entry);
+        if (search == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (entry.cFileName[0] == L'.') continue;
+            auto path = runtime + entry.cFileName + L"\\msedgewebview2.exe";
+            if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            handle file{CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr)};
+            std::cout << "WebView2 signer: " << to_string(verifiedPublisher(path, file.get())) << std::endl;
+            visitVersions(path, [](auto read) {
+                std::cout << "WebView2 original: " << to_string(read(L"OriginalFilename")) << std::endl;
+            });
+            verifyWebViewImage(path);
+            webView = true;
+        } while (FindNextFileW(search, &entry));
+        FindClose(search);
+    }
+    if ((!webView || !edge) && !GetEnvironmentVariableW(L"GITHUB_ACTIONS", nullptr, 0)) {
+        std::cout << "Installed runtime check incomplete. WebView2=" << webView << " Edge=" << edge << std::endl;
+        return;
+    }
+    require(webView && edge, "Windows CI requires both WebView2 and Edge");
+    std::cout << "Installed WebView2 accepted and Edge rejected" << std::endl;
 }

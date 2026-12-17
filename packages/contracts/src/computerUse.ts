@@ -678,11 +678,16 @@ export const WindowsActionInputs = {
   app: Schema.Struct({ ...windowsForeground, action: Schema.Literals(["focus", "restore"]) }),
 };
 
+export function isWindowsOcrRef(ref: unknown): boolean {
+  return typeof ref === "string" && /^t[0-9]+$/u.test(ref);
+}
+
 export function validWindowsAction(
   action: string,
   p: Record<string, unknown>,
   foregroundEnabled: boolean,
 ) {
+  if (isWindowsOcrRef(p.ref) && action !== "click" && action !== "scroll") return false;
   const foreground = p.mode === "foreground";
   if (p.mode !== undefined && p.mode !== "background" && !foreground) return false;
   if (

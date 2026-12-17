@@ -117,45 +117,68 @@ async function checkPasskey(guest) {
 
 async function checkStopWindow(main) {
   let stops = 0;
-  const show = createWindowsBrowserStop(() => {
-    stops++;
-    show(null);
-  });
+  const grant = {
+    grantId: "one",
+    grants: ["one", "two"],
+    target: "Editor <demo>",
+    action: "Typing",
+    mode: "Foreground",
+    paused: false,
+    canPause: true,
+  };
+  const show = createWindowsBrowserStop(
+    () => {
+      stops++;
+      show(null);
+    },
+    (id, paused) => {
+      assert.equal(id, grant.grantId);
+      show({ ...grant, paused });
+    },
+  );
   for (const action of ["left", "middle", "close", "idle", "exit"]) {
     console.log("Checking Stop window action", action);
-    show("control");
+    show({ ...grant, mode: "Browser tab" });
     const stop = BrowserWindow.getAllWindows().find((window) => window !== main);
     assert.ok(stop);
     // Keep the smoke test off the user's screen.
     stop.showInactive = () => {};
     assert.notEqual(stop.webContents.session, main.webContents.session);
     await once(stop.webContents, "did-finish-load");
-    const label = () =>
-      stop.webContents.executeJavaScript("document.querySelector('span').innerText.trim()");
-    assert.equal(await label(), "Computer control");
-    for (const [mode, expected] of [
-      ["interaction", "App interaction active"],
-      ["foreground", "Mouse and keyboard active"],
-    ]) {
-      const changed = once(stop.webContents, "did-finish-load");
-      show(mode);
-      await changed;
-      assert.equal(await label(), expected);
-    }
-    const closed = once(stop, "closed");
-    if (action === "left" || action === "middle") {
+    const text = () => stop.webContents.executeJavaScript("document.body.innerText");
+    assert.match(await text(), /Browser tab/);
+    const click = async (selector, button) => {
       const { x, y } = await stop.webContents.executeJavaScript(
-        "document.querySelector('a').getBoundingClientRect().toJSON()",
+        `document.querySelector("${selector}").getBoundingClientRect().toJSON()`,
       );
       for (const type of ["mouseDown", "mouseUp"]) {
+        if (stop.isDestroyed()) break; // Stop all acts on mouse-down.
         stop.webContents.sendInputEvent({
           type,
-          button: action,
+          button,
           x: Math.round(x + 10),
           y: Math.round(y + 10),
           clickCount: 1,
         });
       }
+    };
+    for (const mode of ["Background", "Foreground"]) {
+      const changed = once(stop.webContents, "did-finish-load");
+      show({ ...grant, mode });
+      await changed;
+      assert.ok((await text()).includes(mode + " · Typing"));
+    }
+    assert.match(await text(), /Editor <demo>/);
+    for (const expected of action === "left" ? ["Resume", "Pause"] : []) {
+      if (expected === "Pause") await new Promise((resolve) => setTimeout(resolve, 850));
+      const changed = once(stop.webContents, "did-finish-load");
+      await click("a", "left");
+      await changed;
+      assert.ok((await text()).includes(expected));
+    }
+    const closed = once(stop, "closed");
+    if (action === "left" || action === "middle") {
+      await click("a:last-child", action);
     } else if (action === "close") stop.close();
     else if (action === "idle") show(null);
     else main.destroy();

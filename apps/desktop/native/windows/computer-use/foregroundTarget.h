@@ -69,6 +69,21 @@ inline void verifySelection(Selection selection, bool clear, bool selected) {
     if (!clear && selection != Selection::caret) throw unsupported;
 }
 
+// Check every ancestor, including non-control nodes in an embedded document.
+struct HitPath {
+    std::set<RuntimeId> seen;
+    bool disabled = false;
+
+    void visit(Node const& n) {
+        if (!n.valid || n.hidden || seen.size() >= 97 || n.key.runtime.empty() ||
+            !seen.insert(n.key.runtime).second) blocked();
+        if (!n.enabled) disabled = true;
+    }
+    void complete() const {
+        if (disabled) throw Failure{L"TARGET_DISABLED", L"The control is disabled."};
+    }
+};
+
 // Lives only in the MTA worker. No caller-supplied HWND ever reaches the
 // input broker. The broker consumes the private reply and never forwards it.
 struct ForegroundTarget {
@@ -79,8 +94,9 @@ struct ForegroundTarget {
     std::optional<Ref> saved;
     std::unique_ptr<WindowTree> tree;
     Path path;
+    std::optional<EmbeddedWebView> embedded;
 
-    Object prepare(HWND window, Identity const& app, History& history, Request const& r) {
+    Object prepare(HWND window, Identity const& app, History& history, Request const& r, DWORD owner) {
         hwnd = window;
         pid = app.pid;
         Object result;
@@ -98,7 +114,10 @@ struct ForegroundTarget {
         typing = r.method == L"foreground_type";
         keyboard = typing || r.method == L"foreground_press";
         clear = option(p, L"clear");
+        if (!keyboard && (!p.HasKey(L"ref") || Text(p.GetNamedString(L"ref")).starts_with(L"t")))
+            embedded.emplace(owner, pid, app.started);
         tree = std::make_unique<WindowTree>(hwnd, pid, Limits(Object{}));
+        if (embedded) tree->useRawHitCache();
         if (p.HasKey(L"frameId")) {
             if (p.HasKey(L"snapshotId") || p.HasKey(L"ref") || !history.frame ||
                 history.frame->id != p.GetNamedString(L"frameId") || history.frame->bounds != bounds) expired();
@@ -114,13 +133,30 @@ struct ForegroundTarget {
         };
         if (p.HasKey(L"ref")) {
             if (p.HasKey(L"point") || r.method == L"foreground_drag") invalid();
+            auto ref = Text(p.GetNamedString(L"ref"));
+            if (ref.starts_with(L"t")) {
+                if (r.method != L"foreground_click" && r.method != L"foreground_scroll") throw unsupported;
+                // Unlike a UIA ref, a pixel location cannot be resolved against a new tree.
+                auto const& latest = history.snapshots.back();
+                auto it = latest.ocrRefs.find(ref);
+                if (latest.id != p.GetNamedString(L"snapshotId") || it == latest.ocrRefs.end()) expired();
+                auto box = it->second;
+                coordinates(result, {bounds.x + std::midpoint(box.left, box.right),
+                                     bounds.y + std::midpoint(box.top, box.bottom)});
+                history.invalidate();
+                return result;
+            }
             saved = lookup(history, p);
             path = tree->resolve(*saved);
             refreshPath(*tree, path);
             checkLive(path.back());
             if (typing && (!saved->writable || saved->key.type != UIA_EditControlTypeId)) throw unsupported;
             if (typing) flag(result, L"selectAll", clear && !saved->original.empty);
-            if (!keyboard) {
+            if (keyboard) {
+                RECT box{};
+                if (SUCCEEDED(path.back().element->get_CurrentBoundingRectangle(&box)) && !IsRectEmpty(&box))
+                    coordinates(result, {std::midpoint(box.left, box.right), std::midpoint(box.top, box.bottom)});
+            } else {
                 RECT box{};
                 check_hresult(path.back().element->get_CurrentBoundingRectangle(&box));
                 if (IsRectEmpty(&box)) expired();
@@ -167,13 +203,18 @@ struct ForegroundTarget {
         // Coordinate clicks must also reject password controls and their children.
         Element root;
         check_hresult(client->ElementFromHandle(hwnd, root.put()));
-        for (unsigned depth = 0; hit && depth <= 24; ++depth) {
-            auto n = tree->refresh(hit, L"root");
-            if (!n.valid || n.hidden || !n.enabled) blocked();
+        com_ptr<IUIAutomationTreeWalker> raw;
+        check_hresult(client->get_RawViewWalker(raw.put()));
+        HitPath ancestors;
+        while (hit) {
+            auto n = tree->refresh(hit, L"root", embedded ? &*embedded : nullptr);
+            ancestors.visit(n);
             BOOL equal{};
             check_hresult(client->CompareElements(root.get(), hit.get(), &equal));
-            if (equal) return;
-            hit = tree->parent(hit);
+            if (equal) return ancestors.complete();
+            Element parent;
+            check_hresult(raw->GetParentElement(hit.get(), parent.put()));
+            hit = std::move(parent);
         }
         blocked();
     }
