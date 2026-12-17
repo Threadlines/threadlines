@@ -213,7 +213,7 @@ describe("ChatView (full app): sidebar", () => {
     };
   }
 
-  it("lists projects A to Z in the sidebar and keeps recent activity first in the new-thread picker", async () => {
+  it("lists projects A to Z in the sidebar and project pickers while keeping Home's map and default target on recent activity", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
       snapshot: withProjectRepository(
@@ -236,11 +236,7 @@ describe("ChatView (full app): sidebar", () => {
       }
       await userEvent.keyboard("{Escape}");
 
-      await mounted.router.navigate({ to: "/" });
-      // "Project" is still the most recently active, even though Alpha sorts first.
       const target = page.getByRole("heading", { name: /What's next in/ }).getByRole("button");
-      await expect.element(target).toHaveAccessibleName("Project");
-      await target.click();
       const folders = () =>
         Array.from(document.querySelectorAll("[data-project-picker-row]"), (row) =>
           row.getAttribute("title"),
@@ -249,13 +245,43 @@ describe("ChatView (full app): sidebar", () => {
       const project = "/repo/project";
       const two = "/repo/quiet/studio 2";
       const ten = "/repo/quiet/Studio 10";
-      await expect.poll(folders).toEqual([project, alpha, ten, two]);
 
+      // The draft still starts in Project, even though Alpha sorts first.
+      await page.getByTestId("new-thread-button").click();
+      await expect.element(target).toHaveAccessibleName("Project");
+      await target.click();
+      await expect.element(page.getByText("Switch project", { exact: true })).toBeVisible();
+      await expect.poll(folders).toEqual([alpha, project, two, ten]);
+      await page.getByRole("menuitem", { name: "studio 2", exact: true }).click();
+      await expect.element(target).toHaveAccessibleName("studio 2");
+
+      // Home keeps Project on top of the workspace map and as the default target,
+      // while its Aim at a project menu also lists projects A to Z.
+      await mounted.router.navigate({ to: "/" });
+      await expect.element(target).toHaveAccessibleName("Project");
+      await expect
+        .element(page.getByTestId("workspace-map-project").first())
+        .toHaveAccessibleName("Open Project");
+      await target.click();
+      await expect.element(page.getByText("Aim at a project", { exact: true })).toBeVisible();
+      await expect.poll(folders).toEqual([alpha, project, two, ten]);
+
+      // Dragging inside the picker customizes the picker without reordering Home
+      // or changing the default new-thread project.
       await userEvent.dragAndDrop(
+        page.getByRole("menuitem", { name: "Studio 10" }),
         page.getByRole("menuitem", { name: "Alpha" }),
-        page.getByRole("menuitem", { name: "Project", exact: true }),
       );
-      await expect.poll(folders).toEqual([alpha, project, ten, two]);
+      await expect.poll(folders).toEqual([ten, alpha, project, two]);
+      await expect
+        .element(page.getByTestId("workspace-map-project").first())
+        .toHaveAccessibleName("Open Project");
+      await userEvent.keyboard("{Escape}");
+
+      await page.getByTestId("new-thread-button").click();
+      await expect.element(target).toHaveAccessibleName("Project");
+      await target.click();
+      await expect.poll(folders).toEqual([ten, alpha, project, two]);
 
       // A pin on a second checkout brings the single grouped row to the top.
       injectRemoteEnvironmentProjects(REMOTE_ENVIRONMENT_ID, [
@@ -267,14 +293,9 @@ describe("ChatView (full app): sidebar", () => {
         },
       ]);
       useUiStateStore.getState().setProjectPinned(["/remote/project"], true);
-      await expect.poll(folders).toEqual([project, alpha, ten, two]);
-      await userEvent.dragAndDrop(
-        page.getByRole("menuitem", { name: "Studio 10" }),
-        page.getByRole("menuitem", { name: "Alpha" }),
-      );
       await expect.poll(folders).toEqual([project, ten, alpha, two]);
       await page.getByTestId("project-picker-reset-order").click();
-      await expect.poll(folders).toEqual([project, alpha, ten, two]);
+      await expect.poll(folders).toEqual([project, alpha, two, ten]);
     } finally {
       useUiStateStore.getState().setProjectPinned(["/remote/project"], false);
       await mounted.cleanup();

@@ -1,6 +1,5 @@
 // The new-thread project menu: pins, search and drag order run through the
-// real UI store and client settings, with the order applied the way
-// `useHandleNewThread` applies it.
+// real UI store and client settings.
 import "../index.css";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -9,9 +8,8 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
 
-import { updateSettings, useSettings } from "../hooks/useSettings";
+import { updateSettings } from "../hooks/useSettings";
 import { resetTestPage } from "../lib/testPage.browser-harness";
-import { pinnedProjectsFirst } from "../projectPickerOrder";
 import { useUiStateStore } from "../uiStateStore";
 import { ProjectPickerMenu, PROJECT_SEARCH_MIN_PROJECTS } from "./ProjectPickerMenu";
 import { MenuTrigger } from "./ui/menu";
@@ -31,20 +29,18 @@ const PROJECTS = [
   { name: "scratch", cwd: "/work/scratch" },
 ].map((project) => ({ ...project, key: `${ENVIRONMENT_ID}:${project.cwd}` }));
 
-function Harness(props: { onPick: (key: string) => void; trailing?: boolean }) {
-  const projectOrder = useUiStateStore((store) => store.projectOrder);
-  const pinnedProjectCwds = useUiStateStore((store) => store.pinnedProjectCwds);
-  const sortOrder = useSettings((settings) => settings.sidebarProjectSortOrder);
-  const ordered =
-    sortOrder === "manual"
-      ? PROJECTS.toSorted((a, b) => projectOrder.indexOf(a.key) - projectOrder.indexOf(b.key))
-      : PROJECTS;
+function Harness(props: {
+  onPick: (key: string) => void;
+  trailing?: boolean;
+  projects?: typeof PROJECTS;
+}) {
+  const projects = props.projects ?? PROJECTS;
   return (
     <ProjectPickerMenu
       align="start"
       label="Switch project"
       trigger={<MenuTrigger data-testid="picker-trigger">Projects</MenuTrigger>}
-      rows={pinnedProjectsFirst(ordered, pinnedProjectCwds).map((project) => ({
+      rows={projects.map((project) => ({
         key: project.key,
         name: project.name,
         cwd: project.cwd,
@@ -122,13 +118,13 @@ describe("ProjectPickerMenu", () => {
       await userEvent.hover(page.getByTestId("project-picker-search"));
       // Neither name says "apis"; their folder does.
       await page.getByTestId("project-picker-search").fill("apis");
-      await expect.poll(shownNames).toEqual(["gateway", "billing"]);
+      await expect.poll(shownNames).toEqual(["billing", "gateway"]);
       // Enter picks the first match once the search has highlighted it.
       await expect
-        .element(page.getByRole("menuitem", { name: "gateway" }))
+        .element(page.getByRole("menuitem", { name: "billing" }))
         .toHaveAttribute("data-highlighted");
       await userEvent.keyboard("{Enter}");
-      await expect.poll(() => onPick.mock.calls).toEqual([[PROJECTS[1]!.key]]);
+      await expect.poll(() => onPick.mock.calls).toEqual([[PROJECTS[2]!.key]]);
     } finally {
       await mounted.unmount();
     }
@@ -138,29 +134,100 @@ describe("ProjectPickerMenu", () => {
     const mounted = await renderHarness();
     try {
       await page.getByTestId("picker-trigger").click();
+      const automatic = [
+        "billing",
+        "cli",
+        "design",
+        "docs",
+        "gateway",
+        "infra",
+        "mobile",
+        "scratch",
+        "web",
+      ];
+      await expect.poll(shownNames).toEqual(automatic);
+      // Both pinned and unpinned rows sort A to Z while automatic.
+      const pins = ["/work/web", "/work/apis/billing"];
+      useUiStateStore.getState().setProjectPinned(pins, true);
+      await expect
+        .poll(shownNames)
+        .toEqual([
+          "billing",
+          "web",
+          "cli",
+          "design",
+          "docs",
+          "gateway",
+          "infra",
+          "mobile",
+          "scratch",
+        ]);
       await userEvent.dragAndDrop(
         page.getByRole("menuitem", { name: "mobile" }),
         page.getByRole("menuitem", { name: "gateway" }),
       );
 
-      // Into gateway's place; everything else stays where it was shown.
-      await expect
-        .poll(shownNames)
-        .toEqual([
-          "web",
-          "mobile",
-          "gateway",
-          "billing",
-          "docs",
-          "infra",
-          "design",
-          "cli",
-          "scratch",
-        ]);
+      // The drag saves the whole order as shown, even after the pins are removed.
+      const manual = [
+        "billing",
+        "web",
+        "cli",
+        "design",
+        "docs",
+        "mobile",
+        "gateway",
+        "infra",
+        "scratch",
+      ];
+      await expect.poll(shownNames).toEqual(manual);
+      useUiStateStore.getState().setProjectPinned(pins, false);
+      await expect.element(page.getByText("Pinned", { exact: true })).not.toBeInTheDocument();
+      await expect.poll(shownNames).toEqual(manual);
 
       await page.getByTestId("project-picker-reset-order").click();
-      await expect.poll(shownNames).toEqual(PROJECTS.map((project) => project.name));
+      await expect.poll(shownNames).toEqual(automatic);
       await expect.element(page.getByTestId("project-picker-reset-order")).not.toBeInTheDocument();
+    } finally {
+      await mounted.unmount();
+    }
+  });
+
+  it("keeps A to Z order under legacy created_at settings and breaks equal-name ties stably", async () => {
+    updateSettings({ sidebarProjectSortOrder: "created_at" });
+    const tied = [
+      { name: "Studio 2", cwd: "/work/studio-2", key: `${ENVIRONMENT_ID}:/work/studio-2` },
+      { name: "Studio 02", cwd: "/work/studio-02", key: `${ENVIRONMENT_ID}:/work/studio-02` },
+      { name: "Alpha", cwd: "/work/alpha", key: `${ENVIRONMENT_ID}:/work/alpha` },
+    ];
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const mounted = await render(
+      <QueryClientProvider client={queryClient}>
+        <Harness onPick={vi.fn()} projects={tied} />
+      </QueryClientProvider>,
+    );
+    const shownKeys = () =>
+      Array.from(document.querySelectorAll("[data-project-picker-row]"), (row) =>
+        row.getAttribute("data-project-picker-row"),
+      );
+    try {
+      await page.getByTestId("picker-trigger").click();
+      const expected = [tied[2]!.key, tied[1]!.key, tied[0]!.key];
+      await expect.poll(shownKeys).toEqual(expected);
+
+      await mounted.rerender(
+        <QueryClientProvider client={queryClient}>
+          <Harness onPick={vi.fn()} projects={tied.toReversed()} />
+        </QueryClientProvider>,
+      );
+      await expect.poll(shownKeys).toEqual(expected);
+
+      await userEvent.dragAndDrop(
+        page.getByRole("menuitem", { name: "Studio 2" }),
+        page.getByRole("menuitem", { name: "Alpha" }),
+      );
+      await expect.poll(shownKeys).toEqual([tied[0]!.key, tied[2]!.key, tied[1]!.key]);
+      await page.getByTestId("project-picker-reset-order").click();
+      await expect.poll(shownKeys).toEqual(expected);
     } finally {
       await mounted.unmount();
     }

@@ -10,6 +10,7 @@ import {
   type ServerProviderUpdatedPayload,
   type InboundComputerLink,
   MessageId,
+  ProjectId,
   type ServerProvider,
   type ThreadId,
   TurnId,
@@ -312,6 +313,18 @@ describe("ChatView (full app): Fleet and computer links", () => {
       });
       injectRemoteEnvironmentProjects(environmentId, [
         { id: PROJECT_ID, name: "Storefront", cwd: "C:/code/storefront", repositoryIdentity: null },
+        {
+          id: ProjectId.make("docs-10"),
+          name: "Docs 10",
+          cwd: "C:/code/docs10",
+          repositoryIdentity: null,
+        },
+        {
+          id: ProjectId.make("docs-2"),
+          name: "docs 2",
+          cwd: "C:/code/docs2",
+          repositoryIdentity: null,
+        },
       ]);
       const work = page.getByTestId("fleet-working-now");
       await work.getByRole("button", { name: "Open terminals" }).click();
@@ -322,6 +335,10 @@ describe("ChatView (full app): Fleet and computer links", () => {
         .toBeVisible();
       await mounted.router.navigate({ to: "/fleet/$environmentId", params: { environmentId } });
       await work.getByRole("button", { name: "New thread" }).click();
+      const choices = page.getByRole("menuitem");
+      for (const [index, name] of ["docs 2", "Docs 10", "Storefront", "Add project..."].entries()) {
+        await expect.element(choices.nth(index)).toMatchTextContent(name);
+      }
       await page.getByRole("menuitem", { name: "Storefront" }).click();
       await waitForURL(
         mounted.router,

@@ -28,13 +28,9 @@ import {
   placeDraftFromSettings,
   readComputerConfig,
 } from "../newThreadDefaults";
-import {
-  orderItemsByPreferredIds,
-  sortScopedProjectsByActivity,
-} from "../components/Sidebar.logic";
+import { sortScopedProjectsByActivity } from "../components/Sidebar.logic";
 import {
   deriveLogicalProjectKeyFromSettings,
-  getProjectOrderKey,
   selectProjectGroupingSettings,
 } from "../logicalProject";
 import {
@@ -329,36 +325,27 @@ function createThreadContextSelector(
 }
 
 /**
- * Projects in the order the project pickers list them: pinned ones first, then
- * the rest, each part by the user's dragged order or by activity. Sorting by
- * activity reads every thread, but the result changes only when the order
- * does, so a streaming reply bumping its thread's activity does not redraw
- * callers.
+ * Project order for Home's workspace map and the default new-thread target:
+ * pinned ones first, then the rest, each part by recent activity. Dragging
+ * inside a project picker only sets that menu's custom order, so it never
+ * reshuffles Home or changes where a new thread starts. Sorting by activity
+ * reads every thread, but the result changes only when the order does, so a
+ * streaming reply bumping its thread's activity does not redraw callers.
  */
 function useOrderedProjects(): Project[] {
-  const projectOrder = useUiStateStore((store) => store.projectOrder);
   const pinnedProjectCwds = useUiStateStore((store) => store.pinnedProjectCwds);
-  const sidebarProjectSortOrder = useSettings((settings) => settings.sidebarProjectSortOrder);
   return useStore(
     useShallow(
       useCallback(
         (store: AppState) => {
-          const manuallyOrdered = orderItemsByPreferredIds({
-            items: selectWorkspaceProjectsAcrossEnvironments(store),
-            preferredIds: projectOrder,
-            getId: getProjectOrderKey,
-          });
-          const ordered =
-            sidebarProjectSortOrder === "manual"
-              ? manuallyOrdered
-              : sortScopedProjectsByActivity(
-                  manuallyOrdered,
-                  selectSidebarThreadsAcrossEnvironments(store),
-                  sidebarProjectSortOrder,
-                );
+          const ordered = sortScopedProjectsByActivity(
+            selectWorkspaceProjectsAcrossEnvironments(store),
+            selectSidebarThreadsAcrossEnvironments(store),
+            "updated_at",
+          );
           return pinnedProjectsFirst(ordered, pinnedProjectCwds);
         },
-        [pinnedProjectCwds, projectOrder, sidebarProjectSortOrder],
+        [pinnedProjectCwds],
       ),
     ),
   );
