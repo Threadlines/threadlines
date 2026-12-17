@@ -4182,7 +4182,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             scheduleComposerCollapseCheck();
           }}
         >
-          {latestPeerReceipt && <PeerMessageReceiptLine receipt={latestPeerReceipt} />}
+          {latestPeerReceipt && (
+            <PeerMessageReceiptLine
+              key={scopedThreadKey(routeThreadRef)}
+              threadKey={scopedThreadKey(routeThreadRef)}
+              receipt={latestPeerReceipt}
+            />
+          )}
           {peerMessages && (
             <QuietPeerMessageInbox key={routeThreadRef.threadId} notes={peerMessages.inbox} />
           )}
