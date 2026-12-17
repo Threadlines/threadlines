@@ -1012,6 +1012,274 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
         }),
     );
 
+    it.effect(
+      "bounds recovery and suppresses repeated fetches when many linked worktrees have deleted remote branches",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const remote = yield* makeTmpDir("git-vcs-driver-remote-");
+          const worktreeParent = yield* makeTmpDir("git-vcs-driver-many-wt-");
+          const pathService = yield* Path.Path;
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          yield* git(remote, ["init", "--bare"]);
+          yield* git(cwd, ["remote", "add", "origin", remote]);
+          yield* git(cwd, ["push", "-u", "origin", initialBranch]);
+
+          // Create 28 older linked worktrees (> 24 batch cap) whose remote branches
+          // no longer exist on origin (simulating merged & auto-deleted PR branches),
+          // plus one older live worktree outside the top-24 mtime window and one
+          // newer live worktree inside the top-24 mtime window.
+          const olderLive = pathService.join(worktreeParent, "older-live");
+          yield* git(cwd, ["worktree", "add", "-b", "feature/older-live", olderLive]);
+          yield* git(olderLive, ["push", "-u", "origin", "feature/older-live"]);
+
+          let firstDeadWorktree = "";
+          for (let index = 1; index <= 28; index += 1) {
+            const branch = `merged/dead-${String(index).padStart(2, "0")}`;
+            const wtDir = pathService.join(
+              worktreeParent,
+              `dead-${String(index).padStart(2, "0")}`,
+            );
+            if (index === 1) firstDeadWorktree = wtDir;
+            yield* git(cwd, ["worktree", "add", "--no-checkout", "-b", branch, wtDir]);
+            yield* git(cwd, ["config", `branch.${branch}.remote`, "origin"]);
+            yield* git(cwd, ["config", `branch.${branch}.merge`, `refs/heads/${branch}`]);
+            // Create the stale local remote-tracking ref so `@{upstream}` resolves
+            // just like a branch pushed earlier and later deleted on the remote.
+            yield* git(cwd, ["update-ref", `refs/remotes/origin/${branch}`, "HEAD"]);
+          }
+
+          // Ensure liveSibling has a strictly newer HEAD mtime than the dead worktrees.
+          yield* Effect.promise(() => sleepRealTime(20));
+          const liveSibling = pathService.join(worktreeParent, "live-sibling");
+          yield* git(cwd, ["worktree", "add", "-b", "feature/live", liveSibling]);
+          yield* git(liveSibling, ["push", "-u", "origin", "feature/live"]);
+
+          yield* git(cwd, ["commit", "--allow-empty", "-m", "advance live branches"]);
+          yield* git(cwd, [
+            "push",
+            "origin",
+            initialBranch,
+            "HEAD:feature/live",
+            "HEAD:feature/older-live",
+          ]);
+          yield* git(cwd, ["update-ref", `refs/remotes/origin/${initialBranch}`, "HEAD~1"]);
+          yield* git(cwd, ["update-ref", "refs/remotes/origin/feature/live", "HEAD~1"]);
+          yield* git(cwd, ["update-ref", "refs/remotes/origin/feature/older-live", "HEAD~1"]);
+
+          let fetches = 0;
+          let lsRemotes = 0;
+          const tracer = Tracer.make({
+            span: (options) => {
+              if (options.name === "GitVcsDriver.fetchRemoteForStatus") fetches++;
+              if (options.name === "GitVcsDriver.lsRemoteStatusBranches") lsRemotes++;
+              return new Tracer.NativeSpan(options);
+            },
+          });
+          const read = (root: string) =>
+            driver
+              .statusDetailsRemote(root, { upstreamMaxAgeMs: 30_000 })
+              .pipe(Effect.withTracer(tracer));
+
+          // Cold refresh for worktrees inside the top-24 window: 1 failed batch fetch
+          // + 1 ls-remote + 1 confirmed fetch. Never O(N) across 28 deleted worktrees.
+          const [mainStatus, liveStatus] = yield* Effect.all([read(cwd), read(liveSibling)], {
+            concurrency: 2,
+          });
+          assert.equal(mainStatus.aheadCount, 0);
+          assert.equal(liveStatus.behindCount, 1);
+          assert.equal(fetches, 2);
+          assert.equal(lsRemotes, 1);
+
+          // Next refresh after maxAge: known-missing refs stay suppressed without
+          // backfilling older dead worktrees, so it takes 1 fetch and 0 ls-remotes.
+          yield* TestClock.adjust("31 seconds");
+          yield* Effect.all([read(cwd), read(liveSibling)], { concurrency: 2 });
+          assert.equal(fetches, 3);
+          assert.equal(lsRemotes, 1);
+
+          // An older active worktree outside the top-24 mtime window joins the recent
+          // batch cleanly in 1 fetch (0 ls-remotes because top-24 dead refs are cached).
+          const olderStatus = yield* read(olderLive);
+          assert.equal(olderStatus.behindCount, 1);
+          assert.equal(fetches, 4);
+          assert.equal(lsRemotes, 1);
+
+          // Once active, all three live worktrees share 1 fetch with 0 ls-remotes.
+          yield* TestClock.adjust("31 seconds");
+          yield* Effect.all([read(cwd), read(liveSibling), read(olderLive)], { concurrency: 3 });
+          assert.equal(fetches, 5);
+          assert.equal(lsRemotes, 1);
+
+          // Refreshing a deleted worktree directly fails once (exact 1 fetch), then
+          // stays on cooldown with 0 fetches and never poisons live worktrees.
+          const fetchesBeforeDead = fetches;
+          const deadFirst = yield* read(firstDeadWorktree);
+          assert.equal(deadFirst.hasUpstream, true);
+          assert.equal(fetches, fetchesBeforeDead + 1);
+          const fetchesAfterDeadFirst = fetches;
+          yield* TestClock.adjust("31 seconds");
+          yield* read(firstDeadWorktree);
+          assert.equal(fetches, fetchesAfterDeadFirst);
+
+          // Live worktrees still refresh in 1 clean fetch with 0 ls-remote probes.
+          yield* Effect.all([read(cwd), read(liveSibling), read(olderLive)], { concurrency: 3 });
+          assert.equal(fetches, fetchesAfterDeadFirst + 1);
+          assert.equal(lsRemotes, 1);
+
+          // Pushing the previously deleted branch back to origin clears its
+          // missing-ref suppression immediately (no stale cached failure replay).
+          yield* git(firstDeadWorktree, ["commit", "--allow-empty", "-m", "republish branch"]);
+          yield* driver.pushCurrentBranch(firstDeadWorktree, "merged/dead-01");
+          yield* git(cwd, ["push", "origin", "HEAD:merged/dead-01", "--force"]);
+          const expectedUpstreamSha = yield* git(cwd, ["rev-parse", "HEAD"]);
+          yield* git(cwd, ["update-ref", "refs/remotes/origin/merged/dead-01", "HEAD~1"]);
+          const fetchesBeforeRepublished = fetches;
+          const republishedStatus = yield* read(firstDeadWorktree);
+          assert.equal(fetches, fetchesBeforeRepublished + 1);
+          assert.equal(republishedStatus.hasUpstream, true);
+          assert.equal(republishedStatus.upstreamHeadSha, expectedUpstreamSha);
+        }),
+    );
+
+    it.effect(
+      "batches 30 rotating active worktrees across >15 minutes without expiry spikes, and handles apostrophe and Unicode branch names",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const remote = yield* makeTmpDir("git-vcs-driver-remote-");
+          const worktreeParent = yield* makeTmpDir("git-vcs-driver-rotate-");
+          const pathService = yield* Path.Path;
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          yield* git(remote, ["init", "--bare"]);
+          yield* git(cwd, ["remote", "add", "origin", remote]);
+          yield* git(cwd, ["push", "-u", "origin", initialBranch]);
+
+          const worktrees: string[] = [cwd];
+          const pushSpecs: string[] = [];
+          for (let index = 1; index <= 29; index += 1) {
+            const branch = `active/wt-${String(index).padStart(2, "0")}`;
+            const wtDir = pathService.join(worktreeParent, `wt-${String(index).padStart(2, "0")}`);
+            yield* git(cwd, ["worktree", "add", "--no-checkout", "-b", branch, wtDir]);
+            yield* git(cwd, ["config", `branch.${branch}.remote`, "origin"]);
+            yield* git(cwd, ["config", `branch.${branch}.merge`, `refs/heads/${branch}`]);
+            yield* git(cwd, ["update-ref", `refs/remotes/origin/${branch}`, "HEAD"]);
+            pushSpecs.push(`HEAD:${branch}`);
+            worktrees.push(wtDir);
+          }
+          yield* git(cwd, ["push", "origin", ...pushSpecs]);
+
+          let fetches = 0;
+          let lsRemotes = 0;
+          const tracer = Tracer.make({
+            span: (options) => {
+              if (options.name === "GitVcsDriver.fetchRemoteForStatus") fetches++;
+              if (options.name === "GitVcsDriver.lsRemoteStatusBranches") lsRemotes++;
+              return new Tracer.NativeSpan(options);
+            },
+          });
+          const read = (root: string) =>
+            driver
+              .statusDetailsRemote(root, { upstreamMaxAgeMs: 30_000 })
+              .pipe(Effect.withTracer(tracer));
+
+          // Cycle 1 warms recent activity across all 30 worktrees.
+          for (const wt of worktrees) {
+            yield* read(wt);
+          }
+          // Subsequent cycles at 5m, 10m, and 16m (past the 15-minute recent-branch
+          // TTL) must each take exactly 2 fetches (24 + 6) because cache hits renew activity.
+          for (const advance of ["5 minutes", "5 minutes", "6 minutes"] as const) {
+            yield* TestClock.adjust(advance);
+            const fetchesBeforeCycle = fetches;
+            for (const wt of worktrees) {
+              yield* read(wt);
+            }
+            assert.equal(fetches - fetchesBeforeCycle, 2);
+          }
+          assert.equal(lsRemotes, 0);
+
+          // Separate repo for apostrophe + Unicode branch tests so no earlier
+          // branches mask the exact missing-ref parser or ls-remote probe.
+          const specialCwd = yield* makeTmpDir();
+          const specialRemote = yield* makeTmpDir("git-vcs-driver-special-remote-");
+          const specialParent = yield* makeTmpDir("git-vcs-driver-special-wt-");
+          const { initialBranch: specialBase } = yield* initRepoWithCommit(specialCwd);
+          yield* git(specialRemote, ["init", "--bare"]);
+          yield* git(specialCwd, ["remote", "add", "origin", specialRemote]);
+          yield* git(specialCwd, ["push", "-u", "origin", specialBase]);
+
+          const liveTopic = pathService.join(specialParent, "topic");
+          yield* git(specialCwd, ["worktree", "add", "--no-checkout", "-b", "topic", liveTopic]);
+          yield* git(specialCwd, ["push", "-u", "origin", "topic"]);
+
+          const missingApostrophe = pathService.join(specialParent, "topics-missing");
+          yield* git(specialCwd, [
+            "worktree",
+            "add",
+            "--no-checkout",
+            "-b",
+            "topic's",
+            missingApostrophe,
+          ]);
+          yield* git(specialCwd, ["config", "branch.topic's.remote", "origin"]);
+          yield* git(specialCwd, ["config", "branch.topic's.merge", "refs/heads/topic's"]);
+          yield* git(specialCwd, ["update-ref", "refs/remotes/origin/topic's", "HEAD"]);
+
+          yield* git(specialCwd, ["commit", "--allow-empty", "-m", "advance topic"]);
+          yield* git(specialCwd, ["push", "origin", "HEAD:topic"]);
+          yield* git(specialCwd, ["update-ref", "refs/remotes/origin/topic", "HEAD~1"]);
+
+          // `topic's` is the only missing branch, so git fails on `refs/heads/topic's`.
+          // The parser must suppress `topic's` intact without suppressing live `topic`.
+          const fetchesBeforeApostrophe = fetches;
+          const lsRemotesBeforeApostrophe = lsRemotes;
+          yield* read(missingApostrophe);
+          assert.equal(fetches - fetchesBeforeApostrophe, 1);
+          assert.equal(lsRemotes - lsRemotesBeforeApostrophe, 1);
+          const topicStatus = yield* read(liveTopic);
+          assert.equal(topicStatus.behindCount, 1);
+
+          // Now add a Unicode caller (`feature/日本語`) plus two deleted siblings and
+          // verify it probes both deleted siblings in 1 ls-remote and batches with siblings.
+          const unicodeCaller = pathService.join(specialParent, "unicode-caller");
+          yield* git(specialCwd, [
+            "worktree",
+            "add",
+            "--no-checkout",
+            "-b",
+            "feature/日本語",
+            unicodeCaller,
+          ]);
+          yield* git(specialCwd, ["push", "-u", "origin", "feature/日本語"]);
+          for (const dead of ["dead-a", "dead-b"]) {
+            const deadDir = pathService.join(specialParent, dead);
+            yield* git(specialCwd, ["worktree", "add", "--no-checkout", "-b", dead, deadDir]);
+            yield* git(specialCwd, ["config", `branch.${dead}.remote`, "origin"]);
+            yield* git(specialCwd, ["config", `branch.${dead}.merge`, `refs/heads/${dead}`]);
+            yield* git(specialCwd, ["update-ref", `refs/remotes/origin/${dead}`, "HEAD"]);
+          }
+
+          yield* TestClock.adjust("31 seconds");
+          const fetchesBeforeUnicode = fetches;
+          const lsRemotesBeforeUnicode = lsRemotes;
+          yield* read(unicodeCaller);
+          assert.equal(fetches - fetchesBeforeUnicode, 2);
+          assert.equal(lsRemotes - lsRemotesBeforeUnicode, 1);
+
+          // Next cycle: `feature/日本語`, `topic`, and `specialBase` batch in 1 shared fetch.
+          yield* TestClock.adjust("31 seconds");
+          const fetchesBeforeSharedUnicode = fetches;
+          yield* read(specialCwd);
+          yield* read(liveTopic);
+          yield* read(unicodeCaller);
+          assert.equal(fetches - fetchesBeforeSharedUnicode, 1);
+          assert.equal(lsRemotes - lsRemotesBeforeUnicode, 1);
+        }),
+    );
+
     it.effect("force-refreshes remote refs even while the background fetch cache is warm", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();

@@ -59,7 +59,7 @@ import { resolveEffectiveSourceControlSettings } from "@threadlines/shared/serve
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import { checkoutPresence } from "./CheckoutPresence.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
-import { isSafeBranchName, makeGitFastRefs } from "./gitFastRefs.ts";
+import { makeGitFastRefs } from "./gitFastRefs.ts";
 import { makeCheckoutProjectResolver } from "./resolveProjectForCheckout.ts";
 import { makeScratchIndexes } from "./scratchIndex.ts";
 import { resolveGitLaunch, spawnGitWithFallback } from "./gitLaunch.ts";
@@ -131,7 +131,12 @@ const INDEX_LOCK_RETRY_DELAYS = [
 // cache is warm; explicit refreshes surface a bounded failure to the caller.
 const STATUS_UPSTREAM_REFRESH_TIMEOUT = Duration.seconds(60);
 const STATUS_UPSTREAM_REFRESH_FAILURE_COOLDOWN = Duration.minutes(10);
-const STATUS_UPSTREAM_REFRESH_CACHE_CAPACITY = 2_048;
+const STATUS_UPSTREAM_MISSING_REF_TTL_MS = 30 * 60 * 1_000;
+const STATUS_UPSTREAM_RECENT_BRANCH_TTL_MS = 15 * 60 * 1_000;
+const STATUS_UPSTREAM_MAX_BATCH_BRANCHES = 24;
+const STATUS_UPSTREAM_MAX_BATCH_REFSPEC_CHARS = 8_192;
+const STATUS_UPSTREAM_MAX_TRACKED_SCOPES = 128;
+const STATUS_UPSTREAM_MAX_TRACKED_BRANCHES_PER_SCOPE = 1_024;
 const REMOTE_REFS_REFRESH_INTERVAL = Duration.minutes(2);
 const REMOTE_REFS_REFRESH_TIMEOUT = Duration.seconds(60);
 const REMOTE_REFS_REFRESH_FAILURE_COOLDOWN = Duration.minutes(10);
@@ -275,12 +280,6 @@ type TraceTailState = {
   processedChars: number;
   remainder: string;
 };
-
-class StatusRemoteRefreshCacheKey extends Data.Class<{
-  gitCommonDir: string;
-  remoteName: string;
-  branches: string;
-}> {}
 
 class RemoteRefsRefreshCacheKey extends Data.Class<{
   gitCommonDir: string;
@@ -1724,7 +1723,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   const fetchRemoteForStatus = (
     gitCommonDir: string,
-    upstream: StatusRemoteRefreshCacheKey,
+    remoteName: string,
+    branches: ReadonlyArray<string>,
   ): Effect.Effect<void, GitCommandError> => {
     const fetchCwd =
       path.basename(gitCommonDir) === ".git" ? path.dirname(gitCommonDir) : gitCommonDir;
@@ -1737,10 +1737,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       GIT_FETCH_NO_WRITE_FETCH_HEAD,
       "--quiet",
       "--no-tags",
-      upstream.remoteName,
-      ...upstream.branches
-        .split("\0")
-        .map((branch) => remoteBranchFetchRefspec(upstream.remoteName, branch)),
+      remoteName,
+      ...branches.map((branch) => remoteBranchFetchRefspec(remoteName, branch)),
     ];
     return withGitMutationPermitForCommonDir(
       gitCommonDir,
@@ -1788,25 +1786,326 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   // finished after it took its reads.
   let finishedStatusFetches = 0;
 
-  const refreshStatusRemoteCacheEntry = Effect.fn("refreshStatusRemoteCacheEntry")(function* (
-    cacheKey: StatusRemoteRefreshCacheKey,
-  ) {
-    yield* fetchRemoteForStatus(cacheKey.gitCommonDir, cacheKey);
-    return { fetchedAtMs: yield* Clock.currentTimeMillis, fetchNumber: ++finishedStatusFetches };
-  });
+  interface StatusRemoteBranchState {
+    readonly fetchedAtMs: number;
+    readonly fetchNumber: number;
+  }
 
-  const statusRemoteRefreshCache = yield* Cache.makeWith(refreshStatusRemoteCacheEntry, {
-    capacity: STATUS_UPSTREAM_REFRESH_CACHE_CAPACITY,
-    // Keep successful refreshes warm and briefly back off failed refreshes to avoid retry storms.
-    timeToLive: (exit) =>
-      Exit.isSuccess(exit)
-        ? STATUS_UPSTREAM_REFRESH_INTERVAL
-        : STATUS_UPSTREAM_REFRESH_FAILURE_COOLDOWN,
-  });
+  interface StatusRemoteFailureCooldown {
+    readonly error: GitCommandError;
+    readonly expiresAtMs: number;
+  }
 
-  // Read only worktree HEAD files. A brief snapshot keeps concurrent callers
-  // from each walking the same directory. Always include the caller's actual
-  // upstream, even when a branch just switched or a HEAD was unreadable.
+  const statusRemoteScopeSemaphores = new Map<string, Semaphore.Semaphore>();
+  const statusRemoteBranchStates = new Map<string, Map<string, StatusRemoteBranchState>>();
+  const statusRemoteFailureCooldowns = new Map<string, StatusRemoteFailureCooldown>();
+  const missingStatusRemoteBranches = new Map<string, Map<string, number>>();
+  const statusRemoteBranchPushGens = new Map<string, Map<string, number>>();
+  const recentStatusRemoteBranches = new Map<string, Map<string, number>>();
+  let statusRemotePushGenSeq = 0;
+
+  const normalizeGitCommonDirKey = (gitCommonDir: string): string =>
+    process.platform === "win32"
+      ? normalizeFilesystemPathForComparison(gitCommonDir)
+      : gitCommonDir;
+
+  const statusRemoteScopeKey = (gitCommonDir: string, remoteName: string) =>
+    `${normalizeGitCommonDirKey(gitCommonDir)}\0${remoteName}`;
+
+  const getStatusRemoteScopeSemaphore = (scopeKey: string): Semaphore.Semaphore => {
+    let semaphore = statusRemoteScopeSemaphores.get(scopeKey);
+    if (!semaphore) {
+      semaphore = Semaphore.makeUnsafe(1);
+      statusRemoteScopeSemaphores.set(scopeKey, semaphore);
+    }
+    return semaphore;
+  };
+
+  const isSafeLsRemotePattern = (branch: string): boolean =>
+    branch.length > 0 && !branch.startsWith("-") && !/[\s*?[\]\\]/u.test(branch);
+
+  const hasControlChar = (value: string): boolean => {
+    for (let index = 0; index < value.length; index += 1) {
+      const code = value.charCodeAt(index);
+      if (code <= 0x1f || code === 0x7f) return true;
+    }
+    return false;
+  };
+
+  // Broader than ASCII-only isSafeBranchName so valid Unicode and apostrophe
+  // branch names (e.g. `feature/日本語`, `topic's`) batch as siblings too.
+  const isSafeStatusBatchBranchName = (branch: string): boolean =>
+    isSafeLsRemotePattern(branch) &&
+    !branch.startsWith("/") &&
+    !branch.endsWith("/") &&
+    !branch.includes("..") &&
+    !branch.includes("@{") &&
+    !branch.includes(":") &&
+    !hasControlChar(branch);
+
+  const getStatusRemoteBranchPushGen = (scopeKey: string, branch: string): number =>
+    statusRemoteBranchPushGens.get(scopeKey)?.get(branch) ?? 0;
+
+  const snapshotBranchPushGens = (
+    scopeKey: string,
+    branches: Iterable<string>,
+  ): ReadonlyMap<string, number> => {
+    const snapshot = new Map<string, number>();
+    for (const branch of branches) {
+      snapshot.set(branch, getStatusRemoteBranchPushGen(scopeKey, branch));
+    }
+    return snapshot;
+  };
+
+  const recordPushedRemoteBranch = (scopeKey: string, branch: string): void => {
+    let scope = statusRemoteBranchPushGens.get(scopeKey);
+    if (!scope) {
+      if (statusRemoteBranchPushGens.size >= STATUS_UPSTREAM_MAX_TRACKED_SCOPES) {
+        const oldestScope = statusRemoteBranchPushGens.keys().next().value;
+        if (oldestScope !== undefined) statusRemoteBranchPushGens.delete(oldestScope);
+      }
+      scope = new Map();
+      statusRemoteBranchPushGens.set(scopeKey, scope);
+    }
+    scope.delete(branch);
+    scope.set(branch, ++statusRemotePushGenSeq);
+    if (scope.size > STATUS_UPSTREAM_MAX_TRACKED_BRANCHES_PER_SCOPE) {
+      const oldestBranch = scope.keys().next().value;
+      if (oldestBranch !== undefined) scope.delete(oldestBranch);
+    }
+    clearMissingRemoteBranches(scopeKey, [branch]);
+    statusRemoteFailureCooldowns.delete(scopeKey);
+  };
+
+  const extractMissingRemoteRef = (
+    detail: string,
+    candidates: ReadonlySet<string>,
+  ): string | null => {
+    const raw = /couldn't find remote ref refs\/heads\/([^\r\n]+)/u.exec(detail)?.[1]?.trim();
+    if (!raw) return null;
+    if (candidates.has(raw)) return raw;
+    const unquoted =
+      raw.length >= 2 &&
+      ((raw.startsWith("'") && raw.endsWith("'")) || (raw.startsWith('"') && raw.endsWith('"')))
+        ? raw.slice(1, -1)
+        : raw;
+    return candidates.has(unquoted) ? unquoted : null;
+  };
+
+  const getStatusRemoteBranchState = (
+    scopeKey: string,
+    branch: string,
+  ): StatusRemoteBranchState | null => statusRemoteBranchStates.get(scopeKey)?.get(branch) ?? null;
+
+  const isStatusRemoteBranchFresh = (
+    scopeKey: string,
+    branch: string,
+    nowMs: number,
+    maxAgeMs: number,
+  ): boolean => {
+    const state = getStatusRemoteBranchState(scopeKey, branch);
+    return state !== null && nowMs - state.fetchedAtMs <= maxAgeMs;
+  };
+
+  const recordStatusRemoteBranchStates = (
+    scopeKey: string,
+    branches: Iterable<string>,
+    fetchedAtMs: number,
+    fetchNumber: number,
+  ): void => {
+    let scope = statusRemoteBranchStates.get(scopeKey);
+    if (!scope) {
+      if (statusRemoteBranchStates.size >= STATUS_UPSTREAM_MAX_TRACKED_SCOPES) {
+        const oldestScope = statusRemoteBranchStates.keys().next().value;
+        if (oldestScope !== undefined) statusRemoteBranchStates.delete(oldestScope);
+      }
+      scope = new Map();
+      statusRemoteBranchStates.set(scopeKey, scope);
+    }
+    const state: StatusRemoteBranchState = { fetchedAtMs, fetchNumber };
+    for (const branch of branches) {
+      scope.delete(branch);
+      scope.set(branch, state);
+      if (scope.size > STATUS_UPSTREAM_MAX_TRACKED_BRANCHES_PER_SCOPE) {
+        const oldestBranch = scope.keys().next().value;
+        if (oldestBranch !== undefined) scope.delete(oldestBranch);
+      }
+    }
+  };
+
+  const getStatusRemoteFailureCooldown = (
+    scopeKey: string,
+    nowMs: number,
+  ): StatusRemoteFailureCooldown | null => {
+    const entry = statusRemoteFailureCooldowns.get(scopeKey);
+    if (!entry) return null;
+    if (entry.expiresAtMs <= nowMs) {
+      statusRemoteFailureCooldowns.delete(scopeKey);
+      return null;
+    }
+    return entry;
+  };
+
+  const recordStatusRemoteFailureCooldown = (
+    scopeKey: string,
+    error: GitCommandError,
+    nowMs: number,
+  ): void => {
+    if (
+      !statusRemoteFailureCooldowns.has(scopeKey) &&
+      statusRemoteFailureCooldowns.size >= STATUS_UPSTREAM_MAX_TRACKED_SCOPES
+    ) {
+      const oldestScope = statusRemoteFailureCooldowns.keys().next().value;
+      if (oldestScope !== undefined) statusRemoteFailureCooldowns.delete(oldestScope);
+    }
+    statusRemoteFailureCooldowns.delete(scopeKey);
+    statusRemoteFailureCooldowns.set(scopeKey, {
+      error,
+      expiresAtMs: nowMs + Duration.toMillis(STATUS_UPSTREAM_REFRESH_FAILURE_COOLDOWN),
+    });
+  };
+
+  const getMissingRemoteBranchExpiresAtMs = (
+    scopeKey: string,
+    branch: string,
+    nowMs: number,
+  ): number | null => {
+    const scope = missingStatusRemoteBranches.get(scopeKey);
+    const expiresAtMs = scope?.get(branch);
+    if (expiresAtMs === undefined) return null;
+    if (expiresAtMs <= nowMs) {
+      scope?.delete(branch);
+      if (scope && scope.size === 0) missingStatusRemoteBranches.delete(scopeKey);
+      return null;
+    }
+    return expiresAtMs;
+  };
+
+  const markMissingRemoteBranches = (
+    scopeKey: string,
+    branches: Iterable<string>,
+    nowMs: number,
+    pushGenSnapshot?: ReadonlyMap<string, number>,
+  ): void => {
+    let scope = missingStatusRemoteBranches.get(scopeKey);
+    const expiresAtMs = nowMs + STATUS_UPSTREAM_MISSING_REF_TTL_MS;
+    for (const branch of branches) {
+      if (
+        pushGenSnapshot !== undefined &&
+        getStatusRemoteBranchPushGen(scopeKey, branch) !== (pushGenSnapshot.get(branch) ?? 0)
+      ) {
+        // A push published this branch while the fetch/probe was in flight.
+        continue;
+      }
+      if (!scope) {
+        if (missingStatusRemoteBranches.size >= STATUS_UPSTREAM_MAX_TRACKED_SCOPES) {
+          const oldestScope = missingStatusRemoteBranches.keys().next().value;
+          if (oldestScope !== undefined) missingStatusRemoteBranches.delete(oldestScope);
+        }
+        scope = new Map();
+        missingStatusRemoteBranches.set(scopeKey, scope);
+      }
+      scope.delete(branch);
+      scope.set(branch, expiresAtMs);
+      if (scope.size > STATUS_UPSTREAM_MAX_TRACKED_BRANCHES_PER_SCOPE) {
+        const oldestBranch = scope.keys().next().value;
+        if (oldestBranch !== undefined) scope.delete(oldestBranch);
+      }
+    }
+  };
+
+  const clearMissingRemoteBranches = (scopeKey: string, branches: Iterable<string>): void => {
+    const scope = missingStatusRemoteBranches.get(scopeKey);
+    if (!scope) return;
+    for (const branch of branches) {
+      scope.delete(branch);
+    }
+    if (scope.size === 0) missingStatusRemoteBranches.delete(scopeKey);
+  };
+
+  const recordRecentStatusBranch = (scopeKey: string, branch: string, nowMs: number): void => {
+    let scope = recentStatusRemoteBranches.get(scopeKey);
+    if (!scope) {
+      if (recentStatusRemoteBranches.size >= STATUS_UPSTREAM_MAX_TRACKED_SCOPES) {
+        const oldestScope = recentStatusRemoteBranches.keys().next().value;
+        if (oldestScope !== undefined) recentStatusRemoteBranches.delete(oldestScope);
+      }
+      scope = new Map();
+      recentStatusRemoteBranches.set(scopeKey, scope);
+    }
+    scope.delete(branch);
+    scope.set(branch, nowMs);
+    if (scope.size > STATUS_UPSTREAM_MAX_TRACKED_BRANCHES_PER_SCOPE) {
+      const oldestBranch = scope.keys().next().value;
+      if (oldestBranch !== undefined) scope.delete(oldestBranch);
+    }
+  };
+
+  const getRecentStatusBranches = (scopeKey: string, nowMs: number): readonly string[] => {
+    const scope = recentStatusRemoteBranches.get(scopeKey);
+    if (!scope) return [];
+    const cutoffMs = nowMs - STATUS_UPSTREAM_RECENT_BRANCH_TTL_MS;
+    const active: string[] = [];
+    for (const [branch, lastRequestedAtMs] of scope) {
+      if (lastRequestedAtMs < cutoffMs) {
+        scope.delete(branch);
+        continue;
+      }
+      active.push(branch);
+    }
+    if (scope.size === 0) recentStatusRemoteBranches.delete(scopeKey);
+    // Insertion order is oldest -> newest because recordRecentStatusBranch re-inserts.
+    return active.toReversed();
+  };
+
+  const listExistingRemoteHeadBranches = (
+    gitCommonDir: string,
+    remoteName: string,
+    branches: ReadonlyArray<string>,
+  ): Effect.Effect<ReadonlySet<string>, GitCommandError> => {
+    const fetchCwd =
+      path.basename(gitCommonDir) === ".git" ? path.dirname(gitCommonDir) : gitCommonDir;
+    const lsRemoteArgs = [
+      "--git-dir",
+      gitCommonDir,
+      "ls-remote",
+      "--heads",
+      "--",
+      remoteName,
+      ...branches.map((branch) => `refs/heads/${branch}`),
+    ];
+    return executeGit("GitVcsDriver.lsRemoteStatusBranches", fetchCwd, lsRemoteArgs, {
+      allowNonZeroExit: true,
+      env: { ...BACKGROUND_GIT_FETCH_ENV, LC_ALL: "C" },
+      timeoutMs: Duration.toMillis(STATUS_UPSTREAM_REFRESH_TIMEOUT),
+    }).pipe(
+      Effect.flatMap((result) => {
+        if (result.exitCode !== 0) {
+          return createGitCommandError(
+            "GitVcsDriver.lsRemoteStatusBranches",
+            fetchCwd,
+            lsRemoteArgs,
+            result.stderr.trim() || "git ls-remote upstream status failed",
+          );
+        }
+        const existing = new Set<string>();
+        for (const line of result.stdout.split(/\r?\n/u)) {
+          const tabIndex = line.indexOf("\t");
+          if (tabIndex < 0) continue;
+          const ref = line.slice(tabIndex + 1).trim();
+          if (ref.startsWith("refs/heads/")) {
+            existing.add(ref.slice("refs/heads/".length));
+          }
+        }
+        return Effect.succeed<ReadonlySet<string>>(existing);
+      }),
+    );
+  };
+
+  // Read only worktree HEAD files and keep a bounded window (root checkout
+  // first, then newest worktree HEAD mtimes). A brief snapshot keeps concurrent
+  // callers from walking the directory together and avoids dragging hundreds of
+  // dormant worktrees into status fetches.
   const checkedOutBranches = yield* Cache.make<string, readonly string[]>({
     capacity: 64,
     timeToLive: Duration.seconds(5),
@@ -1815,16 +2114,48 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const dir = path.join(commonDir, "worktrees");
         const names = yield* fileSystem.readDirectory(dir).pipe(Effect.orElseSucceed(() => []));
         if (names.length === 0) return [];
-        const heads = yield* Effect.forEach(
-          [commonDir, ...names.map((name) => path.join(dir, name))],
-          (root) =>
-            fileSystem.readFileString(path.join(root, "HEAD")).pipe(Effect.orElseSucceed(() => "")),
+        const roots = [
+          { root: commonDir, isMain: true },
+          ...names.map((name) => ({ root: path.join(dir, name), isMain: false })),
+        ];
+        const entries = yield* Effect.forEach(
+          roots,
+          ({ root, isMain }) =>
+            Effect.gen(function* () {
+              const headPath = path.join(root, "HEAD");
+              const head = yield* fileSystem
+                .readFileString(headPath)
+                .pipe(Effect.orElseSucceed(() => ""));
+              const branch = /^ref: refs\/heads\/(.+)/u.exec(head)?.[1]?.trim();
+              if (!branch || !isSafeStatusBatchBranchName(branch)) return null;
+              if (isMain) {
+                return { branch, isMain: true, mtimeMs: Number.POSITIVE_INFINITY };
+              }
+              const mtimeMs = yield* fileSystem.stat(headPath).pipe(
+                Effect.map((info) =>
+                  Option.map(info.mtime, (date) => date.getTime()).pipe(Option.getOrElse(() => 0)),
+                ),
+                Effect.orElseSucceed(() => 0),
+              );
+              return { branch, isMain: false, mtimeMs };
+            }),
           { concurrency: 16 },
         );
-        return heads.flatMap((head) => {
-          const branch = /^ref: refs\/heads\/(.+)/u.exec(head)?.[1];
-          return branch && isSafeBranchName(branch) ? [branch] : [];
+        const valid = entries.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+        valid.sort((left, right) => {
+          if (left.isMain !== right.isMain) return left.isMain ? -1 : 1;
+          if (right.mtimeMs !== left.mtimeMs) return right.mtimeMs - left.mtimeMs;
+          return left.branch.localeCompare(right.branch);
         });
+        const unique: string[] = [];
+        const seen = new Set<string>();
+        for (const entry of valid) {
+          if (seen.has(entry.branch)) continue;
+          seen.add(entry.branch);
+          unique.push(entry.branch);
+          if (unique.length >= STATUS_UPSTREAM_MAX_BATCH_BRANCHES) break;
+        }
+        return unique;
       }),
   });
 
@@ -1836,45 +2167,226 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     if (!upstream) return false;
     const gitCommonDir = yield* reads.gitCommonDir;
     const { remoteName, branchName } = upstream;
-    const branches = new Set([branchName]);
-    const config = yield* reads.config.pipe(Effect.orElseSucceed(() => null));
-    if (config?.get(`remote.${remoteName}.fetch`) === remoteBranchFetchRefspec(remoteName, "*")) {
-      for (const branch of yield* Cache.get(checkedOutBranches, gitCommonDir)) {
-        if (config.get(`branch.${branch}.remote`) !== remoteName) continue;
-        const merge = config.get(`branch.${branch}.merge`);
-        if (!merge?.startsWith("refs/heads/")) continue;
-        const target = merge.slice("refs/heads/".length);
-        if (isSafeBranchName(target)) branches.add(target);
-      }
-    }
-    const fetch = (names: string) =>
+    const scopeKey = statusRemoteScopeKey(gitCommonDir, remoteName);
+    const effectiveMaxAgeMs = maxAgeMs ?? Duration.toMillis(STATUS_UPSTREAM_REFRESH_INTERVAL);
+    const slowWaitLimitMs = Duration.toMillis(STATUS_READS_FETCH_WAIT_LIMIT);
+
+    const didSlowWait = () =>
+      Clock.currentTimeMillis.pipe(
+        Effect.map((nowMs) => nowMs - reads.createdAtMs > slowWaitLimitMs),
+      );
+
+    return yield* getStatusRemoteScopeSemaphore(scopeKey).withPermits(1)(
       Effect.gen(function* () {
-        const key = new StatusRemoteRefreshCacheKey({ gitCommonDir, remoteName, branches: names });
-        if (maxAgeMs !== undefined) {
-          const nowMs = yield* Clock.currentTimeMillis;
-          // Only expire a finished success. Concurrent callers join a replacement
-          // already in progress and failed fetches keep their cooldown.
-          yield* Cache.invalidateWhen(
-            statusRemoteRefreshCache,
-            key,
-            ({ fetchedAtMs }) => nowMs - fetchedAtMs > maxAgeMs,
+        const nowMs = yield* Clock.currentTimeMillis;
+        const ownMissingExpiresAtMs = getMissingRemoteBranchExpiresAtMs(
+          scopeKey,
+          branchName,
+          nowMs,
+        );
+
+        // Renew recent activity even on cache hits so active rotating worktrees
+        // stay in recentStatusRemoteBranches across long continuous polling.
+        if (ownMissingExpiresAtMs === null) {
+          recordRecentStatusBranch(scopeKey, branchName, nowMs);
+        }
+
+        const existingState = getStatusRemoteBranchState(scopeKey, branchName);
+        if (existingState !== null && nowMs - existingState.fetchedAtMs <= effectiveMaxAgeMs) {
+          return (
+            existingState.fetchNumber > reads.fetchesFinishedBefore ||
+            nowMs - reads.createdAtMs > slowWaitLimitMs
           );
         }
-        return yield* Cache.get(statusRemoteRefreshCache, key);
-      });
-    // A deleted upstream rejects the whole fetch. Each caller drops the
-    // same missing ref from the cached failure and joins the smaller fetch.
-    // A network or login failure keeps its cooldown without retrying.
-    while (true) {
-      const result = yield* Effect.result(fetch([...branches].sort().join("\0")));
-      if (Result.isSuccess(result)) return result.success.fetchNumber > reads.fetchesFinishedBefore;
-      const missing = /couldn't find remote ref refs\/heads\/(\S+)/u.exec(
-        result.failure.detail,
-      )?.[1];
-      if (!missing || missing === branchName || !branches.delete(missing)) {
-        return yield* result.failure;
-      }
-    }
+
+        const failureCooldown = getStatusRemoteFailureCooldown(scopeKey, nowMs);
+        if (failureCooldown !== null) {
+          return yield* failureCooldown.error;
+        }
+
+        // Single TTL for both sibling suppression and caller cooldown so expired
+        // deleted branches re-batch and re-probe together instead of failing one by one.
+        if (ownMissingExpiresAtMs !== null) {
+          return nowMs - reads.createdAtMs > slowWaitLimitMs;
+        }
+
+        const branches = new Set<string>([branchName]);
+        let batchRefspecChars = remoteBranchFetchRefspec(remoteName, branchName).length;
+        const tryAddBatchBranch = (target: string): boolean => {
+          if (branches.has(target)) return true;
+          if (branches.size >= STATUS_UPSTREAM_MAX_BATCH_BRANCHES) return false;
+          const addedChars = remoteBranchFetchRefspec(remoteName, target).length + 1;
+          if (batchRefspecChars + addedChars > STATUS_UPSTREAM_MAX_BATCH_REFSPEC_CHARS) {
+            return false;
+          }
+          branches.add(target);
+          batchRefspecChars += addedChars;
+          return true;
+        };
+
+        const config = yield* reads.config.pipe(Effect.orElseSucceed(() => null));
+        if (
+          config?.get(`remote.${remoteName}.fetch`) === remoteBranchFetchRefspec(remoteName, "*")
+        ) {
+          for (const recent of getRecentStatusBranches(scopeKey, nowMs)) {
+            if (branches.size >= STATUS_UPSTREAM_MAX_BATCH_BRANCHES) break;
+            if (recent === branchName || !isSafeStatusBatchBranchName(recent)) continue;
+            if (getMissingRemoteBranchExpiresAtMs(scopeKey, recent, nowMs) !== null) continue;
+            if (isStatusRemoteBranchFresh(scopeKey, recent, nowMs, effectiveMaxAgeMs)) continue;
+            tryAddBatchBranch(recent);
+          }
+          // Inspect only the fixed top-N checked-out window and count both fresh
+          // and missing entries against the slot budget so older dormant worktrees
+          // never backfill on later refreshes.
+          let windowSlotsUsed = branches.size;
+          for (const branch of yield* Cache.get(checkedOutBranches, gitCommonDir)) {
+            if (
+              branches.size >= STATUS_UPSTREAM_MAX_BATCH_BRANCHES ||
+              windowSlotsUsed >= STATUS_UPSTREAM_MAX_BATCH_BRANCHES
+            ) {
+              break;
+            }
+            if (config.get(`branch.${branch}.remote`) !== remoteName) continue;
+            const merge = config.get(`branch.${branch}.merge`);
+            if (!merge?.startsWith("refs/heads/")) continue;
+            const target = merge.slice("refs/heads/".length);
+            if (!isSafeStatusBatchBranchName(target) || branches.has(target)) continue;
+            windowSlotsUsed += 1;
+            if (isStatusRemoteBranchFresh(scopeKey, target, nowMs, effectiveMaxAgeMs)) continue;
+            if (getMissingRemoteBranchExpiresAtMs(scopeKey, target, nowMs) !== null) continue;
+            tryAddBatchBranch(target);
+          }
+        }
+
+        const runBatchFetch = (list: ReadonlyArray<string>) =>
+          Effect.gen(function* () {
+            yield* fetchRemoteForStatus(gitCommonDir, remoteName, list);
+            const fetchNowMs = yield* Clock.currentTimeMillis;
+            const fetchNumber = ++finishedStatusFetches;
+            clearMissingRemoteBranches(scopeKey, list);
+            statusRemoteFailureCooldowns.delete(scopeKey);
+            recordStatusRemoteBranchStates(scopeKey, list, fetchNowMs, fetchNumber);
+            return fetchNumber > reads.fetchesFinishedBefore;
+          });
+
+        const initialList = [...branches].sort();
+        const initialPushGens = snapshotBranchPushGens(scopeKey, initialList);
+        const firstResult = yield* Effect.result(runBatchFetch(initialList));
+        if (Result.isSuccess(firstResult)) {
+          return firstResult.success;
+        }
+
+        const firstMissing = extractMissingRemoteRef(firstResult.failure.detail, branches);
+        if (!firstMissing) {
+          recordStatusRemoteFailureCooldown(
+            scopeKey,
+            firstResult.failure,
+            yield* Clock.currentTimeMillis,
+          );
+          return yield* firstResult.failure;
+        }
+
+        markMissingRemoteBranches(
+          scopeKey,
+          [firstMissing],
+          yield* Clock.currentTimeMillis,
+          initialPushGens,
+        );
+        branches.delete(firstMissing);
+
+        // Probe remaining candidates in one ls-remote round-trip whenever multiple
+        // branches remain (or when the caller itself failed out of a multi-branch
+        // batch) so deleted siblings are suppressed together instead of one by one.
+        const remainingSorted = [...branches].sort();
+        const probeCandidates = remainingSorted.filter((branch) => isSafeLsRemotePattern(branch));
+        const shouldProbe =
+          probeCandidates.length >= 1 &&
+          (firstMissing === branchName || remainingSorted.length >= 2);
+        if (shouldProbe) {
+          const probePushGens = snapshotBranchPushGens(scopeKey, probeCandidates);
+          const existingResult = yield* Effect.result(
+            listExistingRemoteHeadBranches(gitCommonDir, remoteName, probeCandidates),
+          );
+          if (Result.isFailure(existingResult)) {
+            branches.clear();
+            if (firstMissing !== branchName) branches.add(branchName);
+          } else {
+            const existing = existingResult.success;
+            const probeNowMs = yield* Clock.currentTimeMillis;
+            const missingFromProbe = probeCandidates.filter((branch) => !existing.has(branch));
+            if (missingFromProbe.length > 0) {
+              markMissingRemoteBranches(scopeKey, missingFromProbe, probeNowMs, probePushGens);
+              for (const missingBranch of missingFromProbe) {
+                branches.delete(missingBranch);
+              }
+            }
+            const confirmedFromProbe = probeCandidates.filter((branch) => existing.has(branch));
+            if (confirmedFromProbe.length > 0) {
+              clearMissingRemoteBranches(scopeKey, confirmedFromProbe);
+            }
+          }
+        }
+
+        if (firstMissing === branchName || !branches.has(branchName)) {
+          return yield* didSlowWait();
+        }
+
+        const retryList = [...branches].sort();
+        const retryPushGens = snapshotBranchPushGens(scopeKey, retryList);
+        const secondResult = yield* Effect.result(runBatchFetch(retryList));
+        if (Result.isSuccess(secondResult)) {
+          return secondResult.success;
+        }
+
+        const secondMissing = extractMissingRemoteRef(secondResult.failure.detail, branches);
+        if (!secondMissing) {
+          recordStatusRemoteFailureCooldown(
+            scopeKey,
+            secondResult.failure,
+            yield* Clock.currentTimeMillis,
+          );
+          return yield* secondResult.failure;
+        }
+
+        markMissingRemoteBranches(
+          scopeKey,
+          [secondMissing],
+          yield* Clock.currentTimeMillis,
+          retryPushGens,
+        );
+        if (secondMissing === branchName || retryList.length <= 1) {
+          return yield* didSlowWait();
+        }
+
+        // Final bounded single-branch fallback in case another branch disappeared
+        // between ls-remote and the retry fetch.
+        const finalPushGens = snapshotBranchPushGens(scopeKey, [branchName]);
+        const finalResult = yield* Effect.result(runBatchFetch([branchName]));
+        if (Result.isSuccess(finalResult)) {
+          return finalResult.success;
+        }
+
+        const finalMissing = extractMissingRemoteRef(
+          finalResult.failure.detail,
+          new Set([branchName]),
+        );
+        if (finalMissing) {
+          markMissingRemoteBranches(
+            scopeKey,
+            [finalMissing],
+            yield* Clock.currentTimeMillis,
+            finalPushGens,
+          );
+          return yield* didSlowWait();
+        }
+        recordStatusRemoteFailureCooldown(
+          scopeKey,
+          finalResult.failure,
+          yield* Clock.currentTimeMillis,
+        );
+        return yield* finalResult.failure;
+      }),
+    );
   });
 
   const refreshStatusUpstreamInBackgroundBestEffort = Effect.fn(
@@ -4481,6 +4993,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         });
         configuredUpstream = true;
       }
+      yield* reads.gitCommonDir.pipe(
+        Effect.tap((gitCommonDir) =>
+          Effect.sync(() => {
+            const scopeKey = statusRemoteScopeKey(gitCommonDir, resolvedTarget.remoteName);
+            recordPushedRemoteBranch(scopeKey, resolvedTarget.remoteBranch);
+          }),
+        ),
+        Effect.ignore,
+      );
       return {
         status: "pushed" as const,
         branch,
@@ -4491,6 +5012,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
     const runPushWithEnrichment = (operation: string, args: ReadonlyArray<string>) =>
       runGit(operation, cwd, args).pipe(
+        Effect.tap(() =>
+          resolvedTarget
+            ? reads.gitCommonDir.pipe(
+                Effect.tap((gitCommonDir) =>
+                  Effect.sync(() => {
+                    const scopeKey = statusRemoteScopeKey(gitCommonDir, resolvedTarget.remoteName);
+                    recordPushedRemoteBranch(scopeKey, resolvedTarget.remoteBranch);
+                  }),
+                ),
+                Effect.ignore,
+              )
+            : Effect.void,
+        ),
         Effect.catch((error) =>
           enrichPushNonFastForwardError({
             error,
