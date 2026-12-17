@@ -80,7 +80,19 @@ interface LaunchInfo {
   publisher: string;
   appName: string;
 }
+interface WindowsApproval {
+  caller: ComputerCallerIdentity;
+  bundleId: string;
+  blockId: string;
+  publisher: string;
+  access: WindowsWindowAccess;
+  pid: number;
+  windowId: number;
+  local: boolean;
+}
+
 interface LaunchTicket {
+  reuseToken?: string;
   caller: ComputerCallerIdentity;
   info: LaunchInfo;
   access: WindowsWindowAccess;
@@ -213,11 +225,45 @@ export class DesktopControlRuntime {
       bundleId: string;
       operation: "snapshot" | "screenshot" | "interact" | "foreground";
       fromLaunch?: boolean;
+      publisher: string;
+      reuseToken?: string;
       unified: boolean;
       ids: number[];
       expires: number;
     }
   >();
+  // These receipts stay on the authenticated desktop bridge. The model never sees them.
+  private readonly approvals = new Map<string, WindowsApproval>();
+
+  private forgetWindows(matches: (a: WindowsApproval) => boolean) {
+    for (const [token, a] of this.approvals) {
+      if (!matches(a)) continue;
+      this.approvals.delete(token);
+      this.overlay.setRememberedWindowsAccess(this.approvals.size > 0);
+      this.cancelLaunches((t) => t.reuseToken === token);
+      this.windowsThreads.get(a.caller.threadId)?.scheduleIdleCheck();
+    }
+  }
+
+  private processExited(pid: number) {
+    if (process.platform !== "win32") return false;
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ESRCH";
+    }
+  }
+
+  private readonly exitedWindows = new Set<string>();
+  private pruneExited() {
+    if (!this.windowsHelper) return;
+    for (const grant of this.registry.listActiveGrants()) {
+      if (grant.inspection && this.processExited(grant.inspection.pid))
+        this.registry.revokeGrant(grant.grantId, "TARGET_EXITED");
+    }
+  }
+
   private readonly reading = new Set<string>();
   readonly overlay: DesktopOverlayCoordinator;
   readonly liveChrome: DesktopLiveChrome;
@@ -263,7 +309,23 @@ export class DesktopControlRuntime {
         onActiveGrantsChanged(activeCount) {
           coordinator?.onActiveGrantsChanged(activeCount);
         },
-        onGrantRevoked(grant) {
+        onGrantRevoked: (grant, reason) => {
+          if (grant.inspection && reason === "TARGET_EXITED") {
+            this.exitedWindows.add(grant.grantId);
+            if (this.exitedWindows.size > 128)
+              this.exitedWindows.delete(this.exitedWindows.values().next().value!);
+          }
+          if (
+            grant.inspection &&
+            !["TURN_ENDED", "TARGET_EXITED", "APPROVAL_REPLACED", "ALLOW_ONCE_COMPLETED"].includes(
+              reason,
+            )
+          )
+            this.forgetWindows(
+              (a) =>
+                a.bundleId === grant.bundleId &&
+                this.registry.callerMatches(a.caller, grant.caller),
+            );
           if (grant.inspection) {
             const native = threads.get(grant.caller.threadId);
             if (reading.delete(grant.grantId)) void native?.abortInFlight();
@@ -274,7 +336,13 @@ export class DesktopControlRuntime {
           }
           coordinator?.onGrantRevoked(grant.grantId);
         },
-        onGrantPausedChanged(grant) {
+        onGrantPausedChanged: (grant) => {
+          if (grant.inspection && grant.status === "paused")
+            this.forgetWindows(
+              (a) =>
+                a.bundleId === grant.bundleId &&
+                this.registry.callerMatches(a.caller, grant.caller),
+            );
           if (windows) coordinator?.syncWindowsStop();
           if (grant.kind === "chrome_tab") {
             liveChrome?.handleGrantPausedChanged(grant);
@@ -388,6 +456,7 @@ export class DesktopControlRuntime {
           this.windowsThreads.get(picker.caller.threadId)?.scheduleIdleCheck();
         }
       this.cancelLaunches((t) => t.expires <= Date.now());
+      this.pruneExited();
       this.registry.sweepExpiredLeases();
     }, LEASE_SWEEP_INTERVAL_MS);
     this.sweepTimer.unref?.();
@@ -515,6 +584,7 @@ export class DesktopControlRuntime {
       onMonitor: (id, point) => this.overlay.setWindowsMonitor(id, point),
       onTakeover: () => {
         this.foregroundTakenOver = true;
+        this.forgetWindows(() => true);
         this.launchEpoch++;
         this.cancelLaunches(() => true);
         this.registry.cancelQueuedForeground();
@@ -526,6 +596,7 @@ export class DesktopControlRuntime {
       onWorkerReset: () => {
         if (this.windowsThreads.get(threadId) !== worker) return;
         if (!worker.isRunning()) this.windowsThreads.delete(threadId);
+        this.forgetWindows((a) => a.caller.threadId === threadId);
         for (const caller of this.launchPreflights)
           if (caller.threadId === threadId) this.launchPreflights.delete(caller);
         this.cancelLaunches((t) => t.caller.threadId === threadId);
@@ -538,6 +609,7 @@ export class DesktopControlRuntime {
         }
       },
       hasActiveNativeGrants: () =>
+        Array.from(this.approvals.values()).some((a) => a.caller.threadId === threadId) ||
         Array.from(this.launches.values()).some((t) => t.caller.threadId === threadId) ||
         Array.from(this.pickers.values()).some((p) => p.caller.threadId === threadId) ||
         this.registry
@@ -549,6 +621,7 @@ export class DesktopControlRuntime {
   }
 
   private async stopWindowsInspection() {
+    this.forgetWindows(() => true);
     this.launchEpoch++;
     this.cancelLaunches(() => true);
     this.pickers.clear();
@@ -923,6 +996,17 @@ export class DesktopControlRuntime {
       });
       if (this.windowsHelper) {
         this.overlay.syncWindowsStop();
+        this.forgetWindows(
+          (a) =>
+            !enableWindowsAppInspection ||
+            (current.enableWindowsAppInteraction && !enableWindowsAppInteraction) ||
+            (current.enableWindowsForegroundControl && !enableWindowsForegroundControl) ||
+            (current.enableWindowsAppLaunch === true && !enableWindowsAppLaunch) ||
+            (a.access !== "snapshot" && !enableWindowsAppInteraction) ||
+            (a.access === "foreground" && !enableWindowsForegroundControl) ||
+            windowsBlockedApps.includes(a.bundleId) ||
+            windowsBlockedApps.includes(a.blockId),
+        );
         if (!!current.enableWindowsAppLaunch !== enableWindowsAppLaunch) this.launchEpoch++;
         this.cancelLaunches(
           (t) =>
@@ -1076,6 +1160,18 @@ export class DesktopControlRuntime {
               : current.enableWindowsAppInteraction
                 ? "interact"
                 : "snapshot";
+          const reuse =
+            !this.foregroundTakenOver &&
+            [...this.approvals].find(
+              ([, a]) =>
+                a.local &&
+                this.registry.callerMatches(a.caller, caller) &&
+                a.bundleId === info.result.bundleId &&
+                a.publisher === info.result.publisher &&
+                a.blockId === (info.result.blockId ?? info.result.bundleId) &&
+                windowsAccessAllows(access, a.access) &&
+                this.processExited(a.pid),
+            );
           this.launches.set(launchTicket, {
             caller,
             info: info.result,
@@ -1083,7 +1179,15 @@ export class DesktopControlRuntime {
             running: false,
             expires: Date.now() + 125_000,
           });
-          return { ok: true, result: { ...info.result, launchTicket, access } };
+          return {
+            ok: true,
+            result: {
+              ...info.result,
+              launchTicket,
+              access,
+              ...(reuse ? { reuseToken: reuse[0] } : {}),
+            },
+          };
         }
         const id = typeof body.launchTicket === "string" ? body.launchTicket : "";
         const ticket = this.launches.get(id);
@@ -1096,7 +1200,28 @@ export class DesktopControlRuntime {
           ticket.expires <= Date.now()
         )
           return refused("Launch approval expired.", "PICKER_EXPIRED");
-        const { info, access } = ticket;
+        const { info } = ticket;
+        const token = typeof body.reuseToken === "string" ? body.reuseToken : undefined;
+        const prior = token ? this.approvals.get(token) : undefined;
+        if (
+          body.reuseToken !== undefined &&
+          (!prior ||
+            !prior.local ||
+            !this.registry.callerMatches(prior.caller, caller) ||
+            prior.bundleId !== info.bundleId ||
+            prior.publisher !== info.publisher ||
+            prior.blockId !== (info.blockId ?? info.bundleId) ||
+            !windowsAccessAllows(ticket.access, prior.access) ||
+            this.foregroundTakenOver ||
+            !this.processExited(prior.pid) ||
+            [...this.launches.values(), ...this.pickers.values()].some(
+              (p) => p.reuseToken === token,
+            ) ||
+            body.bind !== true)
+        )
+          return refused("Launch approval expired.", "PICKER_EXPIRED");
+        const access = prior?.access ?? ticket.access;
+        if (token) ticket.reuseToken = token;
         const bind = body.bind;
         const canBind = () => {
           const current = this.registry.getFeatureFlags();
@@ -1129,6 +1254,7 @@ export class DesktopControlRuntime {
         const valid = () =>
           live() &&
           this.launches.get(id) === ticket &&
+          (!token || this.approvals.get(token) === prior) &&
           ticket.expires > Date.now() &&
           eligible(info) &&
           (!bind || canBind());
@@ -1197,6 +1323,8 @@ export class DesktopControlRuntime {
           this.pickers.set(id, {
             caller,
             fromLaunch: true,
+            publisher: info.publisher,
+            ...(token ? { reuseToken: token } : {}),
             unified: true,
             operation: access,
             blockId: info.blockId ?? info.bundleId,
@@ -1321,15 +1449,47 @@ export class DesktopControlRuntime {
           : res.result.windows;
         if (this.windowsThreads.get(caller.threadId) !== worker)
           return refused("Inspection stopped.", "USER_STOPPED");
-        if (current.windowsBlockedApps?.includes(res.result.blockId))
+        if (
+          current.windowsBlockedApps?.includes(bundleId) ||
+          current.windowsBlockedApps?.includes(res.result.blockId)
+        )
           return refused("App blocked.", "TARGET_BLOCKED");
         for (const [key, p] of this.pickers) if (p.expires < Date.now()) this.pickers.delete(key);
+        // A tray app may close its window but keep the same process alive.
+        if (!interact && windows.length < 100) {
+          for (const g of this.registry.listActiveGrants()) {
+            if (
+              g.inspection?.pid === pid &&
+              g.bundleId === bundleId &&
+              this.registry.callerMatches(g.caller, caller) &&
+              !windows.some((w) => w.windowId === g.inspection!.windowId)
+            )
+              this.registry.revokeGrant(g.grantId, "TARGET_EXITED");
+          }
+        }
         if (!windows.length) return refused("No eligible windows are open.", "TARGET_NOT_FOUND");
         if (body.listOnly === true) return { ok: true, result: res.result };
         if (this.pickers.size >= 128) return refused("Too many pending window requests.", "BUSY");
         const pickerId = crypto.randomUUID();
+        const prior =
+          typeof body.threadToken === "string" ? this.approvals.get(body.threadToken) : undefined;
+        const reusable =
+          prior &&
+          this.registry.callerMatches(prior.caller, caller) &&
+          prior.bundleId === bundleId &&
+          prior.blockId === res.result.blockId &&
+          prior.publisher === res.result.publisher &&
+          prior.access === ceiling &&
+          (prior.pid === pid
+            ? windows.some((w) => w.windowId === prior.windowId)
+            : !interact &&
+              stableWindowsAppId(bundleId) &&
+              !!prior.publisher.trim() &&
+              windows.length === 1 &&
+              this.processExited(prior.pid));
         this.pickers.set(pickerId, {
           blockId: res.result.blockId,
+          publisher: res.result.publisher,
           caller,
           pid,
           bundleId,
@@ -1345,6 +1505,7 @@ export class DesktopControlRuntime {
             windows,
             pickerId,
             requiresConfirmation: ceiling === "foreground" && this.foregroundTakenOver,
+            ...(reusable ? { threadToken: body.threadToken } : {}),
           },
         };
       }
@@ -1481,7 +1642,13 @@ export class DesktopControlRuntime {
       }
     }
     if (this.windowsHelper && route === "/v1/grants/pending-windows") {
-      return { ok: true, result: { pickerIds: [...this.pickers.keys(), ...this.launches.keys()] } };
+      return {
+        ok: true,
+        result: {
+          pickerIds: [...this.pickers.keys(), ...this.launches.keys()],
+          threadTokens: [...this.approvals.keys()],
+        },
+      };
     }
     if (route === "/v1/grants/register") {
       const caller = parseCallerIdentity(body.caller);
@@ -1498,6 +1665,8 @@ export class DesktopControlRuntime {
         };
       }
       let inspection;
+      let receipt: WindowsApproval | undefined;
+      let threadToken: string | undefined;
       if (this.windowsHelper && kind === "app") {
         const picker =
           typeof body.pickerId === "string" ? this.pickers.get(body.pickerId) : undefined;
@@ -1530,6 +1699,54 @@ export class DesktopControlRuntime {
             "Foreground control requires a fresh local approval while idle.",
             "INVALID_APPROVAL_DECISION",
           );
+        if (picker.reuseToken !== undefined && picker.reuseToken !== body.threadToken)
+          return refused("Launch access ended.", "PICKER_EXPIRED");
+        if (body.threadToken !== undefined) {
+          const prior =
+            typeof body.threadToken === "string" ? this.approvals.get(body.threadToken) : undefined;
+          if (
+            !prior ||
+            !this.registry.callerMatches(prior.caller, caller) ||
+            prior.bundleId !== picker.bundleId ||
+            prior.publisher !== picker.publisher ||
+            prior.blockId !== picker.blockId ||
+            prior.access !== picker.operation ||
+            body.once !== false ||
+            (this.foregroundTakenOver && prior.access === "foreground")
+          )
+            return refused("Thread approval ended.", "PICKER_EXPIRED");
+          const exact = prior.pid === picker.pid && prior.windowId === body.windowId;
+          if (
+            (!exact || picker.fromLaunch) &&
+            (!stableWindowsAppId(prior.bundleId) ||
+              !prior.publisher.trim() ||
+              picker.ids.length !== 1 ||
+              prior.pid === picker.pid ||
+              !this.processExited(prior.pid))
+          )
+            return refused("Choose a window.", "WINDOW_REQUIRED");
+          receipt = { ...prior, pid: picker.pid, windowId: body.windowId };
+          threadToken = String(body.threadToken);
+        } else if (
+          picker.unified &&
+          body.once === false &&
+          (body.remember === "local" || body.remember === "remote") &&
+          picker.operation !== "screenshot"
+        ) {
+          threadToken = crypto.randomUUID();
+          receipt = {
+            caller,
+            pid: picker.pid,
+            windowId: body.windowId,
+            bundleId: picker.bundleId,
+            blockId: picker.blockId,
+            publisher: picker.publisher,
+            access: picker.operation,
+            local:
+              body.remember === "local" &&
+              this.registry.getFeatureFlags().enableWindowsAppLaunch === true,
+          };
+        }
         this.pickers.delete(String(body.pickerId));
         inspection = {
           unified: picker.unified,
@@ -1539,6 +1756,11 @@ export class DesktopControlRuntime {
           operation: picker.operation,
           once: body.once !== false,
         };
+      }
+      if (inspection) {
+        this.pruneExited();
+        if (body.threadToken !== undefined && (!threadToken || !this.approvals.has(threadToken)))
+          return refused("Thread approval ended.", "PICKER_EXPIRED");
       }
       const res = this.registry.registerGrant({
         ...(inspection ? { inspection } : {}),
@@ -1562,7 +1784,24 @@ export class DesktopControlRuntime {
       if (inspection?.operation === "foreground" && body.savedApproval !== true)
         this.foregroundTakenOver = false;
       void this.overlay.showGrantOnPill(res.grant);
-      return { ok: true, result: res.grant };
+      if (receipt && threadToken) {
+        if (!this.approvals.has(threadToken))
+          this.forgetWindows(
+            (a) => a.bundleId === body.bundleId && this.registry.callerMatches(a.caller, caller),
+          );
+        this.approvals.set(threadToken, receipt);
+        this.overlay.setRememberedWindowsAccess(true);
+      }
+      return {
+        ok: true,
+        result: {
+          ...res.grant,
+          ...(inspection && this.exitedWindows.size
+            ? { exitedGrantIds: [...this.exitedWindows] }
+            : {}),
+          ...(threadToken ? { threadToken } : {}),
+        },
+      };
     }
 
     if (route === "/v1/grants/renew") {
@@ -1576,6 +1815,13 @@ export class DesktopControlRuntime {
             retryable: false,
           },
         };
+      }
+      const target = this.registry.getGrant(body.grantId);
+      if (target?.inspection && this.registry.callerMatches(target.caller, caller)) {
+        if (target.status !== "revoked" && this.processExited(target.inspection.pid))
+          this.registry.revokeGrant(body.grantId, "TARGET_EXITED");
+        if (target.revokedReason === "TARGET_EXITED")
+          return refused("The app closed.", "TARGET_EXITED");
       }
       const res = this.registry.renewLease(
         body.grantId,
@@ -1600,11 +1846,25 @@ export class DesktopControlRuntime {
           error: { code: "INVALID_REQUEST", message: "revoke requires grantId.", retryable: false },
         };
       }
+      const target = this.registry.getGrant(body.grantId);
+      const paused = target?.status === "paused";
+      if (target?.inspection && (paused || (target.status === "revoked" && body.userStop === true)))
+        this.forgetWindows(
+          (a) =>
+            a.bundleId === target.bundleId && this.registry.callerMatches(a.caller, target.caller),
+        );
       const revoked = this.registry.revokeGrant(
         body.grantId,
         typeof body.reason === "string" ? body.reason : "REVOKED",
       );
-      return { ok: true, result: { revoked } };
+      return {
+        ok: true,
+        result: {
+          revoked,
+          ...(paused ? { paused } : {}),
+          ...(target?.revokedReason === "TARGET_EXITED" ? { reason: "TARGET_EXITED" } : {}),
+        },
+      };
     }
 
     if (route === "/v1/grants/revoke-session") {
@@ -1622,6 +1882,7 @@ export class DesktopControlRuntime {
         c.sessionKey === body.sessionKey && c.sessionGeneration === body.sessionGeneration;
       for (const caller of this.launchPreflights)
         if (sameSession(caller)) this.launchPreflights.delete(caller);
+      this.forgetWindows((a) => sameSession(a.caller));
       this.cancelLaunches((t) => sameSession(t.caller));
       for (const [id, p] of this.pickers)
         if (p.fromLaunch && sameSession(p.caller)) this.pickers.delete(id);
@@ -1916,7 +2177,10 @@ export class DesktopControlRuntime {
         };
       }
       await Promise.all([
-        this.overlay.hideOverlayForIdleThread(threadId),
+        this.overlay.hideOverlayForIdleThread(
+          threadId,
+          Array.isArray(body.endedWindows) ? new Set<string>(body.endedWindows) : undefined,
+        ),
         this.liveChrome.clearTabHighlightsForThread(threadId),
       ]);
       return { ok: true, result: { hidden: true } };

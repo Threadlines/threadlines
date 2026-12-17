@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { type ActiveComputerControl, DesktopControlRuntime } from "./DesktopControlServer.ts";
 import { WindowsComputerUseHelper } from "./WindowsComputerUseHelper.ts";
@@ -46,6 +46,16 @@ async function postJson(
 }
 
 describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
+  // The fixture PIDs do not belong to this test process on Windows runners.
+  beforeEach(() => {
+    const probe = vi
+      .spyOn(
+        DesktopControlRuntime.prototype as unknown as { processExited(pid: number): boolean },
+        "processExited",
+      )
+      .mockReturnValue(false);
+    return () => probe.mockRestore();
+  });
   it("binds launch tickets to the caller and verified file and consumes them once", async () => {
     const runtime = new DesktopControlRuntime({ helperOptions: { platform: "win32" } });
     const caller = testCaller;
@@ -166,8 +176,27 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
         targetLabel: "Notes",
         agentLabel: "Agent",
       };
-      expect(await post("grants/register", grant)).toMatchObject({ ok: true });
+      const registered = await post("grants/register", { ...grant, remember: "local" });
+      const { grantId, threadToken } = registered.result as {
+        grantId: string;
+        threadToken: string;
+      };
+      expect(threadToken).toBeTruthy();
       expect(await post("grants/register", grant)).toMatchObject({ ok: false });
+      await post("grants/revoke", { grantId, reason: "TURN_ENDED" });
+      const stillOpen = await ticket();
+      expect(stillOpen).not.toHaveProperty("reuseToken");
+      expect(await run({ ...stillOpen, reuseToken: threadToken })).toMatchObject({ ok: false });
+      vi.mocked(runtime["processExited"]).mockImplementation((pid) => pid === 55);
+      bind.pid = 56;
+      const reopen = await ticket();
+      expect(reopen).toMatchObject({ reuseToken: threadToken });
+      expect(await run({ ...reopen, reuseToken: "unrecognized" })).toMatchObject({ ok: false });
+      expect(await run(reopen)).toMatchObject({ result: { bound: true } });
+      expect(await run(reopen)).toMatchObject({ ok: false });
+      expect(
+        await post("grants/register", { ...grant, pickerId: reopen.launchTicket, threadToken }),
+      ).toMatchObject({ ok: true, result: { threadToken } });
       const stale = await ticket();
       stall = true;
       const pending = run(await ticket());
@@ -179,6 +208,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       expect(await pending).toMatchObject({ ok: false });
       await sync(true);
       expect(await run(stale)).toMatchObject({ ok: false });
+      expect(await ticket()).not.toHaveProperty("reuseToken");
       await post("settings/sync", {
         enableWindowsAppLaunch: true,
         enableWindowsAppInspection: true,
@@ -204,6 +234,137 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       expect(await run(stopped)).toMatchObject({ ok: false });
     } finally {
       finish.resolve();
+      await runtime.close();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("hides only the idle thread, prunes closed processes and requires a live approval receipt", async () => {
+    const pill = vi.fn();
+    const runtime = new DesktopControlRuntime({
+      helperOptions: { platform: "win32" },
+      overlayHooks: { setWindowsStop: pill },
+    });
+    const dead = new Set<number>();
+    vi.mocked(runtime["processExited"]).mockImplementation((pid) => dead.has(pid));
+    const signed = "win:package:Demo!Notes";
+    let publisher = "Demo";
+    let windows = [{ windowId: 1, title: "Notes" }];
+    vi.spyOn(WindowsComputerUseHelper.prototype, "call").mockImplementation(
+      async (method, params) => ({
+        ok: true,
+        result:
+          method === "probe"
+            ? { canInspect: true, accessibility: "ready", protocolVersion: 4 }
+            : {
+                appName: "Notes",
+                blockId: (params as { bundleId: string }).bundleId,
+                publisher,
+                windows,
+              },
+      }),
+    );
+    const { url, token } = await runtime.start();
+    const post = async (route: string, body: Record<string, unknown>) =>
+      (await postJson(url, "/v1/" + route, token, body)).json;
+    async function register(
+      pid: number,
+      threadToken?: string,
+      caller = testCaller,
+      bundleId = signed,
+    ) {
+      const offer = await post("computer/app_windows", {
+        caller,
+        pid,
+        bundleId,
+        operation: "snapshot",
+        access: "snapshot",
+        threadToken,
+      });
+      const { pickerId } = offer.result as { pickerId: string };
+      const res = await post("grants/register", {
+        caller,
+        pickerId,
+        bundleId,
+        kind: "app",
+        windowId: 1,
+        confirmWindow: true,
+        once: false,
+        ...(threadToken ? { threadToken } : { remember: "local" }),
+      });
+      return res.result as { grantId: string; threadToken: string } | undefined;
+    }
+    try {
+      await post("settings/sync", { enableWindowsAppInspection: true });
+      const first = (await register(42))!;
+      const other = (await register(19, undefined, { ...testCaller, threadId: "other" }))!;
+      await post("overlay/thread-idle", { threadId: testCaller.threadId });
+      expect(pill).toHaveBeenLastCalledWith(
+        expect.objectContaining({ grants: [other.grantId] }),
+        false,
+      );
+      await post("grants/revoke", { grantId: first.grantId, reason: "TURN_ENDED" });
+      const next = (await register(42, first.threadToken))!;
+      expect(next.grantId).not.toBe(first.grantId);
+      await post("overlay/thread-idle", {
+        threadId: testCaller.threadId,
+        endedWindows: [first.grantId],
+      });
+      expect(pill).toHaveBeenLastCalledWith(
+        expect.objectContaining({ grantId: next.grantId }),
+        false,
+      );
+      expect(await register(43, first.threadToken)).toBeUndefined();
+      dead.add(42);
+      expect(
+        await post("grants/renew", { grantId: next.grantId, caller: testCaller }),
+      ).toMatchObject({ ok: false, error: { code: "TARGET_EXITED" } });
+      windows.push({ windowId: 2, title: "More" });
+      expect(await register(43, first.threadToken)).toBeUndefined();
+      windows = windows.slice(0, 1);
+      publisher = "Different";
+      expect(await register(43, first.threadToken)).toBeUndefined();
+      publisher = "Demo";
+      const reopened = (await register(43, first.threadToken))!;
+      dead.add(43);
+      expect(await register(44, first.threadToken)).toMatchObject({
+        exitedGrantIds: expect.arrayContaining([reopened.grantId]),
+      });
+      expect(runtime.registry.listActiveGrants()).toHaveLength(2);
+      await runtime.overlay.stopAll("USER_STOPPED_PILL");
+      expect(pill).toHaveBeenLastCalledWith(null, false);
+      expect(await register(44, first.threadToken)).toBeUndefined();
+      const idleReceipt = async () => {
+        const grant = (await register(44))!;
+        await post("grants/revoke", { grantId: grant.grantId, reason: "TURN_ENDED" });
+        return grant.threadToken;
+      };
+      const blocked = await idleReceipt();
+      await post("settings/sync", {
+        enableWindowsAppInspection: true,
+        windowsBlockedApps: [signed],
+      });
+      await post("settings/sync", { enableWindowsAppInspection: true, windowsBlockedApps: [] });
+      expect(await register(44, blocked)).toBeUndefined();
+      const beforeTakeover = await idleReceipt();
+      runtime["windowsThreads"].get(testCaller.threadId)!["onEvent"]({ event: "takeover" });
+      expect(await register(44, beforeTakeover)).toBeUndefined();
+      const beforePanic = await idleReceipt();
+      await runtime.overlay.stopAll("PANIC_SHORTCUT");
+      expect(await register(44, beforePanic)).toBeUndefined();
+      publisher = "";
+      const unsigned = "win:session:demo";
+      const unverified = (await register(51, undefined, testCaller, unsigned))!;
+      await post("grants/revoke", { grantId: unverified.grantId, reason: "TURN_ENDED" });
+      expect(await register(51, unverified.threadToken, testCaller, unsigned)).toBeTruthy();
+      dead.add(51);
+      expect(await register(52, unverified.threadToken, testCaller, unsigned)).toBeUndefined();
+      await post("grants/revoke-session", {
+        sessionKey: testCaller.sessionKey,
+        sessionGeneration: 1,
+      });
+      expect(runtime["approvals"].size).toBe(0);
+    } finally {
       await runtime.close();
       vi.restoreAllMocks();
     }
