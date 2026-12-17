@@ -56,6 +56,16 @@ void policyTests() {
     require(protectedApp({L"custom.exe", L"", L"", L"Bitwarden Inc."}), "signer");
     require(protectedApp({L"custom.exe", L"", L"", L"", L"Microsoft.SecHealthUI_abc"}), "family");
     require(protectedApp({L"custom.exe", L"", L"", L"", L"", L"Custom!1Password"}), "AUMID");
+    Metadata explorer{L"explorer.exe", L"", L"Microsoft\u00ae Windows\u00ae Operating System",
+                      L"Microsoft", L"", L"", L"Windows Explorer"};
+    for (auto product : {explorer.product, Text(L"Microsoft Windows Operating System"), Text{}}) {
+        explorer.product = product;
+        require(appLabel(explorer) == L"Windows Explorer", "Windows file description");
+    }
+    explorer.product = L"Notes";
+    require(appLabel(explorer) == L"Notes", "specific product name");
+    explorer.publisher.clear();
+    require(appLabel(explorer) == explorer.filename, "unsigned label");
     Parents parents{{42, 17}, {17, 9}, {9, 3}};
     require(belongsToOwner(42, 9, parents) && belongsToOwner(9, 9, parents) &&
             !belongsToOwner(17, 42, parents), "owner ancestry");

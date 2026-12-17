@@ -132,24 +132,28 @@ function AppApprovalCard({
   const [selectedWindowId, selectWindow] = useState<number>();
   const w = request.windows;
   if (w) {
-    const shot = w.operation === "screenshot";
-    const interact = w.operation === "interact";
-    const foreground = w.operation === "foreground";
-    const pinned = foreground || interact;
-    const target = pinned && w.candidates.length === 1 ? w.candidates[0] : undefined;
-    const windowId = pinned ? target?.windowId : selectedWindowId;
-    const allow = (decision: "allow_once" | "allow_thread") => {
-      if (windowId === undefined) return;
-      if (foreground) {
-        if (localDesktopClient === true && decision === "allow_once")
-          void respond(decision, { windowId, confirmForeground: true });
-        return;
-      }
-      void respond(decision, { windowId, ...(interact ? { confirmInteraction: true } : {}) });
+    // Older linked PCs request a single operation and only allow foreground access once.
+    const unified = w.includesInteraction !== undefined || w.includesForeground !== undefined;
+    const foreground = w.includesForeground ?? w.operation === "foreground";
+    const interact = w.includesInteraction ?? w.operation === "interact";
+    const canAnswer = !foreground || localDesktopClient === true;
+    const canSave = unified && w.canAlwaysAllow === true;
+    const target = w.candidates.length === 1 ? w.candidates[0] : undefined;
+    const windowId =
+      target?.windowId ?? w.candidates.find((c) => c.windowId === selectedWindowId)?.windowId;
+    const allow = (decision: "allow_once" | "allow_thread" | "always_allow") => {
+      if (!canAnswer || windowId === undefined) return;
+      void respond(decision, {
+        windowId,
+        ...(unified ? { confirmWindow: true } : {}),
+        ...(interact ? { confirmInteraction: true } : {}),
+        ...(foreground ? { confirmForeground: true } : {}),
+      });
     };
+    const disabled = responding || windowId === undefined;
     return (
       <div
-        className="space-y-2 px-4 py-3.5 text-[13px] sm:px-5 sm:py-4"
+        className="@container max-h-[72dvh] space-y-2 overflow-y-auto px-4 py-3 text-[13px] leading-snug wrap-anywhere sm:px-5 sm:py-4"
         data-testid="computer-approval-card"
         data-kind="windows"
       >
@@ -160,67 +164,22 @@ function AppApprovalCard({
               ? " wants to use your mouse and keyboard in "
               : interact
                 ? " wants to interact with "
-                : shot
-                  ? " wants a screenshot of "
-                  : " wants to read controls in ") +
+                : " wants to inspect ") +
             appName
           }
           position={position}
           count={count}
         />
-        <p className="break-words text-muted-foreground">
+        <p className="text-muted-foreground">
           {w.computer} ·{" "}
-          {w.publisher ? "Verified publisher: " + w.publisher : "Unverified publisher"}
+          {w.publisher ? "Verified publisher · " + w.publisher : "Unverified publisher"}
         </p>
-        {request.reason ? <p className="break-words">{request.reason}</p> : null}
-        {pinned ? (
-          <>
-            <div className="space-y-1 break-words">
-              <p>
-                <span className="text-muted-foreground">Window · </span>
-                <bdi className="font-medium">
-                  {target ? target.title.trim() || "Untitled window" : "Window unavailable"}
-                </bdi>
-              </p>
-              {w.actionSummary ? (
-                <p>
-                  <span className="text-muted-foreground">
-                    {foreground ? "Action" : "First action"} ·{" "}
-                  </span>
-                  {w.actionSummary}
-                </p>
-              ) : null}
-            </div>
-            {foreground ? (
-              <p>
-                Threadlines will bring this window forward and send real mouse or keyboard input.
-                Move the mouse or press a key on the PC to stop.
-              </p>
-            ) : (
-              <p>
-                The agent can click, type and scroll in this window without taking focus.
-                Screenshots need separate approval.
-              </p>
-            )}
-            {w.overwriteWarning ? (
-              <p className="font-medium text-warning-foreground">
-                Typing can replace existing text in this window.
-              </p>
-            ) : null}
-          </>
-        ) : shot ? (
-          <p className="text-warning-foreground">
-            Screenshots may share everything visible in the selected window, including private
-            information.
-          </p>
-        ) : (
-          <p>
-            The agent can read text and controls. This does not allow screenshots, clicks or typing.
-          </p>
-        )}
-        {!pinned ? (
-          <fieldset className="max-h-48 overflow-y-auto">
-            <legend className="font-medium">Choose a window</legend>
+        {request.reason ? <p>{request.reason}</p> : null}
+        {w.candidates.length > 1 ? (
+          <fieldset className="min-w-0" disabled={responding || !canAnswer}>
+            <legend className="font-medium">
+              {canAnswer ? "Choose a window" : "Available windows"}
+            </legend>
             {w.candidates.map((c, i) => (
               <label
                 key={c.windowId}
@@ -230,64 +189,107 @@ function AppApprovalCard({
                   type="radio"
                   name={request.requestId}
                   checked={windowId === c.windowId}
-                  disabled={responding}
                   onChange={() => selectWindow(c.windowId)}
                 />
-                <span className="min-w-0 break-words">
-                  {c.title || "Untitled window " + (i + 1)}
-                </span>
+                <bdi className="min-w-0">{c.title.trim() || "Untitled window " + (i + 1)}</bdi>
               </label>
             ))}
           </fieldset>
+        ) : (
+          <p>
+            <span className="text-muted-foreground">Window · </span>
+            <bdi className="font-medium">
+              {target ? target.title.trim() || "Untitled window" : "Window unavailable"}
+            </bdi>
+          </p>
+        )}
+        {w.actionSummary ? (
+          <p>
+            <span className="text-muted-foreground">First action · </span>
+            {w.actionSummary}
+          </p>
+        ) : null}
+        <ul className="list-disc space-y-1 pl-4">
+          {unified ? (
+            <li>The agent can read text and controls and take screenshots.</li>
+          ) : w.operation === "screenshot" ? (
+            <li>The agent can take screenshots of this window.</li>
+          ) : w.operation === "snapshot" ? (
+            <li>The agent can read text and controls in this window.</li>
+          ) : null}
+          {interact ? <li>The agent can click, type and scroll in the background.</li> : null}
+          {foreground ? (
+            <li>
+              Threadlines can bring this window forward and send real mouse or keyboard input. Move
+              the mouse or press a key on the PC to stop.
+            </li>
+          ) : null}
+        </ul>
+        {w.overwriteWarning || interact ? (
+          <p className="font-medium text-warning-foreground">Typing can replace existing text.</p>
         ) : null}
         <CardError error={error} />
-        {foreground && localDesktopClient !== true ? (
-          <p className="font-medium break-words">
-            Answer this request on <bdi>{w.computer}</bdi>.
+        {!canAnswer ? (
+          <p className="font-medium">
+            Answer this request on <bdi>{w.computer}</bdi>. Mouse and keyboard access requires
+            approval on that PC.
           </p>
         ) : (
-          <div
-            className={
-              foreground
-                ? "grid grid-cols-2 gap-2 sm:flex sm:justify-end"
-                : "flex flex-wrap items-center justify-end gap-2"
-            }
-          >
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={responding}
-              onClick={() => void respond("block")}
-            >
-              {pinned ? "Block app" : "Block this app"}
-            </Button>
-            <Button
-              size="sm"
-              variant="destructive-outline"
-              disabled={responding}
-              onClick={() => void respond("deny")}
-            >
-              Deny
-            </Button>
-            {!foreground ? (
+          <>
+            {canSave ? (
+              <p className="text-muted-foreground">
+                <span className="font-medium">Always allow</span> applies to all windows of this app
+                across threads.
+              </p>
+            ) : null}
+            <div className="grid grid-cols-2 gap-2 gap-y-3 @xl:flex @xl:flex-wrap @xl:items-center @xl:justify-end">
               <Button
                 size="sm"
-                variant="outline"
-                disabled={responding || windowId === undefined}
-                onClick={() => allow("allow_thread")}
+                variant="ghost"
+                disabled={responding}
+                onClick={() => void respond("block")}
               >
-                {interact ? "Allow in this thread" : "Allow this window in this thread"}
+                Block app
               </Button>
-            ) : null}
-            <Button
-              size="sm"
-              className={foreground ? "col-span-2" : undefined}
-              disabled={responding || windowId === undefined}
-              onClick={() => allow("allow_once")}
-            >
-              Allow once
-            </Button>
-          </div>
+              <Button
+                size="sm"
+                variant="destructive-outline"
+                disabled={responding}
+                onClick={() => void respond("deny")}
+              >
+                Deny
+              </Button>
+              {unified || !foreground ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="col-span-2"
+                  disabled={disabled}
+                  onClick={() => allow("allow_thread")}
+                >
+                  Allow in this thread
+                </Button>
+              ) : null}
+              {canSave ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={disabled}
+                  onClick={() => allow("always_allow")}
+                >
+                  Always allow
+                </Button>
+              ) : null}
+              <Button
+                size="sm"
+                className={canSave ? undefined : "col-span-2"}
+                disabled={disabled}
+                onClick={() => allow("allow_once")}
+              >
+                Allow once
+              </Button>
+            </div>
+          </>
         )}
       </div>
     );

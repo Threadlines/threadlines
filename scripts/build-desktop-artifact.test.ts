@@ -334,9 +334,14 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         );
         const files = build.extraResources as { from: string; to: string }[];
         assert.deepStrictEqual(
-          files.filter((f) => f.to === WINDOWS_HELPER),
+          files.filter(
+            (f) => f.to === WINDOWS_HELPER || f.to === "bin/threadlines-win32-focus.node",
+          ),
           arch === "x64"
-            ? [{ from: "apps/desktop/resources/" + WINDOWS_HELPER, to: WINDOWS_HELPER }]
+            ? [WINDOWS_HELPER, "bin/threadlines-win32-focus.node"].map((to) => ({
+                from: "apps/desktop/resources/" + to,
+                to,
+              }))
             : [],
         );
       }

@@ -46,6 +46,107 @@ async function postJson(
 }
 
 describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
+  it("binds unified consent to one window and cancels foreground input without losing read access", async () => {
+    const stopMode = vi.fn();
+    const runtime = new DesktopControlRuntime({
+      helperOptions: { platform: "win32" },
+      overlayHooks: { setWindowsStop: stopMode },
+    });
+    const app = { pid: 55, bundleId: "win:package:Example!Notes" },
+      caller = testCaller;
+    const started = Promise.withResolvers<void>(),
+      late = Promise.withResolvers<{ ok: true; result: string }>();
+    const cancel = vi
+      .spyOn(WindowsComputerUseHelper.prototype, "cancelForeground")
+      .mockResolvedValue();
+    vi.spyOn(WindowsComputerUseHelper.prototype, "call").mockImplementation(async (method) => {
+      if (method === "foreground_press") {
+        started.resolve();
+        return late.promise;
+      }
+      return {
+        ok: true,
+        result:
+          method === "probe"
+            ? { canInspect: true, accessibility: "ready", canForeground: true, protocolVersion: 4 }
+            : {
+                ...app,
+                appName: "Notes",
+                blockId: app.bundleId,
+                publisher: "Demo",
+                windows: [{ windowId: 7, title: "Live" }],
+              },
+      };
+    });
+    const { url, token } = await runtime.start();
+    const post = async (route: string, body: Record<string, unknown>) =>
+      (await postJson(url, "/v1/" + route, token, body)).json;
+    const sync = (enabled: boolean) =>
+      post("settings/sync", {
+        enableWindowsAppInspection: true,
+        enableWindowsAppInteraction: true,
+        enableWindowsForegroundControl: enabled,
+      });
+    try {
+      await sync(true);
+      const offer = await post("computer/app_windows", {
+        ...app,
+        caller,
+        operation: "snapshot",
+        access: "foreground",
+      });
+      const consent = {
+        caller,
+        kind: "app",
+        ...app,
+        pickerId: (offer.result as { pickerId: string }).pickerId,
+        windowId: 7,
+        once: false,
+        confirmWindow: true,
+        confirmForeground: true,
+        confirmInteraction: true,
+      };
+      for (const field of ["confirmWindow", "confirmForeground", "confirmInteraction"])
+        expect(await post("grants/register", { ...consent, [field]: false })).toMatchObject({
+          ok: false,
+        });
+      const { grantId } = (await post("grants/register", consent)).result as { grantId: string };
+      const params = { ...app, windowId: 7 };
+      expect(stopMode).toHaveBeenLastCalledWith("interaction", true);
+      const read = { caller, grantId, params };
+      expect(await post("grants/pause", { grantId, paused: true })).toMatchObject({ ok: true });
+      expect(await post("grants/pause", { grantId, paused: false })).toMatchObject({ ok: false });
+      expect(
+        await post("grants/pause", { grantId, paused: false, localDesktopClient: true }),
+      ).toMatchObject({ ok: true });
+      for (const route of ["snapshot", "screenshot"])
+        expect(await post("computer/" + route, read)).toMatchObject({ ok: true });
+      expect(
+        await post("computer/snapshot", { ...read, params: { ...params, windowId: 9 } }),
+      ).toMatchObject({ ok: false });
+      const press = {
+        caller,
+        grantId,
+        action: "press",
+        params: { ...params, mode: "foreground", snapshotId: "s", ref: "e2", key: "Enter" },
+      };
+      const pending = post("computer/action", press);
+      await started.promise;
+      expect(stopMode).toHaveBeenLastCalledWith("foreground", false);
+      await sync(false);
+      expect(stopMode).toHaveBeenLastCalledWith("interaction", false);
+      expect(cancel).toHaveBeenCalledOnce();
+      late.resolve({ ok: true, result: "late" });
+      expect(await pending).toMatchObject({ ok: false, error: { code: "OUTCOME_UNKNOWN" } });
+      await sync(true);
+      expect(await post("computer/action", press)).toMatchObject({ ok: false });
+      expect(await post("computer/snapshot", read)).toMatchObject({ ok: true });
+    } finally {
+      late.resolve({ ok: true, result: "late" });
+      await runtime.close();
+      vi.restoreAllMocks();
+    }
+  });
   it("requires fresh foreground consent, suppresses focus and cancels on disable", async () => {
     const focus = vi.fn();
     const stopMode = vi.fn();

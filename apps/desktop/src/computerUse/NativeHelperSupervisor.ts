@@ -105,6 +105,8 @@ export abstract class NativeHelperSupervisor {
     return this.sendRpc<T>(method, params, timeoutMs);
   }
 
+  protected beforeDispatch?(method: string, proc: ChildProcessWithoutNullStreams): void;
+
   protected async sendRpc<T>(
     method: string,
     params: unknown,
@@ -178,6 +180,7 @@ export abstract class NativeHelperSupervisor {
           : JSON.stringify({ id, method, params });
 
       try {
+        this.beforeDispatch?.(method, proc);
         proc.stdin.write(`${payload}\n`);
       } catch (err) {
         clearTimeout(timer);

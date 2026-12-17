@@ -1171,6 +1171,17 @@ export type NewThreadRoomAgent = typeof NewThreadRoomAgent.Type;
 /** Parakeet is the accuracy default; Moonshine is the small/fast alternative. */
 export const DEFAULT_DICTATION_MODEL: DictationModelId = "parakeet";
 
+const WindowsAllowedApp = Schema.Struct({
+  bundleId: TrimmedNonEmptyString,
+  appName: TrimmedNonEmptyString,
+  publisher: TrimmedNonEmptyString,
+  access: Schema.Literals(["snapshot", "interact", "foreground"]),
+});
+
+export function stableWindowsAppId(bundleId: string) {
+  return /^win:(?:exe:[a-f0-9]{64}|package:[^!\s]+![^!\s]+)$/u.test(bundleId);
+}
+
 export const ServerSettings = Schema.Struct({
   enableAssistantStreaming: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   // Machine-wide thread retention policy (0 = disabled), enforced by the
@@ -1408,6 +1419,9 @@ export const ServerSettings = Schema.Struct({
   ),
   enableWindowsAppInspection: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
+  ),
+  windowsAllowedApps: Schema.Array(WindowsAllowedApp).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
   ),
   windowsBlockedApps: Schema.Array(
     Schema.Struct({ bundleId: TrimmedNonEmptyString, appName: TrimmedNonEmptyString }),
@@ -1742,6 +1756,9 @@ export const ServerSettingsPatch = Schema.Struct({
   enableWindowsAppInteraction: Schema.optionalKey(Schema.Boolean),
   enableWindowsForegroundControl: Schema.optionalKey(Schema.Boolean),
   enableWindowsAppInspection: Schema.optionalKey(Schema.Boolean),
+  windowsAllowedApps: Schema.optionalKey(Schema.Array(WindowsAllowedApp)),
+  // Remove by ID so a stale client cannot drop other approvals saved since its last refresh.
+  removeWindowsAllowedApp: Schema.optionalKey(TrimmedNonEmptyString),
   windowsBlockedApps: Schema.optionalKey(
     Schema.Array(
       Schema.Struct({ bundleId: TrimmedNonEmptyString, appName: TrimmedNonEmptyString }),

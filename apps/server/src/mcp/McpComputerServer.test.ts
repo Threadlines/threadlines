@@ -670,6 +670,10 @@ describe("trustedApprovalClient & policy guards", () => {
     expect(patchTouchesComputerControlSettings({ enableComputerUse: true })).toBe(true);
     expect(patchTouchesComputerControlSettings({ enableWindowsAppInteraction: true })).toBe(true);
     expect(patchTouchesComputerControlSettings({ enableWindowsAppInspection: true })).toBe(true);
+    expect(patchTouchesComputerControlSettings({ windowsAllowedApps: [] })).toBe(true);
+    expect(
+      patchTouchesComputerControlSettings({ removeWindowsAllowedApp: "win:package:Example!Mail" }),
+    ).toBe(true);
     expect(patchTouchesComputerControlSettings({ windowsBlockedApps: [] })).toBe(true);
     expect(patchTouchesComputerControlSettings({ enableChromeControl: true })).toBe(true);
     expect(
@@ -785,9 +789,11 @@ describe("McpComputerServer & ComputerControlService", () => {
           }
   });
 
-  it("changes Windows tools live and scopes phone approval to one window and operation", async () => {
+  it("changes Windows tools live and limits one window grant to the approved capabilities", async () => {
     const analytics: unknown[] = [];
     let pickerActive = true;
+    let signer = "Example";
+    let extraWindows = false;
     const dispatched = Promise.withResolvers<void>();
     const releasePress = Promise.withResolvers<void>();
     await withComputerTestHarness(
@@ -801,6 +807,21 @@ describe("McpComputerServer & ComputerControlService", () => {
         serviceOptions: { platform: "win32", heartbeatInterval: Duration.millis(75) },
         settings: { enableWindowsAppInspection: true },
         bridgeOverrides: {
+          "/v1/computer/apps": async () => ({
+            payload: {
+              ok: true,
+              result: {
+                apps: [
+                  {
+                    pid: 42,
+                    bundleId: "win:package:Test!Notes",
+                    appName: "Notes",
+                    publisher: signer,
+                  },
+                ],
+              },
+            },
+          }),
           "/v1/grants/pending-windows": async () => ({
             payload: { ok: true, result: { pickerIds: pickerActive ? ["picker"] : [] } },
           }),
@@ -828,14 +849,14 @@ describe("McpComputerServer & ComputerControlService", () => {
                   : { ok: true, result: { performed: true } },
             };
           },
-          "/v1/computer/window_info": async () => ({
+          "/v1/computer/window_info": async (body) => ({
             payload: {
               ok: true,
               result: {
                 pickerId: "picker",
                 appName: "Notes",
                 publisher: "Example",
-                windows: [{ windowId: 101, title: "From desktop" }],
+                windows: [{ windowId: body.windowId, title: "From desktop" }],
               },
             },
           }),
@@ -845,8 +866,11 @@ describe("McpComputerServer & ComputerControlService", () => {
               result: {
                 pickerId: "picker",
                 appName: "Notes",
-                publisher: "Example",
-                windows: [{ windowId: 101, title: "Private notes" }],
+                publisher: signer,
+                windows: [
+                  { windowId: 101, title: "Private notes" },
+                  ...(extraWindows ? [{ windowId: 102, title: "Second" }] : []),
+                ],
               },
             },
           }),
@@ -937,6 +961,7 @@ describe("McpComputerServer & ComputerControlService", () => {
             service.respondApproval(REMOTE_PHONE_CLIENT, {
               requestId,
               decision: "allow_thread",
+              confirmWindow: true,
               windowId: 101,
             }),
           );
@@ -949,8 +974,8 @@ describe("McpComputerServer & ComputerControlService", () => {
           expect((await read("computer_snapshot", { ...follow, windowId: 102 })).isError).toBe(
             true,
           );
-          expect((await read("computer_screenshot", follow)).isError).toBe(true);
-          expect(bridge.calls.some((c) => c.route === "/v1/computer/screenshot")).toBe(false);
+          expect((await read("computer_screenshot", follow)).isError).toBe(false);
+          expect(bridge.calls.some((c) => c.route === "/v1/computer/screenshot")).toBe(true);
           await Effect.runPromise(
             settingsService.updateSettings({ enableWindowsAppInteraction: true }),
           );
@@ -974,6 +999,7 @@ describe("McpComputerServer & ComputerControlService", () => {
           await Effect.runPromise(
             service.respondApproval(REMOTE_PHONE_CLIENT, {
               requestId: onceId,
+              confirmWindow: true,
               windowId: 101,
               decision: "allow_once",
               confirmInteraction: true,
@@ -1005,7 +1031,12 @@ describe("McpComputerServer & ComputerControlService", () => {
               candidates: [{ windowId: 101, title: "From desktop" }],
             },
           });
-          const approve = { requestId: writeId, windowId: 101, decision: "allow_thread" as const };
+          const approve = {
+            requestId: writeId,
+            confirmWindow: true,
+            windowId: 101,
+            decision: "allow_thread" as const,
+          };
           await expect(
             Effect.runPromise(service.respondApproval(REMOTE_PHONE_CLIENT, approve)),
           ).rejects.toThrow();
@@ -1022,7 +1053,7 @@ describe("McpComputerServer & ComputerControlService", () => {
           expect(JSON.stringify(analytics)).not.toContain(secret);
           expect(JSON.stringify(written)).not.toContain(secret);
           for (const name of ["computer_snapshot", "computer_screenshot"])
-            expect((await read(name, writeTarget)).isError).toBe(true);
+            expect((await read(name, writeTarget)).isError).toBe(false);
           expect((await read("computer_click", { ...writeTarget, windowId: 999 })).isError).toBe(
             true,
           );
@@ -1075,6 +1106,8 @@ describe("McpComputerServer & ComputerControlService", () => {
             decision: "allow_once" as const,
             windowId: 101,
             confirmForeground: true,
+            confirmInteraction: true,
+            confirmWindow: true,
           };
           expect(JSON.stringify(await status())).not.toContain(secret);
           expect(await status()).toMatchObject({ trustedClient: true, localDesktopClient: false });
@@ -1103,8 +1136,8 @@ describe("McpComputerServer & ComputerControlService", () => {
           ).rejects.toThrow();
           for (const patch of [
             { confirmForeground: false },
-            { decision: "allow_thread" as const },
-            { decision: "always_allow" as const },
+            { confirmWindow: false },
+            { confirmInteraction: false },
           ]) {
             await expect(
               Effect.runPromise(service.respondApproval(DESKTOP_CLIENT, { ...consent, ...patch })),
@@ -1150,7 +1183,10 @@ describe("McpComputerServer & ComputerControlService", () => {
             to: { x: 10, y: 10 },
           });
           const dragId = await request();
-          const waiting = read("computer_press", { ...fgTarget, key: "Tab" });
+          expect(
+            (await read("computer_press", { ...fgTarget, key: "Tab" })).structuredContent?.code,
+          ).toBe("APPROVAL_ALREADY_PENDING");
+          const waiting = read("computer_press", { ...fgTarget, windowId: 102, key: "Tab" });
           await waitFor(async () => (await status()).pendingApprovals.length === 2);
           await Effect.runPromise(
             service.respondApproval(DESKTOP_CLIENT, { ...consent, requestId: dragId }),
@@ -1186,22 +1222,139 @@ describe("McpComputerServer & ComputerControlService", () => {
             opened.session,
           );
           expect(await disabled.json()).toMatchObject({ error: { code: expect.any(Number) } });
-          expect((await read("computer_snapshot", follow)).isError).toBe(false);
-          const shot = read("computer_screenshot", app);
+          expect((await read("computer_snapshot", writeTarget)).isError).toBe(false);
+          expect((await read("computer_screenshot", app)).structuredContent?.grantId).toBe(
+            writeTarget.grantId,
+          );
+          expect(bridge.grants.size).toBe(1);
+          await Effect.runPromise(service.stopGrant({ grantId: String(writeTarget.grantId) }));
+          expect((await read("computer_snapshot", follow)).isError).toBe(true);
+
           await Effect.runPromise(
-            service.respondApproval(REMOTE_PHONE_CLIENT, {
-              requestId: await request(),
-              decision: "allow_once",
-              windowId: 101,
+            settingsService.updateSettings({
+              enableWindowsAppInteraction: true,
+              enableWindowsForegroundControl: true,
             }),
           );
-          expect((await shot).structuredContent).toMatchObject({
-            windowId: 101,
-            grantId: expect.any(String),
+          await waitFor(() => service.windowsTools?.()?.foreground === true);
+          const save = read("computer_snapshot", app);
+          const persistent = {
+            ...consent,
+            requestId: await request(),
+            decision: "always_allow" as const,
+          };
+          expect((await status()).pendingApprovals[0]).toMatchObject({
+            windows: {
+              operation: "snapshot",
+              includesForeground: true,
+              includesInteraction: true,
+              canAlwaysAllow: true,
+              overwriteWarning: true,
+            },
           });
+          await expect(
+            Effect.runPromise(service.respondApproval(REMOTE_PHONE_CLIENT, persistent)),
+          ).rejects.toThrow();
+          await expect(
+            Effect.runPromise(
+              service.respondApproval(DESKTOP_CLIENT, { ...persistent, confirmForeground: false }),
+            ),
+          ).rejects.toThrow();
+          await Effect.runPromise(service.respondApproval(DESKTOP_CLIENT, persistent));
+          const savedId = String((await save).structuredContent?.grantId);
+          expect((await Effect.runPromise(settingsService.getSettings)).windowsAllowedApps).toEqual(
+            [{ bundleId: app.bundleId, publisher: signer, appName: "Notes", access: "foreground" }],
+          );
+          const savedTarget = { ...fgTarget, grantId: savedId };
+          expect((await read("computer_app", { ...savedTarget, action: "focus" })).isError).toBe(
+            false,
+          );
+          expect((await read("computer_type", { ...savedTarget, text: secret })).isError).toBe(
+            false,
+          );
+          expect(
+            (await read("computer_scroll", { ...target, deltaY: 1 })).structuredContent?.grantId,
+          ).toBe(savedId);
+          expect((await status()).activeGrants).toHaveLength(1);
+          await Effect.runPromise(
+            service.pauseGrant(REMOTE_PHONE_CLIENT, { grantId: savedId, paused: true }),
+          );
+          expect((await read("computer_snapshot", app)).structuredContent?.code).toBe(
+            "GRANT_PAUSED",
+          );
+          await expect(
+            Effect.runPromise(
+              service.pauseGrant(REMOTE_PHONE_CLIENT, { grantId: savedId, paused: false }),
+            ),
+          ).rejects.toThrow();
+          await Effect.runPromise(
+            service.pauseGrant(DESKTOP_CLIENT, { grantId: savedId, paused: false }),
+          );
+          expect((await read("computer_apps", {})).structuredContent?.apps).toMatchObject([
+            { approved: true, windows: [{ windowId: 101, title: "Private notes" }] },
+          ]);
+          signer = "Different";
+          expect(JSON.stringify(await read("computer_apps", {}))).not.toContain("Private notes");
+          signer = "Example";
+          await Effect.runPromise(
+            settingsService.updateSettings({ enableWindowsForegroundControl: false }),
+          );
+          await waitFor(async () => (await status()).activeGrants[0]?.inspection === "interact");
+          await Effect.runPromise(
+            settingsService.updateSettings({ enableWindowsForegroundControl: true }),
+          );
+          await waitFor(() => service.windowsTools?.()?.foreground === true);
+          const reopened = await read("computer_app", { ...fgTarget, action: "focus" });
+          expect(reopened.isError).toBe(false);
+          const replacement = String(reopened.structuredContent?.grantId);
+          expect(replacement).not.toBe(savedId);
+          expect((await status()).activeGrants).toHaveLength(1);
           expect(bridge.grants.size).toBe(1);
-          await Effect.runPromise(service.stopGrant({ grantId }));
-          expect((await read("computer_snapshot", follow)).isError).toBe(true);
+          expect((await read("computer_snapshot", app)).structuredContent?.grantId).toBe(
+            replacement,
+          );
+          await expect(
+            Effect.runPromise(
+              service.pauseGrant(REMOTE_PHONE_CLIENT, { grantId: savedId, paused: false }),
+            ),
+          ).rejects.toThrow(/no longer active/);
+          await Effect.runPromise(service.stopGrant({ grantId: replacement }));
+          extraWindows = true;
+          expect((await read("computer_snapshot", app)).structuredContent?.code).toBe(
+            "WINDOW_REQUIRED",
+          );
+          expect(
+            (await read("computer_screenshot", { ...app, windowId: 102 })).structuredContent
+              ?.windowId,
+          ).toBe(102);
+          expect((await read("computer_snapshot", app)).structuredContent?.code).toBe(
+            "WINDOW_REQUIRED",
+          );
+          extraWindows = false;
+          await Effect.runPromise(service.stopAll({}));
+          expect((await read("computer_snapshot", app)).isError).toBe(false);
+          expect((await status()).pendingApprovals).toEqual([]);
+          await Effect.runPromise(
+            settingsService.updateSettings({
+              enableWindowsAppInteraction: false,
+              windowsAllowedApps: [],
+            }),
+          );
+          await waitFor(async () => !(await status()).activeGrants.length);
+          const unsigned = read("computer_snapshot", { ...app, bundleId: "win:session:unsigned" });
+          const unsignedId = await request();
+          expect((await status()).pendingApprovals[0]).toMatchObject({
+            windows: { canAlwaysAllow: false },
+          });
+          await expect(
+            Effect.runPromise(
+              service.respondApproval(DESKTOP_CLIENT, { ...persistent, requestId: unsignedId }),
+            ),
+          ).rejects.toThrow();
+          await Effect.runPromise(
+            service.respondApproval(DESKTOP_CLIENT, { requestId: unsignedId, decision: "deny" }),
+          );
+          expect((await unsigned).isError).toBe(true);
           const interrupted = read("computer_snapshot", app);
           await request();
           pickerActive = false;

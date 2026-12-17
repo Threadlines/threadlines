@@ -2858,7 +2858,7 @@ const ROWS = [
     kind: "row",
     parent: "computer.windows",
     title: "Inspect Windows apps",
-    about: "Agents can ask to read controls in one window. Screenshots need separate approval.",
+    about: "Agents can read text and controls and take screenshots of windows you approve.",
     keywords: ["Windows", "inspection", "computer_snapshot", "screenshot"],
     value: onOff((s) => s.enableWindowsAppInspection),
     widensAgents: true,
@@ -2879,7 +2879,7 @@ const ROWS = [
     parent: "computer.windows",
     title: "Use mouse and keyboard in Windows apps",
     about:
-      "Approve each action on the Windows PC before an agent brings a window forward and uses the mouse or keyboard.",
+      "Approve access on the Windows PC so agents can bring a window forward and use the mouse and keyboard.",
     keywords: ["Windows", "foreground", "computer_press", "computer_drag", "computer_app"],
     value: onOff((s) => s.enableWindowsForegroundControl),
     widensAgents: true,

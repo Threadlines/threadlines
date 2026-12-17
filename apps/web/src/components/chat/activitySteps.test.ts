@@ -766,6 +766,28 @@ describe("other steps", () => {
     });
   });
 
+  it.each([
+    ["computer_apps", "Checked open apps", "Checking open apps"],
+    ["computer_snapshot", "Read an app window", "Reading an app window"],
+    ["computer_screenshot", "Took a window screenshot", "Taking a window screenshot"],
+    ["computer_click", "Clicked in an app", "Clicking in an app"],
+    ["computer_type", "Typed in an app", "Typing in an app"],
+    ["computer_press", "Pressed a key in an app", "Pressing a key in an app"],
+    ["computer_drag", "Dragged in an app", "Dragging in an app"],
+    ["computer_scroll", "Scrolled an app window", "Scrolling an app window"],
+    ["computer_app", "Controlled an app", "Controlling an app"],
+  ])("describes %s without guessing the computer's OS", (tool, label, liveLabel) => {
+    expect(
+      activityStepFromWorkLogEntry(
+        entry({
+          itemType: "mcp_tool_call",
+          executionState: "running",
+          mcpCall: { server: "threadlines_computer", tool },
+        }),
+      ),
+    ).toMatchObject({ label, liveLabel });
+  });
+
   it("words every Threadlines MCP tool in plain English", () => {
     for (const [server, tools] of Object.entries(THREADLINES_MCP_TOOL_INVENTORY)) {
       for (const tool of tools) {

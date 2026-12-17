@@ -232,6 +232,7 @@ function ComputerSettingsPage() {
           <InspectWindowsRow />
           {shown("computer.enableWindowsInteraction") ? <InteractWindowsRow /> : null}
           {shown("computer.enableWindowsForeground") ? <WindowsForegroundRow /> : null}
+          <WindowsAllowedApps />
           <WindowsBlockedApps />
         </SettingsSection>
       ) : null}
@@ -447,6 +448,46 @@ export function WindowsForegroundRow() {
         </>
       }
     />
+  );
+}
+
+const WINDOWS_ACCESS_LABELS = {
+  snapshot: "Inspect and capture",
+  interact: "Background interaction",
+  foreground: "Mouse and keyboard",
+};
+
+function WindowsAllowedApps() {
+  const { settings, trusted, error, pending, write } = useComputerSetting();
+  const apps = settings.windowsAllowedApps;
+  if (!apps?.length) return null;
+  return (
+    <div className="space-y-2 px-4 py-3 text-sm">
+      <p className="font-medium">Always allowed apps</p>
+      {apps.map((app) => (
+        <div key={app.bundleId} className="flex items-center justify-between gap-3 py-1">
+          <div className="min-w-0 wrap-anywhere">
+            <p>
+              <bdi>{app.appName}</bdi>
+            </p>
+            <p className="text-xs text-muted-foreground">
+              Verified publisher · <bdi>{app.publisher}</bdi>
+            </p>
+            <p className="text-xs text-muted-foreground">{WINDOWS_ACCESS_LABELS[app.access]}</p>
+          </div>
+          <Button
+            size="xs"
+            variant="destructive-outline"
+            aria-label={`Remove ${app.appName}`}
+            disabled={!trusted || pending}
+            onClick={() => write({ removeWindowsAllowedApp: app.bundleId })}
+          >
+            Remove
+          </Button>
+        </div>
+      ))}
+      {error ? <SettingError error={error} /> : null}
+    </div>
   );
 }
 

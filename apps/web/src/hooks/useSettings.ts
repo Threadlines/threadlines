@@ -10,7 +10,7 @@
  * store.
  */
 import { useCallback, useMemo, useSyncExternalStore } from "react";
-import { ServerSettings, type ServerSettingsPatch } from "@threadlines/contracts";
+import { ServerSettingsPatch } from "@threadlines/contracts";
 import {
   type ClientSettingsPatch,
   type ClientSettings,
@@ -222,7 +222,7 @@ function persistClientPatch(patch: ClientSettingsPatch): void {
 
 // ── Key sets for routing patches ─────────────────────────────────────
 
-const SERVER_SETTINGS_KEYS = new Set<string>(Struct.keys(ServerSettings.fields));
+const SERVER_SETTINGS_KEYS = new Set<string>(Struct.keys(ServerSettingsPatch.fields));
 
 export type UnifiedSettingsPatch = ServerSettingsPatch & ClientSettingsPatch;
 
