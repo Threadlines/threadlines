@@ -4,17 +4,15 @@
  *
  * Isolated here so the rest of the usage code stays on Effect's `FileSystem`.
  * The direct `node:fs` streaming is deliberate: a cold 90-day window is on the
- * order of a gigabyte across thousands of files, and `readline` over a read
- * stream is roughly an order of magnitude cheaper than materialising each file.
+ * order of a gigabyte across thousands of files. The byte scanner skips tool
+ * output before decoding it into strings.
  * The equivalent Effect stream pipeline is idiomatic but not fast enough to sit
  * behind a page load.
  *
  * @module usageTranscriptReader
  */
-import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import * as NodeReadline from "node:readline";
 
 import type { UsageProviderKind } from "@threadlines/contracts";
 
@@ -22,7 +20,6 @@ import { isUsageLedgerProvider, parseUsageLedgerLine } from "./usageLedger.ts";
 import {
   initialCodexScanState,
   initialMuseScanState,
-  mightCarryUsage,
   parseClaudeLine,
   parseCodexLine,
   parseCursorSdkRunsDocument,
@@ -30,6 +27,7 @@ import {
   parseMuseLine,
   parsePiLine,
   piSessionIdFromFileName,
+  usageMarkers,
   type UsageRecord,
 } from "./usageTranscripts.ts";
 
@@ -40,6 +38,7 @@ export interface TranscriptFile {
   readonly size: number;
   readonly mtimeMs: number;
   readonly ino?: number;
+  readonly ctimeMs?: number;
 }
 
 const STAT_CONCURRENCY = 16;
@@ -106,10 +105,17 @@ export async function listTranscriptFiles(
       try {
         const stats = await NodeFSP.stat(child);
         if (stats.mtimeMs >= sinceMs) {
-          found.push({ path: child, size: stats.size, mtimeMs: stats.mtimeMs, ino: stats.ino });
+          found.push({
+            path: child,
+            ctimeMs: stats.ctimeMs,
+            size: stats.size,
+            mtimeMs: stats.mtimeMs,
+            ino: stats.ino,
+          });
         }
-      } catch {
-        // Vanished between readdir and stat.
+      } catch (error) {
+        // A vanished file is harmless. Other failures leave a gap in coverage.
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") onUnreadableFolder?.(dir);
       }
     });
     await runWithConcurrency(subdirs, STAT_CONCURRENCY, walk);
@@ -224,62 +230,32 @@ export async function readTranscriptRecords(
   const piSessionId = provider === "pi" ? piSessionIdFromFileName(NodePath.basename(filePath)) : "";
   const readAsLedger = format === "ledger";
 
-  try {
-    const lines = NodeReadline.createInterface({
-      input: NodeFS.createReadStream(filePath, { encoding: "utf8" }),
-      crlfDelay: Infinity,
-    });
-
-    for await (const line of lines) {
-      if (readAsLedger) {
-        if (isUsageLedgerProvider(provider)) {
-          const record = parseUsageLedgerLine(line, provider);
-          if (record !== null) records.push(record);
-        }
-        continue;
-      }
-
-      if (provider === "codex") {
-        if (
-          !mightCarryUsage(line, provider) &&
-          !line.includes('"turn_context"') &&
-          !line.includes('"session_meta"')
-        ) {
-          continue;
-        }
-        const record = parseCodexLine(line, codexState);
-        if (record !== null) records.push(record);
-        continue;
-      }
-
-      if (!mightCarryUsage(line, provider)) continue;
-      if (provider === "grok") {
-        records.push(...parseGrokLine(line));
-        continue;
-      }
-      if (provider === "pi") {
-        const record = parsePiLine(line, piSessionId);
-        if (record !== null) records.push(record);
-        continue;
-      }
-      if (provider === "muse") {
-        const record = parseMuseLine(line, museState, mtimeMs);
-        if (record !== null) records.push(record);
-        continue;
-      }
+  const markers = readAsLedger
+    ? [""]
+    : provider === "codex"
+      ? [...usageMarkers(provider), '"turn_context"', '"session_meta"']
+      : usageMarkers(provider);
+  const result = await scanLines(filePath, markers, (line) => {
+    if (readAsLedger) {
       if (isUsageLedgerProvider(provider)) {
         const record = parseUsageLedgerLine(line, provider);
         if (record !== null) records.push(record);
-        continue;
       }
-      const record = parseClaudeLine(line);
-      if (record !== null) records.push(record);
+      return;
     }
-  } catch {
-    return null;
-  }
-
-  return records;
+    if (provider === "grok") {
+      records.push(...parseGrokLine(line));
+      return;
+    }
+    let record: UsageRecord | null;
+    if (provider === "codex") record = parseCodexLine(line, codexState);
+    else if (provider === "pi") record = parsePiLine(line, piSessionId);
+    else if (provider === "muse") record = parseMuseLine(line, museState, mtimeMs);
+    else if (isUsageLedgerProvider(provider)) record = parseUsageLedgerLine(line, provider);
+    else record = parseClaudeLine(line);
+    if (record !== null) records.push(record);
+  });
+  return result === null ? null : records;
 }
 
 const STREAM_CHUNK_BYTES = 64 * 1024;
@@ -306,134 +282,145 @@ export async function readClaudeTranscriptRecordsFromOffset(
   filePath: string,
   startOffset: number,
   expectedTail?: string,
+  metrics?: TranscriptReadMetrics,
 ): Promise<IncrementalClaudeTranscriptResult | null> {
+  const records: UsageRecord[] = [];
+  const result = await scanLines(
+    filePath,
+    usageMarkers("claude"),
+    (line) => {
+      const record = parseClaudeLine(line);
+      if (record !== null) records.push(record);
+    },
+    { startOffset, expectedTail, metrics },
+  );
+  return result === null ? null : { records, ...result };
+}
+
+export interface TranscriptReadMetrics {
+  bytesRead: number;
+  maxLineBytes: number;
+}
+
+/**
+ * Keep the preceding 64 bytes in front of each read. They cover both the
+ * checkpoint anchor and markers split across reads, including short reads.
+ * Only unfinished lines need owned copies. Join once, after the byte gate.
+ */
+async function scanLines(
+  filePath: string,
+  markers: readonly string[],
+  consume: (line: string) => void,
+  incremental?: {
+    startOffset: number;
+    expectedTail: string | undefined;
+    metrics: TranscriptReadMetrics | undefined;
+  },
+): Promise<{ nextOffset: number; tailSignature: string } | null> {
   let handle: NodeFSP.FileHandle | undefined;
   try {
     handle = await NodeFSP.open(filePath, "r");
-    const stats = await handle.stat();
-    if (stats.size < startOffset) {
+    const { size } = await handle.stat();
+    const metrics = incremental?.metrics;
+    const start = incremental?.startOffset ?? 0;
+    if (!Number.isSafeInteger(start) || start < 0 || size < start) return null;
+    const needles = markers.map((marker) => Buffer.from(marker));
+    const prefix = Math.max(TAIL_ANCHOR_BYTES, ...needles.map((needle) => needle.length));
+    const buffer = Buffer.allocUnsafe(prefix + STREAM_CHUNK_BYTES);
+    const anchor = (end: number, offset: number) =>
+      buffer.toString("hex", end - Math.min(offset, TAIL_ANCHOR_BYTES), end);
+
+    let position = Math.max(0, start - TAIL_ANCHOR_BYTES);
+    while (position < start) {
+      const remaining = start - position;
+      const { bytesRead } = await handle.read(buffer, prefix - remaining, remaining, position);
+      if (metrics) metrics.bytesRead += bytesRead;
+      if (bytesRead === 0) return null;
+      position += bytesRead;
+    }
+    let nextOffset = start;
+    let tailSignature = anchor(prefix, start);
+    if (
+      start > 0 &&
+      incremental?.expectedTail !== undefined &&
+      tailSignature !== incremental.expectedTail
+    ) {
       return null;
     }
 
-    const tailStart = Math.max(0, startOffset - TAIL_ANCHOR_BYTES);
-    const tailLen = startOffset - tailStart;
-    let tailBuf: Buffer = Buffer.alloc(0);
-    if (tailLen > 0) {
-      tailBuf = Buffer.allocUnsafe(tailLen);
-      let readTail = 0;
-      while (readTail < tailLen) {
-        const { bytesRead } = await handle.read(
-          tailBuf,
-          readTail,
-          tailLen - readTail,
-          tailStart + readTail,
-        );
-        if (bytesRead === 0) break;
-        readTail += bytesRead;
-      }
-      if (readTail !== tailLen) return null;
-      if (expectedTail !== undefined && tailBuf.toString("hex") !== expectedTail) {
-        return null;
-      }
-    }
-
-    if (stats.size === startOffset) {
-      return {
-        records: [],
-        nextOffset: startOffset,
-        tailSignature: tailBuf.toString("hex"),
-      };
-    }
-
-    const records: UsageRecord[] = [];
-    const chunkBuf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
-    let filePos = startOffset;
-    let nextOffset = startOffset;
-    let carry: Buffer = Buffer.alloc(0);
-
-    const updateTail = (consumed: Buffer) => {
-      if (consumed.length === 0) return;
-      if (consumed.length >= TAIL_ANCHOR_BYTES) {
-        tailBuf = Buffer.from(consumed.subarray(consumed.length - TAIL_ANCHOR_BYTES));
-      } else {
-        const combined = Buffer.concat([tailBuf, consumed]);
-        tailBuf =
-          combined.length > TAIL_ANCHOR_BYTES
-            ? combined.subarray(combined.length - TAIL_ANCHOR_BYTES)
-            : combined;
-      }
-    };
-
-    const processLineBytes = (lineBytes: Buffer) => {
-      let end = lineBytes.length;
-      if (end > 0 && lineBytes[end - 1] === 0x0d) {
-        end -= 1;
-      }
-      if (end === 0) return;
-      const line = lineBytes.toString("utf8", 0, end);
-      if (mightCarryUsage(line, "claude")) {
-        const record = parseClaudeLine(line);
-        if (record !== null) records.push(record);
-      }
-    };
-
-    while (filePos < stats.size) {
-      const toRead = Math.min(STREAM_CHUNK_BYTES, stats.size - filePos);
-      const { bytesRead } = await handle.read(chunkBuf, 0, toRead, filePos);
-      if (bytesRead === 0) break;
-      filePos += bytesRead;
-      const chunk =
-        carry.length > 0
-          ? Buffer.concat([carry, chunkBuf.subarray(0, bytesRead)])
-          : chunkBuf.subarray(0, bytesRead);
-
-      let lineStart = 0;
-      for (;;) {
-        const nl = chunk.indexOf(0x0a, lineStart);
-        if (nl < 0) break;
-        processLineBytes(chunk.subarray(lineStart, nl));
-        lineStart = nl + 1;
-      }
-      if (lineStart > 0) {
-        updateTail(chunk.subarray(0, lineStart));
-        nextOffset += lineStart;
-      }
-      carry = lineStart < chunk.length ? Buffer.from(chunk.subarray(lineStart)) : Buffer.alloc(0);
-    }
-
-    // Handle a trailing EOF line without `\n`: parse it only when it is already
-    // complete JSON so closed transcripts without a final newline are counted
-    // while mid-write partial lines stay pending until completed.
-    if (carry.length > 0) {
-      let end = carry.length;
-      if (end > 0 && carry[end - 1] === 0x0d) {
-        end -= 1;
-      }
-      if (end > 0) {
-        const line = carry.toString("utf8", 0, end);
-        let completeJson = false;
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let matched = false;
+    const finish = (last: Buffer, eof: boolean) => {
+      const length = totalBytes + last.length;
+      if (metrics) metrics.maxLineBytes = Math.max(metrics.maxLineBytes, length);
+      if (!matched && !(eof && incremental)) return false;
+      if (chunks.length > 0 && last.length > 0) chunks.push(last);
+      const bytes =
+        chunks.length === 0
+          ? last
+          : chunks.length === 1
+            ? chunks[0]!
+            : Buffer.concat(chunks, length);
+      const line = bytes.toString("utf8", 0, bytes.at(-1) === 0x0d ? length - 1 : length);
+      if (eof && incremental) {
+        // Even a non-usage line must be complete before we advance past it.
         try {
           JSON.parse(line);
-          completeJson = true;
         } catch {
-          completeJson = false;
-        }
-        if (completeJson) {
-          if (mightCarryUsage(line, "claude")) {
-            const record = parseClaudeLine(line);
-            if (record !== null) records.push(record);
-          }
-          updateTail(carry);
-          nextOffset += carry.length;
+          return false;
         }
       }
-    }
-
-    return {
-      records,
-      nextOffset,
-      tailSignature: tailBuf.toString("hex"),
+      if (matched && line.length > 0) consume(line);
+      return true;
     };
+
+    while (position < size) {
+      const { bytesRead } = await handle.read(
+        buffer,
+        prefix,
+        Math.min(STREAM_CHUNK_BYTES, size - position),
+        position,
+      );
+      if (metrics) metrics.bytesRead += bytesRead;
+      if (bytesRead === 0) return null;
+      const chunk = buffer.subarray(0, prefix + bytesRead);
+      let from = prefix;
+      // Full reads also accept lone CR like readline. Offset reads use LF only.
+      let cr = incremental ? -1 : chunk.indexOf(0x0d, from);
+      let lf = chunk.indexOf(0x0a, from);
+      while (from < chunk.length) {
+        const end = Math.min(cr < 0 ? chunk.length : cr, lf < 0 ? chunk.length : lf);
+        if (!matched) {
+          const search = chunk.subarray(from - Math.min(totalBytes, prefix), end);
+          matched = needles.some((needle) => search.includes(needle));
+        }
+        const part = chunk.subarray(from, end);
+        if (end === chunk.length) {
+          chunks.push(Buffer.from(part));
+          totalBytes += part.length;
+          break;
+        }
+        finish(part, false);
+        chunks.length = 0;
+        totalBytes = 0;
+        matched = false;
+        from = end + 1;
+        if (end === cr) cr = chunk.indexOf(0x0d, from);
+        if (end === lf) lf = chunk.indexOf(0x0a, from);
+      }
+      if (incremental && from > prefix) {
+        nextOffset = position + from - prefix;
+        tailSignature = anchor(from, nextOffset);
+      }
+      position += bytesRead;
+      buffer.copyWithin(0, bytesRead, bytesRead + prefix);
+    }
+    if (totalBytes > 0 && finish(Buffer.alloc(0), true)) {
+      nextOffset = position;
+      tailSignature = anchor(prefix, position);
+    }
+    return { nextOffset, tailSignature };
   } catch {
     return null;
   } finally {
