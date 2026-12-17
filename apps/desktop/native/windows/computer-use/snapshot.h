@@ -1,5 +1,5 @@
 #pragma once
-#include "identity.h"
+#include "embeddedWebView.h"
 #include <uiautomation.h>
 
 namespace tl {
@@ -181,19 +181,24 @@ class WindowTree {
     Limits limits;
     uint32_t visited = 0;
 
-    Node describe(Element const& e, Text const& parent) const {
+    Node describe(Element const& e, Text const& parent, EmbeddedWebView* embedded = nullptr) const {
+        auto permitted = [&](DWORD candidate) {
+            return candidate == pid || (embedded && embedded->allow(candidate));
+        };
         Node n{e};
         auto& k = n.key;
         k.runtime = runtimeId(e.get());
         int process{};
         UIA_HWND native{};
-        if (FAILED(e->get_CachedProcessId(&process)) || static_cast<DWORD>(process) != pid ||
+        if (FAILED(e->get_CachedProcessId(&process)) || !permitted(static_cast<DWORD>(process)) ||
             FAILED(e->get_CachedNativeWindowHandle(&native))) return n;
         if (native) {
             auto window = reinterpret_cast<HWND>(native);
-            if (GetAncestor(window, GA_ROOT) != hwnd || windowPid(window) != pid) return n;
+            if (GetAncestor(window, GA_ROOT) != hwnd || !permitted(windowPid(window))) return n;
+            auto cls = lower(windowClass(window));
+            if (protectedWindowClass(cls)) return n;
             // Some Edit proxies omit IsPassword. Exclude the field before reading its name or value.
-            if ((GetWindowLongPtrW(window, GWL_STYLE) & ES_PASSWORD) && lower(windowClass(window)) == L"edit") {
+            if ((GetWindowLongPtrW(window, GWL_STYLE) & ES_PASSWORD) && (cls == L"edit" || cls.starts_with(L"richedit"))) {
                 n.hidden = true;
                 return n;
             }
@@ -310,11 +315,18 @@ public:
         }
         return path;
     }
-    Node refresh(Element const& e, Text const& parent) const {
+    // Only the foreground hit path traverses raw parents. Preserve the
+    // control-view filter for all snapshot and ref lookups.
+    void useRawHitCache() {
+        com_ptr<IUIAutomationCondition> raw;
+        check_hresult(uia->get_RawViewCondition(raw.put()));
+        check_hresult(cache->put_TreeFilter(raw.get()));
+    }
+    Node refresh(Element const& e, Text const& parent, EmbeddedWebView* embedded = nullptr) const {
         Element live;
         check_hresult(e->BuildUpdatedCache(cache.get(), live.put()));
         if (!live) stale();
-        return describe(live, parent);
+        return describe(live, parent, embedded);
     }
     Element parent(Element const& e) const {
         Element result;

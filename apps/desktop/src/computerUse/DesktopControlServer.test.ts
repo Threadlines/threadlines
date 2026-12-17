@@ -167,6 +167,29 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
         action: "press",
         params: { ...params, mode: "foreground", snapshotId: "s", ref: "e2", key: "Enter" },
       };
+      const point = { x: 23, y: 48 };
+      for (const [action, coordinates] of [
+        ["click", { frameId: "frame", point }],
+        ["scroll", { snapshotId: "snap", point, deltaY: 120 }],
+        ["drag", { frameId: "frame", from: point, to: { x: 60, y: 48 } }],
+      ] as const) {
+        const pointer = { ...params, ...coordinates };
+        expect(await post("computer/action", { ...read, action, params: pointer })).toMatchObject({
+          ok: false,
+          error: { code: "UNSUPPORTED_ACTION" },
+        });
+        expect(
+          await post("computer/action", {
+            ...read,
+            action,
+            params: { ...pointer, mode: "foreground" },
+          }),
+        ).toMatchObject({ ok: true });
+        expect(call).toHaveBeenLastCalledWith(
+          "foreground_" + action,
+          expect.objectContaining(pointer),
+        );
+      }
       const ocrTarget = { ...params, ref: "t1", snapshotId: "ocr-snapshot" };
       for (const action of ["click", "scroll"]) {
         const input = {

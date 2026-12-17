@@ -140,6 +140,7 @@ public:
             return Object{};
         }
         active.reset();
+        if (method == L"_finish") return Object{};
         if (managed && method == L"set_interaction") {
             interact = p.GetNamedBoolean(L"enabled");
             return Object{};
@@ -178,7 +179,7 @@ public:
             stale();
         revalidate(t);
         if (foregroundMethod(method)) {
-            auto result = active.emplace().prepare(t.hwnd, t.app, t.history, request);
+            auto result = active.emplace().prepare(t.hwnd, t.app, t.history, request, owner);
             revalidate(t);
             return result;
         }

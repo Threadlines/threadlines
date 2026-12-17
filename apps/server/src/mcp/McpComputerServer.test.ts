@@ -786,6 +786,7 @@ describe("McpComputerServer & ComputerControlService", () => {
             expect(instructions.includes("chrome_connect")).toBe(browser);
             expect(instructions.includes("computer_snapshot")).toBe(inspection);
             expect(instructions.includes("ocr=true")).toBe(inspection);
+            expect(instructions.includes("verified WebView2")).toBe(inspection);
             expect(instructions.includes("computer_press")).toBe(
               inspection && interaction && foreground,
             );
@@ -857,6 +858,17 @@ describe("McpComputerServer & ComputerControlService", () => {
             payload: { ok: true, result: { pickerIds: pickerActive ? ["picker"] : [] } },
           }),
           "/v1/computer/action": async (body) => {
+            if (body.action === "click" && (body.params as { frameId?: string }).frameId)
+              return {
+                payload: {
+                  ok: false,
+                  error: {
+                    code: "TARGET_DISABLED",
+                    message: "The control is disabled.",
+                    retryable: false,
+                  },
+                },
+              };
             if (body.action === "drag") {
               pickerActive = false;
               return {
@@ -1323,6 +1335,20 @@ describe("McpComputerServer & ComputerControlService", () => {
           );
           const savedTarget = { ...fgTarget, grantId: savedId };
           const textRef = { ...savedTarget, ref: "t1" };
+          const pointTarget = {
+            ...app,
+            windowId: 101,
+            grantId: savedId,
+            mode: "foreground",
+            frameId: "frame",
+            point: { x: 80, y: 40 },
+          };
+          expect((await read("computer_click", pointTarget)).structuredContent?.code).toBe(
+            "TARGET_DISABLED",
+          );
+          expect(
+            (await read("computer_scroll", { ...pointTarget, deltaY: 60 })).structuredContent,
+          ).toMatchObject({ grantId: savedId, performed: true });
           expect(
             (await read("computer_press", { ...textRef, key: "Home" })).structuredContent?.code,
           ).toBe("UNSUPPORTED_ACTION");

@@ -291,15 +291,19 @@ struct Broker {
             }
             return o.GetNamedObject(L"result");
         };
-        auto verify = [&](Object const& params) {
+        auto workerCall = [&](const wchar_t* method, Object const& params) {
             Object call;
             put(call, L"id", task.id);
-            put(call, L"method", L"_verify");
+            put(call, L"method", method);
             call.SetNamedValue(L"params", params);
             exchange(to_string(call.Stringify()));
         };
         Object outcome;
+        bool prepared = false;
         auto a = std::make_shared<Activity>();
+        ForegroundRun action{owner, input, task.ticket, *a, [&](Object const& params) {
+            workerCall(L"_verify", params);
+        }};
         try {
             hstring id;
             auto request = parse(task.line, id);
@@ -307,9 +311,9 @@ struct Broker {
             input.begin(task.ticket, a);
             checkIntegrity(GetCurrentProcess());
             checkDesktop();
+            prepared = true;
             auto info = exchange(task.line);
             input.check(task.ticket, *a);
-            ForegroundRun action{owner, input, task.ticket, *a, verify};
             InputMonitor monitor(*a);
             action.pin(integer(request.params, L"pid"), info);
             if (!task.overlayId.empty()) {
@@ -330,6 +334,11 @@ struct Broker {
             outcome = error(task.id, input.sent ? uncertain : unsupported);
         }
         if (!input.finish()) outcome = error(task.id, uncertain);
+        // Release the worker's UIA objects and verified process handles even on cancellation.
+        if (prepared && connected) {
+            try { workerCall(L"_finish", Object{}); }
+            catch (...) { connected = false; }
+        }
         if (a->taken || a->failed) {
             overlay.hide();
             input.cancel();

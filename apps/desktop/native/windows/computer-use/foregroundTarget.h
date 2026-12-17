@@ -69,6 +69,21 @@ inline void verifySelection(Selection selection, bool clear, bool selected) {
     if (!clear && selection != Selection::caret) throw unsupported;
 }
 
+// Check every ancestor, including non-control nodes in an embedded document.
+struct HitPath {
+    std::set<RuntimeId> seen;
+    bool disabled = false;
+
+    void visit(Node const& n) {
+        if (!n.valid || n.hidden || seen.size() >= 97 || n.key.runtime.empty() ||
+            !seen.insert(n.key.runtime).second) blocked();
+        if (!n.enabled) disabled = true;
+    }
+    void complete() const {
+        if (disabled) throw Failure{L"TARGET_DISABLED", L"The control is disabled."};
+    }
+};
+
 // Lives only in the MTA worker. No caller-supplied HWND ever reaches the
 // input broker. The broker consumes the private reply and never forwards it.
 struct ForegroundTarget {
@@ -79,8 +94,9 @@ struct ForegroundTarget {
     std::optional<Ref> saved;
     std::unique_ptr<WindowTree> tree;
     Path path;
+    std::optional<EmbeddedWebView> embedded;
 
-    Object prepare(HWND window, Identity const& app, History& history, Request const& r) {
+    Object prepare(HWND window, Identity const& app, History& history, Request const& r, DWORD owner) {
         hwnd = window;
         pid = app.pid;
         Object result;
@@ -98,7 +114,10 @@ struct ForegroundTarget {
         typing = r.method == L"foreground_type";
         keyboard = typing || r.method == L"foreground_press";
         clear = option(p, L"clear");
+        if (!keyboard && (!p.HasKey(L"ref") || Text(p.GetNamedString(L"ref")).starts_with(L"t")))
+            embedded.emplace(owner, pid, app.started);
         tree = std::make_unique<WindowTree>(hwnd, pid, Limits(Object{}));
+        if (embedded) tree->useRawHitCache();
         if (p.HasKey(L"frameId")) {
             if (p.HasKey(L"snapshotId") || p.HasKey(L"ref") || !history.frame ||
                 history.frame->id != p.GetNamedString(L"frameId") || history.frame->bounds != bounds) expired();
@@ -184,13 +203,18 @@ struct ForegroundTarget {
         // Coordinate clicks must also reject password controls and their children.
         Element root;
         check_hresult(client->ElementFromHandle(hwnd, root.put()));
-        for (unsigned depth = 0; hit && depth <= 24; ++depth) {
-            auto n = tree->refresh(hit, L"root");
-            if (!n.valid || n.hidden || !n.enabled) blocked();
+        com_ptr<IUIAutomationTreeWalker> raw;
+        check_hresult(client->get_RawViewWalker(raw.put()));
+        HitPath ancestors;
+        while (hit) {
+            auto n = tree->refresh(hit, L"root", embedded ? &*embedded : nullptr);
+            ancestors.visit(n);
             BOOL equal{};
             check_hresult(client->CompareElements(root.get(), hit.get(), &equal));
-            if (equal) return;
-            hit = tree->parent(hit);
+            if (equal) return ancestors.complete();
+            Element parent;
+            check_hresult(raw->GetParentElement(hit.get(), parent.put()));
+            hit = std::move(parent);
         }
         blocked();
     }

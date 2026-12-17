@@ -261,7 +261,7 @@ void ocrTests() {
             performAction(f.hwnd, app.pid, h, {method, p}, [] {});
         });
     auto prepare = [&](const wchar_t* method) {
-        return ForegroundTarget{}.prepare(f.hwnd, app, h, {method, p});
+        return ForegroundTarget{}.prepare(f.hwnd, app, h, {method, p}, GetCurrentProcessId());
     };
     for (auto method : {L"foreground_type", L"foreground_press"})
         fails(L"UNSUPPORTED_ACTION", [&]{ prepare(method); });
@@ -275,7 +275,7 @@ void ocrTests() {
     // point even when a caller supplies a valid ref and snapshot ID.
     h.snapshots.back().ocrRefs.at(L"t1") = {10, 60, 150, 100};
     ForegroundTarget password;
-    auto point = password.prepare(f.hwnd, app, h, {L"foreground_click", p});
+    auto point = password.prepare(f.hwnd, app, h, {L"foreground_click", p}, GetCurrentProcessId());
     fails(L"TARGET_BLOCKED", [&]{ password.verify(point); });
     h.retain(s);
     ++h.snapshots.back().bounds.dpi;
@@ -801,8 +801,17 @@ int wmain(int argc, wchar_t** argv) {
         if (argc == 3 && Text(argv[1]) == L"--worker") return coverProcess();
         if (argc == 4 && Text(argv[1]) == L"--worker" && Text(argv[3]) == L"--foreground")
             return foregroundClient(wcstoul(argv[2], nullptr, 10));
+        if (argc == 4 && Text(argv[1]) == L"--worker" && Text(argv[3]) == L"--foreground-off") {
+            std::string line;
+            Reader{GetStdHandle(STD_INPUT_HANDLE)}.line(line, 64);
+            return 0;
+        }
+        if (argc == 4 && Text(argv[1]) == L"--worker" && Text(argv[3]) == L"--managed")
+            return embeddedFixture(wcstoul(argv[2], nullptr, 10));
         if (argc == 4 && Text(argv[1]) == L"--worker") return blockedWorker();
         policyTests();
+        installedWebViewTest();
+        childWindowTest();
         ocrTests();
         foregroundTests();
         liveForegroundTests();

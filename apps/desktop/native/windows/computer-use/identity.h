@@ -65,6 +65,10 @@ inline bool belongsToOwner(DWORD pid, DWORD owner, Parents const& parents) {
     }
     return false;
 }
+inline void requireNormalIntegrity(DWORD level, DWORD access) {
+    if (level > SECURITY_MANDATORY_MEDIUM_RID || access)
+        throw Failure{L"TARGET_ELEVATED", L"Elevated or UIAccess windows cannot be inspected."};
+}
 inline void checkIntegrity(HANDLE process) {
     HANDLE raw{};
     if (!OpenProcessToken(process, TOKEN_QUERY, &raw)) blocked();
@@ -76,8 +80,7 @@ inline void checkIntegrity(HANDLE process) {
     auto level = *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1);
     DWORD access{};
     if (!GetTokenInformation(raw, TokenUIAccess, &access, sizeof(access), &bytes)) blocked();
-    if (level > SECURITY_MANDATORY_MEDIUM_RID || access)
-        throw Failure{L"TARGET_ELEVATED", L"Elevated or UIAccess windows cannot be inspected."};
+    requireNormalIntegrity(level, access);
 }
 
 inline Text verifiedPublisher(Text const& path, HANDLE file) {
@@ -119,7 +122,8 @@ inline Text appLabel(Metadata const& m) {
     return m.product.empty() ? m.filename : m.product;
 }
 
-inline void readVersion(Text const& path, Metadata& m) {
+template<class Visit>
+inline void visitVersions(Text const& path, Visit visit) {
     DWORD unused{};
     DWORD size = GetFileVersionInfoSizeW(path.c_str(), &unused);
     if (!size) return;
@@ -142,11 +146,17 @@ inline void readVersion(Text const& path, Metadata& m) {
                 return {};
             return Text(result, wcsnlen(result, n));
         };
+        visit(read);
+    }
+}
+
+inline void readVersion(Text const& path, Metadata& m) {
+    visitVersions(path, [&](auto read) {
         m.original = read(L"OriginalFilename");
         m.product = read(L"ProductName");
         m.description = read(L"FileDescription");
         if (protectedApp(m)) blocked();
-    }
+    });
 }
 
 inline Text contentHash(HANDLE file) {

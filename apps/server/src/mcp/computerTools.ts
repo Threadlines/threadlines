@@ -515,7 +515,7 @@ const windowsInspectionTools = [
   loadedUpFront(
     Tool.make(COMPUTER_SNAPSHOT_TOOL_NAME, {
       description:
-        "Read Windows UI Automation controls. Set ocr=true for WebView2, Electron, canvas or PDF text. Use the latest ocrItems refs (tN) only for foreground click or scroll in the approved process. Embedded content in another process is read-only. " +
+        "Read Windows UI Automation controls. Set ocr=true for WebView2, Electron, canvas or PDF text. In the host or verified WebView2 panes, use foreground click or scroll with the latest ocrItems refs (tN) or points. Drag uses points. Other embedded processes are read-only. " +
         pickerHelp,
       parameters: ComputerSnapshotToolInput,
       success: GenericResult,
