@@ -172,6 +172,45 @@ void policyTests() {
 }
 
 // A real, disposable window and an unrelated covering window on a separate GUI thread.
+std::atomic<UINT> commandSeen{};
+LRESULT CALLBACK testMenuProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_COMMAND && !lp) { commandSeen = LOWORD(wp); return 0; }
+    if (msg == WM_INITMENUPOPUP && GetMenuItemCount(reinterpret_cast<HMENU>(wp)) == 0)
+        AppendMenuW(reinterpret_cast<HMENU>(wp), MF_STRING, 123, L"R&&D...\tCtrl+R");
+    if (msg == WM_APP+16) {
+        auto popup = CreateWindowExW(WS_EX_NOACTIVATE, L"InspectionFixture", L"", WS_POPUP | WS_VISIBLE,
+            205, 126, 150, 72, w, nullptr, GetModuleHandleW(nullptr), nullptr);
+        CreateWindowW(L"EDIT",L"POPUP_SECRET",WS_CHILD | WS_VISIBLE | ES_PASSWORD,
+                      8, 8, 118, 44, popup, nullptr, GetModuleHandleW(nullptr), nullptr);
+        UpdateWindow(popup);
+        return reinterpret_cast<LRESULT>(popup);
+    }
+    if (msg == WM_APP+15) {
+        auto combo = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
+                                    160, 50, 120, 120, w, nullptr, GetModuleHandleW(nullptr), nullptr);
+        SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"First choice"));
+        SendMessageW(combo, CB_SHOWDROPDOWN, TRUE, 0);
+        return reinterpret_cast<LRESULT>(combo);
+    }
+    if (msg == WM_APP+14) {
+        // A separate top-level window and an owned titled dialog share the UI thread.
+        return reinterpret_cast<LRESULT>(CreateWindowExW(WS_EX_NOACTIVATE, L"STATIC",
+            wp ? L"Unrelated dialog" : L"", WS_POPUP | WS_VISIBLE | (wp ? WS_CAPTION : 0),
+            460, 40, 80, 80, wp ? w : nullptr, nullptr, GetModuleHandleW(nullptr), nullptr));
+    }
+    if (msg == WM_APP+13) {
+        RECT r{};
+        GetWindowRect(w, &r);
+        auto menu = CreatePopupMenu();
+        AppendMenuW(menu, MF_STRING, 125, L"Popup command");
+        AppendMenuW(menu, MF_STRING, 126, L"Other command");
+        TrackPopupMenuEx(menu, TPM_LEFTALIGN, r.left+(wp ? 205 : 15), r.top+95, w, nullptr);
+        DestroyMenu(menu);
+        return 0;
+    }
+    return DefWindowProcW(w,msg,wp,lp);
+}
+
 struct Fixture {
     std::promise<HWND> ready;
     std::thread gui;
@@ -179,7 +218,7 @@ struct Fixture {
     explicit Fixture(DWORD style, bool covered = true, bool ocr = false) : gui([this, style, covered, ocr] {
         WNDCLASSW wc{};
         wc.hInstance = GetModuleHandleW(nullptr);
-        wc.lpfnWndProc = DefWindowProcW;
+        wc.lpfnWndProc = testMenuProc;
         wc.lpszClassName = L"InspectionFixture";
         wc.hbrBackground = CreateSolidBrush(RGB(0, 200, 0));
         RegisterClassW(&wc);
@@ -220,6 +259,7 @@ struct Fixture {
         DeleteObject(wc.hbrBackground);
     }), hwnd(ready.get_future().get()) {}
     ~Fixture() {
+        if (hwnd) PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
         if (hwnd) PostThreadMessageW(GetWindowThreadProcessId(hwnd, nullptr), WM_QUIT, 0, 0);
         gui.join();
     }
@@ -697,6 +737,144 @@ std::vector<HWND> visibleLayers() {
     return layers;
 }
 
+void menuTests() {
+    Fixture f(WS_OVERLAPPEDWINDOW, false);
+    auto pid = GetCurrentProcessId();
+    History history;
+    auto invoke = [&](std::initializer_list<const wchar_t*> parts) {
+        Object p;
+        Array path;
+        for (auto part : parts) path.Append(JsonValue::CreateStringValue(part));
+        p.SetNamedValue(L"menuPath", path);
+        return menuCommand(f.hwnd, pid, history, p, []{});
+    };
+    fails(L"NEEDS_FOREGROUND", [&]{ invoke({L"View"}); });
+    auto sibling = reinterpret_cast<HWND>(SendMessageW(f.hwnd, WM_APP+14, 0, 0));
+    auto dialog = reinterpret_cast<HWND>(SendMessageW(f.hwnd, WM_APP+14, 1, 0));
+    require(sibling && dialog && !isOwnedPopup(f.hwnd,pid,sibling) &&
+            !isOwnedPopup(f.hwnd,pid,dialog), "unrelated windows on the same GUI thread");
+    auto custom = reinterpret_cast<HWND>(SendMessageW(f.hwnd, WM_APP+16, 0, 0));
+    DwmFlush();
+    Sleep(250);
+    require(isOwnedPopup(f.hwnd,pid,custom), "owned frameless popup");
+    std::cout << "Verified popup ownership" << std::endl;
+    auto frame = boundsOf(f.hwnd);
+    auto redacted = TreeReader(Object{}, frame, pid).read(f.hwnd, 42, history);
+    require(Text(redacted.Stringify()).find(L"POPUP_SECRET") == Text::npos, "private popup UIA");
+    if (GraphicsCaptureSession::IsSupported()) {
+        std::cout << "Verified popup accessibility masking" << std::endl;
+        auto pixels = captureWithPopups(f.hwnd,frame,{230-frame.x,154-frame.y,16,16});
+        require(std::all_of(pixels.begin(), pixels.end(), [](uint8_t c){return !c;}), "popup password pixels");
+    }
+    std::cout << "Popup password masking passed" << std::endl;
+    SendMessageW(custom, WM_CLOSE, 0, 0);
+    auto combo = reinterpret_cast<HWND>(SendMessageW(f.hwnd, WM_APP+15, 0, 0));
+    COMBOBOXINFO list{sizeof(list)};
+    require(combo && GetComboBoxInfo(combo, &list) && list.hwndList, "combo fixture");
+    Sleep(180);
+    auto dropdowns = activePopups(f.hwnd,pid);
+    std::cout << "ComboLBox child=" << !!(GetWindowLongW(list.hwndList,GWL_STYLE)&WS_CHILD)
+              << " active=" << dropdowns.size() << std::endl;
+    require(dropdowns.size()==1 && dropdowns.front()==list.hwndList, "active combo popup");
+    SendMessageW(combo, CB_SHOWDROPDOWN, FALSE, 0);
+    SendMessageW(combo, WM_CLOSE, 0, 0);
+    auto bar = CreateMenu(), view = CreatePopupMenu(), tools = CreatePopupMenu();
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(view), L"&View");
+    AppendMenuW(view, MF_POPUP, reinterpret_cast<UINT_PTR>(tools), L"T&ools\u2026");
+    AppendMenuW(view, MF_GRAYED, 124, L"Disabled");
+    require(SetMenu(f.hwnd,bar), "attach fixture menu");
+    DrawMenuBar(f.hwnd);
+    auto front = GetForegroundWindow();
+    POINT before{}, after{};
+    require(GetCursorPos(&before), "fixture cursor");
+    fails(L"TARGET_DISABLED", [&]{ invoke({L"View", L"Disabled"}); });
+    fails(L"TARGET_NOT_FOUND", [&]{ invoke({L"View", L"Missing"}); });
+    fails(L"TARGET_NOT_FOUND", [&]{ invoke({L"View"}); });
+    fails(L"INVALID_REQUEST", [&]{ invoke({L" View"}); });
+    MENUINFO style{sizeof(style), MIM_STYLE, MNS_NOTIFYBYPOS};
+    require(SetMenuInfo(bar, &style), "position menu");
+    fails(L"NEEDS_FOREGROUND", [&]{ invoke({L"view", L"Tools", L"R&D"}); });
+    style.dwStyle = 0;
+    require(SetMenuInfo(bar, &style), "command menu");
+    require(invoke({L"view", L"Tools", L"R&D"}).GetNamedBoolean(L"dispatched"), "menu dispatch");
+    for (int n=0; n<100 && !commandSeen; ++n) Sleep(10);
+    require(commandSeen == 123 && GetForegroundWindow() == front && GetCursorPos(&after) &&
+            before.x == after.x && before.y == after.y, "background menu touched focus or cursor");
+    std::cout << "Nested background menu, lazy refresh, disabled items and cursor passed" << std::endl;
+
+    auto b = boundsOf(f.hwnd);
+    WindowsOverlay overlay(pid);
+    auto ticket = overlay.epoch.load();
+    overlay.show(ticket, Cue{f.hwnd,pid});
+    overlay.finish(ticket);
+    PostMessageW(f.hwnd, WM_APP+13, 1, 0);
+    std::vector<HWND> menus;
+    for (int n=0; n<150 && menus.empty(); ++n) {
+        Sleep(10);
+        menus = activePopups(f.hwnd, pid);
+    }
+    require(menus.size()==1 && windowClass(menus.front())==L"#32768", "active menu owner");
+    auto menu = menus.front();
+    require(!isOwnedPopup(f.hwnd, pid+1, menu) && !isOwnedPopup(sibling,pid,menu), "foreign popup");
+    Sleep(300);
+    auto box = boundsOf(menu);
+    auto snapshot = TreeReader(Object{},b,pid).read(f.hwnd,42,history);
+    Text ref;
+    for (auto& [id, item] : history.snapshots.back().refs)
+        if (item.popup == menu && item.key.name == L"Popup command") ref = id;
+    if (ref.empty()) std::cerr << to_string(snapshot.GetNamedString(L"tree")) << std::endl;
+    require(!ref.empty(), "menu UIA ref");
+    require(visibleLayers().size()==4, "border lost over menu");
+    if (GraphicsCaptureSession::IsSupported()) {
+        auto visible = [&](auto grab) {
+            try {
+                auto pixels = grab();
+                auto offset = (size_t(8)*box.width+12)*4;
+                return offset+3 < pixels.size() && (pixels[offset]>50 || pixels[offset+2]>50);
+            } catch (Failure const&) { return false; }
+              catch (hresult_error const&) { return false; }
+        };
+        auto wgc = visible([&]{ return captureWindow(menu,box,{0,0,box.width,box.height}); });
+        auto printed = visible([&]{ return printPopup(f.hwnd,pid,menu,box); });
+        std::cout << "Menu pixel probe WGC=" << wgc << " PrintWindow=" << printed << std::endl;
+        require(wgc || printed, "no menu capture path");
+        auto pixels = captureWithPopups(f.hwnd,b,{0,0,b.width,b.height});
+        auto index = (size_t(box.y-b.y+8)*b.width + box.x-b.x+12)*4;
+        require(index+3<pixels.size() && (pixels[index]>50 || pixels[index+2]>50), "menu pixels");
+        require(screenshot(f.hwnd,b,Object{}).HasKey(L"width"), "encoded menu");
+        std::cout << "Composited menu pixels passed" << std::endl;
+    }
+    Object p;
+    put(p, L"snapshotId", history.snapshots.back().id);
+    put(p, L"ref", ref);
+    ForegroundTarget target;
+    auto keys = history;
+    auto info = target.prepare(f.hwnd, Identity{pid,1}, history, {L"foreground_click",p},pid);
+    auto point = readCoordinates(info);
+    InputState input;
+    Activity activity;
+    ForegroundRun run{pid,input,0,activity,[](Object const&){}};
+    run.hwnd=f.hwnd;
+    run.pid=pid;
+    run.bounds=b;
+    run.popup=menu;
+    run.popupBounds=box;
+    require(run.recipient(&point,false)==menu, "menu click recipient");
+    target.verify(info);
+    ForegroundTarget key;
+    put(p,L"key",L"ArrowDown");
+    auto keyInfo = key.prepare(f.hwnd, Identity{pid,1}, keys, {L"foreground_press",p},pid);
+    require(option(keyInfo,L"menuKey"), "recognize menu navigation");
+    run.menuKey = true;
+    auto focus = run.recipient(nullptr,true);
+    put(keyInfo,L"focus",std::to_wstring(reinterpret_cast<UINT_PTR>(focus)));
+    key.verify(keyInfo);
+    PostMessageW(f.hwnd, WM_CANCELMODE, 0, 0);
+    for (int i=0; i<100 && IsWindowVisible(menu); ++i) Sleep(10);
+    fails(L"STALE_SNAPSHOT", [&]{ target.verify(info); });
+    std::cout << "Live menu snapshot, foreground recipient, stale popup and steady border passed" << std::endl;
+}
+
 void overlayTests() {
     Fixture f(WS_POPUP,false);
     auto b = boundsOf(f.hwnd);
@@ -739,10 +917,10 @@ void overlayTests() {
                 require(pixels[i]<50 && pixels[i+1]>125 && pixels[i+2]<50, "overlay pixel in WGC");
         }
         broker.overlay.finish(ticket);
-        waitLayers(0);
+        waitLayers(4);
         broker.overlay.finish(ticket); // The next request failed before dispatch.
         Sleep(50);
-        require(visibleLayers().empty(), "expired cue revived");
+        require(visibleLayers().size()==4, "border lost or expired cue revived");
         broker.overlay.show(ticket,cue);
         waitLayers(5);
         bool answered = false;
@@ -826,6 +1004,7 @@ int wmain(int argc, wchar_t** argv) {
         liveTests(WS_OVERLAPPEDWINDOW);
         actionTests();
         overlayTests();
+        menuTests();
         cancellationTests();
         return 0;
     } catch (tl::Failure const& e) {

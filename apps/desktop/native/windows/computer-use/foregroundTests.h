@@ -300,6 +300,25 @@ int foregroundClient(DWORD parent) {
         fails(L"WINDOW_OCCLUDED", [&]{ action.guard(&coveredPoint, false); });
         action.run(r, info);
         require(input.sent && input.finish(), "live SendInput");
+
+        PostMessageW(window, WM_APP+13, 0, 0);
+        for (int i=0; i<100 && activePopups(window,parent).empty(); ++i) Sleep(10);
+        Sleep(200);
+        TreeReader(Object{}, bounds, parent).read(window, 1, history);
+        Object menu;
+        put(menu, L"snapshotId", history.snapshots.back().id);
+        for (auto& [ref, saved] : history.snapshots.back().refs)
+            if (saved.popup && saved.key.name == L"Popup command") put(menu, L"ref", ref);
+        require(menu.HasKey(L"ref"), "menu target");
+        Request click{L"foreground_click",menu};
+        ForegroundTarget item;
+        auto popup = item.prepare(window, app, history, click, owner);
+        input.begin(0, activity);
+        ForegroundRun choose{owner,input,0,*activity,[&](Object const& args){ item.verify(args); }};
+        choose.pin(parent,popup);
+        monitor.waitForPause([&]{ choose.check(); });
+        choose.run(click,popup);
+        require(input.sent && input.finish(), "live menu click");
         return 0;
     } catch (Failure const& e) {
         std::cout << to_string(e.code) << ": " << to_string(e.message) << std::endl;
@@ -330,7 +349,10 @@ void liveForegroundTests() {
             std::cerr << "live foreground client: " << diag << std::endl;
         require(false, "live foreground client");
     }
-    std::cout << "Live foreground SendInput and occlusion passed" << std::endl;
+    for (int i=0; i<100 && commandSeen != 125; ++i) Sleep(10);
+    require(commandSeen == 125, "foreground menu command");
+    commandSeen = 0;
+    std::cout << "Live foreground SendInput, menu click and occlusion passed" << std::endl;
 }
 
 // A second process puts a real child HWND in the disposable host. No input is sent.

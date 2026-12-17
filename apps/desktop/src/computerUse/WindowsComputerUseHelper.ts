@@ -171,7 +171,7 @@ export class WindowsComputerUseHelper extends NativeHelperSupervisor {
           "foreground_app",
         ].includes(method)
       ) &&
-      !(this.interaction && ["click", "type", "scroll"].includes(method))
+      !(this.interaction && ["click", "type", "scroll", "menu"].includes(method))
     ) {
       return {
         code: "UNSUPPORTED_ACTION",

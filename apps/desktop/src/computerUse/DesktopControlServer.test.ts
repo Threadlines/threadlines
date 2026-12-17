@@ -298,7 +298,17 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       await post("settings/sync", { enableWindowsAppInspection: true });
       const first = (await register(42))!;
       const other = (await register(19, undefined, { ...testCaller, threadId: "other" }))!;
+      const hide = vi.spyOn(runtime["windowsThreads"].get(testCaller.threadId)!, "hideOverlay");
+      const border = runtime.registry.getGrant(first.grantId)!;
+      runtime.overlay.beginWindowsAction(border, "Reading controls");
+      runtime.overlay.beginWindowsAction(
+        runtime.registry.getGrant(other.grantId)!,
+        "Reading controls",
+      );
+      expect(hide).toHaveBeenCalledTimes(1);
+      runtime.overlay.beginWindowsAction(border, "Reading controls");
       await post("overlay/thread-idle", { threadId: testCaller.threadId });
+      expect(hide).toHaveBeenCalledTimes(2);
       expect(pill).toHaveBeenLastCalledWith(
         expect.objectContaining({ grants: [other.grantId] }),
         false,
@@ -457,7 +467,9 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       const hide = vi.spyOn(worker, "hideOverlay");
       const grant = runtime.registry.getGrant(grantId)!;
       const before = runtime.overlay.beginWindowsAction(grant, "Reading controls");
+      runtime.overlay.finishWindowsAction(before);
       const after = runtime.overlay.beginWindowsAction(grant, "Taking screenshot");
+      expect(hide).not.toHaveBeenCalled();
       worker["onEvent"]({ event: "monitor", overlayId: after, x: -960, y: 540 });
       worker["onEvent"]({ event: "monitor", overlayId: before, x: 500, y: 500 });
       expect(stopMode).toHaveBeenLastCalledWith(
@@ -467,7 +479,9 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
         }),
         false,
       );
-      hide.mockClear();
+      runtime.overlay.finishWindowsAction(after);
+      await new Promise((resolve) => setTimeout(resolve, 720));
+      expect(hide).not.toHaveBeenCalled();
       worker["onEvent"]({ event: "takeover" });
       expect(hide).toHaveBeenCalled();
       expect(runtime["foregroundTakenOver"]).toBe(true);
@@ -484,6 +498,18 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
         expect(await post("computer/" + route, read)).toMatchObject({ ok: true });
       expect(
         await post("computer/snapshot", { ...read, params: { ...params, windowId: 9 } }),
+      ).toMatchObject({ ok: false });
+      const menu = { ...params, action: "menu", menuPath: ["View", "Refresh"] };
+      expect(await post("computer/action", { ...read, action: "app", params: menu })).toMatchObject(
+        { ok: true },
+      );
+      expect(call).toHaveBeenLastCalledWith("menu", expect.objectContaining(menu));
+      expect(
+        await post("computer/action", {
+          ...read,
+          action: "app",
+          params: { ...menu, mode: "foreground" },
+        }),
       ).toMatchObject({ ok: false });
       const press = {
         caller,

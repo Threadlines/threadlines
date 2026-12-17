@@ -4448,6 +4448,8 @@ export const makeComputerControlService = (
         }).pipe(
           Effect.tapError((err) => {
             if (selected.status === "paused" || err.code === "GRANT_PAUSED") return Effect.void;
+            if (err.code === "TARGET_NOT_FOUND" && input.mutation?.params.action === "menu")
+              return Effect.void;
             if (err.code === "TARGET_NOT_FOUND" || err.code === "TARGET_EXITED") {
               if (!grantsById.has(grantId)) return Effect.void;
               endWindowsGrant(selected);
@@ -5003,7 +5005,12 @@ export const makeComputerControlService = (
         scroll: "Scrolling",
         drag: "Dragging in the window",
         press: "Pressing " + String(params.key),
-        app: params.action === "restore" ? "Restoring the window" : "Focusing the window",
+        app:
+          params.action === "menu"
+            ? "Choosing menu item"
+            : params.action === "restore"
+              ? "Restoring the window"
+              : "Focusing the window",
       }[action];
       return inspectWindow(
         scope,

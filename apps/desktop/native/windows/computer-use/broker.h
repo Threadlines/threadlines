@@ -352,7 +352,7 @@ struct Broker {
     Cue cueFor(Task const& task, Request const& r, HWND hwnd, Object const& target) {
         Cue cue{hwnd, integer(r.params,L"pid")};
         if (task.overlayId.empty() || task.visual != overlay.epoch) return cue;
-        cue.click = r.method == L"click" || r.method == L"foreground_click";
+        cue.click = r.method == L"menu" || r.method == L"click" || r.method == L"foreground_click";
         cue.drag = r.method == L"foreground_drag";
         if (r.method == L"scroll" || r.method == L"foreground_scroll") {
             auto direction = [](double n){ return (n>0)-(n<0); };

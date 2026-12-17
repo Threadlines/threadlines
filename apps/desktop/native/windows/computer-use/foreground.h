@@ -94,6 +94,9 @@ struct ForegroundRun {
     std::optional<POINT> keyTarget;
     std::optional<EmbeddedWebView> embedded;
 
+    HWND popup{};
+    Bounds popupBounds{};
+    bool menuKey{};
     void check() const { state.check(ticket, activity); }
     void pin(DWORD target, Object const& info) {
         pid = target;
@@ -107,6 +110,13 @@ struct ForegroundRun {
         if (!parents.contains(pid) || belongsToOwner(pid, owner, parents)) blocked();
         embedded.emplace(owner, pid, (uint64_t(birth.dwHighDateTime) << 32) | birth.dwLowDateTime);
         cls = windowClass(hwnd);
+        if (info.HasKey(L"popup")) {
+            popup = reinterpret_cast<HWND>(UINT_PTR(std::stoull(Text(info.GetNamedString(L"popup")))));
+            if (!isOwnedPopup(hwnd, pid, popup)) expired();
+            popupBounds = boundsOf(popup);
+            menuKey = option(info, L"menuKey");
+            embedded.reset();
+        }
         if (info.HasKey(L"dpi")) {
             bounds = {int(info.GetNamedNumber(L"left")), int(info.GetNamedNumber(L"top")),
                       int(integer(info, L"width")), int(integer(info, L"height")), integer(info, L"dpi")};
@@ -142,7 +152,9 @@ struct ForegroundRun {
         guard(nullptr, false);
     }
     bool inside(HWND w, bool allowWebView) {
-        if (!w || GetAncestor(w, GA_ROOT) != hwnd || protectedWindowClass(windowClass(w))) return false;
+        if (!w || protectedWindowClass(windowClass(w))) return false;
+        auto root = GetAncestor(w, GA_ROOT);
+        if (root != hwnd) return root == popup && windowPid(w) == pid && isOwnedPopup(hwnd, pid, root);
         auto candidate = windowPid(w);
         if (candidate == pid) return true;
         return allowWebView && embedded && embedded->allow(candidate) &&
@@ -150,22 +162,40 @@ struct ForegroundRun {
     }
     HWND guard(POINT const* at, bool keyboard) {
         identity();
+        return recipient(at, keyboard);
+    }
+    HWND recipient(POINT const* at, bool keyboard) {
+        if (popup && (!isOwnedPopup(hwnd, pid, popup) || boundsOf(popup) != popupBounds)) expired();
         GUITHREADINFO gui{sizeof(GUITHREADINFO)};
         if (IsIconic(hwnd) || !IsWindowEnabled(hwnd) || GetForegroundWindow() != hwnd ||
-            !GetGUIThreadInfo(0, &gui) || gui.hwndActive != hwnd || gui.hwndMenuOwner ||
+            !GetGUIThreadInfo(0, &gui) || gui.hwndActive != hwnd || (gui.hwndMenuOwner && gui.hwndMenuOwner != hwnd) ||
             gui.hwndMoveSize || windowPid(hwnd) != pid) throw lostFocus;
-        if (gui.hwndCapture && (!dragging || !inside(gui.hwndCapture, true))) throw covered;
+        if (keyboard && menuKey != (gui.hwndMenuOwner == hwnd)) throw lostFocus;
+        if (gui.hwndCapture) {
+            auto capture = gui.hwndCapture;
+            auto root = GetAncestor(capture, GA_ROOT);
+            bool owned = isOwnedPopup(hwnd, pid, root);
+            bool menu = gui.hwndMenuOwner == hwnd || (owned && lower(windowClass(root)) == L"combolbox") ||
+                (popup && lower(windowClass(popup)) == L"combolbox");
+            if (menu) {
+                if ((!owned && root != hwnd) || windowPid(capture) != pid ||
+                    protectedWindowClass(windowClass(capture))) throw covered;
+            } else if (!dragging || !inside(capture, true)) throw covered;
+        }
         HWND hit{};
         if (at) {
-            if (!inWindow(bounds, *at) || !MonitorFromPoint(*at, MONITOR_DEFAULTTONULL)) throw covered;
+            if (!inWindow(popup ? popupBounds : bounds, *at) || !MonitorFromPoint(*at, MONITOR_DEFAULTTONULL)) throw covered;
             hit = WindowFromPoint(*at);
             // Verifying a new process can take time. Recheck the actual recipient afterwards.
-            if (!inside(hit, true) || WindowFromPoint(*at) != hit) throw covered;
+            if (GetAncestor(hit, GA_ROOT) != (popup ? popup : hwnd) || !inside(hit, true) || WindowFromPoint(*at) != hit) throw covered;
             if (GetForegroundWindow() != hwnd || windowPid(hwnd) != pid) throw lostFocus;
         }
-        if (keyboard && (!inside(gui.hwndFocus, false) ||
-            (lower(windowClass(gui.hwndFocus)) == L"edit" &&
-             (GetWindowLongPtrW(gui.hwndFocus, GWL_STYLE) & ES_PASSWORD)))) blocked();
+        if (keyboard && !(menuKey && !gui.hwndFocus)) {
+            if (!inside(gui.hwndFocus, false)) blocked();
+            auto name = lower(windowClass(gui.hwndFocus));
+            if ((name == L"edit" || name.starts_with(L"richedit")) &&
+                (GetWindowLongPtrW(gui.hwndFocus, GWL_STYLE) & ES_PASSWORD)) blocked();
+        }
         check();
         return at ? hit : gui.hwndFocus;
     }
@@ -204,7 +234,7 @@ struct ForegroundRun {
             if (indicate) indicate(at);
             return at;
         }
-        auto landed = waitForCursor(at, bounds, [&]{ check(); }, GetCursorPos);
+        auto landed = waitForCursor(at, popup ? popupBounds : bounds, [&]{ check(); }, GetCursorPos);
         guard(&landed, false);
         if (dragging && indicate) indicate(landed);
         return landed;

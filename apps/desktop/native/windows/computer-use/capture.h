@@ -1,5 +1,5 @@
 #pragma once
-#include "identity.h"
+#include "masks.h"
 #include <d3d11.h>
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
@@ -106,13 +106,80 @@ inline std::vector<uint8_t> captureWindow(HWND hwnd, Bounds bounds, Crop crop) {
     return pixels;
 }
 
+// Some transient popups do not expose a WGC item.
+// Print only the verified popup, never the desktop behind or in front of it.
+inline std::vector<uint8_t> printPopup(HWND host, DWORD pid, HWND popup, Bounds b) {
+    RECT rect{};
+    checkCapture(popup);
+    if (!isOwnedPopup(host, pid, popup) || !GetWindowRect(popup, &rect) ||
+        rect.left != b.x || rect.top != b.y || rect.right != b.x+b.width ||
+        rect.bottom != b.y+b.height) unavailable();
+    std::vector<uint8_t> pixels(size_t(b.width)*b.height*4);
+    BITMAPINFO info{};
+    auto& header = info.bmiHeader;
+    header.biSize = sizeof(header);
+    header.biWidth = b.width;
+    header.biHeight = -b.height;
+    header.biPlanes = 1;
+    header.biBitCount = 32;
+    void* bits{};
+    auto dc = CreateCompatibleDC(nullptr);
+    if (!dc) unavailable();
+    auto bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    auto old = bitmap ? SelectObject(dc, bitmap) : nullptr;
+    bool printed = old && PrintWindow(popup, dc, PW_RENDERFULLCONTENT);
+    if (printed) {
+        GdiFlush();
+        memcpy(pixels.data(), bits, pixels.size());
+    }
+    if (old) SelectObject(dc, old);
+    if (bitmap) DeleteObject(bitmap);
+    DeleteDC(dc);
+    checkCapture(popup);
+    if (!printed || !isOwnedPopup(host, pid, popup) || boundsOf(popup) != b) unavailable();
+    for (size_t i=3; i<pixels.size(); i+=4) pixels[i]=255;
+    return pixels;
+}
+
+inline std::vector<uint8_t> captureWithPopups(HWND hwnd, Bounds b, Crop crop) {
+    auto pid = windowPid(hwnd);
+    auto popups = activePopups(hwnd, pid);
+    auto pixels = captureWindow(hwnd, b, crop);
+    RECT dest{b.x+crop.x, b.y+crop.y, b.x+crop.x+crop.width, b.y+crop.y+crop.height};
+    for (auto it = popups.rbegin(); it != popups.rend(); ++it) {
+        HWND w = *it;
+        if (!isOwnedPopup(hwnd, pid, w)) unavailable();
+        checkCapture(w);
+        auto box = boundsOf(w);
+        RECT src{box.x,box.y,box.x+box.width,box.y+box.height}, hit{};
+        if (!IntersectRect(&hit, &dest, &src)) continue;
+        if (int64_t(box.width)*box.height > 16000000) unavailable();
+        OcrMasks before(w);
+        std::vector<uint8_t> layer;
+        try { layer = captureWindow(w, box, {0,0,box.width,box.height}); }
+        catch (hresult_error const&) { layer = printPopup(hwnd, pid, w, box); }
+        catch (Failure const&) { layer = printPopup(hwnd, pid, w, box); }
+        OcrMasks after(w);
+        checkCapture(w);
+        if (!isOwnedPopup(hwnd, pid, w) || boundsOf(w) != box || !before.matches(after)) unavailable();
+        after.apply(layer, box);
+        for (LONG y=hit.top; y<hit.bottom; ++y) {
+            auto from = (size_t(y-src.top)*box.width + hit.left-src.left)*4;
+            auto to = (size_t(y-dest.top)*crop.width + hit.left-dest.left)*4;
+            memcpy(pixels.data()+to, layer.data()+from, size_t(hit.right-hit.left)*4);
+        }
+    }
+    if (activePopups(hwnd, pid) != popups) unavailable();
+    return pixels;
+}
+
 inline Object screenshot(HWND hwnd, Bounds bounds, Object const& params) {
     using namespace winrt::Windows::Graphics::Imaging;
     using namespace winrt::Windows::Storage::Streams;
     auto crop = cropFor(bounds, params);
     auto budget = std::min(1'200'000u, integer(params, L"maxBytes", 1'200'000));
     if (!budget) invalid();
-    auto pixels = captureWindow(hwnd, bounds, crop);
+    auto pixels = captureWithPopups(hwnd, bounds, crop);
     auto w = std::max(1, int(std::round(crop.width / bounds.scale())));
     auto h = std::max(1, int(std::round(crop.height / bounds.scale())));
     for (int attempt = 0; attempt < 10; ++attempt) {

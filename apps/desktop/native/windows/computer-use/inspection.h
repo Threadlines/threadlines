@@ -1,5 +1,6 @@
 #pragma once
 #include "ocr.h"
+#include "menu.h"
 #include "launch.h"
 #include "foregroundTarget.h"
 
@@ -282,6 +283,8 @@ public:
             revalidate(t);
             return result;
         }
+        if (method == L"menu")
+            return menuCommand(t.hwnd, t.app.pid, t.history, p, [&]{ revalidate(t); });
         if (mutation(method))
             return performAction(t.hwnd, t.app.pid, t.history, request, [&]{ revalidate(t); });
         if (method == L"window_info") {
@@ -293,6 +296,7 @@ public:
         auto bounds = boundsOf(t.hwnd);
         Object result;
         History pending;
+        auto popups = popupFrames(t.hwnd, t.app.pid);
         if (method == L"snapshot") {
             result = TreeReader(p, bounds, t.app.pid).read(t.hwnd, id, pending);
             if (ocr) result.SetNamedValue(L"ocrItems", readOcr(t.hwnd, pending.snapshots.back()));
@@ -302,12 +306,12 @@ public:
             checkCapture(t.hwnd);
             if (foregroundEnabled) {
                 t.history.frame = Frame{uuid(), bounds, cropFor(bounds, p),
-                                        integer(result, L"width"), integer(result, L"height")};
+                                        integer(result, L"width"), integer(result, L"height"), popups};
                 put(result, L"frameId", t.history.frame->id);
             }
         }
         revalidate(t);
-        if (boundsOf(t.hwnd) != bounds) stale();
+        if (boundsOf(t.hwnd) != bounds || popupFrames(t.hwnd, t.app.pid) != popups) stale();
         if (!pending.snapshots.empty()) t.history.retain(std::move(pending.snapshots.back()));
         return result;
     }

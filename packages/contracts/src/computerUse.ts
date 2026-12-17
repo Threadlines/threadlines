@@ -701,7 +701,13 @@ export const WindowsActionInputs = {
     from: ComputerPointSchema,
     to: ComputerPointSchema,
   }),
-  app: Schema.Struct({ ...windowsForeground, action: Schema.Literals(["focus", "restore"]) }),
+  app: Schema.Struct({
+    ...windowsWindow,
+    grantId: windowsForeground.grantId,
+    mode: windowsMode,
+    action: Schema.Literals(["focus", "restore", "menu"]),
+    menuPath: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  }),
 };
 
 export function isWindowsOcrRef(ref: unknown): boolean {
@@ -733,6 +739,25 @@ export function validWindowsAction(
     !!p.ref &&
     p.frameId === undefined &&
     p.point === undefined;
+  if (action === "app" && p.action === "menu")
+    return (
+      !foreground &&
+      Array.isArray(p.menuPath) &&
+      p.menuPath.length >= 1 &&
+      p.menuPath.length <= 6 &&
+      p.menuPath.every(
+        (s: unknown) =>
+          typeof s === "string" &&
+          s.length > 0 &&
+          s.length <= 160 &&
+          s === s.trim() &&
+          !s.includes("\0"),
+      ) &&
+      Object.keys(p).every((k) =>
+        ["bundleId", "pid", "windowId", "grantId", "action", "menuPath", "mode"].includes(k),
+      )
+    );
+  if (p.menuPath !== undefined) return false;
   const basic = action === "click" || action === "type" || action === "scroll";
   if (!foreground)
     return basic && ref && !p.doubleClick && (p.button === undefined || p.button === "left");
@@ -742,7 +767,7 @@ export function validWindowsAction(
     return (
       ref &&
       typeof p.key === "string" &&
-      /^(enter|tab|shift\+tab|escape|space|backspace|delete|home|end|left|right|up|down|pageup|pagedown)$/iu.test(
+      /^(enter|tab|shift\+tab|escape|space|backspace|delete|home|end|(?:arrow)?(?:left|right|up|down)|pageup|pagedown)$/iu.test(
         p.key,
       )
     );

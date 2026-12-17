@@ -87,7 +87,8 @@ struct HitPath {
 // Lives only in the MTA worker. No caller-supplied HWND ever reaches the
 // input broker. The broker consumes the private reply and never forwards it.
 struct ForegroundTarget {
-    HWND hwnd{};
+    HWND hwnd{}, popup{};
+    bool menuKey{}, menuEnter{};
     DWORD pid{};
     Bounds bounds{};
     bool keyboard{}, typing{}, clear{};
@@ -95,6 +96,25 @@ struct ForegroundTarget {
     std::unique_ptr<WindowTree> tree;
     Path path;
     std::optional<EmbeddedWebView> embedded;
+
+    void selectRoot(HWND w, Object const& result) {
+        if (!isOwnedPopup(hwnd, pid, w)) expired();
+        popup = w;
+        embedded.reset();
+        tree = std::make_unique<WindowTree>(popup, pid, Limits(Object{}), hwnd);
+        put(result, L"popup", std::to_wstring(reinterpret_cast<UINT_PTR>(w)));
+    }
+    void pointRoot(Object const& result, std::vector<PopupFrame> const& popups) {
+        for (auto const& frame : popups) {
+            auto& b = frame.bounds;
+            RECT rect{b.x, b.y, b.x+b.width, b.y+b.height};
+            if (PtInRect(&rect, readCoordinates(result))) {
+                selectRoot(frame.window, result);
+                tree->useRawHitCache();
+                return;
+            }
+        }
+    }
 
     Object prepare(HWND window, Identity const& app, History& history, Request const& r, DWORD owner) {
         hwnd = window;
@@ -118,13 +138,14 @@ struct ForegroundTarget {
             embedded.emplace(owner, pid, app.started);
         tree = std::make_unique<WindowTree>(hwnd, pid, Limits(Object{}));
         if (embedded) tree->useRawHitCache();
+        auto popups = popupFrames(hwnd, pid);
         if (p.HasKey(L"frameId")) {
             if (p.HasKey(L"snapshotId") || p.HasKey(L"ref") || !history.frame ||
-                history.frame->id != p.GetNamedString(L"frameId") || history.frame->bounds != bounds) expired();
+                history.frame->id != p.GetNamedString(L"frameId") || history.frame->bounds != bounds || history.frame->popups != popups) expired();
         } else {
             auto id = p.GetNamedString(L"snapshotId");
             bool found = false;
-            for (auto& s : history.snapshots) if (s.id == id && s.bounds == bounds) found = true;
+            for (auto& s : history.snapshots) if (s.id == id && s.bounds == bounds && s.popups == popups) found = true;
             if (!found) expired();
         }
         auto point = [&](const wchar_t* key) {
@@ -143,16 +164,29 @@ struct ForegroundTarget {
                 auto box = it->second;
                 coordinates(result, {bounds.x + std::midpoint(box.left, box.right),
                                      bounds.y + std::midpoint(box.top, box.bottom)});
+                pointRoot(result, popups);
                 history.invalidate();
                 return result;
             }
             saved = lookup(history, p);
+            if (saved->popup) selectRoot(saved->popup, result);
             path = tree->resolve(*saved);
             refreshPath(*tree, path);
             checkLive(path.back());
             if (typing && (!saved->writable || saved->key.type != UIA_EditControlTypeId)) throw unsupported;
             if (typing) flag(result, L"selectAll", clear && !saved->original.empty);
             if (keyboard) {
+                GUITHREADINFO gui{sizeof(gui)};
+                if (!GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, nullptr), &gui)) throw lostFocus;
+                if (gui.hwndMenuOwner) {
+                    if (typing || gui.hwndMenuOwner != hwnd || !popup || windowClass(popup) != L"#32768")
+                        throw lostFocus;
+                    auto vk = shortcut(Text(p.GetNamedString(L"key"))).front().ki.wVk;
+                    if (vk != VK_ESCAPE && vk != VK_RETURN && (vk < VK_LEFT || vk > VK_DOWN)) throw unsupported;
+                    menuKey = true;
+                    menuEnter = vk == VK_RETURN;
+                    flag(result, L"menuKey", true);
+                } else if (popup) throw lostFocus;
                 RECT box{};
                 if (SUCCEEDED(path.back().element->get_CurrentBoundingRectangle(&box)) && !IsRectEmpty(&box))
                     coordinates(result, {std::midpoint(box.left, box.right), std::midpoint(box.top, box.bottom)});
@@ -168,7 +202,10 @@ struct ForegroundTarget {
             Object end;
             coordinates(end, point(L"to"));
             result.SetNamedValue(L"end", end);
-        } else coordinates(result, point(L"point"));
+        } else {
+            coordinates(result, point(L"point"));
+            pointRoot(result, popups);
+        }
         history.invalidate();
         return result;
     }
@@ -186,8 +223,28 @@ struct ForegroundTarget {
     }
     void verify(Object const& p) {
         if (!tree || boundsOf(hwnd) != bounds) expired();
+        tree->checkRoot();
         auto client = automation();
         Element hit;
+        if (menuKey) {
+            refreshPath(*tree, path);
+            // Menu loops often leave keyboard focus on the previous control.
+            // Check that control separately, including its raw UIA ancestors.
+            auto focus = reinterpret_cast<HWND>(UINT_PTR(std::stoull(Text(p.GetNamedString(L"focus")))));
+            if (focus) {
+                auto root = GetAncestor(focus, GA_ROOT);
+                if (root != hwnd && root != popup) blocked();
+                check_hresult(client->ElementFromHandle(focus, hit.put()));
+                WindowTree focused(root, pid, Limits(Object{}), hwnd);
+                focused.useRawHitCache();
+                verifyHit(focused, root, hit, nullptr);
+            }
+            // Enter invokes the highlighted item. Require the same live focused
+            // ref as a normal key press, even when the menu owns the input loop.
+            if (!menuEnter) return;
+            if (path.back().key.type != UIA_MenuItemControlTypeId) throw lostFocus;
+            hit = nullptr;
+        }
         if (keyboard) check_hresult(client->GetFocusedElement(hit.put()));
         else check_hresult(client->ElementFromPoint(readCoordinates(p), hit.put()));
         if (!hit) blocked();
@@ -200,14 +257,18 @@ struct ForegroundTarget {
             if (typing) verifyEdit(n, p, reinterpret_cast<HWND>(UINT_PTR(std::stoull(
                 Text(p.GetNamedString(L"focus"))))));
         }
+        verifyHit(*tree, popup ? popup : hwnd, hit, embedded ? &*embedded : nullptr);
+    }
+    static void verifyHit(WindowTree& view, HWND window, Element hit, EmbeddedWebView* web) {
+        auto client = automation();
         // Coordinate clicks must also reject password controls and their children.
         Element root;
-        check_hresult(client->ElementFromHandle(hwnd, root.put()));
+        check_hresult(client->ElementFromHandle(window, root.put()));
         com_ptr<IUIAutomationTreeWalker> raw;
         check_hresult(client->get_RawViewWalker(raw.put()));
         HitPath ancestors;
         while (hit) {
-            auto n = tree->refresh(hit, L"root", embedded ? &*embedded : nullptr);
+            auto n = view.refresh(hit, L"root", web);
             ancestors.visit(n);
             BOOL equal{};
             check_hresult(client->CompareElements(root.get(), hit.get(), &equal));

@@ -1,5 +1,5 @@
 #pragma once
-#include "common.h"
+#include "popup.h"
 #include <dwmapi.h>
 #include <atomic>
 #include <mutex>
@@ -144,6 +144,7 @@ inline bool edgesVisible(HWND target, RECT frame, int inset) {
         if (!IsWindowVisible(above) || IsIconic(above)) continue;
         DWORD pid{}, cloaked{};
         GetWindowThreadProcessId(above,&pid);
+        if (isOwnedPopup(target,pid,above)) continue;
         if (pid == GetCurrentProcessId() && (GetWindowLongW(above,GWL_EXSTYLE)&overlayStyles)==overlayStyles)
             continue;
         RECT box{}, hit{};
@@ -163,6 +164,7 @@ class WindowsOverlay {
         uint64_t ticket{}, start{}, until{};
         std::optional<POINT> trail;
         bool finished = false;
+        uint64_t pointerUntil = UINT64_MAX;
     };
     std::mutex mutex;
     Frame pending;
@@ -220,15 +222,15 @@ class WindowsOverlay {
             } else if (front && IsWindowVisible(tracking) && !IsIconic(tracking) &&
                        SUCCEEDED(DwmGetWindowAttribute(tracking,DWMWA_CLOAKED,&cloaked,sizeof(cloaked))) && !cloaked &&
                        SUCCEEDED(DwmGetWindowAttribute(tracking,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r))) &&
-                       (front == tracking || (GetWindowRect(front,&cover) && !IntersectRect(&overlap,&r,&cover)))) {
+                       (front == tracking || isOwnedPopup(tracking,pid,front) || (GetWindowRect(front,&cover) && !IntersectRect(&overlap,&r,&cover)))) {
                 if (!held) {
                     auto result = WaitForSingleObject(exclusive.get(),0);
                     held = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
                 }
                 auto dpi = std::clamp(GetDpiForWindow(tracking),96u,480u);
                 if (held && edgesVisible(tracking,r,MulDiv(9,dpi,96)) && painter.border(r,dpi)) {
-                    if (cue.point && PtInRect(&r,*cue.point) &&
-                        GetAncestor(WindowFromPoint(*cue.point),GA_ROOT) == tracking) {
+                    auto root = cue.point && now < f.pointerUntil ? GetAncestor(WindowFromPoint(*cue.point),GA_ROOT) : nullptr;
+                    if (root && (root == tracking || isOwnedPopup(tracking,pid,root))) {
                         auto elapsed = now-f.start;
                         if (!pointerShown || lastPaint != f.start || !EqualRect(&r,&lastFrame) ||
                             lastPoint.x != cue.point->x || lastPoint.y != cue.point->y ||
@@ -284,7 +286,8 @@ public:
         // revive the previous action or reuse its drag origin.
         if (pending.ticket != ticket || pending.finished) return;
         pending.finished = true;
-        pending.until = GetTickCount64()+650;
+        pending.pointerUntil = GetTickCount64()+650;
+        pending.until = GetTickCount64()+300000;
     }
 };
 } // namespace tl

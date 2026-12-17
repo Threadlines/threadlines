@@ -1549,7 +1549,7 @@ export class DesktopControlRuntime {
               drag: "Dragging",
               scroll: "Scrolling",
               press: "Pressing a key",
-              app: "Focusing window",
+              app: foreground ? "Focusing window" : "Choosing menu item",
             };
             const overlayId = this.overlay.beginWindowsAction(
               grant,
@@ -1557,7 +1557,7 @@ export class DesktopControlRuntime {
               foreground,
             );
             const reply = await worker
-              .call(foreground ? "foreground_" + action : action, {
+              .call(foreground ? "foreground_" + action : action === "app" ? "menu" : action, {
                 pid,
                 windowId,
                 bundleId,

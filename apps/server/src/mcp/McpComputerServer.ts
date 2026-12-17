@@ -579,6 +579,8 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
       return (
         flags.launch && Object.keys(args).every((k) => ["action", "launchId", "reason"].includes(k))
       );
+    if (name === COMPUTER_APP_TOOL_NAME && args.action === "menu" && !flags.interaction)
+      return false;
     const action = name.slice("computer_".length);
     return (
       !Object.hasOwn(WindowsActionInputs, action) ||
