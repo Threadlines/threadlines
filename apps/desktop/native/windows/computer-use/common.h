@@ -132,7 +132,7 @@ inline bool readMethod(hstring const& method) {
            method == L"snapshot" || method == L"screenshot" || method == L"window_info";
 }
 inline bool mutation(hstring const& method) {
-    return method == L"click" || method == L"type" || method == L"scroll";
+    return method == L"menu" || method == L"click" || method == L"type" || method == L"scroll";
 }
 inline const Failure unsupported{L"UNSUPPORTED_ACTION", L"Unsupported Windows action or options."};
 

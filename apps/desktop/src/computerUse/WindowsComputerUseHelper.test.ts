@@ -205,7 +205,7 @@ describe("Windows inspection helper", () => {
   });
   it("passes --interaction only by opt-in and downgrades a live helper", async () => {
     helper = new WindowsComputerUseHelper({ ...helperOptions, interaction: true, managed: true });
-    for (const method of ["window_info", "click", "type", "scroll"])
+    for (const method of ["window_info", "click", "type", "scroll", "menu"])
       expect(await helper.call(method)).toMatchObject({
         ok: true,
         result: { owner: expect.arrayContaining(["--interaction"]) },
@@ -213,6 +213,7 @@ describe("Windows inspection helper", () => {
     for (const method of ["app", "drag", "press", "submit", "set_interaction"])
       expect(await helper.call(method)).toMatchObject({ ok: false });
     await helper.setInteraction(false);
+    expect(await helper.call("menu")).toMatchObject({ ok: false });
     expect(await helper.call("type")).toMatchObject({ ok: false });
     expect(await helper.call("window_info")).toMatchObject({ ok: true });
     await helper.stop();
@@ -261,6 +262,7 @@ describe("Windows inspection helper", () => {
       "press",
       "drag",
       "scroll",
+      "menu",
       "submit",
       "app",
       "overlay_update",

@@ -158,9 +158,8 @@ export function enabledWindowsTool(name: string, flags: WindowsTools) {
     ? flags.browser
     : flags.inspection &&
         (["computer_apps", "computer_snapshot", "computer_screenshot"].includes(name) ||
-          (name === "computer_app" && flags.launch) ||
+          (name === "computer_app" && (flags.launch || flags.interaction || flags.foreground)) ||
           (flags.interaction &&
             (["computer_click", "computer_type", "computer_scroll"].includes(name) ||
-              (flags.foreground &&
-                ["computer_app", "computer_drag", "computer_press"].includes(name)))));
+              (flags.foreground && ["computer_drag", "computer_press"].includes(name)))));
 }

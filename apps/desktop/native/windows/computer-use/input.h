@@ -64,6 +64,7 @@ inline Batch shortcut(Text const& key) {
         {L"pageup", VK_PRIOR}, {L"pagedown", VK_NEXT}
     };
     auto name = lower(key);
+    if (name == L"arrowdown" || name == L"arrowup" || name == L"arrowleft" || name == L"arrowright") name.erase(0, 5);
     if (name == L"shift+tab") {
         auto shift = keyInput(VK_LSHIFT), tab = keyInput(VK_TAB);
         return {shift, tab, releaseInput(tab), releaseInput(shift)};

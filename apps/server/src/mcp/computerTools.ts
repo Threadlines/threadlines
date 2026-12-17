@@ -513,26 +513,39 @@ const launchApps = loadedUpFront(
     .annotate(Tool.Title, "List Windows apps")
     .annotate(Tool.Readonly, true),
 );
-const launchTool = (foreground: boolean) =>
+const windowsAppTool = ({ launch, foreground, interaction }: WindowsTools) =>
   loadedOnDemand(
     Tool.make(COMPUTER_APP_TOOL_NAME, {
-      description:
-        "Launch a signed app by launchId only. Reuse local thread approval to reopen. No arguments." +
-        (foreground
-          ? " For focus or restore use mode=foreground, bundleId, pid, windowId and grantId."
-          : ""),
-      parameters: foreground
-        ? Schema.Struct({
-            action: Schema.Literals(["launch", "focus", "restore"]),
-            launchId: Schema.optionalKey(Schema.NonEmptyString),
-            reason: WindowsLaunchInput.fields.reason,
-            bundleId: Schema.optionalKey(Schema.NonEmptyString),
-            pid: Schema.optionalKey(Schema.Int),
-            windowId: Schema.optionalKey(Schema.Int),
-            grantId: WindowsActionInputs.app.fields.grantId,
-            mode: Schema.optionalKey(Schema.Literal("foreground")),
-          })
-        : WindowsLaunchInput,
+      description: [
+        interaction && "Choose a background menuPath such as ['View','Refresh'] with action=menu.",
+        foreground && "Focus or restore with mode=foreground.",
+        (interaction || foreground) && "Use bundleId, pid, windowId and grantId.",
+        launch && "Launch signed apps by launchId only. Local thread approval covers relaunches.",
+      ]
+        .filter(Boolean)
+        .join(" "),
+      parameters:
+        !interaction && !foreground
+          ? WindowsLaunchInput
+          : Schema.Struct({
+              action: Schema.Literals([
+                ...(interaction ? ["menu"] : []),
+                ...(foreground ? ["focus", "restore"] : []),
+                ...(launch ? ["launch"] : []),
+              ]),
+              ...(launch
+                ? {
+                    launchId: Schema.optionalKey(Schema.NonEmptyString),
+                    reason: WindowsLaunchInput.fields.reason,
+                  }
+                : {}),
+              bundleId: launch ? Schema.optionalKey(Schema.NonEmptyString) : Schema.NonEmptyString,
+              pid: launch ? Schema.optionalKey(Schema.Int) : Schema.Int,
+              windowId: launch ? Schema.optionalKey(Schema.Int) : Schema.Int,
+              grantId: WindowsActionInputs.app.fields.grantId,
+              ...(interaction ? { menuPath: WindowsActionInputs.app.fields.menuPath } : {}),
+              ...(foreground ? { mode: WindowsActionInputs.app.fields.mode } : {}),
+            }),
       success: GenericResult,
     })
       .annotate(Tool.Readonly, false)
@@ -578,10 +591,10 @@ export function computerToolsForPlatform(
   if (platform !== "win32") return COMPUTER_TOOLS;
   return [
     ...(flags.foreground ? windowsForegroundTools : windowsBackgroundTools).filter(
-      (t) => !flags.launch || t.name !== COMPUTER_APP_TOOL_NAME,
+      (t) => t.name !== COMPUTER_APP_TOOL_NAME,
     ),
     ...windowsInspectionTools,
-    ...(flags.launch ? [launchTool(flags.foreground)] : []),
+    windowsAppTool(flags),
     ...COMPUTER_TOOLS.filter((t) => t.name.startsWith("chrome_")),
   ]
     .filter((t) => enabledWindowsTool(t.name, flags))

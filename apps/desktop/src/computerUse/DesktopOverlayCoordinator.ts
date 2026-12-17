@@ -135,12 +135,12 @@ export class DesktopOverlayCoordinator {
     this.visual = undefined;
   }
 
-  // Send the hide before dispatching the next call. The broker also rejects
-  // old tickets if a worker reports its target after a Pause or thread switch.
+  // Keep the border on the same window between actions.
   beginWindowsAction(grant: ComputerGrantRecord, action: string, foreground = false): string {
     if (!this.hooks.setWindowsStop || this.disposed || grant.status !== "active") return "";
     if (!foreground && this.registry.foregroundMutex.currentHolder()) return "";
-    this.hideVisual();
+    if (this.visual?.grant.grantId !== grant.grantId) this.hideVisual();
+    else clearTimeout(this.clearAction);
     const id = crypto.randomUUID();
     this.visual = { id, grant, foreground };
     this.trackWindowsGrant(grant, action);
@@ -154,7 +154,7 @@ export class DesktopOverlayCoordinator {
       if (this.visual?.id !== id) return;
       const row = this.visibleWindowsGrants.get(this.visual.grant.grantId);
       if (row) row.action = "";
-      this.visual = undefined;
+      this.visual = { ...this.visual, foreground: false };
       this.syncWindowsStop();
     }, 650);
     this.clearAction.unref?.();

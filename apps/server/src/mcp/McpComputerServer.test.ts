@@ -806,7 +806,15 @@ describe("McpComputerServer & ComputerControlService", () => {
                 inspection && interaction && foreground,
               );
               expect(instructions.includes("computer_click")).toBe(inspection && interaction);
+              expect(instructions.includes('action="menu"')).toBe(flags.interaction);
               const tools = computerToolsForPlatform("win32", flags);
+              const appTool = tools.find((tool) => tool.name === "computer_app");
+              expect(!!appTool).toBe(flags.interaction || flags.launch || flags.foreground);
+              if (appTool) {
+                expect("menuPath" in appTool.parametersSchema.fields).toBe(flags.interaction);
+                expect("launchId" in appTool.parametersSchema.fields).toBe(flags.launch);
+                expect("mode" in appTool.parametersSchema.fields).toBe(flags.foreground);
+              }
               expect(claudeComputerToolIds("win32", flags).sort()).toEqual(
                 tools.map((tool) => "mcp__threadlines_computer__" + tool.name).sort(),
               );
@@ -1437,7 +1445,13 @@ describe("McpComputerServer & ComputerControlService", () => {
           );
           await waitFor(() => service.windowsTools?.()?.interaction === true);
           expect(await tools()).toEqual(
-            [...native, "computer_click", "computer_scroll", "computer_type"].sort(),
+            [
+              ...native,
+              "computer_app",
+              "computer_click",
+              "computer_scroll",
+              "computer_type",
+            ].sort(),
           );
           const target = { ...app, windowId: 101, snapshotId: "snap", ref: "e2" };
           for (const patch of [{ grantId }, { grantId: "forged" }, { point: { x: 1, y: 2 } }])
@@ -1510,6 +1524,21 @@ describe("McpComputerServer & ComputerControlService", () => {
           const written = await write;
           expect(written.structuredContent).toMatchObject({ performed: true, windowId: 101 });
           const writeTarget = { ...target, grantId: written.structuredContent?.grantId };
+          const menu = {
+            ...app,
+            windowId: 101,
+            grantId: writeTarget.grantId,
+            action: "menu",
+            menuPath: ["View", "Refresh"],
+          };
+          for (const menuPath of [[], [" "], [" View"], ["a".repeat(161)], Array(7).fill("File")]) {
+            expect((await read("computer_app", { ...menu, menuPath })).isError).toBe(true);
+          }
+          expect((await read("computer_app", { ...menu, mode: "foreground" })).isError).toBe(true);
+          expect((await read("computer_app", menu)).structuredContent).toMatchObject({
+            performed: true,
+            windowId: 101,
+          });
           expect((await read("computer_click", writeTarget)).structuredContent?.code).toBe(
             "STALE_SNAPSHOT",
           );
