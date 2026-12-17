@@ -114,6 +114,19 @@ struct ForegroundTarget {
         };
         if (p.HasKey(L"ref")) {
             if (p.HasKey(L"point") || r.method == L"foreground_drag") invalid();
+            auto ref = Text(p.GetNamedString(L"ref"));
+            if (ref.starts_with(L"t")) {
+                if (r.method != L"foreground_click" && r.method != L"foreground_scroll") throw unsupported;
+                // Unlike a UIA ref, a pixel location cannot be resolved against a new tree.
+                auto const& latest = history.snapshots.back();
+                auto it = latest.ocrRefs.find(ref);
+                if (latest.id != p.GetNamedString(L"snapshotId") || it == latest.ocrRefs.end()) expired();
+                auto box = it->second;
+                coordinates(result, {bounds.x + std::midpoint(box.left, box.right),
+                                     bounds.y + std::midpoint(box.top, box.bottom)});
+                history.invalidate();
+                return result;
+            }
             saved = lookup(history, p);
             path = tree->resolve(*saved);
             refreshPath(*tree, path);

@@ -59,25 +59,32 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
     const cancel = vi
       .spyOn(WindowsComputerUseHelper.prototype, "cancelForeground")
       .mockResolvedValue();
-    vi.spyOn(WindowsComputerUseHelper.prototype, "call").mockImplementation(async (method) => {
-      if (method === "foreground_press") {
-        started.resolve();
-        return late.promise;
-      }
-      return {
-        ok: true,
-        result:
-          method === "probe"
-            ? { canInspect: true, accessibility: "ready", canForeground: true, protocolVersion: 4 }
-            : {
-                ...app,
-                appName: "Notes",
-                blockId: app.bundleId,
-                publisher: "Demo",
-                windows: [{ windowId: 7, title: "Live" }],
-              },
-      };
-    });
+    const call = vi
+      .spyOn(WindowsComputerUseHelper.prototype, "call")
+      .mockImplementation(async (method) => {
+        if (method === "foreground_press") {
+          started.resolve();
+          return late.promise;
+        }
+        return {
+          ok: true,
+          result:
+            method === "probe"
+              ? {
+                  canInspect: true,
+                  accessibility: "ready",
+                  canForeground: true,
+                  protocolVersion: 4,
+                }
+              : {
+                  ...app,
+                  appName: "Notes",
+                  blockId: app.bundleId,
+                  publisher: "Demo",
+                  windows: [{ windowId: 7, title: "Live" }],
+                },
+        };
+      });
     const { url, token } = await runtime.start();
     const post = async (route: string, body: Record<string, unknown>) =>
       (await postJson(url, "/v1/" + route, token, body)).json;
@@ -160,6 +167,49 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
         action: "press",
         params: { ...params, mode: "foreground", snapshotId: "s", ref: "e2", key: "Enter" },
       };
+      const ocrTarget = { ...params, ref: "t1", snapshotId: "ocr-snapshot" };
+      for (const action of ["click", "scroll"]) {
+        const input = {
+          ...read,
+          action,
+          params: { ...ocrTarget, ...(action === "scroll" ? { deltaY: 120 } : {}) },
+        };
+        expect(await post("computer/action", input)).toMatchObject({
+          ok: false,
+          error: { code: "NEEDS_FOREGROUND" },
+        });
+        expect(
+          await post("computer/action", {
+            ...input,
+            params: { ...input.params, mode: "foreground" },
+          }),
+        ).toMatchObject({ ok: true });
+        expect(call).toHaveBeenLastCalledWith(
+          "foreground_" + action,
+          expect.objectContaining(ocrTarget),
+        );
+      }
+      expect(
+        await post("computer/action", { ...press, params: { ...press.params, ref: "t1" } }),
+      ).toMatchObject({ ok: false, error: { code: "UNSUPPORTED_ACTION" } });
+      const reading = Promise.withResolvers<void>();
+      const recognized = Promise.withResolvers<{
+        ok: true;
+        result: { ocrItems: { text: string }[] };
+      }>();
+      call.mockImplementationOnce(async () => {
+        reading.resolve();
+        return recognized.promise;
+      });
+      const ocrRead = post("computer/snapshot", { ...read, params: { ...params, ocr: true } });
+      await reading.promise;
+      expect(call).toHaveBeenLastCalledWith("snapshot", expect.objectContaining({ ocr: true }));
+      runtime.pauseFromWindowsPill(grantId, true);
+      runtime.pauseFromWindowsPill(grantId, false);
+      recognized.resolve({ ok: true, result: { ocrItems: [{ text: "PRIVATE OCR" }] } });
+      const discarded = await ocrRead;
+      expect(discarded).toMatchObject({ ok: false, error: { code: "GRANT_REVOKED" } });
+      expect(JSON.stringify([discarded, stopMode.mock.calls])).not.toContain("PRIVATE OCR");
       const pending = post("computer/action", press);
       await started.promise;
       expect(runtime.overlay.beginWindowsAction(grant, "Reading controls")).toBe("");
@@ -518,7 +568,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
         started.resolve();
         return pending.promise;
       });
-      const late = post("computer/snapshot", body);
+      const late = post("computer/snapshot", { ...body, params: { ...params, ocr: true } });
       await started.promise;
       expect(call.mock.instances.at(-1)).not.toBe(otherWorker);
       await post("grants/pause", { grantId, paused: true });

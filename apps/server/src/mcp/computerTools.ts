@@ -424,7 +424,7 @@ const windowsActionTarget = {
   grantId: ComputerClickToolInput.fields.grantId,
 };
 const interactionHelp =
-  " Use a fresh snapshot ref. Reuse the grantId for this approved window. Inspect after acting and never replay an uncertain action.";
+  " Use a fresh eN control ref. Reuse the grantId for this approved window. Inspect after acting and never replay an uncertain action.";
 const foregroundDescriptions = {
   click: "Click a ref in the background. Foreground allows a point, right-click or double-click.",
   type: "Fill an empty field in the background. Foreground inserts at the focused caret. Use clear=true only to replace text. No submit or control characters.",
@@ -442,7 +442,7 @@ const windowsForegroundTools = Object.entries(WindowsActionInputs).map(([action,
         foregroundDescriptions[action as keyof typeof foregroundDescriptions] +
         " Reuse the window grantId. Foreground requires mode=foreground and local approval. Never auto-escalate or replay." +
         (["click", "type", "scroll"].includes(action)
-          ? " Background requires a fresh snapshot ref."
+          ? " Background requires a fresh eN ref."
           : "") +
         (["click", "scroll", "drag"].includes(action)
           ? " For points use snapshotId with window coordinates or frameId with screenshot pixels."
@@ -514,7 +514,9 @@ const windowsInspectionTools = [
   ),
   loadedUpFront(
     Tool.make(COMPUTER_SNAPSHOT_TOOL_NAME, {
-      description: "Read Windows UI Automation controls. " + pickerHelp,
+      description:
+        "Read Windows UI Automation controls. Set ocr=true for WebView2, Electron, canvas or PDF text. Use the latest ocrItems refs (tN) only for foreground click or scroll in the approved process. Embedded content in another process is read-only. " +
+        pickerHelp,
       parameters: ComputerSnapshotToolInput,
       success: GenericResult,
     })

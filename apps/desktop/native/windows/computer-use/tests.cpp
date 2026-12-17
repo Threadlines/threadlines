@@ -164,7 +164,9 @@ void policyTests() {
             "match malformed request to caller");
     require(code(R"({"id":"x","method":"type"})") == L"UNSUPPORTED_ACTION", "mutation");
     require(code(R"({"id":"x","method":"bogus"})") == L"UNSUPPORTED_ACTION", "unknown");
-    require(code(R"({"id":"x","method":"snapshot","params":{"ocr":true}})") == L"OCR_UNAVAILABLE", "ocr");
+    require(probe.GetNamedBoolean(L"ocrReady") == bool(tryOcrEngine()), "OCR readiness");
+    require(code(R"({"id":"x","method":"snapshot","params":{"ocr":true}})") == L"TARGET_NOT_FOUND", "OCR requires a window");
+    require(code(R"({"id":"x","method":"screenshot","params":{"ocr":true}})") == L"UNSUPPORTED_ACTION", "image only");
     require(code(R"({"id":"x","method":"screenshot","params":{"windowId":1}})") == L"TARGET_NOT_FOUND", "unknown target");
     std::cout << "Native policy, identity, snapshot, geometry and RPC tests passed" << std::endl;
 }
@@ -174,7 +176,7 @@ struct Fixture {
     std::promise<HWND> ready;
     std::thread gui;
     HWND hwnd;
-    explicit Fixture(DWORD style, bool covered = true) : gui([this, style, covered] {
+    explicit Fixture(DWORD style, bool covered = true, bool ocr = false) : gui([this, style, covered, ocr] {
         WNDCLASSW wc{};
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.lpfnWndProc = DefWindowProcW;
@@ -188,6 +190,14 @@ struct Fixture {
             10, 10, 140, 40, window, nullptr, wc.hInstance, nullptr);
         CreateWindowExW(0, L"EDIT", L"DO_NOT_RETURN", WS_CHILD | WS_VISIBLE | ES_PASSWORD,
             10, 60, 140, 40, window, nullptr, wc.hInstance, nullptr);
+        HFONT font{};
+        if (ocr) {
+            auto label = CreateWindowExW(0, L"STATIC", L"Threadlines OCR 42", WS_CHILD | WS_VISIBLE,
+                10, 126, 350, 48, window, nullptr, wc.hInstance, nullptr);
+            font = CreateFontW(-32, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH, L"Arial");
+            SendMessageW(label, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        }
         auto cover = CreateWindowExW(WS_EX_TOPMOST, L"STATIC", L"", WS_POPUP | WS_VISIBLE | SS_BLACKRECT,
             200, 60, 150, 160, nullptr, nullptr, wc.hInstance, nullptr);
         if (!covered) {
@@ -206,6 +216,7 @@ struct Fixture {
         DestroyWindow(cover);
         DestroyWindow(window);
         UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        if (font) DeleteObject(font);
         DeleteObject(wc.hbrBackground);
     }), hwnd(ready.get_future().get()) {}
     ~Fixture() {
@@ -213,6 +224,85 @@ struct Fixture {
         gui.join();
     }
 };
+
+void ocrTests() {
+    Bounds b{-1200, -100, 1200, 600, 144};
+    auto crop = frameCrop(b, {-1208, -108, 8, 508}, 1216, 616, {0, 0, b.width, b.height});
+    require(crop.x == 8 && crop.y == 8, "invisible frame inset");
+    OcrImage image(b, 400);
+    require(image.width == 400 && image.height == 200, "OCR engine size limit");
+    std::vector<uint8_t> pixels(b.width * b.height * 4, 255);
+    OcrMasks::mask(pixels, b, {-1210, -101, -1190, -90});
+    require(!pixels.front() && !pixels[(11 * b.width + 11) * 4] && pixels[12 * 4], "clipped password mask");
+    image.fit(pixels);
+    require(pixels.size() == 400 * 200 * 4 && !pixels[3 * 4] && pixels[4 * 4], "mask before resize");
+    auto box = image.mapBox({10, 20, 30, 40});
+    Snapshot s;
+    s.bounds = b;
+    Array items;
+    for (unsigned i = 0; i < 201; ++i) addOcrLine(s, items, L"Label", box);
+    auto first = items.GetAt(0).GetObject();
+    auto logical = first.GetNamedObject(L"bounds");
+    require(items.Size() == 200 && s.ocrRefs.size() == 200 && s.ocrRefs.contains(L"t200") &&
+            first.GetNamedString(L"ref") == L"t1" && !first.HasKey(L"confidence") &&
+            integer(logical, L"x") == 20 && integer(logical, L"y") == 40 &&
+            integer(logical, L"width") == 60 && integer(logical, L"height") == 80, "logical OCR boxes");
+    Fixture f(WS_POPUP, true, true);
+    s.bounds = boundsOf(f.hwnd);
+    History h;
+    h.retain(s);
+    Object p;
+    put(p, L"ref", L"t1");
+    put(p, L"snapshotId", s.id);
+    put(p, L"text", L"value");
+    Identity app{GetCurrentProcessId(), 1};
+    for (auto method : {L"click", L"scroll", L"type"})
+        fails(Text(method) == L"type" ? L"UNSUPPORTED_ACTION" : L"NEEDS_FOREGROUND", [&] {
+            performAction(f.hwnd, app.pid, h, {method, p}, [] {});
+        });
+    auto prepare = [&](const wchar_t* method) {
+        return ForegroundTarget{}.prepare(f.hwnd, app, h, {method, p});
+    };
+    for (auto method : {L"foreground_type", L"foreground_press"})
+        fails(L"UNSUPPORTED_ACTION", [&]{ prepare(method); });
+    for (auto method : {L"foreground_click", L"foreground_scroll"}) {
+        auto point = readCoordinates(prepare(method));
+        require(point.x == s.bounds.x + 75 && point.y == s.bounds.y + 120 &&
+                h.snapshots.empty(), "OCR midpoint and invalidation");
+        h.retain(s);
+    }
+    // A field can move under an OCR line after capture. Verify the live
+    // point even when a caller supplies a valid ref and snapshot ID.
+    h.snapshots.back().ocrRefs.at(L"t1") = {10, 60, 150, 100};
+    ForegroundTarget password;
+    auto point = password.prepare(f.hwnd, app, h, {L"foreground_click", p});
+    fails(L"TARGET_BLOCKED", [&]{ password.verify(point); });
+    h.retain(s);
+    ++h.snapshots.back().bounds.dpi;
+    fails(L"STALE_SNAPSHOT", [&]{ prepare(L"foreground_click"); });
+    h.snapshots.back() = s;
+    h.retain(Snapshot{});
+    fails(L"STALE_SNAPSHOT", [&]{ prepare(L"foreground_scroll"); });
+    std::cout << "OCR geometry, masking, limits and ref tests passed" << std::endl;
+    if (!GraphicsCaptureSession::IsSupported()) return;
+    auto masked = maskedWindow(f.hwnd, s.bounds);
+    for (int y = 60; y < 100; ++y)
+        for (int x = 10; x < 150; ++x)
+            require(!masked[(y * s.bounds.width + x) * 4 + 1], "live password background not masked");
+    std::cout << "Live WGC password masking passed" << std::endl;
+    Snapshot live;
+    live.bounds = s.bounds;
+    if (!tryOcrEngine()) {
+        fails(L"OCR_UNAVAILABLE", [&]{ readOcr(f.hwnd, live); });
+        std::cout << "Live recognition skipped. No Windows OCR language available" << std::endl;
+        return;
+    }
+    auto lines = readOcr(f.hwnd, live);
+    auto output = to_string(lines.Stringify());
+    require(output.find("42") != std::string::npos && output.find("DO_NOT_RETURN") == std::string::npos &&
+            !live.ocrRefs.empty(), "live covered window OCR");
+    std::cout << "Live Windows OCR on covered window passed" << std::endl;
+}
 
 void liveTests(DWORD style) {
     Fixture f(style);
@@ -713,6 +803,7 @@ int wmain(int argc, wchar_t** argv) {
             return foregroundClient(wcstoul(argv[2], nullptr, 10));
         if (argc == 4 && Text(argv[1]) == L"--worker") return blockedWorker();
         policyTests();
+        ocrTests();
         foregroundTests();
         liveForegroundTests();
         liveTests(WS_POPUP);

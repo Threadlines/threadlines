@@ -432,14 +432,21 @@ describe("Windows inspection helper", () => {
       const start = performance.now();
       const probe = await helper.call("probe");
       console.log(`Cold probe: ${Math.round(performance.now() - start)} ms`, probe);
-      expect(probe).toMatchObject({ ok: true, result: { readOnly: true, accessibility: "ready" } });
+      expect(probe).toMatchObject({
+        ok: true,
+        result: { readOnly: true, accessibility: "ready", ocrReady: expect.any(Boolean) },
+      });
       expect(await helper.call("snapshot", false)).toMatchObject({
         ok: false,
         error: { code: "INVALID_REQUEST" },
       });
       expect(await helper.call("snapshot", { ocr: true })).toMatchObject({
         ok: false,
-        error: { code: "OCR_UNAVAILABLE" },
+        error: { code: "TARGET_NOT_FOUND" },
+      });
+      expect(await helper.call("screenshot", { ocr: true })).toMatchObject({
+        ok: false,
+        error: { code: "UNSUPPORTED_ACTION" },
       });
       await helper.abortInFlight();
       expect((await helper.call("probe")).ok).toBe(true);

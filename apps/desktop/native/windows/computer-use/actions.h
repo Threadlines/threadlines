@@ -209,6 +209,10 @@ inline void markTarget(HWND hwnd, IUIAutomationElement* element = nullptr) {
 inline Object performAction(HWND hwnd, DWORD pid, History& history, Request const& req,
                             std::function<void()> const& revalidate) {
     validateOptions(req.method, req.params);
+    if (Text(req.params.GetNamedString(L"ref", L"")).starts_with(L"t")) {
+        if (req.method == L"type") throw unsupported;
+        foreground();
+    }
     auto saved = lookup(history, req.params);
     WindowTree tree(hwnd, pid, Limits(Object{}));
     Dispatch dispatch{history};

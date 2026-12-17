@@ -16,6 +16,7 @@
  *   approval cards, and the composer live control bar.
  */
 import {
+  isWindowsOcrRef,
   validWindowsAction,
   stableWindowsAppId,
   windowsAccessAllows,
@@ -3820,8 +3821,6 @@ export const makeComputerControlService = (
           return settings;
         });
         const initial = yield* check;
-        if (input.ocr)
-          return yield* inspectionError("OCR is unavailable on Windows.", "OCR_UNAVAILABLE");
         const matches = [...grantsById.values()].filter(
           (g) =>
             g.inspection &&
@@ -4069,7 +4068,11 @@ export const makeComputerControlService = (
             selected,
             operation === "foreground" ? "foreground" : "background",
             input.mutation?.label ??
-              (operation === "snapshot" ? "Reading controls" : "Taking a screenshot"),
+              (operation === "snapshot"
+                ? input.ocr
+                  ? "Reading window with OCR"
+                  : "Reading controls"
+                : "Taking a screenshot"),
           );
           yield* publishStatus;
           if (input.mutation) {
@@ -4112,7 +4115,14 @@ export const makeComputerControlService = (
           const result = yield* postBridge<A>("/v1/computer/" + operation, {
             caller,
             grantId,
-            params: { bundleId, pid, windowId, maxNodes: input.maxNodes, crop: input.crop },
+            params: {
+              bundleId,
+              pid,
+              windowId,
+              maxNodes: input.maxNodes,
+              crop: input.crop,
+              ...(operation === "snapshot" && input.ocr === true ? { ocr: true } : {}),
+            },
           });
           yield* verifyWindow;
           return { ...result, windowId, grantId };
@@ -4344,6 +4354,10 @@ export const makeComputerControlService = (
         !validWindowsAction(action, input.params, enabled?.foreground === true)
       )
         return Effect.fail(inspectionError("Unsupported Windows action.", "UNSUPPORTED_ACTION"));
+      if (isWindowsOcrRef(params.ref) && params.mode !== "foreground")
+        return Effect.fail(
+          inspectionError("OCR refs require explicit foreground control.", "NEEDS_FOREGROUND"),
+        );
       const label = {
         click: "Clicking a control",
         type: "Filling a field",

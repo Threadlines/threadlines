@@ -1,5 +1,5 @@
 #pragma once
-#include "capture.h"
+#include "ocr.h"
 #include "foregroundTarget.h"
 
 namespace tl {
@@ -152,6 +152,7 @@ public:
             bool canInspect = true;
             try { checkIntegrity(GetCurrentProcess()); } catch (Failure const&) { canInspect = false; }
             flag(result, L"canInspect", canInspect);
+            flag(result, L"ocrReady", bool(tryOcrEngine()));
             put(result, L"accessibility", automation() ? L"ready" : L"unavailable");
             put(result, L"screenRecording", capture ? L"ready" : L"unavailable");
             flag(result, L"readOnly", !interact);
@@ -161,8 +162,8 @@ public:
             flag(result, L"canInteract", canInspect && interact);
             return result;
         }
-        if (p.GetNamedBoolean(L"ocr", false) || p.GetNamedBoolean(L"includeOcr", false))
-            throw Failure{L"OCR_UNAVAILABLE", L"OCR is unavailable on Windows. Request a screenshot instead."};
+        bool ocr = p.GetNamedBoolean(L"ocr", false) || p.GetNamedBoolean(L"includeOcr", false);
+        if (ocr && method != L"snapshot") throw unsupported;
         // An asInvoker manifest also inherits an administrator's elevated token.
         if (method == L"apps" || method == L"app_windows") {
             checkIntegrity(GetCurrentProcess());
@@ -191,8 +192,10 @@ public:
         markTarget(t.hwnd);
         auto bounds = boundsOf(t.hwnd);
         Object result;
+        History pending;
         if (method == L"snapshot") {
-            result = TreeReader(p, bounds, t.app.pid).read(t.hwnd, id, t.history);
+            result = TreeReader(p, bounds, t.app.pid).read(t.hwnd, id, pending);
+            if (ocr) result.SetNamedValue(L"ocrItems", readOcr(t.hwnd, pending.snapshots.back()));
         } else {
             try { result = screenshot(t.hwnd, bounds, p); }
             catch (hresult_error const&) { unavailable(); }
@@ -205,6 +208,7 @@ public:
         }
         revalidate(t);
         if (boundsOf(t.hwnd) != bounds) stale();
+        if (!pending.snapshots.empty()) t.history.retain(std::move(pending.snapshots.back()));
         return result;
     }
 };

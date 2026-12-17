@@ -143,6 +143,7 @@ struct Snapshot {
     Bounds bounds{};
     Text id = uuid();
     std::map<Text, Ref> refs;
+    std::map<Text, RECT> ocrRefs;
 };
 struct History {
     std::deque<Snapshot> snapshots;

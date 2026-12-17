@@ -9,6 +9,7 @@
  */
 import { WindowsComputerUseHelper } from "./WindowsComputerUseHelper.ts";
 import {
+  isWindowsOcrRef,
   validWindowsAction,
   windowsAccessAllows,
   type WindowsWindowAccess,
@@ -1048,6 +1049,8 @@ export class DesktopControlRuntime {
           return refused("Unsupported Windows action.", "UNSUPPORTED_ACTION");
         const { pid, windowId, bundleId, mode, ...options } = params;
         const foreground = mode === "foreground";
+        if (isWindowsOcrRef(options.ref) && !foreground)
+          return refused("OCR refs require explicit foreground control.", "NEEDS_FOREGROUND");
         if (
           typeof pid !== "number" ||
           typeof windowId !== "number" ||
@@ -1149,7 +1152,11 @@ export class DesktopControlRuntime {
         if (!worker) return refused("Inspection stopped.", "GRANT_REVOKED");
         const overlayId = this.overlay.beginWindowsAction(
           g,
-          operation === "snapshot" ? "Reading controls" : "Taking screenshot",
+          operation === "snapshot"
+            ? params.ocr === true
+              ? "Reading window with OCR"
+              : "Reading controls"
+            : "Taking screenshot",
         );
         const result = await worker
           .call(operation, { ...params, overlayId })
