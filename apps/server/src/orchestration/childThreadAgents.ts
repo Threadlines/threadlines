@@ -81,6 +81,10 @@ export function childAgentRefusal(
   ) {
     return "it is turned off, not installed or signed out";
   }
+  // A live chat can verify Claude's sign-in after a timed-out check, which leaves its billing unknown.
+  if (provider.driver === "claudeAgent" && provider.auth.type === undefined) {
+    return "Threadlines doesn't know yet how it is billed, so try again in a few minutes";
+  }
   if (inviteBilling(provider).perUse) {
     return "it is billed per use (an API key), and agents only start threads on plans";
   }
