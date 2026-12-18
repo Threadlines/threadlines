@@ -117,8 +117,8 @@ const WINDOWS_PROBE_TTL = Duration.minutes(14);
 const FAILED_PROBE_TTL = Duration.seconds(30);
 const CLAUDE_CHAT_AUTH_REQUIRED_MESSAGE = "Claude sign-in expired. Sign in again, then retry.";
 
-/** Cache each account's probe and keep its original usage timestamps on cache hits. */
-export function makeCachedClaudeProbe<A>(input: {
+/** Cache handle for a Claude probe, with invalidation when live state contradicts it. */
+export function makeCachedClaudeProbeHandle<A>(input: {
   readonly key: string;
   readonly instanceId: ProviderInstance["instanceId"];
   readonly readStored: ServerSettingsShape["readStored"];
@@ -143,7 +143,7 @@ export function makeCachedClaudeProbe<A>(input: {
             : FAILED_PROBE_TTL,
       },
     );
-    return Effect.gen(function* () {
+    const read = Effect.gen(function* () {
       // Recheck the opt-in on each status poll. A Windows entry cached before
       // opt-in would otherwise outlive the ten-minute usage freshness limit.
       if (windows) {
@@ -164,20 +164,29 @@ export function makeCachedClaudeProbe<A>(input: {
       }
       return (yield* Cache.get(cache, input.key)).result;
     });
+    return {
+      read,
+      invalidate: Cache.invalidate(cache, input.key),
+    };
   });
 }
 
-function hasTransientClaudeProbeStatus(provider: ServerProvider): boolean {
-  return (
-    provider.statusReason === "provider_probe_pending" ||
-    provider.statusReason === "provider_probe_timeout"
-  );
+/** Cache each account's probe and keep its original usage timestamps on cache hits. */
+export function makeCachedClaudeProbe<A>(input: {
+  readonly key: string;
+  readonly instanceId: ProviderInstance["instanceId"];
+  readonly readStored: ServerSettingsShape["readStored"];
+  readonly platform: NodeJS.Platform;
+  readonly probe: () => Effect.Effect<A>;
+  readonly successful: (result: A) => boolean;
+}) {
+  return makeCachedClaudeProbeHandle(input).pipe(Effect.map((handle) => handle.read));
 }
 
 function clearClaudeLiveVerifiedStatus(provider: ServerProvider): ServerProvider {
   if (
     provider.message !== CLAUDE_CHAT_AUTH_REQUIRED_MESSAGE &&
-    !hasTransientClaudeProbeStatus(provider)
+    provider.statusReason !== "provider_probe_timeout"
   ) {
     return provider;
   }
@@ -185,10 +194,72 @@ function clearClaudeLiveVerifiedStatus(provider: ServerProvider): ServerProvider
   return verifiedProvider;
 }
 
+function clearClaudeLiveAuthFailure(provider: ServerProvider): ServerProvider {
+  const { message: _message, ...withoutMessage } = provider;
+  const { chat: _chat, ...restCapabilities } = provider.auth.capabilities ?? {};
+  const nextCapabilities = Object.keys(restCapabilities).length > 0 ? restCapabilities : undefined;
+  const { capabilities: _prevCapabilities, ...restAuth } = provider.auth;
+  return {
+    ...withoutMessage,
+    ...(provider.message !== undefined && provider.message !== CLAUDE_CHAT_AUTH_REQUIRED_MESSAGE
+      ? { message: provider.message }
+      : {}),
+    auth: {
+      ...restAuth,
+      status: "unknown",
+      ...(nextCapabilities ? { capabilities: nextCapabilities } : {}),
+    },
+  };
+}
+
+function hasProbedClaudeAccount(provider: ServerProvider): boolean {
+  return (
+    provider.auth.type !== undefined ||
+    provider.auth.email !== undefined ||
+    provider.auth.capabilities?.usage !== undefined
+  );
+}
+
+/**
+ * Applies a live Claude chat auth event to `provider`.
+ *
+ * Live chat proves a turn succeeded, not install status or billing type. It
+ * never fabricates `auth.status: "authenticated"` when no probe has established
+ * the account yet, and never strips `provider_probe_pending` before a startup
+ * probe finishes (including hydrated cached snapshots). If an unprobed or
+ * still-pending snapshot recorded a live-chat auth failure (`chat: unavailable`),
+ * a later live reply clears that stale failure back to `auth.status: "unknown"`
+ * so the next probe recovers cleanly in `ProviderRegistry.mergeProviderSnapshot`.
+ */
 export function patchClaudeChatAuthState(
   provider: ServerProvider,
   state: "verified" | "unauthenticated",
 ): ServerProvider | null {
+  if (state === "verified") {
+    if (provider.statusReason === "provider_probe_pending") {
+      return provider.auth.status === "unauthenticated" &&
+        provider.auth.capabilities?.chat?.status === "unavailable"
+        ? clearClaudeLiveAuthFailure(provider)
+        : null;
+    }
+    if (
+      provider.auth.status === "unauthenticated" &&
+      provider.auth.capabilities?.chat?.status === "unavailable" &&
+      (!provider.installed || !hasProbedClaudeAccount(provider))
+    ) {
+      return clearClaudeLiveAuthFailure(provider);
+    }
+    if (!provider.installed || provider.auth.status === "unknown") {
+      return null;
+    }
+    if (
+      provider.auth.status === "unauthenticated" &&
+      provider.auth.capabilities?.chat?.status !== "unavailable"
+    ) {
+      return null;
+    }
+  }
+
   const previousChatStatus = provider.auth.capabilities?.chat?.status;
   const nextChat =
     state === "verified"
@@ -204,7 +275,7 @@ export function patchClaudeChatAuthState(
   const liveVerificationNeedsStatusRepair =
     state === "verified" &&
     (provider.message === CLAUDE_CHAT_AUTH_REQUIRED_MESSAGE ||
-      hasTransientClaudeProbeStatus(provider));
+      provider.statusReason === "provider_probe_timeout");
   if (
     previousChatStatus === nextChat.status &&
     provider.auth.status === nextAuthStatus &&
@@ -235,6 +306,56 @@ export function patchClaudeChatAuthState(
     },
     ...(state === "unauthenticated" ? { message: CLAUDE_CHAT_AUTH_REQUIRED_MESSAGE } : {}),
   };
+}
+
+/**
+ * Handles a live Claude chat auth transition: patches the snapshot and, when a
+ * live turn succeeded while the snapshot was not already authenticated (either
+ * unprobed or recovering from an auth failure where billing may have changed),
+ * invalidates any cached capabilities probe and kicks off a throttled refresh.
+ */
+export function makeClaudeChatAuthStateHandler(input: {
+  readonly getSnapshot: Effect.Effect<ServerProvider>;
+  readonly patchSnapshot: (
+    patch: (current: ServerProvider) => ServerProvider | null,
+  ) => Effect.Effect<void>;
+  readonly invalidateCapabilitiesCache: Effect.Effect<void>;
+  readonly refresh: Effect.Effect<void>;
+  readonly lastProbeMsRef: Ref.Ref<number>;
+  readonly probeScope: Scope.Scope;
+}) {
+  return (state: "verified" | "unauthenticated") =>
+    Effect.gen(function* () {
+      const before = yield* input.getSnapshot;
+      yield* input.patchSnapshot((current) => patchClaudeChatAuthState(current, state));
+      if (state !== "verified") return;
+      if (
+        !before.enabled ||
+        before.statusReason === "provider_probe_pending" ||
+        (before.auth.status === "authenticated" && before.statusReason !== "provider_probe_timeout")
+      ) {
+        return;
+      }
+      const after = yield* input.getSnapshot;
+      // When the patch itself promoted auth back to authenticated or cleared a
+      // timeout, a subsequent verified reply will no longer enter this branch.
+      // Always refresh once on that transition so stale billing cannot stick
+      // behind an earlier throttle window.
+      const promotedToHealthy =
+        (before.auth.status !== "authenticated" && after.auth.status === "authenticated") ||
+        (before.statusReason === "provider_probe_timeout" &&
+          after.statusReason !== "provider_probe_timeout");
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      if (!promotedToHealthy) {
+        const lastMs = yield* Ref.get(input.lastProbeMsRef);
+        if (nowMs - lastMs < UNCLASSIFIED_ERROR_PROBE_MIN_INTERVAL_MS) {
+          return;
+        }
+      }
+      yield* Ref.set(input.lastProbeMsRef, nowMs);
+      yield* input.invalidateCapabilitiesCache;
+      yield* input.refresh.pipe(Effect.forkIn(input.probeScope), Effect.asVoid);
+    });
 }
 
 /** Reuse omitted model limits only for the login that reported them in this driver. */
@@ -474,7 +595,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
         readStored: serverSettings.readStored,
         platform: process.platform,
       };
-      const readCapabilities = yield* makeCachedClaudeProbe({
+      const capabilitiesProbe = yield* makeCachedClaudeProbeHandle({
         ...probeOptions,
         key: yield* makeClaudeCapabilitiesCacheKey(effectiveConfig, processEnv),
         probe: () =>
@@ -483,6 +604,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
           ),
         successful: (probe) => probe !== undefined && probe.usage?._tag !== "Unavailable",
       });
+      const readCapabilities = capabilitiesProbe.read;
       // Plan usage for an instance that chats on a long-lived token, read on
       // its normal sign-in. Every other instance reads it in the capabilities
       // probe above, so no second Claude process starts for it.
@@ -728,6 +850,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
       // own scope so they outlive the failing turn's fiber but not the
       // driver instance.
       const lastUnclassifiedErrorProbeMsRef = yield* Ref.make(0);
+      const lastVerifiedAuthProbeMsRef = yield* Ref.make(0);
       const errorProbeScope = yield* Scope.make("sequential");
       yield* Effect.addFinalizer(() => Scope.close(errorProbeScope, Exit.void));
 
@@ -834,8 +957,14 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
               return accountUsage ? { ...current, accountUsage } : null;
             });
           }),
-        onChatAuthStateChanged: (state) =>
-          snapshot.patchSnapshot((current) => patchClaudeChatAuthState(current, state)),
+        onChatAuthStateChanged: makeClaudeChatAuthStateHandler({
+          getSnapshot: snapshot.getSnapshot,
+          patchSnapshot: snapshot.patchSnapshot,
+          invalidateCapabilitiesCache: capabilitiesProbe.invalidate,
+          refresh: snapshot.refresh.pipe(Effect.asVoid),
+          lastProbeMsRef: lastVerifiedAuthProbeMsRef,
+          probeScope: errorProbeScope,
+        }),
         onUnclassifiedRuntimeError: () =>
           Effect.gen(function* () {
             const nowMs = DateTime.toEpochMillis(yield* DateTime.now);

@@ -9,13 +9,17 @@ import {
 import { hasWeeklyReading } from "@threadlines/shared/usageAccountSelection";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Path from "effect/Path";
+import * as Ref from "effect/Ref";
+import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
+import { childAgentRefusal } from "../../orchestration/childThreadAgents.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import {
   carryClaudeUsageAcrossChecks,
@@ -27,10 +31,14 @@ import {
   seedClaudeProviderUsage,
 } from "../Layers/ClaudeProvider.ts";
 import { type ClaudeUsageCheck, claudeUsageCheckFromGetUsage } from "../Layers/ClaudeUsage.ts";
+import { mergeProviderSnapshot } from "../Layers/ProviderRegistry.ts";
 import {
   ClaudeDriver,
   makeCachedClaudeProbe,
+  makeCachedClaudeProbeHandle,
+  makeClaudeChatAuthStateHandler,
   makeClaudeScopedWindowResolver,
+  patchClaudeChatAuthState,
 } from "./ClaudeDriver.ts";
 
 const query = vi.hoisted(() => vi.fn());
@@ -449,4 +457,378 @@ describe("Claude per-model usage", () => {
     settle(reading(later, []), first);
     expectNoFable(settle(omitted, first));
   });
+});
+
+describe("Claude live chat auth patch and billing classification (#1494)", () => {
+  const baseClaude: ServerProvider = {
+    instanceId: ProviderInstanceId.make("claudeAgent"),
+    driver: ProviderDriverKind.make("claudeAgent"),
+    enabled: true,
+    installed: true,
+    version: "2.1.321",
+    status: "warning",
+    auth: { status: "unknown" },
+    checkedAt,
+    models: [],
+    slashCommands: [],
+    skills: [],
+  };
+
+  const spawnerFor = (authStatusStdout?: string) =>
+    ChildProcessSpawner.make((command) => {
+      const args = "args" in command && Array.isArray(command.args) ? command.args : [];
+      const stdout =
+        args.includes("status") && authStatusStdout !== undefined ? authStatusStdout : "2.1.321\n";
+      return Effect.succeed(
+        ChildProcessSpawner.makeHandle({
+          pid: ChildProcessSpawner.ProcessId(1),
+          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+          isRunning: Effect.succeed(false),
+          kill: () => Effect.void,
+          unref: Effect.succeed(Effect.void),
+          stdin: Sink.drain,
+          stdout: Stream.make(new TextEncoder().encode(stdout)),
+          stderr: Stream.empty,
+          all: Stream.empty,
+          getInputFd: () => Sink.drain,
+          getOutputFd: () => Stream.empty,
+        }),
+      );
+    });
+
+  it("never promotes an unprobed or failed-check Claude snapshot to authenticated on live chat", () => {
+    const timedOut: ServerProvider = {
+      ...baseClaude,
+      version: null,
+      statusReason: "provider_probe_timeout",
+      message: "Claude status check timed out after 30 seconds.",
+    };
+    const pending: ServerProvider = {
+      ...baseClaude,
+      installed: false,
+      version: null,
+      statusReason: "provider_probe_pending",
+      message: "Claude provider status has not been checked in this session yet.",
+    };
+    const hydratedPending: ServerProvider = {
+      ...baseClaude,
+      status: "ready",
+      statusReason: "provider_probe_pending",
+      auth: { status: "authenticated", type: "max" },
+    };
+    const failedInit: ServerProvider = {
+      ...baseClaude,
+      message: "Could not verify Claude authentication status from initialization result.",
+    };
+    const signedOutByProbe: ServerProvider = {
+      ...baseClaude,
+      auth: { status: "unauthenticated" },
+      message: "Claude is not signed in. Run `claude auth login` to sign in.",
+    };
+    const failedChatAfterTimeout = patchClaudeChatAuthState(timedOut, "unauthenticated");
+    expect(failedChatAfterTimeout).not.toBeNull();
+    const failedChatWhilePending = patchClaudeChatAuthState(pending, "unauthenticated");
+    expect(failedChatWhilePending).not.toBeNull();
+    const failedChatWhileHydratedPending = patchClaudeChatAuthState(
+      hydratedPending,
+      "unauthenticated",
+    );
+    expect(failedChatWhileHydratedPending).not.toBeNull();
+
+    for (const snapshot of [timedOut, pending, hydratedPending, failedInit, signedOutByProbe]) {
+      expect(patchClaudeChatAuthState(snapshot, "verified")).toBeNull();
+      expect(childAgentRefusal(snapshot, "default")).not.toBeNull();
+    }
+    const freshReadyProbe: ServerProvider = {
+      ...baseClaude,
+      checkedAt: later,
+      status: "ready",
+      auth: {
+        status: "authenticated",
+        type: "max",
+        capabilities: {
+          chat: { status: "configured", detail: "Sign-in found; verified on the next chat." },
+        },
+      },
+    };
+    for (const failedPending of [failedChatWhilePending!, failedChatWhileHydratedPending!]) {
+      const clearedPendingFailure = patchClaudeChatAuthState(failedPending, "verified");
+      expect(clearedPendingFailure?.statusReason).toBe("provider_probe_pending");
+      expect(clearedPendingFailure?.auth.status).toBe("unknown");
+      expect(clearedPendingFailure?.auth.capabilities?.chat).toBeUndefined();
+      expect(clearedPendingFailure?.message).toBeUndefined();
+      const mergedPendingRecovery = mergeProviderSnapshot(clearedPendingFailure!, freshReadyProbe);
+      expect(mergedPendingRecovery.status).toBe("ready");
+      expect(mergedPendingRecovery.auth.status).toBe("authenticated");
+      expect(mergedPendingRecovery.auth.type).toBe("max");
+    }
+
+    // An unprobed auth failure clears its stale unavailable marker back to
+    // unknown (still refused for child threads) so the next real probe wins in
+    // ProviderRegistry.mergeProviderSnapshot instead of staying stuck on warning.
+    const clearedUnprobedFailure = patchClaudeChatAuthState(failedChatAfterTimeout!, "verified");
+    expect(clearedUnprobedFailure).not.toBeNull();
+    expect(clearedUnprobedFailure?.auth.status).toBe("unknown");
+    expect(clearedUnprobedFailure?.auth.capabilities?.chat).toBeUndefined();
+    expect(clearedUnprobedFailure?.message).toBeUndefined();
+    expect(clearedUnprobedFailure?.status).toBe("warning");
+    expect(childAgentRefusal(clearedUnprobedFailure!, "default")).not.toBeNull();
+    expect(patchClaudeChatAuthState(clearedUnprobedFailure!, "verified")).toBeNull();
+
+    const mergedAfterRecovery = mergeProviderSnapshot(clearedUnprobedFailure!, freshReadyProbe);
+    expect(mergedAfterRecovery.status).toBe("ready");
+    expect(mergedAfterRecovery.auth.status).toBe("authenticated");
+    expect(mergedAfterRecovery.auth.type).toBe("max");
+  });
+
+  it("still repairs a previously probed Claude login after a live chat auth error or timeout", () => {
+    const expiredProbed: ServerProvider = {
+      ...baseClaude,
+      auth: {
+        status: "unauthenticated",
+        type: "max",
+        capabilities: {
+          chat: { status: "unavailable", detail: "Chat sign-in expired. Sign in again." },
+        },
+      },
+      message: "Claude sign-in expired. Sign in again, then retry.",
+    };
+    const repairedExpired = patchClaudeChatAuthState(expiredProbed, "verified");
+    expect(repairedExpired).not.toBeNull();
+    expect(repairedExpired?.status).toBe("ready");
+    expect(repairedExpired?.auth.status).toBe("authenticated");
+    expect(repairedExpired?.auth.type).toBe("max");
+    expect(childAgentRefusal(repairedExpired!, "default")).toBeNull();
+
+    const timedOutWithKnownLogin: ServerProvider = {
+      ...baseClaude,
+      statusReason: "provider_probe_timeout",
+      auth: { status: "authenticated", type: "max" },
+      message: "Claude status check timed out after 30 seconds.",
+    };
+    const repairedTimeout = patchClaudeChatAuthState(timedOutWithKnownLogin, "verified");
+    expect(repairedTimeout).not.toBeNull();
+    expect(repairedTimeout?.status).toBe("ready");
+    expect(repairedTimeout?.statusReason).toBeUndefined();
+    expect(repairedTimeout?.auth.capabilities?.chat?.status).toBe("verified");
+  });
+
+  it.effect.each([
+    ["ANTHROPIC_API_KEY", { ANTHROPIC_API_KEY: "sk-ant-test" }],
+    ["ANTHROPIC_AUTH_TOKEN", { ANTHROPIC_AUTH_TOKEN: "tok-test" }],
+  ] as const)("marks %s in environment as per-use apiKey even without tokenSource", ([, env]) =>
+    Effect.gen(function* () {
+      const status = yield* checkClaudeProviderStatus(
+        { ...ClaudeDriver.defaultConfig(), binaryPath: "./mock-claude" },
+        () =>
+          Effect.succeed({
+            email: undefined,
+            subscriptionType: "max",
+            tokenSource: undefined,
+            models: [],
+            slashCommands: [],
+          }),
+        env,
+      );
+      expect(status.auth).toMatchObject({
+        status: "authenticated",
+        type: "apiKey",
+        label: "Claude API Key",
+      });
+      const provider: ServerProvider = {
+        ...status,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+      };
+      expect(childAgentRefusal(provider, "default")).toContain("billed per use");
+    }).pipe(
+      Effect.provide(Path.layer),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawnerFor()),
+    ),
+  );
+
+  it.effect.each(["apiKeyHelper", "/login managed key"] as const)(
+    "classifies SDK apiKeySource %j as per-use apiKey even when subscriptionType is present",
+    (apiKeySource) =>
+      Effect.gen(function* () {
+        const status = yield* checkClaudeProviderStatus(
+          { ...ClaudeDriver.defaultConfig(), binaryPath: "./mock-claude" },
+          () =>
+            Effect.succeed({
+              email: first,
+              subscriptionType: "max",
+              tokenSource: "none",
+              apiKeySource,
+              models: [],
+              slashCommands: [],
+            }),
+          {},
+        );
+        expect(status.auth).toMatchObject({
+          status: "authenticated",
+          type: "apiKey",
+          label: "Claude API Key",
+        });
+        const provider: ServerProvider = {
+          ...status,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+        };
+        expect(childAgentRefusal(provider, "default")).toContain("billed per use");
+      }).pipe(
+        Effect.provide(Path.layer),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawnerFor()),
+      ),
+  );
+
+  it.effect(
+    "reads apiKey and subscriptionType from the claude auth status fallback even with tokenSource 'none'",
+    () =>
+      Effect.gen(function* () {
+        const apiKeyStatus = yield* checkClaudeProviderStatus(
+          { ...ClaudeDriver.defaultConfig(), binaryPath: "./mock-claude" },
+          () =>
+            Effect.succeed({
+              email: undefined,
+              subscriptionType: undefined,
+              tokenSource: "none",
+              apiKeySource: "none",
+              models: [],
+              slashCommands: [],
+            }),
+          {},
+        ).pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            spawnerFor('{"loggedIn":true,"authMethod":"api-key"}\n'),
+          ),
+        );
+        expect(apiKeyStatus.auth).toMatchObject({
+          status: "authenticated",
+          type: "apiKey",
+          label: "Claude API Key",
+        });
+        const apiKeyProvider: ServerProvider = {
+          ...apiKeyStatus,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+        };
+        expect(childAgentRefusal(apiKeyProvider, "default")).toContain("billed per use");
+
+        const planStatus = yield* checkClaudeProviderStatus(
+          { ...ClaudeDriver.defaultConfig(), binaryPath: "./mock-claude" },
+          () =>
+            Effect.succeed({
+              email: undefined,
+              subscriptionType: undefined,
+              tokenSource: "none",
+              models: [],
+              slashCommands: [],
+            }),
+          {},
+        ).pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            spawnerFor('{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}\n'),
+          ),
+        );
+        expect(planStatus.auth).toMatchObject({
+          status: "authenticated",
+          type: "max",
+          label: "Claude Max Subscription",
+        });
+      }).pipe(Effect.provide(Path.layer)),
+  );
+
+  it.effect(
+    "invalidates cached failed probes and throttles background refreshes when live chat recovers auth",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(checkedAt));
+        const settings = yield* ServerSettingsService;
+        let probeAttempts = 0;
+        const probeHandle = yield* makeCachedClaudeProbeHandle({
+          instanceId: baseClaude.instanceId,
+          readStored: settings.readStored,
+          platform: "linux",
+          key: "caps",
+          probe: () => Effect.sync(() => (++probeAttempts === 1 ? undefined : "fresh")),
+          successful: (result) => result !== undefined,
+        });
+        // Prime the 30-second failed-probe cache.
+        expect(yield* probeHandle.read).toBeUndefined();
+        expect(probeAttempts).toBe(1);
+
+        const currentRef = yield* Ref.make<ServerProvider>(baseClaude);
+        const lastProbeMsRef = yield* Ref.make(0);
+        const probeScope = yield* Scope.make("sequential");
+        const refreshResults: Array<string | undefined> = [];
+        const onChatAuthStateChanged = makeClaudeChatAuthStateHandler({
+          getSnapshot: Ref.get(currentRef),
+          patchSnapshot: (patch) => Ref.update(currentRef, (current) => patch(current) ?? current),
+          invalidateCapabilitiesCache: probeHandle.invalidate,
+          refresh: Effect.gen(function* () {
+            refreshResults.push(yield* probeHandle.read);
+          }),
+          lastProbeMsRef,
+          probeScope,
+        });
+
+        // 1. Live reply while auth is unknown invalidates the 30s failed cache and refreshes.
+        yield* onChatAuthStateChanged("verified");
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        expect(probeAttempts).toBe(2);
+        expect(refreshResults).toEqual(["fresh"]);
+
+        // 2. Repeated reply within 15s is throttled.
+        yield* onChatAuthStateChanged("verified");
+        yield* Effect.yieldNow;
+        expect(refreshResults).toHaveLength(1);
+
+        // 3. Recovering a previously probed auth failure still refreshes billing
+        // immediately even within the 15s throttle window, because subsequent
+        // verified replies see authenticated status and will not re-enter.
+        yield* Ref.set(currentRef, {
+          ...baseClaude,
+          auth: {
+            status: "unauthenticated",
+            type: "max",
+            capabilities: {
+              chat: { status: "unavailable", detail: "Chat sign-in expired. Sign in again." },
+            },
+          },
+          message: "Claude sign-in expired. Sign in again, then retry.",
+        });
+        yield* onChatAuthStateChanged("verified");
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        expect((yield* Ref.get(currentRef)).auth.status).toBe("authenticated");
+        expect(refreshResults).toHaveLength(2);
+        expect(probeAttempts).toBe(3);
+
+        // 4. Already authenticated or pending startup snapshots do not trigger refreshes.
+        yield* TestClock.adjust("15 seconds");
+        yield* onChatAuthStateChanged("verified");
+        yield* Ref.set(currentRef, { ...baseClaude, statusReason: "provider_probe_pending" });
+        yield* onChatAuthStateChanged("verified");
+        yield* Effect.yieldNow;
+        expect(refreshResults).toHaveLength(2);
+
+        // 5. Clearing a known-login timeout via live chat still schedules a fresh check
+        // even without advancing the clock past the throttle window.
+        yield* Ref.set(currentRef, {
+          ...baseClaude,
+          statusReason: "provider_probe_timeout",
+          auth: { status: "authenticated", type: "max" },
+          message: "Claude status check timed out after 30 seconds.",
+        });
+        yield* onChatAuthStateChanged("verified");
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        expect((yield* Ref.get(currentRef)).statusReason).toBeUndefined();
+        expect(refreshResults).toHaveLength(3);
+        yield* Scope.close(probeScope, Exit.void);
+      }).pipe(Effect.provide(ServerSettingsService.layerTest())),
+  );
 });
