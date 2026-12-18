@@ -5,11 +5,13 @@ import { readEnvironmentApi } from "../environmentApi";
 import type { MarkdownFileLinkMeta } from "../markdown-links";
 
 const DIRECTORY_LISTING_CACHE_TTL_MS = 60_000;
+const FAILED_LISTING_CACHE_TTL_MS = 20_000;
+const DIRECTORY_LISTING_CACHE_LIMIT = 256;
 
 export type MarkdownFileLinkKind = "file" | "directory";
 
 interface DirectoryListingCacheEntry {
-  directoryPaths: ReadonlySet<string>;
+  directoryPaths: ReadonlySet<string> | null;
   expiresAt: number;
 }
 
@@ -49,28 +51,22 @@ function kindMapsEqual(
   return true;
 }
 
-function peekCachedDirectoryListing(
-  environmentId: EnvironmentId,
-  parentPath: string,
-): ReadonlySet<string> | null {
-  const key = directoryListingCacheKey(environmentId, parentPath);
+// A failed lookup leaves the link kind unknown. Only a miss should start another browse.
+function readCachedDirectoryListing(key: string): ReadonlySet<string> | null | undefined {
   const cached = directoryListingCache.get(key);
-  if (!cached || cached.expiresAt <= Date.now()) return null;
-  return cached.directoryPaths;
+  return cached && cached.expiresAt > Date.now() ? cached.directoryPaths : undefined;
 }
 
-function readCachedDirectoryListing(
-  environmentId: EnvironmentId,
-  parentPath: string,
-): ReadonlySet<string> | null {
-  const key = directoryListingCacheKey(environmentId, parentPath);
-  const cached = directoryListingCache.get(key);
-  if (!cached) return null;
-  if (cached.expiresAt <= Date.now()) {
-    directoryListingCache.delete(key);
-    return null;
+function cacheDirectoryListing(key: string, directoryPaths: ReadonlySet<string> | null) {
+  directoryListingCache.delete(key);
+  if (directoryListingCache.size >= DIRECTORY_LISTING_CACHE_LIMIT) {
+    const oldest = directoryListingCache.keys().next().value;
+    if (oldest !== undefined) directoryListingCache.delete(oldest);
   }
-  return cached.directoryPaths;
+  const ttl =
+    directoryPaths === null ? FAILED_LISTING_CACHE_TTL_MS : DIRECTORY_LISTING_CACHE_TTL_MS;
+  directoryListingCache.set(key, { directoryPaths, expiresAt: Date.now() + ttl });
+  return directoryPaths;
 }
 
 function computeInitialKindByPath(
@@ -91,7 +87,9 @@ function computeInitialKindByPath(
       initial.set(meta.filePath, "file");
       continue;
     }
-    const cachedListing = peekCachedDirectoryListing(environmentId, parentPath);
+    const cachedListing = readCachedDirectoryListing(
+      directoryListingCacheKey(environmentId, parentPath),
+    );
     if (cachedListing) {
       initial ??= new Map();
       initial.set(
@@ -105,15 +103,15 @@ function computeInitialKindByPath(
   return initial ?? EMPTY_KIND_MAP;
 }
 
-function resolveDirectoryListing(
+export function resolveDirectoryListing(
   environmentId: EnvironmentId,
   parentPath: string,
   cwd: string | undefined,
 ): Promise<ReadonlySet<string> | null> {
-  const cached = readCachedDirectoryListing(environmentId, parentPath);
-  if (cached) return Promise.resolve(cached);
-
   const key = directoryListingCacheKey(environmentId, parentPath);
+  const cached = readCachedDirectoryListing(key);
+  if (cached !== undefined) return Promise.resolve(cached);
+
   const pending = directoryListingRequests.get(key);
   if (pending) return pending;
 
@@ -129,13 +127,9 @@ function resolveDirectoryListing(
       const directoryPaths = new Set(
         result.entries.map((entry) => normalizeFilesystemPathForComparison(entry.fullPath)),
       );
-      directoryListingCache.set(key, {
-        directoryPaths,
-        expiresAt: Date.now() + DIRECTORY_LISTING_CACHE_TTL_MS,
-      });
-      return directoryPaths as ReadonlySet<string>;
+      return cacheDirectoryListing(key, directoryPaths);
     })
-    .catch(() => null)
+    .catch(() => cacheDirectoryListing(key, null))
     .finally(() => {
       directoryListingRequests.delete(key);
     });
@@ -174,7 +168,10 @@ export function useMarkdownFileLinkKinds(
         continue;
       }
 
-      const cachedListing = readCachedDirectoryListing(environmentId, parentPath);
+      const cachedListing = readCachedDirectoryListing(
+        directoryListingCacheKey(environmentId, parentPath),
+      );
+      if (cachedListing === null) continue;
       if (cachedListing) {
         nextKindByPath.set(
           meta.filePath,
