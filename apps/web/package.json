@@ -16,7 +16,7 @@
     "@effect/atom-react": "catalog:",
     "@fontsource-variable/cascadia-mono": "^5.3.1",
     "@fontsource-variable/schibsted-grotesk": "^5.3.1",
-    "@legendapp/list": "3.7.1",
+    "@legendapp/list": "3.10.0",
     "@lexical/react": "^0.54.0",
     "@pierre/diffs": "catalog:",
     "@tanstack/react-pacer": "^0.24.1",

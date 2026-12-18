@@ -1,0 +1,1448 @@
+diff --git a/react.d.ts b/react.d.ts
+index 7942af5e27ba85b7fef0922f74a344c09e0623fa..7f327f64cfa2df3489dc3ed26e5e71c09278b334 100644
+--- a/react.d.ts
++++ b/react.d.ts
+@@ -234,6 +234,11 @@ interface LegendListSpecificProps<ItemT, TItemType extends string | undefined> {
+      * Change extraData when the fixed sizes returned by this callback change.
+      */
+     getFixedItemSize?: (item: ItemT, index: number, type: TItemType) => number | undefined;
++    /**
++     * Estimates the size of an item that has not been measured yet, in place of the running
++     * average of measured items. Return undefined to fall back to the average.
++     */
++    getEstimatedItemSize?: (item: ItemT, index: number, type: TItemType) => number | undefined;
+     /**
+      * Returns a stable item type used for pooling and size estimation.
+      */
+@@ -654,6 +659,7 @@ type LegendListState$1 = {
+     positionAtIndex: (index: number) => number;
+     positionByKey: (key: string) => number | undefined;
+     scroll: number;
++    scrollAdjust: number;
+     scrollLength: number;
+     scrollVelocity: number;
+     sizeAtIndex: (index: number) => number;
+diff --git a/react.js b/react.js
+index 48d87bfd8d53b7f62b5b34c5512d76f87999492e..88569c47354ebb3ecce96eea3584f2ec41889286 100644
+--- a/react.js
++++ b/react.js
+@@ -719,6 +719,15 @@ function getItemSize(ctx, key, index, data, useAverageSize, preferCachedSize, no
+     return renderedSize;
+   }
+   const itemType = (_b = resolved == null ? void 0 : resolved.itemType) != null ? _b : getItemType ? (_a4 = getItemType(data, index)) != null ? _a4 : "" : "";
++  // A caller's estimate for an item that has not been measured beats the running
++  // average, which lets one tall kind of row inflate every guess for a short one.
++  const getEstimatedItemSize = state.props.getEstimatedItemSize;
++  const estimatedForItem = getEstimatedItemSize ? getEstimatedItemSize(data, index, itemType) : void 0;
++  if (typeof estimatedForItem === "number" && Number.isFinite(estimatedForItem)) {
++    size = roundSize(estimatedForItem) + ctx.scrollAxisGap;
++    setSize(ctx, key, size, notifyTotalSize);
++    return size;
++  }
+   if (useAverageSize && !scrollingTo) {
+     const averageSizeForType = (_c = averageSizes[itemType]) == null ? void 0 : _c.avg;
+     if (averageSizeForType !== void 0) {
+@@ -1082,6 +1091,92 @@ function preservesOffsetTarget(ctx, source) {
+   }
+   return source === "item-size" && target && target.index === void 0 && !target.isScrollToEnd;
+ }
++function isWebScrollHeld(state) {
++  return state.isTouchingList || state.isTouchScrollActive || state.isPointerHoldingList;
++}
++function shouldDeferTouchScrollAdjust(ctx) {
++  const state = ctx.state;
++  return Platform.OS === "web" && !state.props.hasExternalScroll && !state.scrollingTo && !state.adjustingFromInitialMount && !!state.didFinishInitialScroll && !!peek$(ctx, "readyToRender") && (!!state.isTouchingList || !!state.isTouchScrollActive);
++}
++function getTouchDeferredAdjust(ctx) {
++  return ctx.state.isDeferringTouchScrollAdjust ? peek$(ctx, "scrollAdjustPending") || 0 : 0;
++}
++function commitTouchPendingAdjust(ctx, options) {
++  var _a3, _b;
++  const state = ctx.state;
++  if (!state.isDeferringTouchScrollAdjust) {
++    return false;
++  }
++  const handler = state.scrollAdjustHandler;
++  const pending = handler.pendingAdjust;
++  handler.webAdjustment = void 0;
++  handler.pendingAdjust = 0;
++  handler.supersededAdjust = 0;
++  if (Math.abs(pending) <= 0.1) {
++    state.isDeferringTouchScrollAdjust = false;
++    set$(ctx, "scrollAdjustPending", 0);
++    return false;
++  }
++  const syncDom = (options == null ? void 0 : options.syncDom) !== false;
++  const scroller = state.refScroller.current;
++  const el = (_b = (_a3 = scroller == null ? void 0 : scroller.getScrollableNode) == null ? void 0 : _a3.call(scroller)) != null ? _b : null;
++  const horizontal = !!state.props.horizontal;
++  const currentScroll = el ? horizontal ? el.scrollLeft : el.scrollTop : getObservedScrollOffset(ctx);
++  state.scrollForNextCalculateItemsInView = void 0;
++  if (!syncDom) {
++    state.isDeferringTouchScrollAdjust = false;
++    set$(ctx, "scrollAdjustPending", 0);
++    if (ctx.containersNode) {
++      const totalSize = peek$(ctx, "totalSize");
++      if (typeof totalSize === "number" && Number.isFinite(totalSize)) {
++        ctx.containersNode.style[horizontal ? "width" : "height"] = `${totalSize}px`;
++      }
++    }
++    state.scroll = currentScroll;
++    state.scrollPending = currentScroll;
++    calculateItemsInView(ctx);
++    return true;
++  }
++  const targetScroll = clampScrollOffset(ctx, currentScroll + pending, {
++    clampToContentContainerMinSize: true
++  });
++  const appliedDelta = targetScroll - currentScroll;
++  handler.directAdjust += appliedDelta;
++  state.scroll = targetScroll;
++  state.scrollPending = targetScroll;
++  state.scrollLastCalculate = targetScroll;
++  state.lastNativeScroll = targetScroll;
++  state.scrollHistory.length = 0;
++  state.lastScrollAdjustForHistory = handler.getAdjust();
++  const syncPositions = () => {
++    state.isDeferringTouchScrollAdjust = false;
++    set$(ctx, "scrollAdjustPending", 0);
++    calculateItemsInView(ctx);
++  };
++  const applyDomScroll = () => {
++    if (!el) return;
++    if (horizontal) {
++      el.scrollLeft = targetScroll;
++    } else {
++      el.scrollTop = targetScroll;
++    }
++  };
++  if (el) {
++    // Grow container height and item tops before moving scrollTop forward so
++    // the browser never clamps it; pull scrollTop back before shrinking height
++    // so the browser never double-clamps. Both commit before the next paint.
++    if (appliedDelta >= 0) {
++      ReactDOM.flushSync(syncPositions);
++      applyDomScroll();
++    } else {
++      applyDomScroll();
++      ReactDOM.flushSync(syncPositions);
++    }
++  } else {
++    syncPositions();
++  }
++  return true;
++}
+ function requestAdjust(ctx, positionDiff, reason) {
+   var _a4, _b, _c, _d, _e, _f, _g, _h, _i;
+   const source = reason === "prepend" ? "data" : reason;
+@@ -1104,6 +1199,15 @@ function requestAdjust(ctx, positionDiff, reason) {
+   }
+   if (Math.abs(positionDiff) > 0.1) {
+     state.layoutAdjustmentEpoch = ((_h = state.layoutAdjustmentEpoch) != null ? _h : 0) + 1;
++    if (shouldDeferTouchScrollAdjust(ctx)) {
++      // Hold el.scrollTop untouched while a finger or iOS momentum owns the
++      // scroller; offsetting item positions by -scrollAdjustPending keeps every
++      // visible row on its exact pixel until scrolling settles.
++      state.isDeferringTouchScrollAdjust = true;
++      state.scrollAdjustHandler.deferTouchAdjust(positionDiff);
++      state.scrollForNextCalculateItemsInView = void 0;
++      return;
++    }
+     const doit = () => {
+       var _a5;
+       if (preservesOffsetTarget(ctx, source)) return;
+@@ -1162,7 +1266,7 @@ function armAppScrollRearm(ctx) {
+ }
+ function rearmEndFollowIfSettled(ctx) {
+   const { state } = ctx;
+-  if (state.endFollowInterrupted && (!state.visibleContentAnchor || state.visibleContentAnchor.sizeOnly) && !state.isDragging && state.userScrollContentSize === void 0 && !state.scheduledWork.has("appScrollRearm") && !state.scrollingTo && !state.pendingScrollResolve && peek$(ctx, "isWithinMaintainScrollAtEndThreshold")) {
++  if (state.endFollowInterrupted && (!state.visibleContentAnchor || state.visibleContentAnchor.sizeOnly) && !state.isDragging && !isWebScrollHeld(state) && state.userScrollContentSize === void 0 && !state.scheduledWork.has("appScrollRearm") && !state.scrollingTo && !state.pendingScrollResolve && peek$(ctx, "isWithinMaintainScrollAtEndThreshold")) {
+     state.endFollowInterrupted = false;
+     if (state.props.maintainScrollAtEnd) set$(ctx, "isFollowingEnd", true);
+   }
+@@ -1187,6 +1291,29 @@ function finishMaintainScrollAtEnd(ctx) {
+     requestAdjust(ctx, nextScroll - nativeScroll);
+   }
+ }
++// A press can begin before scrollToEnd runs or while it is still following
++// a growing reply. Cancel just that request so a press leaves find jumps alone.
++function cancelHeldScrollToEnd(ctx) {
++  const state = ctx.state;
++  if (state.didFinishInitialScroll && isEndOfContentTarget(state.initialScroll, state.props.data.length)) {
++    clearPreservedInitialScrollTarget(state);
++  }
++  const target = state.scrollingTo;
++  const tracker = ctx.scrollRequestTracker;
++  const waiting = tracker?.isWaitingToRun() && tracker.isCurrent(state.waitingScrollToEndToken);
++  if (waiting || (target?.isScrollToEnd && !target.animated && !target.isInitialScroll)) {
++    const owesStop = tracker?.cancel();
++    cancelImperativeScroll(state);
++    if (owesStop) {
++      stopScrollAnimation(ctx);
++      state.scrollAdjustHandler.commitPendingAdjust();
++    }
++    syncScrollActive(ctx);
++  }
++  if (state.maintainingScrollAtEnd || state.pendingMaintainScrollAtEnd) {
++    finishMaintainScrollAtEnd(ctx);
++  }
++}
+ 
+ // src/utils/checkThreshold.ts
+ var HYSTERESIS_MULTIPLIER = 1.3;
+@@ -1216,16 +1343,17 @@ var checkThreshold = (distance, atThreshold, threshold, wasReached, snapshot, co
+ 
+ // src/utils/edgeReachedGate.ts
+ function getDistanceFromStart(ctx) {
+-  return ctx.state.scroll + getContentInsetTop(ctx);
++  return ctx.state.scroll + getTouchDeferredAdjust(ctx) + getContentInsetTop(ctx);
+ }
+ function resetSharedEdgeGateIfOutsideHysteresis(ctx) {
+   const state = ctx.state;
+-  if (!state.edgeReachedGate || state.edgeReachedGateScroll === state.scroll) {
++  const effectiveScroll = state.scroll + getTouchDeferredAdjust(ctx);
++  if (!state.edgeReachedGate || state.edgeReachedGateScroll === effectiveScroll) {
+     return;
+   }
+-  state.edgeReachedGateScroll = state.scroll;
++  state.edgeReachedGateScroll = effectiveScroll;
+   const contentSize = getContentSize(ctx);
+-  const endDistance = contentSize - state.scroll - state.scrollLength;
++  const endDistance = contentSize - effectiveScroll - state.scrollLength;
+   const isContentLess = contentSize < state.scrollLength;
+   const startThreshold = state.props.onStartReachedThreshold * state.scrollLength;
+   const endThreshold = state.props.onEndReachedThreshold * state.scrollLength;
+@@ -1324,7 +1452,7 @@ function checkAtBottom(ctx, allowedEdge, allowGateCreatedInCurrentCheck) {
+     props: { maintainScrollAtEndThreshold, onEndReachedThreshold }
+   } = state;
+   const contentSize = getContentSize(ctx);
+-  const distanceFromEnd = contentSize - scroll - scrollLength;
++  const distanceFromEnd = contentSize - (scroll + getTouchDeferredAdjust(ctx)) - scrollLength;
+   const allowEmptyDataChange = state.props.data.length === 0 && !!((_a4 = state.endReachedSnapshot) == null ? void 0 : _a4.dataLength) && contentSize - (peek$(ctx, "alignItemsAtEndPadding") || 0) > ((_b = state.pendingTotalSize) != null ? _b : state.totalSize);
+   resetSharedEdgeGateIfOutsideHysteresis(ctx);
+   if (state.props.data.length === 0 && scrollLength > 0 && contentSize <= scrollLength && !allowEmptyDataChange) {
+@@ -1892,7 +2020,53 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+     }
+   } = props;
+   const anchorFromEnd = anchor === "end" || anchor === void 0 && props.alignItemsAtEnd && props.maintainScrollAtEnd;
+-  const anchorCandidateIds = anchorFromEnd ? [...idsInView].reverse() : idsInView;
++  // A layout pass can beat the next scroll event. Use the visible rows
++  // at the live offset before recalculating positions.
++  const layoutIds = dataChanged && state.previousIdCache ? state.previousIdCache : state.idCache;
++  let visibleIds = idsInView;
++  let partialIndex = state.startNoBuffer;
++  if ((dataChanged ? mvcpData : mvcpScroll) && !state.scrollingTo && !props.hasExternalScroll && state.didFinishInitialScroll && state.didContainersLayout) {
++    const observed = getObservedScrollOffset(ctx);
++    if (Math.abs(observed - state.scroll) > 2) {
++      const top = getItemSpaceOffset(ctx, observed);
++      const bottom = top + state.scrollLength;
++      // The positions and keys still describe the previous layout. Looking
++      // up items in the new data here would overwrite those cached keys.
++      let low = 0;
++      let high = positions.length;
++      while (low < high) {
++        const mid = Math.floor((low + high) / 2);
++        if (positions[mid] !== void 0 && positions[mid] <= top) low = mid + 1;
++        else high = mid;
++      }
++      let first = Math.max(0, low - 1);
++      while (first > 0 && positions[first - 1] === positions[first]) first--;
++      const range = { startNoBuffer: null, endNoBuffer: null };
++      for (let i = first; i < positions.length && positions[i] !== void 0; i++) {
++        const id = layoutIds[i];
++        if (id == null) continue;
++        const size = state.sizes.get(id) ?? (positions[i + 1] !== void 0 ? positions[i + 1] - positions[i] : props.estimatedItemSize);
++        if (trackVisibleRange(range, i, positions[i], size, top, bottom)) break;
++      }
++      if (range.startNoBuffer !== null) {
++        const start = range.firstFullyOnScreenIndex ?? range.startNoBuffer;
++        const liveIds = layoutIds.slice(start, range.endNoBuffer + 1).filter((id) => id != null);
++        if (liveIds.length) {
++          visibleIds = liveIds;
++          partialIndex = range.startNoBuffer;
++        }
++      }
++    }
++  }
++  let anchorCandidateIds = anchorFromEnd ? [...visibleIds].reverse() : visibleIds;
++  // A short working row can be the only row that starts on screen.
++  // Fall back to the partially visible message above it.
++  if (shouldRestorePosition && partialIndex != null) {
++    const partial = layoutIds[partialIndex];
++    if (partial != null && !anchorCandidateIds.includes(partial)) {
++      anchorCandidateIds = [...anchorCandidateIds, partial];
++    }
++  }
+   const now = Date.now();
+   const enableMVCPAnchorLock = (!!dataChanged || !!state.mvcpAnchorLock);
+   const scrollingTo = state.scrollingTo;
+@@ -1904,7 +2078,10 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+     state.mvcpAnchorLock = void 0;
+     return void 0;
+   }
+-  const anchorLock = resolveAnchorLock(state, enableMVCPAnchorLock, mvcpData, now) ;
++  let anchorLock = resolveAnchorLock(state, enableMVCPAnchorLock, mvcpData, now);
++  if (anchorLock && !anchorCandidateIds.includes(anchorLock.id)) {
++    anchorLock = state.mvcpAnchorLock = void 0;
++  }
+   let prevPosition;
+   let targetId;
+   const idsInViewWithPositions = [];
+@@ -1929,10 +2106,13 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+       prevPosition = anchorLock.position;
+     } else if (scrollTarget !== void 0) {
+       targetId = (_c = scrollingTo == null ? void 0 : scrollingTo.key) != null ? _c : getId(state, scrollTarget);
+-    } else if (idsInView.length > 0 && state.didContainersLayout && !dataChanged) {
+-      targetId = anchorCandidateIds.find((id) => indexByKey.get(id) !== void 0);
++    } else if (anchorCandidateIds.length > 0 && state.didContainersLayout && !dataChanged) {
++      targetId = anchorCandidateIds.find((id) => {
++        const index = indexByKey.get(id);
++        return index !== void 0 && (!shouldRestorePosition || shouldRestorePosition(props.data[index], index, props.data));
++      });
+     }
+-    if (dataChanged && idsInView.length > 0 && state.didContainersLayout) {
++    if (dataChanged && anchorCandidateIds.length > 0 && state.didContainersLayout) {
+       for (const id of anchorCandidateIds) {
+         const index = previousIndexByKey.get(id);
+         if (index !== void 0) {
+@@ -2050,7 +2230,7 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+         positionDiff
+       });
+       const follow = state.props.maintainScrollAtEnd;
+-      const shouldMaintainEnd = follow && !follow.animated && (dataChanged ? shouldMaintainScrollAtEndOnDataChange(state) : adjustmentSource === "item-size" ? follow.onItemLayout : adjustmentSource === "layout" && follow.onLayout) && state.didFinishInitialScroll && !state.isDragging && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && !state.scrollingTo && !((_a5 = ctx.scrollRequestTracker) == null ? void 0 : _a5.isWaitingToRun()) && peek$(ctx, "isFollowingEnd");
++      const shouldMaintainEnd = follow && !follow.animated && (dataChanged ? shouldMaintainScrollAtEndOnDataChange(state) : adjustmentSource === "item-size" ? follow.onItemLayout : adjustmentSource === "layout" && follow.onLayout) && state.didFinishInitialScroll && !state.isDragging && !isWebScrollHeld(state) && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && !state.scrollingTo && !((_a5 = ctx.scrollRequestTracker) == null ? void 0 : _a5.isWaitingToRun()) && peek$(ctx, "isFollowingEnd");
+       if (shouldMaintainEnd) {
+         const endOffset = getScrollRangeEnd(ctx);
+         if (state.scroll > endOffset) {
+@@ -2216,7 +2396,8 @@ function updateScroll(ctx, newScroll, forceUpdate, options) {
+   }
+   if (isUserScrollEvent) {
+     state.visibleContentAnchor = void 0;
+-    if (!state.isDragging && !state.isMomentumScrolling && state.userScrollContentSize === void 0 && newScroll > prevScroll && getContentSize(ctx) - newScroll - state.scrollLength <= 1) {
++    state.mvcpAnchorLock = void 0;
++    if (!state.isDragging && !state.isMomentumScrolling && !isWebScrollHeld(state) && state.userScrollContentSize === void 0 && newScroll > prevScroll && getContentSize(ctx) - (newScroll + getTouchDeferredAdjust(ctx)) - state.scrollLength <= 1) {
+       state.endFollowInterrupted = false;
+       if (state.props.maintainScrollAtEnd) set$(ctx, "isFollowingEnd", true);
+     }
+@@ -2429,7 +2610,7 @@ function doMaintainScrollAtEnd(ctx, options) {
+       return false;
+     }
+   }
+-  if (state.isDragging || state.userScrollContentSize !== void 0 || ((_f = (_e = state.refScroller.current) == null ? void 0 : _e.isScrollInRange) == null ? void 0 : _f.call(_e)) === false) {
++  if (state.isDragging || isWebScrollHeld(state) || state.userScrollContentSize !== void 0 || ((_f = (_e = state.refScroller.current) == null ? void 0 : _e.isScrollInRange) == null ? void 0 : _f.call(_e)) === false) {
+     finishMaintainScrollAtEnd(ctx);
+     return false;
+   }
+@@ -2495,7 +2676,7 @@ function doMaintainScrollAtEnd(ctx, options) {
+     const run = () => {
+       var _a5, _b2;
+       if (state.maintainingScrollAtEnd !== pendingState) return;
+-      if (state.isDragging || state.userScrollContentSize !== void 0 || ((_b2 = (_a5 = state.refScroller.current) == null ? void 0 : _a5.isScrollInRange) == null ? void 0 : _b2.call(_a5)) === false || // Layout may move the end beyond the threshold. Only web offset changes
++      if (state.isDragging || isWebScrollHeld(state) || state.userScrollContentSize !== void 0 || ((_b2 = (_a5 = state.refScroller.current) == null ? void 0 : _a5.isScrollInRange) == null ? void 0 : _b2.call(_a5)) === false || // Layout may move the end beyond the threshold. Only web offset changes
+       // cancel here; native user input is canceled by its drag handler.
+       !isReplayingPendingMaintain && !peek$(ctx, "isWithinMaintainScrollAtEndThreshold") && Platform.OS === "web" && state.scroll !== scrollAtRequest) {
+         finishMaintainScrollAtEnd(ctx);
+@@ -3001,6 +3182,10 @@ function scrollTo(ctx, params) {
+   var _a4, _b, _c;
+   const state = ctx.state;
+   cancelNativeScrollToStart(ctx);
++  state.isTouchScrollActive = false;
++  if (state.isDeferringTouchScrollAdjust) {
++    commitTouchPendingAdjust(ctx, { syncDom: false });
++  }
+   const { noScrollingTo, forceScroll, ...scrollTarget } = params;
+   const { animated, isInitialScroll, offset: scrollTargetOffset, precomputedWithViewOffset } = scrollTarget;
+   const {
+@@ -3384,7 +3569,7 @@ function getObservedBootstrapInitialScrollOffset(state) {
+ function getPreservedEndAnchorOffsetDiff(ctx) {
+   const state = ctx.state;
+   const initialScroll = state.initialScroll;
+-  if (!state.didFinishInitialScroll || state.scrollingTo || state.pendingScrollResolve || state.maintainingScrollAtEnd || state.isDragging || !initialScroll || initialScroll.viewPosition !== 1 || state.props.data.length === 0 || initialScroll.index !== void 0 && initialScroll.index >= state.props.data.length || isOffsetInitialScrollSession(state)) {
++  if (!state.didFinishInitialScroll || state.scrollingTo || state.pendingScrollResolve || state.maintainingScrollAtEnd || state.isDragging || isWebScrollHeld(state) || !initialScroll || initialScroll.viewPosition !== 1 || state.props.data.length === 0 || initialScroll.index !== void 0 && initialScroll.index >= state.props.data.length || isOffsetInitialScrollSession(state)) {
+     return;
+   }
+   const currentOffset = getObservedBootstrapInitialScrollOffset(state);
+@@ -5298,6 +5483,7 @@ function calculateItemsInView(ctx, params = {}) {
+       });
+     }
+     if (state.previousIndexByKey) {
++      state.previousIdCache = void 0;
+       state.previousIndexByKey = indexByKey;
+     }
+     totalSize = getContentSize(ctx, includeContentContainerMinSize);
+@@ -5998,7 +6184,7 @@ function measureContainersInLayoutEffect(ctx, targetContainerIds = null) {
+       const generation = (_b = ctx.state.containerItemGenerations[containerId]) != null ? _b : 0;
+       const size = measureContainerLayoutSize(element);
+       if (!size) continue;
+-      setContainerLayoutBaseline(element, size);
++      recordContainerMeasurement(element, size);
+       measurements.push({
+         containerId,
+         generation,
+@@ -6508,6 +6694,25 @@ function getGlobalResizeObserver() {
+   }
+   return globalResizeObserver;
+ }
++function rearmResizeObserver(element) {
++  if (globalResizeObserver && callbackMap.has(element)) {
++    globalResizeObserver.unobserve(element);
++    globalResizeObserver.observe(element, { box: "border-box" });
++  }
++}
++// Records a size read outside the resize observer (in a commit, or confirming a
++// shrink a frame later). It can be one the row holds only until its own next
++// render, before the frame is laid out: the observer then finds the size it
++// last reported and stays quiet, and the passing size stays recorded. So a
++// read that changes the recorded size has the observer report the size the
++// frame lays out, whatever it is.
++function recordContainerMeasurement(element, rect) {
++  const previousRect = getContainerLayoutBaseline(element);
++  setContainerLayoutBaseline(element, rect);
++  if (previousRect !== void 0 && (previousRect.height !== rect.height || previousRect.width !== rect.width)) {
++    rearmResizeObserver(element);
++  }
++}
+ var callbackMap = /* @__PURE__ */ new WeakMap();
+ function createResizeObserver(element, callback) {
+   var _a4;
+@@ -6586,8 +6791,9 @@ function useOnLayoutSync({
+         top: entry.contentRect.top,
+         width: borderBoxSize.inlineSize
+       } : (_a5 = target == null ? void 0 : target.getBoundingClientRect()) != null ? _a5 : entry.contentRect;
+-      const previousRect = prevRect != null ? prevRect : getContainerLayoutBaseline(element);
++      const previousRect = getContainerLayoutBaseline(element) ?? prevRect;
+       const didSizeChange = previousRect === void 0 || rectObserved.width !== previousRect.width || rectObserved.height !== previousRect.height;
++      setContainerLayoutBaseline(element, rectObserved);
+       prevRect = rectObserved;
+       const shouldResyncLayout = !!((_c = (_b2 = callbacks.current).webLayoutResync) == null ? void 0 : _c.call(_b2));
+       if (didSizeChange || shouldResyncLayout) {
+@@ -6656,6 +6862,7 @@ function processContainerLayout({ containerId, ctx, rectangle, ref, state }) {
+         if (element) {
+           const measured = measureContainerLayoutSize(element);
+           if (!measured) return;
++          recordContainerMeasurement(element, measured);
+           layout = measured;
+         }
+         applyLayout();
+@@ -6930,7 +7137,11 @@ var ContainersInner = typedMemo(function ContainersInner2({
+   const isPrepared = ctx !== live;
+   const columnWrapperStyle = ctx.columnWrapperStyle;
+   const isHorizontalRTLList = isHorizontalRTL(ctx.state);
+-  const [otherAxisSize, readyToRender, totalSize] = useArr$(["otherAxisSize", "readyToRender", "totalSize"]);
++  const [otherAxisSize, readyToRender, totalSize, pending = 0] = useArr$(["otherAxisSize", "readyToRender", "totalSize", "scrollAdjustPending"]);
++  const renderedSize = ctx.state.isDeferringTouchScrollAdjust ? Math.max(0, totalSize - pending) : totalSize;
++  const setContainersNode = React3.useCallback((node) => {
++    ctx.containersNode = node;
++  }, [ctx]);
+   const showEstimatedItems = !!ctx.state.hasEstimatedInitialLayout && !hasActiveInitialScroll(ctx.state);
+   const canShowItems = !!readyToRender || showEstimatedItems;
+   const isVisible = useFreshDataTransitionVisibility(canShowItems, freshDataTransitionEpoch, isPrepared);
+@@ -6940,8 +7151,8 @@ var ContainersInner = typedMemo(function ContainersInner2({
+     minHeight: otherAxisSize,
+     opacity: isVisible ? 1 : 0,
+     position: "relative",
+-    width: totalSize
+-  } : { height: totalSize, minWidth: otherAxisSize, opacity: isVisible ? 1 : 0, position: "relative" };
++    width: renderedSize
++  } : { height: renderedSize, minWidth: otherAxisSize, opacity: isVisible ? 1 : 0, position: "relative" };
+   if (!canShowItems && !isPrepared) {
+     style.pointerEvents = "none";
+   }
+@@ -6962,7 +7173,7 @@ var ContainersInner = typedMemo(function ContainersInner2({
+       }
+     }
+   }
+-  return /* @__PURE__ */ React3__namespace.createElement("div", { style }, /* @__PURE__ */ React3__namespace.createElement(ContainerLayoutCoordinator, null, children));
++  return /* @__PURE__ */ React3__namespace.createElement("div", { ref: setContainersNode, style }, /* @__PURE__ */ React3__namespace.createElement(ContainerLayoutCoordinator, null, children));
+ });
+ var Containers = typedMemo(function Containers2({
+   freshDataTransitionEpoch,
+@@ -7447,6 +7658,37 @@ var ListComponentScrollView = React3.forwardRef(function ListComponentScrollView
+   }, [externalTarget, getRawScrollOffset, horizontal, onScroll2]);
+   const scrollEventCoalescer = useRafCoalescer(emitScroll);
+   const scrollEndFallbackRef = React3.useRef(void 0);
++  const touchScrollSettleTimerRef = React3.useRef(void 0);
++  const touchScrollReleasedAtRef = React3.useRef(void 0);
++  const lastTouchScrollOffsetRef = React3.useRef(void 0);
++  const clearTouchScrollSettleTimer = React3.useCallback(() => {
++    const timeout = touchScrollSettleTimerRef.current;
++    if (timeout !== void 0) {
++      clearTimeout(timeout);
++      touchScrollSettleTimerRef.current = void 0;
++    }
++  }, []);
++  const finishTouchScroll = React3.useCallback(() => {
++    clearTouchScrollSettleTimer();
++    touchScrollReleasedAtRef.current = void 0;
++    lastTouchScrollOffsetRef.current = void 0;
++    ctx.state.isTouchScrollActive = false;
++    if (ctx.state.isDeferringTouchScrollAdjust) {
++      commitTouchPendingAdjust(ctx, { syncDom: true });
++    }
++  }, [clearTouchScrollSettleTimer, ctx]);
++  const scheduleTouchScrollSettle = React3.useCallback(() => {
++    if (ctx.state.isTouchingList || !ctx.state.isTouchScrollActive) {
++      return;
++    }
++    clearTouchScrollSettleTimer();
++    const releasedAt = touchScrollReleasedAtRef.current != null ? touchScrollReleasedAtRef.current : Date.now();
++    const untilCap = releasedAt + 1e4 - Date.now();
++    touchScrollSettleTimerRef.current = setTimeout(
++      finishTouchScroll,
++      Math.max(0, Math.min(150, untilCap))
++    );
++  }, [clearTouchScrollSettleTimer, ctx, finishTouchScroll]);
+   const emitScrollEnd = React3.useCallback(() => {
+     const timeout = scrollEndFallbackRef.current;
+     if (timeout !== void 0) {
+@@ -7454,14 +7696,40 @@ var ListComponentScrollView = React3.forwardRef(function ListComponentScrollView
+       scrollEndFallbackRef.current = void 0;
+     }
+     scrollEventCoalescer.flush();
++    if (!ctx.state.isTouchingList && ctx.state.isTouchScrollActive) {
++      finishTouchScroll();
++    }
+     onInternalScrollEnd == null ? void 0 : onInternalScrollEnd();
+-  }, [onInternalScrollEnd, scrollEventCoalescer]);
++  }, [ctx, finishTouchScroll, onInternalScrollEnd, scrollEventCoalescer]);
+   const handleScroll = React3.useCallback(
+     (_event) => {
+       if (!onScroll2) {
+         return;
+       }
+       const state = ctx.state;
++      const liveOffset = getCurrentScrollOffset();
++      if (!state.isTouchingList && !state.isTouchScrollActive && !state.props.hasExternalScroll && !state.scrollingTo && !state.adjustingFromInitialMount && !!state.didFinishInitialScroll && !state.maintainingScrollAtEnd && !state.pendingMaintainScrollAtEnd && typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches && (state.lastNativeScroll === void 0 || Math.abs(liveOffset - state.lastNativeScroll) > 1)) {
++        // A touch starting inside a sandboxed iframe (such as an agent page)
++        // scrolls this container without delivering touchstart to it.
++        state.isTouchScrollActive = true;
++        touchScrollReleasedAtRef.current = Date.now();
++        lastTouchScrollOffsetRef.current = liveOffset;
++        scheduleTouchScrollSettle();
++      } else if (!state.isTouchingList && state.isTouchScrollActive) {
++        if (lastTouchScrollOffsetRef.current === void 0 || Math.abs(liveOffset - lastTouchScrollOffsetRef.current) > 0.5) {
++          lastTouchScrollOffsetRef.current = liveOffset;
++          scheduleTouchScrollSettle();
++        }
++      }
++      if (state.isDeferringTouchScrollAdjust) {
++        const pending = state.scrollAdjustHandler.pendingAdjust;
++        // Only commit early once the scroller has actually hit the top edge
++        // (pending > 0) or crossed into empty space above row 0 (pending < 0),
++        // so active iOS momentum deceleration is never interrupted mid-fling.
++        if (pending > 1 && liveOffset <= 1 || pending < -1 && liveOffset < -pending) {
++          commitTouchPendingAdjust(ctx, { syncDom: true });
++        }
++      }
+       if (!hasActiveInitialScroll(state) && !state.scrollingTo && (state.maintainingScrollAtEnd || state.pendingMaintainScrollAtEnd)) {
+         const maxOffset = getMaxScrollOffset();
+         if (peekLogicalHorizontalOffset(state, getCurrentScrollOffset(), maxOffset) < clampOffset(state.scroll, maxOffset) - 1) {
+@@ -7489,6 +7757,7 @@ var ListComponentScrollView = React3.forwardRef(function ListComponentScrollView
+       getMaxScrollOffset,
+       onInternalScrollEnd,
+       onScroll2,
++      scheduleTouchScrollSettle,
+       scrollEventCoalescer
+     ]
+   );
+@@ -7497,7 +7766,82 @@ var ListComponentScrollView = React3.forwardRef(function ListComponentScrollView
+     if (!target) return;
+     target.addEventListener("scroll", handleScroll, { passive: true });
+     if ("onscrollend" in target) target.addEventListener("scrollend", emitScrollEnd);
++    let touchRelease;
++    const endTouchHold = (event) => {
++      if (!event.touches || event.touches.length === 0) {
++        touchRelease == null ? void 0 : touchRelease.abort();
++        touchRelease = void 0;
++        if (!ctx.state.isTouchingList) {
++          return;
++        }
++        ctx.state.isTouchingList = false;
++        touchScrollReleasedAtRef.current = Date.now();
++        lastTouchScrollOffsetRef.current = getCurrentScrollOffset();
++        scheduleTouchScrollSettle();
++      }
++    };
++    const onTouchStart = (event) => {
++      clearTouchScrollSettleTimer();
++      touchScrollReleasedAtRef.current = void 0;
++      lastTouchScrollOffsetRef.current = void 0;
++      ctx.state.isTouchingList = true;
++      ctx.state.isTouchScrollActive = true;
++      cancelHeldScrollToEnd(ctx);
++      // A streamed update can detach or recycle the node the touch started on,
++      // stopping touchend from bubbling to the scroll container. Listen on the
++      // touch target itself so the hold always releases cleanly.
++      touchRelease == null ? void 0 : touchRelease.abort();
++      const touchTarget = event.target;
++      if (touchTarget && typeof touchTarget.addEventListener === "function" && touchTarget !== target) {
++        const release = new AbortController();
++        touchRelease = release;
++        const options = { passive: true, signal: release.signal };
++        touchTarget.addEventListener("touchend", endTouchHold, options);
++        touchTarget.addEventListener("touchcancel", endTouchHold, options);
++      }
++    };
++    let pointerRelease;
++    const onPress = (event) => {
++      if (event.pointerType === "touch" || event.button !== 0) return;
++      pointerRelease?.abort();
++      const release = new AbortController();
++      pointerRelease = release;
++      const endHold = () => {
++        release.abort();
++        pointerRelease = void 0;
++        ctx.state.isPointerHoldingList = false;
++      };
++      const endHoldForPointer = (endEvent) => {
++        if (endEvent.pointerId === event.pointerId) endHold();
++      };
++      // Selection can end outside the list or lose its release to a menu.
++      // Listen for window blur without capturing focus changes inside the page.
++      const options = { capture: true, signal: release.signal };
++      window.addEventListener("pointerup", endHoldForPointer, options);
++      window.addEventListener("pointercancel", endHoldForPointer, options);
++      window.addEventListener("contextmenu", endHold, options);
++      window.addEventListener("blur", endHold, { signal: release.signal });
++      ctx.state.isPointerHoldingList = true;
++      cancelHeldScrollToEnd(ctx);
++    };
++    target.addEventListener("pointerdown", onPress, { capture: true, passive: true });
++    target.addEventListener("touchstart", onTouchStart, { passive: true });
++    target.addEventListener("touchend", endTouchHold, { passive: true });
++    target.addEventListener("touchcancel", endTouchHold, { passive: true });
+     return () => {
++      target.removeEventListener("touchstart", onTouchStart);
++      target.removeEventListener("pointerdown", onPress, { capture: true });
++      pointerRelease?.abort();
++      ctx.state.isPointerHoldingList = false;
++      target.removeEventListener("touchend", endTouchHold);
++      target.removeEventListener("touchcancel", endTouchHold);
++      touchRelease == null ? void 0 : touchRelease.abort();
++      clearTouchScrollSettleTimer();
++      touchScrollReleasedAtRef.current = void 0;
++      lastTouchScrollOffsetRef.current = void 0;
++      ctx.state.isTouchingList = false;
++      ctx.state.isTouchScrollActive = false;
++      ctx.state.isDeferringTouchScrollAdjust = false;
+       target.removeEventListener("scroll", handleScroll);
+       target.removeEventListener("scrollend", emitScrollEnd);
+       const timeout = scrollEndFallbackRef.current;
+@@ -7507,7 +7851,7 @@ var ListComponentScrollView = React3.forwardRef(function ListComponentScrollView
+       }
+       scrollEventCoalescer.cancel();
+     };
+-  }, [emitScrollEnd, getScrollTarget, handleScroll, scrollEventCoalescer]);
++  }, [clearTouchScrollSettleTimer, ctx, emitScrollEnd, getCurrentScrollOffset, getScrollTarget, handleScroll, scheduleTouchScrollSettle, scrollEventCoalescer]);
+   React3.useEffect(() => {
+     const target = getScrollTarget();
+     if (!target) return;
+@@ -8915,6 +9259,7 @@ function createPreparedFill(committed) {
+ // src/core/ScrollAdjustHandler.ts
+ var ScrollAdjustHandler = class {
+   constructor(ctx) {
++    this.directAdjust = 0;
+     this.appliedAdjust = 0;
+     this.pendingAdjust = 0;
+     this.supersededAdjust = 0;
+@@ -8930,6 +9275,10 @@ var ScrollAdjustHandler = class {
+   recordWebAdjust(expected, observed) {
+     this.webAdjustment = { expected: Math.abs(expected - observed) < 1 ? expected : observed, observed };
+   }
++  deferTouchAdjust(add) {
++    this.pendingAdjust += add;
++    set$(this.ctx, "scrollAdjustPending", this.pendingAdjust);
++  }
+   requestAdjust(add, prepend = false) {
+     const scrollingTo = this.ctx.state.scrollingTo;
+     if ((scrollingTo == null ? void 0 : scrollingTo.animated) && !scrollingTo.isInitialScroll) {
+@@ -8945,7 +9294,7 @@ var ScrollAdjustHandler = class {
+     }
+   }
+   getAdjust() {
+-    return this.appliedAdjust;
++    return this.appliedAdjust + this.directAdjust;
+   }
+   /** Pending adjust the active animation's destination did not already account for. */
+   getUnsupersededPendingAdjust() {
+@@ -8958,6 +9307,7 @@ var ScrollAdjustHandler = class {
+   commitPendingAdjust(scrollTarget) {
+     {
+       const state = this.ctx.state;
++      state.isDeferringTouchScrollAdjust = false;
+       const pending = this.pendingAdjust;
+       const superseded = scrollTarget ? this.supersededAdjust : 0;
+       this.pendingAdjust = 0;
+@@ -9324,7 +9674,7 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
+       contentLength: getContentSize(ctx),
+       data: state.props.data,
+       dataKey: state.props.dataKey,
+-      distanceFromEnd: Math.max(0, getContentSize(ctx) - getObservedScrollOffset(ctx) - state.scrollLength),
++      distanceFromEnd: Math.max(0, getContentSize(ctx) - (getObservedScrollOffset(ctx) + getTouchDeferredAdjust(ctx)) - state.scrollLength),
+       elementAtIndex: (index) => {
+         var _a4;
+         return (_a4 = ctx.viewRefs.get(findContainerId(ctx, getId(state, index)))) == null ? void 0 : _a4.current;
+@@ -9349,6 +9699,7 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
+         return index === void 0 ? void 0 : state.positions[index];
+       },
+       scroll: state.scroll,
++      scrollAdjust: state.scrollAdjustHandler.getAdjust(),
+       scrollLength: state.scrollLength,
+       scrollVelocity: getScrollVelocity(state),
+       sizeAtIndex: (index) => state.sizesKnown.get(getId(state, index)),
+@@ -9398,6 +9749,7 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
+       const token = scrollRequestTracker.start(resolve);
+       state.endFollowInterrupted = false;
+       if (state.props.maintainScrollAtEnd) set$(ctx, "isFollowingEnd", true);
++      state.waitingScrollToEndToken = token;
+       state.pendingScrollToEnd = {
+         options,
+         token
+@@ -9703,6 +10055,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+     estimatedListSize,
+     extraData,
+     getFixedItemSize,
++    getEstimatedItemSize,
+     getItemType,
+     horizontal,
+     rtl,
+@@ -10013,6 +10366,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+     dataVersion,
+     drawDistance,
+     estimatedItemSize,
++    getEstimatedItemSize: useWrapIfItem(getEstimatedItemSize),
+     getFixedItemSize: useWrapIfItem(getFixedItemSize),
+     getItemType: wrappedGetItemType,
+     hasExternalScroll,
+@@ -10059,6 +10413,11 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+   if (!prepared && didDataChangeLocal && !isFirstLocal) {
+     (_o = renderState.previousIndexByKey) != null ? _o : renderState.previousIndexByKey = renderState.indexByKey;
+     renderState.indexByKey = /* @__PURE__ */ new Map();
++    // Keep the keys that match the old positions until the anchor is chosen.
++    if (renderState.props.maintainVisibleContentPosition.data && !renderState.previousIdCache) {
++      renderState.previousIdCache = renderState.idCache;
++      renderState.idCache = [];
++    }
+     renderState.idCache.length = dataProp.length;
+     for (let index = 0; index < dataProp.length; index++) {
+       renderState.indexByKey.set(getId(renderState, index), index);
+@@ -10347,6 +10706,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+     }
+     if (didDataChange) {
+       state.pendingDataComparison = void 0;
++      state.previousIdCache = void 0;
+       state.previousIndexByKey = void 0;
+     }
+     state.didColumnsChange = false;
+diff --git a/react.mjs b/react.mjs
+index 638ba0da4d649861f3d85b5246afd4c2af0ce7f8..d9554d805f8de9e344c0474355dfe38a0d6a1554 100644
+--- a/react.mjs
++++ b/react.mjs
+@@ -698,6 +698,15 @@ function getItemSize(ctx, key, index, data, useAverageSize, preferCachedSize, no
+     return renderedSize;
+   }
+   const itemType = (_b = resolved == null ? void 0 : resolved.itemType) != null ? _b : getItemType ? (_a4 = getItemType(data, index)) != null ? _a4 : "" : "";
++  // A caller's estimate for an item that has not been measured beats the running
++  // average, which lets one tall kind of row inflate every guess for a short one.
++  const getEstimatedItemSize = state.props.getEstimatedItemSize;
++  const estimatedForItem = getEstimatedItemSize ? getEstimatedItemSize(data, index, itemType) : void 0;
++  if (typeof estimatedForItem === "number" && Number.isFinite(estimatedForItem)) {
++    size = roundSize(estimatedForItem) + ctx.scrollAxisGap;
++    setSize(ctx, key, size, notifyTotalSize);
++    return size;
++  }
+   if (useAverageSize && !scrollingTo) {
+     const averageSizeForType = (_c = averageSizes[itemType]) == null ? void 0 : _c.avg;
+     if (averageSizeForType !== void 0) {
+@@ -1061,6 +1070,92 @@ function preservesOffsetTarget(ctx, source) {
+   }
+   return source === "item-size" && target && target.index === void 0 && !target.isScrollToEnd;
+ }
++function isWebScrollHeld(state) {
++  return state.isTouchingList || state.isTouchScrollActive || state.isPointerHoldingList;
++}
++function shouldDeferTouchScrollAdjust(ctx) {
++  const state = ctx.state;
++  return Platform.OS === "web" && !state.props.hasExternalScroll && !state.scrollingTo && !state.adjustingFromInitialMount && !!state.didFinishInitialScroll && !!peek$(ctx, "readyToRender") && (!!state.isTouchingList || !!state.isTouchScrollActive);
++}
++function getTouchDeferredAdjust(ctx) {
++  return ctx.state.isDeferringTouchScrollAdjust ? peek$(ctx, "scrollAdjustPending") || 0 : 0;
++}
++function commitTouchPendingAdjust(ctx, options) {
++  var _a3, _b;
++  const state = ctx.state;
++  if (!state.isDeferringTouchScrollAdjust) {
++    return false;
++  }
++  const handler = state.scrollAdjustHandler;
++  const pending = handler.pendingAdjust;
++  handler.webAdjustment = void 0;
++  handler.pendingAdjust = 0;
++  handler.supersededAdjust = 0;
++  if (Math.abs(pending) <= 0.1) {
++    state.isDeferringTouchScrollAdjust = false;
++    set$(ctx, "scrollAdjustPending", 0);
++    return false;
++  }
++  const syncDom = (options == null ? void 0 : options.syncDom) !== false;
++  const scroller = state.refScroller.current;
++  const el = (_b = (_a3 = scroller == null ? void 0 : scroller.getScrollableNode) == null ? void 0 : _a3.call(scroller)) != null ? _b : null;
++  const horizontal = !!state.props.horizontal;
++  const currentScroll = el ? horizontal ? el.scrollLeft : el.scrollTop : getObservedScrollOffset(ctx);
++  state.scrollForNextCalculateItemsInView = void 0;
++  if (!syncDom) {
++    state.isDeferringTouchScrollAdjust = false;
++    set$(ctx, "scrollAdjustPending", 0);
++    if (ctx.containersNode) {
++      const totalSize = peek$(ctx, "totalSize");
++      if (typeof totalSize === "number" && Number.isFinite(totalSize)) {
++        ctx.containersNode.style[horizontal ? "width" : "height"] = `${totalSize}px`;
++      }
++    }
++    state.scroll = currentScroll;
++    state.scrollPending = currentScroll;
++    calculateItemsInView(ctx);
++    return true;
++  }
++  const targetScroll = clampScrollOffset(ctx, currentScroll + pending, {
++    clampToContentContainerMinSize: true
++  });
++  const appliedDelta = targetScroll - currentScroll;
++  handler.directAdjust += appliedDelta;
++  state.scroll = targetScroll;
++  state.scrollPending = targetScroll;
++  state.scrollLastCalculate = targetScroll;
++  state.lastNativeScroll = targetScroll;
++  state.scrollHistory.length = 0;
++  state.lastScrollAdjustForHistory = handler.getAdjust();
++  const syncPositions = () => {
++    state.isDeferringTouchScrollAdjust = false;
++    set$(ctx, "scrollAdjustPending", 0);
++    calculateItemsInView(ctx);
++  };
++  const applyDomScroll = () => {
++    if (!el) return;
++    if (horizontal) {
++      el.scrollLeft = targetScroll;
++    } else {
++      el.scrollTop = targetScroll;
++    }
++  };
++  if (el) {
++    // Grow container height and item tops before moving scrollTop forward so
++    // the browser never clamps it; pull scrollTop back before shrinking height
++    // so the browser never double-clamps. Both commit before the next paint.
++    if (appliedDelta >= 0) {
++      flushSync(syncPositions);
++      applyDomScroll();
++    } else {
++      applyDomScroll();
++      flushSync(syncPositions);
++    }
++  } else {
++    syncPositions();
++  }
++  return true;
++}
+ function requestAdjust(ctx, positionDiff, reason) {
+   var _a4, _b, _c, _d, _e, _f, _g, _h, _i;
+   const source = reason === "prepend" ? "data" : reason;
+@@ -1083,6 +1178,15 @@ function requestAdjust(ctx, positionDiff, reason) {
+   }
+   if (Math.abs(positionDiff) > 0.1) {
+     state.layoutAdjustmentEpoch = ((_h = state.layoutAdjustmentEpoch) != null ? _h : 0) + 1;
++    if (shouldDeferTouchScrollAdjust(ctx)) {
++      // Hold el.scrollTop untouched while a finger or iOS momentum owns the
++      // scroller; offsetting item positions by -scrollAdjustPending keeps every
++      // visible row on its exact pixel until scrolling settles.
++      state.isDeferringTouchScrollAdjust = true;
++      state.scrollAdjustHandler.deferTouchAdjust(positionDiff);
++      state.scrollForNextCalculateItemsInView = void 0;
++      return;
++    }
+     const doit = () => {
+       var _a5;
+       if (preservesOffsetTarget(ctx, source)) return;
+@@ -1141,7 +1245,7 @@ function armAppScrollRearm(ctx) {
+ }
+ function rearmEndFollowIfSettled(ctx) {
+   const { state } = ctx;
+-  if (state.endFollowInterrupted && (!state.visibleContentAnchor || state.visibleContentAnchor.sizeOnly) && !state.isDragging && state.userScrollContentSize === void 0 && !state.scheduledWork.has("appScrollRearm") && !state.scrollingTo && !state.pendingScrollResolve && peek$(ctx, "isWithinMaintainScrollAtEndThreshold")) {
++  if (state.endFollowInterrupted && (!state.visibleContentAnchor || state.visibleContentAnchor.sizeOnly) && !state.isDragging && !isWebScrollHeld(state) && state.userScrollContentSize === void 0 && !state.scheduledWork.has("appScrollRearm") && !state.scrollingTo && !state.pendingScrollResolve && peek$(ctx, "isWithinMaintainScrollAtEndThreshold")) {
+     state.endFollowInterrupted = false;
+     if (state.props.maintainScrollAtEnd) set$(ctx, "isFollowingEnd", true);
+   }
+@@ -1166,6 +1270,29 @@ function finishMaintainScrollAtEnd(ctx) {
+     requestAdjust(ctx, nextScroll - nativeScroll);
+   }
+ }
++// A press can begin before scrollToEnd runs or while it is still following
++// a growing reply. Cancel just that request so a press leaves find jumps alone.
++function cancelHeldScrollToEnd(ctx) {
++  const state = ctx.state;
++  if (state.didFinishInitialScroll && isEndOfContentTarget(state.initialScroll, state.props.data.length)) {
++    clearPreservedInitialScrollTarget(state);
++  }
++  const target = state.scrollingTo;
++  const tracker = ctx.scrollRequestTracker;
++  const waiting = tracker?.isWaitingToRun() && tracker.isCurrent(state.waitingScrollToEndToken);
++  if (waiting || (target?.isScrollToEnd && !target.animated && !target.isInitialScroll)) {
++    const owesStop = tracker?.cancel();
++    cancelImperativeScroll(state);
++    if (owesStop) {
++      stopScrollAnimation(ctx);
++      state.scrollAdjustHandler.commitPendingAdjust();
++    }
++    syncScrollActive(ctx);
++  }
++  if (state.maintainingScrollAtEnd || state.pendingMaintainScrollAtEnd) {
++    finishMaintainScrollAtEnd(ctx);
++  }
++}
+ 
+ // src/utils/checkThreshold.ts
+ var HYSTERESIS_MULTIPLIER = 1.3;
+@@ -1195,16 +1322,17 @@ var checkThreshold = (distance, atThreshold, threshold, wasReached, snapshot, co
+ 
+ // src/utils/edgeReachedGate.ts
+ function getDistanceFromStart(ctx) {
+-  return ctx.state.scroll + getContentInsetTop(ctx);
++  return ctx.state.scroll + getTouchDeferredAdjust(ctx) + getContentInsetTop(ctx);
+ }
+ function resetSharedEdgeGateIfOutsideHysteresis(ctx) {
+   const state = ctx.state;
+-  if (!state.edgeReachedGate || state.edgeReachedGateScroll === state.scroll) {
++  const effectiveScroll = state.scroll + getTouchDeferredAdjust(ctx);
++  if (!state.edgeReachedGate || state.edgeReachedGateScroll === effectiveScroll) {
+     return;
+   }
+-  state.edgeReachedGateScroll = state.scroll;
++  state.edgeReachedGateScroll = effectiveScroll;
+   const contentSize = getContentSize(ctx);
+-  const endDistance = contentSize - state.scroll - state.scrollLength;
++  const endDistance = contentSize - effectiveScroll - state.scrollLength;
+   const isContentLess = contentSize < state.scrollLength;
+   const startThreshold = state.props.onStartReachedThreshold * state.scrollLength;
+   const endThreshold = state.props.onEndReachedThreshold * state.scrollLength;
+@@ -1303,7 +1431,7 @@ function checkAtBottom(ctx, allowedEdge, allowGateCreatedInCurrentCheck) {
+     props: { maintainScrollAtEndThreshold, onEndReachedThreshold }
+   } = state;
+   const contentSize = getContentSize(ctx);
+-  const distanceFromEnd = contentSize - scroll - scrollLength;
++  const distanceFromEnd = contentSize - (scroll + getTouchDeferredAdjust(ctx)) - scrollLength;
+   const allowEmptyDataChange = state.props.data.length === 0 && !!((_a4 = state.endReachedSnapshot) == null ? void 0 : _a4.dataLength) && contentSize - (peek$(ctx, "alignItemsAtEndPadding") || 0) > ((_b = state.pendingTotalSize) != null ? _b : state.totalSize);
+   resetSharedEdgeGateIfOutsideHysteresis(ctx);
+   if (state.props.data.length === 0 && scrollLength > 0 && contentSize <= scrollLength && !allowEmptyDataChange) {
+@@ -1871,7 +1999,53 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+     }
+   } = props;
+   const anchorFromEnd = anchor === "end" || anchor === void 0 && props.alignItemsAtEnd && props.maintainScrollAtEnd;
+-  const anchorCandidateIds = anchorFromEnd ? [...idsInView].reverse() : idsInView;
++  // A layout pass can beat the next scroll event. Use the visible rows
++  // at the live offset before recalculating positions.
++  const layoutIds = dataChanged && state.previousIdCache ? state.previousIdCache : state.idCache;
++  let visibleIds = idsInView;
++  let partialIndex = state.startNoBuffer;
++  if ((dataChanged ? mvcpData : mvcpScroll) && !state.scrollingTo && !props.hasExternalScroll && state.didFinishInitialScroll && state.didContainersLayout) {
++    const observed = getObservedScrollOffset(ctx);
++    if (Math.abs(observed - state.scroll) > 2) {
++      const top = getItemSpaceOffset(ctx, observed);
++      const bottom = top + state.scrollLength;
++      // The positions and keys still describe the previous layout. Looking
++      // up items in the new data here would overwrite those cached keys.
++      let low = 0;
++      let high = positions.length;
++      while (low < high) {
++        const mid = Math.floor((low + high) / 2);
++        if (positions[mid] !== void 0 && positions[mid] <= top) low = mid + 1;
++        else high = mid;
++      }
++      let first = Math.max(0, low - 1);
++      while (first > 0 && positions[first - 1] === positions[first]) first--;
++      const range = { startNoBuffer: null, endNoBuffer: null };
++      for (let i = first; i < positions.length && positions[i] !== void 0; i++) {
++        const id = layoutIds[i];
++        if (id == null) continue;
++        const size = state.sizes.get(id) ?? (positions[i + 1] !== void 0 ? positions[i + 1] - positions[i] : props.estimatedItemSize);
++        if (trackVisibleRange(range, i, positions[i], size, top, bottom)) break;
++      }
++      if (range.startNoBuffer !== null) {
++        const start = range.firstFullyOnScreenIndex ?? range.startNoBuffer;
++        const liveIds = layoutIds.slice(start, range.endNoBuffer + 1).filter((id) => id != null);
++        if (liveIds.length) {
++          visibleIds = liveIds;
++          partialIndex = range.startNoBuffer;
++        }
++      }
++    }
++  }
++  let anchorCandidateIds = anchorFromEnd ? [...visibleIds].reverse() : visibleIds;
++  // A short working row can be the only row that starts on screen.
++  // Fall back to the partially visible message above it.
++  if (shouldRestorePosition && partialIndex != null) {
++    const partial = layoutIds[partialIndex];
++    if (partial != null && !anchorCandidateIds.includes(partial)) {
++      anchorCandidateIds = [...anchorCandidateIds, partial];
++    }
++  }
+   const now = Date.now();
+   const enableMVCPAnchorLock = (!!dataChanged || !!state.mvcpAnchorLock);
+   const scrollingTo = state.scrollingTo;
+@@ -1883,7 +2057,10 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+     state.mvcpAnchorLock = void 0;
+     return void 0;
+   }
+-  const anchorLock = resolveAnchorLock(state, enableMVCPAnchorLock, mvcpData, now) ;
++  let anchorLock = resolveAnchorLock(state, enableMVCPAnchorLock, mvcpData, now);
++  if (anchorLock && !anchorCandidateIds.includes(anchorLock.id)) {
++    anchorLock = state.mvcpAnchorLock = void 0;
++  }
+   let prevPosition;
+   let targetId;
+   const idsInViewWithPositions = [];
+@@ -1908,10 +2085,13 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+       prevPosition = anchorLock.position;
+     } else if (scrollTarget !== void 0) {
+       targetId = (_c = scrollingTo == null ? void 0 : scrollingTo.key) != null ? _c : getId(state, scrollTarget);
+-    } else if (idsInView.length > 0 && state.didContainersLayout && !dataChanged) {
+-      targetId = anchorCandidateIds.find((id) => indexByKey.get(id) !== void 0);
++    } else if (anchorCandidateIds.length > 0 && state.didContainersLayout && !dataChanged) {
++      targetId = anchorCandidateIds.find((id) => {
++        const index = indexByKey.get(id);
++        return index !== void 0 && (!shouldRestorePosition || shouldRestorePosition(props.data[index], index, props.data));
++      });
+     }
+-    if (dataChanged && idsInView.length > 0 && state.didContainersLayout) {
++    if (dataChanged && anchorCandidateIds.length > 0 && state.didContainersLayout) {
+       for (const id of anchorCandidateIds) {
+         const index = previousIndexByKey.get(id);
+         if (index !== void 0) {
+@@ -2029,7 +2209,7 @@ function prepareMVCP(ctx, dataChanged, adjustmentSource) {
+         positionDiff
+       });
+       const follow = state.props.maintainScrollAtEnd;
+-      const shouldMaintainEnd = follow && !follow.animated && (dataChanged ? shouldMaintainScrollAtEndOnDataChange(state) : adjustmentSource === "item-size" ? follow.onItemLayout : adjustmentSource === "layout" && follow.onLayout) && state.didFinishInitialScroll && !state.isDragging && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && !state.scrollingTo && !((_a5 = ctx.scrollRequestTracker) == null ? void 0 : _a5.isWaitingToRun()) && peek$(ctx, "isFollowingEnd");
++      const shouldMaintainEnd = follow && !follow.animated && (dataChanged ? shouldMaintainScrollAtEndOnDataChange(state) : adjustmentSource === "item-size" ? follow.onItemLayout : adjustmentSource === "layout" && follow.onLayout) && state.didFinishInitialScroll && !state.isDragging && !isWebScrollHeld(state) && state.userScrollContentSize === void 0 && !state.visibleContentAnchor && !state.scrollingTo && !((_a5 = ctx.scrollRequestTracker) == null ? void 0 : _a5.isWaitingToRun()) && peek$(ctx, "isFollowingEnd");
+       if (shouldMaintainEnd) {
+         const endOffset = getScrollRangeEnd(ctx);
+         if (state.scroll > endOffset) {
+@@ -2195,7 +2375,8 @@ function updateScroll(ctx, newScroll, forceUpdate, options) {
+   }
+   if (isUserScrollEvent) {
+     state.visibleContentAnchor = void 0;
+-    if (!state.isDragging && !state.isMomentumScrolling && state.userScrollContentSize === void 0 && newScroll > prevScroll && getContentSize(ctx) - newScroll - state.scrollLength <= 1) {
++    state.mvcpAnchorLock = void 0;
++    if (!state.isDragging && !state.isMomentumScrolling && !isWebScrollHeld(state) && state.userScrollContentSize === void 0 && newScroll > prevScroll && getContentSize(ctx) - (newScroll + getTouchDeferredAdjust(ctx)) - state.scrollLength <= 1) {
+       state.endFollowInterrupted = false;
+       if (state.props.maintainScrollAtEnd) set$(ctx, "isFollowingEnd", true);
+     }
+@@ -2408,7 +2589,7 @@ function doMaintainScrollAtEnd(ctx, options) {
+       return false;
+     }
+   }
+-  if (state.isDragging || state.userScrollContentSize !== void 0 || ((_f = (_e = state.refScroller.current) == null ? void 0 : _e.isScrollInRange) == null ? void 0 : _f.call(_e)) === false) {
++  if (state.isDragging || isWebScrollHeld(state) || state.userScrollContentSize !== void 0 || ((_f = (_e = state.refScroller.current) == null ? void 0 : _e.isScrollInRange) == null ? void 0 : _f.call(_e)) === false) {
+     finishMaintainScrollAtEnd(ctx);
+     return false;
+   }
+@@ -2474,7 +2655,7 @@ function doMaintainScrollAtEnd(ctx, options) {
+     const run = () => {
+       var _a5, _b2;
+       if (state.maintainingScrollAtEnd !== pendingState) return;
+-      if (state.isDragging || state.userScrollContentSize !== void 0 || ((_b2 = (_a5 = state.refScroller.current) == null ? void 0 : _a5.isScrollInRange) == null ? void 0 : _b2.call(_a5)) === false || // Layout may move the end beyond the threshold. Only web offset changes
++      if (state.isDragging || isWebScrollHeld(state) || state.userScrollContentSize !== void 0 || ((_b2 = (_a5 = state.refScroller.current) == null ? void 0 : _a5.isScrollInRange) == null ? void 0 : _b2.call(_a5)) === false || // Layout may move the end beyond the threshold. Only web offset changes
+       // cancel here; native user input is canceled by its drag handler.
+       !isReplayingPendingMaintain && !peek$(ctx, "isWithinMaintainScrollAtEndThreshold") && Platform.OS === "web" && state.scroll !== scrollAtRequest) {
+         finishMaintainScrollAtEnd(ctx);
+@@ -2980,6 +3161,10 @@ function scrollTo(ctx, params) {
+   var _a4, _b, _c;
+   const state = ctx.state;
+   cancelNativeScrollToStart(ctx);
++  state.isTouchScrollActive = false;
++  if (state.isDeferringTouchScrollAdjust) {
++    commitTouchPendingAdjust(ctx, { syncDom: false });
++  }
+   const { noScrollingTo, forceScroll, ...scrollTarget } = params;
+   const { animated, isInitialScroll, offset: scrollTargetOffset, precomputedWithViewOffset } = scrollTarget;
+   const {
+@@ -3363,7 +3548,7 @@ function getObservedBootstrapInitialScrollOffset(state) {
+ function getPreservedEndAnchorOffsetDiff(ctx) {
+   const state = ctx.state;
+   const initialScroll = state.initialScroll;
+-  if (!state.didFinishInitialScroll || state.scrollingTo || state.pendingScrollResolve || state.maintainingScrollAtEnd || state.isDragging || !initialScroll || initialScroll.viewPosition !== 1 || state.props.data.length === 0 || initialScroll.index !== void 0 && initialScroll.index >= state.props.data.length || isOffsetInitialScrollSession(state)) {
++  if (!state.didFinishInitialScroll || state.scrollingTo || state.pendingScrollResolve || state.maintainingScrollAtEnd || state.isDragging || isWebScrollHeld(state) || !initialScroll || initialScroll.viewPosition !== 1 || state.props.data.length === 0 || initialScroll.index !== void 0 && initialScroll.index >= state.props.data.length || isOffsetInitialScrollSession(state)) {
+     return;
+   }
+   const currentOffset = getObservedBootstrapInitialScrollOffset(state);
+@@ -5277,6 +5462,7 @@ function calculateItemsInView(ctx, params = {}) {
+       });
+     }
+     if (state.previousIndexByKey) {
++      state.previousIdCache = void 0;
+       state.previousIndexByKey = indexByKey;
+     }
+     totalSize = getContentSize(ctx, includeContentContainerMinSize);
+@@ -5977,7 +6163,7 @@ function measureContainersInLayoutEffect(ctx, targetContainerIds = null) {
+       const generation = (_b = ctx.state.containerItemGenerations[containerId]) != null ? _b : 0;
+       const size = measureContainerLayoutSize(element);
+       if (!size) continue;
+-      setContainerLayoutBaseline(element, size);
++      recordContainerMeasurement(element, size);
+       measurements.push({
+         containerId,
+         generation,
+@@ -6487,6 +6673,25 @@ function getGlobalResizeObserver() {
+   }
+   return globalResizeObserver;
+ }
++function rearmResizeObserver(element) {
++  if (globalResizeObserver && callbackMap.has(element)) {
++    globalResizeObserver.unobserve(element);
++    globalResizeObserver.observe(element, { box: "border-box" });
++  }
++}
++// Records a size read outside the resize observer (in a commit, or confirming a
++// shrink a frame later). It can be one the row holds only until its own next
++// render, before the frame is laid out: the observer then finds the size it
++// last reported and stays quiet, and the passing size stays recorded. So a
++// read that changes the recorded size has the observer report the size the
++// frame lays out, whatever it is.
++function recordContainerMeasurement(element, rect) {
++  const previousRect = getContainerLayoutBaseline(element);
++  setContainerLayoutBaseline(element, rect);
++  if (previousRect !== void 0 && (previousRect.height !== rect.height || previousRect.width !== rect.width)) {
++    rearmResizeObserver(element);
++  }
++}
+ var callbackMap = /* @__PURE__ */ new WeakMap();
+ function createResizeObserver(element, callback) {
+   var _a4;
+@@ -6565,8 +6770,9 @@ function useOnLayoutSync({
+         top: entry.contentRect.top,
+         width: borderBoxSize.inlineSize
+       } : (_a5 = target == null ? void 0 : target.getBoundingClientRect()) != null ? _a5 : entry.contentRect;
+-      const previousRect = prevRect != null ? prevRect : getContainerLayoutBaseline(element);
++      const previousRect = getContainerLayoutBaseline(element) ?? prevRect;
+       const didSizeChange = previousRect === void 0 || rectObserved.width !== previousRect.width || rectObserved.height !== previousRect.height;
++      setContainerLayoutBaseline(element, rectObserved);
+       prevRect = rectObserved;
+       const shouldResyncLayout = !!((_c = (_b2 = callbacks.current).webLayoutResync) == null ? void 0 : _c.call(_b2));
+       if (didSizeChange || shouldResyncLayout) {
+@@ -6635,6 +6841,7 @@ function processContainerLayout({ containerId, ctx, rectangle, ref, state }) {
+         if (element) {
+           const measured = measureContainerLayoutSize(element);
+           if (!measured) return;
++          recordContainerMeasurement(element, measured);
+           layout = measured;
+         }
+         applyLayout();
+@@ -6909,7 +7116,11 @@ var ContainersInner = typedMemo(function ContainersInner2({
+   const isPrepared = ctx !== live;
+   const columnWrapperStyle = ctx.columnWrapperStyle;
+   const isHorizontalRTLList = isHorizontalRTL(ctx.state);
+-  const [otherAxisSize, readyToRender, totalSize] = useArr$(["otherAxisSize", "readyToRender", "totalSize"]);
++  const [otherAxisSize, readyToRender, totalSize, pending = 0] = useArr$(["otherAxisSize", "readyToRender", "totalSize", "scrollAdjustPending"]);
++  const renderedSize = ctx.state.isDeferringTouchScrollAdjust ? Math.max(0, totalSize - pending) : totalSize;
++  const setContainersNode = React3.useCallback((node) => {
++    ctx.containersNode = node;
++  }, [ctx]);
+   const showEstimatedItems = !!ctx.state.hasEstimatedInitialLayout && !hasActiveInitialScroll(ctx.state);
+   const canShowItems = !!readyToRender || showEstimatedItems;
+   const isVisible = useFreshDataTransitionVisibility(canShowItems, freshDataTransitionEpoch, isPrepared);
+@@ -6919,8 +7130,8 @@ var ContainersInner = typedMemo(function ContainersInner2({
+     minHeight: otherAxisSize,
+     opacity: isVisible ? 1 : 0,
+     position: "relative",
+-    width: totalSize
+-  } : { height: totalSize, minWidth: otherAxisSize, opacity: isVisible ? 1 : 0, position: "relative" };
++    width: renderedSize
++  } : { height: renderedSize, minWidth: otherAxisSize, opacity: isVisible ? 1 : 0, position: "relative" };
+   if (!canShowItems && !isPrepared) {
+     style.pointerEvents = "none";
+   }
+@@ -6941,7 +7152,7 @@ var ContainersInner = typedMemo(function ContainersInner2({
+       }
+     }
+   }
+-  return /* @__PURE__ */ React3.createElement("div", { style }, /* @__PURE__ */ React3.createElement(ContainerLayoutCoordinator, null, children));
++  return /* @__PURE__ */ React3.createElement("div", { ref: setContainersNode, style }, /* @__PURE__ */ React3.createElement(ContainerLayoutCoordinator, null, children));
+ });
+ var Containers = typedMemo(function Containers2({
+   freshDataTransitionEpoch,
+@@ -7426,6 +7637,37 @@ var ListComponentScrollView = forwardRef(function ListComponentScrollView2({
+   }, [externalTarget, getRawScrollOffset, horizontal, onScroll2]);
+   const scrollEventCoalescer = useRafCoalescer(emitScroll);
+   const scrollEndFallbackRef = useRef(void 0);
++  const touchScrollSettleTimerRef = useRef(void 0);
++  const touchScrollReleasedAtRef = useRef(void 0);
++  const lastTouchScrollOffsetRef = useRef(void 0);
++  const clearTouchScrollSettleTimer = useCallback(() => {
++    const timeout = touchScrollSettleTimerRef.current;
++    if (timeout !== void 0) {
++      clearTimeout(timeout);
++      touchScrollSettleTimerRef.current = void 0;
++    }
++  }, []);
++  const finishTouchScroll = useCallback(() => {
++    clearTouchScrollSettleTimer();
++    touchScrollReleasedAtRef.current = void 0;
++    lastTouchScrollOffsetRef.current = void 0;
++    ctx.state.isTouchScrollActive = false;
++    if (ctx.state.isDeferringTouchScrollAdjust) {
++      commitTouchPendingAdjust(ctx, { syncDom: true });
++    }
++  }, [clearTouchScrollSettleTimer, ctx]);
++  const scheduleTouchScrollSettle = useCallback(() => {
++    if (ctx.state.isTouchingList || !ctx.state.isTouchScrollActive) {
++      return;
++    }
++    clearTouchScrollSettleTimer();
++    const releasedAt = touchScrollReleasedAtRef.current != null ? touchScrollReleasedAtRef.current : Date.now();
++    const untilCap = releasedAt + 1e4 - Date.now();
++    touchScrollSettleTimerRef.current = setTimeout(
++      finishTouchScroll,
++      Math.max(0, Math.min(150, untilCap))
++    );
++  }, [clearTouchScrollSettleTimer, ctx, finishTouchScroll]);
+   const emitScrollEnd = useCallback(() => {
+     const timeout = scrollEndFallbackRef.current;
+     if (timeout !== void 0) {
+@@ -7433,14 +7675,40 @@ var ListComponentScrollView = forwardRef(function ListComponentScrollView2({
+       scrollEndFallbackRef.current = void 0;
+     }
+     scrollEventCoalescer.flush();
++    if (!ctx.state.isTouchingList && ctx.state.isTouchScrollActive) {
++      finishTouchScroll();
++    }
+     onInternalScrollEnd == null ? void 0 : onInternalScrollEnd();
+-  }, [onInternalScrollEnd, scrollEventCoalescer]);
++  }, [ctx, finishTouchScroll, onInternalScrollEnd, scrollEventCoalescer]);
+   const handleScroll = useCallback(
+     (_event) => {
+       if (!onScroll2) {
+         return;
+       }
+       const state = ctx.state;
++      const liveOffset = getCurrentScrollOffset();
++      if (!state.isTouchingList && !state.isTouchScrollActive && !state.props.hasExternalScroll && !state.scrollingTo && !state.adjustingFromInitialMount && !!state.didFinishInitialScroll && !state.maintainingScrollAtEnd && !state.pendingMaintainScrollAtEnd && typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches && (state.lastNativeScroll === void 0 || Math.abs(liveOffset - state.lastNativeScroll) > 1)) {
++        // A touch starting inside a sandboxed iframe (such as an agent page)
++        // scrolls this container without delivering touchstart to it.
++        state.isTouchScrollActive = true;
++        touchScrollReleasedAtRef.current = Date.now();
++        lastTouchScrollOffsetRef.current = liveOffset;
++        scheduleTouchScrollSettle();
++      } else if (!state.isTouchingList && state.isTouchScrollActive) {
++        if (lastTouchScrollOffsetRef.current === void 0 || Math.abs(liveOffset - lastTouchScrollOffsetRef.current) > 0.5) {
++          lastTouchScrollOffsetRef.current = liveOffset;
++          scheduleTouchScrollSettle();
++        }
++      }
++      if (state.isDeferringTouchScrollAdjust) {
++        const pending = state.scrollAdjustHandler.pendingAdjust;
++        // Only commit early once the scroller has actually hit the top edge
++        // (pending > 0) or crossed into empty space above row 0 (pending < 0),
++        // so active iOS momentum deceleration is never interrupted mid-fling.
++        if (pending > 1 && liveOffset <= 1 || pending < -1 && liveOffset < -pending) {
++          commitTouchPendingAdjust(ctx, { syncDom: true });
++        }
++      }
+       if (!hasActiveInitialScroll(state) && !state.scrollingTo && (state.maintainingScrollAtEnd || state.pendingMaintainScrollAtEnd)) {
+         const maxOffset = getMaxScrollOffset();
+         if (peekLogicalHorizontalOffset(state, getCurrentScrollOffset(), maxOffset) < clampOffset(state.scroll, maxOffset) - 1) {
+@@ -7468,6 +7736,7 @@ var ListComponentScrollView = forwardRef(function ListComponentScrollView2({
+       getMaxScrollOffset,
+       onInternalScrollEnd,
+       onScroll2,
++      scheduleTouchScrollSettle,
+       scrollEventCoalescer
+     ]
+   );
+@@ -7476,7 +7745,82 @@ var ListComponentScrollView = forwardRef(function ListComponentScrollView2({
+     if (!target) return;
+     target.addEventListener("scroll", handleScroll, { passive: true });
+     if ("onscrollend" in target) target.addEventListener("scrollend", emitScrollEnd);
++    let touchRelease;
++    const endTouchHold = (event) => {
++      if (!event.touches || event.touches.length === 0) {
++        touchRelease == null ? void 0 : touchRelease.abort();
++        touchRelease = void 0;
++        if (!ctx.state.isTouchingList) {
++          return;
++        }
++        ctx.state.isTouchingList = false;
++        touchScrollReleasedAtRef.current = Date.now();
++        lastTouchScrollOffsetRef.current = getCurrentScrollOffset();
++        scheduleTouchScrollSettle();
++      }
++    };
++    const onTouchStart = (event) => {
++      clearTouchScrollSettleTimer();
++      touchScrollReleasedAtRef.current = void 0;
++      lastTouchScrollOffsetRef.current = void 0;
++      ctx.state.isTouchingList = true;
++      ctx.state.isTouchScrollActive = true;
++      cancelHeldScrollToEnd(ctx);
++      // A streamed update can detach or recycle the node the touch started on,
++      // stopping touchend from bubbling to the scroll container. Listen on the
++      // touch target itself so the hold always releases cleanly.
++      touchRelease == null ? void 0 : touchRelease.abort();
++      const touchTarget = event.target;
++      if (touchTarget && typeof touchTarget.addEventListener === "function" && touchTarget !== target) {
++        const release = new AbortController();
++        touchRelease = release;
++        const options = { passive: true, signal: release.signal };
++        touchTarget.addEventListener("touchend", endTouchHold, options);
++        touchTarget.addEventListener("touchcancel", endTouchHold, options);
++      }
++    };
++    let pointerRelease;
++    const onPress = (event) => {
++      if (event.pointerType === "touch" || event.button !== 0) return;
++      pointerRelease?.abort();
++      const release = new AbortController();
++      pointerRelease = release;
++      const endHold = () => {
++        release.abort();
++        pointerRelease = void 0;
++        ctx.state.isPointerHoldingList = false;
++      };
++      const endHoldForPointer = (endEvent) => {
++        if (endEvent.pointerId === event.pointerId) endHold();
++      };
++      // Selection can end outside the list or lose its release to a menu.
++      // Listen for window blur without capturing focus changes inside the page.
++      const options = { capture: true, signal: release.signal };
++      window.addEventListener("pointerup", endHoldForPointer, options);
++      window.addEventListener("pointercancel", endHoldForPointer, options);
++      window.addEventListener("contextmenu", endHold, options);
++      window.addEventListener("blur", endHold, { signal: release.signal });
++      ctx.state.isPointerHoldingList = true;
++      cancelHeldScrollToEnd(ctx);
++    };
++    target.addEventListener("pointerdown", onPress, { capture: true, passive: true });
++    target.addEventListener("touchstart", onTouchStart, { passive: true });
++    target.addEventListener("touchend", endTouchHold, { passive: true });
++    target.addEventListener("touchcancel", endTouchHold, { passive: true });
+     return () => {
++      target.removeEventListener("touchstart", onTouchStart);
++      target.removeEventListener("pointerdown", onPress, { capture: true });
++      pointerRelease?.abort();
++      ctx.state.isPointerHoldingList = false;
++      target.removeEventListener("touchend", endTouchHold);
++      target.removeEventListener("touchcancel", endTouchHold);
++      touchRelease == null ? void 0 : touchRelease.abort();
++      clearTouchScrollSettleTimer();
++      touchScrollReleasedAtRef.current = void 0;
++      lastTouchScrollOffsetRef.current = void 0;
++      ctx.state.isTouchingList = false;
++      ctx.state.isTouchScrollActive = false;
++      ctx.state.isDeferringTouchScrollAdjust = false;
+       target.removeEventListener("scroll", handleScroll);
+       target.removeEventListener("scrollend", emitScrollEnd);
+       const timeout = scrollEndFallbackRef.current;
+@@ -7486,7 +7830,7 @@ var ListComponentScrollView = forwardRef(function ListComponentScrollView2({
+       }
+       scrollEventCoalescer.cancel();
+     };
+-  }, [emitScrollEnd, getScrollTarget, handleScroll, scrollEventCoalescer]);
++  }, [clearTouchScrollSettleTimer, ctx, emitScrollEnd, getCurrentScrollOffset, getScrollTarget, handleScroll, scheduleTouchScrollSettle, scrollEventCoalescer]);
+   useEffect(() => {
+     const target = getScrollTarget();
+     if (!target) return;
+@@ -8894,6 +9238,7 @@ function createPreparedFill(committed) {
+ // src/core/ScrollAdjustHandler.ts
+ var ScrollAdjustHandler = class {
+   constructor(ctx) {
++    this.directAdjust = 0;
+     this.appliedAdjust = 0;
+     this.pendingAdjust = 0;
+     this.supersededAdjust = 0;
+@@ -8909,6 +9254,10 @@ var ScrollAdjustHandler = class {
+   recordWebAdjust(expected, observed) {
+     this.webAdjustment = { expected: Math.abs(expected - observed) < 1 ? expected : observed, observed };
+   }
++  deferTouchAdjust(add) {
++    this.pendingAdjust += add;
++    set$(this.ctx, "scrollAdjustPending", this.pendingAdjust);
++  }
+   requestAdjust(add, prepend = false) {
+     const scrollingTo = this.ctx.state.scrollingTo;
+     if ((scrollingTo == null ? void 0 : scrollingTo.animated) && !scrollingTo.isInitialScroll) {
+@@ -8924,7 +9273,7 @@ var ScrollAdjustHandler = class {
+     }
+   }
+   getAdjust() {
+-    return this.appliedAdjust;
++    return this.appliedAdjust + this.directAdjust;
+   }
+   /** Pending adjust the active animation's destination did not already account for. */
+   getUnsupersededPendingAdjust() {
+@@ -8937,6 +9286,7 @@ var ScrollAdjustHandler = class {
+   commitPendingAdjust(scrollTarget) {
+     {
+       const state = this.ctx.state;
++      state.isDeferringTouchScrollAdjust = false;
+       const pending = this.pendingAdjust;
+       const superseded = scrollTarget ? this.supersededAdjust : 0;
+       this.pendingAdjust = 0;
+@@ -9303,7 +9653,7 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
+       contentLength: getContentSize(ctx),
+       data: state.props.data,
+       dataKey: state.props.dataKey,
+-      distanceFromEnd: Math.max(0, getContentSize(ctx) - getObservedScrollOffset(ctx) - state.scrollLength),
++      distanceFromEnd: Math.max(0, getContentSize(ctx) - (getObservedScrollOffset(ctx) + getTouchDeferredAdjust(ctx)) - state.scrollLength),
+       elementAtIndex: (index) => {
+         var _a4;
+         return (_a4 = ctx.viewRefs.get(findContainerId(ctx, getId(state, index)))) == null ? void 0 : _a4.current;
+@@ -9328,6 +9678,7 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
+         return index === void 0 ? void 0 : state.positions[index];
+       },
+       scroll: state.scroll,
++      scrollAdjust: state.scrollAdjustHandler.getAdjust(),
+       scrollLength: state.scrollLength,
+       scrollVelocity: getScrollVelocity(state),
+       sizeAtIndex: (index) => state.sizesKnown.get(getId(state, index)),
+@@ -9377,6 +9728,7 @@ function createImperativeHandle(ctx, scheduleImperativeScrollCommit) {
+       const token = scrollRequestTracker.start(resolve);
+       state.endFollowInterrupted = false;
+       if (state.props.maintainScrollAtEnd) set$(ctx, "isFollowingEnd", true);
++      state.waitingScrollToEndToken = token;
+       state.pendingScrollToEnd = {
+         options,
+         token
+@@ -9682,6 +10034,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+     estimatedListSize,
+     extraData,
+     getFixedItemSize,
++    getEstimatedItemSize,
+     getItemType,
+     horizontal,
+     rtl,
+@@ -9992,6 +10345,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+     dataVersion,
+     drawDistance,
+     estimatedItemSize,
++    getEstimatedItemSize: useWrapIfItem(getEstimatedItemSize),
+     getFixedItemSize: useWrapIfItem(getFixedItemSize),
+     getItemType: wrappedGetItemType,
+     hasExternalScroll,
+@@ -10038,6 +10392,11 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+   if (!prepared && didDataChangeLocal && !isFirstLocal) {
+     (_o = renderState.previousIndexByKey) != null ? _o : renderState.previousIndexByKey = renderState.indexByKey;
+     renderState.indexByKey = /* @__PURE__ */ new Map();
++    // Keep the keys that match the old positions until the anchor is chosen.
++    if (renderState.props.maintainVisibleContentPosition.data && !renderState.previousIdCache) {
++      renderState.previousIdCache = renderState.idCache;
++      renderState.idCache = [];
++    }
+     renderState.idCache.length = dataProp.length;
+     for (let index = 0; index < dataProp.length; index++) {
+       renderState.indexByKey.set(getId(renderState, index), index);
+@@ -10326,6 +10685,7 @@ var LegendListInner = typedForwardRef(function LegendListInner2(props, forwarded
+     }
+     if (didDataChange) {
+       state.pendingDataComparison = void 0;
++      state.previousIdCache = void 0;
+       state.previousIndexByKey = void 0;
+     }
+     state.didColumnsChange = false;
