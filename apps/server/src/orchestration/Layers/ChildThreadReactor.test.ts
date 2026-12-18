@@ -1055,11 +1055,13 @@ describe("ChildThreadReactor", () => {
     // Only the reason marks this one: an earlier sign-in still shows.
     const timedOutProvider = provider({ statusReason: "provider_probe_timeout" });
     // Not every provider says that its check timed out.
-    const unmarkedTimeout = provider({ status: "error", auth: { status: "unknown" } });
+    const unmarkedError = provider({ status: "error", auth: { status: "unknown" } });
+    const unmarkedWarning = provider({ status: "warning", auth: { status: "unknown" } });
     for (const [what, unchecked] of [
       ["hasn't been checked since a restart", uncheckedProvider],
       ["timed out when it was checked", timedOutProvider],
-      ["timed out without saying so", unmarkedTimeout],
+      ["failed without saying it timed out", unmarkedError],
+      ["has a warning and an unknown sign-in", unmarkedWarning],
     ] as const) {
       it.effect(`checks an agent that ${what}, and then starts`, () =>
         withReactor(
@@ -1095,18 +1097,24 @@ describe("ChildThreadReactor", () => {
       ),
     );
 
-    it.effect("gives up on a check that never ends, whatever sign-in still shows", () =>
-      withReactor([starting()], { providers: [rememberedProvider] }, (harness) =>
-        Effect.gen(function* () {
-          yield* settle;
-          yield* TestClock.adjust("2 minutes");
-          yield* settle;
-          expect(harness.startChildCalls).toEqual([]);
-          expect(settles(harness)).toMatchObject([{ requestId: REQUEST, outcome: "failed" }]);
-          expect(settles(harness)[0]?.reply?.text).toContain("could not be checked");
-        }),
-      ),
-    );
+    // Both still show an earlier sign-in, which must not start the child.
+    for (const [what, unfinished] of [
+      ["is still running", rememberedProvider],
+      ["timed out again", timedOutProvider],
+    ] as const) {
+      it.effect(`gives up on a check that ${what}, whatever sign-in still shows`, () =>
+        withReactor([starting()], { providers: [unfinished] }, (harness) =>
+          Effect.gen(function* () {
+            yield* settle;
+            yield* TestClock.adjust("2 minutes");
+            yield* settle;
+            expect(harness.startChildCalls).toEqual([]);
+            expect(settles(harness)).toMatchObject([{ requestId: REQUEST, outcome: "failed" }]);
+            expect(settles(harness)[0]?.reply?.text).toContain("could not be checked");
+          }),
+        ),
+      );
+    }
 
     it.effect("starts nothing when the request was stopped during the check", () =>
       withReactor(
