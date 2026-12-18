@@ -143,6 +143,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
         { caller: { ...caller, threadId: "other" } },
         { launchId: "fake" },
         { launchTicket: "fake" },
+        { automatic: true },
         { confirmLaunch: false, localDesktopClient: true },
       ])
         expect(await run({ ...t, ...patch })).toMatchObject({ ok: false });
@@ -490,6 +491,27 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
         expect.objectContaining({ paused: true, canPause: true }),
         false,
       );
+      await post("settings/sync", {
+        enableWindowsAppInspection: true,
+        enableWindowsAppInteraction: true,
+        enableWindowsForegroundControl: true,
+        computerAppApprovalMode: "always",
+      });
+      const afterTakeover = await post("computer/app_windows", {
+        ...app,
+        caller,
+        operation: "snapshot",
+        access: "foreground",
+      });
+      expect(afterTakeover.result).toMatchObject({ requiresConfirmation: true });
+      expect(
+        await post("grants/register", {
+          ...consent,
+          pickerId: (afterTakeover.result as { pickerId: string }).pickerId,
+          automatic: true,
+        }),
+      ).toMatchObject({ ok: false, error: { code: "INVALID_APPROVAL_DECISION" } });
+      expect(runtime["foregroundTakenOver"]).toBe(true);
       runtime.pauseFromWindowsPill(grantId, false);
       expect(runtime["foregroundTakenOver"]).toBe(false);
       expect((await post("grants/renew", { grantId, caller })).result).toMatchObject({
@@ -1278,6 +1300,63 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       // onBackendExited() runs right after the aborted engage in the chain and retries stop(201).
       expect(activeBlockers.size).toBe(0);
       expect(stop).toHaveBeenCalledWith(201);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("requires the matching automatic mode and revokes only grants it authorized", async () => {
+    const runtime = new DesktopControlRuntime({
+      helperOptions: { platform: "darwin", binaryPath: "/nonexistent-helper-for-pure-bridge-test" },
+    });
+    const { url, token } = await runtime.start();
+    const post = async (route: string, body: Record<string, unknown>) =>
+      (await postJson(url, "/v1/" + route, token, body)).json;
+    const sync = (computerAppApprovalMode: string, chromeApprovalMode: string) =>
+      post("settings/sync", {
+        enableComputerUse: true,
+        enableChromeControl: true,
+        computerAppApprovalMode,
+        chromeApprovalMode,
+        computerBlockedApps: ["com.example.blocked"],
+      });
+    const app = {
+      kind: "app",
+      caller: testCaller,
+      bundleId: "com.apple.TextEdit",
+      automatic: true,
+    };
+    const tab = {
+      kind: "chrome_tab",
+      caller: testCaller,
+      chromeTargetId: "one",
+      approvedOrigin: "https://example.com",
+      automatic: true,
+    };
+    try {
+      await sync("ask", "always");
+      expect((await post("grants/register", app)).ok).toBe(false);
+      expect((await post("grants/register", tab)).ok).toBe(true);
+      await sync("always", "ask");
+      expect(runtime.registry.listActiveGrants()).toHaveLength(0);
+      expect((await post("grants/register", tab)).ok).toBe(false);
+      for (const bundleId of [
+        "com.example.blocked",
+        "com.apple.keychainaccess",
+        "com.google.chrome",
+      ])
+        expect(
+          (await post("grants/register", { ...app, bundleId, allowWholeWindowBrowser: true })).ok,
+        ).toBe(false);
+      expect((await post("grants/register", app)).ok).toBe(true);
+      expect(
+        (await post("grants/register", { ...app, automatic: false, bundleId: "com.apple.mail" }))
+          .ok,
+      ).toBe(true);
+      await sync("invalid", "ask");
+      expect(runtime.registry.listActiveGrants().map((g) => g.bundleId)).toEqual([
+        "com.apple.mail",
+      ]);
     } finally {
       await runtime.close();
     }

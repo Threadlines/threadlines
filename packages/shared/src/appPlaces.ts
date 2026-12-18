@@ -1251,8 +1251,7 @@ const SECTIONS = [
     kind: "section",
     parent: "settings.computer",
     title: "Mac apps",
-    about:
-      "Whether agents can see and control Mac apps you approve, and the two macOS permissions that takes.",
+    about: "Choose how agents access Mac apps and check the required macOS permissions.",
     keywords: ["accessibility", "screen recording", "permissions", "computer use"],
   },
   {
@@ -1260,8 +1259,7 @@ const SECTIONS = [
     kind: "section",
     parent: "settings.computer",
     title: "Real Chrome",
-    about:
-      "Whether agents can use one tab you pick in Chrome, Brave or Edge, through the browser's own remote debugging switch.",
+    about: "Choose how agents use tabs in Chrome, Brave or Edge through remote debugging.",
     keywords: ["chrome", "brave", "edge", "remote debugging", "tab", "browser"],
   },
   {
@@ -2858,7 +2856,7 @@ const ROWS = [
     kind: "row",
     parent: "computer.windows",
     title: "Inspect Windows apps",
-    about: "Agents can read text and controls and take screenshots of windows you approve.",
+    about: "Agents can read text and controls and take screenshots of app windows.",
     keywords: ["Windows", "inspection", "computer_snapshot", "screenshot"],
     value: onOff((s) => s.enableWindowsAppInspection),
     widensAgents: true,
@@ -2868,7 +2866,7 @@ const ROWS = [
     kind: "row",
     parent: "computer.windows",
     title: "Launch Windows apps",
-    about: "Approve apps on this PC. A thread can reopen a signed app you allow here.",
+    about: "Agents can open verified, signed apps installed on this PC.",
     keywords: ["Windows", "launch", "open installed apps", "computer_app"],
     value: onOff((s) => s.enableWindowsAppLaunch),
     widensAgents: true,
@@ -2878,7 +2876,7 @@ const ROWS = [
     kind: "row",
     parent: "computer.windows",
     title: "Interact with Windows apps",
-    about: "Agents can ask to click, type and scroll in one window without taking focus.",
+    about: "Agents can click, type and scroll in one window without taking focus.",
     keywords: ["Windows", "interaction", "computer_click", "computer_type", "computer_scroll"],
     value: onOff((s) => s.enableWindowsAppInteraction),
     widensAgents: true,
@@ -2888,8 +2886,7 @@ const ROWS = [
     kind: "row",
     parent: "computer.windows",
     title: "Use mouse and keyboard in Windows apps",
-    about:
-      "Approve access on the Windows PC so agents can bring a window forward and use the mouse and keyboard.",
+    about: "Agents can bring a window forward and use your mouse and keyboard.",
     keywords: ["Windows", "foreground", "computer_press", "computer_drag", "computer_app"],
     value: onOff((s) => s.enableWindowsForegroundControl),
     widensAgents: true,
@@ -2899,8 +2896,7 @@ const ROWS = [
     kind: "row",
     parent: "computer.mac",
     title: "Control Mac apps",
-    about:
-      "Agents can ask to see and control a Mac app. Each app needs your OK the first time, and new sessions get the tools.",
+    about: "Agents can see and control Mac apps in new sessions.",
     keywords: ["computer use", "computer_click", "mac", "apps", "turn on"],
     value: onOff((settings) => settings.enableComputerUse),
     widensAgents: true,
@@ -2911,10 +2907,39 @@ const ROWS = [
     kind: "row",
     parent: "computer.chrome",
     title: "Control real Chrome",
-    about:
-      "Agents can ask to use one tab in your everyday browser. You pick the tab, and they can't see the others.",
+    about: "Agents can use tabs in your everyday browser, including sites where you're signed in.",
     keywords: ["chrome_connect", "chrome", "brave", "edge", "tab", "turn on"],
     value: onOff((settings) => settings.enableChromeControl),
+    widensAgents: true,
+  },
+  {
+    id: "computer.windowsApprovals",
+    kind: "row",
+    parent: "computer.windows",
+    title: "App approvals",
+    about:
+      "Always allow lets agents use the Windows controls you enable in any eligible app, including unsigned apps, without asking.",
+    keywords: ["windows", "always allow", "ask", "approval", "prompts"],
+    widensAgents: true,
+  },
+  {
+    id: "computer.macApprovals",
+    kind: "row",
+    parent: "computer.mac",
+    title: "App approvals",
+    about:
+      "Always allow lets agents use any eligible app without asking. Blocked apps stay blocked.",
+    keywords: ["mac", "always allow", "ask", "approval", "prompts"],
+    widensAgents: true,
+  },
+  {
+    id: "computer.chromeApprovals",
+    kind: "row",
+    parent: "computer.chrome",
+    title: "Chrome approvals",
+    about:
+      "Always allow lets agents use the active or only eligible tab, open new tabs and follow redirects without asking. Chrome still asks for remote debugging access once per connection.",
+    keywords: ["chrome", "always allow", "ask", "approval", "prompts"],
     widensAgents: true,
   },
   // Computer & Chrome › App permissions

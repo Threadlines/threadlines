@@ -37,6 +37,7 @@ import { Button } from "../ui/button";
 import { copyWithNotice } from "../ui/copyWithNotice";
 import { Input } from "../ui/input";
 import { Spinner } from "../ui/spinner";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import {
   SETTINGS_GROUP_ROW_CLASS,
@@ -233,6 +234,7 @@ function ComputerSettingsPage() {
           {shown("computer.enableWindowsLaunch") ? <WindowsLaunchRow /> : null}
           {shown("computer.enableWindowsInteraction") ? <InteractWindowsRow /> : null}
           {shown("computer.enableWindowsForeground") ? <WindowsForegroundRow /> : null}
+          {shown("computer.windowsApprovals") ? <WindowsApprovalsRow /> : null}
           <WindowsAllowedApps />
           <WindowsBlockedApps />
         </SettingsSection>
@@ -240,6 +242,7 @@ function ComputerSettingsPage() {
       {mac ? (
         <SettingsSection place="computer.mac">
           <ControlMacAppsRow />
+          {shown("computer.macApprovals") ? <MacApprovalsRow /> : null}
           {state !== null && state.enableComputerUse && state.desktopBridgeAvailable ? (
             <>
               <PermissionRow
@@ -267,6 +270,7 @@ function ComputerSettingsPage() {
         }
       >
         <ControlRealChromeRow />
+        {shown("computer.chromeApprovals") ? <ChromeApprovalsRow /> : null}
         {state !== null && state.enableChromeControl && state.desktopBridgeAvailable ? (
           <ChromeBrowserRows
             mac={mac}
@@ -557,6 +561,61 @@ function WindowsBlockedApps() {
   );
 }
 
+function ApprovalRow({
+  place,
+}: {
+  readonly place:
+    | "computer.windowsApprovals"
+    | "computer.macApprovals"
+    | "computer.chromeApprovals";
+}) {
+  const { settings, trusted, target, error, pending, write } = useComputerSetting();
+  const chrome = place === "computer.chromeApprovals";
+  const key = chrome ? "chromeApprovalMode" : "computerAppApprovalMode";
+  const ask = chrome ? "Ask per tab" : "Ask per app";
+  return (
+    <SettingsRow
+      place={place}
+      status={error === null ? undefined : <SettingError error={error} />}
+      control={
+        <>
+          <Select
+            value={settings[key]}
+            disabled={!trusted || pending}
+            onValueChange={(value) => {
+              if (value === "ask" || value === "always") write({ [key]: value });
+            }}
+          >
+            <SelectTrigger
+              className="w-full sm:w-44"
+              aria-label={chrome ? "Chrome approvals" : "App approvals"}
+            >
+              <SelectValue>{settings[key] === "always" ? "Always allow" : ask}</SelectValue>
+            </SelectTrigger>
+            <SelectPopup align="end" alignItemWithTrigger={false}>
+              <SelectItem value="ask">{ask}</SelectItem>
+              <SelectItem value="always">Always allow</SelectItem>
+            </SelectPopup>
+          </Select>
+          {target}
+        </>
+      }
+    />
+  );
+}
+
+export function WindowsApprovalsRow() {
+  return <ApprovalRow place="computer.windowsApprovals" />;
+}
+
+export function MacApprovalsRow() {
+  return <ApprovalRow place="computer.macApprovals" />;
+}
+
+export function ChromeApprovalsRow() {
+  return <ApprovalRow place="computer.chromeApprovals" />;
+}
+
 export function ControlMacAppsRow() {
   const { settings, trusted, error, pending, write } = useComputerSetting();
   const { enableComputerUse: on } = settings;
@@ -736,7 +795,7 @@ function ChromeBrowserRows({
         let control: ReactNode = null;
         switch (browser.status) {
           case "ready":
-            description = `Remote debugging is on. When an agent connects, ${browser.label} asks you to allow remote debugging without naming Threadlines. Click Allow there, then pick the tab in Threadlines.`;
+            description = `Remote debugging is on. When an agent connects, ${browser.label} asks you to allow remote debugging without naming Threadlines. Click Allow there to connect.`;
             break;
           case "toggle_off":
             description = `Open ${page} in ${browser.label} and turn on remote debugging.`;
@@ -832,7 +891,7 @@ function ConnectedBrowserRow({
   return (
     <SettingsRow
       title={browser.label}
-      description={`Threadlines stays connected for 15 minutes after a task ends, so ${browser.label} doesn't ask again. No tab is shared until you pick one. Disconnect, Stop all, turning this off, sleep or quitting closes it.`}
+      description={`Threadlines stays connected for 15 minutes after a task ends, so ${browser.label} doesn't ask again. Disconnect, Stop all, turning this off, sleep or quitting closes it.`}
       data-chrome-browser={browser.id}
       data-status="connected"
       status={error === null ? undefined : <SettingError error={error} />}
@@ -1018,7 +1077,7 @@ function AppPermissionsSection({
           ))}
           <p className={cn(SETTINGS_GROUP_ROW_CLASS, NOTE_CLASS)}>
             Password managers, Keychain Access, System Settings and Threadlines are always blocked.
-            Browsers can't be always allowed: agents use one Chrome tab you pick instead.
+            Use Chrome approvals to manage browser tabs.
           </p>
         </SettingsGroup>
       </div>

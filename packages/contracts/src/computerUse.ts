@@ -170,6 +170,7 @@ export const ComputerChromeTabApprovalRequest = Schema.Struct({
   phase: Schema.optionalKey(ComputerChromeTabApprovalPhase),
   /** Browser name to show while `phase === "connecting"` (e.g. `"Google Chrome"`). */
   connectingBrowserLabel: Schema.optionalKey(Schema.String),
+  automatic: Schema.optionalKey(Schema.Boolean),
   tabs: Schema.Array(EligibleChromeTabSummary),
   reason: Schema.optionalKey(Schema.String),
   createdAt: TrimmedNonEmptyString,
@@ -193,6 +194,7 @@ export const ComputerChromeOpenTabApprovalRequest = Schema.Struct({
   phase: Schema.optionalKey(ComputerChromeOpenTabApprovalPhase),
   /** Browser name to show while `phase === "connecting"` (e.g. `"Google Chrome"`). */
   connectingBrowserLabel: Schema.optionalKey(Schema.String),
+  automatic: Schema.optionalKey(Schema.Boolean),
   browserId: ChromeBrowserId,
   browserLabel: TrimmedNonEmptyString,
   url: TrimmedNonEmptyString,

@@ -1020,8 +1020,67 @@ export class DesktopLiveChrome {
    * Filters out browser-internal URLs AND all Threadlines origins.
    * Never expose raw tab lists directly to a model before user selection.
    */
+  private automaticChromeAllowed(browserId: ChromeBrowserId) {
+    const flags = this.registry.getFeatureFlags();
+    return (
+      flags.enableChromeControl &&
+      flags.chromeApprovalMode === "always" &&
+      !flags.blockedBrowserIds?.includes(browserId)
+    );
+  }
+
+  // CDP target order says nothing about focus. Read only visibility in an isolated
+  // world so a page cannot impersonate the selected tab by replacing hasFocus.
+  private async tabActivity(client: CdpClient, tab: EligibleChromeTab, signal?: AbortSignal) {
+    const allowed = () => !signal?.aborted && this.automaticChromeAllowed(tab.browserId);
+    // Existing grants emulate focus even in the background. Never count them as active.
+    if (!allowed() || this.grantIdByTargetId.has(tab.targetId)) return;
+    const { sessionId } = await client.send<{ sessionId: string }>("Target.attachToTarget", {
+      targetId: tab.targetId,
+      flatten: true,
+    });
+    try {
+      if (!allowed()) return;
+      const { frameTree } = await client.send<{
+        frameTree: { frame: { id: string; url: string } };
+      }>("Page.getFrameTree", {}, sessionId, 1500);
+      const frame = frameTree.frame;
+      if (
+        !allowed() ||
+        originOfHttpUrl(frame.url) !== tab.origin ||
+        isExcludedThreadlinesOrigin(frame.url, this.excludedOrigins)
+      )
+        return;
+      const { executionContextId } = await client.send<{ executionContextId: number }>(
+        "Page.createIsolatedWorld",
+        {
+          frameId: frame.id,
+          worldName: "Threadlines tab visibility",
+        },
+        sessionId,
+        1500,
+      );
+      if (!allowed()) return;
+      const { result } = await client.send<{ result: { value?: unknown } }>(
+        "Runtime.evaluate",
+        {
+          expression: "document.visibilityState === 'visible' ? (document.hasFocus() ? 2 : 1) : 0",
+          contextId: executionContextId,
+          returnByValue: true,
+          silent: true,
+        },
+        sessionId,
+        1500,
+      );
+      return result.value;
+    } finally {
+      await client.send("Target.detachFromTarget", { sessionId }, undefined, 1500);
+    }
+  }
+
   async listEligibleTabs(
     options: {
+      readonly automatic?: boolean;
       readonly browserId?: ChromeBrowserId | undefined;
       readonly connectedOnly?: boolean | undefined;
       readonly signal?: AbortSignal | undefined;
@@ -1064,11 +1123,30 @@ export class DesktopLiveChrome {
     const candidates = options.browserId
       ? discovered.filter((entry) => entry.id === options.browserId)
       : discovered;
-    const readyEntries = candidates.filter(
+    let readyEntries = candidates.filter(
       (entry): entry is Extract<ChromeDiscoveryEntry, { readonly status: "ready" }> =>
         entry.status === "ready",
     );
 
+    if (options.automatic && readyEntries.length) {
+      const allowed = readyEntries.filter((e) => this.automaticChromeAllowed(e.id));
+      const preferred =
+        allowed.find(
+          (e) =>
+            this.clientsByBrowser.get(e.id)?.isOpen() &&
+            this.clientMetaByBrowser.get(e.id)?.wsUrl === e.wsUrl,
+        ) ?? allowed[0];
+      if (!preferred)
+        return {
+          ok: false,
+          error: {
+            code: "TARGET_BLOCKED",
+            message: "No browser permits automatic access.",
+            retryable: false,
+          },
+        };
+      readyEntries = [preferred];
+    }
     if (readyEntries.length === 0) {
       const nonReady = candidates.filter(
         (e): e is Extract<ChromeDiscoveryEntry, { readonly detail: string }> =>
@@ -1190,6 +1268,46 @@ export class DesktopLiveChrome {
             });
           }
           listedBrowsers.add(entry.id);
+          if (options.automatic && tabs.length > 1) {
+            // Bound concurrent debugger sessions even with hundreds of open tabs.
+            const states: unknown[] = [];
+            for (let i = 0; i < tabs.length; i += 8) {
+              states.push(
+                ...(await Promise.all(
+                  tabs
+                    .slice(i, i + 8)
+                    .map((tab) =>
+                      this.tabActivity(client, tab, options.signal).catch(() => undefined),
+                    ),
+                )),
+              );
+              if (
+                this.lifecycleEpoch !== startEpoch ||
+                options.signal?.aborted ||
+                !this.automaticChromeAllowed(entry.id)
+              )
+                return {
+                  ok: false,
+                  error: {
+                    code: "CONNECT_CANCELLED",
+                    message: "Chrome tab selection stopped.",
+                    retryable: false,
+                  },
+                };
+            }
+            const focused = states.includes(2);
+            const selected = tabs.filter((_, index) => states[index] === (focused ? 2 : 1));
+            if (selected.length !== 1 || (!focused && states.includes(undefined)))
+              return {
+                ok: false,
+                error: {
+                  code: "TAB_REQUIRED",
+                  message: "Select one Chrome tab or use chrome_open_tab to open a page.",
+                  retryable: false,
+                },
+              };
+            return { ok: true, result: { tabs: selected } };
+          }
         } catch (err) {
           lastError =
             err instanceof CdpError
@@ -1231,6 +1349,7 @@ export class DesktopLiveChrome {
    * exact `expectedOrigin` shown in the Tab Picker, and registers a scoped `chrome_tab` grant.
    */
   async attachApprovedTab(input: {
+    readonly automatic?: boolean;
     readonly browserId: ChromeBrowserId;
     readonly targetId: string;
     readonly expectedOrigin: string;
@@ -1239,6 +1358,15 @@ export class DesktopLiveChrome {
     readonly leaseMs?: number | undefined;
     readonly signal?: AbortSignal | undefined;
   }): Promise<ComputerOpOutcome<AttachedChromeTabGrant>> {
+    if (input.automatic && !this.automaticChromeAllowed(input.browserId))
+      return {
+        ok: false,
+        error: {
+          code: "TARGET_BLOCKED",
+          message: "Automatic tab approval is unavailable.",
+          retryable: false,
+        },
+      };
     const startEpoch = this.lifecycleEpoch;
     if (!this.registry.getFeatureFlags().enableChromeControl) {
       return {
@@ -1256,6 +1384,7 @@ export class DesktopLiveChrome {
     const isAborted = (): boolean =>
       this.lifecycleEpoch !== startEpoch ||
       input.signal?.aborted === true ||
+      (input.automatic === true && !this.automaticChromeAllowed(input.browserId)) ||
       !this.registry.getFeatureFlags().enableChromeControl;
     if (isAborted()) {
       return {
@@ -1417,6 +1546,15 @@ export class DesktopLiveChrome {
     // Replace any existing grant targeting the same Chrome tab cleanly.
     const priorGrantId = this.grantIdByTargetId.get(input.targetId);
     if (priorGrantId !== undefined) {
+      if (input.automatic && this.registry.getGrant(priorGrantId)?.status !== "revoked")
+        return {
+          ok: false,
+          error: {
+            code: "TAB_ALREADY_SHARED",
+            message: "This tab is already shared. Use its existing grant or open another tab.",
+            retryable: false,
+          },
+        };
       this.registry.revokeGrant(priorGrantId, "REPLACED_BY_NEW_GRANT");
       await this.detachGrantSession(priorGrantId);
     }
@@ -1434,6 +1572,7 @@ export class DesktopLiveChrome {
     }
 
     const registered = this.registry.registerGrant({
+      automatic: input.automatic === true,
       kind: "chrome_tab",
       caller: input.caller,
       agentLabel: input.agentLabel,
@@ -1855,6 +1994,7 @@ export class DesktopLiveChrome {
    * and revokes cleanly (leaving the tab open) if the first load redirects off-origin.
    */
   async openApprovedTab(input: {
+    readonly automatic?: boolean;
     readonly browserId: ChromeBrowserId;
     readonly url: string;
     readonly expectedOrigin: string;
@@ -1863,6 +2003,15 @@ export class DesktopLiveChrome {
     readonly leaseMs?: number | undefined;
     readonly signal?: AbortSignal | undefined;
   }): Promise<ComputerOpOutcome<OpenedChromeTabGrant>> {
+    if (input.automatic && !this.automaticChromeAllowed(input.browserId))
+      return {
+        ok: false,
+        error: {
+          code: "TARGET_BLOCKED",
+          message: "Automatic tab approval is unavailable.",
+          retryable: false,
+        },
+      };
     const startEpoch = this.lifecycleEpoch;
     if (!this.registry.getFeatureFlags().enableChromeControl) {
       return {
@@ -1880,6 +2029,7 @@ export class DesktopLiveChrome {
     const isAborted = (): boolean =>
       this.lifecycleEpoch !== startEpoch ||
       input.signal?.aborted === true ||
+      (input.automatic === true && !this.automaticChromeAllowed(input.browserId)) ||
       !this.registry.getFeatureFlags().enableChromeControl;
     if (isAborted()) {
       return {
@@ -2019,6 +2169,7 @@ export class DesktopLiveChrome {
 
     const host = new URL(approvedOrigin).host;
     const registered = this.registry.registerGrant({
+      automatic: input.automatic === true,
       kind: "chrome_tab",
       caller: input.caller,
       agentLabel: input.agentLabel,

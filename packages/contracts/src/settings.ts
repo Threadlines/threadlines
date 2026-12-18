@@ -1182,6 +1182,9 @@ export function stableWindowsAppId(bundleId: string) {
   return /^win:(?:exe:[a-f0-9]{64}|package:[^!\s]+![^!\s]+)$/u.test(bundleId);
 }
 
+export const ComputerApprovalMode = Schema.Literals(["ask", "always"]);
+export type ComputerApprovalMode = typeof ComputerApprovalMode.Type;
+
 export const ServerSettings = Schema.Struct({
   enableAssistantStreaming: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   // Machine-wide thread retention policy (0 = disabled), enforced by the
@@ -1409,6 +1412,12 @@ export const ServerSettings = Schema.Struct({
    * through the local Threadlines desktop helper (docs/design/native-computer-use-and-chrome.md).
    * Turning it off revokes active Mac app grants immediately. Default off.
    */
+  computerAppApprovalMode: ComputerApprovalMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed("ask" as const)),
+  ),
+  chromeApprovalMode: ComputerApprovalMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed("ask" as const)),
+  ),
   enableComputerUse: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Windows users approve one window at a time. No persistent allow list. */
   enableWindowsAppLaunch: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
@@ -1766,6 +1775,8 @@ export const ServerSettingsPatch = Schema.Struct({
       Schema.Struct({ bundleId: TrimmedNonEmptyString, appName: TrimmedNonEmptyString }),
     ),
   ),
+  computerAppApprovalMode: Schema.optionalKey(ComputerApprovalMode),
+  chromeApprovalMode: Schema.optionalKey(ComputerApprovalMode),
   enableComputerUse: Schema.optionalKey(Schema.Boolean),
   enableChromeControl: Schema.optionalKey(Schema.Boolean),
   computerAlwaysAllowedApps: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),

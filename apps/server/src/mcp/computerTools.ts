@@ -228,7 +228,7 @@ export const ComputerAppTool = loadedOnDemand(
 export const ChromeConnectTool = loadedUpFront(
   Tool.make(CHROME_CONNECT_TOOL_NAME, {
     description:
-      "Ask the user to pick and share one already-open tab from their real Chrome browser. Use chrome_open_tab instead when you want to open a specific URL in a new background tab. Returns a single-tab grantId once approved.",
+      "Share one open Chrome tab. Always allow selects the active or only eligible tab. Otherwise the user picks. Returns a single-tab grantId. Use chrome_open_tab for a specific URL.",
     parameters: ChromeConnectToolInput,
     success: GenericResult,
   })
@@ -242,7 +242,7 @@ export const ChromeConnectTool = loadedUpFront(
 export const ChromeOpenTabTool = loadedUpFront(
   Tool.make(CHROME_OPEN_TAB_TOOL_NAME, {
     description:
-      "Ask the user to approve opening a specific http or https URL in a new background tab in their real Chrome browser without bringing Chrome to the front. Use this when the page is not already open or when you need a different origin than an existing grant. Returns a single-tab grantId locked to that URL's origin once approved.",
+      "Open an http or https URL in a new background tab in real Chrome. Asks for approval unless Always allow is on. Returns a single-tab grantId locked to the destination origin.",
     parameters: ChromeOpenTabToolInput,
     success: GenericResult,
   })
@@ -416,7 +416,7 @@ export const COMPUTER_TOOLS = [
 ];
 
 const pickerHelp =
-  "Pass a listed windowId or omit it for the picker. Reuse windowId and grantId across approved actions and reads on that window.";
+  "Pass a listed windowId for apps with multiple windows. Reuse windowId and grantId across approved actions and reads on that window.";
 const windowsActionTarget = {
   bundleId: ComputerClickToolInput.fields.bundleId,
   pid: Schema.Int,
