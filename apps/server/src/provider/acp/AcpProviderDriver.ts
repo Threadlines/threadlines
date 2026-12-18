@@ -172,6 +172,8 @@ export interface AcpProviderDriverOptions<Settings extends AcpProviderSettings, 
     R | Scope.Scope
   >;
   readonly launchGate?: LaunchGate;
+  /** Public registry id for community agents, for anonymous token telemetry only. */
+  readonly communityAgentId?: string | undefined;
   readonly authFlows?: (context: {
     readonly settings: Settings;
     readonly environment: NodeJS.ProcessEnv;
@@ -326,6 +328,9 @@ export function makeAcpProviderDriver<Settings extends AcpProviderSettings, R = 
           environment: processEnv,
           ...(eventLoggers.native ? { nativeEventLogger: eventLoggers.native } : {}),
           instanceId,
+          ...(driverOptions?.communityAgentId !== undefined
+            ? { communityAgentId: driverOptions.communityAgentId }
+            : {}),
           ...(launchGate ? { launchGate } : {}),
           ...(recordTurnUsage ? { recordTurnUsage } : {}),
           ...(nativeKey
@@ -352,6 +357,9 @@ export function makeAcpProviderDriver<Settings extends AcpProviderSettings, R = 
           descriptor,
           effectiveConfig,
           processEnv,
+          driverOptions?.communityAgentId !== undefined
+            ? { communityAgentId: driverOptions.communityAgentId }
+            : undefined,
         );
 
         // Reading the catalog opens a session, which some agents keep on

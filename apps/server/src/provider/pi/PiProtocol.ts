@@ -122,6 +122,7 @@ export const PiCompactionEnd = Schema.Struct({
       summary: Schema.optional(Schema.String),
       tokensBefore: Schema.optional(Count),
       estimatedTokensAfter: Schema.optional(Count),
+      usage: Schema.optional(PiUsage),
     }),
   ),
 });

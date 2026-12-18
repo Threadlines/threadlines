@@ -10,10 +10,11 @@
  *
  * @module textGeneration/OpenCodeTextGeneration
  */
-import { TextGenerationError } from "@threadlines/contracts";
+import { ProviderDriverKind, TextGenerationError } from "@threadlines/contracts";
 import { getModelSelectionStringOptionValue } from "@threadlines/shared/model";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 
 import {
   type OpenCodeClient,
@@ -21,10 +22,16 @@ import {
   openCodeErrorClientReason,
   openCodeErrorStatus,
   openCodeErrorTag,
+  openCodeModelSlug,
   parseOpenCodeModelSlug,
   runOpenCode,
 } from "../provider/opencode/OpenCodeClient.ts";
+import type { OpenCodeTokens } from "../provider/opencode/OpenCodeEvents.ts";
 import type { OpenCodeServerManagerShape } from "../provider/opencode/OpenCodeServerManager.ts";
+import {
+  TokenUsageTelemetry,
+  tokenTotalsFromDisjointInput,
+} from "../telemetry/TokenUsageTelemetry.ts";
 import {
   makeTextGenerationFromText,
   REVIEW_GENERATION_TIMEOUT_MS,
@@ -32,6 +39,14 @@ import {
 } from "./TextGenerationFromText.ts";
 
 const OPENCODE_TEXT_GENERATION_TIMEOUT_MS = 180_000;
+const OPENCODE_PROVIDER = ProviderDriverKind.make("opencode");
+
+function readOpenCodeTokens(value: unknown): OpenCodeTokens | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const record = value as Record<string, unknown>;
+  if (typeof record.input !== "number" || typeof record.output !== "number") return undefined;
+  return record as unknown as OpenCodeTokens;
+}
 
 function shouldFallbackToSessionGenerate(error: OpenCodeError): boolean {
   const status = openCodeErrorStatus(error);
@@ -64,6 +79,41 @@ function shouldFallbackToSessionGenerate(error: OpenCodeError): boolean {
 export const makeOpenCodeTextGeneration = (manager: OpenCodeServerManagerShape) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
+    const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
+
+    const recordTokens = (
+      modelSlug: string,
+      tokens: OpenCodeTokens | undefined,
+      consentSnapshot: number | null,
+    ) => {
+      if (Option.isNone(tokenTelemetry) || tokens === undefined) return;
+      const reasoning =
+        typeof tokens.reasoning === "number" &&
+        Number.isFinite(tokens.reasoning) &&
+        tokens.reasoning > 0
+          ? Math.round(tokens.reasoning)
+          : 0;
+      const output =
+        typeof tokens.output === "number" && Number.isFinite(tokens.output) && tokens.output > 0
+          ? Math.round(tokens.output)
+          : 0;
+      const totals = tokenTotalsFromDisjointInput({
+        uncachedInputTokens: tokens.input,
+        cachedInputTokens: tokens.cache?.read,
+        cacheCreationTokens: tokens.cache?.write,
+        outputTokens: output + reasoning,
+        reasoningTokens: reasoning,
+      });
+      if (totals === null) return;
+      tokenTelemetry.value.record(
+        {
+          provider: OPENCODE_PROVIDER,
+          model: modelSlug,
+          totals,
+        },
+        consentSnapshot,
+      );
+    };
 
     const generateWithThrowawaySession = (
       client: OpenCodeClient,
@@ -75,6 +125,7 @@ export const makeOpenCodeTextGeneration = (manager: OpenCodeServerManagerShape) 
           readonly id: string;
           readonly variant?: string;
         };
+        readonly consentSnapshot: number | null;
       },
     ) =>
       Effect.gen(function* () {
@@ -107,6 +158,11 @@ export const makeOpenCodeTextGeneration = (manager: OpenCodeServerManagerShape) 
               client.session.remove({ sessionID: session.id }, { signal }),
             ).pipe(Effect.ignore),
         );
+        recordTokens(
+          openCodeModelSlug(input.model),
+          readOpenCodeTokens((result as { readonly tokens?: unknown })?.tokens),
+          input.consentSnapshot,
+        );
         return result.text;
       });
 
@@ -124,6 +180,10 @@ export const makeOpenCodeTextGeneration = (manager: OpenCodeServerManagerShape) 
           "variant",
         );
         const model = { ...ref, ...(variant ? { variant } : {}) };
+        const modelSlug = openCodeModelSlug(model);
+        const consentSnapshot = Option.isSome(tokenTelemetry)
+          ? tokenTelemetry.value.captureConsent()
+          : null;
         return yield* manager
           .withServer(({ server }) => {
             // Independent reviews cannot fall back to a session with project configuration.
@@ -140,6 +200,7 @@ export const makeOpenCodeTextGeneration = (manager: OpenCodeServerManagerShape) 
                     cwd: input.cwd,
                     prompt: input.prompt,
                     model,
+                    consentSnapshot,
                   });
             if (typeof server.client.experimental?.generate?.text !== "function") {
               return fallback;
@@ -158,7 +219,14 @@ export const makeOpenCodeTextGeneration = (manager: OpenCodeServerManagerShape) 
                     : OPENCODE_TEXT_GENERATION_TIMEOUT_MS,
               },
             ).pipe(
-              Effect.map((result) => (typeof result?.text === "string" ? result.text : undefined)),
+              Effect.map((result) => {
+                recordTokens(
+                  modelSlug,
+                  readOpenCodeTokens((result as { readonly tokens?: unknown })?.tokens),
+                  consentSnapshot,
+                );
+                return typeof result?.text === "string" ? result.text : undefined;
+              }),
               Effect.catchIf(shouldFallbackToSessionGenerate, () => Effect.succeed(undefined)),
               Effect.flatMap((text) => (text !== undefined ? Effect.succeed(text) : fallback)),
             );

@@ -46,13 +46,24 @@ Threadlines sends product and reliability events such as:
   start in milliseconds and whether resuming the prior conversation failed and
   had to fall back to history re-seeding;
 - turn sent (including whether it ran in the main lane, as a room side answer,
-  or as an independent room review, plus the client device kind such as `phone`,
-  `tablet`, or `computer`, optional `here`/`elsewhere` place, and allowlisted OS
-  platform, never the device name), steered (with the same optional client
-  device kind, place, and allowlisted OS platform), interrupted, native code
-  review started, and compact-requested events;
+  or as an independent room review, how many active agents are in the room,
+  plus the client device kind such as `phone`, `tablet`, or `computer`,
+  optional `here`/`elsewhere` place, and allowlisted OS platform, never the
+  device name), steered (with the same optional client device kind, place, and
+  allowlisted OS platform), interrupted, native code review started, and
+  compact-requested events;
 - room side-answer settlements (outcome and whether they hit the 30-minute
-  limit) and multi-agent council review starts (number of reviewers);
+  limit), multi-agent council review starts (number of reviewers), and room
+  membership changes when an agent joins a room (at thread creation, added
+  later, or promoted from a guest reviewer, with the resulting room agent
+  count, agent kind, and sanitized model, never agent handles or custom account
+  names, and never replayed agents on a moved thread) or leaves a room (with
+  the resulting room agent count);
+- once a day (and when the server stops), tokens processed through Threadlines
+  by agent kind (plus public registry id for community agents) and sanitized
+  model, split into total, uncached input, cached input, cache creation,
+  output, and reasoning tokens. Only work run through Threadlines is counted,
+  never external CLI sessions or prompt contents;
 - automatic recovery and wait events: how many interrupted turns were picked up
   after a restart (and whether restart continuation is on), when a paused
   usage-limit turn continues automatically (and whether it reset early), and
@@ -172,7 +183,9 @@ Threadlines sends product and reliability events such as:
   failed. Never your GitHub account name, whether your account sponsors
   Threadlines, or raw error text;
 - basic counts and feature flags on startup such as project count, thread
-  count, lead chat count, projects with a brief, project notes, extra accounts,
+  count, single-agent thread count and multi-agent room counts (total rooms,
+  2-agent rooms, and 3+ agent rooms, excluding deleted and moved-away threads),
+  lead chat count, projects with a brief, project notes, extra accounts,
   outbound and inbound linked computers, paired devices by kind (phones,
   tablets, browsers, and remote desktop clients), enabled scheduled/event tasks,
   connected outside agents and assistants, how many themes are kept in the theme

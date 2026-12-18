@@ -1324,10 +1324,55 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
       });
       try {
         let collected = "";
+        let endedTurnsUsage = null;
+        let openTurnModelCalls = [];
+        let sdkMessageUsage = null;
+        const sumUsages = (items) => {
+          let inputTokens = 0;
+          let outputTokens = 0;
+          let cacheReadTokens = 0;
+          let cacheWriteTokens = 0;
+          let reasoningTokens = 0;
+          let totalTokens = 0;
+          let any = false;
+          for (const item of items) {
+            if (!item || typeof item !== "object") continue;
+            const inc = (v) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
+            const i = inc(item.inputTokens);
+            const o = inc(item.outputTokens);
+            const cr = inc(item.cacheReadTokens);
+            const cw = inc(item.cacheWriteTokens);
+            const r = inc(item.reasoningTokens);
+            const t = inc(item.totalTokens);
+            if (i || o || cr || cw || r || t) {
+              any = true;
+              inputTokens += i;
+              outputTokens += o;
+              cacheReadTokens += cr;
+              cacheWriteTokens += cw;
+              reasoningTokens += r;
+              totalTokens += t;
+            }
+          }
+          if (!any) return null;
+          return {
+            inputTokens,
+            outputTokens,
+            cacheReadTokens,
+            cacheWriteTokens,
+            reasoningTokens,
+            ...(totalTokens > 0 ? { totalTokens } : {}),
+          };
+        };
         const run = await agent.send(params.prompt, {
           onDelta: ({ update }) => {
             if (update?.type === "text-delta" && typeof update.text === "string") {
               collected += update.text;
+            } else if (update?.type === "turn-ended" && update.usage) {
+              endedTurnsUsage = sumUsages([endedTurnsUsage, update.usage]);
+              openTurnModelCalls = [];
+            } else if (update?.type === "model-call-completed" && update.usage) {
+              openTurnModelCalls.push(update.usage);
             }
           },
         });
@@ -1336,8 +1381,10 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
           typeof run.stream === "function"
             ? (async () => {
                 try {
-                  for await (const _msg of run.stream()) {
-                    // Drain stream to capture rich SDK errors (e.g. RateLimitError).
+                  for await (const msg of run.stream()) {
+                    if (msg?.type === "usage" && msg.usage) {
+                      sdkMessageUsage = msg.usage;
+                    }
                   }
                 } catch (err) {
                   streamError = err;
@@ -1354,7 +1401,17 @@ const handleRequest = async (id, method, params, onAfterResponse) => {
           if (merged) Object.assign(err, merged);
           throw err;
         }
-        return { text: (typeof result.result === "string" && result.result.length > 0 ? result.result : collected) };
+        const usage =
+          result.usage ??
+          sumUsages([endedTurnsUsage, ...openTurnModelCalls]) ??
+          sdkMessageUsage;
+        return {
+          text:
+            typeof result.result === "string" && result.result.length > 0
+              ? result.result
+              : collected,
+          ...(usage ? { usage } : {}),
+        };
       } finally {
         try { agent.close(); } catch {}
         await ephemeralStore.runs.delete({ filter: { agentIds: [agent.agentId] } }).catch(() => {});

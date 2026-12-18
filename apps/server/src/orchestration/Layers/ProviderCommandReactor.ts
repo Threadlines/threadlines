@@ -108,6 +108,7 @@ import {
 import { ComputerControlService } from "../../computerUse/ComputerControlService.ts";
 import { CLAUDE_GOALS_UPDATE_DETAIL } from "../../provider/Drivers/ClaudeGoals.ts";
 import {
+  activeParticipants,
   hasAgentRecords,
   isRoomThread,
   participantSessionKey,
@@ -173,7 +174,12 @@ import { shouldSuggestNextMessage, continuesPersonTurn, turnMessageOrigin } from
 import { negotiatesSuggestionsAtStartup } from "../../provider/promptSuggestions.ts";
 import { agentGitGuardLookup } from "../../provider/agentGitGuardLookup.ts";
 import { AnalyticsService } from "../../telemetry/Services/AnalyticsService.ts";
-import { providerTurnClientFromSentFrom } from "../../telemetry/AnalyticsProperties.ts";
+import {
+  analyticsAgentProperties,
+  analyticsModelProperties,
+  providerTurnClientFromSentFrom,
+} from "../../telemetry/AnalyticsProperties.ts";
+import { ProviderInstanceRegistry } from "../../provider/Services/ProviderInstanceRegistry.ts";
 import {
   REQUESTER_GUIDANCE,
   reportsToRequester,
@@ -774,9 +780,128 @@ const make = Effect.gen(function* () {
   };
 
   const analytics = yield* Effect.serviceOption(AnalyticsService);
+  // Track live opt-out generation so queued/async room membership telemetry
+  // captured before opt-out is dropped even if telemetry is re-enabled later.
+  let analyticsOptOutGeneration = 0;
+  const unsubscribeAnalyticsDisabled =
+    Option.isSome(analytics) && analytics.value.consent !== undefined
+      ? analytics.value.consent.onDisabled(() => {
+          analyticsOptOutGeneration += 1;
+        })
+      : undefined;
+  if (unsubscribeAnalyticsDisabled !== undefined) {
+    yield* Effect.addFinalizer(() => Effect.sync(unsubscribeAnalyticsDisabled));
+  }
+  const captureAnalyticsConsent = (): number | null => {
+    if (Option.isNone(analytics)) return null;
+    const consent = analytics.value.consent;
+    if (consent === undefined) return 0;
+    return consent.isEnabledSync() ? analyticsOptOutGeneration : null;
+  };
+  const isAnalyticsConsentValid = (snapshot: number | null): boolean => {
+    if (Option.isNone(analytics) || snapshot === null) return false;
+    const consent = analytics.value.consent;
+    if (consent === undefined) return true;
+    return consent.isEnabledSync() && snapshot === analyticsOptOutGeneration;
+  };
   // Absent on a CLI-only server, which has no agents to bring in.
   const providerRegistry = yield* Effect.serviceOption(ProviderRegistry);
+  const providerInstanceRegistry = yield* Effect.serviceOption(ProviderInstanceRegistry);
   const fileSystem = yield* FileSystem.FileSystem;
+
+  const MAX_TRACKED_THREAD_CREATE_COMMANDS = 256;
+  const importedThreadCommandIds = new Set<string>();
+  const createdThreadCommandIds = new Set<string>();
+  const queuedEventConsentSnapshots = new Map<string, number | null>();
+  const trackBoundedCommandId = (set: Set<string>, commandId: string) => {
+    set.add(commandId);
+    if (set.size > MAX_TRACKED_THREAD_CREATE_COMMANDS) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) {
+        set.delete(oldest);
+      }
+    }
+  };
+  const rememberQueuedEventConsentSnapshot = (eventId: string, snapshot: number | null) => {
+    queuedEventConsentSnapshots.set(eventId, snapshot);
+    if (queuedEventConsentSnapshots.size > MAX_TRACKED_THREAD_CREATE_COMMANDS) {
+      const oldest = queuedEventConsentSnapshots.keys().next().value;
+      if (oldest !== undefined) {
+        queuedEventConsentSnapshots.delete(oldest);
+      }
+    }
+  };
+  const takeQueuedEventConsentSnapshot = (eventId: string): number | null => {
+    if (!queuedEventConsentSnapshots.has(eventId)) {
+      return captureAnalyticsConsent();
+    }
+    const snapshot = queuedEventConsentSnapshots.get(eventId) ?? null;
+    queuedEventConsentSnapshots.delete(eventId);
+    return snapshot;
+  };
+
+  const resolveRoomAgentAnalyticsTarget = (modelSelection: ModelSelection | undefined) =>
+    Effect.gen(function* () {
+      if (modelSelection === undefined) {
+        return {
+          provider: "unknown",
+          communityAgentId: undefined as string | undefined,
+        };
+      }
+      if (Option.isSome(providerInstanceRegistry)) {
+        const instance = yield* providerInstanceRegistry.value
+          .getInstance(modelSelection.instanceId)
+          .pipe(Effect.orElseSucceed(() => undefined));
+        if (instance !== undefined) {
+          return {
+            provider: instance.driverKind,
+            communityAgentId: instance.communityAgentId,
+          };
+        }
+      }
+      if (Option.isSome(providerRegistry)) {
+        const providers = yield* providerRegistry.value.getProviders.pipe(
+          Effect.orElseSucceed(() => []),
+        );
+        const match = providers.find((entry) => entry.instanceId === modelSelection.instanceId);
+        if (match !== undefined) {
+          return {
+            provider: match.driver,
+            communityAgentId: undefined as string | undefined,
+          };
+        }
+      }
+      return {
+        provider: "unknown",
+        communityAgentId: undefined as string | undefined,
+      };
+    });
+
+  const recordRoomAgentAdded = (input: {
+    readonly threadId: ThreadId;
+    readonly participantId: ThreadParticipantId;
+    readonly source: "thread_create" | "added" | "promoted_guest";
+    readonly modelSelection: ModelSelection | undefined;
+    readonly consentSnapshot: number | null;
+  }) =>
+    Effect.gen(function* () {
+      if (!isAnalyticsConsentValid(input.consentSnapshot) || Option.isNone(analytics)) return;
+      const thread = yield* resolveThread(input.threadId);
+      const active = thread !== undefined ? activeParticipants(thread) : [];
+      const participantStillActive = active.some((entry) => entry.id === input.participantId);
+      const roomAgentCount = Math.max(2, 1 + active.length + (participantStillActive ? 0 : 1));
+      const target = yield* resolveRoomAgentAnalyticsTarget(input.modelSelection);
+      if (!isAnalyticsConsentValid(input.consentSnapshot)) return;
+      yield* analytics.value.record("room.agent.added", {
+        source: input.source,
+        roomAgentCount,
+        ...analyticsAgentProperties(target),
+        ...analyticsModelProperties({
+          model: input.modelSelection?.model,
+          provider: target.provider,
+        }),
+      });
+    });
 
   /** Checkout existence check, bound to the layer's filesystem. Never fails. */
   const checkoutPresenceFor = (cwd: string) =>
@@ -5804,7 +5929,6 @@ const make = Effect.gen(function* () {
               };
             }),
         );
-
         if (preparedTurn.kind === "abort") {
           return;
         }
@@ -5935,6 +6059,7 @@ const make = Effect.gen(function* () {
             requestedAt,
             origin,
             lane: "main",
+            roomAgentCount: 1 + activeParticipants(suggestionThread).length,
             ...(clientDevice !== undefined ? { clientDevice } : {}),
             // Goals and queued messages already have a next step. Check the
             // thread again just before making an extra model request.
@@ -9690,6 +9815,7 @@ const make = Effect.gen(function* () {
       modelSelection,
       interactionMode: "default",
       lane: isReview ? "side_review" : "side",
+      roomAgentCount: 1 + activeParticipants(latest).length,
       origin: turnMessageOrigin({
         message: question,
         askedByAgent: sideTurn.askedBy !== undefined,
@@ -9999,9 +10125,24 @@ const make = Effect.gen(function* () {
             participantSessionKey(event.payload.threadId, event.payload.participantId),
           );
         }
+        if (event.payload.joined === true && event.payload.participantId !== null) {
+          const consentSnapshot = takeQueuedEventConsentSnapshot(event.eventId);
+          const thread = yield* resolveThread(event.payload.threadId);
+          const participant = thread?.participants.find(
+            (entry) => entry.id === event.payload.participantId,
+          );
+          yield* recordRoomAgentAdded({
+            threadId: event.payload.threadId,
+            participantId: event.payload.participantId,
+            source: "promoted_guest",
+            modelSelection: event.payload.modelSelection ?? participant?.modelSelection,
+            consentSnapshot,
+          });
+        }
         return;
       }
       case "thread.participant-removed": {
+        const consentSnapshot = takeQueuedEventConsentSnapshot(event.eventId);
         const removedKey = participantSessionKey(
           event.payload.threadId,
           event.payload.participantId,
@@ -10010,6 +10151,7 @@ const make = Effect.gen(function* () {
         // The decider only lets an agent leave while it is not working, so its
         // runtime (including any early start from typing) is idle and can go.
         const thread = yield* resolveThread(event.payload.threadId);
+        const roomAgentCount = thread !== undefined ? 1 + activeParticipants(thread).length : 1;
         if (thread !== undefined) {
           yield* stopIdleRoomAgentSessions(thread, event.payload.participantId);
         }
@@ -10017,6 +10159,11 @@ const make = Effect.gen(function* () {
           yield* providerService
             .stopSession({ threadId: removedKey })
             .pipe(Effect.ignoreCause({ log: true }));
+        }
+        if (Option.isSome(analytics) && isAnalyticsConsentValid(consentSnapshot)) {
+          yield* analytics.value.record("room.agent.removed", {
+            roomAgentCount,
+          });
         }
         return;
       }
@@ -10883,6 +11030,39 @@ const make = Effect.gen(function* () {
           );
         }
       }
+      if (event.type === "thread.created" && event.commandId !== null) {
+        if (event.payload.movedFrom !== undefined) {
+          trackBoundedCommandId(importedThreadCommandIds, event.commandId);
+        } else {
+          trackBoundedCommandId(createdThreadCommandIds, event.commandId);
+        }
+      }
+      if (event.type === "thread.participant-added") {
+        const consentSnapshot = captureAnalyticsConsent();
+        if (
+          consentSnapshot === null ||
+          event.payload.participant.leftAt !== null ||
+          event.payload.participant.guest === true ||
+          (event.commandId !== null && importedThreadCommandIds.has(event.commandId))
+        ) {
+          return;
+        }
+        const source =
+          event.commandId !== null && createdThreadCommandIds.has(event.commandId)
+            ? "thread_create"
+            : "added";
+        yield* worker.enqueue(String(event.aggregateId), {
+          type: "continue",
+          run: recordRoomAgentAdded({
+            threadId: event.payload.threadId,
+            participantId: event.payload.participant.id,
+            source,
+            modelSelection: event.payload.participant.modelSelection,
+            consentSnapshot,
+          }),
+        });
+        return;
+      }
       if (
         event.type === "thread.runtime-mode-set" ||
         event.type === "thread.meta-updated" ||
@@ -10910,6 +11090,12 @@ const make = Effect.gen(function* () {
         event.type === "thread.side-turn-interrupt-requested" ||
         event.type === "thread.side-turn-settled"
       ) {
+        if (
+          (event.type === "thread.participant-updated" && event.payload.joined === true) ||
+          event.type === "thread.participant-removed"
+        ) {
+          rememberQueuedEventConsentSnapshot(event.eventId, captureAnalyticsConsent());
+        }
         yield* worker.enqueue(String(event.aggregateId), event);
         if (
           providerService.dispatchManagedGoalTurn !== undefined &&

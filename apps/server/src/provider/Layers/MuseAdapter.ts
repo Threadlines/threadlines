@@ -106,6 +106,13 @@ import { ROOM_MCP_SERVER_NAME, roomEndpointGrant } from "../../mcp/roomToolAcces
 import { buildScheduleInstructions } from "../../mcp/scheduleTools.ts";
 import { ensurePageAssetsDir } from "../../pages/PageStore.ts";
 import { isLinkedWorktreeCheckout } from "../../vcs/CheckoutPresence.ts";
+import {
+  TokenUsageTelemetry,
+  type TokenUsageConsentSnapshot,
+  tokenTotalsFromDisjointInput,
+  tokenTotalsFromInclusiveInput,
+} from "../../telemetry/TokenUsageTelemetry.ts";
+import type { UsageTokenTotals } from "@threadlines/contracts";
 import { makeStandbyRegistry } from "../standbyWarmUp.ts";
 import {
   ProviderAdapterProcessError,
@@ -161,6 +168,7 @@ import {
   MuseSessionResult as MuseSessionResultSchema,
   MuseSubscriptionUsage,
   MuseTodoList,
+  type MuseTokenUsage,
   MuseTokenUsageEvent,
   type MuseTurnCompleted,
   MuseTurnCompleted as MuseTurnCompletedSchema,
@@ -420,6 +428,10 @@ interface SessionContext {
       readonly trigger: string;
     }
   >;
+  /** Event cursors already counted for token telemetry, preventing gap-recovery double-counts. */
+  readonly recordedTokenUsageCursors: Set<string>;
+  /** High-water cumulative totals already counted for child items (subagents, workflows, reminder children). */
+  readonly recordedItemUsage: Map<string, UsageTokenTotals>;
   readonly lifecycle: Semaphore.Semaphore;
   stopped: boolean;
 }
@@ -532,6 +544,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
     const fileSystem = yield* FileSystem.FileSystem;
     const serverConfig = yield* ServerConfig;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
     const boundInstanceId = options.instanceId;
     const runtimeEvents = yield* PubSub.unbounded<ProviderRuntimeEvent>();
     const sessions = new Map<ThreadId, SessionContext>();
@@ -1392,8 +1405,100 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
         }
       });
 
-    const applyItem = (ctx: SessionContext, item: MuseItem) =>
+    const recordMuseCumulativeItemUsage = (
+      ctx: SessionContext,
+      key: string,
+      raw: typeof MuseTokenUsage.Type | undefined,
+      model: string | null | undefined,
+      consentSnapshot?: TokenUsageConsentSnapshot,
+    ) => {
+      if (raw === undefined || Option.isNone(tokenTelemetry)) return;
+      const current = tokenTotalsFromInclusiveInput({
+        inputTokens: raw.inputTokens,
+        cachedInputTokens: raw.cacheReadTokens ?? raw.cachedTokens,
+        cacheCreationTokens: raw.cacheWriteTokens,
+        outputTokens: raw.outputTokens,
+        reasoningTokens: raw.reasoningTokens,
+      });
+      if (current === null) return;
+      const prev = ctx.recordedItemUsage.get(key);
+      const nextHighWater: UsageTokenTotals = prev
+        ? {
+            uncachedInputTokens: Math.max(prev.uncachedInputTokens, current.uncachedInputTokens),
+            cachedInputTokens: Math.max(prev.cachedInputTokens, current.cachedInputTokens),
+            cacheCreationTokens: Math.max(prev.cacheCreationTokens, current.cacheCreationTokens),
+            outputTokens: Math.max(prev.outputTokens, current.outputTokens),
+            reasoningTokens: Math.max(prev.reasoningTokens, current.reasoningTokens),
+          }
+        : current;
+      ctx.recordedItemUsage.set(key, nextHighWater);
+      const delta = prev
+        ? tokenTotalsFromDisjointInput({
+            uncachedInputTokens: nextHighWater.uncachedInputTokens - prev.uncachedInputTokens,
+            cachedInputTokens: nextHighWater.cachedInputTokens - prev.cachedInputTokens,
+            cacheCreationTokens: nextHighWater.cacheCreationTokens - prev.cacheCreationTokens,
+            outputTokens: nextHighWater.outputTokens - prev.outputTokens,
+            reasoningTokens: nextHighWater.reasoningTokens - prev.reasoningTokens,
+          })
+        : current;
+      if (delta !== null) {
+        tokenTelemetry.value.record(
+          {
+            provider: PROVIDER,
+            model: model ?? ctx.model,
+            totals: delta,
+          },
+          consentSnapshot,
+        );
+      }
+    };
+
+    const recordMuseItemTelemetry = (
+      ctx: SessionContext,
+      item: MuseItem,
+      consentSnapshot?: TokenUsageConsentSnapshot,
+    ) => {
+      if (item.kind === "subagent" && !item.workflowRunId) {
+        recordMuseCumulativeItemUsage(
+          ctx,
+          `subagent:${item.itemId}`,
+          item.usage,
+          ctx.model,
+          consentSnapshot,
+        );
+        return;
+      }
+      if (item.kind === "reminderChild") {
+        recordMuseCumulativeItemUsage(
+          ctx,
+          `reminderChild:${item.itemId}`,
+          item.usage,
+          ctx.model,
+          consentSnapshot,
+        );
+        return;
+      }
+      if (item.kind === "workflow" && item.children) {
+        const runKey = item.workflowRunId ?? item.itemId;
+        for (const child of item.children) {
+          recordMuseCumulativeItemUsage(
+            ctx,
+            `workflow:${runKey}:${child.childId}:${child.attempt ?? 0}`,
+            child.usage,
+            child.modelId ?? ctx.model,
+            consentSnapshot,
+          );
+        }
+      }
+    };
+
+    const applyItem = (
+      ctx: SessionContext,
+      item: MuseItem,
+      consentSnapshot?: TokenUsageConsentSnapshot,
+    ) =>
       Effect.gen(function* () {
+        recordMuseItemTelemetry(ctx, item, consentSnapshot);
         const completedRevision = ctx.completedItemRevisions.get(item.itemId);
         if (completedRevision !== undefined) {
           if (item.revision > completedRevision) {
@@ -1812,6 +1917,9 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
     /** Pages the durable events a delivery gap dropped and applies them like live ones. */
     const fillGap = (ctx: SessionContext, gap: typeof MuseViewGap.Type, generation: number) =>
       Effect.gen(function* () {
+        const consentSnapshot = Option.isSome(tokenTelemetry)
+          ? tokenTelemetry.value.captureConsent()
+          : null;
         let cursor: string = gap.after;
         for (let page = 0; page < 200; page += 1) {
           const raw = yield* sessionRequest(ctx, "view/page", {
@@ -1823,7 +1931,12 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           for (const event of events) {
             if (!isRecord(event) || typeof event.method !== "string") continue;
             const params = isRecord(event.params) ? event.params : {};
-            yield* handleNotification(ctx, generation, { method: event.method, params });
+            yield* handleNotification(
+              ctx,
+              generation,
+              { method: event.method, params },
+              consentSnapshot,
+            );
             if (params.viewCursor === gap.next) return;
           }
           const next = typeof raw.nextCursor === "string" ? raw.nextCursor : undefined;
@@ -1886,6 +1999,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
       ctx: SessionContext,
       generation: number,
       notification: MuseNotification,
+      consentSnapshot?: TokenUsageConsentSnapshot,
     ): Effect.Effect<void> =>
       Effect.gen(function* () {
         if (ctx.stopped || ctx.host?.generation !== generation) return;
@@ -2014,7 +2128,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           case "item/updated":
           case "item/completed": {
             const event = decodeItemEvent(params);
-            if (Option.isSome(event)) yield* applyItem(ctx, event.value.item);
+            if (Option.isSome(event)) yield* applyItem(ctx, event.value.item, consentSnapshot);
             return;
           }
           case "item/delta": {
@@ -2081,6 +2195,38 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             const output = Math.round(raw.outputTokens ?? 0);
             const used = prompt + output;
             if (used <= 0) return;
+            if (Option.isSome(tokenTelemetry)) {
+              const dedupeCursor =
+                typeof params.viewCursor === "string" && params.viewCursor.length > 0
+                  ? params.viewCursor
+                  : typeof params.eventId === "string" && params.eventId.length > 0
+                    ? params.eventId
+                    : undefined;
+              const alreadyCounted =
+                dedupeCursor !== undefined && ctx.recordedTokenUsageCursors.has(dedupeCursor);
+              if (!alreadyCounted) {
+                if (dedupeCursor !== undefined) {
+                  ctx.recordedTokenUsageCursors.add(dedupeCursor);
+                }
+                const totals = tokenTotalsFromInclusiveInput({
+                  inputTokens: prompt,
+                  cachedInputTokens: raw.cacheReadTokens ?? raw.cachedTokens,
+                  cacheCreationTokens: raw.cacheWriteTokens,
+                  outputTokens: output,
+                  reasoningTokens: raw.reasoningTokens,
+                });
+                if (totals !== null) {
+                  tokenTelemetry.value.record(
+                    {
+                      provider: PROVIDER,
+                      model: usage.value.modelId ?? ctx.model,
+                      totals,
+                    },
+                    consentSnapshot,
+                  );
+                }
+              }
+            }
             yield* emit({
               type: "thread.token-usage.updated",
               ...(yield* eventBase(ctx, ctx.activeTurn?.turnId)),
@@ -2848,6 +2994,8 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             turns: [],
             startedTurnIds: new Set(),
             activeCompactions: new Map(),
+            recordedTokenUsageCursors: new Set(),
+            recordedItemUsage: new Map(),
             lifecycle: yield* Semaphore.make(1),
             stopped: false,
           };

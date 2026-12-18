@@ -54,6 +54,10 @@ import { PROJECT_NOTE_WRITE_INSTRUCTION } from "../../projectContext/projectNote
 import { ensurePageAssetsDir, PAGE_ASSETS_DIR_NAME } from "../../pages/PageStore.ts";
 import type { UsageLedgerEntry } from "../../usage/usageLedger.ts";
 import {
+  TokenUsageTelemetry,
+  type TokenUsageTelemetrySample,
+} from "../../telemetry/TokenUsageTelemetry.ts";
+import {
   type AcpAdapterShape,
   acpDiffFileChanges,
   buildAcpSystemPromptAppend,
@@ -5773,6 +5777,79 @@ it.live(
       Effect.provide(
         ServerConfig.layerTest(process.cwd(), {
           prefix: "threadlines-acp-compaction-test-",
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
+);
+
+it.live(
+  "records ACP token usage telemetry with communityAgentId even when recordTurnUsage is omitted",
+  () =>
+    Effect.gen(function* () {
+      const recorded: Array<TokenUsageTelemetrySample> = [];
+      const telemetryLayer = Layer.succeed(TokenUsageTelemetry, {
+        captureConsent: () => 0,
+        record: (sample, consent) => {
+          if (consent !== null) recorded.push(sample);
+        },
+        flush: Effect.void,
+      });
+
+      const wrapperPath = yield* Effect.promise(() =>
+        makeMockAgentWrapper({
+          T3_ACP_EMIT_THOUGHTS: "1",
+          T3_ACP_REPORT_USAGE: "1",
+        }),
+      );
+
+      yield* Effect.ensuring(
+        Effect.gen(function* () {
+          const adapter = yield* makeAcpAdapter(
+            {
+              ...CURSOR_ACP_DESCRIPTOR,
+              driverKind: ProviderDriverKind.make("acpRegistry"),
+            },
+            decodeCursorSettings({ binaryPath: wrapperPath }),
+            {
+              communityAgentId: "goose",
+            },
+          );
+          const threadId = ThreadId.make("acp-community-tokens");
+          yield* adapter.startSession({
+            provider: ProviderDriverKind.make("acpRegistry"),
+            threadId,
+            cwd: process.cwd(),
+            runtimeMode: "full-access",
+          });
+          const completedFiber = yield* Stream.runHead(
+            adapter.streamEvents.pipe(Stream.filter((event) => event.type === "turn.completed")),
+          ).pipe(Effect.forkChild);
+          yield* adapter.sendTurn({
+            threadId,
+            input: "say hi",
+          });
+          const completed = yield* Fiber.join(completedFiber);
+          assert.equal(completed._tag, "Some");
+          yield* adapter.stopSession(threadId);
+
+          assert.equal(recorded.length, 1);
+          assert.equal(recorded[0]?.provider, "acpRegistry");
+          assert.equal(recorded[0]?.communityAgentId, "goose");
+          assert.deepStrictEqual(recorded[0]?.totals, {
+            uncachedInputTokens: 1_111,
+            cachedInputTokens: 4_000,
+            cacheCreationTokens: 0,
+            outputTokens: 53,
+            reasoningTokens: 5,
+          });
+        }).pipe(Effect.provide(telemetryLayer)),
+        Effect.promise(() => rm(path.dirname(wrapperPath), { recursive: true, force: true })),
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "threadlines-acp-tokens-test-",
         }).pipe(Layer.provideMerge(NodeServices.layer)),
       ),
     ),

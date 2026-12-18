@@ -81,6 +81,10 @@ import type * as EffectAcpSchema from "effect-acp/schema";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { mergeTurnAttachments } from "../contextAttachments.ts";
 import { ServerConfig } from "../../config.ts";
+import {
+  TokenUsageTelemetry,
+  type TokenUsageConsentSnapshot,
+} from "../../telemetry/TokenUsageTelemetry.ts";
 import type { UsageLedgerEntry } from "../../usage/usageLedger.ts";
 import {
   BROWSER_MCP_SERVER_NAME,
@@ -432,6 +436,8 @@ export interface AcpAdapterOptions<Settings extends AcpProviderSettings> {
   readonly nativeEventLogger?: EventNdjsonLogger;
   /** Selections are honored when `modelSelection.instanceId` matches this value. */
   readonly instanceId?: ProviderInstanceId;
+  /** Public registry id for community agents, for anonymous token telemetry only. */
+  readonly communityAgentId?: string | undefined;
   /**
    * Optional per-session settings resolver. Production binds settings to the
    * instance scope (the hydration layer rebuilds the adapter on config
@@ -777,6 +783,8 @@ interface AcpMachinePromptSent extends AcpMachinePrompt {
   readonly turnId: TurnId;
   /** Its place in the turn: 1 for the turn's first, then each steer's. */
   readonly index: number;
+  /** Live telemetry consent snapshot taken when this prompt was dispatched. */
+  readonly consentSnapshot: TokenUsageConsentSnapshot;
   /** Set by the prompt's fiber before it reports the prompt sent, or answered. */
   watch: AcpPromptOutcomeWatch | undefined;
   exit: Exit.Exit<EffectAcpSchema.PromptResponse, unknown> | undefined;
@@ -1196,6 +1204,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     const path = yield* Path.Path;
     const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const serverConfig = yield* Effect.service(ServerConfig);
+    const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
     const nativeEventLogger =
       options?.nativeEventLogger ??
       (options?.nativeEventLogPath !== undefined
@@ -6068,6 +6077,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               turnId: TurnId.make(command.turnId),
               // Its place in the turn: a steer's prompt has a usage line of its own.
               index: turnPrompts.indexOf(command.prompt) + 1,
+              consentSnapshot: Option.isSome(tokenTelemetry)
+                ? tokenTelemetry.value.captureConsent()
+                : null,
               model: caller.prompt.model ?? turn?.model,
               resolvedModel: caller.prompt.resolvedModel ?? turn?.resolvedModel,
               watch: undefined,
@@ -6352,6 +6364,19 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     ) =>
       Effect.gen(function* () {
         const costUsd = takeReportedCost(ctx);
+        if (Option.isSome(tokenTelemetry) && totals !== null) {
+          tokenTelemetry.value.record(
+            {
+              provider: PROVIDER,
+              ...(options?.communityAgentId !== undefined
+                ? { communityAgentId: options.communityAgentId }
+                : {}),
+              model: sent.resolvedModel ?? ctx.session.model,
+              totals,
+            },
+            sent.consentSnapshot,
+          );
+        }
         const record = options?.recordTurnUsage;
         if (!record || (totals === null && costUsd === null)) return;
         yield* record({
@@ -6932,6 +6957,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
 
         const runPrompt = Effect.gen(function* () {
           ctx.awaitingFirstTurn = false;
+          const consentSnapshot = Option.isSome(tokenTelemetry)
+            ? tokenTelemetry.value.captureConsent()
+            : null;
           const promptMeta = descriptor.promptMeta?.(turnId);
           const exit = yield* Effect.exit(
             ctx.acp.prompt({
@@ -6994,6 +7022,20 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               match: (_id, compaction) => compaction.turnId === turnId,
               reason: "Turn ended before context compaction completed.",
             });
+            const usageTotals = usageTotalsOf(result.usage);
+            if (Option.isSome(tokenTelemetry) && usageTotals !== null) {
+              tokenTelemetry.value.record(
+                {
+                  provider: PROVIDER,
+                  ...(options?.communityAgentId !== undefined
+                    ? { communityAgentId: options.communityAgentId }
+                    : {}),
+                  model: resolvedModel ?? ctx.session.model,
+                  totals: usageTotals,
+                },
+                consentSnapshot,
+              );
+            }
             yield* offerRuntimeEvent({
               type: "turn.completed",
               ...completedStamp,
@@ -7014,7 +7056,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             } else {
               ctx.pendingNativeSuggestion = undefined;
             }
-            yield* settleTurnUsage(ctx, turnId, resolvedModel, usageTotalsOf(result.usage));
+            yield* settleTurnUsage(ctx, turnId, resolvedModel, usageTotals);
             yield* applyObservedGoal(ctx, "assistant", ctx.activeTurnGoalTail);
             return;
           }

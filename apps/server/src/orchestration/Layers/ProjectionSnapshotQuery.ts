@@ -466,6 +466,10 @@ const ProjectionCountsRowSchema = Schema.Struct({
   leadChatCount: Schema.Number,
   projectsWithBriefCount: Schema.Number,
   projectNoteCount: Schema.Number,
+  singleAgentThreadCount: Schema.Number,
+  roomThreadCount: Schema.Number,
+  roomTwoAgentThreadCount: Schema.Number,
+  roomThreePlusAgentThreadCount: Schema.Number,
 });
 const WorkspaceRootLookupInput = Schema.Struct({
   workspaceRoot: Schema.String,
@@ -1948,6 +1952,24 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     Result: ProjectionCountsRowSchema,
     execute: () =>
       sql`
+        WITH eligible_threads AS (
+          SELECT
+            CASE
+              WHEN json_valid(t.participants) AND json_type(t.participants) = 'array' THEN (
+                SELECT COUNT(*)
+                FROM json_each(t.participants) AS p
+                WHERE json_extract(p.value, '$.leftAt') IS NULL
+              )
+              ELSE 0
+            END AS active_added
+          FROM projection_threads t
+          WHERE t.deleted_at IS NULL
+            AND (
+              t.move_json IS NULL
+              OR NOT json_valid(t.move_json)
+              OR json_extract(t.move_json, '$.movedAway') IS NULL
+            )
+        )
         SELECT
           (SELECT COUNT(*) FROM projection_projects) AS "projectCount",
           (SELECT COUNT(*) FROM projection_threads) AS "threadCount",
@@ -1972,7 +1994,23 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
             FROM project_notes n
             INNER JOIN projection_projects p ON p.project_id = n.project_id
             WHERE p.deleted_at IS NULL
-          ) AS "projectNoteCount"
+          ) AS "projectNoteCount",
+          (
+            SELECT COALESCE(SUM(CASE WHEN active_added = 0 THEN 1 ELSE 0 END), 0)
+            FROM eligible_threads
+          ) AS "singleAgentThreadCount",
+          (
+            SELECT COALESCE(SUM(CASE WHEN active_added >= 1 THEN 1 ELSE 0 END), 0)
+            FROM eligible_threads
+          ) AS "roomThreadCount",
+          (
+            SELECT COALESCE(SUM(CASE WHEN active_added = 1 THEN 1 ELSE 0 END), 0)
+            FROM eligible_threads
+          ) AS "roomTwoAgentThreadCount",
+          (
+            SELECT COALESCE(SUM(CASE WHEN active_added >= 2 THEN 1 ELSE 0 END), 0)
+            FROM eligible_threads
+          ) AS "roomThreePlusAgentThreadCount"
       `,
   });
 
@@ -4561,6 +4599,10 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         leadChatCount: row.leadChatCount,
         projectsWithBriefCount: row.projectsWithBriefCount,
         projectNoteCount: row.projectNoteCount,
+        singleAgentThreadCount: row.singleAgentThreadCount,
+        roomThreadCount: row.roomThreadCount,
+        roomTwoAgentThreadCount: row.roomTwoAgentThreadCount,
+        roomThreePlusAgentThreadCount: row.roomThreePlusAgentThreadCount,
       })),
     );
 

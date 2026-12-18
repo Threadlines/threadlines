@@ -47,6 +47,10 @@ export interface ProjectionSnapshotCounts {
   readonly leadChatCount?: number;
   readonly projectsWithBriefCount?: number;
   readonly projectNoteCount?: number;
+  readonly singleAgentThreadCount?: number;
+  readonly roomThreadCount?: number;
+  readonly roomTwoAgentThreadCount?: number;
+  readonly roomThreePlusAgentThreadCount?: number;
 }
 
 export interface ProjectionSnapshotSequence {

@@ -8,13 +8,16 @@
  *
  * @module textGeneration/CursorSdkTextGeneration
  */
-import { TextGenerationError } from "@threadlines/contracts";
+import { ProviderDriverKind, TextGenerationError } from "@threadlines/contracts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 
 import { resolveCursorSdkModelSelection } from "../provider/cursorSdk/CursorSdkModels.ts";
 import type { CursorSdkModelListItem } from "../provider/cursorSdk/CursorSdkProtocol.ts";
 import type { CursorSdkWorkerClientShape } from "../provider/cursorSdk/CursorSdkWorkerClient.ts";
+import { TokenUsageTelemetry } from "../telemetry/TokenUsageTelemetry.ts";
+import { cursorSdkTokenUsageToTotals } from "../usage/usageTranscripts.ts";
 import {
   makeTextGenerationFromText,
   REVIEW_GENERATION_TIMEOUT_MS,
@@ -22,6 +25,7 @@ import {
 } from "./TextGenerationFromText.ts";
 
 const GENERATION_TIMEOUT = Duration.seconds(120);
+const CURSOR_PROVIDER = ProviderDriverKind.make("cursor");
 
 export interface CursorSdkTextGenerationOptions {
   readonly label: string;
@@ -30,8 +34,9 @@ export interface CursorSdkTextGenerationOptions {
 }
 
 export const makeCursorSdkTextGeneration = (options: CursorSdkTextGenerationOptions) =>
-  Effect.succeed(
-    makeTextGenerationFromText({
+  Effect.gen(function* () {
+    const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
+    return makeTextGenerationFromText({
       label: options.label,
       generateText: (input: TextGenerationRequest) =>
         Effect.gen(function* () {
@@ -44,6 +49,9 @@ export const makeCursorSdkTextGeneration = (options: CursorSdkTextGenerationOpti
             },
             options.catalog(),
           );
+          const consentSnapshot = Option.isSome(tokenTelemetry)
+            ? tokenTelemetry.value.captureConsent()
+            : null;
           const response = yield* options.worker
             .request(
               "textgen.run",
@@ -68,7 +76,17 @@ export const makeCursorSdkTextGeneration = (options: CursorSdkTextGenerationOpti
                   }),
               ),
             );
+          if (Option.isSome(tokenTelemetry) && response.usage !== undefined) {
+            tokenTelemetry.value.record(
+              {
+                provider: CURSOR_PROVIDER,
+                model: model.id,
+                totals: cursorSdkTokenUsageToTotals(response.usage),
+              },
+              consentSnapshot,
+            );
+          }
           return response.text;
         }),
-    }),
-  );
+    });
+  });

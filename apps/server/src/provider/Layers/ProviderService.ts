@@ -2871,6 +2871,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             hasInput: typeof input.input === "string" && input.input.trim().length > 0,
             ...(input.origin !== undefined ? { origin: input.origin } : {}),
             ...(input.lane !== undefined ? { lane: input.lane } : {}),
+            ...(input.roomAgentCount !== undefined ? { roomAgentCount: input.roomAgentCount } : {}),
             ...providerTurnClientAnalyticsProperties(input.clientDevice),
           });
         }).pipe(
