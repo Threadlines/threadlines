@@ -106,3 +106,8 @@ updates:
       codeql-action:
         patterns:
           - "github/codeql-action*"
+      # Keep voidzero-dev/setup-vp pinned to the same commit across workflows
+      # and the local setup-vp composite action.
+      setup-vp:
+        patterns:
+          - "voidzero-dev/setup-vp"

@@ -1275,4 +1275,129 @@ describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
       await Effect.runPromise(Scope.close(scope, Exit.void));
     }
   });
+
+  // On Windows, libuv's uv_fs_close intentionally no-ops fd <= 2, so a child cannot
+  // break its inherited stdin pipe via closeSync(0) while staying alive.
+  it.skipIf(process.platform === "win32")(
+    "handles worker stdin EPIPE cleanly during shutdown and in-flight requests",
+    async () => {
+      const tmp = await makeTempDir("cursor-worker-stdin-epipe-");
+      const sdkEntry = NodePath.join(tmp, "fake-sdk.mjs");
+      await NodeFS.writeFile(sdkEntry, FAKE_SDK_MODULE, "utf8");
+
+      // Minimal worker that closes fd 0 before replying to the first ping, then
+      // stays alive briefly so the parent's next write hits EPIPE before any
+      // child exit event can arrive.
+      const workerScriptPath = NodePath.join(tmp, "close-stdin-worker.mjs");
+      await NodeFS.writeFile(
+        workerScriptPath,
+        `
+import * as fs from "node:fs";
+import * as readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let handled = false;
+rl.on("line", (line) => {
+  if (handled) return;
+  handled = true;
+  const req = JSON.parse(line);
+  rl.close();
+  process.stdin.destroy();
+  fs.closeSync(0);
+  process.stdout.write(
+    JSON.stringify({
+      type: "response",
+      id: req.id,
+      ok: true,
+      result: { ok: true, sdkVersion: "test" },
+    }) + "\\n",
+  );
+  setTimeout(() => process.exit(0), 10_000);
+});
+`,
+        "utf8",
+      );
+
+      // 1. Closing the client scope while the worker's stdin is already closed
+      // must not emit an unhandled EPIPE error from stopWorker.
+      const shutdownScope = await Effect.runPromise(Scope.make());
+      try {
+        const client = await Effect.runPromise(
+          makeCursorSdkWorkerClient({
+            stateDir: tmp,
+            instanceId: "cursor",
+            isDefaultInstance: true,
+            apiEndpoint: "",
+            environment: {},
+            instanceEnvApiKey: "test-key",
+            runtime: makeStubRuntime(sdkEntry),
+            materializeWorker: async () => workerScriptPath,
+          }).pipe(Effect.provideService(Scope.Scope, shutdownScope)),
+        );
+        expect(await Effect.runPromise(client.request("ping", {}))).toEqual({
+          ok: true,
+          sdkVersion: "test",
+        });
+      } finally {
+        await Effect.runPromise(Scope.close(shutdownScope, Exit.void));
+      }
+      // Flush the next poll turn so any async EPIPE from stopWorker's write settles.
+      await new Promise((resolve) => setImmediate(resolve));
+
+      // 2. Sending a request after the worker closes stdin must fail with a
+      // retryable worker_exited error instead of crashing or timing out.
+      const requestScope = await Effect.runPromise(Scope.make());
+      try {
+        const client = await Effect.runPromise(
+          makeCursorSdkWorkerClient({
+            stateDir: tmp,
+            instanceId: "cursor",
+            isDefaultInstance: true,
+            apiEndpoint: "",
+            environment: {},
+            instanceEnvApiKey: "test-key",
+            runtime: makeStubRuntime(sdkEntry),
+            materializeWorker: async () => workerScriptPath,
+          }).pipe(Effect.provideService(Scope.Scope, requestScope)),
+        );
+        expect(await Effect.runPromise(client.request("ping", {}))).toEqual({
+          ok: true,
+          sdkVersion: "test",
+        });
+        const workerPid = await Effect.runPromise(client.pid);
+        expect(workerPid).toBeDefined();
+
+        const failedExit = await Effect.runPromiseExit(
+          client.request("ping", {}, { timeout: Duration.seconds(5) }),
+        );
+        expect(Exit.isFailure(failedExit)).toBe(true);
+        if (Exit.isFailure(failedExit)) {
+          const failure = failedExit.cause.reasons.find((r) => r._tag === "Fail");
+          expect(failure && "error" in failure ? failure.error : undefined).toMatchObject({
+            _tag: "CursorSdkWorkerError",
+            code: "worker_exited",
+            isRetryable: true,
+          });
+        }
+        expect(await Effect.runPromise(client.isRunning)).toBe(false);
+
+        // Verify the unreachable worker process actually exited instead of
+        // lingering until its 10s self-exit timer.
+        const isAlive = (pid: number): boolean => {
+          try {
+            process.kill(pid, 0);
+            return true;
+          } catch (err) {
+            return (err as NodeJS.ErrnoException).code !== "ESRCH";
+          }
+        };
+        const deadline = Date.now() + 2_000;
+        while (isAlive(workerPid!) && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        expect(isAlive(workerPid!)).toBe(false);
+      } finally {
+        await Effect.runPromise(Scope.close(requestScope, Exit.void));
+      }
+    },
+  );
 });

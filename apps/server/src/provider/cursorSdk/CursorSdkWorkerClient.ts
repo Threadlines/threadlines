@@ -209,7 +209,14 @@ export const makeCursorSdkWorkerClient = Effect.fn("makeCursorSdkWorkerClient")(
 
       // Best-effort graceful shutdown frame so the worker releases prewarm leases and stores.
       yield* Effect.try(() => {
-        if (!worker.child.killed && worker.child.stdin && !worker.child.stdin.destroyed) {
+        if (
+          !worker.child.killed &&
+          worker.child.exitCode === null &&
+          worker.child.signalCode === null &&
+          worker.child.stdin &&
+          !worker.child.stdin.destroyed &&
+          worker.child.stdin.writable
+        ) {
           worker.child.stdin.write(
             `${JSON.stringify({ id: "shutdown", method: "shutdown", params: {} })}\n`,
           );
@@ -467,6 +474,21 @@ export const makeCursorSdkWorkerClient = Effect.fn("makeCursorSdkWorkerClient")(
           closed: false,
         };
 
+        child.stdin?.on("error", (err) => {
+          // Shutdown writes can race with the worker exiting and closing stdin.
+          if (worker.closed) return;
+          const tail = worker.stderrTail.slice(-5).join(" | ").trim();
+          const reason = `Cursor SDK worker stdin error: ${err.message}${tail ? ` (${tail})` : ""}.`;
+          failPendingAndClose(worker, reason);
+          if (child.exitCode === null && child.signalCode === null && !child.killed) {
+            try {
+              child.kill("SIGTERM");
+            } catch {
+              // Already exited.
+            }
+          }
+        });
+
         if (child.stderr) {
           const errRl = NodeReadline.createInterface({ input: child.stderr, crlfDelay: Infinity });
           errRl.on("line", (line) => {
@@ -547,7 +569,14 @@ export const makeCursorSdkWorkerClient = Effect.fn("makeCursorSdkWorkerClient")(
 
             const writeResult = yield* Effect.try({
               try: () => {
-                if (!worker.child.stdin || worker.child.stdin.destroyed || worker.closed) {
+                if (
+                  !worker.child.stdin ||
+                  worker.child.stdin.destroyed ||
+                  !worker.child.stdin.writable ||
+                  worker.child.exitCode !== null ||
+                  worker.child.signalCode !== null ||
+                  worker.closed
+                ) {
                   throw new Error("Cursor SDK worker stdin is closed.");
                 }
                 worker.child.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
