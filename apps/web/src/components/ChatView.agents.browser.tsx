@@ -1042,6 +1042,88 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
     }
   });
 
+  it("shows no account usage for a room agent whose provider isn't listed", async () => {
+    const missingId = "8b1c2d3e-4f5a-4b6c-9d7e-8f9a0b1c2d3e" as ThreadParticipantId;
+    const base = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-room-usage" as MessageId,
+      targetText: "room usage target",
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      configureFixture: (nextFixture) => {
+        withCodexModels(nextFixture);
+        const [codex, ...rest] = nextFixture.serverConfig.providers;
+        nextFixture.serverConfig = {
+          ...nextFixture.serverConfig,
+          providers: [
+            {
+              ...codex!,
+              accountUsage: {
+                source: "codex-rate-limits",
+                checkedAt: NOW_ISO,
+                primaryLimitId: "codex",
+                limits: [
+                  {
+                    limitId: "codex",
+                    primary: { usedPercent: 62, remainingPercent: 38, windowDurationMins: 300 },
+                  },
+                ],
+              },
+            },
+            ...rest,
+          ],
+        };
+      },
+      snapshot: {
+        ...base,
+        threads: base.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                participants: [
+                  {
+                    id: missingId,
+                    handle: "agent-2",
+                    modelSelection: {
+                      instanceId: ProviderInstanceId.make("not-installed"),
+                      model: "some-model",
+                    },
+                    joinedAt: NOW_ISO,
+                    leftAt: null,
+                  },
+                ],
+              }
+            : thread,
+        ),
+      },
+    });
+    const chosenBefore = useRoomRecipientStore.getState().chosen;
+
+    try {
+      const meterLabel = () =>
+        document
+          .querySelector<HTMLElement>('button[aria-label^="Context window"]')
+          ?.getAttribute("aria-label") ?? "";
+      useRoomRecipientStore.getState().choose(THREAD_REF, null);
+      // The thread's own agent: its account's 5h limit is a ring.
+      await vi.waitFor(() => expect(meterLabel()).toContain("5h 62% used"), {
+        timeout: 8_000,
+        interval: 16,
+      });
+
+      // Addressing an agent whose provider isn't here: never the thread agent's usage.
+      useRoomRecipientStore.getState().choose(THREAD_REF, missingId);
+      await vi.waitFor(() => expect(meterLabel()).not.toContain("5h"), {
+        timeout: 8_000,
+        interval: 16,
+      });
+      expect(document.querySelector("[data-usage-ring]")).toBeNull();
+    } finally {
+      useRoomRecipientStore.setState({ chosen: chosenBefore });
+      await mounted.cleanup();
+    }
+  });
+
   it("asks the user about an agent's invite above the message box, and sends the answer", async () => {
     const guestId = "5c4d3e2f-1a0b-4c9d-8e7f-6a5b4c3d2e1f" as ThreadParticipantId;
     const requestId = "invite-request-1" as RoomAgentRequestId;

@@ -41,6 +41,8 @@ export interface ProviderAccountUsageWindowPresentation {
    * when `elapsedPercent` is.
    */
   readonly paceDetail?: string;
+  /** How long the window is, when the provider says. Orders the composer's usage rings. */
+  readonly windowDurationMins?: number;
   /**
    * Set on a window that caps one model, not the whole account (Claude's
    * per-model weekly limits): the name the provider gives it ("Fable"), its
@@ -480,6 +482,150 @@ export function usageMeterColor(usedPercent: number, warning: boolean): string |
   return `color-mix(in oklab, var(--color-destructive) ${redPercent}%, var(--color-warning))`;
 }
 
+/** One ring of the composer meter: a limit that counts for the model the next message goes to. */
+export interface ComposerUsageRing {
+  /** "spend-control", "account-limit", or the window's key. */
+  readonly key: string;
+  readonly label: string;
+  /** How far round the ring is filled: 100 once the limit is reached. */
+  readonly usedPercent: number;
+  readonly warning: boolean;
+  readonly reachedLimit: boolean;
+}
+
+/** The most rings the composer meter draws inside its 24px circle. */
+export const COMPOSER_USAGE_RING_LIMIT = 3;
+
+export interface ComposerUsageRings {
+  /** Outermost first: the longest limit outside, the model's own cap innermost. */
+  readonly rings: ReadonlyArray<ComposerUsageRing>;
+  /** Windows that count for the model, in the provider's order. */
+  readonly applicableWindows: ReadonlyArray<ProviderAccountUsageWindowPresentation>;
+  /** Another model's own caps, which a message to this model doesn't spend. */
+  readonly otherModelWindows: ReadonlyArray<ProviderAccountUsageWindowPresentation>;
+}
+
+/**
+ * A scoped window named for a period rather than a model covers the whole
+ * account: OpenCode Go reports its monthly meter as a scoped "Monthly" window.
+ */
+const PERIOD_SCOPE_NAME =
+  /^(?:hourly|daily|weekly|monthly|yearly|annual|\d+\s*(?:h|d|hours?|days?))$/i;
+
+function isAccountWideUsageWindow(window: ProviderAccountUsageWindowPresentation): boolean {
+  const scope = window.scope;
+  return (
+    scope === undefined || (scope.models === undefined && PERIOD_SCOPE_NAME.test(scope.name.trim()))
+  );
+}
+
+/** Ring order: a spend control first (a month or more), then by window length, longest first. */
+function ringLengthMins(window: ProviderAccountUsageWindowPresentation): number {
+  if (window.windowDurationMins !== undefined) return window.windowDurationMins;
+  // Codex and Claude report 5h as primary and the week as secondary.
+  if (window.key === "secondary") return 10_080;
+  if (window.key === "primary") return 300;
+  return 0;
+}
+
+/**
+ * The usage rings the composer meter draws for the model the next message
+ * goes to (`modelNames`: its display name, short name, slug and aliases).
+ * Limits on the whole account always count; a model's own cap counts only for
+ * that model. With no names given, every window counts.
+ *
+ * The rings go outermost first: the spend control, then account-wide windows
+ * longest first, then the model's own caps. Past three, reached and warning
+ * limits are kept first. An account reported out with nothing to draw gets one
+ * full ring, so it never reads as having room.
+ */
+export function composerUsageRings(
+  usage: ProviderAccountUsagePresentation | null | undefined,
+  modelNames: ReadonlyArray<string> = [],
+): ComposerUsageRings {
+  if (!usage) return { rings: [], applicableWindows: [], otherModelWindows: [] };
+  const names = modelNames.filter((name) => name.trim().length > 0);
+  const applies = (window: ProviderAccountUsageWindowPresentation) =>
+    isAccountWideUsageWindow(window) ||
+    names.length === 0 ||
+    names.some((name) => usageScopeHoldsModel(window.scope!, name));
+  const applicableWindows = usage.windows.filter(applies);
+  const otherModelWindows = usage.windows.filter((window) => !applies(window));
+
+  type Candidate = ComposerUsageRing & { readonly order: number };
+  const candidates: Candidate[] = [];
+  const spendControl = usage.spendControl;
+  if (spendControl && (!spendControl.unlimited || spendControl.reachedLimit)) {
+    candidates.push({
+      key: "spend-control",
+      label: spendControl.label,
+      usedPercent: spendControl.reachedLimit ? 100 : spendControl.usedPercent,
+      warning: spendControl.warning || spendControl.reachedLimit,
+      reachedLimit: spendControl.reachedLimit,
+      order: candidates.length,
+    });
+  }
+  const accountWide = applicableWindows.filter(isAccountWideUsageWindow);
+  const modelOwn = applicableWindows.filter((window) => !isAccountWideUsageWindow(window));
+  const byLengthDesc = (
+    a: ProviderAccountUsageWindowPresentation,
+    b: ProviderAccountUsageWindowPresentation,
+  ) => ringLengthMins(b) - ringLengthMins(a);
+  for (const window of [
+    ...accountWide.toSorted(byLengthDesc),
+    ...modelOwn.toSorted(byLengthDesc),
+  ]) {
+    candidates.push({
+      key: window.key,
+      label: window.label,
+      usedPercent: window.reachedLimit ? 100 : window.usedPercent,
+      warning: window.warning,
+      reachedLimit: window.reachedLimit,
+      order: candidates.length,
+    });
+  }
+
+  if (candidates.length === 0) {
+    // Out with nothing to draw (Codex can say so with no windows). Another
+    // model's own cap being reached is not this model being out.
+    const otherModelReached = otherModelWindows.some((window) => window.reachedLimit);
+    const accountOut = usage.reachedLimit && !otherModelReached;
+    return {
+      rings: accountOut
+        ? [
+            {
+              key: "account-limit",
+              label: "Limit reached",
+              usedPercent: 100,
+              warning: true,
+              reachedLimit: true,
+            },
+          ]
+        : [],
+      applicableWindows,
+      otherModelWindows,
+    };
+  }
+
+  const kept =
+    candidates.length <= COMPOSER_USAGE_RING_LIMIT
+      ? candidates
+      : candidates
+          .toSorted(
+            (a, b) =>
+              Number(b.reachedLimit) - Number(a.reachedLimit) ||
+              Number(b.warning) - Number(a.warning) ||
+              a.order - b.order,
+          )
+          .slice(0, COMPOSER_USAGE_RING_LIMIT)
+          .toSorted((a, b) => a.order - b.order);
+  return {
+    rings: kept.map(({ order: _order, ...ring }) => ring),
+    applicableWindows,
+    otherModelWindows,
+  };
+}
+
 function hasReachedUsageWindow(window: ServerProviderUsageWindow): boolean {
   return window.usedPercent >= 100 || window.remainingPercent <= 0;
 }
@@ -588,7 +734,15 @@ function formatUsageWindowPresentation(
     reachedLimit: windowReachedLimit,
     warning: windowReachedLimit || usedPercent >= USAGE_WARNING_THRESHOLD_PERCENT,
     ...usagePaceFields(window, elapsedPercent),
+    ...usageWindowDurationField(window),
   };
+}
+
+function usageWindowDurationField(
+  window: Pick<ServerProviderUsageWindow, "windowDurationMins">,
+): Pick<ProviderAccountUsageWindowPresentation, "windowDurationMins"> {
+  const minutes = window.windowDurationMins;
+  return minutes !== undefined && minutes > 0 ? { windowDurationMins: minutes } : {};
 }
 
 /**
@@ -628,6 +782,7 @@ function formatScopedUsageWindowPresentation(
     reachedLimit,
     warning: reachedLimit || severityWarning || usedPercent >= USAGE_WARNING_THRESHOLD_PERCENT,
     ...usagePaceFields(window, elapsedPercent),
+    ...usageWindowDurationField(window),
     scope: {
       name: window.scopeLabel,
       ...(window.scopeModels ? { models: window.scopeModels } : {}),
@@ -1032,7 +1187,9 @@ export function deriveProviderAccountUsagePresentation(
     !spendControl &&
     !extraUsage &&
     !resetCredits &&
-    !tokenUsage
+    !tokenUsage &&
+    // An account reported out with no numbers still says so.
+    !reachedLimit
   ) {
     return null;
   }

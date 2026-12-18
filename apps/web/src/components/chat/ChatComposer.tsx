@@ -405,6 +405,8 @@ const ComposerContextMeter = memo(function ComposerContextMeter(props: {
   contextCompactDisabled?: boolean | undefined;
   contextCompactInFlight?: boolean | undefined;
   contextCompactDisabledReason?: string | null | undefined;
+  modelNames: ReadonlyArray<string>;
+  modelLabel: string | null;
 }) {
   const navigate = useNavigate();
   const openUsage = useCallback(() => void navigate({ to: "/usage" }), [navigate]);
@@ -428,6 +430,8 @@ const ComposerContextMeter = memo(function ComposerContextMeter(props: {
       contextCompactDisabled={props.contextCompactDisabled}
       contextCompactInFlight={props.contextCompactInFlight}
       contextCompactDisabledReason={props.contextCompactDisabledReason}
+      modelNames={props.modelNames}
+      modelLabel={props.modelLabel}
     />
   );
 });
@@ -2166,9 +2170,33 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         modelOptions: roomAgentTraitsProps.modelOptions,
       }).contextWindowLabel
     : composerProviderState.contextWindowLabel;
-  const meterProviderStatus = addressedRoomAgentEntry
-    ? (addressedRoomAgentEntry.snapshot ?? null)
+  // A room agent whose provider isn't listed here shows no account usage,
+  // never the thread agent's.
+  const meterProviderStatus = addressedRoomAgent
+    ? (addressedRoomAgentEntry?.snapshot ?? null)
     : selectedProviderStatus;
+  // The model the next message goes to: only limits that count for it become
+  // the meter's rings.
+  const meterModel = useMemo(
+    () =>
+      targetProviderModels.find((candidate) => candidate.slug === targetModel) ??
+      targetProviderModels.find((candidate) => candidate.aliases?.includes(targetModel)) ??
+      null,
+    [targetModel, targetProviderModels],
+  );
+  const meterModelNames = useMemo(
+    () =>
+      meterModel
+        ? [
+            meterModel.name,
+            ...(meterModel.shortName ? [meterModel.shortName] : []),
+            meterModel.slug,
+            ...(meterModel.aliases ?? []),
+          ]
+        : [targetModel],
+    [meterModel, targetModel],
+  );
+  const meterModelLabel = meterModel?.shortName ?? meterModel?.name ?? targetModel;
   const meterInstanceId = addressedRoomAgent?.modelSelection.instanceId ?? selectedInstanceId;
   const meterProviderLabel = addressedRoomAgentEntry?.displayName ?? selectedProviderDisplayName;
   // Account-level usage (5h/weekly windows) for that agent's provider.
@@ -3995,6 +4023,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       contextCompactDisabled={meterShowsSlotHolder ? contextCompactDisabled : undefined}
       contextCompactInFlight={meterShowsSlotHolder ? contextCompactInFlight : false}
       contextCompactDisabledReason={meterShowsSlotHolder ? contextCompactDisabledReason : undefined}
+      modelNames={meterModelNames}
+      modelLabel={meterModelLabel}
     />
   );
 
