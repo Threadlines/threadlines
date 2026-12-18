@@ -43,6 +43,17 @@ const decodeReply = Schema.decodeUnknownSync(
   }),
 );
 
+export interface ArchivedMoveBlocker {
+  readonly id: string;
+  readonly title: string;
+  readonly moving: boolean;
+  readonly lastMoveOutcome: {
+    readonly result: "not_moved" | "awaiting_approval";
+    readonly reason?: string | undefined;
+    readonly at: string;
+  } | null;
+}
+
 export function restartBlockers(input: {
   threads: readonly Pick<
     OrchestrationThreadShell,
@@ -63,6 +74,7 @@ export function restartBlockers(input: {
     | "move"
     | "lastMoveOutcome"
   >[];
+  archivedMoves?: readonly ArchivedMoveBlocker[] | undefined;
   sessions: readonly Pick<
     ProviderSession,
     "threadId" | "status" | "activeTurnId" | "pendingBackgroundTaskCount"
@@ -77,9 +89,12 @@ export function restartBlockers(input: {
   let background = false;
   let approvals = false;
   let moving = input.incoming;
+  const movingIn: string[] = [];
   const failedMoves: Array<{ key: string; title: string }> = [];
   const approvalsIn: string[] = [];
   for (const thread of input.threads) {
+    // Completed moves stay in projection_threads as read-only copies with move.movedAway set.
+    if (thread.move?.movedAway) continue;
     const session = thread.session;
     if (
       session?.status === "starting" ||
@@ -104,12 +119,30 @@ export function restartBlockers(input: {
       approvals = true;
       approvalsIn.push(thread.title);
     }
-    if (thread.move || thread.pendingMove) moving = true;
+    const threadMoving = Boolean(thread.move || thread.pendingMove);
     const last = thread.lastMoveOutcome;
+    let awaitingApproval = false;
     if (last && last.result !== "moved" && input.downloadedAt && last.at >= input.downloadedAt) {
-      if (last.result === "awaiting_approval") moving = true;
+      if (last.result === "awaiting_approval") awaitingApproval = true;
       else if (last.reason !== "cancelled")
         failedMoves.push({ key: `${thread.id}:${last.at}`, title: thread.title });
+    }
+    if (threadMoving || awaitingApproval) {
+      moving = true;
+      movingIn.push(thread.title);
+    }
+  }
+  for (const thread of input.archivedMoves ?? []) {
+    let awaitingApproval = false;
+    const last = thread.lastMoveOutcome;
+    if (last && input.downloadedAt && last.at >= input.downloadedAt) {
+      if (last.result === "awaiting_approval") awaitingApproval = true;
+      else if (last.reason !== "cancelled")
+        failedMoves.push({ key: `${thread.id}:${last.at}`, title: thread.title });
+    }
+    if (thread.moving || awaitingApproval) {
+      moving = true;
+      movingIn.push(thread.title);
     }
   }
   for (const session of input.sessions) {
@@ -130,7 +163,12 @@ export function restartBlockers(input: {
   if (approvals)
     reasons.push(`pending approvals or replies (${approvalsIn.slice(0, 3).join(", ")})`);
   if (input.scheduled) reasons.push("scheduled work");
-  if (moving) reasons.push("unfinished transfers");
+  if (moving) {
+    const titles = movingIn.filter(Boolean).slice(0, 3);
+    reasons.push(
+      titles.length ? `unfinished transfers (${titles.join(", ")})` : "unfinished transfers",
+    );
+  }
   if (input.terminals)
     reasons.push(
       input.terminals === 1
@@ -193,6 +231,68 @@ export function restartHistory(sql: SqlClient.SqlClient, boot: string) {
   return { record, read };
 }
 
+export function activeSqlWork(sql: SqlClient.SqlClient, downloadedAt: string | null = null) {
+  return Effect.gen(function* () {
+    const active = yield* sql<{ scheduled: number; incoming: number }>`
+      SELECT EXISTS(SELECT 1 FROM scheduled_runs WHERE status IN ('launching','queued','started')) AS scheduled,
+        EXISTS(SELECT 1 FROM link_moves WHERE status NOT IN ('committed','aborted')
+          OR (status = 'committed' AND (stage IS NULL OR stage <> 'arrived'))) AS incoming`;
+    const archivedRows = yield* sql<{
+      id: string;
+      title: string;
+      moving: number;
+      result: string | null;
+      reason: string | null;
+      at: string | null;
+    }>`
+      SELECT
+        thread_id AS "id",
+        title,
+        (pending_move_json IS NOT NULL
+          OR (move_json IS NOT NULL AND json_valid(move_json) AND json_extract(move_json, '$.movedAway') IS NULL)) AS "moving",
+        CASE WHEN last_move_outcome_json IS NOT NULL AND json_valid(last_move_outcome_json)
+          THEN json_extract(last_move_outcome_json, '$.result') END AS "result",
+        CASE WHEN last_move_outcome_json IS NOT NULL AND json_valid(last_move_outcome_json)
+          THEN json_extract(last_move_outcome_json, '$.reason') END AS "reason",
+        CASE WHEN last_move_outcome_json IS NOT NULL AND json_valid(last_move_outcome_json)
+          THEN json_extract(last_move_outcome_json, '$.at') END AS "at"
+      FROM projection_threads
+      WHERE deleted_at IS NULL
+        AND archived_at IS NOT NULL
+        AND (
+          pending_move_json IS NOT NULL
+          OR (move_json IS NOT NULL AND json_valid(move_json) AND json_extract(move_json, '$.movedAway') IS NULL)
+          OR (
+            ${downloadedAt !== null ? 1 : 0} = 1
+            AND (move_json IS NULL OR (json_valid(move_json) AND json_extract(move_json, '$.movedAway') IS NULL))
+            AND last_move_outcome_json IS NOT NULL
+            AND json_valid(last_move_outcome_json)
+            AND json_extract(last_move_outcome_json, '$.result') IN ('not_moved', 'awaiting_approval')
+            AND json_extract(last_move_outcome_json, '$.at') >= ${downloadedAt ?? ""}
+          )
+        )`;
+    const archivedMoves: ArchivedMoveBlocker[] = archivedRows.map((row) => ({
+      id: row.id,
+      title: row.title,
+      moving: !!row.moving,
+      lastMoveOutcome:
+        (row.result === "not_moved" || row.result === "awaiting_approval") &&
+        typeof row.at === "string"
+          ? {
+              result: row.result,
+              ...(typeof row.reason === "string" ? { reason: row.reason } : {}),
+              at: row.at,
+            }
+          : null,
+    }));
+    return {
+      scheduled: !!active[0]?.scheduled,
+      incoming: !!active[0]?.incoming,
+      archivedMoves,
+    };
+  });
+}
+
 export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
   Effect.gen(function* () {
     const config = yield* ServerConfig;
@@ -236,16 +336,15 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
         if (!terminals.restartBlockerCount)
           return { blockers: ["unknown terminal activity"], failedMoves: [] };
         const shell = yield* snapshots.getShellSnapshot({ includeRepositoryIdentities: false });
-        const active = yield* sql<{ scheduled: number; incoming: number }>`
-      SELECT EXISTS(SELECT 1 FROM scheduled_runs WHERE status IN ('launching','queued','started')) AS scheduled,
-        EXISTS(SELECT 1 FROM link_moves WHERE status NOT IN ('committed','aborted')
-          OR (status = 'committed' AND (stage IS NULL OR stage <> 'arrived'))) AS incoming`;
+        const downloadedAt = desktop?.downloadedAt ?? null;
+        const active = yield* activeSqlWork(sql, downloadedAt);
         return restartBlockers({
           threads: shell.threads,
+          archivedMoves: active.archivedMoves,
           sessions: yield* providers.listSessions(),
-          downloadedAt: desktop?.downloadedAt ?? null,
-          scheduled: !!active[0]?.scheduled,
-          incoming: !!active[0]?.incoming,
+          downloadedAt,
+          scheduled: active.scheduled,
+          incoming: active.incoming,
           terminals: yield* terminals.restartBlockerCount,
           updating: (yield* registry.getProviders).some(
             (provider) =>
