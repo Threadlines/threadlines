@@ -757,13 +757,20 @@ function claudeSubscriptionLabel(subscriptionType: string | undefined): string |
   }
 }
 
+function presentCredentialString(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed && trimmed.toLowerCase() !== "none" ? trimmed : undefined;
+}
+
 function normalizeClaudeAuthMethod(authMethod: string | undefined): string | undefined {
-  const normalized = authMethod?.toLowerCase().replace(/[\s_-]+/g, "");
-  if (!normalized) return undefined;
+  const normalized = authMethod?.toLowerCase().replace(/[^a-z0-9]+/g, "");
+  if (!normalized || normalized === "none") return undefined;
   if (
     normalized === "apikey" ||
     normalized === "anthropicapikey" ||
-    normalized === "anthropicauthtoken"
+    normalized === "anthropicauthtoken" ||
+    normalized === "apikeyhelper" ||
+    normalized === "loginmanagedkey"
   ) {
     return "apiKey";
   }
@@ -797,17 +804,34 @@ function formatClaudeSubscriptionAuthLabel(subscriptionType: string): string {
 function claudeAuthMetadata(input: {
   readonly subscriptionType: string | undefined;
   readonly authMethod: string | undefined;
+  readonly apiKeySource: string | undefined;
   readonly hasLongLivedOAuthToken: boolean;
+  readonly hasApiKeyEnv: boolean;
 }): { readonly type: string; readonly label: string } | undefined {
   const normalizedAuthMethod = normalizeClaudeAuthMethod(input.authMethod);
-  if (normalizedAuthMethod === "apiKey") {
+  const normalizedApiKeySource = normalizeClaudeAuthMethod(input.apiKeySource);
+  if (normalizedAuthMethod === "apiKey" || normalizedApiKeySource === "apiKey") {
     return {
       type: "apiKey",
       label: "Claude API Key",
     };
   }
 
-  if (normalizedAuthMethod === "longLivedOAuthToken" || input.hasLongLivedOAuthToken) {
+  if (normalizedAuthMethod === "longLivedOAuthToken") {
+    return {
+      type: "longLivedOAuthToken",
+      label: "Chat-only token",
+    };
+  }
+
+  if (input.hasApiKeyEnv) {
+    return {
+      type: "apiKey",
+      label: "Claude API Key",
+    };
+  }
+
+  if (input.hasLongLivedOAuthToken) {
     return {
       type: "longLivedOAuthToken",
       label: "Chat-only token",
@@ -1147,6 +1171,7 @@ type ClaudeCapabilitiesProbe = {
   readonly email: string | undefined;
   readonly subscriptionType: string | undefined;
   readonly tokenSource: string | undefined;
+  readonly apiKeySource?: string | undefined;
   readonly models: ReadonlyArray<ClaudeModelInfo>;
   readonly slashCommands: ReadonlyArray<ServerProviderSlashCommand>;
   /**
@@ -1608,11 +1633,18 @@ async function askClaudePlanUsage(
 }
 
 /** Token and key variables that Claude uses before its own sign-in. */
+const CLAUDE_API_KEY_ENV_NAMES = ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"] as const;
 const CLAUDE_TOKEN_AUTH_ENV_NAMES = [
   CLAUDE_CODE_OAUTH_TOKEN_ENV,
-  "ANTHROPIC_AUTH_TOKEN",
-  "ANTHROPIC_API_KEY",
+  ...CLAUDE_API_KEY_ENV_NAMES,
 ] as const;
+
+/** Whether Claude would run on a per-use API key variable in `environment`. */
+function hasClaudeApiKeyEnv(environment: NodeJS.ProcessEnv): boolean {
+  return CLAUDE_API_KEY_ENV_NAMES.some(
+    (name) => (readEnvVar(environment, name)?.trim() ?? "") !== "",
+  );
+}
 
 /** Whether Claude would run on a token or key rather than its own sign-in. */
 function usesClaudeTokenAuth(environment: NodeJS.ProcessEnv): boolean {
@@ -1655,12 +1687,14 @@ const probeClaudeCapabilities = (
             readonly email?: string;
             readonly subscriptionType?: string;
             readonly tokenSource?: string;
+            readonly apiKeySource?: string;
           }
         | undefined;
       return {
         email: account?.email,
         subscriptionType: account?.subscriptionType,
         tokenSource: account?.tokenSource,
+        apiKeySource: account?.apiKeySource,
         models: init.models ?? [],
         slashCommands: parseClaudeInitializationCommands(init.commands),
         planUsage: readsPlanUsage
@@ -2063,10 +2097,11 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         capabilities?.email,
         capabilities?.subscriptionType,
         capabilities?.tokenSource,
+        capabilities?.apiKeySource,
         ...CLAUDE_TOKEN_AUTH_ENV_NAMES.map((name) => readEnvVar(environment, name)),
       ];
       let authenticated: boolean | undefined = credentialFields.some(
-        (value) => typeof value === "string" && value.trim().length > 0 && value.trim() !== "none",
+        (value) => presentCredentialString(value) !== undefined,
       )
         ? true
         : undefined;
@@ -2074,6 +2109,9 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         authenticated === undefined && isSignInRenewalDue
           ? yield* isSignInRenewalDue(claudeSettings).pipe(Effect.orElseSucceed(() => true))
           : false;
+      let authStatusMethod: string | undefined;
+      let authStatusApiKeySource: string | undefined;
+      let authStatusSubscriptionType: string | undefined;
       if (authenticated === undefined && !renewalDue) {
         const authProbe = yield* runClaudeCommand(
           claudeSettings,
@@ -2083,7 +2121,20 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         if (Result.isSuccess(authProbe) && Option.isSome(authProbe.success)) {
           try {
             // A signed-out CLI returns exit code 1 with a valid loggedIn:false result.
-            authenticated = extractAuthBoolean(JSON.parse(authProbe.success.value.stdout));
+            const parsed: unknown = JSON.parse(authProbe.success.value.stdout);
+            authenticated = extractAuthBoolean(parsed);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              const record = parsed as Record<string, unknown>;
+              if (typeof record.authMethod === "string") {
+                authStatusMethod = presentCredentialString(record.authMethod);
+              }
+              if (typeof record.apiKeySource === "string") {
+                authStatusApiKeySource = presentCredentialString(record.apiKeySource);
+              }
+              if (typeof record.subscriptionType === "string") {
+                authStatusSubscriptionType = presentCredentialString(record.subscriptionType);
+              }
+            }
           } catch {
             // Older CLIs and failed probes may not return structured auth status.
           }
@@ -2123,9 +2174,12 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
       }
 
       const authMetadata = claudeAuthMetadata({
-        subscriptionType: capabilities.subscriptionType,
-        authMethod: capabilities.tokenSource,
+        subscriptionType:
+          presentCredentialString(capabilities.subscriptionType) ?? authStatusSubscriptionType,
+        authMethod: presentCredentialString(capabilities.tokenSource) ?? authStatusMethod,
+        apiKeySource: presentCredentialString(capabilities.apiKeySource) ?? authStatusApiKeySource,
         hasLongLivedOAuthToken: hasClaudeChatOnlyToken(environment),
+        hasApiKeyEnv: hasClaudeApiKeyEnv(environment),
       });
       const isApiKeyAuth = authMetadata?.type === "apiKey";
       const isLongLivedOAuthAuth = authMetadata?.type === "longLivedOAuthToken";
