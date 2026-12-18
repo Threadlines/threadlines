@@ -6,6 +6,7 @@ import {
   IsoDateTime,
   MessageId,
   NonNegativeInt,
+  PositiveInt,
   ProjectId,
   ProviderItemId,
   ThreadId,
@@ -453,6 +454,8 @@ export const ProviderSendTurnInput = Schema.Struct({
   origin: Schema.optional(ProviderTurnOrigin),
   /** See ProviderTurnLane. */
   lane: Schema.optional(ProviderTurnLane),
+  /** Active agents in the room (1 for a single-agent thread), for usage analytics only. */
+  roomAgentCount: Schema.optional(PositiveInt),
   /** See ProviderTurnClient. */
   clientDevice: Schema.optional(ProviderTurnClient),
   /**

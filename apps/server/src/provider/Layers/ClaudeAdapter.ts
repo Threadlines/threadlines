@@ -89,11 +89,17 @@ import {
   type UserInputQuestion,
   type UserInputUnanswered,
   type UserInputUnansweredReason,
+  type UsageTokenTotals,
 } from "@threadlines/contracts";
 import {
   getProviderOptionCurrentValue,
   getProviderOptionDescriptors,
 } from "@threadlines/shared/model";
+import {
+  TokenUsageTelemetry,
+  type TokenUsageTelemetryShape,
+  tokenTotalsFromDisjointInput,
+} from "../../telemetry/TokenUsageTelemetry.ts";
 import {
   MANAGED_WORKTREE_INSTRUCTION,
   renderThreadContextSeed,
@@ -846,6 +852,18 @@ interface ClaudeSessionContext {
   /** Whether this session began a conversation rather than resuming one: only
    *  such a session, refused at start, is known to hold nothing to restore. */
   readonly startedFresh: boolean;
+  /** Last cumulative `modelUsage` totals recorded for token telemetry, keyed by model key. */
+  readonly lastResultModelUsage: Map<string, UsageTokenTotals>;
+  /** True after a result carrying `modelUsage` has seeded the cumulative baseline on this session. */
+  hasSeededModelUsageBaseline: boolean;
+  /**
+   * Deduplicated subagent/sidechain assistant message usage observed on a resumed/forked
+   * session before `modelUsage` seeds its baseline (because `result.usage` is main-loop-only).
+   */
+  readonly firstResumedTurnSubagentUsage: Map<
+    string,
+    { readonly model: string; readonly totals: UsageTokenTotals }
+  >;
   /** The session's goal as Claude recorded it (see ClaudeGoals.ts); null
    *  when it has none. */
   goal: ClaudeGoalState | null;
@@ -2161,6 +2179,232 @@ function readClaudeUsageTotals(value: unknown): ClaudeUsageTotals | undefined {
       ? { durationMs: Math.round(usage.duration_ms) }
       : {}),
   };
+}
+
+function readClaudeTurnUsageTotals(value: unknown): UsageTokenTotals | null {
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+  const usage = value as Record<string, unknown>;
+  return tokenTotalsFromDisjointInput({
+    uncachedInputTokens: usage.input_tokens,
+    cachedInputTokens: usage.cache_read_input_tokens,
+    cacheCreationTokens: usage.cache_creation_input_tokens,
+    outputTokens: usage.output_tokens,
+    reasoningTokens: 0,
+  });
+}
+
+function readClaudeModelUsageEntries(
+  modelUsage: Record<string, ModelUsage> | undefined,
+): ReadonlyArray<{
+  readonly key: string;
+  readonly model: string;
+  readonly totals: UsageTokenTotals;
+}> {
+  if (!modelUsage) return [];
+  const entries: Array<{
+    readonly key: string;
+    readonly model: string;
+    readonly totals: UsageTokenTotals;
+  }> = [];
+  for (const [key, raw] of Object.entries(modelUsage)) {
+    if (!raw || typeof raw !== "object") continue;
+    const record = raw as Record<string, unknown>;
+    const hasNumericCounts =
+      (typeof record.inputTokens === "number" && Number.isFinite(record.inputTokens)) ||
+      (typeof record.cacheReadInputTokens === "number" &&
+        Number.isFinite(record.cacheReadInputTokens)) ||
+      (typeof record.cacheCreationInputTokens === "number" &&
+        Number.isFinite(record.cacheCreationInputTokens)) ||
+      (typeof record.outputTokens === "number" && Number.isFinite(record.outputTokens));
+    if (!hasNumericCounts) continue;
+    const normalized = tokenTotalsFromDisjointInput({
+      uncachedInputTokens: record.inputTokens,
+      cachedInputTokens: record.cacheReadInputTokens,
+      cacheCreationTokens: record.cacheCreationInputTokens,
+      outputTokens: record.outputTokens,
+      reasoningTokens: record.thinkingTokens,
+    });
+    const canonicalModel =
+      typeof record.canonicalModel === "string" && record.canonicalModel.trim().length > 0
+        ? record.canonicalModel.trim()
+        : key;
+    entries.push({
+      key,
+      model: canonicalModel,
+      totals: normalized ?? {
+        uncachedInputTokens: 0,
+        cachedInputTokens: 0,
+        cacheCreationTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+      },
+    });
+  }
+  return entries;
+}
+
+function trackResumedSubagentMessageUsage(
+  context: ClaudeSessionContext,
+  message: Extract<SDKMessage, { readonly type: "assistant" }>,
+): void {
+  if (context.startedFresh || context.hasSeededModelUsageBaseline) return;
+  const rawMessage = message.message as {
+    readonly id?: unknown;
+    readonly model?: unknown;
+    readonly usage?: unknown;
+  };
+  const totals = readClaudeTurnUsageTotals(rawMessage?.usage);
+  if (totals === null) return;
+  const dedupeId =
+    typeof rawMessage?.id === "string" && rawMessage.id.trim().length > 0
+      ? rawMessage.id.trim()
+      : String(message.uuid);
+  const model =
+    typeof rawMessage?.model === "string" && rawMessage.model.trim().length > 0
+      ? rawMessage.model.trim()
+      : (context.session.model ?? context.currentApiModelId ?? "claude");
+  const prev = context.firstResumedTurnSubagentUsage.get(dedupeId);
+  const merged: UsageTokenTotals = prev
+    ? {
+        uncachedInputTokens: Math.max(prev.totals.uncachedInputTokens, totals.uncachedInputTokens),
+        cachedInputTokens: Math.max(prev.totals.cachedInputTokens, totals.cachedInputTokens),
+        cacheCreationTokens: Math.max(prev.totals.cacheCreationTokens, totals.cacheCreationTokens),
+        outputTokens: Math.max(prev.totals.outputTokens, totals.outputTokens),
+        reasoningTokens: Math.max(prev.totals.reasoningTokens, totals.reasoningTokens),
+      }
+    : totals;
+  context.firstResumedTurnSubagentUsage.set(dedupeId, { model, totals: merged });
+}
+
+function flushResumedSubagentMessageUsage(
+  tokenTelemetry: TokenUsageTelemetryShape,
+  context: ClaudeSessionContext,
+): void {
+  if (context.firstResumedTurnSubagentUsage.size === 0) return;
+  for (const entry of context.firstResumedTurnSubagentUsage.values()) {
+    tokenTelemetry.record({
+      provider: PROVIDER,
+      model: entry.model,
+      totals: entry.totals,
+    });
+  }
+  context.firstResumedTurnSubagentUsage.clear();
+}
+
+function advanceFallbackClaudeModelUsageBaseline(
+  lastResultModelUsage: Map<string, UsageTokenTotals>,
+  fallbackModel: string | undefined,
+  turnUsageTotals: UsageTokenTotals,
+): void {
+  if (lastResultModelUsage.size === 0) return;
+  const targetKey =
+    fallbackModel !== undefined && lastResultModelUsage.has(fallbackModel)
+      ? fallbackModel
+      : lastResultModelUsage.size === 1
+        ? lastResultModelUsage.keys().next().value
+        : undefined;
+  if (targetKey === undefined) return;
+  const prev = lastResultModelUsage.get(targetKey);
+  if (prev === undefined) return;
+  lastResultModelUsage.set(targetKey, {
+    uncachedInputTokens: prev.uncachedInputTokens + turnUsageTotals.uncachedInputTokens,
+    cachedInputTokens: prev.cachedInputTokens + turnUsageTotals.cachedInputTokens,
+    cacheCreationTokens: prev.cacheCreationTokens + turnUsageTotals.cacheCreationTokens,
+    outputTokens: prev.outputTokens + turnUsageTotals.outputTokens,
+    reasoningTokens: prev.reasoningTokens + turnUsageTotals.reasoningTokens,
+  });
+}
+
+function recordClaudeResultTokenUsage(
+  tokenTelemetry: TokenUsageTelemetryShape,
+  context: ClaudeSessionContext,
+  result: SDKResultMessage,
+): void {
+  const modelEntries = readClaudeModelUsageEntries(result.modelUsage);
+  const turnUsageTotals = readClaudeTurnUsageTotals(result.usage);
+  const fallbackModel = context.session.model ?? context.currentApiModelId;
+  if (modelEntries.length > 0) {
+    if (!context.hasSeededModelUsageBaseline && !context.startedFresh) {
+      // On a resumed or forked session, the first result's `modelUsage` already
+      // carries totals from earlier turns in the transcript. Seed the baseline
+      // from it, record per-turn `result.usage` for the main loop, and flush
+      // any subagent/sidechain assistant usage observed during this first turn.
+      for (const entry of modelEntries) {
+        context.lastResultModelUsage.set(entry.key, entry.totals);
+      }
+      context.hasSeededModelUsageBaseline = true;
+      if (turnUsageTotals !== null) {
+        tokenTelemetry.record({
+          provider: PROVIDER,
+          model: fallbackModel,
+          totals: turnUsageTotals,
+        });
+      }
+      flushResumedSubagentMessageUsage(tokenTelemetry, context);
+      return;
+    }
+    context.firstResumedTurnSubagentUsage.clear();
+    const seenKeys = new Set<string>();
+    for (const entry of modelEntries) {
+      seenKeys.add(entry.key);
+      const prev = context.lastResultModelUsage.get(entry.key);
+      const reset =
+        prev !== undefined &&
+        (entry.totals.uncachedInputTokens < prev.uncachedInputTokens ||
+          entry.totals.cachedInputTokens < prev.cachedInputTokens ||
+          entry.totals.cacheCreationTokens < prev.cacheCreationTokens ||
+          entry.totals.outputTokens < prev.outputTokens);
+      const delta =
+        prev === undefined || reset
+          ? entry.totals
+          : tokenTotalsFromDisjointInput({
+              uncachedInputTokens: entry.totals.uncachedInputTokens - prev.uncachedInputTokens,
+              cachedInputTokens: entry.totals.cachedInputTokens - prev.cachedInputTokens,
+              cacheCreationTokens: entry.totals.cacheCreationTokens - prev.cacheCreationTokens,
+              outputTokens: entry.totals.outputTokens - prev.outputTokens,
+              reasoningTokens: Math.max(0, entry.totals.reasoningTokens - prev.reasoningTokens),
+            });
+      context.lastResultModelUsage.set(entry.key, entry.totals);
+      if (delta !== null) {
+        tokenTelemetry.record({
+          provider: PROVIDER,
+          model: entry.model,
+          totals: delta,
+        });
+      }
+    }
+    // If `/clear` removed a model from `modelUsage`, drop its stale baseline.
+    for (const key of context.lastResultModelUsage.keys()) {
+      if (!seenKeys.has(key)) {
+        context.lastResultModelUsage.delete(key);
+      }
+    }
+    context.hasSeededModelUsageBaseline = true;
+    return;
+  }
+
+  // No `modelUsage` on this result: record per-turn `result.usage`, keep
+  // `hasSeededModelUsageBaseline` unchanged (so a later `modelUsage` on a
+  // resumed session still seeds instead of counting old transcript history),
+  // and advance any existing cumulative baseline so the next `modelUsage` delta
+  // does not double-count this fallback turn.
+  if (turnUsageTotals !== null) {
+    tokenTelemetry.record({
+      provider: PROVIDER,
+      model: fallbackModel,
+      totals: turnUsageTotals,
+    });
+    advanceFallbackClaudeModelUsageBaseline(
+      context.lastResultModelUsage,
+      fallbackModel,
+      turnUsageTotals,
+    );
+  }
+  if (!context.startedFresh && !context.hasSeededModelUsageBaseline) {
+    flushResumedSubagentMessageUsage(tokenTelemetry, context);
+  }
 }
 
 /** Free space is derived client-side from maxTokens - usedTokens, so keeping the
@@ -4921,6 +5165,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const serverConfig = yield* ServerConfig;
+  const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
   const foregroundBashMaxTimeoutMs = resolveClaudeForegroundBashMaxTimeoutMs(options?.environment);
   const claudeEnvironment = yield* makeClaudeEnvironment(claudeSettings, options?.environment).pipe(
     Effect.provideService(Path.Path, path),
@@ -5828,6 +6073,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     // current context window size. The snapshot builder queries context usage
     // first, then merges these totals only as extra metadata.
     const accumulatedTotals = readClaudeUsageTotals(result?.usage);
+    if (Option.isSome(tokenTelemetry) && result !== undefined) {
+      recordClaudeResultTokenUsage(tokenTelemetry.value, context, result);
+    }
     const usageSnapshot = yield* buildClaudeContextUsageSnapshot(context, {
       ...(accumulatedTotals ? { accumulatedTotals } : {}),
       allowLastKnownFallback: true,
@@ -9605,6 +9853,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       const parentToolUseId = readParentToolUseId(message);
       if (parentToolUseId !== undefined) {
         if (message.type === "assistant") {
+          trackResumedSubagentMessageUsage(context, message);
           yield* handleSubagentForwardedMessage(context, message, parentToolUseId);
         }
         return;
@@ -11598,6 +11847,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         pendingAppendOnlyResults: 0,
         startFailure: undefined,
         startedFresh: existingResumeSessionId === undefined,
+        lastResultModelUsage: new Map(),
+        hasSeededModelUsageBaseline: false,
+        firstResumedTurnSubagentUsage: new Map(),
         goal: null,
         goalsTracked: !lockdown,
         goalCommand: undefined,

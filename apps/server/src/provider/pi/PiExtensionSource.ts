@@ -71,6 +71,7 @@ export const PI_MODE_COMMAND = "threadlines-mode";
  */
 export const PI_TURN_COMMAND = "threadlines-turn";
 export const PI_SUGGESTION_PREFIX = "threadlines-suggestion:";
+export const PI_SUGGESTION_USAGE_PREFIX = "threadlines-suggestion-usage:";
 
 export const PI_PLAN_MODE_REASON =
   "Plan mode: Threadlines lets Pi read and search only. Describe the change instead of making it.";
@@ -95,6 +96,7 @@ const OPTIONS = ${JSON.stringify(PI_APPROVAL_OPTIONS)};
 const MODE_COMMAND = ${JSON.stringify(PI_MODE_COMMAND)};
 const TURN_COMMAND = ${JSON.stringify(PI_TURN_COMMAND)};
 const SUGGESTION_PREFIX = ${JSON.stringify(PI_SUGGESTION_PREFIX)};
+const SUGGESTION_USAGE_PREFIX = ${JSON.stringify(PI_SUGGESTION_USAGE_PREFIX)};
 const SUGGESTION_INSTRUCTIONS = ${JSON.stringify(PROMPT_SUGGESTION_INSTRUCTIONS)};
 const MAX_MESSAGES = ${PROMPT_SUGGESTION_MAX_MESSAGES};
 const MAX_CHARS = ${PROMPT_SUGGESTION_MAX_TOTAL_CHARS};
@@ -334,6 +336,16 @@ export default async function threadlines(pi: ExtensionAPI) {
         systemPrompt: SUGGESTION_INSTRUCTIONS,
         messages: [{role: "user", content: "<conversation>\\n" + messages.join("\\n") + "\\n</conversation>", timestamp: Date.now()}],
       }, { signal: controller.signal, maxTokens: 128 }).result();
+      if (result.usage) {
+        ctx.ui.notify(
+          SUGGESTION_USAGE_PREFIX + turnId + ":" + JSON.stringify({
+            provider: result.provider ?? ctx.model.provider,
+            model: result.model ?? ctx.model.id,
+            usage: result.usage,
+          }),
+          "info",
+        );
+      }
       if (controller.signal.aborted || result.stopReason !== "stop") return;
       const text = result.content.map(part => part.type === "text" ? part.text : "").join("").trim();
       if (text) ctx.ui.notify(SUGGESTION_PREFIX + turnId + ":" + text, "info");

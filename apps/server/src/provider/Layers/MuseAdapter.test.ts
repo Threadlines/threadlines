@@ -32,6 +32,10 @@ import { describe, expect } from "vite-plus/test";
 
 import { ServerConfig } from "../../config.ts";
 import {
+  TokenUsageTelemetry,
+  type TokenUsageTelemetrySample,
+} from "../../telemetry/TokenUsageTelemetry.ts";
+import {
   isProcessRunning,
   startTestAgentProcess,
   type TestAgentProcess,
@@ -1802,5 +1806,205 @@ describe("MuseAdapter", () => {
         yield* relative.adapter.releaseCwdCache!(repoA);
         expect(yield* relative.hosts[0]!.closed).toBe(true);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "records Muse tokenUsage deltas once per viewCursor and ignores contextUsage updates",
+    () => {
+      const recorded: Array<TokenUsageTelemetrySample> = [];
+      const telemetryLayer = Layer.succeed(TokenUsageTelemetry, {
+        captureConsent: () => 0,
+        record: (sample, consent) => {
+          if (consent !== null) recorded.push(sample);
+        },
+        flush: Effect.void,
+      });
+      return Effect.gen(function* () {
+        const { hosts, start, send, nextEvent } = yield* setup({
+          responder: (call) =>
+            call.method === "view/page"
+              ? {
+                  events: [
+                    // Overlapping replayed tokenUsage with the same viewCursor must not double-count.
+                    {
+                      method: "session/tokenUsage",
+                      params: {
+                        sessionId: SESSION,
+                        viewCursor: "cursor-1",
+                        modelId: "muse-spark-1.3",
+                        promptTokens: 500,
+                        usage: {
+                          inputTokens: 500,
+                          cacheReadTokens: 200,
+                          cacheWriteTokens: 50,
+                          outputTokens: 120,
+                          reasoningTokens: 30,
+                        },
+                      },
+                    },
+                    // New missed tokenUsage recovered from the gap must be counted once.
+                    {
+                      method: "session/tokenUsage",
+                      params: {
+                        sessionId: SESSION,
+                        viewCursor: "cursor-2",
+                        modelId: "muse-spark-1.3",
+                        promptTokens: 300,
+                        usage: {
+                          inputTokens: 300,
+                          cachedTokens: 100,
+                          outputTokens: 40,
+                        },
+                      },
+                    },
+                  ],
+                  nextCursor: "cursor-2",
+                }
+              : undefined,
+        });
+        yield* start();
+        const turn = yield* send("count tokens");
+        const host = hosts[0]!;
+
+        // Live contextUsage snapshot must NOT be counted as processed tokens.
+        yield* host.notify("session/contextUsage", {
+          sessionId: SESSION,
+          usedTokens: 9_000,
+          windowTokens: 128_000,
+        });
+
+        // Live tokenUsage with cursor-1.
+        yield* host.notify("session/tokenUsage", {
+          sessionId: SESSION,
+          turnId: turn.turnId,
+          viewCursor: "cursor-1",
+          modelId: "muse-spark-1.3",
+          promptTokens: 500,
+          usage: {
+            inputTokens: 500,
+            cacheReadTokens: 200,
+            cacheWriteTokens: 50,
+            outputTokens: 120,
+            reasoningTokens: 30,
+          },
+        });
+        yield* nextEvent((event) => event.type === "thread.token-usage.updated");
+
+        // Trigger gap recovery which replays cursor-1 and adds cursor-2.
+        yield* host.notify("view/gap", {
+          sessionId: SESSION,
+          after: "cursor-0",
+          next: "cursor-2",
+        });
+        yield* nextEvent((event) => event.type === "thread.token-usage.updated");
+        yield* nextEvent((event) => event.type === "thread.token-usage.updated");
+
+        // Subagent item cumulative usage deltas + workflow child usage (never folded into session/tokenUsage).
+        yield* host.notify("item/updated", {
+          sessionId: SESSION,
+          item: {
+            itemId: "sub-1",
+            kind: "subagent",
+            revision: 1,
+            status: "inProgress",
+            turnId: turn.turnId,
+            childSessionId: "child-session-1",
+            usage: { inputTokens: 150, cacheReadTokens: 50, outputTokens: 25 },
+          },
+        });
+        yield* host.notify("item/completed", {
+          sessionId: SESSION,
+          item: {
+            itemId: "sub-1",
+            kind: "subagent",
+            revision: 2,
+            status: "completed",
+            turnId: turn.turnId,
+            childSessionId: "child-session-1",
+            usage: { inputTokens: 250, cacheReadTokens: 100, outputTokens: 45 },
+          },
+        });
+        yield* host.notify("item/completed", {
+          sessionId: SESSION,
+          item: {
+            itemId: "wf-1",
+            kind: "workflow",
+            revision: 1,
+            status: "completed",
+            turnId: turn.turnId,
+            workflowRunId: "wf-run-1",
+            children: [
+              {
+                childId: "worker-1",
+                attempt: 1,
+                status: "completed",
+                modelId: "muse-wonder-1.0",
+                usage: { inputTokens: 400, cacheReadTokens: 150, outputTokens: 60 },
+              },
+            ],
+          },
+        });
+        yield* nextEvent((event) => event.type === "item.completed");
+        yield* nextEvent((event) => event.type === "item.completed");
+
+        expect(recorded).toEqual([
+          {
+            provider: "muse",
+            model: "muse-spark-1.3",
+            totals: {
+              uncachedInputTokens: 250,
+              cachedInputTokens: 200,
+              cacheCreationTokens: 50,
+              outputTokens: 120,
+              reasoningTokens: 30,
+            },
+          },
+          {
+            provider: "muse",
+            model: "muse-spark-1.3",
+            totals: {
+              uncachedInputTokens: 200,
+              cachedInputTokens: 100,
+              cacheCreationTokens: 0,
+              outputTokens: 40,
+              reasoningTokens: 0,
+            },
+          },
+          {
+            provider: "muse",
+            model: undefined,
+            totals: {
+              uncachedInputTokens: 100,
+              cachedInputTokens: 50,
+              cacheCreationTokens: 0,
+              outputTokens: 25,
+              reasoningTokens: 0,
+            },
+          },
+          {
+            provider: "muse",
+            model: undefined,
+            totals: {
+              uncachedInputTokens: 50,
+              cachedInputTokens: 50,
+              cacheCreationTokens: 0,
+              outputTokens: 20,
+              reasoningTokens: 0,
+            },
+          },
+          {
+            provider: "muse",
+            model: "muse-wonder-1.0",
+            totals: {
+              uncachedInputTokens: 250,
+              cachedInputTokens: 150,
+              cacheCreationTokens: 0,
+              outputTokens: 60,
+              reasoningTokens: 0,
+            },
+          },
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(testLayer, telemetryLayer)));
+    },
   );
 });

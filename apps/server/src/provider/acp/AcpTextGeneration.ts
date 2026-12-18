@@ -44,7 +44,8 @@ import {
   defaultResolveAcpModelId,
   makeAcpProviderRuntime,
 } from "./AcpProviderRuntime.ts";
-import { findModelConfigOption } from "./AcpRuntimeModel.ts";
+import { acpTurnUsageTotals, findModelConfigOption } from "./AcpRuntimeModel.ts";
+import { TokenUsageTelemetry } from "../../telemetry/TokenUsageTelemetry.ts";
 
 const ACP_TEXT_GENERATION_TIMEOUT_MS = 180_000;
 const ACP_PROMPT_SUGGESTION_TIMEOUT_MS = 30_000;
@@ -73,9 +74,14 @@ export const makeAcpTextGeneration = Effect.fn("makeAcpTextGeneration")(function
   descriptor: AcpProviderDescriptor<Settings>,
   settings: Settings,
   environment: NodeJS.ProcessEnv = process.env,
+  options?: {
+    readonly communityAgentId?: string | undefined;
+  },
 ) {
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const fileSystem = yield* FileSystem.FileSystem;
+  const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
+  const usageTotalsOf = descriptor.turnUsageTotals ?? acpTurnUsageTotals;
   const agentName = descriptor.presentation.displayName;
 
   const mapAcpError = (operation: TextGenerationOperation, detail: string, cause: unknown) =>
@@ -130,6 +136,9 @@ export const makeAcpTextGeneration = Effect.fn("makeAcpTextGeneration")(function
         return Ref.update(outputRef, (current) => current + content.text);
       });
 
+      const consentSnapshot = Option.isSome(tokenTelemetry)
+        ? tokenTelemetry.value.captureConsent()
+        : null;
       const promptResult = yield* Effect.gen(function* () {
         const started = yield* runtime.start();
         openedSessionId = started.sessionId;
@@ -205,6 +214,23 @@ export const makeAcpTextGeneration = Effect.fn("makeAcpTextGeneration")(function
             : mapAcpError(operation, `${agentName} ACP request failed.`, cause),
         ),
       );
+
+      if (Option.isSome(tokenTelemetry)) {
+        const totals = usageTotalsOf(promptResult.usage);
+        if (totals !== null) {
+          tokenTelemetry.value.record(
+            {
+              provider: descriptor.driverKind,
+              ...(options?.communityAgentId !== undefined
+                ? { communityAgentId: options.communityAgentId }
+                : {}),
+              model: modelSelection.model,
+              totals,
+            },
+            consentSnapshot,
+          );
+        }
+      }
 
       const rawResult = (yield* Ref.get(outputRef)).trim();
       if (!rawResult) {
@@ -381,10 +407,16 @@ export function sampleAcpPromptSuggestion<Settings extends AcpProviderSettings>(
     readonly slug: string;
     readonly name: string;
   }) => Effect.Effect<boolean>;
+  readonly communityAgentId?: string | undefined;
 }): Effect.Effect<string | undefined> {
   const { descriptor } = input;
+  const usageTotalsOf = descriptor.turnUsageTotals ?? acpTurnUsageTotals;
   let openedSessionId: string | undefined;
   return Effect.gen(function* () {
+    const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
+    const consentSnapshot = Option.isSome(tokenTelemetry)
+      ? tokenTelemetry.value.captureConsent()
+      : null;
     const outputRef = yield* Ref.make("");
     let sawToolCall = false;
     const runCwd = descriptor.isolateTextGeneration
@@ -502,6 +534,27 @@ export function sampleAcpPromptSuggestion<Settings extends AcpProviderSettings>(
         prompt: [{ type: "text", text: input.prompt }],
       });
     }).pipe(Effect.timeoutOption(ACP_PROMPT_SUGGESTION_TIMEOUT_MS));
+
+    if (
+      Option.isSome(tokenTelemetry) &&
+      Option.isSome(promptResult) &&
+      promptResult.value !== undefined
+    ) {
+      const totals = usageTotalsOf(promptResult.value.usage);
+      if (totals !== null) {
+        tokenTelemetry.value.record(
+          {
+            provider: descriptor.driverKind,
+            ...(input.communityAgentId !== undefined
+              ? { communityAgentId: input.communityAgentId }
+              : {}),
+            model: input.model,
+            totals,
+          },
+          consentSnapshot,
+        );
+      }
+    }
 
     if (
       sawToolCall ||

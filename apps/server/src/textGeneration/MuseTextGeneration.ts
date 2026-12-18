@@ -33,9 +33,14 @@ import {
   MuseItemEvent,
   MuseSessionClosed,
   museSessionClosedMessage,
+  MuseTokenUsageEvent,
   MuseTurnCompleted,
   museTurnSucceeded,
 } from "../provider/muse/MuseProtocol.ts";
+import {
+  TokenUsageTelemetry,
+  tokenTotalsFromInclusiveInput,
+} from "../telemetry/TokenUsageTelemetry.ts";
 import type { ProviderInstanceEnvironment } from "@threadlines/contracts";
 import { museTurnErrorMessage } from "../provider/Layers/MuseAdapter.ts";
 import {
@@ -48,6 +53,7 @@ const decodeItemEvent = Schema.decodeUnknownOption(MuseItemEvent);
 const decodeClosed = Schema.decodeUnknownOption(MuseSessionClosed);
 const decodeCompleted = Schema.decodeUnknownOption(MuseTurnCompleted);
 const decodeAccount = Schema.decodeUnknownOption(MuseAccountState);
+const decodeTokenUsage = Schema.decodeUnknownOption(MuseTokenUsageEvent);
 
 // The catalog default can differ from the configured startup model. Pin it
 // on the utility host because model/complete has no model parameter.
@@ -62,8 +68,16 @@ export function museCompletionArgs(input: TextGenerationRequest, defaultModel: s
   return ["--provider", "meta", "--model", defaultModel];
 }
 
-export const museCompletion = (host: MuseHost, input: TextGenerationRequest) =>
+export const museCompletion = (
+  host: MuseHost,
+  input: TextGenerationRequest,
+  providedTelemetry?: Option.Option<typeof TokenUsageTelemetry.Service>,
+) =>
   Effect.gen(function* () {
+    const tokenTelemetry = providedTelemetry ?? (yield* Effect.serviceOption(TokenUsageTelemetry));
+    const consentSnapshot = Option.isSome(tokenTelemetry)
+      ? tokenTelemetry.value.captureConsent()
+      : null;
     const commandId = host.mintCommandId();
     const failure = (detail: string) =>
       new TextGenerationError({ operation: input.operation, detail });
@@ -92,7 +106,36 @@ export const museCompletion = (host: MuseHost, input: TextGenerationRequest) =>
       );
       if (Option.isNone(result))
         return yield* failure("Muse Code closed before completing the request.");
-      const { outcome, text, message } = result.value.params;
+      const { outcome, text, message, modelId, usage } = result.value.params;
+      if (
+        outcome === "completed" &&
+        Option.isSome(tokenTelemetry) &&
+        usage &&
+        typeof usage === "object" &&
+        !Array.isArray(usage)
+      ) {
+        const raw = usage as Record<string, unknown>;
+        const totals = tokenTotalsFromInclusiveInput({
+          inputTokens: raw.inputTokens,
+          cachedInputTokens: raw.cacheReadTokens ?? raw.cachedTokens,
+          cacheCreationTokens: raw.cacheWriteTokens,
+          outputTokens: raw.outputTokens,
+          reasoningTokens: raw.reasoningTokens,
+        });
+        if (totals !== null) {
+          tokenTelemetry.value.record(
+            {
+              provider: "muse",
+              model:
+                typeof modelId === "string" && modelId.length > 0
+                  ? modelId
+                  : input.modelSelection.model,
+              totals,
+            },
+            consentSnapshot,
+          );
+        }
+      }
       if (outcome === "completed" && typeof text === "string") return text;
       if (outcome === "failed" && message === "this host has no default model") return undefined;
       return yield* failure(
@@ -122,6 +165,7 @@ export const makeMuseTextGeneration = (options: MuseTextGenerationOptions) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
 
     const generateText = (input: TextGenerationRequest) =>
       Effect.scoped(
@@ -166,7 +210,9 @@ export const makeMuseTextGeneration = (options: MuseTextGenerationOptions) =>
             });
             if (refusal) return yield* failure(describeMuseBillingRefusal(refusal));
           }
-          const completion = completionArgs ? yield* museCompletion(host, input) : undefined;
+          const completion = completionArgs
+            ? yield* museCompletion(host, input, tokenTelemetry)
+            : undefined;
           if (completion !== undefined) return completion;
           const started = yield* host
             .command("session/start", {
@@ -180,13 +226,39 @@ export const makeMuseTextGeneration = (options: MuseTextGenerationOptions) =>
           const sessionId = typeof session?.sessionId === "string" ? session.sessionId : undefined;
           if (!sessionId) return yield* failure("Muse Code did not open a session.");
           const turnId = host.mintCommandId();
+          const consentSnapshot = Option.isSome(tokenTelemetry)
+            ? tokenTelemetry.value.captureConsent()
+            : null;
           const done = yield* Deferred.make<string, TextGenerationError>();
           let finalText = "";
           yield* host.notifications.pipe(
             Stream.runForEach((notification) =>
               Effect.gen(function* () {
                 if (notification.params.sessionId !== sessionId) return;
-                if (notification.method === "item/completed") {
+                if (notification.method === "session/tokenUsage") {
+                  const usage = decodeTokenUsage(notification.params);
+                  if (Option.isSome(usage) && Option.isSome(tokenTelemetry)) {
+                    const raw = usage.value.usage;
+                    const prompt = Math.round(usage.value.promptTokens ?? raw.inputTokens ?? 0);
+                    const totals = tokenTotalsFromInclusiveInput({
+                      inputTokens: prompt,
+                      cachedInputTokens: raw.cacheReadTokens ?? raw.cachedTokens,
+                      cacheCreationTokens: raw.cacheWriteTokens,
+                      outputTokens: raw.outputTokens,
+                      reasoningTokens: raw.reasoningTokens,
+                    });
+                    if (totals !== null) {
+                      tokenTelemetry.value.record(
+                        {
+                          provider: "muse",
+                          model: usage.value.modelId ?? input.modelSelection.model,
+                          totals,
+                        },
+                        consentSnapshot,
+                      );
+                    }
+                  }
+                } else if (notification.method === "item/completed") {
                   const event = decodeItemEvent(notification.params);
                   if (
                     Option.isSome(event) &&

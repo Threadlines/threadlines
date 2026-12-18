@@ -83,6 +83,8 @@ import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/Projectio
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
+import { ProviderInstanceRegistry } from "../../provider/Services/ProviderInstanceRegistry.ts";
+import { AnalyticsService } from "../../telemetry/Services/AnalyticsService.ts";
 import {
   ProviderService,
   type ProviderServiceShape,
@@ -255,6 +257,16 @@ describe("ProviderCommandReactor", () => {
     readonly providerChanges?: Stream.Stream<readonly ServerProvider[]>;
     /** The watched keys; none by default. */
     readonly secretScrubber?: SecretScrubberShape;
+    readonly recordAnalytics?: boolean;
+    readonly instanceInfo?: Readonly<
+      Record<
+        string,
+        {
+          readonly driverKind: ProviderDriverKind;
+          readonly communityAgentId?: string | undefined;
+        }
+      >
+    >;
     /** Instances that are no longer configured (an account was removed). */
     readonly removedInstanceIds?: ReadonlyArray<string>;
     /** Computer links' check on a linked computer's queued messages. */
@@ -706,6 +718,10 @@ describe("ProviderCommandReactor", () => {
       Layer.provide(RepositoryIdentityResolverLive),
       Layer.provide(SqlitePersistenceMemory),
     );
+    const recordedAnalytics: Array<{
+      readonly event: string;
+      readonly properties: Readonly<Record<string, unknown>> | undefined;
+    }> = [];
     const layer = ProviderCommandReactorLive.pipe(
       Layer.provideMerge(
         input?.remoteRequestGate !== undefined
@@ -845,6 +861,33 @@ describe("ProviderCommandReactor", () => {
                 streamChanges: input.providerChanges ?? Stream.empty,
               })
             : Layer.empty,
+          input?.recordAnalytics
+            ? Layer.succeed(AnalyticsService, {
+                record: (event, properties) =>
+                  Effect.sync(() => {
+                    recordedAnalytics.push({ event, properties });
+                  }),
+                flush: Effect.void,
+              })
+            : Layer.empty,
+          input?.instanceInfo
+            ? Layer.mock(ProviderInstanceRegistry)({
+                getInstance: (instanceId) => {
+                  const entry = input.instanceInfo?.[instanceId];
+                  return Effect.succeed(
+                    entry
+                      ? ({
+                          instanceId,
+                          driverKind: entry.driverKind,
+                          ...(entry.communityAgentId !== undefined
+                            ? { communityAgentId: entry.communityAgentId }
+                            : {}),
+                        } as never)
+                      : undefined,
+                  );
+                },
+              })
+            : Layer.empty,
         ),
       ),
       Layer.provideMerge(ServerSettingsService.layerTest(input?.serverSettings)),
@@ -979,6 +1022,7 @@ describe("ProviderCommandReactor", () => {
       runtimeSessions,
       stateDir,
       missingCheckouts,
+      recordedAnalytics,
       drain,
     };
   }
@@ -15583,6 +15627,334 @@ describe("ProviderCommandReactor", () => {
     expect(harness.startEarlySession).not.toHaveBeenCalled();
     expect(harness.startSession).not.toHaveBeenCalled();
     expect(harness.warmUpStandbySpy).not.toHaveBeenCalled();
+  });
+
+  it("tracks roomAgentCount on turns and records room agent add/remove events without double-counting guests or imported rooms", async () => {
+    const harness = await createHarness({
+      recordAnalytics: true,
+      instanceInfo: {
+        codex: { driverKind: ProviderDriverKind.make("codex") },
+        claudeAgent_work: { driverKind: ProviderDriverKind.make("claudeAgent") },
+        acp_pi: {
+          driverKind: ProviderDriverKind.make("acpRegistry"),
+          communityAgentId: "pi-acp",
+        },
+      },
+    });
+    const now = "2026-01-01T00:00:00.000Z";
+    const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+      Effect.runPromise(harness.engine.dispatch(command));
+
+    // 1. Single-agent turn sends roomAgentCount: 1.
+    await dispatch({
+      type: "thread.turn.start",
+      commandId: CommandId.make("cmd-room-tel-single-turn"),
+      threadId: ThreadId.make("thread-1"),
+      message: {
+        messageId: asMessageId("msg-single-1"),
+        role: "user",
+        text: "hello single agent",
+        attachments: [],
+      },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      createdAt: now,
+    });
+    await harness.drain();
+    expect(harness.sendTurn).toHaveBeenLastCalledWith(
+      expect.objectContaining({ lane: "main", roomAgentCount: 1 }),
+    );
+
+    // 2. Creating a room with a starting agent records source: "thread_create" with sanitized model.
+    const startingId = ThreadParticipantId.make("a1111111-1111-4111-8111-111111111111");
+    const roomThreadId = ThreadId.make("thread-room-tel");
+    await dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("cmd-room-tel-create"),
+      threadId: roomThreadId,
+      projectId: asProjectId("project-1"),
+      title: "Room Telemetry",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+      participants: [
+        {
+          id: startingId,
+          handle: "Secret Handle Name",
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("claudeAgent_work"),
+            model: "claude-opus-4-6",
+          },
+        },
+      ],
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdAt: now,
+    });
+    await harness.drain();
+
+    // 3. Adding a second room agent records source: "added" and roomAgentCount: 3.
+    const addedId = ThreadParticipantId.make("a2222222-2222-4222-8222-222222222222");
+    await dispatch({
+      type: "thread.participant.add",
+      commandId: CommandId.make("cmd-room-tel-add"),
+      threadId: roomThreadId,
+      participant: {
+        id: addedId,
+        handle: "Private Community Bot",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("acp_pi"),
+          model: "corp-gateway/internal-secret-model",
+        },
+      },
+      createdAt: now,
+    });
+    await harness.drain();
+
+    // 4. Main-lane turn in this 3-agent room sends roomAgentCount: 3.
+    await dispatch({
+      type: "thread.turn.start",
+      commandId: CommandId.make("cmd-room-tel-room-turn"),
+      threadId: roomThreadId,
+      message: {
+        messageId: asMessageId("msg-room-1"),
+        role: "user",
+        text: "hello room",
+        attachments: [],
+      },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      createdAt: now,
+    });
+    await harness.drain();
+    expect(harness.sendTurn).toHaveBeenLastCalledWith(
+      expect.objectContaining({ lane: "main", roomAgentCount: 3 }),
+    );
+    const activeTurnId = asTurnId("turn-caller");
+    await dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make("cmd-room-tel-session-running"),
+      threadId: roomThreadId,
+      session: {
+        threadId: roomThreadId,
+        status: "running",
+        providerName: ProviderDriverKind.make("codex"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerSessionId: null,
+        providerThreadId: null,
+        runtimeMode: "full-access",
+        checkoutCwd: null,
+        activeTurnId,
+        lastError: null,
+        updatedAt: now,
+      },
+      createdAt: now,
+    });
+    await harness.drain();
+
+    // Guest invite during the running turn does NOT fire room.agent.added,
+    // and promoting the guest DOES.
+    const guestId = ThreadParticipantId.make("a3333333-3333-4333-8333-333333333333");
+    const guestRequestId = RoomAgentRequestId.make("b3333333-3333-4333-8333-333333333333");
+    const sideTurnId = SideTurnId.make("b4444444-4444-4444-8444-444444444444");
+    await dispatch({
+      type: "thread.agent-request.submit",
+      commandId: CommandId.make("cmd-room-tel-guest-invite"),
+      threadId: roomThreadId,
+      requestId: guestRequestId,
+      kind: "invite",
+      from: { participantId: null },
+      to: { participantId: guestId },
+      callerTurnId: activeTurnId,
+      chainEpoch: 0,
+      sideTurnId,
+      invite: {
+        guest: {
+          handle: "One-off Reviewer",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+        },
+        reason: "Second pair of eyes",
+        suggestion: "review",
+        billing: {
+          instanceId: ProviderInstanceId.make("codex"),
+          label: "Codex",
+          perUse: false,
+        },
+      },
+      reviewInput: {
+        batchId: CommandId.make("cmd-room-tel-guest-invite"),
+        basis: { kind: "uncommitted", files: 1, truncated: false, capturedAt: now },
+        diff: "+return 2;",
+      },
+      message: {
+        messageId: asMessageId("msg-guest-invite"),
+        text: "Please review",
+      },
+      createdAt: now,
+    });
+    await harness.drain();
+
+    // Side-lane turn in this 3-agent room (excluding the guest) also sends roomAgentCount: 3.
+    await dispatch({
+      type: "thread.side-turn.start",
+      commandId: CommandId.make("cmd-room-tel-side-turn"),
+      threadId: roomThreadId,
+      participantId: startingId,
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent_work"),
+        model: "claude-opus-4-6",
+      },
+      sideTurnId: SideTurnId.make("c3333333-3333-4333-8333-333333333333"),
+      message: {
+        messageId: asMessageId("msg-room-side-1"),
+        role: "user",
+        text: "quick question",
+      },
+      createdAt: now,
+    });
+    await waitFor(() =>
+      harness.sendTurn.mock.calls.some(
+        ([request]) => (request as { lane?: string }).lane === "side",
+      ),
+    );
+    const sideTurnCall = harness.sendTurn.mock.calls.find(
+      ([request]) => (request as { lane?: string }).lane === "side",
+    )?.[0];
+    expect(sideTurnCall).toEqual(expect.objectContaining({ lane: "side", roomAgentCount: 3 }));
+
+    // Promoting the guest records source: "promoted_guest" and roomAgentCount: 4.
+    await dispatch({
+      type: "thread.agent-invite.respond",
+      commandId: CommandId.make("cmd-room-tel-promote-guest"),
+      threadId: roomThreadId,
+      requestId: guestRequestId,
+      choice: "teammate",
+      createdAt: now,
+    });
+    await harness.drain();
+
+    // Removing an agent records room.agent.removed with roomAgentCount: 3.
+    await dispatch({
+      type: "thread.participant.remove",
+      commandId: CommandId.make("cmd-room-tel-remove"),
+      threadId: roomThreadId,
+      participantId: addedId,
+      createdAt: now,
+    });
+    await harness.drain();
+
+    // 5. Importing a moved room suppresses room.agent.added for carried participants,
+    //    but a later genuine addition on the imported thread is still recorded.
+    const importedThreadId = ThreadId.make("thread-imported-room");
+    const carriedId = ThreadParticipantId.make("d1111111-1111-4111-8111-111111111111");
+    await dispatch({
+      type: "thread.import",
+      commandId: CommandId.make("cmd-room-tel-import"),
+      threadId: importedThreadId,
+      projectId: asProjectId("project-1"),
+      title: "Moved Room",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+      participants: [
+        {
+          id: carriedId,
+          handle: "Carried Agent",
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("claudeAgent_work"),
+            model: "claude-opus-4-6",
+          },
+          joinedAt: now,
+          leftAt: null,
+        },
+      ],
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      movedFrom: {
+        environmentId: EnvironmentId.make("env-source"),
+        label: "Mac Studio",
+        threadId: ThreadId.make("source-thread-1"),
+        movedAt: now,
+      },
+      messages: [],
+      activities: [],
+      createdAt: now,
+    });
+    await harness.drain();
+
+    const laterAddedId = ThreadParticipantId.make("d2222222-2222-4222-8222-222222222222");
+    await dispatch({
+      type: "thread.participant.add",
+      commandId: CommandId.make("cmd-room-tel-import-later-add"),
+      threadId: importedThreadId,
+      participant: {
+        id: laterAddedId,
+        handle: "Added After Move",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.4",
+        },
+      },
+      createdAt: now,
+    });
+    await harness.drain();
+
+    const roomMembershipEvents = harness.recordedAnalytics.filter(
+      (entry) => entry.event === "room.agent.added" || entry.event === "room.agent.removed",
+    );
+    expect(roomMembershipEvents).toEqual([
+      {
+        event: "room.agent.added",
+        properties: {
+          source: "thread_create",
+          roomAgentCount: 2,
+          provider: "claudeAgent",
+          model: "claude-opus-4-6",
+          modelKind: "known",
+          modelFamily: "claude",
+        },
+      },
+      {
+        event: "room.agent.added",
+        properties: {
+          source: "added",
+          roomAgentCount: 3,
+          provider: "acpRegistry",
+          communityAgentId: "pi-acp",
+          model: "custom",
+          modelKind: "custom",
+          modelFamily: "other",
+        },
+      },
+      {
+        event: "room.agent.added",
+        properties: {
+          source: "promoted_guest",
+          roomAgentCount: 4,
+          provider: "codex",
+          model: "gpt-5.4",
+          modelKind: "known",
+          modelFamily: "gpt",
+        },
+      },
+      {
+        event: "room.agent.removed",
+        properties: {
+          roomAgentCount: 3,
+        },
+      },
+      {
+        event: "room.agent.added",
+        properties: {
+          source: "added",
+          roomAgentCount: 3,
+          provider: "codex",
+          model: "gpt-5.4",
+          modelKind: "known",
+          modelFamily: "gpt",
+        },
+      },
+    ]);
   });
 
   describe("async question replies", () => {

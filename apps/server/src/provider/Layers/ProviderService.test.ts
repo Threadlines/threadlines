@@ -793,7 +793,12 @@ it.effect(
           runtimeMode: "full-access",
         });
         yield* advanceTestClock(300);
-        const turn = yield* provider.sendTurn({ threadId, input: "hello", requestedAt });
+        const turn = yield* provider.sendTurn({
+          threadId,
+          input: "hello",
+          requestedAt,
+          roomAgentCount: 3,
+        });
         const turnEvent = (eventId: string) => ({
           eventId: asEventId(eventId),
           provider: ProviderDriverKind.make("codex"),
@@ -830,6 +835,8 @@ it.effect(
 
       const started = recorded.find((entry) => entry.event === "provider.session.started");
       assert.include(started?.properties, { sessionStartKind: "fresh", startMs: 700 });
+      const sent = recorded.find((entry) => entry.event === "provider.turn.sent");
+      assert.include(sent?.properties, { roomAgentCount: 3 });
       const samples = recorded.filter((entry) => entry.event === "provider.turn.first_output");
       assert.equal(samples.length, 1);
       const sample = samples[0]?.properties;

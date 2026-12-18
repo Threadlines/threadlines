@@ -26,6 +26,12 @@ import { NodeServices } from "@effect/platform-node";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { ServerConfig } from "../../config.ts";
+import { AnalyticsService } from "../../telemetry/Services/AnalyticsService.ts";
+import {
+  makeTokenUsageTelemetryLayer,
+  PROVIDER_TOKENS_PROCESSED_EVENT,
+  TokenUsageTelemetry,
+} from "../../telemetry/TokenUsageTelemetry.ts";
 import { makeCursorSdkTextGeneration } from "../../textGeneration/CursorSdkTextGeneration.ts";
 import { makeCursorSdkAuthFlows } from "../cursorSdk/CursorSdkAuth.ts";
 import {
@@ -2163,6 +2169,214 @@ describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
           yield* adapter.stopSession(threadId);
         }).pipe(Effect.provide(layer)),
       ),
+    );
+  });
+
+  it("records Cursor run and textgen tokens and drops pre-opt-out async agent.usage completions", async () => {
+    const repoDir = await makeTempDir("cursor-token-telemetry-");
+    const instanceId = ProviderInstanceId.make("cursor");
+
+    let enabled = true;
+    const disabledListeners = new Set<() => void>();
+    const recordedEvents: Array<{
+      readonly event: string;
+      readonly properties: Record<string, unknown>;
+    }> = [];
+
+    const analyticsLayer = Layer.succeed(AnalyticsService, {
+      record: (event, properties = {}) =>
+        Effect.sync(() => {
+          recordedEvents.push({ event, properties });
+        }),
+      flush: Effect.void,
+      consent: {
+        isEnabledSync: () => enabled,
+        onDisabled: (listener) => {
+          disabledListeners.add(listener);
+          return () => {
+            disabledListeners.delete(listener);
+          };
+        },
+      },
+    });
+    const toggleConsent = (next: boolean) => {
+      enabled = next;
+      if (!next) {
+        for (const listener of disabledListeners) listener();
+      }
+    };
+
+    const telemetryLayer = makeTokenUsageTelemetryLayer({ interval: Duration.days(1) }).pipe(
+      Layer.provide(analyticsLayer),
+    );
+    const layer = ServerConfig.layerTest(repoDir, { prefix: "cursor-tokens-" }).pipe(
+      Layer.provideMerge(NodeServices.layer),
+      Layer.provideMerge(telemetryLayer),
+    );
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const telemetry = yield* TokenUsageTelemetry;
+          let runSeq = 0;
+          let usageCallCount = 0;
+          const releaseSecondUsage = yield* Deferred.make<void>();
+          const secondUsageStarted = yield* Deferred.make<void>();
+
+          const worker = yield* makeFakeWorker({
+            onRequest: (method, params, emit) => {
+              switch (method) {
+                case "agent.create":
+                  return Effect.succeed({ agentId: "sdk-tokens-1" } as never);
+                case "agent.send": {
+                  const p = params as { sessionKey: string };
+                  const runId = `run-tokens-${++runSeq}`;
+                  setTimeout(() => {
+                    emit({
+                      type: "run.completed",
+                      sessionKey: p.sessionKey,
+                      runId,
+                      status: "finished",
+                      result: "Done",
+                      modelId: "composer-2",
+                      usage: {
+                        inputTokens: 500,
+                        outputTokens: 80,
+                        cacheReadTokens: 200,
+                        cacheWriteTokens: 50,
+                        reasoningTokens: 20,
+                      },
+                    });
+                  }, 5);
+                  return Effect.succeed({ runId } as never);
+                }
+                case "agent.usage": {
+                  usageCallCount += 1;
+                  const runUsage = {
+                    inputTokens: 500,
+                    outputTokens: 80,
+                    cacheReadTokens: 200,
+                    cacheWriteTokens: 50,
+                    reasoningTokens: 20,
+                  };
+                  if (usageCallCount === 1) {
+                    return Effect.succeed({
+                      usage: runUsage,
+                      runUsageRef: "u-1",
+                      runs: [
+                        {
+                          runId: "u-1",
+                          usage: runUsage,
+                          cost: { rawCostCents: 1, chargedCents: 0 },
+                        },
+                      ],
+                    } as never);
+                  }
+                  return Deferred.succeed(secondUsageStarted, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseSecondUsage)),
+                    Effect.as({
+                      usage: runUsage,
+                      runUsageRef: "u-2",
+                      runs: [
+                        {
+                          runId: "u-1",
+                          usage: runUsage,
+                          cost: { rawCostCents: 1, chargedCents: 0 },
+                        },
+                        {
+                          runId: "u-2",
+                          usage: runUsage,
+                          cost: { rawCostCents: 1, chargedCents: 0 },
+                        },
+                      ],
+                    } as never),
+                  );
+                }
+                case "textgen.run":
+                  return Effect.succeed({
+                    text: JSON.stringify({ title: "Fix telemetry" }),
+                    usage: {
+                      inputTokens: 300,
+                      outputTokens: 40,
+                      cacheReadTokens: 100,
+                      cacheWriteTokens: 0,
+                      reasoningTokens: 10,
+                    },
+                  } as never);
+                case "agent.close":
+                  return Effect.succeed({ closed: true } as never);
+                default:
+                  return Effect.succeed({} as never);
+              }
+            },
+          });
+
+          const adapter = yield* makeCursorSdkAdapter({
+            instanceId,
+            settings: decodeCursorSettings({ enabled: true }),
+            worker: worker.client,
+            catalog: () => CATALOG,
+            recordTurnUsage: () => Effect.void,
+          });
+          const threadId = ThreadId.make("cursor-tokens-thread");
+          yield* adapter.startSession({
+            threadId,
+            cwd: repoDir,
+            runtimeMode: "full-access",
+            modelSelection: { instanceId, model: "composer-2" },
+          });
+
+          // Turn 1: completes normally while opted in.
+          yield* adapter.sendTurn({ threadId, input: "Turn 1" });
+          yield* Effect.sleep(Duration.millis(25));
+
+          // Text generation (used by snapshot reviews too): records tokens from textgen.run.
+          const textGen = yield* makeCursorSdkTextGeneration({
+            label: "Cursor",
+            worker: worker.client,
+            catalog: () => CATALOG,
+          });
+          yield* textGen.generateThreadTitle({
+            cwd: repoDir,
+            message: "Fix telemetry",
+            modelSelection: { instanceId, model: "composer-2" },
+          });
+
+          // Flush Turn 1 + TextGen before testing opt-out race on Turn 2.
+          yield* telemetry.flush;
+          expect(recordedEvents).toEqual([
+            {
+              event: PROVIDER_TOKENS_PROCESSED_EVENT,
+              properties: {
+                provider: "cursor",
+                model: "composer-2",
+                modelKind: "known",
+                modelFamily: "cursor",
+                totalTokens: 920,
+                uncachedInputTokens: 450,
+                cachedInputTokens: 300,
+                cacheCreationTokens: 50,
+                outputTokens: 120,
+                reasoningTokens: 30,
+              },
+            },
+          ]);
+          recordedEvents.length = 0;
+
+          // Turn 2: starts opted in, then user disables AND re-enables telemetry while
+          // async agent.usage is in flight. Turn 2's pre-opt-out usage MUST be dropped!
+          yield* adapter.sendTurn({ threadId, input: "Turn 2" });
+          yield* Deferred.await(secondUsageStarted);
+          toggleConsent(false);
+          toggleConsent(true);
+          yield* Deferred.succeed(releaseSecondUsage, undefined);
+          yield* Effect.sleep(Duration.millis(25));
+          yield* telemetry.flush;
+
+          expect(recordedEvents).toEqual([]);
+          yield* adapter.stopSession(threadId);
+        }),
+      ).pipe(Effect.provide(layer)),
     );
   });
 });

@@ -230,8 +230,12 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       // Leftovers of interrupted installs; best effort, off the start path.
       yield* Effect.forkDetach(context.installer.prune.pipe(Effect.ignore));
 
+      // Only an agent added from the registry has a listing: one whose
+      // settings name something else stays unnamed in analytics.
+      const communityAgentId = listing !== null ? agentId : undefined;
       const instance = yield* makeAcpProviderDriver(
         makeAcpRegistryDescriptor(descriptorInput),
+        communityAgentId !== undefined ? { communityAgentId } : undefined,
       ).create(input);
       refresh = instance.snapshot.refresh.pipe(Effect.forkDetach, Effect.asVoid);
 
@@ -251,9 +255,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       });
       return {
         ...instance,
-        // Only an agent added from the registry has a listing: one whose
-        // settings name something else stays unnamed in analytics.
-        communityAgentId: listing !== null ? agentId : undefined,
+        communityAgentId,
         textGeneration: noTextGeneration(displayName),
         authFlows,
       };

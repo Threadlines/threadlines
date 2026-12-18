@@ -64,6 +64,7 @@ import { layerConfig as SqlitePersistenceLayerLive } from "./persistence/Layers/
 import { ServerLifecycleEventsLive } from "./serverLifecycleEvents.ts";
 import { AnalyticsServiceLayerLive } from "./telemetry/Layers/AnalyticsService.ts";
 import { ProviderReadinessTelemetryLive } from "./telemetry/Layers/ProviderReadinessTelemetry.ts";
+import { TokenUsageTelemetryLive } from "./telemetry/TokenUsageTelemetry.ts";
 import { ProviderSessionDirectoryLive } from "./provider/Layers/ProviderSessionDirectory.ts";
 import { ProviderSessionRuntimeRepositoryLive } from "./persistence/Layers/ProviderSessionRuntime.ts";
 import { ProviderAdapterRegistryLive } from "./provider/Layers/ProviderAdapterRegistry.ts";
@@ -895,7 +896,13 @@ const RuntimeDependenciesLive = RuntimeCoreDependenciesLive.pipe(
   Layer.provideMerge(ProcessDiagnosticsLayerLive),
   Layer.provideMerge(TraceDiagnostics.layer),
   // Same ServerSettingsLive instance as RuntimeCoreDependenciesLive: Effect memoizes it.
-  Layer.provideMerge(AnalyticsServiceLayerLive.pipe(Layer.provide(ServerSettingsLive))),
+  // TokenUsageTelemetry sits above AnalyticsService so shutdown flushes daily token buckets
+  // into AnalyticsService before AnalyticsService flushes batches to PostHog.
+  Layer.provideMerge(
+    TokenUsageTelemetryLive.pipe(
+      Layer.provideMerge(AnalyticsServiceLayerLive.pipe(Layer.provide(ServerSettingsLive))),
+    ),
+  ),
   Layer.provideMerge(ExternalLauncher.layer),
   Layer.provideMerge(ServerLifecycleEventsLive),
   Layer.provide(NetService.layer),

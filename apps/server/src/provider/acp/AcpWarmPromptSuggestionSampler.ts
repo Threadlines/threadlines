@@ -46,6 +46,7 @@ import {
 import { resolveAcpSpawnPlan } from "./AcpSessionRuntime.ts";
 import {
   type AcpSessionModeState,
+  acpTurnUsageTotals,
   extractModelConfigId,
   findModelConfigOption,
   isModeConfigOption,
@@ -53,6 +54,7 @@ import {
   legacyControlConfigOptions,
   parseSessionModeState,
 } from "./AcpRuntimeModel.ts";
+import { TokenUsageTelemetry } from "../../telemetry/TokenUsageTelemetry.ts";
 
 export const DEFAULT_WARM_SUGGESTION_IDLE_MS = 10 * 60_000;
 export const DEFAULT_WARM_SUGGESTION_MAX_SESSIONS = 50;
@@ -223,9 +225,11 @@ export function makeWarmAcpPromptSuggestionSampler<Settings extends AcpProviderS
   const maxSessions = Math.max(1, input.maxSessions ?? DEFAULT_WARM_SUGGESTION_MAX_SESSIONS);
   const timeoutMs = input.timeoutMs ?? DEFAULT_WARM_SUGGESTION_TIMEOUT_MS;
   const nativeControls = descriptor.sessionControls === "native";
+  const usageTotalsOf = descriptor.turnUsageTotals ?? acpTurnUsageTotals;
 
   return Effect.gen(function* () {
     const parentScope = yield* Effect.scope;
+    const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
     const sampleLock = yield* Semaphore.make(1);
 
     let generation = 0;
@@ -878,10 +882,26 @@ export function makeWarmAcpPromptSuggestionSampler<Settings extends AcpProviderS
               : undefined;
           promptSent = true;
           attempt.sent = run;
+          const consentSnapshot = Option.isSome(tokenTelemetry)
+            ? tokenTelemetry.value.captureConsent()
+            : null;
           const promptResult = yield* proc.acp.agent.prompt({
             sessionId: openedSessionId,
             prompt: [{ type: "text", text: sampleInput.prompt }],
           });
+          if (Option.isSome(tokenTelemetry)) {
+            const totals = usageTotalsOf(promptResult.usage);
+            if (totals !== null) {
+              tokenTelemetry.value.record(
+                {
+                  provider: descriptor.driverKind,
+                  model: resolvedLiveModel?.slug ?? sampleInput.model,
+                  totals,
+                },
+                consentSnapshot,
+              );
+            }
+          }
           stopReason = promptResult.stopReason;
           completedNormally = true;
           if (run.sawToolCall || promptResult.stopReason === "cancelled") {

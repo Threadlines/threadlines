@@ -10,7 +10,11 @@
  *
  * @module textGeneration/PiTextGeneration
  */
-import { type ProviderInstanceEnvironment, TextGenerationError } from "@threadlines/contracts";
+import {
+  ProviderDriverKind,
+  type ProviderInstanceEnvironment,
+  TextGenerationError,
+} from "@threadlines/contracts";
 import { getModelSelectionStringOptionValue } from "@threadlines/shared/model";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -39,12 +43,17 @@ import {
 } from "../provider/pi/PiProtocol.ts";
 import { startPiRpc } from "../provider/pi/PiRpc.ts";
 import {
+  TokenUsageTelemetry,
+  tokenTotalsFromDisjointInput,
+} from "../telemetry/TokenUsageTelemetry.ts";
+import {
   makeTextGenerationFromText,
   REVIEW_GENERATION_TIMEOUT_MS,
   type TextGenerationRequest,
 } from "./TextGenerationFromText.ts";
 
 const GENERATION_TIMEOUT = Duration.seconds(180);
+const PI_PROVIDER = ProviderDriverKind.make("pi");
 
 const PI_TEXT_GENERATION_SYSTEM_PROMPT =
   "You write short pieces of text for a developer tool: thread titles, branch names, commit messages and pull request text. Follow the instructions in the message exactly. Answer in one step with only what they ask for: never ask a question, and never write anything before or after the answer.";
@@ -63,6 +72,7 @@ export const makePiTextGeneration = (options: PiTextGenerationOptions) =>
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
 
     const generateText = (request: TextGenerationRequest) =>
       Effect.scoped(
@@ -155,6 +165,9 @@ export const makePiTextGeneration = (options: PiTextGenerationOptions) =>
 
           const settled = yield* Deferred.make<void>();
           let modelError: string | undefined;
+          const consentSnapshot = Option.isSome(tokenTelemetry)
+            ? tokenTelemetry.value.captureConsent()
+            : null;
           yield* rpc.records.pipe(
             Stream.runForEach((record) =>
               Effect.gen(function* () {
@@ -164,12 +177,36 @@ export const makePiTextGeneration = (options: PiTextGenerationOptions) =>
                 }
                 if (record.type === "message_end") {
                   const event = decodePi(PiMessageEvent)(record);
-                  if (
-                    Option.isSome(event) &&
-                    event.value.message.role === "assistant" &&
-                    event.value.message.stopReason === "error"
-                  ) {
-                    modelError = event.value.message.errorMessage ?? "Pi's model failed.";
+                  if (Option.isSome(event) && event.value.message.role === "assistant") {
+                    const message = event.value.message;
+                    if (Option.isSome(tokenTelemetry) && message.usage !== undefined) {
+                      const totals = tokenTotalsFromDisjointInput({
+                        uncachedInputTokens: message.usage.input,
+                        cachedInputTokens: message.usage.cacheRead,
+                        cacheCreationTokens: message.usage.cacheWrite,
+                        outputTokens: message.usage.output,
+                        reasoningTokens: message.usage.reasoning,
+                      });
+                      if (totals !== null) {
+                        const messageModel =
+                          message.model && message.model.trim().length > 0
+                            ? message.provider && message.provider.trim().length > 0
+                              ? `${message.provider.trim()}/${message.model.trim()}`
+                              : message.model.trim()
+                            : request.modelSelection.model;
+                        tokenTelemetry.value.record(
+                          {
+                            provider: PI_PROVIDER,
+                            model: messageModel,
+                            totals,
+                          },
+                          consentSnapshot,
+                        );
+                      }
+                    }
+                    if (message.stopReason === "error") {
+                      modelError = message.errorMessage ?? "Pi's model failed.";
+                    }
                   }
                   return;
                 }

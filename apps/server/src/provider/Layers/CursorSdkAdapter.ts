@@ -65,6 +65,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
@@ -76,6 +77,7 @@ import {
   stagedAttachmentPathKey,
 } from "../../attachmentStore.ts";
 import { ServerConfig } from "../../config.ts";
+import { TokenUsageTelemetry } from "../../telemetry/TokenUsageTelemetry.ts";
 import {
   BROWSER_MCP_SERVER_NAME,
   mcpCommandsEndpointUrl,
@@ -600,6 +602,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
   const serverConfig = yield* ServerConfig;
   const fileSystem = yield* FileSystem.FileSystem;
   const parentScope = yield* Scope.Scope;
+  const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
   const runtimeEventPubSub = yield* Effect.acquireRelease(
     PubSub.unbounded<ProviderRuntimeEvent>(),
     PubSub.shutdown,
@@ -930,19 +933,25 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
     },
   ): Effect.Effect<void> => {
     const recordTurnUsage = options.recordTurnUsage;
-    if (run.usageRecorded || !recordTurnUsage) return Effect.void;
+    const telemetry = Option.getOrUndefined(tokenTelemetry);
+    if (run.usageRecorded || (!recordTurnUsage && telemetry === undefined)) return Effect.void;
     run.usageRecorded = true;
+    const consentSnapshot = telemetry?.captureConsent() ?? null;
 
     const observed = resolveObservedRunUsage(run, input.completedUsage);
     const localTotals = observed ? cursorSdkTokenUsageToTotals(observed) : undefined;
     const hasLocalTokens = localTotals !== undefined && totalTokens(localTotals) > 0;
 
-    if (!input.fetchServerCost) {
-      ctx.usageCostBaselineValid = false;
+    if (!input.fetchServerCost || (!recordTurnUsage && hasLocalTokens)) {
+      if (!input.fetchServerCost) {
+        ctx.usageCostBaselineValid = false;
+      }
       if (!hasLocalTokens) return Effect.void;
       const sessionId = ctx.agentId;
       const turnId = run.runId;
       const model = input.resolvedModel?.trim() || run.modelSlug || "default";
+      telemetry?.record({ provider: PROVIDER, model, totals: localTotals }, consentSnapshot);
+      if (!recordTurnUsage) return Effect.void;
       return Effect.gen(function* () {
         const atMs = yield* Clock.currentTimeMillis;
         yield* recordTurnUsage({
@@ -972,6 +981,8 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         Effect.suspend(() => {
           if (ledgerWritten) return Effect.void;
           ledgerWritten = true;
+          telemetry?.record({ provider: PROVIDER, model, totals }, consentSnapshot);
+          if (!recordTurnUsage) return Effect.void;
           return recordTurnUsage({
             atMs,
             sessionId,

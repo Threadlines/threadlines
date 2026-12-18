@@ -50,6 +50,10 @@ import {
 import { makeClaudeEnvironment } from "../provider/Drivers/ClaudeHome.ts";
 import { readEnvVar } from "../provider/ProviderInstanceEnvironment.ts";
 import { planCliSpawn } from "../cliSpawn.ts";
+import {
+  TokenUsageTelemetry,
+  tokenTotalsFromDisjointInput,
+} from "../telemetry/TokenUsageTelemetry.ts";
 
 const CLAUDE_TIMEOUT_MS = 180_000;
 
@@ -64,11 +68,57 @@ export const CLAUDE_TEXT_GENERATION_SYSTEM_PROMPT =
 
 /**
  * Schema for the wrapper JSON returned by `claude -p --output-format json`.
- * We only care about `structured_output`.
+ * `structured_output` holds the answer; `modelUsage` and `usage` carry token
+ * counts when the CLI includes them.
  */
 const ClaudeOutputEnvelope = Schema.Struct({
   structured_output: Schema.Unknown,
+  usage: Schema.optional(Schema.Unknown),
+  modelUsage: Schema.optional(Schema.Unknown),
 });
+
+function recordClaudeEnvelopeTokenUsage(
+  envelope: typeof ClaudeOutputEnvelope.Type,
+  fallbackModel: string,
+  telemetry: typeof TokenUsageTelemetry.Service,
+  consentSnapshot: number | null,
+): void {
+  let recordedFromModelUsage = false;
+  if (
+    envelope.modelUsage &&
+    typeof envelope.modelUsage === "object" &&
+    !Array.isArray(envelope.modelUsage)
+  ) {
+    for (const [model, raw] of Object.entries(envelope.modelUsage as Record<string, unknown>)) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const entry = raw as Record<string, unknown>;
+      const totals = tokenTotalsFromDisjointInput({
+        uncachedInputTokens: entry.inputTokens,
+        cachedInputTokens: entry.cacheReadInputTokens,
+        cacheCreationTokens: entry.cacheCreationInputTokens,
+        outputTokens: entry.outputTokens,
+        reasoningTokens: entry.thinkingTokens,
+      });
+      if (totals !== null) {
+        telemetry.record({ provider: "claudeAgent", model, totals }, consentSnapshot);
+        recordedFromModelUsage = true;
+      }
+    }
+  }
+  if (recordedFromModelUsage) return;
+  if (envelope.usage && typeof envelope.usage === "object" && !Array.isArray(envelope.usage)) {
+    const usage = envelope.usage as Record<string, unknown>;
+    const totals = tokenTotalsFromDisjointInput({
+      uncachedInputTokens: usage.input_tokens,
+      cachedInputTokens: usage.cache_read_input_tokens,
+      cacheCreationTokens: usage.cache_creation_input_tokens,
+      outputTokens: usage.output_tokens,
+    });
+    if (totals !== null) {
+      telemetry.record({ provider: "claudeAgent", model: fallbackModel, totals }, consentSnapshot);
+    }
+  }
+}
 
 const encodeJsonString = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeClaudeOutputEnvelope = Schema.decodeEffect(Schema.fromJsonString(ClaudeOutputEnvelope));
@@ -89,6 +139,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
 ) {
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const claudeEnvironment = yield* makeClaudeEnvironment(claudeSettings, environment);
+  const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
 
   const readStreamAsString = <E>(
     operation: string,
@@ -300,6 +351,10 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       return stdout;
     });
 
+    const consentSnapshot = Option.isSome(tokenTelemetry)
+      ? tokenTelemetry.value.captureConsent()
+      : null;
+
     const rawStdout = yield* runClaudeCommand().pipe(
       Effect.scoped,
       Effect.timeoutOption(CLAUDE_TIMEOUT_MS),
@@ -325,6 +380,15 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         ),
       ),
     );
+
+    if (Option.isSome(tokenTelemetry)) {
+      recordClaudeEnvelopeTokenUsage(
+        envelope,
+        modelSelection.model,
+        tokenTelemetry.value,
+        consentSnapshot,
+      );
+    }
 
     const decodeOutput = Schema.decodeEffect(outputSchemaJson);
     return yield* decodeOutput(envelope.structured_output).pipe(

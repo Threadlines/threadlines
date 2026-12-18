@@ -2522,8 +2522,20 @@ const makeCodexSessionRuntimeIn = (
           providerThreadId,
         );
         if (childParentTurnId && shouldSuppressChildConversationNotification(notification.method)) {
-          // Keep child turns out of the parent's lifecycle, but use them to
-          // track real work after a follow-up instead of guessing from messages.
+          // Keep child turns out of the parent's lifecycle, but forward child
+          // token usage for telemetry (never mapped onto the parent UI meter)
+          // and child status to track real work after a follow-up.
+          if (notification.method === "thread/tokenUsage/updated") {
+            yield* emitEvent({
+              kind: "notification",
+              threadId: options.threadId,
+              method: "subagent/tokenUsage/updated",
+              ...(providerConversationId ? { providerThreadId: providerConversationId } : {}),
+              turnId: childParentTurnId,
+              payload: notification.params,
+            });
+            return;
+          }
           const childStatus = readCollabChildTurnStatus(notification);
           if (childStatus) {
             yield* emitEvent({

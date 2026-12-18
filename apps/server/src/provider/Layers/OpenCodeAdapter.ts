@@ -91,6 +91,10 @@ import {
 import { buildFileAttachmentNote, isLargeTextAttachment } from "../fileAttachmentPrompt.ts";
 import { ServerConfig } from "../../config.ts";
 import {
+  TokenUsageTelemetry,
+  tokenTotalsFromDisjointInput,
+} from "../../telemetry/TokenUsageTelemetry.ts";
+import {
   mcpEndpointUrl,
   mcpCommandsEndpointUrl,
   mcpComputerEndpointUrl,
@@ -278,6 +282,7 @@ interface ChildAgent {
   background: boolean;
   status: "running" | "completed" | "failed" | "interrupted";
   lastText: string;
+  model?: OpenCodeModelRef | undefined;
 }
 
 interface ToolCall {
@@ -776,7 +781,49 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
     const fileSystem = yield* FileSystem.FileSystem;
     const serverConfig = yield* ServerConfig;
     const adapterScope = yield* Scope.Scope;
+    const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
     const { manager, nativeEventLogger } = options;
+
+    const recordOpenCodeTokens = (
+      ctx: SessionContext,
+      sessionId: string,
+      tokens: OpenCodeTokens,
+      explicitModel?: string,
+      consentSnapshot?: number | null,
+    ) => {
+      if (Option.isNone(tokenTelemetry)) return;
+      const reasoning =
+        typeof tokens.reasoning === "number" &&
+        Number.isFinite(tokens.reasoning) &&
+        tokens.reasoning > 0
+          ? Math.round(tokens.reasoning)
+          : 0;
+      const output =
+        typeof tokens.output === "number" && Number.isFinite(tokens.output) && tokens.output > 0
+          ? Math.round(tokens.output)
+          : 0;
+      const totals = tokenTotalsFromDisjointInput({
+        uncachedInputTokens: tokens.input,
+        cachedInputTokens: tokens.cache?.read,
+        cacheCreationTokens: tokens.cache?.write,
+        // OpenCode reports output exclusive of reasoning; Threadlines' contract folds reasoning into output.
+        outputTokens: output + reasoning,
+        reasoningTokens: reasoning,
+      });
+      if (totals === null) return;
+      const childModel =
+        sessionId !== ctx.rootSessionId ? ctx.children.get(sessionId)?.model : undefined;
+      const modelRef = childModel ?? ctx.model;
+      const model = explicitModel ?? (modelRef ? openCodeModelSlug(modelRef) : ctx.session.model);
+      tokenTelemetry.value.record(
+        {
+          provider: PROVIDER,
+          model,
+          totals,
+        },
+        consentSnapshot,
+      );
+    };
     const boundInstanceId = options.instanceId;
 
     const runtimeEvents = yield* PubSub.unbounded<ProviderRuntimeEvent>();
@@ -1723,6 +1770,9 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           ) {
             return;
           }
+          const suggestionConsent = Option.isSome(tokenTelemetry)
+            ? tokenTelemetry.value.captureConsent()
+            : null;
           const generated = yield* runOpenCode(
             "session.generate",
             (signal) =>
@@ -1732,6 +1782,15 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
               ),
             { timeoutMs: OPENCODE_SUGGESTION_TIMEOUT_MS },
           );
+          if (generated?.tokens) {
+            recordOpenCodeTokens(
+              ctx,
+              ctx.rootSessionId,
+              generated.tokens,
+              input.model,
+              suggestionConsent,
+            );
+          }
           const suggestion = openCodeSuggestionFromGenerate(generated?.text);
           yield* Effect.annotateCurrentSpan({
             "opencode.suggestion.kept": suggestion !== undefined,
@@ -2411,12 +2470,25 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                   );
                 }
               }
+            } else if (!isRoot && sessionId !== undefined && event.data.model) {
+              const child = ctx.children.get(sessionId);
+              if (child) {
+                child.model = {
+                  providerID: event.data.model.providerID,
+                  id: event.data.model.id,
+                  ...(event.data.model.variant ? { variant: event.data.model.variant } : {}),
+                };
+              }
             }
             return;
           case "session.step.ended":
           case "session.step.failed": {
             const tokens = event.data.tokens;
-            if (!isRoot || !tokens) return;
+            if (!tokens) return;
+            if (sessionId !== undefined) {
+              recordOpenCodeTokens(ctx, sessionId, tokens);
+            }
+            if (!isRoot) return;
             yield* emitTokenUsage(ctx, tokens);
             return;
           }
@@ -2636,8 +2708,11 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           }
           case "session.compaction.ended":
           case "session.compaction.failed": {
-            if (!isRoot) return;
             const failed = event.type === "session.compaction.failed";
+            if (!failed && sessionId !== undefined && event.data.tokens) {
+              recordOpenCodeTokens(ctx, sessionId, event.data.tokens);
+            }
+            if (!isRoot) return;
             const active = ctx.activeCompaction;
             ctx.activeCompaction = undefined;
             const turnId = active !== undefined ? active.turnId : ctx.activeTurn?.turnId;

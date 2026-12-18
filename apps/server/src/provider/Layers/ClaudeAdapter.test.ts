@@ -66,6 +66,10 @@ import { attachmentRelativePath, createAttachmentId } from "../../attachmentStor
 import { ServerConfig } from "../../config.ts";
 import { isProcessRunning, startTestAgentProcess } from "../testAgentProcess.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import {
+  TokenUsageTelemetry,
+  type TokenUsageTelemetrySample,
+} from "../../telemetry/TokenUsageTelemetry.ts";
 import { canMakeSymlinks } from "../../testUtils/symlinks.ts";
 import { ProviderAdapterValidationError } from "../Errors.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
@@ -16539,6 +16543,429 @@ describe("Claude Code 2.1.336 and 2.1.337 changes", () => {
           Effect.provideService(Random.Random, makeDeterministicRandomService()),
           Effect.provide(harness.layer),
         );
+      },
+    );
+
+    it.effect(
+      "records per-turn modelUsage deltas, handles /clear resets, and avoids counting resumed transcript history",
+      () => {
+        const recorded: Array<TokenUsageTelemetrySample> = [];
+        const telemetryLayer = Layer.succeed(TokenUsageTelemetry, {
+          captureConsent: () => 0,
+          record: (sample, consent) => {
+            if (consent !== null) recorded.push(sample);
+          },
+          flush: Effect.void,
+        });
+        const freshHarness = makeHarness();
+        const resumedSessionId = "550e8400-e29b-41d4-a716-446655440099";
+        const seeded = seedClaudeTranscript(resumedSessionId);
+        const resumedHarness = makeHarness({ environment: seeded.environment });
+
+        return Effect.gen(function* () {
+          // 1. Fresh session: multi-model deltas, /clear reset, and result.usage fallback.
+          yield* Effect.gen(function* () {
+            const adapter = yield* ClaudeAdapter;
+            const session = yield* adapter.startSession({
+              threadId: THREAD_ID,
+              provider: ProviderDriverKind.make("claudeAgent"),
+              modelSelection: createModelSelection(
+                ProviderInstanceId.make("claudeAgent"),
+                "claude-sonnet-4-6",
+              ),
+              runtimeMode: "full-access",
+            });
+
+            // Turn 1: main model + haiku subagent in cumulative modelUsage.
+            yield* adapter.sendTurn({
+              threadId: session.threadId,
+              input: "first turn",
+              attachments: [],
+            });
+            const turn1Done = yield* Stream.runHead(
+              adapter.streamEvents.pipe(Stream.filter((e) => e.type === "turn.completed")),
+            ).pipe(Effect.forkChild);
+            freshHarness.query.emit({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              num_turns: 2,
+              result: "done 1",
+              errors: [],
+              session_id: "sdk-tokens-1",
+              uuid: "res-1",
+              usage: {
+                input_tokens: 100,
+                cache_read_input_tokens: 50,
+                cache_creation_input_tokens: 20,
+                output_tokens: 40,
+              },
+              modelUsage: {
+                "claude-sonnet-4-6": {
+                  inputTokens: 100,
+                  cacheReadInputTokens: 50,
+                  cacheCreationInputTokens: 20,
+                  outputTokens: 40,
+                },
+                "claude-haiku-4-5": {
+                  inputTokens: 30,
+                  cacheReadInputTokens: 0,
+                  cacheCreationInputTokens: 0,
+                  outputTokens: 10,
+                },
+              },
+            } as unknown as SDKMessage);
+            yield* Fiber.join(turn1Done);
+
+            // Turn 2: cumulative modelUsage grows; only the delta should be recorded.
+            yield* adapter.sendTurn({
+              threadId: session.threadId,
+              input: "second turn",
+              attachments: [],
+            });
+            const turn2Done = yield* Stream.runHead(
+              adapter.streamEvents.pipe(Stream.filter((e) => e.type === "turn.completed")),
+            ).pipe(Effect.forkChild);
+            freshHarness.query.emit({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              num_turns: 1,
+              result: "done 2",
+              errors: [],
+              session_id: "sdk-tokens-1",
+              uuid: "res-2",
+              modelUsage: {
+                "claude-sonnet-4-6": {
+                  inputTokens: 160,
+                  cacheReadInputTokens: 80,
+                  cacheCreationInputTokens: 20,
+                  outputTokens: 65,
+                },
+                "claude-haiku-4-5": {
+                  inputTokens: 30,
+                  cacheReadInputTokens: 0,
+                  cacheCreationInputTokens: 0,
+                  outputTokens: 10,
+                },
+              },
+            } as unknown as SDKMessage);
+            yield* Fiber.join(turn2Done);
+
+            // Turn 3: after /clear, modelUsage drops below previous totals -> count full current.
+            yield* adapter.sendTurn({
+              threadId: session.threadId,
+              input: "after clear",
+              attachments: [],
+            });
+            const turn3Done = yield* Stream.runHead(
+              adapter.streamEvents.pipe(Stream.filter((e) => e.type === "turn.completed")),
+            ).pipe(Effect.forkChild);
+            freshHarness.query.emit({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              num_turns: 1,
+              result: "done 3",
+              errors: [],
+              session_id: "sdk-tokens-1",
+              uuid: "res-3",
+              modelUsage: {
+                "claude-sonnet-4-6": {
+                  inputTokens: 25,
+                  cacheReadInputTokens: 5,
+                  cacheCreationInputTokens: 0,
+                  outputTokens: 12,
+                },
+              },
+            } as unknown as SDKMessage);
+            yield* Fiber.join(turn3Done);
+
+            // Turn 4: fallback to result.usage when modelUsage is absent, then Turn 5 returns
+            // cumulative modelUsage including Turn 4 -> must NOT double-count Turn 4.
+            yield* adapter.sendTurn({
+              threadId: session.threadId,
+              input: "fallback turn",
+              attachments: [],
+            });
+            const turn4Done = yield* Stream.runHead(
+              adapter.streamEvents.pipe(Stream.filter((e) => e.type === "turn.completed")),
+            ).pipe(Effect.forkChild);
+            freshHarness.query.emit({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              num_turns: 1,
+              result: "done 4",
+              errors: [],
+              session_id: "sdk-tokens-1",
+              uuid: "res-4",
+              usage: {
+                input_tokens: 15,
+                cache_read_input_tokens: 3,
+                cache_creation_input_tokens: 2,
+                output_tokens: 7,
+              },
+            } as unknown as SDKMessage);
+            yield* Fiber.join(turn4Done);
+
+            yield* adapter.sendTurn({
+              threadId: session.threadId,
+              input: "post fallback cumulative turn",
+              attachments: [],
+            });
+            const turn5Done = yield* Stream.runHead(
+              adapter.streamEvents.pipe(Stream.filter((e) => e.type === "turn.completed")),
+            ).pipe(Effect.forkChild);
+            freshHarness.query.emit({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              num_turns: 1,
+              result: "done 5",
+              errors: [],
+              session_id: "sdk-tokens-1",
+              uuid: "res-5",
+              modelUsage: {
+                // Baseline after Turn 3 (25/5/0/12) + Turn 4 (15/3/2/7) = 40/8/2/19;
+                // Turn 5 adds 10/2/0/5 -> cumulative 50/10/2/24.
+                "claude-sonnet-4-6": {
+                  inputTokens: 50,
+                  cacheReadInputTokens: 10,
+                  cacheCreationInputTokens: 2,
+                  outputTokens: 24,
+                },
+              },
+            } as unknown as SDKMessage);
+            yield* Fiber.join(turn5Done);
+          }).pipe(Effect.provide(freshHarness.layer.pipe(Layer.provide(telemetryLayer))));
+
+          // 2. Resumed session: first result seeds modelUsage baseline without counting old history,
+          // while counting BOTH main-loop result.usage and first-turn subagent assistant messages.
+          yield* Effect.gen(function* () {
+            const adapter = yield* ClaudeAdapter;
+            const session = yield* adapter.startSession({
+              threadId: ThreadId.make("thread-claude-resumed-tokens"),
+              provider: ProviderDriverKind.make("claudeAgent"),
+              modelSelection: createModelSelection(
+                ProviderInstanceId.make("claudeAgent"),
+                "claude-opus-4-6",
+              ),
+              resumeCursor: {
+                threadId: "thread-claude-resumed-tokens",
+                resume: resumedSessionId,
+              },
+              runtimeMode: "full-access",
+            });
+
+            yield* adapter.sendTurn({
+              threadId: session.threadId,
+              input: "resumed turn 1",
+              attachments: [],
+            });
+            const resumed1Done = yield* Stream.runHead(
+              adapter.streamEvents.pipe(Stream.filter((e) => e.type === "turn.completed")),
+            ).pipe(Effect.forkChild);
+            // Forwarded subagent assistant message (streamed twice under same message id -> deduplicated).
+            resumedHarness.query.emit({
+              type: "assistant",
+              parent_tool_use_id: "toolu_subagent_1",
+              session_id: resumedSessionId,
+              uuid: "sub-msg-1a",
+              message: {
+                id: "msg_sub_1",
+                model: "claude-haiku-4-5",
+                role: "assistant",
+                content: [{ type: "text", text: "checking" }],
+                usage: {
+                  input_tokens: 45,
+                  cache_read_input_tokens: 10,
+                  cache_creation_input_tokens: 0,
+                  output_tokens: 5,
+                },
+              },
+            } as unknown as SDKMessage);
+            resumedHarness.query.emit({
+              type: "assistant",
+              parent_tool_use_id: "toolu_subagent_1",
+              session_id: resumedSessionId,
+              uuid: "sub-msg-1b",
+              message: {
+                id: "msg_sub_1",
+                model: "claude-haiku-4-5",
+                role: "assistant",
+                content: [{ type: "text", text: "done" }],
+                usage: {
+                  input_tokens: 45,
+                  cache_read_input_tokens: 10,
+                  cache_creation_input_tokens: 0,
+                  output_tokens: 15,
+                },
+              },
+            } as unknown as SDKMessage);
+            resumedHarness.query.emit({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              num_turns: 1,
+              result: "resumed 1",
+              errors: [],
+              session_id: resumedSessionId,
+              uuid: "res-r1",
+              usage: {
+                input_tokens: 80,
+                cache_read_input_tokens: 10,
+                cache_creation_input_tokens: 0,
+                output_tokens: 20,
+              },
+              modelUsage: {
+                "claude-opus-4-6": {
+                  inputTokens: 50_000,
+                  cacheReadInputTokens: 10_000,
+                  cacheCreationInputTokens: 0,
+                  outputTokens: 5_000,
+                },
+                "claude-haiku-4-5": {
+                  inputTokens: 45,
+                  cacheReadInputTokens: 10,
+                  cacheCreationInputTokens: 0,
+                  outputTokens: 15,
+                },
+              },
+            } as unknown as SDKMessage);
+            yield* Fiber.join(resumed1Done);
+
+            yield* adapter.sendTurn({
+              threadId: session.threadId,
+              input: "resumed turn 2",
+              attachments: [],
+            });
+            const resumed2Done = yield* Stream.runHead(
+              adapter.streamEvents.pipe(Stream.filter((e) => e.type === "turn.completed")),
+            ).pipe(Effect.forkChild);
+            resumedHarness.query.emit({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              num_turns: 1,
+              result: "resumed 2",
+              errors: [],
+              session_id: resumedSessionId,
+              uuid: "res-r2",
+              modelUsage: {
+                "claude-opus-4-6": {
+                  inputTokens: 50_090,
+                  cacheReadInputTokens: 10_040,
+                  cacheCreationInputTokens: 0,
+                  outputTokens: 5_030,
+                },
+              },
+            } as unknown as SDKMessage);
+            yield* Fiber.join(resumed2Done);
+          }).pipe(Effect.provide(resumedHarness.layer.pipe(Layer.provide(telemetryLayer))));
+
+          assert.deepStrictEqual(recorded, [
+            {
+              provider: "claudeAgent",
+              model: "claude-sonnet-4-6",
+              totals: {
+                uncachedInputTokens: 100,
+                cachedInputTokens: 50,
+                cacheCreationTokens: 20,
+                outputTokens: 40,
+                reasoningTokens: 0,
+              },
+            },
+            {
+              provider: "claudeAgent",
+              model: "claude-haiku-4-5",
+              totals: {
+                uncachedInputTokens: 30,
+                cachedInputTokens: 0,
+                cacheCreationTokens: 0,
+                outputTokens: 10,
+                reasoningTokens: 0,
+              },
+            },
+            {
+              provider: "claudeAgent",
+              model: "claude-sonnet-4-6",
+              totals: {
+                uncachedInputTokens: 60,
+                cachedInputTokens: 30,
+                cacheCreationTokens: 0,
+                outputTokens: 25,
+                reasoningTokens: 0,
+              },
+            },
+            {
+              provider: "claudeAgent",
+              model: "claude-sonnet-4-6",
+              totals: {
+                uncachedInputTokens: 25,
+                cachedInputTokens: 5,
+                cacheCreationTokens: 0,
+                outputTokens: 12,
+                reasoningTokens: 0,
+              },
+            },
+            {
+              provider: "claudeAgent",
+              model: "claude-sonnet-4-6",
+              totals: {
+                uncachedInputTokens: 15,
+                cachedInputTokens: 3,
+                cacheCreationTokens: 2,
+                outputTokens: 7,
+                reasoningTokens: 0,
+              },
+            },
+            {
+              provider: "claudeAgent",
+              model: "claude-sonnet-4-6",
+              totals: {
+                uncachedInputTokens: 10,
+                cachedInputTokens: 2,
+                cacheCreationTokens: 0,
+                outputTokens: 5,
+                reasoningTokens: 0,
+              },
+            },
+            {
+              provider: "claudeAgent",
+              model: "claude-opus-4-6",
+              totals: {
+                uncachedInputTokens: 80,
+                cachedInputTokens: 10,
+                cacheCreationTokens: 0,
+                outputTokens: 20,
+                reasoningTokens: 0,
+              },
+            },
+            {
+              provider: "claudeAgent",
+              model: "claude-haiku-4-5",
+              totals: {
+                uncachedInputTokens: 45,
+                cachedInputTokens: 10,
+                cacheCreationTokens: 0,
+                outputTokens: 15,
+                reasoningTokens: 0,
+              },
+            },
+            {
+              provider: "claudeAgent",
+              model: "claude-opus-4-6",
+              totals: {
+                uncachedInputTokens: 90,
+                cachedInputTokens: 40,
+                cacheCreationTokens: 0,
+                outputTokens: 30,
+                reasoningTokens: 0,
+              },
+            },
+          ]);
+        }).pipe(Effect.provideService(Random.Random, makeDeterministicRandomService()));
       },
     );
   });

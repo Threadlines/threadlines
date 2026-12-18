@@ -49,9 +49,11 @@ export const MuseWorkflowChild = Schema.Struct({
   attempt: Schema.optional(Schema.Number),
   status: Schema.optional(Schema.String),
   label: Schema.optional(Schema.String),
+  modelId: Schema.optional(Schema.String),
   terminal: Schema.optional(Schema.String),
   failureKind: Schema.optional(Schema.String),
   failureReason: Schema.optional(Schema.String),
+  usage: Schema.optional(MuseTokenUsage),
 });
 export type MuseWorkflowChild = typeof MuseWorkflowChild.Type;
 

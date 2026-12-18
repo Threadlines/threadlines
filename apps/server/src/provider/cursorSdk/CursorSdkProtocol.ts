@@ -307,7 +307,7 @@ export interface CursorSdkRequestMap {
   };
   readonly "textgen.run": {
     readonly params: CursorSdkTextGenParams;
-    readonly result: { readonly text: string };
+    readonly result: { readonly text: string; readonly usage?: CursorSdkTokenUsage };
   };
   readonly shutdown: {
     readonly params: Record<string, never>;

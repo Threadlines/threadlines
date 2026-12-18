@@ -1173,6 +1173,10 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
           leadChatCount: 0,
           projectsWithBriefCount: 0,
           projectNoteCount: 0,
+          singleAgentThreadCount: 2,
+          roomThreadCount: 0,
+          roomTwoAgentThreadCount: 0,
+          roomThreePlusAgentThreadCount: 0,
         });
 
         const project = yield* snapshotQuery.getActiveProjectByWorkspaceRoot("/tmp/workspace");
@@ -1191,6 +1195,214 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
         if (firstThreadId._tag === "Some") {
           assert.equal(firstThreadId.value, ThreadId.make("thread-first"));
         }
+      }),
+  );
+
+  it.effect(
+    "counts single-agent threads and multi-agent rooms excluding deleted and moved-away rows",
+    () =>
+      Effect.gen(function* () {
+        const snapshotQuery = yield* ProjectionSnapshotQuery;
+        const sql = yield* SqlClient.SqlClient;
+
+        yield* sql`DELETE FROM projection_projects`;
+        yield* sql`DELETE FROM projection_threads`;
+
+        yield* sql`
+          INSERT INTO projection_projects (
+            project_id,
+            title,
+            workspace_root,
+            default_model_selection_json,
+            scripts_json,
+            created_at,
+            updated_at,
+            deleted_at
+          )
+          VALUES (
+            'project-rooms',
+            'Rooms Project',
+            '/tmp/rooms-workspace',
+            NULL,
+            '[]',
+            '2026-03-01T00:00:00.000Z',
+            '2026-03-01T00:00:01.000Z',
+            NULL
+          )
+        `;
+
+        const twoAgentWithRemovedAndGuest = JSON.stringify([
+          {
+            id: "11111111-1111-4111-8111-111111111111",
+            handle: "Astra",
+            modelSelection: { instanceId: "codex", model: "gpt-6.3-astra" },
+            joinedAt: "2026-03-01T00:00:02.000Z",
+            leftAt: null,
+          },
+          {
+            id: "22222222-2222-4222-8222-222222222222",
+            handle: "Removed Agent",
+            modelSelection: { instanceId: "claudeAgent", model: "claude-opus-4-6" },
+            joinedAt: "2026-03-01T00:00:02.000Z",
+            leftAt: "2026-03-01T00:00:03.000Z",
+          },
+          {
+            id: "33333333-3333-4333-8333-333333333333",
+            handle: "Guest Reviewer",
+            modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
+            joinedAt: "2026-03-01T00:00:02.000Z",
+            leftAt: "2026-03-01T00:00:02.000Z",
+            guest: true,
+          },
+        ]);
+        const threeAgent = JSON.stringify([
+          {
+            id: "44444444-4444-4444-8444-444444444444",
+            handle: "Astra",
+            modelSelection: { instanceId: "codex", model: "gpt-6.3-astra" },
+            joinedAt: "2026-03-01T00:00:02.000Z",
+            leftAt: null,
+          },
+          {
+            id: "55555555-5555-4555-8555-555555555555",
+            handle: "Opus",
+            modelSelection: { instanceId: "claudeAgent", model: "claude-opus-4-6" },
+            joinedAt: "2026-03-01T00:00:02.000Z",
+            leftAt: null,
+          },
+        ]);
+        const movedAwayJson = JSON.stringify({
+          transferId: "move-1",
+          phase: "done",
+          target: { deviceId: "dev-2", name: "Studio", platform: "macos" },
+          movedAway: { threadId: "thread-moved-away-dest", movedAt: "2026-03-01T00:05:00.000Z" },
+        });
+        const inFlightMoveJson = JSON.stringify({
+          transferId: "move-2",
+          phase: "sending",
+          target: { deviceId: "dev-2", name: "Studio", platform: "macos" },
+        });
+
+        yield* sql`
+          INSERT INTO projection_threads (
+            thread_id,
+            project_id,
+            title,
+            model_selection_json,
+            runtime_mode,
+            interaction_mode,
+            participants,
+            move_json,
+            created_at,
+            updated_at,
+            deleted_at
+          )
+          VALUES
+            (
+              'thread-single',
+              'project-rooms',
+              'Single Agent',
+              '{"instanceId":"codex","model":"gpt-5.4"}',
+              'full-access',
+              'default',
+              '[]',
+              NULL,
+              '2026-03-01T00:00:01.000Z',
+              '2026-03-01T00:00:01.000Z',
+              NULL
+            ),
+            (
+              'thread-two-agent',
+              'project-rooms',
+              'Two Agent Room',
+              '{"instanceId":"codex","model":"gpt-5.4"}',
+              'full-access',
+              'default',
+              ${twoAgentWithRemovedAndGuest},
+              NULL,
+              '2026-03-01T00:00:02.000Z',
+              '2026-03-01T00:00:02.000Z',
+              NULL
+            ),
+            (
+              'thread-three-agent',
+              'project-rooms',
+              'Three Agent Room',
+              '{"instanceId":"codex","model":"gpt-5.4"}',
+              'full-access',
+              'default',
+              ${threeAgent},
+              NULL,
+              '2026-03-01T00:00:03.000Z',
+              '2026-03-01T00:00:03.000Z',
+              NULL
+            ),
+            (
+              'thread-in-flight-move',
+              'project-rooms',
+              'In Flight Move Room',
+              '{"instanceId":"codex","model":"gpt-5.4"}',
+              'full-access',
+              'default',
+              ${twoAgentWithRemovedAndGuest},
+              ${inFlightMoveJson},
+              '2026-03-01T00:00:04.000Z',
+              '2026-03-01T00:00:04.000Z',
+              NULL
+            ),
+            (
+              'thread-moved-away-room',
+              'project-rooms',
+              'Moved Away Room',
+              '{"instanceId":"codex","model":"gpt-5.4"}',
+              'full-access',
+              'default',
+              ${threeAgent},
+              ${movedAwayJson},
+              '2026-03-01T00:00:05.000Z',
+              '2026-03-01T00:00:05.000Z',
+              NULL
+            ),
+            (
+              'thread-deleted-room',
+              'project-rooms',
+              'Deleted Room',
+              '{"instanceId":"codex","model":"gpt-5.4"}',
+              'full-access',
+              'default',
+              ${twoAgentWithRemovedAndGuest},
+              NULL,
+              '2026-03-01T00:00:06.000Z',
+              '2026-03-01T00:00:06.000Z',
+              '2026-03-01T00:00:07.000Z'
+            ),
+            (
+              'thread-malformed-participants',
+              'project-rooms',
+              'Malformed Participants',
+              '{"instanceId":"codex","model":"gpt-5.4"}',
+              'full-access',
+              'default',
+              'not-json',
+              NULL,
+              '2026-03-01T00:00:08.000Z',
+              '2026-03-01T00:00:08.000Z',
+              NULL
+            )
+        `;
+
+        const counts = yield* snapshotQuery.getCounts();
+        assert.deepEqual(counts, {
+          projectCount: 1,
+          threadCount: 7,
+          leadChatCount: 0,
+          projectsWithBriefCount: 0,
+          projectNoteCount: 0,
+          singleAgentThreadCount: 2,
+          roomThreadCount: 3,
+          roomTwoAgentThreadCount: 2,
+          roomThreePlusAgentThreadCount: 1,
+        });
       }),
   );
 

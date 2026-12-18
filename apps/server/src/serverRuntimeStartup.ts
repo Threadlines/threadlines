@@ -153,101 +153,132 @@ export const makeCommandGate = Effect.gen(function* () {
 
 export const recordStartupHeartbeat = Effect.gen(function* () {
   const analytics = yield* AnalyticsService;
-  const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
-  const themeLibrary = yield* ThemeLibrary;
-  const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
-  const computerLinks = yield* Effect.serviceOption(ComputerLinkRepository);
-  const relayDevices = yield* Effect.serviceOption(RelayDeviceRepository);
-  const scheduledTaskRepo = yield* Effect.serviceOption(ScheduledTaskRepository);
-  const outsideAgentRepo = yield* Effect.serviceOption(OutsideAgentConnectionRepository);
-
-  const counts = yield* projectionSnapshotQuery.getCounts().pipe(
-    Effect.catch((cause) =>
-      Effect.logWarning("failed to gather startup projection counts for telemetry", {
-        cause,
-      }).pipe(
-        Effect.as<ProjectionSnapshotCounts>({
-          threadCount: 0,
-          projectCount: 0,
-        }),
-      ),
-    ),
-  );
-
-  // Themes kept in this computer's library, deleted ones left out.
-  const savedThemeCount = yield* themeLibrary.snapshot.pipe(
-    Effect.map(({ entries }) => entries.filter((entry) => !entry.deleted).length),
-    Effect.catch((cause) =>
-      Effect.logWarning("failed to count saved themes for telemetry", { cause }).pipe(
-        Effect.as(null),
-      ),
-    ),
-  );
-
-  const settingsSummary = Option.isSome(serverSettings)
-    ? yield* serverSettings.value.readStored.pipe(
-        Effect.map((settings) => {
-          const extraAccountCount = Object.entries(settings.providerInstances ?? {}).filter(
-            ([instanceId, instance]) =>
-              instance.driver !== ACP_REGISTRY_DRIVER_KIND && instanceId !== instance.driver,
-          ).length;
-          return {
-            extraAccountCount,
-            devicesEnabled: settings.enableDevices,
-            agentDeviceAccess: settings.agentDeviceAccess,
-            continueAfterRestart: settings.continueAfterRestart,
-          };
-        }),
-        Effect.catch(() => Effect.succeed(undefined)),
-      )
-    : undefined;
-
-  const linkedComputerCount = Option.isSome(computerLinks)
-    ? yield* computerLinks.value.list.pipe(
-        Effect.map((rows) => rows.filter(isUsableLink).length),
-        Effect.catch(() => Effect.succeed(undefined)),
-      )
-    : undefined;
-
-  const pairedDeviceCounts = Option.isSome(relayDevices)
-    ? yield* relayDevices.value.listDevices.pipe(
-        Effect.map(pairedDeviceCountsProperties),
-        Effect.catch(() => Effect.succeed(undefined)),
-      )
-    : undefined;
-
-  const scheduledTaskCount = Option.isSome(scheduledTaskRepo)
-    ? yield* scheduledTaskRepo.value.listTasks.pipe(
-        Effect.map((rows) => rows.filter((row) => row.status === "active").length),
-        Effect.catch(() => Effect.succeed(undefined)),
-      )
-    : undefined;
-
-  const connectionCounts = Option.isSome(outsideAgentRepo)
-    ? yield* outsideAgentRepo.value.listLive.pipe(
-        Effect.map((rows) => ({
-          assistantCount: rows.filter((row) => row.kind === "assistant").length,
-          outsideAgentCount: rows.filter((row) => row.kind === "local").length,
-        })),
-        Effect.catch(() => Effect.succeed(undefined)),
-      )
-    : undefined;
-
-  yield* analytics.record("server.boot.heartbeat", {
-    threadCount: counts.threadCount,
-    projectCount: counts.projectCount,
-    ...(counts.leadChatCount !== undefined ? { leadChatCount: counts.leadChatCount } : {}),
-    ...(counts.projectsWithBriefCount !== undefined
-      ? { projectsWithBriefCount: counts.projectsWithBriefCount }
-      : {}),
-    ...(counts.projectNoteCount !== undefined ? { projectNoteCount: counts.projectNoteCount } : {}),
-    savedThemeCount,
-    ...(settingsSummary ?? {}),
-    ...(linkedComputerCount !== undefined ? { linkedComputerCount } : {}),
-    ...(pairedDeviceCounts ?? {}),
-    ...(scheduledTaskCount !== undefined ? { scheduledTaskCount } : {}),
-    ...(connectionCounts ?? {}),
+  const consent = analytics.consent;
+  if (consent !== undefined && !consent.isEnabledSync()) {
+    return;
+  }
+  let consentRevoked = false;
+  const unsubscribeConsent = consent?.onDisabled(() => {
+    consentRevoked = true;
   });
+
+  yield* Effect.gen(function* () {
+    const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
+    const themeLibrary = yield* ThemeLibrary;
+    const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
+    const computerLinks = yield* Effect.serviceOption(ComputerLinkRepository);
+    const relayDevices = yield* Effect.serviceOption(RelayDeviceRepository);
+    const scheduledTaskRepo = yield* Effect.serviceOption(ScheduledTaskRepository);
+    const outsideAgentRepo = yield* Effect.serviceOption(OutsideAgentConnectionRepository);
+
+    const counts = yield* projectionSnapshotQuery.getCounts().pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("failed to gather startup projection counts for telemetry", {
+          cause,
+        }).pipe(
+          Effect.as<ProjectionSnapshotCounts>({
+            threadCount: 0,
+            projectCount: 0,
+          }),
+        ),
+      ),
+    );
+
+    // Themes kept in this computer's library, deleted ones left out.
+    const savedThemeCount = yield* themeLibrary.snapshot.pipe(
+      Effect.map(({ entries }) => entries.filter((entry) => !entry.deleted).length),
+      Effect.catch((cause) =>
+        Effect.logWarning("failed to count saved themes for telemetry", { cause }).pipe(
+          Effect.as(null),
+        ),
+      ),
+    );
+
+    const settingsSummary = Option.isSome(serverSettings)
+      ? yield* serverSettings.value.readStored.pipe(
+          Effect.map((settings) => {
+            const extraAccountCount = Object.entries(settings.providerInstances ?? {}).filter(
+              ([instanceId, instance]) =>
+                instance.driver !== ACP_REGISTRY_DRIVER_KIND && instanceId !== instance.driver,
+            ).length;
+            return {
+              extraAccountCount,
+              devicesEnabled: settings.enableDevices,
+              agentDeviceAccess: settings.agentDeviceAccess,
+              continueAfterRestart: settings.continueAfterRestart,
+            };
+          }),
+          Effect.catch(() => Effect.succeed(undefined)),
+        )
+      : undefined;
+
+    const linkedComputerCount = Option.isSome(computerLinks)
+      ? yield* computerLinks.value.list.pipe(
+          Effect.map((rows) => rows.filter(isUsableLink).length),
+          Effect.catch(() => Effect.succeed(undefined)),
+        )
+      : undefined;
+
+    const pairedDeviceCounts = Option.isSome(relayDevices)
+      ? yield* relayDevices.value.listDevices.pipe(
+          Effect.map(pairedDeviceCountsProperties),
+          Effect.catch(() => Effect.succeed(undefined)),
+        )
+      : undefined;
+
+    const scheduledTaskCount = Option.isSome(scheduledTaskRepo)
+      ? yield* scheduledTaskRepo.value.listTasks.pipe(
+          Effect.map((rows) => rows.filter((row) => row.status === "active").length),
+          Effect.catch(() => Effect.succeed(undefined)),
+        )
+      : undefined;
+
+    const connectionCounts = Option.isSome(outsideAgentRepo)
+      ? yield* outsideAgentRepo.value.listLive.pipe(
+          Effect.map((rows) => ({
+            assistantCount: rows.filter((row) => row.kind === "assistant").length,
+            outsideAgentCount: rows.filter((row) => row.kind === "local").length,
+          })),
+          Effect.catch(() => Effect.succeed(undefined)),
+        )
+      : undefined;
+
+    if (consentRevoked || (consent !== undefined && !consent.isEnabledSync())) {
+      return;
+    }
+
+    yield* analytics.record("server.boot.heartbeat", {
+      threadCount: counts.threadCount,
+      projectCount: counts.projectCount,
+      ...(counts.leadChatCount !== undefined ? { leadChatCount: counts.leadChatCount } : {}),
+      ...(counts.projectsWithBriefCount !== undefined
+        ? { projectsWithBriefCount: counts.projectsWithBriefCount }
+        : {}),
+      ...(counts.projectNoteCount !== undefined
+        ? { projectNoteCount: counts.projectNoteCount }
+        : {}),
+      ...(counts.singleAgentThreadCount !== undefined
+        ? { singleAgentThreadCount: counts.singleAgentThreadCount }
+        : {}),
+      ...(counts.roomThreadCount !== undefined ? { roomThreadCount: counts.roomThreadCount } : {}),
+      ...(counts.roomTwoAgentThreadCount !== undefined
+        ? { roomTwoAgentThreadCount: counts.roomTwoAgentThreadCount }
+        : {}),
+      ...(counts.roomThreePlusAgentThreadCount !== undefined
+        ? { roomThreePlusAgentThreadCount: counts.roomThreePlusAgentThreadCount }
+        : {}),
+      savedThemeCount,
+      ...(settingsSummary ?? {}),
+      ...(linkedComputerCount !== undefined ? { linkedComputerCount } : {}),
+      ...(pairedDeviceCounts ?? {}),
+      ...(scheduledTaskCount !== undefined ? { scheduledTaskCount } : {}),
+      ...(connectionCounts ?? {}),
+    });
+  }).pipe(
+    Effect.ensuring(
+      unsubscribeConsent !== undefined ? Effect.sync(unsubscribeConsent) : Effect.void,
+    ),
+  );
 });
 
 export const launchStartupHeartbeat = recordStartupHeartbeat.pipe(
