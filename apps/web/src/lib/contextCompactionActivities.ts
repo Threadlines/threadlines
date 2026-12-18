@@ -1,4 +1,8 @@
-import type { OrchestrationThreadActivity } from "@threadlines/contracts";
+import type {
+  OrchestrationThreadActivity,
+  ThreadParticipantId,
+  TurnId,
+} from "@threadlines/contracts";
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -23,6 +27,13 @@ function activityOrder(
   }
   const created = left.createdAt.localeCompare(right.createdAt);
   return created === 0 ? left.id.localeCompare(right.id) : created;
+}
+
+function sameParticipant(
+  left: OrchestrationThreadActivity,
+  right: OrchestrationThreadActivity,
+): boolean {
+  return (left.participantId ?? null) === (right.participantId ?? null);
 }
 
 function contextCompactionPayload(
@@ -70,7 +81,10 @@ export function filterSupersededManualContextCompactionActivities(
     }
     const hasLaterConcreteCompaction = ordered
       .slice(index + 1)
-      .some(isConcreteContextCompactionActivity);
+      .some(
+        (candidate) =>
+          sameParticipant(activity, candidate) && isConcreteContextCompactionActivity(candidate),
+      );
     if (hasLaterConcreteCompaction) {
       supersededIds.add(activity.id);
     }
@@ -80,13 +94,66 @@ export function filterSupersededManualContextCompactionActivities(
 
 export function hasActiveContextCompactionActivity(
   activities: ReadonlyArray<OrchestrationThreadActivity> | undefined,
+  options?: {
+    readonly participantId?: ThreadParticipantId | null | undefined;
+    readonly sessionStatus?: string | null | undefined;
+    readonly activeTurnId?: TurnId | null | undefined;
+  },
 ): boolean {
   if (!activities) {
     return false;
   }
-  return filterSupersededManualContextCompactionActivities(activities).some((activity) => {
+  if (
+    options !== undefined &&
+    "sessionStatus" in options &&
+    options.sessionStatus !== "running" &&
+    options.sessionStatus !== "starting"
+  ) {
+    return false;
+  }
+  const scoped =
+    options !== undefined && options.participantId !== undefined
+      ? activities.filter((activity) => (activity.participantId ?? null) === options.participantId)
+      : activities;
+  const ordered = filterSupersededManualContextCompactionActivities(scoped).toSorted(activityOrder);
+  for (let index = 0; index < ordered.length; index += 1) {
+    const activity = ordered[index];
+    if (!activity) {
+      continue;
+    }
     const payload = contextCompactionPayload(activity);
     const status = asNormalizedString(payload?.status);
-    return status === "inprogress" || status === "running" || status === "pending";
-  });
+    if (status !== "inprogress" && status !== "running" && status !== "pending") {
+      continue;
+    }
+    // A turn-scoped compaction from an earlier turn that already ended is stale.
+    if (
+      activity.turnId !== null &&
+      options !== undefined &&
+      "activeTurnId" in options &&
+      activity.turnId !== options.activeTurnId
+    ) {
+      continue;
+    }
+    // A turnless compaction superseded by a later turn or completed compaction
+    // from the same participant (e.g. after a hard process crash) is stale.
+    if (activity.turnId === null) {
+      const supersededByLaterWork = ordered.slice(index + 1).some((later) => {
+        if (!sameParticipant(activity, later)) {
+          return false;
+        }
+        if (later.turnId !== null) {
+          return true;
+        }
+        const laterPayload = contextCompactionPayload(later);
+        const laterStatus = asNormalizedString(laterPayload?.status);
+        return laterStatus === "completed" || laterStatus === "failed";
+      });
+      if (supersededByLaterWork) {
+        continue;
+      }
+    }
+    return true;
+  }
+  return false;
 }

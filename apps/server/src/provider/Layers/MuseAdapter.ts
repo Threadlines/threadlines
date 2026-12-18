@@ -412,6 +412,14 @@ interface SessionContext {
    * after a delivery gap must not reopen a turn that has ended.
    */
   readonly startedTurnIds: Set<string>;
+  readonly activeCompactions: Map<
+    string,
+    {
+      readonly itemId: RuntimeItemId;
+      readonly turnId: TurnId | undefined;
+      readonly trigger: string;
+    }
+  >;
   readonly lifecycle: Semaphore.Semaphore;
   stopped: boolean;
 }
@@ -1104,8 +1112,26 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
               return;
             }
             case "compaction": {
+              const trigger = item.trigger ?? "auto";
               if (!state.started) {
                 state.started = true;
+                ctx.activeCompactions.set(item.itemId, {
+                  itemId,
+                  turnId: state.turnId,
+                  trigger,
+                });
+                if (!ctx.activeTurn && !ctx.stopped && ctx.session.status !== "closed") {
+                  ctx.session = { ...ctx.session, status: "running", updatedAt: yield* nowIso };
+                  yield* emit({
+                    type: "session.state.changed",
+                    ...(yield* eventBase(ctx, undefined)),
+                    payload: {
+                      state: "waiting",
+                      reason: "status:compacting",
+                      detail: { trigger, projectedByItem: true },
+                    },
+                  });
+                }
                 yield* emit({
                   type: "item.started",
                   ...base,
@@ -1113,13 +1139,17 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
                   payload: {
                     itemType: "context_compaction",
                     status: "inProgress",
-                    data: { trigger: item.trigger ?? "auto" },
+                    data: { trigger },
                   },
                 });
               }
               if (!finished) return;
               state.completed = true;
+              ctx.activeCompactions.delete(item.itemId);
               const failed = museItemFailed(item);
+              const error = failed
+                ? item.failureReason?.trim() || item.reason?.trim() || undefined
+                : undefined;
               yield* emit({
                 type: "item.completed",
                 ...base,
@@ -1128,18 +1158,26 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
                   itemType: "context_compaction",
                   status: failed ? "failed" : "completed",
                   ...(failed ? { title: "Context compaction failed" } : {}),
+                  ...(error ? { detail: error } : {}),
                   data: {
-                    trigger: item.trigger ?? "auto",
+                    trigger,
                     ...(item.summarizerUsage ? { summarizerUsage: item.summarizerUsage } : {}),
+                    ...(error ? { error } : {}),
                   },
                 },
               });
-              if (!failed) {
+              if (!ctx.activeTurn && ctx.activeCompactions.size === 0 && !ctx.stopped) {
+                if (ctx.session.status === "running") {
+                  ctx.session = { ...ctx.session, status: "ready", updatedAt: yield* nowIso };
+                }
                 yield* emit({
-                  type: "thread.state.changed",
-                  ...base,
-                  payload: { state: "compacted" },
-                } as ProviderRuntimeEvent);
+                  type: "session.state.changed",
+                  ...(yield* eventBase(ctx, undefined)),
+                  payload: {
+                    state: "ready",
+                    reason: failed ? "status:compact_failed" : "status:compacted",
+                  },
+                });
               }
               return;
             }
@@ -2618,6 +2656,24 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
           });
           yield* Deferred.succeed(turn.done, undefined);
         }
+        for (const compaction of Array.from(ctx.activeCompactions.values())) {
+          yield* emit({
+            type: "item.completed",
+            ...(yield* eventBase(ctx, compaction.turnId)),
+            itemId: compaction.itemId,
+            payload: {
+              itemType: "context_compaction",
+              status: "failed",
+              title: "Context compaction failed",
+              detail: failure ?? "Session stopped during context compaction.",
+              data: {
+                trigger: compaction.trigger,
+                error: failure ?? "Session stopped during context compaction.",
+              },
+            },
+          });
+        }
+        ctx.activeCompactions.clear();
         for (const state of ctx.items.values()) {
           if (state.background) yield* endBackground(ctx, state, "interrupted");
         }
@@ -2791,6 +2847,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             stoppedWork: new Set(),
             turns: [],
             startedTurnIds: new Set(),
+            activeCompactions: new Map(),
             lifecycle: yield* Semaphore.make(1),
             stopped: false,
           };
@@ -3289,7 +3346,25 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
     const compactContext: NonNullable<MuseAdapterShape["compactContext"]> = (threadId) =>
       Effect.gen(function* () {
         const ctx = yield* requireSession(threadId);
-        const raw = yield* sessionCommand(ctx, "session/compact", {});
+        const markedRunning = !ctx.activeTurn && !ctx.stopped && ctx.session.status !== "closed";
+        if (markedRunning) {
+          ctx.session = { ...ctx.session, status: "running", updatedAt: yield* nowIso };
+        }
+        const raw = yield* sessionCommand(ctx, "session/compact", {}).pipe(
+          Effect.tapError(() =>
+            Effect.gen(function* () {
+              if (
+                markedRunning &&
+                !ctx.activeTurn &&
+                ctx.activeCompactions.size === 0 &&
+                !ctx.stopped &&
+                ctx.session.status === "running"
+              ) {
+                ctx.session = { ...ctx.session, status: "ready", updatedAt: yield* nowIso };
+              }
+            }),
+          ),
+        );
         const result = decodeCompactResult(raw);
         if (Option.isSome(result) && result.value.status === "noop") {
           yield* emit({
@@ -3297,6 +3372,16 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             ...(yield* eventBase(ctx, ctx.activeTurn?.turnId)),
             payload: { message: "Muse Code had nothing to compact yet." },
           } as ProviderRuntimeEvent);
+          if (!ctx.activeTurn && ctx.activeCompactions.size === 0 && !ctx.stopped) {
+            if (ctx.session.status === "running") {
+              ctx.session = { ...ctx.session, status: "ready", updatedAt: yield* nowIso };
+            }
+            yield* emit({
+              type: "session.state.changed",
+              ...(yield* eventBase(ctx, undefined)),
+              payload: { state: "ready", reason: "status:compact_noop" },
+            });
+          }
         }
       });
 

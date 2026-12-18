@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
-import { EventId, type OrchestrationThreadActivity, TurnId } from "@threadlines/contracts";
+import {
+  EventId,
+  type OrchestrationThreadActivity,
+  ThreadParticipantId,
+  TurnId,
+} from "@threadlines/contracts";
 
 import {
   filterSupersededManualContextCompactionActivities,
@@ -13,6 +18,7 @@ function makeActivity(input: {
   readonly summary?: string;
   readonly payload?: unknown;
   readonly turnId?: TurnId | null;
+  readonly participantId?: ThreadParticipantId | null;
   readonly createdAt?: string;
 }): OrchestrationThreadActivity {
   return {
@@ -22,6 +28,7 @@ function makeActivity(input: {
     summary: input.summary ?? "Compacting context...",
     payload: input.payload ?? {},
     turnId: input.turnId === undefined ? TurnId.make("turn-1") : input.turnId,
+    ...(input.participantId !== undefined ? { participantId: input.participantId } : {}),
     createdAt: input.createdAt ?? "2026-06-19T20:14:01.000Z",
   };
 }
@@ -94,5 +101,107 @@ describe("contextCompactionActivities", () => {
     const filtered = filterSupersededManualContextCompactionActivities(activities);
     expect(filtered.map((activity) => activity.id)).toEqual(["provider-complete"]);
     expect(hasActiveContextCompactionActivity(activities)).toBe(false);
+  });
+
+  it("scopes active compaction detection to the current room participant and live session", () => {
+    const agentA = ThreadParticipantId.make("participant-a");
+    const agentB = ThreadParticipantId.make("participant-b");
+    const activities = [
+      makeActivity({
+        id: "agent-a-compacting",
+        participantId: agentA,
+        turnId: null,
+        payload: {
+          status: "inProgress",
+          sourceItemType: "context_compaction",
+        },
+      }),
+    ];
+
+    expect(
+      hasActiveContextCompactionActivity(activities, {
+        participantId: agentB,
+        sessionStatus: "ready",
+        activeTurnId: null,
+      }),
+    ).toBe(false);
+    expect(
+      hasActiveContextCompactionActivity(activities, {
+        participantId: agentA,
+        sessionStatus: "stopped",
+        activeTurnId: null,
+      }),
+    ).toBe(false);
+    expect(
+      hasActiveContextCompactionActivity(activities, {
+        participantId: agentA,
+        sessionStatus: "ready",
+        activeTurnId: null,
+      }),
+    ).toBe(false);
+    expect(
+      hasActiveContextCompactionActivity(activities, {
+        participantId: agentA,
+        sessionStatus: "running",
+        activeTurnId: null,
+      }),
+    ).toBe(true);
+  });
+
+  it("ignores orphaned turn-scoped and superseded turnless compactions", () => {
+    const endedTurnActivities = [
+      makeActivity({
+        id: "stale-turn-compacting",
+        turnId: TurnId.make("turn-1"),
+        payload: {
+          status: "inProgress",
+          sourceItemType: "context_compaction",
+        },
+      }),
+    ];
+    expect(
+      hasActiveContextCompactionActivity(endedTurnActivities, {
+        sessionStatus: "ready",
+        activeTurnId: null,
+      }),
+    ).toBe(false);
+    expect(
+      hasActiveContextCompactionActivity(endedTurnActivities, {
+        sessionStatus: "running",
+        activeTurnId: TurnId.make("turn-2"),
+      }),
+    ).toBe(false);
+    expect(
+      hasActiveContextCompactionActivity(endedTurnActivities, {
+        sessionStatus: "running",
+        activeTurnId: TurnId.make("turn-1"),
+      }),
+    ).toBe(true);
+
+    const supersededTurnless = [
+      makeActivity({
+        id: "old-idle-compacting",
+        turnId: null,
+        createdAt: "2026-06-19T20:14:01.000Z",
+        payload: {
+          status: "inProgress",
+          sourceItemType: "context_compaction",
+        },
+      }),
+      makeActivity({
+        id: "later-tool",
+        kind: "tool.completed",
+        summary: "Read file",
+        turnId: TurnId.make("turn-2"),
+        createdAt: "2026-06-19T20:14:05.000Z",
+        payload: { status: "completed" },
+      }),
+    ];
+    expect(
+      hasActiveContextCompactionActivity(supersededTurnless, {
+        sessionStatus: "ready",
+        activeTurnId: null,
+      }),
+    ).toBe(false);
   });
 });

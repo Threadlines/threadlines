@@ -348,6 +348,13 @@ interface SessionContext {
   readonly tools: Map<string, ToolState>;
   readonly dialogs: Map<ApprovalRequestId, PendingDialog>;
   readonly dialogIds: Map<string, ApprovalRequestId>;
+  activeCompaction:
+    | {
+        readonly itemId: RuntimeItemId;
+        readonly turnId: TurnId | undefined;
+        readonly trigger: "manual" | "auto";
+      }
+    | undefined;
   readonly turns: Array<{ readonly id: TurnId }>;
   /** True once `ctx.turns` has been hydrated from Pi's history (or started fresh). */
   turnsSeeded: boolean;
@@ -1327,14 +1334,33 @@ export function makePiAdapter(options: PiAdapterOptions) {
           case "compaction_start": {
             const event = decodePi(PiCompactionStart)(record);
             if (Option.isNone(event)) return;
+            const trigger = event.value.reason === "manual" ? "manual" : "auto";
+            const itemId = RuntimeItemId.make(`pi-compaction:${yield* randomUUIDv4}`);
+            ctx.activeCompaction = {
+              itemId,
+              turnId: ctx.activeTurn?.turnId,
+              trigger,
+            };
+            if (!ctx.activeTurn && !ctx.stopped && ctx.session.status !== "closed") {
+              ctx.session = { ...ctx.session, status: "running", updatedAt: yield* nowIso };
+              yield* emit({
+                type: "session.state.changed",
+                ...(yield* eventBase(ctx, undefined)),
+                payload: {
+                  state: "waiting",
+                  reason: "status:compacting",
+                  detail: { trigger, projectedByItem: true },
+                },
+              });
+            }
             yield* emit({
               type: "item.started",
               ...(yield* eventBase(ctx, ctx.activeTurn?.turnId)),
-              itemId: RuntimeItemId.make(`${ctx.activeTurn?.turnId ?? "idle"}:compaction`),
+              itemId,
               payload: {
                 itemType: "context_compaction",
                 status: "inProgress",
-                data: { trigger: event.value.reason === "manual" ? "manual" : "auto" },
+                data: { trigger },
               },
             });
             return;
@@ -1344,28 +1370,76 @@ export function makePiAdapter(options: PiAdapterOptions) {
             if (Option.isNone(event)) return;
             const value = event.value;
             const failed = value.errorMessage !== undefined || value.aborted === true;
+            const active = ctx.activeCompaction;
+            ctx.activeCompaction = undefined;
             const turn = ctx.activeTurn;
             if (turn && value.willRetry) turn.failure = undefined;
-            const base = yield* eventBase(ctx, turn?.turnId);
+            const turnId = active !== undefined ? active.turnId : turn?.turnId;
+            const itemId =
+              active?.itemId ?? RuntimeItemId.make(`pi-compaction:${yield* randomUUIDv4}`);
+            const trigger = value.reason === "manual" ? "manual" : (active?.trigger ?? "auto");
+            const error = failed
+              ? value.errorMessage?.trim().slice(0, 200) ||
+                (value.aborted ? "Context compaction aborted." : undefined)
+              : undefined;
+            const preTokens =
+              typeof value.result?.tokensBefore === "number" &&
+              Number.isFinite(value.result.tokensBefore) &&
+              value.result.tokensBefore > 0
+                ? Math.round(value.result.tokensBefore)
+                : undefined;
+            const postTokens =
+              typeof value.result?.estimatedTokensAfter === "number" &&
+              Number.isFinite(value.result.estimatedTokensAfter) &&
+              value.result.estimatedTokensAfter > 0
+                ? Math.round(value.result.estimatedTokensAfter)
+                : undefined;
+            const base = yield* eventBase(ctx, turnId);
             yield* emit({
               type: "item.completed",
               ...base,
-              itemId: RuntimeItemId.make(`${turn?.turnId ?? "idle"}:compaction`),
+              itemId,
               payload: {
                 itemType: "context_compaction",
                 status: failed ? "failed" : "completed",
-                ...(failed
-                  ? { title: value.errorMessage?.slice(0, 200) ?? "Context compaction failed" }
-                  : {}),
-                data: { trigger: value.reason === "manual" ? "manual" : "auto" },
+                ...(failed ? { title: "Context compaction failed" } : {}),
+                ...(error ? { detail: error } : {}),
+                data: {
+                  trigger,
+                  ...(preTokens !== undefined ? { preTokens } : {}),
+                  ...(postTokens !== undefined ? { postTokens } : {}),
+                  ...(error ? { error } : {}),
+                },
               },
             });
-            if (!failed) {
+            if (!failed && postTokens !== undefined) {
               yield* emit({
-                type: "thread.state.changed",
-                ...base,
-                payload: { state: "compacted" },
-              } as ProviderRuntimeEvent);
+                type: "thread.token-usage.updated",
+                ...(yield* eventBase(ctx, turnId)),
+                payload: {
+                  usage: {
+                    usedTokens: postTokens,
+                    lastUsedTokens: postTokens,
+                    ...(ctx.contextWindow && ctx.contextWindow > 0
+                      ? { maxTokens: ctx.contextWindow }
+                      : {}),
+                    compactsAutomatically: true,
+                  },
+                },
+              });
+            }
+            if (!ctx.activeTurn && !ctx.stopped) {
+              if (ctx.session.status === "running") {
+                ctx.session = { ...ctx.session, status: "ready", updatedAt: yield* nowIso };
+              }
+              yield* emit({
+                type: "session.state.changed",
+                ...(yield* eventBase(ctx, undefined)),
+                payload: {
+                  state: "ready",
+                  reason: failed ? "status:compact_failed" : "status:compacted",
+                },
+              });
             }
             return;
           }
@@ -1719,6 +1793,25 @@ export function makePiAdapter(options: PiAdapterOptions) {
         for (const requestId of Array.from(ctx.dialogs.keys())) {
           yield* resolveDialog(ctx, requestId, "cancel");
         }
+        const activeCompaction = ctx.activeCompaction;
+        if (activeCompaction !== undefined) {
+          ctx.activeCompaction = undefined;
+          yield* emit({
+            type: "item.completed",
+            ...(yield* eventBase(ctx, activeCompaction.turnId)),
+            itemId: activeCompaction.itemId,
+            payload: {
+              itemType: "context_compaction",
+              status: "failed",
+              title: "Context compaction failed",
+              detail: failure ?? "Session stopped during context compaction.",
+              data: {
+                trigger: activeCompaction.trigger,
+                error: failure ?? "Session stopped during context compaction.",
+              },
+            },
+          });
+        }
         const turn = ctx.activeTurn;
         if (turn) {
           ctx.activeTurn = undefined;
@@ -1973,6 +2066,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
             tools: new Map(),
             dialogs: new Map(),
             dialogIds: new Map(),
+            activeCompaction: undefined,
             turns: [],
             turnsSeeded: true,
             seedFiber: undefined,
@@ -2542,21 +2636,51 @@ export function makePiAdapter(options: PiAdapterOptions) {
     const compactContext: NonNullable<PiAdapterShape["compactContext"]> = (threadId) =>
       Effect.gen(function* () {
         const ctx = yield* requireSession(threadId);
+        const markedRunning = !ctx.activeTurn && !ctx.stopped && ctx.session.status !== "closed";
+        if (markedRunning) {
+          ctx.session = { ...ctx.session, status: "running", updatedAt: yield* nowIso };
+        }
+        let rejected = false;
         // Compaction runs a model call; its reply is the finished summary.
         yield* piRequest(ctx, { type: "compact" }, { timeout: null }).pipe(
           Effect.catch((error) =>
             error.code === "rejected"
               ? Effect.gen(function* () {
+                  rejected = true;
                   yield* emit({
                     type: "runtime.warning",
                     ...(yield* eventBase(ctx, ctx.activeTurn?.turnId)),
                     payload: { message: `Pi did not compact: ${error.detail}` },
                   } as ProviderRuntimeEvent);
                 })
-              : Effect.fail(error),
+              : Effect.gen(function* () {
+                  if (
+                    markedRunning &&
+                    !ctx.activeTurn &&
+                    ctx.activeCompaction === undefined &&
+                    !ctx.stopped &&
+                    ctx.session.status === "running"
+                  ) {
+                    ctx.session = { ...ctx.session, status: "ready", updatedAt: yield* nowIso };
+                  }
+                  return yield* Effect.fail(error);
+                }),
           ),
         );
         yield* reportContextUsage(ctx);
+        if (!ctx.activeTurn && ctx.activeCompaction === undefined && !ctx.stopped) {
+          if (ctx.session.status === "running") {
+            ctx.session = { ...ctx.session, status: "ready", updatedAt: yield* nowIso };
+          }
+          yield* emit({
+            type: "session.state.changed",
+            ...(yield* eventBase(ctx, undefined)),
+            payload: {
+              state: "ready",
+              reason: rejected ? "status:compact_rejected" : "status:compacted",
+            },
+          });
+        }
       });
 
     /**

@@ -5590,6 +5590,89 @@ describe("deriveWorkLogEntries context window handling", () => {
     expect(entries[0]?.id).toBe("provider-context-compaction");
     expect(entries[0]?.label).toBe("Context compacted");
   });
+
+  it("formats trigger, token drop, and error details on context compaction entries", () => {
+    const entries = deriveWorkLogEntries([
+      makeActivity({
+        id: "compaction-auto",
+        createdAt: "2026-06-19T20:14:01.000Z",
+        turnId: "turn-1",
+        kind: "context-compaction",
+        summary: "Context compacted",
+        tone: "info",
+        payload: {
+          status: "completed",
+          trigger: "auto",
+          preTokens: 184_000,
+          postTokens: 18_200,
+        },
+      }),
+      makeActivity({
+        id: "compaction-idle",
+        createdAt: "2026-06-19T20:14:02.000Z",
+        kind: "context-compaction",
+        summary: "Context compacted",
+        tone: "info",
+        payload: {
+          status: "completed",
+          trigger: "idle",
+          preTokens: 240_000,
+          postTokens: 14_000,
+        },
+      }),
+      makeActivity({
+        id: "compaction-manual-pre-only",
+        createdAt: "2026-06-19T20:14:03.000Z",
+        kind: "context-compaction",
+        summary: "Context compacted",
+        tone: "info",
+        payload: {
+          status: "completed",
+          trigger: "manual",
+          preTokens: 190_000,
+        },
+      }),
+      makeActivity({
+        id: "compaction-failed",
+        createdAt: "2026-06-19T20:14:04.000Z",
+        turnId: "turn-2",
+        kind: "context-compaction",
+        summary: "Context compaction failed",
+        tone: "warning",
+        payload: {
+          status: "failed",
+          trigger: "auto",
+          error: "Rate limit exceeded while summarizing",
+        },
+      }),
+      makeActivity({
+        id: "compaction-in-progress",
+        createdAt: "2026-06-19T20:14:05.000Z",
+        turnId: "turn-3",
+        kind: "context-compaction",
+        summary: "Compacting context...",
+        tone: "info",
+        payload: {
+          status: "inProgress",
+          detail: "status:compacting",
+        },
+      }),
+    ]);
+
+    expect(
+      entries.map((entry) => ({ id: entry.id, detail: entry.detail, tone: entry.tone })),
+    ).toEqual([
+      { id: "compaction-auto", detail: "Auto · 184k to 18.2k tokens", tone: "info" },
+      { id: "compaction-idle", detail: "Idle · 240k to 14k tokens", tone: "info" },
+      { id: "compaction-manual-pre-only", detail: "Manual · from 190k tokens", tone: "info" },
+      {
+        id: "compaction-failed",
+        detail: "Auto · Rate limit exceeded while summarizing",
+        tone: "warning",
+      },
+      { id: "compaction-in-progress", detail: undefined, tone: "info" },
+    ]);
+  });
 });
 
 describe("isLatestTurnSettled", () => {

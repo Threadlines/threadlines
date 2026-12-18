@@ -3429,9 +3429,25 @@ export default function ChatView(props: ChatViewProps) {
     activeProviderStatus,
     activeProviderDriver,
   );
+  const activeSessionParticipantId = activeThread?.session?.participantId ?? null;
+  const activeSessionStatus = activeThread?.session?.status ?? null;
+  const activeSessionTurnId = activeThread?.session?.activeTurnId ?? null;
   const contextCompactActivityInProgress = useMemo(
-    () => deriveThreadContextCompactionInProgress(derivationThreadKey, threadActivities),
-    [derivationThreadKey, threadActivities],
+    () =>
+      deriveThreadContextCompactionInProgress(
+        derivationThreadKey,
+        threadActivities,
+        activeSessionParticipantId,
+        activeSessionStatus,
+        activeSessionTurnId,
+      ),
+    [
+      derivationThreadKey,
+      threadActivities,
+      activeSessionParticipantId,
+      activeSessionStatus,
+      activeSessionTurnId,
+    ],
   );
   const contextCompactInFlight =
     contextCompactActivityInProgress || contextCompactDispatchingThreadId === activeThread?.id;

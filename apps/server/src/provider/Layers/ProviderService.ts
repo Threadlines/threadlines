@@ -18,6 +18,7 @@ import {
   MessageId,
   ModelSelection,
   NonNegativeInt,
+  RuntimeItemId,
   ThreadId,
   ProviderInterruptTurnInput,
   ProviderExternalThreadListInput,
@@ -3489,6 +3490,8 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           yield* routed.adapter.compactContext(routed.threadId).pipe(
             Effect.catchCause((cause) =>
               Effect.gen(function* () {
+                const failureDetail = Cause.pretty(cause);
+                const failedAt = yield* nowIso;
                 yield* processRuntimeEvent(
                   {
                     instanceId: routed.instanceId,
@@ -3499,19 +3502,48 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                     provider: routed.adapter.provider,
                     providerInstanceId: routed.instanceId,
                     threadId: input.threadId,
-                    createdAt: yield* nowIso,
+                    itemId: RuntimeItemId.make(`manual-compact-failed:${crypto.randomUUID()}`),
+                    createdAt: failedAt,
                     type: "item.completed",
                     payload: {
                       itemType: "context_compaction",
                       status: "failed",
                       title: "Context compaction failed",
-                      detail: Cause.pretty(cause),
+                      detail: failureDetail,
                       data: {
                         trigger: "manual",
+                        error: failureDetail,
                       },
                     },
                   },
                 );
+                const liveAfterFailure = yield* getSession(input.threadId);
+                if (
+                  liveAfterFailure?.activeTurnId === undefined &&
+                  liveAfterFailure?.status !== "closed"
+                ) {
+                  yield* processRuntimeEvent(
+                    {
+                      instanceId: routed.instanceId,
+                      provider: routed.adapter.provider,
+                    },
+                    {
+                      eventId: EventId.make(crypto.randomUUID()),
+                      provider: routed.adapter.provider,
+                      providerInstanceId: routed.instanceId,
+                      threadId: input.threadId,
+                      createdAt: failedAt,
+                      type: "session.state.changed",
+                      payload: {
+                        state: "ready",
+                        reason: "status:compact_failed",
+                        detail: {
+                          trigger: "manual",
+                        },
+                      },
+                    },
+                  );
+                }
                 return yield* Effect.failCause(cause);
               }),
             ),
@@ -4295,6 +4327,54 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         } else if (input.requireLiveSession === true) {
           return false;
         }
+        const isLiveSessionStillReapable = (candidate: ProviderSession | undefined): boolean => {
+          if (
+            (turnAdmissionsInFlight.get(input.threadId) ?? 0) > 0 ||
+            startingInstancesByThread.has(input.threadId) ||
+            earlySessions.waiting(input.threadId) !== undefined ||
+            earlyStartedSessions.has(input.threadId)
+          ) {
+            return false;
+          }
+          if (candidate === undefined) {
+            return input.requireLiveSession !== true;
+          }
+          if (input.expectNoLiveSession === true) {
+            return false;
+          }
+          if (
+            candidate.status === "connecting" ||
+            candidate.status === "running" ||
+            candidate.activeTurnId !== undefined
+          ) {
+            return false;
+          }
+          if (
+            input.allowPendingBackgroundTasks !== true &&
+            (candidate.pendingBackgroundTaskCount ?? 0) > 0
+          ) {
+            return false;
+          }
+          if (
+            input.requireResumable === true &&
+            (candidate.sessionPersistenceDisabled === true || candidate.resumeFailed === true)
+          ) {
+            return false;
+          }
+          if (
+            input.expectedCreatedAt !== undefined &&
+            candidate.createdAt !== input.expectedCreatedAt
+          ) {
+            return false;
+          }
+          if (
+            input.expectedUpdatedAt !== undefined &&
+            candidate.updatedAt !== input.expectedUpdatedAt
+          ) {
+            return false;
+          }
+          return true;
+        };
         if (input.requireResumable === true) {
           const latestBinding = Option.getOrUndefined(
             yield* directory
@@ -4318,11 +4398,20 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           ) {
             return false;
           }
+          // Re-check live status after binding lookup so a compaction or turn
+          // that started during the lookup aborts before running `beforeStop`.
+          if (!isLiveSessionStillReapable(yield* getSession(input.threadId))) {
+            return false;
+          }
         }
         if (input.beforeStop !== undefined) {
           yield* input.beforeStop();
         }
-        turnLatency.sessionStopped(input.threadId);
+        // Re-check live session right before stopping so automatic compaction
+        // or a new turn started during `beforeStop` is never killed mid-flight.
+        if (!isLiveSessionStillReapable(yield* getSession(input.threadId))) {
+          return false;
+        }
         const standbysToDiscard: Array<readonly [string, ActiveStandbyEntry]> = [];
         for (const [slotKey, entry] of activeStandbys) {
           if (slotKey === input.threadId || entry.warmedByThreadId === input.threadId) {
@@ -4332,7 +4421,17 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         for (const [slotKey, entry] of standbysToDiscard) {
           yield* evictStandbyEntry(slotKey, entry);
         }
-        yield* stopSessionCore({ threadId: input.threadId });
+        if (!isLiveSessionStillReapable(yield* getSession(input.threadId))) {
+          return false;
+        }
+        const stopped = yield* stopSessionCore({
+          threadId: input.threadId,
+          shouldAbort: (live) => !isLiveSessionStillReapable(live),
+        });
+        if (!stopped) {
+          return false;
+        }
+        turnLatency.sessionStopped(input.threadId);
         if (input.afterStop !== undefined) {
           yield* input.afterStop();
         }
@@ -4344,6 +4443,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   /** Stops the key's runtime and marks its binding stopped; nothing else. */
   const stopSessionCore = Effect.fn("stopSessionCore")(function* (input: {
     readonly threadId: ThreadId;
+    readonly shouldAbort?: (live: ProviderSession | undefined) => boolean;
   }) {
     let metricProvider = "unknown";
     return yield* Effect.gen(function* () {
@@ -4362,9 +4462,13 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       // each prompt landed after its turn ends, past the turn's own save.
       let lastResumeCursor: unknown;
       if (routed.isActive) {
-        lastResumeCursor = (yield* routed.adapter.listSessions()).find(
+        let liveSession = (yield* routed.adapter.listSessions()).find(
           (session) => session.threadId === routed.threadId,
-        )?.resumeCursor;
+        );
+        if (input.shouldAbort !== undefined && input.shouldAbort(liveSession)) {
+          return false;
+        }
+        lastResumeCursor = liveSession?.resumeCursor;
         // A thread the session fence holds is stopping for a move: what its
         // agent started is noted first, so the move can prove it gone
         // (quiesceThread). Every other stop skips the process table.
@@ -4373,6 +4477,15 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           (yield* admission.refusal(parseSessionKey(routed.threadId).threadId)) !== null
         ) {
           yield* routed.adapter.noteBeforeStop(routed.threadId);
+          if (input.shouldAbort !== undefined) {
+            liveSession = (yield* routed.adapter.listSessions()).find(
+              (session) => session.threadId === routed.threadId,
+            );
+            if (input.shouldAbort(liveSession)) {
+              return false;
+            }
+            lastResumeCursor = liveSession?.resumeCursor;
+          }
         }
         // Two stops of one session can race (a move's quiesce and the
         // reactor's session stop): the one that finds it already gone, or
@@ -4383,6 +4496,8 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             ProviderAdapterSessionClosedError: () => Effect.void,
           }),
         );
+      } else if (input.shouldAbort !== undefined && input.shouldAbort(undefined)) {
+        return false;
       }
       const stoppedRunning = managedTurnRunning.get(input.threadId);
       if (stoppedRunning !== undefined && stoppedRunning.instanceId === routed.instanceId) {
@@ -4429,6 +4544,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           communityAgentId: yield* communityAgentIdOf(routed.instanceId),
         }),
       );
+      return true;
     }).pipe(
       withMetrics({
         counter: providerSessionsTotal,

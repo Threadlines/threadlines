@@ -536,6 +536,9 @@ interface AcpSessionContext {
   /** This session's turns in order, for the agent's own rewind and fork. */
   history: Array<AcpHistoryEntry>;
   readonly cursors: Map<string, EffectAcpSchema.CursorUpdate>;
+  readonly cursorOrders: Map<string, number>;
+  readonly entityOrders: Map<string, number>;
+  eventOrder: number;
   readonly entityTurns: Map<string, string>;
   lastPlanFingerprint: string | undefined;
   activeTurnId: TurnId | undefined;
@@ -599,6 +602,28 @@ interface AcpSessionContext {
   lastProviderStatus: string | undefined;
   /** Last context fill reported, so repeated identical `usage_update`s stay quiet. */
   lastContextUsageKey: string | undefined;
+  /** True once this ACP session has emitted a live compaction update. */
+  observedCompaction: boolean;
+  /** In-flight ACP compactions, keyed by ACP `compactionId`. */
+  readonly activeCompactions: Map<
+    string,
+    {
+      readonly itemId: RuntimeItemId;
+      readonly turnId: TurnId | undefined;
+      readonly entityKey: string;
+      readonly startedOrder: number;
+    }
+  >;
+  /** All seen ACP compaction identities (bounded), so post-completion patches update in place. */
+  readonly compactionRecords: Map<
+    string,
+    {
+      readonly itemId: RuntimeItemId;
+      readonly turnId: TurnId | undefined;
+      readonly entityKey: string;
+      readonly startedOrder: number;
+    }
+  >;
   /** The agent's session id, as its usage is recorded under. */
   readonly acpSessionId: string;
   /** Attached Threadlines MCP servers pre-approved without asking (room, pages, commands, device). */
@@ -1460,6 +1485,20 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       });
     };
 
+    function cursorAnchorKey(
+      anchor: NonNullable<EffectAcpSchema.CursorUpdate["anchor"]>,
+    ): string | undefined {
+      const id =
+        "messageId" in anchor
+          ? anchor.messageId
+          : "toolCallId" in anchor
+            ? anchor.toolCallId
+            : "compactionId" in anchor
+              ? anchor.compactionId
+              : undefined;
+      return typeof id === "string" ? `${anchor.type}:${id}` : undefined;
+    }
+
     function cursorIndex(ctx: AcpSessionContext, cursor: EffectAcpSchema.CursorUpdate) {
       const anchor = cursor.anchor;
       if (!anchor) return -1;
@@ -1483,11 +1522,18 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     const trimHistory = (ctx: AcpSessionContext, index: number) => {
       for (const [id, cursor] of ctx.cursors) {
         const at = cursorIndex(ctx, cursor);
-        if (at < 0 || at >= index) ctx.cursors.delete(id);
+        if (at < 0 || at >= index) {
+          ctx.cursors.delete(id);
+          ctx.cursorOrders.delete(id);
+        }
       }
       const removed = new Set(ctx.history.splice(index).map((entry) => entry.turnId));
-      for (const [key, turnId] of ctx.entityTurns)
-        if (removed.has(turnId)) ctx.entityTurns.delete(key);
+      for (const [key, turnId] of ctx.entityTurns) {
+        if (removed.has(turnId)) {
+          ctx.entityTurns.delete(key);
+          ctx.entityOrders.delete(key);
+        }
+      }
       for (let i = ctx.turns.length - 1; i >= 0; i--) {
         if (removed.has(ctx.turns[i]!.id)) ctx.turns.splice(i, 1);
       }
@@ -2084,6 +2130,10 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           if (ctx.agentTurn !== agentTurn) return;
         }
         yield* closeReasoning(ctx);
+        yield* settleActiveCompactions(ctx, {
+          match: (_id, compaction) => compaction.turnId === agentTurn.turnId,
+          reason: "Turn ended before context compaction completed.",
+        });
         ctx.agentTurn = undefined;
         if (ctx.agentTurnAhead?.turnId === agentTurn.turnId) ctx.agentTurnAhead = undefined;
         if (ctx.activeTurnId === agentTurn.turnId) ctx.activeTurnId = undefined;
@@ -2339,6 +2389,71 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         return skills === undefined ? false : (yield* skills).has(name);
       });
 
+    const settleActiveCompactions = (
+      ctx: AcpSessionContext,
+      input: {
+        readonly match?: (
+          compactionId: string,
+          compaction: {
+            readonly itemId: RuntimeItemId;
+            readonly turnId: TurnId | undefined;
+            readonly entityKey: string;
+            readonly startedOrder: number;
+          },
+        ) => boolean;
+        readonly reason: string;
+        readonly restoreIdleReady?: boolean;
+      },
+    ) =>
+      Effect.gen(function* () {
+        let settledAny = false;
+        for (const [compactionId, compaction] of Array.from(ctx.activeCompactions.entries())) {
+          if (input.match !== undefined && !input.match(compactionId, compaction)) {
+            continue;
+          }
+          ctx.activeCompactions.delete(compactionId);
+          settledAny = true;
+          yield* offerRuntimeEvent({
+            type: "item.completed",
+            ...(yield* makeEventStamp()),
+            provider: PROVIDER,
+            threadId: ctx.threadId,
+            ...(compaction.turnId !== undefined ? { turnId: compaction.turnId } : {}),
+            itemId: compaction.itemId,
+            payload: {
+              itemType: "context_compaction",
+              status: "failed",
+              title: "Context compaction failed",
+              detail: input.reason,
+              data: {
+                trigger: "auto",
+                error: input.reason,
+              },
+            },
+          });
+        }
+        if (
+          input.restoreIdleReady === true &&
+          settledAny &&
+          ctx.activeTurnId === undefined &&
+          ctx.activeCompactions.size === 0 &&
+          !ctx.stopped &&
+          ctx.session.status !== "closed"
+        ) {
+          ctx.session = {
+            ...ctx.session,
+            updatedAt: yield* nowIso,
+          };
+          yield* offerRuntimeEvent({
+            type: "session.state.changed",
+            ...(yield* makeEventStamp()),
+            provider: PROVIDER,
+            threadId: ctx.threadId,
+            payload: { state: "ready", reason: "status:compact_failed" },
+          });
+        }
+      });
+
     const stopSessionInternal = (
       ctx: AcpSessionContext,
       exitKind: "graceful" | "error" = "graceful",
@@ -2351,6 +2466,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           yield* dropSuggestion(ctx);
           yield* settlePendingApprovalsAsCancelled(ctx.pendingApprovals);
           yield* settlePendingUserInputsAsEmptyAnswers(ctx.pendingUserInputs);
+          yield* settleActiveCompactions(ctx, {
+            reason: "Session stopped during context compaction.",
+          });
           // The agent's process takes its subagents with it.
           if (ctx.subagentRoster !== undefined) yield* ctx.subagentRoster.end;
           if (ctx.promptFiber) {
@@ -3166,6 +3284,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 ...(preloadedMcpServerNames.size > 0 ? { preloadedMcpServerNames } : {}),
                 ...(mcpElicitationBridge !== undefined ? { mcpElicitationBridge } : {}),
                 advertiseRewind: true,
+                ...(lockdown === undefined ? { advertiseCompaction: true } : {}),
                 ...(advertisePromptSuggestions ? { advertisePromptSuggestions: true } : {}),
                 resolveSessionSetup,
                 runtimeMode: input.runtimeMode,
@@ -4368,6 +4487,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             pendingUserInputs,
             turns: [],
             cursors: new Map(),
+            cursorOrders: new Map(),
+            entityOrders: new Map(),
+            eventOrder: 0,
             entityTurns: new Map(),
             history,
             lastPlanFingerprint: undefined,
@@ -4410,6 +4532,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             suggestionGeneration: 0,
             lastProviderStatus: undefined,
             lastContextUsageKey: undefined,
+            observedCompaction: false,
+            activeCompactions: new Map(),
+            compactionRecords: new Map(),
             acpSessionId: started.sessionId,
             preapprovedMcpServers,
             sessionApprovalGrants: new Set(),
@@ -4545,10 +4670,20 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     });
                     return;
                   case "CursorEntity":
+                    if (!ctx.entityOrders.has(event.key)) {
+                      ctx.entityOrders.set(event.key, ++ctx.eventOrder);
+                    }
                     if (ctx.activeTurnId && !ctx.entityTurns.has(event.key))
                       ctx.entityTurns.set(event.key, ctx.activeTurnId);
                     return;
                   case "UserMessage": {
+                    const userKey = `user_message:${event.messageId}`;
+                    if (!ctx.entityOrders.has(userKey)) {
+                      ctx.entityOrders.set(userKey, ++ctx.eventOrder);
+                    }
+                    if (ctx.activeTurnId && !ctx.entityTurns.has(userKey)) {
+                      ctx.entityTurns.set(userKey, ctx.activeTurnId);
+                    }
                     const entry = ctx.history.at(-1);
                     if (
                       entry &&
@@ -4565,7 +4700,13 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     const { cursorId, anchor, capabilities } = event.cursor;
                     const previous = ctx.cursors.get(cursorId);
                     const fixed = previous?.anchor ?? anchor;
-                    if (fixed)
+                    if (fixed) {
+                      if (!ctx.cursorOrders.has(cursorId)) {
+                        const anchorKey = cursorAnchorKey(fixed);
+                        const anchorOrder =
+                          anchorKey !== undefined ? ctx.entityOrders.get(anchorKey) : undefined;
+                        ctx.cursorOrders.set(cursorId, anchorOrder ?? ++ctx.eventOrder);
+                      }
                       ctx.cursors.set(cursorId, {
                         cursorId,
                         anchor: fixed,
@@ -4574,24 +4715,316 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                             ? (previous?.capabilities ?? null)
                             : capabilities,
                       });
+                    }
                     return;
                   }
                   case "SessionRewound": {
                     const cursor = ctx.cursors.get(event.cursorId);
+                    const anchorKey = cursor?.anchor ? cursorAnchorKey(cursor.anchor) : undefined;
+                    const anchorEntityOrder =
+                      anchorKey !== undefined ? ctx.entityOrders.get(anchorKey) : undefined;
+                    const rewoundOrder = anchorEntityOrder ?? ctx.cursorOrders.get(event.cursorId);
                     ctx.cursors.delete(event.cursorId);
+                    ctx.cursorOrders.delete(event.cursorId);
                     const index = cursor ? cursorIndex(ctx, cursor) : -1;
+                    const anchorTurnId = index >= 0 ? ctx.history[index]?.turnId : undefined;
                     const position = cursor?.anchor?.position;
-                    if (index >= 0 && (position === "before" || position === "after")) {
+                    const removedTurnIds = new Set<string>();
+                    const partialFallback = !(
+                      index >= 0 &&
+                      (position === "before" || position === "after")
+                    );
+                    if (!partialFallback) {
                       const beforePrompt =
                         cursor?.anchor?.type === "user_message" && position === "before";
-                      trimHistory(ctx, beforePrompt ? index : index + 1);
+                      const trimFrom = beforePrompt ? index : index + 1;
+                      for (const removedEntry of ctx.history.slice(trimFrom)) {
+                        removedTurnIds.add(removedEntry.turnId);
+                      }
+                      trimHistory(ctx, trimFrom);
                     } else {
                       // A partial turn has no safe Threadlines rollback boundary.
                       ctx.cursors.clear();
+                      ctx.cursorOrders.clear();
+                      ctx.entityOrders.clear();
                       ctx.recentMessages.length = 0;
+                    }
+                    const rewoundCompactionId =
+                      cursor?.anchor?.type === "compaction" &&
+                      "compactionId" in cursor.anchor &&
+                      position === "before"
+                        ? cursor.anchor.compactionId
+                        : undefined;
+                    const isSameCompactionAfterAnchor = (compactionId: string) =>
+                      cursor?.anchor?.type === "compaction" &&
+                      "compactionId" in cursor.anchor &&
+                      cursor.anchor.compactionId === compactionId &&
+                      position === "after";
+                    const matchesRewoundCompaction = (
+                      compactionId: string,
+                      compaction: {
+                        readonly turnId: TurnId | undefined;
+                        readonly entityKey: string;
+                        readonly startedOrder: number;
+                      },
+                    ): boolean => {
+                      if (isSameCompactionAfterAnchor(compactionId)) {
+                        return false;
+                      }
+                      if (partialFallback || compactionId === rewoundCompactionId) {
+                        return true;
+                      }
+                      if (
+                        compaction.turnId !== undefined &&
+                        removedTurnIds.has(compaction.turnId)
+                      ) {
+                        return true;
+                      }
+                      if (
+                        compaction.turnId !== undefined &&
+                        !ctx.entityTurns.has(compaction.entityKey)
+                      ) {
+                        return true;
+                      }
+                      if (rewoundOrder !== undefined) {
+                        if (position === "before") {
+                          return compaction.startedOrder >= rewoundOrder;
+                        }
+                        if (compaction.startedOrder > rewoundOrder) {
+                          return true;
+                        }
+                      }
+                      if (
+                        cursor?.anchor?.type === "user_message" &&
+                        anchorTurnId !== undefined &&
+                        compaction.turnId === anchorTurnId
+                      ) {
+                        return true;
+                      }
+                      return compaction.turnId === undefined && index >= 0;
+                    };
+                    yield* settleActiveCompactions(ctx, {
+                      match: (compactionId, compaction) =>
+                        matchesRewoundCompaction(compactionId, compaction),
+                      reason: "Session rewound before compaction completed.",
+                      restoreIdleReady: true,
+                    });
+                    for (const [compactionId, record] of Array.from(
+                      ctx.compactionRecords.entries(),
+                    )) {
+                      if (matchesRewoundCompaction(compactionId, record)) {
+                        ctx.compactionRecords.delete(compactionId);
+                        ctx.entityOrders.delete(record.entityKey);
+                      }
                     }
                     ctx.continuationSuggestion = undefined;
                     yield* dropSuggestion(ctx);
+                    return;
+                  }
+                  case "CompactionUpdated": {
+                    ctx.observedCompaction = true;
+                    const { compaction } = event;
+                    const entityKey = `compaction:${compaction.compactionId}`;
+                    const existingRecord = ctx.compactionRecords.get(compaction.compactionId);
+                    const wasActive = ctx.activeCompactions.has(compaction.compactionId);
+                    const isTerminal =
+                      compaction.status === "completed" ||
+                      compaction.status === "failed" ||
+                      compaction.status === "cancelled";
+                    const failed = compaction.status !== "completed";
+                    const error = failed
+                      ? compaction.error ||
+                        (compaction.status === "cancelled"
+                          ? "Context compaction cancelled."
+                          : undefined)
+                      : undefined;
+                    const data = {
+                      trigger: "auto",
+                      ...(compaction.summary !== undefined ? { summary: compaction.summary } : {}),
+                      ...(error !== undefined ? { error } : {}),
+                    };
+                    if (existingRecord === undefined) {
+                      const itemId = RuntimeItemId.make(`acp-compaction:${yield* randomUUIDv4}`);
+                      const turnId = ctx.activeTurnId;
+                      const startedOrder = ctx.entityOrders.get(entityKey) ?? ++ctx.eventOrder;
+                      ctx.entityOrders.set(entityKey, startedOrder);
+                      if (turnId !== undefined && !ctx.entityTurns.has(entityKey)) {
+                        ctx.entityTurns.set(entityKey, turnId);
+                      }
+                      const record = {
+                        itemId,
+                        turnId,
+                        entityKey,
+                        startedOrder,
+                      };
+                      ctx.compactionRecords.set(compaction.compactionId, record);
+                      if (ctx.compactionRecords.size > 200) {
+                        for (const candidateId of ctx.compactionRecords.keys()) {
+                          if (
+                            candidateId !== compaction.compactionId &&
+                            !ctx.activeCompactions.has(candidateId)
+                          ) {
+                            ctx.compactionRecords.delete(candidateId);
+                            if (ctx.compactionRecords.size <= 200) {
+                              break;
+                            }
+                          }
+                        }
+                      }
+                      if (isTerminal) {
+                        yield* offerRuntimeEvent({
+                          type: "item.completed",
+                          ...(yield* makeEventStamp()),
+                          provider: PROVIDER,
+                          threadId: ctx.threadId,
+                          ...(turnId !== undefined ? { turnId } : {}),
+                          itemId,
+                          payload: {
+                            itemType: "context_compaction",
+                            status: failed ? "failed" : "completed",
+                            ...(failed ? { title: "Context compaction failed" } : {}),
+                            ...(error !== undefined ? { detail: error } : {}),
+                            data,
+                          },
+                          raw: {
+                            source: "acp.jsonrpc",
+                            method: "session/update",
+                            payload: event.rawPayload,
+                          },
+                        });
+                        return;
+                      }
+                      ctx.activeCompactions.set(compaction.compactionId, record);
+                      if (turnId === undefined && !ctx.stopped && ctx.session.status !== "closed") {
+                        ctx.session = {
+                          ...ctx.session,
+                          updatedAt: yield* nowIso,
+                        };
+                        yield* offerRuntimeEvent({
+                          type: "session.state.changed",
+                          ...(yield* makeEventStamp()),
+                          provider: PROVIDER,
+                          threadId: ctx.threadId,
+                          payload: {
+                            state: "waiting",
+                            reason: "status:compacting",
+                            detail: { trigger: "auto", projectedByItem: true },
+                          },
+                        });
+                      }
+                      yield* offerRuntimeEvent({
+                        type: "item.started",
+                        ...(yield* makeEventStamp()),
+                        provider: PROVIDER,
+                        threadId: ctx.threadId,
+                        ...(turnId !== undefined ? { turnId } : {}),
+                        itemId,
+                        payload: {
+                          itemType: "context_compaction",
+                          status: "inProgress",
+                          data,
+                        },
+                        raw: {
+                          source: "acp.jsonrpc",
+                          method: "session/update",
+                          payload: event.rawPayload,
+                        },
+                      });
+                      return;
+                    }
+                    if (!isTerminal) {
+                      if (!wasActive) {
+                        ctx.activeCompactions.set(compaction.compactionId, existingRecord);
+                        if (
+                          existingRecord.turnId === undefined &&
+                          ctx.activeTurnId === undefined &&
+                          !ctx.stopped &&
+                          ctx.session.status !== "closed"
+                        ) {
+                          ctx.session = {
+                            ...ctx.session,
+                            updatedAt: yield* nowIso,
+                          };
+                          yield* offerRuntimeEvent({
+                            type: "session.state.changed",
+                            ...(yield* makeEventStamp()),
+                            provider: PROVIDER,
+                            threadId: ctx.threadId,
+                            payload: {
+                              state: "waiting",
+                              reason: "status:compacting",
+                              detail: { trigger: "auto", projectedByItem: true },
+                            },
+                          });
+                        }
+                      }
+                      yield* offerRuntimeEvent({
+                        type: "item.updated",
+                        ...(yield* makeEventStamp()),
+                        provider: PROVIDER,
+                        threadId: ctx.threadId,
+                        ...(existingRecord.turnId !== undefined
+                          ? { turnId: existingRecord.turnId }
+                          : {}),
+                        itemId: existingRecord.itemId,
+                        payload: {
+                          itemType: "context_compaction",
+                          status: "inProgress",
+                          data,
+                        },
+                        raw: {
+                          source: "acp.jsonrpc",
+                          method: "session/update",
+                          payload: event.rawPayload,
+                        },
+                      });
+                      return;
+                    }
+                    ctx.activeCompactions.delete(compaction.compactionId);
+                    yield* offerRuntimeEvent({
+                      type: "item.completed",
+                      ...(yield* makeEventStamp()),
+                      provider: PROVIDER,
+                      threadId: ctx.threadId,
+                      ...(existingRecord.turnId !== undefined
+                        ? { turnId: existingRecord.turnId }
+                        : {}),
+                      itemId: existingRecord.itemId,
+                      payload: {
+                        itemType: "context_compaction",
+                        status: failed ? "failed" : "completed",
+                        ...(failed ? { title: "Context compaction failed" } : {}),
+                        ...(error !== undefined ? { detail: error } : {}),
+                        data,
+                      },
+                      raw: {
+                        source: "acp.jsonrpc",
+                        method: "session/update",
+                        payload: event.rawPayload,
+                      },
+                    });
+                    if (
+                      wasActive &&
+                      ctx.activeTurnId === undefined &&
+                      ctx.activeCompactions.size === 0 &&
+                      !ctx.stopped &&
+                      ctx.session.status !== "closed"
+                    ) {
+                      ctx.session = {
+                        ...ctx.session,
+                        updatedAt: yield* nowIso,
+                      };
+                      yield* offerRuntimeEvent({
+                        type: "session.state.changed",
+                        ...(yield* makeEventStamp()),
+                        provider: PROVIDER,
+                        threadId: ctx.threadId,
+                        payload: {
+                          state: "ready",
+                          reason: failed ? "status:compact_failed" : "status:compacted",
+                        },
+                      });
+                    }
                     return;
                   }
                   case "SessionStatus":
@@ -4619,7 +5052,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     // Drives the composer's context meter, same event Codex
                     // and Claude send. Not gated on a prompt: the fill after a
                     // resumed session's replay is still the right reading.
-                    const usageKey = `${event.usedTokens}/${event.maxTokens ?? ""}`;
+                    const compactsAutomatically =
+                      descriptor.compactsAutomatically === true || ctx.observedCompaction;
+                    const usageKey = `${event.usedTokens}/${event.maxTokens ?? ""}/${compactsAutomatically ? "auto" : ""}`;
                     if (usageKey === ctx.lastContextUsageKey) {
                       return;
                     }
@@ -4634,6 +5069,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                         usage: {
                           usedTokens: event.usedTokens,
                           ...(event.maxTokens !== undefined ? { maxTokens: event.maxTokens } : {}),
+                          ...(compactsAutomatically ? { compactsAutomatically: true } : {}),
                         },
                       },
                     });
@@ -6003,6 +6439,10 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           pushRecentMessage(ctx, "assistant", ctx.activeTurnReplyTail);
         }
         yield* applyObservedGoal(ctx, "assistant", ctx.activeTurnGoalTail);
+        yield* settleActiveCompactions(ctx, {
+          match: (_id, compaction) => compaction.turnId === id,
+          reason: "Turn ended before context compaction completed.",
+        });
         if (completedPayload === undefined) {
           yield* offerRuntimeEvent({
             type: "turn.aborted",
@@ -6550,6 +6990,10 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               ctx.activeTurnId = undefined;
               ctx.session = { ...ctx.session, activeTurnId: undefined, updatedAt: yield* nowIso };
             }
+            yield* settleActiveCompactions(ctx, {
+              match: (_id, compaction) => compaction.turnId === turnId,
+              reason: "Turn ended before context compaction completed.",
+            });
             yield* offerRuntimeEvent({
               type: "turn.completed",
               ...completedStamp,
@@ -6581,6 +7025,10 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           if (ctx.projectBriefCarrier?.turnId === turnId) requeueProjectBrief(ctx);
           const failure = Cause.squash(exit.cause);
           yield* notifyAuthRequired(failure);
+          yield* settleActiveCompactions(ctx, {
+            match: (_id, compaction) => compaction.turnId === turnId,
+            reason: "Turn failed before context compaction completed.",
+          });
           yield* offerRuntimeEvent({
             type: "turn.completed",
             ...(yield* makeEventStamp()),
@@ -6957,7 +7405,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           const pendingBackgroundTaskCount =
             (c.subagentRoster?.liveBackgroundCount() ?? 0) + (c.machine?.state.running.length ?? 0);
           const status =
-            c.activeTurnId !== undefined && c.session.status === "ready"
+            (c.activeTurnId !== undefined || c.activeCompactions.size > 0) &&
+            c.session.status === "ready"
               ? ("running" as const)
               : c.session.status;
           const extensionsStale =
@@ -7434,6 +7883,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 lazyAuthenticate: false,
                 clientInfo: THREADLINES_ACP_CLIENT_INFO,
                 advertiseRewind: true,
+                advertiseCompaction: true,
                 ...(advertisePromptSuggestions ? { advertisePromptSuggestions: true } : {}),
                 runtimeMode: input.runtimeMode,
                 ...(descriptor.agentTurns || descriptor.turnMachine
@@ -7654,6 +8104,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               ...(preloadedMcpServerNames.size > 0 ? { preloadedMcpServerNames } : {}),
               ...(mcpElicitationBridge !== undefined ? { mcpElicitationBridge } : {}),
               advertiseRewind: true,
+              advertiseCompaction: true,
               ...(advertisePromptSuggestions ? { advertisePromptSuggestions: true } : {}),
               resolveSessionSetup: makeResolveSessionSetup({
                 threadId: input.threadId,

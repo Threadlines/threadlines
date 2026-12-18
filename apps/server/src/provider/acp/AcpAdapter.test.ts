@@ -5526,3 +5526,254 @@ rl.on("line", (line) => {
       ),
     ),
 );
+
+it.live(
+  "advertises session.compaction on interactive ACP sessions, handles mid-turn/idle/rewind compactions, and suppresses load replay",
+  () =>
+    Effect.gen(function* () {
+      const tempDir = yield* Effect.promise(() =>
+        mkdtemp(path.join(os.tmpdir(), "acp-compaction-")),
+      );
+      const requestLogPath = path.join(tempDir, "requests.ndjson");
+      const argvLogPath = path.join(tempDir, "argv.txt");
+      yield* Effect.promise(() => writeFile(requestLogPath, "", "utf8"));
+
+      const mockBinary = yield* Effect.promise(() =>
+        makeProbeWrapper(requestLogPath, argvLogPath, {
+          T3_ACP_EMIT_COMPACTION: "1",
+          T3_ACP_PROMPT_RESPONSE_TEXT: "ok",
+        }),
+      );
+
+      const adapter = yield* makeAcpAdapter(
+        {
+          ...CURSOR_ACP_DESCRIPTOR,
+          supportsReview: () => true,
+          sideRuntime: ({ settings, cwd }) =>
+            Effect.gen(function* () {
+              const built = CURSOR_ACP_DESCRIPTOR.spawn(settings, cwd);
+              const spawn = Effect.isEffect(built) ? yield* built : built;
+              return {
+                spawn,
+                approvals: "decline" as const,
+                verifyStarted: Effect.void,
+              };
+            }),
+        },
+        decodeCursorSettings({ enabled: true, binaryPath: mockBinary }),
+      );
+
+      const events = yield* Queue.unbounded<ProviderRuntimeEvent>();
+      const allEvents: Array<ProviderRuntimeEvent> = [];
+      const eventFiber = yield* Stream.runForEach(adapter.streamEvents, (event) =>
+        Effect.sync(() => {
+          allEvents.push(event);
+        }).pipe(Effect.andThen(Queue.offer(events, event)), Effect.asVoid),
+      ).pipe(Effect.forkScoped);
+
+      const waitForEvent = (predicate: (event: ProviderRuntimeEvent) => boolean) =>
+        Effect.gen(function* () {
+          while (true) {
+            const next = yield* Queue.take(events);
+            if (predicate(next)) return next;
+          }
+        }).pipe(Effect.timeout("5 seconds"));
+
+      // 1. Resuming via session/load suppresses replayed compaction updates.
+      const threadId = ThreadId.make("acp-compaction-main");
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+        resumeCursor: { schemaVersion: 1, sessionId: "mock-session-1" },
+      });
+      yield* Effect.sleep(Duration.millis(30));
+      assert.equal(
+        allEvents.some(
+          (event) =>
+            (event.type === "item.started" || event.type === "item.completed") &&
+            event.payload.itemType === "context_compaction",
+        ),
+        false,
+      );
+
+      // 2. Mid-turn chunk-before-update compaction merges summary, patches post-completion
+      //    updates in place on the same itemId, and sets compactsAutomatically.
+      const midTurn = yield* adapter.sendTurn({
+        threadId,
+        input: "__compaction_mid_turn__",
+      });
+      const midCompleted = yield* waitForEvent(
+        (event) =>
+          event.type === "item.completed" &&
+          event.payload.itemType === "context_compaction" &&
+          event.turnId === midTurn.turnId,
+      );
+      if (midCompleted.type === "item.completed") {
+        assert.equal(midCompleted.payload.status, "completed");
+        assert.deepStrictEqual(midCompleted.payload.data, {
+          trigger: "auto",
+          summary: "Summary part 1. Summary part 2.",
+        });
+      }
+      const usageEvent = yield* waitForEvent(
+        (event) => event.type === "thread.token-usage.updated" && event.threadId === threadId,
+      );
+      if (usageEvent.type === "thread.token-usage.updated") {
+        assert.equal(usageEvent.payload.usage.compactsAutomatically, true);
+      }
+      yield* waitForEvent(
+        (event) => event.type === "turn.completed" && event.turnId === midTurn.turnId,
+      );
+      const midTurnCompactionStarts = allEvents.filter(
+        (event) =>
+          event.type === "item.started" &&
+          event.payload.itemType === "context_compaction" &&
+          event.turnId === midTurn.turnId,
+      );
+      const midTurnCompactionCompletes = allEvents.filter(
+        (event) =>
+          event.type === "item.completed" &&
+          event.payload.itemType === "context_compaction" &&
+          event.turnId === midTurn.turnId,
+      );
+      assert.equal(midTurnCompactionStarts.length, 1);
+      assert.equal(new Set(midTurnCompactionCompletes.map((event) => event.itemId)).size, 1);
+      assert.equal(midTurnCompactionCompletes[0]?.itemId, midTurnCompactionStarts[0]?.itemId);
+      const lastMidComplete = midTurnCompactionCompletes.at(-1);
+      if (lastMidComplete?.type === "item.completed") {
+        assert.deepStrictEqual(lastMidComplete.payload.data, {
+          trigger: "auto",
+          summary: "Summary part 1. Summary part 2. Extra.",
+        });
+      }
+
+      // 2b. Idle compaction overlapping a follow-up turn returns to ready once both end.
+      const overlapStartTurn = yield* adapter.sendTurn({
+        threadId,
+        input: "__compaction_idle_overlap_start__",
+      });
+      yield* waitForEvent(
+        (event) => event.type === "turn.completed" && event.turnId === overlapStartTurn.turnId,
+      );
+      const overlapCompactionStart = yield* waitForEvent(
+        (event) =>
+          event.type === "item.started" &&
+          event.payload.itemType === "context_compaction" &&
+          event.turnId === undefined,
+      );
+      assert.equal(
+        (yield* adapter.listSessions()).find((session) => session.threadId === threadId)?.status,
+        "running",
+      );
+      const overlapFinishTurn = yield* adapter.sendTurn({
+        threadId,
+        input: "__compaction_idle_overlap_finish__",
+      });
+      yield* waitForEvent(
+        (event) =>
+          event.type === "item.completed" &&
+          event.payload.itemType === "context_compaction" &&
+          event.itemId === overlapCompactionStart.itemId,
+      );
+      yield* waitForEvent(
+        (event) => event.type === "turn.completed" && event.turnId === overlapFinishTurn.turnId,
+      );
+      assert.equal(
+        (yield* adapter.listSessions()).find((session) => session.threadId === threadId)?.status,
+        "ready",
+      );
+
+      // 3. Idle compaction between turns flips live session to running then back to ready.
+      const idleTurn = yield* adapter.sendTurn({
+        threadId,
+        input: "__compaction_idle__",
+      });
+      yield* waitForEvent(
+        (event) => event.type === "turn.completed" && event.turnId === idleTurn.turnId,
+      );
+      const idleStarted = yield* waitForEvent(
+        (event) =>
+          event.type === "item.started" &&
+          event.payload.itemType === "context_compaction" &&
+          event.turnId === undefined,
+      );
+      assert.equal(
+        (yield* adapter.listSessions()).find((session) => session.threadId === threadId)?.status,
+        "running",
+      );
+      const idleCompleted = yield* waitForEvent(
+        (event) =>
+          event.type === "item.completed" &&
+          event.payload.itemType === "context_compaction" &&
+          event.itemId === idleStarted.itemId,
+      );
+      assert.equal(idleCompleted.type, "item.completed");
+      yield* waitForEvent(
+        (event) =>
+          event.type === "session.state.changed" &&
+          event.threadId === threadId &&
+          event.payload.state === "ready" &&
+          event.payload.reason === "status:compacted",
+      );
+      assert.equal(
+        (yield* adapter.listSessions()).find((session) => session.threadId === threadId)?.status,
+        "ready",
+      );
+
+      // 4. Same-turn session_rewound settles an active compaction started after the rewound cursor.
+      const rewindTurn = yield* adapter.sendTurn({
+        threadId,
+        input: "__compaction_rewind__",
+      });
+      const rewindFailed = yield* waitForEvent(
+        (event) =>
+          event.type === "item.completed" &&
+          event.payload.itemType === "context_compaction" &&
+          event.turnId === rewindTurn.turnId,
+      );
+      if (rewindFailed.type === "item.completed") {
+        assert.equal(rewindFailed.payload.status, "failed");
+        assert.include(rewindFailed.payload.detail ?? "", "rewound");
+      }
+      yield* waitForEvent(
+        (event) => event.type === "turn.completed" && event.turnId === rewindTurn.turnId,
+      );
+      yield* adapter.stopSession(threadId);
+
+      // 5. Lockdown side-review session must NOT advertise session.compaction.
+      const sideThread = ThreadId.make("acp-compaction-side");
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: sideThread,
+        cwd: process.cwd(),
+        runtimeMode: "approval-required",
+        lockdown: "side-review",
+      });
+      yield* adapter.stopSession(sideThread);
+      yield* Fiber.interrupt(eventFiber);
+
+      const logLines = (yield* Effect.promise(() => readFile(requestLogPath, "utf8")))
+        .split("\n")
+        .filter((line) => line.trim().length > 0)
+        .map((line) => JSON.parse(line) as { method?: string; params?: Record<string, unknown> });
+      const initCalls = logLines.filter((entry) => entry.method === "initialize");
+      assert.equal(initCalls.length, 2);
+      const interactiveCaps = initCalls[0]?.params?.clientCapabilities as
+        | { session?: { compaction?: unknown } }
+        | undefined;
+      const lockdownCaps = initCalls[1]?.params?.clientCapabilities as
+        | { session?: { compaction?: unknown } }
+        | undefined;
+      assert.deepStrictEqual(interactiveCaps?.session?.compaction, {});
+      assert.equal(lockdownCaps?.session?.compaction, undefined);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "threadlines-acp-compaction-test-",
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
+);
