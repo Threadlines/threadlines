@@ -64,10 +64,16 @@ template<class T> com_ptr<T> requiredPattern(Node const& node, PATTERNID id) {
 struct Dispatch {
     History& history;
     bool sent = false;
-    template<class F> void once(F invoke) {
-        history.invalidate();
+    template<class F> void once(F invoke, Ref const* edited = nullptr) {
+        if (edited) history.invalidateEdit(*edited);
+        else history.invalidate();
         sent = true;
         if (FAILED(invoke())) throw uncertain;
+    }
+    void onFailure() {
+        if (!sent) return;
+        history.invalidate();
+        throw uncertain;
     }
 };
 
@@ -154,7 +160,7 @@ inline void replaceValue(Node const& node, Ref const& ref, Object const& params,
     if (current.hash != ref.original.hash) expired();
     if (!current.empty && !clear) foreground();
     if (before.size() == text.size() && before.text(valueLimit) == text) return;
-    dispatch.once([&]{ return p->SetValue(replacement.data); });
+    dispatch.once([&]{ return p->SetValue(replacement.data); }, &ref);
     BString after;
     if (FAILED(readValue(node.element.get(), p.get(), after)) || after.size() > valueLimit ||
         after.size() != text.size() || after.text(valueLimit) != text) throw uncertain;
@@ -240,11 +246,11 @@ inline Object performAction(HWND hwnd, DWORD pid, History& history, Request cons
         flag(result, L"dispatched", dispatch.sent);
         return result;
     } catch (hresult_error const& e) {
-        if (dispatch.sent) throw uncertain;
+        dispatch.onFailure();
         if (e.code() == UIA_E_ELEMENTNOTAVAILABLE) expired();
         throw;
     } catch (...) {
-        if (dispatch.sent) throw uncertain;
+        dispatch.onFailure();
         throw;
     }
 }

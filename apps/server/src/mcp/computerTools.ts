@@ -438,7 +438,7 @@ const interactionHelp =
   " Use a fresh eN control ref. Reuse the grantId for this approved window. Inspect after acting and never replay an uncertain action.";
 const foregroundDescriptions = {
   click: "Click a ref in the background. Foreground allows a point, right-click or double-click.",
-  type: "Fill an empty field in the background without clicking first. Foreground inserts at the focused caret. Use clear=true only to replace text. No submit or control characters.",
+  type: "Fill empty fields in the background without clicking first. After success, reuse the snapshotId for untouched eN refs. Foreground inserts at the focused caret. Use clear=true only to replace text. No submit or control characters.",
   scroll:
     "Scroll by ref in the background. Foreground accepts a point or ref and one signed delta up to 1200.",
   press:
@@ -481,8 +481,7 @@ const windowsBackgroundTools = [
   loadedOnDemand(
     Tool.make(COMPUTER_TYPE_TOOL_NAME, {
       description:
-        "Fill an empty Windows field in the background without clicking first. Set clear=true only to replace its contents. Cannot submit." +
-        interactionHelp,
+        "Fill empty Windows fields in the background without clicking first. After success, reuse the grantId and snapshotId for untouched eN refs. Use clear=true only to replace text. Cannot submit. Never replay an uncertain action.",
       parameters: Schema.Struct({
         ...windowsActionTarget,
         text: Schema.String,

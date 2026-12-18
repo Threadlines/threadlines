@@ -448,7 +448,7 @@ void liveTests(DWORD style) {
     ShowWindow(f.hwnd, SW_MINIMIZE);
     fails(L"WINDOW_NOT_CAPTURABLE", [&]{checkCapture(f.hwnd);});
 }
-enum Control { Push = 101, Check, Edit, Locked, Password, Disabled, List, Format, Choice, Combo, Viewer };
+enum Control { Push = 101, Check, Edit, Locked, Password, Disabled, List, Format, Choice, Combo, Viewer, Edit2 };
 std::atomic<int> clicks{};
 std::atomic<bool> stall{};
 LRESULT CALLBACK fixtureProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -497,7 +497,7 @@ struct Controls {
         wc.lpszClassName = L"BackgroundControls";
         RegisterClassW(&wc);
         hwnd = CreateWindowExW(0, wc.lpszClassName, L"Background actions", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            20, 20, 420, 620, nullptr, nullptr, wc.hInstance, nullptr);
+            20, 20, 420, 640, nullptr, nullptr, wc.hInstance, nullptr);
         auto add = [&](Control id, const wchar_t* cls, const wchar_t* text, DWORD flags, int y, int h = 28) {
             return CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | flags, 10, y, 300, h,
                 hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), wc.hInstance, nullptr);
@@ -505,6 +505,7 @@ struct Controls {
         add(Push, L"BUTTON", L"Run once", BS_PUSHBUTTON, 5);
         add(Check, L"BUTTON", L"Enable option", BS_AUTOCHECKBOX, 40);
         add(Edit, L"EDIT", L"", ES_AUTOHSCROLL, 75);
+        add(Edit2, L"EDIT", L"", ES_AUTOHSCROLL, 570);
         add(Locked, L"EDIT", L"locked", ES_READONLY, 110);
         add(Viewer, L"EDIT", L"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven\r\neight",
             ES_READONLY | ES_MULTILINE | WS_VSCROLL, 490, 76);
@@ -669,8 +670,35 @@ void actionTests() {
     run(L"scroll", viewer);
     require(SendMessageW(f.child(Viewer), EM_GETFIRSTVISIBLELINE, 0, 0) > 0, "read-only edit scroll");
     f.checkActive();
+    std::cout << "Step multi-field background typing" << std::endl;
+    snapshot();
+    auto older = params(Edit);
+    auto olderButton = params(Push);
+    auto& prior = history.snapshots.back();
+    prior.ocrRefs[L"t1"] = {10, 10, 30, 30};
+    // Simulate different ref numbering and a separate popup with the same runtime ID.
+    auto alias = lookup(history, older);
+    prior.refs.emplace(L"e800", alias);
+    alias.popup = f.cover;
+    prior.refs.emplace(L"e799", alias);
     snapshot();
     auto fill = params(Edit);
+    auto second = params(Edit2);
+    auto toggle = params(Check);
+    auto remaining = params(Push);
+    auto& latest = history.snapshots.back();
+    latest.ocrRefs[L"t1"] = {10, 10, 30, 30};
+    auto bounds = latest.bounds;
+    history.frame = Frame{L"before", bounds, {0, 0, bounds.width, bounds.height},
+                          UINT(bounds.width), UINT(bounds.height), latest.popups};
+    Object ocr, frame, logical, point;
+    coordinates(point, {20, 20});
+    put(ocr, L"snapshotId", latest.id);
+    put(ocr, L"ref", L"t1");
+    put(frame, L"frameId", L"before");
+    frame.SetNamedValue(L"point", point);
+    put(logical, L"snapshotId", latest.id);
+    logical.SetNamedValue(L"point", point);
     put(fill, L"text", L"draft");
     flag(fill, L"submit", true);
     fails(L"UNSUPPORTED_ACTION", [&]{ run(L"type", fill); });
@@ -678,6 +706,26 @@ void actionTests() {
     flag(fill, L"submit", false);
     run(L"type", fill);
     require(GetWindowTextLengthW(f.child(Edit)) == 5, "empty fill");
+    fails(L"STALE_SNAPSHOT", [&]{ run(L"type", fill); });
+    fails(L"STALE_SNAPSHOT", [&]{ lookup(history, older); });
+    require(!prior.refs.contains(L"e800") && prior.refs.contains(L"e799"), "edit alias or popup scope");
+    require(lookup(history, olderButton).activation == L"invoke", "unrelated older ref lost");
+    require(!history.frame && history.snapshots.size() == 2 &&
+            history.snapshots.front().ocrRefs.empty() && history.snapshots.back().ocrRefs.empty(),
+            "typing retained pixel targets");
+    for (auto const& targetParams : {ocr, frame, logical}) {
+        fails(L"STALE_SNAPSHOT", [&]{
+            ForegroundTarget{}.prepare(f.hwnd, Identity{pid, 1}, history,
+                                       {L"foreground_click", targetParams}, pid);
+        });
+    }
+    put(second, L"text", L"username");
+    run(L"type", second);
+    require(GetWindowTextLengthW(f.child(Edit2)) == 8, "second field from the same snapshot");
+    run(L"click", toggle);
+    require(SendMessageW(f.child(Check), BM_GETCHECK, 0, 0) == BST_UNCHECKED &&
+            history.snapshots.empty(), "click after typing did not consume the snapshot");
+    fails(L"STALE_SNAPSHOT", [&]{ run(L"click", remaining); });
     f.checkActive();
     snapshot();
     auto overwrite = params(Edit);
@@ -697,10 +745,16 @@ void actionTests() {
     require(GetWindowTextLengthW(f.child(Edit)) == 5, "changed draft overwritten");
     snapshot();
     overwrite = params(Edit);
+    second = params(Edit2);
     flag(overwrite, L"clear", true);
     put(overwrite, L"text", L"replacement");
     run(L"type", overwrite);
     require(GetWindowTextLengthW(f.child(Edit)) == 11, "replace value");
+    flag(second, L"clear", true);
+    put(second, L"text", L"replacement");
+    SetWindowTextW(f.child(Edit2), L"external");
+    fails(L"STALE_SNAPSHOT", [&]{ run(L"type", second); });
+    require(GetWindowTextLengthW(f.child(Edit2)) == 8, "overwrote externally changed field");
 
     std::cout << "Step field limits" << std::endl;
     snapshot();
@@ -728,7 +782,7 @@ void actionTests() {
     put(format, L"text", L"requested");
     flag(format, L"clear", true);
     fails(L"OUTCOME_UNKNOWN", [&]{ run(L"type", format); });
-    require(history.snapshots.empty(), "unconfirmed write retained snapshot");
+    require(history.snapshots.empty() && !history.frame, "unconfirmed write retained history");
 
     std::cout << "Step select" << std::endl;
     snapshot();
