@@ -291,6 +291,13 @@ export const ProviderSessionStartInput = Schema.Struct({
    * updates at startup. Other providers can decide on each turn.
    */
   promptSuggestions: Schema.optional(Schema.Boolean),
+  /**
+   * Hint for whether the initial turn on a newly started session expects a
+   * next-message suggestion. Adapters that toggle suggestions through session
+   * flag settings (Claude) can boot with the matching value and avoid a
+   * blocking control round-trip before the first prompt.
+   */
+  initialSuggestNextMessage: Schema.optional(Schema.Boolean),
   approvalPolicy: Schema.optional(ProviderApprovalPolicy),
   sandboxMode: Schema.optional(ProviderSandboxMode),
   runtimeMode: RuntimeMode,
@@ -382,6 +389,10 @@ export const ProviderTurnHandoffCheckpointFailKind = Schema.Literals([
   "spawn",
   "publish",
   "exit",
+  "repo",
+  "unsupported",
+  "filesystem",
+  "invariant",
   "other",
 ]);
 export type ProviderTurnHandoffCheckpointFailKind =

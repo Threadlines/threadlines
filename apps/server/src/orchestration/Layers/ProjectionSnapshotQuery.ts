@@ -159,6 +159,7 @@ import {
   type ProjectionThreadCheckpointContext,
   type ProjectionThreadIngestionContext,
   type ProjectionThreadMoveSummary,
+  type ProjectionThreadTurnStartGuard,
   type ProjectionSnapshotQueryShape,
 } from "../Services/ProjectionSnapshotQuery.ts";
 
@@ -496,6 +497,32 @@ const ActiveWorkspacePathRowSchema = Schema.Struct({
 const ProjectionThreadIngestionRowSchema = Schema.Struct({
   threadId: ThreadId,
   sideTurns: Schema.optional(Schema.NullOr(ProjectionSideTurnsJson)),
+});
+const ProjectionThreadTurnStartGuardRowSchema = Schema.Struct({
+  threadId: ThreadId,
+  archivedAt: Schema.NullOr(IsoDateTime),
+  deletedAt: Schema.NullOr(IsoDateTime),
+  parentThreadId: Schema.optional(Schema.NullOr(ThreadId)),
+  attachedToParent: Schema.optional(Schema.NullOr(Schema.Number)),
+  parentAttachmentEpoch: Schema.optional(Schema.NullOr(NonNegativeInt)),
+  agentRequests: Schema.optional(
+    Schema.NullOr(Schema.fromJsonString(OrchestrationAgentRequestState)),
+  ),
+  childRequests: Schema.optional(
+    Schema.NullOr(Schema.fromJsonString(OrchestrationChildRequestState)),
+  ),
+  pendingMove: Schema.optional(Schema.NullOr(Schema.fromJsonString(ThreadPendingMove))),
+  move: Schema.optional(Schema.NullOr(Schema.fromJsonString(OrchestrationThreadMove))),
+  queuedFollowUps: Schema.optional(
+    Schema.NullOr(Schema.fromJsonString(Schema.Array(OrchestrationQueuedFollowUp))),
+  ),
+  goal: Schema.optional(Schema.NullOr(Schema.fromJsonString(OrchestrationThreadGoal))),
+  scheduledRun: Schema.optional(Schema.NullOr(Schema.fromJsonString(ThreadScheduledRun))),
+  remoteOrigin: Schema.optional(Schema.NullOr(Schema.fromJsonString(ThreadRemoteOrigin))),
+  outsideOrigin: Schema.optional(Schema.NullOr(Schema.fromJsonString(OutsideAgentRef))),
+  outsideWork: Schema.optional(
+    Schema.NullOr(Schema.fromJsonString(Schema.Array(OrchestrationOutsideWork))),
+  ),
 });
 const ProjectionThreadMoveSummaryDbRowSchema = Schema.Struct({
   threadId: ThreadId,
@@ -4977,6 +5004,36 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       `,
   });
 
+  const getActiveThreadTurnStartGuardRowById = SqlSchema.findOneOption({
+    Request: ThreadIdLookupInput,
+    Result: ProjectionThreadTurnStartGuardRowSchema,
+    execute: ({ threadId }) =>
+      sql`
+        SELECT
+          thread_id AS "threadId",
+          archived_at AS "archivedAt",
+          deleted_at AS "deletedAt",
+          parent_thread_id AS "parentThreadId",
+          attached_to_parent AS "attachedToParent",
+          parent_attachment_epoch AS "parentAttachmentEpoch",
+          agent_requests AS "agentRequests",
+          child_requests AS "childRequests",
+          pending_move_json AS "pendingMove",
+          move_json AS "move",
+          queued_follow_ups AS "queuedFollowUps",
+          goal AS "goal",
+          scheduled_run_json AS "scheduledRun",
+          remote_origin_json AS "remoteOrigin",
+          outside_origin_json AS "outsideOrigin",
+          outside_work_json AS "outsideWork"
+        FROM projection_threads
+        WHERE thread_id = ${threadId}
+          AND deleted_at IS NULL
+          AND archived_at IS NULL
+        LIMIT 1
+      `,
+  });
+
   const listThreadMoveSummaryRows = SqlSchema.findAll({
     Request: Schema.Void,
     Result: ProjectionThreadMoveSummaryDbRowSchema,
@@ -5115,6 +5172,40 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         sideTurns,
       });
     });
+
+  const getThreadTurnStartGuardById: NonNullable<
+    ProjectionSnapshotQueryShape["getThreadTurnStartGuardById"]
+  > = (threadId) =>
+    getActiveThreadTurnStartGuardRowById({ threadId }).pipe(
+      Effect.map(
+        Option.map((row): ProjectionThreadTurnStartGuard => ({
+          id: row.threadId,
+          archivedAt: row.archivedAt,
+          deletedAt: row.deletedAt,
+          parentThreadId: row.parentThreadId ?? null,
+          attachedToParent: (row.attachedToParent ?? 0) > 0,
+          parentAttachmentEpoch: row.parentAttachmentEpoch ?? 0,
+          agentRequests: row.agentRequests ?? EMPTY_AGENT_REQUEST_STATE,
+          childRequests: row.childRequests ?? EMPTY_CHILD_REQUEST_STATE,
+          ...(row.pendingMove ? { pendingMove: row.pendingMove } : {}),
+          ...(row.move ? { move: row.move } : {}),
+          queuedFollowUps: row.queuedFollowUps ?? [],
+          goal: row.goal ?? null,
+          ...(row.scheduledRun ? { scheduledRun: row.scheduledRun } : {}),
+          ...(row.remoteOrigin ? { remoteOrigin: row.remoteOrigin } : {}),
+          ...(row.outsideOrigin ? { outsideOrigin: row.outsideOrigin } : {}),
+          ...(row.outsideWork && row.outsideWork.length > 0
+            ? { outsideWork: row.outsideWork }
+            : {}),
+        })),
+      ),
+      Effect.mapError(
+        toPersistenceSqlOrDecodeError(
+          "ProjectionSnapshotQuery.getThreadTurnStartGuardById:query",
+          "ProjectionSnapshotQuery.getThreadTurnStartGuardById:decodeRow",
+        ),
+      ),
+    );
 
   const listThreadsWithMove: ProjectionSnapshotQueryShape["listThreadsWithMove"] = () =>
     listThreadMoveSummaryRows(undefined).pipe(
@@ -5439,6 +5530,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     listThreadShells,
     getThreadShellById,
     getThreadIngestionContext,
+    getThreadTurnStartGuardById,
     listThreadsWithMove,
     listThreadIdsNeedingStartupReconciliation,
     isThreadWorkspacePathInUse,

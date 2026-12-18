@@ -887,6 +887,8 @@ interface ClaudeSessionContext {
   lastThreadStartedId: string | undefined;
   /** The CLI's version, from its init message; unknown until the first turn. */
   cliVersion: string | undefined;
+  /** The CLI's version read before spawning the subprocess, if known. */
+  readonly launchVersion: string | undefined;
   /** The protocol capabilities the CLI listed in its init message. */
   cliCapabilities: ReadonlySet<string>;
   // Rendered cross-driver handoff preamble, injected ahead of the first user
@@ -10769,10 +10771,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       ]);
       const fallbackModelIds = splitClaudeFallbackModelOption(fallbackModel);
       const promptSuggestionsSupported = input.promptSuggestions !== false && !lockdown;
+      const initialSettingsChoices: ClaudeSettingsChoices =
+        input.interactionMode === "plan" || input.initialSuggestNextMessage === false
+          ? { ...settingsChoices, promptSuggestions: "off" }
+          : settingsChoices;
       const flagSettings = deriveClaudeFlagSettings(
         modelSelection,
         modelCapabilities,
-        settingsChoices,
+        initialSettingsChoices,
         promptSuggestionsSupported,
       );
       const effectiveEffort = flagSettings.effortLevel;
@@ -11283,6 +11289,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         lastCompletedTurnId: undefined,
         lastThreadStartedId: undefined,
         cliVersion: undefined,
+        launchVersion,
         cliCapabilities: new Set(),
         // Render the cross-driver handoff seed once at start; consumed on the
         // first turn. Only honored when there is no native resume to defer to
@@ -11732,6 +11739,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     const seedPreamble = context.pendingContextSeedText;
     const knownCliVersion =
       context.cliVersion ??
+      context.launchVersion ??
       (input.deviceNote !== undefined && options?.installedCliVersion !== undefined
         ? yield* options.installedCliVersion
         : undefined);
@@ -12482,6 +12490,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 Effect.provideService(FileSystem.FileSystem, fileSystem),
                 Effect.ignore,
               )
+            : Effect.void,
+          agentPages
+            ? ensurePageAssetsDir(parseSessionKey(input.threadId).threadId).pipe(Effect.ignore)
             : Effect.void,
           claudeBinaryPath !== undefined && options?.readLaunchVersion !== undefined
             ? options

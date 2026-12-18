@@ -112,6 +112,30 @@ export interface ProjectionThreadIngestionContext {
 }
 
 /**
+ * Narrow single-row thread state used by turn-start cancellation, overtake,
+ * and suggestion checks without hydrating full message/activity/checkpoint
+ * history.
+ */
+export interface ProjectionThreadTurnStartGuard {
+  readonly id: ThreadId;
+  readonly archivedAt: IsoDateTime | null;
+  readonly deletedAt: IsoDateTime | null;
+  readonly parentThreadId: ThreadId | null;
+  readonly attachedToParent: boolean;
+  readonly parentAttachmentEpoch: number;
+  readonly agentRequests: OrchestrationThread["agentRequests"];
+  readonly childRequests: OrchestrationThread["childRequests"];
+  readonly pendingMove?: OrchestrationThread["pendingMove"];
+  readonly move?: OrchestrationThread["move"];
+  readonly queuedFollowUps?: OrchestrationThread["queuedFollowUps"];
+  readonly goal: OrchestrationThread["goal"];
+  readonly scheduledRun?: OrchestrationThread["scheduledRun"];
+  readonly remoteOrigin?: OrchestrationThread["remoteOrigin"];
+  readonly outsideOrigin?: OrchestrationThread["outsideOrigin"];
+  readonly outsideWork?: OrchestrationThread["outsideWork"];
+}
+
+/**
  * Narrow move record for startup recovery and cleanup, avoiding a full
  * read-model hydration when scanning for in-flight or completed moves.
  */
@@ -446,6 +470,15 @@ export interface ProjectionSnapshotQueryShape {
   readonly getThreadIngestionContext: (
     threadId: ThreadId,
   ) => Effect.Effect<Option.Option<ProjectionThreadIngestionContext>, ProjectionRepositoryError>;
+
+  /**
+   * Read the narrow single-row thread state needed by turn-start stop, report
+   * cancellation, overtake, and suggestion checks without loading messages,
+   * activities, or checkpoints.
+   */
+  readonly getThreadTurnStartGuardById?: (
+    threadId: ThreadId,
+  ) => Effect.Effect<Option.Option<ProjectionThreadTurnStartGuard>, ProjectionRepositoryError>;
 
   /**
    * List threads that currently carry a move record (in-flight or moved-away),

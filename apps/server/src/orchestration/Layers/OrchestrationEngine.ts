@@ -129,7 +129,46 @@ const SHELL_ONLY_COMMAND_TYPES: ReadonlySet<OrchestrationCommand["type"]> = new 
   "thread.outside-work.clear",
   "thread.diffstat.rebase",
   "thread.turn.diff.summary.update",
+  "thread.sent-model.record",
 ]);
+
+function isShellOnlyCommand(
+  command: OrchestrationCommand,
+  readModel: OrchestrationReadModel,
+): boolean {
+  if (SHELL_ONLY_COMMAND_TYPES.has(command.type)) {
+    return true;
+  }
+  if (command.type === "thread.session.set") {
+    if (
+      command.peerDelivery !== undefined ||
+      command.turnStartedBy !== undefined ||
+      command.usageLimit !== undefined ||
+      (command.session.lastErrorUsageLimit ?? null) !== null
+    ) {
+      return false;
+    }
+    const thread = readModel.threads.find((entry) => entry.id === command.threadId);
+    if (thread === undefined) {
+      return false;
+    }
+    if (
+      (thread.session?.continueAtReset ?? null) !== null ||
+      (thread.session?.lastErrorUsageLimit?.pendingSwitch ?? null) !== null
+    ) {
+      return false;
+    }
+    if (
+      command.session.status === "running" &&
+      command.session.activeTurnId !== null &&
+      thread.parentThreadId !== null
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
 
 function collectKnownThreadIdsInValue(
   value: unknown,
@@ -416,7 +455,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         }
       }
 
-      if (unhydratedThreadIds.size === 0 || SHELL_ONLY_COMMAND_TYPES.has(command.type)) {
+      if (unhydratedThreadIds.size === 0 || isShellOnlyCommand(command, commandReadModel)) {
         return;
       }
 

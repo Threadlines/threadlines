@@ -4222,6 +4222,122 @@ it.live(
     ),
 );
 
+it.live(
+  "thread-scoped warmUpStandby is adopted on resume and fork without spawning a second process",
+  () =>
+    Effect.gen(function* () {
+      const tempDir = yield* Effect.promise(() =>
+        mkdtemp(path.join(os.tmpdir(), "acp-thread-standby-resume-")),
+      );
+      const requestLogPath = path.join(tempDir, "requests.ndjson");
+      const argvLogPath = path.join(tempDir, "argv.txt");
+      yield* Effect.promise(() => writeFile(requestLogPath, "", "utf8"));
+      const wrapperPath = yield* Effect.promise(() =>
+        makeProbeWrapper(requestLogPath, argvLogPath, { T3_ACP_ADVERTISE_FORK: "1" }),
+      );
+      const threadScopedDescriptor = {
+        ...CURSOR_ACP_DESCRIPTOR,
+        standbyWarmUp: true,
+        standbyPoolScope: "thread" as const,
+      };
+      const adapter = yield* makeAcpAdapter(
+        threadScopedDescriptor,
+        decodeCursorSettings({ enabled: true, binaryPath: wrapperPath }),
+      );
+
+      // First establish a persisted session to resume and fork from.
+      const resumeThreadId = ThreadId.make("acp-thread-standby-resume");
+      const initial = yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: resumeThreadId,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+      });
+      assert.isDefined(initial.resumeCursor);
+      yield* adapter.stopSession(resumeThreadId);
+
+      // Warm a thread-scoped standby with a resumeCursor (for example, Antigravity focus/typing).
+      yield* adapter.warmUpStandby!({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: resumeThreadId,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+        resumeCursor: initial.resumeCursor,
+      });
+      let beforeResume: ReadonlyArray<Record<string, unknown>> = [];
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        beforeResume = yield* Effect.promise(() => readJsonLines(requestLogPath));
+        if (beforeResume.filter((entry) => entry.method === "initialize").length >= 2) break;
+        yield* Effect.sleep(Duration.millis(50));
+      }
+      assert.equal(beforeResume.filter((entry) => entry.method === "initialize").length, 2);
+      const loadsBeforeResume = beforeResume.filter(
+        (entry) => entry.method === "session/load" || entry.method === "session/resume",
+      ).length;
+
+      // Resuming the thread adopts the pre-initialized thread standby (no 3rd initialize).
+      const resumed = yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: resumeThreadId,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+        resumeCursor: initial.resumeCursor,
+      });
+      assert.isUndefined(resumed.resumeFailed);
+      assert.equal(resumed.providerThreadId, initial.providerThreadId);
+      const afterResume = yield* Effect.promise(() => readJsonLines(requestLogPath));
+      assert.equal(afterResume.filter((entry) => entry.method === "initialize").length, 2);
+      assert.equal(
+        afterResume.filter(
+          (entry) => entry.method === "session/load" || entry.method === "session/resume",
+        ).length,
+        loadsBeforeResume + 1,
+      );
+      yield* adapter.stopSession(resumeThreadId);
+
+      // Warm a thread-scoped standby for a native fork and verify adoption runs session/fork.
+      const forkThreadId = ThreadId.make("acp-thread-standby-fork");
+      const forkFrom = {
+        providerThreadId: initial.providerThreadId!,
+        sourceResumeCursor: initial.resumeCursor,
+      };
+      yield* adapter.warmUpStandby!({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: forkThreadId,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+        forkFrom,
+      });
+      let beforeFork: ReadonlyArray<Record<string, unknown>> = [];
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        beforeFork = yield* Effect.promise(() => readJsonLines(requestLogPath));
+        if (beforeFork.filter((entry) => entry.method === "initialize").length >= 3) break;
+        yield* Effect.sleep(Duration.millis(50));
+      }
+      assert.equal(beforeFork.filter((entry) => entry.method === "initialize").length, 3);
+      assert.equal(beforeFork.filter((entry) => entry.method === "session/fork").length, 0);
+
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId: forkThreadId,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+        forkFrom,
+      });
+      const afterFork = yield* Effect.promise(() => readJsonLines(requestLogPath));
+      assert.equal(afterFork.filter((entry) => entry.method === "initialize").length, 3);
+      assert.equal(afterFork.filter((entry) => entry.method === "session/fork").length, 1);
+      yield* adapter.stopSession(forkThreadId);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), {
+          prefix: "threadlines-acp-thread-standby-resume-test-",
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
+);
+
 it.effect(
   "forks natively via standard ACP session/fork at the latest turn, rejects mid-thread cuts before spawning, and supports persisted source cursors",
   () =>

@@ -2852,7 +2852,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           const advertisePromptSuggestions =
             promptSuggestionsAllowed && (yield* isNativePromptSuggestionsEnabled);
           const poolInfo =
-            lockdown === undefined && input.promptSuggestions !== false
+            lockdown === undefined
               ? resolveStandbyPoolInfo({
                   effectiveSettings,
                   runtimeMode: input.runtimeMode,
@@ -2863,13 +2863,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 })
               : undefined;
           const standbyFingerprint =
-            poolInfo === undefined &&
-            descriptor.standbyWarmUp === true &&
-            lockdown === undefined &&
-            input.promptSuggestions !== false &&
-            resumeSessionId === undefined &&
-            standardForkSession === undefined &&
-            forkSession === undefined
+            poolInfo === undefined && descriptor.standbyWarmUp === true && lockdown === undefined
               ? JSON.stringify({
                   cwd,
                   runtimeMode: input.runtimeMode,
@@ -4200,10 +4194,18 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               );
             });
             const startedSession =
-              adoptedStandby?.value.pooled === true
+              adoptedStandby !== undefined
                 ? yield* acp.start({
-                    cwd: sessionCwd,
-                    mcpServers: sessionMcpServers,
+                    ...(adoptedStandby.value.pooled
+                      ? {
+                          cwd: sessionCwd,
+                          mcpServers: sessionMcpServers,
+                          ...acpNativeLoggers,
+                          reportRevisedToolCalls: (toolCallId) =>
+                            openApprovals.has(toolCallId) ||
+                            pendingPermissionToolCalls.has(toolCallId),
+                        }
+                      : {}),
                     resolveSessionSetup,
                     ...(standardForkSession !== undefined
                       ? { standardForkSession }
@@ -4218,9 +4220,6 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                             }
                           : {}),
                     ...(onInitialized !== undefined ? { onInitialized } : {}),
-                    ...acpNativeLoggers,
-                    reportRevisedToolCalls: (toolCallId) =>
-                      openApprovals.has(toolCallId) || pendingPermissionToolCalls.has(toolCallId),
                   })
                 : yield* acp.start();
             // Up, but not trusted yet: the descriptor checks the agent really
@@ -7391,7 +7390,6 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         if (descriptor.standbyWarmUp !== true) return;
         if (options?.launchGate?.busy) return;
         if (input.lockdown !== undefined) return;
-        if (input.promptSuggestions === false) return;
         if (input.poolOnly !== true && sessions.has(input.threadId)) return;
         const rawCwd = input.cwd?.trim();
         const cwd = rawCwd ? path.resolve(rawCwd) : undefined;
@@ -7403,7 +7401,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         const effectiveSettings = options?.resolveSettings
           ? yield* options.resolveSettings
           : settings;
-        const advertisePromptSuggestions = yield* isNativePromptSuggestionsEnabled;
+        const advertisePromptSuggestions =
+          input.promptSuggestions !== false && (yield* isNativePromptSuggestionsEnabled);
         const poolInfo = resolveStandbyPoolInfo({
           effectiveSettings,
           runtimeMode: input.runtimeMode,
@@ -7451,13 +7450,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           );
           return;
         }
-        if (
-          input.poolOnly === true ||
-          input.resumeCursor !== undefined ||
-          input.forkFrom !== undefined ||
-          cwd === undefined ||
-          realCwd === undefined
-        ) {
+        if (input.poolOnly === true || cwd === undefined || realCwd === undefined) {
           return;
         }
         const reachesHost = descriptor.reachesHostLoopback?.(process.platform) !== false;

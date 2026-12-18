@@ -2328,9 +2328,12 @@ export function isStaleReport(
  * decides; a child that was never made has only the epoch to go by.
  */
 export function isCancelledReport(
-  parent: OrchestrationThread,
+  parent: Pick<OrchestrationThread, "id" | "childRequests">,
   origin: NonNullable<OrchestrationQueuedFollowUp["fromThread"]>,
-  child: OrchestrationThread | null,
+  child: Pick<
+    OrchestrationThread,
+    "deletedAt" | "parentThreadId" | "attachedToParent" | "parentAttachmentEpoch"
+  > | null,
 ): boolean {
   if (origin.environmentId !== undefined) {
     return isStaleRemoteReport(parent, origin);
@@ -2357,7 +2360,7 @@ export function isCancelledReport(
  * child decides, since the child isn't here.
  */
 function isStaleRemoteReport(
-  parent: OrchestrationThread,
+  parent: Pick<OrchestrationThread, "childRequests">,
   origin: NonNullable<OrchestrationQueuedFollowUp["fromThread"]>,
 ): boolean {
   const remoteChild = remoteChildOf(parent.childRequests, origin.threadId);

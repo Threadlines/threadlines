@@ -2006,6 +2006,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           commitTree(treeOid, env).pipe(
             Effect.map((staged): StageOutcome => ({ kind: "committed", staged })),
           ),
+        extractStagedTreeOid: (value) => (value.kind === "tree" ? value.treeOid : undefined),
         // Keep `commit-tree` outside `use` so warm-index cold-rebuild retries
         // only run when `write-tree` fails on the scratch index, not when
         // writing a commit object fails.
