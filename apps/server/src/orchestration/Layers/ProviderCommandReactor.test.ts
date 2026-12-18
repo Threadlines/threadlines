@@ -17115,6 +17115,13 @@ describe("resolveForkTurnBoundary", () => {
     });
   });
 
+  it("uses the context seed for a guest review after a regular turn", () => {
+    const review = { ...message("review", "assistant", null), sideTurnId: SideTurnId.make("side") };
+    expect(
+      resolveForkTurnBoundary([message("a1", "assistant", "turn-1"), review], review.id),
+    ).toBeUndefined();
+  });
+
   it("cuts before a user anchor so the fork can retry it", () => {
     const messages = [
       message("u1", "user", "turn-1"),

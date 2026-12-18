@@ -2574,8 +2574,17 @@ describe("ChatView (full app): sidebar", () => {
       await userEvent.click(below);
       await expectRevealed('[data-timeline-row-id="review-arrival:side-reveal"]');
       await vi.waitFor(() => expect(toggle()?.getAttribute("aria-expanded")).toBe("true"));
+      const branch = await waitForElement(
+        () =>
+          document.querySelector<HTMLButtonElement>(
+            '[data-message-id="side-answer-reveal"] button[aria-label="Branch from here"]',
+          ),
+        "Unable to branch from the revealed side answer.",
+      );
+      await userEvent.hover(branch.closest<HTMLElement>("[data-assistant-message-section]")!);
+      await userEvent.click(branch);
       await vi.waitFor(() =>
-        expect(document.querySelector('[data-message-id="side-answer-reveal"]')).not.toBeNull(),
+        expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain(answer.text),
       );
     } finally {
       await mounted.cleanup();

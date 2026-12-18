@@ -3761,7 +3761,6 @@ describe("side arrivals on the real list", () => {
         );
         await wait(1240);
         const { points, times } = finish();
-        console.log("ASKLAND", JSON.stringify(points));
         if (Math.max(...points) - Math.min(...points) > 1) expectEased(points, times);
         expect(document.querySelector("[data-side-flight]")).toBeNull();
         expect(document.querySelectorAll(arrival)).toHaveLength(1);
@@ -3770,6 +3769,17 @@ describe("side arrivals on the real list", () => {
         await expect.element(page.getByText("A delayed timer fires twice.").last()).toBeVisible();
         expect(box()?.querySelectorAll("[data-side-seat]")).toHaveLength(1);
         expect(page.getByText("Answered below").elements()).toHaveLength(1);
+        const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+        const copy = document.querySelector<HTMLButtonElement>(
+          '[data-message-id="answer-1"] [data-turn-footer] button[aria-label="Copy link"]',
+        )!;
+        await userEvent.hover(page.getByText("Test the pelican case.").last());
+        expect(getComputedStyle(copy.closest("[data-timeline-row-id]")!).paddingBottom).toBe("8px");
+        expectHittable(copy);
+        await userEvent.click(copy);
+        expect(writeText).toHaveBeenCalledExactlyOnceWith(
+          "A delayed timer fires twice.\n\nTest the pelican case.",
+        );
       } finally {
         await test.close();
       }

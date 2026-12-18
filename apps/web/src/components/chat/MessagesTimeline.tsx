@@ -196,6 +196,7 @@ import {
   deriveMessagesTimelineRows,
   deriveRememberedMessagesTimelineRows,
   estimateTimelineRowHeight,
+  hasAnswerFooter,
   resolveAssistantMessageCopyState,
   foldsAgentMessage,
   movedInBroughtLine,
@@ -2817,7 +2818,7 @@ function rowBottomPadding(row: TimelineRow): string {
           ? "pb-1"
           : "pb-4";
       }
-      return row.turnSummary === null ? "pb-1" : "pb-2";
+      return hasAnswerFooter(row) ? "pb-2" : "pb-1";
     case "side-status":
     case "work":
     case "subagent-result":
@@ -4462,6 +4463,7 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
   // full strength and carries the turn's footer, while the notes before it
   // fade to the steps' grey. A note's time stays one hover away.
   const summary = row.turnSummary;
+  const showFooter = hasAnswerFooter(row);
   // A settled reply of a main turn: its shell code blocks get a Run button.
   const runScope = useMemo<CodeBlockRunScope | null>(
     () =>
@@ -4499,7 +4501,9 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
           )}
           data-assistant-message-section="true"
           data-settled-note={row.settledNote ? "true" : undefined}
-          title={summary ? undefined : formatTimestamp(row.message.createdAt, ctx.timestampFormat)}
+          title={
+            showFooter ? undefined : formatTimestamp(row.message.createdAt, ctx.timestampFormat)
+          }
         >
           {ctx.authorLineMessageIds.has(row.message.id) ? (
             <AgentAuthorLine
@@ -4547,7 +4551,7 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
           </FallbackAssistantResponseContainer>
           {/* The footer comes first so the turn's changes, which land a beat
               later, open below it instead of pushing it down. */}
-          {summary ? <AssistantTurnFooter row={row} summary={summary} /> : null}
+          {showFooter ? <AssistantTurnFooter row={row} /> : null}
           <AssistantChangedFilesSection
             turnSummary={row.assistantTurnDiffSummary}
             isTurnInProgress={row.assistantTurnInProgress}
@@ -4567,14 +4571,27 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
  * It takes the working row's place at the tail, so a turn ending moves
  * nothing above it.
  */
-function AssistantTurnFooter({
-  row,
-  summary,
-}: {
-  row: Extract<TimelineRow, { kind: "message" }>;
-  summary: TurnSummary;
-}) {
-  const { onOpenAgentsPanel, timestampFormat } = use(TimelineRowCtx);
+function AssistantTurnFooter({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
+  const { timestampFormat } = use(TimelineRowCtx);
+  return (
+    <div
+      className="mt-1.5 flex min-w-0 items-center gap-1.5 text-xs leading-5 text-muted-foreground tabular-nums"
+      data-turn-footer="true"
+    >
+      {row.turnSummary && <TurnSummaryDetails summary={row.turnSummary} />}
+      <span className="shrink-0">{formatTimestamp(row.message.createdAt, timestampFormat)}</span>
+      <span className="ml-1 flex shrink-0 items-center gap-2">
+        {row.message.text.trim().length > 0 ? (
+          <ContinueInNewThreadButton messageId={row.message.id} className={ANSWER_BRANCH_CLASS} />
+        ) : null}
+        <AssistantCopyButton row={row} />
+      </span>
+    </div>
+  );
+}
+
+function TurnSummaryDetails({ summary }: { summary: TurnSummary }) {
+  const { onOpenAgentsPanel } = use(TimelineRowCtx);
   const tracker = useTurnAgentTracker(summary.trackerTurnIds, summary.trackerAgentSpawnIds);
   const parts: Array<{ key: string; node: ReactNode }> = [];
   if (summary.workedMs !== null && summary.workedMs >= 1_000) {
@@ -4618,36 +4635,14 @@ function AssistantTurnFooter({
       ),
     });
   }
-  parts.push({
-    key: "time",
-    node: (
-      <span className="shrink-0">{formatTimestamp(row.message.createdAt, timestampFormat)}</span>
-    ),
-  });
-
-  return (
-    <div
-      className="mt-1.5 flex min-w-0 items-center gap-1.5 text-xs leading-5 text-muted-foreground tabular-nums"
-      data-turn-footer="true"
-    >
-      {parts.map((part, index) => (
-        <Fragment key={part.key}>
-          {index > 0 ? (
-            <span aria-hidden="true" className="shrink-0 text-muted-foreground/35">
-              ·
-            </span>
-          ) : null}
-          {part.node}
-        </Fragment>
-      ))}
-      <span className="ml-1 flex shrink-0 items-center gap-2">
-        {row.message.text.trim().length > 0 ? (
-          <ContinueInNewThreadButton messageId={row.message.id} className={ANSWER_BRANCH_CLASS} />
-        ) : null}
-        <AssistantCopyButton row={row} />
+  return parts.map((part) => (
+    <Fragment key={part.key}>
+      {part.node}
+      <span aria-hidden="true" className="shrink-0 text-muted-foreground/35">
+        ·
       </span>
-    </div>
-  );
+    </Fragment>
+  ));
 }
 
 function AssistantCopyButton({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {

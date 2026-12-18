@@ -359,6 +359,13 @@ export const NO_STABLE_TIMELINE_ROWS: StableMessagesTimelineRowsState = {
   shared: NO_TIMELINE_ROWS_SHARED,
 };
 
+export function hasAnswerFooter(row: Extract<MessagesTimelineRow, { kind: "message" }>) {
+  return (
+    row.turnSummary !== null ||
+    (row.sideDetail !== undefined && !row.assistantTurnInProgress && !row.message.streaming)
+  );
+}
+
 export function resolveAssistantMessageCopyState({
   text,
   showCopyButton,
@@ -2809,11 +2816,14 @@ function estimateRowContentHeight(
         const hasChangedFiles =
           !row.assistantTurnInProgress && (row.assistantTurnDiffSummary?.files.length ?? 0) > 0;
         const authorLineHeight = hasAuthorLine ? AUTHOR_LINE_PX : 0;
+        const footer = hasAnswerFooter(row);
+        const bottomPadding = footer ? 8 : 4;
         return (
-          8 +
+          4 +
+          bottomPadding +
           authorLineHeight +
           estimateMarkdownHeight(row.message.text, Math.max(100, contentWidth - 8)) +
-          (row.turnSummary ? 38 : 0) +
+          (footer ? 6 + 28 : 0) +
           // The turn's changes, a card whose header wraps on a phone.
           (hasChangedFiles ? (contentWidth < 430 ? 110 : 88) : 0)
         );
