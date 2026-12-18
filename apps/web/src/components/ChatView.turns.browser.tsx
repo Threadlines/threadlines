@@ -763,14 +763,21 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
         (await waitForButtonByText("Next question")).click();
         await waitForButtonContainingText("Conservative");
         const answer = page.getByLabelText("Custom answer");
-        await answer.fill("Test");
-        await answer.fill("Test on a copy first");
+        // Locator.fill advances fake timers every 50ms while Playwright waits,
+        // which can expire the 200ms typing debounce on a slow CI runner before
+        // the assertion below. userEvent.keyboard does not advance fake timers.
+        const textarea = answer.element() as HTMLTextAreaElement;
+        window.focus();
+        textarea.focus();
+        await userEvent.keyboard("Test");
+        await userEvent.keyboard(" on a copy first");
         rpcHarness.emitStreamValue(subscribeChoiceDraft, {
           revision: ++revision,
           answers: { scope: { selectedOptionLabels: ["Tight"] }, risk: { customAnswer: "Older" } },
         });
+        await vi.advanceTimersByTimeAsync(0);
         await waitForLayout();
-        await expect.element(answer).toHaveValue("Test on a copy first");
+        expect(textarea.value).toBe("Test on a copy first");
         expect(writes()).toHaveLength(1);
         await vi.advanceTimersByTimeAsync(1_000);
       } finally {
