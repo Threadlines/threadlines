@@ -1,5 +1,6 @@
 #pragma once
 #include "popup.h"
+#include "pointer.h"
 #include <dwmapi.h>
 #include <atomic>
 #include <mutex>
@@ -61,8 +62,55 @@ struct Cue {
     HWND hwnd{};
     DWORD pid{};
     std::optional<POINT> point;
-    bool click{}, drag{};
-    int dx{}, dy{};
+    bool click{}, drag{}, foreground{};
+};
+
+inline bool lightAppsTheme() {
+    DWORD light{}, size = sizeof(light);
+    return RegGetValueW(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",L"AppsUseLightTheme",
+        RRF_RT_REG_DWORD,nullptr,&light,&size) == ERROR_SUCCESS && light != 0;
+}
+
+struct OverlayFrame {
+    Cue cue;
+    uint64_t ticket{}, start{}, until{}, finishTime{};
+    POINT origin{};
+    double travel{};
+
+    POINT position(uint64_t now) const {
+        auto target = *cue.point;
+        if (!travel) return target;
+        double t = pointerEase(double(now-start)/travel,.32,.04,.22);
+        return {LONG(std::round(std::lerp(double(origin.x),double(target.x),t))),
+                LONG(std::round(std::lerp(double(origin.y),double(target.y),t)))};
+    }
+    OverlayFrame next(Cue nextCue, uint64_t nextTicket, uint64_t now) const {
+        OverlayFrame frame{nextCue,nextTicket,now,now+21000};
+        if (ticket == nextTicket && cue.hwnd == nextCue.hwnd && cue.pid == nextCue.pid &&
+            !cue.foreground && !nextCue.foreground && cue.point && nextCue.point && now < until) {
+            frame.origin = position(now);
+            auto distance = std::hypot(double(nextCue.point->x)-frame.origin.x,
+                                       double(nextCue.point->y)-frame.origin.y);
+            if (distance) frame.travel = std::clamp(distance*.9,180.,420.);
+        }
+        return frame;
+    }
+    double ping(uint64_t now) const {
+        if (!cue.click) return 1;
+        auto elapsed = double(now-start)-travel;
+        return elapsed < 0 ? 1 : pointerEase(elapsed/620.,0,0,.2);
+    }
+    double alpha(uint64_t now) const {
+        if (cue.foreground && !cue.drag) return ping(now)<1 ? 1 : 0;
+        if (!finishTime) return 1;
+        if (cue.drag) return 1-pointerEase(double(now-finishTime)/180.,0,0,.2);
+        double end = std::max(double(finishTime)+900,double(start)+travel+620);
+        return 1-pointerEase((double(now)-end+300)/300,0,0,.2);
+    }
+    PointerPaint paint(PointerBitmap const* bitmap, bool light, UINT dpi, uint64_t now) const {
+        return {cue.foreground ? nullptr : bitmap,pointerBlue(light),dpi/96.,alpha(now),ping(now),cue.drag};
+    }
 };
 
 struct OverlayPainter {
@@ -95,39 +143,21 @@ struct OverlayPainter {
         previousDpi = dpi;
         return true;
     }
-    void pointer(Cue const& cue, POINT at, UINT dpi, double elapsed, std::optional<POINT> trail) {
-        int radius = MulDiv(44, dpi, 96);
-        double scale = 96.0/dpi;
-        bool ok = cursor.draw(at.x-radius, at.y-radius, 2*radius, 2*radius, [&](int i, int j) -> DWORD {
-            double x = (i-radius)*scale, y = (j-radius)*scale;
-            // White rim and blue arrow, matching the Mac virtual pointer.
-            auto arrow = [&](double rim) {
-                bool head = x >= -rim && y >= x*.84-1.4*rim &&
-                            (y <= 24-.92*x+1.4*rim || y <= 16+rim);
-                bool stem = y >= 13 && y <= 30-.44*x+rim &&
-                            std::abs(x-.44*y-1) <= 2.6+rim;
-                return head || stem;
-            };
-            if (arrow(0)) return overlayBlue(255);
-            if (arrow(1.6)) return 0xffffffff;
-            if (cue.dx || cue.dy) {
-                double along = x*cue.dx+y*cue.dy-24-5*std::min(1.,elapsed/260.);
-                double across = std::abs(x*cue.dy-y*cue.dx);
-                if (across <= 8 && std::abs(along+across) < 4)
-                    return std::abs(along+across) < 2.5 ? overlayBlue(255) : 0xffffffff;
-            }
-            if (cue.drag && trail) {
-                double u = (trail->x-at.x)*scale, v = (trail->y-at.y)*scale;
-                double t = std::clamp((x*u+y*v)/std::max(1.,u*u+v*v),0.,1.);
-                if (std::hypot(x-u*t,y-v*t)<3 && x*x+y*y<40*40)
-                    return overlayBlue(int(200*(1-t)));
-            }
-            double phase = std::min(1.,elapsed/480.);
-            double distance = std::hypot(x,y);
-            if (cue.click && std::abs(distance-6-26*phase)<2) return overlayBlue(int(255*(1-phase)));
-            return distance < 10 ? overlayBlue(80) : 0;
+    std::optional<PointerBitmap> arrow;
+    UINT arrowDpi{};
+    bool light{};
+    bool pointer(OverlayFrame const& frame, POINT at, UINT dpi, uint64_t now, bool theme) {
+        if (!frame.cue.foreground && (!arrow || arrowDpi != dpi || light != theme)) {
+            try { arrow.emplace(dpi,theme); }
+            catch (std::bad_alloc const&) { return false; }
+            arrowDpi = dpi;
+            light = theme;
+        }
+        auto paint = frame.paint(arrow ? &*arrow : nullptr,theme,dpi,now);
+        int radius = MulDiv(36,dpi,96);
+        return cursor.draw(at.x-radius,at.y-radius,2*radius,2*radius,[&](int i,int j) {
+            return paint.pixel(i-radius,j-radius);
         });
-        if (!ok) cursor.hide();
     }
 };
 
@@ -159,15 +189,8 @@ inline bool edgesVisible(HWND target, RECT frame, int inset) {
 }
 
 class WindowsOverlay {
-    struct Frame {
-        Cue cue;
-        uint64_t ticket{}, start{}, until{};
-        std::optional<POINT> trail;
-        bool finished = false;
-        uint64_t pointerUntil = UINT64_MAX;
-    };
     std::mutex mutex;
-    Frame pending;
+    OverlayFrame pending;
     std::thread thread;
     handle changed{CreateEventW(nullptr,FALSE,FALSE,nullptr)};
     std::atomic<bool> stopping{};
@@ -201,14 +224,16 @@ class WindowsOverlay {
         bool held = false;
         bool pointerShown = false;
         uint64_t lastPaint{};
+        bool theme = false, lastForeground = false, lastDrag = false;
         POINT lastPoint{};
-        RECT lastFrame{};
+        UINT lastDpi{};
+        double lastAlpha{}, lastPing{};
         HANDLE signal = changed.get();
         while (!stopping) {
-            MsgWaitForMultipleObjects(1, &signal, FALSE, tracking ? 24 : INFINITE, QS_ALLINPUT);
+            MsgWaitForMultipleObjects(1, &signal, FALSE, tracking ? (pointerShown ? 16 : 24) : INFINITE, QS_ALLINPUT);
             MSG message{};
             while (PeekMessageW(&message,nullptr,0,0,PM_REMOVE)) DispatchMessageW(&message);
-            Frame f;
+            OverlayFrame f;
             { std::lock_guard guard(mutex); f = pending; }
             auto now = GetTickCount64();
             auto& cue = f.cue;
@@ -229,22 +254,31 @@ class WindowsOverlay {
                 }
                 auto dpi = std::clamp(GetDpiForWindow(tracking),96u,480u);
                 if (held && edgesVisible(tracking,r,MulDiv(9,dpi,96)) && painter.border(r,dpi)) {
-                    auto root = cue.point && now < f.pointerUntil ? GetAncestor(WindowFromPoint(*cue.point),GA_ROOT) : nullptr;
-                    if (root && (root == tracking || isOwnedPopup(tracking,pid,root))) {
-                        auto elapsed = now-f.start;
-                        if (!pointerShown || lastPaint != f.start || !EqualRect(&r,&lastFrame) ||
-                            lastPoint.x != cue.point->x || lastPoint.y != cue.point->y ||
-                            ((cue.click || cue.dx || cue.dy) && elapsed < 550)) {
-                            painter.pointer(cue,*cue.point,dpi,double(elapsed),f.trail);
-                            pointerShown = true;
-                            lastFrame = r;
-                            lastPoint = *cue.point;
-                            lastPaint = f.start;
+                    if (cue.point && f.alpha(now)>0) {
+                        auto at = f.position(now);
+                        auto root = GetAncestor(WindowFromPoint(at),GA_ROOT);
+                        if (root && (root == tracking || isOwnedPopup(tracking,pid,root))) {
+                            if (!pointerShown || lastPaint != f.start) theme = lightAppsTheme();
+                            auto alpha = f.alpha(now), ping = f.ping(now);
+                            if (pointerShown && lastPaint == f.start && lastDpi == dpi &&
+                                lastForeground == cue.foreground && lastDrag == cue.drag &&
+                                lastPoint.x == at.x && lastPoint.y == at.y &&
+                                lastAlpha == alpha && lastPing == ping) continue;
+                            if (painter.pointer(f,at,dpi,now,theme)) {
+                                lastForeground = cue.foreground;
+                                lastDrag = cue.drag;
+                                lastPoint = at;
+                                lastDpi = dpi;
+                                lastAlpha = alpha;
+                                lastPing = ping;
+                                lastPaint = f.start;
+                                pointerShown = true;
+                                continue;
+                            }
                         }
-                    } else {
-                        painter.cursor.hide();
-                        pointerShown = false;
                     }
+                    if (pointerShown) painter.cursor.hide();
+                    pointerShown = false;
                     continue;
                 }
             }
@@ -273,21 +307,17 @@ public:
             std::lock_guard guard(mutex);
             if (!thread.joinable()) thread = std::thread([this]{ loop(); });
             auto now = GetTickCount64();
-            // Retain the start even if the pump coalesces every drag step.
-            auto trail = cue.drag && !pending.finished && pending.ticket == ticket ?
-                (pending.trail ? pending.trail : pending.cue.point) : std::nullopt;
-            pending = {cue,ticket,now,now+21000,trail};
+            pending = pending.next(cue,ticket,now);
             SetEvent(changed.get());
         } catch (...) {} // Never fail or replay input because a visual is unavailable.
     }
     void finish(uint64_t ticket) {
         std::lock_guard guard(mutex);
-        // A later action can fail before producing any cue. It must not
-        // revive the previous action or reuse its drag origin.
-        if (pending.ticket != ticket || pending.finished) return;
-        pending.finished = true;
-        pending.pointerUntil = GetTickCount64()+650;
-        pending.until = GetTickCount64()+300000;
+        // A later request can fail before it produces a cue.
+        if (pending.ticket != ticket || pending.finishTime) return;
+        pending.finishTime = GetTickCount64();
+        pending.until = pending.finishTime+300000;
+        SetEvent(changed.get());
     }
 };
 } // namespace tl

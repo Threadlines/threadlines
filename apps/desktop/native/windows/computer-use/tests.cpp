@@ -616,7 +616,18 @@ void actionTests() {
     auto unsupportedScroll = params(Push);
     number(unsupportedScroll, L"deltaY", 1);
     fails(L"NEEDS_FOREGROUND", [&]{ run(L"scroll", unsupportedScroll); });
-    fails(L"NEEDS_FOREGROUND", [&]{ run(L"click", params(Edit)); });
+    publishTarget = [](HWND,std::optional<POINT>) { require(false,"refused edit click showed a pointer"); };
+    try {
+        run(L"click", params(Edit));
+        require(false, "edit click should suggest background typing");
+    } catch (Failure const& e) {
+        require(e.code == L"UNSUPPORTED_ACTION" && e.message ==
+            L"Use computer_type directly on this field in the background without clicking it first.",
+            "direct typing guidance for writable edit");
+    }
+    publishTarget = nullptr;
+    fails(L"NEEDS_FOREGROUND", [&]{ run(L"click", params(Locked)); });
+    f.checkActive();
     auto changed = history;
     auto& target = changed.snapshots.back().refs.at(Text(click.GetNamedString(L"ref")));
     target.key.runtime.back() ^= 1;
@@ -670,6 +681,14 @@ void actionTests() {
     f.checkActive();
     snapshot();
     auto overwrite = params(Edit);
+    try {
+        run(L"click",overwrite);
+        require(false,"click on existing draft");
+    } catch (Failure const& e) {
+        require(e.code==L"UNSUPPORTED_ACTION" && e.message.find(L"only if asked to replace")!=Text::npos,
+                "warn before replacing a draft");
+    }
+    require(GetWindowTextLengthW(f.child(Edit))==5,"click replaced a draft");
     put(overwrite, L"text", L"replacement");
     fails(L"NEEDS_FOREGROUND", [&]{ run(L"type", overwrite); });
     flag(overwrite, L"clear", true);
@@ -940,7 +959,54 @@ void menuTests() {
     std::cout << "Live menu snapshot, foreground recipient, stale popup and steady border passed" << std::endl;
 }
 
+void pointerTests() {
+    Cue background{nullptr,1,POINT{10,20},true};
+    auto first = OverlayFrame{}.next(background,1,100);
+    require(!first.travel && first.position(100).x==10, "first pointer appears at target");
+    background.point = POINT{210,20};
+    auto next = first.next(background,1,400);
+    auto middle = next.position(490);
+    require(next.travel==180 && next.position(400).x==10 && middle.x>10 && middle.x<210 &&
+            next.position(580).x==210 && next.ping(490)==1 && next.ping(580)==0 &&
+            next.ping(1200)==1, "glide before ping");
+    require(next.next(background,1,490).origin.x==middle.x &&
+            !first.next(background,2,400).travel,"interrupt glide and reset on hide");
+    next.finishTime = 450;
+    require(next.alpha(1200)>0 && next.alpha(1200)<1 && next.alpha(1350)==0,"fade after finish");
+    auto distant = background;
+    distant.point = POINT{-1900,40};
+    require(next.next(distant,1,500).travel==420,"long glide capped");
+    auto foreground = background;
+    foreground.foreground = true;
+    auto click = next.next(foreground,1,600);
+    require(!click.travel && !click.next(background,1,700).travel,"never glide the system cursor");
+    for (bool light : {false,true}) {
+        PointerBitmap bitmap(96,light);
+        auto arrow = first.paint(&bitmap,light,96,800);
+        auto fill = light ? 0xff2b55dfu : 0xff5b8cffu;
+        require(arrow.pixel(5,5)==fill && arrow.pixel(30,-30)==0 && (arrow.pixel(13,13)>>24)<64 &&
+                (arrow.pixel(5,20)&0xffffff)==0 && (arrow.pixel(5,20)>>24)>0,"stemless arrow and shadow");
+        auto rim = arrow.pixel(5,16);
+        require(light ? rim==0xffffffffu : (rim>>24)>240 && (rim&255)<30,"theme rim");
+        auto pulse = click.paint(&bitmap,light,96,600);
+        require(!pulse.arrow && (pulse.pixel(0,0)>>24)==82 && pulse.pixel(5,13)==0 &&
+                click.paint(&bitmap,light,96,1220).pixel(5,5)==0,"foreground pulse without arrow");
+        for (int y=-36; y<36; ++y) for (int x=-36; x<36; ++x) {
+            auto p = next.paint(&bitmap,light,96,1200).pixel(x,y);
+            auto a = p >> 24;
+            require((p&255)<=a && ((p>>8)&255)<=a && ((p>>16)&255)<=a, "premultiplied pointer");
+        }
+    }
+    foreground.drag = true;
+    foreground.click = false;
+    auto drag = click.next(foreground,1,800);
+    auto held = drag.paint(nullptr,false,96,850);
+    require(held.pixel(0,0)>>24 < held.pixel(9,0)>>24 && held.pixel(12,0)==0,"held ring");
+    std::cout << "Pointer geometry, themes, foreground pulse, glide and fade passed" << std::endl;
+}
+
 void overlayTests() {
+    pointerTests();
     Fixture f(WS_POPUP,false);
     auto b = boundsOf(f.hwnd);
     POINT point{b.x+230,b.y+100};
@@ -986,8 +1052,13 @@ void overlayTests() {
         broker.overlay.finish(ticket); // The next request failed before dispatch.
         Sleep(50);
         require(visibleLayers().size()==4, "border lost or expired cue revived");
+        auto borders = visibleLayers();
+        cue.point = POINT{point.x+100,point.y};
         broker.overlay.show(ticket,cue);
         waitLayers(5);
+        Sleep(220);
+        for (auto edge : borders) require(IsWindowVisible(edge),"glide hid a border");
+        require(WindowFromPoint(*cue.point)==f.hwnd,"gliding pointer intercepted input");
         bool answered = false;
         broker.dispatch(R"({"id":"hide","method":"overlay_hide"})",[&](Object const& response){
             answered = response.GetNamedBoolean(L"ok");
