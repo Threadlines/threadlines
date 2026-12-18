@@ -384,6 +384,83 @@ describe("theme store, applied", () => {
     }
   });
 
+  it("skips chrome reads and writes between threads until the shell or theme changes", () => {
+    chooseTheme({ kind: "builtin", id: "light" });
+    const inset = document.createElement("main");
+    inset.dataset.slot = "sidebar-inset";
+    inset.style.backgroundColor = "rgb(12, 34, 56)";
+    document.body.append(inset);
+    const page = document.createElement("div");
+    page.dataset.browserChromeSurface = "";
+    page.style.backgroundColor = "rgb(65, 43, 21)";
+    const syncRoute = () => syncBrowserChromeColor({ onlyIfChanged: true });
+    const reads = vi.spyOn(window, "getComputedStyle");
+    const writes = new MutationObserver(() => {});
+    try {
+      syncRoute();
+      expect(root().style.backgroundColor).toBe(inset.style.backgroundColor);
+      reads.mockClear();
+      writes.observe(root(), { attributes: true, subtree: true });
+      inset.replaceChildren(document.createElement("article"));
+      syncRoute();
+      expect(reads).not.toHaveBeenCalled();
+      expect(writes.takeRecords()).toHaveLength(0);
+
+      const rule = document.createElement("style");
+      rule.textContent =
+        "main[data-browser-chrome-surface] { background-color: rgb(20, 30, 40) !important }";
+      inset.append(rule);
+      inset.dataset.browserChromeSurface = "";
+      syncRoute();
+      expect(root().style.backgroundColor).toBe("rgb(20, 30, 40)");
+      delete inset.dataset.browserChromeSurface;
+      syncRoute();
+      expect(root().style.backgroundColor).toBe(inset.style.backgroundColor);
+
+      inset.append(page);
+      syncRoute();
+      expect(document.body.style.backgroundColor).toBe(page.style.backgroundColor);
+      inset.remove();
+      syncRoute();
+      const light = root().style.backgroundColor;
+      expect(light).not.toBe(page.style.backgroundColor);
+      root().classList.add("dark");
+      syncRoute();
+      expect(root().style.backgroundColor).not.toBe(light);
+    } finally {
+      writes.disconnect();
+      reads.mockRestore();
+      inset.remove();
+      root().classList.remove("dark");
+      syncBrowserChromeColor();
+    }
+  });
+
+  it("leaves matching custom fills and meta alone and clears the body for glass", async () => {
+    const trial = startThemeTrial({
+      choice: unsaved(HASH_A, "Winter night"),
+      manifest: darkTheme("#e7ecff"),
+    });
+    const writes = new MutationObserver(() => {});
+    try {
+      await vi.waitFor(() => expect(root().getAttribute("data-theme-version")).toBe(HASH_A));
+      syncBrowserChromeColor();
+      writes.observe(root(), { attributes: true, subtree: true });
+      syncBrowserChromeColor({ onlyIfChanged: true });
+      syncBrowserChromeColor();
+      expect(writes.takeRecords()).toHaveLength(0);
+      expect(document.body.style.backgroundColor).toBe("rgb(10, 16, 41)");
+      root().setAttribute("data-glass", "");
+      syncBrowserChromeColor({ onlyIfChanged: true });
+      expect(document.body.style.backgroundColor).toBe("");
+      expect(root().style.backgroundColor).toBe("rgb(10, 16, 41)");
+    } finally {
+      writes.disconnect();
+      root().removeAttribute("data-glass");
+      endThemeTrial(trial.id);
+    }
+  });
+
   it("collapses static media theme-color tags into one active unconditional tag", () => {
     const previous = [...document.head.querySelectorAll('meta[name="theme-color"]')];
     for (const tag of previous) tag.remove();

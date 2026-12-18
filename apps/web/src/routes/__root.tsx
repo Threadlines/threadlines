@@ -124,7 +124,7 @@ import {
 } from "../store";
 import { selectBusyTerminals, useTerminalStateStore } from "../terminalStateStore";
 import { useUiStateStore } from "../uiStateStore";
-import { syncBrowserChromeTheme } from "../hooks/useTheme";
+import { syncBrowserChromeColor } from "../theme/themeStore";
 import { ThemeRuntime, useDesktopThemeEvents } from "../theme/ThemeRuntime";
 import { lazyWithPreload } from "../lib/lazyWithPreload";
 import { OptionalChunk } from "../lib/OptionalChunk";
@@ -224,7 +224,7 @@ export const Route = createRootRouteWithContext<{
 });
 
 function RootRouteView() {
-  const pathname = useLocation({ select: (location) => location.pathname });
+  const router = useRouter();
   // The page the outlet is drawing: the root's child route, or none while it
   // draws the not-found page (an unmatched address keeps the nearest route as
   // a match). A navigation moves the location first and swaps the page only
@@ -239,13 +239,27 @@ function RootRouteView() {
   const primaryEnvironmentAuthenticated = authGateState.status === "authenticated";
 
   useEffect(() => {
-    const frame = window.requestAnimationFrame(() => {
-      syncBrowserChromeTheme();
-    });
-    return () => {
-      window.cancelAnimationFrame(frame);
+    // Read the surface after the outlet switches, even when the next route loads late.
+    let frame: number | null = null;
+    const schedule = () => {
+      if (frame !== null) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = null;
+        syncBrowserChromeColor({ onlyIfChanged: true });
+      });
     };
-  }, [pathname]);
+    const unsubscribe = router.subscribe("onRendered", schedule);
+    const observer = new MutationObserver(schedule);
+    observer.observe(document.documentElement, {
+      attributeFilter: ["class", "data-theme", "data-theme-version", "data-glass"],
+    });
+    schedule();
+    return () => {
+      unsubscribe();
+      observer.disconnect();
+      if (frame !== null) window.cancelAnimationFrame(frame);
+    };
+  }, [router]);
 
   if (shownRouteId === "/pair") {
     return <Outlet />;
