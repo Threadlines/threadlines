@@ -642,6 +642,26 @@ describe("Computer & Chrome", () => {
       await screen.unmount();
     });
 
+    it("saves separate app and Chrome approval choices", async () => {
+      setServerConfigSnapshot(serverConfig({ enableComputerUse: true, enableChromeControl: true }));
+      const screen = await mountInRouter(<ComputerSettingsPanel />);
+      const app = page.getByRole("combobox", { name: "App approvals" });
+      const chrome = page.getByRole("combobox", { name: "Chrome approvals" });
+      await expect.element(app).toHaveTextContent("Ask per app");
+      await app.click();
+      await page.getByRole("option", { name: "Always allow" }).click();
+      await vi.waitFor(() =>
+        expect(updateServerSettings).toHaveBeenCalledWith({ computerAppApprovalMode: "always" }),
+      );
+      await expect.element(chrome).toHaveTextContent("Ask per tab");
+      await chrome.click();
+      await page.getByRole("option", { name: "Always allow" }).click();
+      await vi.waitFor(() =>
+        expect(updateServerSettings).toHaveBeenCalledWith({ chromeApprovalMode: "always" }),
+      );
+      await screen.unmount();
+    });
+
     it("tells a browser tab on the Mac it can't change anything, and disables the controls", async () => {
       status = { ...BASE_STATUS, trustedClient: false };
       setServerConfigSnapshot(serverConfig({ enableComputerUse: true, enableChromeControl: true }));
@@ -654,6 +674,8 @@ describe("Computer & Chrome", () => {
           ),
         { timeout: 5_000 },
       );
+      await expect.element(page.getByRole("combobox", { name: "App approvals" })).toBeDisabled();
+      await expect.element(page.getByRole("combobox", { name: "Chrome approvals" })).toBeDisabled();
       await expect.element(page.getByRole("switch", { name: "Control Mac apps" })).toBeDisabled();
       await expect
         .element(page.getByRole("switch", { name: "Control real Chrome" }))
@@ -2012,6 +2034,7 @@ describe("Computer & Chrome", () => {
           request={{
             kind: "chrome_tab",
             requestId: "req-connect-cancel",
+            automatic: true,
             threadId: THREAD,
             participantId: null,
             agentLabel: "Claude",
@@ -2020,6 +2043,9 @@ describe("Computer & Chrome", () => {
             tabs: [],
           }}
         />,
+      );
+      expect(page.getByTestId("computer-approval-card").element().textContent).toContain(
+        "Always allow shares",
       );
       // Without a label from the computer, the card says Chrome.
       await expect

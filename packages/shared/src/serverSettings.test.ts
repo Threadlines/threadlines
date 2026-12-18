@@ -19,6 +19,32 @@ import {
   resolveEffectiveSourceControlSettings,
 } from "./serverSettings.ts";
 
+it("defaults to asking and keeps Chrome and app choices independent", () => {
+  expect(DEFAULT_SERVER_SETTINGS).toMatchObject({
+    computerAppApprovalMode: "ask",
+    chromeApprovalMode: "ask",
+  });
+  const apps = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+    computerAppApprovalMode: "always",
+  });
+  expect(apps).toMatchObject({
+    computerAppApprovalMode: "always",
+    chromeApprovalMode: "ask",
+    enableComputerUse: false,
+    enableWindowsAppInspection: false,
+  });
+  expect(
+    applyServerSettingsPatch(apps, {
+      chromeApprovalMode: "always",
+      computerAppApprovalMode: "ask",
+    }),
+  ).toMatchObject({
+    computerAppApprovalMode: "ask",
+    chromeApprovalMode: "always",
+    enableChromeControl: false,
+  });
+});
+
 it("requires both Windows prerequisites and never restores foreground on re-enable", () => {
   expect(DEFAULT_SERVER_SETTINGS.enableWindowsForegroundControl).toBe(false);
   for (const name of ["enableWindowsAppInteraction", "enableWindowsAppInspection"] as const) {

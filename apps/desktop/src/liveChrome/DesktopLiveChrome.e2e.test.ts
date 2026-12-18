@@ -479,6 +479,32 @@ describe(`DesktopLiveChrome live ${browserLabel} e2e`, () => {
         expect(cleanTab).toBeDefined();
         expect(workTab!.sanitizedUrl).not.toContain("TOP_SECRET_SESSION");
 
+        // Chrome returns targets in no guaranteed order. Only the selected page
+        // should be shared, even when the window also contains a Threadlines tab.
+        const browserClient = runtime.liveChrome["clientsByBrowser"].get(browserId)!;
+        await browserClient.send("Target.activateTarget", { targetId: cleanTab!.targetId });
+        const syncMode = (chromeApprovalMode: string) =>
+          postJson(endpoint.url, "/v1/settings/sync", endpoint.token, {
+            enableComputerUse: true,
+            enableChromeControl: true,
+            chromeApprovalMode,
+          });
+        await syncMode("always");
+        await vi.waitFor(
+          async () => {
+            const selected = await postJson(endpoint.url, "/v1/chrome/tabs", endpoint.token, {
+              browserId,
+              automatic: true,
+            });
+            expect(selected.json).toMatchObject({
+              ok: true,
+              result: { tabs: [{ targetId: cleanTab!.targetId }] },
+            });
+          },
+          { timeout: 5000, interval: 250 },
+        );
+        await syncMode("ask");
+
         // 3. Direct attach attempt to the excluded Threadlines tab fails closed with TARGET_BLOCKED.
         const allTargetsResp = await runtime.liveChrome["clientsByBrowser"]
           .get(browserId)!

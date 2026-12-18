@@ -6,7 +6,7 @@
  * Kept free of Electron and Node process imports so every security boundary
  * and concurrency invariant can be exhaustively verified in unit tests.
  */
-import { windowsAccessAllows } from "@threadlines/contracts";
+import { type ComputerApprovalMode, windowsAccessAllows } from "@threadlines/contracts";
 import { randomBytes } from "node:crypto";
 
 export const DEFAULT_GRANT_LEASE_MS = 15_000;
@@ -92,6 +92,7 @@ export interface WindowInspection {
   readonly once: boolean;
 }
 export interface ComputerGrantRecord {
+  readonly automatic?: boolean;
   readonly inspection?: WindowInspection;
   consumed?: boolean;
   pauseEpoch?: number;
@@ -111,6 +112,10 @@ export interface ComputerGrantRecord {
 }
 
 export interface ComputerControlFeatureFlags {
+  readonly computerAppApprovalMode?: ComputerApprovalMode;
+  readonly chromeApprovalMode?: ComputerApprovalMode;
+  readonly computerBlockedApps?: readonly string[];
+  readonly blockedBrowserIds?: readonly string[];
   readonly enableWindowsAppLaunch?: boolean;
   readonly enableWindowsForegroundControl?: boolean;
   readonly enableWindowsAppInteraction?: boolean;
@@ -274,6 +279,10 @@ export class ComputerGrantRegistry {
     const prev = this.flags;
     this.flags = next;
     for (const g of this.grants.values()) {
+      if (g.status !== "revoked" && g.automatic && !this.permitsAutomatic(g.kind, g.bundleId)) {
+        this.revokeGrant(g.grantId, "APPROVAL_CHANGED");
+        continue;
+      }
       const w = g.inspection;
       if (
         w?.unified &&
@@ -356,7 +365,19 @@ export class ComputerGrantRegistry {
     return out;
   }
 
+  private permitsAutomatic(kind: ComputerGrantKind, bundleId?: string) {
+    if (kind === "chrome_tab") return this.flags.chromeApprovalMode === "always";
+    return (
+      this.flags.computerAppApprovalMode === "always" &&
+      !!bundleId &&
+      !isBrowserBundle(bundleId) &&
+      !this.flags.computerBlockedApps?.includes(bundleId.trim().toLowerCase()) &&
+      !this.flags.windowsBlockedApps?.includes(bundleId)
+    );
+  }
+
   registerGrant(input: {
+    readonly automatic?: boolean;
     readonly inspection?: WindowInspection;
     readonly kind: ComputerGrantKind;
     readonly caller: ComputerCallerIdentity;
@@ -370,6 +391,16 @@ export class ComputerGrantRegistry {
   }):
     | { readonly ok: true; readonly grant: ComputerGrantRecord }
     | { readonly ok: false; readonly error: ComputerPolicyError } {
+    if (input.automatic && !this.permitsAutomatic(input.kind, input.bundleId)) {
+      return {
+        ok: false,
+        error: {
+          code: "INVALID_APPROVAL_DECISION",
+          message: "Automatic approval is unavailable.",
+          retryable: false,
+        },
+      };
+    }
     if (input.kind === "app") {
       if (
         input.inspection &&
@@ -476,6 +507,7 @@ export class ComputerGrantRegistry {
     // Cap lease duration at the registry's maximum lease TTL so callers cannot defeat heartbeat expiry.
     const ttl = Math.min(this.leaseMs, Math.max(2_000, input.leaseMs ?? this.leaseMs));
     const record: ComputerGrantRecord = {
+      ...(input.automatic ? { automatic: true } : {}),
       ...(input.inspection ? { inspection: input.inspection } : {}),
       grantId,
       kind: input.kind,

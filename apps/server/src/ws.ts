@@ -3094,6 +3094,9 @@ const makeCoreRpcLayer = (
                   });
                 }
                 if (
+                  (patch.computerAppApprovalMode === "always" &&
+                    process.platform !== "darwin" &&
+                    !windowsInspectionAvailable(config)) ||
                   (process.platform !== "darwin" && patch.enableComputerUse === true) ||
                   (patch.enableWindowsAppInspection === true &&
                     !windowsInspectionAvailable(config)) ||
