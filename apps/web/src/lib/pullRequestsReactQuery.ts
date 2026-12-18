@@ -1,3 +1,4 @@
+import type { PullRequestLookupData } from "./pullRequestLookups";
 import { isPageAttended, onPageAttentionChange, useSurfaceAttended } from "~/lib/pageAttention";
 import {
   clearPullRequestRecordsForEnvironment,
@@ -153,6 +154,25 @@ export function wirePullRequestRef(
 
 function normalizedHostKey(host: string | null | undefined): string {
   return canonicalSourceControlHost(host) ?? "";
+}
+
+function matchesLookupRepository(
+  queryKey: readonly unknown[],
+  host: string | null | undefined,
+  repository: string,
+): boolean {
+  const lookupHost = queryKey[4];
+  const lookupRepo = queryKey[5];
+  const canonicalHost = normalizedHostKey(host);
+  if (canonicalHost && lookupHost && lookupHost !== canonicalHost) return false;
+  const repo = repository.toLowerCase();
+  if (lookupRepo === repo) return true;
+  // Older Azure servers use bare names. Keep two qualified paths distinct.
+  return (
+    (canonicalHost === "dev.azure.com" || lookupHost === "dev.azure.com") &&
+    typeof lookupRepo === "string" &&
+    (lookupRepo.split("/").at(-1) === repo || repo.split("/").at(-1) === lookupRepo)
+  );
 }
 
 export const pullRequestQueryKeys = {
@@ -642,6 +662,9 @@ function pullRequestWriteBase(
       input.reference.number,
     ] as const,
     onSuccess: async () => {
+      const branch = input.queryClient.getQueryData<PullRequestDetail>(
+        pullRequestQueryKeys.detail(input.environmentId, input.reference),
+      )?.headBranch;
       const awaitedKeys = awaitReads.map((read) =>
         read === "detail"
           ? pullRequestQueryKeys.detail(input.environmentId, input.reference)
@@ -663,16 +686,21 @@ function pullRequestWriteBase(
       void input.queryClient
         .invalidateQueries({
           queryKey: pullRequestQueryKeys.all,
-          predicate: ({ queryKey }) => {
+          predicate: ({ queryKey, state }) => {
             if (queryKey[1] !== "lookup") return !isAwaitedKey(queryKey);
-            const host = normalizedHostKey(input.reference.host);
-            if (host && queryKey[4] && queryKey[4] !== host) return false;
-            // Older Azure servers can address the same repository by bare name.
-            const repo = input.reference.repository.toLowerCase();
-            return (
-              queryKey[5] === repo ||
-              ((host === "dev.azure.com" || queryKey[4] === "dev.azure.com") &&
-                String(queryKey[5]).split("/").at(-1) === repo.split("/").at(-1))
+            if (queryKey[6] === "number" && queryKey[7] !== input.reference.number) return false;
+            const data = state.data as PullRequestLookupData | undefined;
+            if (
+              queryKey[6] === "branch" &&
+              queryKey[7] !== branch &&
+              data?.supported &&
+              data.pullRequest?.number !== input.reference.number
+            )
+              return false;
+            return matchesLookupRepository(
+              queryKey,
+              input.reference.host,
+              input.reference.repository,
             );
           },
         })
@@ -1062,6 +1090,7 @@ export function pullRequestListQueryOptions(input: {
   const owedKey = listingOwedKey(input);
   return queryOptions({
     queryKey: pullRequestQueryKeys.list(input.environmentId, input.state),
+    retry: false,
     queryFn: async (context) => {
       const owed = listingsOwedFreshRead.delete(owedKey);
       try {
@@ -1163,6 +1192,38 @@ export function useLoadedPullRequestEntries(): readonly PullRequestEntry[] {
           withPullRequestRecordOnEntry(entry, pullRequestRecords(entry.environmentId)(entry)),
         ),
       ),
+  });
+}
+
+/** A checkout can see a newly opened PR before the capped open list does. */
+export function invalidateBranchLookup(
+  client: QueryClient,
+  environmentId: EnvironmentId,
+  input: {
+    readonly branch: string;
+    readonly projectId?: ProjectId | null | undefined;
+    readonly record?: PullRequestObservation;
+  },
+) {
+  const { record } = input;
+  void client.invalidateQueries({
+    queryKey: ["pull-requests", "lookup", environmentId],
+    predicate: ({ queryKey, state }) => {
+      if (queryKey[6] !== "branch" || queryKey[7] !== input.branch) return false;
+      if (input.projectId && queryKey[3] !== input.projectId) return false;
+      if (!record) return true;
+      if (!matchesLookupRepository(queryKey, record.host, record.repository)) return false;
+      const data = state.data as PullRequestLookupData | undefined;
+      if (
+        !data?.supported ||
+        Date.parse(data.observedAt ?? data.answeredAt) >= Date.parse(record.observedAt)
+      )
+        return false;
+      if (record.headBranch !== input.branch) return data.pullRequest?.number === record.number;
+      return data.pullRequest?.number === record.number
+        ? data.pullRequest.state !== record.state
+        : record.state === "open";
+    },
   });
 }
 

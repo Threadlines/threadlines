@@ -51,6 +51,7 @@ interface StreamSubscriptionOptions {
 }
 
 /** How long a polled read of a command's output may take. */
+const LIST_REQUEST_TIMEOUT = Option.some("40 seconds" as const);
 const OUTPUT_READ_TIMEOUT = Option.some("5 seconds" as const);
 /** An MCP app card's load or tool call (see loadMcpApp). */
 const MCP_APP_REQUEST_TIMEOUT = Option.some("2 minutes" as const);
@@ -1115,7 +1116,10 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.gitApplyAuthRemediation](input)),
     },
     pullRequests: {
-      list: (input) => transport.request((client) => client[WS_METHODS.pullRequestsList](input)),
+      list: (input) =>
+        transport.request((client) => client[WS_METHODS.pullRequestsList](input), {
+          timeout: LIST_REQUEST_TIMEOUT,
+        }),
       streamList: async (input, onProgress) => {
         const projects: Array<PullRequestListResult["entries"]> = [];
         let result: PullRequestListResult | undefined;
@@ -1176,7 +1180,10 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.pullRequestsRequestReviewers](input)),
     },
     issues: {
-      list: (input) => transport.request((client) => client[WS_METHODS.issuesList](input)),
+      list: (input) =>
+        transport.request((client) => client[WS_METHODS.issuesList](input), {
+          timeout: LIST_REQUEST_TIMEOUT,
+        }),
       detail: (input) => transport.request((client) => client[WS_METHODS.issuesDetail](input)),
       comments: (input) => transport.request((client) => client[WS_METHODS.issuesComments](input)),
       candidates: (input) =>

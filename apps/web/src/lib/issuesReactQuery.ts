@@ -255,6 +255,7 @@ export function issueListFirstPageQueryOptions(input: {
 }) {
   return queryOptions({
     queryKey: issueQueryKeys.list(input.environmentId, input.listInput),
+    retry: false,
     queryFn: () => ensureEnvironmentApi(input.environmentId).issues.list(input.listInput),
     staleTime: input.staleTimeMs ?? ISSUE_LIST_STALE_TIME_MS,
     refetchOnWindowFocus: input.refetchOnWindowFocus ?? false,

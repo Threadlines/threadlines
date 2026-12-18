@@ -27,6 +27,7 @@ import {
 } from "@tanstack/react-query";
 import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import { ensureEnvironmentApi } from "../environmentApi";
+import { invalidateBranchLookup, markPullRequestListSettled } from "./pullRequestsReactQuery";
 import { requireEnvironmentConnection } from "../environments/runtime";
 
 const GIT_BRANCHES_STALE_TIME_MS = 15_000;
@@ -782,6 +783,18 @@ export function gitRunStackedActionMutationOptions(input: {
         },
         ...(onProgress ? [{ onProgress }] : []),
       );
+    },
+    onSuccess: ({ pr }) => {
+      if (!input.environmentId || pr.status === "skipped_not_requested") return;
+      if (pr.headBranch)
+        invalidateBranchLookup(input.queryClient, input.environmentId, {
+          projectId: input.projectId,
+          branch: pr.headBranch,
+        });
+      markPullRequestListSettled(input.queryClient, {
+        environmentId: input.environmentId,
+        state: "open",
+      });
     },
     onSettled: async () => {
       await invalidateGitBranchQueries(input.queryClient, input.environmentId, input.cwd);

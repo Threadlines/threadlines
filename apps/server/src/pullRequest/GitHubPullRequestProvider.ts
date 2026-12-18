@@ -736,32 +736,32 @@ export const make = Effect.fn("makeGitHubPullRequestProvider")(function* () {
       }
       const authGenBeforeRead = authGeneration;
       const epochBeforeRead = baseStateEpochs.get(key) ?? 0;
-      const read = yield* graphqlRead({
+      const baseState = {
         operation: "detail",
         cwd: input.cwd,
         ...(input.host === undefined ? {} : { host: input.host }),
-        query: DETAIL_BASE_STATE_GRAPHQL_QUERY,
-        variables: {
-          ...graphQlVariables(input),
-          headRef:
-            row.headRepositoryOwnerLogin === null
-              ? row.headBranch
-              : `${row.headRepositoryOwnerLogin}:${row.headBranch}`,
-        },
+        variables: graphQlVariables(input),
         decode: decodeGitHubDetailBaseStateJson,
-      }).pipe(
-        // A deleted fork head branch makes `baseRef.compare` fail with NOT_FOUND.
-        // Fall back without `compare` so queue standing, update rights, and thread counts survive.
-        Effect.catch(() =>
-          graphqlRead({
-            operation: "detail",
-            cwd: input.cwd,
-            ...(input.host === undefined ? {} : { host: input.host }),
-            query: DETAIL_BASE_STATE_WITHOUT_COMPARE_GRAPHQL_QUERY,
-            variables: graphQlVariables(input),
-            decode: decodeGitHubDetailBaseStateJson,
-          }),
-        ),
+      };
+      const withoutCompare = () =>
+        graphqlRead({ ...baseState, query: DETAIL_BASE_STATE_WITHOUT_COMPARE_GRAPHQL_QUERY });
+      // Settled PRs need no comparison and their branches may already be gone.
+      const read = yield* (
+        row.state !== "open"
+          ? withoutCompare()
+          : graphqlRead({
+              ...baseState,
+              query: DETAIL_BASE_STATE_GRAPHQL_QUERY,
+              variables: {
+                ...baseState.variables,
+                headRef:
+                  row.headSha ??
+                  (row.headRepositoryOwnerLogin === null
+                    ? row.headBranch
+                    : `${row.headRepositoryOwnerLogin}:${row.headBranch}`),
+              },
+            }).pipe(Effect.catch(withoutCompare))
+      ).pipe(
         Effect.flatMap((initial) => completeUnresolvedThreadCount(input, initial)),
         Effect.map((state) => ({ state, answered: true })),
         Effect.catch(() =>

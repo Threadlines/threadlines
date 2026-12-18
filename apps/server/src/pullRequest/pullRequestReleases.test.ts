@@ -7,12 +7,14 @@ import * as path from "node:path";
 import { assert, describe, it } from "@effect/vitest";
 import { ProjectId } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
+import { TestClock } from "effect/testing";
 
 import {
   compareSemver,
   makePullRequestReleaseTracker,
   parseLsRemoteOutput,
   parseSemverTag,
+  releaseCommonDirKey,
 } from "./pullRequestReleases.ts";
 
 function git(cwd: string, args: ReadonlyArray<string>, env?: NodeJS.ProcessEnv): string {
@@ -71,6 +73,18 @@ function initRemoteAndClone(): {
     cleanup: () => fs.rmSync(root, { recursive: true, force: true }),
   };
 }
+
+it("shares release keys across Windows worktree path aliases and preserves POSIX case", () => {
+  const main = path.win32.resolve("C:/Source/Repo", ".git");
+  assert.equal(
+    releaseCommonDirKey(main, "win32"),
+    releaseCommonDirKey("c:/source/repo/.git", "win32"),
+  );
+  assert.notEqual(
+    releaseCommonDirKey("/src/Repo/.git", "linux"),
+    releaseCommonDirKey("/src/repo/.git", "linux"),
+  );
+});
 
 describe("parseSemverTag and compareSemver", () => {
   it("parses stable and prerelease semver tags and rejects non-semver tags", () => {
@@ -352,12 +366,23 @@ describe("makePullRequestReleaseTracker", () => {
         git(repo.cloneDir, ["push", "-u", "origin", "main", "--tags"]);
 
         const tracker = yield* makePullRequestReleaseTracker();
-        const first = yield* tracker.resolveForProject({
-          projectId,
-          workspaceRoot: repo.cloneDir,
-          remoteName: "origin",
-        });
+        const [first, ...others] = yield* Effect.all(
+          Array.from({ length: 4 }, () =>
+            tracker.resolveForProject({
+              projectId,
+              workspaceRoot: repo.cloneDir,
+              remoteName: "origin",
+            }),
+          ),
+          { concurrency: "unbounded" },
+        );
+        for (const other of others) assert.strictEqual(other, first);
         assert.equal(first?.track.unreleasedCommitCount, 1);
+        const project = { projectId, workspaceRoot: repo.cloneDir, remoteName: "origin" };
+        const missing = yield* tracker.resolveForProject(project, {
+          expectedShas: ["a".repeat(40)],
+        });
+        assert.strictEqual(missing, first);
 
         // Another machine tags c1 as a nightly and pushes to origin
         git(repo.root, ["clone", repo.bareRemote, publisherClone]);
@@ -372,8 +397,10 @@ describe("makePullRequestReleaseTracker", () => {
         });
         assert.equal(cached?.track.unreleasedCommitCount, 1);
 
-        // Forced refresh invalidates cache and immediately sees the new tag
-        yield* tracker.invalidateProjects([{ workspaceRoot: repo.cloneDir, remoteName: "origin" }]);
+        // A refresh from a linked worktree also invalidates the main checkout.
+        const linked = path.join(repo.root, "linked");
+        git(repo.cloneDir, ["worktree", "add", "--detach", linked, "HEAD"]);
+        yield* tracker.invalidateProjects([{ workspaceRoot: linked, remoteName: "origin" }]);
         const refreshed = yield* tracker.resolveForProject({
           projectId,
           workspaceRoot: repo.cloneDir,
@@ -385,6 +412,37 @@ describe("makePullRequestReleaseTracker", () => {
         repo.cleanup();
       }
     }),
+  );
+
+  it.effect(
+    "holds a failed remote read through missing SHA probes and recovers after a minute",
+    () =>
+      Effect.gen(function* () {
+        const repo = initRemoteAndClone();
+        try {
+          const sha = commitFile(repo.cloneDir, "a.txt", "0", "base", 1_765_300_000);
+          git(repo.cloneDir, ["tag", "v1.0.0", sha]);
+          git(repo.cloneDir, ["push", "-u", "origin", "main", "--tags"]);
+          const tracker = yield* makePullRequestReleaseTracker();
+          const project = { projectId, workspaceRoot: repo.cloneDir, remoteName: "origin" };
+          git(repo.cloneDir, ["remote", "set-url", "origin", path.join(repo.root, "missing.git")]);
+          const local = yield* tracker.resolveForProject(project);
+          assert.equal(local?.track.latestStable?.tag, "v1.0.0");
+          git(repo.cloneDir, ["remote", "set-url", "origin", repo.bareRemote]);
+          git(repo.cloneDir, ["tag", "v1.0.1", sha]);
+          git(repo.cloneDir, ["push", "origin", "v1.0.1"]);
+          yield* TestClock.adjust("15 seconds");
+          const held = yield* tracker.resolveForProject(project, {
+            expectedShas: ["b".repeat(40)],
+          });
+          assert.strictEqual(held, local);
+          yield* TestClock.adjust("45 seconds");
+          const recovered = yield* tracker.resolveForProject(project);
+          assert.equal(recovered?.track.latestStable?.tag, "v1.0.1");
+        } finally {
+          repo.cleanup();
+        }
+      }),
   );
 
   it.effect("discovers non-main default branches like trunk via ls-remote HEAD symref", () =>

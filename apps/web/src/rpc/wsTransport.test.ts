@@ -19,9 +19,11 @@ import {
 } from "../rpc/wsConnectionState";
 import {
   TransportRequestLostError,
+  TransportRequestTimeoutError,
   TransportRequestRetriesExhaustedError,
   TransportUrlUnavailableError,
 } from "./transportError";
+import { createWsRpcClient } from "./wsRpcClient";
 import { WsTransport } from "./wsTransport";
 
 const encodeServerSettings = Schema.encodeSync(ServerSettings);
@@ -789,6 +791,38 @@ describe("WsTransport", () => {
     });
 
     await transport.dispose();
+  });
+
+  it("times out silent PR and issue lists once while the socket still answers pings", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const transport = createTransport("ws://localhost:3020");
+    const client = createWsRpcClient(transport);
+    await waitFor(() => expect(sockets).toHaveLength(1));
+    const socket = getSocket();
+    socket.open();
+    const pong = setInterval(() => socket.serverMessage(JSON.stringify({ _tag: "Pong" })), 2000);
+    try {
+      const failures = vi.fn();
+      const requests = [
+        client.pullRequests.list({ state: "merged" }).catch(failures),
+        client.issues.list({ scope: "maintained", state: "open" }).catch(failures),
+      ];
+      await waitFor(() => expect(socket.sent).toHaveLength(2));
+      await vi.advanceTimersByTimeAsync(35_000);
+      expect(failures).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(failures.mock.calls.map(([error]) => error)).toEqual([
+        expect.any(TransportRequestTimeoutError),
+        expect.any(TransportRequestTimeoutError),
+      ]);
+      await Promise.all(requests);
+      expect(sockets).toHaveLength(1);
+      expect(socket.sent.filter((raw) => JSON.parse(raw)._tag === "Request")).toHaveLength(2);
+    } finally {
+      clearInterval(pong);
+      await transport.dispose();
+      vi.useRealTimers();
+    }
   });
 
   it("fails a unary request left on a socket whose heartbeat timed out", async () => {

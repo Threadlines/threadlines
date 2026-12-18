@@ -328,7 +328,7 @@ export const PullRequestObservation = Schema.Struct({
 });
 export type PullRequestObservation = typeof PullRequestObservation.Type;
 
-/** How long the server shares a lookup that can still change. */
+/** How long the server shares an open pull request lookup. */
 export const PULL_REQUEST_LOOKUP_SHARED_TTL_MS = 30_000;
 
 /** How many pull requests one lookup may ask about. */
@@ -356,6 +356,8 @@ export const PullRequestLookupInput = Schema.Struct({
   repository: TrimmedNonEmptyString,
   /** Expected canonical host for `projectId`; rejected if the project's remote moved elsewhere. */
   host: Schema.optionalKey(TrimmedNonEmptyString),
+  /** Ignore previous lookup answers after a write or a newer observation. */
+  force: Schema.optionalKey(Schema.Boolean),
   items: Schema.Array(PullRequestLookupItem).check(Schema.isMaxLength(PULL_REQUEST_LOOKUP_LIMIT)),
 });
 export type PullRequestLookupInput = typeof PullRequestLookupInput.Type;
