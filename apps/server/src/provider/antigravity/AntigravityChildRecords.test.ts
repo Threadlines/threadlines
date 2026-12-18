@@ -178,8 +178,9 @@ describe("readAntigravityChildren", () => {
     withProfile((records) =>
       Effect.gen(function* () {
         yield* Effect.promise(async () => {
-          await records.child("child-a", "call_twin");
+          // Create child-b first so directory order does not rely on creation order.
           await records.child("child-b", "call_twin");
+          await records.child("child-a", "call_twin");
         });
         const reading = yield* readAntigravityChildren(records.profile, PARENT);
         expect(summary(reading)).toEqual({
