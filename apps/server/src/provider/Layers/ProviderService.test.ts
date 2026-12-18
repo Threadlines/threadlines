@@ -1717,7 +1717,13 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const codex = makeFakeCodexAdapter();
-      const codexWarmUps: Array<{ readonly threadId: ThreadId; readonly poolOnly?: boolean }> = [];
+      const codexWarmUps: Array<{
+        readonly threadId: ThreadId;
+        readonly poolOnly?: boolean;
+        readonly resumeCursor?: unknown;
+      }> = [];
+      const claudeKind = ProviderDriverKind.make("claudeAgent");
+      const claudeWarmUp = vi.fn(() => Effect.void);
       const codexDiscards: Array<ThreadId | "pool"> = [];
       const pooledFx = makeFakeCodexAdapter();
       const fxWarmUps: Array<{
@@ -1729,6 +1735,11 @@ it.effect(
       const fxDriver = ProviderDriverKind.make("fx");
       const fxInstanceId = ProviderInstanceId.make("fx");
       const registry = makeAdapterRegistryMock({
+        [claudeKind]: {
+          ...makeFakeCodexAdapter(claudeKind).adapter,
+          warmUpStandby: claudeWarmUp,
+          discardStandby: () => Effect.void,
+        },
         [ProviderDriverKind.make("codex")]: {
           ...codex.adapter,
           standbyPoolScope: "thread" as const,
@@ -1736,6 +1747,7 @@ it.effect(
             Effect.sync(() => {
               codexWarmUps.push({
                 threadId: input.threadId,
+                resumeCursor: input.resumeCursor,
                 ...(input.poolOnly ? { poolOnly: true } : {}),
               });
             }),
@@ -1774,7 +1786,7 @@ it.effect(
       const layer = makeProviderServiceWithScrubber().pipe(
         Layer.provide(ThreadSessionAdmissionPermissive),
         Layer.provide(Layer.succeed(ProviderAdapterRegistry, registry)),
-        Layer.provide(directoryLayer),
+        Layer.provideMerge(directoryLayer),
         Layer.provide(defaultServerSettingsLayer),
         Layer.provide(
           Layer.succeed(AnalyticsService, {
@@ -1790,6 +1802,38 @@ it.effect(
         const t1 = asThreadId("thread-budget-1");
         const t2 = asThreadId("thread-budget-2");
         const t3 = asThreadId("thread-budget-3");
+
+        const directory = yield* ProviderSessionDirectory;
+        const savedClaude = asThreadId("saved-claude");
+        const savedCodex = asThreadId("saved-codex");
+        const cursor = { threadId: "existing-provider-thread" };
+        yield* directory.upsert({
+          threadId: savedClaude,
+          provider: claudeKind,
+          providerInstanceId: claudeAgentInstanceId,
+          resumeCursor: { resume: "existing-claude" },
+        });
+        yield* directory.upsert({
+          threadId: savedCodex,
+          provider: CODEX_DRIVER,
+          providerInstanceId: codexInstanceId,
+          resumeCursor: cursor,
+        });
+        const focus = { cwd: "/tmp/idle", runtimeMode: "full-access" as const };
+        yield* provider.warmUpStandby!(savedCodex, {
+          ...focus,
+          threadId: savedCodex,
+          providerInstanceId: codexInstanceId,
+        });
+        assert.deepEqual(codexWarmUps.pop()?.resumeCursor, cursor);
+        yield* provider.warmUpStandby!(savedClaude, {
+          ...focus,
+          threadId: savedClaude,
+          providerInstanceId: claudeAgentInstanceId,
+        });
+        assert.equal(claudeWarmUp.mock.calls.length, 0);
+        yield* provider.discardStandbysForCwd!(focus.cwd);
+        assert.deepEqual(codexDiscards.splice(0), [savedCodex]);
 
         // poolOnly skips thread-scoped Codex without burning a budget slot, and runs on pooled fx.
         yield* provider.warmUpStandby!(t1, {

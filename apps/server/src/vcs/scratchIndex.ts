@@ -8,6 +8,11 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import {
+  captureGitConfigFingerprint,
+  gitConfigFingerprintStillHolds,
+  type GitConfigFingerprint,
+} from "./gitConfigFingerprint.ts";
 import { removeWithWindowsRetry, renameWithWindowsRetry } from "../atomicWrite.ts";
 
 /**
@@ -733,6 +738,51 @@ export const makeScratchIndexes = Effect.gen(function* () {
   const binaryCacheKey = (env: NodeJS.ProcessEnv): string =>
     `${env.PATH ?? process.env.PATH ?? ""}\0${env.GIT_EXEC_PATH ?? process.env.GIT_EXEC_PATH ?? ""}`;
 
+  const configCache = new Map<string, { fingerprint: GitConfigFingerprint; stdout: string }>();
+  // Watch absent default files too. --show-origin only lists files that
+  // contributed a value, so its output alone cannot prove a cache hit.
+  const readCheckpointConfig = <E>(git: ScratchIndexGit<E>, env: NodeJS.ProcessEnv, root: string) =>
+    Effect.gen(function* () {
+      const live = () => git(["config", "-z", "--list"], env);
+      const effective = { ...process.env, ...env };
+      const hit = configCache.get(root);
+      if (hit && (yield* gitConfigFingerprintStillHolds(hit.fingerprint, effective))) {
+        return { stdout: hit.stdout };
+      }
+      configCache.delete(root);
+      const fingerprint = yield* captureGitConfigFingerprint(root, effective, "scratch");
+      if (!fingerprint) return yield* live();
+      const result = yield* recoverNonTimeout(
+        git(["config", "--show-origin", "--includes", "-z", "--list"], env).pipe(
+          Effect.flatMap(completeOutput),
+        ),
+        null,
+      );
+      if (!result || !result.endsWith("\0") || result.includes("\ufffd")) return yield* live();
+      const fields = result.slice(0, -1).split("\0");
+      const files = new Set(fingerprint.targets.map((target) => path.resolve(target.filePath)));
+      const entries: string[] = [];
+      for (let i = 0; i < fields.length; i += 2) {
+        const origin = fields[i]!;
+        const entry = fields[i + 1];
+        if (
+          !origin.startsWith("file:") ||
+          !files.has(path.resolve(root, origin.slice(5))) ||
+          !entry ||
+          /^include(if)?\./i.test(entry)
+        )
+          return yield* live();
+        // Do not keep unrelated config (including remote credentials).
+        if (/^(core|filter|index|attr|feature)\./.test(entry)) entries.push(entry);
+      }
+      if (!(yield* gitConfigFingerprintStillHolds(fingerprint, { ...process.env, ...env })))
+        return yield* live();
+      const stdout = entries.join("\0") + "\0";
+      if (configCache.size >= 16) configCache.delete(configCache.keys().next().value!);
+      configCache.set(root, { fingerprint, stdout });
+      return { stdout };
+    });
+
   const globalAttrCacheKey = (
     env: NodeJS.ProcessEnv,
     configuredAttributesFile: string | undefined,
@@ -870,6 +920,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
     readonly treeId: string | null;
     readonly reuseTreeIndexPath?: string;
     readonly onReuseTreeIndexReady?: () => void;
+    readonly readConfig: () => ReturnType<ScratchIndexGit<GitError>>;
     readonly preloadedConfigListing?: {
       readonly stdout: string;
       readonly stdoutTruncated?: boolean;
@@ -950,7 +1001,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
                   ),
             input.preloadedConfigListing !== undefined
               ? Effect.succeed(input.preloadedConfigListing)
-              : input.git(["config", "-z", "--list"], input.env),
+              : input.readConfig(),
             input.tree === null
               ? Effect.succeed<ReadonlyArray<IndexEntry>>([])
               : cachedTreeEntries !== undefined
@@ -1177,7 +1228,11 @@ export const makeScratchIndexes = Effect.gen(function* () {
    * named by `sources` as they are now.
    */
   const fingerprintRules = <GitError>(
-    input: { readonly git: ScratchIndexGit<GitError>; readonly env: NodeJS.ProcessEnv },
+    input: {
+      readonly git: ScratchIndexGit<GitError>;
+      readonly env: NodeJS.ProcessEnv;
+      readonly readConfig: () => ReturnType<ScratchIndexGit<GitError>>;
+    },
     sources: RuleSources,
     preloadedSettings?: ReadonlyArray<ConfigEntry>,
     preloadedAttributeHashes?: ReadonlyMap<string, string | null>,
@@ -1187,9 +1242,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
         [
           preloadedSettings !== undefined
             ? Effect.succeed(preloadedSettings)
-            : input
-                .git(["config", "-z", "--list"], input.env)
-                .pipe(Effect.flatMap(completeOutput), Effect.map(parseConfigList)),
+            : input.readConfig().pipe(Effect.flatMap(completeOutput), Effect.map(parseConfigList)),
           Effect.forEach(
             sources.attributeFiles,
             (file) =>
@@ -1238,7 +1291,11 @@ export const makeScratchIndexes = Effect.gen(function* () {
    * `"timeout"` so callers skip caching without triggering a cold retry.
    */
   const fingerprintRulesAfterUse = <GitError>(
-    input: { readonly git: ScratchIndexGit<GitError>; readonly env: NodeJS.ProcessEnv },
+    input: {
+      readonly git: ScratchIndexGit<GitError>;
+      readonly env: NodeJS.ProcessEnv;
+      readonly readConfig: () => ReturnType<ScratchIndexGit<GitError>>;
+    },
     sources: RuleSources,
   ): Effect.Effect<Rules | null | "timeout"> =>
     fingerprintRules(input, sources).pipe(
@@ -1383,7 +1440,11 @@ export const makeScratchIndexes = Effect.gen(function* () {
           discard: true,
         });
       });
-      const rulesInput = { git: input.git, env: baseEnv };
+      const readConfig = (): ReturnType<ScratchIndexGit<GitError>> =>
+        stagesWholeCheckout && input.purpose === "checkpoint"
+          ? readCheckpointConfig(input.git, baseEnv, toplevel)
+          : input.git(["config", "-z", "--list"], baseEnv);
+      const rulesInput = { git: input.git, env: baseEnv, readConfig };
       const stageWith = (targetEnv: NodeJS.ProcessEnv) =>
         input.git(["add", "-A", "--", "."], { ...targetEnv, LC_ALL: "C", LANGUAGE: "C" });
       const listingWith = (targetEnv: NodeJS.ProcessEnv, args: ReadonlyArray<string>) =>
@@ -1458,7 +1519,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
             const precheck = yield* recoverNonTimeout(
               Effect.all(
                 {
-                  configListing: input.git(["config", "-z", "--list"], baseEnv),
+                  configListing: readConfig(),
                   treeData:
                     cachedTree !== undefined
                       ? Effect.succeed(cachedTree)
@@ -1592,7 +1653,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
               const loadConfigListing = () =>
                 preloadedConfigListing !== undefined
                   ? Effect.succeed(preloadedConfigListing)
-                  : input.git(["config", "-z", "--list"], baseEnv);
+                  : readConfig();
               const wave1 = seededFromGitIndex
                 ? yield* recoverNonTimeout(
                     Effect.gen(function* () {
@@ -1654,7 +1715,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
                   ? yield* recoverNonTimeout(
                       Effect.all(
                         {
-                          configListing: input.git(["config", "-z", "--list"], baseEnv),
+                          configListing: readConfig(),
                           treeData: loadTreeData(),
                           cachedEntries: Effect.succeed<ReadonlyArray<IndexEntry> | null>(null),
                           verboseFlags: Effect.succeed<string | null>(null),
@@ -1669,7 +1730,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
                       Effect.gen(function* () {
                         const preflight = yield* Effect.all(
                           {
-                            configListing: input.git(["config", "-z", "--list"], baseEnv),
+                            configListing: readConfig(),
                             treeData: loadTreeData(),
                             cachedEntries: listingWith(fast.env, ["ls-files", "-s", "-z"]).pipe(
                               Effect.map(parseStageZeroIndexEntries),
@@ -1821,6 +1882,9 @@ export const makeScratchIndexes = Effect.gen(function* () {
                       }
                       return true;
                     });
+                    // The conversion fingerprint omits .gitignore, info/exclude
+                    // and core.excludesFile. Git status treats staged additions
+                    // as tracked, so only --no-index catches new exclusions.
                     const addedPathsStillValid =
                       rulesMatch && parsedStatus.addedPaths.length > 0
                         ? yield* Effect.all(

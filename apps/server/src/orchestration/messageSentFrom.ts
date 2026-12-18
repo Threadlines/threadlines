@@ -177,7 +177,12 @@ function isSlashCommand(text: string): boolean {
  * computer were heard by a conversation there.
  */
 export function previousMessageSentFrom(
-  messages: ReadonlyArray<OrchestrationMessage>,
+  messages: ReadonlyArray<
+    Pick<
+      OrchestrationMessage,
+      "id" | "role" | "sideTurnId" | "imported" | "participantId" | "sentFrom" | "text" | "turnId"
+    >
+  >,
   beforeMessageId: MessageId | null,
   participantId: ThreadParticipantId | null,
   options: { readonly answered: boolean } = { answered: true },

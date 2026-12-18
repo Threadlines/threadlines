@@ -267,6 +267,7 @@ class FakeCodexRuntime implements CodexSessionRuntimeShape {
     (overrides?: {
       readonly model?: string | undefined;
       readonly cwd?: string | undefined;
+      readonly resumeCursor?: unknown;
     }): Promise<ProviderSession> =>
       Promise.resolve({
         provider: ProviderDriverKind.make("codex"),
@@ -4522,6 +4523,21 @@ it.effect(
         assert.equal(standbyRuntime.startImpl.mock.calls[0]?.[0]?.model, "gpt-6.1-sol");
         assert.equal(session.model, "gpt-6.1-sol");
 
+        const resume = {
+          threadId: asThreadId("idle-resume"),
+          cwd: process.cwd(),
+          runtimeMode: "full-access" as const,
+          resumeCursor: { threadId: "saved-conversation" },
+        };
+        yield* adapter.warmUpStandby!({ ...resume, poolOnly: true });
+        assert.equal(runtimeFactory.factory.mock.calls.length, 1);
+        yield* adapter.warmUpStandby!(resume);
+        yield* adapter.startSession(resume);
+        assert.equal(runtimeFactory.factory.mock.calls.length, 2);
+        const resumed = runtimeFactory.lastRuntime!;
+        assert.equal(resumed.initializeOnlyImpl.mock.calls.length, 1);
+        assert.deepEqual(resumed.startImpl.mock.calls[0]?.[0]?.resumeCursor, resume.resumeCursor);
+
         // Standby on thread B is discarded when extensions change before startSession.
         yield* adapter.warmUpStandby!({
           provider: ProviderDriverKind.make("codex"),
@@ -4531,12 +4547,12 @@ it.effect(
         });
         for (
           let attempt = 0;
-          attempt < 20 && runtimeFactory.factory.mock.calls.length < 2;
+          attempt < 20 && runtimeFactory.factory.mock.calls.length < 3;
           attempt += 1
         ) {
           yield* Effect.yieldNow;
         }
-        assert.equal(runtimeFactory.factory.mock.calls.length, 2);
+        assert.equal(runtimeFactory.factory.mock.calls.length, 3);
         yield* adapter.noteExtensionsChanged!();
         yield* adapter.startSession({
           provider: ProviderDriverKind.make("codex"),
@@ -4544,7 +4560,7 @@ it.effect(
           cwd: process.cwd(),
           runtimeMode: "full-access",
         });
-        assert.equal(runtimeFactory.factory.mock.calls.length, 3);
+        assert.equal(runtimeFactory.factory.mock.calls.length, 4);
       }).pipe(Effect.provide(layer));
     }),
 );

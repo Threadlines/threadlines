@@ -537,6 +537,19 @@ export interface ProjectionSnapshotQueryShape {
     options?: { readonly includeArchived?: boolean; readonly requireGoal?: boolean },
   ) => Effect.Effect<Option.Option<OrchestrationThread>, ProjectionRepositoryError>;
 
+  /** Send preparation only. Ordinary turns load only the requested message. */
+  readonly getThreadForTurnStart?: (
+    threadId: ThreadId,
+    messageId: MessageId,
+  ) => Effect.Effect<
+    Option.Option<{
+      readonly thread: OrchestrationThread;
+      readonly first: boolean | undefined;
+      readonly previous: OrchestrationMessage["sentFrom"];
+    }>,
+    ProjectionRepositoryError
+  >;
+
   /**
    * Read every activity of one turn, in thread order. Thread detail keeps only
    * the newest `MAX_THREAD_ACTIVITIES` rows; this is how a client reads the

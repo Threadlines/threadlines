@@ -890,6 +890,14 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv> = {
       const adapter = yield* makeClaudeAdapter(effectiveConfig, {
         instanceId,
         environment: processEnv,
+        standbyInvalidations: Stream.merge(
+          serverSettings.streamChanges,
+          snapshot.streamSnapshots!.pipe(
+            Stream.map((provider) => JSON.stringify([provider.auth, provider.version])),
+            Stream.changes,
+            Stream.drop(1),
+          ),
+        ),
         resolveModelMetadata,
         ...(eventLoggers.native ? { nativeEventLogger: eventLoggers.native } : {}),
         // Read live, so turning Claude artifacts off stops a running
