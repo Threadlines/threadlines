@@ -7,6 +7,7 @@ import {
   RuntimeRequestId,
   RuntimeTaskId,
   ThreadId,
+  ThreadParticipantId,
   TurnId,
 } from "@threadlines/contracts";
 import {
@@ -429,6 +430,106 @@ describe("ProviderActivityProjection", () => {
         status: "inProgress",
         state: "waiting",
       },
+    });
+  });
+
+  it("skips projecting session.state.changed compacting when already projected by an item", () => {
+    const activities = projectRuntimeEventToActivities({
+      type: "session.state.changed",
+      eventId: EventId.make("evt-provider-compacting-item-backed"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      threadId: ThreadId.make("thread-1"),
+      createdAt: "2026-06-01T12:00:00.000Z",
+      payload: {
+        state: "waiting",
+        reason: "status:compacting",
+        detail: {
+          status: "compacting",
+          projectedByItem: true,
+        },
+      },
+    } satisfies ProviderRuntimeEvent);
+
+    expect(activities).toEqual([]);
+  });
+
+  it("scopes compaction activity IDs by participant and itemId and preserves structured metadata", () => {
+    const agentA = ThreadParticipantId.make("11111111-1111-4111-8111-111111111111");
+    const agentB = ThreadParticipantId.make("22222222-2222-4222-8222-222222222222");
+
+    const [first] = projectRuntimeEventToActivities({
+      type: "item.completed",
+      eventId: EventId.make("evt-compact-1"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      threadId: ThreadId.make("thread-1"),
+      participantId: agentA,
+      turnId: TurnId.make("turn-1"),
+      itemId: RuntimeItemId.make("compaction-uuid-1"),
+      createdAt: "2026-06-01T12:00:00.000Z",
+      payload: {
+        itemType: "context_compaction",
+        status: "completed",
+        data: {
+          trigger: "auto",
+          preTokens: 184_000,
+          postTokens: 18_200,
+          durationMs: 2_400,
+        },
+      },
+    } satisfies ProviderRuntimeEvent);
+
+    const [second] = projectRuntimeEventToActivities({
+      type: "item.completed",
+      eventId: EventId.make("evt-compact-2"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      threadId: ThreadId.make("thread-1"),
+      participantId: agentA,
+      turnId: TurnId.make("turn-1"),
+      itemId: RuntimeItemId.make("compaction-uuid-2"),
+      createdAt: "2026-06-01T12:00:05.000Z",
+      payload: {
+        itemType: "context_compaction",
+        status: "failed",
+        detail: "Context compaction failed",
+        data: {
+          trigger: "idle",
+          error: "Rate limit exceeded",
+        },
+      },
+    } satisfies ProviderRuntimeEvent);
+
+    const [otherParticipant] = projectRuntimeEventToActivities({
+      type: "item.completed",
+      eventId: EventId.make("evt-compact-3"),
+      provider: ProviderDriverKind.make("codex"),
+      threadId: ThreadId.make("thread-1"),
+      participantId: agentB,
+      turnId: TurnId.make("turn-1"),
+      itemId: RuntimeItemId.make("compaction-uuid-1"),
+      createdAt: "2026-06-01T12:00:06.000Z",
+      payload: {
+        itemType: "context_compaction",
+        status: "completed",
+        data: {
+          trigger: "manual",
+        },
+      },
+    } satisfies ProviderRuntimeEvent);
+
+    expect(first?.id).not.toBe(second?.id);
+    expect(first?.id).not.toBe(otherParticipant?.id);
+    expect(first?.payload).toMatchObject({
+      status: "completed",
+      trigger: "auto",
+      preTokens: 184_000,
+      postTokens: 18_200,
+      durationMs: 2_400,
+    });
+    expect(second?.tone).toBe("warning");
+    expect(second?.payload).toMatchObject({
+      status: "failed",
+      trigger: "idle",
+      error: "Rate limit exceeded",
     });
   });
 

@@ -64,6 +64,7 @@ import {
   type ExtensionMcpOAuthActionIntent,
 } from "./mcpAuthStatus";
 import { filterSupersededManualContextCompactionActivities } from "./lib/contextCompactionActivities";
+import { formatContextWindowTokens } from "./lib/contextWindow";
 import { keyedMemo } from "./lib/derivationMemo";
 import {
   THREAD_MOVE_FAILED_ACTIVITY_KIND,
@@ -3170,16 +3171,18 @@ function toDerivedWorkLogEntry(
         : null;
   const detail = moveFailureReason
     ? moveFailureReason
-    : isTaskActivity
-      ? !taskDetailAsLabel &&
-        payload &&
-        typeof payload.detail === "string" &&
-        payload.detail.length > 0
-        ? stripTrailingExitCode(payload.detail).output
-        : null
-      : (runtimeWarningDisplay?.detail ??
-        extractRuntimeActivityDetail(activity, payload) ??
-        extractToolDetail(payload, title ?? activity.summary));
+    : activity.kind === "context-compaction"
+      ? extractContextCompactionDetail(payload)
+      : isTaskActivity
+        ? !taskDetailAsLabel &&
+          payload &&
+          typeof payload.detail === "string" &&
+          payload.detail.length > 0
+          ? stripTrailingExitCode(payload.detail).output
+          : null
+        : (runtimeWarningDisplay?.detail ??
+          extractRuntimeActivityDetail(activity, payload) ??
+          extractToolDetail(payload, title ?? activity.summary));
   const toolCallId = isTaskActivity ? null : extractToolCallId(payload);
   const browserReceipt = deriveBrowserReceipt(payload);
   const entry: DerivedWorkLogEntry = {
@@ -4265,6 +4268,88 @@ function summarizeCodexStreamDisconnect(detail: string | null): string | null {
     return "Network error while connecting to the Codex responses endpoint.";
   }
   return normalized;
+}
+
+function formatCompactionTriggerLabel(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  switch (value.trim().toLowerCase()) {
+    case "manual":
+      return "Manual";
+    case "idle":
+      return "Idle";
+    case "auto":
+    case "automatic":
+    case "overflow":
+    case "threshold":
+      return "Auto";
+    default:
+      return null;
+  }
+}
+
+function asPositiveCompactionTokens(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.round(value)
+    : null;
+}
+
+function extractContextCompactionDetail(payload: Record<string, unknown> | null): string | null {
+  if (!payload) {
+    return null;
+  }
+  const status = asTrimmedString(payload.status);
+  const detailRecord = asRecord(payload.detail);
+  const compactMetadata = asRecord(detailRecord?.compact_metadata);
+  const trigger =
+    formatCompactionTriggerLabel(payload.trigger) ??
+    formatCompactionTriggerLabel(compactMetadata?.trigger) ??
+    formatCompactionTriggerLabel(detailRecord?.trigger);
+
+  if (status === "failed") {
+    const rawError =
+      asTrimmedString(payload.error) ??
+      asTrimmedString(detailRecord?.compact_error) ??
+      asTrimmedString(detailRecord?.error) ??
+      asTrimmedString(payload.detail);
+    const error =
+      rawError && rawError.toLowerCase() !== "context compaction failed" ? rawError : null;
+    const parts = [trigger, error].filter((part): part is string => part !== null);
+    return parts.length > 0 ? parts.join(" · ") : null;
+  }
+
+  const preTokens =
+    asPositiveCompactionTokens(payload.preTokens) ??
+    asPositiveCompactionTokens(detailRecord?.preTokens) ??
+    asPositiveCompactionTokens(compactMetadata?.pre_tokens);
+  const postTokens =
+    asPositiveCompactionTokens(payload.postTokens) ??
+    asPositiveCompactionTokens(detailRecord?.postTokens) ??
+    asPositiveCompactionTokens(compactMetadata?.post_tokens);
+  const tokenSummary =
+    preTokens !== null && postTokens !== null
+      ? `${formatContextWindowTokens(preTokens)} to ${formatContextWindowTokens(postTokens)} tokens`
+      : preTokens !== null
+        ? `from ${formatContextWindowTokens(preTokens)} tokens`
+        : postTokens !== null
+          ? `to ${formatContextWindowTokens(postTokens)} tokens`
+          : null;
+  const parts = [trigger, tokenSummary].filter((part): part is string => part !== null);
+  if (parts.length > 0) {
+    return parts.join(" · ");
+  }
+
+  const directDetail = asTrimmedString(payload.detail);
+  if (
+    directDetail &&
+    !/^(?:status:)?compacting$/iu.test(directDetail) &&
+    directDetail.toLowerCase() !== "context compacted" &&
+    directDetail.toLowerCase() !== "compacting context..."
+  ) {
+    return directDetail;
+  }
+  return null;
 }
 
 function extractRuntimeActivityDetail(

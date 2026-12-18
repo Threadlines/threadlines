@@ -17,6 +17,7 @@ import {
   type ServerProvider,
   type ThreadBootstrapCreateThread,
   type ThreadId,
+  type ThreadParticipantId,
   type ThreadStartBootstrap,
   type TurnId,
 } from "@threadlines/contracts";
@@ -2860,8 +2861,17 @@ export const deriveThreadTimelineEntries = threadMemo(
 
 /** Whether a context compaction is under way (it holds the Compact control). */
 export const deriveThreadContextCompactionInProgress = threadMemo(
-  (activities: ReadonlyArray<OrchestrationThreadActivity>) =>
-    hasActiveContextCompactionActivity(activities),
+  (
+    activities: ReadonlyArray<OrchestrationThreadActivity>,
+    participantId: ThreadParticipantId | null,
+    sessionStatus: string | null,
+    activeTurnId: TurnId | null,
+  ) =>
+    hasActiveContextCompactionActivity(activities, {
+      participantId,
+      sessionStatus,
+      activeTurnId,
+    }),
 );
 
 /** Each assistant message's turn diff, when the diff names that message in the same turn. */

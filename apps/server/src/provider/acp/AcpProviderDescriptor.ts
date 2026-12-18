@@ -1134,6 +1134,12 @@ export interface AcpProviderDescriptor<Settings extends AcpProviderSettings> {
    */
   readonly reconcileSnapshot?: (previous: ServerProvider, next: ServerProvider) => ServerProvider;
   readonly clientCapabilities?: EffectAcpSchema.InitializeRequest["clientCapabilities"];
+  /**
+   * Set to true for ACP agents known to compact context automatically, so the
+   * context meter notes automatic compaction before the first compaction event
+   * arrives. Any ACP session that emits a `compaction_update` also flips it on.
+   */
+  readonly compactsAutomatically?: boolean;
   /** Message shown when the binary cannot be spawned. */
   readonly notInstalledMessage: string;
   /**

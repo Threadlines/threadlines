@@ -1908,6 +1908,7 @@ export function makeAntigravityDescriptor(
     // a permanent cancellation notice and kills parked swarm workers. Explicit
     // Stop and revert already send `session/cancel`.
     skipCloseSessionOnTeardown: true,
+    compactsAutomatically: true,
     clientCapabilities: { elicitation: { form: {} } },
     classifyPermissionRequest: antigravityQuestion,
     classifyElicitationForm: extractAntigravityElicitationForm,

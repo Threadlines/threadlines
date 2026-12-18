@@ -143,9 +143,122 @@ function buildContextWindowActivityPayload(
   return event.payload.usage;
 }
 
-function contextCompactionActivityId(event: ProviderRuntimeEvent): EventId {
-  const scopeKey = event.turnId ?? event.itemId ?? "session";
-  return EventId.make(`activity:context-compaction:${event.threadId}:${scopeKey}`);
+export interface CompactionActivityMetadata {
+  readonly trigger?: "auto" | "manual" | "idle";
+  readonly preTokens?: number;
+  readonly postTokens?: number;
+  readonly durationMs?: number;
+  readonly error?: string;
+}
+
+function asCompactionRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function normalizeCompactionTrigger(value: unknown): "auto" | "manual" | "idle" | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "manual" || normalized === "auto" || normalized === "idle") {
+    return normalized;
+  }
+  if (normalized === "overflow" || normalized === "threshold" || normalized === "automatic") {
+    return "auto";
+  }
+  return undefined;
+}
+
+function normalizeCompactionPositiveInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.round(value)
+    : undefined;
+}
+
+function normalizeCompactionNonNegativeInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.round(value)
+    : undefined;
+}
+
+function normalizeCompactionError(value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.toLowerCase() === "context compaction failed") {
+    return undefined;
+  }
+  return truncateDetail(trimmed);
+}
+
+function extractCompactionMetadata(input: {
+  readonly status: "inProgress" | "completed" | "failed";
+  readonly data?: unknown;
+  readonly detail?: unknown;
+  readonly title?: string | undefined;
+  readonly preserve?: CompactionActivityMetadata | undefined;
+}): CompactionActivityMetadata {
+  const dataRecord = asCompactionRecord(input.data);
+  const detailRecord = asCompactionRecord(input.detail);
+  const compactMetadata =
+    asCompactionRecord(detailRecord?.compact_metadata) ??
+    asCompactionRecord(dataRecord?.compact_metadata);
+  const trigger =
+    normalizeCompactionTrigger(dataRecord?.trigger) ??
+    normalizeCompactionTrigger(compactMetadata?.trigger) ??
+    normalizeCompactionTrigger(detailRecord?.trigger) ??
+    input.preserve?.trigger;
+  const preTokens =
+    normalizeCompactionPositiveInt(dataRecord?.preTokens) ??
+    normalizeCompactionPositiveInt(dataRecord?.tokensBefore) ??
+    normalizeCompactionPositiveInt(compactMetadata?.pre_tokens) ??
+    normalizeCompactionPositiveInt(detailRecord?.preTokens) ??
+    input.preserve?.preTokens;
+  const postTokens =
+    normalizeCompactionPositiveInt(dataRecord?.postTokens) ??
+    normalizeCompactionPositiveInt(dataRecord?.estimatedTokensAfter) ??
+    normalizeCompactionPositiveInt(compactMetadata?.post_tokens) ??
+    normalizeCompactionPositiveInt(detailRecord?.postTokens) ??
+    input.preserve?.postTokens;
+  const durationMs =
+    normalizeCompactionNonNegativeInt(dataRecord?.durationMs) ??
+    normalizeCompactionNonNegativeInt(compactMetadata?.duration_ms) ??
+    normalizeCompactionNonNegativeInt(detailRecord?.durationMs) ??
+    input.preserve?.durationMs;
+  const error =
+    input.status === "failed"
+      ? (normalizeCompactionError(dataRecord?.error) ??
+        normalizeCompactionError(dataRecord?.errorMessage) ??
+        normalizeCompactionError(detailRecord?.compact_error) ??
+        normalizeCompactionError(detailRecord?.error) ??
+        normalizeCompactionError(typeof input.detail === "string" ? input.detail : undefined) ??
+        normalizeCompactionError(input.title) ??
+        input.preserve?.error)
+      : undefined;
+  return {
+    ...(trigger !== undefined ? { trigger } : {}),
+    ...(preTokens !== undefined ? { preTokens } : {}),
+    ...(postTokens !== undefined ? { postTokens } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(error !== undefined ? { error } : {}),
+  };
+}
+
+function contextCompactionActivityId(
+  event: ProviderRuntimeEvent,
+  override?: EventId | undefined,
+): EventId {
+  if (override !== undefined) {
+    return override;
+  }
+  const participantScope = event.participantId ?? "primary";
+  const scopeKey = event.itemId ?? event.turnId ?? "session";
+  return EventId.make(
+    `activity:context-compaction:${event.threadId}:${participantScope}:${scopeKey}`,
+  );
 }
 
 function compactingSessionStatusReason(event: ProviderRuntimeEvent): string | undefined {
@@ -176,6 +289,14 @@ function isManualSyntheticCompactingStatusEvent(event: ProviderRuntimeEvent): bo
   }
   const trigger = (detail as Record<string, unknown>).trigger;
   return typeof trigger === "string" && trigger.trim().toLowerCase() === "manual";
+}
+
+function isItemProjectedCompactingStatusEvent(event: ProviderRuntimeEvent): boolean {
+  if (event.type !== "session.state.changed") {
+    return false;
+  }
+  const detail = asCompactionRecord(event.payload.detail);
+  return detail?.projectedByItem === true;
 }
 
 function contextCompactionStatusFromItemEvent(
@@ -220,13 +341,25 @@ function projectContextCompactionActivity(
   input: {
     readonly status: "inProgress" | "completed" | "failed";
     readonly detail?: unknown;
+    readonly data?: unknown;
+    readonly title?: string | undefined;
     readonly sourceItemType?: string;
     readonly state?: string;
+    readonly activityIdOverride?: EventId | undefined;
+    readonly preserveMetadata?: CompactionActivityMetadata | undefined;
   },
 ): ReadonlyArray<OrchestrationThreadActivity> {
+  const metadata = extractCompactionMetadata({
+    status: input.status,
+    data: input.data,
+    detail: input.detail,
+    title: input.title,
+    preserve: input.preserveMetadata,
+  });
+  const rawDetail = input.detail ?? input.data;
   return [
     baseActivity(event, {
-      id: contextCompactionActivityId(event),
+      id: contextCompactionActivityId(event, input.activityIdOverride),
       tone: contextCompactionTone(input.status),
       kind: "context-compaction",
       summary: contextCompactionSummary(input.status),
@@ -234,7 +367,8 @@ function projectContextCompactionActivity(
         status: input.status,
         ...(input.state !== undefined ? { state: input.state } : {}),
         ...(input.sourceItemType !== undefined ? { sourceItemType: input.sourceItemType } : {}),
-        ...(input.detail !== undefined ? { detail: compactActivityPayloadData(input.detail) } : {}),
+        ...metadata,
+        ...(rawDetail !== undefined ? { detail: compactActivityPayloadData(rawDetail) } : {}),
       },
     }),
   ];
@@ -543,6 +677,8 @@ export function projectRuntimeEventToActivities(
   event: ProviderRuntimeEvent,
   options?: {
     readonly stream?: ProviderActivityStreamSnapshot | undefined;
+    readonly compactionActivityId?: EventId | undefined;
+    readonly preserveCompactionMetadata?: CompactionActivityMetadata | undefined;
   },
 ): ReadonlyArray<OrchestrationThreadActivity> {
   switch (event.type) {
@@ -986,7 +1122,11 @@ export function projectRuntimeEventToActivities(
 
     case "session.state.changed": {
       const reason = compactingSessionStatusReason(event);
-      if (!reason || isManualSyntheticCompactingStatusEvent(event)) {
+      if (
+        !reason ||
+        isManualSyntheticCompactingStatusEvent(event) ||
+        isItemProjectedCompactingStatusEvent(event)
+      ) {
         return [];
       }
 
@@ -994,6 +1134,8 @@ export function projectRuntimeEventToActivities(
         status: "inProgress",
         detail: event.payload.detail ?? reason,
         state: event.payload.state,
+        activityIdOverride: options?.compactionActivityId,
+        preserveMetadata: options?.preserveCompactionMetadata,
       });
     }
 
@@ -1006,6 +1148,8 @@ export function projectRuntimeEventToActivities(
         status: "completed",
         state: event.payload.state,
         ...(event.payload.detail !== undefined ? { detail: event.payload.detail } : {}),
+        activityIdOverride: options?.compactionActivityId,
+        preserveMetadata: options?.preserveCompactionMetadata,
       });
     }
 
@@ -1031,11 +1175,14 @@ export function projectRuntimeEventToActivities(
         return projectReasoningLifecycleActivity(event);
       }
       if (event.payload.itemType === "context_compaction") {
-        const detail = event.payload.detail ?? event.payload.data;
         return projectContextCompactionActivity(event, {
           status: contextCompactionStatusFromItemEvent(event),
           sourceItemType: event.payload.itemType,
-          ...(detail !== undefined ? { detail } : {}),
+          ...(event.payload.detail !== undefined ? { detail: event.payload.detail } : {}),
+          ...(event.payload.data !== undefined ? { data: event.payload.data } : {}),
+          ...(event.payload.title !== undefined ? { title: event.payload.title } : {}),
+          activityIdOverride: options?.compactionActivityId,
+          preserveMetadata: options?.preserveCompactionMetadata,
         });
       }
       if (!isToolLifecycleItemType(event.payload.itemType)) {
@@ -1067,11 +1214,14 @@ export function projectRuntimeEventToActivities(
         return projectReasoningLifecycleActivity(event);
       }
       if (event.payload.itemType === "context_compaction") {
-        const detail = event.payload.detail ?? event.payload.data;
         return projectContextCompactionActivity(event, {
           status: contextCompactionStatusFromItemEvent(event),
           sourceItemType: event.payload.itemType,
-          ...(detail !== undefined ? { detail } : {}),
+          ...(event.payload.detail !== undefined ? { detail: event.payload.detail } : {}),
+          ...(event.payload.data !== undefined ? { data: event.payload.data } : {}),
+          ...(event.payload.title !== undefined ? { title: event.payload.title } : {}),
+          activityIdOverride: options?.compactionActivityId,
+          preserveMetadata: options?.preserveCompactionMetadata,
         });
       }
       if (!isToolLifecycleItemType(event.payload.itemType)) {
@@ -1116,11 +1266,14 @@ export function projectRuntimeEventToActivities(
         return projectReasoningLifecycleActivity(event);
       }
       if (event.payload.itemType === "context_compaction") {
-        const detail = event.payload.detail ?? event.payload.data;
         return projectContextCompactionActivity(event, {
           status: contextCompactionStatusFromItemEvent(event),
           sourceItemType: event.payload.itemType,
-          ...(detail !== undefined ? { detail } : {}),
+          ...(event.payload.detail !== undefined ? { detail: event.payload.detail } : {}),
+          ...(event.payload.data !== undefined ? { data: event.payload.data } : {}),
+          ...(event.payload.title !== undefined ? { title: event.payload.title } : {}),
+          activityIdOverride: options?.compactionActivityId,
+          preserveMetadata: options?.preserveCompactionMetadata,
         });
       }
       if (!isToolLifecycleItemType(event.payload.itemType)) {

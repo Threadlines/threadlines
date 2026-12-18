@@ -3291,6 +3291,145 @@ routing.layer("ProviderServiceLive routing", (it) => {
       }),
   );
 
+  it.effect(
+    "stopIdleSession aborts if the live session becomes running while beforeStop runs",
+    () =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const threadId = asThreadId("thread-stop-idle-compaction-race");
+        routing.claude.stopSession.mockClear();
+
+        const session = yield* provider.startSession(threadId, {
+          provider: ProviderDriverKind.make("claudeAgent"),
+          providerInstanceId: claudeAgentInstanceId,
+          threadId,
+          cwd: "/tmp/project-stop-idle-race",
+          runtimeMode: "full-access",
+        });
+
+        let afterStopCalls = 0;
+        const originalListSessions = routing.claude.listSessions.getMockImplementation();
+        try {
+          const stopped = yield* provider.stopIdleSession!({
+            threadId,
+            expectedCreatedAt: session.createdAt,
+            expectedUpdatedAt: session.updatedAt,
+            requireLiveSession: true,
+            beforeStop: () =>
+              Effect.sync(() => {
+                // Simulate automatic idle compaction flipping the live session to running mid-reap.
+                routing.claude.listSessions.mockImplementation(() =>
+                  Effect.succeed([{ ...session, status: "running" }]),
+                );
+              }),
+            afterStop: () =>
+              Effect.sync(() => {
+                afterStopCalls += 1;
+              }),
+          });
+          assert.equal(stopped, false);
+          assert.equal(afterStopCalls, 0);
+          assert.equal(routing.claude.stopSession.mock.calls.length, 0);
+
+          // Also abort if the session flips to running AFTER stopIdleSession's pre-checks
+          // (during stopSessionCore's binding lookup right before adapter.stopSession).
+          let listCalls = 0;
+          routing.claude.listSessions.mockImplementation(() => {
+            listCalls += 1;
+            // Calls 1-3 are stopIdleSession's pre-checks; call 4 is stopSessionCore's check right before stopSession.
+            return Effect.succeed([
+              listCalls >= 4 ? { ...session, status: "running" as const } : session,
+            ]);
+          });
+          const stoppedLateRace = yield* provider.stopIdleSession!({
+            threadId,
+            expectedCreatedAt: session.createdAt,
+            expectedUpdatedAt: session.updatedAt,
+            requireLiveSession: true,
+            afterStop: () =>
+              Effect.sync(() => {
+                afterStopCalls += 1;
+              }),
+          });
+          assert.equal(listCalls, 4);
+          assert.equal(stoppedLateRace, false);
+          assert.equal(afterStopCalls, 0);
+          assert.equal(routing.claude.stopSession.mock.calls.length, 0);
+        } finally {
+          if (originalListSessions) {
+            routing.claude.listSessions.mockImplementation(originalListSessions);
+          } else {
+            routing.claude.listSessions.mockReset();
+          }
+          yield* provider.stopSession({ threadId });
+        }
+      }),
+  );
+
+  it.effect(
+    "compactContext failure emits a failed compaction item with unique itemId and restores ready state when idle",
+    () =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService;
+        const threadId = asThreadId("thread-compact-failure-recovery");
+        const session = yield* provider.startSession(threadId, {
+          provider: ProviderDriverKind.make("codex"),
+          providerInstanceId: codexInstanceId,
+          threadId,
+          cwd: "/tmp/project-compact-fail",
+          runtimeMode: "full-access",
+        });
+
+        const eventsRef = yield* Ref.make<Array<ProviderRuntimeEvent>>([]);
+        const consumer = yield* Stream.runForEach(provider.streamEvents, (event) =>
+          Ref.update(eventsRef, (current) => [...current, event]),
+        ).pipe(Effect.forkChild);
+        yield* advanceTestClock(50);
+
+        routing.codex.compactContext.mockImplementationOnce(() =>
+          Effect.fail(
+            new ProviderAdapterRequestError({
+              provider: "codex",
+              method: "compactContext",
+              detail: "Compaction rejected by provider",
+            }),
+          ),
+        );
+
+        const error = yield* Effect.flip(provider.compactContext({ threadId: session.threadId }));
+        assert.include(error.message, "Compaction rejected by provider");
+        yield* advanceTestClock(50);
+        const events = (yield* Ref.get(eventsRef)).filter(
+          (event) => event.threadId === session.threadId,
+        );
+        yield* Fiber.interrupt(consumer);
+
+        const failedItem = events.find(
+          (event) =>
+            event.type === "item.completed" &&
+            event.payload.itemType === "context_compaction" &&
+            event.payload.status === "failed",
+        );
+        assert.isDefined(failedItem);
+        assert.isDefined(failedItem?.itemId);
+        if (failedItem?.type === "item.completed") {
+          assert.include(failedItem.payload.detail ?? "", "Compaction rejected by provider");
+          assert.equal(
+            (failedItem.payload.data as { trigger?: string } | undefined)?.trigger,
+            "manual",
+          );
+        }
+        const readyReset = events.find(
+          (event) =>
+            event.type === "session.state.changed" &&
+            event.payload.state === "ready" &&
+            event.payload.reason === "status:compact_failed",
+        );
+        assert.isDefined(readyReset);
+        yield* provider.stopSession({ threadId });
+      }),
+  );
+
   it.effect("dies when an active session conflicts with its persisted binding", () =>
     Effect.gen(function* () {
       const provider = yield* ProviderService;

@@ -1944,6 +1944,19 @@ function entryDraft(entry: WorkLogEntry, options: ActivityStepOptions, failed: b
     );
   }
 
+  if (entry.activityKind === "context-compaction") {
+    const isFailed = failed || entry.tone === "error" || entry.tone === "warning";
+    return {
+      routine: false,
+      icon: isFailed ? "warning" : "info",
+      ...(isFailed ? { tone: "warning" as const } : {}),
+      label: truncate(label || (isFailed ? "Context compaction failed" : "Context compacted"), 120),
+      liveLabel: "Compacting context",
+      note: entry.detail ? truncate(entry.detail, 200) : null,
+      detail: entry.detail ? { call: entry.detail } : {},
+    };
+  }
+
   if (entry.tone === "error" || failed) {
     return {
       routine: false,

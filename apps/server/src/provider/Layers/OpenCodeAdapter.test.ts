@@ -1328,11 +1328,74 @@ describe("OpenCodeAdapter", () => {
         reason: "auto",
         tokens: { input: 1200, output: 300, cache: { read: 500 } },
       });
+      const compactionCompleted = yield* next(
+        (event) =>
+          event.type === "item.completed" && event.payload.itemType === "context_compaction",
+      );
+      expect(compactionCompleted.payload).toMatchObject({
+        status: "completed",
+        data: { trigger: "auto", postTokens: 2000 },
+      });
       const usageEvent = yield* next((event) => event.type === "thread.token-usage.updated");
       expect(usageEvent.payload).toMatchObject({
         usage: { usedTokens: 2000, lastInputTokens: 1200, lastCachedInputTokens: 500 },
       });
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.live(
+    "tracks idle compaction busy/ready transitions, preserves failure errors, and assigns unique itemIds",
+    () =>
+      Effect.gen(function* () {
+        const { adapter, send, next, threadId, cwd } = yield* harnessWith({});
+        yield* adapter.startSession({
+          threadId,
+          cwd,
+          runtimeMode: "full-access",
+        });
+
+        yield* send("session.compaction.started", { sessionID: ROOT, reason: "auto" });
+        const firstStart = yield* next(
+          (event) =>
+            event.type === "item.started" && event.payload.itemType === "context_compaction",
+        );
+        expect((yield* adapter.listSessions())[0]?.status).toBe("running");
+
+        yield* send("session.compaction.failed", {
+          sessionID: ROOT,
+          reason: "auto",
+          error: {
+            type: "ApiError",
+            message: "Context summary failed upstream",
+          },
+        });
+        const firstFail = yield* next(
+          (event) =>
+            event.type === "item.completed" && event.payload.itemType === "context_compaction",
+        );
+        expect(firstFail.itemId).toBe(firstStart.itemId);
+        expect(firstFail.payload).toMatchObject({
+          itemType: "context_compaction",
+          status: "failed",
+          detail: "Context summary failed upstream",
+          data: { trigger: "auto", error: "Context summary failed upstream" },
+        });
+        expect((yield* adapter.listSessions())[0]?.status).toBe("ready");
+
+        yield* send("session.compaction.started", { sessionID: ROOT, reason: "manual" });
+        const secondStart = yield* next(
+          (event) =>
+            event.type === "item.started" && event.payload.itemType === "context_compaction",
+        );
+        expect(secondStart.itemId).not.toBe(firstStart.itemId);
+        yield* send("session.compaction.ended", { sessionID: ROOT, reason: "manual" });
+        const secondEnd = yield* next(
+          (event) =>
+            event.type === "item.completed" && event.payload.itemType === "context_compaction",
+        );
+        expect(secondEnd.itemId).toBe(secondStart.itemId);
+        expect((yield* adapter.listSessions())[0]?.status).toBe("ready");
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   it.live("skips loopback MCP registration for remote external servers and warns gracefully", () =>

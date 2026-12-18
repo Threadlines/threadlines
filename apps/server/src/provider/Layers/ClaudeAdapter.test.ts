@@ -3298,6 +3298,274 @@ describe("ClaudeAdapterLive", () => {
     }).pipe(Effect.provide(harness.layer));
   });
 
+  it.effect(
+    "serializes sendTurn behind an in-flight manual compactContext so the compact result does not close the user turn",
+    () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const events: Array<ProviderRuntimeEvent> = [];
+        const consumer = yield* Stream.runForEach(adapter.streamEvents, (event) =>
+          Effect.sync(() => {
+            events.push(event);
+          }),
+        ).pipe(Effect.forkChild);
+
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+        });
+
+        yield* adapter.compactContext!(session.threadId);
+        // Session stays running while manual /compact is in flight.
+        const runningSessions = yield* adapter.listSessions();
+        assert.equal(runningSessions[0]?.status, "running");
+
+        // Start sendTurn while /compact has not yet produced its result.
+        const sendTurnFiber = yield* adapter
+          .sendTurn({
+            threadId: session.threadId,
+            input: "after compact",
+            attachments: [],
+          })
+          .pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+
+        // A stale trailing `idle` from the previous turn arriving before `/compact`
+        // starts must NOT unblock `sendTurn` prematurely.
+        harness.query.emit({
+          type: "system",
+          subtype: "session_state_changed",
+          state: "idle",
+          session_id: "sdk-session-compact-serialize",
+          uuid: "stale-idle-before-compact",
+        } as unknown as SDKMessage);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        assert.equal(
+          events.some((event) => event.type === "turn.started"),
+          false,
+        );
+
+        // Complete the /compact turn.
+        harness.query.emit({
+          type: "system",
+          subtype: "compact_boundary",
+          compact_metadata: { trigger: "manual", pre_tokens: 180_000, post_tokens: 12_000 },
+          session_id: "sdk-session-compact-serialize",
+          uuid: "compact-boundary-serialize",
+        } as unknown as SDKMessage);
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          num_turns: 1,
+          result: "",
+          stop_reason: "end_turn",
+          session_id: "sdk-session-compact-serialize",
+        } as unknown as SDKMessage);
+
+        // Now sendTurn unblocks and starts its own turn after /compact finished.
+        const turn = yield* Fiber.join(sendTurnFiber);
+        assert.isDefined(turn.turnId);
+        assert.equal(
+          events.some((event) => event.type === "turn.completed" && event.turnId === turn.turnId),
+          false,
+        );
+
+        // Complete the actual user turn.
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          num_turns: 1,
+          result: "user reply",
+          stop_reason: "end_turn",
+          session_id: "sdk-session-compact-serialize",
+        } as unknown as SDKMessage);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+
+        yield* Fiber.interrupt(consumer);
+        assert.equal(
+          events.some((event) => event.type === "turn.completed" && event.turnId === turn.turnId),
+          true,
+        );
+      }).pipe(Effect.provide(harness.layer));
+    },
+  );
+
+  it.effect(
+    "tracks idle compaction busy/ready transitions, failed compact status, and session_state_changed cleanup",
+    () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const events: Array<ProviderRuntimeEvent> = [];
+        const consumer = yield* Stream.runForEach(adapter.streamEvents, (event) =>
+          Effect.sync(() => {
+            events.push(event);
+          }),
+        ).pipe(Effect.forkChild);
+
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+        });
+
+        // 1. Idle background compaction starts -> live session flips to running.
+        harness.query.emit({
+          type: "system",
+          subtype: "status",
+          status: "compacting",
+          session_id: "sdk-session-idle-compact",
+          uuid: "status-compacting-1",
+        } as unknown as SDKMessage);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        assert.equal((yield* adapter.listSessions())[0]?.status, "running");
+
+        // 2. Compact boundary settles the open item with trigger + token counts.
+        harness.query.emit({
+          type: "system",
+          subtype: "compact_boundary",
+          compact_metadata: {
+            trigger: "idle",
+            pre_tokens: 240_000,
+            post_tokens: 14_000,
+            duration_ms: 1_800,
+          },
+          session_id: "sdk-session-idle-compact",
+          uuid: "compact-boundary-1",
+        } as unknown as SDKMessage);
+        harness.query.emit({
+          type: "system",
+          subtype: "status",
+          status: null,
+          compact_result: "success",
+          session_id: "sdk-session-idle-compact",
+          uuid: "status-clear-1",
+        } as unknown as SDKMessage);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        assert.equal((yield* adapter.listSessions())[0]?.status, "ready");
+
+        // 2b. `status: null` + `compact_result: "success"` arriving BEFORE `compact_boundary`
+        // must NOT fail the open compaction or emit a duplicate activity.
+        harness.query.emit({
+          type: "system",
+          subtype: "status",
+          status: "compacting",
+          session_id: "sdk-session-idle-compact",
+          uuid: "status-compacting-1b",
+        } as unknown as SDKMessage);
+        harness.query.emit({
+          type: "system",
+          subtype: "status",
+          status: null,
+          compact_result: "success",
+          session_id: "sdk-session-idle-compact",
+          uuid: "status-clear-1b",
+        } as unknown as SDKMessage);
+        harness.query.emit({
+          type: "system",
+          subtype: "compact_boundary",
+          compact_metadata: {
+            trigger: "idle",
+            pre_tokens: 210_000,
+            post_tokens: 16_000,
+            duration_ms: 900,
+          },
+          session_id: "sdk-session-idle-compact",
+          uuid: "compact-boundary-1b",
+        } as unknown as SDKMessage);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        assert.equal((yield* adapter.listSessions())[0]?.status, "ready");
+
+        // 3. Failed compaction via status: null + compact_result: "failed" settles as failed.
+        harness.query.emit({
+          type: "system",
+          subtype: "status",
+          status: "compacting",
+          session_id: "sdk-session-idle-compact",
+          uuid: "status-compacting-2",
+        } as unknown as SDKMessage);
+        harness.query.emit({
+          type: "system",
+          subtype: "status",
+          status: null,
+          compact_result: "failed",
+          compact_error: "Prompt cache miss during summary",
+          session_id: "sdk-session-idle-compact",
+          uuid: "status-failed-2",
+        } as unknown as SDKMessage);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        assert.equal((yield* adapter.listSessions())[0]?.status, "ready");
+
+        // 4. Orphaned compaction settled by session_state_changed: "idle".
+        harness.query.emit({
+          type: "system",
+          subtype: "status",
+          status: "compacting",
+          session_id: "sdk-session-idle-compact",
+          uuid: "status-compacting-3",
+        } as unknown as SDKMessage);
+        harness.query.emit({
+          type: "system",
+          subtype: "session_state_changed",
+          state: "idle",
+          session_id: "sdk-session-idle-compact",
+          uuid: "state-idle-3",
+        } as unknown as SDKMessage);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        assert.equal((yield* adapter.listSessions())[0]?.status, "ready");
+
+        const sessionEvents = events.filter((event) => event.threadId === session.threadId);
+        yield* Fiber.interrupt(consumer);
+
+        const completedCompactions = sessionEvents.filter(
+          (event): event is Extract<ProviderRuntimeEvent, { type: "item.completed" }> =>
+            event.type === "item.completed" && event.payload.itemType === "context_compaction",
+        );
+        assert.equal(completedCompactions.length, 4);
+        assert.equal(new Set(completedCompactions.map((event) => event.itemId)).size, 4);
+        assert.deepEqual(completedCompactions[0]?.payload.data, {
+          trigger: "idle",
+          preTokens: 240_000,
+          postTokens: 14_000,
+          durationMs: 1_800,
+        });
+        assert.equal(completedCompactions[1]?.payload.status, "completed");
+        assert.deepEqual(completedCompactions[1]?.payload.data, {
+          trigger: "idle",
+          preTokens: 210_000,
+          postTokens: 16_000,
+          durationMs: 900,
+        });
+        assert.equal(completedCompactions[2]?.payload.status, "failed");
+        assert.equal(completedCompactions[2]?.payload.detail, "Prompt cache miss during summary");
+        assert.equal(completedCompactions[3]?.payload.status, "failed");
+
+        // Idle completion never emits session.state.changed(state: "running").
+        assert.equal(
+          sessionEvents.some(
+            (event) =>
+              event.type === "session.state.changed" &&
+              event.payload.state === "running" &&
+              event.payload.reason === "status:idle",
+          ),
+          false,
+        );
+      }).pipe(Effect.provide(harness.layer));
+    },
+  );
+
   it.effect("emits prompt suggestion runtime events after successful turns", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {

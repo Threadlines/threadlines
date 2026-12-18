@@ -188,6 +188,7 @@ interface ActiveRunState {
   readonly done: Deferred.Deferred<void>;
   assistantItemId: RuntimeItemId | undefined;
   reasoningItemId: RuntimeItemId | undefined;
+  autoCompactionItemId: RuntimeItemId | undefined;
   assistantText: string;
   reasoningText: string;
   stopRequested: boolean;
@@ -1341,6 +1342,20 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         }
 
         case "summary-started": {
+          if (!run.isCompaction && run.autoCompactionItemId === undefined) {
+            const compactionItemId = RuntimeItemId.make(`cursor-compaction:${yield* randomUUIDv4}`);
+            run.autoCompactionItemId = compactionItemId;
+            yield* emit({
+              type: "item.started",
+              ...(yield* eventBase(ctx, run.turnId)),
+              itemId: compactionItemId,
+              payload: {
+                itemType: "context_compaction",
+                status: "inProgress",
+                data: { trigger: "auto" },
+              },
+            });
+          }
           yield* emit({
             type: "turn.status.updated",
             ...(yield* eventBase(ctx, run.turnId)),
@@ -1350,11 +1365,22 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
         }
 
         case "summary-completed": {
-          yield* emit({
-            type: "thread.state.changed",
-            ...(yield* eventBase(ctx, run.turnId)),
-            payload: { state: "compacted" },
-          });
+          if (!run.isCompaction) {
+            const compactionItemId =
+              run.autoCompactionItemId ??
+              RuntimeItemId.make(`cursor-compaction:${yield* randomUUIDv4}`);
+            run.autoCompactionItemId = undefined;
+            yield* emit({
+              type: "item.completed",
+              ...(yield* eventBase(ctx, run.turnId)),
+              itemId: compactionItemId,
+              payload: {
+                itemType: "context_compaction",
+                status: "completed",
+                data: { trigger: "auto" },
+              },
+            });
+          }
           return;
         }
 
@@ -1381,18 +1407,52 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
 
       if (run.isCompaction) {
         const compactionItemId = run.assistantItemId ?? RuntimeItemId.make(yield* randomUUIDv4);
+        const compactionError =
+          failed || wasInterrupted
+            ? event.error?.message?.trim() ||
+              (wasInterrupted ? "Context compaction cancelled." : undefined)
+            : undefined;
         yield* emit({
           type: "item.completed",
           ...(yield* eventBase(ctx, run.turnId)),
           itemId: compactionItemId,
           payload: {
             itemType: "context_compaction",
-            status: failed ? "failed" : "completed",
-            title: "Context compacted",
-            ...(event.result?.trim() ? { detail: event.result.trim() } : {}),
+            status: failed || wasInterrupted ? "failed" : "completed",
+            title: failed || wasInterrupted ? "Context compaction failed" : "Context compacted",
+            ...(compactionError
+              ? { detail: compactionError }
+              : event.result?.trim()
+                ? { detail: event.result.trim() }
+                : {}),
+            data: {
+              trigger: "manual",
+              ...(compactionError ? { error: compactionError } : {}),
+            },
           },
         });
       } else {
+        if (run.autoCompactionItemId !== undefined) {
+          const openCompactionItemId = run.autoCompactionItemId;
+          run.autoCompactionItemId = undefined;
+          const compactionError =
+            event.error?.message?.trim() || "Turn ended before context compaction completed.";
+          yield* emit({
+            type: "item.completed",
+            ...(yield* eventBase(ctx, run.turnId)),
+            itemId: openCompactionItemId,
+            payload: {
+              itemType: "context_compaction",
+              status: "failed",
+              title: "Context compaction failed",
+              detail: compactionError,
+              data: {
+                trigger: "auto",
+                error: compactionError,
+              },
+            },
+          });
+        }
         // If the SDK returned final text that wasn't already streamed via text-delta, emit it now.
         if (
           event.status === "finished" &&
@@ -2211,6 +2271,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             done,
             assistantItemId: undefined,
             reasoningItemId: undefined,
+            autoCompactionItemId: undefined,
             assistantText: "",
             reasoningText: "",
             stopRequested: false,
@@ -2331,6 +2392,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
             done,
             assistantItemId: compactionItemId,
             reasoningItemId: undefined,
+            autoCompactionItemId: undefined,
             assistantText: "",
             reasoningText: "",
             stopRequested: false,
@@ -2357,6 +2419,7 @@ export const makeCursorSdkAdapter = Effect.fn("makeCursorSdkAdapter")(function* 
                   itemType: "context_compaction",
                   status: "inProgress",
                   title: "Compacting context",
+                  data: { trigger: "manual" },
                 },
               });
             }),

@@ -2041,4 +2041,128 @@ describe("CursorSdkAdapter, Auth, and TextGeneration", () => {
       ),
     ).toBe(true);
   });
+
+  it("maps mid-turn summary updates to context_compaction items and settles open summaries on failure", async () => {
+    const repoDir = await makeTempDir("cursor-adapter-summary-");
+    const instanceId = ProviderInstanceId.make("cursor");
+    const layer = ServerConfig.layerTest(repoDir, { prefix: "cursor-adapter-summary-state-" }).pipe(
+      Layer.provideMerge(NodeServices.layer),
+    );
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          let runSeq = 0;
+          const worker = yield* makeFakeWorker({
+            pid: 43211,
+            onRequest: (method, params, emit) => {
+              switch (method) {
+                case "agent.create":
+                  return Effect.succeed({ agentId: "sdk-agent-summary" } as never);
+                case "agent.send": {
+                  const p = params as { sessionKey: string; text: string };
+                  const runId = `run-${++runSeq}`;
+                  setTimeout(() => {
+                    if (runSeq === 1) {
+                      emit({
+                        type: "run.delta",
+                        sessionKey: p.sessionKey,
+                        runId,
+                        update: { type: "summary-started" },
+                      });
+                      emit({
+                        type: "run.delta",
+                        sessionKey: p.sessionKey,
+                        runId,
+                        update: { type: "summary-completed" },
+                      });
+                      emit({
+                        type: "run.completed",
+                        sessionKey: p.sessionKey,
+                        runId,
+                        status: "finished",
+                      });
+                    } else {
+                      emit({
+                        type: "run.delta",
+                        sessionKey: p.sessionKey,
+                        runId,
+                        update: { type: "summary-started" },
+                      });
+                      emit({
+                        type: "run.completed",
+                        sessionKey: p.sessionKey,
+                        runId,
+                        status: "error",
+                        error: { name: "Error", message: "Summary interrupted" },
+                      });
+                    }
+                  }, 10);
+                  return Effect.succeed({ runId } as never);
+                }
+                case "agent.close":
+                  return Effect.succeed({ closed: true } as never);
+                default:
+                  return Effect.succeed({} as never);
+              }
+            },
+          });
+
+          const adapter = yield* makeCursorSdkAdapter({
+            instanceId,
+            settings: decodeCursorSettings({ enabled: true }),
+            worker: worker.client,
+            sdkVersion: () => "1.6.0",
+            catalog: () => CATALOG,
+          });
+          const events: Array<ProviderRuntimeEvent> = [];
+          const collector = yield* Stream.runForEach(adapter.streamEvents, (event) =>
+            Effect.sync(() => {
+              events.push(event);
+            }),
+          ).pipe(Effect.forkChild);
+
+          const threadId = ThreadId.make("thread-cursor-summary");
+          yield* adapter.startSession({
+            threadId,
+            provider: ProviderDriverKind.make("cursor"),
+            cwd: repoDir,
+            runtimeMode: "full-access",
+          });
+
+          yield* adapter.sendTurn({ threadId, input: "first turn" });
+          yield* Effect.sleep(Duration.millis(50));
+          yield* adapter.sendTurn({ threadId, input: "second turn" });
+          yield* Effect.sleep(Duration.millis(50));
+          yield* Fiber.interrupt(collector);
+
+          const started = events.filter(
+            (event): event is Extract<ProviderRuntimeEvent, { type: "item.started" }> =>
+              event.type === "item.started" && event.payload.itemType === "context_compaction",
+          );
+          const completed = events.filter(
+            (event): event is Extract<ProviderRuntimeEvent, { type: "item.completed" }> =>
+              event.type === "item.completed" && event.payload.itemType === "context_compaction",
+          );
+
+          expect(started).toHaveLength(2);
+          expect(completed).toHaveLength(2);
+          expect(started[0]?.itemId).toBe(completed[0]?.itemId);
+          expect(started[1]?.itemId).toBe(completed[1]?.itemId);
+          expect(started[0]?.itemId).not.toBe(started[1]?.itemId);
+          expect(completed[0]?.payload).toMatchObject({
+            status: "completed",
+            data: { trigger: "auto" },
+          });
+          expect(completed[1]?.payload).toMatchObject({
+            status: "failed",
+            detail: "Summary interrupted",
+            data: { trigger: "auto", error: "Summary interrupted" },
+          });
+
+          yield* adapter.stopSession(threadId);
+        }).pipe(Effect.provide(layer)),
+      ),
+    );
+  });
 });

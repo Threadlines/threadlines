@@ -8655,6 +8655,109 @@ describe("ProviderRuntimeIngestion", () => {
     );
   });
 
+  it("keeps multiple distinct compaction items in one turn and lets a non-slot room agent finish its compaction", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = asThreadId("thread-1");
+    const astraId = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.participant.add",
+        commandId: CommandId.make("cmd-room-add-astra-compaction"),
+        threadId,
+        participant: {
+          id: astraId,
+          handle: "astra",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-astra" },
+        },
+        createdAt: now,
+      }),
+    );
+
+    // Primary agent runs two distinct compactions in one turn.
+    harness.emit({
+      type: "item.completed",
+      eventId: asEventId("evt-compact-a1"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      createdAt: "2026-01-01T00:00:01.000Z",
+      threadId,
+      turnId: asTurnId("turn-1"),
+      itemId: asItemId("claude-compaction-1"),
+      payload: {
+        itemType: "context_compaction",
+        status: "completed",
+        data: { trigger: "auto", preTokens: 180_000, postTokens: 20_000 },
+      },
+    });
+    harness.emit({
+      type: "item.started",
+      eventId: asEventId("evt-compact-a2-start"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      createdAt: "2026-01-01T00:00:02.000Z",
+      threadId,
+      turnId: asTurnId("turn-1"),
+      itemId: asItemId("claude-compaction-2"),
+      payload: {
+        itemType: "context_compaction",
+        status: "inProgress",
+        data: { trigger: "auto" },
+      },
+    });
+
+    // Astra takes the active room slot before primary's second compaction finishes.
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-room-astra-takes-slot"),
+        threadId,
+        session: {
+          threadId,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          participantId: astraId,
+          activeTurnId: asTurnId("turn-astra"),
+          updatedAt: "2026-01-01T00:00:03.000Z",
+          lastError: null,
+        },
+        createdAt: "2026-01-01T00:00:03.000Z",
+      }),
+    );
+
+    // Primary's terminal compaction event still settles its activity without disturbing Astra's session.
+    harness.emit({
+      type: "item.completed",
+      eventId: asEventId("evt-compact-a2-done"),
+      provider: ProviderDriverKind.make("claudeAgent"),
+      createdAt: "2026-01-01T00:00:04.000Z",
+      threadId,
+      turnId: asTurnId("turn-1"),
+      itemId: asItemId("claude-compaction-2"),
+      payload: {
+        itemType: "context_compaction",
+        status: "completed",
+        data: { trigger: "auto", preTokens: 190_000, postTokens: 15_000 },
+      },
+    });
+
+    const thread = await waitForThread(harness.readModel, (entry) => {
+      const compactions = entry.activities.filter(
+        (activity: ProviderRuntimeTestActivity) => activity.kind === "context-compaction",
+      );
+      return (
+        compactions.length === 2 &&
+        compactions.every(
+          (activity: ProviderRuntimeTestActivity) =>
+            (activity.payload as Record<string, unknown> | undefined)?.status === "completed",
+        )
+      );
+    });
+
+    expect(thread.session?.participantId).toBe(astraId);
+    expect(thread.session?.status).toBe("running");
+  });
+
   it("projects Codex task lifecycle chunks into thread activities", async () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";

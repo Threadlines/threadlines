@@ -29,10 +29,12 @@ import {
   isModeConfigOption,
   LEGACY_MODE_OPTION_ID,
   legacyControlConfigOptions,
+  mergeCompactionState,
   mergeToolCallState,
   toolCallSubstance,
   parseSessionModeState,
   parseSessionUpdateEvent,
+  type AcpCompactionState,
   type AcpParsedSessionEvent,
   type AcpSessionModeState,
   type AcpToolCallReport,
@@ -564,6 +566,7 @@ const makeAcpSessionRuntime = (
     const eventQueue = yield* Queue.unbounded<AcpSessionRuntimeEvent>();
     const modeStateRef = yield* Ref.make<AcpSessionModeState | undefined>(undefined);
     const toolCallsRef = yield* Ref.make(new Map<string, AcpToolCallState>());
+    const compactionsRef = yield* Ref.make(new Map<string, AcpCompactionState>());
     const assistantSegmentRef = yield* Ref.make<AcpAssistantSegmentState>({ nextSegmentIndex: 0 });
     // The options the agent lists itself. Readers go through
     // `readConfigOptions`, which adds the legacy stand-ins for native controls.
@@ -773,6 +776,7 @@ const makeAcpSessionRuntime = (
     /** Turns the agent started or ended itself so far (`markAgentTurnBoundary`). */
     const agentTurnBoundariesRef = yield* Ref.make(0);
     const liveOutsidePromptRef = yield* Ref.make(false);
+    const replayingHistoryRef = yield* Ref.make(false);
     // This session's id once known; updates for any other id are a subagent's.
     const ownSessionIdRef = yield* Ref.make<string | undefined>(options.resumeSessionId);
     const contextWindowRef = yield* Ref.make<number | undefined>(undefined);
@@ -797,7 +801,8 @@ const makeAcpSessionRuntime = (
         // first chunk with its live turn, without replaying loaded history.
         if (
           options.clientCapabilities?.session?.cursors &&
-          (yield* Ref.get(promptsInFlightRef)) === 1
+          ((yield* Ref.get(promptsInFlightRef)) === 1 ||
+            ((yield* Ref.get(liveOutsidePromptRef)) && !(yield* Ref.get(replayingHistoryRef))))
         ) {
           const key = cursorEntityKey(notification.update);
           if (key !== undefined && key !== lastEntity) {
@@ -819,9 +824,11 @@ const makeAcpSessionRuntime = (
           queue: eventQueue,
           modeStateRef,
           toolCallsRef,
+          compactionsRef,
           assistantSegmentRef,
           promptsInFlightRef,
           liveOutsidePromptRef,
+          replayingHistoryRef,
           itemIdScope: currentItemIdScope,
           params: notification,
           // A descriptor classifies a tool call by what the agent sent, not
@@ -1380,10 +1387,15 @@ const makeAcpSessionRuntime = (
                     reopenPayload,
                     acp.agent.resumeSession(reopenPayload),
                   )
-                : runLoggedRequest(
-                    "session/load",
-                    reopenPayload,
-                    acp.agent.loadSession(reopenPayload),
+                : Ref.set(replayingHistoryRef, true).pipe(
+                    Effect.andThen(
+                      runLoggedRequest(
+                        "session/load",
+                        reopenPayload,
+                        acp.agent.loadSession(reopenPayload),
+                      ),
+                    ),
+                    Effect.ensuring(Ref.set(replayingHistoryRef, false)),
                   ),
               {
                 onAuthenticateAttempt: () => {
@@ -1868,6 +1880,7 @@ function cursorEntityKey(update: EffectAcpSchema.SessionUpdate) {
     case "tool_call":
       return "tool_call:" + update.toolCallId;
     case "compaction_update":
+    case "compaction_summary_chunk":
       return "compaction:" + update.compactionId;
     default:
       return undefined;
@@ -1884,9 +1897,11 @@ const handleSessionUpdate = ({
   queue,
   modeStateRef,
   toolCallsRef,
+  compactionsRef,
   assistantSegmentRef,
   promptsInFlightRef,
   liveOutsidePromptRef,
+  replayingHistoryRef,
   itemIdScope,
   params,
   receivedUpdate,
@@ -1899,9 +1914,11 @@ const handleSessionUpdate = ({
   readonly queue: Queue.Queue<AcpSessionRuntimeEvent>;
   readonly modeStateRef: Ref.Ref<AcpSessionModeState | undefined>;
   readonly toolCallsRef: Ref.Ref<Map<string, AcpToolCallState>>;
+  readonly compactionsRef: Ref.Ref<Map<string, AcpCompactionState>>;
   readonly assistantSegmentRef: Ref.Ref<AcpAssistantSegmentState>;
   readonly promptsInFlightRef: Ref.Ref<number>;
   readonly liveOutsidePromptRef: Ref.Ref<boolean>;
+  readonly replayingHistoryRef: Ref.Ref<boolean>;
   /** Suffix keeping item ids unique across resumes (segment numbering restarts per process). */
   readonly itemIdScope: string;
   readonly params: EffectAcpSchema.SessionNotification;
@@ -1949,6 +1966,47 @@ const handleSessionUpdate = ({
           assistantSegmentRef,
         });
         yield* Queue.offer(queue, event);
+        continue;
+      }
+      if (event._tag === "CompactionUpdated") {
+        // Suppress historical compactions streamed during `session/load`, while
+        // still delivering live mid-turn and post-load idle compactions.
+        if (yield* Ref.get(replayingHistoryRef)) {
+          continue;
+        }
+        yield* closeActiveAssistantSegment({
+          queue,
+          assistantSegmentRef,
+        });
+        const merged = yield* Ref.modify(compactionsRef, (current) => {
+          const previous = current.get(event.compaction.compactionId);
+          const nextCompaction = mergeCompactionState(previous, event.compaction, event.patch);
+          const next = new Map(current);
+          next.set(nextCompaction.compactionId, nextCompaction);
+          if (next.size > 200) {
+            for (const [candidateId, candidate] of next) {
+              if (candidateId === nextCompaction.compactionId) {
+                continue;
+              }
+              if (
+                candidate.status === "completed" ||
+                candidate.status === "failed" ||
+                candidate.status === "cancelled"
+              ) {
+                next.delete(candidateId);
+                if (next.size <= 200) {
+                  break;
+                }
+              }
+            }
+          }
+          return [nextCompaction, next] as const;
+        });
+        yield* Queue.offer(queue, {
+          _tag: "CompactionUpdated",
+          compaction: merged,
+          rawPayload: event.rawPayload,
+        });
         continue;
       }
       if (event._tag === "ToolCallUpdated") {

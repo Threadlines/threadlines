@@ -89,6 +89,7 @@ import { McpApps } from "../../mcpApps/McpApps.ts";
 import {
   projectRuntimeEventToActivities,
   subagentSessionProviderStamp,
+  type CompactionActivityMetadata,
   type ProviderActivityStreamSnapshot,
 } from "./ProviderActivityProjection.ts";
 import { questionRecipient } from "../requesterQuestions.ts";
@@ -2253,6 +2254,46 @@ const make = Effect.gen(function* () {
       } satisfies ProviderActivityStreamSnapshot;
     });
 
+  const LAST_COMPACTION_SCOPE_CAP = 1_000;
+  const lastCompactionByScope = new Map<
+    string,
+    { readonly activityId: EventId; readonly metadata: CompactionActivityMetadata }
+  >();
+  const compactionScopeKey = (
+    storedOn: ThreadId,
+    participantId: ThreadParticipantId | null | undefined,
+    turnId: TurnId | string | undefined,
+  ) => `${storedOn}\u0000${participantId ?? ""}\u0000${turnId ?? "session"}`;
+  const readProjectedCompactionMetadata = (payload: unknown): CompactionActivityMetadata => {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      return {};
+    }
+    const record = payload as Record<string, unknown>;
+    return {
+      ...(record.trigger === "auto" || record.trigger === "manual" || record.trigger === "idle"
+        ? { trigger: record.trigger }
+        : {}),
+      ...(typeof record.preTokens === "number" ? { preTokens: record.preTokens } : {}),
+      ...(typeof record.postTokens === "number" ? { postTokens: record.postTokens } : {}),
+      ...(typeof record.durationMs === "number" ? { durationMs: record.durationMs } : {}),
+      ...(typeof record.error === "string" ? { error: record.error } : {}),
+    };
+  };
+  const rememberCompactionActivity = (key: string, activity: OrchestrationThreadActivity): void => {
+    if (lastCompactionByScope.has(key)) {
+      lastCompactionByScope.delete(key);
+    } else if (lastCompactionByScope.size >= LAST_COMPACTION_SCOPE_CAP) {
+      const oldest = lastCompactionByScope.keys().next().value;
+      if (oldest !== undefined) {
+        lastCompactionByScope.delete(oldest);
+      }
+    }
+    lastCompactionByScope.set(key, {
+      activityId: activity.id,
+      metadata: readProjectedCompactionMetadata(activity.payload),
+    });
+  };
+
   const projectRuntimeActivities = (
     event: ProviderRuntimeEvent,
     thread: Pick<OrchestrationThread, "session" | "subagents">,
@@ -2283,7 +2324,40 @@ const make = Effect.gen(function* () {
         }
       }
       const stream = yield* appendBufferedActivityStream(event, storedOn);
-      const projected = [...released, ...projectRuntimeEventToActivities(event, { stream })];
+      const scopeKey = compactionScopeKey(storedOn, event.participantId, event.turnId);
+      const priorCompaction =
+        event.type === "thread.state.changed" &&
+        event.payload.state === "compacted" &&
+        event.itemId === undefined
+          ? lastCompactionByScope.get(scopeKey)
+          : undefined;
+      const projected = [
+        ...released,
+        ...projectRuntimeEventToActivities(event, {
+          stream,
+          ...(priorCompaction !== undefined
+            ? {
+                compactionActivityId: priorCompaction.activityId,
+                preserveCompactionMetadata: priorCompaction.metadata,
+              }
+            : {}),
+        }),
+      ];
+      for (const activity of projected) {
+        if (activity.kind === "context-compaction") {
+          rememberCompactionActivity(scopeKey, activity);
+        }
+      }
+      if (event.type === "turn.completed" || event.type === "turn.aborted") {
+        lastCompactionByScope.delete(scopeKey);
+      } else if (event.type === "session.exited") {
+        const prefix = `${storedOn}\u0000${event.participantId ?? ""}\u0000`;
+        for (const key of Array.from(lastCompactionByScope.keys())) {
+          if (key.startsWith(prefix)) {
+            lastCompactionByScope.delete(key);
+          }
+        }
+      }
       const childProviderThreadId = childProviderThreadIdForEvent(event, thread);
       const activities = childProviderThreadId
         ? projected.map((activity) => withSourceAgentThreadId(activity, childProviderThreadId))
@@ -3858,6 +3932,25 @@ const make = Effect.gen(function* () {
           event.providerInstanceId === undefined ||
           thread.goal.providerInstanceId === event.providerInstanceId);
       if (!isGoalOwnerUpdate && eventParticipantId !== sessionSlotParticipantId(thread.session)) {
+        // A room agent that began compacting before another agent took the slot
+        // must still be allowed to settle its own compaction activity, without
+        // touching the active slot holder's session state.
+        if (event.type === "item.completed" && event.payload.itemType === "context_compaction") {
+          const settledActivities = yield* projectRuntimeActivities(event, thread, thread.id);
+          yield* Effect.forEach(settledActivities, (activity) =>
+            orchestrationEngine.dispatch({
+              type: "thread.activity.append",
+              commandId: providerCommandId(event, "thread-activity-append"),
+              threadId: thread.id,
+              activity:
+                event.participantId != null && activity.participantId === undefined
+                  ? { ...activity, participantId: event.participantId }
+                  : activity,
+              createdAt: activity.createdAt,
+            }),
+          ).pipe(Effect.asVoid);
+          return;
+        }
         yield* Effect.logDebug("provider runtime ingestion ignored an idle room agent's event", {
           eventId: event.eventId,
           eventType: event.type,

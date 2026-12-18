@@ -639,6 +639,67 @@ describe("MuseAdapter", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.effect(
+    "marks idle compaction running then ready and resets ready on noop manual compaction",
+    () =>
+      Effect.gen(function* () {
+        const { adapter, hosts, start, threadId, nextEvent } = yield* setup({
+          responder: (call) => (call.method === "session/compact" ? { status: "noop" } : undefined),
+        });
+        yield* start();
+
+        yield* hosts[0]!.notify("item/started", {
+          sessionId: SESSION,
+          item: {
+            itemId: "idle-compact-1",
+            kind: "compaction",
+            revision: 1,
+            status: "inProgress",
+            trigger: "auto",
+          },
+        });
+        yield* nextEvent(
+          (event) =>
+            event.type === "item.started" && event.payload.itemType === "context_compaction",
+        );
+        expect((yield* adapter.listSessions())[0]?.status).toBe("running");
+
+        yield* hosts[0]!.notify("item/completed", {
+          sessionId: SESSION,
+          item: {
+            itemId: "idle-compact-1",
+            kind: "compaction",
+            revision: 2,
+            status: "failed",
+            outcome: "failed",
+            trigger: "auto",
+            failureReason: "Summary request timed out",
+          },
+        });
+        const completed = yield* nextEvent(
+          (event) =>
+            event.type === "item.completed" && event.payload.itemType === "context_compaction",
+        );
+        expect(completed.payload).toMatchObject({
+          itemType: "context_compaction",
+          status: "failed",
+          detail: "Summary request timed out",
+          data: { trigger: "auto", error: "Summary request timed out" },
+        });
+        expect((yield* adapter.listSessions())[0]?.status).toBe("ready");
+
+        yield* adapter.compactContext!(threadId);
+        const noopReady = yield* nextEvent(
+          (event) =>
+            event.type === "session.state.changed" &&
+            event.payload.state === "ready" &&
+            event.payload.reason === "status:compact_noop",
+        );
+        expect(noopReady.payload).toMatchObject({ state: "ready" });
+        expect((yield* adapter.listSessions())[0]?.status).toBe("ready");
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("uses only a known Muse hint, without sending a second turn", () =>
     Effect.gen(function* () {
       let hintId = "test";

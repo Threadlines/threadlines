@@ -1408,4 +1408,43 @@ describe("agent transcripts", () => {
     expect(plainAgentStep("Read the config")).toBe("Read the config");
     expect(plainAgentStep("Repaint building exterior art")).toBe("Repaint building exterior art");
   });
+
+  it("formats context compaction steps with warning tone on failure and expandable details", () => {
+    const completed = activityStepFromWorkLogEntry(
+      entry({
+        activityKind: "context-compaction",
+        tone: "info",
+        label: "Context compacted",
+        detail: "Auto · 184k to 18.2k tokens",
+        executionState: "completed",
+      }),
+    );
+    const failed = activityStepFromWorkLogEntry(
+      entry({
+        activityKind: "context-compaction",
+        tone: "warning",
+        label: "Context compaction failed",
+        detail: "Auto · Rate limit exceeded",
+        executionState: "failed",
+      }),
+    );
+
+    expect(completed).toMatchObject({
+      routine: false,
+      icon: "info",
+      tone: "neutral",
+      label: "Context compacted",
+      liveLabel: "Compacting context",
+      note: "Auto · 184k to 18.2k tokens",
+      detail: { call: "Auto · 184k to 18.2k tokens" },
+    });
+    expect(failed).toMatchObject({
+      routine: false,
+      icon: "warning",
+      tone: "warning",
+      label: "Context compaction failed",
+      note: "Auto · Rate limit exceeded",
+      detail: { call: "Auto · Rate limit exceeded" },
+    });
+  });
 });

@@ -876,6 +876,23 @@ interface ClaudeSessionContext {
    *  the first report, which means the configured checkout. */
   reportedCwd: string | undefined;
   turnState: ClaudeTurnState | undefined;
+  /** Active compaction attempt in flight, if any. */
+  activeCompaction:
+    | {
+        readonly itemId: RuntimeItemId;
+        readonly turnId: TurnId | undefined;
+        readonly startedOutsideTurn: boolean;
+        readonly trigger: "manual" | "auto" | "idle";
+        succeeded?: boolean;
+      }
+    | undefined;
+  /** Settled when a queued manual `/compact` finishes so `sendTurn` cannot race its result. */
+  pendingManualCompaction:
+    | {
+        readonly done: Deferred.Deferred<void>;
+        observedActivity: boolean;
+      }
+    | undefined;
   lastKnownContextWindow: number | undefined;
   lastKnownContextWindowModelEpoch: number | undefined;
   lastKnownTokenUsage: ThreadTokenUsageSnapshot | undefined;
@@ -5685,6 +5702,94 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     } satisfies RuntimeUsageLimit;
   });
 
+  const resolvePendingManualCompaction = Effect.fn("resolvePendingManualCompaction")(function* (
+    context: ClaudeSessionContext,
+  ) {
+    const pending = context.pendingManualCompaction;
+    if (pending === undefined) {
+      return;
+    }
+    context.pendingManualCompaction = undefined;
+    yield* Deferred.succeed(pending.done, undefined);
+  });
+
+  const restoreIdleSessionReady = Effect.fn("restoreIdleSessionReady")(function* (
+    context: ClaudeSessionContext,
+  ) {
+    if (
+      context.stopped ||
+      context.session.status === "closed" ||
+      context.turnState !== undefined ||
+      context.activeCompaction !== undefined ||
+      context.pendingManualCompaction !== undefined
+    ) {
+      return;
+    }
+    if (context.session.status === "running") {
+      context.session = {
+        ...context.session,
+        status: "ready",
+        activeTurnId: undefined,
+        updatedAt: yield* nowIso,
+      };
+    }
+  });
+
+  const settleActiveCompaction = Effect.fn("settleActiveCompaction")(function* (
+    context: ClaudeSessionContext,
+    input: {
+      readonly status: "completed" | "failed";
+      readonly createIfMissing?: boolean;
+      readonly trigger?: "manual" | "auto" | "idle";
+      readonly preTokens?: number;
+      readonly postTokens?: number;
+      readonly durationMs?: number;
+      readonly error?: string;
+      readonly raw?: ProviderRuntimeEvent["raw"];
+    },
+  ) {
+    const active = context.activeCompaction;
+    if (active === undefined && input.createIfMissing !== true) {
+      return;
+    }
+    context.activeCompaction = undefined;
+    const itemId = active?.itemId ?? asRuntimeItemId(yield* randomUUIDv4);
+    const turnId = active !== undefined ? active.turnId : context.turnState?.turnId;
+    const trigger =
+      input.trigger ??
+      active?.trigger ??
+      (context.pendingManualCompaction !== undefined
+        ? "manual"
+        : turnId === undefined
+          ? "idle"
+          : "auto");
+    const stamp = yield* makeEventStamp();
+    yield* offerRuntimeEvent({
+      type: "item.completed",
+      eventId: stamp.eventId,
+      provider: PROVIDER,
+      createdAt: stamp.createdAt,
+      threadId: context.session.threadId,
+      ...(turnId !== undefined ? { turnId: asCanonicalTurnId(turnId) } : {}),
+      itemId,
+      payload: {
+        itemType: "context_compaction",
+        status: input.status,
+        ...(input.status === "failed" ? { title: "Context compaction failed" } : {}),
+        ...(input.status === "failed" && input.error ? { detail: input.error } : {}),
+        data: {
+          trigger,
+          ...(input.preTokens !== undefined ? { preTokens: input.preTokens } : {}),
+          ...(input.postTokens !== undefined ? { postTokens: input.postTokens } : {}),
+          ...(input.durationMs !== undefined ? { durationMs: input.durationMs } : {}),
+          ...(input.status === "failed" && input.error ? { error: input.error } : {}),
+        },
+      },
+      providerRefs: nativeProviderRefs(context, { providerItemId: itemId }),
+      ...(input.raw ? { raw: input.raw } : {}),
+    });
+  });
+
   const completeTurn = Effect.fn("completeTurn")(function* (
     context: ClaudeSessionContext,
     status: ProviderRuntimeTurnStatus,
@@ -5728,6 +5833,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     });
     if (!turnState) {
       context.lastCompletedTurnId = undefined;
+      if (context.activeCompaction !== undefined) {
+        const alreadySucceeded = context.activeCompaction.succeeded === true;
+        yield* settleActiveCompaction(context, {
+          status: alreadySucceeded ? "completed" : "failed",
+          ...(!alreadySucceeded && providerErrorMessage ? { error: providerErrorMessage } : {}),
+        });
+      }
       yield* emitClaudeContextUsageSnapshot(context, usageSnapshot);
 
       const stamp = yield* makeEventStamp();
@@ -5750,7 +5862,29 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         },
         providerRefs: {},
       });
+      if (!context.stopped && context.session.status !== "closed") {
+        context.session = {
+          ...context.session,
+          status: "ready",
+          activeTurnId: undefined,
+          updatedAt: yield* nowIso,
+          ...(status === "failed" && providerErrorMessage
+            ? { lastError: providerErrorMessage }
+            : {}),
+        };
+      }
+      yield* resolvePendingManualCompaction(context);
       return;
+    }
+
+    if (context.activeCompaction !== undefined) {
+      const alreadySucceeded = context.activeCompaction.succeeded === true;
+      yield* settleActiveCompaction(context, {
+        status: alreadySucceeded ? "completed" : "failed",
+        ...(!alreadySucceeded
+          ? { error: providerErrorMessage ?? "Context compaction interrupted before completing." }
+          : {}),
+      });
     }
 
     for (const [index, tool] of context.inFlightTools.entries()) {
@@ -8469,26 +8603,169 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         }
         return;
       }
-      case "status":
-        yield* offerRuntimeEvent({
-          ...base,
-          type: "session.state.changed",
-          payload: {
-            state: message.status === "compacting" ? "waiting" : "running",
-            reason: `status:${message.status ?? "active"}`,
-            detail: message,
-          },
-        });
+      case "status": {
+        if (message.status === "compacting") {
+          if (context.pendingManualCompaction !== undefined) {
+            context.pendingManualCompaction.observedActivity = true;
+          }
+          if (context.activeCompaction === undefined) {
+            const itemId = asRuntimeItemId(yield* randomUUIDv4);
+            const trigger =
+              context.pendingManualCompaction !== undefined
+                ? "manual"
+                : context.turnState === undefined
+                  ? "idle"
+                  : "auto";
+            context.activeCompaction = {
+              itemId,
+              turnId: context.turnState?.turnId,
+              startedOutsideTurn: context.turnState === undefined,
+              trigger,
+            };
+            const itemStamp = yield* makeEventStamp();
+            yield* offerRuntimeEvent({
+              ...base,
+              eventId: itemStamp.eventId,
+              createdAt: itemStamp.createdAt,
+              type: "item.started",
+              itemId,
+              payload: {
+                itemType: "context_compaction",
+                status: "inProgress",
+                data: { trigger },
+              },
+              providerRefs: nativeProviderRefs(context, { providerItemId: itemId }),
+            });
+          }
+          if (
+            context.turnState === undefined &&
+            !context.stopped &&
+            context.session.status !== "closed"
+          ) {
+            context.session = {
+              ...context.session,
+              status: "running",
+              updatedAt: yield* nowIso,
+            };
+          }
+          yield* offerRuntimeEvent({
+            ...base,
+            type: "session.state.changed",
+            payload: {
+              state: "waiting",
+              reason: "status:compacting",
+              detail: { ...message, projectedByItem: true },
+            },
+          });
+          return;
+        }
+        const compactResult = (message as { readonly compact_result?: unknown }).compact_result;
+        const compactError = nonEmptyString(
+          (message as { readonly compact_error?: unknown }).compact_error,
+        );
+        if (compactResult === "success") {
+          if (context.pendingManualCompaction !== undefined) {
+            context.pendingManualCompaction.observedActivity = true;
+          }
+          if (context.activeCompaction !== undefined) {
+            context.activeCompaction.succeeded = true;
+          }
+        } else if (
+          compactResult === "failed" ||
+          (message.status === null && context.activeCompaction !== undefined)
+        ) {
+          if (context.pendingManualCompaction !== undefined) {
+            context.pendingManualCompaction.observedActivity = true;
+          }
+          yield* settleActiveCompaction(context, {
+            status: "failed",
+            createIfMissing: compactResult === "failed",
+            ...(compactError ? { error: compactError } : {}),
+            raw: base.raw,
+          });
+        }
+        if (context.turnState !== undefined) {
+          yield* offerRuntimeEvent({
+            ...base,
+            type: "session.state.changed",
+            payload: {
+              state: "running",
+              reason: `status:${message.status ?? "active"}`,
+              detail: message,
+            },
+          });
+        } else if (
+          context.pendingManualCompaction === undefined &&
+          context.activeCompaction === undefined
+        ) {
+          yield* restoreIdleSessionReady(context);
+          yield* offerRuntimeEvent({
+            ...base,
+            type: "session.state.changed",
+            payload: {
+              state: "ready",
+              reason: `status:${message.status ?? "idle"}`,
+              detail: message,
+            },
+          });
+        }
         return;
-      case "compact_boundary":
-        yield* offerRuntimeEvent({
-          ...base,
-          type: "thread.state.changed",
-          payload: {
-            state: "compacted",
-            detail: message,
-          },
+      }
+      case "compact_boundary": {
+        if (context.pendingManualCompaction !== undefined) {
+          context.pendingManualCompaction.observedActivity = true;
+        }
+        const hadSucceededStatus = context.activeCompaction?.succeeded === true;
+        const metadata =
+          message && typeof message === "object" && "compact_metadata" in message
+            ? (message.compact_metadata as {
+                readonly trigger?: unknown;
+                readonly pre_tokens?: unknown;
+                readonly post_tokens?: unknown;
+                readonly duration_ms?: unknown;
+              })
+            : undefined;
+        const preTokens = asPositiveFiniteInteger(metadata?.pre_tokens);
+        const postTokens = asPositiveFiniteInteger(metadata?.post_tokens);
+        const durationMs =
+          typeof metadata?.duration_ms === "number" &&
+          Number.isFinite(metadata.duration_ms) &&
+          metadata.duration_ms >= 0
+            ? Math.round(metadata.duration_ms)
+            : undefined;
+        const trigger: "manual" | "auto" | "idle" =
+          metadata?.trigger === "manual"
+            ? "manual"
+            : context.activeCompaction?.trigger === "idle" ||
+                (context.turnState === undefined && context.pendingManualCompaction === undefined)
+              ? "idle"
+              : "auto";
+        yield* settleActiveCompaction(context, {
+          status: "completed",
+          createIfMissing: true,
+          trigger,
+          ...(preTokens !== undefined ? { preTokens } : {}),
+          ...(postTokens !== undefined ? { postTokens } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          raw: base.raw,
         });
+        if (
+          hadSucceededStatus &&
+          context.turnState === undefined &&
+          context.pendingManualCompaction === undefined &&
+          !context.stopped
+        ) {
+          yield* restoreIdleSessionReady(context);
+          yield* offerRuntimeEvent({
+            ...base,
+            type: "session.state.changed",
+            payload: {
+              state: "ready",
+              reason: "status:compacted",
+              detail: message,
+            },
+          });
+        }
         {
           const originatingTurnState = context.turnState;
           const fallbackUsage = normalizeClaudeCompactBoundaryUsage(
@@ -8511,6 +8788,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           );
         }
         return;
+      }
       case "hook_started":
         yield* offerRuntimeEvent({
           ...base,
@@ -8974,6 +9252,53 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         });
         return;
       }
+      case "session_state_changed": {
+        if (message.state !== "idle") {
+          if (context.pendingManualCompaction !== undefined) {
+            context.pendingManualCompaction.observedActivity = true;
+          }
+          return;
+        }
+        if (context.turnState === undefined) {
+          // A trailing `idle` from the previous turn can arrive after `/compact`
+          // is queued but before Claude starts processing it; ignore it so
+          // `sendTurn` cannot slip ahead of the pending `/compact` result.
+          if (
+            context.pendingManualCompaction !== undefined &&
+            !context.pendingManualCompaction.observedActivity
+          ) {
+            return;
+          }
+          if (context.activeCompaction !== undefined) {
+            const alreadySucceeded = context.activeCompaction.succeeded === true;
+            yield* settleActiveCompaction(context, {
+              status: alreadySucceeded ? "completed" : "failed",
+              ...(!alreadySucceeded
+                ? { error: "Context compaction ended before completing." }
+                : {}),
+              raw: base.raw,
+            });
+          }
+          if (!context.stopped && context.session.status === "running") {
+            context.session = {
+              ...context.session,
+              status: "ready",
+              updatedAt: yield* nowIso,
+            };
+            yield* offerRuntimeEvent({
+              ...base,
+              type: "session.state.changed",
+              payload: {
+                state: "ready",
+                reason: "session_state_changed:idle",
+                detail: message,
+              },
+            });
+          }
+          yield* resolvePendingManualCompaction(context);
+        }
+        return;
+      }
       // SDK bookkeeping with no user-facing activity. Other notifications and
       // elicitations surface through the approval/user-input flows instead.
       case "commands_changed":
@@ -8981,7 +9306,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       case "local_command_output":
       case "memory_recall":
       case "plugin_install":
-      case "session_state_changed":
         return;
       default:
         // Exhaustive today; newer CLIs may add subtypes we don't know yet.
@@ -9505,7 +9829,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
     if (context.turnState) {
       yield* completeTurn(context, "interrupted", "Session stopped.");
+    } else if (context.activeCompaction !== undefined) {
+      yield* settleActiveCompaction(context, {
+        status: "failed",
+        error: "Session stopped during context compaction.",
+      });
     }
+    yield* resolvePendingManualCompaction(context);
 
     // Workflows live inside the CLI process this closes: none outlives it.
     const workflowEndedAt = yield* nowIso;
@@ -11274,6 +11604,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         lastEmittedPlanTrackerFingerprint: undefined,
         reportedCwd: undefined,
         turnState: undefined,
+        activeCompaction: undefined,
+        pendingManualCompaction: undefined,
         lastKnownContextWindow: undefined,
         lastKnownContextWindowModelEpoch: undefined,
         lastKnownTokenUsage: undefined,
@@ -11648,7 +11980,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   });
 
   const sendTurn: ClaudeAdapterShape["sendTurn"] = Effect.fn("sendTurn")(function* (input) {
-    const context = yield* requireSession(input.threadId);
+    let context = yield* requireSession(input.threadId);
+    if (context.pendingManualCompaction !== undefined) {
+      yield* Deferred.await(context.pendingManualCompaction.done);
+      context = yield* requireSession(input.threadId);
+    }
 
     if (context.turnState) {
       // Auto-close a stale synthetic turn (from background agent responses
@@ -11913,18 +12249,38 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     "compactContext",
   )(function* (threadId) {
     const context = yield* requireSession(threadId);
-    if (context.turnState) {
+    if (
+      context.turnState ||
+      context.pendingManualCompaction !== undefined ||
+      context.activeCompaction !== undefined
+    ) {
       return yield* new ProviderAdapterRequestError({
         provider: PROVIDER,
         method: "thread/compact",
-        detail: "Cannot compact Claude context while a turn is running.",
+        detail: "Cannot compact Claude context while a turn or compaction is running.",
       });
     }
+
+    const pending = yield* Deferred.make<void>();
+    context.pendingManualCompaction = { done: pending, observedActivity: false };
+    context.session = {
+      ...context.session,
+      status: "running",
+      updatedAt: yield* nowIso,
+    };
 
     yield* Queue.offer(context.promptQueue, {
       type: "message",
       message: buildSlashCommandUserMessage(COMPACT_CONTEXT_COMMAND),
-    }).pipe(Effect.mapError((cause) => toRequestError(threadId, "thread/compact", cause)));
+    }).pipe(
+      Effect.tapError(() =>
+        Effect.gen(function* () {
+          yield* resolvePendingManualCompaction(context);
+          yield* restoreIdleSessionReady(context);
+        }),
+      ),
+      Effect.mapError((cause) => toRequestError(threadId, "thread/compact", cause)),
+    );
   });
 
   const readThread: ClaudeAdapterShape["readThread"] = Effect.fn("readThread")(

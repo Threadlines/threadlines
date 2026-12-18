@@ -423,7 +423,13 @@ interface SessionContext {
   /** Diff previews from approval requests, by tool call: `write` reports none when it succeeds. */
   readonly approvalPreviews: Map<string, unknown>;
   readonly shellCalls: Map<string, string>;
-  compactionCount: number;
+  activeCompaction:
+    | {
+        readonly itemId: RuntimeItemId;
+        readonly turnId: TurnId | undefined;
+        readonly trigger: string;
+      }
+    | undefined;
   readonly turnStartLock: Semaphore.Semaphore;
   /** Held while a steer is sent, so Stop withdraws it rather than racing it. */
   readonly steerLock: Semaphore.Semaphore;
@@ -2595,15 +2601,35 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           }
           case "session.compaction.started": {
             if (!isRoot) return;
-            ctx.compactionCount += 1;
+            const trigger = event.data.reason ?? "auto";
+            const itemId = RuntimeItemId.make(
+              `compaction:${ctx.rootSessionId}:${yield* randomUUIDv4}`,
+            );
+            ctx.activeCompaction = {
+              itemId,
+              turnId: ctx.activeTurn?.turnId,
+              trigger,
+            };
+            if (!ctx.activeTurn && !ctx.stopped && ctx.session.status !== "closed") {
+              ctx.session = { ...ctx.session, status: "running", updatedAt: yield* nowIso };
+              yield* emit({
+                type: "session.state.changed",
+                ...(yield* eventBase(ctx, ctx.rootSessionId, undefined)),
+                payload: {
+                  state: "waiting",
+                  reason: "status:compacting",
+                  detail: { trigger, projectedByItem: true },
+                },
+              });
+            }
             yield* emit({
               type: "item.started",
               ...(yield* eventBase(ctx, ctx.rootSessionId, ctx.activeTurn?.turnId)),
-              itemId: RuntimeItemId.make(`compaction:${ctx.rootSessionId}:${ctx.compactionCount}`),
+              itemId,
               payload: {
                 itemType: "context_compaction" satisfies CanonicalItemType,
                 status: "inProgress",
-                data: { trigger: event.data.reason ?? "auto" },
+                data: { trigger },
               },
             });
             return;
@@ -2612,26 +2638,50 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           case "session.compaction.failed": {
             if (!isRoot) return;
             const failed = event.type === "session.compaction.failed";
+            const active = ctx.activeCompaction;
+            ctx.activeCompaction = undefined;
+            const turnId = active !== undefined ? active.turnId : ctx.activeTurn?.turnId;
+            const itemId =
+              active?.itemId ??
+              RuntimeItemId.make(`compaction:${ctx.rootSessionId}:${yield* randomUUIDv4}`);
+            const trigger = event.data.reason ?? active?.trigger ?? "auto";
+            const error =
+              failed && event.type === "session.compaction.failed"
+                ? event.data.error?.message?.trim() || event.data.error?.type?.trim() || undefined
+                : undefined;
+            const postTokens =
+              !failed && event.data.tokens ? usedContextTokens(event.data.tokens) : 0;
             yield* emit({
               type: "item.completed",
-              ...(yield* eventBase(ctx, ctx.rootSessionId, ctx.activeTurn?.turnId)),
-              itemId: RuntimeItemId.make(`compaction:${ctx.rootSessionId}:${ctx.compactionCount}`),
+              ...(yield* eventBase(ctx, ctx.rootSessionId, turnId)),
+              itemId,
               payload: {
                 itemType: "context_compaction",
                 status: failed ? "failed" : "completed",
                 ...(failed ? { title: "Context compaction failed" } : {}),
-                data: { trigger: event.data.reason ?? "auto" },
+                ...(error ? { detail: error } : {}),
+                data: {
+                  trigger,
+                  ...(postTokens > 0 ? { postTokens } : {}),
+                  ...(error ? { error } : {}),
+                },
               },
             });
-            if (!failed) {
-              if (event.data.tokens) {
-                yield* emitTokenUsage(ctx, event.data.tokens);
+            if (!failed && event.data.tokens) {
+              yield* emitTokenUsage(ctx, event.data.tokens);
+            }
+            if (!ctx.activeTurn && !ctx.stopped) {
+              if (ctx.session.status === "running") {
+                ctx.session = { ...ctx.session, status: "ready", updatedAt: yield* nowIso };
               }
               yield* emit({
-                type: "thread.state.changed",
-                ...(yield* eventBase(ctx, ctx.rootSessionId, ctx.activeTurn?.turnId)),
-                payload: { state: "compacted" },
-              } as ProviderRuntimeEvent);
+                type: "session.state.changed",
+                ...(yield* eventBase(ctx, ctx.rootSessionId, undefined)),
+                payload: {
+                  state: "ready",
+                  reason: failed ? "status:compact_failed" : "status:compacted",
+                },
+              });
             }
             return;
           }
@@ -3478,6 +3528,25 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
           if (owner === ctx) owners.delete(sessionId);
         }
         yield* dropPendingRequests(ctx, undefined);
+        const activeCompaction = ctx.activeCompaction;
+        if (activeCompaction !== undefined) {
+          ctx.activeCompaction = undefined;
+          yield* emit({
+            type: "item.completed",
+            ...(yield* eventBase(ctx, ctx.rootSessionId, activeCompaction.turnId)),
+            itemId: activeCompaction.itemId,
+            payload: {
+              itemType: "context_compaction",
+              status: "failed",
+              title: "Context compaction failed",
+              detail: failure ?? "Session stopped during context compaction.",
+              data: {
+                trigger: activeCompaction.trigger,
+                error: failure ?? "Session stopped during context compaction.",
+              },
+            },
+          });
+        }
         const turn = ctx.activeTurn;
         if (turn) {
           ctx.activeTurn = undefined;
@@ -4041,7 +4110,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             releasedBackgroundShells: new Set(),
             approvalPreviews: new Map(),
             shellCalls: new Map(),
-            compactionCount: 0,
+            activeCompaction: undefined,
             turnStartLock: yield* Semaphore.make(1),
             steerLock: yield* Semaphore.make(1),
             activeResyncFiber: undefined,
@@ -4938,11 +5007,43 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
     const compactContext: NonNullable<OpenCodeAdapterShape["compactContext"]> = (threadId) =>
       Effect.gen(function* () {
         const ctx = yield* requireSession(threadId);
+        const markedRunning = !ctx.activeTurn && !ctx.stopped && ctx.session.status !== "closed";
+        if (markedRunning) {
+          ctx.session = { ...ctx.session, status: "running", updatedAt: yield* nowIso };
+        }
         yield* runOpenCode(
           "session.compact",
           (signal) => ctx.client.session.compact({ sessionID: ctx.rootSessionId }, { signal }),
           { timeoutMs: null },
-        ).pipe(Effect.mapError(toRequestError("session.compact")));
+        ).pipe(
+          Effect.tapError(() =>
+            Effect.gen(function* () {
+              if (
+                markedRunning &&
+                !ctx.activeTurn &&
+                ctx.activeCompaction === undefined &&
+                !ctx.stopped &&
+                ctx.session.status === "running"
+              ) {
+                ctx.session = { ...ctx.session, status: "ready", updatedAt: yield* nowIso };
+              }
+            }),
+          ),
+          Effect.mapError(toRequestError("session.compact")),
+        );
+        if (
+          !ctx.activeTurn &&
+          ctx.activeCompaction === undefined &&
+          !ctx.stopped &&
+          ctx.session.status === "running"
+        ) {
+          ctx.session = { ...ctx.session, status: "ready", updatedAt: yield* nowIso };
+          yield* emit({
+            type: "session.state.changed",
+            ...(yield* eventBase(ctx, ctx.rootSessionId, undefined)),
+            payload: { state: "ready", reason: "status:compacted" },
+          });
+        }
       });
 
     /**
