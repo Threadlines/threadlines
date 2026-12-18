@@ -555,12 +555,15 @@ describe("thread_agents", () => {
         });
 
       const checking = "it is still being checked";
+      const timedOut = "its last check timed out";
       const reasons = {
         checking,
-        slow: "its last check timed out",
+        slow: timedOut,
         stuck: "it couldn't open a chat when Threadlines last checked it",
         off: "it is turned off, not installed or signed out",
         signedOut: "it is turned off, not installed or signed out",
+        signedIn: timedOut,
+        remembered: checking,
         starting: checking,
       };
       for (const [instanceId, reason] of Object.entries(reasons)) {
@@ -569,16 +572,27 @@ describe("thread_agents", () => {
         expect(result.detail).toContain(`can't take a thread: ${reason}.`);
       }
       const listed = yield* tools.handlers.thread_agents(mainCaller());
-      expect(listed.agents.map((agent) => agent.instanceId)).toEqual(
-        expect.arrayContaining(["signedIn", "remembered"]),
-      );
+      expect(listed.agents.map((agent) => agent.instanceId)).not.toContain("signedIn");
+      expect(listed.agents.map((agent) => agent.instanceId)).not.toContain("remembered");
       expect(listed.unavailable).toEqual(
         expect.arrayContaining([
           { instanceId: "checking", name: expect.any(String), reason: reasons.checking },
           { instanceId: "slow", name: expect.any(String), reason: reasons.slow },
           { instanceId: "stuck", name: expect.any(String), reason: reasons.stuck },
+          { instanceId: "signedIn", name: expect.any(String), reason: reasons.signedIn },
+          { instanceId: "remembered", name: expect.any(String), reason: reasons.remembered },
+          { instanceId: "starting", name: expect.any(String), reason: reasons.starting },
         ]),
       );
+      expect(listed.unavailable.map((entry) => entry.instanceId)).not.toContain("off");
+      const startingOnly = yield* tools.handlers.thread_agents(mainCaller(), {
+        instanceId: "starting",
+      });
+      expect(startingOnly.outcome).toBe("ok");
+      expect(startingOnly.agents).toEqual([]);
+      expect(startingOnly.unavailable).toEqual([
+        { instanceId: "starting", name: expect.any(String), reason: reasons.starting },
+      ]);
       expect(tools.dispatched).toHaveLength(0);
     }),
   );

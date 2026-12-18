@@ -63,10 +63,14 @@ export function childAgentRefusal(
   provider: ServerProvider,
   interactionMode: ProviderInteractionMode,
 ): string | null {
-  // An unfinished check says nothing yet about the install or the sign-in, and
-  // some providers count as not installed until it finishes. A sign-in that is
-  // known decides below, even when a later check timed out.
-  if (provider.enabled && isProviderAvailable(provider) && provider.auth.status === "unknown") {
+  // An unfinished check cannot confirm the install, sign-in or billing yet,
+  // even when an earlier sign-in still shows on the snapshot. A known
+  // sign-out still reports as signed out below.
+  if (
+    provider.enabled &&
+    isProviderAvailable(provider) &&
+    provider.auth.status !== "unauthenticated"
+  ) {
     if (provider.statusReason === "provider_probe_pending") {
       return "it is still being checked";
     }

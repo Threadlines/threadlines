@@ -366,8 +366,15 @@ export function listThreadAgents(
   const agents: Array<PeerAgent> = [];
   const unavailable: Array<ThreadAgentsResult["unavailable"][number]> = [];
   for (const provider of providers) {
-    // Providers the user never turned on are not worth a line.
-    if (!provider.enabled || !provider.installed) continue;
+    // Providers the user never turned on are not worth a line. An enabled
+    // provider whose first check hasn't finished counts as not installed yet,
+    // so list it as still being checked until that check decides.
+    if (
+      !provider.enabled ||
+      (!provider.installed && provider.statusReason !== "provider_probe_pending")
+    ) {
+      continue;
+    }
     if (input.only !== undefined && provider.instanceId !== input.only) continue;
     const refusal = childAgentRefusal(provider, input.interactionMode);
     const name = childAgentProviderName(provider);
