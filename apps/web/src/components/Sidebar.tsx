@@ -98,14 +98,14 @@ import {
   inboxLiveRowThreadKeys,
   isNeedsUserStatus,
   labelWrappedRowsByDay,
-  mergeThreadDoneOverride,
+  inboxThreadKey,
+  createInboxRowCache,
   mergeWrappedShelfRows,
   resolveAdjacentThreadId,
   resolveInboxLiveFoldLimit,
   resolveScopedComposeTarget,
   resolveScopedProjectKeys,
   shouldClearThreadSelectionOnMouseDown,
-  sortDoneThreads,
   sortInboxThreadsBy,
   staysOnTop,
   describeInboxGroupMenu,
@@ -633,6 +633,38 @@ const SidebarChromeFooter = memo(function SidebarChromeFooter({
   );
 });
 
+function sameItems<T>(a: readonly T[], b: readonly T[]) {
+  return a.length === b.length && a.every((item, index) => item === b[index]);
+}
+
+const entryKey = (entry: InboxEntry) => entry.threadKey;
+
+// The order of the store's summaries usually survives a stream update.
+// Keep the positions and read the values from this render's snapshot.
+function useThreadIndex<T>(items: readonly T[], key: (item: T) => string) {
+  const order = useKept(
+    items,
+    (previous, next) =>
+      previous.length === next.length &&
+      previous.every((item, i) => item === next[i] || key(item) === key(next[i]!)),
+  );
+  const positions = useMemo(() => {
+    const map = new Map<string, number>();
+    order.forEach((item, i) => map.set(key(item), i));
+    return map;
+  }, [order, key]);
+  return useMemo(
+    () => ({
+      get(threadKey: string) {
+        const i = positions.get(threadKey);
+        return i === undefined ? undefined : items[i];
+      },
+      has: (threadKey: string) => positions.has(threadKey),
+    }),
+    [positions, items],
+  );
+}
+
 /**
  * The sidebar is an inbox.
  *
@@ -658,7 +690,7 @@ export default function Sidebar() {
     heldOpenKey,
   } = useInboxThreads();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const doneThreadOverlays = useUiStateStore((store) => store.doneThreadOverlays);
+
   const childThreadFamilyOpenById = useUiStateStore((store) => store.childThreadFamilyOpenById);
   const setChildThreadFamilyOpen = useUiStateStore((store) => store.setChildThreadFamilyOpen);
   const inboxProjectScopeKeys = useUiStateStore((store) => store.inboxProjectScopeKeys);
@@ -755,16 +787,9 @@ export default function Sidebar() {
   const renamingInputRef = useRef<HTMLInputElement | null>(null);
   const confirmArchiveButtonRefs = useRef(new Map<string, HTMLButtonElement>());
 
-  const sidebarThreadByKey = useMemo(
-    () =>
-      new Map(
-        sidebarThreads.map(
-          (thread) =>
-            [scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)), thread] as const,
-        ),
-      ),
-    [sidebarThreads],
-  );
+  const sidebarThreadByKey = useThreadIndex(sidebarThreads, inboxThreadKey);
+  const inboxEntryByKey = useThreadIndex(entries, entryKey);
+  const rowCache = useMemo(() => createInboxRowCache<InboxEntry>(), []);
   // Callbacks read the latest map through a ref so they stay stable across
   // thread-list changes and never invalidate every row's memo.
   const sidebarThreadByKeyRef = useRef(sidebarThreadByKey);
@@ -922,12 +947,10 @@ export default function Sidebar() {
   // parent on one it hides, stands on its own instead.
   const {
     liveEntries: liveEntriesBySort,
-    doneEntries,
-    doneRemoteEntries,
+    doneEntries: nextDone,
+    doneRemoteEntries: nextRemote,
   } = useMemo(() => {
-    const entryByThreadKey = new Map(entries.map((entry) => [entry.threadKey, entry] as const));
-    const lookup = (thread: SidebarThreadSummary) =>
-      entryByThreadKey.get(scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)))!;
+    const lookup = (thread: SidebarThreadSummary) => inboxEntryByKey.get(inboxThreadKey(thread))!;
     const scopedProjectKeySet = new Set(scopedProjectKeys);
     const inScope = (entry: InboxEntry) =>
       (scopedEnvironmentIdValue === null ||
@@ -936,6 +959,8 @@ export default function Sidebar() {
       (scopedProjectKeySet.size === 0 || scopedProjectKeySet.has(entry.projectKey));
     const { live, done, doneRemote } = buildInboxSections({
       entries,
+      index: inboxEntryByKey,
+      rowCache,
       parentKeyOf: (entry) => familyParentKeyOf(entry.thread),
       inScope,
       standsAlone: (child, parent) =>
@@ -944,7 +969,7 @@ export default function Sidebar() {
         inScope(child),
       remoteChildrenOf: (parent) =>
         remoteFamilyChildren(parent.thread, (threadId) =>
-          entryByThreadKey.has(
+          inboxEntryByKey.has(
             scopedThreadKey(scopeThreadRef(parent.thread.environmentId, threadId)),
           ),
         ),
@@ -960,31 +985,30 @@ export default function Sidebar() {
           (thread) => lookup(thread).isLead,
         ).map(lookup),
       sortDone: (heads) =>
-        sortDoneThreads(
-          heads.map((entry) => entry.thread),
-          (thread) =>
-            mergeThreadDoneOverride(
-              doneThreadOverlays[scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))],
-              thread.doneOverride,
-            ),
-        ).map(lookup),
+        heads.toSorted(
+          (left, right) =>
+            (Date.parse(right.doneAt ?? "") || 0) - (Date.parse(left.doneAt ?? "") || 0) ||
+            left.thread.id.localeCompare(right.thread.id),
+        ),
     });
     return { liveEntries: live, doneEntries: done, doneRemoteEntries: doneRemote };
   }, [
     childThreadFamilyOpenById,
-    doneThreadOverlays,
+    inboxEntryByKey,
+    rowCache,
     entries,
     heldOpenKey,
     inboxCustomOrder,
     inboxSort,
-    linkedRouteKey,
+    openInboxKey,
     nowIso,
     roomsFilterActive,
-    routeThreadKey,
     scopedEnvironmentIdValue,
     scopedProjectKeys,
     remoteFamilyChildren,
   ]);
+  const doneEntries = useKept(nextDone, sameItems);
+  const doneRemoteEntries = useKept(nextRemote, sameItems);
   // The Wrapped shelf: wrapped threads, and children on computers this app
   // can't see that left a live family, by when each wrapped.
   const wrappedRows = useMemo(
@@ -1842,10 +1866,6 @@ export default function Sidebar() {
   // command palette offer. A row here renames in place, and the inbox says
   // whether it offers Wrap up or Reopen.
   const threadMenu = useThreadMenu();
-  const inboxEntryByKey = useMemo(
-    () => new Map(entries.map((entry) => [entry.threadKey, entry] as const)),
-    [entries],
-  );
   const inboxEntryByKeyRef = useRef(inboxEntryByKey);
   inboxEntryByKeyRef.current = inboxEntryByKey;
   const handleMultiSelectContextMenu = useCallback(
