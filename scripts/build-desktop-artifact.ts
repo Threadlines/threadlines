@@ -566,28 +566,33 @@ const runCommand = Effect.fn("runCommand")(function* (command: ChildProcess.Comm
 });
 
 /**
- * What codesign prints when Apple's timestamp server (timestamp.apple.com)
- * doesn't answer `--timestamp`. The server drops requests now and then; the
- * same signature succeeds on the next try.
+ * What Apple codesign or Windows SignTool prints when the RFC 3161 timestamp
+ * server (timestamp.apple.com or timestamp.acs.microsoft.com) drops a request.
+ * The same signature normally succeeds on retry.
  */
-const APPLE_TIMESTAMP_FAILURE_PATTERNS = [
+const CODE_SIGNING_TIMESTAMP_FAILURE_PATTERNS = [
   "a timestamp was expected but was not found",
   "the timestamp service is not available",
+  "the specified timestamp server either could not be reached or returned an invalid response",
+  "failed to connect to the timestamp server",
 ] as const;
 
-function isAppleTimestampFailure(error: unknown): boolean {
-  const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
-  return APPLE_TIMESTAMP_FAILURE_PATTERNS.some((pattern) => message.includes(pattern));
+function isCodeSigningTimestampFailure(error: unknown): boolean {
+  const message = (error instanceof Error ? error.message : String(error))
+    .toLowerCase()
+    .replace(/\s+/gu, " ");
+  return CODE_SIGNING_TIMESTAMP_FAILURE_PATTERNS.some((pattern) => message.includes(pattern));
 }
 
 function isTransientPackagingFailure(error: unknown): boolean {
-  return isTransientNetworkFailure(error) || isAppleTimestampFailure(error);
+  return isTransientNetworkFailure(error) || isCodeSigningTimestampFailure(error);
 }
 
 /**
- * Runs electron-builder again, up to twice, when it fails on a network blip or
- * on Apple's timestamp server. Each run re-extracts Electron and signs from
- * scratch, so a retry never sees a half-signed app.
+ * Runs electron-builder or a code-signing step again, up to twice, when it
+ * fails on a network blip or a transient timestamp-server error. Each
+ * electron-builder run re-extracts Electron and signs from scratch, so a retry
+ * never sees a half-signed app.
  */
 export function retryTransientElectronPackaging<A, E, R>(
   packaging: Effect.Effect<A, E, R>,
@@ -926,7 +931,7 @@ const checkWindowsHelper = Effect.fn("checkWindowsHelper")(function* (
     return yield* new BuildScriptError({ message: "Missing Windows inspection helper at " + file });
   if (!signed) return;
   const { publisherName: _, ...options } = yield* AzureTrustedSigningOptionsConfig;
-  yield* runCommand(
+  const command = runCommand(
     ChildProcess.make(
       "pwsh",
       ["-NoProfile", "-NonInteractive", "-Command", windowsHelperSignatureScript(sign)],
@@ -939,6 +944,7 @@ const checkWindowsHelper = Effect.fn("checkWindowsHelper")(function* (
       },
     ),
   );
+  yield* sign ? retryTransientElectronPackaging(command) : command;
 });
 export const MAC_COMPUTER_USE_HELPER_BINARY_NAME = "threadlines-computer-use";
 export const MAC_COMPUTER_USE_HELPER_RESOURCE_PATH = `bin/${MAC_COMPUTER_USE_HELPER_BINARY_NAME}`;
