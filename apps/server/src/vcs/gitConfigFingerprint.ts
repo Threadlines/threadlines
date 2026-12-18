@@ -64,6 +64,9 @@ function currentGitConfigEnvKey(
     env.HOME ?? null,
     env.USERPROFILE ?? null,
     env.ProgramData ?? null,
+    env.GIT_EXEC_PATH ?? null,
+    env.HOMEDRIVE ?? null,
+    env.HOMEPATH ?? null,
     gitBinaryPath,
   ]);
 }
@@ -237,7 +240,7 @@ async function statTarget(
     const mtimeMs = info.mtimeMs;
     const racy = nowMs !== null && nowMs - mtimeMs <= GIT_CONFIG_RACY_WINDOW_MS;
     return {
-      token: `p:${mtimeMs}:${info.size}:${info.ino}:${info.dev}`,
+      token: `p:${mtimeMs}:${info.ctimeMs}:${info.size}:${info.ino}:${info.dev}:${info.mode}`,
       present: true,
       racy,
     };
@@ -308,7 +311,12 @@ async function buildCaptureTargets(
       targets.push({ filePath: trimmed, required: false, checkIncludes: true });
     }
   } else {
-    const homeDir = NodeOs.homedir();
+    const homeDir = env.HOME || env.USERPROFILE || NodeOs.homedir();
+    if (
+      !NodePath.isAbsolute(homeDir) ||
+      (env.XDG_CONFIG_HOME && !NodePath.isAbsolute(env.XDG_CONFIG_HOME))
+    )
+      return null;
     const xdgConfigHome =
       env.XDG_CONFIG_HOME && env.XDG_CONFIG_HOME.trim().length > 0
         ? env.XDG_CONFIG_HOME
@@ -360,6 +368,7 @@ async function buildCaptureTargets(
 export const captureGitConfigFingerprint = (
   repoRootPath: string,
   env: NodeJS.ProcessEnv = process.env,
+  purpose: "remotes" | "scratch" = "remotes",
 ): Effect.Effect<GitConfigFingerprint | null> =>
   Effect.promise(async () => {
     const needsSystemProbe =
@@ -371,8 +380,11 @@ export const captureGitConfigFingerprint = (
     const dirs = await resolveGitDirsFromRoot(repoRootPath);
     if (dirs === null) return null;
 
-    const targets = await buildCaptureTargets(dirs, env, gitBinaryPath);
-    if (targets === null) return null;
+    const allTargets = await buildCaptureTargets(dirs, env, gitBinaryPath);
+    if (allTargets === null) return null;
+    // Legacy remote directories never affect staging.
+    const targets =
+      purpose === "scratch" ? allTargets.filter((target) => !target.mustBeMissing) : allTargets;
 
     const nowMs = Date.now();
     const stats = await Promise.all(targets.map((target) => statTarget(target, nowMs)));

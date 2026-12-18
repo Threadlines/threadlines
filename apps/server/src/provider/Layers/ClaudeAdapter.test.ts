@@ -416,6 +416,8 @@ function makeContextUsageResponse(input: {
 }
 
 function makeHarness(config?: {
+  readonly prewarmQuery?: ClaudeAdapterLiveOptions["prewarmQuery"];
+  readonly standbyInvalidations?: ClaudeAdapterLiveOptions["standbyInvalidations"];
   readonly nativeEventLogPath?: string;
   readonly nativeEventLogger?: ClaudeAdapterLiveOptions["nativeEventLogger"];
   readonly cwd?: string;
@@ -439,6 +441,8 @@ function makeHarness(config?: {
     | undefined;
 
   const adapterOptions: ClaudeAdapterLiveOptions = {
+    ...(config?.prewarmQuery ? { prewarmQuery: config.prewarmQuery } : {}),
+    ...(config?.standbyInvalidations ? { standbyInvalidations: config.standbyInvalidations } : {}),
     environment: config?.environment ?? missingClaudeConfigEnvironment(),
     ...(config?.instanceId ? { instanceId: config.instanceId } : {}),
     createQuery: (input) => {
@@ -961,6 +965,217 @@ describe("ClaudeAdapterLive", () => {
       Effect.provide(harness.layer),
     );
   });
+
+  const fresh = {
+    threadId: THREAD_ID,
+    runtimeMode: "full-access" as const,
+    cwd: process.cwd(),
+    roomTools: true,
+  };
+
+  function standbyHarness(refusal?: string, standbyInvalidations?: Stream.Stream<unknown>) {
+    const calls: string[] = [];
+    let token = "";
+    let claimOptions: import("@anthropic-ai/claude-agent-sdk").ClaimOptions | undefined;
+    let readerClosed: Promise<boolean> | undefined;
+    let host: ClaudeQueryOptions | undefined;
+    const query = new FakeClaudeQuery();
+    const harness = makeHarness({
+      standbyInvalidations,
+      prewarmQuery: async ({ options }) => {
+        calls.push("park");
+        host = options;
+        const room = options.mcpServers?.["threadlines_room"] as {
+          headers: Record<string, string>;
+        };
+        token = room.headers.Authorization!.replace("Bearer ", "");
+        if (refusal === "old-cli") throw new Error("unknown option --await-claim");
+        const info = { sessionId: "acc9aeeb-8530-4a6c-86dc-2b57dffdadf7" };
+        const exited = Promise.withResolvers<void>();
+        return {
+          claim: ({ options, prompt }) => {
+            calls.push("claim");
+            if (refusal && !refusal.startsWith("option_not_applied")) {
+              readerClosed = prompt[Symbol.asyncIterator]()
+                .next()
+                .then((next) => next.done === true);
+            }
+            claimOptions = options;
+            return query;
+          },
+          claimed:
+            refusal === "stalled"
+              ? new Promise<typeof info>(() => {})
+              : refusal
+                ? Promise.reject(Object.assign(new Error(refusal), { claim: info }))
+                : Promise.resolve(info),
+          exited: exited.promise,
+          close: () => {
+            calls.push("close");
+            exited.resolve();
+          },
+        };
+      },
+    });
+    return {
+      ...harness,
+      calls,
+      claimedQuery: query,
+      get token() {
+        return token;
+      },
+      get host() {
+        return host;
+      },
+      get readerClosed() {
+        return readerClosed;
+      },
+      get claim() {
+        return claimOptions;
+      },
+    };
+  }
+
+  for (const refusal of [
+    undefined,
+    "option_not_applied: model",
+    "not_claimed",
+    "permission_mode_not_claimable",
+    "settings_not_applied",
+    "old-cli",
+  ]) {
+    it.effect(`handles Claude prewarm ${refusal ?? "success"} without starting twice`, () => {
+      const harness = standbyHarness(refusal);
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.warmUpStandby!({ ...fresh, projectInstructions: "old instructions" });
+        assert.deepEqual(yield* adapter.listSessions(), []);
+        const session = yield* adapter.startSession({
+          ...fresh,
+          projectInstructions: "final instructions",
+        });
+        assert.isUndefined(harness.host?.cwd);
+        assert.isUndefined(harness.host?.sessionId);
+        assert.isFunction(harness.host?.canUseTool);
+        assert.isDefined(harness.host?.hooks);
+        if (!refusal || refusal.startsWith("option_not_applied")) {
+          assert.deepEqual(harness.calls, ["park", "claim"]);
+          assert.isUndefined(harness.getLastCreateQueryInput());
+          assert.equal(harness.claim?.cwd, fresh.cwd);
+          assert.equal(harness.claim?.permissionMode, "bypassPermissions");
+          assert.include(harness.claim?.appendSystemPrompt, "final instructions");
+          assert.notInclude(harness.claim?.appendSystemPrompt, "old instructions");
+          assert.deepEqual(harness.claim?.additionalDirectories, [fresh.cwd]);
+          assert.isDefined(harness.claim?.settings?.permissions);
+          assert.equal(
+            (session.resumeCursor as { resume: string }).resume,
+            "acc9aeeb-8530-4a6c-86dc-2b57dffdadf7",
+          );
+          assert.isNotNull(yield* mcpSessionRegistry.resolve(harness.token));
+        } else {
+          assert.deepEqual(
+            harness.calls,
+            refusal === "old-cli" ? ["park"] : ["park", "claim", "close"],
+          );
+          assert.isDefined(harness.getLastCreateQueryInput());
+          if (refusal !== "old-cli")
+            assert.isTrue(yield* Effect.promise(() => harness.readerClosed!));
+          assert.isNull(yield* mcpSessionRegistry.resolve(harness.token));
+        }
+        yield* adapter.stopSession(THREAD_ID);
+        assert.isNull(yield* mcpSessionRegistry.resolve(harness.token));
+        if (refusal === "old-cli") {
+          yield* adapter.warmUpStandby!(fresh);
+          yield* TestClock.adjust("1 second");
+          assert.deepEqual(harness.calls, ["park"]);
+        }
+      }).pipe(Effect.provide(harness.layer));
+    });
+  }
+
+  it.effect("reapplies a refused model before sending to the claimed Claude session", () => {
+    const harness = standbyHarness("option_not_applied: model");
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const modelSelection = {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-opus-4-6",
+      };
+      yield* adapter.warmUpStandby!({ ...fresh, modelSelection });
+      yield* adapter.startSession({ ...fresh, modelSelection });
+      yield* adapter.sendTurn({
+        threadId: THREAD_ID,
+        modelSelection,
+        input: "hello",
+        attachments: [],
+      });
+      assert.deepEqual(harness.claimedQuery.setModelCalls, [modelSelection.model]);
+      assert.isUndefined(harness.getLastCreateQueryInput());
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("closes a stalled Claude claim before falling back to a new query", () => {
+    const harness = standbyHarness("stalled");
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.warmUpStandby!(fresh);
+      const start = yield* adapter.startSession(fresh).pipe(Effect.forkChild);
+      while (!harness.claim) yield* Effect.yieldNow;
+      yield* TestClock.adjust("11 seconds");
+      yield* Fiber.join(start);
+      assert.deepEqual(harness.calls, ["park", "claim", "close"]);
+      assert.isDefined(harness.getLastCreateQueryInput());
+      assert.isNull(yield* mcpSessionRegistry.resolve(harness.token));
+      assert.isTrue(yield* Effect.promise(() => harness.readerClosed!));
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("discards Claude standbys when the access mode or extensions change", () => {
+    const harness = standbyHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      assert.equal(adapter.capabilities.earlySessionStart, "resume-only");
+      yield* adapter.warmUpStandby!({ ...fresh, poolOnly: true });
+      yield* adapter.warmUpStandby!({ ...fresh, resumeCursor: { resume: "old" } });
+      assert.deepEqual(harness.calls, []);
+      yield* adapter.warmUpStandby!(fresh);
+      while (!harness.token) yield* Effect.yieldNow;
+      yield* adapter.noteExtensionsChanged!();
+      assert.isNull(yield* mcpSessionRegistry.resolve(harness.token));
+      yield* adapter.warmUpStandby!(fresh);
+      while (harness.calls.length < 3) yield* Effect.yieldNow;
+      yield* adapter.startSession({ ...fresh, runtimeMode: "approval-required" });
+      assert.isDefined(harness.getLastCreateQueryInput());
+      assert.isNull(yield* mcpSessionRegistry.resolve(harness.token));
+      assert.deepEqual(harness.calls, ["park", "close", "park", "close"]);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("closes idle Claude spares and revokes only the parked credential", () =>
+    Effect.gen(function* () {
+      const changes = yield* Queue.unbounded<void>();
+      const harness = standbyHarness(undefined, Stream.fromQueue(changes));
+      yield* Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        for (const action of ["invalidate", "evict", "expire", "stop"] as const) {
+          const before = harness.calls.length;
+          yield* adapter.warmUpStandby!(fresh);
+          while (harness.calls.length === before) yield* Effect.yieldNow;
+          yield* TestClock.adjust("1 second");
+          const token = harness.token;
+          assert.isNotNull(yield* mcpSessionRegistry.resolve(token));
+          if (action === "invalidate") {
+            yield* Queue.offer(changes, undefined);
+            yield* TestClock.adjust("1 second");
+          } else if (action === "evict") yield* adapter.discardStandby!(THREAD_ID);
+          else if (action === "expire") yield* TestClock.adjust("2 minutes");
+          else yield* adapter.stopAll();
+          assert.isNull(yield* mcpSessionRegistry.resolve(token));
+          assert.deepEqual(harness.calls.slice(before), ["park", "close"]);
+        }
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
 
   it.effect("derives bypass permission mode from full-access runtime policy", () => {
     const harness = makeHarness();

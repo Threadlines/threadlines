@@ -998,6 +998,7 @@ describe("makeScratchIndexes", () => {
 
         const { withScratchIndex } = yield* makeScratchIndexes;
         let cleanHits = 0;
+        let changeConfig = false;
         const capture = () =>
           withScratchIndex({
             cwd: repo,
@@ -1005,14 +1006,20 @@ describe("makeScratchIndexes", () => {
             tree: "HEAD",
             treeIsHead: true,
             git,
+            env: isolatedGitEnv,
             stageCheckout: true,
             onCleanTree: (treeOid) =>
               Effect.sync(() => {
                 cleanHits += 1;
+                if (changeConfig) run(["config", "core.autocrlf", "input"]);
                 return treeOid;
               }),
             use: (env) => git(["write-tree"], env).pipe(Effect.map((r) => r.stdout.trim())),
           });
+
+        const configPath = path.join(repo, ".git", "config");
+        const old = new Date(Date.now() - 10000);
+        yield* fileSystem.utimes(configPath, old, old);
 
         // Turn 1 (clean): creates the HEAD-parity cache.
         expect(yield* capture()).toBe(coldTree());
@@ -1051,6 +1058,28 @@ describe("makeScratchIndexes", () => {
         const hitsBeforeClean = cleanHits;
         expect(yield* capture()).toBe(coldTree());
         expect(cleanHits).toBe(hitsBeforeClean + 1);
+        commands.length = 0;
+        expect(yield* capture()).toBe(coldTree());
+        expect(commands.filter(([cmd]) => cmd === "config")).toHaveLength(0);
+        // A change inside the callback must force cold staging after it.
+        changeConfig = true;
+        expect(yield* capture()).toBe(coldTree());
+        changeConfig = false;
+        expect(commands.some(([cmd]) => cmd === "add")).toBe(true);
+        run(["config", "--unset", "core.autocrlf"]);
+        yield* fileSystem.utimes(configPath, old, old);
+        expect(yield* capture()).toBe(coldTree());
+        commands.length = 0;
+        // A previously absent global config and a local change both invalidate.
+        const global = isolatedGitEnv.GIT_CONFIG_GLOBAL!;
+        yield* fileSystem.writeFileString(global, "[core]\n autocrlf = true\n");
+        yield* fileSystem.utimes(global, old, old);
+        expect(yield* capture()).toBe(coldTree());
+        expect(commands.some(([cmd]) => cmd === "config")).toBe(true);
+        commands.length = 0;
+        run(["config", "index.skipHash", "true"]);
+        expect(yield* capture()).toBe(coldTree());
+        expect(commands.some(([cmd]) => cmd === "config")).toBe(true);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
@@ -1386,6 +1415,14 @@ describe("makeScratchIndexes", () => {
         expect(afterExclude).toBe(coldTree());
         expect(fastHits).toBe(1);
         yield* fileSystem.writeFileString(path.join(repo, ".git", "info", "exclude"), "");
+
+        const excludes = path.join(repo, ".git", "custom-excludes");
+        run(["config", "core.excludesFile", excludes]);
+        expect(yield* capture()).toBe(coldTree());
+        yield* fileSystem.writeFileString(excludes, "added.txt\n");
+        expect(yield* capture()).toBe(coldTree());
+        yield* fileSystem.remove(excludes);
+        run(["config", "--unset", "core.excludesFile"]);
 
         // 4. Delete tracked-but-ignored `kept.log`, checkpoint, then recreate it: must stage the recreated file.
         yield* fileSystem.remove(path.join(repo, "kept.log"));

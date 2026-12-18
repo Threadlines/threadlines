@@ -24,6 +24,7 @@ import { MAX_THREAD_ACTIVITIES, MAX_THREAD_MESSAGES } from "@threadlines/shared/
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -2861,6 +2862,45 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
         FROM projection_thread_messages WHERE thread_id = 'thread-message-cap'
         ORDER BY message_id DESC
       `;
+      const id = ThreadId.make("thread-message-cap");
+      // A retry outside the visible window still gets the original message.
+      const retry = Option.getOrThrow(
+        yield* snapshotQuery.getThreadForTurnStart!(id, asMessageId(messageIdAt(1))),
+      );
+      assert.equal(retry.first, false);
+      assert.deepEqual(
+        retry.thread.messages.map((message) => message.id),
+        [messageIdAt(1)],
+      );
+      assert.deepEqual(retry.thread.checkpoints, []);
+      assert.deepEqual(retry.thread.activities, []);
+      let statements = 0;
+      const last = Option.getOrThrow(
+        yield* snapshotQuery.getThreadForTurnStart!(
+          id,
+          asMessageId(messageIdAt(totalMessages)),
+        ).pipe(
+          Effect.provideService(Statement.CurrentTransformer, (statement) => {
+            statements++;
+            return Effect.succeed(statement);
+          }),
+        ),
+      );
+      assert.equal(last.thread.messages.length, 1);
+      assert.equal(statements, 6);
+      const legacyLast = asMessageId("legacy-" + messageIdAt(totalMessages));
+      yield* sql`UPDATE projection_thread_messages SET sent_from = '{"kind":"computer","place":"here"}'
+        WHERE message_id = ${legacyLast}`;
+      const legacyDevice = () =>
+        snapshotQuery.getThreadForTurnStart!(ThreadId.make("legacy"), legacyLast).pipe(
+          Effect.map(Option.getOrThrow),
+          Effect.map((result) => result.previous),
+        );
+      assert.isUndefined(yield* legacyDevice());
+      // The answered turn lies outside the first page. Legacy order uses ids.
+      yield* sql`UPDATE projection_thread_messages SET sent_from = '{"kind":"phone"}'
+        WHERE message_id = ${"legacy-" + messageIdAt(totalMessages - 12)}`;
+      assert.deepEqual(yield* legacyDevice(), { kind: "phone" });
       const commandReadModel = yield* snapshotQuery.getCommandReadModel();
       const legacy = commandReadModel.threads.find((entry) => entry.id === ThreadId.make("legacy"));
       assert.equal(legacy?.messages.length, MAX_THREAD_MESSAGES);

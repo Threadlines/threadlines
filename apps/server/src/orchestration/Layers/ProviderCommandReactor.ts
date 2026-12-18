@@ -2973,6 +2973,9 @@ const make = Effect.gen(function* () {
         shouldRestartForModelChange,
         hasResumeCursor: resumeCursor !== undefined,
       });
+      // Snapshot only prompts owned by the outgoing runtime. A launch can
+      // open new ones before it returns.
+      const outgoingPrompts = yield* activityRepository.listPromptsByThreadId({ threadId });
       const restartedSession = yield* startProviderSession(
         resumeCursor !== undefined ? { resumeCursor } : undefined,
         "restart",
@@ -2990,7 +2993,12 @@ const make = Effect.gen(function* () {
       // session stop does.
       yield* expireOpenPendingRequests({
         threadId,
-        activities: fullThread.activities,
+        activities: outgoingPrompts.map(({ activityId, kind, payload, turnId }) => ({
+          id: activityId,
+          kind,
+          payload,
+          turnId,
+        })),
         detail: "The provider session restarted before the request was answered.",
       });
       yield* bindSessionToThread(restartedSession);
@@ -3065,7 +3073,7 @@ const make = Effect.gen(function* () {
           : undefined;
       const other =
         verifiedPeerTitle === undefined && fromThread.environmentId === undefined
-          ? yield* resolveThread(fromThread.threadId)
+          ? yield* resolveThreadShell(fromThread.threadId)
           : undefined;
       const otherTitle =
         verifiedPeerTitle ??
@@ -3469,6 +3477,7 @@ const make = Effect.gen(function* () {
     readonly createdAt: string;
     /** Fresh thread read shared with parallel pre-turn checkpoint staging. */
     readonly preloadedThread?: OrchestrationThread | undefined;
+    readonly previousDevice?: MessageSentFrom | undefined;
   }) {
     const thread = input.preloadedThread ?? (yield* resolveThread(input.threadId));
     if (!thread) {
@@ -4005,6 +4014,7 @@ const make = Effect.gen(function* () {
     const deviceNote = messageSentFromNote({
       sentFrom: sentMessage?.sentFrom,
       previous:
+        input.previousDevice ??
         previousMessageSentFrom(thread.messages, input.messageId, input.participantId) ??
         (forkedFromMessageId !== undefined && sourceThread !== undefined
           ? previousMessageSentFrom(sourceThread.messages, forkedFromMessageId, null)
@@ -4926,7 +4936,17 @@ const make = Effect.gen(function* () {
     releasedMessageByThread.delete(event.payload.threadId);
     waitingOnSideAnswer.delete(event.payload.threadId);
 
-    const thread = yield* resolveThread(event.payload.threadId);
+    const { threadId, messageId } = event.payload;
+    const readTurn = projectionSnapshotQuery.getThreadForTurnStart;
+    const turn =
+      readTurn &&
+      event.payload.participantId == null &&
+      !event.payload.requireSharedHistory &&
+      !event.payload.fromThread &&
+      !event.payload.fromOutside
+        ? yield* readTurn(threadId, messageId).pipe(Effect.map(Option.getOrUndefined))
+        : undefined;
+    const thread = turn?.thread ?? (yield* resolveThread(threadId));
     if (!thread) {
       return;
     }
@@ -4945,7 +4965,7 @@ const make = Effect.gen(function* () {
     }
 
     const isFirstUserMessageTurn =
-      thread.messages.filter((entry) => entry.role === "user").length === 1;
+      turn?.first ?? thread.messages.filter((entry) => entry.role === "user").length === 1;
     const origin = turnMessageOrigin({
       message,
       fromThread: event.payload.fromThread,
@@ -5563,6 +5583,7 @@ const make = Effect.gen(function* () {
                 sentByPerson: message.sentFrom !== undefined,
                 createdAt: event.payload.createdAt,
                 ...(freshThread !== undefined ? { preloadedThread: freshThread } : {}),
+                previousDevice: freshThread === thread ? turn?.previous : undefined,
               });
               // Only an actual Codex launch extends the normal 90 second limit.
               // A timed-out or stopped launch must finish cleanup before the
