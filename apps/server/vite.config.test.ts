@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import config, { resolveBundledTelemetryConfig } from "./vite.config.ts";
+import config, { resolveBundledTelemetryConfig, shouldBundleCliDependency } from "./vite.config.ts";
 
 describe("server pack configuration", () => {
+  it("bundles the inline page parser in the published CLI", () => {
+    expect(shouldBundleCliDependency("parse5")).toBe(true);
+  });
+
   it("uses the release telemetry flag as a build-time kill switch", () => {
     expect(
       resolveBundledTelemetryConfig({

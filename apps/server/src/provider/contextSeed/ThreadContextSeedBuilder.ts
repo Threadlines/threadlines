@@ -31,6 +31,7 @@ import {
   type ThreadContextSeedEntry,
   type ThreadContextSeedMovedFrom,
   type ThreadId,
+  type TurnId,
   type ThreadParticipantId,
 } from "@threadlines/contracts";
 import {
@@ -495,6 +496,7 @@ interface TimelineItem {
   readonly kind: "message" | "tool";
   readonly createdAt: string;
   readonly messageId?: string | undefined;
+  readonly turnId?: TurnId | undefined;
   readonly role?: "user" | "assistant" | "system" | undefined;
   readonly author?: string | undefined;
   readonly baseText: string;
@@ -748,6 +750,10 @@ export const makeThreadContextSeedBuilder = (deps: {
           kind: "message",
           createdAt: message.createdAt,
           messageId: message.id,
+          turnId:
+            message.role === "assistant" && (message.participantId ?? null) === forAgent
+              ? (message.turnId ?? undefined)
+              : undefined,
           role: message.role,
           ...(author !== undefined ? { author } : {}),
           baseText,
@@ -815,6 +821,7 @@ export const makeThreadContextSeedBuilder = (deps: {
         item.kind === "message"
           ? {
               kind: "message",
+              ...(item.turnId !== undefined ? { turnId: item.turnId } : {}),
               ...(item.role !== undefined ? { role: item.role } : {}),
               ...(item.author !== undefined ? { author: item.author } : {}),
               text: formatMessageTextWithAttachments(item.baseText, item.attachments),
@@ -883,9 +890,7 @@ export const makeThreadContextSeedBuilder = (deps: {
           return prelimRecent[index]!;
         }
         return {
-          kind: "message",
-          ...(item.role !== undefined ? { role: item.role } : {}),
-          ...(item.author !== undefined ? { author: item.author } : {}),
+          ...prelimRecent[index]!,
           text: formatMessageTextWithAttachments(item.baseText, item.attachments, statusById),
         };
       });

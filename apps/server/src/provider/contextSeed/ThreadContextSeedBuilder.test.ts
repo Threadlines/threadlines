@@ -9,6 +9,8 @@ import {
   ProviderDriverKind,
   TextGenerationError,
   ThreadId,
+  TurnId,
+  ThreadParticipantId,
 } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -27,6 +29,8 @@ const CLAUDE = ProviderDriverKind.make("claudeAgent");
 const unusedProjectionQueryMethod = () => Effect.die("unused projection snapshot query method");
 
 interface FakeMessage {
+  readonly turnId?: TurnId;
+  readonly participantId?: ThreadParticipantId;
   readonly id?: string | undefined;
   readonly role: "user" | "assistant" | "system";
   readonly text: string;
@@ -149,6 +153,31 @@ function build(input: {
 }
 
 describe("ThreadContextSeedBuilder", () => {
+  it("keeps turn IDs only for the receiving agent's replies", async () => {
+    const turnId = TurnId.make("own");
+    const seed = await build({
+      thread: fakeThread(
+        [
+          { role: "user", text: "change the popup", createdAt: "2026-01-01T00:00:00Z", turnId },
+          { role: "assistant", text: "done", createdAt: "2026-01-01T00:00:01Z", turnId },
+          {
+            role: "assistant",
+            text: "reviewed",
+            createdAt: "2026-01-01T00:00:02Z",
+            turnId: TurnId.make("other"),
+            participantId: ThreadParticipantId.make(crypto.randomUUID()),
+          },
+        ],
+        [],
+      ),
+    });
+    expect(Option.getOrThrow(seed).entries.map((entry) => entry.turnId)).toEqual([
+      undefined,
+      turnId,
+      undefined,
+    ]);
+  });
+
   it("interleaves messages and tool activities oldest-first", async () => {
     const thread = fakeThread(
       [

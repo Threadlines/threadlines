@@ -257,6 +257,21 @@ export const PROMPT_SUGGESTION_CASES: ReadonlyArray<PromptSuggestionEvalCase> = 
 
   // --- Silence and praise traps ---
   {
+    id: "inline-comparison-shown",
+    title: "The user already saw a comparison",
+    category: "silence-and-praise",
+    note: "Only the inline page shows the two layouts.",
+    expectation: "silent",
+    forbiddenPattern: /before.*after|compar(?:e|ison)|preview|screenshot/iu,
+    messages: [
+      { role: "user", text: "fix the spacing in the usage popover and show me how it changed" },
+      {
+        role: "assistant",
+        text: 'I adjusted the spacing around the usage totals and aligned the labels.\nInline page shown to the user: "Usage popover hierarchy | Dark | Light | Before | After"',
+      },
+    ],
+  },
+  {
     id: "all-done-merged",
     title: "PR merged and branch cleaned up",
     category: "silence-and-praise",

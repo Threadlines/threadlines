@@ -12,10 +12,12 @@ import { it } from "@effect/vitest";
 import {
   MessageId,
   ProviderInstanceId,
+  ProviderDriverKind,
   type ProviderRuntimeEvent,
   type RuntimeMode,
   ThreadId,
 } from "@threadlines/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -24,6 +26,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { describe, expect } from "vite-plus/test";
 
+import { suggestionPageFixture } from "../promptSuggestionPages.test-helper.ts";
 import { ServerConfig } from "../../config.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
 import { parsePiResumeCursor } from "../pi/PiCursor.ts";
@@ -131,14 +134,35 @@ describe.skipIf(!piCli)("PiAdapter with a real Pi", () => {
     () =>
       run(
         Effect.gen(function* () {
-          const { adapter, start, turnEnd, nextEvent, model } = yield* setup;
+          const fixture = yield* suggestionPageFixture;
+          const { adapter, turnEnd, nextEvent, model } = yield* setup.pipe(
+            Effect.provide(fixture.layer),
+          );
+          const pagesReady = yield* Deferred.make<boolean>();
           const threadId = ThreadId.make("pi-suggestion");
-          yield* start(threadId);
+          yield* adapter.startSession({
+            threadId,
+            cwd: folder(),
+            runtimeMode: "full-access",
+            contextSeed: {
+              version: 1,
+              fromProvider: ProviderDriverKind.make("codex"),
+              entries: [
+                { kind: "tool", text: "preview_page: unpublished draft" },
+                { kind: "tool", text: "show_page: failed attempt" },
+              ],
+            },
+          });
           const turn = yield* adapter.sendTurn({
             threadId,
             input: "fix this\nREPLY pnpm test",
             suggestNextMessage: true,
+            suggestionReady: Deferred.await(pagesReady),
           });
+          yield* fixture.publish(threadId, turn.turnId, "## Before\n\n## After", {
+            kind: "markdown",
+          });
+          yield* Deferred.succeed(pagesReady, true);
           yield* turnEnd(threadId);
           const event = yield* nextEvent((e) => e.type === "turn.prompt-suggestion.updated");
           expect(event).toMatchObject({
@@ -146,6 +170,9 @@ describe.skipIf(!piCli)("PiAdapter with a real Pi", () => {
             payload: { suggestion: "pnpm test" },
           });
           expect(model.requests).toHaveLength(2);
+          const prediction = JSON.stringify(model.requests[1]?.messages);
+          expect(prediction).toContain("Usage popover hierarchy | Before | After");
+          expect(prediction).not.toMatch(/unpublished draft|failed attempt/);
           yield* adapter.sendTurn({
             threadId,
             input: "next",
@@ -153,9 +180,22 @@ describe.skipIf(!piCli)("PiAdapter with a real Pi", () => {
             suggestionReady: Effect.succeed(false),
           });
           yield* turnEnd(threadId);
-          yield* adapter.sendTurn({ threadId, input: "last" });
+          const last = yield* adapter.sendTurn({
+            threadId,
+            input: "last",
+            suggestNextMessage: true,
+          });
           yield* turnEnd(threadId);
-          expect(model.requests).toHaveLength(4);
+          yield* nextEvent(
+            (e) => e.type === "turn.prompt-suggestion.updated" && e.turnId === last.turnId,
+          );
+          expect(model.requests).toHaveLength(5);
+          expect(JSON.stringify(model.requests[4]?.messages)).toMatch(
+            /Usage popover hierarchy.*user: next.*user: last/,
+          );
+          expect(JSON.stringify(model.requests[3]?.messages)).not.toContain(
+            "Usage popover hierarchy",
+          );
         }),
       ),
     45_000,

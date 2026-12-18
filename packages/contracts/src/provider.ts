@@ -111,6 +111,8 @@ export const ThreadContextSeedEntry = Schema.Struct({
   kind: Schema.Literals(["message", "tool"]),
   // Present for `kind === "message"`; identifies the speaker.
   role: Schema.optional(OrchestrationMessageRole),
+  // Lets isolated suggestions match a seeded reply to its published pages.
+  turnId: Schema.optional(TurnId),
   // Who wrote it, when the role's own name would mislead: an outside agent's
   // user-role message is not the user's (@threadlines/shared/messageAuthor).
   author: Schema.optional(Schema.String),

@@ -36,6 +36,8 @@ import { createModelSelection } from "@threadlines/shared/model";
 
 import {
   ApprovalRequestId,
+  TurnId,
+  ThreadParticipantId,
   MessageId,
   CursorSettings,
   ProviderDriverKind,
@@ -44,6 +46,7 @@ import {
   ProviderInstanceId,
 } from "@threadlines/contracts";
 
+import { suggestionPageFixture } from "../promptSuggestionPages.test-helper.ts";
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
@@ -2651,6 +2654,77 @@ it("reads an edit's Windows URL pathnames as the files they name", () => {
 });
 
 it.live(
+  "counts page-only replies but skips empty turns in the eight-message suggestion history",
+  () =>
+    Effect.gen(function* () {
+      const binaryPath = yield* Effect.promise(() =>
+        makeMockAgentWrapper({ T3_ACP_SILENT_PROMPT_STOP_REASON: "end_turn" }),
+      );
+      const fixture = yield* suggestionPageFixture;
+      const samples = yield* Queue.unbounded<readonly string[]>();
+      const adapter = yield* makeAcpAdapter(
+        CURSOR_ACP_DESCRIPTOR,
+        decodeCursorSettings({ enabled: true, binaryPath }),
+        {
+          promptSuggestions: {
+            shouldSuggest: () => Effect.succeed(true),
+            sample: ({ messages }) =>
+              Queue.offer(
+                samples,
+                messages.map((m) => m.text),
+              ).pipe(Effect.as(undefined)),
+          },
+        },
+      ).pipe(Effect.provide(fixture.layer));
+      const threadId = ThreadId.make("page-only");
+      const prior = Array.from({ length: 7 }, (_, i) => String(i));
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("cursor"),
+        threadId,
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+        contextSeed: {
+          version: 1,
+          fromProvider: ProviderDriverKind.make("codex"),
+          entries: prior.map((text) => ({
+            kind: "message" as const,
+            role: "assistant" as const,
+            text,
+          })),
+        },
+      });
+      yield* adapter.sendTurn({ threadId, input: "check", suggestNextMessage: true });
+      assert.deepEqual(yield* Queue.take(samples).pipe(Effect.timeout("5 seconds")), [
+        ...prior,
+        "check",
+      ]);
+      const ready = yield* Deferred.make<boolean>();
+      const turn = yield* adapter.sendTurn({
+        threadId,
+        input: "show it",
+        suggestNextMessage: true,
+        suggestionReady: Deferred.await(ready),
+      });
+      yield* fixture.publish(threadId, turn.turnId, "<h1>After</h1>");
+      yield* Deferred.succeed(ready, true);
+      assert.deepEqual(yield* Queue.take(samples).pipe(Effect.timeout("5 seconds")), [
+        ...prior.slice(2),
+        "check",
+        "show it",
+        'Inline page shown to the user: "Usage popover hierarchy | After"',
+      ]);
+      yield* adapter.stopAll();
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "acp-page-only-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+);
+
+it.live(
   "emits prompt suggestions after completed user turns, skips non-user turns, and drops stale suggestions when a new turn starts",
   () =>
     Effect.gen(function* () {
@@ -2659,6 +2733,8 @@ it.live(
           T3_ACP_PROMPT_RESPONSE_TEXT: "Done! Want me to run the browser suite next?",
         }),
       );
+      const fixture = yield* suggestionPageFixture;
+      const pagesReady = yield* Deferred.make<boolean>();
       const sampleStarted = yield* Deferred.make<void>();
       const releaseBlockedSample = yield* Deferred.make<void>();
       let blockNextSample = false;
@@ -2697,7 +2773,7 @@ it.live(
             }),
           },
         },
-      );
+      ).pipe(Effect.provide(fixture.layer));
 
       const events = yield* Queue.unbounded<ProviderRuntimeEvent>();
       const allEvents: Array<ProviderRuntimeEvent> = [];
@@ -2708,7 +2784,22 @@ it.live(
       ).pipe(Effect.forkScoped);
 
       const threadId = ThreadId.make("acp-prompt-suggestions-thread");
+      const seededTurn = TurnId.make("seeded");
+      yield* fixture.publish(threadId, seededTurn, "## Before\n\n## After", {
+        kind: "markdown",
+        title: "Earlier layout",
+      });
       yield* adapter.startSession({
+        contextSeed: {
+          version: 1,
+          fromProvider: ProviderDriverKind.make("codex"),
+          entries: [
+            { kind: "tool", text: "preview_page: preview only" },
+            { kind: "tool", text: "show_page: failed publish" },
+            { kind: "tool", text: "show_page: refused publish" },
+            { kind: "message", role: "assistant", turnId: seededTurn, text: "Previous reply" },
+          ],
+        },
         provider: ProviderDriverKind.make("cursor"),
         threadId,
         cwd: process.cwd(),
@@ -2720,7 +2811,17 @@ it.live(
         threadId,
         input: "Fix the sidebar spacing",
         suggestNextMessage: true,
+        suggestionReady: Deferred.await(pagesReady),
       });
+      yield* fixture.publish(
+        threadId,
+        firstTurn.turnId,
+        "<button>Dark</button><button>Light</button><h2>Before</h2><h2>After</h2>",
+      );
+      yield* fixture.publish(threadId, firstTurn.turnId, "other agent", {
+        participantId: ThreadParticipantId.make(crypto.randomUUID()),
+      });
+      yield* Deferred.succeed(pagesReady, true);
 
       const waitForEvent = (predicate: (event: ProviderRuntimeEvent) => boolean) =>
         Effect.gen(function* () {
@@ -2739,8 +2840,15 @@ it.live(
         assert.equal(suggestionEvent.payload.suggestion, "Run the browser suite.");
       }
       assert.deepEqual(seenBatches[0], [
+        {
+          role: "assistant",
+          text: 'Previous reply\nInline page shown to the user: "Earlier layout | Before | After"',
+        },
         { role: "user", text: "Fix the sidebar spacing" },
-        { role: "assistant", text: "Done! Want me to run the browser suite next?" },
+        {
+          role: "assistant",
+          text: 'Done! Want me to run the browser suite next?\nInline page shown to the user: "Usage popover hierarchy | Dark | Light | Before | After"',
+        },
       ]);
 
       // 2. Non-user turn (suggestNextMessage omitted) -> no suggestion sampled.
