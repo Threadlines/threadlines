@@ -641,11 +641,16 @@ interface LookupCacheEntry {
   readonly expiresAtMs: number;
 }
 
+interface PendingLookup {
+  readonly startedAtMs: number;
+  readonly deferred: Deferred.Deferred<LookupCacheEntry | undefined>;
+}
+
 /** Every lookup answer the service holds, and the items a host read is out for. */
 interface LookupState {
   readonly generation: number;
   readonly answers: ReadonlyMap<string, LookupCacheEntry>;
-  readonly inFlight: ReadonlyMap<string, Deferred.Deferred<LookupCacheEntry | undefined>>;
+  readonly inFlight: ReadonlyMap<string, PendingLookup>;
 }
 
 /**
@@ -657,7 +662,7 @@ interface LookupClaim {
   readonly known: ReadonlyMap<string, LookupCacheEntry>;
   readonly awaiting: ReadonlyMap<string, Deferred.Deferred<LookupCacheEntry | undefined>>;
   readonly mine: ReadonlyMap<string, PullRequestLookupItem>;
-  readonly inFlight: ReadonlyMap<string, Deferred.Deferred<LookupCacheEntry | undefined>>;
+  readonly inFlight: ReadonlyMap<string, PendingLookup>;
 }
 
 // Each caller validates its own project first. GitHub uses one account per
@@ -769,19 +774,20 @@ function toLookupEntry(row: ProviderChangeRequestSummary): PullRequestLookupEntr
   };
 }
 
-/**
- * A merged number stays merged, so that answer is kept. A branch can take a new
- * pull request at any moment, and an open or closed one can still move, so
- * those only serve the callers asking at about the same time.
- */
+const SETTLED_LOOKUP_TTL_MS = 5 * 60_000;
+const MISSING_BRANCH_TTL_MS = 2 * 60_000;
+
 function lookupExpiresAtMs(
   item: PullRequestLookupItem,
   pullRequest: PullRequestLookupEntry | null,
   nowMs: number,
 ): number {
-  return "number" in item && pullRequest?.state === "merged"
-    ? Number.POSITIVE_INFINITY
-    : nowMs + PULL_REQUEST_LOOKUP_SHARED_TTL_MS;
+  if ("number" in item && pullRequest?.state === "merged") return Number.POSITIVE_INFINITY;
+  if (pullRequest === null && "branch" in item) return nowMs + MISSING_BRANCH_TTL_MS;
+  if (pullRequest?.state === "merged" || pullRequest?.state === "closed") {
+    return nowMs + SETTLED_LOOKUP_TTL_MS;
+  }
+  return nowMs + PULL_REQUEST_LOOKUP_SHARED_TTL_MS;
 }
 
 /** The host's answer for one item, or undefined where it gave none. */
@@ -967,7 +973,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
   // A GitHub open listing with confirmed queue state has the same fields as a
   // number lookup, and a confirmed merged PR number is immutable on any host.
   // Never infer a missing PR or the current PR for a branch from a capped list.
-  const rememberListedNumbers = (
+  const rememberObservedPullRequests = (
     project: PullRequestProject,
     rows: readonly ProviderChangeRequest[],
     observedAt: string,
@@ -978,23 +984,62 @@ export const make = Effect.fn("makePullRequestService")(function* () {
       const repository = lookupRepositoryKey(project, project.repository);
       const answeredAtMs = Date.parse(observedAt);
       const answers = new Map<string, LookupCacheEntry>();
+      let retained: Map<string, LookupCacheEntry> | undefined;
+      let inFlight: Map<string, PendingLookup> | undefined;
       for (const row of rows) {
+        // A capped listing cannot pick a winner across forks. Discard a
+        // conflicting answer and let the next branch read decide.
+        const branchKey = lookupItemKey(repository, { branch: row.headBranch });
+        const branch = state.answers.get(branchKey);
+        const pending = state.inFlight.get(branchKey);
+        if (pending && pending.startedAtMs < answeredAtMs && row.state === "open") {
+          // Finish the original callers, but keep an older negative answer
+          // from reaching the cache after a new PR appears.
+          inFlight ??= new Map(state.inFlight);
+          inFlight.delete(branchKey);
+        }
+        if (
+          branch &&
+          branch.answeredAtMs <= answeredAtMs &&
+          (row.state === "open" ||
+            branch.pullRequest?.number === row.number ||
+            Date.parse(row.createdAt) > branch.answeredAtMs) &&
+          (branch.pullRequest?.number !== row.number || branch.pullRequest.state !== row.state)
+        ) {
+          retained ??= new Map(state.answers);
+          retained.delete(branchKey);
+        }
         const cacheableOpen =
           project.provider === "github" &&
           row.state === "open" &&
           row.autoMergeEnabled !== undefined &&
           row.mergeQueueStatus !== undefined;
         const cacheableMerged = row.state === "merged";
-        if (!cacheableOpen && !cacheableMerged) continue;
         const key = lookupItemKey(repository, { number: row.number });
         const existing = state.answers.get(key);
+        const reopened =
+          row.state === "open" &&
+          existing?.pullRequest?.state === "closed" &&
+          existing.answeredAtMs <= answeredAtMs;
+        if (!cacheableOpen && !cacheableMerged) {
+          if (reopened) {
+            retained ??= new Map(state.answers);
+            retained.delete(key);
+          }
+          continue;
+        }
         if (state.inFlight.has(key)) continue;
         const supersedesWithConfirmedMerge =
           cacheableMerged &&
           (existing === undefined ||
             existing.pullRequest?.state !== "merged" ||
             existing.expiresAtMs !== Number.POSITIVE_INFINITY);
-        if (!supersedesWithConfirmedMerge && existing && existing.expiresAtMs > answeredAtMs) {
+        if (
+          !reopened &&
+          !supersedesWithConfirmedMerge &&
+          existing &&
+          existing.expiresAtMs > answeredAtMs
+        ) {
           continue;
         }
         answers.set(key, {
@@ -1006,9 +1051,13 @@ export const make = Effect.fn("makePullRequestService")(function* () {
             : answeredAtMs + PULL_REQUEST_LOOKUP_SHARED_TTL_MS,
         });
       }
-      return answers.size === 0
-        ? state
-        : { ...state, answers: storeLookupAnswers(state.answers, answers) };
+      if (answers.size === 0 && !retained && !inFlight) return state;
+      const current = retained ?? state.answers;
+      return {
+        ...state,
+        answers: answers.size === 0 ? current : storeLookupAnswers(current, answers),
+        inFlight: inFlight ?? state.inFlight,
+      };
     });
 
   /**
@@ -1116,7 +1165,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
       }).pipe(
         Effect.withSpan("PullRequestService.repositoryList"),
         Effect.tap(({ rows, observedAt }) =>
-          rememberListedNumbers(input.project, rows, observedAt, input.generation),
+          rememberObservedPullRequests(input.project, rows, observedAt, input.generation),
         ),
       );
       // GitHub's list fills the host viewer cache, including when there are no rows.
@@ -1603,7 +1652,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
                         attributes: { refresh: true, count: missingShas.length },
                       }),
                     );
-                  if (refreshed !== null) {
+                  if (refreshed !== null && refreshed !== releaseState) {
                     releaseState = refreshed;
                     enriched = yield* classifyAll(releaseState);
                   }
@@ -1660,7 +1709,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
         }
       }
       for (const [repository, rows] of rowsByRepository) {
-        yield* rememberListedNumbers(
+        yield* rememberObservedPullRequests(
           { ...authored.anchor, repository },
           rows,
           authored.observedAt,
@@ -1755,6 +1804,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
     const target = yield* requireTarget("detail", key.projectId, key.repository, key.host);
     const viewer = yield* readViewer(target.project);
     const repository = yield* readRepositoryAccess(target);
+    const generation = listGeneration;
     const { result: row, observedAt } = yield* observations
       .observe(
         target.provider.getChangeRequest({
@@ -1767,6 +1817,12 @@ export const make = Effect.fn("makePullRequestService")(function* () {
         ],
       )
       .pipe(Effect.mapError(asServiceError("detail")));
+    yield* rememberObservedPullRequests(
+      { ...target.project, repository: target.repository },
+      [row],
+      observedAt,
+      generation,
+    );
     return toDetail({
       target,
       row,
@@ -1882,17 +1938,22 @@ export const make = Effect.fn("makePullRequestService")(function* () {
       const awaiting = new Map<string, Deferred.Deferred<LookupCacheEntry | undefined>>();
       const mine = new Map<string, PullRequestLookupItem>();
       const inFlight = new Map(state.inFlight);
+      const discarded = input.force ? new Map(state.answers) : undefined;
       for (const item of items) {
         const key = lookupItemKey(repositoryKey, item);
         const entry = state.answers.get(key);
+        discarded?.delete(key);
         const pending = inFlight.get(key);
-        if (entry !== undefined && entry.expiresAtMs > nowMs) {
+        if (!input.force && entry !== undefined && entry.expiresAtMs > nowMs) {
           known.set(key, entry);
-        } else if (pending !== undefined) {
-          awaiting.set(key, pending);
+        } else if (!input.force && pending !== undefined) {
+          awaiting.set(key, pending.deferred);
         } else {
           mine.set(key, item);
-          inFlight.set(key, Deferred.makeUnsafe<LookupCacheEntry | undefined>());
+          inFlight.set(key, {
+            startedAtMs: nowMs,
+            deferred: Deferred.makeUnsafe<LookupCacheEntry | undefined>(),
+          });
         }
       }
       // GitHub reads all the numbers in one GraphQL request. When one needs
@@ -1910,12 +1971,15 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           )
             continue;
           mine.set(key, item);
-          inFlight.set(key, Deferred.makeUnsafe<LookupCacheEntry | undefined>());
+          inFlight.set(key, {
+            startedAtMs: nowMs,
+            deferred: Deferred.makeUnsafe<LookupCacheEntry | undefined>(),
+          });
         }
       }
       return [
         { generation: state.generation, known, awaiting, mine, inFlight },
-        mine.size === 0 ? state : { ...state, inFlight },
+        mine.size === 0 ? state : { ...state, answers: discarded ?? state.answers, inFlight },
       ];
     });
 
@@ -1986,16 +2050,20 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           ] => {
             const stale = state.generation !== claimed.generation;
             const deferreds = [...claimed.mine.keys()].flatMap((key) => {
-              const deferred = claimed.inFlight.get(key);
+              const deferred = claimed.inFlight.get(key)?.deferred;
               return deferred === undefined ? [] : [[key, deferred] as const];
             });
             if (stale) {
               return [{ deferreds, stale: true }, state];
             }
             const inFlight = new Map(state.inFlight);
+            const current = new Map(answered);
             for (const [key, deferred] of deferreds) {
-              if (inFlight.get(key) === deferred) {
+              if (inFlight.get(key)?.deferred === deferred) {
                 inFlight.delete(key);
+              } else {
+                // A newer observation or a forced read superseded this one.
+                current.delete(key);
               }
             }
             return [
@@ -2003,7 +2071,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
               {
                 generation: state.generation,
                 answers:
-                  answered.size === 0 ? state.answers : storeLookupAnswers(state.answers, answered),
+                  current.size === 0 ? state.answers : storeLookupAnswers(state.answers, current),
                 inFlight,
               },
             ];

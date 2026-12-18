@@ -3171,7 +3171,14 @@ export function startEnvironmentConnectionService(
       }
       if (needsPullRequestInvalidation) {
         needsPullRequestInvalidation = false;
-        void queryClient.invalidateQueries({ queryKey: pullRequestQueryKeys.all });
+        // Merge automation can only change open PRs. Leave historical branches alone.
+        void queryClient.invalidateQueries({
+          queryKey: pullRequestQueryKeys.all,
+          predicate: ({ queryKey, state }) =>
+            queryKey[1] !== "lookup" ||
+            (state.data as { pullRequest?: { state: string } } | undefined)?.pullRequest?.state ===
+              "open",
+        });
       }
     },
     {

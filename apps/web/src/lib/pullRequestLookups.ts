@@ -10,12 +10,14 @@ import {
 } from "@threadlines/contracts";
 import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 import {
+  hashKey,
   queryOptions,
+  useQueryClient,
   useQueries,
   type QueryClient,
   type UseQueryResult,
 } from "@tanstack/react-query";
-import { useCallback } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo } from "react";
 
 import {
   threadPullRequestFromLookup,
@@ -47,12 +49,6 @@ export type PullRequestLookupData =
     }
   | { readonly supported: false };
 
-/**
- * How long an answer that can still move holds when a surface mounts: the
- * server keeps one this long for every surface asking at about the same time.
- * Open pull requests and branches without one stay this short, since a merge
- * or a new pull request should show soon after it happens.
- */
 const PULL_REQUEST_LOOKUP_STALE_TIME_MS = PULL_REQUEST_LOOKUP_SHARED_TTL_MS;
 
 /** A thread nobody has on screen keeps its answer, so coming back to it shows it at once. */
@@ -61,6 +57,7 @@ const PULL_REQUEST_LOOKUP_GC_TIME_MS = 30 * 60_000;
 /** Lookups asked for within this long of each other travel in one request. */
 const PULL_REQUEST_LOOKUP_BATCH_WINDOW_MS = 25;
 const MAX_ACTIVE_LOOKUP_BATCHES = 4;
+const LOOKUP_POLL_TICK_MS = 60_000;
 
 /**
  * How soon an answer is asked for again: an open pull request at the open
@@ -84,13 +81,6 @@ function lookupRefetchIntervalMs(
     : PULL_REQUEST_SETTLED_REFETCH_INTERVAL_MS;
 }
 
-/**
- * How long an answer counts as current, so a surface mounting or remounting
- * does not ask the host again for something that cannot have moved: anything
- * {@link lookupRefetchIntervalMs} never polls again is current for good, and
- * a closed pull request until its next poll. Each one costs a `gh` run, and a
- * long thread list asks about every row it shows.
- */
 function lookupStaleTimeMs(
   item: PullRequestLookupItem,
   data: PullRequestLookupData | undefined,
@@ -100,7 +90,9 @@ function lookupStaleTimeMs(
     return Number.POSITIVE_INFINITY;
   }
   const lifetime =
-    "number" in item && data?.supported === true && data.pullRequest?.state === "closed"
+    data?.supported &&
+    data.pullRequest?.state !== "open" &&
+    ("branch" in item || data.pullRequest?.state === "closed")
       ? refetchIntervalMs
       : PULL_REQUEST_LOOKUP_STALE_TIME_MS;
   return Math.max(0, lifetime - (data?.supported ? (data.cacheAgeMs ?? 0) : 0));
@@ -119,6 +111,7 @@ interface PendingLookupBatch {
   readonly projectId: ProjectId;
   readonly host?: string | null;
   readonly repository: string;
+  readonly force: boolean;
   readonly lookups: PendingLookup[];
 }
 
@@ -217,15 +210,17 @@ function requestPullRequestLookup(
   request: PullRequestLookupRequest,
   client: QueryClient,
   signal: AbortSignal,
+  force: boolean,
 ): Promise<PullRequestLookupData> {
   return new Promise((resolve, reject) => {
     const hostKey = canonicalSourceControlHost(request.host) ?? "";
-    const batchKey = `${request.environmentId}\u0000${request.projectId}\u0000${hostKey}\u0000${request.repository.toLowerCase()}`;
+    const batchKey = `${force}\u0000${request.environmentId}\u0000${request.projectId}\u0000${hostKey}\u0000${request.repository.toLowerCase()}`;
     const batch = pendingLookupBatches.get(batchKey) ?? {
       environmentId: request.environmentId,
       projectId: request.projectId,
       ...(request.host ? { host: request.host } : {}),
       repository: request.repository,
+      force,
       lookups: [],
     };
     batch.lookups.push({
@@ -304,6 +299,7 @@ async function sendPullRequestLookups(
       projectId: batch.projectId,
       ...(hostScoped && canonicalHost !== null ? { host: canonicalHost } : {}),
       repository: wireRepository,
+      ...(batch.force ? { force: true } : {}),
       items,
     });
     if (!result.supported) {
@@ -342,12 +338,15 @@ export function pullRequestLookupQueryOptions(request: PullRequestLookupRequest)
       request.item,
       request.host,
     ),
-    queryFn: ({ client, signal }) => requestPullRequestLookup(request, client, signal),
+    queryFn: ({ client, signal, queryKey }) =>
+      requestPullRequestLookup(
+        request,
+        client,
+        signal,
+        client.getQueryState(queryKey)?.isInvalidated === true,
+      ),
     staleTime: (query) => lookupStaleTimeMs(request.item, query.state.data),
     gcTime: PULL_REQUEST_LOOKUP_GC_TIME_MS,
-    refetchInterval: (query) => lookupRefetchIntervalMs(request.item, query.state.data),
-    // A background tab drives no decisions, and the listings re-read on focus.
-    refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
     retry: 2,
   });
@@ -384,7 +383,41 @@ export function usePullRequestLookups(
   requests: readonly PullRequestLookupRequest[],
 ): PullRequestLookupAnswers {
   const keptRequests = useKept(requests, sameLookupRequests);
+  const queries = useMemo(() => keptRequests.map(pullRequestLookupQueryOptions), [keptRequests]);
   const attended = useSurfaceAttended();
+  const client = useQueryClient();
+  // One clock for the whole surface. Network latency and changes to the thread
+  // list must not restart hundreds of independent intervals. Round due times
+  // to the nearest minute so rows that finished seconds apart travel together.
+  const poll = useEffectEvent(() => {
+    const now = Date.now();
+    const due = new Set<string>();
+    for (const [index, { queryKey }] of queries.entries()) {
+      const state = client.getQueryState(queryKey);
+      if (!state || state.fetchStatus !== "idle") continue;
+      const interval = lookupRefetchIntervalMs(keptRequests[index]!.item, state.data);
+      if (interval === false) continue;
+      const updated = Math.max(state.dataUpdatedAt, state.errorUpdatedAt);
+      if (now - updated >= interval - LOOKUP_POLL_TICK_MS / 2) due.add(hashKey(queryKey));
+    }
+    if (due.size > 0) {
+      void client.refetchQueries(
+        {
+          type: "active",
+          queryKey: ["pull-requests", "lookup"],
+          predicate: (query) => due.has(query.queryHash),
+        },
+        { cancelRefetch: false },
+      );
+    }
+  });
+  const hasRequests = keptRequests.length > 0;
+  useEffect(() => {
+    if (!attended || !hasRequests) return;
+    const timer = setInterval(poll, LOOKUP_POLL_TICK_MS);
+    return () => clearInterval(timer);
+  }, [attended, hasRequests]);
+
   const combine = useCallback(
     (results: UseQueryResult<PullRequestLookupData>[]): PullRequestLookupAnswers => {
       const answers = new Map<string, PullRequestLookupAnswer>();
@@ -417,12 +450,7 @@ export function usePullRequestLookups(
     [keptRequests],
   );
   return useQueries({
-    // Polled only while the user is looking at the app; coming back reads
-    // what went stale meanwhile (startPullRequestAttentionRefresh).
-    queries: keptRequests.map((request) => ({
-      ...pullRequestLookupQueryOptions(request),
-      ...(attended ? {} : { refetchInterval: false as const }),
-    })),
+    queries,
     combine,
   });
 }

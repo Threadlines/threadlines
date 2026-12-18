@@ -14,6 +14,7 @@ import type {
   PullRequestEntryRelease,
   PullRequestProjectReleaseTrack,
 } from "@threadlines/contracts";
+import { normalizeFilesystemPathForComparison } from "@threadlines/shared/path";
 
 const RELEASE_REFRESH_TTL_MS = Duration.toMillis(Duration.seconds(60));
 const MISSING_SHA_REFETCH_COOLDOWN_MS = Duration.toMillis(Duration.seconds(10));
@@ -265,6 +266,8 @@ function unixSecondsToIso(seconds: number): string {
 
 interface RefreshCacheEntry {
   readonly refreshedAtMs: number;
+  readonly failed: boolean;
+  readonly projects: Map<string, Effect.Effect<ResolvedProjectReleaseState | null>>;
   readonly remoteSnapshot: LsRemoteSnapshot | null;
 }
 
@@ -274,16 +277,27 @@ interface WalkCommit {
   readonly index: number;
 }
 
+// Git for Windows can spell the shared directory differently across worktrees.
+// Only map keys use this form. Git commands keep the resolved path.
+export function releaseCommonDirKey(gitCommonDir: string, platform = process.platform): string {
+  return platform === "win32" ? normalizeFilesystemPathForComparison(gitCommonDir) : gitCommonDir;
+}
+
+function releaseRefreshKey(gitCommonDir: string, remoteName: string): string {
+  return `${releaseCommonDirKey(gitCommonDir)}\0${remoteName}`;
+}
+
 export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleaseTrackerShape> {
   return Effect.sync(() => {
     const refreshCache = new Map<string, RefreshCacheEntry>();
     const commonDirPermits = new Map<string, Semaphore.Semaphore>();
 
     const permitForCommonDir = (gitCommonDir: string): Semaphore.Semaphore => {
-      let existing = commonDirPermits.get(gitCommonDir);
+      const key = releaseCommonDirKey(gitCommonDir);
+      let existing = commonDirPermits.get(key);
       if (!existing) {
         existing = Semaphore.makeUnsafe(1);
-        commonDirPermits.set(gitCommonDir, existing);
+        commonDirPermits.set(key, existing);
       }
       return existing;
     };
@@ -293,7 +307,7 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
         Effect.map((raw) => {
           const trimmed = raw?.trim() ?? "";
           if (trimmed.length === 0) return null;
-          return path.isAbsolute(trimmed) ? trimmed : path.resolve(cwd, trimmed);
+          return path.resolve(cwd, trimmed);
         }),
       );
 
@@ -426,9 +440,9 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
       readonly preferredDefaultBranch: string | null;
       readonly force: boolean;
       readonly expectedShas: ReadonlyArray<string>;
-    }): Effect.Effect<LsRemoteSnapshot | null> =>
+    }): Effect.Effect<RefreshCacheEntry> =>
       Effect.gen(function* () {
-        const cacheKey = `${input.gitCommonDir}\0${input.remoteName}`;
+        const cacheKey = releaseRefreshKey(input.gitCommonDir, input.remoteName);
         const nowMs = yield* Clock.currentTimeMillis;
         const cached = refreshCache.get(cacheKey);
 
@@ -436,6 +450,7 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
         if (
           !input.force &&
           cached !== undefined &&
+          !cached.failed &&
           nowMs - cached.refreshedAtMs < RELEASE_REFRESH_TTL_MS &&
           nowMs - cached.refreshedAtMs >= MISSING_SHA_REFETCH_COOLDOWN_MS &&
           input.expectedShas.length > 0
@@ -457,7 +472,7 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
           cached !== undefined &&
           nowMs - cached.refreshedAtMs < RELEASE_REFRESH_TTL_MS
         ) {
-          return cached.remoteSnapshot;
+          return cached;
         }
 
         const lsRemoteStdout = yield* runGitStdout(
@@ -472,11 +487,13 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
           // local refs/tags/* while offline.
           const preservedSnapshot = cached?.remoteSnapshot ?? null;
           const entry: RefreshCacheEntry = {
-            refreshedAtMs: nowMs,
+            refreshedAtMs: yield* Clock.currentTimeMillis,
+            projects: new Map(),
+            failed: true,
             remoteSnapshot: preservedSnapshot,
           };
           refreshCache.set(cacheKey, entry);
-          return preservedSnapshot;
+          return entry;
         }
 
         const snapshot = parseLsRemoteOutput(lsRemoteStdout);
@@ -487,6 +504,7 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
           DEFAULT_BASE_BRANCH_CANDIDATES.find((candidate) => snapshot.heads.has(candidate)) ??
           null;
 
+        let failed = false;
         if (branchName !== null) {
           const remoteHeadSha = snapshot.heads.get(branchName) ?? null;
           const localRemoteRef = `refs/remotes/${input.remoteName}/${branchName}`;
@@ -497,38 +515,39 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
               path.basename(input.gitCommonDir) === ".git"
                 ? path.dirname(input.gitCommonDir)
                 : input.gitCommonDir;
-            const permit = permitForCommonDir(input.gitCommonDir);
-            yield* permit.withPermits(1)(
-              runGit(
-                fetchCwd,
-                [
-                  "--git-dir",
-                  input.gitCommonDir,
-                  "-c",
-                  "fetch.prune=false",
-                  "-c",
-                  "fetch.pruneTags=false",
-                  "-c",
-                  "gc.auto=0",
-                  "fetch",
-                  "--quiet",
-                  "--no-write-fetch-head",
-                  "--no-tags",
-                  "--no-prune",
-                  input.remoteName,
-                  `+refs/heads/${branchName}:refs/remotes/${input.remoteName}/${branchName}`,
-                ],
-                { timeoutMs: REMOTE_COMMAND_TIMEOUT_MS },
-              ).pipe(Effect.asVoid),
+            const fetch = yield* runGit(
+              fetchCwd,
+              [
+                "--git-dir",
+                input.gitCommonDir,
+                "-c",
+                "fetch.prune=false",
+                "-c",
+                "fetch.pruneTags=false",
+                "-c",
+                "gc.auto=0",
+                "fetch",
+                "--quiet",
+                "--no-write-fetch-head",
+                "--no-tags",
+                "--no-prune",
+                input.remoteName,
+                `+refs/heads/${branchName}:refs/remotes/${input.remoteName}/${branchName}`,
+              ],
+              { timeoutMs: REMOTE_COMMAND_TIMEOUT_MS },
             );
+            failed = fetch.exitCode !== 0;
           }
         }
 
-        refreshCache.set(cacheKey, {
-          refreshedAtMs: nowMs,
+        const entry: RefreshCacheEntry = {
+          refreshedAtMs: yield* Clock.currentTimeMillis,
+          projects: new Map(),
+          failed,
           remoteSnapshot: snapshot,
-        });
-        return snapshot;
+        };
+        refreshCache.set(cacheKey, entry);
+        return entry;
       });
 
     const resolveDefaultBranchAndTip = (input: {
@@ -572,25 +591,11 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
         return null;
       });
 
-    const resolveForProject: PullRequestReleaseTrackerShape["resolveForProject"] = (
-      project,
-      options,
-    ) =>
+    const buildReleaseState = (
+      project: PullRequestReleaseProjectInput,
+      remoteSnapshot: LsRemoteSnapshot | null,
+    ): Effect.Effect<ResolvedProjectReleaseState | null> =>
       Effect.gen(function* () {
-        const gitCommonDir = yield* resolveGitCommonDir(project.workspaceRoot);
-        if (gitCommonDir === null) {
-          return null;
-        }
-
-        const remoteSnapshot = yield* refreshRemote({
-          cwd: project.workspaceRoot,
-          gitCommonDir,
-          remoteName: project.remoteName,
-          preferredDefaultBranch: project.preferredDefaultBranch ?? null,
-          force: options?.force === true,
-          expectedShas: options?.expectedShas ?? [],
-        });
-
         const branchInfo = yield* resolveDefaultBranchAndTip({
           cwd: project.workspaceRoot,
           remoteName: project.remoteName,
@@ -865,12 +870,8 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
         };
 
         // Cached reachable out-of-window prereleases (computed lazily only when needed).
-        let outOfWindowPrereleases: ReadonlyArray<RemoteTagRef> | null = null;
-        const getOutOfWindowPrereleases = (): Effect.Effect<ReadonlyArray<RemoteTagRef>> =>
+        const outOfWindowPrereleases = yield* Effect.cached(
           Effect.gen(function* () {
-            if (outOfWindowPrereleases !== null) {
-              return outOfWindowPrereleases;
-            }
             const sorted = outOfWalkPrerelease.toSorted((left, right) =>
               compareSemver(left.parsed, right.parsed),
             );
@@ -892,9 +893,9 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
               }
               reachable.push(candidate);
             }
-            outOfWindowPrereleases = reachable;
             return reachable;
-          });
+          }),
+        );
 
         const resolveInWalkIndex = (
           candidates: ReadonlyArray<string>,
@@ -996,7 +997,7 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
 
               // Check prereleases oldest-to-newest (including out-of-window prereleases)
               // so a commit >500 commits back on a long-lived prerelease line keeps its tag.
-              const olderPrereleases = yield* getOutOfWindowPrereleases();
+              const olderPrereleases = yield* outOfWindowPrereleases;
               for (const pre of olderPrereleases) {
                 const inPre = yield* isAncestor(project.workspaceRoot, resolvedSha, pre.commitSha);
                 if (inPre) {
@@ -1044,6 +1045,44 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
         return { track, classify };
       });
 
+    const resolveForProject: PullRequestReleaseTrackerShape["resolveForProject"] = (
+      project,
+      options,
+    ) =>
+      Effect.gen(function* () {
+        const gitCommonDir = yield* resolveGitCommonDir(project.workspaceRoot);
+        if (gitCommonDir === null) {
+          return null;
+        }
+
+        // Check freshness inside the permit. A caller waiting for a fetch
+        // must see its result before deciding whether to fetch again.
+        const entry = yield* permitForCommonDir(gitCommonDir).withPermits(1)(
+          refreshRemote({
+            cwd: project.workspaceRoot,
+            gitCommonDir,
+            remoteName: project.remoteName,
+            preferredDefaultBranch: project.preferredDefaultBranch ?? null,
+            force: options?.force === true,
+            expectedShas: options?.expectedShas ?? [],
+          }),
+        );
+
+        // The history walk belongs to the snapshot. A missing SHA during
+        // cooldown reuses it, as do concurrent lists with different filters.
+        const key = JSON.stringify([
+          project.projectId,
+          project.workspaceRoot,
+          project.preferredDefaultBranch,
+        ]);
+        let state = entry.projects.get(key);
+        if (!state) {
+          state = yield* Effect.cached(buildReleaseState(project, entry.remoteSnapshot));
+          entry.projects.set(key, state);
+        }
+        return yield* state;
+      });
+
     const invalidateProjects: PullRequestReleaseTrackerShape["invalidateProjects"] = (projects) =>
       Effect.gen(function* () {
         if (projects === undefined) {
@@ -1053,7 +1092,7 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
         for (const project of projects) {
           const gitCommonDir = yield* resolveGitCommonDir(project.workspaceRoot);
           if (gitCommonDir === null) continue;
-          refreshCache.delete(`${gitCommonDir}\0${project.remoteName}`);
+          refreshCache.delete(releaseRefreshKey(gitCommonDir, project.remoteName));
         }
       });
 

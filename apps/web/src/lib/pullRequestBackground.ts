@@ -26,6 +26,7 @@ import {
   type PullRequestWatchEntry,
 } from "~/lib/pullRequestWatch.logic";
 import {
+  invalidateBranchLookup,
   markPullRequestListSettled,
   startPullRequestAttentionRefresh,
 } from "~/lib/pullRequestsReactQuery";
@@ -105,8 +106,12 @@ export function startPullRequestBackground(queryClient: QueryClient): () => void
   const stopAttention = startPullRequestAttentionRefresh(queryClient);
   const stopWatch = startPullRequestWatch(queryClient);
   const stopRecords = startPullRequestRecordsSync({
-    onSettled: (environmentId, record) => {
-      if (record.state === "open") return;
+    onStateChange: (environmentId, record, previous) => {
+      invalidateBranchLookup(queryClient, environmentId, { branch: record.headBranch, record });
+      if (previous && previous.headBranch !== record.headBranch) {
+        invalidateBranchLookup(queryClient, environmentId, { branch: previous.headBranch, record });
+      }
+      if (previous?.state !== "open" || record.state === "open") return;
       markPullRequestListSettled(queryClient, { environmentId, state: record.state });
     },
   });

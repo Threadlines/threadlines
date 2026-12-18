@@ -21,12 +21,11 @@ import { receivePullRequestRecord, usePullRequestRecordsStore } from "./pullRequ
  * with the environment connections.
  */
 export function startPullRequestRecordsSync(options: {
-  /**
-   * A pull request a computer had open was seen merged or closed. The settled
-   * listings only gain rows, so whatever lists them reads again now rather
-   * than on its slow poll, and the row lands with its date.
-   */
-  readonly onSettled: (environmentId: EnvironmentId, record: PullRequestObservation) => void;
+  readonly onStateChange: (
+    environmentId: EnvironmentId,
+    record: PullRequestObservation,
+    previous: PullRequestObservation | undefined,
+  ) => void;
 }): () => void {
   const streams = new Map<EnvironmentId, () => void>();
 
@@ -52,8 +51,13 @@ export function startPullRequestRecordsSync(options: {
         environmentId,
         connection.client.pullRequests.subscribeObservations((record) => {
           const { kept, previous } = receivePullRequestRecord(environmentId, record);
-          if (kept && previous?.state === "open" && record.state !== "open") {
-            options.onSettled(environmentId, record);
+          if (
+            kept &&
+            (previous
+              ? previous.state !== record.state || previous.headBranch !== record.headBranch
+              : record.state === "open")
+          ) {
+            options.onStateChange(environmentId, record, previous);
           }
         }),
       );

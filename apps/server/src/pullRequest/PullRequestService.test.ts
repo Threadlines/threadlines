@@ -1846,7 +1846,109 @@ describe("PullRequestService.lookup", () => {
       // Later, a branch may have taken a new pull request; a merged number cannot change.
       yield* TestClock.adjust("31 seconds");
       yield* service.lookup({ ...lookupTarget, items });
-      assert.deepStrictEqual(lookupRequests()[1], ["fix/issue-542", "never-pushed"]);
+      assert.equal(lookupRequests().length, 1);
+      yield* TestClock.adjust("90 seconds");
+      yield* service.lookup({ ...lookupTarget, items });
+      assert.deepStrictEqual(lookupRequests()[1], ["never-pushed"]);
+      yield* TestClock.adjust("3 minutes");
+      yield* service.lookup({ ...lookupTarget, items });
+      assert.deepStrictEqual(lookupRequests()[2], ["fix/issue-542", "never-pushed"]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("keeps an older branch read from caching a miss after a new open list", () =>
+    Effect.gen(function* () {
+      onlyGitHubProject();
+      lookupHost([]);
+      const answer = mockExecute.getMockImplementation()!;
+      const gate = yield* Deferred.make<void>();
+      mockExecute.mockImplementationOnce((input) =>
+        Deferred.await(gate).pipe(Effect.andThen(answer(input))),
+      );
+      const service = yield* PullRequestService.PullRequestService;
+      const input = { ...lookupTarget, items: [{ branch: "new" }] };
+      const first = yield* service.lookup(input).pipe(Effect.forkChild);
+      yield* Effect.yieldNow;
+      yield* TestClock.adjust("1 second");
+      const row = lookupNode({ number: 42, headRefName: "new", state: "OPEN" });
+      listAnswers({
+        list: () => Effect.succeed(processOutput(JSON.stringify([row]))),
+        repository: () => Effect.succeed(processOutput(repositoryJson())),
+      });
+      yield* service.list({ state: "open", includeAuthored: false });
+      yield* Deferred.succeed(gate, undefined);
+      assert.isNull((yield* Fiber.join(first)).answers[0]?.pullRequest);
+      lookupHost([row]);
+      assert.equal((yield* service.lookup(input)).answers[0]?.pullRequest?.number, 42);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("forces a fresh branch answer after PR creation", () =>
+    Effect.gen(function* () {
+      onlyGitHubProject();
+      lookupHost([]);
+      const service = yield* PullRequestService.PullRequestService;
+      const input = { ...lookupTarget, items: [{ branch: "new" }] };
+      assert.isNull((yield* service.lookup(input)).answers[0]?.pullRequest);
+      lookupHost([lookupNode({ number: 1, headRefName: "new", state: "OPEN" })]);
+      assert.equal(
+        (yield* service.lookup({ ...input, force: true })).answers[0]?.pullRequest?.number,
+        1,
+      );
+      assert.equal((yield* service.lookup(input)).answers[0]?.pullRequest?.number, 1);
+      assert.equal(lookupRequests().length, 2);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("expires open branches before closed branches and numbers", () =>
+    Effect.gen(function* () {
+      onlyGitHubProject();
+      lookupHost([
+        lookupNode({ number: 1, headRefName: "active", state: "OPEN" }),
+        lookupNode({ number: 2, headRefName: "done", state: "CLOSED" }),
+      ]);
+      const service = yield* PullRequestService.PullRequestService;
+      const read = () =>
+        service.lookup({
+          ...lookupTarget,
+          items: [{ branch: "active" }, { branch: "done" }, { number: 2 }],
+        });
+      yield* read();
+      yield* TestClock.adjust("30 seconds");
+      yield* read();
+      assert.deepStrictEqual(lookupRequests()[1], ["active"]);
+      yield* TestClock.adjust("270 seconds");
+      yield* read();
+      assert.sameMembers(lookupRequests()[2]!, ["active", "done", 2]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("rechecks missing and reused branches when an open list sees a new PR", () =>
+    Effect.gen(function* () {
+      onlyGitHubProject();
+      lookupHost([merged545]);
+      const service = yield* PullRequestService.PullRequestService;
+      const read = () =>
+        service.lookup({
+          ...lookupTarget,
+          items: [{ branch: "new" }, { branch: "fix/agent-env" }],
+        });
+      yield* read();
+      yield* TestClock.adjust("1 second");
+      const rows = ["new", "fix/agent-env"].map((headRefName, i) =>
+        lookupNode({ headRefName, number: 550 + i, state: "OPEN" }),
+      );
+      listAnswers({
+        list: () => Effect.succeed(processOutput(JSON.stringify(rows))),
+        repository: () => Effect.succeed(processOutput(repositoryJson())),
+      });
+      yield* service.list({ state: "open", includeAuthored: false });
+      lookupHost(rows);
+      const result = yield* read();
+      assert.deepStrictEqual(
+        result.answers.map((answer) => answer.pullRequest?.number),
+        [550, 551],
+      );
     }).pipe(Effect.provide(layer)),
   );
 

@@ -197,7 +197,8 @@ describe("GitHubPullRequestProvider.runAction", () => {
 describe("GitHubPullRequestProvider.getChangeRequest", () => {
   it.effect("reuses the comparison with the base while the head and the clock allow", () =>
     Effect.gen(function* () {
-      let head = "aaa111";
+      let head: string | undefined = "aaa111";
+      let state = "OPEN";
       let base = "base111";
       let armed = false;
       mockExecute.mockImplementation((input) =>
@@ -225,7 +226,8 @@ describe("GitHubPullRequestProvider.getChangeRequest", () => {
                   headRefOid: head,
                   baseRefName: "main",
                   baseRefOid: base,
-                  state: "OPEN",
+                  state,
+                  headRepositoryOwner: { login: "fork" },
                   mergedAt: null,
                   closedAt: null,
                   isDraft: false,
@@ -279,6 +281,23 @@ describe("GitHubPullRequestProvider.getChangeRequest", () => {
       yield* read();
       yield* read();
       assert.strictEqual(comparisons(), 7);
+      const baseCalls = () =>
+        calls().filter(
+          (call) => call.args[0] === "api" && !String(call.stdin).includes("branchProtectionRule"),
+        );
+      assert.strictEqual(JSON.parse(baseCalls()[0]!.stdin!).variables.headRef, "aaa111");
+      head = undefined;
+      yield* read();
+      assert.strictEqual(
+        JSON.parse(baseCalls().at(-1)!.stdin!).variables.headRef,
+        "fork:feature/pull-request-detail",
+      );
+      for (state of ["CLOSED", "MERGED"]) {
+        const before = baseCalls().length;
+        yield* read();
+        assert.strictEqual(baseCalls().length, before + 1);
+        assert.isFalse(baseCalls().at(-1)!.stdin!.includes("compare("));
+      }
     }).pipe(Effect.provide(layer)),
   );
 

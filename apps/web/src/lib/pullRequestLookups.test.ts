@@ -25,7 +25,8 @@ import {
   clearPullRequestRecordsForEnvironment,
 } from "../environments/pullRequests/pullRequestRecordsStore";
 import { ensureEnvironmentApi } from "../environmentApi";
-import { pullRequestQueryKeys } from "./pullRequestsReactQuery";
+import { gitRunStackedActionMutationOptions } from "./gitReactQuery";
+import { invalidateBranchLookup, pullRequestQueryKeys } from "./pullRequestsReactQuery";
 import { pullRequestLookupQueryOptions } from "./pullRequestLookups";
 
 const ENVIRONMENT = EnvironmentId.make("environment-a");
@@ -233,6 +234,131 @@ describe("pull request lookups", () => {
     await fetch();
     expect(lookup).toHaveBeenCalledTimes(2);
   });
+
+  it("keeps settled and missing branches fresh until ten minutes and open branches for thirty seconds", async () => {
+    const client = new QueryClient();
+    const lookup = vi.fn(async (input: PullRequestLookupInput) => ({
+      supported: true,
+      answers: input.items.map((item) => ({
+        item,
+        answeredAt: new Date().toISOString(),
+        pullRequest: null,
+      })),
+    }));
+    vi.mocked(ensureEnvironmentApi).mockReturnValue({ pullRequests: { lookup } } as never);
+    const options = ["open", "merged", "closed", "missing"].map((branch, i) => {
+      const opt = pullRequestLookupQueryOptions({ ...lookupRequest(i), item: { branch } });
+      client.setQueryData(opt.queryKey, {
+        supported: true,
+        answeredAt: new Date().toISOString(),
+        pullRequest: branch === "missing" ? null : { state: branch, number: i + 1 },
+      } as never);
+      return opt;
+    });
+    const mount = () => Promise.all(options.map((opt) => client.fetchQuery(opt)));
+    vi.setSystemTime(Date.now() + 30_000);
+    await mount();
+    expect(lookup.mock.calls[0]![0].items).toEqual([{ branch: "open" }]);
+    vi.setSystemTime(Date.now() + 570_000);
+    await mount();
+    expect(lookup.mock.calls[1]![0].items).toEqual([
+      { branch: "merged" },
+      { branch: "closed" },
+      { branch: "missing" },
+    ]);
+  });
+
+  it("rechecks the affected branch after PR creation and newer checkout observations", async () => {
+    const queryClient = new QueryClient();
+    const lookup = vi.fn(async (input: PullRequestLookupInput) => ({
+      supported: true,
+      answers: input.items.map((item) => ({
+        item,
+        answeredAt: new Date().toISOString(),
+        pullRequest: null,
+      })),
+    }));
+    vi.mocked(ensureEnvironmentApi).mockReturnValue({ pullRequests: { lookup } } as never);
+    const options = ["new", "active", "unrelated"].map((branch) =>
+      pullRequestLookupQueryOptions({ ...lookupRequest(1), host: "github.com", item: { branch } }),
+    );
+    const mount = () => Promise.all(options.map((opt) => queryClient.fetchQuery(opt)));
+    await mount();
+    const action = gitRunStackedActionMutationOptions({
+      environmentId: ENVIRONMENT,
+      projectId: PROJECT,
+      cwd: "/repo",
+      queryClient,
+    });
+    await action.onSuccess!(
+      { pr: { status: "created", headBranch: "new" } } as never,
+      {} as never,
+      undefined,
+      undefined as never,
+    );
+    vi.setSystemTime(Date.now() + 1_000);
+    invalidateBranchLookup(queryClient, ENVIRONMENT, {
+      branch: "active",
+      record: {
+        provider: "github",
+        host: "github.com",
+        repository: "owner/repo",
+        headBranch: "active",
+        number: 9,
+        state: "open",
+        url: "https://github.com/owner/repo/pull/9",
+        title: "New",
+        sequence: 1,
+        observedAt: new Date().toISOString(),
+      },
+    });
+    await mount();
+    expect(lookup.mock.calls[1]![0]).toMatchObject({
+      force: true,
+      items: [{ branch: "new" }, { branch: "active" }],
+    });
+    expect(lookup).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["tools", "Org/Project/Tools", "dev.azure.com", true],
+    ["Org/Project/Tools", "tools", "dev.azure.com", true],
+    ["Org/Other/Tools", "Org/Project/Tools", "dev.azure.com", false],
+    ["tools", "Org/Project/Tools", "github.com", false],
+  ] as const)(
+    "matches Azure observation %s against %s on %s",
+    (repository, cached, host, matches) => {
+      const client = new QueryClient();
+      const key = pullRequestQueryKeys.lookup(
+        ENVIRONMENT,
+        PROJECT,
+        cached,
+        { branch: "topic" },
+        host,
+      );
+      client.setQueryData(key, {
+        supported: true,
+        answeredAt: new Date().toISOString(),
+        pullRequest: null,
+      });
+      invalidateBranchLookup(client, ENVIRONMENT, {
+        branch: "topic",
+        record: {
+          provider: "azure-devops",
+          host: "dev.azure.com",
+          repository,
+          headBranch: "topic",
+          number: 9,
+          state: "open",
+          url: "https://dev.azure.com/Org/Project/_git/Tools/pullrequest/9",
+          title: "New",
+          sequence: 1,
+          observedAt: new Date(Date.now() + 1_000).toISOString(),
+        },
+      });
+      expect(client.getQueryState(key)?.isInvalidated).toBe(matches);
+    },
+  );
 
   it("asks the host again only about answers that can still move", async () => {
     const asked: number[] = [];
