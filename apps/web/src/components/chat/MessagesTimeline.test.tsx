@@ -2077,7 +2077,7 @@ describe("MessagesTimeline", () => {
         />,
       );
 
-      expect(markup).toContain("to GPT-6 Astra 2");
+      expect(markup.replace(/<[^>]+>/gu, "")).toContain("to GPT-6 Astra 2");
       expect(markup).toContain('data-timeline-row-kind="review-arrival"');
       expect(markup).toContain("It leaks when the write fails.");
       expect(markup).toContain("independent review");
@@ -2178,7 +2178,9 @@ describe("MessagesTimeline", () => {
         />,
       );
       expect(answered).not.toContain("when done");
-      expect(answered).toContain("Sent GPT-6 Astra 2&#x27;s answer to Opus 5.5");
+      expect(answered.replace(/<[^>]+>/gu, "")).toContain(
+        "Sent GPT-6 Astra 2&#x27;s answer to Opus 5.5",
+      );
     });
 
     it("names an agent a room tool call gave by its id, on the step and on the working line", async () => {
@@ -2254,7 +2256,8 @@ describe("MessagesTimeline", () => {
 
       // In a room the hand-off reads as its writer speaking: name, then to whom.
       expect(markup).toContain(">Opus 5.5</span>");
-      expect(markup).toContain("→ GPT-6 Astra 2");
+      expect(markup.replace(/<[^>]+>/gu, "")).toContain("Opus 5.5·Highto GPT-6 Astra 2");
+      expect(markup).not.toContain("→");
       expect(markup).toContain("handed off");
       expect(markup).toContain("Cancelled: GPT-6 Astra 2 left the room.");
     });

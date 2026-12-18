@@ -27,7 +27,7 @@ export const RoomReviewTag = memo(function RoomReviewTag(props: {
           <button
             type="button"
             data-room-review-tag="true"
-            className="shrink-0 font-mono text-[10.5px] text-muted-foreground underline decoration-dotted underline-offset-2 transition-colors hover:text-foreground"
+            className="shrink-0 cursor-pointer text-xs leading-4 text-muted-foreground underline decoration-dotted underline-offset-2 transition-colors hover:text-foreground"
           />
         }
       >

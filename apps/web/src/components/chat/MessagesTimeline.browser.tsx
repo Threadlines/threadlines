@@ -1074,11 +1074,13 @@ describe("MessagesTimeline", () => {
         await expect.element(page.getByText(QUESTION)).toBeVisible();
         const captions = [...document.querySelectorAll<HTMLElement>("[data-message-addressee]")];
         // The mark's own text (an instance's letter) aside.
-        const words = (caption: HTMLElement) =>
-          [...caption.childNodes]
-            .filter((node) => !(node instanceof Element && node.querySelector("svg")))
-            .map((node) => node.textContent)
-            .join("");
+        const words = (caption: HTMLElement) => {
+          const copy = caption.cloneNode(true) as HTMLElement;
+          copy
+            .querySelectorAll("[data-chat-caption-agent] > :not(:last-child)")
+            .forEach((mark) => mark.remove());
+          return copy.textContent;
+        };
         expect(captions.map(words).toSorted()).toEqual([
           "to GPT-6-Astra",
           "to GPT-6-Astra · on the side",
@@ -3098,5 +3100,276 @@ describe("MessagesTimeline", () => {
     } finally {
       await screen.unmount();
     }
+  });
+  describe("chat captions", () => {
+    const at = (second: number) => `2026-04-13T12:01:${String(second).padStart(2, "0")}.000Z`;
+    const entries = deriveProviderInstanceEntries(
+      (["claudeAgent", "codex"] as const).map((driver) => ({
+        driver: ProviderDriverKind.make(driver),
+        instanceId: ProviderInstanceId.make(driver),
+        displayName: driver,
+        enabled: true,
+        installed: true,
+        status: "ready" as const,
+        auth: { status: "authenticated" as const },
+        checkedAt: MESSAGE_CREATED_AT,
+        version: null,
+        models: [],
+        slashCommands: [],
+        skills: [],
+      })),
+    );
+    const astra = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
+    const neon = ThreadParticipantId.make("1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9");
+    const gone = ThreadParticipantId.make("9f8e7d6c-5b4a-4398-8877-665544332211");
+    const label = (name: string, driver: string | null) => ({
+      name,
+      modelName: name,
+      role: null,
+      left: false,
+      guest: false,
+      reasoning: "High",
+      entry: driver === null ? undefined : entries.find((e) => e.driverKind === driver),
+    });
+    const roomAgents = new Map([
+      ["primary", label("Opus 5.5", "claudeAgent")],
+      [astra as string, label("GPT-6.3-Astra", "codex")],
+      // No provider entry: its name shows with no mark.
+      [neon as string, label("Gemini 4 Neon", null)],
+    ]);
+    const turn = TurnId.make("turn-captions");
+    const message = (
+      id: string,
+      second: number,
+      text: string,
+      more: Partial<ChatMessage> = {},
+    ) => ({
+      id,
+      kind: "message" as const,
+      createdAt: at(second),
+      message: {
+        id: MessageId.make(id),
+        role: "user" as const,
+        createdAt: at(second),
+        streaming: false,
+        text,
+        ...more,
+      } as ChatMessage,
+    });
+    const reviewInput = {
+      batchId: CommandId.make("batch-captions"),
+      basis: { kind: "uncommitted" as const, files: 2, capturedAt: at(1), truncated: false },
+      diff: "+try {",
+    };
+    const review = (id: string, participantId: ThreadParticipantId): SideAnswerView => {
+      const sideTurnId = SideTurnId.make("side-" + id);
+      return {
+        sideTurnId,
+        participantId,
+        kind: "review",
+        askedBy: { participantId: null },
+        question: {
+          id: MessageId.make("q-" + id),
+          role: "user",
+          createdAt: at(40),
+          streaming: false,
+          text: "Check the retry fix for lock leaks.",
+          sideTurnId,
+          participantId,
+          requestId: RoomAgentRequestId.make("r-" + id),
+          fromAgent: { participantId: null },
+          requestKind: "review",
+          reviewInput,
+        },
+        answer: null,
+        steps: [],
+        state: "answering",
+        error: null,
+      };
+    };
+    const lateAsk = SideTurnId.make("side-late");
+    const lateRequest = RoomAgentRequestId.make("r-late");
+    const sideAnswers: SideAnswerView[] = [
+      {
+        sideTurnId: lateAsk,
+        participantId: astra,
+        kind: "ask",
+        askedBy: { participantId: null },
+        question: {
+          id: MessageId.make("q-late"),
+          role: "user",
+          createdAt: at(30),
+          streaming: false,
+          text: "Why does the retry loop?",
+          sideTurnId: lateAsk,
+          participantId: astra,
+          requestId: lateRequest,
+          fromAgent: { participantId: null },
+          requestKind: "ask",
+          requestOutcome: "answered",
+        },
+        answer: {
+          id: MessageId.make("a-late"),
+          role: "assistant",
+          createdAt: at(32),
+          streaming: false,
+          text: "The backoff never caps.",
+          participantId: astra,
+          sideTurnId: lateAsk,
+        },
+        steps: [],
+        state: "answered",
+        error: null,
+      },
+      review("astra", astra),
+      review("neon", neon),
+    ];
+    const timelineEntries = [
+      message("to-astra", 0, "Review the retry fix.", { participantId: astra }),
+      {
+        id: "work-1",
+        kind: "work" as const,
+        createdAt: at(2),
+        entry: {
+          id: "work-1",
+          createdAt: at(2),
+          label: "Read file",
+          tone: "tool" as const,
+          itemType: "dynamic_tool_call" as const,
+          toolTitle: "Read file",
+          detail: "src/retry.ts",
+          executionState: "completed" as const,
+          turnId: turn,
+        },
+      },
+      message("own-hand-off", 3, "Take the migration from here.", {
+        participantId: astra,
+        fromAgent: { participantId: null },
+        requestKind: "hand_off",
+        turnId: turn,
+      }),
+      message("other-review", 4, "Check the lock is released on every path.", {
+        participantId: astra,
+        fromAgent: { participantId: neon },
+        requestKind: "review",
+        reviewInput,
+        turnId: turn,
+      }),
+      {
+        id: "answer-1",
+        kind: "message" as const,
+        createdAt: at(5),
+        message: {
+          id: MessageId.make("answer-1"),
+          role: "assistant" as const,
+          createdAt: at(5),
+          completedAt: at(6),
+          streaming: false,
+          text: "Astra has the migration.",
+          turnId: turn,
+        } as ChatMessage,
+      },
+      message("thanks", 7, "Thanks."),
+      message("reply", 8, "The migration is in.", {
+        fromAgent: { participantId: astra },
+        requestKind: "reply",
+      }),
+      message("from-gone", 9, "Here is what I found.", {
+        fromAgent: { participantId: gone },
+        requestKind: "hand_off",
+      }),
+      message("thread", 10, "Add a test for the timeout path.", {
+        fromThread: {
+          threadId: ThreadId.make("thread-parent"),
+          requestId: ChildRequestId.make("request-parent"),
+          kind: "request",
+        },
+      }),
+      message("outside", 11, "Fix the flaky upload test.", {
+        fromOutside: {
+          connectionId: OutsideAgentConnectionId.make("connection-claude"),
+          name: "Claude Code",
+        },
+      }),
+      message("after-move", 12, "Carry on with the retry fix.", { afterMove: true }),
+      message("invite", 13, "Review the retry fix.", {
+        participantId: neon,
+        fromAgent: { participantId: null },
+        requestKind: "invite",
+        invite: {
+          reason: "A second model should check the backoff.",
+          suggestion: "review",
+          billing: {
+            instanceId: ProviderInstanceId.make("antigravity"),
+            label: "Antigravity · API key",
+            perUse: true,
+          },
+        },
+      }),
+      message("late-reply", 33, "The backoff never caps.", {
+        fromAgent: { participantId: astra },
+        requestId: lateRequest,
+        requestKind: "reply",
+      }),
+    ];
+    const captionScene = (width: number) => (
+      <div style={{ width }}>
+        <MessagesTimeline
+          {...buildProps()}
+          roomAgents={roomAgents}
+          sideAnswers={sideAnswers}
+          onStopSideAnswer={vi.fn()}
+          onOpenThread={vi.fn()}
+          timelineEntries={timelineEntries as never}
+        />
+      </div>
+    );
+
+    it("draws every caption in the body font, with a mark for each agent that has a provider", async () => {
+      await waitForProductionStyles();
+      const screen = await renderTimeline(captionScene(700));
+      try {
+        await expect.element(page.getByText("The backoff never caps.").first()).toBeVisible();
+        // A caption's words, without its copy button.
+        const text = (element: Element) => {
+          const copy = element.cloneNode(true) as Element;
+          copy.querySelectorAll('[aria-label^="Copy"]').forEach((button) => button.remove());
+          return (copy.textContent ?? "").replace(/\s+/gu, " ").trim();
+        };
+        const captions = [...document.querySelectorAll("[data-chat-caption]")];
+        expect(captions.map(text)).toEqual([
+          "to GPT-6.3-Astra",
+          "to GPT-6.3-Astra",
+          "to GPT-6.3-Astra",
+          "to Opus 5.5",
+          "an agent that left",
+          "The thread that started it · request",
+          "Claude Code · outside Threadlines",
+          "Threadlines · to the agent, about the move",
+          "Opus 5.5 to Gemini 4 Neon · wants a review",
+          "Antigravity · API key · billed per use · the request",
+          "Sent GPT-6.3-Astra's answer to Opus 5.5",
+          "to GPT-6.3-Astra and Gemini 4 Neon · independent review",
+        ]);
+        // No arrows, and nothing in a caption in the typewriter font.
+        expect(captions.some((caption) => caption.textContent?.includes("→"))).toBe(false);
+        for (const element of captions.flatMap((caption) => [
+          caption,
+          ...caption.querySelectorAll("*"),
+        ])) {
+          expect(getComputedStyle(element).fontFamily.toLowerCase()).not.toMatch(/mono/u);
+        }
+        // An agent with a provider shows its mark before its name; one without shows none.
+        const marked = (name: string) =>
+          [
+            ...document.querySelectorAll(`[data-chat-caption] [data-chat-caption-agent="${name}"]`),
+          ].map((agent) => agent.childElementCount === 2);
+        expect(marked("GPT-6.3-Astra")).toEqual([true, true, true, true, true]);
+        expect(marked("Opus 5.5")).toEqual([true, true, true]);
+        expect(marked("Gemini 4 Neon")).toEqual([false, false]);
+      } finally {
+        await screen.unmount();
+      }
+    });
   });
 });
