@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
-import { EventId, TurnId, type OrchestrationThreadActivity } from "@threadlines/contracts";
+import {
+  EventId,
+  MessageId,
+  SideTurnId,
+  TurnId,
+  type OrchestrationThreadActivity,
+} from "@threadlines/contracts";
 import { deriveWorkLogEntries, type WorkLogEntry } from "../../session-logic";
 import type { ChatMessage } from "../../types";
 import {
@@ -2562,5 +2568,205 @@ describe("estimateTimelineRowHeight", () => {
     expect(estimateTimelineRowHeight(softWrapped, 390, { hasAuthorLine: false })).toBe(
       estimateTimelineRowHeight(singleLine, 390, { hasAuthorLine: false }),
     );
+  });
+});
+
+describe("streaming timeline prefix", () => {
+  const createdAt = "2026-01-01T00:00:00Z";
+  const old = TurnId.make("old");
+  const active = TurnId.make("active");
+  function message(id: string, role: "user" | "assistant", turnId: TurnId, text = id) {
+    return {
+      id,
+      kind: "message" as const,
+      createdAt,
+      message: {
+        id: MessageId.make(id),
+        text,
+        role,
+        turnId,
+        createdAt,
+        streaming: role === "assistant" && turnId === active,
+      },
+    };
+  }
+  function work(id: string, turnId: TurnId, fields: Partial<WorkLogEntry> = {}) {
+    return {
+      id,
+      kind: "work" as const,
+      createdAt,
+      entry: { id, createdAt, tone: "tool" as const, label: id, turnId, ...fields },
+    };
+  }
+  function page(version: number, turnId: TurnId) {
+    return {
+      id: "page-" + version,
+      kind: "page" as const,
+      createdAt,
+      page: {
+        pageId: "page" as never,
+        versionId: String(version) as never,
+        version,
+        turnId,
+        participantId: null,
+        title: "Chart",
+        kind: "html" as const,
+        height: 400,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    };
+  }
+  type Input = Parameters<typeof deriveMessagesTimelineRows>[0];
+  function stream(): Input {
+    return {
+      timelineEntries: [
+        message("first", "user", old),
+        work("step", old),
+        message("answer", "assistant", old),
+        page(1, old),
+        message("next", "user", active),
+        work("start", active, { providerLifecyclePhase: "preparing" }),
+        work("command", active, { executionState: "running", command: "ls" }),
+        page(2, active),
+      ],
+      isWorking: true,
+      activeTurnInProgress: true,
+      activeTurnId: active,
+      activeTurnStartedAt: createdAt,
+      turnDiffSummaryByAssistantMessageId: new Map(),
+      revertTurnCountByUserMessageId: new Map([[MessageId.make("first"), 1]]),
+    };
+  }
+  function check(input: Input) {
+    const rows = deriveMessagesTimelineRows(input);
+    // A new first message forces independent, full placement.
+    expect(rows).toStrictEqual(deriveMessagesTimelineRows(structuredClone(input)));
+    return rows;
+  }
+  it("reuses the prefix through work and text chunks, then settles and starts another turn", () => {
+    const input = stream();
+    const first = check(input);
+    let stable = computeStableMessagesTimelineRows(first, NO_STABLE_TIMELINE_ROWS);
+    for (let chunk = 0; chunk < 30; chunk++) {
+      const entries = input.timelineEntries.map((e) =>
+        e.kind === "work" ? { ...e, entry: { ...e.entry } } : { ...e },
+      );
+      entries.push(work("thinking", active, { tone: "thinking", detail: String(chunk) }));
+      if (chunk > 1) entries.push(message("reply", "assistant", active, "x".repeat(chunk)));
+      if (chunk > 10) entries.push(page(3, active));
+      const rows = check({
+        ...input,
+        timelineEntries: entries,
+        sideAnswers: [],
+        activeStatusLabel: String(chunk),
+        revertTurnCountByUserMessageId: new Map(input.revertTurnCountByUserMessageId),
+      });
+      expect(rows[0]).toBe(first[0]);
+      expect(rows.find((r) => r.id === "answer")).toBe(first.find((r) => r.id === "answer"));
+      expect(rows.find((r) => r.id === "page-2")).toMatchObject({ updated: true });
+      stable = computeStableMessagesTimelineRows(rows, stable);
+      expect(stable.result).toStrictEqual(rows);
+      expect(stable.result[0]).toBe(first[0]);
+    }
+    const reply = message("reply", "assistant", active);
+    reply.message.streaming = false;
+    const finished = [...input.timelineEntries, reply];
+    check({ ...input, timelineEntries: finished, isWorking: false, activeTurnInProgress: false });
+    const next = TurnId.make("next");
+    const following = [...finished, message("third", "user", next), work("read", next)];
+    check({ ...input, timelineEntries: following, activeTurnId: next });
+    check({
+      ...input,
+      timelineEntries: [...following, message("last", "assistant", next)],
+      activeTurnId: next,
+    });
+  });
+  it("keeps the prefix when only the suffix reorders, without reading the full index", () => {
+    const rows = check(stream());
+    const first = computeStableMessagesTimelineRows(rows, NO_STABLE_TIMELINE_ROWS);
+    const previous = {
+      result: first.result,
+      shared: first.shared,
+      get byId(): typeof first.byId {
+        throw new Error("indexed the completed prefix");
+      },
+    };
+    const moved = [...rows.slice(0, -2), { ...rows.at(-1)! }, { ...rows.at(-2)! }];
+    const next = computeStableMessagesTimelineRows(moved, previous);
+    expect(next.result.at(-2)).toBe(first.result.at(-1));
+    expect(next.result.at(-1)).toBe(first.result.at(-2));
+    expect(next.byId.get(rows[0]!.id)).toBe(first.result[0]);
+    expect(next.byId.size).toBe(rows.length);
+  });
+
+  it("invalidates on reverts, late work, steering and room placements", () => {
+    const input = stream();
+    const entries = input.timelineEntries;
+    check(input);
+    const diff = { turnId: old, completedAt: createdAt, files: [], checkpointTurnCount: 3 };
+    const turnDiffSummaryByAssistantMessageId = new Map([[MessageId.make("answer"), diff]]);
+    const updated = check({ ...input, turnDiffSummaryByAssistantMessageId });
+    expect(updated.find((row) => row.id === "answer")).toMatchObject({
+      assistantTurnDiffSummary: diff,
+    });
+    check(input);
+    check({
+      ...input,
+      noteSuggestions: [
+        {
+          id: "note" as never,
+          projectId: "project" as never,
+          title: "Note",
+          summary: "Summary",
+          text: "Text",
+          author: {
+            kind: "agent",
+            threadId: "thread" as never,
+            participantId: null,
+            agentName: "Codex",
+          },
+          turnId: old,
+          createdAt,
+        },
+      ],
+    });
+    check({ ...input, revertTurnCountByUserMessageId: new Map() });
+    check({
+      ...input,
+      timelineEntries: [...entries, work("late", old), message("new", "assistant", active)],
+    });
+    const steering = [
+      ...entries,
+      message("part", "assistant", active),
+      message("steer", "user", active),
+      work("more", active),
+    ];
+    check({ ...input, timelineEntries: steering });
+    check({ ...input, timelineEntries: [...steering, message("final", "assistant", active)] });
+    const sideTurnId = SideTurnId.make("side");
+    const sideAnswers = [
+      {
+        sideTurnId,
+        participantId: null,
+        kind: "ask" as const,
+        askedBy: null,
+        question: { ...message("ask", "user", old).message, sideTurnId },
+        answer: { ...message("result", "assistant", old).message, sideTurnId },
+        steps: [],
+        state: "answered" as const,
+        error: null,
+      },
+    ];
+    check(input);
+    for (const open of [false, true]) {
+      check({
+        ...input,
+        sideAnswers,
+        openedSideTurns: new Map([[sideTurnId, open]]),
+        pendingSideTurnIds: new Set(open ? [] : [sideTurnId]),
+      });
+    }
+    check({ ...input, timelineEntries: [...entries, message("reply", "assistant", active)] });
   });
 });

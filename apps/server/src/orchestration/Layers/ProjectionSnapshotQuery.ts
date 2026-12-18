@@ -165,6 +165,8 @@ import {
   type ProjectionSnapshotQueryShape,
 } from "../Services/ProjectionSnapshotQuery.ts";
 
+import { previousMessageSentFrom } from "../messageSentFrom.ts";
+
 const decodeReadModel = Schema.decodeUnknownEffect(OrchestrationReadModel);
 const decodeProjectCatalog = Schema.decodeUnknownEffect(OrchestrationProjectCatalogSnapshot);
 const decodeShellSnapshot = Schema.decodeUnknownEffect(OrchestrationShellSnapshot);
@@ -2235,6 +2237,91 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         WHERE thread_id = ${threadId} AND message_id = ${messageId}
       `,
   });
+
+  // A failed turn never told the agent about the device. Read backwards
+  // through answered turns, including steers, without fetching transcripts.
+  const previousDeviceRows = SqlSchema.findAll({
+    Request: Schema.Struct({ threadId: ThreadId, messageId: MessageId, limit: Schema.Number }),
+    Result: Schema.Struct({
+      id: MessageId,
+      role: Schema.Literals(["assistant", "user"]),
+      turnId: Schema.NullOr(TurnId),
+      sentFrom: Schema.NullOr(Schema.fromJsonString(MessageSentFrom)),
+      text: Schema.String,
+    }),
+    execute: ({ threadId, messageId, limit }) => sql`
+      SELECT message_id AS id, role, turn_id AS "turnId", sent_from AS "sentFrom",
+        CASE WHEN role = 'user' AND sent_from IS NOT NULL THEN text ELSE '' END AS text
+      FROM projection_thread_messages
+      WHERE thread_id = ${threadId} AND role IN ('assistant', 'user')
+        AND participant_id IS NULL AND side_turn_id IS NULL AND imported IS NOT 1
+        AND (coalesce(event_sequence,-1), created_at, message_id) < (
+          SELECT coalesce(event_sequence,-1), created_at, message_id FROM projection_thread_messages
+          WHERE thread_id = ${threadId} AND message_id = ${messageId}
+        )
+      ORDER BY event_sequence DESC, created_at DESC, message_id DESC LIMIT ${limit}
+    `,
+  });
+
+  const previousDevice = (threadId: ThreadId, messageId: MessageId) =>
+    Effect.gen(function* () {
+      for (let limit = 8; ; limit *= 2) {
+        const rows = yield* previousDeviceRows({ threadId, messageId, limit }).pipe(
+          Effect.mapError(
+            toPersistenceSqlOrDecodeError(
+              "ProjectionSnapshotQuery.previousDevice:query",
+              "ProjectionSnapshotQuery.previousDevice:decodeRows",
+            ),
+          ),
+        );
+        const previous = previousMessageSentFrom(
+          rows.map(({ sentFrom, ...row }) => (sentFrom ? { ...row, sentFrom } : row)).toReversed(),
+          null,
+          null,
+        );
+        if (previous || rows.length < limit) return previous;
+        // A first desktop send in a legacy transcript has no earlier device.
+        // Leave that history in SQLite instead of decoding it page by page.
+        if (limit === 8) {
+          const earlier = yield* sql`SELECT 1 FROM projection_thread_messages
+            WHERE thread_id = ${threadId} AND role = 'user' AND sent_from IS NOT NULL
+              AND message_id <> ${messageId} AND participant_id IS NULL
+              AND side_turn_id IS NULL AND imported IS NOT 1 LIMIT 1`.pipe(
+            Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.hasEarlierDevice")),
+          );
+          if (earlier.length === 0) return undefined;
+        }
+      }
+    });
+
+  // Fork and setup records only survive in the recent activity window.
+  // Limit by the ordering index before inspecting kinds, without decoding
+  // tool payloads. A finished setup needs no note after an assistant reply.
+  const needsTurnHistory = (threadId: ThreadId, worktree: boolean) =>
+    sql`
+    WITH recent AS (
+      SELECT rowid AS id FROM projection_thread_activities WHERE thread_id = ${threadId}
+      ORDER BY event_sequence DESC, sequence DESC, created_at DESC, activity_id DESC
+      LIMIT ${MAX_THREAD_ACTIVITIES}
+    ), relevant AS (
+      SELECT kind, created_at, event_sequence, sequence, activity_id FROM projection_thread_activities
+      WHERE rowid IN (SELECT id FROM recent)
+        AND (kind = 'thread.fork.context' OR (${worktree ? 1 : 0} AND kind GLOB 'setup-script.*'))
+    ), setup AS (
+      SELECT * FROM relevant WHERE kind GLOB 'setup-script.*'
+      ORDER BY event_sequence DESC, sequence DESC, created_at DESC, activity_id DESC LIMIT 1
+    )
+    SELECT 1 FROM relevant WHERE kind = 'thread.fork.context'
+    UNION ALL SELECT 1 FROM setup WHERE kind <> 'setup-script.skipped' AND (
+      kind NOT IN ('setup-script.finished', 'setup-script.failed') OR NOT EXISTS (
+        SELECT 1 FROM projection_thread_messages WHERE thread_id = ${threadId}
+          AND role = 'assistant' AND created_at > setup.created_at
+      )
+    ) LIMIT 1
+  `.pipe(
+      Effect.map((rows) => rows.length > 0),
+      Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.needsTurnHistory")),
+    );
 
   const getAssistantMessageIdForTurnRow = SqlSchema.findOneOption({
     Request: Schema.Struct({ threadId: ThreadId, turnId: TurnId }),
@@ -5362,10 +5449,11 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       ),
     );
 
-  const getThreadDetailById: ProjectionSnapshotQueryShape["getThreadDetailById"] = (
-    threadId,
-    options,
-  ) =>
+  const readThread = (
+    threadId: ThreadId,
+    options?: Parameters<ProjectionSnapshotQueryShape["getThreadDetailById"]>[1],
+    turnMessageId?: MessageId,
+  ): ReturnType<NonNullable<ProjectionSnapshotQueryShape["getThreadForTurnStart"]>> =>
     Effect.gen(function* () {
       // Check eligibility before loading messages, activities and other history.
       const threadRow = yield* getActiveThreadRowById({ ...options, threadId }).pipe(
@@ -5377,9 +5465,24 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         ),
       );
       if (Option.isNone(threadRow)) {
-        return Option.none<OrchestrationThread>();
+        return Option.none();
       }
 
+      const row = threadRow.value;
+      const narrow =
+        turnMessageId !== undefined &&
+        !row.participants?.length &&
+        !row.scheduledRun &&
+        !row.movedFrom &&
+        !row.parentThreadId &&
+        !row.remoteOrigin &&
+        !row.outsideOrigin &&
+        !row.historySeedOwed &&
+        !row.moveRestoreOwed &&
+        !(yield* needsTurnHistory(threadId, row.worktreePath !== null));
+
+      const historyOnly = <A, E>(read: Effect.Effect<ReadonlyArray<A>, E>) =>
+        narrow ? Effect.succeed<ReadonlyArray<A>>([]) : read;
       const [
         messageRows,
         proposedPlanRows,
@@ -5393,7 +5496,12 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         commandRequestRows,
         commandRunRows,
       ] = yield* Effect.all([
-        listThreadMessageRowsByThread({ threadId }).pipe(
+        (narrow
+          ? getThreadMessageRow({ threadId, messageId: turnMessageId }).pipe(
+              Effect.map(Option.toArray),
+            )
+          : listThreadMessageRowsByThread({ threadId })
+        ).pipe(
           Effect.mapError(
             toPersistenceSqlOrDecodeError(
               "ProjectionSnapshotQuery.getThreadDetailById:listMessages:query",
@@ -5402,6 +5510,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           ),
         ),
         listThreadProposedPlanRowsByThread({ threadId }).pipe(
+          historyOnly,
           Effect.mapError(
             toPersistenceSqlOrDecodeError(
               "ProjectionSnapshotQuery.getThreadDetailById:listPlans:query",
@@ -5413,6 +5522,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           threadId,
           latestTurnId: threadRow.value.latestTurnId,
         }).pipe(
+          historyOnly,
           Effect.mapError(
             toPersistenceSqlOrDecodeError(
               "ProjectionSnapshotQuery.getThreadDetailById:listActivities:query",
@@ -5421,6 +5531,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           ),
         ),
         listThreadSubagentRowsByThread({ threadId }).pipe(
+          historyOnly,
           Effect.mapError(
             toPersistenceSqlOrDecodeError(
               "ProjectionSnapshotQuery.getThreadDetailById:listSubagents:query",
@@ -5429,6 +5540,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           ),
         ),
         listCheckpointRowsByThread({ threadId }).pipe(
+          historyOnly,
           Effect.mapError(
             toPersistenceSqlOrDecodeError(
               "ProjectionSnapshotQuery.getThreadDetailById:listCheckpoints:query",
@@ -5453,6 +5565,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           ),
         ),
         listThreadPageRowsByThread({ threadId }).pipe(
+          historyOnly,
           Effect.mapError(
             toPersistenceSqlOrDecodeError(
               "ProjectionSnapshotQuery.getThreadDetailById:listPages:query",
@@ -5461,6 +5574,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           ),
         ),
         listThreadWorkflowRunRowsByThread({ threadId }).pipe(
+          historyOnly,
           Effect.mapError(
             toPersistenceSqlOrDecodeError(
               "ProjectionSnapshotQuery.getThreadDetailById:listWorkflowRuns:query",
@@ -5469,6 +5583,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           ),
         ),
         listCommandRequestRowsByThread({ threadId }).pipe(
+          historyOnly,
           Effect.mapError(
             toPersistenceSqlOrDecodeError(
               "ProjectionSnapshotQuery.getThreadDetailById:listCommandRequests:query",
@@ -5477,6 +5592,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           ),
         ),
         listCommandRunRowsByThread({ threadId }).pipe(
+          historyOnly,
           Effect.mapError(
             toPersistenceSqlOrDecodeError(
               "ProjectionSnapshotQuery.getThreadDetailById:listCommandRuns:query",
@@ -5555,13 +5671,24 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         diffStatBaselineTurnCount: threadRow.value.diffStatBaselineTurnCount ?? 0,
       };
 
-      return Option.some(
-        yield* decodeThread(thread).pipe(
-          Effect.mapError(
-            toPersistenceDecodeError("ProjectionSnapshotQuery.getThreadDetailById:decodeThread"),
-          ),
+      const decoded = yield* decodeThread(thread).pipe(
+        Effect.mapError(
+          toPersistenceDecodeError("ProjectionSnapshotQuery.getThreadDetailById:decodeThread"),
         ),
       );
+      if (!narrow) return Option.some({ thread: decoded, first: undefined, previous: undefined });
+      const other = yield* sql`SELECT 1 FROM projection_thread_messages
+        WHERE thread_id = ${threadId} AND role = 'user' AND message_id <> ${turnMessageId} LIMIT 1`.pipe(
+        Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.hasOtherUserMessage")),
+      );
+      const current = decoded.messages[0];
+      const previous =
+        current?.sentFrom?.kind === "computer" &&
+        current.sentFrom.place !== "elsewhere" &&
+        other.length > 0
+          ? yield* previousDevice(threadId, turnMessageId)
+          : undefined;
+      return Option.some({ thread: decoded, first: other.length === 0, previous });
     });
 
   return {
@@ -5611,7 +5738,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.hasStartedWorktreeSetup")),
       ),
     listActiveThreadWorkspacePaths,
-    getThreadDetailById,
+    getThreadDetailById: (threadId, options) =>
+      readThread(threadId, options).pipe(Effect.map(Option.map((result) => result.thread))),
+    getThreadForTurnStart: (threadId, messageId) => readThread(threadId, undefined, messageId),
     getTurnActivities,
     getThreadMessage,
     hasAssistantMessageForTurn,

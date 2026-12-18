@@ -22,9 +22,11 @@ import {
   canMarkThreadDone,
   familyParentKeyOf,
   fileInboxThreads,
+  inboxThreadKey,
+  type FiledInboxThread,
   freshThreadDoneOverride,
   resolveDoneTimestamp,
-  resolveInboxThreadStatus,
+  seenInboxThread,
   type ThreadStatusPill,
   wasOpenThreadInLiveFamily,
 } from "../components/Sidebar.logic";
@@ -59,6 +61,7 @@ import type { Project, SidebarThreadSummary } from "../types";
 import { leadThreadKeysOf } from "../leadChat";
 import { useUiStateStore } from "../uiStateStore";
 import { useSettings } from "./useSettings";
+import { useKept } from "./useStableIdentity";
 import { useSharedTimeTick } from "./useSharedTimeTick";
 import { useSidebarProjectSnapshots } from "./useSidebarProjectSnapshots";
 
@@ -130,6 +133,18 @@ export interface InboxThreads {
 
 const InboxThreadsContext = createContext<InboxThreads | null>(null);
 
+function memoizeByIdentity<K extends object, V extends object | string>(derive: (key: K) => V) {
+  const cache = new WeakMap<K, V>();
+  return (key: K) => {
+    let value = cache.get(key);
+    if (value === undefined) {
+      value = derive(key);
+      cache.set(key, value);
+    }
+    return value;
+  };
+}
+
 /**
  * Derives the shared inbox once at the app shell so the sidebar, alert sounds,
  * taskbar status sync, family tabs, title menu, command palette, and boards
@@ -137,7 +152,7 @@ const InboxThreadsContext = createContext<InboxThreads | null>(null);
  */
 function useDerivedInboxThreads(): InboxThreads {
   const projects = useStore(useShallow(selectProjectsAcrossEnvironments));
-  const sidebarThreads = useStore(useShallow(selectSidebarThreadsAcrossEnvironments));
+  const sidebarThreads = useStore(selectSidebarThreadsAcrossEnvironments);
   // One listing for the whole sidebar: the Pull Requests row's count and every
   // thread row's badge read the same answer, so a poll costs one request.
   const openPullRequests = usePullRequestLists({
@@ -200,9 +215,11 @@ function useDerivedInboxThreads(): InboxThreads {
     },
     [physicalToLogicalKey, projectPhysicalKeyByScopedRef],
   );
-  const resolveThreadProjectKey = useCallback(
-    (thread: SidebarThreadSummary) =>
-      resolveProjectKeyForRef(scopeProjectRef(thread.environmentId, thread.projectId)),
+  const resolveThreadProjectKey = useMemo(
+    () =>
+      memoizeByIdentity((thread: SidebarThreadSummary) =>
+        resolveProjectKeyForRef(scopeProjectRef(thread.environmentId, thread.projectId)),
+      ),
     [resolveProjectKeyForRef],
   );
 
@@ -217,23 +234,48 @@ function useDerivedInboxThreads(): InboxThreads {
       ),
     [sidebarProjects],
   );
-  // ...and get their own lines under the General Chats row instead.
-  const generalChatThreads = useMemo(
-    () =>
-      sidebarThreads.filter(
-        (thread) =>
-          thread.archivedAt === null && generalChatProjectKeys.has(resolveThreadProjectKey(thread)),
-      ),
-    [generalChatProjectKeys, resolveThreadProjectKey, sidebarThreads],
+  const leadIds = useMemo(
+    () => new Set(projects.map((project) => project.leadThreadId)),
+    [projects],
   );
-  const inboxThreads = useMemo(
-    () =>
-      sidebarThreads.filter(
-        (thread) =>
-          thread.archivedAt === null &&
-          !generalChatProjectKeys.has(resolveThreadProjectKey(thread)),
-      ),
-    [generalChatProjectKeys, resolveThreadProjectKey, sidebarThreads],
+  const { generalChatThreads, inboxThreads, leads } = useMemo(() => {
+    const generalChatThreads: SidebarThreadSummary[] = [];
+    const inboxThreads: SidebarThreadSummary[] = [];
+    const leads: SidebarThreadSummary[] = [];
+    for (const thread of sidebarThreads) {
+      if (leadIds.has(thread.id)) leads.push(thread);
+      if (thread.archivedAt !== null) continue;
+      const target = generalChatProjectKeys.has(resolveThreadProjectKey(thread))
+        ? generalChatThreads
+        : inboxThreads;
+      target.push(thread);
+    }
+    return { generalChatThreads, inboxThreads, leads };
+  }, [generalChatProjectKeys, leadIds, resolveThreadProjectKey, sidebarThreads]);
+
+  // A stream changes the thread's timestamps, but the listings and lookups
+  // only depend on its repository, branch and linked pull requests.
+  const pullRequestThreads = useKept(
+    inboxThreads,
+    (a, b) =>
+      a.length === b.length &&
+      a.every((thread, index) => {
+        const next = b[index]!;
+        return (
+          thread === next ||
+          (thread.id === next.id &&
+            thread.environmentId === next.environmentId &&
+            thread.projectId === next.projectId &&
+            thread.branch === next.branch &&
+            (thread.linkedPullRequests === next.linkedPullRequests ||
+              ((thread.linkedPullRequests?.length ?? 0) ===
+                (next.linkedPullRequests?.length ?? 0) &&
+                (thread.linkedPullRequests ?? []).every((pr, index) => {
+                  const other = next.linkedPullRequests?.[index];
+                  return other?.number === pr.number && other.url === pr.url;
+                }))))
+        );
+      }),
   );
 
   // What the listings and lookups know about each inbox thread, built once for
@@ -251,11 +293,11 @@ function useDerivedInboxThreads(): InboxThreads {
     useMemo(
       () =>
         threadPullRequestLookupRequests({
-          threads: inboxThreads,
+          threads: pullRequestThreads,
           projects,
           openEntries: openPullRequests.entries,
         }),
-      [inboxThreads, openPullRequests.entries, projects],
+      [pullRequestThreads, openPullRequests.entries, projects],
     ),
   );
   // What each computer last heard about its pull requests, whoever asked: a
@@ -270,7 +312,7 @@ function useDerivedInboxThreads(): InboxThreads {
     ) {
       return byThreadKey;
     }
-    for (const thread of inboxThreads) {
+    for (const thread of pullRequestThreads) {
       const pullRequest = resolveThreadPullRequest({
         thread,
         gitStatus: null,
@@ -281,15 +323,12 @@ function useDerivedInboxThreads(): InboxThreads {
         records: pullRequestRecords(thread.environmentId),
       });
       if (pullRequest) {
-        byThreadKey.set(
-          scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
-          pullRequest,
-        );
+        byThreadKey.set(inboxThreadKey(thread), pullRequest);
       }
     }
     return byThreadKey;
   }, [
-    inboxThreads,
+    pullRequestThreads,
     openPullRequests.entries,
     projects,
     pullRequestLookups,
@@ -301,11 +340,11 @@ function useDerivedInboxThreads(): InboxThreads {
   // the thread waits for all of them before a landing files it.
   const linkedPullRequestsByThreadKey = useMemo(() => {
     const byThreadKey = new Map<string, readonly ThreadPullRequest[]>();
-    for (const thread of inboxThreads) {
+    for (const thread of pullRequestThreads) {
       if ((thread.linkedPullRequests?.length ?? 0) === 0) {
         continue;
       }
-      const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+      const threadKey = inboxThreadKey(thread);
       const linked = resolveLinkedThreadPullRequests({
         thread,
         ownNumber: pullRequestByThreadKey.get(threadKey)?.number ?? null,
@@ -321,7 +360,7 @@ function useDerivedInboxThreads(): InboxThreads {
     }
     return byThreadKey;
   }, [
-    inboxThreads,
+    pullRequestThreads,
     openPullRequests.entries,
     projects,
     pullRequestByThreadKey,
@@ -330,34 +369,15 @@ function useDerivedInboxThreads(): InboxThreads {
     settledPullRequestEntries,
   ]);
 
-  const leadThreadKeys = useMemo(
-    () => leadThreadKeysOf(projects, sidebarThreads),
-    [projects, sidebarThreads],
+  const leadThreadKeys = useKept(
+    useMemo(() => leadThreadKeysOf(projects, leads), [projects, leads]),
+    (a, b) => a.size === b.size && [...a].every((key) => b.has(key)),
   );
 
-  const entries = useMemo<InboxEntry[]>(
+  const toEntry = useMemo(
     () =>
-      fileInboxThreads({
-        leadThreadKeys,
-        threads: inboxThreads,
-        seenSources: { seenThreadOverlays, threadSeedVisitedAtById },
-        doneOverlays: doneThreadOverlays,
-        now: nowIso,
-        wrapUpChildThreadsOnFinish,
-        wrapUpIdleThreads,
-        // The thread's own word wins over the app setting. It waits for every
-        // pull request the thread has, its own and the ones its agent opened
-        // elsewhere. A landing the host did not date is taken as now, which
-        // files the thread the way it always did.
-        pullRequestSettledAt: (thread, threadKey) =>
-          (threadWrapUpOnPullRequestSettledById[threadKey] ?? wrapUpOnPullRequestSettled)
-            ? resolveThreadPullRequestsSettledAt({
-                own: pullRequestByThreadKey.get(threadKey),
-                linked: linkedPullRequestsByThreadKey.get(threadKey) ?? [],
-                now: nowIso,
-              })
-            : null,
-      }).map(({ thread, threadKey, lastVisitedAt, seenAt, status, override, isDone }) => {
+      memoizeByIdentity((filed: FiledInboxThread): InboxEntry => {
+        const { thread, threadKey, lastVisitedAt, seenAt, status, override, isDone } = filed;
         const projectKey = resolveThreadProjectKey(thread);
         return {
           thread,
@@ -373,7 +393,7 @@ function useDerivedInboxThreads(): InboxThreads {
           canMarkDone:
             thread.pinnedAt === null &&
             !leadThreadKeys.has(threadKey) &&
-            canMarkThreadDone({ ...thread, lastVisitedAt }, { now: nowIso }),
+            canMarkThreadDone(thread, { lastVisitedAt, now: nowIso }),
           doneAt: isDone ? resolveDoneTimestamp(thread, override) : null,
           seenAt,
           settledAt: resolveDoneTimestamp(thread, null),
@@ -382,16 +402,53 @@ function useDerivedInboxThreads(): InboxThreads {
           isLead: leadThreadKeys.has(threadKey),
         };
       }),
+    [leadThreadKeys, nowIso, resolveThreadProjectKey, sidebarProjectByKey],
+  );
+
+  const settledByKey = useMemo(() => {
+    const settled = new Map<string, string>();
+    const record = (key: string) => {
+      const at = resolveThreadPullRequestsSettledAt({
+        own: pullRequestByThreadKey.get(key),
+        linked: linkedPullRequestsByThreadKey.get(key) ?? [],
+        now: nowIso,
+      });
+      if (at !== null) settled.set(key, at);
+    };
+    for (const key of pullRequestByThreadKey.keys()) record(key);
+    for (const key of linkedPullRequestsByThreadKey.keys()) {
+      if (!pullRequestByThreadKey.has(key)) record(key);
+    }
+    return settled;
+  }, [linkedPullRequestsByThreadKey, nowIso, pullRequestByThreadKey]);
+
+  const entries = useMemo<InboxEntry[]>(
+    () =>
+      fileInboxThreads({
+        leadThreadKeys,
+        threads: inboxThreads,
+        seenSources: { seenThreadOverlays, threadSeedVisitedAtById },
+        doneOverlays: doneThreadOverlays,
+        now: nowIso,
+        wrapUpChildThreadsOnFinish,
+        wrapUpIdleThreads,
+        // The thread's own word wins over the app setting. It waits for every
+        // pull request the thread has, its own and the ones its agent opened
+        // elsewhere. A landing the host did not date is taken as now, which
+        // files the thread the way it always did.
+        pullRequestSettledAt: (_, threadKey) =>
+          (threadWrapUpOnPullRequestSettledById[threadKey] ?? wrapUpOnPullRequestSettled)
+            ? (settledByKey.get(threadKey) ?? null)
+            : null,
+      }).map(toEntry),
     [
       doneThreadOverlays,
       inboxThreads,
       leadThreadKeys,
-      linkedPullRequestsByThreadKey,
       nowIso,
-      pullRequestByThreadKey,
-      resolveThreadProjectKey,
       seenThreadOverlays,
-      sidebarProjectByKey,
+      settledByKey,
+      toEntry,
       wrapUpChildThreadsOnFinish,
       wrapUpIdleThreads,
       wrapUpOnPullRequestSettled,
@@ -400,19 +457,10 @@ function useDerivedInboxThreads(): InboxThreads {
     ],
   );
 
-  // The general chats' statuses, read the same seen-aware way as the inbox's.
-  const generalChatEntries = useMemo(
-    () =>
-      generalChatThreads.map((thread): InboxGeneralChatEntry => {
-        const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
-        const { lastVisitedAt, status } = resolveInboxThreadStatus(thread, threadKey, {
-          seenThreadOverlays,
-          threadSeedVisitedAtById,
-        });
-        return { threadKey, thread, status, lastVisitedAt };
-      }),
-    [generalChatThreads, seenThreadOverlays, threadSeedVisitedAtById],
-  );
+  const generalChatEntries = useMemo(() => {
+    const sources = { seenThreadOverlays, threadSeedVisitedAtById };
+    return generalChatThreads.map((thread) => seenInboxThread(thread, sources));
+  }, [generalChatThreads, seenThreadOverlays, threadSeedVisitedAtById]);
 
   const heldOpenKey = useHeldOpenKey(entries, nowIso);
 

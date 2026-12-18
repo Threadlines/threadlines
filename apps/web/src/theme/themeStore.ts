@@ -277,9 +277,9 @@ function ensureThemeColorMetaTag(): HTMLMetaElement {
   for (const other of existing) {
     if (other !== element) other.remove();
   }
-  element.name = THEME_COLOR_META_NAME;
+  if (element.name !== THEME_COLOR_META_NAME) element.name = THEME_COLOR_META_NAME;
   element.removeAttribute("media");
-  element.setAttribute("data-dynamic-theme-color", "true");
+  if (element !== dynamic) element.setAttribute("data-dynamic-theme-color", "true");
   if (!element.isConnected) {
     document.head.prepend(element);
   }
@@ -301,10 +301,28 @@ function normalizeThemeColor(value: string | null | undefined): string | null {
 
 function resolveBrowserChromeSurface(): HTMLElement {
   return (
+    document.querySelector<HTMLElement>("[data-browser-chrome-surface]") ??
     document.querySelector<HTMLElement>("main[data-slot='sidebar-inset']") ??
     document.querySelector<HTMLElement>("[data-slot='sidebar-inner']") ??
     document.body
   );
+}
+
+let lastChrome: { surface: HTMLElement; theme: string } | null = null;
+
+function applyChromeColor(color: string, glass: boolean): void {
+  const root = document.documentElement;
+  // CSS serializes a hex token as rgb(). Compare the serialized values.
+  const style = document.createElement("div").style;
+  style.backgroundColor = color;
+  const fill = style.backgroundColor;
+  if (root.style.backgroundColor !== fill) root.style.backgroundColor = fill;
+  const bodyFill = glass ? "" : fill;
+  if (document.body.style.backgroundColor !== bodyFill) {
+    document.body.style.backgroundColor = bodyFill;
+  }
+  const meta = ensureThemeColorMetaTag();
+  if (meta.content !== color) meta.content = color;
 }
 
 /**
@@ -314,30 +332,43 @@ function resolveBrowserChromeSurface(): HTMLElement {
  * under glass the body stays clear for the art behind it. The built-ins keep
  * reading the page's own surface.
  */
-export function syncBrowserChromeColor(): void {
+export function syncBrowserChromeColor(options?: { onlyIfChanged: boolean }): void {
   if (typeof document === "undefined" || typeof getComputedStyle === "undefined") return;
   const root = document.documentElement;
-  if (root.hasAttribute("data-theme")) {
-    const surface = normalizeThemeColor(getComputedStyle(root).getPropertyValue("--surface-solid"));
-    if (!surface) return;
-    root.style.backgroundColor = surface;
-    document.body.style.backgroundColor = root.hasAttribute("data-glass") ? "" : surface;
-    ensureThemeColorMetaTag().setAttribute("content", surface);
+  const surface = resolveBrowserChromeSurface();
+  const theme = JSON.stringify([
+    root.getAttribute("data-theme"),
+    root.getAttribute("data-theme-version"),
+    root.getAttribute("data-glass"),
+    root.classList.contains("dark"),
+    root.classList.contains("light"),
+    root.style.colorScheme,
+    surface.getAttribute("data-browser-chrome-surface"),
+    surface.className,
+    surface === document.body ? null : surface.style.backgroundColor,
+  ]);
+  // Route changes can reuse the entire shell. Theme store updates and explicit
+  // calls always re-read CSS, even when the attributes stayed the same.
+  if (options?.onlyIfChanged && lastChrome?.surface === surface && lastChrome.theme === theme) {
     return;
   }
-  // Clear prior inline fills before reading CSS tokens so a built-in light/dark
-  // switch on routes with no sidebar surface doesn't echo its own previous color.
-  root.style.backgroundColor = "";
-  document.body.style.backgroundColor = "";
-  const surfaceColor = normalizeThemeColor(
-    getComputedStyle(resolveBrowserChromeSurface()).backgroundColor,
-  );
-  const fallbackColor = normalizeThemeColor(getComputedStyle(document.body).backgroundColor);
-  const backgroundColor = surfaceColor ?? fallbackColor;
-  if (!backgroundColor) return;
-  root.style.backgroundColor = backgroundColor;
-  document.body.style.backgroundColor = backgroundColor;
-  ensureThemeColorMetaTag().setAttribute("content", backgroundColor);
+  lastChrome = null;
+  if (root.hasAttribute("data-theme")) {
+    const color = normalizeThemeColor(getComputedStyle(root).getPropertyValue("--surface-solid"));
+    if (!color) return;
+    applyChromeColor(color, root.hasAttribute("data-glass"));
+  } else {
+    // Clear prior fills so the body's own CSS can supply the new built-in color.
+    root.style.backgroundColor = "";
+    document.body.style.backgroundColor = "";
+    const color =
+      normalizeThemeColor(getComputedStyle(surface).backgroundColor) ??
+      (surface !== document.body &&
+        normalizeThemeColor(getComputedStyle(document.body).backgroundColor));
+    if (!color) return;
+    applyChromeColor(color, false);
+  }
+  lastChrome = { surface, theme };
 }
 
 // ---------------------------------------------------------------------------

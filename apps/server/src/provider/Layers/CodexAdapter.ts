@@ -5605,18 +5605,17 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   );
 
   /**
-   * Zero-session-artifact standby warm-up for brand-new drafts: spawns and
-   * initializes `codex app-server` (`initialize` + `initialized`) before
-   * `thread/start`, leaving no Codex rollout or temp page-assets folder on disk
-   * if the draft is abandoned.
+   * Initialize the app server for a draft or an idle thread. Only a claimed
+   * server opens or resumes a rollout and creates the page assets folder.
    */
   const warmUpStandby: NonNullable<CodexAdapterShape["warmUpStandby"]> = (input) =>
     Effect.gen(function* () {
       if (
         adapterClosed ||
+        // Every regular app-server inherits this thread's browser MCP token
+        // at spawn. A scheduled new thread cannot borrow that process.
         input.poolOnly === true ||
         input.lockdown !== undefined ||
-        input.resumeCursor !== undefined ||
         input.forkFrom !== undefined ||
         !input.cwd?.trim() ||
         sessions.has(input.threadId)

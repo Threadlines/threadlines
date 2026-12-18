@@ -10,6 +10,9 @@ import {
   type CanUseTool,
   type HookCallback,
   type McpHttpServerConfig,
+  prewarm,
+  type ClaimOptions,
+  type Query,
   query,
   type Options as ClaudeQueryOptions,
   type PermissionMode,
@@ -154,6 +157,8 @@ import type * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
+import { makeStandbyRegistry } from "../standbyWarmUp.ts";
 import * as Stream from "effect/Stream";
 
 import { countStructuredPatchStats, type FileChangeStat } from "@threadlines/shared/diffStats";
@@ -183,10 +188,14 @@ import {
 } from "../../mcp/commandTools.ts";
 import { CLAUDE_DEVICE_TOOL_IDS, DEVICE_MCP_SERVER_NAME } from "../../mcp/deviceTools.ts";
 import { claudeComputerToolIds, COMPUTER_MCP_SERVER_NAME } from "../../mcp/computerTools.ts";
-import { providerUnixComputerTools, providerWindowsTools } from "../../computerUse/platform.ts";
+import {
+  computerStandbyKey,
+  providerUnixComputerTools,
+  providerWindowsTools,
+} from "../../computerUse/platform.ts";
 import { buildComputerInstructions } from "../computerInstructions.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
-import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
+import { mcpSessionRegistry, type McpCredential } from "../../mcp/McpSessionRegistry.ts";
 import { outsideWorkLookup } from "../outsideWorkLookup.ts";
 import { agentDeviceGuardLookup } from "../agentDeviceGuardLookup.ts";
 import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
@@ -724,6 +733,7 @@ interface ClaudeSessionContext {
   // turn yet (so the CLI could not have exited plan mode on plan acceptance).
   planModeFresh: boolean;
   currentApiModelId: string | undefined;
+  pendingClaimModel: ModelSelection | undefined;
   modelEpoch: number;
   currentFlagSettings: ClaudeFlagSettingsSnapshot;
   /** Plugins or skills changed from Settings since this session last loaded them. The CLI only
@@ -1008,7 +1018,21 @@ interface ClaudeQueryRuntime extends AsyncIterable<SDKMessage> {
   readonly close: () => void;
 }
 
+interface ClaudeSpare {
+  readonly claim: (input: {
+    prompt: AsyncIterable<SDKUserMessage>;
+    options: ClaimOptions;
+  }) => ClaudeQueryRuntime | Query;
+  readonly claimed: Promise<{ sessionId: string }>;
+  readonly exited: Promise<void>;
+  readonly close: () => void;
+}
+
 export interface ClaudeAdapterLiveOptions {
+  readonly prewarmQuery?: (input: {
+    options: ClaudeQueryOptions & { onProcessSpawned: (pid: number) => void };
+  }) => Promise<ClaudeSpare>;
+  readonly standbyInvalidations?: Stream.Stream<unknown>;
   readonly instanceId?: ProviderInstanceId;
   readonly environment?: NodeJS.ProcessEnv;
   readonly createQuery?: (input: {
@@ -10206,8 +10230,75 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     return Effect.succeed(context);
   };
 
-  const startSession: ClaudeAdapterShape["startSession"] = Effect.fn("startSession")(
-    function* (input) {
+  type StartInput = Parameters<ClaudeAdapterShape["startSession"]>[0];
+  const prewarmQuery: ClaudeAdapterLiveOptions["prewarmQuery"] =
+    options?.prewarmQuery ?? (options?.createQuery ? undefined : (params) => prewarm(params));
+  const makeCallbackState = Effect.gen(function* () {
+    return {
+      pendingApprovals: new Map<ApprovalRequestId, PendingApproval>(),
+      pendingUserInputs: new Map<ApprovalRequestId, PendingUserInput>(),
+      inFlightTools: new Map<number, ToolInFlight>(),
+      fileChangeStatsByToolUseId: new Map<string, FileChangeStat>(),
+      contextRef: yield* Ref.make<ClaudeSessionContext | undefined>(undefined),
+    };
+  });
+  interface Parked {
+    readonly spare: ClaudeSpare;
+    readonly credential: McpCredential;
+    readonly callbacks: Effect.Success<typeof makeCallbackState>;
+    readonly cli: ClaudeSessionContext["cli"];
+    readonly launchKey: string;
+    adopted: boolean;
+  }
+  const standbys = yield* makeStandbyRegistry<Parked>();
+  const starting = new Set<ThreadId>();
+  // The SDK's exit promise proves when even a spare without a PID is gone.
+  const unreportedSpares = new Map<number, ThreadId>();
+  let generation = 0;
+  let prewarmUnsupported = false;
+  const invalidateStandbys = Effect.suspend(() => {
+    generation++;
+    prewarmUnsupported = false;
+    return standbys.closeAll;
+  });
+  if (options?.standbyInvalidations) {
+    yield* Stream.runForEach(options.standbyInvalidations, () => invalidateStandbys).pipe(
+      Effect.forkScoped,
+    );
+  }
+
+  // Hooks close over the access mode and cwd. MCP grants are immutable
+  // from the first tools/list, even while the process is parked.
+  const standbyKey = (input: StartInput) =>
+    JSON.stringify([
+      generation,
+      input.cwd,
+      input.runtimeMode,
+      input.modelSelection,
+      input.roomTools === true,
+      input.guideTools === true,
+      input.scheduleTools === true,
+      input.scheduledRunTools === true,
+      input.agentPages === true,
+      input.artifacts === true,
+      input.commandRequests === true,
+      input.deviceTools === true,
+      computerStandbyKey(input.computerTools === true),
+      input.codeMode === true,
+      input.promptSuggestions !== false,
+    ]);
+
+  // Parking follows the same launch path as a cold query up to the point
+  // where the SDK binds a conversation. Only Send can replace a session.
+  type LaunchClaude = (
+    input: StartInput,
+    parking?: {
+      scope: Scope.Closeable;
+      prewarm: NonNullable<ClaudeAdapterLiveOptions["prewarmQuery"]>;
+    },
+  ) => Effect.Effect<ProviderSession | Parked | undefined, ProviderAdapterError, Scope.Scope>;
+  const launch: LaunchClaude = Effect.fn("ClaudeAdapter.launchQueryOrStandby")(
+    function* (input, parking) {
       if (input.provider !== undefined && input.provider !== PROVIDER) {
         return yield* new ProviderAdapterValidationError({
           provider: PROVIDER,
@@ -10243,6 +10334,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       }
 
       const existingContext = sessions.get(input.threadId);
+      if (parking && (existingContext || lockdown)) return;
       if (existingContext) {
         // Replacing a live session tears down its Claude process, and any
         // background tasks (subagents, backgrounded commands) run inside that
@@ -10481,8 +10573,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       // A side answer's fork gets an id of its own up front, so it is never
       // confused with the conversation it copies.
       const newSessionId =
-        existingResumeSessionId === undefined || lockdown ? yield* randomUUIDv4 : undefined;
-      const sessionId = lockdown ? newSessionId : (existingResumeSessionId ?? newSessionId);
+        !parking && (existingResumeSessionId === undefined || lockdown)
+          ? yield* randomUUIDv4
+          : undefined;
+      let sessionId = lockdown ? newSessionId : (existingResumeSessionId ?? newSessionId);
 
       // A plain resume re-enters the last worktree the transcript records,
       // whatever cwd it is launched from, so a thread the user moved out of
@@ -10549,12 +10643,25 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         },
       };
 
-      const pendingApprovals = new Map<ApprovalRequestId, PendingApproval>();
-      const pendingUserInputs = new Map<ApprovalRequestId, PendingUserInput>();
-      const inFlightTools = new Map<number, ToolInFlight>();
-      const fileChangeStatsByToolUseId = new Map<string, FileChangeStat>();
-
-      const contextRef = yield* Ref.make<ClaudeSessionContext | undefined>(undefined);
+      let takenScope: Scope.Closeable | undefined;
+      yield* Effect.addFinalizer(() =>
+        takenScope ? Scope.close(takenScope, Exit.void) : Effect.void,
+      );
+      const parked = parking
+        ? undefined
+        : !lockdown && input.cwd && input.resumeCursor === undefined && input.forkFrom === undefined
+          ? (yield* standbys.take(threadId, standbyKey(input), undefined, (scope) => {
+              takenScope = scope;
+            }))?.value
+          : yield* standbys.discard(threadId).pipe(Effect.as(undefined));
+      const callbacks = parked?.callbacks ?? (yield* makeCallbackState);
+      const {
+        pendingApprovals,
+        pendingUserInputs,
+        inFlightTools,
+        fileChangeStatsByToolUseId,
+        contextRef,
+      } = callbacks;
 
       // Capture exact per-edit diff stats from the file tools' structured
       // output; the hook resolves before the SDK streams the matching
@@ -11428,21 +11535,35 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       const deviceTools = input.deviceTools === true && !lockdown;
       // Native Mac computer-use and real Chrome control tools.
       const computerTools = input.computerTools === true && !lockdown;
+      let parkedProcess: Parked | undefined;
+      let pendingSpare: ClaudeSpare | undefined;
+      const abortController = parking ? new AbortController() : undefined;
+      const mintCredential = mcpSessionRegistry.credentialFor({
+        sessionKey: threadId,
+        browser: !lockdown,
+        room: roomGrant.attach,
+        pages: agentPages,
+        commands: commandRequests,
+        device: deviceTools,
+        computer: computerTools,
+        sideKind,
+        scheduledRun: input.scheduledRunTools === true,
+        guideOnly: roomGrant.guideOnly,
+      });
       const credential =
-        !lockdown || roomGrant.attach
-          ? yield* mcpSessionRegistry.credentialFor({
-              sessionKey: threadId,
-              browser: !lockdown,
-              room: roomGrant.attach,
-              pages: agentPages,
-              commands: commandRequests,
-              device: deviceTools,
-              computer: computerTools,
-              sideKind,
-              scheduledRun: input.scheduledRunTools === true,
-              guideOnly: roomGrant.guideOnly,
-            })
-          : undefined;
+        parked?.credential ??
+        (parking && abortController
+          ? yield* Effect.acquireRelease(mintCredential, (grant) =>
+              Effect.gen(function* () {
+                if (parkedProcess?.adopted) return;
+                yield* mcpSessionRegistry.revoke(threadId, grant.generation);
+                if (pendingSpare) pendingSpare.close();
+                else abortController.abort();
+              }),
+            ).pipe(Effect.provideService(Scope.Scope, parking.scope))
+          : !lockdown || roomGrant.attach
+            ? yield* mintCredential
+            : undefined);
       const revokeCredential =
         credential !== undefined
           ? mcpSessionRegistry.revoke(threadId, credential.generation)
@@ -11754,7 +11875,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           reportedPid = pid;
         },
       };
-      const queryRuntime = yield* Effect.try({
+      const coldQuery = Effect.try({
         try: () =>
           createQuery({
             prompt,
@@ -11774,6 +11895,163 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         // No runtime came of it, failed or cancelled: its credential goes too.
         Effect.onExit((exit) => (Exit.isSuccess(exit) ? Effect.void : revokeCredential)),
       );
+
+      const launchKey = JSON.stringify([
+        generation,
+        claudeBinaryPath,
+        launchVersion,
+        effectiveEffort,
+        fallbackModel,
+        permissionMode,
+        settingsChoices,
+        claudeEnvironment.PATH,
+      ]);
+      if (parking && abortController) {
+        if (!credential || abortController.signal.aborted) return;
+        // The SDK chooses a private parking directory. In particular, do
+        // not pass the project, transcript id or project instructions here.
+        const {
+          cwd: _cwd,
+          sessionId: _session,
+          model: _model,
+          permissionMode: _mode,
+          additionalDirectories: _dirs,
+          settings: _settings,
+          systemPrompt: _system,
+          maxThinkingTokens: _thinking,
+          ...host
+        } = queryOptions;
+        const exited = yield* Deferred.make<void>();
+        const launchGeneration = generation;
+        const spare = yield* Effect.tryPromise(async () => {
+          unreportedSpares.set(credential.generation, threadId);
+          const forget = () => unreportedSpares.delete(credential.generation);
+          let result: ClaudeSpare;
+          try {
+            result = await parking.prewarm({
+              options: {
+                ...host,
+                abortController,
+                ...(codeMode ? { settings: { env: { [CLAUDE_CODE_MODE_ENV]: "1" } } } : {}),
+                systemPrompt: { type: "preset", preset: "claude_code" },
+                onProcessSpawned: (pid) => {
+                  reportedPid = pid;
+                  forget();
+                  runFork(
+                    processes.track(threadId, {
+                      pid,
+                      ownGroup: false,
+                      exited: Deferred.await(exited),
+                    }),
+                  );
+                },
+              },
+            });
+          } catch (error) {
+            if (
+              generation === launchGeneration &&
+              error instanceof Error &&
+              /(?:unknown|unrecognized|unsupported) (?:option|argument).*--await-claim/i.test(
+                error.message,
+              )
+            ) {
+              prewarmUnsupported = true;
+            }
+            forget();
+            if (reportedPid !== undefined) runFork(watchCliExit({ pid: reportedPid, exited }));
+            throw error;
+          }
+          pendingSpare = result;
+          void result.claimed.catch(() => {});
+          void result.exited.then(() => {
+            forget();
+            runFork(Deferred.succeed(exited, undefined));
+            if (!parkedProcess?.adopted) runFork(Scope.close(parking.scope, Exit.void));
+          });
+          if (abortController.signal.aborted) result.close();
+          return result;
+        }).pipe(Effect.option);
+        if (Option.isNone(spare)) return;
+        parkedProcess = {
+          spare: spare.value,
+          credential,
+          callbacks,
+          launchKey,
+          adopted: false,
+          cli: reportedPid === undefined ? undefined : { pid: reportedPid, exited },
+        };
+        return parkedProcess;
+      }
+      let queryRuntime: ClaudeQueryRuntime;
+      let pendingClaimModel: ModelSelection | undefined;
+      if (parked) {
+        if (
+          parked.launchKey !== launchKey ||
+          !input.cwd ||
+          !(yield* mcpSessionRegistry.isLive(threadId, parked.credential.generation))
+        )
+          return;
+        const cwd = input.cwd;
+        // A refused claim can already be waiting for its first message.
+        yield* Effect.addFinalizer(() =>
+          parked.adopted ? Effect.void : Queue.shutdown(promptQueue),
+        );
+        // No user input enters the queue until startSession returns. If
+        // a parked CLI stops responding, release it and start cold.
+        const claim = yield* Effect.tryPromise(async () => {
+          const runtime = parked.spare.claim({
+            prompt,
+            options: {
+              cwd,
+              permissionMode: initialPermissionMode,
+              settings,
+              ...(apiModelId ? { model: apiModelId } : {}),
+              ...(queryOptions.maxThinkingTokens !== undefined
+                ? { maxThinkingTokens: queryOptions.maxThinkingTokens }
+                : {}),
+              ...(queryOptions.additionalDirectories
+                ? { additionalDirectories: queryOptions.additionalDirectories }
+                : {}),
+              ...(typeof queryOptions.systemPrompt === "object" &&
+              "append" in queryOptions.systemPrompt &&
+              queryOptions.systemPrompt.append
+                ? { appendSystemPrompt: queryOptions.systemPrompt.append }
+                : {}),
+            },
+          });
+          try {
+            const info = await parked.spare.claimed;
+            return { runtime, sessionId: info.sessionId, retryModel: false };
+          } catch (cause) {
+            // Only this refusal runs the prompt. Retrying would send twice.
+            if (!(cause instanceof Error && cause.message.startsWith("option_not_applied")))
+              throw cause;
+            const info = "claim" in cause ? cause.claim : undefined;
+            return {
+              runtime,
+              retryModel: true,
+              sessionId:
+                info &&
+                typeof info === "object" &&
+                "sessionId" in info &&
+                typeof info.sessionId === "string"
+                  ? info.sessionId
+                  : undefined,
+            };
+          }
+        }).pipe(Effect.timeout("10 seconds"), Effect.option);
+        if (Option.isNone(claim)) return;
+        if (claim.value.retryModel) {
+          // Keep the claimed session. The send path must confirm the model
+          // before handing over any input, even for a turn without overrides.
+          pendingClaimModel = modelSelection;
+          yield* Effect.logWarning("Claude did not apply a claim option", { threadId });
+        }
+        queryRuntime = claim.value.runtime as ClaudeQueryRuntime;
+        sessionId = claim.value.sessionId;
+      } else {
+        queryRuntime = yield* coldQuery;
+      }
 
       const session: ProviderSession = {
         threadId,
@@ -11799,19 +12077,21 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       };
 
       const cli =
-        reportedPid === undefined
+        parked?.cli ??
+        (reportedPid === undefined
           ? undefined
-          : { pid: reportedPid, exited: yield* Deferred.make<void>() };
+          : { pid: reportedPid, exited: yield* Deferred.make<void>() });
       if (cli === undefined) {
-        unreportedProcesses.add(threadId);
+        if (!parked) unreportedProcesses.add(threadId);
       } else {
         unreportedProcesses.delete(threadId);
-        yield* processes.track(threadId, {
-          pid: cli.pid,
-          exited: Deferred.await(cli.exited),
-          // The SDK spawns it in this server's own process group.
-          ownGroup: false,
-        });
+        if (!parked)
+          yield* processes.track(threadId, {
+            pid: cli.pid,
+            exited: Deferred.await(cli.exited),
+            // The SDK spawns it in this server's own process group.
+            ownGroup: false,
+          });
       }
       const context: ClaudeSessionContext = {
         session,
@@ -11823,7 +12103,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         basePermissionMode: permissionMode,
         currentInteractionMode: input.interactionMode === "plan" ? "plan" : undefined,
         planModeFresh: input.interactionMode === "plan",
-        currentApiModelId: apiModelId,
+        currentApiModelId: pendingClaimModel ? undefined : apiModelId,
+        pendingClaimModel,
         modelEpoch: 0,
         currentFlagSettings: flagSettings,
         currentFallbackModelIds: fallbackModelIds,
@@ -11901,6 +12182,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         mcpCredentialGeneration: credential?.generation,
       };
       yield* Ref.set(contextRef, context);
+      if (parked) parked.adopted = true;
       sessions.set(threadId, context);
 
       // The goal the conversation carries: Claude re-arms it on resume.
@@ -12024,11 +12306,30 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         }
       });
 
-      return {
-        ...session,
-      };
+      return session;
     },
   );
+
+  const startSession: ClaudeAdapterShape["startSession"] = Effect.fn("startSession")(function* (
+    input,
+  ) {
+    yield* Effect.acquireRelease(
+      Effect.sync(() => starting.add(input.threadId)),
+      () => Effect.sync(() => starting.delete(input.threadId)),
+    );
+    const result = yield* launch(input).pipe(Effect.scoped);
+    if (result && !("spare" in result)) return result;
+    // A rejected claim has released its callbacks, process and credential.
+    // Rebuild the SDK server and prompt queue before starting cold.
+    const cold = yield* launch(input).pipe(Effect.scoped);
+    if (!cold || "spare" in cold)
+      return yield* new ProviderAdapterProcessError({
+        provider: PROVIDER,
+        threadId: input.threadId,
+        detail: "Claude could not start a session.",
+      });
+    return cold;
+  }, Effect.scoped);
 
   /**
    * Bring the running CLI in line with the model and options the next turn
@@ -12046,7 +12347,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     const modelSelection =
       input.modelSelection !== undefined && input.modelSelection.instanceId === boundInstanceId
         ? input.modelSelection
-        : undefined;
+        : context.pendingClaimModel;
     const modelMetadata = modelSelection
       ? yield* resolveModelMetadata(modelSelection.model)
       : undefined;
@@ -12061,6 +12362,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           catch: (cause) => toRequestError(input.threadId, "turn/setModel", cause),
         });
         context.currentApiModelId = apiModelId;
+        context.pendingClaimModel = undefined;
         context.modelEpoch += 1;
         // Switching API models (e.g. 1M -> 200k) invalidates the remembered
         // context window so a compaction before the next assistant turn probes
@@ -12517,7 +12819,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         context.extensionsStale = true;
         context.mcpReconnectStale = true;
       }
-    });
+    }).pipe(Effect.andThen(invalidateStandbys));
 
   const compactContext: NonNullable<ClaudeAdapterShape["compactContext"]> = Effect.fn(
     "compactContext",
@@ -13015,6 +13317,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
   const stopSession: ClaudeAdapterShape["stopSession"] = Effect.fn("stopSession")(
     function* (threadId) {
+      yield* standbys.discard(threadId, { awaitInterrupt: true });
       const context = yield* requireSession(threadId);
       yield* stopSessionInternal(context, {
         emitExitEvent: true,
@@ -13050,6 +13353,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
   const stopAll: ClaudeAdapterShape["stopAll"] = () =>
     Effect.gen(function* () {
+      yield* invalidateStandbys;
       const exits = yield* Effect.forEach(
         Array.from(sessions.values()),
         (context) =>
@@ -13081,54 +13385,28 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     ).pipe(Effect.tap(() => Queue.shutdown(runtimeEventQueue))),
   );
 
-  /**
-   * Zero-session-artifact standby warm-up for brand-new drafts: pre-warms binary
-   * lookup, model metadata, worktree detection, page-assets folder, and CLI
-   * launch-version checks without creating a Claude transcript on disk.
-   */
   const warmUpStandby: NonNullable<ClaudeAdapterShape["warmUpStandby"]> = (input) =>
-    Effect.gen(function* () {
-      if (input.lockdown !== undefined) return;
-      const claudeBinaryPath = yield* Effect.try(() =>
-        claudeSdkExecutable(claudeSettings.binaryPath, claudeEnvironment),
-      ).pipe(Effect.orElseSucceed(() => undefined));
-      const modelSelection =
-        input.modelSelection?.instanceId === boundInstanceId ? input.modelSelection : undefined;
-      const agentPages = input.agentPages === true;
-      const artifacts = input.artifacts === true && agentPages;
-      const sdkEnvironment = {
-        ...withUsualCommandLookup(claudeEnvironment),
-        ...(artifacts ? CLAUDE_ARTIFACT_ENVIRONMENT : CLAUDE_ARTIFACT_OFF_ENVIRONMENT),
-        ...CLAUDE_STARTUP_FAILURE_RESULTS_ENVIRONMENT,
-      };
-      yield* Effect.all(
-        [
-          modelSelection
-            ? resolveModelMetadata(modelSelection.model).pipe(Effect.ignore)
-            : Effect.void,
-          currentSettingsChoices().pipe(Effect.ignore),
-          input.cwd
-            ? isLinkedWorktreeCheckout(input.cwd).pipe(
-                Effect.provideService(FileSystem.FileSystem, fileSystem),
-                Effect.ignore,
-              )
-            : Effect.void,
-          agentPages
-            ? ensurePageAssetsDir(parseSessionKey(input.threadId).threadId).pipe(Effect.ignore)
-            : Effect.void,
-          claudeBinaryPath !== undefined && options?.readLaunchVersion !== undefined
-            ? options
-                .readLaunchVersion({
-                  executable: claudeBinaryPath,
-                  cwd: input.cwd,
-                  environment: sdkEnvironment,
-                })
-                .pipe(Effect.ignore)
-            : Effect.void,
-        ],
-        { concurrency: "unbounded", discard: true },
+    Effect.suspend(() => {
+      if (
+        !prewarmQuery ||
+        prewarmUnsupported ||
+        !input.cwd?.trim() ||
+        input.poolOnly ||
+        input.lockdown ||
+        input.resumeCursor !== undefined ||
+        input.forkFrom ||
+        sessions.has(input.threadId) ||
+        starting.has(input.threadId)
+      )
+        return Effect.void;
+      return standbys.warmUp(input.threadId, standbyKey(input), (scope) =>
+        Effect.gen(function* () {
+          const parked = yield* launch(input, { scope, prewarm: prewarmQuery }).pipe(Effect.scoped);
+          if (!parked || !("spare" in parked)) return yield* Effect.fail("prewarm unavailable");
+          return parked;
+        }),
       );
-    }).pipe(Effect.ignoreCause({ log: false }));
+    });
 
   return {
     provider: PROVIDER,
@@ -13143,10 +13421,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       // `/goal` takes only the condition.
       threadGoalBudget: "unsupported",
       checkBacks: "supported",
-      earlySessionStart: "supported",
+      // Typing can resume a saved conversation. A fresh thread stays
+      // parked until Send so it cannot run SessionStart hooks early.
+      earlySessionStart: "resume-only",
     },
     startSession,
     warmUpStandby,
+    discardStandby: (key, opts) => (key === "pool" ? Effect.void : standbys.discard(key, opts)),
     sendTurn,
     steerTurn,
     setThreadGoal,
@@ -13184,7 +13465,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     noteBeforeStop: processes.beforeStop,
     listProcesses: processes.owners,
     confirmThreadStopped: (threadId) =>
-      [...unreportedProcesses].some((key) => parseSessionKey(key).threadId === threadId)
+      [...unreportedProcesses, ...unreportedSpares.values()].some(
+        (key) => parseSessionKey(key).threadId === threadId,
+      )
         ? Effect.succeed({
             confirmed: false,
             reason: "Claude Code didn't report which process it started",

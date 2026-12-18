@@ -237,7 +237,7 @@ export const ComputerAppTool = loadedOnDemand(
 export const ChromeConnectTool = loadedUpFront(
   Tool.make(CHROME_CONNECT_TOOL_NAME, {
     description:
-      "Only when the user asks for their real Chrome/Brave/Edge browser, refers to a tab already open there, or hits a sign-in, passkey, or extension wall in threadlines_browser: ask the user to pick and share one already-open tab from their real browser. Returns a single-tab grantId once approved.",
+      "Only when the user asks for their real Chrome/Brave/Edge browser, refers to a tab already open there, or hits a sign-in, passkey, or extension wall in threadlines_browser: share one open tab from their real browser. Always allow selects the active or only eligible tab; otherwise the user picks. Returns a single-tab grantId.",
     parameters: ChromeConnectToolInput,
     success: GenericResult,
   })
@@ -251,7 +251,7 @@ export const ChromeConnectTool = loadedUpFront(
 export const ChromeOpenTabTool = loadedOnDemand(
   Tool.make(CHROME_OPEN_TAB_TOOL_NAME, {
     description:
-      "Only when the user asks to open a URL in their real Chrome/Brave/Edge browser, when threadlines_browser cannot handle a site's existing session, passkey, or extension, or when moving to another origin from an active Chrome grant: ask the user to approve opening an http or https URL in a new background tab in their real browser. Default to threadlines_browser (browser_open_tab) for ordinary web pages. Returns a single-tab grantId locked to that URL's origin once approved.",
+      "Only when the user asks to open a URL in their real Chrome/Brave/Edge browser, when threadlines_browser cannot handle a site's existing session, passkey, or extension, or when moving to another origin from an active Chrome grant: open an http or https URL in a new background tab in their real browser. Asks for approval unless Always allow is on. Default to threadlines_browser (browser_open_tab) for ordinary web pages. Returns a single-tab grantId locked to the destination origin.",
     parameters: ChromeOpenTabToolInput,
     success: GenericResult,
   })
@@ -425,7 +425,7 @@ export const COMPUTER_TOOLS = [
 ];
 
 const pickerHelp =
-  "Pass a listed windowId or omit it for the picker. Reuse windowId and grantId across approved actions and reads on that window.";
+  "Pass a listed windowId for apps with multiple windows. Reuse windowId and grantId across approved actions and reads on that window.";
 const windowsActionTarget = {
   bundleId: ComputerClickToolInput.fields.bundleId,
   pid: Schema.Int,

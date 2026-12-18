@@ -92,6 +92,7 @@ interface WindowsApproval {
 }
 
 interface LaunchTicket {
+  automatic?: boolean;
   reuseToken?: string;
   caller: ComputerCallerIdentity;
   info: LaunchInfo;
@@ -225,6 +226,7 @@ export class DesktopControlRuntime {
       bundleId: string;
       operation: "snapshot" | "screenshot" | "interact" | "foreground";
       fromLaunch?: boolean;
+      automatic?: boolean;
       publisher: string;
       reuseToken?: string;
       unified: boolean;
@@ -981,7 +983,17 @@ export class DesktopControlRuntime {
       const windowsBlockedApps = Array.isArray(body.windowsBlockedApps)
         ? body.windowsBlockedApps.filter((v): v is string => typeof v === "string")
         : [];
+      const computerAppApprovalMode = body.computerAppApprovalMode === "always" ? "always" : "ask";
+      const chromeApprovalMode = body.chromeApprovalMode === "always" ? "always" : "ask";
       this.registry.setFeatureFlags({
+        computerAppApprovalMode,
+        chromeApprovalMode,
+        computerBlockedApps: Array.isArray(body.computerBlockedApps)
+          ? body.computerBlockedApps.filter((v): v is string => typeof v === "string")
+          : [],
+        blockedBrowserIds: Array.isArray(body.blockedBrowserIds)
+          ? body.blockedBrowserIds.filter((v): v is string => typeof v === "string")
+          : [],
         enableComputerUse: !this.windowsHelper && enableComputerUse,
         enableChromeControl,
         ...(this.windowsHelper
@@ -995,6 +1007,10 @@ export class DesktopControlRuntime {
           : {}),
       });
       if (this.windowsHelper) {
+        if (computerAppApprovalMode !== "always") {
+          this.cancelLaunches((t) => t.automatic === true);
+          for (const [id, p] of this.pickers) if (p.automatic) this.pickers.delete(id);
+        }
         this.overlay.syncWindowsStop();
         this.forgetWindows(
           (a) =>
@@ -1184,6 +1200,7 @@ export class DesktopControlRuntime {
             result: {
               ...info.result,
               launchTicket,
+              requiresConfirmation: this.foregroundTakenOver,
               access,
               ...(reuse ? { reuseToken: reuse[0] } : {}),
             },
@@ -1223,6 +1240,12 @@ export class DesktopControlRuntime {
         const access = prior?.access ?? ticket.access;
         if (token) ticket.reuseToken = token;
         const bind = body.bind;
+        ticket.automatic = body.automatic === true;
+        if (
+          ticket.automatic &&
+          (token || !bind || this.foregroundTakenOver || flags.computerAppApprovalMode !== "always")
+        )
+          return refused("Launch needs approval.", "INVALID_APPROVAL_DECISION");
         const canBind = () => {
           const current = this.registry.getFeatureFlags();
           return (
@@ -1254,6 +1277,9 @@ export class DesktopControlRuntime {
         const valid = () =>
           live() &&
           this.launches.get(id) === ticket &&
+          (!ticket.automatic ||
+            (!this.foregroundTakenOver &&
+              this.registry.getFeatureFlags().computerAppApprovalMode === "always")) &&
           (!token || this.approvals.get(token) === prior) &&
           ticket.expires > Date.now() &&
           eligible(info) &&
@@ -1324,6 +1350,7 @@ export class DesktopControlRuntime {
           this.pickers.set(id, {
             caller,
             fromLaunch: true,
+            automatic: ticket.automatic,
             publisher: info.publisher,
             ...(token ? { reuseToken: token } : {}),
             unified: true,
@@ -1682,8 +1709,11 @@ export class DesktopControlRuntime {
         )
           return refused("This window picker is no longer active.", "PICKER_EXPIRED");
         if (
+          (body.automatic === true &&
+            (body.remember !== undefined || body.threadToken !== undefined)) ||
           (picker.fromLaunch &&
-            (!this.registry.getFeatureFlags().enableWindowsAppLaunch ||
+            (!!picker.automatic !== (body.automatic === true) ||
+              !this.registry.getFeatureFlags().enableWindowsAppLaunch ||
               body.confirmLaunch !== true ||
               body.once !== false ||
               (picker.operation === "foreground" &&
@@ -1694,7 +1724,8 @@ export class DesktopControlRuntime {
           (picker.operation === "foreground" &&
             ((!picker.unified && body.once !== true) ||
               body.confirmForeground !== true ||
-              (body.savedApproval === true && this.foregroundTakenOver) ||
+              ((body.savedApproval === true || body.automatic === true) &&
+                this.foregroundTakenOver) ||
               this.registry.foregroundMutex.currentHolder()))
         )
           return refused(
@@ -1765,6 +1796,7 @@ export class DesktopControlRuntime {
           return refused("Thread approval ended.", "PICKER_EXPIRED");
       }
       const res = this.registry.registerGrant({
+        automatic: body.automatic === true,
         ...(inspection ? { inspection } : {}),
         kind,
         caller,
@@ -1783,7 +1815,11 @@ export class DesktopControlRuntime {
         leaseMs: typeof body.leaseMs === "number" ? body.leaseMs : undefined,
       });
       if (!res.ok) return res;
-      if (inspection?.operation === "foreground" && body.savedApproval !== true)
+      if (
+        inspection?.operation === "foreground" &&
+        body.savedApproval !== true &&
+        body.automatic !== true
+      )
         this.foregroundTakenOver = false;
       void this.overlay.showGrantOnPill(res.grant);
       if (receipt && threadToken) {
@@ -1964,6 +2000,7 @@ export class DesktopControlRuntime {
         };
       }
       const listed = await this.liveChrome.listEligibleTabs({
+        automatic: body.automatic === true,
         browserId,
         connectedOnly: body.connectedOnly === true,
         signal: requestSignal,
@@ -2004,6 +2041,7 @@ export class DesktopControlRuntime {
         };
       }
       const attached = await this.liveChrome.attachApprovedTab({
+        automatic: body.automatic === true,
         browserId,
         targetId,
         expectedOrigin,
@@ -2095,6 +2133,7 @@ export class DesktopControlRuntime {
         };
       }
       const opened = await this.liveChrome.openApprovedTab({
+        automatic: body.automatic === true,
         browserId,
         url,
         expectedOrigin,

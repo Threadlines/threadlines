@@ -487,7 +487,11 @@ function ChromeTabApprovalCard({
         environmentId={environmentId}
         request={request}
         heading={`${request.agentLabel} wants to use a tab in ${browserLabel}`}
-        nextStep="You'll pick the tab here next."
+        nextStep={
+          request.automatic
+            ? "Always allow shares the active or only eligible tab."
+            : "You'll pick the tab here next."
+        }
         position={position}
         count={count}
       />
@@ -590,7 +594,11 @@ function ChromeOpenTabApprovalCard({
         environmentId={environmentId}
         request={request}
         heading={`${request.agentLabel} wants to open ${host} in ${browserLabel}`}
-        nextStep="You'll confirm the page here next."
+        nextStep={
+          request.automatic
+            ? "Always allow opens the page in a background tab."
+            : "You'll confirm the page here next."
+        }
         position={position}
         count={count}
       />

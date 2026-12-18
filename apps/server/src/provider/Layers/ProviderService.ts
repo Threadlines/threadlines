@@ -1963,26 +1963,16 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       input.modelSelection?.model ?? "",
     ].join("\u0000");
 
-  const startEarlySession: ProviderServiceShape["startEarlySession"] = Effect.fn(
-    "startEarlySession",
-  )(function* (threadId, input) {
-    const adapterOption = yield* registry
-      .getByInstance(input.providerInstanceId)
-      .pipe(Effect.option);
-    const earlyMode = Option.isSome(adapterOption)
-      ? adapterOption.value.capabilities.earlySessionStart
-      : undefined;
-    if (earlyMode !== "supported" && earlyMode !== "resume-only") {
-      return "unsupported" as const;
-    }
-    // Resume-only early starts only run when the thread has a usable resume
-    // cursor (never for brand-new threads or threads whose history is owed).
-    if (earlyMode === "resume-only") {
+  // Focus and typing must agree about which saved conversation Send
+  // can reopen, including accounts with a shared continuation identity.
+  const earlyResumeCursor = (
+    threadId: ThreadId,
+    input: Parameters<ProviderServiceShape["startEarlySession"]>[1],
+    instanceInfo: Effect.Success<ReturnType<typeof registry.getInstanceInfo>> | undefined,
+  ) =>
+    Effect.gen(function* () {
       const persistedBinding = Option.getOrUndefined(
         yield* directory.getBinding(threadId).pipe(Effect.orElseSucceed(() => Option.none())),
-      );
-      const instanceInfo = Option.getOrUndefined(
-        yield* registry.getInstanceInfo(input.providerInstanceId).pipe(Effect.option),
       );
       const persistedInstanceId = persistedBinding?.providerInstanceId;
       const persistedSharesHistory =
@@ -2002,11 +1992,32 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         persistedSharesHistory && readPersistedHistoryOwed(persistedBinding?.runtimePayload);
       const persistedCursorUsable =
         persistedSharesHistory && !readPersistedEarlyUnused(persistedBinding?.runtimePayload);
-      const hasUsableCursor =
-        !historyOwed &&
-        (input.resumeCursor !== undefined ||
-          (persistedCursorUsable && persistedBinding?.resumeCursor !== undefined));
-      if (!hasUsableCursor) {
+      return historyOwed
+        ? undefined
+        : (input.resumeCursor ??
+            (persistedCursorUsable ? persistedBinding?.resumeCursor : undefined));
+    });
+
+  const startEarlySession: ProviderServiceShape["startEarlySession"] = Effect.fn(
+    "startEarlySession",
+  )(function* (threadId, input) {
+    const adapterOption = yield* registry
+      .getByInstance(input.providerInstanceId)
+      .pipe(Effect.option);
+    const earlyMode = Option.isSome(adapterOption)
+      ? adapterOption.value.capabilities.earlySessionStart
+      : undefined;
+    if (earlyMode !== "supported" && earlyMode !== "resume-only") {
+      return "unsupported" as const;
+    }
+    // Resume-only early starts only run when the thread has a usable resume
+    // cursor (never for brand-new threads or threads whose history is owed).
+    if (earlyMode === "resume-only") {
+      const instanceInfo = Option.getOrUndefined(
+        yield* registry.getInstanceInfo(input.providerInstanceId).pipe(Effect.option),
+      );
+      const cursor = yield* earlyResumeCursor(threadId, input, instanceInfo);
+      if (cursor === undefined) {
         return "unsupported" as const;
       }
     }
@@ -2204,6 +2215,15 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           return;
         }
       }
+      // Claude can claim only fresh chats. Skip resumed chats before
+      // taking a slot that could evict another thread's usable standby.
+      const cursor =
+        input.poolOnly !== true &&
+        (adapter.provider === "claudeAgent" || adapter.provider === "codex")
+          ? yield* earlyResumeCursor(threadId, input, instanceInfo)
+          : undefined;
+      if (adapter.provider === "claudeAgent" && cursor !== undefined) return;
+
       // Prepare project instructions BEFORE reserving a budget slot so another
       // thread cannot evict our reservation before the adapter starts the child.
       const warmInput =
@@ -2216,6 +2236,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             }
           : yield* withProjectInstructions({
               ...input,
+              ...(cursor !== undefined ? { resumeCursor: cursor } : {}),
               threadId,
               providerInstanceId: input.providerInstanceId,
             });
@@ -2231,7 +2252,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       }
       // Process-holding adapters declare `discardStandby` and count against
       // the server-wide `EARLY_SESSION_LIMIT` budget; lightweight metadata /
-      // shared-server warmers (Claude, Pi, OpenCode) do not hold per-thread
+      // shared-server warmers (Pi, OpenCode) do not hold per-thread
       // child processes and still respect blocked-checkout checks above.
       if (adapter.discardStandby !== undefined) {
         const isPooled = poolScope === "process" || poolScope === "cwd";

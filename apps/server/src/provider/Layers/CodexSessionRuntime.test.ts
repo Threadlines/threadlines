@@ -2246,7 +2246,8 @@ process.stdin.on("data", (chunk) => {
     } else if (method === "thread/start") {
       write({ id, result: opened("thread-new") });
     } else if (method === "thread/resume") {
-      write({ id, result: opened(params.threadId) });
+      if (params.threadId === "missing-conversation") write({ id, error: { code: -32603, message: "thread not found" } });
+      else write({ id, result: opened(params.threadId) });
     } else if (method === "thread/fork") {
       write({ id, result: opened("thread-forked") });
     } else if (method === "thread/inject_items") {
@@ -2265,6 +2266,7 @@ process.stdin.on("end", () => process.exit(0));
   const startAgainstPeer = (
     config: "own" | "none" | "fail",
     options: Omit<Parameters<typeof makeCodexSessionRuntime>[0], "binaryPath" | "cwd">,
+    warmResume?: string,
   ) =>
     Effect.gen(function* () {
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -2288,7 +2290,10 @@ process.stdin.on("end", () => process.exit(0));
             ),
         }),
       );
-      const session = yield* runtime.start();
+      if (warmResume) yield* runtime.initializeOnly!();
+      const session = yield* runtime.start(
+        warmResume ? { resumeCursor: { threadId: warmResume } } : undefined,
+      );
       yield* runtime.close;
       const requests = readFileSync(log, "utf8")
         .trim()
@@ -2312,6 +2317,43 @@ process.stdin.on("end", () => process.exit(0));
           }>,
       )
       .map((item) => `${item.role}: ${item.content.map((part) => part.text).join("")}`);
+
+  it("resumes an idle thread after standby initialization without opening a new one", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { requests } = yield* startAgainstPeer(
+          "none",
+          {
+            threadId: ThreadId.make("idle-thread"),
+            serverPort: 0,
+            runtimeMode: "full-access",
+          },
+          "saved-conversation",
+        );
+        assert.equal(requests.filter((r) => r.method === "initialize").length, 1);
+        assert.equal(paramsOf(requests, "thread/resume")?.threadId, "saved-conversation");
+        assert.equal(paramsOf(requests, "thread/start"), undefined);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    );
+  });
+
+  it("reports a failed resume on a parked process so the reactor restores history", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { session, requests } = yield* startAgainstPeer(
+          "none",
+          {
+            threadId: ThreadId.make("idle-fallback"),
+            serverPort: 0,
+            runtimeMode: "full-access",
+          },
+          "missing-conversation",
+        );
+        assert.equal(session.resumeFailed, true);
+        assert.equal(requests.filter((r) => r.method === "thread/start").length, 1);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    );
+  });
 
   it("opens a thread with the user's developer instructions, then the brief, and keeps its hash", async () => {
     await Effect.runPromise(

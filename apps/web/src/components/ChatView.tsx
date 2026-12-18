@@ -199,7 +199,6 @@ import {
 } from "../store";
 import { readLeadProjectName } from "../leadChat";
 import { threadHasNewsForUser } from "./Sidebar.logic";
-import { readThreadScroll } from "../threadScrollMemory";
 import { FamilyTabs, useFamilyTabsShown } from "./chat/FamilyTabs";
 import {
   createProjectSelectorByRef,
@@ -479,7 +478,6 @@ import {
   filterUnresolvedProviderBackgroundRuns,
   type ProviderBackgroundRunState,
   isRetryableThreadError,
-  isScrollMetricsAtEnd,
   shouldShowThreadErrorNotice,
   scrollMetricsDistanceFromEnd,
   deriveTimelineScrolledFarFromEnd,
@@ -721,7 +719,6 @@ function toThreadBackgroundRunItem<Run extends ProviderBackgroundRunState>(
 }
 const CODEX_PROVIDER_DRIVER = ProviderDriverKind.make("codex");
 const CLAUDE_PROVIDER_DRIVER = ProviderDriverKind.make("claudeAgent");
-const LAYOUT_STICK_TO_BOTTOM_FRAME_COUNT = 4;
 const PROGRAMMATIC_STICK_TO_BOTTOM_SUPPRESS_MS = 600;
 const INTERRUPT_RETRY_DELAY_MS = 12_000;
 type McpAuthReconnectStatus = "running" | "completed";
@@ -757,21 +754,13 @@ function scrollableNodeMetrics(node: unknown): {
   };
 }
 
-function isScrollableNodeAtEnd(node: unknown): boolean | null {
-  const metrics = scrollableNodeMetrics(node);
-  if (metrics === null) {
-    return null;
-  }
-
-  return isScrollMetricsAtEnd({
-    ...metrics,
-    tolerancePx: DEFAULT_SCROLL_END_TOLERANCE_PX,
-  });
-}
-
-function legendListDistanceFromEnd(list: LegendListRef | null): number | null {
+function readLegendListEnd(list: LegendListRef | null) {
   const metrics = scrollableNodeMetrics(list?.getScrollableNode());
-  return metrics === null ? null : scrollMetricsDistanceFromEnd(metrics);
+  if (metrics === null) {
+    return { isAtEnd: list?.getState().isAtEnd ?? false, distanceFromEnd: null };
+  }
+  const distanceFromEnd = scrollMetricsDistanceFromEnd(metrics);
+  return { isAtEnd: distanceFromEnd <= DEFAULT_SCROLL_END_TOLERANCE_PX, distanceFromEnd };
 }
 
 // Collapsing the questions panel frees (expanded height − collapsed bar height) of
@@ -793,18 +782,6 @@ function questionsPanelCollapseThresholdPx(): number | null {
       DEFAULT_SCROLL_END_TOLERANCE_PX +
       QUESTIONS_COLLAPSE_GUARD_PX,
   );
-}
-
-function isLegendListVisiblyAtEnd(list: LegendListRef | null): boolean {
-  if (!list) {
-    return false;
-  }
-  const scrollableNode = list.getScrollableNode();
-  const physicallyAtEnd = isScrollableNodeAtEnd(scrollableNode);
-  if (physicallyAtEnd !== null) {
-    return physicallyAtEnd;
-  }
-  return list.getState().isAtEnd;
 }
 
 function providerSupportsManualContextCompaction(
@@ -1453,9 +1430,6 @@ export default function ChatView(props: ChatViewProps) {
     sendInFlightKeysRef.current.delete(key);
   }, []);
   const terminalOpenByThreadRef = useRef<Record<string, boolean>>({});
-  const timelineStickFrameIdsRef = useRef<number[]>([]);
-  const timelineReaderScrollEpochRef = useRef(0);
-  const layoutStickThreadIdRef = useRef<ThreadId | null>(null);
   const programmaticStickToBottomSuppressUntilRef = useRef(0);
 
   const terminalState = useTerminalStateStore((state) =>
@@ -5371,7 +5345,7 @@ export default function ChatView(props: ChatViewProps) {
   const showScrollDebouncer = useRef(
     new Debouncer(
       () => {
-        if (isLegendListVisiblyAtEnd(legendListRef.current)) {
+        if (readLegendListEnd(legendListRef.current).isAtEnd) {
           isAtEndRef.current = true;
           setShowScrollToBottom(false);
           return;
@@ -5382,72 +5356,44 @@ export default function ChatView(props: ChatViewProps) {
     ),
   );
 
-  const clearTimelineStickFrames = useCallback(() => {
-    for (const frameId of timelineStickFrameIdsRef.current) {
-      window.cancelAnimationFrame(frameId);
-    }
-    timelineStickFrameIdsRef.current = [];
+  const handleTimelineReaderScrollInput = useCallback(() => {
+    programmaticStickToBottomSuppressUntilRef.current = 0;
   }, []);
 
-  const handleTimelineReaderScrollInput = useCallback(() => {
-    timelineReaderScrollEpochRef.current += 1;
-    programmaticStickToBottomSuppressUntilRef.current = 0;
-    clearTimelineStickFrames();
-  }, [clearTimelineStickFrames]);
-
-  const requestTimelineStickToBottom = useCallback(
-    async (animated = false) => {
-      clearTimelineStickFrames();
-      const requestEpoch = timelineReaderScrollEpochRef.current;
-      programmaticStickToBottomSuppressUntilRef.current =
-        window.performance.now() + PROGRAMMATIC_STICK_TO_BOTTOM_SUPPRESS_MS;
-      const stickToBottom = (nextAnimated: boolean) => {
-        isAtEndRef.current = true;
-        showScrollDebouncer.current.cancel();
-        setShowScrollToBottom(false);
-        setIsTimelineScrolledFarFromEnd(false);
-        return legendListRef.current?.scrollToEnd?.({ animated: nextAnimated });
-      };
-      const scheduleSettlingFrame = (remainingFrames: number): void => {
-        const frameId = window.requestAnimationFrame(() => {
-          if (timelineReaderScrollEpochRef.current !== requestEpoch) {
-            timelineStickFrameIdsRef.current = [];
-            return;
-          }
-          void stickToBottom(false);
-          if (remainingFrames > 1) {
-            scheduleSettlingFrame(remainingFrames - 1);
-            return;
-          }
-          timelineStickFrameIdsRef.current = [];
-        });
-        timelineStickFrameIdsRef.current.push(frameId);
-      };
-
-      setStickToBottomRequestKey((current) => current + 1);
-      await stickToBottom(animated);
-      if (!animated && timelineReaderScrollEpochRef.current === requestEpoch) {
-        scheduleSettlingFrame(LAYOUT_STICK_TO_BOTTOM_FRAME_COUNT);
-      }
-    },
-    [clearTimelineStickFrames],
-  );
+  const requestTimelineStickToBottom = useCallback(async (animated = false) => {
+    programmaticStickToBottomSuppressUntilRef.current =
+      window.performance.now() + PROGRAMMATIC_STICK_TO_BOTTOM_SUPPRESS_MS;
+    // Scroll immediately for the send. The timeline settles the request with
+    // its new rows and any change in the space above the composer.
+    setStickToBottomRequestKey((current) => current + 1);
+    isAtEndRef.current = true;
+    showScrollDebouncer.current.cancel();
+    setShowScrollToBottom(false);
+    setIsTimelineScrolledFarFromEnd(false);
+    await legendListRef.current?.scrollToEnd?.({ animated });
+  }, []);
+  // Composer resizes share the timeline's pending frames and respect a held list.
+  const layoutStickRef = useRef<(() => void) | null>(null);
   const scheduleTimelineStickToBottom = useCallback(() => {
-    void requestTimelineStickToBottom(false);
-  }, [requestTimelineStickToBottom]);
+    layoutStickRef.current?.();
+  }, []);
 
   const onIsAtEndChange = useCallback((isAtEnd: boolean) => {
-    const nextIsAtEnd = isAtEnd || isLegendListVisiblyAtEnd(legendListRef.current);
-    const distanceFromEnd = legendListDistanceFromEnd(legendListRef.current);
-    const farThresholdPx = questionsPanelCollapseThresholdPx();
-    setIsTimelineScrolledFarFromEnd((current) =>
-      deriveTimelineScrolledFarFromEnd({
-        current,
-        isAtEnd: nextIsAtEnd,
-        distanceFromEnd,
-        ...(farThresholdPx !== null ? { farThresholdPx } : {}),
-      }),
-    );
+    const end = isAtEnd ? null : readLegendListEnd(legendListRef.current);
+    const nextIsAtEnd = end?.isAtEnd ?? true;
+    if (nextIsAtEnd) {
+      setIsTimelineScrolledFarFromEnd(false);
+    } else if (end && end.distanceFromEnd !== null) {
+      const farThresholdPx = questionsPanelCollapseThresholdPx();
+      setIsTimelineScrolledFarFromEnd((current) =>
+        deriveTimelineScrolledFarFromEnd({
+          current,
+          isAtEnd: false,
+          distanceFromEnd: end.distanceFromEnd,
+          ...(farThresholdPx !== null ? { farThresholdPx } : {}),
+        }),
+      );
+    }
     if (isAtEndRef.current === nextIsAtEnd) return;
     if (
       !nextIsAtEnd &&
@@ -5468,78 +5414,12 @@ export default function ChatView(props: ChatViewProps) {
 
   useEffect(() => {
     setPullRequestDialogState(null);
-    clearTimelineStickFrames();
     programmaticStickToBottomSuppressUntilRef.current = 0;
     isAtEndRef.current = true;
     showScrollDebouncer.current.cancel();
     setShowScrollToBottom(false);
     setIsTimelineScrolledFarFromEnd(false);
-  }, [activeThread?.id, clearTimelineStickFrames]);
-
-  useEffect(() => {
-    return () => {
-      clearTimelineStickFrames();
-    };
-  }, [clearTimelineStickFrames]);
-
-  useEffect(() => {
-    const activeThreadId = activeThread?.id ?? null;
-    const isThreadEntry = layoutStickThreadIdRef.current !== activeThreadId;
-    layoutStickThreadIdRef.current = activeThreadId;
-    if (!activeThreadId) return;
-    // Opening at a find target, or where the chat was left (the timeline read
-    // and kept or dropped that place as it rendered): not at the end.
-    if (
-      isThreadEntry &&
-      (timelineSearchTargetRef.current || readThreadScroll(routeThreadKey) !== null)
-    ) {
-      return;
-    }
-    if (!isAtEndRef.current && !isLegendListVisiblyAtEnd(legendListRef.current)) {
-      return;
-    }
-
-    const effectEpoch = timelineReaderScrollEpochRef.current;
-    const frameIds: number[] = [];
-    const stickToBottom = () => {
-      if (timelineReaderScrollEpochRef.current !== effectEpoch) {
-        return;
-      }
-      isAtEndRef.current = true;
-      showScrollDebouncer.current.cancel();
-      setShowScrollToBottom(false);
-      void legendListRef.current?.scrollToEnd?.({ animated: false });
-    };
-    const scheduleFrame = (remainingFrames: number) => {
-      const frameId = window.requestAnimationFrame(() => {
-        if (timelineReaderScrollEpochRef.current !== effectEpoch) {
-          return;
-        }
-        stickToBottom();
-        if (remainingFrames > 1) {
-          scheduleFrame(remainingFrames - 1);
-        }
-      });
-      frameIds.push(frameId);
-    };
-
-    scheduleFrame(LAYOUT_STICK_TO_BOTTOM_FRAME_COUNT);
-
-    return () => {
-      for (const frameId of frameIds) {
-        window.cancelAnimationFrame(frameId);
-      }
-    };
-  }, [
-    activeThread?.id,
-    infrastructureComposerNotices.length,
-    providerSendPreflight,
-    providerStatusNoticeVisible,
-    routeThreadKey,
-    terminalState.terminalHeight,
-    terminalState.terminalOpen,
-    threadErrorNoticeVisible,
-  ]);
+  }, [activeThread?.id]);
 
   // Pristine drafts (the home surface) open without stealing focus; the
   // composer takes focus once a conversation exists or via an explicit action.
@@ -10605,6 +10485,7 @@ export default function ChatView(props: ChatViewProps) {
                   activeTurnStartedAt={activeWorkStartedAt}
                   listRef={legendListRef}
                   stickToBottomRequestKey={stickToBottomRequestKey}
+                  layoutStickRef={layoutStickRef}
                   timelineEntries={timelineEntries}
                   sideAnswers={sideAnswers}
                   pendingSideTurnIds={rise.pending}

@@ -39,6 +39,7 @@ import {
   use,
   useCallback,
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -636,32 +637,6 @@ function findFirstVisibleTimelineRow(
   return best === null ? null : { rowKey: best.rowKey, viewTopBelowRowTop: viewTop - best.top };
 }
 
-/**
- * Run `stick` on each of the next `frameCount` frames and return a cancel
- * function. LegendList settles item measurements across a couple of frames
- * after content or layout changes, so a single scroll-to-end lands short.
- */
-function scheduleStickToBottomFrames(frameCount: number, stick: () => void): () => void {
-  const frameIds: number[] = [];
-  const scheduleFrame = (remainingFrames: number) => {
-    const frameId = window.requestAnimationFrame(() => {
-      stick();
-      if (remainingFrames > 1) {
-        scheduleFrame(remainingFrames - 1);
-      }
-    });
-    frameIds.push(frameId);
-  };
-
-  scheduleFrame(frameCount);
-
-  return () => {
-    for (const frameId of frameIds) {
-      window.cancelAnimationFrame(frameId);
-    }
-  };
-}
-
 interface SearchHighlightRegistry {
   readonly set: (name: string, highlight: object) => void;
   readonly get: (name: string) => object | undefined;
@@ -974,6 +949,7 @@ interface MessagesTimelineProps {
   activeTurnStartedAt: string | null;
   listRef: React.RefObject<LegendListRef | null>;
   stickToBottomRequestKey?: number;
+  layoutStickRef?: React.Ref<() => void>;
   timelineEntries: ReturnType<typeof deriveTimelineEntries>;
   /** Side answers, placed among the working turn's rows; see sideAnswers.ts. */
   sideAnswers?: ReadonlyArray<SideAnswerView>;
@@ -1107,6 +1083,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   activeTurnStartedAt,
   listRef,
   stickToBottomRequestKey = 0,
+  layoutStickRef,
   timelineEntries,
   sideAnswers = EMPTY_SIDE_ANSWERS,
   pendingSideTurnIds,
@@ -1426,14 +1403,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const [activeSearchTargetMessageId, setActiveSearchTargetMessageId] = useState<MessageId | null>(
     null,
   );
-  // Bumps only to re-run the pinned stick-to-bottom frames after an in-place
-  // settled cache reset; never passed as the LegendList React key so rows,
-  // expanded plans, dialogs, and embedded pages stay mounted across turn end.
-  const [settledLayoutReset, setSettledLayoutReset] = useState<{
-    readonly threadKey: string;
-    readonly epoch: number;
-  }>({ threadKey: routeThreadKey, epoch: 0 });
-  const lastHandledSettledLayoutResetEpochRef = useRef(0);
   // Where the list opens on this mount: a remembered row, or (null) the end
   // or a find target.
   const openingAnchor = initialAnchor;
@@ -1441,13 +1410,13 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const lastHandledStickToBottomRequestKeyRef = useRef(stickToBottomRequestKey);
   const previousActiveTurnInProgressRef = useRef(activeTurnInProgress);
   const pendingSettledLayoutResetRef = useRef(false);
-  const readerInputEpochRef = useRef(0);
+  const pendingStickRef = useRef<{ frame: number; remaining: number; force: boolean } | null>(null);
   const userScrollLockTimerRef = useRef<number | null>(null);
   const touchStartYRef = useRef<number | null>(null);
   const touchMinYRef = useRef<number | null>(null);
   // Set while the reader holds the list: from touchstart until the list stops
   // moving after the finger lifts, or while a mouse button is down on it.
-  // Following never scrolls then: a programmatic scroll mid-glide fights the
+  // Passive following pauses then: a programmatic scroll mid-glide fights the
   // browser's own momentum and edge bounce, which iOS shows as the chat
   // jumping near the bottom, and one mid-drag fights the scroll a selection
   // makes past the list's edge and moves the text under the pointer.
@@ -1831,14 +1800,20 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     cancelMessageRevealRef.current = null;
   }, []);
 
+  const cancelStickFrames = useCallback(() => {
+    const pending = pendingStickRef.current;
+    if (pending) window.cancelAnimationFrame(pending.frame);
+    pendingStickRef.current = null;
+  }, []);
+
   // The reader scrolling themselves also ends a jump's hold on their position
   // and invalidates any queued stick-to-bottom settling frames.
   const onReaderScrollInput = useCallback(() => {
-    readerInputEpochRef.current += 1;
+    cancelStickFrames();
     findHoldsPositionRef.current = false;
     cancelMessageReveal();
     notifyReaderScrollInput?.();
-  }, [cancelMessageReveal, notifyReaderScrollInput]);
+  }, [cancelMessageReveal, cancelStickFrames, notifyReaderScrollInput]);
 
   const followEndAgain = useCallback(() => {
     findHoldsPositionRef.current = false;
@@ -1851,6 +1826,53 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     followEndAgain();
     void listRef.current?.scrollToEnd?.({ animated: false });
   }, [followEndAgain, listRef]);
+
+  // LegendList measures rows over several frames. Opening, sending, resetting
+  // sizes and resizing can overlap. Extend one run so each frame scrolls once.
+  const scheduleStickFrames = useCallback(
+    (count: number, force = false) => {
+      // Send and Scroll to bottom override an existing hold. New reader input
+      // cancels the whole run, including any explicit request it picked up.
+      const canFollow = (explicit: boolean) =>
+        autoStickToBottomRef.current &&
+        (explicit || (touchStartYRef.current === null && !listHeldRef.current));
+      if (!canFollow(force)) return;
+      const pending = pendingStickRef.current;
+      if (pending) {
+        pending.remaining = Math.max(pending.remaining, count);
+        pending.force ||= force;
+        return;
+      }
+      const run = { frame: 0, remaining: count, force };
+      pendingStickRef.current = run;
+      const step = () => {
+        if (!canFollow(run.force)) {
+          pendingStickRef.current = null;
+          return;
+        }
+        run.remaining -= 1;
+        stickToBottomNow();
+        if (run.remaining > 0) {
+          run.frame = window.requestAnimationFrame(step);
+        } else {
+          pendingStickRef.current = null;
+        }
+      };
+      run.frame = window.requestAnimationFrame(step);
+    },
+    [stickToBottomNow],
+  );
+
+  useImperativeHandle(
+    layoutStickRef,
+    () => () => scheduleStickFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT),
+    [scheduleStickFrames],
+  );
+
+  useLayoutEffect(
+    () => cancelStickFrames,
+    [cancelStickFrames, routeThreadKey, legendListReady, searchTargetRowIndex],
+  );
 
   const clearTouchSettleTimer = useCallback(() => {
     if (touchSettleTimerRef.current === null) {
@@ -1906,14 +1928,11 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         followEndAgain();
         if (shouldResetSettledLayout && searchTargetRowIndex < 0) {
           listRef.current?.clearCaches?.({ mode: "sizes" });
-          setSettledLayoutReset((current) => ({
-            threadKey: routeThreadKey,
-            epoch: current.epoch + 1,
-          }));
+          scheduleStickFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT);
         }
       }
     },
-    [clearTouchSettleTimer, followEndAgain, listRef, routeThreadKey, searchTargetRowIndex],
+    [clearTouchSettleTimer, followEndAgain, listRef, scheduleStickFrames, searchTargetRowIndex],
   );
 
   // Following comes back on (a hold that ended at the bottom, a scroll back
@@ -2076,7 +2095,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       if (event.pointerType === "touch" || event.button !== 0) {
         return;
       }
-      readerInputEpochRef.current += 1;
+      cancelStickFrames();
       notifyReaderScrollInput?.();
       cancelMessageReveal();
       beginListHold("pointer");
@@ -2105,6 +2124,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     [
       beginListHold,
       cancelMessageReveal,
+      cancelStickFrames,
       markUserScrollIntent,
       notifyReaderScrollInput,
       onReaderScrollInput,
@@ -2237,84 +2257,41 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     setAutoStickToBottomState(true);
     onIsAtEndChange(true);
     listRef.current?.clearCaches?.({ mode: "sizes" });
-    setSettledLayoutReset((current) => ({
-      threadKey: routeThreadKey,
-      epoch: current.epoch + 1,
-    }));
+    scheduleStickFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT);
   }, [
     activeTurnInProgress,
     clearUserScrollLockTimer,
     hasRows,
     listRef,
     onIsAtEndChange,
-    routeThreadKey,
+    scheduleStickFrames,
     searchTargetRowIndex,
     setAutoStickToBottomState,
   ]);
 
+  const lastRowId = rows.at(-1)?.id;
   useEffect(() => {
-    if (!legendListReady || !hasRows || searchTargetRowIndex >= 0 || opensAtAnchor) {
-      return;
+    if (!legendListReady || !hasRows) return;
+    const explicit = stickToBottomRequestKey !== lastHandledStickToBottomRequestKeyRef.current;
+    if (explicit) {
+      lastHandledStickToBottomRequestKeyRef.current = stickToBottomRequestKey;
+      followEndAgain();
     }
-
-    const startEpoch = readerInputEpochRef.current;
-    return scheduleStickToBottomFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT, () => {
-      if (readerInputEpochRef.current !== startEpoch) {
-        return;
-      }
-      stickToBottomUnlessHeld();
-    });
+    // Saved positions and search targets start with following off. Only a
+    // reader returning to the end or an explicit request turns it back on.
+    // LegendList follows size changes within a row, including streamed text.
+    scheduleStickFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT, explicit);
   }, [
+    activeTurnInProgress,
+    followEndAgain,
     hasRows,
-    legendListReady,
-    opensAtAnchor,
-    routeThreadKey,
-    searchTargetRowIndex,
-    stickToBottomUnlessHeld,
-  ]);
-
-  useEffect(() => {
-    if (
-      settledLayoutReset.epoch === lastHandledSettledLayoutResetEpochRef.current ||
-      settledLayoutReset.threadKey !== routeThreadKey ||
-      !legendListReady ||
-      !hasRows ||
-      searchTargetRowIndex >= 0
-    ) {
-      return;
-    }
-    lastHandledSettledLayoutResetEpochRef.current = settledLayoutReset.epoch;
-    const startEpoch = readerInputEpochRef.current;
-    return scheduleStickToBottomFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT, () => {
-      if (readerInputEpochRef.current !== startEpoch) {
-        return;
-      }
-      stickToBottomUnlessHeld();
-    });
-  }, [
-    hasRows,
+    lastRowId,
     legendListReady,
     routeThreadKey,
-    searchTargetRowIndex,
-    settledLayoutReset,
-    stickToBottomUnlessHeld,
+    rows.length,
+    scheduleStickFrames,
+    stickToBottomRequestKey,
   ]);
-
-  useEffect(() => {
-    if (!hasRows || stickToBottomRequestKey === lastHandledStickToBottomRequestKeyRef.current) {
-      return;
-    }
-
-    lastHandledStickToBottomRequestKeyRef.current = stickToBottomRequestKey;
-    const requestEpoch = readerInputEpochRef.current;
-
-    return scheduleStickToBottomFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT, () => {
-      if (readerInputEpochRef.current !== requestEpoch) {
-        return;
-      }
-      stickToBottomNow();
-    });
-  }, [hasRows, stickToBottomNow, stickToBottomRequestKey]);
 
   // A mobile send blurs the composer, and the on-screen keyboard closing
   // resizes the timeline long after the send-time stick frames have run.
@@ -2328,39 +2305,23 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       return;
     }
 
-    let cancelStickFrames: (() => void) | null = null;
-    const restickIfArmed = () => {
-      // Mobile browsers collapse and expand the URL bar as the user scrolls,
-      // which resizes the visual viewport mid-gesture. Never re-stick while
-      // the reader holds the list; `settleListHold` catches up once it ends.
-      if (!autoStickToBottomRef.current || touchStartYRef.current !== null || listHeldRef.current) {
-        return;
-      }
-      const inputEpoch = readerInputEpochRef.current;
-      cancelStickFrames?.();
-      cancelStickFrames = scheduleStickToBottomFrames(
-        VIEWPORT_RESIZE_STICK_TO_BOTTOM_FRAME_COUNT,
-        () => {
-          if (readerInputEpochRef.current !== inputEpoch || !autoStickToBottomRef.current) {
-            cancelStickFrames?.();
-            cancelStickFrames = null;
-            return;
-          }
-          stickToBottomUnlessHeld();
-        },
-      );
-    };
+    // Terminal and composer notice changes resize this same container.
+    const restickIfArmed = () => scheduleStickFrames(VIEWPORT_RESIZE_STICK_TO_BOTTOM_FRAME_COUNT);
 
     // Browsers that resize the layout for the keyboard (Android Chrome, via
     // `interactive-widget=resizes-content`) change the container's box…
-    let lastHeight = container.getBoundingClientRect().height;
+    let lastHeight: number | null = null;
     const resizeObserver =
       typeof ResizeObserver === "undefined"
         ? null
-        : new ResizeObserver(() => {
-            const rect = container.getBoundingClientRect();
-            timelineWidthRef.current = rect.width;
-            const nextHeight = rect.height;
+        : new ResizeObserver(([entry]) => {
+            if (!entry) return;
+            timelineWidthRef.current = entry.contentRect.width;
+            const nextHeight = entry.contentRect.height;
+            if (lastHeight === null) {
+              lastHeight = nextHeight;
+              return;
+            }
             if (Math.abs(nextHeight - lastHeight) < 1) {
               return;
             }
@@ -2384,9 +2345,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     return () => {
       resizeObserver?.disconnect();
       viewport?.removeEventListener("resize", handleVisualViewportResize);
-      cancelStickFrames?.();
     };
-  }, [legendListReady, stickToBottomUnlessHeld]);
+  }, [legendListReady, scheduleStickFrames]);
 
   // A sideways swipe with a little vertical drift can interrupt LegendList
   // while the reader is still within our bottom tolerance. Resume on the
@@ -2408,34 +2368,12 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     if (
       rows.length > 0 &&
       interruptedFollowThreadKeyRef.current === routeThreadKey &&
+      pendingStickRef.current === null &&
       autoStickToBottomRef.current
     ) {
       stickToBottomUnlessHeld();
     }
   }, [routeThreadKey, rows, stickToBottomUnlessHeld]);
-
-  const lastRowId = rows.at(-1)?.id;
-  useEffect(() => {
-    // Following never moves the list while the reader holds it (a finger and
-    // its glide, or a mouse button): the scroll would fight the gesture.
-    // `settleListHold` catches up once the hold ends.
-    const shouldFollow = () =>
-      stickToBottomRequestPending ||
-      (autoStickToBottomRef.current && touchStartYRef.current === null && !listHeldRef.current);
-    if (!hasRows || !shouldFollow()) {
-      return;
-    }
-
-    // Give new rows and turn transitions a few frames to settle. LegendList
-    // already follows size changes within a row. Restarting these frames for
-    // each chunk forces a scroll and a layout even when no line wrapped.
-    return scheduleStickToBottomFrames(INITIAL_STICK_TO_BOTTOM_FRAME_COUNT, () => {
-      if (!shouldFollow()) {
-        return;
-      }
-      void listRef.current?.scrollToEnd?.({ animated: false });
-    });
-  }, [activeTurnInProgress, hasRows, lastRowId, listRef, rows.length, stickToBottomRequestPending]);
 
   // While following, pin the bottom in the same frame the list moves its rows.
   // A row that grows measures after layout; the list then moves the rows below
