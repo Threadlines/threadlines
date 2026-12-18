@@ -27,12 +27,13 @@ inline void verifyWebViewImage(Text const& image) {
     if (!webViewIdentity(name, publisher, originals)) blocked();
 }
 
-inline std::vector<DWORD> webViewChain(DWORD child, DWORD host, DWORD owner, Parents const& parents) {
-    if (!host || !owner || !parents.contains(host) || belongsToOwner(child, owner, parents)) blocked();
+inline std::vector<DWORD> webViewChain(DWORD child, DWORD host, DWORD owner, Parents const& parents,
+                                       Text (*image)(DWORD) = canonicalImage) {
+    if (!host || !owner || !parents.contains(host) || host == owner || isOwnerSubprocess(child, owner, parents, image)) blocked();
     std::vector<DWORD> chain;
     for (auto pid = child; pid != host; ) {
         auto it = parents.find(pid);
-        if (!pid || it == parents.end() || chain.size() >= 8) blocked();
+        if (!pid || pid == owner || it == parents.end() || chain.size() >= 8) blocked();
         chain.push_back(pid);
         pid = it->second;
     }

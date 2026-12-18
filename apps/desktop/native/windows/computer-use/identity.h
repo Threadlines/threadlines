@@ -65,6 +65,39 @@ inline bool belongsToOwner(DWORD pid, DWORD owner, Parents const& parents) {
     }
     return false;
 }
+inline Text canonicalImage(DWORD pid) {
+    handle process{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)};
+    wchar_t path[32768]{};
+    DWORD n = DWORD(std::size(path));
+    if (!process || !QueryFullProcessImageNameW(process.get(),0,path,&n)) blocked();
+    handle file{CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr,OPEN_EXISTING,0,nullptr)};
+    if (!file || file.get() == INVALID_HANDLE_VALUE) blocked();
+    n = GetFinalPathNameByHandleW(file.get(),path,DWORD(std::size(path)),0);
+    if (!n || n >= std::size(path)) blocked();
+    return lower(path);
+}
+
+// Electron's renderer, GPU, utility and Stop windows use the owner's image.
+// An intervening shell starts a separate app, subject to normal identity checks.
+template<class Image>
+inline bool ownerChain(DWORD pid, DWORD owner, Parents const& parents, Image image) {
+    if (!pid || !owner || pid == owner || !parents.contains(pid)) return true;
+    if (!belongsToOwner(pid,owner,parents)) return false;
+    auto executable = image(owner);
+    std::set<DWORD> seen;
+    while (pid != owner) {
+        if (!seen.insert(pid).second || !parents.contains(pid)) return true;
+        if (image(pid) != executable) return false;
+        pid = parents.at(pid);
+    }
+    return true;
+}
+inline bool isOwnerSubprocess(DWORD pid, DWORD owner, Parents const& parents, Text (*image)(DWORD) = canonicalImage) {
+    auto self = GetCurrentProcessId();
+    if (pid == self || (parents.contains(self) && pid == parents.at(self))) return true;
+    return ownerChain(pid,owner,parents,image);
+}
 inline void requireNormalIntegrity(DWORD level, DWORD access) {
     if (level > SECURITY_MANDATORY_MEDIUM_RID || access)
         throw Failure{L"TARGET_ELEVATED", L"Elevated or UIAccess windows cannot be inspected."};
@@ -112,14 +145,24 @@ inline Text verifiedPublisher(Text const& path, HANDLE file) {
     return name;
 }
 
+inline Text trimmed(Text text) {
+    auto space = [](wchar_t c) { return iswspace(c) != 0; };
+    text.erase(text.begin(),std::find_if_not(text.begin(),text.end(),space));
+    text.erase(std::find_if_not(text.rbegin(),text.rend(),space).base(),text.end());
+    return text;
+}
+inline bool umbrellaLabel(Text name) {
+    name = lower(name);
+    std::erase(name, L'\u00ae');
+    return name.empty() || name == L"microsoft windows operating system" || name == L"microsoft office" ||
+           name == L"microsoft 365" || name == L"adobe acrobat";
+}
 inline Text appLabel(Metadata const& m) {
     // Unsigned executables can put any name in their version resources.
-    if (m.publisher.empty()) return m.filename;
-    auto product = lower(m.product);
-    std::erase(product, L'\u00ae');
-    if (!m.description.empty() && (product.empty() || product == L"microsoft windows operating system"))
-        return m.description;
-    return m.product.empty() ? m.filename : m.product;
+    if (m.publisher.empty()) return trimmed(m.filename);
+    auto product = trimmed(m.product), description = trimmed(m.description);
+    if (!umbrellaLabel(description) && (umbrellaLabel(product) || !m.family.empty())) return description;
+    return product.empty() ? trimmed(m.filename) : product;
 }
 
 template<class Visit>
@@ -190,7 +233,7 @@ inline Text appId(Metadata const& m, Text const& path, Text const& session, Text
 }
 
 inline Identity identify(DWORD pid, DWORD owner, Parents const& parents, Text const& session) {
-    if (!pid || !parents.contains(pid) || belongsToOwner(pid, owner, parents)) blocked();
+    if (isOwnerSubprocess(pid, owner, parents)) blocked();
     DWORD ownSession{}, targetSession{};
     if (!ProcessIdToSessionId(owner, &ownSession) || !ProcessIdToSessionId(pid, &targetSession) ||
         targetSession != ownSession) blocked();
@@ -259,6 +302,7 @@ inline bool protectedWindowClass(Text const& name) {
     return cls.find(L"credential") != Text::npos || cls.find(L"password") != Text::npos ||
            cls == L"consentux";
 }
+inline const Failure disabledWindow{L"TARGET_DISABLED", L"The window is disabled. Check for an open dialog."};
 inline void checkWindow(HWND hwnd, DWORD pid) {
     if (windowPid(hwnd) != pid || GetAncestor(hwnd, GA_ROOT) != hwnd || !IsWindowVisible(hwnd)) stale();
     if (protectedWindowClass(windowClass(hwnd))) blocked();

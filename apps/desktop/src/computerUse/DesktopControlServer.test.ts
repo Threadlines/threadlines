@@ -71,6 +71,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       ...app,
       launched: true,
       bound: true,
+      disabled: true,
       pid: 55,
       windowId: 7,
       title: "New",
@@ -162,7 +163,7 @@ describe("DesktopControlRuntime loopback bridge and overlay lifecycle", () => {
       } finally {
         mutex.release("background");
       }
-      expect(await waiting).toMatchObject({ result: { bound: true, windowId: 7 } });
+      expect(await waiting).toMatchObject({ result: { bound: true, disabled: true, windowId: 7 } });
       expect(await run(fresh)).toMatchObject({ ok: false });
       const grant = {
         caller,

@@ -8,16 +8,25 @@ void launchPolicyTests() {
         auto manifest = xml(std::string("<assembly><requestedExecutionLevel level='")+level+"'/></assembly>");
         fails(L"TARGET_BLOCKED",[&]{ requireAsInvoker(manifest); });
     }
+    for (auto name : {L"Uninstall Demo",L"Modify Demo",L"Demo HELP",L"Repair",L"Setup",L"Remove",L"Readme"})
+        require(excludedShortcut(name),"maintenance shortcut");
+    require(!excludedShortcut(L"Example Editor.lnk"),"normal shortcut");
     Candidates packaged;
-    packagedEntries(xml("<Package><Applications>"
+    packagedEntries(xml("<Package><Properties><DisplayName> Example Suite </DisplayName></Properties><Applications>"
         "<Application Id='Core' Executable='Core.exe' EntryPoint='App.Main'/>"
-        "<Application Id='Editor' Executable='Bin\\Editor.exe' EntryPoint='Windows.FullTrustApplication'/>"
-        "<Application Id='Modern' Executable='Modern.exe' RuntimeBehavior='packagedClassicApp' TrustLevel='mediumIL'/>"
+        "<Application Id='Editor' Executable='Bin\\Editor.exe' EntryPoint='Windows.FullTrustApplication'>"
+        "<VisualElements DisplayName=' Editor '/></Application>"
+        "<Application Id='Modern' Executable='Modern.exe' RuntimeBehavior='packagedClassicApp' TrustLevel='mediumIL'>"
+        "<VisualElements DisplayName='ms-resource:Name'/></Application>"
         "<Application Id='Hosted' Executable='Hosted.exe' RuntimeBehavior='windowsApp' TrustLevel='mediumIL'/>"
         "</Applications></Package>"),L"C:\\Fixture",L"Family",L"Package",packaged);
     require(packaged.size()==2 && packaged.front().aumid==L"Family!Editor" && packaged.back().aumid==L"Family!Modern","exclude CoreWindow apps");
 
-    for (auto exe : {L"cmd.exe",L"powershell.exe",L"pwsh.exe",L"wscript.exe",L"cscript.exe",
+    require(packaged.front().displayName==L"Editor" && packaged.back().displayName==L"Example Suite","package labels");
+    for (auto exe : {L"unins000.exe",L"Remove Uninstaller",L"setup.exe",L"Installer",L"Adobe Update",
+                     L"TeamsUpdater.exe",L"Squirrel.exe",L"CrashReporter",L"crashpad_handler.exe",L"Helper.exe",
+                     L"SETLANG",L"msoadfsb",L"MSOXMLED",L"AcrobatInfo.exe",L"EISRegistration",L"elevation_service",
+                     L"cmd.exe",L"powershell.exe",L"pwsh.exe",L"wscript.exe",L"cscript.exe",
                      L"mshta.exe",L"rundll32.exe",L"explorer.exe",L"msedge.exe",L"1password.exe",
                      L"threadlines.exe",L"ApplicationFrameHost.exe",L"SystemSettings.exe",
                      L"WT.EXE",L"regsvr32.exe",L"mintty.exe",L"pythonw.exe",L"git-bash.exe"}) {
@@ -102,11 +111,26 @@ void launchDiscoveryTest() {
         handle pin;
         auto fresh = catalog.lookup(key,pin);
         require(fresh.bundleId==info.GetNamedString(L"bundleId"),"revalidate launch");
-        auto listing = catalog.discover({fresh.target,fresh.target},fresh.appName,[]{}).GetNamedArray(L"apps");
+        auto duplicate = fresh.target;
+        duplicate.source = L"app_paths";
+        auto listing = catalog.discover({fresh.target,duplicate},fresh.appName,[]{}).GetNamedArray(L"apps");
         require(listing.Size()==1 && listing.GetObjectAt(0).GetNamedString(L"launchId")==key &&
                 Text(info.GetNamedString(L"resolvedTarget")).find(L'\\')==Text::npos &&
                 fresh.info(key,true).GetNamedString(L"resolvedTarget")==fresh.target.path,
                 "stable IDs and local approval path");
+        // Exercise path deduplication and package identity separately. Only
+        // discovery sees these synthetic manifest entries. Nothing is launched.
+        LaunchSource one{fresh.target.path,L"package",L"Fixture",L"Fixture!First",L"Fixture",L"First"};
+        auto two = one;
+        two.aumid = L"Fixture!Second";
+        two.displayName = L"Second";
+        LaunchCatalog shared;
+        auto apps = shared.discover({one,two,duplicate},L"",[]{}).GetNamedArray(L"apps");
+        require(apps.Size()==2 && apps.GetObjectAt(1).GetNamedString(L"appName")==L"Second",
+                "shared exe has two distinct package entries");
+        two.displayName = L"Uninstall";
+        require(shared.discover({two},L"",[]{}).GetNamedArray(L"apps").Size()==0,
+                "cached exe cannot override changed package metadata");
         key.front() = key.front()==L'a' ? L'b' : L'a';
         fails(L"TARGET_NOT_FOUND",[&]{ catalog.lookup(key,pin); });
     }

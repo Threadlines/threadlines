@@ -107,7 +107,7 @@ struct ForegroundRun {
             ((uint64_t(birth.dwHighDateTime) << 32) | birth.dwLowDateTime) !=
                 std::stoull(Text(info.GetNamedString(L"started")))) stale();
         auto parents = processParents();
-        if (!parents.contains(pid) || belongsToOwner(pid, owner, parents)) blocked();
+        if (isOwnerSubprocess(pid, owner, parents)) blocked();
         embedded.emplace(owner, pid, (uint64_t(birth.dwHighDateTime) << 32) | birth.dwLowDateTime);
         cls = windowClass(hwnd);
         if (info.HasKey(L"popup")) {
@@ -131,6 +131,7 @@ struct ForegroundRun {
         if (WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT || windowClass(hwnd) != cls) stale();
         checkWindow(hwnd, pid);
         checkIntegrity(process.get());
+        if (!IsWindowEnabled(hwnd)) throw disabledWindow;
         if (bounds.dpi && boundsOf(hwnd) != bounds) expired();
     }
     void activate(bool restore) {
@@ -148,6 +149,8 @@ struct ForegroundRun {
             check();
             SetForegroundWindow(hwnd);
             for (int i = 0; i < 25 && GetForegroundWindow() != hwnd; ++i) { check(); Sleep(10); }
+            if (GetForegroundWindow() != hwnd)
+                throw Failure{L"FOREGROUND_DENIED", L"Windows kept another window in front. Bring Threadlines or the target app to the front on the Windows PC and try again."};
         }
         guard(nullptr, false);
     }

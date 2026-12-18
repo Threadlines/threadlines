@@ -35,12 +35,36 @@ struct OcrImage {
     int width, height;
     OcrImage(Bounds bounds, int limit) : b(bounds) {
         if (limit <= 0) throw noOcr;
-        auto scale = std::min(1., double(limit) / std::max(b.width, b.height));
+        auto scale = std::min(b.scale() < 1.5 ? 2. : 1., double(limit) / std::max(b.width, b.height));
         width = std::max(1, int(std::round(b.width * scale)));
         height = std::max(1, int(std::round(b.height * scale)));
     }
     void fit(std::vector<uint8_t>& pixels) const {
         if (width == b.width && height == b.height) return;
+        if (width > b.width || height > b.height) {
+            std::vector<uint8_t> enlarged(size_t(width) * height * 4);
+            auto sample = [&](int x, int y) { return &pixels[4 * (size_t(y) * b.width + x)]; };
+            auto masked = [](auto p) { return !(p[0] | p[1] | p[2] | p[3]); };
+            for (int y = 0; y < height; ++y) {
+                double sy = std::clamp((y+.5)*b.height/height-.5,0.,double(b.height-1));
+                int y0 = int(sy), y1 = std::min(y0+1,b.height-1);
+                for (int x = 0; x < width; ++x) {
+                    double sx = std::clamp((x+.5)*b.width/width-.5,0.,double(b.width-1));
+                    int x0 = int(sx), x1 = std::min(x0+1,b.width-1);
+                    auto a = sample(x0,y0), c = sample(x1,y0), d = sample(x0,y1), e = sample(x1,y1);
+                    // Keep every footprint touching a zeroed password pixel black.
+                    if (masked(a) || masked(c) || masked(d) || masked(e)) continue;
+                    auto dst = &enlarged[4 * (size_t(y) * width + x)];
+                    for (int i = 0; i < 4; ++i) {
+                        auto top = a[i] + (c[i]-a[i])*(sx-x0);
+                        auto bottom = d[i] + (e[i]-d[i])*(sx-x0);
+                        dst[i] = uint8_t(std::round(top + (bottom-top)*(sy-y0)));
+                    }
+                }
+            }
+            pixels.swap(enlarged);
+            return;
+        }
         // Sample in place. Source indices never precede the destination.
         for (int y = 0; y < height; ++y) {
             auto row = size_t(y) * b.height / height * b.width;
@@ -74,6 +98,33 @@ inline void addOcrLine(Snapshot& s, Array const& items, hstring const& text, REC
     s.ocrRefs.emplace(ref, area);
 }
 
+struct OcrWord { Text text; winrt::Windows::Foundation::Rect box; };
+inline void addOcrWords(Snapshot& s, Array const& items, OcrImage const& image,
+                        hstring const& line, std::vector<OcrWord> words) {
+    std::stable_sort(words.begin(),words.end(),[](auto const& a, auto const& b) { return a.box.X < b.box.X; });
+    RECT area{};
+    Text text;
+    bool split = false;
+    for (size_t i = 0; i < words.size(); ++i) {
+        auto const& r = words[i].box;
+        if (i) {
+            auto const& prev = words[i-1].box;
+            double gap = r.X - (prev.X + prev.Width);
+            if (gap > std::max(12. * image.width / image.b.width, 1.35 * std::max(prev.Height,r.Height))) {
+                addOcrLine(s,items,hstring(text),area);
+                area = {};
+                text.clear();
+                split = true;
+            }
+        }
+        auto box = image.mapBox(r);
+        UnionRect(&area,&area,&box);
+        if (!text.empty()) text += L" ";
+        text += words[i].text;
+    }
+    addOcrLine(s,items,split ? hstring(text) : line,area);
+}
+
 inline Array readOcr(HWND hwnd, Snapshot& s) {
     using namespace winrt::Windows::Graphics::Imaging;
     auto engine = tryOcrEngine();
@@ -87,12 +138,9 @@ inline Array readOcr(HWND hwnd, Snapshot& s) {
         auto recognized = engine.RecognizeAsync(bitmap).get();
         Array items;
         for (auto const& line : recognized.Lines()) {
-            RECT area{};
-            for (auto const& word : line.Words()) {
-                auto box = image.mapBox(word.BoundingRect());
-                UnionRect(&area, &area, &box);
-            }
-            addOcrLine(s, items, line.Text(), area);
+            std::vector<OcrWord> words;
+            for (auto const& word : line.Words()) words.push_back({Text(word.Text()),word.BoundingRect()});
+            addOcrWords(s,items,image,line.Text(),std::move(words));
             if (items.Size() == ocrLimit) break;
         }
         checkCapture(hwnd);

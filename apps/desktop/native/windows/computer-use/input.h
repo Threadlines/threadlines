@@ -138,6 +138,7 @@ class InputState {
         return true;
     }
 public:
+    InputHistory history;
     std::atomic<uint64_t> epoch{};
     std::atomic<bool> sent{};
     explicit InputState(Sink sink = SendInput) : inject(sink) {}

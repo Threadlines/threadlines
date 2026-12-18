@@ -1282,6 +1282,7 @@ export class DesktopControlRuntime {
             LaunchInfo & {
               launched: boolean;
               bound: boolean;
+              disabled?: boolean;
               pid: number;
               reason?: string;
               title: string;
@@ -1339,6 +1340,7 @@ export class DesktopControlRuntime {
               ...identity,
               launched: true,
               bound: true,
+              ...(app.disabled === true ? { disabled: true } : {}),
               windowId: app.windowId,
               title: app.title,
             },

@@ -27,11 +27,42 @@ inline std::vector<HWND> visibleWindows() {
     return windows;
 }
 
+inline bool listableWindow(HWND hwnd, DWORD pid) {
+    checkWindow(hwnd,pid);
+    if (GetWindowLongPtrW(hwnd,GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return false;
+    bool titled = GetWindowTextLengthW(hwnd) > 0;
+    if (IsIconic(hwnd)) return titled || (GetWindowLongPtrW(hwnd,GWL_STYLE) & WS_CAPTION) == WS_CAPTION;
+    RECT rect{};
+    if (!GetWindowRect(hwnd,&rect)) return false;
+    return std::min(rect.right-rect.left,rect.bottom-rect.top) >= (titled ? 24 : 48);
+}
+
+struct LaunchWindows {
+    using Clock = std::chrono::steady_clock;
+    std::vector<HWND> windows;
+    bool disabled{};
+    Clock::time_point since{};
+
+    bool ready(std::vector<HWND> enabled, std::vector<HWND> waiting, Clock::time_point now) {
+        // A startup dialog can temporarily disable the main window. Give the
+        // app longer to finish before offering that window for inspection.
+        bool blockedByDialog = enabled.empty() && !waiting.empty();
+        auto& current = blockedByDialog ? waiting : enabled;
+        if (windows != current || disabled != blockedByDialog) {
+            windows = std::move(current);
+            disabled = blockedByDialog;
+            since = now;
+        }
+        return !windows.empty() && now-since >= (disabled ? 1500ms : 600ms);
+    }
+};
+
 inline Object windowInfo(Target const& t, uint32_t id) {
     wchar_t title[512]{};
     GetWindowTextW(t.hwnd, title, 512);
     Object info;
     put(info, L"title", title);
+    if (!IsWindowEnabled(t.hwnd)) flag(info,L"disabled",true);
     put(info, L"bundleId", t.app.bundleId);
     put(info, L"appName", t.app.appName);
     put(info, L"publisher", t.app.publisher);
@@ -62,7 +93,7 @@ class Inspection {
         for (auto hwnd : visibleWindows()) {
             try {
                 auto pid = windowPid(hwnd);
-                checkWindow(hwnd, pid);
+                if (!listableWindow(hwnd,pid)) continue;
                 ++counts[pid];
             } catch (Failure const&) {}
         }
@@ -111,8 +142,7 @@ class Inspection {
         for (auto hwnd : visibleWindows()) {
             if (entries.Size() >= 100) break;
             try {
-                if (windowPid(hwnd) != app.pid) continue;
-                checkWindow(hwnd, app.pid);
+                if (windowPid(hwnd) != app.pid || !listableWindow(hwnd,app.pid)) continue;
                 auto cls = windowClass(hwnd);
                 wchar_t title[512]{};
                 GetWindowTextW(hwnd, title, 512);
@@ -153,22 +183,20 @@ class Inspection {
         Text path(p.GetNamedString(L"path"));
         using Clock = std::chrono::steady_clock;
         auto end = Clock::now() + std::chrono::milliseconds(std::min(integer(p,L"timeoutMs"),8000u));
-        std::vector<HWND> previous;
-        auto stable = Clock::now();
+        LaunchWindows candidates;
         handle pinned;
         std::optional<Identity> match;
         while (Clock::now() < end && WaitForSingleObject(stop.get(),0)==WAIT_TIMEOUT) {
             auto parents = processParents();
             auto visible = visibleWindows();
             if (visible.size() >= 4096) break;
-            std::vector<HWND> found;
+            std::vector<HWND> enabled, disabled;
             for (auto hwnd : visible) {
                 try {
                     DWORD pid = windowPid(hwnd);
                     if (!newLaunchProcess(pid,expected,explorer,parents,prior.processes) ||
                         std::find(prior.windows.begin(),prior.windows.end(),hwnd)!=prior.windows.end()) continue;
-                    checkWindow(hwnd,pid);
-                    if (IsIconic(hwnd) || GetWindow(hwnd,GW_OWNER) || !IsWindowEnabled(hwnd) ||
+                    if (!listableWindow(hwnd,pid) || IsIconic(hwnd) || GetWindow(hwnd,GW_OWNER) ||
                         (GetWindowLongPtrW(hwnd,GWL_EXSTYLE) & (WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE)) ||
                         !(GetWindowLongPtrW(hwnd,GWL_STYLE) & WS_CAPTION) ||
                         lower(windowClass(hwnd)).find(L"splash")!=Text::npos) continue;
@@ -186,12 +214,12 @@ class Inspection {
                         pinned = std::move(process);
                         match = app;
                     }
-                    found.push_back(hwnd);
+                    (IsWindowEnabled(hwnd) ? enabled : disabled).push_back(hwnd);
                 } catch (Failure const&) {}
             }
             if (match && WaitForSingleObject(pinned.get(),0)!=WAIT_TIMEOUT) break;
-            if (previous!=found) { previous = found; stable = Clock::now(); }
-            if (!found.empty() && Clock::now()-stable >= 600ms && Clock::now()<end) {
+            if (candidates.ready(std::move(enabled),std::move(disabled),Clock::now()) && Clock::now()<end) {
+                auto const& found = candidates.windows;
                 if (found.size()>100 || resolve(match->pid)!=*match) break;
                 Array windows;
                 auto result = launchResult(found.size()==1 ? nullptr : L"MULTIPLE_WINDOWS");
@@ -201,7 +229,7 @@ class Inspection {
                 put(result,L"appName",match->appName);
                 put(result,L"blockId",match->blockId);
                 for (auto hwnd : found) {
-                    checkWindow(hwnd,match->pid);
+                    if (!listableWindow(hwnd,match->pid) || (!IsWindowEnabled(hwnd)) != candidates.disabled) stale();
                     auto id = registerWindow(hwnd,*match,windowClass(hwnd));
                     auto const& target = targets.at(id);
                     auto row = windowInfo(target,id);
@@ -278,6 +306,7 @@ public:
         if (t.app.pid != integer(p, L"pid") || p.GetNamedString(L"bundleId") != t.app.bundleId)
             stale();
         revalidate(t);
+        if ((foregroundMethod(method) || mutation(method)) && !IsWindowEnabled(t.hwnd)) throw disabledWindow;
         if (foregroundMethod(method)) {
             auto result = active.emplace().prepare(t.hwnd, t.app, t.history, request, owner);
             revalidate(t);

@@ -62,6 +62,13 @@ void policyTests() {
         explorer.product = product;
         require(appLabel(explorer) == L"Windows Explorer", "Windows file description");
     }
+    for (auto suite : {L"Microsoft Office",L"Microsoft 365",L"Adobe Acrobat"}) {
+        explorer.product = suite;
+        explorer.description = L"  Example Editor  ";
+        require(appLabel(explorer)==L"Example Editor","suite uses specific description");
+    }
+    explorer.product = L"  Samsung Magician   ";
+    require(appLabel(explorer)==L"Samsung Magician","trim product");
     explorer.product = L"Notes";
     require(appLabel(explorer) == L"Notes", "specific product name");
     explorer.publisher.clear();
@@ -69,6 +76,17 @@ void policyTests() {
     Parents parents{{42, 17}, {17, 9}, {9, 3}};
     require(belongsToOwner(42, 9, parents) && belongsToOwner(9, 9, parents) &&
             !belongsToOwner(17, 42, parents), "owner ancestry");
+
+    auto images = [](DWORD pid) { return pid==17 ? L"pwsh.exe" : pid==42 ? L"app.exe" : L"electron.exe"; };
+    parents[23] = 9;
+    parents[24] = 23;
+    auto image = [&](DWORD pid) { return Text(images(pid)); };
+    require(ownerChain(9,9,parents,image) && ownerChain(23,9,parents,image) &&
+            ownerChain(24,9,parents,image) && !ownerChain(42,9,parents,image),"shell app versus Electron descendants");
+    auto self = GetCurrentProcessId();
+    auto live = processParents();
+    require(isOwnerSubprocess(self,9,live) && isOwnerSubprocess(live.at(self),9,live) &&
+            protectedApp({L"threadlines-computer-use.exe"}) && protectedApp({L"msedge.exe"}),"helper and broker protected");
 
     Metadata app{L"notes.exe", L"", L"Notes", L"Microsoft Corporation"};
     require(!protectedApp(app), "normal publisher");
@@ -266,6 +284,27 @@ struct Fixture {
 };
 
 void ocrTests() {
+    Bounds lowDpi{-200,100,200,80,96};
+    OcrImage up(lowDpi,4096);
+    require(up.width==400 && up.height==160 && OcrImage(lowDpi,300).height==120,"low DPI upscale limit");
+    auto mapped = up.mapBox({20,16,120,40});
+    require(mapped.left==10 && mapped.top==8 && mapped.right==70 && mapped.bottom==28,"2x OCR round trip");
+    std::vector<uint8_t> source(200*80*4,255);
+    OcrMasks::mask(source,lowDpi,{-190,110,-170,120});
+    up.fit(source);
+    require(source.size()==400*160*4 && source[0]==255,"upscaled frame");
+    for (int y=16; y<44; ++y)
+        for (int x=16; x<64; ++x)
+            for (int c=0; c<4; ++c) require(!source[(y*400+x)*4+c],"upscaled password mask");
+    Snapshot labels;
+    labels.bounds = lowDpi;
+    Array buttons;
+    addOcrWords(labels,buttons,up,L"Aim tuning Layers and keys",{
+        {L"tuning",{54,16,60,20}}, {L"Aim",{10,16,36,20}}, {L"Layers",{180,16,66,20}},
+        {L"and",{252,16,34,20}}, {L"keys",{292,16,44,20}}});
+    require(buttons.Size()==2 && buttons.GetObjectAt(0).GetNamedString(L"text")==L"Aim tuning" &&
+            buttons.GetObjectAt(1).GetNamedString(L"text")==L"Layers and keys" &&
+            labels.ocrRefs.at(L"t1").right==57 && labels.ocrRefs.at(L"t2").left==90,"separate button targets");
     Bounds b{-1200, -100, 1200, 600, 144};
     auto crop = frameCrop(b, {-1208, -108, 8, 508}, 1216, 616, {0, 0, b.width, b.height});
     require(crop.x == 8 && crop.y == 8, "invisible frame inset");
@@ -349,6 +388,29 @@ void liveTests(DWORD style) {
     require(f.hwnd != nullptr, "fixture window creation");
     Target target{f.hwnd, {GetCurrentProcessId(), 1, L"win:exe:sample", L"Demo", L"Example",
                           L"privateImage", L"block"}, windowClass(f.hwnd), {}};
+    auto pid = GetCurrentProcessId();
+    require(listableWindow(f.hwnd,pid),"visible app window");
+    for (auto ex : {DWORD(0),DWORD(WS_EX_TOOLWINDOW)}) {
+        auto size = ex ? 120 : 16;
+        auto ghost = CreateWindowExW(ex,L"STATIC",L"",WS_VISIBLE|WS_POPUP,
+            0,0,size,size,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+        require(ghost && !listableWindow(ghost,pid),"exclude ghost and tool windows");
+        DestroyWindow(ghost);
+    }
+    EnableWindow(f.hwnd,FALSE);
+    History disabled;
+    auto tree = TreeReader(Object{},boundsOf(f.hwnd),pid).read(f.hwnd,77,disabled);
+    LaunchWindows candidates;
+    auto start = LaunchWindows::Clock::now();
+    require(windowInfo(target,77).GetNamedBoolean(L"disabled") &&
+            Text(tree.GetNamedString(L"tree")).find(L" disabled]")!=Text::npos &&
+            !candidates.ready({},{f.hwnd},start) && !candidates.ready({},{f.hwnd},start+1499ms) &&
+            candidates.ready({},{f.hwnd},start+1500ms) && candidates.disabled,
+            "inspect disabled startup window after longer settle");
+    EnableWindow(f.hwnd,TRUE);
+    require(!candidates.ready({f.hwnd},{},start+1600ms) &&
+            candidates.ready({f.hwnd},{},start+2200ms) && !candidates.disabled,
+            "restart stability check when window becomes enabled");
     auto info = windowInfo(target, 77);
     require(info.GetNamedString(L"title") == L"Fixture title" && integer(info, L"windowId") == 77 &&
             !info.HasKey(L"hwnd") && !info.HasKey(L"image"), "single window info");
@@ -566,6 +628,9 @@ void actionTests() {
     fails(L"STALE_SNAPSHOT", [&]{
         performAction(f.hwnd, pid, changed, {L"click", click}, []{});
     });
+    EnableWindow(f.hwnd,FALSE);
+    fails(L"TARGET_DISABLED", [&]{ run(L"click", click); });
+    EnableWindow(f.hwnd,TRUE);
     require(!clicks, "rejected clicks ran");
     std::cout << "Step invoke" << std::endl;
     run(L"click", click);

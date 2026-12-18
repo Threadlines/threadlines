@@ -1094,7 +1094,15 @@ describe("McpComputerServer & ComputerControlService", () => {
               source: "package",
             }),
           "/v1/computer/launch_app": async () =>
-            ok({ ...app, launched: true, bound: true, pid, windowId: pid, title: "Notes" }),
+            ok({
+              ...app,
+              launched: true,
+              bound: true,
+              disabled: true,
+              pid,
+              windowId: pid,
+              title: "Notes",
+            }),
         },
       },
       async ({ mcpUrl, service, settingsService }) => {
@@ -1148,6 +1156,7 @@ describe("McpComputerServer & ComputerControlService", () => {
           expect((await launch()).structuredContent).toMatchObject({
             launched: true,
             bound: true,
+            disabled: true,
             pid,
           });
           await turn();

@@ -62,6 +62,13 @@ inline Text readShortcut(Text const& path) {
 }
 
 using Candidates = std::vector<LaunchSource>;
+inline bool excludedShortcut(Text name) {
+    name = lower(name);
+    for (auto tag : {L"uninstall",L"remove",L"repair",L"modify",L"setup",L"readme",L"help"})
+        if (name.find(tag) != Text::npos) return true;
+    return false;
+}
+
 inline void menuEntries(Text const& folder, Candidates& result, int& budget, int depth = 0) {
     if (depth > 5 || budget <= 0 || !localPath(folder)) return;
     WIN32_FIND_DATAW row{};
@@ -76,8 +83,8 @@ inline void menuEntries(Text const& folder, Candidates& result, int& budget, int
         if (--budget < 0) break;
         auto path = folder + L"\\" + name;
         if (row.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) menuEntries(path,result,budget,depth+1);
-        else if (lower(name).ends_with(L".lnk")) {
-            try { result.push_back({readShortcut(path), L"start_menu"}); }
+        else if (lower(name).ends_with(L".lnk") && !excludedShortcut(name)) {
+            try { result.push_back({readShortcut(path), L"start_menu", {}, {}, {}, {}, path}); }
             catch (Failure const&) {} catch (hresult_error const&) {}
         }
     } while (FindNextFileW(search.value,&row));
@@ -119,7 +126,14 @@ inline void packagedEntries(XmlDocument const& xml, Text const& folder, Text con
             app.SelectSingleNode(L".//*[@AppListEntry='none']") || id.empty() ||
             !lower(exe).ends_with(L".exe") || exe.find(L"..") != Text::npos ||
             exe.find_first_of(L":/") != Text::npos || exe.front()==L'\\') continue;
-        result.push_back({folder+L"\\"+exe,L"package",family,family+L"!"+id,package});
+        auto literal = [](auto const& node) {
+            auto value = node ? trimmed(Text(node.InnerText())) : Text{};
+            return lower(value).starts_with(L"ms-resource:") ? Text{} : value;
+        };
+        auto display = literal(app.SelectSingleNode(L"./*[local-name()='VisualElements']/@DisplayName"));
+        if (display.empty()) display = literal(xml.SelectSingleNode(
+            L"/*[local-name()='Package']/*[local-name()='Properties']/*[local-name()='DisplayName']"));
+        result.push_back({folder+L"\\"+exe,L"package",family,family+L"!"+id,package,display});
     }
 }
 inline Candidates installedPackages(Text const& only = {}) {
@@ -163,6 +177,10 @@ inline Candidates launchCandidates() {
 }
 
 class LaunchCatalog {
+    // Only discovery may use the file stamp. Approval and activation both
+    // reopen the file and compare the full verified entry, including its hash.
+    struct Cached { FileStamp stamp; LaunchEntry entry; Text search; };
+    std::map<Text,Cached> cache;
     std::deque<std::pair<Text,LaunchEntry>> entries;
     Text remember(LaunchEntry const& entry) {
         auto old = std::find_if(entries.begin(),entries.end(),[&](auto const& pair) {
@@ -176,17 +194,34 @@ class LaunchCatalog {
     }
 public:
     Object discover(Candidates const& candidates, Text const& query, std::function<void()> const& check) {
-        std::set<Text> seen, ids;
+        std::set<Text> seen, packaged, ids;
         Array apps;
         auto needle = lower(query);
         for (auto const& source : candidates) {
             check();
             if (apps.Size() >= 100) break;
-            if (!seen.insert(lower(source.path)+L"\n"+source.aumid).second) continue;
             try {
                 handle file;
-                auto entry = verifyLaunch(source,file,needle);
-                if (ids.insert(entry.bundleId).second) apps.Append(entry.info(remember(entry)));
+                auto target = source;
+                if (target.registeredPath.empty()) target.registeredPath = target.path;
+                auto stamp = pinLaunch(target,file);
+                auto path = lower(target.path);
+                // Distinct package entry points can share a host executable.
+                // Skip its plain exe registrations, never another app ID.
+                if (!target.aumid.empty()) packaged.insert(path);
+                else if (packaged.contains(path)) continue;
+                auto key = path + L"\n" + lower(target.aumid);
+                if (!seen.insert(key).second) continue;
+                auto hit = cache.find(key);
+                if (hit == cache.end() || hit->second.stamp != stamp || hit->second.entry.target != target) {
+                    Text search;
+                    auto entry = verifyLaunch(target,file,needle,search);
+                    if (cache.size() >= 512) cache.erase(cache.begin());
+                    hit = cache.insert_or_assign(key,Cached{stamp,entry,search}).first;
+                }
+                auto const& entry = hit->second.entry;
+                if (hit->second.search.find(needle) != Text::npos && ids.insert(entry.bundleId).second)
+                    apps.Append(entry.info(remember(entry)));
             } catch (Failure const&) {} catch (hresult_error const&) {}
         }
         Object result;
@@ -194,10 +229,28 @@ public:
         return result;
     }
     void checkRegistration(LaunchSource const& target) const {
+        // Compare the registered spelling first, then resolve it again.
+        // A shortcut may use an 8.3 name or a drive alias that has since moved.
+        auto matches = [&](Text const& path) {
+            if (lower(path) != lower(target.registeredPath)) return false;
+            LaunchSource current{path};
+            handle file;
+            pinLaunch(current,file);
+            return current.path == target.path;
+        };
         if (!target.package.empty()) {
             auto registered = installedPackages(target.package);
             if (std::none_of(registered.begin(),registered.end(),[&](LaunchSource const& item) {
-                return item.aumid == target.aumid && lower(item.path)==lower(target.path);
+                return item.aumid == target.aumid && item.displayName == target.displayName && matches(item.path);
+            })) stale();
+        } else if (!target.shortcut.empty()) {
+            if (!matches(readShortcut(target.shortcut))) stale();
+        } else if (target.source == L"app_paths") {
+            Candidates registered;
+            for (auto hive : {HKEY_LOCAL_MACHINE,HKEY_CURRENT_USER})
+                for (auto view : {KEY_WOW64_32KEY, KEY_WOW64_64KEY}) appPaths(hive,view,registered);
+            if (std::none_of(registered.begin(),registered.end(),[&](auto const& item) {
+                return matches(item.path);
             })) stale();
         }
     }
@@ -206,7 +259,10 @@ public:
         if (it == entries.end()) stale();
         auto const& saved = it->second;
         checkRegistration(saved.target);
-        auto fresh = verifyLaunch(saved.target,file);
+        auto target = saved.target;
+        pinLaunch(target,file);
+        Text search;
+        auto fresh = verifyLaunch(target,file,{},search);
         if (fresh != saved) stale();
         return fresh;
     }
