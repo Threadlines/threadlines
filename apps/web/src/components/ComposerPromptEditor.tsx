@@ -1,6 +1,7 @@
 import { PeerDestinationChip, PeerDraftEnvironment } from "./chat/PeerDestination";
 import { parsePeerDestination, type PeerDestination } from "@threadlines/shared/peerDestination";
-import { PlugIcon } from "lucide-react";
+import { findWebLinkSpans } from "@threadlines/shared/chatLinks";
+import { CopyIcon, ExternalLinkIcon, PlugIcon } from "lucide-react";
 import { LexicalComposer, type InitialConfigType } from "@lexical/react/LexicalComposer";
 import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext";
 import { ContentEditable } from "@lexical/react/LexicalContentEditable";
@@ -8,10 +9,11 @@ import { LexicalErrorBoundary } from "@lexical/react/LexicalErrorBoundary";
 import { HistoryPlugin } from "@lexical/react/LexicalHistoryPlugin";
 import { OnChangePlugin } from "@lexical/react/LexicalOnChangePlugin";
 import { PlainTextPlugin } from "@lexical/react/LexicalPlainTextPlugin";
-import { type ServerProviderSkill } from "@threadlines/contracts";
+import { type ScopedThreadRef, type ServerProviderSkill } from "@threadlines/contracts";
 import { serializeComposerMentionPath } from "~/composerMentionPath";
 import {
   $applyNodeReplacement,
+  $getNearestNodeFromDOMNode,
   $getNodeByKey,
   $createRangeSelection,
   $getSelection,
@@ -55,7 +57,9 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
 } from "react";
+import { createPortal } from "react-dom";
 
 import {
   clampCollapsedComposerCursor,
@@ -67,13 +71,21 @@ import {
   selectionTouchesMentionBoundary,
   splitPromptIntoComposerSegments,
 } from "~/composer-editor-mentions";
+import { isElectron } from "~/env";
+import { openExternalUrl } from "~/lib/externalLinks";
 import {
   INLINE_TERMINAL_CONTEXT_PLACEHOLDER,
   type TerminalContextDraft,
 } from "~/lib/terminalContext";
-import { cn } from "~/lib/utils";
+import { cn, isMacPlatform } from "~/lib/utils";
 import { basenameOfPath, inferEntryKindFromPath } from "~/lib/vscodeIconPath";
+import { openUrlInBrowserPanel, readLinkOpenTarget } from "./browser/openInBrowserPanel";
+import { ChatWebLink } from "./chat/ChatWebLink";
+import { useThreadPullRequestLinks } from "./chat/ThreadPullRequestLinkContext";
 import { VscodeEntryIcon } from "./chat/VscodeEntryIcon";
+import { isLinkToPullRequest } from "./pull-requests/pullRequests.logic";
+import { Button } from "./ui/button";
+import { copyWithNotice } from "./ui/copyWithNotice";
 import {
   COMPOSER_INLINE_CHIP_CLASS_NAME,
   COMPOSER_INLINE_CHIP_ICON_CLASS_NAME,
@@ -718,6 +730,820 @@ function $createComposerKeywordTextNode(text: string): ComposerKeywordTextNode {
   return $applyNodeReplacement(new ComposerKeywordTextNode(text));
 }
 
+type SerializedComposerLinkTextNode = Spread<
+  {
+    type: "composer-link";
+    version: 1;
+  },
+  SerializedTextNode
+>;
+
+/**
+ * A web URL or bare `localhost:port` styled in place inside the composer.
+ * Serializes as plain text and leaves `canInsertTextAfter` at its default so
+ * editing and extending a URL behaves like ordinary typing while remaining
+ * visually unmistakable and clickable.
+ */
+class ComposerLinkTextNode extends TextNode {
+  static override getType(): string {
+    return "composer-link";
+  }
+
+  static override clone(node: ComposerLinkTextNode): ComposerLinkTextNode {
+    return new ComposerLinkTextNode(node.__text, node.__key);
+  }
+
+  static override importJSON(serializedNode: SerializedComposerLinkTextNode): ComposerLinkTextNode {
+    return $createComposerLinkTextNode(serializedNode.text).updateFromJSON(serializedNode);
+  }
+
+  override exportJSON(): SerializedComposerLinkTextNode {
+    return {
+      ...super.exportJSON(),
+      type: "composer-link",
+      version: 1,
+    };
+  }
+
+  override createDOM(config: EditorConfig): HTMLElement {
+    const dom = super.createDOM(config);
+    dom.classList.add("composer-link-token");
+    dom.setAttribute("spellcheck", "false");
+    return dom;
+  }
+}
+
+function $createComposerLinkTextNode(text: string): ComposerLinkTextNode {
+  return $applyNodeReplacement(new ComposerLinkTextNode(text));
+}
+
+function $isLinkRunTextNode(node: LexicalNode | null): node is TextNode {
+  if (node === null || !$isTextNode(node)) {
+    return false;
+  }
+  return (
+    node.isSimpleText() ||
+    node instanceof ComposerLinkTextNode ||
+    node instanceof ComposerKeywordTextNode
+  );
+}
+
+function resolveSelectionPointInTextNodes(
+  nodes: ReadonlyArray<TextNode>,
+  targetOffset: number,
+): { key: string; offset: number; type: "text" } | null {
+  let remaining = targetOffset;
+  for (let index = 0; index < nodes.length; index += 1) {
+    const candidate = nodes[index]!;
+    const size = candidate.getTextContentSize();
+    if (remaining <= size || index === nodes.length - 1) {
+      return {
+        key: candidate.getKey(),
+        offset: Math.max(0, Math.min(remaining, size)),
+        type: "text",
+      };
+    }
+    remaining -= size;
+  }
+  return null;
+}
+
+/**
+ * Reconciles every contiguous run of plain/link/keyword text siblings against
+ * `findWebLinkSpans`, touching only nodes that disagree with the detected spans.
+ * Uses a linear two-pointer comparison, skips nodes freshly produced within the
+ * same update to avoid O(N^2) work on large pastes, and updates a leading plain
+ * or link node in place whenever possible so Blink keeps existing spellcheck
+ * markers on unaffected prefix words.
+ */
+function $normalizeComposerLinkRun(node: TextNode, freshlyNormalizedKeys: Set<NodeKey>): void {
+  if (freshlyNormalizedKeys.delete(node.getKey())) {
+    return;
+  }
+  if (!$isLinkRunTextNode(node)) {
+    return;
+  }
+  const parent = node.getParent();
+  if (parent === null || !$isElementNode(parent)) {
+    return;
+  }
+
+  let first: TextNode = node;
+  while (true) {
+    const prev = first.getPreviousSibling();
+    if (!$isLinkRunTextNode(prev)) {
+      break;
+    }
+    first = prev;
+  }
+
+  const runNodes: TextNode[] = [];
+  let cursor: LexicalNode | null = first;
+  while ($isLinkRunTextNode(cursor)) {
+    runNodes.push(cursor);
+    cursor = cursor.getNextSibling();
+  }
+
+  let fullText = "";
+  const nodeRanges: Array<{ node: TextNode; start: number; end: number }> = [];
+  for (const runNode of runNodes) {
+    const start = fullText.length;
+    const text = runNode.getTextContent();
+    fullText += text;
+    nodeRanges.push({ node: runNode, start, end: fullText.length });
+  }
+
+  const spans = findWebLinkSpans(fullText);
+
+  // Two-pointer O(N + M) comparison between ordered nodeRanges and ordered spans.
+  const isDirtyNode = new Array<boolean>(nodeRanges.length).fill(false);
+  let hasDirty = false;
+  let spanIndex = 0;
+  for (let nodeIndex = 0; nodeIndex < nodeRanges.length; nodeIndex += 1) {
+    const { node: candidate, start, end } = nodeRanges[nodeIndex]!;
+    while (spanIndex < spans.length && spans[spanIndex]!.end <= start) {
+      spanIndex += 1;
+    }
+    const currentSpan = spans[spanIndex];
+    const dirty =
+      candidate instanceof ComposerLinkTextNode
+        ? currentSpan === undefined || currentSpan.start !== start || currentSpan.end !== end
+        : currentSpan !== undefined && currentSpan.start < end && currentSpan.end > start;
+    if (dirty) {
+      isDirtyNode[nodeIndex] = true;
+      hasDirty = true;
+    }
+  }
+
+  if (!hasDirty) {
+    return;
+  }
+
+  // Process each contiguous dirty segment separately so unaffected siblings
+  // keep their DOM nodes, keys, and browser spellcheck markers intact.
+  let segStart = 0;
+  let segSpanIndex = 0;
+  while (segStart < nodeRanges.length) {
+    if (!isDirtyNode[segStart]) {
+      segStart += 1;
+      continue;
+    }
+    let segEnd = segStart;
+    while (segEnd + 1 < nodeRanges.length && isDirtyNode[segEnd + 1]) {
+      segEnd += 1;
+    }
+
+    const segmentRanges = nodeRanges.slice(segStart, segEnd + 1);
+    const segmentTextStart = segmentRanges[0]!.start;
+    const segmentTextEnd = segmentRanges[segmentRanges.length - 1]!.end;
+    const segmentText = fullText.slice(segmentTextStart, segmentTextEnd);
+    const firstParentIndex = segmentRanges[0]!.node.getIndexWithinParent();
+    const lastParentIndex = segmentRanges[segmentRanges.length - 1]!.node.getIndexWithinParent();
+
+    const selection = $getSelection();
+    let savedAnchorOffset: number | null = null;
+    let savedFocusOffset: number | null = null;
+
+    if ($isRangeSelection(selection)) {
+      const readOffsetInSegment = (point: {
+        key: string;
+        offset: number;
+        type: "text" | "element";
+      }): number | null => {
+        if (point.type === "text") {
+          const hit = segmentRanges.find((entry) => entry.node.getKey() === point.key);
+          if (!hit) {
+            return null;
+          }
+          return hit.start - segmentTextStart + Math.min(point.offset, hit.end - hit.start);
+        }
+        if (
+          point.type === "element" &&
+          point.key === parent.getKey() &&
+          point.offset >= firstParentIndex &&
+          point.offset <= lastParentIndex + 1
+        ) {
+          if (point.offset === lastParentIndex + 1) {
+            return segmentText.length;
+          }
+          const targetRange = segmentRanges[point.offset - firstParentIndex];
+          return targetRange ? targetRange.start - segmentTextStart : null;
+        }
+        return null;
+      };
+
+      savedAnchorOffset = readOffsetInSegment(selection.anchor);
+      savedFocusOffset = readOffsetInSegment(selection.focus);
+    }
+
+    while (segSpanIndex < spans.length && spans[segSpanIndex]!.end <= segmentTextStart) {
+      segSpanIndex += 1;
+    }
+    const segmentSpans: typeof spans = [];
+    while (segSpanIndex < spans.length && spans[segSpanIndex]!.start < segmentTextEnd) {
+      segmentSpans.push(spans[segSpanIndex]!);
+      segSpanIndex += 1;
+    }
+
+    const leadingNode = segmentRanges[0]!.node;
+    const firstSpan = segmentSpans[0];
+    const reuseLeadingPlain =
+      leadingNode.isSimpleText() && (firstSpan === undefined || firstSpan.start > segmentTextStart);
+    const reuseLeadingLink =
+      leadingNode instanceof ComposerLinkTextNode &&
+      firstSpan !== undefined &&
+      firstSpan.start === segmentTextStart;
+
+    const replacementNodes: TextNode[] = [];
+    let localCursor = segmentTextStart;
+
+    if (reuseLeadingPlain) {
+      const prefixEnd = firstSpan ? firstSpan.start : segmentTextEnd;
+      leadingNode.setTextContent(fullText.slice(segmentTextStart, prefixEnd));
+      replacementNodes.push(leadingNode);
+      localCursor = prefixEnd;
+    } else if (reuseLeadingLink && firstSpan) {
+      leadingNode.setTextContent(firstSpan.text);
+      replacementNodes.push(leadingNode);
+      localCursor = firstSpan.end;
+    }
+
+    const remainingSpans = reuseLeadingLink ? segmentSpans.slice(1) : segmentSpans;
+    for (const span of remainingSpans) {
+      if (span.start > localCursor) {
+        replacementNodes.push($createTextNode(fullText.slice(localCursor, span.start)));
+      }
+      replacementNodes.push($createComposerLinkTextNode(span.text));
+      localCursor = span.end;
+    }
+    if (localCursor < segmentTextEnd) {
+      replacementNodes.push($createTextNode(fullText.slice(localCursor, segmentTextEnd)));
+    }
+
+    if (reuseLeadingPlain || reuseLeadingLink) {
+      let insertAfter: LexicalNode = leadingNode;
+      for (let index = 1; index < replacementNodes.length; index += 1) {
+        const nextNode = replacementNodes[index]!;
+        insertAfter.insertAfter(nextNode);
+        insertAfter = nextNode;
+      }
+      for (let index = 1; index < segmentRanges.length; index += 1) {
+        segmentRanges[index]!.node.remove();
+      }
+    } else {
+      for (const replacement of replacementNodes) {
+        leadingNode.insertBefore(replacement);
+      }
+      for (const oldEntry of segmentRanges) {
+        oldEntry.node.remove();
+      }
+    }
+
+    for (const replacement of replacementNodes) {
+      freshlyNormalizedKeys.add(replacement.getKey());
+    }
+
+    if (
+      $isRangeSelection(selection) &&
+      (savedAnchorOffset !== null || savedFocusOffset !== null) &&
+      replacementNodes.length > 0
+    ) {
+      const nextAnchor =
+        savedAnchorOffset !== null
+          ? resolveSelectionPointInTextNodes(replacementNodes, savedAnchorOffset)
+          : null;
+      const nextFocus =
+        savedFocusOffset !== null
+          ? resolveSelectionPointInTextNodes(replacementNodes, savedFocusOffset)
+          : null;
+      if (nextAnchor) {
+        selection.anchor.set(nextAnchor.key, nextAnchor.offset, nextAnchor.type);
+      }
+      if (nextFocus) {
+        selection.focus.set(nextFocus.key, nextFocus.offset, nextFocus.type);
+      }
+    }
+
+    segStart = segEnd + 1;
+  }
+}
+
+interface ActiveComposerLinkPill {
+  readonly nodeKey: NodeKey;
+  readonly href: string;
+  readonly pointerType: "touch" | "mouse";
+  readonly anchorRect: {
+    readonly left: number;
+    readonly top: number;
+    readonly right: number;
+    readonly bottom: number;
+  };
+  readonly promptText: string;
+}
+
+function isComposerLinkOpenModifier(event: {
+  readonly metaKey: boolean;
+  readonly ctrlKey: boolean;
+}): boolean {
+  const isMac = typeof navigator !== "undefined" && isMacPlatform(navigator.platform);
+  return isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+}
+
+function findClickedLineFragmentRect(
+  element: HTMLElement,
+  clientY: number | null,
+): { left: number; top: number; right: number; bottom: number } {
+  const rects = Array.from(element.getClientRects()).filter(
+    (rect) => rect.width > 0 || rect.height > 0,
+  );
+  if (rects.length === 0) {
+    const box = element.getBoundingClientRect();
+    return { left: box.left, top: box.top, right: box.right, bottom: box.bottom };
+  }
+  if (clientY === null) {
+    const first = rects[0]!;
+    return { left: first.left, top: first.top, right: first.right, bottom: first.bottom };
+  }
+  let best = rects[0]!;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (const rect of rects) {
+    const distance =
+      clientY < rect.top ? rect.top - clientY : clientY > rect.bottom ? clientY - rect.bottom : 0;
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = rect;
+    }
+  }
+  return { left: best.left, top: best.top, right: best.right, bottom: best.bottom };
+}
+
+function closestComposerLinkElement(target: EventTarget | null): HTMLElement | null {
+  const element =
+    target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
+  return element?.closest<HTMLElement>(".composer-link-token") ?? null;
+}
+
+function ComposerLinkPlugin(props: {
+  readonly threadRef: ScopedThreadRef | null;
+  readonly disabled: boolean;
+  readonly editorWrapperRef: React.RefObject<HTMLDivElement | null>;
+  readonly linkPillContainerRef?: React.RefObject<HTMLElement | null> | undefined;
+}) {
+  const [editor] = useLexicalComposerContext();
+  const pullRequestLinks = useThreadPullRequestLinks();
+  const [activePill, setActivePill] = useState<ActiveComposerLinkPill | null>(null);
+  const [mousePosition, setMousePosition] = useState<{
+    readonly forPill: ActiveComposerLinkPill;
+    readonly left: number;
+    readonly top: number;
+  } | null>(null);
+  const [prevDisabled, setPrevDisabled] = useState(props.disabled);
+  if (prevDisabled !== props.disabled) {
+    setPrevDisabled(props.disabled);
+    if (props.disabled && activePill !== null) {
+      setActivePill(null);
+      setMousePosition(null);
+    }
+  }
+  const visiblePill = props.disabled ? null : activePill;
+  const activePillRef = useRef<ActiveComposerLinkPill | null>(null);
+  const pillRef = useRef<HTMLDivElement | null>(null);
+  const interactingWithPillRef = useRef(false);
+  const lastPointerDownRef = useRef<{
+    pointerType: "touch" | "mouse";
+    clientY: number;
+    timeStamp: number;
+  } | null>(null);
+
+  const dismissPill = useCallback(() => {
+    setActivePill(null);
+    setMousePosition(null);
+  }, []);
+
+  useLayoutEffect(() => {
+    activePillRef.current = activePill;
+  }, [activePill]);
+
+  const openLinkDirect = useEffectEvent((href: string) => {
+    // Modifier-click in the composer follows the user's "Open links in" setting.
+    if (readLinkOpenTarget() === "external") {
+      openExternalUrl(href);
+      return;
+    }
+    const tabPullRequest =
+      pullRequestLinks?.pullRequests.find((pullRequest) =>
+        isLinkToPullRequest(href, pullRequest.url),
+      ) ?? null;
+    if (tabPullRequest !== null) {
+      pullRequestLinks?.open(tabPullRequest.number);
+      return;
+    }
+    if (isElectron && props.threadRef !== null && openUrlInBrowserPanel(props.threadRef, href)) {
+      return;
+    }
+    openExternalUrl(href);
+  });
+
+  // Register link promotion/demotion transforms.
+  useEffect(() => {
+    const freshlyNormalizedKeys = new Set<NodeKey>();
+    const unregisterText = editor.registerNodeTransform(TextNode, (node) => {
+      $normalizeComposerLinkRun(node, freshlyNormalizedKeys);
+    });
+    const unregisterLink = editor.registerNodeTransform(ComposerLinkTextNode, (node) => {
+      $normalizeComposerLinkRun(node, freshlyNormalizedKeys);
+    });
+    const unregisterClear = editor.registerUpdateListener(() => {
+      freshlyNormalizedKeys.clear();
+    });
+    return () => {
+      unregisterText();
+      unregisterLink();
+      unregisterClear();
+    };
+  }, [editor]);
+
+  // Mark the active link element with `data-link-active` while the pill shows.
+  useLayoutEffect(() => {
+    if (!visiblePill) {
+      return;
+    }
+    const dom = editor.getElementByKey(visiblePill.nodeKey);
+    if (!dom) {
+      return;
+    }
+    dom.setAttribute("data-link-active", "");
+    return () => {
+      dom.removeAttribute("data-link-active");
+    };
+  }, [editor, visiblePill]);
+
+  // Dismiss the pill on text changes, range selections, or caret leaving the link.
+  useEffect(() => {
+    return editor.registerUpdateListener(
+      ({ editorState, prevEditorState, dirtyElements, dirtyLeaves }) => {
+        const pill = activePillRef.current;
+        if (!pill) {
+          return;
+        }
+        const selectionChanged = prevEditorState._selection !== editorState._selection;
+        const contentMutated = dirtyElements.size > 0 || dirtyLeaves.size > 0;
+        if (!selectionChanged && !contentMutated) {
+          return;
+        }
+        let shouldDismiss = false;
+        editorState.read(() => {
+          if ($getRoot().getTextContent() !== pill.promptText) {
+            shouldDismiss = true;
+            return;
+          }
+          const linkNode = $getNodeByKey(pill.nodeKey);
+          if (!(linkNode instanceof ComposerLinkTextNode)) {
+            shouldDismiss = true;
+            return;
+          }
+          const selection = $getSelection();
+          if (!$isRangeSelection(selection) || !selection.isCollapsed()) {
+            shouldDismiss = true;
+            return;
+          }
+          if (selection.anchor.getNode().getKey() !== pill.nodeKey) {
+            shouldDismiss = true;
+          }
+        });
+        if (shouldDismiss) {
+          dismissPill();
+        }
+      },
+    );
+  }, [dismissPill, editor]);
+
+  // Escape dismisses the pill without propagating to outer shortcuts.
+  useEffect(() => {
+    return editor.registerCommand(
+      KEY_ESCAPE_COMMAND,
+      (event) => {
+        if (activePillRef.current === null) {
+          return false;
+        }
+        event?.preventDefault();
+        event?.stopPropagation();
+        dismissPill();
+        return true;
+      },
+      COMMAND_PRIORITY_HIGH,
+    );
+  }, [dismissPill, editor]);
+
+  // Track modifier key state on the editor root (`data-link-modifier`) and handle
+  // pointer/click/blur/scroll interactions.
+  useEffect(() => {
+    let activeRoot: HTMLElement | null = null;
+    const setModifierActive = (active: boolean) => {
+      if (!activeRoot) {
+        return;
+      }
+      if (active && !props.disabled) {
+        activeRoot.setAttribute("data-link-modifier", "");
+      } else {
+        activeRoot.removeAttribute("data-link-modifier");
+      }
+    };
+
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      setModifierActive(isComposerLinkOpenModifier(event));
+    };
+    const onWindowKeyUp = (event: KeyboardEvent) => {
+      setModifierActive(isComposerLinkOpenModifier(event));
+    };
+    const onWindowBlur = () => {
+      setModifierActive(false);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "visible") {
+        setModifierActive(false);
+      }
+    };
+    const onDocumentPointerDown = (event: PointerEvent) => {
+      if (activePillRef.current === null) {
+        return;
+      }
+      const target = event.target;
+      if (
+        target instanceof Node &&
+        (pillRef.current?.contains(target) || activeRoot?.contains(target))
+      ) {
+        return;
+      }
+      dismissPill();
+    };
+
+    const onRootPointerMove = (event: PointerEvent) => {
+      setModifierActive(isComposerLinkOpenModifier(event));
+    };
+    const onRootPointerDown = (event: PointerEvent) => {
+      lastPointerDownRef.current = {
+        pointerType: event.pointerType === "touch" ? "touch" : "mouse",
+        clientY: event.clientY,
+        timeStamp: event.timeStamp,
+      };
+    };
+    const onRootMouseDown = (event: MouseEvent) => {
+      if (
+        props.disabled ||
+        event.button !== 0 ||
+        event.shiftKey ||
+        event.altKey ||
+        !isComposerLinkOpenModifier(event)
+      ) {
+        return;
+      }
+      if (closestComposerLinkElement(event.target) !== null) {
+        // Keep the caret where it is when Cmd/Ctrl-clicking to open a link.
+        event.preventDefault();
+      }
+    };
+    const onRootClick = (event: MouseEvent) => {
+      if (props.disabled || event.button !== 0 || event.shiftKey || event.altKey) {
+        return;
+      }
+      const linkEl = closestComposerLinkElement(event.target);
+      if (!linkEl) {
+        if (activePillRef.current !== null) {
+          dismissPill();
+        }
+        return;
+      }
+
+      let resolvedNodeKey: NodeKey | null = null;
+      let resolvedHref: string | null = null;
+      let promptText = "";
+      editor.read(() => {
+        promptText = $getRoot().getTextContent();
+        const nearest = $getNearestNodeFromDOMNode(linkEl);
+        if (nearest instanceof ComposerLinkTextNode) {
+          resolvedNodeKey = nearest.getKey();
+          resolvedHref = findWebLinkSpans(nearest.getTextContent())[0]?.url ?? null;
+        }
+      });
+      if (!resolvedHref) {
+        resolvedHref = findWebLinkSpans(linkEl.textContent ?? "")[0]?.url ?? null;
+      }
+      if (!resolvedHref) {
+        return;
+      }
+
+      if (isComposerLinkOpenModifier(event)) {
+        event.preventDefault();
+        event.stopPropagation();
+        dismissPill();
+        openLinkDirect(resolvedHref);
+        return;
+      }
+
+      if (event.metaKey || event.ctrlKey || resolvedNodeKey === null) {
+        return;
+      }
+
+      const domSelection = window.getSelection();
+      if (
+        domSelection &&
+        (!domSelection.isCollapsed ||
+          (domSelection.anchorNode !== null && !linkEl.contains(domSelection.anchorNode)))
+      ) {
+        dismissPill();
+        return;
+      }
+
+      const recentPointer = lastPointerDownRef.current;
+      const pointerType =
+        recentPointer && event.timeStamp - recentPointer.timeStamp < 1000
+          ? recentPointer.pointerType
+          : "mouse";
+      const clickY =
+        event.clientY > 0
+          ? event.clientY
+          : recentPointer && event.timeStamp - recentPointer.timeStamp < 1000
+            ? recentPointer.clientY
+            : null;
+      const anchorRect = findClickedLineFragmentRect(linkEl, clickY);
+
+      setMousePosition(null);
+      setActivePill({
+        nodeKey: resolvedNodeKey,
+        href: resolvedHref,
+        pointerType,
+        anchorRect,
+        promptText,
+      });
+    };
+    const onRootFocusOut = (event: FocusEvent) => {
+      if (activePillRef.current === null) {
+        return;
+      }
+      if (interactingWithPillRef.current) {
+        queueMicrotask(() => {
+          interactingWithPillRef.current = false;
+        });
+        return;
+      }
+      if (event.relatedTarget instanceof Node && pillRef.current?.contains(event.relatedTarget)) {
+        return;
+      }
+      dismissPill();
+    };
+    const onRootScroll = () => {
+      if (activePillRef.current !== null) {
+        dismissPill();
+      }
+    };
+
+    const detachRoot = (root: HTMLElement | null) => {
+      if (!root) return;
+      root.removeAttribute("data-link-modifier");
+      root.removeEventListener("pointermove", onRootPointerMove);
+      root.removeEventListener("pointerdown", onRootPointerDown);
+      root.removeEventListener("mousedown", onRootMouseDown);
+      root.removeEventListener("click", onRootClick);
+      root.removeEventListener("focusout", onRootFocusOut);
+      root.removeEventListener("scroll", onRootScroll);
+    };
+
+    const unregisterRoot = editor.registerRootListener((rootElement, prevRootElement) => {
+      detachRoot(prevRootElement);
+      activeRoot = rootElement;
+      if (rootElement) {
+        rootElement.addEventListener("pointermove", onRootPointerMove);
+        rootElement.addEventListener("pointerdown", onRootPointerDown);
+        rootElement.addEventListener("mousedown", onRootMouseDown);
+        rootElement.addEventListener("click", onRootClick);
+        rootElement.addEventListener("focusout", onRootFocusOut);
+        rootElement.addEventListener("scroll", onRootScroll, { passive: true });
+      }
+    });
+
+    window.addEventListener("keydown", onWindowKeyDown);
+    window.addEventListener("keyup", onWindowKeyUp);
+    window.addEventListener("blur", onWindowBlur);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    document.addEventListener("pointerdown", onDocumentPointerDown, true);
+
+    return () => {
+      detachRoot(activeRoot);
+      unregisterRoot();
+      window.removeEventListener("keydown", onWindowKeyDown);
+      window.removeEventListener("keyup", onWindowKeyUp);
+      window.removeEventListener("blur", onWindowBlur);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      document.removeEventListener("pointerdown", onDocumentPointerDown, true);
+    };
+  }, [dismissPill, editor, props.disabled]);
+
+  // Compute clamped desktop pill coordinates relative to the composer wrapper.
+  useLayoutEffect(() => {
+    if (!visiblePill || visiblePill.pointerType === "touch") {
+      return;
+    }
+    const containerEl = props.linkPillContainerRef?.current ?? props.editorWrapperRef.current;
+    const pillEl = pillRef.current;
+    if (!containerEl || !pillEl) {
+      return;
+    }
+    const containerRect = containerEl.getBoundingClientRect();
+    const pillRect = pillEl.getBoundingClientRect();
+    const pillWidth = pillRect.width || 132;
+    const pillHeight = pillRect.height || 30;
+    const maxLeft = Math.max(8, containerRect.width - pillWidth - 8);
+    const left = Math.max(8, Math.min(visiblePill.anchorRect.left - containerRect.left, maxLeft));
+    const hasRoomAbove = visiblePill.anchorRect.top - pillHeight - 6 >= 8;
+    const top = hasRoomAbove
+      ? visiblePill.anchorRect.top - containerRect.top - pillHeight - 6
+      : visiblePill.anchorRect.bottom - containerRect.top + 6;
+    setMousePosition({ forPill: visiblePill, left, top });
+  }, [props.editorWrapperRef, props.linkPillContainerRef, visiblePill]);
+
+  if (!visiblePill) {
+    return null;
+  }
+
+  const isTouch = visiblePill.pointerType === "touch";
+  const resolvedMousePosition =
+    !isTouch && mousePosition?.forPill === visiblePill ? mousePosition : null;
+  const isFinePointer =
+    !isTouch &&
+    (typeof window === "undefined" ||
+      !window.matchMedia ||
+      window.matchMedia("(hover: hover) and (pointer: fine)").matches);
+  const openShortcutTooltip = isFinePointer
+    ? isMacPlatform(navigator.platform)
+      ? "Open link (⌘ click)"
+      : "Open link (Ctrl+click)"
+    : undefined;
+
+  const pillNode = (
+    <div
+      ref={pillRef}
+      role="toolbar"
+      aria-label="Link actions"
+      data-composer-link-pill={isTouch ? "touch" : "mouse"}
+      onPointerDown={() => {
+        interactingWithPillRef.current = true;
+      }}
+      onMouseDown={(event) => {
+        event.preventDefault();
+      }}
+      className={cn(
+        "composer-link-pill absolute z-20 inline-flex items-center gap-px rounded-lg border border-border bg-popover p-0.5 text-popover-foreground elevate-popover select-none",
+        isTouch ? "right-2 bottom-full mb-1.5" : undefined,
+      )}
+      style={
+        isTouch
+          ? undefined
+          : resolvedMousePosition
+            ? { left: `${resolvedMousePosition.left}px`, top: `${resolvedMousePosition.top}px` }
+            : { left: "8px", top: "0px", visibility: "hidden" }
+      }
+    >
+      <Button
+        variant="ghost"
+        size="xs"
+        tooltip={openShortcutTooltip}
+        tooltipSide="top"
+        onMouseDown={(event) => event.preventDefault()}
+        render={
+          <ChatWebLink
+            href={visiblePill.href}
+            threadRef={props.threadRef}
+            onClick={() => {
+              interactingWithPillRef.current = false;
+              dismissPill();
+            }}
+          />
+        }
+      >
+        <ExternalLinkIcon aria-hidden="true" />
+        Open
+      </Button>
+      <Button
+        variant="ghost"
+        size="xs"
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={() => {
+          interactingWithPillRef.current = false;
+          void copyWithNotice(visiblePill.href, "link address");
+          dismissPill();
+        }}
+      >
+        <CopyIcon aria-hidden="true" />
+        Copy
+      </Button>
+    </div>
+  );
+
+  const portalTarget = props.linkPillContainerRef?.current ?? null;
+  return portalTarget ? createPortal(pillNode, portalTarget) : pillNode;
+}
+
 /** The keyword as a whole word. Linear: one fixed word between boundaries. */
 const WORKFLOW_KEYWORD_TOKENS_REGEX = /\bultracode\b/giu;
 const WORKFLOW_KEYWORD_EXACT_REGEX = /^ultracode$/iu;
@@ -1275,6 +2101,10 @@ interface ComposerPromptEditorProps {
   /** Skill names the selected provider can resolve. Omitted means "unknown",
    *  which renders every skill chip in its normal state. */
   skillAvailability?: ComposerSkillAvailability;
+  /** The thread the composer belongs to, so clicked links can open in its browser panel. */
+  threadRef?: ScopedThreadRef | null;
+  /** Outer relative composer container for anchoring the floating link toolbar pill. */
+  linkPillContainerRef?: React.RefObject<HTMLElement | null>;
   disabled: boolean;
   placeholder: string;
   /** An agent's guess at the next message; it takes the placeholder's place. */
@@ -1839,6 +2669,8 @@ function ComposerPromptEditorInner({
   skills,
   recognizedSlashCommands,
   highlightWorkflowKeyword,
+  threadRef = null,
+  linkPillContainerRef,
   disabled,
   placeholder,
   suggestion,
@@ -1850,6 +2682,7 @@ function ComposerPromptEditorInner({
   editorRef,
 }: ComposerPromptEditorProps) {
   const [editor] = useLexicalComposerContext();
+  const editorWrapperRef = useRef<HTMLDivElement | null>(null);
   const onChangeRef = useRef(onChange);
   const initialCursor = clampCollapsedComposerCursor(value, cursor);
   const terminalContextsSignature = terminalContextSignature(terminalContexts);
@@ -2068,7 +2901,7 @@ function ComposerPromptEditorInner({
 
   return (
     <ComposerTerminalContextActionsContext value={terminalContextActions}>
-      <div className="relative">
+      <div ref={editorWrapperRef} className="relative">
         <PlainTextPlugin
           contentEditable={
             <ContentEditable
@@ -2118,6 +2951,12 @@ function ComposerPromptEditorInner({
         ) : null}
         <OnChangePlugin onChange={handleEditorChange} />
         <ComposerCommandHighlightPlugin recognizedSlashCommands={recognizedSlashCommands ?? []} />
+        <ComposerLinkPlugin
+          threadRef={threadRef}
+          disabled={disabled}
+          editorWrapperRef={editorWrapperRef}
+          linkPillContainerRef={linkPillContainerRef}
+        />
         <ComposerKeywordHighlightPlugin enabled={highlightWorkflowKeyword === true} />
         <ComposerCommandKeyPlugin {...(onCommandKeyDown ? { onCommandKeyDown } : {})} />
         <ComposerSurroundSelectionPlugin terminalContexts={terminalContexts} skills={skills} />
@@ -2139,6 +2978,8 @@ export function ComposerPromptEditor({
   recognizedSlashCommands,
   highlightWorkflowKeyword,
   skillAvailability,
+  threadRef = null,
+  linkPillContainerRef,
   disabled,
   placeholder,
   suggestion,
@@ -2161,6 +3002,7 @@ export function ComposerPromptEditor({
         ComposerSkillNode,
         ComposerTerminalContextNode,
         ComposerCommandTextNode,
+        ComposerLinkTextNode,
         ComposerKeywordTextNode,
       ],
       editorState: () => {
@@ -2187,6 +3029,7 @@ export function ComposerPromptEditor({
           cursor={cursor}
           terminalContexts={terminalContexts}
           skills={skills}
+          threadRef={threadRef}
           disabled={disabled}
           placeholder={placeholder}
           suggestion={suggestion ?? null}
@@ -2194,6 +3037,7 @@ export function ComposerPromptEditor({
           onChange={onChange}
           onPaste={onPaste}
           editorRef={editorRef}
+          {...(linkPillContainerRef ? { linkPillContainerRef } : {})}
           {...(recognizedSlashCommands ? { recognizedSlashCommands } : {})}
           {...(highlightWorkflowKeyword !== undefined ? { highlightWorkflowKeyword } : {})}
           {...(onCommandKeyDown ? { onCommandKeyDown } : {})}

@@ -8433,6 +8433,7 @@ export default function ChatView(props: ChatViewProps) {
         accountSwitch: usageLimitAccountSwitch,
         planUpgradeUrl: activeProviderStatus?.planUpgradeUrl ?? null,
         signIn: composerSignInView,
+        threadRef: routeThreadRef,
         onDismiss: () => void onDismissThreadError(),
       }),
     [
@@ -8444,6 +8445,7 @@ export default function ChatView(props: ChatViewProps) {
       composerSignInView,
       onDismissThreadError,
       providerAuthReconnectPrompt,
+      routeThreadRef,
       threadErrorNoticeVisible,
       threadErrorRetryAction,
       threadErrorUsageResetAction,

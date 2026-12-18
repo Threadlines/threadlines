@@ -113,7 +113,8 @@ export const ActivityStepDetail = memo(function ActivityStepDetail({
               <ChatWebLink
                 href={url}
                 threadRef={step.detail.threadRef ?? null}
-                className="truncate text-primary-readable hover:underline"
+                data-standalone=""
+                className="web-link truncate"
               >
                 {title ?? url}
               </ChatWebLink>

@@ -169,17 +169,18 @@ const POSIX_FILE_ROOT_PREFIXES = [
  * place to go.
  */
 const LOCALHOST_HOST_SOURCE = "(?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0)";
-const BARE_LOCALHOST_URL_REGEX = new RegExp(
-  `${LOCALHOST_HOST_SOURCE}:\\d{1,5}(?:[/?#][^\\s]*)?`,
-  "gi",
-);
+const BARE_LOCALHOST_PREFIX_REGEX = new RegExp(`${LOCALHOST_HOST_SOURCE}:\\d{1,5}`, "gi");
 const WHOLE_LOCALHOST_URL_REGEX = new RegExp(
   `^(https?://)?${LOCALHOST_HOST_SOURCE}(:\\d{1,5})?(?:[/?#][^\\s]*)?$`,
   "i",
 );
 /** Characters that make a `localhost:` run part of something longer. */
 const LOCALHOST_BOUNDARY_BLOCKERS = /[A-Za-z0-9._\-/:@]/;
+const HTTP_SCHEME_PREFIX_REGEX = /https?:\/\//gi;
+const HTTP_LINK_PREFIX_BLOCKER = /[A-Za-z0-9]/;
+const URL_STOP_CHARACTER_REGEX = /[\s<>"`\u2013\u2014\u2018\u2019\u201C\u201D\u00AB\u00BB]/;
 const URL_TRAILING_PUNCTUATION = ".,;:!?'\"";
+const WEB_LINK_TRAILING_PUNCTUATION = ".,;:!?'\"*_~";
 
 export interface BareLocalhostUrlMatch {
   readonly start: number;
@@ -190,30 +191,105 @@ export interface BareLocalhostUrlMatch {
   readonly url: string;
 }
 
-function trimUrlTrailingPunctuation(value: string): string {
+/** A web address found in plain text, either an explicit http(s) URL or a bare localhost:port. */
+export interface WebLinkSpan {
+  readonly start: number;
+  readonly end: number;
+  /** The matched run as written, so prose and the composer keep the user's exact text. */
+  readonly text: string;
+  /** The loadable URL (`http://` added when the match is a bare localhost address). */
+  readonly url: string;
+  readonly kind: "http" | "localhost";
+}
+
+function trimUrlTrailingPunctuation(
+  value: string,
+  punctuation: string = URL_TRAILING_PUNCTUATION,
+): string {
   // Counted once and kept in step, not recounted per character: a run of
   // closing parentheses would otherwise cost its length squared.
-  let opened = 0;
-  let closed = 0;
+  let openParen = 0;
+  let closeParen = 0;
   for (const char of value) {
-    if (char === "(") opened += 1;
-    else if (char === ")") closed += 1;
+    if (char === "(") openParen += 1;
+    else if (char === ")") closeParen += 1;
   }
   let end = value.length;
   while (end > 0) {
     const char = value[end - 1]!;
-    if (URL_TRAILING_PUNCTUATION.includes(char)) {
+    if (punctuation.includes(char)) {
       end -= 1;
       continue;
     }
-    if (char === ")" && closed > opened) {
+    if (char === ")" && closeParen > openParen) {
       end -= 1;
-      closed -= 1;
+      closeParen -= 1;
       continue;
     }
     break;
   }
   return value.slice(0, end);
+}
+
+/**
+ * Scans forward from `start` through URL characters while enforcing bracket
+ * balance for `()`, `[]`, and `{}`. An unmatched closing bracket stops the scan
+ * immediately so markdown links like `[https://x.dev](https://x.dev)` and
+ * parentheticals like `(https://x.dev)—then` never swallow following text.
+ */
+function scanBalancedWebLinkEnd(text: string, start: number): number {
+  let openParen = 0;
+  let openBracket = 0;
+  let openBrace = 0;
+  let index = start;
+
+  while (index < text.length) {
+    const char = text[index]!;
+    if (URL_STOP_CHARACTER_REGEX.test(char)) {
+      break;
+    }
+    if (char === "(") {
+      openParen += 1;
+    } else if (char === ")") {
+      if (openParen === 0) break;
+      openParen -= 1;
+    } else if (char === "[") {
+      openBracket += 1;
+    } else if (char === "]") {
+      if (openBracket === 0) break;
+      openBracket -= 1;
+    } else if (char === "{") {
+      openBrace += 1;
+    } else if (char === "}") {
+      if (openBrace === 0) break;
+      openBrace -= 1;
+    }
+    index += 1;
+  }
+
+  return index;
+}
+
+function trimWebLinkTrailingPunctuation(value: string): string {
+  let end = value.length;
+  while (end > 0 && WEB_LINK_TRAILING_PUNCTUATION.includes(value[end - 1]!)) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
+
+function isValidHttpWebLink(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    // Require at least one alphanumeric character in the host so bare `https://`
+    // or `https://.` is never promoted into a link.
+    return parsed.hostname.length > 0 && /[A-Za-z0-9]/.test(parsed.hostname);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -224,31 +300,117 @@ function trimUrlTrailingPunctuation(value: string): string {
  */
 export function findBareLocalhostUrls(text: string): BareLocalhostUrlMatch[] {
   const matches: BareLocalhostUrlMatch[] = [];
-  for (const match of text.matchAll(BARE_LOCALHOST_URL_REGEX)) {
-    const start = match.index ?? 0;
-    const previous = start === 0 ? "" : text[start - 1]!;
-    if (previous !== "" && LOCALHOST_BOUNDARY_BLOCKERS.test(previous)) {
-      continue;
+  const regex = new RegExp(BARE_LOCALHOST_PREFIX_REGEX.source, "gi");
+
+  for (;;) {
+    const match = regex.exec(text);
+    if (match === null) {
+      break;
     }
-    const followingIndex = start + match[0].length;
-    const following = text[followingIndex] ?? "";
-    const afterFollowing = text[followingIndex + 1] ?? "";
+    const start = match.index;
+    const hostPortEnd = start + match[0].length;
+    const previous = start === 0 ? "" : text[start - 1]!;
+    const beforePrevious = start <= 1 ? "" : text[start - 2]!;
     if (
-      following !== "" &&
-      LOCALHOST_BOUNDARY_BLOCKERS.test(following) &&
-      // A full stop ending a sentence is punctuation, while `.example` means
-      // the apparent port was only the start of a longer token.
-      !(following === "." && !/[A-Za-z0-9_/-]/.test(afterFollowing))
+      previous !== "" &&
+      LOCALHOST_BOUNDARY_BLOCKERS.test(previous) &&
+      // Leading markdown italic `_localhost:5173_` starts a token, whereas
+      // `my_localhost:5173` joins an identifier.
+      !(previous === "_" && !/[A-Za-z0-9]/.test(beforePrevious))
     ) {
       continue;
     }
-    const raw = trimUrlTrailingPunctuation(match[0]);
+
+    const nextAfterPort = text[hostPortEnd] ?? "";
+    const scanEnd =
+      nextAfterPort === "/" || nextAfterPort === "?" || nextAfterPort === "#"
+        ? scanBalancedWebLinkEnd(text, hostPortEnd)
+        : hostPortEnd;
+    const following = text[scanEnd] ?? "";
+    const afterFollowing = text[scanEnd + 1] ?? "";
+    if (
+      following !== "" &&
+      LOCALHOST_BOUNDARY_BLOCKERS.test(following) &&
+      // Sentence punctuation (`localhost:5173.` or `localhost:5173: ok`) or
+      // closing markdown emphasis (`_localhost:5173_`) ends the address, while
+      // `.example`, `:8080`, or `_foo` extends the token.
+      !((following === "." || following === ":") && !/[A-Za-z0-9_/-]/.test(afterFollowing)) &&
+      !(following === "_" && !/[A-Za-z0-9]/.test(afterFollowing))
+    ) {
+      continue;
+    }
+
+    const raw = trimWebLinkTrailingPunctuation(text.slice(start, scanEnd));
     if (!WHOLE_LOCALHOST_URL_REGEX.test(raw)) {
       continue;
     }
     matches.push({ start, end: start + raw.length, text: raw, url: `http://${raw}` });
+    regex.lastIndex = Math.max(regex.lastIndex, start + raw.length);
   }
   return matches;
+}
+
+/**
+ * Every web address in plain text: explicit `http(s)://` URLs plus bare
+ * `localhost:port` / `127.0.0.1:port` / `0.0.0.0:port` addresses, ordered and
+ * non-overlapping. Shared by the composer, user messages, and plain-text link
+ * renderers so what reads as a link in one place reads as a link in all of them.
+ */
+export function findWebLinkSpans(text: string): WebLinkSpan[] {
+  const spans: WebLinkSpan[] = [];
+  const regex = new RegExp(HTTP_SCHEME_PREFIX_REGEX.source, "gi");
+
+  for (;;) {
+    const match = regex.exec(text);
+    if (match === null) {
+      break;
+    }
+    const start = match.index;
+    const previous = start === 0 ? "" : text[start - 1]!;
+    if (previous !== "" && HTTP_LINK_PREFIX_BLOCKER.test(previous)) {
+      continue;
+    }
+    const scanEnd = scanBalancedWebLinkEnd(text, start);
+    const raw = trimWebLinkTrailingPunctuation(text.slice(start, scanEnd));
+    if (!isValidHttpWebLink(raw)) {
+      continue;
+    }
+    spans.push({
+      start,
+      end: start + raw.length,
+      text: raw,
+      url: raw,
+      kind: "http",
+    });
+    regex.lastIndex = Math.max(regex.lastIndex, start + raw.length);
+  }
+
+  for (const match of findBareLocalhostUrls(text)) {
+    spans.push({
+      start: match.start,
+      end: match.end,
+      text: match.text,
+      url: match.url,
+      kind: "localhost",
+    });
+  }
+
+  if (spans.length <= 1) {
+    return spans;
+  }
+
+  spans.sort((left, right) => left.start - right.start || right.end - left.end);
+
+  const ordered: WebLinkSpan[] = [];
+  let consumed = 0;
+  for (const span of spans) {
+    if (span.start < consumed) {
+      continue;
+    }
+    ordered.push(span);
+    consumed = span.end;
+  }
+  return ordered;
 }
 
 /**

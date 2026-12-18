@@ -9,8 +9,10 @@ import { formatWorkspaceRelativePath } from "./filePathDisplay";
 export {
   type BareImagePathMatch,
   type BareLocalhostUrlMatch,
+  type WebLinkSpan,
   findBareImagePaths,
   findBareLocalhostUrls,
+  findWebLinkSpans,
   isAbsoluteInlineFilePath,
   localhostUrlFromText,
   normalizeMarkdownLinkDestination,

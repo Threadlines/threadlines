@@ -1209,12 +1209,6 @@ label:has(> select#reasoning-effort) select {
 
 .chat-markdown a {
   color: var(--info-foreground);
-  text-decoration: underline;
-  text-decoration-color: color-mix(in srgb, var(--info-foreground) 40%, transparent);
-}
-
-.chat-markdown a:hover {
-  opacity: 0.8;
 }
 
 /* A pull request chip is a link drawn as a badge: the badge carries the
@@ -1256,6 +1250,153 @@ label:has(> select#reasoning-effort) select {
   padding: 0.1rem 0.35rem;
   color: var(--foreground);
   font-size: 0.75rem;
+}
+
+/* Web links across chat, user bubbles, notices, and the composer: typographic
+   link blue with a solid 1px underline, lifted slightly toward --foreground in
+   dark mode so contrast clears 4.5:1 on bubbles, composer cards, and inline
+   code. File, place, and pull-request chips stay untouched. */
+:is(
+  .web-link,
+  .composer-link-token,
+  .chat-markdown
+    a:where(
+      :not(
+        .chat-markdown-file-link,
+        .chat-markdown-place-link,
+        .chat-markdown-pull-request-chip,
+        [data-file-mention]
+      )
+    )
+) {
+  --web-link-color: var(--primary-readable);
+  color: var(--web-link-color);
+  text-decoration-line: underline;
+  text-decoration-style: solid;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.18em;
+  text-decoration-color: color-mix(in srgb, var(--web-link-color) 55%, transparent);
+  transition:
+    color 120ms ease,
+    text-decoration-color 120ms ease;
+
+  @variant dark {
+    --web-link-color: color-mix(in oklab, var(--primary-readable) 80%, var(--foreground));
+  }
+}
+
+:is(
+  .web-link,
+  .chat-markdown
+    a:where(
+      :not(
+        .chat-markdown-file-link,
+        .chat-markdown-place-link,
+        .chat-markdown-pull-request-chip,
+        [data-file-mention]
+      )
+    )
+) {
+  border-radius: 2px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  -webkit-tap-highlight-color: color-mix(in srgb, var(--primary-readable) 16%, transparent);
+
+  @media (hover: hover) {
+    &:hover {
+      text-decoration-color: currentColor;
+    }
+  }
+
+  &:active {
+    color: color-mix(in oklab, var(--primary-readable) 55%, var(--foreground));
+    text-decoration-color: currentColor;
+  }
+
+  &:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 1px var(--focus-ring);
+  }
+}
+
+/* A link standing alone as a row or label: color at rest, underline on hover. */
+.web-link[data-standalone] {
+  text-decoration-color: transparent;
+}
+
+@media (hover: hover) {
+  .web-link[data-standalone]:hover {
+    text-decoration-color: currentColor;
+  }
+}
+
+.web-link[data-standalone]:active {
+  text-decoration-color: currentColor;
+}
+
+/* [`code`](url) reads as a link. Placed after `.chat-markdown :not(pre) > code`
+   so equal specificity resolves in favor of the link color. In dark mode, inline
+   code boxes add a 9% white tint over raised surfaces like --popover dialogs, so
+   lift inline-code links further toward --foreground to keep >= 4.5:1 contrast. */
+.chat-markdown a code {
+  color: inherit;
+}
+
+.chat-markdown :not(pre) > code a,
+.chat-markdown
+  a:where(
+    :not(
+      .chat-markdown-file-link,
+      .chat-markdown-place-link,
+      .chat-markdown-pull-request-chip,
+      [data-file-mention]
+    )
+  ):has(> code) {
+  @variant dark {
+    --web-link-color: color-mix(in oklab, var(--primary-readable) 60%, var(--foreground));
+  }
+}
+
+/* Composer URLs stay editable text at rest, and act as clickable links while
+   the open modifier is held or while the floating action pill is open. */
+.composer-link-token {
+  cursor: text;
+  overflow-wrap: anywhere;
+}
+
+.composer-link-token[data-link-active] {
+  text-decoration-color: currentColor;
+}
+
+[data-link-modifier] .composer-link-token {
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  [data-link-modifier] .composer-link-token:hover {
+    text-decoration-color: currentColor;
+  }
+}
+
+.composer-link-pill {
+  animation: composer-link-pill-in 120ms ease-out;
+}
+
+@keyframes composer-link-pill-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer-link-pill {
+    animation: none;
+  }
 }
 
 /* Agent prose in a sidebar inspector. The same markdown the conversation

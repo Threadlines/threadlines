@@ -4190,7 +4190,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             />
           )}
           {peerMessages && (
-            <QuietPeerMessageInbox key={routeThreadRef.threadId} notes={peerMessages.inbox} />
+            <QuietPeerMessageInbox
+              key={routeThreadRef.threadId}
+              notes={peerMessages.inbox}
+              threadRef={routeThreadRef}
+            />
           )}
           {!isComposerCollapsedMobile &&
             (activePendingApproval ? (
@@ -4219,6 +4223,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   onCustomAnswerChange={onChangeActivePendingUserInputCustomAnswer}
                   isUnavailable={composerUnavailable}
                   isAgentRunning={hasActiveTurn}
+                  threadRef={routeThreadRef}
                   {...(onSkipActivePendingUserInput
                     ? { onSkip: onSkipActivePendingUserInput }
                     : {})}
@@ -4697,6 +4702,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                           workflowKeywordActive && !workflowKeywordSuppressed
                         }
                         skillAvailability={composerSkillAvailability}
+                        threadRef={routeThreadRef}
+                        linkPillContainerRef={composerMenuAnchorRef}
                         onRemoveTerminalContext={removeComposerTerminalContextFromDraft}
                         onChange={onPromptChange}
                         onCommandKeyDown={onComposerCommandKey}

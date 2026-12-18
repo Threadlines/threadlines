@@ -548,4 +548,51 @@ describe("ComposerPendingUserInputPanel", () => {
 
     await screen.unmount();
   });
+
+  it("linkifies URLs in the expanded question text while keeping the collapsed header plain", async () => {
+    const prompt: PendingUserInput = {
+      ...makePendingUserInput(),
+      questions: [
+        {
+          id: "q-link",
+          header: "Docs",
+          question: "Should we follow https://vite.dev/config/server-options or localhost:5173?",
+          options: [{ label: "Yes", description: "Follow https://vite.dev/config" }],
+          multiSelect: false,
+        },
+      ],
+    };
+    const props = {
+      pendingUserInputs: [prompt],
+      respondingRequestIds: [],
+      answers: {},
+      questionIndex: 0,
+      isAgentRunning: true,
+      onToggleOption: vi.fn(),
+      onAdvance: vi.fn(),
+      onPrevious: vi.fn(),
+      onCustomAnswerChange: vi.fn(),
+    };
+    const screen = await render(
+      <ComposerPendingUserInputPanel {...props} isTimelineScrolledAway={false} />,
+    );
+    try {
+      const docsLink = page.getByRole("link", { name: "https://vite.dev/config/server-options" });
+      await expect
+        .element(docsLink)
+        .toHaveAttribute("href", "https://vite.dev/config/server-options");
+      await expect.element(docsLink).toHaveClass("web-link");
+      await expect
+        .element(page.getByRole("link", { name: "localhost:5173" }))
+        .toHaveAttribute("href", "http://localhost:5173");
+      // Option descriptions sit inside buttons and stay plain text.
+      expect(screen.container.querySelectorAll("button a")).toHaveLength(0);
+
+      screen.rerender(<ComposerPendingUserInputPanel {...props} isTimelineScrolledAway={true} />);
+      await expect.element(page.getByLabelText("Expand questions")).toBeVisible();
+      expect(screen.container.querySelectorAll("a")).toHaveLength(0);
+    } finally {
+      await screen.unmount();
+    }
+  });
 });

@@ -192,6 +192,17 @@ describe("buildThreadErrorNotice", () => {
 
     expect(markup).not.toContain("Retry last message");
   });
+
+  it("turns URLs in failure details into clickable web links", () => {
+    const markup = renderNotice(
+      buildThreadErrorNotice({
+        error: "Rate limited. Check https://status.example.com/incidents for updates.",
+      }),
+    );
+
+    expect(markup).toContain('href="https://status.example.com/incidents"');
+    expect(markup).toContain('class="web-link"');
+  });
 });
 
 describe("buildThreadErrorNotice for a usage limit", () => {

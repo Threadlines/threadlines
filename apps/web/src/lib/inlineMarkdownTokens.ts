@@ -1,6 +1,6 @@
 import type { ServerProviderSkill } from "@threadlines/contracts";
 
-import { findBareImagePaths, findBareLocalhostUrls } from "../markdown-links";
+import { findBareImagePaths, findWebLinkSpans } from "../markdown-links";
 
 const SKILL_TOKEN_REGEX = /(^|\s)\$([a-zA-Z][a-zA-Z0-9:_-]*)(?=\s|$)/g;
 
@@ -8,7 +8,7 @@ export type InlineSkill = Pick<ServerProviderSkill, "name" | "displayName">;
 
 /**
  * A stretch of prose the chat draws as something other than its text: a skill
- * chip, a dev-server link, or an image preview for a bare path.
+ * chip, a web link or dev-server address, or an image preview for a bare path.
  */
 export type InlineTokenSpan =
   | {
@@ -17,6 +17,13 @@ export type InlineTokenSpan =
       readonly end: number;
       readonly skill: InlineSkill;
       readonly rawText: string;
+    }
+  | {
+      readonly kind: "web-link";
+      readonly start: number;
+      readonly end: number;
+      readonly url: string;
+      readonly text: string;
     }
   | {
       readonly kind: "localhost";
@@ -62,9 +69,9 @@ export function findInlineTokenSpans(
     tokens.push({ kind: "skill", start, end: start + rawText.length, skill, rawText });
   }
 
-  for (const match of findBareLocalhostUrls(text)) {
+  for (const match of findWebLinkSpans(text)) {
     tokens.push({
-      kind: "localhost",
+      kind: match.kind === "localhost" ? "localhost" : "web-link",
       start: match.start,
       end: match.end,
       url: match.url,

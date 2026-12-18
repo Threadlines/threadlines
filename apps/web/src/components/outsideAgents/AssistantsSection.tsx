@@ -140,7 +140,7 @@ export function AssistantsSection({ revealOnArrival }: { readonly revealOnArriva
                         href={CLAUDE_CONNECTOR_URL}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="rounded-xs text-primary-readable underline decoration-primary-readable/40 underline-offset-2 transition-colors hover:decoration-primary-readable focus-ring"
+                        className="web-link"
                         onClick={(event) => {
                           if (
                             event.metaKey ||
