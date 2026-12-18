@@ -84,11 +84,16 @@ const LATE_TURN_END_GRACE = Duration.seconds(20);
 /** How long a child waits for its provider's check before it gives up. */
 const PROVIDER_CHECK_WAIT = Duration.minutes(2);
 
+/** Whether a provider says its check is still running or timed out. */
+const hasUnfinishedCheck = (provider: ServerProvider): boolean =>
+  provider.statusReason === "provider_probe_pending" ||
+  provider.statusReason === "provider_probe_timeout";
+
 /**
- * Whether a provider's sign-in and billing aren't known yet and a check could
- * settle them: its check is unfinished or timed out. A finished check that
- * found the agent broken, or ready with a sign-in nobody can verify, is not
- * waited for.
+ * Whether another check could settle a provider's sign-in and billing: its
+ * check is unfinished, or its sign-in is unknown. Some providers report a
+ * timed-out check as a plain warning or error. An agent that is ready with a
+ * sign-in nobody can verify is not checked again.
  */
 const isUnchecked = (
   providers: ReadonlyArray<ServerProvider>,
@@ -97,10 +102,8 @@ const isUnchecked = (
   const provider = providers.find((entry) => entry.instanceId === instanceId);
   return (
     provider?.enabled === true &&
-    (provider.statusReason === "provider_probe_pending" ||
-      provider.statusReason === "provider_probe_timeout" ||
-      // Not every provider says that its check timed out.
-      (provider.status === "warning" && provider.auth.status === "unknown"))
+    (hasUnfinishedCheck(provider) ||
+      (provider.auth.status === "unknown" && provider.status !== "ready"))
   );
 };
 
@@ -300,16 +303,21 @@ export const makeChildThreadReactor = Effect.gen(function* () {
         if (isNew) {
           // The agent was checked when it was asked for. Since then it may have
           // been signed out, or moved to a login that is billed per use.
-          const agentBlocked = isUnchecked(providers, launch.modelSelection.instanceId)
-            ? "its agent's sign-in could not be checked. Try again in a few minutes."
-            : childModelRefusal({
-                selection: launch.modelSelection,
-                providers,
-                interactionMode: allowedLaunch.interactionMode,
-                // Only its provider: the asking agent's own model may be a
-                // custom one its provider doesn't list.
-                knownModel: false,
-              });
+          // A sign-in that still shows from before an unfinished check is not trusted.
+          const agent = providers.find(
+            (entry) => entry.instanceId === launch.modelSelection.instanceId,
+          );
+          const agentBlocked =
+            agent?.enabled === true && hasUnfinishedCheck(agent)
+              ? "its agent's sign-in could not be checked. Try again in a few minutes."
+              : childModelRefusal({
+                  selection: launch.modelSelection,
+                  providers,
+                  interactionMode: allowedLaunch.interactionMode,
+                  // Only its provider: the asking agent's own model may be a
+                  // custom one its provider doesn't list.
+                  knownModel: false,
+                });
           const blocked =
             agentBlocked ??
             (launch.checkout !== undefined
