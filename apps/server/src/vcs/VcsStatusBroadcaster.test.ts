@@ -25,7 +25,7 @@ import type {
 import * as VcsStatusBroadcaster from "./VcsStatusBroadcaster.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import { SCRATCH_INDEX_CACHE_PREFIX, scratchIndexFileName } from "./scratchIndex.ts";
-import type { GitRemoteStatusOptions } from "./GitVcsDriver.ts";
+import type { RemoteStatusReadOptions } from "../git/GitManager.ts";
 
 const baseLocalStatus: VcsStatusLocalResult = {
   isRepo: true,
@@ -63,7 +63,7 @@ function makeTestLayer(
     remoteInvalidationCalls: number;
   },
   options?: {
-    readonly onRemoteStatusOptions?: (options: GitRemoteStatusOptions | undefined) => void;
+    readonly onRemoteStatusOptions?: (options: RemoteStatusReadOptions | undefined) => void;
   },
 ) {
   return VcsStatusBroadcaster.layer.pipe(
@@ -121,7 +121,7 @@ describe("VcsStatusBroadcaster", () => {
   });
 
   it.effect("refreshes the cached snapshot after explicit invalidation", () => {
-    const remoteStatusOptions: Array<GitRemoteStatusOptions | undefined> = [];
+    const remoteStatusOptions: Array<RemoteStatusReadOptions | undefined> = [];
     const state = {
       currentLocalStatus: baseLocalStatus,
       currentRemoteStatus: baseRemoteStatus,
@@ -160,6 +160,17 @@ describe("VcsStatusBroadcaster", () => {
       assert.equal(state.localInvalidationCalls, 1);
       assert.equal(state.remoteInvalidationCalls, 1);
       assert.deepStrictEqual(remoteStatusOptions, [undefined, { forceRefresh: true }]);
+
+      state.currentLocalStatus = { ...baseLocalStatus, refName: "renamed" };
+      state.currentRemoteStatus = { ...baseRemoteStatus, hasUpstream: false };
+      yield* broadcaster.refreshStatus("/repo", { skipUpstreamFetch: true });
+      assert.deepStrictEqual(yield* broadcaster.getStatus({ cwd: "/repo" }), {
+        ...state.currentLocalStatus,
+        ...state.currentRemoteStatus,
+      });
+      assert.deepStrictEqual(remoteStatusOptions.slice(2), [
+        { skipUpstreamFetch: true, allowRecentPullRequest: false },
+      ]);
     }).pipe(
       Effect.provide(
         makeTestLayer(state, {
@@ -1220,7 +1231,7 @@ describe("VcsStatusBroadcaster", () => {
         const remoteRefWatchEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
         const watchAttached = yield* Deferred.make<void>();
         const localRefreshedAfterHead = yield* Deferred.make<void>();
-        const observedRemoteOptions: Array<GitRemoteStatusOptions | undefined> = [];
+        const observedRemoteOptions: Array<RemoteStatusReadOptions | undefined> = [];
         let localCalls = 0;
 
         const fakeFs = FileSystem.makeNoop({

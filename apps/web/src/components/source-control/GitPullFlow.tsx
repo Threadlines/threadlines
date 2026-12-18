@@ -176,6 +176,7 @@ export function useGitPull(input: {
       }
       const isJj = status?.vcsKind === "jj";
       const requestTarget: GitPullTarget = { environmentId, cwd };
+      // The server broadcasts status and the mutation invalidates refs and the graph on either outcome.
       const promise = pullMutation.mutateAsync(options);
       void toastManager.promise<Awaited<ReturnType<typeof pullMutation.mutateAsync>>>(promise, {
         loading: {
@@ -326,14 +327,12 @@ export function useGitPull(input: {
           } else {
             setPendingHistoryReconciliation(null);
           }
-          refreshGitCheckout(queryClient, requestTarget);
         },
         () => {
           if (options?.historyReconciliation && isCurrentTarget(requestTarget)) {
             // A failed confirmation may mean HEAD or the upstream moved. Require a fresh probe
             // instead of leaving a stale destructive confirmation available for retry.
             setPendingHistoryReconciliation(null);
-            refreshGitCheckout(queryClient, requestTarget);
           }
         },
       );
@@ -345,7 +344,6 @@ export function useGitPull(input: {
       kind,
       onStashRequired,
       pullMutation,
-      queryClient,
       repositorySafetyReason,
       status?.vcsKind,
       threadToastData,

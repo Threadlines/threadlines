@@ -4445,7 +4445,9 @@ const make = Effect.gen(function* () {
       branch: renamed.branch,
       worktreePath: input.cwd,
     });
-    yield* vcsStatusBroadcaster.refreshStatus(input.cwd).pipe(Effect.ignoreCause({ log: true }));
+    yield* vcsStatusBroadcaster
+      .refreshStatus(input.cwd, { skipUpstreamFetch: true })
+      .pipe(Effect.ignoreCause({ log: true }));
   });
 
   const maybeGenerateAndRenameWorktreeBranchForFirstTurn = Effect.fn(

@@ -5,6 +5,8 @@ import { setTimeout as sleepRealTime } from "node:timers/promises";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it, describe } from "@effect/vitest";
 import * as Data from "effect/Data";
+import * as Deferred from "effect/Deferred";
+import * as Logger from "effect/Logger";
 import * as TestClock from "effect/testing/TestClock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -23,7 +25,11 @@ import { GitCommandError } from "@threadlines/contracts";
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
-import { withPairedStatusReads } from "./GitVcsDriverCore.ts";
+import {
+  makeRemoteRefsRefresh,
+  missingTagBatches,
+  withPairedStatusReads,
+} from "./GitVcsDriverCore.ts";
 import { GitInstallProbe } from "./gitLaunch.ts";
 
 const ServerConfigLayer = ServerConfig.layerTest(process.cwd(), {
@@ -289,6 +295,101 @@ describe("GitVcsDriver git launch", () => {
         isFile: () => true,
         readExecPath: async () => "C:/Program Files/Git/mingw64/libexec/git-core",
       }),
+    );
+  });
+});
+
+describe("remote ref refresh", () => {
+  it.effect("shares forced Windows refreshes and starts one fresh fetch after a mutation", () =>
+    Effect.gen(function* () {
+      const main = "C:\\Work\\Repo\\.git";
+      const linked = "C:/Work/Repo/.git";
+      const started = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const calls: string[] = [];
+      const cache = yield* makeRemoteRefsRefresh(
+        (dir, kind) =>
+          Effect.gen(function* () {
+            calls.push(kind + " " + dir);
+            yield* Deferred.succeed(started, undefined);
+            yield* Deferred.await(release);
+          }),
+        "win32",
+      );
+      const force = (dir: string) => cache.refresh(Effect.succeed(dir), { force: true });
+      const first = yield* force(main).pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      const burst = () =>
+        Effect.all([force(linked), force(main), force(linked)], { concurrency: "unbounded" });
+      const joined = yield* burst().pipe(Effect.forkChild);
+      yield* TestClock.adjust(1);
+      assert.deepStrictEqual(calls, ["branches " + main]);
+
+      yield* cache.invalidate(linked, "all");
+      const next = yield* burst().pipe(Effect.forkChild);
+      yield* TestClock.adjust(1);
+      assert.deepStrictEqual(calls, ["branches " + main, "branches " + linked]);
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(first);
+      yield* Fiber.join(joined);
+      yield* Fiber.join(next);
+      yield* cache.refresh(Effect.succeed(main), { includeTags: true });
+      yield* cache.refresh(Effect.succeed(linked), { includeTags: true });
+      yield* force(main);
+      assert.deepStrictEqual(calls, [
+        "branches " + main,
+        "branches " + linked,
+        "tags " + main,
+        "branches " + main,
+      ]);
+    }),
+  );
+
+  it.effect("cools down failed tags for ten minutes independently of branch freshness", () =>
+    Effect.gen(function* () {
+      const calls: string[] = [];
+      const cache = yield* makeRemoteRefsRefresh((cwd, kind) =>
+        Effect.gen(function* () {
+          calls.push(kind);
+          if (kind === "tags")
+            return yield* new GitCommandError({
+              cwd,
+              command: "git fetch",
+              operation: "tags",
+              detail: "failed",
+            });
+        }),
+      );
+      const graph = cache.refresh(Effect.succeed("/repo/.git"), { includeTags: true });
+      yield* graph;
+      yield* cache.invalidate("/repo/.git", "branches");
+      yield* graph;
+      yield* TestClock.adjust("3 minutes");
+      yield* graph;
+      yield* cache.refresh(Effect.succeed("/repo/.git"), { force: true });
+      yield* graph;
+      assert.deepStrictEqual(calls, ["branches", "tags", "branches", "branches", "branches"]);
+      yield* TestClock.adjust("8 minutes");
+      yield* graph;
+      assert.deepStrictEqual(calls.slice(5), ["branches", "tags"]);
+    }),
+  );
+
+  it("bounds UTF-8 tag batches by both size and count and excludes existing names", () => {
+    const refs = Array.from(
+      { length: 350 },
+      (_, i) => "refs/tags/" + (i < 200 ? "" : "語".repeat(60)) + i,
+    );
+    const remote = [...refs, refs[1]].map((ref) => "a".repeat(40) + "\t" + ref).join("\n");
+    const batches = [...missingTagBatches(remote, refs[0] + "\n")];
+    assert.equal(batches[0]?.length, 128);
+    for (const batch of batches) {
+      assert.isAtMost(batch.length, 128);
+      assert.isAtMost(Buffer.byteLength(batch.join("\n") + "\n"), 8192);
+    }
+    assert.deepStrictEqual(
+      batches.flat(),
+      refs.slice(1).map((ref) => ref + ":" + ref),
     );
   });
 });
@@ -2627,6 +2728,122 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
           ["main tip", "main parent", "initial commit"],
         );
       }),
+    );
+
+    it.effect("shares forced status with listRefs and imports only missing graph tags", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const remote = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* git(remote, ["init", "--bare"]);
+        yield* git(cwd, ["remote", "add", "origin", remote]);
+        yield* git(cwd, ["push", "-u", "origin", initialBranch]);
+        const original = yield* git(cwd, ["rev-parse", "HEAD"]);
+        yield* git(remote, ["tag", "conflict", original]);
+        yield* git(remote, ["tag", "new", original]);
+        yield* git(cwd, ["commit", "--allow-empty", "-m", "local"]);
+        const local = yield* git(cwd, ["rev-parse", "HEAD"]);
+        yield* git(cwd, ["tag", "conflict"]);
+        yield* git(cwd, ["tag", "local-only"]);
+        yield* git(remote, ["branch", "conflict", original]);
+        yield* git(cwd, ["config", "--add", "remote.origin.fetch", "+refs/heads/*:refs/tags/*"]);
+        yield* git(cwd, ["config", "fetch.pruneTags", "true"]);
+        yield* git(cwd, ["config", "fetch.prune", "true"]);
+
+        const calls: string[] = [];
+        const tracer = Tracer.make({
+          span: (options) => {
+            if (
+              [
+                "GitVcsDriver.fetchRemoteRefsForRemote",
+                "GitVcsDriver.listRemoteTags",
+                "GitVcsDriver.fetchRemoteTagsForRemote",
+              ].includes(options.name)
+            )
+              calls.push(options.name);
+            return new Tracer.NativeSpan(options);
+          },
+        });
+        yield* Effect.gen(function* () {
+          yield* Effect.all(
+            Array.from({ length: 4 }, () =>
+              driver.statusDetailsRemote(cwd, { forceRefresh: true }),
+            ),
+            { concurrency: "unbounded" },
+          );
+          assert.deepStrictEqual(calls, ["GitVcsDriver.fetchRemoteRefsForRemote"]);
+          assert.equal(yield* git(cwd, ["tag", "--list", "new"]), "");
+          yield* driver.listRefs({ cwd });
+          yield* driver.commitGraph({ cwd });
+          yield* waitForGitOutput(cwd, ["tag", "--list", "new"], (output) => output === "new");
+          assert.deepStrictEqual(calls, [
+            "GitVcsDriver.fetchRemoteRefsForRemote",
+            "GitVcsDriver.listRemoteTags",
+            "GitVcsDriver.fetchRemoteTagsForRemote",
+          ]);
+          assert.equal(yield* git(cwd, ["rev-parse", "conflict"]), local);
+          assert.equal(yield* git(cwd, ["rev-parse", "local-only"]), local);
+          assert.equal(yield* git(cwd, ["rev-parse", "new"]), original);
+        }).pipe(Effect.withTracer(tracer));
+      }),
+    );
+
+    it.effect("imports tags from a healthy remote even when another remote fails", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const remote = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* git(remote, ["init", "--bare"]);
+        yield* git(cwd, ["remote", "add", "origin", remote]);
+        yield* git(cwd, ["push", "-u", "origin", initialBranch]);
+        yield* git(remote, ["tag", "reachable", yield* git(cwd, ["rev-parse", "HEAD"])]);
+        yield* git(cwd, ["remote", "add", "missing", yield* makeTmpDir()]);
+        yield* driver.commitGraph({ cwd });
+        yield* waitForGitOutput(
+          cwd,
+          ["tag", "--list", "reachable"],
+          (output) => output === "reachable",
+        );
+      }),
+    );
+
+    it.effect(
+      "logs the remote, exit and safe stderr summary when a missing tag cannot be written",
+      () => {
+        const warnings: string[] = [];
+        const logger = Logger.make(({ message }) => {
+          const text = JSON.stringify(message);
+          if (text.includes("Git tag refresh failed")) warnings.push(text);
+        });
+        return Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const remote = yield* makeTmpDir();
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          yield* git(remote, ["init", "--bare"]);
+          yield* git(cwd, ["remote", "add", "origin", remote]);
+          yield* git(cwd, ["push", "-u", "origin", initialBranch]);
+          yield* git(remote, [
+            "tag",
+            "release/private-name",
+            yield* git(cwd, ["rev-parse", "HEAD"]),
+          ]);
+          yield* git(cwd, ["tag", "release"]);
+          yield* driver.commitGraph({ cwd });
+          for (let i = 0; i < 100 && !warnings.length; i++)
+            yield* Effect.promise(() => sleepRealTime(50));
+          assert.lengthOf(warnings, 1);
+          assert.include(warnings[0]!, "origin");
+          assert.match(
+            warnings[0]!,
+            /exit [1-9]\d*: (?:cannot lock ref|some local refs could not be updated)/iu,
+          );
+          assert.notInclude(warnings[0]!, "private-name");
+          assert.isBelow(warnings[0]!.length, 300);
+        }).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
+      },
     );
 
     it.effect("reads the graph immediately while refreshing remote refs in the background", () =>

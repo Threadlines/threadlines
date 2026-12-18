@@ -288,7 +288,10 @@ export interface VcsStatusBroadcasterShape {
   readonly refreshLocalStatus: (
     cwd: string,
   ) => Effect.Effect<VcsStatusLocalResult, GitManagerServiceError>;
-  readonly refreshStatus: (cwd: string) => Effect.Effect<VcsStatusResult, GitManagerServiceError>;
+  readonly refreshStatus: (
+    cwd: string,
+    options?: { readonly skipUpstreamFetch: true },
+  ) => Effect.Effect<VcsStatusResult, GitManagerServiceError>;
   /**
    * Reads the remote part again and sends it to every subscriber, fetching the
    * upstream unless it was fetched within `upstreamMaxAgeMs`: for a surface
@@ -669,10 +672,18 @@ export const layer = Layer.effect(
 
     const refreshStatus: VcsStatusBroadcasterShape["refreshStatus"] = Effect.fn(
       "VcsStatusBroadcaster.refreshStatus",
-    )(function* (rawCwd) {
+    )(function* (rawCwd, options) {
       const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
       const [local, remote] = yield* Effect.all(
-        [refreshLocalStatus(cwd), refreshRemoteStatus(cwd, { forceRefresh: true })],
+        [
+          refreshLocalStatus(cwd),
+          refreshRemoteStatus(
+            cwd,
+            options?.skipUpstreamFetch
+              ? { skipUpstreamFetch: true, allowRecentPullRequest: false }
+              : { forceRefresh: true },
+          ),
+        ],
         { concurrency: "unbounded" },
       ).pipe(withPairedStatusReads);
       return mergeGitStatusParts(local, remote.value);
