@@ -1,5 +1,6 @@
 import "../../index.css";
 import type { ChatMessage } from "../../types";
+import type { WorkLogEntry } from "../../session-logic";
 
 import {
   CommandId,
@@ -17,6 +18,7 @@ import {
   ThreadId,
   ThreadParticipantId,
   TurnId,
+  type OrchestrationAgentRequest,
 } from "@threadlines/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createRef, type ReactElement, type ReactNode } from "react";
@@ -920,10 +922,10 @@ describe("MessagesTimeline", () => {
     }
   });
 
-  it("keeps live controls out of the side question status", async () => {
+  describe("side questions", () => {
     const astra = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
-    await waitForProductionStyles();
-    const sideTurnId = SideTurnId.make("side-live");
+    const ACTIVE_TURN = TurnId.make("turn-side");
+    const at = (second: number) => `2026-04-13T12:00:${String(second).padStart(2, "0")}.000Z`;
     const [entry] = deriveProviderInstanceEntries([
       {
         driver: ProviderDriverKind.make("codex"),
@@ -940,75 +942,467 @@ describe("MessagesTimeline", () => {
         skills: [],
       },
     ]);
-    const roomAgents = new Map([
-      [
-        astra as string,
-        {
-          name: "GPT-6-Astra",
-          modelName: "GPT-6-Astra",
-          role: null,
-          left: false,
-          guest: false,
-          reasoning: null,
-          entry,
-        },
-      ],
-    ]);
-    const reading = (file: string): SideAnswerView => ({
-      sideTurnId,
-      participantId: astra,
-      kind: "ask",
-      askedBy: null,
-      question: {
-        id: MessageId.make("side-question"),
-        role: "user",
-        text: "Is the lock released on every path?",
-        participantId: astra,
-        sideTurnId,
-        createdAt: MESSAGE_CREATED_AT,
-        streaming: false,
-      },
-      answer: null,
-      steps: [
-        {
-          id: "astra-read",
-          createdAt: MESSAGE_CREATED_AT,
-          label: "Read file",
-          tone: "tool",
-          itemType: "dynamic_tool_call",
-          toolTitle: "Read file",
-          detail: `src/${file}`,
-          executionState: "running",
-        },
-      ],
-      state: "answering",
-      error: null,
+    const agent = (name: string, mark: typeof entry | undefined) => ({
+      name,
+      modelName: name,
+      role: null,
+      left: false,
+      guest: false,
+      reasoning: null,
+      entry: mark,
     });
-    const timeline = (sideAnswer: SideAnswerView) => (
+    const neon = ThreadParticipantId.make("1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9");
+    const roomAgents = new Map([
+      ["primary", agent("Opus 5.5", undefined)],
+      [astra as string, agent("GPT-6-Astra", entry)],
+      [neon as string, agent("Gemini 4 Neon", undefined)],
+    ]);
+    const QUESTION = "Is the lock released on every path?";
+    const ANSWER = "The lock is released in finally.\n\nThe early return skips it, though.";
+    const read = (file: string, running: boolean): WorkLogEntry => ({
+      id: "astra-read-" + file,
+      createdAt: at(3),
+      label: "Read file",
+      tone: "tool",
+      itemType: "dynamic_tool_call",
+      toolTitle: "Read file",
+      detail: `src/${file}`,
+      executionState: running ? "running" : "completed",
+    });
+    const sideView = (options: {
+      id?: string;
+      fromAgent?: boolean;
+      state: SideAnswerView["state"];
+      answer?: string;
+      steps?: WorkLogEntry[];
+      question?: string;
+      outcome?: "timeout" | "cancelled";
+      requestError?: string;
+      error?: string;
+      asker?: ThreadParticipantId | null;
+    }): SideAnswerView => {
+      const sideTurnId = SideTurnId.make(options.id ?? "side-q");
+      const askedBy = options.fromAgent ? { participantId: options.asker ?? null } : null;
+      return {
+        sideTurnId,
+        participantId: astra,
+        kind: "ask",
+        askedBy,
+        question: {
+          id: MessageId.make(sideTurnId + "-question"),
+          role: "user",
+          text: options.question ?? QUESTION,
+          participantId: astra,
+          sideTurnId,
+          createdAt: at(2),
+          streaming: false,
+          ...(askedBy ? { fromAgent: askedBy, requestKind: "ask" as const } : {}),
+          ...(options.outcome ? { requestOutcome: options.outcome } : {}),
+          ...(options.requestError ? { requestError: options.requestError } : {}),
+        },
+        answer:
+          options.answer === undefined
+            ? null
+            : {
+                id: MessageId.make(sideTurnId + "-answer"),
+                role: "assistant",
+                text: options.answer,
+                participantId: astra,
+                sideTurnId,
+                createdAt: at(5),
+                streaming: false,
+              },
+        steps: options.steps ?? [],
+        state: options.state,
+        error: options.error ?? null,
+      };
+    };
+    // The main agent at work, so an agent's question sits in its line.
+    const entries = [
+      buildUserTimelineEntry("Fix the lock."),
+      {
+        id: "opus-read",
+        kind: "work" as const,
+        createdAt: at(1),
+        entry: {
+          ...read("retry.ts", false),
+          id: "opus-read",
+          createdAt: at(1),
+          turnId: ACTIVE_TURN,
+        },
+      },
+    ];
+    const timeline = (
+      views: SideAnswerView[],
+      stop = vi.fn(),
+      requests: OrchestrationAgentRequest[] = [],
+    ) => (
       <div className="w-[420px]">
         <MessagesTimeline
           {...buildProps()}
           isWorking
+          activeTurnId={ACTIVE_TURN}
+          activeTurnInProgress
           activeTurnStartedAt={MESSAGE_CREATED_AT}
           roomAgents={roomAgents}
-          sideAnswers={[sideAnswer]}
-          onStopSideAnswer={vi.fn()}
-          timelineEntries={[buildUserTimelineEntry("Fix the lock.")]}
+          sideAnswers={views}
+          onStopSideAnswer={stop}
+          openAgentRequests={requests}
+          timelineEntries={entries}
         />
       </div>
     );
-    const screen = await renderTimeline(timeline(reading("lock.ts")));
-
-    try {
-      await expect.element(page.getByText("GPT-6-Astra is answering")).toBeVisible();
-      expect(document.querySelector("[data-side-answer-status] button")).toBeNull();
-      await screen.rerender(timeline(reading("other.ts")));
-      expect(document.querySelector("[data-side-answer-status]")?.textContent).toBe(
-        "GPT-6-Astra is answering",
+    const row = (id = "side-q") =>
+      document.querySelector<HTMLButtonElement>(
+        `[data-timeline-row-id="review-arrival:${id}"] [data-side-summary] button`,
       );
-    } finally {
-      await screen.unmount();
-    }
+
+    it("names who a message went to by mark and name, in the normal font", async () => {
+      await waitForProductionStyles();
+      const direct = buildUserTimelineEntry("Check the tests too.", "message-direct");
+      const screen = await renderTimeline(
+        <div className="w-[420px]">
+          <MessagesTimeline
+            {...buildProps()}
+            roomAgents={roomAgents}
+            sideAnswers={[sideView({ state: "answering" })]}
+            timelineEntries={[{ ...direct, message: { ...direct.message, participantId: astra } }]}
+          />
+        </div>,
+      );
+      try {
+        await expect.element(page.getByText(QUESTION)).toBeVisible();
+        const captions = [...document.querySelectorAll<HTMLElement>("[data-message-addressee]")];
+        // The mark's own text (an instance's letter) aside.
+        const words = (caption: HTMLElement) =>
+          [...caption.childNodes]
+            .filter((node) => !(node instanceof Element && node.querySelector("svg")))
+            .map((node) => node.textContent)
+            .join("");
+        expect(captions.map(words).toSorted()).toEqual([
+          "to GPT-6-Astra",
+          "to GPT-6-Astra · on the side",
+        ]);
+        const bubble = page.getByText(QUESTION).element();
+        for (const caption of captions) {
+          expect(caption.querySelector("svg")).not.toBeNull();
+          expect(getComputedStyle(caption).fontFamily).toBe(getComputedStyle(bubble).fontFamily);
+          expect(getComputedStyle(caption).fontSize).toBe("12px");
+          const name = [...caption.querySelectorAll("span")].find(
+            (span) => span.textContent === "GPT-6-Astra",
+          )!;
+          expect(getComputedStyle(name).fontWeight).toBe("500");
+          expect(getComputedStyle(name).color).not.toBe(getComputedStyle(caption).color);
+          // Right aligned, over the bubble's right edge.
+          expect(
+            Math.abs(
+              caption.getBoundingClientRect().right -
+                caption.nextElementSibling!.getBoundingClientRect().right,
+            ),
+          ).toBeLessThanOrEqual(4);
+        }
+      } finally {
+        await screen.unmount();
+      }
+    });
+
+    it("leaves your side question to the box, then lands its answer open below", async () => {
+      await waitForProductionStyles();
+      const screen = await renderTimeline(
+        timeline([sideView({ state: "answering", steps: [read("lock.ts", true)] })]),
+      );
+      try {
+        await expect.element(page.getByText(QUESTION)).toBeVisible();
+        expect(document.querySelector("[data-side-answer-status]")).toBeNull();
+        expect(row()).toBeNull();
+        expect(page.getByText(/is answering/u).elements()).toHaveLength(0);
+
+        await screen.rerender(
+          timeline([
+            sideView({ state: "answered", answer: ANSWER, steps: [read("lock.ts", false)] }),
+          ]),
+        );
+        await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("true"));
+        expect(row()!.textContent).toContain("GPT-6-Astra");
+        expect(row()!.textContent).toContain("Answered you");
+        await expect.element(page.getByText("The early return skips it, though.")).toBeVisible();
+        expect(document.querySelector("[data-review-detail]")?.textContent).toContain("lock.ts");
+        // No author heading over the answer under its row: it starts with its text.
+        const answerRow = document.querySelector<HTMLElement>(
+          '[data-timeline-row-id="side-q-answer"]',
+        )!;
+        expect(answerRow.textContent).not.toContain("GPT-6-Astra");
+        expect(answerRow.textContent).not.toMatch(/on the side|answering/u);
+        expect(answerRow.textContent?.trim()).toMatch(/^The lock is released in finally\./u);
+
+        const below = page.getByRole("button", { name: "Answered below" });
+        await expect.element(below).toBeVisible();
+        const link = below.element().getBoundingClientRect();
+        const bubble = page.getByText(QUESTION).element().getBoundingClientRect();
+        expect(link.top).toBeGreaterThan(bubble.bottom);
+        expect(link.right).toBeGreaterThan(bubble.right - 8);
+
+        row()!.click();
+        await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("false"));
+        expect(row()!.textContent).toContain("The lock is released in finally.");
+        expect(row()!.textContent).not.toContain("Answered you");
+        expect(page.getByText("The early return skips it, though.").elements()).toHaveLength(0);
+        expect(document.querySelector("[data-review-detail]")).toBeNull();
+
+        scrollToRowSpy.mockClear();
+        await below.click();
+        await vi.waitFor(() => {
+          expect(row()?.getAttribute("aria-expanded")).toBe("true");
+          expect(scrollToRowSpy).toHaveBeenCalledWith("review-arrival:side-q");
+        });
+      } finally {
+        await screen.unmount();
+      }
+    });
+
+    it("keeps a short note under your side question when it ends with no answer", async () => {
+      await waitForProductionStyles();
+      const screen = await renderTimeline(
+        timeline([
+          sideView({ id: "side-stopped", state: "stopped" }),
+          sideView({ id: "side-failed", state: "failed", error: "The agent crashed" }),
+        ]),
+      );
+      try {
+        await vi.waitFor(() =>
+          expect(
+            [...document.querySelectorAll("[data-side-answer-status]")].map((n) => n.textContent),
+          ).toEqual([
+            "Stopped before GPT-6-Astra finished.",
+            "GPT-6-Astra couldn't answer: The agent crashed",
+          ]),
+        );
+        expect(row("side-stopped")).toBeNull();
+        expect(row("side-failed")).toBeNull();
+        expect(page.getByRole("button", { name: "Answered below" }).elements()).toHaveLength(0);
+        for (const note of document.querySelectorAll("[data-side-answer-status]")) {
+          expect(getComputedStyle(note).textAlign).toBe("right");
+        }
+      } finally {
+        await screen.unmount();
+      }
+    });
+
+    it("shows an agent's side question as a step, its live answer folded under a row", async () => {
+      await waitForProductionStyles();
+      const stop = vi.fn();
+      const screen = await renderTimeline(
+        timeline(
+          [
+            sideView({
+              fromAgent: true,
+              state: "answering",
+              steps: [read("lock.ts", false), read("timer.ts", true)],
+            }),
+          ],
+          stop,
+        ),
+      );
+      try {
+        const step = await vi.waitFor(() => {
+          const element = document.querySelector<HTMLElement>("[data-side-question]");
+          expect(element).not.toBeNull();
+          return element!;
+        });
+        expect(step.textContent).toBe(`Asked GPT-6-Astra · ${QUESTION}`);
+        expect(step.querySelector("svg")?.getBoundingClientRect().width).toBe(14);
+        expect(page.getByText(/on the side/u).elements()).toHaveLength(0);
+        expect(document.querySelector("[data-side-answer-status]")).toBeNull();
+        expect(row()?.getAttribute("aria-expanded")).toBe("false");
+        expect(row()!.textContent).toContain("GPT-6-Astra");
+        expect(row()!.textContent).toContain("timer.ts");
+        expect(document.querySelector("[data-review-detail]")).toBeNull();
+        // The row sits right under the question.
+        const rows = [...document.querySelectorAll<HTMLElement>("[data-timeline-row-id]")];
+        const questionIndex = rows.findIndex((r) => r.contains(step));
+        expect(rows[questionIndex + 1]?.dataset.timelineRowId).toBe("review-arrival:side-q");
+
+        await page.getByRole("button", { name: "Stop answer by GPT-6-Astra" }).click();
+        expect(stop).toHaveBeenCalledExactlyOnceWith("side-q");
+        expect(row()?.getAttribute("aria-expanded")).toBe("false");
+
+        row()!.click();
+        await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("true"));
+        // Settled steps show under the open row. The live one stays on the row.
+        await vi.waitFor(() =>
+          expect(document.querySelector("[data-review-detail]")?.textContent).toContain("lock.ts"),
+        );
+        expect(document.querySelector("[data-review-detail]")?.textContent).not.toContain(
+          "timer.ts",
+        );
+        expect(row()!.textContent).toContain("timer.ts");
+      } finally {
+        await screen.unmount();
+      }
+    });
+
+    it("folds an agent's answered side question to its first line", async () => {
+      await waitForProductionStyles();
+      const screen = await renderTimeline(
+        timeline([sideView({ fromAgent: true, state: "answered", answer: ANSWER })]),
+      );
+      try {
+        await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("false"));
+        expect(row()!.textContent).toContain("The lock is released in finally.");
+        expect(page.getByText("The early return skips it, though.").elements()).toHaveLength(0);
+        row()!.click();
+        await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("true"));
+        expect(row()!.textContent).toContain("Answered Opus 5.5");
+        expect(row()!.textContent).not.toContain("The lock is released in finally.");
+        await expect.element(page.getByText("The early return skips it, though.")).toBeVisible();
+      } finally {
+        await screen.unmount();
+      }
+    });
+
+    it.each([
+      [
+        "timed out",
+        { outcome: "timeout" as const, state: "stopped" as const },
+        "Timed out",
+        "Timed out before GPT-6-Astra answered.",
+      ],
+      [
+        "failed",
+        { state: "failed" as const, error: "The agent crashed" },
+        "Failed · The agent crashed",
+        "Failed · The agent crashed",
+      ],
+    ])("says an agent's side question %s, folded and open", async (_, options, status, note) => {
+      await waitForProductionStyles();
+      const screen = await renderTimeline(timeline([sideView({ fromAgent: true, ...options })]));
+      try {
+        await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("false"));
+        expect(row()!.textContent).toContain(status);
+        row()!.click();
+        await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("true"));
+        expect(row()!.textContent).toContain(status);
+        expect(row()!.textContent).not.toContain("Answered");
+        // The open row says how it ended under it.
+        expect(document.querySelector("[data-side-outcome]")?.textContent).toBe(note);
+      } finally {
+        await screen.unmount();
+      }
+    });
+
+    it("names another agent's question in the working agent's line by its asker", async () => {
+      await waitForProductionStyles();
+      const screen = await renderTimeline(
+        timeline([sideView({ fromAgent: true, asker: neon, state: "answering" })]),
+      );
+      try {
+        await vi.waitFor(() =>
+          expect(document.querySelector("[data-side-question]")?.textContent).toBe(
+            `Gemini 4 Neon asked GPT-6-Astra · ${QUESTION}`,
+          ),
+        );
+      } finally {
+        await screen.unmount();
+      }
+    });
+
+    it("says why a partial answer ended, above its answer", async () => {
+      await waitForProductionStyles();
+      const screen = await renderTimeline(
+        timeline([
+          sideView({
+            fromAgent: true,
+            state: "stopped",
+            outcome: "cancelled",
+            requestError: "The server restarted before this finished.",
+            answer: "The lock is released in finally.",
+            steps: [read("lock.ts", false)],
+          }),
+        ]),
+      );
+      try {
+        await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("false"));
+        expect(row()!.textContent).toContain("Cancelled · The lock is released in finally.");
+        row()!.click();
+        await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("true"));
+        expect(row()!.textContent).toContain("Cancelled");
+        const outcome = await vi.waitFor(() => {
+          const element = document.querySelector<HTMLElement>("[data-side-outcome]");
+          expect(element?.textContent).toBe(
+            "Cancelled before GPT-6-Astra answered. The server restarted before this finished.",
+          );
+          return element!;
+        });
+        const answer = document.querySelector('[data-timeline-row-id="side-q-answer"]')!;
+        const steps = document.querySelector("[data-review-detail]")!;
+        expect(answer.textContent).toContain("The lock is released in finally.");
+        expect(outcome.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+          steps.getBoundingClientRect().top + 1,
+        );
+        expect(steps.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+          answer.getBoundingClientRect().top + 1,
+        );
+      } finally {
+        await screen.unmount();
+      }
+    });
+
+    it("says where a detached answer goes only while it is being written", async () => {
+      await waitForProductionStyles();
+      const requestId = RoomAgentRequestId.make("request-detached");
+      const view = (state: "answering" | "stopping") => {
+        const base = sideView({ fromAgent: true, state, steps: [read("lock.ts", true)] });
+        return { ...base, question: { ...base.question, requestId } };
+      };
+      const requests = [
+        {
+          requestId,
+          kind: "ask" as const,
+          from: { participantId: null },
+          to: { participantId: astra },
+          callerTurnId: ACTIVE_TURN,
+          chainEpoch: 0,
+          status: "running" as const,
+          requestMessageId: MessageId.make("side-q-question"),
+          sideTurnId: SideTurnId.make("side-q"),
+          replyAsMessage: true,
+          createdAt: MESSAGE_CREATED_AT,
+        },
+      ];
+      const screen = await renderTimeline(timeline([view("answering")], vi.fn(), requests));
+      try {
+        await vi.waitFor(() =>
+          expect(row()?.parentElement?.textContent).toContain("goes to Opus 5.5 when done"),
+        );
+        await screen.rerender(timeline([view("stopping")], vi.fn(), requests));
+        await vi.waitFor(() => expect(row()?.textContent).toContain("Stopping"));
+        expect(document.body.textContent).not.toContain("goes to Opus 5.5 when done");
+      } finally {
+        await screen.unmount();
+      }
+    });
+
+    it("clamps a long agent question to three lines and opens it on a click", async () => {
+      await waitForProductionStyles();
+      const long = Array.from({ length: 6 }, (_, i) => `Line ${i + 1} of the question.`).join("\n");
+      const screen = await renderTimeline(
+        timeline([sideView({ fromAgent: true, state: "answering", question: long })]),
+      );
+      try {
+        const toggle = () =>
+          document.querySelector<HTMLButtonElement>("[data-side-question] button[aria-expanded]");
+        await vi.waitFor(() => expect(toggle()?.getAttribute("aria-expanded")).toBe("false"));
+        const folded = toggle()!.getBoundingClientRect().height;
+        expect(folded).toBeLessThanOrEqual(3 * 20 + 1);
+        toggle()!.click();
+        await vi.waitFor(() => expect(toggle()?.getAttribute("aria-expanded")).toBe("true"));
+        expect(toggle()!.getBoundingClientRect().height).toBeGreaterThan(folded + 30);
+        toggle()!.click();
+        await vi.waitFor(() => expect(toggle()?.getAttribute("aria-expanded")).toBe("false"));
+      } finally {
+        await screen.unmount();
+      }
+    });
   });
 
   it("says when the agent will check back, and cancels from the line", async () => {

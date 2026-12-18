@@ -2464,7 +2464,7 @@ describe("ChatView (full app): sidebar", () => {
     }
   });
 
-  it("follows a side answer's links between its question and where it was posted", async () => {
+  it("follows a side question's link down to the row its answer landed on", async () => {
     const agentId = "7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d" as ThreadParticipantId;
     const sideTurnId = "side-reveal" as SideTurnId;
     const base = createSnapshotForTargetUser({
@@ -2531,10 +2531,10 @@ describe("ChatView (full app): sidebar", () => {
       );
       // Where a followed link puts its row: a fifth of the way down the list,
       // or as far as the list goes when the row is near its end.
-      const expectRevealed = async (messageId: string) => {
+      const expectRevealed = async (selector: string) => {
         await vi.waitFor(
           () => {
-            const row = document.querySelector<HTMLElement>(`[data-message-id="${messageId}"]`);
+            const row = document.querySelector<HTMLElement>(selector);
             expect(row).not.toBeNull();
             const listRect = list.getBoundingClientRect();
             const top = row!.getBoundingClientRect().top;
@@ -2550,28 +2550,33 @@ describe("ChatView (full app): sidebar", () => {
         );
       };
 
-      // Up from the answer, which the list opens at, to its question...
-      const back = await waitForElement(
-        () =>
-          [...document.querySelectorAll<HTMLButtonElement>("button")].find((button) =>
-            button.textContent?.includes("Is the lock released"),
-          ) ?? null,
-        "Unable to find the answer's link back to its question.",
+      // The list opens at the end, on the answer's row, open. Fold it, then go
+      // up to the question.
+      const toggle = () =>
+        document.querySelector<HTMLButtonElement>(
+          '[data-timeline-row-id="review-arrival:side-reveal"] [data-side-summary] button',
+        );
+      await vi.waitFor(() => expect(toggle()?.getAttribute("aria-expanded")).toBe("true"));
+      toggle()!.click();
+      await vi.waitFor(() => expect(toggle()?.getAttribute("aria-expanded")).toBe("false"));
+      const link = () =>
+        document.querySelector<HTMLButtonElement>(
+          '[data-side-answer-status="answered-below"] button',
+        );
+      // Scrolled up by the wheel, as a reader goes back to the question.
+      for (let step = 0; step < 40 && !link(); step += 1) {
+        list.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -300 }));
+        list.scrollTop -= 300;
+        await nextFrames(2);
+      }
+      const below = await waitForElement(link, "Unable to find the link leading to the answer.");
+      expect(below.textContent).toBe("Answered below");
+      await userEvent.click(below);
+      await expectRevealed('[data-timeline-row-id="review-arrival:side-reveal"]');
+      await vi.waitFor(() => expect(toggle()?.getAttribute("aria-expanded")).toBe("true"));
+      await vi.waitFor(() =>
+        expect(document.querySelector('[data-message-id="side-answer-reveal"]')).not.toBeNull(),
       );
-      back.click();
-      await expectRevealed("side-question-reveal");
-
-      // ...and down again from the line under the question.
-      const below = await waitForElement(
-        () =>
-          document.querySelector<HTMLButtonElement>(
-            '[data-side-answer-status="answered-below"] button',
-          ),
-        "Unable to find the line leading to the answer.",
-      );
-      expect(below.textContent).toContain("answer is below");
-      below.click();
-      await expectRevealed("side-answer-reveal");
     } finally {
       await mounted.cleanup();
     }

@@ -25,12 +25,15 @@ interface RowProps {
   view: SideAnswerView;
   agents: Agents;
   names: RoomAgentNames | null;
-  queued?: boolean;
+  /** A short note at the end of the tail: "queued for Opus 5.5". */
+  note?: string | null;
+  /** What a finished row says in place of its result. */
+  tail?: string;
   stop?: (id: SideTurnId) => void;
   open: boolean;
   toggle: () => void;
 }
-export function SideRow({ view, agents, names, queued, stop, open, toggle }: RowProps) {
+export function SideRow({ view, agents, names, note, tail, stop, open, toggle }: RowProps) {
   const agent = agents?.get(roomAgentKey(view.participantId));
   const name = agent?.name ?? "Former agent";
   const live = sideLive(view);
@@ -41,7 +44,7 @@ export function SideRow({ view, agents, names, queued, stop, open, toggle }: Row
         ? sideAnswerLiveWork(view, names).step ||
           view.answer?.text.trim().slice(-300) ||
           (view.steps.length ? "Thinking" : "Starting")
-        : sideResult(view);
+        : (tail ?? sideResult(view));
   const canStop = stop && view.state === "answering";
   return (
     <div
@@ -82,7 +85,7 @@ export function SideRow({ view, agents, names, queued, stop, open, toggle }: Row
         <span
           className={cn(
             "side-tail flex min-w-0 items-center gap-1.5",
-            live
+            live || (tail !== undefined && view.state === "answered")
               ? "text-muted-foreground"
               : view.state === "failed" &&
                   (view.outcome ?? view.question.requestOutcome) !== "timeout" &&
@@ -97,10 +100,9 @@ export function SideRow({ view, agents, names, queued, stop, open, toggle }: Row
           >
             <bdi>{title}</bdi>
           </span>
-          {queued && (
+          {note && (
             <span className="max-w-1/2 shrink-0 truncate text-xs text-muted-foreground">
-              queued for{" "}
-              {agents?.get(roomAgentKey(view.askedBy?.participantId))?.name ?? "the caller"}
+              {note}
             </span>
           )}
         </span>
@@ -345,9 +347,12 @@ function UnseenReplies({ views, agents }: { views: readonly SideAnswerView[]; ag
 export function RoomAgentIcon({
   entry,
   className,
+  iconClassName = "size-3.5",
 }: {
   entry: ProviderInstanceEntry;
   className?: string;
+  /** The mark's own size, which `className` should match. */
+  iconClassName?: string;
 }) {
   return (
     <ProviderInstanceIcon
@@ -358,7 +363,7 @@ export function RoomAgentIcon({
       showBadge={providerInstanceShowsBadge(entry)}
       badgeClassName="right-[-0.3rem] bottom-[-0.2rem] h-2.5 min-w-2.5 px-0 text-[6px] shadow-none"
       className={cn("size-3.5", className)}
-      iconClassName="size-3.5"
+      iconClassName={iconClassName}
     />
   );
 }

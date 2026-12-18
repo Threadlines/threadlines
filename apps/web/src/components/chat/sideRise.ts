@@ -1,20 +1,23 @@
 import type { LegendListRef } from "@legendapp/list/react";
 import type { SideTurnId } from "@threadlines/contracts";
 import { type Departure, RISE_MS } from "./sideSchedule";
-import type { SideAnswerView } from "./sideAnswers";
+import { sideRowId, type SideAnswerView } from "./sideAnswers";
 import { rowEntranceRef } from "./timelineEntrance";
 
 const easing = "cubic-bezier(0.215, 0.61, 0.355, 1)";
 export function sideSeat(root: HTMLElement, id: string) {
   return root.querySelector<HTMLElement>(`[data-side-seat="${CSS.escape(id)}"]`);
 }
+/** The rows a box row lands as: its row in the chat first, then what shows
+ *  under it while it is open. A question that ended without an answer has
+ *  no row to land on. */
 export function targetIds(view: SideAnswerView): string[] {
-  if (view.kind === "review") return ["review-arrival:" + view.sideTurnId];
+  if (view.kind === "review") return [sideRowId(view.sideTurnId)];
   if (!view.answer) return [];
   return [
+    sideRowId(view.sideTurnId),
     ...(view.steps.length ? ["side-steps:" + view.sideTurnId] : []),
     view.answer.id,
-    ...(view.state === "answered" ? [] : ["side-status-end:" + view.sideTurnId]),
   ];
 }
 function rowFor(root: HTMLElement, key: string) {
@@ -49,7 +52,6 @@ export function captureRise(
       ...d,
       seat,
       keys: targetIds(view),
-      review: view.kind === "review",
       rect: face?.getBoundingClientRect(),
       clone: face?.cloneNode(true) as HTMLElement | undefined,
     };
@@ -104,7 +106,7 @@ export function playRise(
   const maxDelay = Math.max(...items.map((item) => item.delay));
   const scroll = list?.getScrollableNode?.();
   const overBox = before.find((b) => b.node.hasAttribute("data-side-box"));
-  const inserts = items.filter((item) => item.mode === "rise" && item.review);
+  const inserts = items.filter((item) => item.mode === "rise");
   const moving = items.some((item) => item.mode === "rise");
   // The list measures the viewport and the new rows separately. Retarget
   // from the original screen position whenever its layout catches up.
@@ -309,8 +311,10 @@ export function playRise(
           animate(body, [{ opacity: 0 }, { opacity: 1 }], mode === "retain" ? 200 : 220, -elapsed);
         } else if (elapsed < reveal) {
           const hidden = animate(body, [{ opacity: 0 }, { opacity: 0 }], reveal, -elapsed);
+          // The row itself takes the travelling copy's place. What shows
+          // under an open row fades in after it.
           hidden.onfinish = () => {
-            if (!item.review) rowEntranceRef(body);
+            if (key !== keys[0]) rowEntranceRef(body);
           };
           const branch = row.querySelector<HTMLElement>("[data-side-branch]");
           if (branch) animate(branch, [{ opacity: 0 }, { opacity: 1 }], 180, reveal - elapsed);
@@ -381,13 +385,11 @@ export function playRise(
       const target = row?.querySelector<HTMLElement>("[data-side-summary]") ?? row;
       const dest = target?.getBoundingClientRect();
       const x = dest ? dest.left - rect.left : 0;
-      const layer = item.review && index !== undefined ? state?.elementAtIndex(index) : null;
+      const layer = index !== undefined ? state?.elementAtIndex(index) : null;
       const shift =
         layer instanceof HTMLElement ? new DOMMatrix(getComputedStyle(layer).transform).m42 : 0;
-      const y = dest
-        ? dest.top - shift - rect.top + (item.review ? 0 : 8)
-        : (bounds?.top ?? 0) + (top ?? 0) - rect.top;
-      const scale = dest && item.review && rect.width ? ` scaleX(${dest.width / rect.width})` : "";
+      const y = dest ? dest.top - shift - rect.top : (bounds?.top ?? 0) + (top ?? 0) - rect.top;
+      const scale = dest && rect.width ? ` scaleX(${dest.width / rect.width})` : "";
       return `translate(${x}px,${y}px)${scale}`;
     };
     const motion = animate(

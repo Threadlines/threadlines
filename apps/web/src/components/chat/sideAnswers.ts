@@ -157,7 +157,7 @@ export interface SideExchangePlan {
   readonly publishedAtMs: number | null;
   /** Reviews and user questions run in the box. */
   readonly compact: boolean;
-  /** The reader opened a landed review. */
+  /** Its row in the chat shows the steps and the answer under it. */
   readonly expanded: boolean;
 }
 
@@ -182,6 +182,20 @@ export function sideEndedAt(view: SideAnswerView) {
   );
 }
 
+/** How the exchange ended when that was not a clean answer; null otherwise. */
+export function sideStatus(view: SideAnswerView): string | null {
+  const outcome = view.question.requestOutcome ?? view.outcome;
+  return outcome === "timeout"
+    ? "Timed out"
+    : outcome === "cancelled"
+      ? "Cancelled"
+      : outcome === "failed" || view.state === "failed"
+        ? ["Failed", view.error].filter(Boolean).join(" · ")
+        : outcome === "stopped"
+          ? "Stopped"
+          : null;
+}
+
 export function sideResult(view: SideAnswerView) {
   const text = view.answer?.text
     .trim()
@@ -189,23 +203,32 @@ export function sideResult(view: SideAnswerView) {
     ?.replace(/!?(?:\[([^\]]+)\]\([^)]+\))/g, "$1")
     .replace(/^(?:#+|[-+*>]|\d+\.)\s+|[*~`]|(?<!\w)_+|_+(?!\w)/g, "")
     .trim();
-  const outcome = view.question.requestOutcome ?? view.outcome;
-  const status =
-    outcome === "timeout"
-      ? "Timed out"
-      : outcome === "cancelled"
-        ? "Cancelled"
-        : outcome === "failed" || view.state === "failed"
-          ? ["Failed", view.error].filter(Boolean).join(" · ")
-          : outcome === "stopped"
-            ? "Stopped"
-            : null;
-  return [status, text].filter(Boolean).join(" · ") || "Ended";
+  return [sideStatus(view), text].filter(Boolean).join(" · ") || "Ended";
+}
+
+/**
+ * Whether an exchange's row in the chat opens by default. The answer to your
+ * own question lands open, so you read it where it lands. Reviews and an
+ * agent's question stay folded to one line.
+ */
+export function sideOpensByDefault(view: SideAnswerView): boolean {
+  return view.kind === "ask" && view.askedBy === null;
+}
+
+/** Whether an exchange's row in the chat is open: the reader's choice, else its default. */
+export function sideOpen(view: SideAnswerView, opened: ReadonlyMap<SideTurnId, boolean>): boolean {
+  return opened.get(view.sideTurnId) ?? sideOpensByDefault(view);
+}
+
+/** The id of an exchange's row in the chat (a "review-arrival" row). */
+export function sideRowId(sideTurnId: SideTurnId): string {
+  return "review-arrival:" + sideTurnId;
 }
 
 export function planSideExchanges(input: {
   readonly views: ReadonlyArray<SideAnswerView>;
-  readonly expanded: ReadonlySet<SideTurnId>;
+  /** Rows the reader opened (true) or folded (false); the rest keep their default. */
+  readonly opened: ReadonlyMap<SideTurnId, boolean>;
 }): SideExchangePlan[] {
   return input.views.map((view) => {
     const askedAtMs = timeOf(view.question.createdAt);
@@ -218,17 +241,21 @@ export function planSideExchanges(input: {
       ...(review ? { reviewGroup: sideReviewGroup(view) } : {}),
       publishedAtMs:
         compact && !sideLive(view) && (review || view.answer) ? timeOf(sideEndedAt(view)) : null,
-      expanded: review && input.expanded.has(view.sideTurnId),
+      expanded: sideOpen(view, input.opened),
     };
   });
 }
 
-export function foldedReviews(
+/**
+ * The exchanges whose rows in the chat are folded, so find can count what
+ * they hide. A review still running has no row yet.
+ */
+export function foldedSideExchanges(
   views: ReadonlyArray<SideAnswerView>,
-  expanded: ReadonlySet<SideTurnId>,
+  opened: ReadonlyMap<SideTurnId, boolean>,
 ) {
   return views
-    .filter((view) => view.kind === "review" && !sideLive(view) && !expanded.has(view.sideTurnId))
+    .filter((view) => !(view.kind === "review" && sideLive(view)) && !sideOpen(view, opened))
     .map((view) => view.sideTurnId);
 }
 
@@ -259,8 +286,10 @@ const messageRow = (
   options: {
     readonly padTop: boolean;
     readonly inProgress?: boolean;
+    /** The question of the exchange whose row this sits under. */
+    readonly detail?: ChatMessage | undefined;
     readonly review?: ChatMessage | undefined;
-    readonly replyTo?: ChatMessage | undefined;
+    readonly noteBelow?: boolean;
   },
 ): MessagesTimelineRow => ({
   kind: "message",
@@ -272,33 +301,32 @@ const messageRow = (
   showAssistantCopyButton: message.role === "assistant" && !message.streaming,
   assistantCopyStreaming: message.role === "assistant" && message.streaming,
   assistantTurnInProgress: options.inProgress === true,
+  ...(options.detail !== undefined ? { sideDetail: options.detail } : {}),
   ...(options.review !== undefined ? { sideReview: options.review } : {}),
-  ...(options.replyTo !== undefined ? { sideReplyTo: options.replyTo } : {}),
+  ...(options.noteBelow ? { noteBelow: true } : {}),
   padTop: options.padTop,
 });
 
-/**
- * What a side answer's line needs to name the step it is on: the room's
- * names, and the answer the working row already narrates, if any (each live
- * answer's step shows on one line: the working row while the agent that
- * asked waits on it, else the answer's own).
- */
+/** What placing side exchanges needs besides their plans. */
 export interface SideExchangeWording {
-  readonly roomAgentNames: RoomAgentNames | null;
+  /** Finished exchanges still showing their result in the box. */
   readonly pending?: ReadonlySet<SideTurnId> | undefined;
-  readonly narratedSideTurnId: SideTurnId | null;
 }
 
-const NO_SIDE_EXCHANGE_WORDING: SideExchangeWording = {
-  roomAgentNames: null,
-  narratedSideTurnId: null,
-};
+const NO_SIDE_EXCHANGE_WORDING: SideExchangeWording = {};
 
 /**
  * The rows one side exchange draws: where it was asked (`asked`), and, for
- * the user's answered side question, what is posted when it was done
- * (`published`). The user's question keeps one line under it the whole way,
- * answering and then leading to the answer, so finishing moves nothing.
+ * one that ran in the box, what lands when it was done (`published`). Each
+ * reply is one row (`review-arrival`), with its steps and answer under it
+ * while it is open.
+ *
+ * - A review lands as its row once it leaves the box.
+ * - An agent's question is a step in the asking agent's line, with the row
+ *   for the reply right under it the whole time, since the agent waits on it.
+ * - Your own question runs in the box while it is answered. Once the answer
+ *   lands, a link under your question leads down to its row. One that ended
+ *   before it said anything leaves a note under your question instead.
  */
 export function sideExchangeRows(
   plan: SideExchangePlan,
@@ -309,15 +337,15 @@ export function sideExchangeRows(
   readonly published: MessagesTimelineRow[];
 } {
   const { view, expanded } = plan;
-  const answering = view.state === "answering" || view.state === "stopping";
+  const answering = sideLive(view);
   const review = view.kind === "review" ? view.question : undefined;
-  const steps = (live: boolean, padTop: boolean): MessagesTimelineRow[] =>
+  const steps: MessagesTimelineRow[] =
     view.steps.length === 0
       ? []
       : [
           {
             kind: "work",
-            sideReview: review,
+            sideDetail: view.question,
             id: `side-steps:${view.sideTurnId}`,
             createdAt: view.steps[0]!.createdAt,
             sideTurnId: view.sideTurnId,
@@ -325,94 +353,76 @@ export function sideExchangeRows(
             agentAnchorEntries: [],
             trackerTurnIds: [],
             trackerAgentSpawnIds: [],
-            isLive: live,
-            liveStartedAt: live ? view.question.createdAt : null,
-            inActiveExchange: live,
+            isLive: answering,
+            liveStartedAt: answering ? view.question.createdAt : null,
+            inActiveExchange: answering,
             // Its steps stay the stretch it is on for as long as it answers:
             // the answer is one message that takes its notes as it goes, so
             // steps keep landing after the writing starts.
-            folded: !live,
-            padTop,
+            folded: !answering,
+            padTop: false,
           },
         ];
-  const answer = (padTop: boolean, replyTo?: ChatMessage): MessagesTimelineRow[] =>
+  const answer: MessagesTimelineRow[] =
     view.answer === null
       ? []
-      : [messageRow(view.answer, { padTop, inProgress: answering, review, replyTo })];
+      : [
+          messageRow(view.answer, {
+            padTop: false,
+            inProgress: answering,
+            detail: view.question,
+            review,
+          }),
+        ];
+  const row: MessagesTimelineRow = {
+    kind: "review-arrival",
+    id: sideRowId(view.sideTurnId),
+    createdAt: sideEndedAt(view),
+    padTop: false,
+    view,
+    expanded,
+    delivery,
+  };
+  const landed = [row, ...(expanded ? [...steps, ...answer] : [])];
   const status = (
-    id: string,
     state: Extract<MessagesTimelineRow, { kind: "side-status" }>["state"],
-    compact = false,
   ): MessagesTimelineRow => ({
     kind: "side-status",
-    id,
+    id: `side-status:${view.sideTurnId}`,
     createdAt: view.question.createdAt,
     sideTurnId: view.sideTurnId,
     participantId: view.participantId,
     question: view.question,
-    answerMessageId: view.answer?.id ?? null,
+    rowId: sideRowId(view.sideTurnId),
     state,
     error: view.error,
-    compact,
-    liveStep:
-      !compact && state === "answering" && view.sideTurnId !== wording.narratedSideTurnId
-        ? sideAnswerLiveWork(view, wording.roomAgentNames).step
-        : null,
     padTop: false,
   });
-  const lineId = `side-status:${view.sideTurnId}`;
-  const question = messageRow(view.question, { padTop: true });
-  const liveState = view.state === "stopping" ? "stopping" : "answering";
+  // An agent's question is a step in its line, so it sits close like one.
+  const question = messageRow(view.question, { padTop: view.askedBy === null });
 
   if (plan.reviewGroup) {
     if (answering || wording.pending?.has(view.sideTurnId)) return { asked: [], published: [] };
-    const arrival: MessagesTimelineRow = {
-      kind: "review-arrival",
-      id: "review-arrival:" + view.sideTurnId,
-      createdAt: sideEndedAt(view),
-      padTop: false,
-      view,
-      expanded,
-      delivery,
-    };
-    return {
-      asked: [],
-      published: [arrival, ...(expanded ? [...steps(false, false), ...answer(false)] : [])],
-    };
+    return { asked: [], published: landed };
   }
-
-  // A blocking ask stays together.
+  // The agent that asked waits on the reply, so it stays with the question.
   if (!plan.compact) {
-    return {
-      asked: [
-        question,
-        ...steps(answering, false),
-        ...answer(view.steps.length === 0),
-        ...(view.state === "answered" ? [] : [status(lineId, view.state)]),
-      ],
-      published: [],
-    };
+    return { asked: [question, ...landed], published: [] };
   }
+  // Its row runs in the box until it lands.
   if (answering || (view.answer && wording.pending?.has(view.sideTurnId))) {
-    return { asked: [question, status(lineId, liveState, true)], published: [] };
+    return { asked: [question], published: [] };
   }
+  // The link or note under the bubble takes the gap below it.
+  const noted = messageRow(view.question, { padTop: true, noteBelow: true });
   if (view.answer === null) {
     // Ended before it said anything.
     return {
-      asked: [question, status(lineId, view.state === "failed" ? "failed" : "stopped")],
+      asked: [noted, status(view.state === "failed" ? "failed" : "stopped")],
       published: [],
     };
   }
-  return {
-    asked: [question, status(lineId, "answered-below")],
-    published: [
-      ...steps(false, true),
-      ...answer(view.steps.length === 0, view.question),
-      ...(view.state === "answered"
-        ? []
-        : [status(`side-status-end:${view.sideTurnId}`, view.state)]),
-    ],
-  };
+  return { asked: [noted, status("answered-below")], published: landed };
 }
 
 /**
