@@ -1,7 +1,17 @@
+import { performance } from "node:perf_hooks";
+
 import { describe, expect, it } from "@effect/vitest";
+import { readEnvironmentFromLoginShell } from "@threadlines/shared/shell";
+import * as Effect from "effect/Effect";
+import * as Logger from "effect/Logger";
+import * as TestClock from "effect/testing/TestClock";
+import { vi } from "vite-plus/test";
+
+import { timeDatabaseCall, readDatabaseCallMs } from "./databaseCallTime.ts";
 
 import {
   classifyStall,
+  logStall,
   type MachineLoad,
   parseTopProcesses,
   reportableStall,
@@ -184,5 +194,177 @@ describe("parseTopProcesses", () => {
       "MsMpEng 14.7%",
       "explorer 7.3%",
     ]);
+  });
+});
+
+describe("stall warnings", () => {
+  const capture = (messages: unknown[]) =>
+    Logger.layer(
+      [
+        Logger.make(({ message, logLevel }) => {
+          if (logLevel === "Warn") messages.push(message);
+        }),
+      ],
+      { mergeWithExisting: false },
+    );
+
+  const logGap = (
+    next: StallSample,
+    machine: () => MachineLoad,
+    probe: Parameters<typeof logStall>[4],
+    previous = START,
+  ) =>
+    Effect.gen(function* () {
+      const stall = classifyStall(previous, next, machine);
+      if (!stall) throw new Error("Expected a freeze");
+      yield* logStall(
+        { ...stall, id: "run-2", endedAtMonoMs: next.monoMs, endedAtWallMs: next.wallMs },
+        previous,
+        next,
+        yield* Effect.scope,
+        probe,
+      );
+    });
+
+  it.effect("logs all counters before a hung probe and correlates its timeout", () => {
+    const messages: unknown[] = [];
+    return Effect.gen(function* () {
+      const next = after(4118.2, { loop: 0.87654, cpu: 0.1, database: 0.2 }, 20.5);
+      yield* logGap(next, windowsMachine, Effect.never);
+      expect(messages).toEqual([
+        [
+          "server froze",
+          {
+            id: "run-2",
+            cause: "unknown",
+            startedAtWallMs: 1000000,
+            endedAtWallMs: 1004139,
+            durationMs: 4118,
+            timerLatenessMs: 3618,
+            loopActiveMs: 3610,
+            loopBusyShare: 0.877,
+            processCpuMs: 412,
+            databaseCallMs: 824,
+          },
+        ],
+      ]);
+      yield* TestClock.adjust("3 seconds");
+      expect(messages[1]).toEqual([
+        "server froze processes",
+        {
+          stallId: "run-2",
+          probeStartedAtWallMs: expect.any(Number),
+          probeCompletedAtWallMs: expect.any(Number),
+          probeDurationMs: expect.any(Number),
+          probeStatus: "timeout",
+        },
+      ]);
+    }).pipe(Effect.provide(capture(messages)));
+  });
+
+  for (const [result, expected] of [
+    [
+      { status: "ok", stdout: "42.2 /private/bin/tool" },
+      { probeStatus: "ok", topProcesses: ["tool 42.2%"] },
+    ],
+    [{ status: "ok", stdout: "\r\n" }, { probeStatus: "empty" }],
+    [{ status: "timeout" }, { probeStatus: "timeout" }],
+    [{ status: "failed" }, { probeStatus: "failed" }],
+  ] as const) {
+    it.effect(`reports a separate ${expected.probeStatus} probe result for overload`, () => {
+      const messages: unknown[] = [];
+      return Effect.gen(function* () {
+        yield* logGap(
+          after(2017, { loop: 0.2, cpu: 0 }),
+          overloadedMachine,
+          Effect.succeed(result),
+        );
+        yield* TestClock.adjust("1 second");
+        expect(messages).toEqual([
+          [
+            "server froze",
+            expect.objectContaining({
+              id: "run-2",
+              cause: "overloaded",
+              load: { average1m: 219.4, cpuCount: 18 },
+            }),
+          ],
+          [
+            "server froze processes",
+            {
+              stallId: "run-2",
+              probeStartedAtWallMs: expect.any(Number),
+              probeCompletedAtWallMs: expect.any(Number),
+              probeDurationMs: expect.any(Number),
+              ...expected,
+            },
+          ],
+        ]);
+      }).pipe(Effect.provide(capture(messages)));
+    });
+  }
+
+  it.effect("keeps databaseMs and only logs safe metadata even for failed calls", () => {
+    const messages: unknown[] = [];
+    return Effect.gen(function* () {
+      const before = readDatabaseCallMs();
+      const clock = vi
+        .spyOn(performance, "now")
+        .mockReturnValueOnce(90100)
+        .mockReturnValueOnce(92200)
+        .mockReturnValueOnce(92300)
+        .mockReturnValueOnce(92325);
+      try {
+        const run = timeDatabaseCall("sqlite.run", (sql: string) => {
+          throw new Error(sql);
+        });
+        expect(() => run("INSERT INTO secret VALUES ('prompt')")).toThrow("secret");
+        readEnvironmentFromLoginShell("/private/shell", ["SECRET_VAR"], () => "");
+      } finally {
+        clock.mockRestore();
+      }
+      expect(readDatabaseCallMs() - before).toBeCloseTo(2100);
+      yield* logGap(
+        { ...after(3000, { loop: 1.001, cpu: 0, database: 0.7 }), monoMs: 93000 },
+        idleMachine,
+        Effect.succeed({ status: "failed" }),
+        { ...START, monoMs: 90000 },
+      );
+      yield* TestClock.adjust("1 second");
+      expect(messages).toEqual([
+        [
+          "server froze",
+          {
+            id: "run-2",
+            cause: "busy",
+            startedAtWallMs: 1000000,
+            endedAtWallMs: 1003000,
+            durationMs: 3000,
+            timerLatenessMs: 2500,
+            loopActiveMs: 3003,
+            loopBusyShare: 1,
+            processCpuMs: 0,
+            databaseCallMs: 2100,
+            databaseMs: 2100,
+            slowSyncOps: [
+              {
+                category: "sqlite",
+                op: "sqlite.run",
+                startedAtMonoMs: 90100,
+                endedAtMonoMs: 92200,
+                durationMs: 2100,
+              },
+              {
+                category: "process",
+                op: "process.environment",
+                startedAtMonoMs: 92300,
+                endedAtMonoMs: 92325,
+                durationMs: 25,
+              },
+            ],
+          },
+        ],
+      ]);
+    }).pipe(Effect.provide(capture(messages)));
   });
 });

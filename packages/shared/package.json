@@ -243,6 +243,10 @@
       "types": "./src/scrubUserPaths.ts",
       "import": "./src/scrubUserPaths.ts"
     },
+    "./syncOperationTracker": {
+      "types": "./src/syncOperationTracker.ts",
+      "import": "./src/syncOperationTracker.ts"
+    },
     "./shell": {
       "types": "./src/shell.ts",
       "import": "./src/shell.ts"

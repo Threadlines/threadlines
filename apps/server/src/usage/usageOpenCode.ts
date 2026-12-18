@@ -11,10 +11,15 @@
  *
  * @module usageOpenCode
  */
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 
 import type { UsageTokenTotals } from "@threadlines/contracts";
 
+import {
+  closeDatabase,
+  prepareStatement,
+  timeDatabaseCall,
+} from "../observability/databaseCallTime.ts";
 import { totalTokens, type UsageRecord } from "./usageTranscripts.ts";
 
 /** One row of {@link OPENCODE_USAGE_QUERY}. */
@@ -108,6 +113,14 @@ const isUsageRow = (row: Record<string, unknown>): boolean =>
   typeof row["cacheWrite"] === "number" &&
   typeof row["costUsd"] === "number";
 
+const openUsageDatabase = timeDatabaseCall(
+  "sqlite.open",
+  (path: string) => new DatabaseSync(path, { readOnly: true, timeout: 2_000 }),
+);
+const readUsageRows = timeDatabaseCall("sqlite.all", (statement: StatementSync, sinceMs: number) =>
+  statement.all({ since: Math.floor(sinceMs) }),
+);
+
 /**
  * The usage in one OpenCode database since `sinceMs`, or `null` when it could
  * not be read (missing, or locked past the timeout). A database without
@@ -117,8 +130,8 @@ const isUsageRow = (row: Record<string, unknown>): boolean =>
 export function readOpenCodeUsage(databasePath: string, sinceMs: number): UsageRecord[] | null {
   let database: DatabaseSync | undefined;
   try {
-    database = new DatabaseSync(databasePath, { readOnly: true, timeout: 2_000 });
-    const rows = database.prepare(OPENCODE_USAGE_QUERY).all({ since: Math.floor(sinceMs) });
+    database = openUsageDatabase(databasePath);
+    const rows = readUsageRows(prepareStatement(database, OPENCODE_USAGE_QUERY), sinceMs);
     const records: UsageRecord[] = [];
     for (const row of rows) {
       if (!isUsageRow(row)) continue;
@@ -129,6 +142,6 @@ export function readOpenCodeUsage(databasePath: string, sinceMs: number): UsageR
   } catch (cause) {
     return cause instanceof Error && /no such table/u.test(cause.message) ? [] : null;
   } finally {
-    database?.close();
+    if (database !== undefined) closeDatabase(database);
   }
 }

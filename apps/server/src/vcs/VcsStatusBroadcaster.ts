@@ -22,6 +22,7 @@ import type {
   VcsStatusResult,
   VcsStatusStreamEvent,
 } from "@threadlines/contracts";
+import { recordSyncOperation } from "@threadlines/shared/syncOperationTracker";
 import { mergeGitStatusParts } from "@threadlines/shared/git";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
@@ -778,8 +779,13 @@ export const layer = Layer.effect(
             },
           );
         }
-        for (const jjRoot of resolveJjWatchRootsSync(cwd)) {
-          candidates.push(jjRoot);
+        const start = performance.now();
+        try {
+          for (const jjRoot of resolveJjWatchRootsSync(cwd)) {
+            candidates.push(jjRoot);
+          }
+        } finally {
+          recordSyncOperation("vcs.resolveJjWatchRoots", start);
         }
         if (candidates.length === 0) {
           return [];
@@ -802,14 +808,28 @@ export const layer = Layer.effect(
     );
 
     const watchGitDirRoot = (root: GitDirWatchRoot): Stream.Stream<GitDirChange, never> => {
-      const watchOptions =
+      const recursive =
         SUPPORTS_RECURSIVE_DIR_WATCH &&
-        (root.kind === "sharedHeadRefs" || root.kind === "sharedRemoteRefs")
-          ? { recursive: true }
-          : undefined;
+        (root.kind === "sharedHeadRefs" || root.kind === "sharedRemoteRefs");
       const attemptWatch = (attempt: number): Stream.Stream<GitDirChange, never> => {
         let sawHealthyEvent = false;
+        // NodeFileSystem reads recursive just before calling node:fs.watch,
+        // after its asynchronous stat. Timing the stream would include idle waits.
+        let installingAt: number | undefined;
+        const finishInstall = () => {
+          if (installingAt === undefined) return;
+          recordSyncOperation("vcs.watch", installingAt);
+          installingAt = undefined;
+        };
+        const watchOptions: FileSystem.WatchOptions = {
+          get recursive() {
+            installingAt = performance.now();
+            return recursive;
+          },
+          onReady: finishInstall,
+        };
         return fs.watch(root.path, watchOptions).pipe(
+          Stream.tapCause(() => Effect.sync(finishInstall)),
           Stream.mapEffect((event) => {
             sawHealthyEvent = true;
             const change = classifyGitDirEvent(root.kind, event.path, path.basename(event.path));

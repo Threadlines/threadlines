@@ -1,10 +1,23 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import { execFile, execFileSync } from "node:child_process";
 
+import { recordSyncOperation } from "./syncOperationTracker.ts";
 import {
   readWindowsProcessSnapshot,
   type WindowsProcessSnapshotEntry,
 } from "./windowsPowerShellWorker.ts";
+
+function readProcessTable(args: string[]): string {
+  const start = performance.now();
+  try {
+    return execFileSync("ps", args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+  } finally {
+    recordSyncOperation("process.ps", start);
+  }
+}
 
 /**
  * Live descendant pids of a process (children, grandchildren, …) from a
@@ -17,10 +30,7 @@ export function listDescendantProcessIds(rootPid: number): number[] {
   if (process.platform === "win32") return [];
   let table: string;
   try {
-    table = execFileSync("ps", ["-eo", "pid=,ppid="], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
+    table = readProcessTable(["-eo", "pid=,ppid="]);
   } catch {
     return [];
   }
@@ -178,10 +188,7 @@ export function terminalProcessIdsFromTable(table: string, shellPid: number): nu
 export function listTerminalProcessIds(shellPid: number): number[] | null {
   if (process.platform === "win32") return null;
   try {
-    const table = execFileSync("ps", ["-A", "-o", "pid=,ppid=,tty="], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
+    const table = readProcessTable(["-A", "-o", "pid=,ppid=,tty="]);
     return terminalProcessIdsFromTable(table, shellPid);
   } catch {
     return null;

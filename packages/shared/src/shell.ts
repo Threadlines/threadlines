@@ -4,6 +4,8 @@ import { execFile as execFileAsync, execFileSync } from "node:child_process";
 import { accessSync, constants, readdirSync, statSync } from "node:fs";
 import { join as joinHostPath, posix as PosixPath, win32 as WindowsPath } from "node:path";
 
+import { recordSyncOperation } from "./syncOperationTracker.ts";
+
 const PATH_CAPTURE_START = "__THREADLINES_PATH_START__";
 const PATH_CAPTURE_END = "__THREADLINES_PATH_END__";
 const SHELL_ENV_NAME_PATTERN = /^[A-Z0-9_]+$/;
@@ -98,11 +100,17 @@ export function readWindowsRegistryPathSync(
   const values: Array<string | undefined> = [];
   for (const key of WINDOWS_REGISTRY_PATH_KEYS) {
     try {
-      const stdout = execFile(regExe, ["query", key, "/v", "Path"], {
-        encoding: "utf8",
-        timeout: WINDOWS_REG_QUERY_TIMEOUT_MS,
-        windowsHide: true,
-      });
+      const stdout = probeEnvironment(
+        "process.registry",
+        execFile,
+        regExe,
+        ["query", key, "/v", "Path"],
+        {
+          encoding: "utf8",
+          timeout: WINDOWS_REG_QUERY_TIMEOUT_MS,
+          windowsHide: true,
+        },
+      );
       const raw = parseWindowsRegistryPathOutput(stdout);
       values.push(raw ? expandWindowsEnvVars(raw, env) : undefined);
     } catch {
@@ -117,6 +125,21 @@ type ExecFileSyncLike = (
   args: ReadonlyArray<string>,
   options: { encoding: "utf8"; timeout: number; windowsHide?: boolean | undefined },
 ) => string;
+
+function probeEnvironment(
+  op: "process.registry" | "process.environment",
+  execFile: ExecFileSyncLike,
+  file: string,
+  args: readonly string[],
+  options: Parameters<ExecFileSyncLike>[2],
+) {
+  const start = performance.now();
+  try {
+    return execFile(file, args, options);
+  } finally {
+    recordSyncOperation(op, start);
+  }
+}
 
 export interface CommandAvailabilityOptions {
   readonly platform?: NodeJS.Platform;
@@ -137,14 +160,35 @@ export interface CommandFileSystem {
   readonly listDirectory?: (directoryPath: string) => ReadonlyArray<string>;
 }
 
+function statCommandPath(path: string) {
+  const start = performance.now();
+  try {
+    return statSync(path);
+  } finally {
+    recordSyncOperation("fs.stat", start);
+  }
+}
+
 /** The real filesystem, for callers that look up commands the same way. */
 export const defaultCommandFileSystem: CommandFileSystem = {
-  isFile: (filePath) => statSync(filePath).isFile(),
+  isFile: (filePath) => statCommandPath(filePath).isFile(),
   canAccess: (filePath, mode) => {
-    accessSync(filePath, mode);
-    return true;
+    const start = performance.now();
+    try {
+      accessSync(filePath, mode);
+      return true;
+    } finally {
+      recordSyncOperation("fs.access", start);
+    }
   },
-  listDirectory: (directoryPath) => readdirSync(directoryPath),
+  listDirectory: (directoryPath) => {
+    const start = performance.now();
+    try {
+      return readdirSync(directoryPath);
+    } finally {
+      recordSyncOperation("fs.readdir", start);
+    }
+  },
 };
 
 export interface WindowsEnvironmentProbeOptions {
@@ -209,7 +253,7 @@ export function readPathFromLaunchctl(
 ): string | undefined {
   try {
     return trimNonEmpty(
-      execFile("/bin/launchctl", ["getenv", "PATH"], {
+      probeEnvironment("process.environment", execFile, "/bin/launchctl", ["getenv", "PATH"], {
         encoding: "utf8",
         timeout: 2000,
       }),
@@ -324,10 +368,16 @@ export const readEnvironmentFromLoginShell: ShellEnvironmentReader = (
     return {};
   }
 
-  const output = execFile(shell, ["-ilc", buildEnvironmentCaptureCommand(names)], {
-    encoding: "utf8",
-    timeout: 5000,
-  });
+  const output = probeEnvironment(
+    "process.environment",
+    execFile,
+    shell,
+    ["-ilc", buildEnvironmentCaptureCommand(names)],
+    {
+      encoding: "utf8",
+      timeout: 5000,
+    },
+  );
 
   const environment: Partial<Record<string, string>> = {};
   for (const name of names) {
@@ -384,7 +434,10 @@ export function readEnvironmentFromWindowsShell(
     const shell = resolveCommandOutsideWorkingFolder(candidate);
     if (shell === null) continue;
     try {
-      return extractWindowsEnvironment(execFile(shell, args, WINDOWS_PROBE_EXEC_OPTIONS), names);
+      return extractWindowsEnvironment(
+        probeEnvironment("process.environment", execFile, shell, args, WINDOWS_PROBE_EXEC_OPTIONS),
+        names,
+      );
     } catch {
       continue;
     }
@@ -733,7 +786,7 @@ export function clearCommandPathCache(): void {
 
 function readDirMtimeMs(dirPath: string): number | null {
   try {
-    return statSync(dirPath).mtimeMs;
+    return statCommandPath(dirPath).mtimeMs;
   } catch {
     return null;
   }

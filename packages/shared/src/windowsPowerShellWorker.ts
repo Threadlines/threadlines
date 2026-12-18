@@ -14,6 +14,7 @@
 import { type ChildProcessByStdio, spawn } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 
+import { recordSyncOperation } from "./syncOperationTracker.ts";
 import { resolveWindowsSystemExecutable } from "./shell.ts";
 
 type PowerShellWorkerProcess = ChildProcessByStdio<Writable, Readable, null>;
@@ -71,9 +72,14 @@ const TOOLHELP_ADD_TYPE_SCRIPT =
 const WMI_PROCESS_SNAPSHOT_SCRIPT =
   'Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name -ErrorAction Stop | ForEach-Object { "$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.Name)" }';
 
+export type PowerShellQueryResult =
+  | { readonly status: "ok"; readonly stdout: string }
+  | { readonly status: "timeout" | "failed" };
+
 interface PendingRequest {
   readonly marker: string;
-  readonly resolve: (value: string | null) => void;
+  readonly failureMarker: string | null;
+  readonly resolve: (value: PowerShellQueryResult) => void;
   readonly timer: ReturnType<typeof setTimeout>;
 }
 
@@ -143,7 +149,7 @@ export function teardownWindowsPowerShellWorker(): void {
   activeRequest = null;
   if (pending !== null) {
     clearTimeout(pending.timer);
-    pending.resolve(null);
+    pending.resolve({ status: "failed" });
   }
   if (proc !== null) {
     try {
@@ -159,13 +165,10 @@ export function teardownWindowsPowerShellWorker(): void {
   }
 }
 
-function ensureWorker(): PowerShellWorkerProcess | null {
-  if (workerProcess !== null && workerProcess.exitCode === null && !workerProcess.killed) {
-    return workerProcess;
-  }
-  teardownWindowsPowerShellWorker();
+function spawnWorker(): PowerShellWorkerProcess {
+  const start = performance.now();
   try {
-    const proc = spawn(
+    return spawn(
       resolveWindowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe"),
       ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"],
       {
@@ -173,6 +176,18 @@ function ensureWorker(): PowerShellWorkerProcess | null {
         windowsHide: true,
       },
     );
+  } finally {
+    recordSyncOperation("process.spawnPowerShell", start);
+  }
+}
+
+function ensureWorker(): PowerShellWorkerProcess | null {
+  if (workerProcess !== null && workerProcess.exitCode === null && !workerProcess.killed) {
+    return workerProcess;
+  }
+  teardownWindowsPowerShellWorker();
+  try {
+    const proc = spawnWorker();
     setWorkerReferenced(proc, false);
     if (!exitHookRegistered) {
       exitHookRegistered = true;
@@ -196,7 +211,11 @@ function ensureWorker(): PowerShellWorkerProcess | null {
       clearTimeout(current.timer);
       setWorkerReferenced(proc, false);
       scheduleIdleShutdown();
-      current.resolve(output);
+      current.resolve(
+        current.failureMarker !== null && output.includes(current.failureMarker)
+          ? { status: "failed" }
+          : { status: "ok", stdout: output },
+      );
     });
     proc.on("error", () => {
       if (workerProcess === proc) {
@@ -215,36 +234,50 @@ function ensureWorker(): PowerShellWorkerProcess | null {
   }
 }
 
-function runCommandInternal(script: string, timeoutMs: number): Promise<string | null> {
+function runCommandWithStatus(
+  script: string,
+  timeoutMs: number,
+  reportScriptFailure: boolean,
+): Promise<PowerShellQueryResult> {
   if (process.platform !== "win32") {
-    return Promise.resolve(null);
+    return Promise.resolve({ status: "failed" });
   }
   clearIdleTimer();
   const proc = ensureWorker();
   if (proc === null) {
-    return Promise.resolve(null);
+    return Promise.resolve({ status: "failed" });
   }
-  const marker = `__TL_PS_DONE_${process.pid}_${++requestSequence}__`;
-  return new Promise<string | null>((resolve) => {
+  const sequence = ++requestSequence;
+  const marker = `__TL_PS_DONE_${process.pid}_${sequence}__`;
+  // Legacy queries use empty output for an exited process. Only the diagnostic
+  // query needs to distinguish a caught exception from an empty result.
+  const failureMarker = reportScriptFailure ? `__TL_PS_FAILED_${process.pid}_${sequence}__` : null;
+  return new Promise<PowerShellQueryResult>((resolve) => {
     const timer = setTimeout(() => {
+      resolve({ status: "timeout" });
       if (activeRequest?.marker === marker) {
+        activeRequest = null;
         teardownWindowsPowerShellWorker();
-      } else {
-        resolve(null);
       }
     }, timeoutMs);
     timer.unref();
 
-    activeRequest = { marker, resolve, timer };
+    activeRequest = { marker, failureMarker, resolve, timer };
     setWorkerReferenced(proc, true);
     const singleLineScript = script.replace(/\r?\n+/g, "; ").trim();
-    const payload = `try { ${singleLineScript} } catch {} ; [Console]::Out.WriteLine('${marker}')\r\n`;
+    const onError = failureMarker === null ? "" : `[Console]::Out.WriteLine('${failureMarker}')`;
+    const payload = `try { ${singleLineScript} } catch {${onError}} ; [Console]::Out.WriteLine('${marker}')\r\n`;
     try {
       proc.stdin.write(payload);
     } catch {
       teardownWindowsPowerShellWorker();
     }
   });
+}
+
+async function runCommandInternal(script: string, timeoutMs: number): Promise<string | null> {
+  const result = await runCommandWithStatus(script, timeoutMs, false);
+  return result.status === "ok" ? result.stdout : null;
 }
 
 function enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -254,6 +287,13 @@ function enqueue<T>(fn: () => Promise<T>): Promise<T> {
     () => undefined,
   );
   return next;
+}
+
+export function runWindowsPowerShellQueryWithStatus(
+  script: string,
+  timeoutMs: number,
+): Promise<PowerShellQueryResult> {
+  return enqueue(() => runCommandWithStatus(script, timeoutMs, true));
 }
 
 /**
