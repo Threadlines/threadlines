@@ -422,7 +422,7 @@ function makeHarness(config?: {
   readonly onChatAuthStateChanged?: ClaudeAdapterLiveOptions["onChatAuthStateChanged"];
   readonly resolveModelMetadata?: ClaudeAdapterLiveOptions["resolveModelMetadata"];
   readonly workflowSize?: ClaudeAdapterLiveOptions["workflowSize"];
-  readonly installedCliVersion?: string;
+  readonly installedCliVersion?: string | Effect.Effect<string | undefined>;
   readonly readLaunchVersion?: ClaudeAdapterLiveOptions["readLaunchVersion"];
   readonly promptSuggestions?: ClaudeAdapterLiveOptions["promptSuggestions"];
 }) {
@@ -456,8 +456,13 @@ function makeHarness(config?: {
       : {}),
     ...(config?.resolveModelMetadata ? { resolveModelMetadata: config.resolveModelMetadata } : {}),
     ...(config?.workflowSize ? { workflowSize: config.workflowSize } : {}),
-    ...(config?.installedCliVersion
-      ? { installedCliVersion: Effect.succeed(config.installedCliVersion) }
+    ...(config?.installedCliVersion !== undefined
+      ? {
+          installedCliVersion:
+            typeof config.installedCliVersion === "string"
+              ? Effect.succeed(config.installedCliVersion)
+              : config.installedCliVersion,
+        }
       : {}),
     ...(config?.readLaunchVersion ? { readLaunchVersion: config.readLaunchVersion } : {}),
     ...(config?.promptSuggestions ? { promptSuggestions: config.promptSuggestions } : {}),
@@ -2443,6 +2448,138 @@ describe("ClaudeAdapterLive", () => {
       Effect.provide(harness.layer),
     );
   });
+
+  it.effect(
+    "cold session reuses launchVersion for deviceNote without calling installedCliVersion",
+    () => {
+      let installedCliVersionCalls = 0;
+      const harness = makeHarness({
+        readLaunchVersion: () => Effect.succeed("2.1.226"),
+        installedCliVersion: Effect.sync(() => {
+          installedCliVersionCalls += 1;
+          return "2.1.226";
+        }),
+      });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+        });
+
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: "ultracode do X",
+          typed: { text: "ultracode do X" },
+          deviceNote: "Sent from their phone.",
+          attachments: [],
+        });
+
+        const messages = yield* Effect.promise(() =>
+          readPromptMessages(harness.getLastCreateQueryInput(), 2),
+        );
+        assert.deepEqual(messages.map(promptMessageShape), [
+          { origin: undefined, shouldQuery: false, text: "Sent from their phone." },
+          { origin: { kind: "human" }, shouldQuery: undefined, text: "ultracode do X" },
+        ]);
+        assert.equal(installedCliVersionCalls, 0);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
+
+  it.effect(
+    "skips Turn-1 applyFlagSettings when starting in plan mode or with initialSuggestNextMessage false, and re-enables suggestions on a later human turn",
+    () => {
+      const harness = makeHarness({
+        promptSuggestions: Effect.succeed(true),
+      });
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+
+        // Cold Plan-mode start boots with promptSuggestions off so Turn 1 does not block on applyFlagSettings.
+        const planThreadId = ThreadId.make("thread-claude-plan-no-turn1-flag-apply");
+        yield* adapter.startSession({
+          threadId: planThreadId,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          modelSelection: createModelSelection(
+            ProviderInstanceId.make("claudeAgent"),
+            "claude-opus-5-5",
+            [],
+          ),
+          runtimeMode: "full-access",
+          interactionMode: "plan",
+        });
+        const planSettings = harness.getLastCreateQueryInput()?.options.settings;
+        assert.isObject(planSettings);
+        assert.deepEqual(
+          typeof planSettings === "object" && planSettings !== null ? planSettings.env : undefined,
+          {
+            CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "false",
+          },
+        );
+        yield* adapter.sendTurn({
+          threadId: planThreadId,
+          input: "Make a plan",
+          interactionMode: "plan",
+          attachments: [],
+        });
+        assert.deepEqual(harness.query.applyFlagSettingsCalls, []);
+
+        // Leaving Plan mode on a later human turn turns suggestions back on cleanly.
+        yield* adapter.sendTurn({
+          threadId: planThreadId,
+          input: "Now build it",
+          interactionMode: "default",
+          suggestNextMessage: true,
+          attachments: [],
+        });
+        assert.deepEqual(
+          harness.query.applyFlagSettingsCalls.map((call) => call.env),
+          [{ CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "true" }],
+        );
+
+        // Cold non-suggesting start (for example, scheduled task / child thread) also skips Turn-1 applyFlagSettings.
+        const autoThreadId = ThreadId.make("thread-claude-initial-suggest-false");
+        yield* adapter.startSession({
+          threadId: autoThreadId,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          modelSelection: createModelSelection(
+            ProviderInstanceId.make("claudeAgent"),
+            "claude-opus-5-5",
+            [],
+          ),
+          runtimeMode: "full-access",
+          initialSuggestNextMessage: false,
+        });
+        const callsBeforeAutoTurn = harness.query.applyFlagSettingsCalls.length;
+        yield* adapter.sendTurn({
+          threadId: autoThreadId,
+          input: "Run scheduled check",
+          attachments: [],
+        });
+        assert.equal(harness.query.applyFlagSettingsCalls.length, callsBeforeAutoTurn);
+
+        // A later human turn on that same session still re-enables suggestions.
+        yield* adapter.sendTurn({
+          threadId: autoThreadId,
+          input: "Follow up from person",
+          suggestNextMessage: true,
+          attachments: [],
+        });
+        assert.equal(harness.query.applyFlagSettingsCalls.length, callsBeforeAutoTurn + 1);
+        assert.deepEqual(harness.query.applyFlagSettingsCalls.at(-1)?.env, {
+          CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "true",
+        });
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    },
+  );
 
   it.effect(
     "moves running work to the background when the user steers, not when an agent does",

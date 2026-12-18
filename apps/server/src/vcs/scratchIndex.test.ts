@@ -1277,4 +1277,154 @@ describe("makeScratchIndexes", () => {
         expect(useCount).toBe(1);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "reuses verified dirty staged trees via onCleanTree while guarding deleted-and-recreated ignored files and index.skipHash",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const repo = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "scratch-index-dirty-reuse-",
+        });
+        const run = (args: ReadonlyArray<string>, env: NodeJS.ProcessEnv = {}) =>
+          execFileSync("git", args, {
+            cwd: repo,
+            env: { ...process.env, ...env },
+            encoding: "utf8",
+          });
+
+        run(["init", "-q"]);
+        run(["config", "user.email", "test@test.com"]);
+        run(["config", "user.name", "Test"]);
+        run(["config", "core.ignorecase", "false"]);
+        yield* fileSystem.writeFileString(path.join(repo, ".gitignore"), "*.log\n");
+        yield* fileSystem.writeFileString(path.join(repo, "file.txt"), "v1\n");
+        yield* fileSystem.writeFileString(path.join(repo, "kept.log"), "tracked-v1\n");
+        run(["add", "-f", ".gitignore", "file.txt", "kept.log"]);
+        run(["commit", "-qm", "initial"]);
+
+        const commands: Array<ReadonlyArray<string>> = [];
+        const git: ScratchIndexGit<TestFailure> = (args, env, options) =>
+          Effect.try({
+            try: () => {
+              commands.push(args);
+              const result = spawnSync("git", args, {
+                cwd: repo,
+                env: { ...process.env, ...env },
+                encoding: "utf8",
+                ...(options?.stdin !== undefined ? { input: options.stdin } : {}),
+              });
+              if (result.status !== 0 && options?.allowNonZeroExit !== true) {
+                throw new Error(`git ${args.join(" ")} exited ${result.status}: ${result.stderr}`);
+              }
+              return {
+                stdout: result.stdout,
+                ...(result.status !== null ? { exitCode: result.status } : {}),
+              };
+            },
+            catch: (error) => new TestFailure({ message: String(error) }),
+          });
+
+        const coldTree = () => {
+          const env = { GIT_INDEX_FILE: path.join(repo, ".git", "cold-dirty-reuse-index") };
+          run(["read-tree", "HEAD"], env);
+          run(["add", "-A", "--", "."], env);
+          return run(["write-tree"], env).trim();
+        };
+
+        const { withScratchIndex } = yield* makeScratchIndexes;
+        let fastHits = 0;
+        const capture = () =>
+          withScratchIndex({
+            cwd: repo,
+            purpose: "checkpoint",
+            tree: "HEAD",
+            treeIsHead: true,
+            git,
+            stageCheckout: true,
+            onCleanTree: (treeOid) =>
+              Effect.sync(() => {
+                fastHits += 1;
+                return treeOid;
+              }),
+            extractStagedTreeOid: (treeOid) => treeOid,
+            use: (env) => git(["write-tree"], env).pipe(Effect.map((r) => r.stdout.trim())),
+          });
+
+        // 1. Modify a tracked file and add a new untracked file: first capture stages and caches.
+        yield* fileSystem.writeFileString(path.join(repo, "file.txt"), "v2\n");
+        yield* fileSystem.writeFileString(path.join(repo, "added.txt"), "new-file\n");
+        const dirtyTree1 = yield* capture();
+        expect(dirtyTree1).toBe(coldTree());
+        expect(fastHits).toBe(0);
+
+        // 2. Next capture with no changes reuses the staged tree via onCleanTree without add/write-tree,
+        //    even under core.ignorecase=true when on-disk casing matches.
+        commands.length = 0;
+        const dirtyTree2 = yield* capture();
+        expect(dirtyTree2).toBe(dirtyTree1);
+        expect(fastHits).toBe(1);
+        expect(commands.some((args) => args[0] === "add" || args[0] === "write-tree")).toBe(false);
+
+        // 2b. Case-only rename of an added file rejects reuse and captures the new spelling.
+        const hitsBeforeCaseRename = fastHits;
+        yield* fileSystem.rename(path.join(repo, "added.txt"), path.join(repo, "ADDED.txt"));
+        const afterCaseRename = yield* capture();
+        expect(afterCaseRename).toBe(coldTree());
+        expect(afterCaseRename).not.toBe(dirtyTree1);
+        expect(fastHits).toBe(hitsBeforeCaseRename);
+        yield* fileSystem.rename(path.join(repo, "ADDED.txt"), path.join(repo, "added.txt"));
+        const restoredCase = yield* capture();
+        expect(restoredCase).toBe(dirtyTree1);
+
+        // 3. Ignoring the previously added file via .git/info/exclude must reject reuse.
+        yield* fileSystem.writeFileString(
+          path.join(repo, ".git", "info", "exclude"),
+          "added.txt\n",
+        );
+        const afterExclude = yield* capture();
+        expect(afterExclude).toBe(coldTree());
+        expect(fastHits).toBe(1);
+        yield* fileSystem.writeFileString(path.join(repo, ".git", "info", "exclude"), "");
+
+        // 4. Delete tracked-but-ignored `kept.log`, checkpoint, then recreate it: must stage the recreated file.
+        yield* fileSystem.remove(path.join(repo, "kept.log"));
+        const deletedTree = yield* capture();
+        expect(deletedTree).toBe(coldTree());
+        const hitsBeforeRecreate = fastHits;
+        yield* fileSystem.writeFileString(path.join(repo, "kept.log"), "recreated\n");
+        const recreatedTree = yield* capture();
+        expect(recreatedTree).toBe(coldTree());
+        expect(fastHits).toBe(hitsBeforeRecreate);
+
+        // 5. Newly added nested repository (staged gitlink) whose `.git` dir is later removed:
+        //    must reject gitlink reuse and stage the ordinary files inside.
+        const nestedDir = path.join(repo, "nested-repo");
+        yield* fileSystem.makeDirectory(nestedDir, { recursive: true });
+        execFileSync("git", ["init", "-q"], { cwd: nestedDir });
+        execFileSync("git", ["config", "user.name", "Test"], { cwd: nestedDir });
+        execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: nestedDir });
+        yield* fileSystem.writeFileString(path.join(nestedDir, "inner.txt"), "nested-v1\n");
+        execFileSync("git", ["add", "inner.txt"], { cwd: nestedDir });
+        execFileSync("git", ["commit", "-q", "-m", "nested init"], { cwd: nestedDir });
+        const withGitlinkTree = yield* capture();
+        expect(withGitlinkTree).toBe(coldTree());
+        const hitsBeforeUnnest = fastHits;
+        yield* fileSystem.remove(path.join(nestedDir, ".git"), { recursive: true });
+        const unnestedTree = yield* capture();
+        expect(unnestedTree).toBe(coldTree());
+        expect(unnestedTree).not.toBe(withGitlinkTree);
+        expect(fastHits).toBe(hitsBeforeUnnest);
+
+        // 6. Under `index.skipHash=true`, Git writes a zero trailing checksum; digest cache must not match.
+        run(["config", "index.skipHash", "true"]);
+        yield* fileSystem.writeFileString(path.join(repo, "file.txt"), "v3\n");
+        const skipHash1 = yield* capture();
+        expect(skipHash1).toBe(coldTree());
+        const hitsBeforeSkipHash = fastHits;
+        const skipHash2 = yield* capture();
+        expect(skipHash2).toBe(coldTree());
+        expect(fastHits).toBe(hitsBeforeSkipHash);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

@@ -1234,23 +1234,39 @@ const make = Effect.gen(function* () {
           turnInFlight = shell.latestTurn?.state === "running";
           retakesSnapshot = !turnInFlight;
         } else {
-          const thread = yield* resolveThreadDetail(threadId);
-          if (!thread) {
+          const [shellOption, checkpointContextOption, messageOption] = yield* Effect.all(
+            [
+              projectionSnapshotQuery.getThreadShellById(threadId),
+              projectionSnapshotQuery.getThreadCheckpointContext(threadId),
+              projectionSnapshotQuery.getThreadMessage({
+                threadId,
+                messageId: event.payload.messageId,
+              }),
+            ],
+            { concurrency: "unbounded" },
+          );
+          const shell = Option.getOrUndefined(shellOption);
+          const checkpointContext = Option.getOrUndefined(checkpointContextOption);
+          if (!shell || !checkpointContext) {
             return;
           }
 
-          const projects = yield* resolveThreadProjects(thread.projectId);
           checkpointCwd = yield* resolveCheckpointCwd({
             threadId,
-            thread,
-            projects,
+            thread: {
+              projectId: checkpointContext.projectId,
+              worktreePath: checkpointContext.worktreePath,
+            },
+            projects: [
+              { id: checkpointContext.projectId, workspaceRoot: checkpointContext.workspaceRoot },
+            ],
             preferSessionRuntime: false,
           });
           if (!checkpointCwd) {
             return;
           }
 
-          currentTurnCount = thread.checkpoints.reduce(
+          currentTurnCount = checkpointContext.checkpoints.reduce(
             (maxTurnCount, checkpoint) => Math.max(maxTurnCount, checkpoint.checkpointTurnCount),
             0,
           );
@@ -1261,11 +1277,10 @@ const make = Effect.gen(function* () {
           // must not move that turn's baseline. A request that arrives with its own
           // new user message was covered when the message landed; Retry reuses an
           // old message, so it retakes on the request itself.
-          turnInFlight = thread.latestTurn?.state === "running";
+          turnInFlight = shell.latestTurn?.state === "running";
           retakesSnapshot =
             !turnInFlight &&
-            thread.messages.find((message) => message.id === event.payload.messageId)?.createdAt !==
-              event.payload.createdAt;
+            Option.getOrUndefined(messageOption)?.createdAt !== event.payload.createdAt;
         }
 
         const nextTurnCount = currentTurnCount + 1;

@@ -31,15 +31,19 @@ import {
   type ChildThreadLaunch,
   type ChildThreadWorkspace,
   DEFAULT_SERVER_SETTINGS,
+  type MessageId,
+  type ModelSelection,
   type OrchestrationEvent,
   type OrchestrationSession,
-  type OrchestrationThread,
+  type OrchestrationThreadShell,
   type ProjectId,
+  type ProviderInteractionMode,
   type RuntimeMode,
   type ScheduledRun,
   type ScheduledRunProblem,
   ScheduledTaskError,
   type ScheduledTask,
+  type ScheduledTaskCheckout,
   type ScheduledTaskProblemSummary,
   type ScheduledTaskClientSupport,
   type ScheduledTaskCreateInput,
@@ -101,6 +105,7 @@ import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import { restartAdmission } from "../fleet/restartAdmission.ts";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -155,6 +160,45 @@ import {
 
 /** How often the scheduler looks for due slots and finished runs. */
 export const SCHEDULER_TICK = Duration.seconds(30);
+/** Pre-warm upcoming scheduled tasks within this lead window before their slot fires. */
+const UPCOMING_WARM_UP_LEAD_MS = 45_000;
+/** Cap burst stagger steps so large simultaneous bursts never wait more than ~2 seconds. */
+const MAX_BURST_STAGGER_SLOTS = 8;
+/**
+ * Delay between consecutive launches claimed in the same scheduler tick burst
+ * (for example, 2-3 recurring tasks firing on the same :00/:15/:30/:45 mark) so
+ * their cold starts and git checkpoints do not pile up synchronously.
+ */
+export const ScheduledLaunchBurstStagger = Context.Reference<Duration.Duration>(
+  "threadlines/ScheduledLaunchBurstStagger",
+  { defaultValue: () => Duration.millis(250) },
+);
+
+/**
+ * Best-effort hint emitted shortly before a scheduled task's slot fires so
+ * `ProviderCommandReactor` can pre-warm the target session and scratch index.
+ */
+export type ScheduledWarmUpHint =
+  | {
+      readonly kind: "thread";
+      readonly taskId: ScheduledTaskId;
+      readonly slotUtc: string;
+      readonly threadId: ThreadId;
+      readonly participantId: ThreadParticipantId | null;
+      readonly modelSelection: ModelSelection;
+      readonly runtimeMode: RuntimeMode;
+    }
+  | {
+      readonly kind: "new_thread";
+      readonly taskId: ScheduledTaskId;
+      readonly slotUtc: string;
+      readonly threadId: ThreadId;
+      readonly projectId: ProjectId;
+      readonly checkout: ScheduledTaskCheckout;
+      readonly modelSelection: ModelSelection;
+      readonly runtimeMode: RuntimeMode;
+      readonly interactionMode: ProviderInteractionMode;
+    };
 /** A relay connection down this long, with an event task waiting, is shown on the page. */
 const EVENTS_UNREACHABLE_AFTER_MS = 10 * 60_000;
 /** A run whose turn never started, with its thread idle this long, has failed. */
@@ -185,7 +229,10 @@ const AGENT_LEFT_TASK = "Its agent left the thread. Pick another agent or remove
 const FIX_SCHEDULE = "Edit it to fix the schedule.";
 
 /** Whether a run's target names a room agent that is no longer in the thread. */
-const agentLeft = (thread: OrchestrationThread, target: ScheduledTaskTarget) =>
+const agentLeft = (
+  thread: Pick<OrchestrationThreadShell, "participants">,
+  target: ScheduledTaskTarget,
+) =>
   target.kind === "thread" &&
   target.participantId !== undefined &&
   !activeParticipants(thread).some((entry) => entry.id === target.participantId);
@@ -211,6 +258,8 @@ export interface ScheduledTasksShape {
   readonly snapshot: Effect.Effect<ScheduledTasksSnapshot, ScheduledTaskError>;
   /** The snapshot now, then again after every change. */
   readonly changes: Stream.Stream<ScheduledTasksSnapshot, ScheduledTaskError>;
+  /** Upcoming scheduled slots entering their pre-warm lead window. */
+  readonly upcomingWarmUps?: Stream.Stream<ScheduledWarmUpHint>;
   readonly listRuns: (
     input: ScheduledTaskListRunsInput,
   ) => Effect.Effect<ScheduledTaskListRunsResult, ScheduledTaskError>;
@@ -603,16 +652,21 @@ const make = Effect.gen(function* () {
   const webhooks = yield* WebhookTaskRepository;
   const relayHooks = yield* RelayHooks;
   const systemWake = yield* SystemWake;
+  const burstStagger = yield* ScheduledLaunchBurstStagger;
   /** When the relay connection went down while an event task existed; null while up. */
   let relayDownSince: number | null = null;
   let eventsUnreachable = false;
 
   const changed = yield* PubSub.sliding<void>(1);
   const notify = PubSub.publish(changed, undefined).pipe(Effect.asVoid);
+  const warmUpHints = yield* PubSub.sliding<ScheduledWarmUpHint>(64);
+  const upcomingWarmUps: ScheduledTasksShape["upcomingWarmUps"] = Stream.fromPubSub(warmUpHints);
   const hooks = yield* makeEventTaskHooks(notify);
 
   /** Launches running in this process, so a tick never starts a second one. */
   const launching = new Set<string>();
+  /** Slots we already emitted a pre-warm hint for, mapped to their UTC slot timestamp. */
+  const warmedSlots = new Map<string, number>();
   /** Threads with a run still working: the domain events worth reading. */
   let workingThreads = new Set<ThreadId>();
 
@@ -715,10 +769,16 @@ const make = Effect.gen(function* () {
   // ---------------------------------------------------------------------------
 
   const readThread = (threadId: ThreadId) =>
-    snapshots.getThreadDetailById(threadId).pipe(
-      Effect.map(Option.getOrUndefined),
+    snapshots.listThreadShells({ threadIds: [threadId], includeArchived: true }).pipe(
+      Effect.map((threads) => {
+        const shell = threads[0];
+        return shell === undefined ? undefined : { ...shell, deletedAt: null as string | null };
+      }),
       Effect.orElseSucceed(() => undefined),
     );
+
+  const hasThreadMessage = (threadId: ThreadId, messageId: MessageId) =>
+    snapshots.getThreadMessage({ threadId, messageId }).pipe(Effect.map(Option.isSome));
 
   const readProject = (projectId: ProjectId) =>
     snapshots.getProjectShellById(projectId).pipe(
@@ -1808,8 +1868,8 @@ const make = Effect.gen(function* () {
       }
       const messageId = scheduledRunMessageId(row.taskId, row.slotUtc);
       const alreadySent =
-        thread.messages.some((message) => message.id === messageId) ||
-        (thread.queuedFollowUps ?? []).some((queued) => queued.messageId === messageId);
+        (thread.queuedFollowUps ?? []).some((queued) => queued.messageId === messageId) ||
+        (yield* hasThreadMessage(threadId, messageId));
       if (!alreadySent) {
         const liveProviders = yield* providers.getProviders;
         const launchProvider = liveProviders.find(
@@ -1870,8 +1930,8 @@ const make = Effect.gen(function* () {
         if (Result.isFailure(sent)) {
           const reread = yield* readThread(threadId);
           const landed =
-            reread?.messages.some((message) => message.id === messageId) === true ||
-            (reread?.queuedFollowUps ?? []).some((queued) => queued.messageId === messageId);
+            (reread?.queuedFollowUps ?? []).some((queued) => queued.messageId === messageId) ||
+            (yield* hasThreadMessage(threadId, messageId));
           if (!landed) {
             return yield* failLaunch(row, "The thread it continues didn't take the message.");
           }
@@ -1889,35 +1949,55 @@ const make = Effect.gen(function* () {
       yield* settleThreadRuns(threadId);
     });
 
-  /** Launches (or resumes) one run, once per process at a time. */
-  const launchRun = (run: Pick<ScheduledRunRow, "taskId" | "slotUtc">) =>
+  /** Executes one claimed launch once it is registered in `launching`. */
+  const runLaunchBody = (run: Pick<ScheduledRunRow, "taskId" | "slotUtc">) =>
+    Effect.gen(function* () {
+      const found = yield* repo.getRun(run);
+      if (Option.isNone(found) || found.value.status !== "launching") return;
+      const row = found.value;
+      const launch = row.launch;
+      if (launch === null) return yield* failLaunch(row, "It had nothing to launch.");
+      if (launch.target.kind === "thread") {
+        return yield* launchFollowUp(row, { ...launch, target: launch.target });
+      }
+      return yield* launchNewThread(row, launch);
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.failCause(cause)
+          : Effect.logWarning("a scheduled run could not launch", {
+              taskId: run.taskId,
+              slotUtc: run.slotUtc,
+              cause: Cause.pretty(cause),
+            }),
+      ),
+      restartAdmission.admit,
+    );
+
+  /**
+   * Launches (or resumes) one run, once per process at a time. Registers the
+   * key in `launching` before forking so an immediate `resumeLaunches` pass
+   * cannot race a freshly forked or staggered launch.
+   */
+  const forkLaunchRun = (
+    run: Pick<ScheduledRunRow, "taskId" | "slotUtc">,
+    delay: Duration.Duration = Duration.zero,
+  ) =>
     Effect.gen(function* () {
       const key = runKey(run);
       if (launching.has(key)) return;
       launching.add(key);
-      yield* Effect.gen(function* () {
-        const found = yield* repo.getRun(run);
-        if (Option.isNone(found) || found.value.status !== "launching") return;
-        const row = found.value;
-        const launch = row.launch;
-        if (launch === null) return yield* failLaunch(row, "It had nothing to launch.");
-        if (launch.target.kind === "thread") {
-          return yield* launchFollowUp(row, { ...launch, target: launch.target });
-        }
-        return yield* launchNewThread(row, launch);
-      }).pipe(
-        Effect.catchCause((cause) =>
-          Cause.hasInterruptsOnly(cause)
-            ? Effect.failCause(cause)
-            : Effect.logWarning("a scheduled run could not launch", {
-                taskId: run.taskId,
-                slotUtc: run.slotUtc,
-                cause: Cause.pretty(cause),
-              }),
-        ),
+      const launchEffect = Duration.isGreaterThan(delay, Duration.zero)
+        ? Effect.sleep(delay).pipe(Effect.andThen(runLaunchBody(run)))
+        : runLaunchBody(run);
+      yield* launchEffect.pipe(
         Effect.ensuring(Effect.sync(() => launching.delete(key))),
+        Effect.forkDetach,
+        Effect.onExit((exit) =>
+          Exit.isFailure(exit) ? Effect.sync(() => launching.delete(key)) : Effect.void,
+        ),
       );
-    }).pipe(restartAdmission.admit);
+    });
 
   const runNow: ScheduledTasksShape["runNow"] = (input) =>
     Effect.gen(function* () {
@@ -1950,7 +2030,7 @@ const make = Effect.gen(function* () {
   const startedManually = (row: ScheduledRunRow) =>
     Effect.gen(function* () {
       yield* changedRuns;
-      if (row.status === "launching") yield* launchRun(row).pipe(Effect.forkDetach);
+      if (row.status === "launching") yield* forkLaunchRun(row);
       return toRun(row);
     });
 
@@ -2175,7 +2255,7 @@ const make = Effect.gen(function* () {
           reason: "Its thread was archived before it ran.",
         });
       }
-      const sent = thread.messages.some((message) => message.id === messageId);
+      const sent = yield* hasThreadMessage(thread.id, messageId);
       if (!sent) {
         if (run.status === "queued") {
           // Delivered, then neither waiting nor sent: its agent left the
@@ -2280,10 +2360,111 @@ const make = Effect.gen(function* () {
     const awake = stalled.every((run) => run.trigger === "manual")
       ? true
       : yield* systemWake.fullyAwake;
+    let scheduledResumed = 0;
     for (const run of stalled) {
-      if (awake || run.trigger === "manual") yield* launchRun(run).pipe(Effect.forkDetach);
+      if (!awake && run.trigger !== "manual") continue;
+      const delay =
+        run.trigger !== "manual" &&
+        scheduledResumed > 0 &&
+        Duration.isGreaterThan(burstStagger, Duration.zero)
+          ? Duration.times(burstStagger, Math.min(scheduledResumed, MAX_BURST_STAGGER_SLOTS))
+          : Duration.zero;
+      if (run.trigger !== "manual") scheduledResumed += 1;
+      yield* forkLaunchRun(run, delay);
     }
   });
+
+  /**
+   * Emits best-effort pre-warm hints for active tasks whose next slot falls
+   * within UPCOMING_WARM_UP_LEAD_MS, so cold sessions and scratch indexes can
+   * warm before the slot fires.
+   */
+  const emitUpcomingWarmUps = (tasks: ReadonlyArray<ScheduledTaskRow>, now: number) =>
+    Effect.gen(function* () {
+      for (const [key, slotMs] of warmedSlots) {
+        if (slotMs <= now) warmedSlots.delete(key);
+      }
+      const candidates = tasks.filter((task) => {
+        if (task.status !== "active" || task.nextSlotUtc === null) return false;
+        const slotMs = Date.parse(task.nextSlotUtc);
+        if (!Number.isFinite(slotMs) || slotMs <= now || slotMs > now + UPCOMING_WARM_UP_LEAD_MS) {
+          return false;
+        }
+        return !warmedSlots.has(scheduledRunKey(task.id, task.nextSlotUtc));
+      });
+      if (candidates.length === 0) return;
+      if (!(yield* systemWake.fullyAwake)) return;
+      const [workingRuns, liveProviders] = yield* Effect.all(
+        [
+          repo.listWorkingRuns.pipe(Effect.orElseSucceed(() => [])),
+          providers.getProviders.pipe(Effect.orElseSucceed(() => [])),
+        ],
+        { concurrency: "unbounded" },
+      );
+      const workingTaskIds = new Set(workingRuns.map((run) => run.taskId));
+      for (const task of candidates) {
+        const slotUtc = task.nextSlotUtc;
+        if (slotUtc === null || workingTaskIds.has(task.id)) continue;
+        const slotMs = Date.parse(slotUtc);
+        const slotKey = scheduledRunKey(task.id, slotUtc);
+        const launchProvider = liveProviders.find(
+          (provider) => provider.instanceId === task.modelSelection.instanceId,
+        );
+        if (
+          !launchProvider ||
+          !launchProvider.enabled ||
+          launchProvider.availability === "unavailable"
+        ) {
+          continue;
+        }
+        if (task.target.kind === "thread") {
+          const thread = yield* readThread(task.target.threadId);
+          if (
+            thread === undefined ||
+            thread.deletedAt !== null ||
+            thread.archivedAt !== null ||
+            thread.projectId !== task.projectId ||
+            isLinkFenced(thread) ||
+            agentLeft(thread, task.target)
+          ) {
+            warmedSlots.set(slotKey, slotMs);
+            continue;
+          }
+          const session = thread.session;
+          if (
+            session !== null &&
+            (session.status === "starting" ||
+              session.status === "running" ||
+              session.activeTurnId !== null)
+          ) {
+            continue;
+          }
+          warmedSlots.set(slotKey, slotMs);
+          yield* PubSub.publish(warmUpHints, {
+            kind: "thread",
+            taskId: task.id,
+            slotUtc,
+            threadId: task.target.threadId,
+            participantId: task.target.participantId ?? null,
+            modelSelection: task.modelSelection,
+            runtimeMode: saferRuntimeMode(task.runtimeMode, thread.runtimeMode),
+          });
+          continue;
+        }
+        warmedSlots.set(slotKey, slotMs);
+        yield* PubSub.publish(warmUpHints, {
+          kind: "new_thread",
+          taskId: task.id,
+          slotUtc,
+          threadId: scheduledRunThreadId(task.id, slotUtc),
+          projectId: task.projectId,
+          checkout: task.checkout,
+          modelSelection: task.modelSelection,
+          runtimeMode: task.runtimeMode,
+          interactionMode: task.interactionMode,
+        });
+      }
+    });
 
   /**
    * Working runs checked against their threads, launching ones from a
@@ -2330,6 +2511,7 @@ const make = Effect.gen(function* () {
     const tasks = yield* repo.listTasks.pipe(Effect.orElseSucceed(() => []));
     yield* checkEventsReachable(tasks, now);
     let claimedAny = false;
+    let launchedInBurst = 0;
     for (const task of tasks) {
       // A due slot waits, unclaimed, while the computer is only half awake.
       const due =
@@ -2347,11 +2529,19 @@ const make = Effect.gen(function* () {
       );
       if (claimed === null) continue;
       claimedAny = true;
-      if (claimed.status === "launching") yield* launchRun(claimed).pipe(Effect.forkDetach);
+      if (claimed.status === "launching") {
+        const delay =
+          launchedInBurst > 0 && Duration.isGreaterThan(burstStagger, Duration.zero)
+            ? Duration.times(burstStagger, Math.min(launchedInBurst, MAX_BURST_STAGGER_SLOTS))
+            : Duration.zero;
+        launchedInBurst += 1;
+        yield* forkLaunchRun(claimed, delay);
+      }
     }
     if (claimedAny) yield* changedRuns;
     yield* resumeLaunches;
     yield* expireRequests;
+    yield* emitUpcomingWarmUps(tasks, now);
     // Event tasks' queues, after the runs that ended were settled: what
     // waited for room, and what the previous process left received.
     yield* events.drainAll;
@@ -2425,11 +2615,11 @@ const make = Effect.gen(function* () {
   // Event tasks (docs/design/event-tasks.md)
   // ---------------------------------------------------------------------------
 
-  // Typed outright: the pipeline launches through launchRun, and launches
+  // Typed outright: the pipeline launches through forkLaunchRun, and launches
   // wake the pipeline.
   const events: WebhookEvents = yield* makeWebhookEvents({
     hooks,
-    launchRun: (run) => launchRun(run).pipe(Effect.forkDetach, Effect.asVoid),
+    launchRun: (run) => forkLaunchRun(run).pipe(Effect.asVoid),
     launchOf,
     takesFinishTool: (launch) => takesFinishTool(launch).pipe(Effect.orElseSucceed(() => false)),
     readThread,
@@ -2567,6 +2757,7 @@ const make = Effect.gen(function* () {
   return ScheduledTasks.of({
     snapshot,
     changes,
+    upcomingWarmUps,
     listRuns,
     create,
     update,

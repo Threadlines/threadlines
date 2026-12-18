@@ -23,6 +23,7 @@ import {
   type TurnId,
 } from "@threadlines/contracts";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -65,7 +66,11 @@ import { GitHubCli, GitHubCliError } from "../sourceControl/GitHubCli.ts";
 import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
 import { VcsStatusBroadcaster } from "../vcs/VcsStatusBroadcaster.ts";
 import { ScheduledTaskRepository, ScheduledTaskRepositoryLive } from "./ScheduledTaskRepository.ts";
-import { ScheduledTasks, ScheduledTasksLive } from "./ScheduledTasks.ts";
+import {
+  ScheduledLaunchBurstStagger,
+  ScheduledTasks,
+  ScheduledTasksLive,
+} from "./ScheduledTasks.ts";
 import { WebhookTaskRepository, WebhookTaskRepositoryLive } from "./WebhookTaskRepository.ts";
 
 export const AT = "2026-10-20T10:00:00.000Z";
@@ -316,6 +321,8 @@ export const makeComputer = Effect.gen(function* () {
       readonly settings?: Parameters<typeof ServerSettingsService.layerTest>[0];
       /** The agents the server reports; Codex, signed in, otherwise. */
       readonly providers?: ReadonlyArray<ServerProvider>;
+      /** Delay between simultaneous burst launches (defaults to 0 in tests on TestClock). */
+      readonly burstStagger?: Duration.Duration;
     } = {},
   ) =>
     Effect.gen(function* () {
@@ -330,6 +337,7 @@ export const makeComputer = Effect.gen(function* () {
             Layer.mock(GitWorkflowService)({}),
             ServerEnvironment.layerTest({ label: "Test Mac" }),
             Layer.succeed(SystemWake, SystemWake.of({ fullyAwake: Ref.get(fullyAwake) })),
+            Layer.succeed(ScheduledLaunchBurstStagger, patch.burstStagger ?? Duration.zero),
             ServerSettingsService.layerTest(patch.settings),
             relay.layer,
             github.layer,

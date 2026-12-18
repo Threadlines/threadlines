@@ -56,9 +56,12 @@ export const classifyCheckpointFailureCause = (
   phase?: "stage" | "publish" | "capture",
 ): ProviderTurnHandoffCheckpointFailKind => {
   const errorOption = Cause.findErrorOption(cause);
-  const error = Option.isSome(errorOption) ? errorOption.value : undefined;
+  const error = Option.isSome(errorOption) ? errorOption.value : Cause.squash(cause);
   if (typeof error === "object" && error !== null) {
     const tag = "_tag" in error && typeof error._tag === "string" ? error._tag : "";
+    const reason =
+      "reason" in error && typeof error.reason === "string" ? error.reason.toLowerCase() : "";
+    const code = "code" in error && typeof error.code === "string" ? error.code.toLowerCase() : "";
     const operation =
       "operation" in error && typeof error.operation === "string"
         ? error.operation.toLowerCase()
@@ -82,17 +85,29 @@ export const classifyCheckpointFailureCause = (
     const mentionsLock =
       detail.includes("cannot lock ref") ||
       detail.includes("packed-refs.lock") ||
+      detail.includes("another git process") ||
       detail.includes(".lock");
     const isLockContention =
       mentionsLock &&
       (detail.includes("file exists") ||
         detail.includes("permission denied") ||
-        detail.includes("resource temporarily unavailable"));
+        detail.includes("access is denied") ||
+        detail.includes("another git process") ||
+        detail.includes("resource temporarily unavailable") ||
+        detail.includes("being used by another process"));
     if (isLockContention) {
       return "lock";
     }
     if (
+      reason === "permissiondenied" ||
+      code === "ebusy" ||
+      code === "eacces" ||
+      code === "eperm" ||
       detail.includes("permission denied") ||
+      detail.includes("access is denied") ||
+      detail.includes("sharing violation") ||
+      detail.includes("being used by another process") ||
+      detail.includes("device or resource busy") ||
       detail.includes("unable to index file") ||
       detail.includes("ebusy") ||
       detail.includes("eacces") ||
@@ -103,7 +118,39 @@ export const classifyCheckpointFailureCause = (
     if (phase === "publish" || operation.includes("publishcheckpointrefs")) {
       return "publish";
     }
-    if (tag === "VcsProcessExitError") {
+    if (
+      tag === "VcsRepositoryDetectionError" ||
+      detail.includes("not a git repository") ||
+      detail.includes("dubious ownership")
+    ) {
+      return "repo";
+    }
+    if (tag === "VcsUnsupportedOperationError") {
+      return "unsupported";
+    }
+    if (
+      tag === "CheckpointInvariantError" ||
+      tag === "CheckpointUnavailableError" ||
+      tag === "ProjectionRepositoryError"
+    ) {
+      return "invariant";
+    }
+    if (
+      tag === "PlatformError" ||
+      tag === "SystemError" ||
+      code === "enoent" ||
+      code === "enotdir" ||
+      code === "emfile" ||
+      code === "enfile" ||
+      code === "enospc" ||
+      detail.includes("enoent") ||
+      detail.includes("enotdir") ||
+      detail.includes("emfile") ||
+      detail.includes("enospc")
+    ) {
+      return "filesystem";
+    }
+    if (tag === "VcsProcessExitError" || tag === "VcsOutputDecodeError") {
       return "exit";
     }
   }

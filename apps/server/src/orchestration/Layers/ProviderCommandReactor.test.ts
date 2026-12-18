@@ -106,6 +106,7 @@ import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
 } from "../Services/OrchestrationEngine.ts";
+import { ScheduledTasks, type ScheduledWarmUpHint } from "../../scheduled/ScheduledTasks.ts";
 import { ProviderCommandReactor } from "../Services/ProviderCommandReactor.ts";
 import { peerSenderSession, QUIET_NOTE_WITHHELD } from "../peerMessageDecisions.ts";
 import { CheckpointInvariantError } from "../../checkpointing/Errors.ts";
@@ -258,6 +259,8 @@ describe("ProviderCommandReactor", () => {
     readonly removedInstanceIds?: ReadonlyArray<string>;
     /** Computer links' check on a linked computer's queued messages. */
     readonly remoteRequestGate?: RemoteRequestGateShape;
+    /** Optional scheduled-task warm-up hints stream consumed on reactor start. */
+    readonly scheduledWarmUpHints?: Stream.Stream<ScheduledWarmUpHint>;
     /** Outside agents' live grants (their queued messages, their answers). */
     readonly outsideConnections?: OutsideAgentConnectionsShape;
     /** Scheduled tasks' answers for agents. */
@@ -748,6 +751,25 @@ describe("ProviderCommandReactor", () => {
                         ),
                       ),
                     ),
+                  ...(real.getThreadTurnStartGuardById !== undefined
+                    ? {
+                        getThreadTurnStartGuardById: (threadId: ThreadId) =>
+                          beforeThreadRead(threadId).pipe(
+                            Effect.andThen(
+                              Effect.suspend(() =>
+                                failThreadRead(threadId)
+                                  ? Effect.fail(
+                                      new PersistenceSqlError({
+                                        operation: "getThreadTurnStartGuardById",
+                                        detail: "busy",
+                                      }),
+                                    )
+                                  : real.getThreadTurnStartGuardById!(threadId),
+                              ),
+                            ),
+                          ),
+                      }
+                    : {}),
                 } satisfies typeof real;
               }),
             ).pipe(Layer.provide(projectionSnapshotLayer)),
@@ -809,12 +831,21 @@ describe("ProviderCommandReactor", () => {
         }),
       ),
       Layer.provideMerge(
-        input?.getProviders
-          ? Layer.mock(ProviderRegistry)({
-              getProviders: Effect.sync(input.getProviders),
-              streamChanges: input.providerChanges ?? Stream.empty,
-            })
-          : Layer.empty,
+        Layer.mergeAll(
+          input?.scheduledWarmUpHints
+            ? Layer.mock(ScheduledTasks)({
+                changes: Stream.empty,
+                waitingThreadIds: Effect.succeed(new Set<ThreadId>()),
+                upcomingWarmUps: input.scheduledWarmUpHints,
+              })
+            : Layer.empty,
+          input?.getProviders
+            ? Layer.mock(ProviderRegistry)({
+                getProviders: Effect.sync(input.getProviders),
+                streamChanges: input.providerChanges ?? Stream.empty,
+              })
+            : Layer.empty,
+        ),
       ),
       Layer.provideMerge(ServerSettingsService.layerTest(input?.serverSettings)),
       Layer.provideMerge(
@@ -2645,6 +2676,83 @@ describe("ProviderCommandReactor", () => {
     });
     await harness.drain();
     expect(harness.startEarlySession).not.toHaveBeenCalled();
+  });
+
+  it("pre-warms recurring scheduled threads and new worktree task pools from upcomingWarmUps", async () => {
+    const hintsQueue = await Effect.runPromise(Queue.unbounded<ScheduledWarmUpHint>());
+    const harness = await createHarness({
+      serverSettings: { startAgentsWhileTyping: false },
+      scheduledWarmUpHints: Stream.fromQueue(hintsQueue),
+    });
+    const now = new Date().toISOString();
+    const recurringThreadId = ThreadId.make("thread-scheduled-warmup-1");
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cmd-create-scheduled-warmup-thread"),
+        threadId: recurringThreadId,
+        projectId: asProjectId("project-1"),
+        title: "Recurring thread",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5-codex",
+        },
+        runtimeMode: "auto",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdAt: now,
+      }),
+    );
+
+    // Recurring thread hint starts an early session even when startAgentsWhileTyping is false,
+    // clamps runtimeMode to the thread's safer mode, and sets initialSuggestNextMessage: false.
+    await Effect.runPromise(
+      Queue.offer(hintsQueue, {
+        kind: "thread",
+        taskId: ScheduledTaskId.make("task-warmup-thread"),
+        slotUtc: "2026-10-20T09:00:00.000Z",
+        threadId: recurringThreadId,
+        participantId: null,
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5-codex",
+        },
+        runtimeMode: "full-access",
+      }),
+    );
+    await waitFor(() => harness.startEarlySession.mock.calls.length === 1);
+    expect(harness.startEarlySession.mock.calls[0]?.[0]).toBe(recurringThreadId);
+    expect(harness.startEarlySession.mock.calls[0]?.[1]).toMatchObject({
+      runtimeMode: "auto",
+      initialSuggestNextMessage: false,
+    });
+
+    // New-thread worktree hint warms the pool only (never a per-cwd standby on project root).
+    const newThreadId = ThreadId.make("thread-scheduled-warmup-new-wt");
+    await Effect.runPromise(
+      Queue.offer(hintsQueue, {
+        kind: "new_thread",
+        taskId: ScheduledTaskId.make("task-warmup-new-wt"),
+        slotUtc: "2026-10-20T09:00:00.000Z",
+        threadId: newThreadId,
+        projectId: asProjectId("project-1"),
+        checkout: "worktree",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5-codex",
+        },
+        runtimeMode: "auto",
+        interactionMode: "default",
+      }),
+    );
+    await waitFor(() => harness.warmUpStandbySpy.mock.calls.length === 1);
+    expect(harness.warmUpStandbySpy.mock.calls[0]?.[0]).toBe(newThreadId);
+    expect(harness.warmUpStandbySpy.mock.calls[0]?.[1]).toMatchObject({
+      poolOnly: true,
+      scheduledRunTools: true,
+    });
+    expect(harness.warmUpStandbySpy.mock.calls[0]?.[1]?.cwd).toBeUndefined();
   });
 
   it("tells the agent the user's answer to its scheduled task with its next turn, once", async () => {

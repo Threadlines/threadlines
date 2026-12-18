@@ -2197,6 +2197,35 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
             ._tag,
           "None",
         );
+
+        const guardSqlReads: Array<string> = [];
+        const guard = yield* snapshotQuery.getThreadTurnStartGuardById!(
+          ThreadId.make("thread-active-ctx"),
+        ).pipe(
+          Effect.provideService(Statement.CurrentTransformer, (statement) => {
+            guardSqlReads.push(statement.compile()[0]);
+            return Effect.succeed(statement);
+          }),
+        );
+        assert.equal(guardSqlReads.length, 1);
+        assert.equal(guard._tag, "Some");
+        if (guard._tag === "Some") {
+          assert.equal(guard.value.id, "thread-active-ctx");
+          assert.equal(guard.value.agentRequests.chainEpoch, 0);
+          assert.equal(guard.value.childRequests.deliveryEpoch, 0);
+          assert.equal(guard.value.move?.transferId, "move-1");
+          assert.deepEqual(guard.value.queuedFollowUps, []);
+        }
+        assert.equal(
+          (yield* snapshotQuery.getThreadTurnStartGuardById!(ThreadId.make("thread-archived-ctx")))
+            ._tag,
+          "None",
+        );
+        assert.equal(
+          (yield* snapshotQuery.getThreadTurnStartGuardById!(ThreadId.make("thread-deleted-ctx")))
+            ._tag,
+          "None",
+        );
         assert.equal(
           (yield* snapshotQuery.getThreadIngestionContext(ThreadId.make("thread-deleted-ctx")))
             ._tag,

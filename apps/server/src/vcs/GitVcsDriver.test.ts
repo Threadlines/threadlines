@@ -298,14 +298,28 @@ it.effect(
       // First stage warms the scratch index cache on this dirty repo.
       yield* driver.checkpoints!.stageCheckpoint!({ cwd, checkpointRef });
 
-      // Second stage uses the warm scratch index; a commit-tree failure must fail
-      // immediately without triggering a second `git add -A` cold rebuild.
+      // Second stage on the unchanged dirty repo reuses the staged tree via
+      // onCleanTree (`git add` count = 0); a commit-tree failure must fail
+      // immediately without triggering a cold rebuild.
       observedSubcommands.length = 0;
       failCommitTree = true;
-      const result = yield* driver.checkpoints!.stageCheckpoint!({ cwd, checkpointRef }).pipe(
-        Effect.result,
-      );
-      assert.strictEqual(result._tag, "Failure");
+      const unchangedResult = yield* driver.checkpoints!.stageCheckpoint!({
+        cwd,
+        checkpointRef,
+      }).pipe(Effect.result);
+      assert.strictEqual(unchangedResult._tag, "Failure");
+      assert.strictEqual(observedSubcommands.filter((cmd) => cmd === "add").length, 0);
+      assert.strictEqual(observedSubcommands.filter((cmd) => cmd === "commit-tree").length, 1);
+
+      // Third stage after another edit uses the warm scratch index (`git add`
+      // count = 1); a commit-tree failure still must not trigger a cold rebuild.
+      yield* fileSystem.writeFileString(path.join(cwd, "a.txt"), "v3\n");
+      observedSubcommands.length = 0;
+      const editedResult = yield* driver.checkpoints!.stageCheckpoint!({
+        cwd,
+        checkpointRef,
+      }).pipe(Effect.result);
+      assert.strictEqual(editedResult._tag, "Failure");
       assert.strictEqual(observedSubcommands.filter((cmd) => cmd === "add").length, 1);
       assert.strictEqual(observedSubcommands.filter((cmd) => cmd === "commit-tree").length, 1);
     }).pipe(Effect.provide(VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer)))),

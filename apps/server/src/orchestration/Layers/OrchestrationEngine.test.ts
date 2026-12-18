@@ -2766,5 +2766,137 @@ describe("OrchestrationEngine", () => {
       expect(hydrated2).not.toContain("thread-idle");
       expect(hydrated2).not.toContain("thread-settled-cmd");
     });
+
+    it("skips message hydration for thread.sent-model.record and plain thread.session.set, but hydrates when turnStartedBy is present", async () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "tl-lazy-session-"));
+      onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+      const dbPath = path.join(dir, "state.sqlite");
+      const createdAt = now();
+      const modelSelection = {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-5-codex",
+      };
+
+      const seed = await createOrchestrationSystem(undefined, { dbPath });
+      await seed.run(
+        seed.engine.dispatch({
+          type: "project.create",
+          commandId: CommandId.make("cmd-ls-proj"),
+          projectId: asProjectId("proj-ls"),
+          title: "Lazy Session Project",
+          workspaceRoot: "/tmp/proj-ls",
+          defaultModelSelection: modelSelection,
+          createdAt,
+        }),
+      );
+      await seed.run(
+        seed.engine.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd-ls-thread"),
+          threadId: ThreadId.make("thread-ls"),
+          projectId: asProjectId("proj-ls"),
+          title: "Lazy Session Thread",
+          modelSelection,
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        }),
+      );
+      await seed.run(
+        seed.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("cmd-ls-turn"),
+          threadId: ThreadId.make("thread-ls"),
+          message: {
+            messageId: asMessageId("msg-ls-1"),
+            role: "user",
+            text: "hello",
+            attachments: [],
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt,
+        }),
+      );
+      await seed.dispose();
+
+      const probed = createProbedOrchestrationSystem(dbPath);
+      const restarted = await probed.boot();
+      onTestFinished(() => restarted.dispose());
+      probed.clearQueries();
+
+      await restarted.run(
+        restarted.engine.dispatch({
+          type: "thread.sent-model.record",
+          commandId: CommandId.make("cmd-ls-sent-model"),
+          threadId: ThreadId.make("thread-ls"),
+          agentKey: "primary",
+          modelSelection,
+          createdAt,
+        }),
+      );
+      await restarted.run(
+        restarted.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("cmd-ls-session-ready"),
+          threadId: ThreadId.make("thread-ls"),
+          session: {
+            threadId: ThreadId.make("thread-ls"),
+            status: "ready",
+            providerName: "codex",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            runtimeMode: "approval-required",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        }),
+      );
+
+      const detailHydrationReads = (
+        queries: ReadonlyArray<{ readonly sql: string; readonly params: ReadonlyArray<unknown> }>,
+      ) =>
+        queries.filter(
+          ({ sql }) =>
+            /^\s*(?:WITH\b[\s\S]*?)?SELECT\b/i.test(sql) &&
+            (sql.includes("projection_thread_pages") ||
+              sql.includes("projection_thread_command_requests") ||
+              sql.includes("projection_thread_command_runs") ||
+              (sql.includes("projection_thread_messages") &&
+                (sql.includes("ORDER BY event_sequence DESC") || sql.includes("ROW_NUMBER()")))),
+        );
+
+      expect(detailHydrationReads(probed.queries)).toEqual([]);
+
+      // A session update carrying `turnStartedBy` inspects message history and must hydrate.
+      await restarted.run(
+        restarted.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("cmd-ls-session-named"),
+          threadId: ThreadId.make("thread-ls"),
+          turnStartedBy: { messageId: asMessageId("msg-ls-1"), turnId: asTurnId("turn-ls-1") },
+          session: {
+            threadId: ThreadId.make("thread-ls"),
+            status: "running",
+            providerName: "codex",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            runtimeMode: "approval-required",
+            activeTurnId: asTurnId("turn-ls-1"),
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        }),
+      );
+
+      expect(
+        detailHydrationReads(probed.queries).some(({ sql }) =>
+          sql.includes("projection_thread_messages"),
+        ),
+      ).toBe(true);
+    });
   });
 });

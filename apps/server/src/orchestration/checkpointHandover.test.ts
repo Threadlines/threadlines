@@ -1,7 +1,10 @@
 import {
+  VcsOutputDecodeError,
   VcsProcessExitError,
   VcsProcessSpawnError,
   VcsProcessTimeoutError,
+  VcsRepositoryDetectionError,
+  VcsUnsupportedOperationError,
 } from "@threadlines/contracts";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
@@ -423,6 +426,81 @@ describe("checkpointHandover", () => {
             cwd: "/repo",
             exitCode: 128,
             detail: "fatal: invalid ref format",
+          }),
+        ),
+        "publish",
+      ),
+    ).toBe("publish");
+    expect(
+      classifyCheckpointFailureCause(
+        Cause.fail(
+          new VcsRepositoryDetectionError({
+            operation: "resolve",
+            cwd: "/repo",
+            detail: "fatal: detected dubious ownership in repository",
+          }),
+        ),
+      ),
+    ).toBe("repo");
+    expect(
+      classifyCheckpointFailureCause(
+        Cause.fail(
+          new VcsUnsupportedOperationError({
+            operation: "stageCheckpoint",
+            kind: "unknown",
+            detail: "Driver does not support staged checkpoint capture.",
+          }),
+        ),
+      ),
+    ).toBe("unsupported");
+    expect(
+      classifyCheckpointFailureCause(
+        Cause.fail(
+          new VcsOutputDecodeError({
+            operation: "stageCheckpoint",
+            command: "git status",
+            cwd: "/repo",
+            detail: "invalid utf-8",
+          }),
+        ),
+      ),
+    ).toBe("exit");
+    expect(
+      classifyCheckpointFailureCause(
+        Cause.fail({
+          _tag: "VcsProcessExitError",
+          detail: "fatal: Access is denied while updating index",
+        }),
+      ),
+    ).toBe("permission");
+    expect(
+      classifyCheckpointFailureCause(
+        Cause.fail({
+          _tag: "VcsProcessExitError",
+          detail: "fatal: Another git process seems to be running in this repository: index.lock",
+        }),
+      ),
+    ).toBe("lock");
+    expect(
+      classifyCheckpointFailureCause(
+        Cause.die(Object.assign(new Error("ENOENT: no such file"), { code: "ENOENT" })),
+      ),
+    ).toBe("filesystem");
+    expect(
+      classifyCheckpointFailureCause(
+        Cause.fail({
+          _tag: "CheckpointInvariantError",
+          detail: "inconsistent state",
+        }),
+      ),
+    ).toBe("invariant");
+    expect(
+      classifyCheckpointFailureCause(
+        Cause.fail(
+          new VcsUnsupportedOperationError({
+            operation: "CheckpointStore.publishCheckpointRefs",
+            kind: "unknown",
+            detail: "Driver does not support publishing staged checkpoint refs.",
           }),
         ),
         "publish",

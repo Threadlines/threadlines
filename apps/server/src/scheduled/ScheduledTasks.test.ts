@@ -16,13 +16,17 @@ import {
   TurnId,
 } from "@threadlines/contracts";
 import { assert, it } from "@effect/vitest";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
+import { TestClock } from "effect/testing";
 
 import type { McpInvocationScope } from "../mcp/McpSessionRegistry.ts";
 import { roomToolsFor } from "../mcp/roomToolAccess.ts";
 import { makeScheduleToolHandlers } from "../mcp/scheduleToolHandlers.ts";
 import { scheduledRunMessageId, scheduledRunThreadId } from "./scheduledRunIds.ts";
+import type { ScheduledWarmUpHint } from "./ScheduledTasks.ts";
 import {
   AT,
   CODEX,
@@ -32,6 +36,7 @@ import {
   PROJECT,
   PROVIDER,
   setClock,
+  wallClockSleep,
 } from "./scheduledTestComputer.ts";
 
 /** A second agent in a room. */
@@ -2013,6 +2018,177 @@ it.layer(NodeServices.layer)("schedule tools", (it) => {
         const after3 = (yield* service.getTask(task.id))!;
         assert.isUndefined(after3.recentProblems);
         assert.equal(after3.lastRun?.status, "nothing_to_report");
+      }),
+  );
+
+  it.effect("emits upcoming warm-up hints once per slot within the lead window when awake", () =>
+    Effect.gen(function* () {
+      const computer = yield* makeComputer;
+      yield* setClock("2026-10-20T08:00:00.000Z");
+      const service = yield* computer.boot();
+
+      const recurringThreadId = ThreadId.make("recurring-thread-warmup");
+      yield* computer.engine.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-recurring-thread-warmup"),
+        threadId: recurringThreadId,
+        projectId: PROJECT,
+        title: "Recurring check",
+        modelSelection: { instanceId: CODEX, model: "gpt-6-astra" },
+        runtimeMode: "auto",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdAt: "2026-10-20T08:00:00.000Z",
+      });
+
+      const recurringTask = yield* service.create(
+        draft({
+          name: "Recurring thread task",
+          runtimeMode: "full-access",
+          cadence: { kind: "daily", time: { hour: 9, minute: 0 } },
+          target: { kind: "thread", threadId: recurringThreadId },
+        }),
+      );
+      const newThreadTask = yield* service.create(
+        draft({
+          name: "Fresh thread task",
+          checkout: "worktree",
+          cadence: { kind: "daily", time: { hour: 9, minute: 0 } },
+          target: { kind: "new_thread" },
+        }),
+      );
+
+      const hints: Array<ScheduledWarmUpHint> = [];
+      assert.isDefined(service.upcomingWarmUps);
+      yield* Effect.forkScoped(
+        Stream.runForEach(service.upcomingWarmUps!, (hint) =>
+          Effect.sync(() => {
+            hints.push(hint);
+          }),
+        ),
+      );
+      yield* wallClockSleep(20);
+
+      // Outside the 45s lead window: nothing emitted.
+      yield* setClock("2026-10-20T08:58:00.000Z");
+      yield* service.tick;
+      yield* wallClockSleep(20);
+      assert.equal(hints.length, 0);
+
+      // Inside the lead window while only awake for upkeep: nothing emitted.
+      yield* computer.setFullyAwake(false);
+      yield* setClock("2026-10-20T08:59:30.000Z");
+      yield* service.tick;
+      yield* wallClockSleep(20);
+      assert.equal(hints.length, 0);
+
+      // Fully awake inside the lead window: both tasks emit once with clamped access.
+      yield* computer.setFullyAwake(true);
+      yield* service.tick;
+      yield* eventually(
+        Effect.sync(() => hints.length === 2),
+        "both warm-up hints",
+      );
+
+      const threadHint = hints.find((hint) => hint.kind === "thread");
+      assert.deepEqual(threadHint, {
+        kind: "thread",
+        taskId: recurringTask.id,
+        slotUtc: "2026-10-20T09:00:00.000Z",
+        threadId: recurringThreadId,
+        participantId: null,
+        modelSelection: { instanceId: CODEX, model: "gpt-6-astra" },
+        runtimeMode: "auto",
+      });
+
+      const newThreadHint = hints.find((hint) => hint.kind === "new_thread");
+      assert.deepEqual(newThreadHint, {
+        kind: "new_thread",
+        taskId: newThreadTask.id,
+        slotUtc: "2026-10-20T09:00:00.000Z",
+        threadId: scheduledRunThreadId(newThreadTask.id, "2026-10-20T09:00:00.000Z"),
+        projectId: PROJECT,
+        checkout: "worktree",
+        modelSelection: { instanceId: CODEX, model: "gpt-6-astra" },
+        runtimeMode: "auto",
+        interactionMode: "default",
+      });
+
+      // A second tick before the slot does not duplicate warm-up hints.
+      yield* setClock("2026-10-20T08:59:45.000Z");
+      yield* service.tick;
+      yield* wallClockSleep(20);
+      assert.equal(hints.length, 2);
+    }),
+  );
+
+  it.effect(
+    "staggers simultaneous due launches without resumeLaunches racing the delayed run",
+    () =>
+      Effect.gen(function* () {
+        const computer = yield* makeComputer;
+        yield* setClock("2026-10-20T08:00:00.000Z");
+        const service = yield* computer.boot({ burstStagger: Duration.millis(250) });
+
+        const firstTask = yield* service.create(
+          draft({
+            name: "First burst task",
+            cadence: { kind: "daily", time: { hour: 9, minute: 0 } },
+          }),
+        );
+        const secondTask = yield* service.create(
+          draft({
+            name: "Second burst task",
+            cadence: { kind: "daily", time: { hour: 9, minute: 0 } },
+          }),
+        );
+
+        yield* setClock("2026-10-20T09:00:00.000Z");
+        yield* service.tick;
+
+        // Exactly one burst task launches right away; the second waits for the 250ms stagger.
+        const burstStatuses = () =>
+          Effect.all([computer.runs(firstTask.id), computer.runs(secondTask.id)]).pipe(
+            Effect.map(([first, second]) => ({
+              first: first[0]?.status,
+              second: second[0]?.status,
+              counts: [first.length, second.length] as const,
+            })),
+          );
+        yield* eventually(
+          burstStatuses().pipe(
+            Effect.map(
+              (state) =>
+                (state.first === "started" && state.second === "launching") ||
+                (state.first === "launching" && state.second === "started"),
+            ),
+          ),
+          "exactly one burst task started while the other waits",
+        );
+        // Even if another tick / resumeLaunches runs before the stagger expires,
+        // the delayed run stays registered in `launching` and is not started early.
+        yield* service.tick;
+        yield* wallClockSleep(30);
+        const beforeStagger = yield* burstStatuses();
+        assert.deepEqual(beforeStagger.counts, [1, 1]);
+        assert.equal(
+          [beforeStagger.first, beforeStagger.second].filter((s) => s === "started").length,
+          1,
+        );
+        assert.equal(
+          [beforeStagger.first, beforeStagger.second].filter((s) => s === "launching").length,
+          1,
+        );
+
+        yield* TestClock.adjust("250 millis");
+        yield* eventually(
+          burstStatuses().pipe(
+            Effect.map((state) => state.first === "started" && state.second === "started"),
+          ),
+          "both burst tasks started after stagger",
+        );
+        assert.deepEqual((yield* burstStatuses()).counts, [1, 1]);
       }),
   );
 });
