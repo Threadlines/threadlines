@@ -181,6 +181,14 @@ export const runToolUseCase = (input: {
     const harness = yield* makeOrchestrationIntegrationHarness({
       provider: ProviderDriverKind.make(input.provider === "claude" ? "claudeAgent" : "codex"),
       serverSettings,
+      ...(input.testCase.enableComputerTools
+        ? {
+            serverConfigPatch: {
+              desktopControlUrl: "http://127.0.0.1:1",
+              desktopControlToken: "eval-token",
+            },
+          }
+        : {}),
       realAdapter: () =>
         evalAdapter(input.provider, server.port, (reason) => {
           blocked = reason;

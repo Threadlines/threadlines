@@ -940,7 +940,9 @@ export function buildTurnStartParams(input: {
             value: [
               CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
               ...(input.computerTools ? [buildComputerInstructions()] : []),
-            ].join("\n\n"),
+            ]
+              .filter((section) => section.length > 0)
+              .join("\n\n"),
           },
           ...(input.interactionMode === "default"
             ? {

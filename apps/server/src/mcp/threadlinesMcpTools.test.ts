@@ -138,14 +138,39 @@ describe("THREADLINES_MCP_TOOL_INVENTORY", () => {
       computerPrefix: "mcp__threadlines_computer__",
     });
     expect(withComputer).toContain("mcp__threadlines_computer__*");
+    expect(withComputer).toContain("opening a new real Chrome tab");
     expect(withComputer).toContain("releasing a Chrome tab");
+
+    const chromeOnlyHint = buildOnDemandToolInstructions({
+      browserPrefix: "mcp__threadlines_browser__",
+      computerPrefix: "mcp__threadlines_computer__",
+      computerCapabilities: { browser: true, nativeApps: false },
+    });
+    expect(chromeOnlyHint).toContain("real Chrome control");
+    expect(chromeOnlyHint).not.toContain("app window actions");
+
+    const nativeOnlyHint = buildOnDemandToolInstructions({
+      browserPrefix: "mcp__threadlines_browser__",
+      computerPrefix: "mcp__threadlines_computer__",
+      computerCapabilities: { browser: false, nativeApps: true },
+    });
+    expect(nativeOnlyHint).toContain("native app control");
+    expect(nativeOnlyHint).not.toContain("Chrome");
 
     const withoutComputer = buildOnDemandToolInstructions({
       browserPrefix: "mcp__threadlines_browser__",
     });
     expect(withoutComputer).not.toContain("threadlines_computer");
 
-    const staticComputer = buildComputerInstructions("mcp__threadlines_computer__");
+    const staticComputer = buildComputerInstructions(
+      "mcp__threadlines_computer__",
+      "darwin",
+      undefined,
+      {
+        browser: true,
+        nativeApps: true,
+      },
+    );
     expect(staticComputer).toContain("mcp__threadlines_computer__chrome_connect");
     expect(staticComputer).toContain("mcp__threadlines_computer__chrome_open_tab");
     expect(staticComputer).toContain("mcp__threadlines_computer__computer_apps");
@@ -153,5 +178,42 @@ describe("THREADLINES_MCP_TOOL_INVENTORY", () => {
     // Deferred action tools belong in entry-tool quickStart responses, not the static prompt.
     expect(staticComputer).not.toContain("chrome_click");
     expect(staticComputer).not.toContain("computer_drag");
+
+    const macChromeOnly = buildComputerInstructions(
+      "mcp__threadlines_computer__",
+      "darwin",
+      undefined,
+      {
+        browser: true,
+        nativeApps: false,
+      },
+    );
+    expect(macChromeOnly).toContain("mcp__threadlines_computer__chrome_connect");
+    expect(macChromeOnly).not.toContain("computer_apps");
+
+    const macNativeOnly = buildComputerInstructions(
+      "mcp__threadlines_computer__",
+      "darwin",
+      undefined,
+      {
+        browser: false,
+        nativeApps: true,
+      },
+    );
+    expect(macNativeOnly).toContain("mcp__threadlines_computer__computer_apps");
+    expect(macNativeOnly).not.toContain("chrome_connect");
+
+    const linuxChromeOnly = buildComputerInstructions(
+      "mcp__threadlines_computer__",
+      "linux",
+      undefined,
+      {
+        browser: true,
+        nativeApps: true,
+      },
+    );
+    expect(linuxChromeOnly).toContain("mcp__threadlines_computer__chrome_connect");
+    expect(linuxChromeOnly).not.toContain("computer_apps");
+    expect(linuxChromeOnly).not.toContain("native Mac apps");
   });
 });

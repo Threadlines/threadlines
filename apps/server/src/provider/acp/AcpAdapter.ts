@@ -377,7 +377,7 @@ export function buildAcpSystemPromptAppend(input: {
         ...(input.managedWorktree ? [MANAGED_WORKTREE_INSTRUCTION] : []),
         ...projectInstructionsSection,
       ];
-  return parts.join("\n\n");
+  return parts.filter((part) => part.length > 0).join("\n\n");
 }
 function isPlainJsonObject(value: unknown): value is Readonly<Record<string, Schema.Json>> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

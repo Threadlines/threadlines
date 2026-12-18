@@ -81,6 +81,10 @@ export function buildOnDemandToolInstructions(input: {
   readonly browserPrefix?: string | undefined;
   /** `mcp__<server>__` for the computer/Chrome tools, when the session has them. */
   readonly computerPrefix?: string | undefined;
+  /** Which computer-control families are active for this session (defaults to both when omitted). */
+  readonly computerCapabilities?:
+    | { readonly browser: boolean; readonly nativeApps: boolean }
+    | undefined;
   /** `mcp__<server>__` for the room endpoint's tools, when it is attached. */
   readonly roomPrefix?: string | undefined;
   /** The room endpoint's tools this session may call. */
@@ -110,6 +114,22 @@ export function buildOnDemandToolInstructions(input: {
   const actions = named(["thread_request_action", "thread_archived"]);
   const alert = named(["alert_assistants"]);
   const choice = named(["ask_choice"]);
+  const computerBrowser = input.computerCapabilities?.browser ?? true;
+  const computerNative = input.computerCapabilities?.nativeApps ?? true;
+  const computerHint =
+    input.computerPrefix === undefined || (!computerBrowser && !computerNative)
+      ? []
+      : computerBrowser && computerNative
+        ? [
+            `- The rest of real Chrome and native app control (\`${input.computerPrefix}*\`): opening a new real Chrome tab, clicking, typing, key presses, scrolling, dragging, selecting, screenshots, same-origin navigation, app window actions, and releasing a Chrome tab.`,
+          ]
+        : computerBrowser
+          ? [
+              `- The rest of real Chrome control (\`${input.computerPrefix}*\`): opening a new real Chrome tab, clicking, typing, key presses, scrolling, selecting, screenshots, same-origin navigation, and releasing a Chrome tab.`,
+            ]
+          : [
+              `- The rest of native app control (\`${input.computerPrefix}*\`): clicking, typing, key presses, scrolling, dragging, screenshots, and app window actions.`,
+            ];
   const lines = [
     ...(choice
       ? [`- Ask a choice or typed-answer question while you keep working (${choice}).`]
@@ -119,11 +139,7 @@ export function buildOnDemandToolInstructions(input: {
           `- The rest of the browser panel (\`${input.browserPrefix}*\`): tabs, scrolling, key presses, hover, drag, waiting for the page, viewport size, light and dark, page status and running JavaScript.`,
         ]
       : []),
-    ...(input.computerPrefix !== undefined
-      ? [
-          `- The rest of real Chrome and native Mac control (\`${input.computerPrefix}*\`): clicking, typing, key presses, scrolling, dragging, selecting, screenshots, same-origin navigation, app window actions, and releasing a Chrome tab.`,
-        ]
-      : []),
+    ...computerHint,
     ...(threads.length > 0
       ? [
           `- Work with other threads: start and manage child threads, request a message to an independent thread, or read quiet messages addressed to you (${threads}).`,

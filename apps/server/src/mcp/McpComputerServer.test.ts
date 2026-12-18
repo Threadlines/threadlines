@@ -43,7 +43,9 @@ import {
   windowsInspectionAvailable,
   windowsInteractionAvailable,
   windowsTools,
+  unixComputerTools,
   computerStandbyKey,
+  setProviderUnixComputerTools,
   setProviderWindowsTools,
 } from "../computerUse/platform.ts";
 import { measureThreadlinesEagerMcpTools } from "../provider/antigravity/AntigravityCustomizationBudget.ts";
@@ -2238,9 +2240,156 @@ describe("McpComputerServer & ComputerControlService", () => {
     );
   });
 
+  it("filters macOS and Linux tools, prompts, and Claude allowlists by individual toggles", async () => {
+    for (const browser of [false, true]) {
+      for (const nativeApps of [false, true]) {
+        const macFlags = unixComputerTools(
+          { enableChromeControl: browser, enableComputerUse: nativeApps },
+          "darwin",
+        );
+        expect(macFlags).toEqual({ browser, nativeApps });
+        const macTools = computerToolsForPlatform("darwin", undefined, macFlags);
+        expect(macTools.some((t) => t.name.startsWith("chrome_"))).toBe(browser);
+        expect(macTools.some((t) => t.name.startsWith("computer_"))).toBe(nativeApps);
+        expect(claudeComputerToolIds("darwin", undefined, macFlags).toSorted()).toEqual(
+          macTools.map((t) => `mcp__threadlines_computer__${t.name}`).toSorted(),
+        );
+        const macPrompt = buildComputerInstructions(
+          "mcp__threadlines_computer__",
+          "darwin",
+          undefined,
+          macFlags,
+        );
+        expect(macPrompt.includes("chrome_connect")).toBe(browser);
+        expect(macPrompt.includes("computer_apps")).toBe(nativeApps);
+        if (!browser && !nativeApps) expect(macPrompt).toBe("");
+
+        const linuxFlags = unixComputerTools(
+          { enableChromeControl: browser, enableComputerUse: nativeApps },
+          "linux",
+        );
+        expect(linuxFlags).toEqual({ browser, nativeApps: false });
+        const linuxTools = computerToolsForPlatform("linux", undefined, linuxFlags);
+        expect(linuxTools.some((t) => t.name.startsWith("chrome_"))).toBe(browser);
+        expect(linuxTools.some((t) => t.name.startsWith("computer_"))).toBe(false);
+        const linuxPrompt = buildComputerInstructions(
+          "mcp__threadlines_computer__",
+          "linux",
+          undefined,
+          linuxFlags,
+        );
+        expect(linuxPrompt.includes("chrome_connect")).toBe(browser);
+        expect(linuxPrompt.includes("computer_apps")).toBe(false);
+      }
+    }
+
+    if (process.platform === "darwin") {
+      try {
+        const chromeOnly = { browser: true, nativeApps: false };
+        setProviderUnixComputerTools(chromeOnly);
+        expect(computerStandbyKey(true)).toEqual(chromeOnly);
+        const base = {
+          ...DEFAULT_SERVER_SETTINGS,
+          enableChromeControl: false,
+          enableComputerUse: false,
+        };
+        const withChrome = measureThreadlinesEagerMcpTools({
+          ...base,
+          enableChromeControl: true,
+        });
+        expect(withChrome.count - measureThreadlinesEagerMcpTools(base).count).toBe(
+          COMPUTER_TOOLS.filter((t) => t.name.startsWith("chrome_")).length,
+        );
+        const withMac = measureThreadlinesEagerMcpTools({
+          ...base,
+          enableComputerUse: true,
+        });
+        expect(withMac.count - measureThreadlinesEagerMcpTools(base).count).toBe(
+          COMPUTER_TOOLS.filter((t) => t.name.startsWith("computer_")).length,
+        );
+      } finally {
+        setProviderUnixComputerTools(undefined);
+      }
+    }
+
+    await withComputerTestHarness(
+      {
+        serviceOptions: { platform: "darwin" },
+        settings: { enableComputerUse: false, enableChromeControl: true },
+      },
+      async ({ mcpUrl, settingsService }) => {
+        const cred = await Effect.runPromise(
+          mcpSessionRegistry.credentialFor({
+            sessionKey: THREAD,
+            browser: true,
+            room: false,
+            computer: true,
+          }),
+        );
+        try {
+          const initInstructions = async () => {
+            const response = await postMcp(mcpUrl, cred.token, {
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: {
+                protocolVersion: "2025-06-18",
+                capabilities: {},
+                clientInfo: { name: "computer-test", version: "1" },
+              },
+            });
+            const body = (await response.json()) as { result: { instructions?: string } };
+            return body.result.instructions ?? "";
+          };
+          const chromeOnlyInstructions = await initInstructions();
+          expect(chromeOnlyInstructions).toContain("chrome_*");
+          expect(chromeOnlyInstructions).not.toContain("computer_*");
+          expect(chromeOnlyInstructions).not.toContain("Windows");
+
+          const opened = await openMcpSession(mcpUrl, cred.token);
+          if (!("session" in opened)) throw new Error("expected session");
+          const listNames = async () => {
+            const response = await postMcp(
+              mcpUrl,
+              cred.token,
+              { jsonrpc: "2.0", id: 2, method: "tools/list" },
+              opened.session,
+            );
+            const body = (await response.json()) as { result: { tools: Array<{ name: string }> } };
+            return body.result.tools.map((t) => t.name).toSorted();
+          };
+          expect(await listNames()).toEqual(
+            COMPUTER_TOOLS.map((t) => t.name)
+              .filter((name) => name.startsWith("chrome_"))
+              .toSorted(),
+          );
+
+          await Effect.runPromise(
+            settingsService.updateSettings({
+              enableComputerUse: true,
+              enableChromeControl: false,
+            }),
+          );
+          // Reading immediately without waiting for async settings subscription still sees fresh settings.
+          expect(await listNames()).toEqual(
+            COMPUTER_TOOLS.map((t) => t.name)
+              .filter((name) => name.startsWith("computer_"))
+              .toSorted(),
+          );
+          const nativeOnlyInstructions = await initInstructions();
+          expect(nativeOnlyInstructions).toContain("computer_*");
+          expect(nativeOnlyInstructions).not.toContain("chrome_*");
+          expect(nativeOnlyInstructions).not.toContain("Windows");
+        } finally {
+          await Effect.runPromise(mcpSessionRegistry.revoke(THREAD, cred.generation));
+        }
+      },
+    );
+  });
+
   it("enforces bearer auth, side-runtime isolation, tools/list schema validity, and outsideLimit", async () => {
     await withComputerTestHarness(
-      { settings: { enableComputerUse: true } },
+      { settings: { enableComputerUse: true, enableChromeControl: true } },
       async ({ mcpUrl, setOutsideWork }) => {
         // Missing & invalid tokens -> 401
         expect((await openMcpSession(mcpUrl, undefined)).status).toBe(401);

@@ -25,12 +25,15 @@ import {
 } from "@threadlines/contracts";
 import { hostname } from "node:os";
 import {
+  setProviderUnixComputerTools,
   setProviderWindowsTools,
+  unixComputerTools,
   windowsInteractionAvailable,
   windowsLaunchAvailable,
   windowsForegroundAvailable,
   windowsInspectionAvailable,
   windowsTools,
+  type UnixComputerTools,
   type WindowsTools,
 } from "./platform.ts";
 import crypto from "node:crypto";
@@ -411,6 +414,8 @@ interface ProbeCache {
 
 export interface ComputerControlServiceShape {
   readonly windowsTools?: () => WindowsTools | undefined;
+  readonly unixTools?: () => UnixComputerTools | undefined;
+  readonly resolveUnixTools?: () => Effect.Effect<UnixComputerTools | undefined>;
   readonly supportsNativeApps: boolean;
   readonly getState: (
     session: ComputerApprovalClientSession,
@@ -867,8 +872,15 @@ export const makeComputerControlService = (
     const isWindows = (options.platform ?? process.platform) === "win32";
     const blockIds = new Map<string, string>();
     const blockId = (id: string) => blockIds.get(id) ?? id;
-    if (isWindows && options.platform === undefined)
-      yield* Effect.addFinalizer(() => Effect.sync(() => setProviderWindowsTools(undefined)));
+    if (options.platform === undefined) {
+      if (isWindows) {
+        yield* Effect.addFinalizer(() => Effect.sync(() => setProviderWindowsTools(undefined)));
+      } else {
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => setProviderUnixComputerTools(undefined)),
+        );
+      }
+    }
     const inspectionAvailable = windowsInspectionAvailable(
       config,
       options.platform ?? process.platform,
@@ -885,6 +897,9 @@ export const makeComputerControlService = (
     let enabled: WindowsTools | undefined = isWindows
       ? { browser: false, inspection: false, interaction: false, foreground: false, launch: false }
       : undefined;
+    let unixEnabled: UnixComputerTools | undefined = isWindows
+      ? undefined
+      : { browser: false, nativeApps: false };
     const inspectionError = (detail: string, code = "TARGET_MISMATCH") =>
       new ComputerControlError({
         code,
@@ -1411,6 +1426,18 @@ export const makeComputerControlService = (
         Effect.flatMap((res) => (res.ok ? Effect.succeed(res.value) : Effect.fail(res.error))),
       );
 
+    const resolveUnixTools = (): Effect.Effect<UnixComputerTools | undefined> =>
+      isWindows
+        ? Effect.succeed(undefined)
+        : settingsService.getSettings.pipe(
+            Effect.map((settings) => {
+              unixEnabled = unixComputerTools(settings, options.platform ?? process.platform);
+              if (options.platform === undefined) setProviderUnixComputerTools(unixEnabled);
+              return unixEnabled;
+            }),
+            Effect.orElseSucceed(() => unixEnabled),
+          );
+
     const syncFlagsToDesktop = (flags: {
       readonly computerAppApprovalMode?: ServerSettings["computerAppApprovalMode"];
       readonly chromeApprovalMode?: ServerSettings["chromeApprovalMode"];
@@ -1457,6 +1484,9 @@ export const makeComputerControlService = (
               ),
           );
           if (options.platform === undefined) setProviderWindowsTools(enabled);
+        } else {
+          unixEnabled = unixComputerTools(flags, options.platform ?? process.platform);
+          if (options.platform === undefined) setProviderUnixComputerTools(unixEnabled);
         }
         if (!bridgeAvailable) return;
         const blockedWindows = inspectionAvailable
@@ -1870,8 +1900,12 @@ export const makeComputerControlService = (
       prevEnableComputerUse = nextSettings.enableComputerUse;
       prevEnableChromeControl = nextSettings.enableChromeControl;
       return syncFlagsToDesktop(nextSettings).pipe(
-        Effect.andThen(turnedOn ? refreshProbes : Effect.void),
         Effect.andThen(publishStatus),
+        Effect.andThen(
+          turnedOn
+            ? refreshProbes.pipe(Effect.andThen(publishStatus), Effect.ignore, Effect.forkScoped)
+            : Effect.void,
+        ),
       );
     }).pipe(Effect.ignore, Effect.forkScoped);
 
@@ -6377,6 +6411,8 @@ export const makeComputerControlService = (
     return ComputerControlService.of({
       supportsNativeApps,
       windowsTools: () => enabled,
+      unixTools: () => unixEnabled,
+      resolveUnixTools,
       getState,
       streamFor,
       respondApproval,

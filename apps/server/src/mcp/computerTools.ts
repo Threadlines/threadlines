@@ -36,8 +36,11 @@ import * as Schema from "effect/Schema";
 import { Tool } from "effect/ai";
 
 import {
+  enabledUnixTool,
   enabledWindowsTool,
+  providerUnixComputerTools,
   providerWindowsTools,
+  type UnixComputerTools,
   type WindowsTools,
 } from "../computerUse/platform.ts";
 import { loadedOnDemand, loadedUpFront } from "./toolLoading.ts";
@@ -94,9 +97,15 @@ export const COMPUTER_TOOL_NAMES = [
 export function claudeComputerToolIds(
   platform: NodeJS.Platform = process.platform,
   flags = providerWindowsTools(),
+  unixFlags: UnixComputerTools = providerUnixComputerTools(platform),
 ) {
-  return COMPUTER_TOOL_NAMES.filter(
-    (name) => platform !== "win32" || enabledWindowsTool(name, flags),
+  return COMPUTER_TOOL_NAMES.filter((name) =>
+    platform === "win32"
+      ? enabledWindowsTool(name, flags)
+      : enabledUnixTool(name, {
+          browser: unixFlags.browser,
+          nativeApps: platform === "darwin" && unixFlags.nativeApps,
+        }),
   ).map((name) => `mcp__${COMPUTER_MCP_SERVER_NAME}__${name}`);
 }
 const GenericResult = Schema.Record(Schema.String, Schema.Unknown);
@@ -228,7 +237,7 @@ export const ComputerAppTool = loadedOnDemand(
 export const ChromeConnectTool = loadedUpFront(
   Tool.make(CHROME_CONNECT_TOOL_NAME, {
     description:
-      "Share one open Chrome tab. Always allow selects the active or only eligible tab. Otherwise the user picks. Returns a single-tab grantId. Use chrome_open_tab for a specific URL.",
+      "Only when the user asks for their real Chrome/Brave/Edge browser, refers to a tab already open there, or hits a sign-in, passkey, or extension wall in threadlines_browser: share one open tab from their real browser. Always allow selects the active or only eligible tab; otherwise the user picks. Returns a single-tab grantId.",
     parameters: ChromeConnectToolInput,
     success: GenericResult,
   })
@@ -239,10 +248,10 @@ export const ChromeConnectTool = loadedUpFront(
     .annotate(Tool.OpenWorld, true),
 );
 
-export const ChromeOpenTabTool = loadedUpFront(
+export const ChromeOpenTabTool = loadedOnDemand(
   Tool.make(CHROME_OPEN_TAB_TOOL_NAME, {
     description:
-      "Open an http or https URL in a new background tab in real Chrome. Asks for approval unless Always allow is on. Returns a single-tab grantId locked to the destination origin.",
+      "Only when the user asks to open a URL in their real Chrome/Brave/Edge browser, when threadlines_browser cannot handle a site's existing session, passkey, or extension, or when moving to another origin from an active Chrome grant: open an http or https URL in a new background tab in their real browser. Asks for approval unless Always allow is on. Default to threadlines_browser (browser_open_tab) for ordinary web pages. Returns a single-tab grantId locked to the destination origin.",
     parameters: ChromeOpenTabToolInput,
     success: GenericResult,
   })
@@ -587,8 +596,15 @@ const windowsInspectionTools = [
 export function computerToolsForPlatform(
   platform: NodeJS.Platform,
   flags: WindowsTools = providerWindowsTools(),
+  unixFlags: UnixComputerTools = providerUnixComputerTools(platform),
 ) {
-  if (platform !== "win32") return COMPUTER_TOOLS;
+  if (platform !== "win32") {
+    const effective: UnixComputerTools = {
+      browser: unixFlags.browser,
+      nativeApps: platform === "darwin" && unixFlags.nativeApps,
+    };
+    return COMPUTER_TOOLS.filter((tool) => enabledUnixTool(tool.name, effective));
+  }
   return [
     ...(flags.foreground ? windowsForegroundTools : windowsBackgroundTools).filter(
       (t) => t.name !== COMPUTER_APP_TOOL_NAME,

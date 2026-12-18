@@ -188,6 +188,11 @@ import {
 } from "../../mcp/commandTools.ts";
 import { CLAUDE_DEVICE_TOOL_IDS, DEVICE_MCP_SERVER_NAME } from "../../mcp/deviceTools.ts";
 import { claudeComputerToolIds, COMPUTER_MCP_SERVER_NAME } from "../../mcp/computerTools.ts";
+import {
+  computerStandbyKey,
+  providerUnixComputerTools,
+  providerWindowsTools,
+} from "../../computerUse/platform.ts";
 import { buildComputerInstructions } from "../computerInstructions.ts";
 import { buildDeviceInstructions } from "../deviceInstructions.ts";
 import { mcpSessionRegistry, type McpCredential } from "../../mcp/McpSessionRegistry.ts";
@@ -1230,6 +1235,16 @@ export function buildClaudeSystemPromptAppend(input: {
   readonly managedWorktree: boolean;
 }): string {
   const roomPrefix = `mcp__${ROOM_MCP_SERVER_NAME}__`;
+  const computerInstructions = input.computerTools ? buildComputerInstructions() : "";
+  const computerCapabilities =
+    input.computerTools === true
+      ? process.platform === "win32"
+        ? {
+            browser: providerWindowsTools().browser,
+            nativeApps: providerWindowsTools().inspection,
+          }
+        : providerUnixComputerTools()
+      : undefined;
   return [
     CLAUDE_PREVIEW_PANEL_INSTRUCTIONS,
     ...(input.pageAssetsDir !== undefined
@@ -1245,7 +1260,7 @@ export function buildClaudeSystemPromptAppend(input: {
     ...(input.artifacts ? [CLAUDE_ARTIFACT_INSTRUCTIONS] : []),
     ...(input.commandRequests ? [buildCommandRequestInstructions({})] : []),
     ...(input.deviceTools ? [buildDeviceInstructions()] : []),
-    ...(input.computerTools ? [buildComputerInstructions()] : []),
+    ...(computerInstructions.length > 0 ? [computerInstructions] : []),
     ...(input.room?.schedules === true
       ? [buildScheduleInstructions({ toolPrefix: roomPrefix, claude: true })]
       : []),
@@ -1259,7 +1274,10 @@ export function buildClaudeSystemPromptAppend(input: {
           buildOnDemandToolInstructions({
             browserPrefix: `mcp__${BROWSER_MCP_SERVER_NAME}__`,
             ...(input.computerTools
-              ? { computerPrefix: `mcp__${COMPUTER_MCP_SERVER_NAME}__` }
+              ? {
+                  computerPrefix: `mcp__${COMPUTER_MCP_SERVER_NAME}__`,
+                  computerCapabilities,
+                }
               : {}),
             ...(input.room !== undefined
               ? {
@@ -10265,7 +10283,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       input.artifacts === true,
       input.commandRequests === true,
       input.deviceTools === true,
-      input.computerTools === true,
+      computerStandbyKey(input.computerTools === true),
       input.codeMode === true,
       input.promptSuggestions !== false,
     ]);

@@ -30,10 +30,11 @@ import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "../../mcp/brow
 import { AskUserToRunTool } from "../../mcp/commandTools.ts";
 import {
   computerToolsEnabled,
+  unixComputerTools,
   windowsTools,
   providerWindowsTools,
 } from "../../computerUse/platform.ts";
-import { computerToolsForPlatform } from "../../mcp/computerTools.ts";
+import { COMPUTER_MCP_SERVER_NAME, computerToolsForPlatform } from "../../mcp/computerTools.ts";
 import { measureDeferredDispatchPairBytes } from "../../mcp/deferredToolDispatch.ts";
 import { DEVICE_TOOLS } from "../../mcp/deviceTools.ts";
 import { BROWSER_MCP_SERVER_NAME } from "../../mcp/McpHttpServer.ts";
@@ -106,7 +107,6 @@ let cachedToolBytes: Readonly<{
   pagesNativeLazy: { readonly bytes: number; readonly count: number };
   commands: { readonly bytes: number; readonly count: number };
   device: { readonly bytes: number; readonly count: number };
-  computer: { readonly bytes: number; readonly count: number };
   roomTools: ReadonlyArray<{
     readonly name: string;
     readonly bytes: number;
@@ -167,7 +167,6 @@ function threadlinesToolBytesTable() {
     pagesNativeLazy: sumNativeLazy(PAGES_MCP_SERVER_NAME, pageTools),
     commands: sumToolkit([AskUserToRunTool]),
     device: sumToolkit(DEVICE_TOOLS),
-    computer: sumToolkit(computerToolsForPlatform(process.platform)),
     roomTools,
   };
   return cachedToolBytes;
@@ -208,25 +207,33 @@ export function measureThreadlinesEagerMcpTools(
     count += table.device.count;
   }
   if (computerToolsEnabled(settings)) {
-    if (process.platform === "win32") {
-      const flags = providerWindowsTools();
-      const selected = windowsTools(
-        settings,
-        flags.inspection,
-        flags.interaction,
-        flags.foreground,
-        flags.launch,
-      );
-      for (const tool of computerToolsForPlatform("win32", {
-        ...selected,
-        browser: selected.browser && flags.browser,
-      })) {
-        bytes += measureToolBytes(tool);
-        count++;
-      }
-    } else {
-      bytes += table.computer.bytes;
-      count += table.computer.count;
+    const selectedTools =
+      process.platform === "win32"
+        ? (() => {
+            const flags = providerWindowsTools();
+            const selected = windowsTools(
+              settings,
+              flags.inspection,
+              flags.interaction,
+              flags.foreground,
+              flags.launch,
+            );
+            return computerToolsForPlatform("win32", {
+              ...selected,
+              browser: selected.browser && flags.browser,
+            });
+          })()
+        : computerToolsForPlatform(
+            process.platform,
+            undefined,
+            unixComputerTools(settings, process.platform),
+          );
+    for (const tool of selectedTools) {
+      bytes +=
+        nativeLazyMcp && !isAntigravityLoadedUpFront(tool)
+          ? lazyMcpToolBytes(COMPUTER_MCP_SERVER_NAME, tool.name)
+          : measureToolBytes(tool);
+      count++;
     }
   }
 

@@ -81,7 +81,7 @@ import {
   makeTestProviderAdapterHarness,
   type TestProviderAdapterHarness,
 } from "./TestProviderAdapter.integration.ts";
-import { deriveServerPaths, ServerConfig } from "../src/config.ts";
+import { deriveServerPaths, ServerConfig, type ServerConfigShape } from "../src/config.ts";
 import { WorkspaceEntriesLive } from "../src/workspace/Layers/WorkspaceEntries.ts";
 import { WorkspacePathsLive } from "../src/workspace/Layers/WorkspacePaths.ts";
 import * as VcsDriverRegistry from "../src/vcs/VcsDriverRegistry.ts";
@@ -255,6 +255,7 @@ interface MakeOrchestrationIntegrationHarnessOptions {
     readonly workspaceDir: string;
   }) => RealProviderAdapter;
   readonly serverSettings?: Parameters<typeof ServerSettingsService.layerTest>[0];
+  readonly serverConfigPatch?: Partial<ServerConfigShape>;
   /** One registry of watched keys shared by the provider hook and ingestion. Absent: an empty one. */
   readonly secretScrubber?: SecretScrubberShape;
 }
@@ -304,6 +305,12 @@ export const makeOrchestrationIntegrationHarness = (
     yield* fileSystem.makeDirectory(stateDir, { recursive: true });
     yield* initializeGitWorkspace(workspaceDir);
 
+    const serverConfigLayer = options?.serverConfigPatch
+      ? Layer.effect(
+          ServerConfig,
+          Effect.map(ServerConfig, (base) => ({ ...base, ...options.serverConfigPatch })),
+        ).pipe(Layer.provide(ServerConfig.layerTest(workspaceDir, rootDir)))
+      : ServerConfig.layerTest(workspaceDir, rootDir);
     const persistenceLayer = makeSqlitePersistenceLive(dbPath);
     const orchestrationLayer = OrchestrationEngineLive.pipe(
       Layer.provide(OrchestrationProjectionPipelineLive),
@@ -323,7 +330,7 @@ export const makeOrchestrationIntegrationHarness = (
         return makeAdapterRegistryMock({ [realAdapter!.kind]: adapter });
       }),
     ).pipe(
-      Layer.provideMerge(ServerConfig.layerTest(workspaceDir, rootDir)),
+      Layer.provideMerge(serverConfigLayer),
       Layer.provideMerge(NodeServices.layer),
       Layer.provideMerge(providerSessionDirectoryLayer),
     );
@@ -459,7 +466,7 @@ export const makeOrchestrationIntegrationHarness = (
       Layer.provideMerge(RepositoryIdentityResolverLive),
       Layer.provideMerge(serverSettingsLayer),
       Layer.provideMerge(secretScrubberLayer),
-      Layer.provideMerge(ServerConfig.layerTest(workspaceDir, rootDir)),
+      Layer.provideMerge(serverConfigLayer),
       Layer.provideMerge(NodeServices.layer),
     );
 

@@ -189,11 +189,11 @@ export const BrowserTabsTool = loadedOnDemand(
   ),
 );
 
-export const BrowserOpenTabTool = loadedOnDemand(
+export const BrowserOpenTabTool = loadedUpFront(
   changesThePage(
     Tool.make("browser_open_tab", {
       description:
-        "Create a tab owned by this agent and pin future actions to it. Optional URL loads immediately (non-local sites may ask the user). Set background true to leave the user's visible tab alone.",
+        "Open an agent-owned tab in the browser panel and pin future actions to it. Use background true to keep the user's tab. Optional URL loads right away (new external sites ask once).",
       parameters: PreviewAutomationOpenTabInputSchema,
       success: PreviewAutomationStatusSchema,
       failure: PreviewAutomationErrorSchema,
@@ -229,7 +229,7 @@ export const BrowserNavigateTool = loadedUpFront(
   changesThePage(
     Tool.make("browser_navigate", {
       description:
-        "Navigate the browser tab to a URL. Local/private addresses load immediately; external sites may wait up to 5 minutes for user approval.",
+        "Go to a URL in the browser panel (local and allowed domains load immediately; new external sites ask once). Use browser_open_tab with background true to keep the user's tab.",
       parameters: PreviewAutomationNavigateInputSchema,
       success: PreviewAutomationStatusSchema,
       failure: PreviewAutomationErrorSchema,
