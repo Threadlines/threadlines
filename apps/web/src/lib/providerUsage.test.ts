@@ -22,6 +22,7 @@ import {
   providerRateLimitResetCreditExpirationUrgency,
   providerUsageNearLimitColor,
   usageMeterColor,
+  usageRingPaceMark,
   usageWindowElapsedPercent,
 } from "./providerUsage";
 
@@ -2107,5 +2108,94 @@ describe("composerUsageRings with real readings", () => {
     expect(result.rings.map((ring) => ring.key)).toEqual(["scoped-0", "primary"]);
     expect(result.rings[0]?.warning).toBe(true);
     expect(result.otherModelWindows).toEqual([]);
+  });
+});
+
+describe("usage ring pace marks", () => {
+  const window = (
+    key: string,
+    usedPercent: number,
+    elapsedPercent: number | undefined,
+    windowDurationMins: number,
+  ): ProviderAccountUsageWindowPresentation => ({
+    key,
+    label: key,
+    detail: `${usedPercent}% used`,
+    usedPercent,
+    remainingPercent: 100 - usedPercent,
+    reachedLimit: usedPercent >= 100,
+    warning: usedPercent >= 75,
+    windowDurationMins,
+    ...(elapsedPercent !== undefined
+      ? { elapsedPercent, paceDetail: `${elapsedPercent}% passed` }
+      : {}),
+  });
+
+  it("carries each window's pace onto its ring, and none onto a spend control", () => {
+    const { rings } = composerUsageRings({
+      label: "Codex usage",
+      reachedLimit: false,
+      spendControl: {
+        label: "Monthly",
+        detail: "$40 of $100 used",
+        usedPercent: 40,
+        remainingPercent: 60,
+        reachedLimit: false,
+        warning: false,
+      },
+      windows: [window("primary", 30, 58, 300), window("secondary", 24, undefined, 10_080)],
+    });
+    expect(rings.map((ring) => [ring.key, ring.elapsedPercent])).toEqual([
+      ["spend-control", undefined],
+      ["secondary", undefined],
+      ["primary", 58],
+    ]);
+    expect("elapsedPercent" in rings[0]!).toBe(false);
+  });
+
+  // The outer of three rings, and the inner one.
+  const OUTER = { radius: 10.8, strokeWidth: 2.1 };
+  const INNER = { radius: 4.3, strokeWidth: 2.1 };
+  const mark = (
+    usedPercent: number,
+    elapsedPercent: number | undefined,
+    ring = OUTER,
+    reachedLimit = false,
+  ) =>
+    usageRingPaceMark(
+      { usedPercent, reachedLimit, ...(elapsedPercent !== undefined ? { elapsedPercent } : {}) },
+      ring.radius,
+      ring.strokeWidth,
+    );
+
+  it("draws a tick on the track when usage is behind pace", () => {
+    expect(mark(24, 47)).toEqual({ kind: "tick", angle: (2 * Math.PI * 47) / 100, cutWidth: 2.3 });
+    // An empty ring has no fill end to collide with.
+    expect(mark(0, 50)?.kind).toBe("tick");
+  });
+
+  it("cuts the fill, painting nothing, when usage is ahead of pace", () => {
+    const ahead = mark(62, 30);
+    expect(ahead?.kind).toBe("notch");
+    expect(ahead?.cutWidth).toBeCloseTo(0.55 * 2.1);
+  });
+
+  it("hides the mark where it would run into the fill's end or the top of the ring", () => {
+    // 3 points short of pace on the outer ring: inside the fill's rounded end.
+    expect(mark(44, 47)).toBeNull();
+    expect(mark(49, 47)).toBeNull();
+    // The inner ring is short, so the same gap in points is smaller there.
+    expect(mark(40, 47, INNER)).toBeNull();
+    expect(mark(30, 47, INNER)?.kind).toBe("tick");
+    // Next to the top, where the arc starts and the full ring closes.
+    expect(mark(0, 2)).toBeNull();
+    expect(mark(0, 98)).toBeNull();
+  });
+
+  it("draws no mark without a pace or once the limit is reached", () => {
+    expect(mark(30, undefined)).toBeNull();
+    expect(mark(100, 40, OUTER, true)).toBeNull();
+    expect(mark(40, 20, OUTER, true)).toBeNull();
+    expect(mark(99.6, 40)).toBeNull();
   });
 });

@@ -1,5 +1,13 @@
 import { ChevronDownIcon } from "lucide-react";
-import { type ReactNode, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import { openExternalUrl } from "~/lib/externalLinks";
 import { cn } from "~/lib/utils";
@@ -16,6 +24,7 @@ import {
   type ProviderAccountUsagePresentation,
   composerUsageRings,
   usageMeterColor,
+  usageRingPaceMark,
 } from "~/lib/providerUsage";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { UsagePaceMark, usagePaceCutoutStyle, usagePaceLabel } from "../usage/UsagePaceMark";
@@ -54,6 +63,22 @@ const LEGEND_OFF = "color-mix(in oklab, var(--color-muted-foreground) 30%, trans
 
 function usageRingGeometry(count: number) {
   return USAGE_RING_GEOMETRY[Math.max(1, Math.min(3, count))]!;
+}
+
+/** The pace tick's hairline, as quiet as the popover bars' pace mark. */
+const PACE_TICK_STROKE = "color-mix(in oklab, var(--color-foreground) 55%, transparent)";
+const PACE_TICK_WIDTH = 0.9;
+
+/** A radial segment of the ring at `angle`, from radius `inner` to `outer`. */
+function radialSegment(angle: number, inner: number, outer: number) {
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  return {
+    x1: 12 + inner * cos,
+    y1: 12 + inner * sin,
+    x2: 12 + outer * cos,
+    y2: 12 + outer * sin,
+  };
 }
 
 function usageRingFill(ring: ComposerUsageRing): string {
@@ -323,6 +348,11 @@ export function ContextWindowMeter(props: {
   );
   const rings = usageRings.rings;
   const ringGeometry = usageRingGeometry(rings.length);
+  // Mask ids are document-wide: each meter keeps its own.
+  const paceMaskIdBase = `usage-ring-pace-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const ringPaceMarks = rings.map((ring, index) =>
+    usageRingPaceMark(ring, ringGeometry.radii[index]!, ringGeometry.strokeWidth),
+  );
   const ringIndexByKey = new Map(rings.map((ring, index) => [ring.key, index]));
   const ringLegend = (key: string) => {
     const index = ringIndexByKey.get(key);
@@ -497,13 +527,51 @@ export function ContextWindowMeter(props: {
                   aria-hidden="true"
                   data-usage-rings={rings.length}
                 >
+                  {ringPaceMarks.some((mark) => mark !== null) ? (
+                    <defs>
+                      {ringPaceMarks.map((mark, index) => {
+                        if (!mark) return null;
+                        const ringRadius = ringGeometry.radii[index]!;
+                        const half = ringGeometry.strokeWidth / 2;
+                        return (
+                          <mask
+                            key={rings[index]!.key}
+                            id={`${paceMaskIdBase}-${index}`}
+                            maskUnits="userSpaceOnUse"
+                            x="-2"
+                            y="-2"
+                            width="28"
+                            height="28"
+                          >
+                            <rect x="-2" y="-2" width="28" height="28" fill="#fff" />
+                            <line
+                              {...radialSegment(
+                                mark.angle,
+                                ringRadius - half - 0.5,
+                                ringRadius + half + 0.5,
+                              )}
+                              stroke="#000"
+                              strokeWidth={mark.cutWidth}
+                            />
+                          </mask>
+                        );
+                      })}
+                    </defs>
+                  ) : null}
                   {rings.map((ring, index) => {
                     const ringRadius = ringGeometry.radii[index]!;
                     const ringCircumference = 2 * Math.PI * ringRadius;
                     const ringPercent = Math.max(0, Math.min(100, ring.usedPercent));
+                    const paceMark = ringPaceMarks[index] ?? null;
+                    const paceMask = paceMark ? `url(#${paceMaskIdBase}-${index})` : undefined;
                     return (
-                      <g key={ring.key} data-usage-ring={ring.key}>
+                      <g
+                        key={ring.key}
+                        data-usage-ring={ring.key}
+                        data-usage-ring-pace={paceMark?.kind}
+                      >
                         <circle
+                          mask={paceMask}
                           cx="12"
                           cy="12"
                           r={ringRadius}
@@ -515,6 +583,9 @@ export function ContextWindowMeter(props: {
                         {/* An empty limit keeps a clean track: a round cap would draw a dot. */}
                         {ringPercent > 0 ? (
                           <circle
+                            // A new size starts the fill fresh: easing from the old
+                            // size's dash would run it past the new pace mark.
+                            key={ringRadius}
                             cx="12"
                             cy="12"
                             r={ringRadius}
@@ -525,7 +596,21 @@ export function ContextWindowMeter(props: {
                             strokeDasharray={ringCircumference}
                             strokeDashoffset={ringCircumference * (1 - ringPercent / 100)}
                             data-usage-ring-fill={ring.warning ? "warning" : "normal"}
+                            mask={paceMask}
                             className="transition-[stroke-dashoffset,stroke] duration-500 ease-out motion-reduce:transition-none"
+                          />
+                        ) : null}
+                        {/* Over the track the cut holds a hairline; over the fill it stays empty. */}
+                        {paceMark?.kind === "tick" ? (
+                          <line
+                            {...radialSegment(
+                              paceMark.angle,
+                              ringRadius - ringGeometry.strokeWidth / 2,
+                              ringRadius + ringGeometry.strokeWidth / 2,
+                            )}
+                            stroke={PACE_TICK_STROKE}
+                            strokeWidth={PACE_TICK_WIDTH}
+                            data-usage-ring-pace-tick=""
                           />
                         ) : null}
                       </g>

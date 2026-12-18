@@ -713,3 +713,174 @@ describe("ContextWindowMeter usage rings", () => {
     }
   });
 });
+
+describe("ContextWindowMeter ring pace marks", () => {
+  const usageWindow = (
+    key: string,
+    label: string,
+    usedPercent: number,
+    elapsedPercent: number | undefined,
+    windowDurationMins: number,
+    extra: Partial<ProviderAccountUsageWindowPresentation> = {},
+  ): ProviderAccountUsageWindowPresentation => ({
+    key,
+    label,
+    detail: usedPercent >= 100 ? "limit reached" : `${usedPercent}% used`,
+    usedPercent,
+    remainingPercent: 100 - usedPercent,
+    reachedLimit: usedPercent >= 100,
+    warning: usedPercent >= 75,
+    windowDurationMins,
+    ...(elapsedPercent !== undefined
+      ? { elapsedPercent, paceDetail: `${elapsedPercent}% of the window has passed` }
+      : {}),
+    ...extra,
+  });
+  const account = (
+    fiveHour: [number, number | undefined],
+    weekly: [number, number | undefined],
+    opus: [number, number | undefined],
+  ): ProviderAccountUsagePresentation => ({
+    label: "Claude usage",
+    reachedLimit: [fiveHour, weekly, opus].some(([used]) => used >= 100),
+    windows: [
+      usageWindow("primary", "5h", fiveHour[0], fiveHour[1], 300),
+      usageWindow("secondary", "Weekly", weekly[0], weekly[1], 10_080),
+      usageWindow("scoped-0", "Opus (weekly)", opus[0], opus[1], 10_080, {
+        shortLabel: "Opus",
+        scope: { name: "Opus", period: "Weekly", resetDetail: "resets in 3d" },
+      }),
+    ],
+  });
+  const OPUS = ["Claude Opus 5.5", "Opus 5.5"];
+  const paceKinds = () =>
+    Array.from(document.querySelectorAll("[data-usage-ring]")).map((ring) => [
+      ring.getAttribute("data-usage-ring"),
+      ring.getAttribute("data-usage-ring-pace"),
+    ]);
+  const ring = (key: string) => document.querySelector(`[data-usage-ring="${key}"]`)!;
+
+  it("ticks every ring with a known pace, 5h and model caps included", async () => {
+    const screen = await render(
+      <ContextWindowMeter
+        usage={TEST_CONTEXT_WINDOW}
+        accountUsage={account([30, 58], [24, 47], [16, 33])}
+        modelNames={OPUS}
+      />,
+    );
+    try {
+      await vi.waitFor(() =>
+        expect(paceKinds()).toEqual([
+          ["secondary", "tick"],
+          ["primary", "tick"],
+          ["scoped-0", "tick"],
+        ]),
+      );
+      for (const key of ["secondary", "primary", "scoped-0"]) {
+        const group = ring(key);
+        expect(group.querySelectorAll("[data-usage-ring-pace-tick]")).toHaveLength(1);
+        // Track and fill are both cut where the tick sits.
+        for (const circle of group.querySelectorAll("circle")) {
+          const mask = circle.getAttribute("mask");
+          expect(mask).toMatch(/^url\(#.+\)$/);
+          expect(document.getElementById(mask!.slice(5, -1))?.tagName.toLowerCase()).toBe("mask");
+        }
+      }
+      // The ring sizes stay as they were.
+      expect(
+        Array.from(document.querySelectorAll("[data-usage-ring] > circle:first-child")).map(
+          (circle) => circle.getAttribute("r"),
+        ),
+      ).toEqual(["10.8", "7.55", "4.3"]);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("cuts the fill without painting on it once usage passes pace", async () => {
+    const screen = await render(
+      <ContextWindowMeter
+        usage={TEST_CONTEXT_WINDOW}
+        accountUsage={account([70, 40], [62, 30], [55, 25])}
+        modelNames={OPUS}
+      />,
+    );
+    try {
+      await vi.waitFor(() =>
+        expect(paceKinds().map(([, kind]) => kind)).toEqual(["notch", "notch", "notch"]),
+      );
+      expect(document.querySelectorAll("[data-usage-ring-pace-tick]")).toHaveLength(0);
+      expect(
+        ring("secondary").querySelector("[data-usage-ring-fill]")?.getAttribute("mask"),
+      ).toMatch(/^url\(#/);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("leaves out marks near the fill's end, at the limit, and without a pace", async () => {
+    const screen = await render(
+      <ContextWindowMeter
+        usage={TEST_CONTEXT_WINDOW}
+        // 5h reached, Weekly 3 points short of pace, Opus with no known pace.
+        accountUsage={account([100, 40], [44, 47], [30, undefined])}
+        modelNames={OPUS}
+      />,
+    );
+    try {
+      await vi.waitFor(() => expect(paceKinds()).toHaveLength(3));
+      expect(paceKinds().map(([, kind]) => kind)).toEqual([null, null, null]);
+      expect(document.querySelectorAll("mask")).toHaveLength(0);
+      expect(document.querySelectorAll("circle[mask]")).toHaveLength(0);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("gives each meter on the page its own masks", async () => {
+    const usage = account([30, 58], [24, 47], [16, 33]);
+    const screen = await render(
+      <div>
+        <ContextWindowMeter usage={TEST_CONTEXT_WINDOW} accountUsage={usage} modelNames={OPUS} />
+        <ContextWindowMeter usage={TEST_CONTEXT_WINDOW} accountUsage={usage} modelNames={OPUS} />
+      </div>,
+    );
+    try {
+      await vi.waitFor(() => expect(document.querySelectorAll("mask")).toHaveLength(6));
+      const ids = Array.from(document.querySelectorAll("mask")).map((mask) => mask.id);
+      expect(new Set(ids).size).toBe(6);
+      const meters = document.querySelectorAll("[data-usage-rings]");
+      expect(meters).toHaveLength(2);
+      // Each meter's rings point at masks inside that same meter.
+      for (const meter of meters) {
+        for (const circle of meter.querySelectorAll("circle[mask]")) {
+          const id = circle.getAttribute("mask")!.slice(5, -1);
+          expect(meter.querySelector(`mask[id="${id}"]`)).not.toBeNull();
+        }
+      }
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("keeps the popover's ring keys free of pace marks", async () => {
+    const screen = await render(
+      <ContextWindowMeter
+        usage={TEST_CONTEXT_WINDOW}
+        accountUsage={account([30, 58], [24, 47], [16, 33])}
+        modelNames={OPUS}
+      />,
+    );
+    try {
+      await page.getByRole("button", { name: /^Context window/ }).click();
+      await vi.waitFor(() =>
+        expect(document.querySelectorAll("[data-usage-ring-legend]").length).toBeGreaterThan(0),
+      );
+      for (const legend of document.querySelectorAll("[data-usage-ring-legend]")) {
+        expect(legend.querySelector("mask, line, [mask]")).toBeNull();
+      }
+    } finally {
+      await screen.unmount();
+    }
+  });
+});
