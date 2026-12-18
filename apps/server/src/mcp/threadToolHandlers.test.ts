@@ -497,7 +497,6 @@ describe("thread_agents", () => {
         const tools = yield* makeTools({
           providers: [
             provider("verified", "acpRegistry", { auth: { status: "authenticated" } }),
-            provider("pending", "acpRegistry", { status: "warning", auth }),
             provider("signedOut", "acpRegistry", {
               status: "error",
               auth: { status: "unauthenticated" },
@@ -511,12 +510,91 @@ describe("thread_agents", () => {
         const listed = yield* tools.handlers.thread_agents(mainCaller());
         expect(listed.agents.map((agent) => agent.instanceId)).toEqual(["verified"]);
         expect(listed.unavailable.map(({ instanceId, reason }) => [instanceId, reason])).toEqual(
-          ["pending", "signedOut", "unavailable", "broken", "codex"].map((id) => [
+          ["signedOut", "unavailable", "broken", "codex"].map((id) => [
             id,
             "it is turned off, not installed or signed out",
           ]),
         );
       }),
+  );
+
+  it.effect("says when an agent is still being checked, timed out or couldn't open a chat", () =>
+    Effect.gen(function* () {
+      const unknown = { status: "warning", auth: { status: "unknown" } } as const;
+      const pending = { ...unknown, statusReason: "provider_probe_pending" } as const;
+      const tools = yield* makeTools({
+        providers: [
+          ...PROVIDERS,
+          provider("checking", "acpRegistry", pending),
+          provider("slow", "claudeAgent", { ...unknown, statusReason: "provider_probe_timeout" }),
+          provider("stuck", "acpRegistry", unknown),
+          provider("off", "claudeAgent", { ...pending, enabled: false }),
+          provider("signedOut", "claudeAgent", {
+            ...pending,
+            auth: { status: "unauthenticated" },
+          }),
+          provider("signedIn", "claudeAgent", {
+            status: "warning",
+            statusReason: "provider_probe_timeout",
+          }),
+          // An earlier sign-in that still shows while a check runs.
+          provider("remembered", "claudeAgent", { statusReason: "provider_probe_pending" }),
+          // Claude, Codex and others count as not installed until checked.
+          provider("starting", "claudeAgent", { ...pending, installed: false }),
+        ],
+      });
+      const start = (instanceId: string) =>
+        tools.handlers.thread_start(mainCaller(), {
+          threads: [
+            {
+              title: "Check",
+              prompt: "Check the migration.",
+              agent: { instanceId, model: `${instanceId}-model` },
+            },
+          ],
+        });
+
+      const checking = "it is still being checked";
+      const timedOut = "its last check timed out";
+      const reasons = {
+        checking,
+        slow: timedOut,
+        stuck: "it couldn't open a chat when Threadlines last checked it",
+        off: "it is turned off, not installed or signed out",
+        signedOut: "it is turned off, not installed or signed out",
+        signedIn: timedOut,
+        remembered: checking,
+        starting: checking,
+      };
+      for (const [instanceId, reason] of Object.entries(reasons)) {
+        const result = yield* start(instanceId);
+        expect(result.outcome).toBe("unavailable_agent");
+        expect(result.detail).toContain(`can't take a thread: ${reason}.`);
+      }
+      const listed = yield* tools.handlers.thread_agents(mainCaller());
+      expect(listed.agents.map((agent) => agent.instanceId)).not.toContain("signedIn");
+      expect(listed.agents.map((agent) => agent.instanceId)).not.toContain("remembered");
+      expect(listed.unavailable).toEqual(
+        expect.arrayContaining([
+          { instanceId: "checking", name: expect.any(String), reason: reasons.checking },
+          { instanceId: "slow", name: expect.any(String), reason: reasons.slow },
+          { instanceId: "stuck", name: expect.any(String), reason: reasons.stuck },
+          { instanceId: "signedIn", name: expect.any(String), reason: reasons.signedIn },
+          { instanceId: "remembered", name: expect.any(String), reason: reasons.remembered },
+          { instanceId: "starting", name: expect.any(String), reason: reasons.starting },
+        ]),
+      );
+      expect(listed.unavailable.map((entry) => entry.instanceId)).not.toContain("off");
+      const startingOnly = yield* tools.handlers.thread_agents(mainCaller(), {
+        instanceId: "starting",
+      });
+      expect(startingOnly.outcome).toBe("ok");
+      expect(startingOnly.agents).toEqual([]);
+      expect(startingOnly.unavailable).toEqual([
+        { instanceId: "starting", name: expect.any(String), reason: reasons.starting },
+      ]);
+      expect(tools.dispatched).toHaveLength(0);
+    }),
   );
 
   it.effect("lists ready plan-billed providers and says why the others are out", () =>

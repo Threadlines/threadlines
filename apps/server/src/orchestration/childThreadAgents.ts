@@ -63,15 +63,35 @@ export function childAgentRefusal(
   provider: ServerProvider,
   interactionMode: ProviderInteractionMode,
 ): string | null {
+  // An unfinished check cannot confirm the install, sign-in or billing yet,
+  // even when an earlier sign-in still shows on the snapshot. A known
+  // sign-out still reports as signed out below.
+  if (
+    provider.enabled &&
+    isProviderAvailable(provider) &&
+    provider.auth.status !== "unauthenticated"
+  ) {
+    if (provider.statusReason === "provider_probe_pending") {
+      return "it is still being checked";
+    }
+    if (provider.statusReason === "provider_probe_timeout") {
+      return "its last check timed out";
+    }
+  }
   const available = provider.enabled && provider.installed && isProviderAvailable(provider);
   if (
     available &&
     provider.driver === ACP_REGISTRY_DRIVER_KIND &&
-    provider.status === "ready" &&
     provider.runnable !== false &&
     provider.auth.status === "unknown"
   ) {
-    return "it is ready, but Threadlines can't verify its sign-in";
+    if (provider.status === "ready") {
+      return "it is ready, but Threadlines can't verify its sign-in";
+    }
+    // Installed, but its health check couldn't open a session (AcpRegistrySupport).
+    if (provider.status === "warning") {
+      return "it couldn't open a chat when Threadlines last checked it";
+    }
   }
   if (
     !available ||
