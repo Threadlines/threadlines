@@ -1327,9 +1327,6 @@ function ComposerLinkPlugin(props: {
         }
       });
       if (!resolvedHref) {
-        resolvedHref = findWebLinkSpans(linkEl.textContent ?? "")[0]?.url ?? null;
-      }
-      if (!resolvedHref) {
         return;
       }
 
