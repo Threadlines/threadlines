@@ -760,7 +760,7 @@ describe("ContextWindowMeter ring pace marks", () => {
     ]);
   const ring = (key: string) => document.querySelector(`[data-usage-ring="${key}"]`)!;
 
-  it("ticks every ring with a known pace, 5h and model caps included", async () => {
+  it("notches every ring with a known pace without painting ticks", async () => {
     const screen = await render(
       <ContextWindowMeter
         usage={TEST_CONTEXT_WINDOW}
@@ -771,15 +771,15 @@ describe("ContextWindowMeter ring pace marks", () => {
     try {
       await vi.waitFor(() =>
         expect(paceKinds()).toEqual([
-          ["secondary", "tick"],
-          ["primary", "tick"],
-          ["scoped-0", "tick"],
+          ["secondary", "notch"],
+          ["primary", "notch"],
+          ["scoped-0", "notch"],
         ]),
       );
+      expect(document.querySelectorAll("[data-usage-ring-pace-tick]")).toHaveLength(0);
       for (const key of ["secondary", "primary", "scoped-0"]) {
         const group = ring(key);
-        expect(group.querySelectorAll("[data-usage-ring-pace-tick]")).toHaveLength(1);
-        // Track and fill are both cut where the tick sits.
+        // Track and fill are both cut where the notch sits.
         for (const circle of group.querySelectorAll("circle")) {
           const mask = circle.getAttribute("mask");
           expect(mask).toMatch(/^url\(#.+\)$/);
@@ -797,41 +797,25 @@ describe("ContextWindowMeter ring pace marks", () => {
     }
   });
 
-  it("cuts the fill without painting on it once usage passes pace", async () => {
+  it("keeps the notch visible on pace and when reached, and omits it only without a pace", async () => {
     const screen = await render(
       <ContextWindowMeter
         usage={TEST_CONTEXT_WINDOW}
-        accountUsage={account([70, 40], [62, 30], [55, 25])}
+        // 5h reached with known pace, Weekly right on pace, Opus with no known pace.
+        accountUsage={account([100, 40], [47, 47], [30, undefined])}
         modelNames={OPUS}
       />,
     );
     try {
       await vi.waitFor(() =>
-        expect(paceKinds().map(([, kind]) => kind)).toEqual(["notch", "notch", "notch"]),
+        expect(paceKinds()).toEqual([
+          ["secondary", "notch"],
+          ["primary", "notch"],
+          ["scoped-0", null],
+        ]),
       );
-      expect(document.querySelectorAll("[data-usage-ring-pace-tick]")).toHaveLength(0);
-      expect(
-        ring("secondary").querySelector("[data-usage-ring-fill]")?.getAttribute("mask"),
-      ).toMatch(/^url\(#/);
-    } finally {
-      await screen.unmount();
-    }
-  });
-
-  it("leaves out marks near the fill's end, at the limit, and without a pace", async () => {
-    const screen = await render(
-      <ContextWindowMeter
-        usage={TEST_CONTEXT_WINDOW}
-        // 5h reached, Weekly 3 points short of pace, Opus with no known pace.
-        accountUsage={account([100, 40], [44, 47], [30, undefined])}
-        modelNames={OPUS}
-      />,
-    );
-    try {
-      await vi.waitFor(() => expect(paceKinds()).toHaveLength(3));
-      expect(paceKinds().map(([, kind]) => kind)).toEqual([null, null, null]);
-      expect(document.querySelectorAll("mask")).toHaveLength(0);
-      expect(document.querySelectorAll("circle[mask]")).toHaveLength(0);
+      expect(document.querySelectorAll("mask")).toHaveLength(2);
+      expect(ring("scoped-0").querySelectorAll("circle[mask]")).toHaveLength(0);
     } finally {
       await screen.unmount();
     }

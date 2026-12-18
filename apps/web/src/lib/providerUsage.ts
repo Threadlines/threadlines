@@ -499,50 +499,37 @@ export interface ComposerUsageRing {
 }
 
 /**
- * The pace mark on one usage ring, in the ring's own angle (0 at the start of
- * the fill, clockwise): a hairline tick through the track, or over the fill a
- * plain cut so nothing grey is painted on the color.
+ * The pace notch on one usage ring, in the ring's own angle (0 at the start of
+ * the fill, clockwise): a plain transparent cut through the ring so nothing
+ * painted clashes with the ring colors or adjacent rings.
  */
 export interface UsageRingPaceMark {
-  readonly kind: "tick" | "notch";
-  /** Where the mark sits, in radians from the start of the ring. */
+  /** Where the notch sits, in radians from the start of the ring. */
   readonly angle: number;
   /** How wide the cut through the ring is, in viewBox units. */
   readonly cutWidth: number;
 }
 
-/** Width of the gap a tick sits in, and of a cut over the fill per unit of stroke. */
-const PACE_TICK_CUT_WIDTH = 2.3;
+/** Width of the notch cut through a ring, per unit of its stroke width. */
 const PACE_NOTCH_CUT_RATIO = 0.55;
 
 /**
- * Where a ring of `radius` and `strokeWidth` draws its pace mark, or null
- * when it draws none: no known pace, a limit already reached, or a mark that
- * would run into the fill's rounded end or the top of the ring, where the
- * arc starts and ends.
+ * Where a ring of `strokeWidth` draws its pace notch, or null when the
+ * window's elapsed pace is unknown (or at exact 0% / 100%). Clashes near the
+ * fill end stay visible so users can still read the notch when right on pace.
  */
 export function usageRingPaceMark(
-  ring: Pick<ComposerUsageRing, "usedPercent" | "reachedLimit" | "elapsedPercent">,
-  radius: number,
+  ring: Pick<ComposerUsageRing, "elapsedPercent">,
   strokeWidth: number,
 ): UsageRingPaceMark | null {
   const elapsed = ring.elapsedPercent;
-  if (elapsed === undefined || ring.reachedLimit || Math.round(ring.usedPercent) >= 100) {
+  if (elapsed === undefined || elapsed <= 0 || elapsed >= 100) {
     return null;
   }
-  const used = Math.max(0, Math.min(100, ring.usedPercent));
-  const length = 2 * Math.PI * radius;
-  const paceAt = (elapsed / 100) * length;
-  // How far the fill runs past the mark (negative: short of it), along the ring.
-  const lead = ((used - elapsed) / 100) * length;
-  const kind = lead > 0 ? "notch" : "tick";
-  const cutWidth = kind === "notch" ? PACE_NOTCH_CUT_RATIO * strokeWidth : PACE_TICK_CUT_WIDTH;
-  const clearInside = 0.65 * strokeWidth + cutWidth / 2;
-  const clearOutside = strokeWidth / 2 + cutWidth / 2 + 0.5;
-  if (used > 0 && lead > 0 && lead < clearInside) return null;
-  if (used > 0 && lead <= 0 && -lead < clearOutside) return null;
-  if (paceAt < clearInside || paceAt > length - clearOutside) return null;
-  return { kind, angle: (2 * Math.PI * elapsed) / 100, cutWidth };
+  return {
+    angle: (2 * Math.PI * elapsed) / 100,
+    cutWidth: PACE_NOTCH_CUT_RATIO * strokeWidth,
+  };
 }
 
 /** The most rings the composer meter draws inside its 24px circle. */
