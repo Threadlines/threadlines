@@ -646,4 +646,70 @@ describe("ContextWindowMeter usage rings", () => {
       await screen.unmount();
     }
   });
+
+  it("separates the not-counted subheading from active bars above it", async () => {
+    await vi.waitFor(() => {
+      expect(
+        getComputedStyle(document.documentElement).getPropertyValue("--background").trim(),
+      ).not.toBe("");
+    });
+    const screen = await render(
+      <ContextWindowMeter
+        usage={TEST_CONTEXT_WINDOW}
+        accountUsage={claudeMax(62, 34, 40, 90)}
+        modelNames={OPUS}
+        modelLabel="Opus 5.5"
+        onOpenUsage={() => {}}
+      />,
+    );
+    try {
+      await page.getByRole("button", { name: /^Context window/ }).click();
+      const headingEl = page.getByText("Not counted for Opus 5.5");
+      await expect.element(headingEl).toBeVisible();
+
+      const popup = document.querySelector<HTMLElement>('[data-slot="popover-popup"]')!;
+      const others = popup.querySelector<HTMLElement>("[data-usage-other-models]")!;
+      const activeMeters = Array.from(popup.querySelectorAll<HTMLElement>('[role="meter"]')).filter(
+        (meter) => !others.contains(meter),
+      );
+      const lastActiveMeter = activeMeters.at(-1)!;
+      const heading = headingEl.element() as HTMLElement;
+      const firstDimmedLabel = others.querySelector<HTMLElement>("button > span")!;
+
+      const gapAbove =
+        heading.getBoundingClientRect().top - lastActiveMeter.getBoundingClientRect().bottom;
+      const gapBelow =
+        firstDimmedLabel.getBoundingClientRect().top - heading.getBoundingClientRect().bottom;
+      expect(gapAbove).toBeGreaterThan(gapBelow * 2);
+      expect(Number.parseFloat(getComputedStyle(others).borderTopWidth)).toBeGreaterThan(0);
+
+      // Without any active usage content above it, the sub-group draws no divider right under the header.
+      await screen.rerender(
+        <ContextWindowMeter
+          usage={TEST_CONTEXT_WINDOW}
+          accountUsage={{
+            label: "Claude usage",
+            reachedLimit: false,
+            windows: [
+              usageWindow("scoped-0", "Sonnet (weekly)", 90, {
+                shortLabel: "Sonnet",
+                windowDurationMins: 10_080,
+                scope: { name: "Sonnet", period: "Weekly", resetDetail: "resets in 3d 16h" },
+              }),
+            ],
+          }}
+          modelNames={OPUS}
+          modelLabel="Opus 5.5"
+          onOpenUsage={() => {}}
+        />,
+      );
+      await vi.waitFor(() => {
+        const onlyOthers = document.querySelector<HTMLElement>("[data-usage-other-models]");
+        expect(onlyOthers).not.toBeNull();
+        expect(Number.parseFloat(getComputedStyle(onlyOthers!).borderTopWidth)).toBe(0);
+      });
+    } finally {
+      await screen.unmount();
+    }
+  });
 });

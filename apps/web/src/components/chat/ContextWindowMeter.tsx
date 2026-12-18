@@ -330,6 +330,15 @@ export function ContextWindowMeter(props: {
       <UsageRingLegend count={rings.length} ringIndex={index} />
     );
   };
+  const hasPrimaryAccountUsageContent =
+    accountUsage !== null &&
+    (Boolean(accountUsage.resetCredits || accountUsage.externalResets) ||
+      (accountUsage.balances?.length ?? 0) > 0 ||
+      Boolean(accountUsage.spendControl) ||
+      usageRings.applicableWindows.length > 0 ||
+      ringIndexByKey.has("account-limit") ||
+      Boolean(accountUsage.extraUsage) ||
+      Boolean(accountUsage.notice));
   const contextRoundedPercent =
     usage?.usedPercentage != null ? Math.round(usage.usedPercentage) : null;
   const showContextDot =
@@ -774,8 +783,8 @@ export function ContextWindowMeter(props: {
             ) : null}
           </div>
           {accountUsage ? (
-            <div className="space-y-1.5 border-border/60 border-t pt-2">
-              <div className="text-[11px] font-medium uppercase tracking-[0.08em] text-muted-foreground">
+            <div className="flex flex-col gap-2 border-border/60 border-t pt-2">
+              <div className="-mb-0.5 text-[11px] font-medium uppercase tracking-[0.08em] text-muted-foreground">
                 {accountUsage.label}
               </div>
               {accountUsage.resetCredits ? (
@@ -900,24 +909,32 @@ export function ContextWindowMeter(props: {
                 </div>
               ) : null}
               {usageRings.otherModelWindows.length > 0 ? (
-                <div className="space-y-1.5" data-usage-other-models="">
-                  <div className="pt-1 text-[11px] text-muted-foreground">
+                <div
+                  className={cn(
+                    "flex flex-col gap-1.5",
+                    hasPrimaryAccountUsageContent && "mt-0.5 border-border/50 border-t pt-1.5",
+                  )}
+                  data-usage-other-models=""
+                >
+                  <div className="font-medium text-[11px] text-muted-foreground">
                     Not counted for {props.modelLabel || "this model"}
                   </div>
-                  {usageRings.otherModelWindows.map((window) => (
-                    <AccountUsageBar
-                      key={window.key}
-                      usageLabel={accountUsage.label}
-                      rowLabel={window.label}
-                      detail={window.detail}
-                      usedPercent={window.usedPercent}
-                      warning={window.warning}
-                      elapsedPercent={window.elapsedPercent}
-                      paceDetail={window.paceDetail}
-                      onOpen={openUsage}
-                      dimmed
-                    />
-                  ))}
+                  <div className="flex flex-col gap-2">
+                    {usageRings.otherModelWindows.map((window) => (
+                      <AccountUsageBar
+                        key={window.key}
+                        usageLabel={accountUsage.label}
+                        rowLabel={window.label}
+                        detail={window.detail}
+                        usedPercent={window.usedPercent}
+                        warning={window.warning}
+                        elapsedPercent={window.elapsedPercent}
+                        paceDetail={window.paceDetail}
+                        onOpen={openUsage}
+                        dimmed
+                      />
+                    ))}
+                  </div>
                 </div>
               ) : null}
             </div>
