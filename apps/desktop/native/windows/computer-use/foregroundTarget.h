@@ -146,7 +146,12 @@ struct ForegroundTarget {
         } else {
             auto id = p.GetNamedString(L"snapshotId");
             bool found = false;
-            for (auto& s : history.snapshots) if (s.id == id && s.bounds == bounds && s.popups == popups) found = true;
+            for (auto const& s : history.snapshots) {
+                if (s.id != id || s.bounds != bounds || s.popups != popups) continue;
+                if (!s.pointsValid && !p.HasKey(L"ref")) expired();
+                found = true;
+                break;
+            }
             if (!found) expired();
         }
         auto point = [&](const wchar_t* key) {

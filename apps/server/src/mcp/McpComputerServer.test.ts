@@ -811,6 +811,7 @@ describe("McpComputerServer & ComputerControlService", () => {
               );
               expect(instructions.includes("computer_click")).toBe(inspection && interaction);
               expect(instructions.includes('action="menu"')).toBe(flags.interaction);
+              expect(instructions.includes("reuse untouched eN refs")).toBe(flags.interaction);
               const tools = computerToolsForPlatform("win32", flags);
               const appTool = tools.find((tool) => tool.name === "computer_app");
               expect(!!appTool).toBe(flags.interaction || flags.launch || flags.foreground);

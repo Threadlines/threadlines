@@ -148,11 +148,25 @@ struct Snapshot {
     std::map<Text, Ref> refs;
     std::map<Text, RECT> ocrRefs;
     std::vector<PopupFrame> popups;
+    bool pointsValid = true;
 };
 struct History {
     std::deque<Snapshot> snapshots;
     std::optional<Frame> frame;
     void invalidate() { snapshots.clear(); frame.reset(); }
+    void invalidateEdit(Ref const& edited) {
+        frame.reset();
+        for (auto& snapshot : snapshots) {
+            snapshot.pointsValid = false;
+            snapshot.ocrRefs.clear();
+            // Ref numbers are local to each snapshot. Match the edited control
+            // across reads even when the tree assigned it a different number.
+            std::erase_if(snapshot.refs, [&](auto const& entry) {
+                auto const& saved = entry.second;
+                return saved.popup == edited.popup && saved.key.runtime == edited.key.runtime;
+            });
+        }
+    }
     void retain(Snapshot s) {
         snapshots.push_back(std::move(s));
         if (snapshots.size() > 3) snapshots.pop_front();
