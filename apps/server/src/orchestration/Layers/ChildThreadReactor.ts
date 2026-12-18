@@ -81,15 +81,14 @@ const STOP_GRACE = Duration.seconds(5);
  */
 const LATE_TURN_END_GRACE = Duration.seconds(20);
 
-/**
- * How long a child waits for its provider to be checked before it starts: a
- * check already running, and the one asked for after it, up to a minute each.
- */
+/** How long a child waits for its provider's check before it gives up. */
 const PROVIDER_CHECK_WAIT = Duration.minutes(2);
 
 /**
- * Whether a provider's sign-in and billing aren't known yet. After a restart
- * the last ones seen still show until its first check ends.
+ * Whether a provider's sign-in and billing aren't known yet and a check could
+ * settle them: its check is unfinished or timed out. A finished check that
+ * found the agent broken, or ready with a sign-in nobody can verify, is not
+ * waited for.
  */
 const isUnchecked = (
   providers: ReadonlyArray<ServerProvider>,
@@ -98,7 +97,10 @@ const isUnchecked = (
   const provider = providers.find((entry) => entry.instanceId === instanceId);
   return (
     provider?.enabled === true &&
-    (provider.statusReason === "provider_probe_pending" || provider.auth.status === "unknown")
+    (provider.statusReason === "provider_probe_pending" ||
+      provider.statusReason === "provider_probe_timeout" ||
+      // Not every provider says that its check timed out.
+      (provider.status === "warning" && provider.auth.status === "unknown"))
   );
 };
 

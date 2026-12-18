@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
+  ACP_REGISTRY_DRIVER_KIND,
   ChildRequestBatchId,
   ChildRequestId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
@@ -70,7 +71,7 @@ const uncheckedProvider = provider({
   auth: { status: "unknown" },
 });
 
-/** The same, showing the sign-in it had before the restart. */
+/** A provider being checked while an earlier sign-in still shows. */
 const rememberedProvider = provider({ statusReason: "provider_probe_pending" });
 
 function thread(id: ThreadId, overrides: Partial<OrchestrationThread> = {}): OrchestrationThread {
@@ -991,6 +992,45 @@ describe("ChildThreadReactor", () => {
       ),
     );
 
+    it.effect("leaves a child that already exists alone on an unchecked agent", () =>
+      withReactor([starting(), thread(CHILD)], { providers: [uncheckedProvider] }, (harness) =>
+        Effect.gen(function* () {
+          yield* settle;
+          expect(harness.startChildCalls).toEqual([REQUEST]);
+          expect(harness.providerChecks).toEqual([]);
+        }),
+      ),
+    );
+
+    // Each case is a finished check whose answer another check would not change.
+    for (const [what, checked, reason] of [
+      [
+        "was found broken",
+        provider({ status: "error", auth: { status: "unknown" } }),
+        "turned off, not installed or signed out",
+      ],
+      [
+        "is ready with a sign-in nobody can verify",
+        provider({
+          driver: ACP_REGISTRY_DRIVER_KIND,
+          status: "ready",
+          auth: { status: "unknown" },
+        }),
+        "can't verify its sign-in",
+      ],
+    ] as const) {
+      it.effect(`starts nothing on an agent that ${what}, without another check`, () =>
+        withReactor([starting()], { providers: [checked] }, (harness) =>
+          Effect.gen(function* () {
+            yield* settle;
+            expect(harness.startChildCalls).toEqual([]);
+            expect(harness.providerChecks).toEqual([]);
+            expect(settles(harness)[0]?.reply?.text).toContain(reason);
+          }),
+        ),
+      );
+    }
+
     it.effect("starts at once on an agent that is already checked", () =>
       withReactor([starting()], {}, (harness) =>
         Effect.gen(function* () {
@@ -1001,11 +1041,17 @@ describe("ChildThreadReactor", () => {
       ),
     );
 
+    const timedOutProvider = provider({
+      status: "warning",
+      statusReason: "provider_probe_timeout",
+      auth: { status: "unknown" },
+    });
     // Not every provider says that its check timed out.
-    const timedOutProvider = provider({ status: "warning", auth: { status: "unknown" } });
+    const unmarkedTimeout = provider({ status: "warning", auth: { status: "unknown" } });
     for (const [what, unchecked] of [
       ["hasn't been checked since a restart", uncheckedProvider],
       ["timed out when it was checked", timedOutProvider],
+      ["timed out without saying so", unmarkedTimeout],
     ] as const) {
       it.effect(`checks an agent that ${what}, and then starts`, () =>
         withReactor(
@@ -1026,7 +1072,7 @@ describe("ChildThreadReactor", () => {
       );
     }
 
-    it.effect("after a restart, starts nothing when the check finds billing per use", () =>
+    it.effect("starts nothing when the check finds billing per use", () =>
       withReactor(
         [starting()],
         { providers: [rememberedProvider], checkedProviders: [apiKey] },
