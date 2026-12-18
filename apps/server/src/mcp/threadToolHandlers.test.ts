@@ -537,7 +537,7 @@ describe("thread_agents", () => {
             status: "warning",
             statusReason: "provider_probe_timeout",
           }),
-          // After a restart, its last sign-in shows until it is checked.
+          // An earlier sign-in that still shows while a check runs.
           provider("remembered", "claudeAgent", { statusReason: "provider_probe_pending" }),
           // Claude, Codex and others count as not installed until checked.
           provider("starting", "claudeAgent", { ...pending, installed: false }),
@@ -554,10 +554,10 @@ describe("thread_agents", () => {
           ],
         });
 
-      const checking = "it is still being checked, so try again in a moment";
+      const checking = "it is still being checked";
       const reasons = {
         checking,
-        slow: "its last check timed out, so try again in a minute",
+        slow: "its last check timed out",
         stuck: "it couldn't open a chat when Threadlines last checked it",
         off: "it is turned off, not installed or signed out",
         signedOut: "it is turned off, not installed or signed out",

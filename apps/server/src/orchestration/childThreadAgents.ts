@@ -68,10 +68,10 @@ export function childAgentRefusal(
   // known decides below, even when a later check timed out.
   if (provider.enabled && isProviderAvailable(provider) && provider.auth.status === "unknown") {
     if (provider.statusReason === "provider_probe_pending") {
-      return "it is still being checked, so try again in a moment";
+      return "it is still being checked";
     }
     if (provider.statusReason === "provider_probe_timeout") {
-      return "its last check timed out, so try again in a minute";
+      return "its last check timed out";
     }
   }
   const available = provider.enabled && provider.installed && isProviderAvailable(provider);
