@@ -27,7 +27,8 @@ export type PushAlertReason =
   | "error"
   | "restart"
   | "start-failed"
-  | "side-failed";
+  | "side-failed"
+  | "verification-failed";
 
 export interface PushAlertIntent {
   readonly alertId: string;
@@ -165,6 +166,15 @@ export function pushAlertActionsForEvent(
             }),
           ];
         case "provider.turn.start.failed":
+          // Verification retries emit their own `verification-retry:<runId>` alert
+          // via `thread.verification-retry-failed`, so avoid alerting twice.
+          if (
+            typeof activity.payload === "object" &&
+            activity.payload !== null &&
+            (activity.payload as { verificationRetry?: unknown }).verificationRetry === true
+          ) {
+            return [];
+          }
           return [
             add({
               occurredAt: event.occurredAt,
@@ -201,6 +211,48 @@ export function pushAlertActionsForEvent(
       const { threadId, turnId, state } = event.payload;
       if (state === "interrupted") return [];
       return turnEndAlert(event.occurredAt, threadId, turnId, state === "completed");
+    }
+    case "thread.verification-finished": {
+      const { threadId, runId, turnId, status, willRetry, exitCode, timedOut } = event.payload;
+      if (status !== "failed" || willRetry) return [];
+      const detail = timedOut
+        ? "Check timed out"
+        : exitCode !== null
+          ? `Exit code ${exitCode}`
+          : null;
+      return [
+        ...(turnId !== null
+          ? [{ type: "suppress" as const, alertId: turnAlertId(turnId), threadId }]
+          : []),
+        add({
+          occurredAt: event.occurredAt,
+          alertId: `verification:${runId}`,
+          threadId,
+          kind: "failed",
+          reason: "verification-failed",
+          subjectId: runId,
+          detail,
+          holdMs: FAILED_HOLD_MS,
+        }),
+      ];
+    }
+    case "thread.verification-retry-failed": {
+      const { threadId, runId, turnId, detail } = event.payload;
+      return [
+        ...(turnId !== null
+          ? [{ type: "suppress" as const, alertId: turnAlertId(turnId), threadId }]
+          : []),
+        add({
+          occurredAt: event.occurredAt,
+          alertId: `verification-retry:${runId}`,
+          threadId,
+          kind: "failed",
+          reason: "verification-failed",
+          subjectId: runId,
+          detail: detail ?? "Retry turn could not start",
+          holdMs: FAILED_HOLD_MS,
+        }),
+      ];
     }
     case "thread.side-turn-settled": {
       const { threadId, sideTurnId, outcome, error } = event.payload;
@@ -322,6 +374,7 @@ const REASON_TEXT: Record<PushAlertReason, string> = {
   restart: "Stopped when Threadlines restarted",
   "start-failed": "Couldn't start",
   "side-failed": "Couldn't finish a side answer",
+  "verification-failed": "Verification checks failed",
 };
 
 /** An alert's reason in the words a phone shows it; a reason these rules don't know reads as itself. */

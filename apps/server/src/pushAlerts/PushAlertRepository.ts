@@ -108,6 +108,11 @@ export interface PushAlertRepositoryShape {
     dueAt: string,
     expiresAt?: string,
   ) => Effect.Effect<void, PushAlertRepositoryError>;
+  /** Releases pending `finished` alerts for a thread so they send without waiting for recheck. */
+  readonly releaseFinishedAlerts: (
+    threadId: ThreadId,
+    now: string,
+  ) => Effect.Effect<void, PushAlertRepositoryError>;
   /** A finished turn that left a plan to review goes out as "needs you". */
   readonly retypeAlert: (
     alertId: string,
@@ -326,6 +331,15 @@ const make = Effect.gen(function* () {
         `
     ).pipe(Effect.asVoid, wrap("deferAlert"));
 
+  const releaseFinishedAlerts: PushAlertRepositoryShape["releaseFinishedAlerts"] = (
+    threadId,
+    now,
+  ) =>
+    sql`
+      UPDATE push_alerts SET due_at = ${now}
+      WHERE thread_id = ${threadId} AND kind = 'finished' AND state = 'pending' AND due_at > ${now}
+    `.pipe(Effect.asVoid, wrap("releaseFinishedAlerts"));
+
   const retypeAlert: PushAlertRepositoryShape["retypeAlert"] = (alertId, kind, reason) =>
     sql`
       UPDATE push_alerts SET kind = ${kind}, reason = ${reason}
@@ -390,6 +404,7 @@ const make = Effect.gen(function* () {
     isPending,
     finishAlert,
     deferAlert,
+    releaseFinishedAlerts,
     retypeAlert,
     ensureDeliveries,
     updateDelivery,

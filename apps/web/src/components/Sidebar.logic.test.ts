@@ -618,6 +618,46 @@ describe("resolveThreadStatusPill", () => {
     ).toMatchObject({ label: "Completed", pulse: false });
   });
 
+  it("shows Verifying while checks run and Checks Failed when checks fail, allowing wrap-up after visit", () => {
+    const verifyingThread = {
+      ...baseThread,
+      latestUserMessageAt: null,
+      latestTurn: makeLatestTurn(),
+      verificationStatus: "running" as const,
+      session: {
+        ...baseThread.session,
+        status: "ready" as const,
+        orchestrationStatus: "ready" as const,
+      },
+    };
+    expect(resolveThreadStatusPill({ thread: verifyingThread })).toMatchObject({
+      label: "Verifying",
+      pulse: true,
+    });
+    expect(canMarkThreadDone(verifyingThread, { now: "2026-03-09T11:00:00.000Z" })).toBe(false);
+
+    const unseenChecksFailed = {
+      ...baseThread,
+      latestUserMessageAt: null,
+      latestTurn: makeLatestTurn(),
+      verificationStatus: "failed" as const,
+      session: {
+        ...baseThread.session,
+        status: "ready" as const,
+        orchestrationStatus: "ready" as const,
+      },
+    };
+    const failedPill = resolveThreadStatusPill({ thread: unseenChecksFailed });
+    expect(failedPill).toMatchObject({ label: "Checks Failed", pulse: false });
+    expect(canMarkThreadDone(unseenChecksFailed, { now: "2026-03-09T11:00:00.000Z" })).toBe(false);
+
+    const seenChecksFailed = {
+      ...unseenChecksFailed,
+      lastVisitedAt: "2026-03-09T11:00:00.000Z",
+    };
+    expect(canMarkThreadDone(seenChecksFailed, { now: "2026-03-09T11:05:00.000Z" })).toBe(true);
+  });
+
   it("says when an agent will come back once a seen turn has settled", () => {
     const settled = {
       ...baseThread,

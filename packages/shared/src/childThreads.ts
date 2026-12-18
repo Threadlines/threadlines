@@ -1050,6 +1050,8 @@ export interface StillGoingInput {
   readonly waitsForReset: boolean;
   /** A room agent answering on the side. */
   readonly sideAnswerRunning: boolean;
+  /** A project verification check or pending verification retry. */
+  readonly verificationRunning?: boolean | undefined;
   readonly checkBacks?: ReadonlyArray<{ readonly dormant?: true | undefined }> | undefined;
 }
 
@@ -1069,6 +1071,7 @@ export function isStillGoing(thread: StillGoingInput): boolean {
     thread.openRequestCount > 0 ||
     thread.waitsForReset ||
     thread.sideAnswerRunning ||
+    thread.verificationRunning === true ||
     hasLiveCheckBack(thread)
   );
 }
@@ -1093,6 +1096,7 @@ export function stillGoingInputOfShell(
     readonly hasActionableProposedPlan: boolean;
     readonly awaitedChildThreadCount?: number | undefined;
     readonly pendingChildApproval?: boolean | undefined;
+    readonly verificationStatus?: string | null | undefined;
     readonly checkBacks?: StillGoingInput["checkBacks"];
   },
 ): StillGoingInput {
@@ -1111,6 +1115,7 @@ export function stillGoingInputOfShell(
     openRequestCount: (shell.awaitedChildThreadCount ?? 0) + (shell.pendingChildApproval ? 1 : 0),
     waitsForReset: waitsForUsage(session),
     sideAnswerRunning: hasLiveSideTurn(shell),
+    verificationRunning: shell.verificationStatus === "running",
     checkBacks: shell.checkBacks,
   };
 }

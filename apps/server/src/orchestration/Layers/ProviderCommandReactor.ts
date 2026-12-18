@@ -5,6 +5,7 @@ import { ProjectSetupScriptRunner } from "../../project/Services/ProjectSetupScr
 import { sideAnswerBlocksTurn, liveSideTurn, liveSideTurns } from "@threadlines/shared/sideTurns";
 import * as path from "node:path";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
+import { verificationRunForRetryMessage } from "@threadlines/shared/threadVerification";
 
 import {
   type ApprovalRequestId,
@@ -1279,6 +1280,7 @@ const make = Effect.gen(function* () {
     readonly requestId?: string;
     /** The command that failed, so the client that sent it can tell it apart. */
     readonly failedCommandId?: string | null | undefined;
+    readonly verificationRetry?: boolean | undefined;
   }) =>
     orchestrationEngine.dispatch({
       type: "thread.activity.append",
@@ -1294,6 +1296,7 @@ const make = Effect.gen(function* () {
           detail: secretScrubber.scrubText(input.detail).text,
           ...(input.requestId ? { requestId: input.requestId } : {}),
           ...(input.failedCommandId ? { commandId: input.failedCommandId } : {}),
+          ...(input.verificationRetry === true ? { verificationRetry: true } : {}),
         },
         turnId: input.turnId,
         createdAt: input.createdAt,
@@ -5060,6 +5063,7 @@ const make = Effect.gen(function* () {
             detail,
             turnId: null,
             createdAt: event.payload.createdAt,
+            ...(message.trigger === "verificationRetry" ? { verificationRetry: true } : {}),
           }),
         ),
         Effect.asVoid,
@@ -5098,6 +5102,21 @@ const make = Effect.gen(function* () {
      * purpose (Stop, a report gone stale): the owed report goes with nothing
      * sent, and a request is settled by whatever took it back.
      */
+    const failVerificationRetryIfUnstarted = (detail: string | null) =>
+      message.trigger !== "verificationRetry"
+        ? Effect.void
+        : Effect.gen(function* () {
+            yield* orchestrationEngine.dispatch({
+              type: "thread.verification.retry.fail",
+              commandId: serverCommandId("verification-retry-unstarted"),
+              threadId: event.payload.threadId,
+              retryMessageId: event.payload.messageId,
+              reason: detail === null ? "cancelled" : "provider_failed",
+              ...(detail !== null ? { detail } : {}),
+              createdAt: yield* nowIso,
+            });
+          }).pipe(Effect.ignoreCause({ log: true }));
+
     const settleChildWorkForUnstartedTurn = (detail: string | null) =>
       Effect.gen(function* () {
         const latest = yield* resolveThread(event.payload.threadId);
@@ -5204,7 +5223,11 @@ const make = Effect.gen(function* () {
         Effect.andThen(handleTurnStartFailure(cause)),
         Effect.andThen(failHandOffForFailedStart(detail)),
         Effect.andThen(
-          unacknowledged && !reportStart ? settleChildWorkForUnstartedTurn(detail) : Effect.void,
+          unacknowledged && !reportStart
+            ? failVerificationRetryIfUnstarted(detail).pipe(
+                Effect.andThen(settleChildWorkForUnstartedTurn(detail)),
+              )
+            : Effect.void,
         ),
       );
       const { chainEpoch, usageBinding, threadId, messageId } = event.payload;
@@ -5264,7 +5287,11 @@ const make = Effect.gen(function* () {
     const reportCancelled = (latest: Pick<OrchestrationThread, "id" | "childRequests">) =>
       isReportDeliveryCancelled(latest, event.payload.fromThread);
     const stoppedSinceRequested = Effect.gen(function* () {
-      if (event.payload.chainEpoch === undefined && event.payload.fromThread?.kind !== "report") {
+      if (
+        event.payload.chainEpoch === undefined &&
+        event.payload.fromThread?.kind !== "report" &&
+        message.trigger !== "verificationRetry"
+      ) {
         return false;
       }
       const latest = yield* resolveThreadTurnStartGuard(event.payload.threadId);
@@ -5276,10 +5303,20 @@ const make = Effect.gen(function* () {
       const movedWhilePreparing =
         event.payload.usageBinding !== undefined &&
         (latest.pendingMove?.mode === "stop-now" || latest.move != null);
+      let verificationRetryCancelled = false;
+      if (message.trigger === "verificationRetry") {
+        const latestDetail = yield* resolveThread(event.payload.threadId);
+        verificationRetryCancelled =
+          latestDetail === undefined ||
+          latestDetail.verification?.paused === true ||
+          verificationRunForRetryMessage(latestDetail.verification, event.payload.messageId)
+            ?.willRetry !== true;
+      }
       if (
         (event.payload.chainEpoch === undefined ||
           latest.agentRequests.chainEpoch === event.payload.chainEpoch) &&
         !movedWhilePreparing &&
+        !verificationRetryCancelled &&
         !(yield* reportCancelled(latest))
       ) {
         return false;
@@ -5360,6 +5397,7 @@ const make = Effect.gen(function* () {
             }),
           ),
         );
+      yield* failVerificationRetryIfUnstarted(null);
       yield* settleChildWorkForUnstartedTurn(null);
       yield* Effect.logInfo("continue not sent: the user wrote first", {
         threadId: event.payload.threadId,
@@ -5392,6 +5430,7 @@ const make = Effect.gen(function* () {
             createdAt: yield* nowIso,
           });
         }
+        yield* failVerificationRetryIfUnstarted(null);
         yield* settleChildWorkForUnstartedTurn(null);
       });
 

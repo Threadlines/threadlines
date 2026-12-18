@@ -12,6 +12,11 @@
  */
 import { waitsForUsage } from "@threadlines/shared/usageLimits";
 import {
+  formatVerificationChildReportSuffix,
+  isVerificationLive,
+  verificationRunForTurn,
+} from "@threadlines/shared/threadVerification";
+import {
   type ChildRequestOutcome,
   CommandId,
   type MessageId,
@@ -160,6 +165,8 @@ export function childDeliveryForTurnEnd(input: {
   readonly pendingMessageId: MessageId | null;
   /** The child's background work it still waits on, as of the turn's end. */
   readonly awaitedBackgroundTaskCount: number;
+  /** True when the child's project verify script must check this turn before reporting. */
+  readonly holdForVerification?: boolean | undefined;
   /**
    * A linked computer's ledger: a turn no message started still continues a
    * request waiting on background work, since nothing else brings a linked
@@ -182,7 +189,7 @@ export function childDeliveryForTurnEnd(input: {
     return null;
   }
   if (end.outcome === "completed") {
-    if (input.awaitedBackgroundTaskCount > 0) {
+    if (input.awaitedBackgroundTaskCount > 0 || input.holdForVerification === true) {
       return {
         type: "thread.child-request.update",
         commandId: CommandId.make(
@@ -193,10 +200,13 @@ export function childDeliveryForTurnEnd(input: {
         candidateTurnId: end.turnId,
       };
     }
+    const suffix = formatVerificationChildReportSuffix(
+      verificationRunForTurn(child.verification, end.turnId),
+    );
     return settle(
       request,
       "answered",
-      childReportText(lastAnswerOfTurn(child, end.turnId, request.requestId)),
+      `${childReportText(lastAnswerOfTurn(child, end.turnId, request.requestId))}${suffix}`,
       end.turnId,
     );
   }
@@ -298,14 +308,28 @@ export function childReportForTurnEnd(input: {
   readonly child: OrchestrationThread;
   readonly end: ChildTurnEnd;
   readonly pendingMessageId: MessageId | null;
+  readonly holdForVerification?: boolean | undefined;
 }): ChildReportDelivery | null {
   const { child, end } = input;
   const entry = owedEntryForTurn(child, end.turnId);
   if (entry === undefined) return null;
+  if (end.outcome === "completed" && input.holdForVerification === true) {
+    return null;
+  }
   const owed = owedReportKeyOf(entry);
+  const completedReply =
+    end.outcome === "completed" ? reportReplyText(child, end.turnId) : undefined;
+  const verificationSuffix =
+    end.outcome === "completed"
+      ? formatVerificationChildReportSuffix(verificationRunForTurn(child.verification, end.turnId))
+      : "";
   const text =
     end.outcome === "completed"
-      ? reportReplyText(child, end.turnId)
+      ? completedReply !== undefined
+        ? `${completedReply}${verificationSuffix}`
+        : verificationSuffix.trim().length > 0
+          ? verificationSuffix.trim()
+          : undefined
       : end.outcome === "failed"
         ? reportFailureText(child, end.error ?? "Its turn did not finish.")
         : stoppedOnPurpose(child, end.turnId)
@@ -337,6 +361,7 @@ export function childDeliveryForEndedTurn(input: {
   readonly end: ChildTurnEnd;
   readonly pendingMessageId: MessageId | null;
   readonly awaitedBackgroundTaskCount: number;
+  readonly holdForVerification?: boolean | undefined;
 }): ChildDelivery | ChildReportDelivery | null {
   return childDeliveryForTurnEnd(input) ?? childReportForTurnEnd(input);
 }
@@ -394,7 +419,7 @@ export function childReportAfterRestart(
         ? // A turn a Stop named was stopped on purpose, restart or not (rule 6).
           undefined
         : turn?.state === "completed"
-          ? reportReplyText(child, turnId)
+          ? `${reportReplyText(child, turnId)}${formatVerificationChildReportSuffix(verificationRunForTurn(child.verification, turnId))}`
           : turn?.state === "error"
             ? reportFailureText(child, child.session?.lastError ?? "Its turn did not finish.")
             : `'${child.title}' was interrupted by a Threadlines restart. Send it a message with thread_send to continue.`;
@@ -475,10 +500,13 @@ export function childDeliveryForQuietCandidate(
   if (request.status !== "awaiting_background" || request.candidateTurnId === undefined) {
     return null;
   }
+  const suffix = formatVerificationChildReportSuffix(
+    verificationRunForTurn(child.verification, request.candidateTurnId),
+  );
   return settle(
     request,
     "answered",
-    childReportText(lastAnswerOfTurn(child, request.candidateTurnId, request.requestId)),
+    `${childReportText(lastAnswerOfTurn(child, request.candidateTurnId, request.requestId))}${suffix}`,
     request.candidateTurnId,
   );
 }
@@ -497,6 +525,7 @@ export function isQuietCandidate(
     request.candidateTurnId !== undefined &&
     child.latestTurn?.turnId === request.candidateTurnId &&
     child.latestTurn.state !== "running" &&
+    !isVerificationLive(child.verification) &&
     (session === null ||
       (session.status !== "running" &&
         session.status !== "starting" &&
@@ -576,10 +605,13 @@ export function childDeliveryAfterRestart(
       : null;
   if (waiting !== null) return waiting;
   if (finishedTurnId !== null) {
+    const verificationSuffix = formatVerificationChildReportSuffix(
+      verificationRunForTurn(child.verification, finishedTurnId),
+    );
     return settle(
       request,
       "answered",
-      childReportText(lastAnswerOfTurn(child, finishedTurnId, request.requestId)),
+      `${childReportText(lastAnswerOfTurn(child, finishedTurnId, request.requestId))}${verificationSuffix}`,
       finishedTurnId,
     );
   }

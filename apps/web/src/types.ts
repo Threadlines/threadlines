@@ -67,6 +67,8 @@ import type {
   ThreadMessageOrigin,
   OutsideAgentRef,
   OrchestrationOutsideWork,
+  OrchestrationThreadVerificationState,
+  SidebarVerificationStatus,
 } from "@threadlines/contracts";
 
 export type SessionPhase = "disconnected" | "connecting" | "ready" | "running";
@@ -353,6 +355,12 @@ export interface Thread {
   subagents?: ReadonlyArray<OrchestrationSubagent>;
   /** Workflow runs the thread's agents started. Never capped. */
   workflowRuns?: ReadonlyArray<OrchestrationWorkflowRun>;
+  /** Project verification check runs and pause state. Carried by the detail stream. */
+  verification?: OrchestrationThreadVerificationState | null;
+  /** Latest verification status for sidebar pills (mirrors ThreadShell.verificationStatus). */
+  verificationStatus?: SidebarVerificationStatus | null;
+  /** Whether automatic verification checks are paused on this thread. */
+  verificationPaused?: boolean;
 }
 
 export interface ThreadShell {
@@ -493,6 +501,10 @@ export interface ThreadShell {
   voiceActive?: boolean;
   /** See Thread.diffStatBaselineTurnCount. */
   diffStatBaselineTurnCount?: number;
+  /** See Thread.verificationStatus. */
+  verificationStatus?: SidebarVerificationStatus | null;
+  /** See Thread.verificationPaused. */
+  verificationPaused?: boolean;
 }
 
 export interface ThreadTurnState {
@@ -606,6 +618,10 @@ export interface SidebarThreadSummary {
   moveStatus?: ThreadMoveStatus;
   /** See Thread.checkBacks. */
   checkBacks?: ReadonlyArray<OrchestrationCheckBack>;
+  /** See Thread.verificationStatus. */
+  verificationStatus?: SidebarVerificationStatus | null;
+  /** See Thread.verificationPaused. */
+  verificationPaused?: boolean;
 }
 
 export interface ThreadSession {

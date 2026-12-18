@@ -34,6 +34,8 @@ import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionT
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { effectiveRequestCeiling, narrowerModeCeiling } from "@threadlines/shared/childThreads";
+import { verifyProjectScript } from "@threadlines/shared/projectScripts";
+import { hasTerminalVerificationForTurn } from "@threadlines/shared/threadVerification";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import { childModelRefusal } from "../childThreadAgents.ts";
 import {
@@ -46,6 +48,7 @@ import {
   childDeliveryAfterRestart,
   childDeliveryForQuietCandidate,
   childReportAfterRestart,
+  childReportForTurnEnd,
   finishedTurnAfterRestart,
   isHeldByContinueAtReset,
   isQuietCandidate,
@@ -58,6 +61,7 @@ import {
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { ThreadBootstrap } from "../Services/ThreadBootstrap.ts";
+import { VerificationReactor } from "../Services/VerificationReactor.ts";
 
 /**
  * How long a child that was finishing its own background work has to stay
@@ -135,7 +139,16 @@ const isStillPending = (
 
 type ReactorEvent = Extract<
   OrchestrationEvent,
-  { type: "thread.child-request-submitted" | "thread.child-request-updated" | "thread.session-set" }
+  {
+    type:
+      | "thread.child-request-submitted"
+      | "thread.child-request-updated"
+      | "thread.session-set"
+      | "thread.verification-finished"
+      | "thread.verification-skipped"
+      | "thread.verification-cancelled"
+      | "thread.verification-retry-failed";
+  }
 >;
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
@@ -167,6 +180,7 @@ export const makeChildThreadReactor = Effect.gen(function* () {
   const providerRegistry = yield* ProviderRegistry;
   const threads = yield* ProjectionThreadRepository;
   const turns = yield* ProjectionTurnRepository;
+  const verificationReactorOption = yield* Effect.serviceOption(VerificationReactor);
 
   const readThread = (threadId: ThreadId) =>
     snapshots.getThreadDetailById(threadId).pipe(
@@ -555,6 +569,22 @@ export const makeChildThreadReactor = Effect.gen(function* () {
       }
     });
 
+  const childNeedsVerificationForTurn = (child: OrchestrationThread, turnId: TurnId) =>
+    Effect.gen(function* () {
+      if (
+        child.verification?.paused === true ||
+        child.interactionMode === "plan" ||
+        hasTerminalVerificationForTurn(child.verification, turnId)
+      ) {
+        return false;
+      }
+      const project = yield* snapshots.getProjectShellById(child.projectId).pipe(
+        Effect.map(Option.getOrUndefined),
+        Effect.orElseSucceed(() => undefined),
+      );
+      return project?.kind === "workspace" && verifyProjectScript(project.scripts) !== null;
+    });
+
   const settleIfStillQuiet = (parentId: ThreadId, childId: ThreadId, requestId: ChildRequestId) =>
     Effect.gen(function* () {
       const [parent, child] = [yield* readThread(parentId), yield* readThread(childId)];
@@ -565,11 +595,114 @@ export const makeChildThreadReactor = Effect.gen(function* () {
       if (!isQuietCandidate(child, request) || familyWorkStopped(parent)) {
         return;
       }
+      if (
+        request.candidateTurnId !== undefined &&
+        Option.isSome(verificationReactorOption) &&
+        (yield* childNeedsVerificationForTurn(child, request.candidateTurnId))
+      ) {
+        yield* verificationReactorOption.value.ensureTurnVerified(
+          child.id,
+          request.candidateTurnId,
+        );
+        return;
+      }
       const delivery = childDeliveryForQuietCandidate(child, request);
       if (delivery !== null) {
         yield* dispatch(
           { ...delivery, threadId: parent.id, createdAt: yield* nowIso },
           "deliver a quiet child's answer",
+        );
+      }
+    });
+
+  const onChildVerificationSettled = (childId: ThreadId, settledTurnId: TurnId | null) =>
+    Effect.gen(function* () {
+      const child = yield* readThread(childId);
+      if (child === undefined || child.parentThreadId === null) {
+        return;
+      }
+      const parent = yield* readThread(child.parentThreadId);
+      if (parent !== undefined && !familyWorkStopped(parent)) {
+        for (const request of parent.childRequests.open) {
+          if (
+            request.childThreadId !== child.id ||
+            request.remote !== undefined ||
+            request.status !== "awaiting_background"
+          ) {
+            continue;
+          }
+          if (!isQuietCandidate(child, request)) {
+            continue;
+          }
+          const delivery = childDeliveryForQuietCandidate(child, request);
+          if (delivery !== null) {
+            yield* dispatch(
+              { ...delivery, threadId: parent.id, createdAt: yield* nowIso },
+              "deliver a child's verified answer",
+            );
+          }
+        }
+      }
+      const targetTurnId = settledTurnId ?? child.latestTurn?.turnId ?? null;
+      if (
+        targetTurnId !== null &&
+        child.latestTurn?.turnId === targetTurnId &&
+        child.latestTurn.state === "completed" &&
+        !childHasLiveWork(child) &&
+        (child.childRequests.owedReports ?? []).length > 0
+      ) {
+        const delivery = childReportForTurnEnd({
+          child,
+          end: { turnId: targetTurnId, outcome: "completed" },
+          pendingMessageId: null,
+          holdForVerification: false,
+        });
+        if (delivery !== null) {
+          yield* dispatch(
+            { ...delivery, threadId: child.id, createdAt: yield* nowIso },
+            "deliver a child's verified owed report",
+          );
+        }
+      }
+    });
+
+  const reconcileAwaitingBackgroundRequest = (parentId: ThreadId, requestId: ChildRequestId) =>
+    Effect.gen(function* () {
+      const parent = yield* readThread(parentId);
+      if (parent === undefined || familyWorkStopped(parent)) return;
+      const request = parent.childRequests.open.find(
+        (entry) =>
+          entry.requestId === requestId &&
+          entry.remote === undefined &&
+          entry.status === "awaiting_background",
+      );
+      if (request === undefined) return;
+      const child = yield* readThread(request.childThreadId);
+      if (child === undefined || !isQuietCandidate(child, request)) return;
+      if (
+        request.candidateTurnId !== undefined &&
+        Option.isSome(verificationReactorOption) &&
+        child.verification?.paused !== true &&
+        child.interactionMode !== "plan" &&
+        !hasTerminalVerificationForTurn(child.verification, request.candidateTurnId)
+      ) {
+        const project = yield* snapshots.getProjectShellById(child.projectId).pipe(
+          Effect.map(Option.getOrUndefined),
+          Effect.orElseSucceed(() => undefined),
+        );
+        if (project?.kind === "workspace" && verifyProjectScript(project.scripts) !== null) {
+          yield* verificationReactorOption.value.ensureTurnVerified(
+            child.id,
+            request.candidateTurnId,
+          );
+          return;
+        }
+      }
+      const delivery = childDeliveryForQuietCandidate(child, request);
+      if (delivery !== null) {
+        yield* dispatch(
+          { ...delivery, threadId: parent.id, createdAt: yield* nowIso },
+          "deliver a child's verified answer after awaiting_background landed",
         );
       }
     });
@@ -849,6 +982,31 @@ export const makeChildThreadReactor = Effect.gen(function* () {
         yield* onChildSession(event.payload.threadId);
         return;
       }
+      if (event.type === "thread.verification-finished") {
+        if (!event.payload.willRetry) {
+          yield* onChildVerificationSettled(event.payload.threadId, event.payload.turnId);
+        }
+        return;
+      }
+      if (event.type === "thread.verification-skipped") {
+        yield* onChildVerificationSettled(event.payload.threadId, event.payload.run.turnId);
+        return;
+      }
+      if (event.type === "thread.verification-cancelled") {
+        yield* onChildVerificationSettled(event.payload.threadId, null);
+        return;
+      }
+      if (event.type === "thread.verification-retry-failed") {
+        yield* onChildVerificationSettled(event.payload.threadId, event.payload.turnId);
+        return;
+      }
+      if (
+        event.type === "thread.child-request-updated" &&
+        event.payload.status === "awaiting_background"
+      ) {
+        yield* reconcileAwaitingBackgroundRequest(event.payload.threadId, event.payload.requestId);
+        return;
+      }
       const startsNow =
         event.type === "thread.child-request-submitted"
           ? event.payload.request.status === "starting"
@@ -895,7 +1053,11 @@ export const makeChildThreadReactor = Effect.gen(function* () {
       Stream.runForEach(events, (event) =>
         event.type === "thread.child-request-submitted" ||
         event.type === "thread.child-request-updated" ||
-        event.type === "thread.session-set"
+        event.type === "thread.session-set" ||
+        event.type === "thread.verification-finished" ||
+        event.type === "thread.verification-skipped" ||
+        event.type === "thread.verification-cancelled" ||
+        event.type === "thread.verification-retry-failed"
           ? worker.enqueue(event)
           : Effect.void,
       ),

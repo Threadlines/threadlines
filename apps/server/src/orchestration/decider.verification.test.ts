@@ -1,0 +1,533 @@
+import {
+  ChildRequestBatchId,
+  ChildRequestId,
+  CommandId,
+  DEFAULT_PROVIDER_INTERACTION_MODE,
+  EventId,
+  MessageId,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+  TurnId,
+  VerificationRunId,
+  type OrchestrationEvent,
+  type OrchestrationReadModel,
+  type OrchestrationVerificationRun,
+} from "@threadlines/contracts";
+import * as Effect from "effect/Effect";
+import { describe, expect, it } from "vite-plus/test";
+
+import { userAskedForTurn } from "./continueTurns.ts";
+import { decideOrchestrationCommand } from "./decider.ts";
+import { createEmptyReadModel, projectEvent } from "./projector.ts";
+
+const NOW = "2026-12-18T10:00:00.000Z";
+const PROJECT = ProjectId.make("project-verify");
+const PARENT = ThreadId.make("thread-parent");
+const THREAD = ThreadId.make("thread-verify");
+const TURN_1 = TurnId.make("turn-1");
+const RUN_1 = VerificationRunId.make("vrun-1");
+const MODEL = {
+  instanceId: ProviderInstanceId.make("codex"),
+  model: "gpt-5-codex",
+};
+
+let seq = 1;
+async function applyEvents(
+  model: OrchestrationReadModel,
+  events: OrchestrationEvent | ReadonlyArray<OrchestrationEvent>,
+): Promise<OrchestrationReadModel> {
+  let next = model;
+  const list = Array.isArray(events) ? events : [events];
+  for (const event of list) {
+    next = await Effect.runPromise(
+      projectEvent(next, {
+        ...event,
+        sequence: seq++,
+      }),
+    );
+  }
+  return next;
+}
+
+function makeEvent<T extends OrchestrationEvent["type"]>(
+  type: T,
+  aggregateKind: "project" | "thread",
+  aggregateId: ProjectId | ThreadId,
+  payload: Extract<OrchestrationEvent, { type: T }>["payload"],
+): OrchestrationEvent {
+  const id = seq;
+  return {
+    sequence: id,
+    eventId: EventId.make(`evt-${id}`),
+    aggregateKind,
+    aggregateId,
+    type,
+    occurredAt: NOW,
+    commandId: CommandId.make(`cmd-${id}`),
+    causationEventId: null,
+    correlationId: CommandId.make(`cmd-${id}`),
+    metadata: {},
+    payload,
+  } as unknown as OrchestrationEvent;
+}
+
+async function seedProjectAndThread(options?: { withVerifyScript?: boolean }) {
+  let model = createEmptyReadModel(NOW);
+  model = await applyEvents(
+    model,
+    makeEvent("project.created", "project", PROJECT, {
+      projectId: PROJECT,
+      kind: "workspace",
+      title: "Verify Repo",
+      workspaceRoot: "/tmp/verify-repo",
+      defaultModelSelection: null,
+      scripts:
+        options?.withVerifyScript === false
+          ? []
+          : [
+              {
+                id: "verify",
+                name: "Test",
+                command: "pnpm test",
+                icon: "test",
+                runOnWorktreeCreate: false,
+                verifyOnTurnEnd: true,
+                verifyMaxRetries: 2,
+                verifyTimeoutSeconds: 120,
+              },
+            ],
+      createdAt: NOW,
+      updatedAt: NOW,
+    }),
+  );
+  model = await applyEvents(
+    model,
+    makeEvent("thread.created", "thread", THREAD, {
+      threadId: THREAD,
+      projectId: PROJECT,
+      title: "Verify thread",
+      modelSelection: MODEL,
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "auto-accept-edits",
+      branch: null,
+      worktreePath: null,
+      createdAt: NOW,
+      updatedAt: NOW,
+    }),
+  );
+  return model;
+}
+
+function makeRun(
+  overrides: Partial<OrchestrationVerificationRun> = {},
+): OrchestrationVerificationRun {
+  return {
+    runId: RUN_1,
+    turnId: TURN_1,
+    rootTurnId: TURN_1,
+    scriptId: "verify",
+    scriptName: "Test",
+    command: "pnpm test",
+    trigger: "auto",
+    status: "running",
+    attempt: 0,
+    maxRetries: 2,
+    startedAt: NOW,
+    ...overrides,
+  };
+}
+
+describe("decider verification", () => {
+  it("rejects project.meta.update with more than one verifyOnTurnEnd script", async () => {
+    const readModel = await seedProjectAndThread({ withVerifyScript: false });
+    const exit = await Effect.runPromiseExit(
+      decideOrchestrationCommand({
+        command: {
+          type: "project.meta.update",
+          commandId: CommandId.make("cmd-two-verify"),
+          projectId: PROJECT,
+          scripts: [
+            {
+              id: "test",
+              name: "Test",
+              command: "pnpm test",
+              icon: "test",
+              runOnWorktreeCreate: false,
+              verifyOnTurnEnd: true,
+            },
+            {
+              id: "lint",
+              name: "Lint",
+              command: "pnpm lint",
+              icon: "lint",
+              runOnWorktreeCreate: false,
+              verifyOnTurnEnd: true,
+            },
+          ],
+        },
+        readModel,
+      }),
+    );
+
+    expect(exit._tag).toBe("Failure");
+  });
+
+  it("cancels an active verification run on user stop, new turn, pause, and archive", async () => {
+    const base = await seedProjectAndThread();
+    const withRunning = await applyEvents(
+      base,
+      makeEvent("thread.verification-started", "thread", THREAD, {
+        threadId: THREAD,
+        run: makeRun(),
+      }),
+    );
+
+    const onInterrupt = await Effect.runPromise(
+      decideOrchestrationCommand({
+        command: {
+          type: "thread.turn.interrupt",
+          commandId: CommandId.make("cmd-interrupt"),
+          threadId: THREAD,
+          createdAt: NOW,
+        },
+        readModel: withRunning,
+      }),
+    );
+    const interruptEvents = Array.isArray(onInterrupt) ? onInterrupt : [onInterrupt];
+    expect(interruptEvents.some((e) => e.type === "thread.verification-cancelled")).toBe(true);
+
+    const onPause = await Effect.runPromise(
+      decideOrchestrationCommand({
+        command: {
+          type: "thread.verification.pause.set",
+          commandId: CommandId.make("cmd-pause"),
+          threadId: THREAD,
+          paused: true,
+          createdAt: NOW,
+        },
+        readModel: withRunning,
+      }),
+    );
+    const pauseEvents = Array.isArray(onPause) ? onPause : [onPause];
+    expect(pauseEvents.map((e) => e.type)).toEqual([
+      "thread.verification-pause-set",
+      "thread.verification-cancelled",
+    ]);
+
+    const onUserTurn = await Effect.runPromise(
+      decideOrchestrationCommand({
+        command: {
+          type: "thread.turn.start",
+          commandId: CommandId.make("cmd-user-turn"),
+          threadId: THREAD,
+          message: {
+            messageId: MessageId.make("msg-user-2"),
+            role: "user",
+            text: "Wait, do something else",
+            attachments: [],
+          },
+          modelSelection: MODEL,
+          runtimeMode: "auto-accept-edits",
+          interactionMode: "default",
+          createdAt: NOW,
+        },
+        readModel: withRunning,
+      }),
+    );
+    const turnEvents = Array.isArray(onUserTurn) ? onUserTurn : [onUserTurn];
+    expect(turnEvents.some((e) => e.type === "thread.verification-cancelled")).toBe(true);
+
+    const onArchive = await Effect.runPromise(
+      decideOrchestrationCommand({
+        command: {
+          type: "thread.archive",
+          commandId: CommandId.make("cmd-archive"),
+          threadId: THREAD,
+        },
+        readModel: withRunning,
+      }),
+    );
+    const archiveEvents = Array.isArray(onArchive) ? onArchive : [onArchive];
+    expect(archiveEvents.some((e) => e.type === "thread.verification-cancelled")).toBe(true);
+  });
+
+  it("cancels live verification when checkpoint revert is requested", async () => {
+    const base = await seedProjectAndThread();
+    const withRunning = await applyEvents(
+      base,
+      makeEvent("thread.verification-started", "thread", THREAD, {
+        threadId: THREAD,
+        run: makeRun(),
+      }),
+    );
+
+    const result = await Effect.runPromise(
+      decideOrchestrationCommand({
+        command: {
+          type: "thread.checkpoint.revert",
+          commandId: CommandId.make("cmd-revert"),
+          threadId: THREAD,
+          turnCount: 0,
+          createdAt: NOW,
+        },
+        readModel: withRunning,
+      }),
+    );
+
+    const events = Array.isArray(result) ? result : [result];
+    expect(events.map((e) => e.type)).toEqual([
+      "thread.verification-cancelled",
+      "thread.checkpoint-revert-requested",
+    ]);
+  });
+
+  it("rejects stale verificationRetry turn start after cancellation or pause, and rejects manual verify while a turn is running", async () => {
+    const base = await seedProjectAndThread();
+    const retryMsgId = MessageId.make("msg-stale-retry");
+    const cancelledModel = {
+      ...base,
+      threads: base.threads.map((t) =>
+        t.id === THREAD
+          ? {
+              ...t,
+              latestTurn: {
+                turnId: TURN_1,
+                state: "completed" as const,
+                requestedAt: NOW,
+                startedAt: NOW,
+                completedAt: NOW,
+                assistantMessageId: null,
+              },
+              verification: {
+                paused: false,
+                runs: [
+                  makeRun({
+                    status: "failed",
+                    willRetry: false,
+                    retryMessageId: retryMsgId,
+                    exhaustedReason: "cancelled",
+                  }),
+                ],
+              },
+            }
+          : t,
+      ),
+    };
+
+    const staleRetryExit = await Effect.runPromiseExit(
+      decideOrchestrationCommand({
+        command: {
+          type: "thread.turn.start",
+          commandId: CommandId.make("cmd-stale-retry"),
+          threadId: THREAD,
+          message: {
+            messageId: retryMsgId,
+            role: "user",
+            text: "Stale retry",
+            attachments: [],
+          },
+          trigger: "verificationRetry",
+          modelSelection: MODEL,
+          runtimeMode: "auto-accept-edits",
+          interactionMode: "default",
+          createdAt: NOW,
+        },
+        readModel: cancelledModel,
+      }),
+    );
+    expect(staleRetryExit._tag).toBe("Failure");
+
+    const runningTurnModel = {
+      ...base,
+      threads: base.threads.map((t) =>
+        t.id === THREAD
+          ? {
+              ...t,
+              latestTurn: {
+                turnId: TURN_1,
+                state: "running" as const,
+                requestedAt: NOW,
+                startedAt: NOW,
+                completedAt: null,
+                assistantMessageId: null,
+              },
+            }
+          : t,
+      ),
+    };
+    const manualDuringTurnExit = await Effect.runPromiseExit(
+      decideOrchestrationCommand({
+        command: {
+          type: "thread.verification.run",
+          commandId: CommandId.make("cmd-manual-while-running"),
+          threadId: THREAD,
+          createdAt: NOW,
+        },
+        readModel: runningTurnModel,
+      }),
+    );
+    expect(manualDuringTurnExit._tag).toBe("Failure");
+  });
+
+  it("rebinds a held child request on verificationRetry without creating a duplicate owedReport", async () => {
+    let model = await seedProjectAndThread();
+    model = await applyEvents(
+      model,
+      makeEvent("thread.created", "thread", PARENT, {
+        threadId: PARENT,
+        projectId: PROJECT,
+        title: "Parent thread",
+        modelSelection: MODEL,
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "auto-accept-edits",
+        branch: null,
+        worktreePath: null,
+        createdAt: NOW,
+        updatedAt: NOW,
+      }),
+    );
+    // Mark THREAD as a child of PARENT with an open awaiting_background request
+    // and an owed report on the failed turn.
+    const failedTurnMessageId = MessageId.make("msg-child-1");
+    const retryMessageId = MessageId.make("msg-child-retry");
+    const requestId = ChildRequestId.make("creq-1");
+    model = {
+      ...model,
+      threads: model.threads.map((t) => {
+        if (t.id === PARENT) {
+          return {
+            ...t,
+            childRequests: {
+              ...t.childRequests,
+              open: [
+                {
+                  requestId,
+                  batchId: ChildRequestBatchId.make("batch-1"),
+                  kind: "start",
+                  from: { participantId: null },
+                  callerTurnId: TurnId.make("parent-turn-1"),
+                  deliveryEpoch: 0,
+                  status: "awaiting_background",
+                  candidateTurnId: TURN_1,
+                  childThreadId: THREAD,
+                  childMessageId: failedTurnMessageId,
+                  launch: {
+                    title: "Verify thread",
+                    prompt: "Do the work",
+                    modelSelection: MODEL,
+                    runtimeMode: "auto-accept-edits",
+                    interactionMode: "default",
+                    reportBack: true,
+                    runSetup: false,
+                    workspace: { kind: "project_folder" },
+                  },
+                  createdAt: NOW,
+                },
+              ],
+            },
+          };
+        }
+        if (t.id === THREAD) {
+          return {
+            ...t,
+            parentThreadId: PARENT,
+            attachedToParent: true,
+            latestTurn: {
+              turnId: TURN_1,
+              state: "completed" as const,
+              requestedAt: NOW,
+              startedAt: NOW,
+              completedAt: NOW,
+              assistantMessageId: null,
+            },
+            childRequests: {
+              ...t.childRequests,
+              owedReports: [
+                {
+                  deliveryEpoch: 0,
+                  attachmentEpoch: 0,
+                  turnId: TURN_1,
+                  createdAt: NOW,
+                },
+              ],
+            },
+            verification: {
+              paused: false,
+              runs: [
+                makeRun({
+                  status: "failed",
+                  willRetry: true,
+                  retryMessageId,
+                }),
+              ],
+            },
+          };
+        }
+        return t;
+      }),
+    };
+
+    const result = await Effect.runPromise(
+      decideOrchestrationCommand({
+        command: {
+          type: "thread.turn.start",
+          commandId: CommandId.make("cmd-verify-retry"),
+          threadId: THREAD,
+          message: {
+            messageId: retryMessageId,
+            role: "user",
+            text: "Fix failing verification",
+            attachments: [],
+          },
+          trigger: "verificationRetry",
+          modelSelection: MODEL,
+          runtimeMode: "auto-accept-edits",
+          interactionMode: "default",
+          createdAt: NOW,
+        },
+        readModel: model,
+      }),
+    );
+
+    const events = Array.isArray(result) ? result : [result];
+    const rebound = events.find((e) => e.type === "thread.child-request-updated");
+    expect(rebound).toBeDefined();
+    expect(rebound?.payload).toMatchObject({
+      threadId: PARENT,
+      requestId,
+      status: "running",
+      childMessageId: retryMessageId,
+    });
+    // Must drop the stale owedReport for the failed turn and NOT create a duplicate owedReport.
+    expect(events.some((e) => e.type === "thread.child-report-dropped")).toBe(true);
+    expect(events.some((e) => e.type === "thread.child-report-owed")).toBe(false);
+  });
+
+  it("does not treat verificationRetry as userAskedForTurn in continueTurns", () => {
+    expect(
+      userAskedForTurn({
+        id: MessageId.make("m1"),
+        role: "user",
+        text: "Retry",
+        trigger: "verificationRetry",
+        turnId: null,
+        streaming: false,
+        createdAt: NOW,
+        updatedAt: NOW,
+      }),
+    ).toBe(false);
+    expect(
+      userAskedForTurn({
+        id: MessageId.make("m2"),
+        role: "user",
+        text: "Continue",
+        trigger: "serverRestart",
+        turnId: null,
+        streaming: false,
+        createdAt: NOW,
+        updatedAt: NOW,
+      }),
+    ).toBe(true);
+  });
+});

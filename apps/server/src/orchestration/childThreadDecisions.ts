@@ -17,6 +17,7 @@ import { CHILD_REPORT_MESSAGE_ID_PREFIX } from "../persistence/activityPayloadCo
 import { holdsRuntimeCheckBack } from "@threadlines/shared/checkBacks";
 import { hasLiveCommandRun } from "@threadlines/shared/commandRuns";
 import { hasLiveSideTurn } from "@threadlines/shared/sideTurns";
+import { isVerificationLive } from "@threadlines/shared/threadVerification";
 import { exceedsRuntimeMode, saferRuntimeMode } from "@threadlines/shared/runtimeMode";
 import {
   ChildRequestBatchId,
@@ -1753,6 +1754,7 @@ export function childHasLiveWork(
     (running && hasLiveCommandRun(thread.commandRuns)) ||
     (thread.queuedFollowUps ?? []).length > 0 ||
     hasLiveSideTurn(thread) ||
+    isVerificationLive(thread.verification) ||
     thread.childRequests.open.length > 0
   );
 }
@@ -1788,6 +1790,7 @@ export function threadIsStillGoing(thread: OrchestrationThread): boolean {
     openRequestCount: thread.childRequests.open.length,
     waitsForReset: waitsForUsage(session),
     sideAnswerRunning: hasLiveSideTurn(thread),
+    verificationRunning: isVerificationLive(thread.verification),
     checkBacks: thread.checkBacks,
   });
 }

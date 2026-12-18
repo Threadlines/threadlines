@@ -793,4 +793,198 @@ it.layer(NodeServices.layer)("PushAlerts", (it) => {
       }),
     ),
   );
+
+  it.effect(
+    "holds finished alert across long verification (extending expiry) and releases on pass",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { harness } = yield* startedWithPhone;
+          const nowIso = () =>
+            Clock.currentTimeMillis.pipe(Effect.map((ms) => new Date(ms).toISOString()));
+
+          harness.state.thread = makeThread({
+            latestTurn: { turnId: "turn-v1", state: "completed" } as never,
+            verification: {
+              paused: false,
+              runs: [
+                {
+                  runId: "vrun-1" as never,
+                  turnId: "turn-v1" as never,
+                  rootTurnId: "turn-v1" as never,
+                  scriptId: "verify",
+                  scriptName: "Test",
+                  command: "pnpm test",
+                  trigger: "auto",
+                  status: "running",
+                  attempt: 0,
+                  maxRetries: 2,
+                  startedAt: yield* nowIso(),
+                },
+              ],
+            },
+          });
+
+          yield* appended(harness, "thread.turn-diff-completed", {
+            threadId: THREAD,
+            turnId: "turn-v1",
+            checkpointTurnCount: 1,
+            checkpointRef: "refs/threadlines/checkpoints/1",
+            status: "ready",
+            files: [{ path: "src/a.ts", kind: "modified", additions: 1, deletions: 0 }],
+            assistantMessageId: null,
+            completedAt: yield* nowIso(),
+            completesTurn: true,
+          });
+
+          // Advance well past the default 10-minute alert expiry while verification runs:
+          // must stay deferred and NOT expire or send prematurely.
+          yield* settleMinutes(12);
+          assert.strictEqual(harness.sent.length, 0);
+
+          // Verification finishes passed: finished alert releases promptly.
+          harness.state.thread = makeThread({
+            latestTurn: { turnId: "turn-v1", state: "completed" } as never,
+            verification: {
+              paused: false,
+              runs: [
+                {
+                  runId: "vrun-1" as never,
+                  turnId: "turn-v1" as never,
+                  rootTurnId: "turn-v1" as never,
+                  scriptId: "verify",
+                  scriptName: "Test",
+                  command: "pnpm test",
+                  trigger: "auto",
+                  status: "passed",
+                  attempt: 0,
+                  maxRetries: 2,
+                  startedAt: yield* nowIso(),
+                  finishedAt: yield* nowIso(),
+                  durationMs: 720_000,
+                  exitCode: 0,
+                  timedOut: false,
+                  outputTail: "ok",
+                },
+              ],
+            },
+          });
+          yield* appended(harness, "thread.verification-finished", {
+            threadId: THREAD,
+            runId: "vrun-1",
+            status: "passed",
+            finishedAt: yield* nowIso(),
+            durationMs: 720_000,
+            exitCode: 0,
+            timedOut: false,
+            outputTail: "ok",
+            willRetry: false,
+            exhaustedReason: null,
+            createdAt: yield* nowIso(),
+          });
+          yield* settle(2_000);
+          assert.strictEqual(harness.sent.length, 1);
+          assert.strictEqual(harness.sent[0]!.kind, "finished");
+        }),
+      ),
+  );
+
+  it.effect(
+    "suppresses finished alert and sends a failure alert when verification exhausts retries",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { harness } = yield* startedWithPhone;
+          const nowIso = () =>
+            Clock.currentTimeMillis.pipe(Effect.map((ms) => new Date(ms).toISOString()));
+
+          harness.state.thread = makeThread({
+            latestTurn: { turnId: "turn-v2", state: "completed" } as never,
+            verification: {
+              paused: false,
+              runs: [
+                {
+                  runId: "vrun-2" as never,
+                  turnId: "turn-v2" as never,
+                  rootTurnId: "turn-v2" as never,
+                  scriptId: "verify",
+                  scriptName: "Test",
+                  command: "pnpm test",
+                  trigger: "auto",
+                  status: "running",
+                  attempt: 2,
+                  maxRetries: 2,
+                  startedAt: yield* nowIso(),
+                },
+              ],
+            },
+          });
+
+          yield* appended(harness, "thread.turn-diff-completed", {
+            threadId: THREAD,
+            turnId: "turn-v2",
+            checkpointTurnCount: 1,
+            checkpointRef: "refs/threadlines/checkpoints/1",
+            status: "ready",
+            files: [{ path: "src/a.ts", kind: "modified", additions: 1, deletions: 0 }],
+            assistantMessageId: null,
+            completedAt: yield* nowIso(),
+            completesTurn: true,
+          });
+          yield* settle(FINISHED_HOLD_MS + 5_000);
+          assert.strictEqual(harness.sent.length, 0);
+
+          harness.state.thread = makeThread({
+            latestTurn: { turnId: "turn-v2", state: "completed" } as never,
+            verification: {
+              paused: false,
+              runs: [
+                {
+                  runId: "vrun-2" as never,
+                  turnId: "turn-v2" as never,
+                  rootTurnId: "turn-v2" as never,
+                  scriptId: "verify",
+                  scriptName: "Test",
+                  command: "pnpm test",
+                  trigger: "auto",
+                  status: "failed",
+                  attempt: 2,
+                  maxRetries: 2,
+                  startedAt: yield* nowIso(),
+                  finishedAt: yield* nowIso(),
+                  durationMs: 3_000,
+                  exitCode: 1,
+                  timedOut: false,
+                  outputTail: "FAIL",
+                  willRetry: false,
+                  exhaustedReason: "max_retries",
+                },
+              ],
+            },
+          });
+          yield* appended(harness, "thread.verification-finished", {
+            threadId: THREAD,
+            runId: "vrun-2",
+            status: "failed",
+            finishedAt: yield* nowIso(),
+            durationMs: 3_000,
+            exitCode: 1,
+            timedOut: false,
+            outputTail: "FAIL",
+            willRetry: false,
+            exhaustedReason: "max_retries",
+            createdAt: yield* nowIso(),
+          });
+          yield* settle(FINISHED_HOLD_MS + 5_000);
+          assert.strictEqual(harness.sent.length, 1);
+          assert.strictEqual(harness.sent[0]!.kind, "failed");
+          const opened = openAlert(
+            harness.sent[0]!.payload,
+            harness.receiver.getPrivateKey(),
+            harness.auth,
+          );
+          assert.include(opened.notification.body, "Verification checks failed");
+        }),
+      ),
+  );
 });

@@ -1,14 +1,26 @@
-import type {
-  ProjectScript,
-  ProjectScriptIcon,
-  ResolvedKeybindingsConfig,
+import {
+  DEFAULT_VERIFY_MAX_RETRIES,
+  DEFAULT_VERIFY_TIMEOUT_SECONDS,
+  MAX_VERIFY_MAX_RETRIES,
+  MAX_VERIFY_TIMEOUT_SECONDS,
+  MIN_VERIFY_TIMEOUT_SECONDS,
+  type ProjectScript,
+  type ProjectScriptIcon,
+  type ResolvedKeybindingsConfig,
 } from "@threadlines/contracts";
 import {
+  verifyMaxRetriesOf,
+  verifyProjectScript,
+  verifyTimeoutSecondsOf,
+} from "@threadlines/shared/projectScripts";
+import {
   BugIcon,
+  CheckCircle2Icon,
   ChevronDownIcon,
   FlaskConicalIcon,
   HammerIcon,
   ListChecksIcon,
+  PauseIcon,
   PlayIcon,
   PlusIcon,
   SettingsIcon,
@@ -49,7 +61,7 @@ import {
 } from "./ui/dialog";
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
-import { Menu, MenuItem, MenuPopup, MenuShortcut, MenuTrigger } from "./ui/menu";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuShortcut, MenuTrigger } from "./ui/menu";
 import { Popover, PopoverPopup, PopoverTrigger } from "./ui/popover";
 import { Switch } from "./ui/switch";
 import { Textarea } from "./ui/textarea";
@@ -83,13 +95,32 @@ export interface NewProjectScriptInput {
   command: string;
   icon: ProjectScriptIcon;
   runOnWorktreeCreate: boolean;
+  verifyOnTurnEnd?: boolean;
+  verifyMaxRetries?: number;
+  verifyTimeoutSeconds?: number;
   keybinding: string | null;
+}
+
+const VERIFY_RETRY_OPTIONS = Array.from(
+  { length: MAX_VERIFY_MAX_RETRIES + 1 },
+  (_, index) => index,
+);
+
+function formatScriptMenuLabel(script: ProjectScript): string {
+  const tags: string[] = [];
+  if (script.runOnWorktreeCreate) tags.push("setup");
+  if (script.verifyOnTurnEnd) tags.push("verify");
+  return tags.length > 0 ? `${script.name} (${tags.join(", ")})` : script.name;
 }
 
 interface ProjectScriptsControlProps {
   scripts: ProjectScript[];
   keybindings: ResolvedKeybindingsConfig;
   preferredScriptId?: string | null;
+  verificationPaused?: boolean | undefined;
+  verificationRunning?: boolean | undefined;
+  onRunVerification?: (() => void) | undefined;
+  onToggleVerificationPaused?: ((paused: boolean) => void) | undefined;
   onRunScript: (script: ProjectScript) => void;
   onAddScript: (input: NewProjectScriptInput) => Promise<void> | void;
   onUpdateScript: (scriptId: string, input: NewProjectScriptInput) => Promise<void> | void;
@@ -100,6 +131,10 @@ export default function ProjectScriptsControl({
   scripts,
   keybindings,
   preferredScriptId = null,
+  verificationPaused = false,
+  verificationRunning = false,
+  onRunVerification,
+  onToggleVerificationPaused,
   onRunScript,
   onAddScript,
   onUpdateScript,
@@ -113,9 +148,16 @@ export default function ProjectScriptsControl({
   const [icon, setIcon] = useState<ProjectScriptIcon>("play");
   const [iconPickerOpen, setIconPickerOpen] = useState(false);
   const [runOnWorktreeCreate, setRunOnWorktreeCreate] = useState(false);
+  const [verifyOnTurnEnd, setVerifyOnTurnEnd] = useState(false);
+  const [verifyMaxRetries, setVerifyMaxRetries] = useState(DEFAULT_VERIFY_MAX_RETRIES);
+  const [verifyTimeoutSeconds, setVerifyTimeoutSeconds] = useState(
+    String(DEFAULT_VERIFY_TIMEOUT_SECONDS),
+  );
   const [keybinding, setKeybinding] = useState("");
   const [validationError, setValidationError] = useState<string | null>(null);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+
+  const verifyScript = useMemo(() => verifyProjectScript(scripts), [scripts]);
 
   const primaryScript = useMemo(() => {
     if (preferredScriptId) {
@@ -155,6 +197,18 @@ export default function ProjectScriptsControl({
       setValidationError("Command is required.");
       return;
     }
+    const parsedTimeout = Number(verifyTimeoutSeconds.trim());
+    if (
+      verifyOnTurnEnd &&
+      (!Number.isInteger(parsedTimeout) ||
+        parsedTimeout < MIN_VERIFY_TIMEOUT_SECONDS ||
+        parsedTimeout > MAX_VERIFY_TIMEOUT_SECONDS)
+    ) {
+      setValidationError(
+        `Timeout must be a whole number between ${MIN_VERIFY_TIMEOUT_SECONDS} and ${MAX_VERIFY_TIMEOUT_SECONDS} seconds.`,
+      );
+      return;
+    }
 
     setValidationError(null);
     try {
@@ -173,6 +227,9 @@ export default function ProjectScriptsControl({
         command: trimmedCommand,
         icon,
         runOnWorktreeCreate,
+        verifyOnTurnEnd,
+        verifyMaxRetries,
+        verifyTimeoutSeconds: verifyOnTurnEnd ? parsedTimeout : DEFAULT_VERIFY_TIMEOUT_SECONDS,
         keybinding: keybindingRule?.key ?? null,
       } satisfies NewProjectScriptInput;
       if (editingScriptId) {
@@ -194,6 +251,9 @@ export default function ProjectScriptsControl({
     setIcon("play");
     setIconPickerOpen(false);
     setRunOnWorktreeCreate(false);
+    setVerifyOnTurnEnd(false);
+    setVerifyMaxRetries(DEFAULT_VERIFY_MAX_RETRIES);
+    setVerifyTimeoutSeconds(String(DEFAULT_VERIFY_TIMEOUT_SECONDS));
     setKeybinding("");
     setValidationError(null);
     setDialogOpen(true);
@@ -206,6 +266,9 @@ export default function ProjectScriptsControl({
     setIcon(script.icon);
     setIconPickerOpen(false);
     setRunOnWorktreeCreate(script.runOnWorktreeCreate);
+    setVerifyOnTurnEnd(script.verifyOnTurnEnd === true);
+    setVerifyMaxRetries(verifyMaxRetriesOf(script));
+    setVerifyTimeoutSeconds(String(verifyTimeoutSecondsOf(script)));
     setKeybinding(keybindingValueForCommand(keybindings, commandForProjectScript(script.id)) ?? "");
     setValidationError(null);
     setDialogOpen(true);
@@ -264,9 +327,7 @@ export default function ProjectScriptsControl({
                     onClick={() => onRunScript(script)}
                   >
                     <ScriptIcon icon={script.icon} className="size-4" />
-                    <span className="truncate">
-                      {script.runOnWorktreeCreate ? `${script.name} (setup)` : script.name}
-                    </span>
+                    <span className="truncate">{formatScriptMenuLabel(script)}</span>
                     <span className="relative ms-auto flex h-6 min-w-6 items-center justify-end">
                       {shortcutLabel && (
                         <MenuShortcut className="ms-0 transition-opacity group-hover:opacity-0 group-focus-visible:opacity-0">
@@ -295,6 +356,36 @@ export default function ProjectScriptsControl({
                   </MenuItem>
                 );
               })}
+              {verifyScript !== null && (onRunVerification || onToggleVerificationPaused) ? (
+                <>
+                  <MenuSeparator />
+                  {onRunVerification ? (
+                    <MenuItem
+                      className={dropdownItemClassName}
+                      disabled={verificationRunning}
+                      onClick={onRunVerification}
+                    >
+                      <CheckCircle2Icon className="size-4" />
+                      Run verify check
+                    </MenuItem>
+                  ) : null}
+                  {onToggleVerificationPaused ? (
+                    <MenuItem
+                      className={dropdownItemClassName}
+                      onClick={() => onToggleVerificationPaused(!verificationPaused)}
+                    >
+                      {verificationPaused ? (
+                        <PlayIcon className="size-4" />
+                      ) : (
+                        <PauseIcon className="size-4" />
+                      )}
+                      {verificationPaused
+                        ? "Resume checks on this thread"
+                        : "Pause checks on this thread"}
+                    </MenuItem>
+                  ) : null}
+                </>
+              ) : null}
               <MenuItem className={dropdownItemClassName} onClick={openAddDialog}>
                 <PlusIcon className="size-4" />
                 Add action
@@ -332,6 +423,9 @@ export default function ProjectScriptsControl({
           setCommand("");
           setIcon("play");
           setRunOnWorktreeCreate(false);
+          setVerifyOnTurnEnd(false);
+          setVerifyMaxRetries(DEFAULT_VERIFY_MAX_RETRIES);
+          setVerifyTimeoutSeconds(String(DEFAULT_VERIFY_TIMEOUT_SECONDS));
           setKeybinding("");
           setValidationError(null);
         }}
@@ -426,6 +520,63 @@ export default function ProjectScriptsControl({
                   onCheckedChange={(checked) => setRunOnWorktreeCreate(Boolean(checked))}
                 />
               </label>
+              <div className="space-y-3 rounded-md border border-border/70 px-3 py-2.5">
+                <label className="flex items-center justify-between gap-3 text-sm">
+                  <div className="space-y-0.5">
+                    <div>Verify after edits</div>
+                    <p className="text-xs text-muted-foreground">
+                      Runs in the background after edits and asks the agent to fix failures.
+                    </p>
+                  </div>
+                  <Switch
+                    checked={verifyOnTurnEnd}
+                    onCheckedChange={(checked) => setVerifyOnTurnEnd(Boolean(checked))}
+                  />
+                </label>
+                {verifyOnTurnEnd ? (
+                  <div className="grid grid-cols-1 gap-3 border-t border-border/60 pt-2.5 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <Label>Auto-fix retries</Label>
+                      <div
+                        role="group"
+                        aria-label="Auto-fix retries"
+                        className="flex flex-wrap items-center gap-1"
+                      >
+                        {VERIFY_RETRY_OPTIONS.map((count) => {
+                          const selected = verifyMaxRetries === count;
+                          return (
+                            <button
+                              key={count}
+                              type="button"
+                              aria-pressed={selected}
+                              onClick={() => setVerifyMaxRetries(count)}
+                              className={`h-8 min-w-8 rounded-md border px-2 font-mono text-xs tabular-nums transition-colors ${
+                                selected
+                                  ? "border-primary bg-primary/10 font-medium text-foreground"
+                                  : "border-border/70 text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                              }`}
+                            >
+                              {count}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="script-verify-timeout">Timeout (seconds)</Label>
+                      <Input
+                        id="script-verify-timeout"
+                        type="number"
+                        min={MIN_VERIFY_TIMEOUT_SECONDS}
+                        max={MAX_VERIFY_TIMEOUT_SECONDS}
+                        step={10}
+                        value={verifyTimeoutSeconds}
+                        onChange={(event) => setVerifyTimeoutSeconds(event.target.value)}
+                      />
+                    </div>
+                  </div>
+                ) : null}
+              </div>
               {validationError && <p className="text-sm text-destructive">{validationError}</p>}
             </form>
           </DialogPanel>

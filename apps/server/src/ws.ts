@@ -384,6 +384,12 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
       | "thread.secret-request-settled"
       | "thread.secret-request-removed"
       | "thread.secret-request-notes-delivered"
+      | "thread.verification-started"
+      | "thread.verification-finished"
+      | "thread.verification-skipped"
+      | "thread.verification-cancelled"
+      | "thread.verification-retry-failed"
+      | "thread.verification-pause-set"
       | "thread.handed-back"
       | "thread.parent-attachment-set"
       | "thread.pull-request-dismissed";
@@ -438,6 +444,12 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
     event.type === "thread.secret-request-settled" ||
     event.type === "thread.secret-request-removed" ||
     event.type === "thread.secret-request-notes-delivered" ||
+    event.type === "thread.verification-started" ||
+    event.type === "thread.verification-finished" ||
+    event.type === "thread.verification-skipped" ||
+    event.type === "thread.verification-cancelled" ||
+    event.type === "thread.verification-retry-failed" ||
+    event.type === "thread.verification-pause-set" ||
     // Which pull request rows are closed lives on the shell, but a detail
     // snapshot writes the shell too: one read before a close and delivered
     // after it would undo the close, so the change follows the snapshot here.

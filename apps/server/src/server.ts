@@ -102,6 +102,8 @@ import { RealtimeVoiceDevicesLive } from "./orchestration/Layers/RealtimeVoiceDe
 import { ProviderCommandReactorLive } from "./orchestration/Layers/ProviderCommandReactor.ts";
 import { ChildThreadReactorLive } from "./orchestration/Layers/ChildThreadReactor.ts";
 import { GoalWaitReactorLive } from "./orchestration/Layers/GoalWaitReactor.ts";
+import { VerificationReactorLive } from "./orchestration/Layers/VerificationReactor.ts";
+import { VerificationRunnerLive } from "./verification/VerificationRunner.ts";
 import { ThreadContextSeedBuilderLive } from "./provider/contextSeed/ThreadContextSeedBuilder.ts";
 import { CheckpointReactorLive } from "./orchestration/Layers/CheckpointReactor.ts";
 import { ThreadDeletionReactorLive } from "./orchestration/Layers/ThreadDeletionReactor.ts";
@@ -494,9 +496,11 @@ const ReactorLayerLive = Layer.empty.pipe(
   Layer.provideMerge(ComputerLinksLayerLive),
   Layer.provideMerge(ChildThreadReactorLive),
   Layer.provideMerge(
-    Layer.mergeAll(CheckpointReactorLive, ThreadStorageEstimatorLive).pipe(
-      Layer.provideMerge(ThreadDeletionReactorLive),
-    ),
+    Layer.mergeAll(
+      CheckpointReactorLive,
+      ThreadStorageEstimatorLive,
+      VerificationReactorLive.pipe(Layer.provide(VerificationRunnerLive)),
+    ).pipe(Layer.provideMerge(ThreadDeletionReactorLive)),
   ),
   Layer.provideMerge(ThreadDiffStatBaselineReactorLive),
   Layer.provideMerge(SleepInhibitorLive),
