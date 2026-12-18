@@ -1759,7 +1759,7 @@ describe("ChatView (full app): moving a thread to another computer", () => {
         () => document.querySelector<HTMLElement>('[data-after-move-message="msg-arrival"]'),
         "The arrival message should show as Threadlines' row.",
       );
-      expect(arrivalRow.textContent).toContain("Threadlines·to the agent, about the move");
+      expect(arrivalRow.textContent).toContain("Threadlines · to the agent, about the move");
       expect(arrivalRow.textContent).toContain(
         "This thread moved from Mac mini to this computer, and your session was restarted for it.",
       );

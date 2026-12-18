@@ -298,6 +298,13 @@ import { useKept, useStableHandlers } from "../../hooks/useStableIdentity";
 import { shallow } from "zustand/vanilla/shallow";
 import { RoomReviewTag } from "./RoomReviewTag";
 import {
+  CaptionAgentName,
+  CaptionName,
+  CaptionSeparator,
+  CHAT_CAPTION_TEXT_CLASS,
+  ChatCaption,
+} from "./ChatCaption";
+import {
   foldedSideExchanges,
   sideLive,
   sideResult,
@@ -3432,18 +3439,11 @@ function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "me
     <div className="flex flex-col items-end">
       {addressee ? (
         <div
-          className="mb-1 pr-1 text-xs leading-4 text-muted-foreground select-none"
+          className={cn("mb-1 pr-1 select-none", CHAT_CAPTION_TEXT_CLASS)}
           data-message-addressee=""
+          data-chat-caption=""
         >
-          to{" "}
-          {addressee.entry ? (
-            <RoomAgentIcon
-              entry={addressee.entry}
-              className="mr-1 inline-flex size-3 align-[-2px]"
-              iconClassName="size-3"
-            />
-          ) : null}
-          <span className="font-medium text-foreground">{addressee.name}</span>
+          to <CaptionAgentName agent={addressee} />
           {onTheSide ? " · on the side" : null}
         </div>
       ) : null}
@@ -3716,7 +3716,13 @@ function AgentMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "m
           turnId={agentLine.turnId}
           asWritten={agentLine.asWritten}
         >
-          <span className="min-w-0 truncate text-muted-foreground">→ {description.to}</span>
+          <span
+            className="min-w-0 truncate text-muted-foreground"
+            data-room-agent-message-to=""
+            data-chat-caption=""
+          >
+            to <CaptionAgentName agent={{ name: description.to, entry: description.toEntry }} />
+          </span>
           {description.kind ? (
             <>
               <span className="shrink-0 text-muted-foreground/50">·</span>
@@ -3735,24 +3741,31 @@ function AgentMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "m
       data-room-agent-message={message.requestKind ?? "message"}
       title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
     >
-      <div className="mb-1 flex min-h-5 min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[10.5px] text-muted-foreground">
+      <ChatCaption>
         <span className="min-w-0 truncate">
-          {fromOwnStretch ? `to ${description.to}` : `${description.from} → ${description.to}`}
+          {fromOwnStretch ? null : (
+            <>
+              <CaptionAgentName
+                agent={{ name: description.from, entry: description.fromEntry }}
+              />{" "}
+            </>
+          )}
+          to <CaptionAgentName agent={{ name: description.to, entry: description.toEntry }} />
         </span>
         {description.kind ? (
           <>
-            <span className="shrink-0 text-muted-foreground/50">·</span>
+            <CaptionSeparator />
             <span className="shrink-0">{description.kind}</span>
           </>
         ) : null}
         {description.review ? (
           <>
-            <span className="shrink-0 text-muted-foreground/50">·</span>
+            <CaptionSeparator />
             <RoomReviewTag request={message} timestampFormat={ctx.timestampFormat} />
           </>
         ) : null}
         {message.text.length > 0 && !fold.folded ? (
-          <div className={AGENT_MESSAGE_COPY_CLASS}>
+          <div className={cn(AGENT_MESSAGE_COPY_CLASS, "pl-1.5")}>
             <MessageCopyButton
               text={message.text}
               ariaLabel="Copy message"
@@ -3762,7 +3775,7 @@ function AgentMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "m
             />
           </div>
         ) : null}
-      </div>
+      </ChatCaption>
       {/* Inside the asker's stretch its line already sets the question off. */}
       {fromOwnStretch ? body : <div className="border-l border-border pl-3">{body}</div>}
       {outcome(!fromOwnStretch)}
@@ -3891,11 +3904,11 @@ function ThreadMessageTimelineRow({
       data-thread-message={origin.kind}
       title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
     >
-      <div className="mb-1 flex min-h-5 min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[10.5px] text-muted-foreground">
+      <ChatCaption>
         {ctx.onOpenThread && (source.openable || source.linked) ? (
           <button
             type="button"
-            className="min-w-0 cursor-pointer truncate text-foreground/85 underline-offset-2 transition-colors hover:text-foreground hover:underline"
+            className="min-w-0 cursor-pointer truncate font-medium text-foreground underline-offset-2 hover:underline"
             data-thread-message-author={origin.threadId}
             onClick={() =>
               ctx.onOpenThread?.(
@@ -3908,19 +3921,16 @@ function ThreadMessageTimelineRow({
             {author}
           </button>
         ) : (
-          <span
-            className="min-w-0 truncate text-foreground/85"
-            data-thread-message-author={origin.threadId}
-          >
+          <CaptionName className="min-w-0 truncate" data-thread-message-author={origin.threadId}>
             {author}
-          </span>
+          </CaptionName>
         )}
-        <span className="shrink-0 text-muted-foreground/50">·</span>
+        <CaptionSeparator />
         <span className="min-w-0 truncate" data-thread-message-kind>
           {computer.length > 0 ? `${kindWord} from ${computer}` : kindWord}
         </span>
         {message.text.length > 0 && !fold.folded ? (
-          <div className={AGENT_MESSAGE_COPY_CLASS}>
+          <div className={cn(AGENT_MESSAGE_COPY_CLASS, "pl-1.5")}>
             <MessageCopyButton
               text={message.text}
               ariaLabel="Copy message"
@@ -3930,7 +3940,7 @@ function ThreadMessageTimelineRow({
             />
           </div>
         ) : null}
-      </div>
+      </ChatCaption>
       <div className="border-l border-border pl-3">
         <AgentMessageBody
           text={message.text}
@@ -3984,14 +3994,14 @@ function OutsideAgentMessageTimelineRow({
       data-outside-agent-message={origin.connectionId}
       title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
     >
-      <div className="mb-1 flex min-h-5 min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[10.5px] text-muted-foreground">
-        <span className="min-w-0 truncate text-foreground/85" data-outside-agent-message-author>
+      <ChatCaption>
+        <CaptionName className="min-w-0 truncate" data-outside-agent-message-author="">
           {origin.name}
-        </span>
-        <span className="shrink-0 text-muted-foreground/50">·</span>
+        </CaptionName>
+        <CaptionSeparator />
         <span className="min-w-0 truncate">outside Threadlines</span>
         {message.text.length > 0 && !fold.folded ? (
-          <div className={AGENT_MESSAGE_COPY_CLASS}>
+          <div className={cn(AGENT_MESSAGE_COPY_CLASS, "pl-1.5")}>
             <MessageCopyButton
               text={message.text}
               ariaLabel="Copy message"
@@ -4001,7 +4011,7 @@ function OutsideAgentMessageTimelineRow({
             />
           </div>
         ) : null}
-      </div>
+      </ChatCaption>
       <div className="border-l border-border pl-3">
         <AgentMessageBody
           text={message.text}
@@ -4052,12 +4062,12 @@ function AfterMoveMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind
       data-after-move-message={message.id}
       title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
     >
-      <div className="mb-1 flex min-h-5 min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[10.5px] text-muted-foreground">
-        <span className="min-w-0 truncate text-foreground">Threadlines</span>
-        <span className="shrink-0">·</span>
+      <ChatCaption>
+        <CaptionName className="min-w-0 truncate">Threadlines</CaptionName>
+        <CaptionSeparator />
         <span className="min-w-0 truncate">to the agent, about the move</span>
         {message.text.length > 0 && !fold.folded ? (
-          <div className={AGENT_MESSAGE_COPY_CLASS}>
+          <div className={cn(AGENT_MESSAGE_COPY_CLASS, "pl-1.5")}>
             <MessageCopyButton
               text={message.text}
               ariaLabel="Copy message"
@@ -4067,7 +4077,7 @@ function AfterMoveMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind
             />
           </div>
         ) : null}
-      </div>
+      </ChatCaption>
       <div className="border-l border-border pl-3">
         <AgentMessageBody
           text={message.text}
@@ -4105,27 +4115,33 @@ function InviteMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "
       data-room-agent-message="invite"
       title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
     >
-      <div className="mb-1 flex min-h-5 min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[10.5px] text-muted-foreground">
-        <span className="min-w-0 truncate">{`${description.from} → ${description.to}`}</span>
-        <span className="shrink-0 text-muted-foreground/50">·</span>
+      <ChatCaption>
+        <span className="min-w-0 truncate">
+          <CaptionAgentName agent={{ name: description.from, entry: description.fromEntry }} /> to{" "}
+          <CaptionAgentName agent={{ name: description.to, entry: description.toEntry }} />
+        </span>
+        <CaptionSeparator />
         <span className="shrink-0" data-room-invite-status>
           {description.status}
         </span>
-      </div>
+      </ChatCaption>
       {message.invite !== undefined ? (
         <div className="border-l border-border pl-3">
           <p className="text-sm text-muted-foreground" data-chat-find-body="">
             {message.invite.reason}
           </p>
-          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 font-mono text-[10.5px] text-muted-foreground">
+          <div
+            className={cn("mt-0.5 flex min-w-0 items-center", CHAT_CAPTION_TEXT_CLASS)}
+            data-chat-caption=""
+          >
             <span className="min-w-0 truncate">
               {message.invite.billing.label}
               {message.invite.billing.perUse ? " · billed per use" : ""}
             </span>
-            <span className="shrink-0 text-muted-foreground/50">·</span>
+            <CaptionSeparator />
             <button
               type="button"
-              className="shrink-0 hover:text-foreground"
+              className="shrink-0 cursor-pointer transition-colors hover:text-foreground"
               aria-expanded={showRequest}
               onClick={() => setShowRequest((shown) => !shown)}
             >
@@ -4160,26 +4176,37 @@ function SideAnswerReplyTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
   const ctx = use(TimelineRowCtx);
   const { message } = row;
   const labels = messageAgentLabels(ctx.roomAgents, message, ctx.agentModelLabeler);
-  const nameOf = (participantId: ThreadParticipantId | null | undefined) =>
-    labels?.get(roomAgentKey(participantId))?.name ?? "an agent";
-  const from = nameOf(message.fromAgent?.participantId);
-  const to = nameOf(message.participantId);
+  const agentOf = (participantId: ThreadParticipantId | null | undefined) => {
+    const label = labels?.get(roomAgentKey(participantId));
+    return label ? <CaptionAgentName agent={label} /> : "an agent";
+  };
+  const from = agentOf(message.fromAgent?.participantId);
+  const to = agentOf(message.participantId);
   const request =
     message.requestId !== undefined ? ctx.sideAnswerRequests.get(message.requestId) : undefined;
   const what = request?.requestKind === "ask" ? "answer" : "review";
   return (
     <p
-      className="min-w-0 truncate px-1 font-mono text-[10.5px] text-muted-foreground"
+      className={cn("min-w-0 truncate px-1", CHAT_CAPTION_TEXT_CLASS)}
       data-room-agent-message="side-answer-reply"
+      data-chat-caption=""
       title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
     >
-      {message.requestOutcome === "cancelled" || message.notSent
-        ? `${from}'s ${what} was not sent to ${to}: stopped first`
-        : ctx.queuedFollowUpIds.has(message.id)
-          ? `Reply queued for ${to}`
-          : request?.requestOutcome === "failed"
-            ? `Told ${to} that no ${what} came`
-            : `Sent ${from}'s ${what} to ${to}`}
+      {message.requestOutcome === "cancelled" || message.notSent ? (
+        <>
+          {from}'s {what} was not sent to {to}: stopped first
+        </>
+      ) : ctx.queuedFollowUpIds.has(message.id) ? (
+        <>Reply queued for {to}</>
+      ) : request?.requestOutcome === "failed" ? (
+        <>
+          Told {to} that no {what} came
+        </>
+      ) : (
+        <>
+          Sent {from}'s {what} to {to}
+        </>
+      )}
     </p>
   );
 }
@@ -5261,30 +5288,37 @@ function ReviewGroupTimelineRow({ row }: { row: ReviewGroupRow }) {
   const { timestampFormat, roomAgents, agentModelLabeler, routeThreadKey } = use(TimelineRowCtx);
   const open = useAgentMessageOpened(routeThreadKey, row.id);
   const question = row.members[0]!.view.question;
-  const names = row.members.map(
+  const agents = row.members.map(
     ({ view }) =>
       messageAgentLabels(roomAgents, view.question, agentModelLabeler)?.get(
         roomAgentKey(view.participantId),
-      )?.name ?? "Former agent",
+      ) ?? { name: "Former agent", entry: undefined },
   );
+  // "A, B and C", each name with its mark: the list's own words between them.
+  const joins = new Intl.ListFormat("en-GB")
+    .formatToParts(agents.map((agent) => agent.name))
+    .filter((part) => part.type === "literal")
+    .map((part) => part.value);
+  const names = agents.map((agent, index) => (
+    <Fragment key={row.members[index]!.view.sideTurnId}>
+      {index > 0 ? joins[index - 1] : null}
+      <CaptionAgentName agent={agent} />
+    </Fragment>
+  ));
   return (
     <div
       data-review-group=""
       className={cn("px-1 pt-1 text-muted-foreground", !question.fromAgent && "text-right")}
     >
-      <div
-        className={cn(
-          "flex items-center gap-2 font-mono text-[11px] leading-5",
-          !question.fromAgent && "justify-end",
-        )}
-      >
-        <span className="truncate">to {new Intl.ListFormat("en-GB").format(names)}</span>
+      <ChatCaption className={cn("mb-0 flex-nowrap", !question.fromAgent && "justify-end")}>
+        <span className="min-w-0 truncate">to {names}</span>
+        <CaptionSeparator />
         <RoomReviewTag
           request={question}
           timestampFormat={timestampFormat}
           label="independent review"
         />
-      </div>
+      </ChatCaption>
       <button
         type="button"
         aria-expanded={open}
@@ -6980,7 +7014,9 @@ function AgentAuthorLine({
     // The thread's own agent with no name to give (MessagesTimeline's
     // ownAgentLabels absent) goes unnamed.
     return agent === null ? null : (
-      <div className="mb-1 font-mono text-[10.5px] text-muted-foreground">an agent that left</div>
+      <div className={cn("mb-1", CHAT_CAPTION_TEXT_CLASS)} data-chat-caption="">
+        an agent that left
+      </div>
     );
   }
   return (

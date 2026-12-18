@@ -802,6 +802,10 @@ export interface RoomAgentMessageDescription {
   readonly from: string;
   /** The agent it is for. */
   readonly to: string;
+  /** The writer's provider, for its mark; undefined when the room has none. */
+  readonly fromEntry: ProviderInstanceEntry | undefined;
+  /** The provider of the agent it is for. */
+  readonly toEntry: ProviderInstanceEntry | undefined;
   /** "question on the side", "handed off", "reply"; null for a review, which has its tag. */
   readonly kind: string | null;
   readonly review: boolean;
@@ -831,6 +835,8 @@ export function describeRoomAgentMessage(input: {
     input.labels?.get(roomAgentKey(participantId))?.name ?? "an agent";
   const from = nameOf(message.fromAgent.participantId);
   const to = nameOf(message.participantId);
+  const entryOf = (participantId: ThreadParticipantId | null | undefined) =>
+    input.labels?.get(roomAgentKey(participantId))?.entry;
   const kind =
     message.requestKind === "ask"
       ? "question on the side"
@@ -862,7 +868,15 @@ export function describeRoomAgentMessage(input: {
                 ? `Cancelled: ${to} left the room.`
                 : `Cancelled before ${to} answered.${reason}`
               : null;
-  return { from, to, kind, review: message.requestKind === "review", outcomeNote };
+  return {
+    from,
+    to,
+    fromEntry: entryOf(message.fromAgent.participantId),
+    toEntry: entryOf(message.participantId),
+    kind,
+    review: message.requestKind === "review",
+    outcomeNote,
+  };
 }
 
 /** An agent's invite waiting for the user, as the card above the message box shows it. */
@@ -916,6 +930,9 @@ export function pendingRoomInvite(
 export interface RoomInviteDescription {
   readonly from: string;
   readonly to: string;
+  /** The providers of both, for their marks; undefined when the room has none. */
+  readonly fromEntry: ProviderInstanceEntry | undefined;
+  readonly toEntry: ProviderInstanceEntry | undefined;
   /** "waiting for you", "review only", "review only, waiting its turn", "added to the thread", "not now". */
   readonly status: string;
   /** How it ended without its review, when it did. */
@@ -961,7 +978,16 @@ export function describeRoomInvite(input: {
           : message.requestOutcome === "cancelled"
             ? `Cancelled.${reason}`
             : null;
-  return { from, to, status, outcomeNote };
+  const entryOf = (participantId: ThreadParticipantId | null | undefined) =>
+    input.labels?.get(roomAgentKey(participantId))?.entry;
+  return {
+    from,
+    to,
+    fromEntry: entryOf(message.fromAgent?.participantId),
+    toEntry: entryOf(message.participantId),
+    status,
+    outcomeNote,
+  };
 }
 
 const shortRevision = (revision: string) =>
