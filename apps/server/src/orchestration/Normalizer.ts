@@ -9,10 +9,14 @@ import {
   type ChatAttachment,
   type ClientOrchestrationCommand,
   type OrchestrationCommand,
+  type OrchestrationMessage,
+  type OrchestrationThread,
   OrchestrationDispatchCommandError,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+  SIDE_ANSWER_OUTCOME_ACTIVITY_KIND,
+  type SideTurnId,
   type ThreadForkContextPayload,
 } from "@threadlines/contracts";
 import {
@@ -39,9 +43,10 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import { VcsProvisioningService } from "../vcs/VcsProvisioningService.ts";
 import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
 import { makeRoomGit } from "../mcp/roomGit.ts";
-import { roomReviewAccess } from "@threadlines/shared/sideTurns";
+import { liveSideTurn, roomReviewAccess } from "@threadlines/shared/sideTurns";
 import { inviteAnswerRefusal } from "./agentInvites.ts";
 import { claimsServerLineage } from "./childThreadDecisions.ts";
+import { roomAgentName } from "./messageAgentModels.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
 
 const FORK_CONTEXT_SOURCE_EXCERPT_CHARS = 2_000;
@@ -59,6 +64,63 @@ export const toDispatchCommandError = (cause: unknown, fallbackMessage: string) 
         message: cause instanceof Error ? cause.message : fallbackMessage,
         cause,
       });
+
+function forkAuthor(
+  thread: OrchestrationThread,
+  message: OrchestrationMessage,
+  nameInvites: boolean,
+): string | undefined {
+  if (message.sideTurnId === undefined && !(nameInvites && message.requestKind === "invite")) {
+    return transcriptAuthor(message);
+  }
+  const author =
+    message.role === "assistant"
+      ? (message.participantId ?? null)
+      : message.fromAgent?.participantId;
+  if (author === undefined) return transcriptAuthor(message);
+  // Guests have a departure time from the moment they are invited.
+  if (
+    thread.participants.some(
+      (agent) => agent.id === author && agent.leftAt !== null && !agent.guest,
+    )
+  ) {
+    return "an agent that has left";
+  }
+  return roomAgentName(thread, author, message);
+}
+
+// Cut at the chosen answer's finish. Questions appear when asked (once per
+// review batch or invite), main replies when started, and side replies when finished.
+// Keep steps through that instant and put the chosen answer last, even on ties.
+function sideForkTimeline(thread: OrchestrationThread, source: OrchestrationMessage) {
+  const outcomes = new Map<SideTurnId, string>();
+  for (const activity of thread.activities) {
+    if (activity.kind === SIDE_ANSWER_OUTCOME_ACTIVITY_KIND && activity.sideTurnId !== undefined) {
+      outcomes.set(activity.sideTurnId, activity.createdAt);
+    }
+  }
+  const position = (message: OrchestrationMessage) =>
+    message.role === "assistant" && message.sideTurnId !== undefined
+      ? (outcomes.get(message.sideTurnId) ?? message.updatedAt)
+      : message.createdAt;
+  const end = Date.parse(position(source));
+  const reviews = new Set<string>();
+  const messages = thread.messages.filter((message) => {
+    if (!reachedAgent(message, thread) || Date.parse(position(message)) > end) return false;
+    if (message.role === "assistant" && message.sideTurnId !== undefined) {
+      return !message.streaming && !liveSideTurn(thread, message.sideTurnId);
+    }
+    if (message.requestKind === "review" || message.requestKind === "invite") {
+      const group = message.reviewInput?.batchId ?? message.requestId ?? message.sideTurnId;
+      if (group !== undefined) {
+        if (reviews.has(group)) return false;
+        reviews.add(group);
+      }
+    }
+    return true;
+  });
+  return { messages, position, end };
+}
 
 function buildForkThreadTitle(text: string): string {
   const normalized = text.replace(/\s+/g, " ").trim();
@@ -392,14 +454,20 @@ export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
       }
 
       const replacesUserPrompt = sourceMessage.role === "user" && !isCrossProjectFork;
-      // Editing a user prompt replaces that prompt. Keep it out of the
-      // context-seed fallback so the provider never sees both the old and the
-      // edited instruction. Assistant/system anchors still carry the selected
-      // message as background before the new continuation instruction.
-      // Only what an agent was given: a pass that never ran stays out.
-      const sourceMessages = sourceThread.messages
-        .slice(0, replacesUserPrompt ? selectedIndex : selectedIndex + 1)
-        .filter((message) => reachedAgent(message, sourceThread));
+      const sideFork =
+        sourceMessage.sideTurnId !== undefined && sourceMessage.role === "assistant"
+          ? sideForkTimeline(sourceThread, sourceMessage)
+          : null;
+      // Editing a user prompt replaces it. Other anchors remain in the seed.
+      const sourceMessages =
+        sideFork?.messages ??
+        sourceThread.messages
+          .slice(0, replacesUserPrompt ? selectedIndex : selectedIndex + 1)
+          .filter((message) => reachedAgent(message, sourceThread));
+      const throughSource = (entry: Parameters<typeof compareTranscriptOrder>[0]) =>
+        sideFork
+          ? Date.parse(entry.createdAt) <= sideFork.end
+          : compareTranscriptOrder(entry, sourceMessage) <= 0;
       const entries = [
         ...sourceMessages.map((message) => {
           const baseText =
@@ -411,7 +479,7 @@ export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
           return {
             kind: "message" as const,
             role: message.role,
-            author: transcriptAuthor(message),
+            author: forkAuthor(sourceThread, message, sideFork !== null),
             text:
               message.attachments && message.attachments.length > 0
                 ? `${baseText}\n[${message.attachments.length} attachment${
@@ -419,7 +487,7 @@ export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
                   } included in the fork context.]`.trim()
                 : message.text,
             sourceMessageId: message.id,
-            createdAt: message.createdAt,
+            createdAt: sideFork?.position(message) ?? message.createdAt,
             ...(message.eventSequence !== undefined
               ? { eventSequence: message.eventSequence }
               : {}),
@@ -427,7 +495,7 @@ export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
         }),
         ...sourceThread.activities
           .filter((activity) => activity.tone === "tool")
-          .filter((activity) => compareTranscriptOrder(activity, sourceMessage) <= 0)
+          .filter(throughSource)
           .map((activity) => ({
             kind: "tool" as const,
             text: activity.summary,
@@ -451,7 +519,7 @@ export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
               ? { eventSequence: page.placementSequence }
               : {}),
           }))
-          .filter((entry) => compareTranscriptOrder(entry, sourceMessage) <= 0),
+          .filter(throughSource),
         // So do suggested commands and their runs.
         ...(sourceThread.commandRequests ?? [])
           .map((request) => ({
@@ -462,8 +530,17 @@ export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
               ? { eventSequence: request.eventSequence }
               : {}),
           }))
-          .filter((entry) => compareTranscriptOrder(entry, sourceMessage) <= 0),
-      ].toSorted(compareTranscriptOrder);
+          .filter(throughSource),
+      ].toSorted((a, b) => {
+        if (sideFork) {
+          const aChosen = a.kind === "message" && a.sourceMessageId === sourceMessage.id;
+          const bChosen = b.kind === "message" && b.sourceMessageId === sourceMessage.id;
+          if (aChosen !== bChosen) return aChosen ? 1 : -1;
+          const byTime = Date.parse(a.createdAt) - Date.parse(b.createdAt);
+          if (byTime) return byTime;
+        }
+        return compareTranscriptOrder(a, b);
+      });
       const split = splitSeedEntriesByBudget(
         entries.map((entry) =>
           entry.kind === "message"

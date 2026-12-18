@@ -972,6 +972,7 @@ describe("MessagesTimeline", () => {
     const sideView = (options: {
       id?: string;
       fromAgent?: boolean;
+      kind?: SideAnswerView["kind"];
       state: SideAnswerView["state"];
       answer?: string;
       steps?: WorkLogEntry[];
@@ -986,7 +987,7 @@ describe("MessagesTimeline", () => {
       return {
         sideTurnId,
         participantId: astra,
-        kind: "ask",
+        kind: options.kind ?? "ask",
         askedBy,
         question: {
           id: MessageId.make(sideTurnId + "-question"),
@@ -996,7 +997,7 @@ describe("MessagesTimeline", () => {
           sideTurnId,
           createdAt: at(2),
           streaming: false,
-          ...(askedBy ? { fromAgent: askedBy, requestKind: "ask" as const } : {}),
+          ...(askedBy ? { fromAgent: askedBy, requestKind: options.kind ?? "ask" } : {}),
           ...(options.outcome ? { requestOutcome: options.outcome } : {}),
           ...(options.requestError ? { requestError: options.requestError } : {}),
         },
@@ -1056,6 +1057,92 @@ describe("MessagesTimeline", () => {
       document.querySelector<HTMLButtonElement>(
         `[data-timeline-row-id="review-arrival:${id}"] [data-side-summary] button`,
       );
+
+    const answerFooter = () =>
+      document.querySelector<HTMLElement>('[data-message-id="side-q-answer"] [data-turn-footer]');
+
+    it.each(["user", "agent", "review"])(
+      "copies and branches from an open %s side answer",
+      async (source) => {
+        await waitForProductionStyles();
+        const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+        const onContinueInNewThread = vi.fn();
+        const view = sideView({
+          fromAgent: source !== "user",
+          kind: source === "review" ? "review" : "ask",
+          state: "answered",
+          answer: ANSWER,
+        });
+        const screen = await renderTimeline(
+          <MessagesTimeline
+            {...buildProps()}
+            roomAgents={roomAgents}
+            sideAnswers={[view]}
+            timelineEntries={entries}
+            onContinueInNewThread={onContinueInNewThread}
+          />,
+        );
+        try {
+          if (source !== "user") {
+            await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("false"));
+            expect(answerFooter()).toBeNull();
+            row()!.click();
+          }
+          await vi.waitFor(() => expect(answerFooter()).toBeTruthy());
+          const footer = answerFooter()!;
+          expect(footer.textContent).toMatch(/^\d{2}:\d{2}:05$/);
+          const [branch, copy] = footer.querySelectorAll("button");
+          expect(branch?.getAttribute("aria-label")).toBe("Branch from here");
+          expect(copy?.getAttribute("aria-label")).toBe("Copy link");
+          await page.getByText("The early return skips it, though.").hover();
+          await vi.waitFor(() => {
+            expect(getComputedStyle(branch!).opacity).toBe("1");
+            expect(getComputedStyle(copy!.parentElement!).opacity).toBe("1");
+          });
+          await page.elementLocator(branch!).click();
+          expect(onContinueInNewThread).toHaveBeenCalledExactlyOnceWith(view.answer!.id);
+          await page.elementLocator(copy!).click();
+          expect(writeText).toHaveBeenCalledExactlyOnceWith(ANSWER);
+          row()!.click();
+          await vi.waitFor(() => expect(answerFooter()).toBeNull());
+        } finally {
+          await screen.unmount();
+        }
+      },
+    );
+
+    it("keeps actions off a live answer and hides Branch while the main agent works", async () => {
+      const render = (state: SideAnswerView["state"], isWorking: boolean) => (
+        <MessagesTimeline
+          {...buildProps()}
+          roomAgents={roomAgents}
+          sideAnswers={[sideView({ fromAgent: true, state, answer: ANSWER })]}
+          isWorking={isWorking}
+          timelineEntries={entries}
+          onContinueInNewThread={vi.fn()}
+        />
+      );
+      const screen = await renderTimeline(render("answering", false));
+      try {
+        await vi.waitFor(() => expect(row()).toBeTruthy());
+        row()!.click();
+        await vi.waitFor(() =>
+          expect(
+            document.querySelector('[data-message-id="side-q-answer"]')?.textContent,
+          ).toContain("The early return skips it, though."),
+        );
+        expect(answerFooter()).toBeNull();
+        await screen.rerender(render("answered", true));
+        await vi.waitFor(() =>
+          expect(answerFooter()?.querySelector('[aria-label="Copy link"]')).toBeTruthy(),
+        );
+        expect(answerFooter()?.querySelector('[aria-label="Branch from here"]')).toBeNull();
+        await screen.rerender(render("stopped", false));
+        await vi.waitFor(() => expect(answerFooter()?.querySelectorAll("button")).toHaveLength(2));
+      } finally {
+        await screen.unmount();
+      }
+    });
 
     it("names who a message went to by mark and name, in the normal font", async () => {
       await waitForProductionStyles();

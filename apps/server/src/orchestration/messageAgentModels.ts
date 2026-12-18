@@ -18,6 +18,7 @@
 import type {
   MessageAgentModel,
   ModelSelection,
+  OrchestrationMessage,
   OrchestrationThread,
   ProviderInstanceId,
   ThreadParticipantId,
@@ -29,6 +30,34 @@ type AgentModelThread = Pick<
   OrchestrationThread,
   "modelSelection" | "participants" | "sentModels" | "sideTurn" | "sideTurns"
 >;
+
+/**
+ * An agent as the room introduces it to another agent. The user may call an
+ * agent by the name they gave it ("Reviewer"), so every agent is introduced
+ * with it.
+ */
+export function roomAgentName(
+  thread: Pick<OrchestrationThread, "modelSelection" | "participants" | "agentRole">,
+  id: ThreadParticipantId | null,
+  message?: OrchestrationMessage,
+): string {
+  const stamp = message?.agentModels?.[roomAgentKey(id)];
+  if (id === null) {
+    const model = stamp?.modelSelection.model ?? thread.modelSelection.model;
+    return thread.agentRole !== undefined
+      ? `the thread's own agent, "${thread.agentRole}" (${model})`
+      : `the thread's own agent (${model})`;
+  }
+  const participant = thread.participants.find((entry) => entry.id === id);
+  if (participant === undefined) {
+    return "an agent that has left";
+  }
+  const handle = stamp?.handle ?? participant.handle;
+  const model = stamp?.modelSelection.model ?? participant.modelSelection.model;
+  return participant.role !== undefined
+    ? `${handle}, "${participant.role}" (${model})`
+    : `${handle} (${model})`;
+}
 
 /** An agent's own model setting: what its next turn runs with. */
 export function currentAgentModel(

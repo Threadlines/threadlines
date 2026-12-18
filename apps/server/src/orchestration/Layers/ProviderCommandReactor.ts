@@ -415,6 +415,7 @@ interface EnsureSessionOptions {
 }
 
 interface ForkBoundaryMessage {
+  readonly sideTurnId?: SideTurnId | undefined;
   readonly id: MessageId;
   readonly role: string;
   readonly turnId: TurnId | null;
@@ -462,7 +463,9 @@ export function resolveForkTurnBoundary(
   sourceMessageId: MessageId,
 ): ForkTurnBoundary | undefined {
   const sourceIndex = messages.findIndex((message) => message.id === sourceMessageId);
-  if (sourceIndex === -1) {
+  // Even a solo thread can have a guest review. Its answer lives outside
+  // the main provider session, so only the context seed can carry it.
+  if (sourceIndex === -1 || messages[sourceIndex]?.sideTurnId !== undefined) {
     return undefined;
   }
 
