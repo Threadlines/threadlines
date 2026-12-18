@@ -59,6 +59,12 @@ describe("childAgentRefusal", () => {
     assert.strictEqual(childAgentRefusal(provider, "default"), refusal);
   });
 
+  it("still allows a Claude login whose finished check reports no billing type", () => {
+    const provider = { ...verifiedByLiveChat(), version: "2.1.0" };
+
+    assert.strictEqual(childAgentRefusal(provider, "default"), null);
+  });
+
   it("still allows another signed-in agent that reports no billing type", () => {
     const provider = {
       ...verifiedByLiveChat(),

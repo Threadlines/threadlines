@@ -81,8 +81,14 @@ export function childAgentRefusal(
   ) {
     return "it is turned off, not installed or signed out";
   }
-  // A live chat can verify Claude's sign-in after a timed-out check, which leaves its billing unknown.
-  if (provider.driver === "claudeAgent" && provider.auth.type === undefined) {
+  // A live chat can verify Claude's sign-in after a check that never finished,
+  // which leaves no version and no billing type. A finished check that reports
+  // no billing type has a version and is left to the rule below.
+  if (
+    provider.driver === "claudeAgent" &&
+    provider.auth.type === undefined &&
+    provider.version === null
+  ) {
     return "Threadlines doesn't know yet how it is billed, so try again in a few minutes";
   }
   if (inviteBilling(provider).perUse) {
