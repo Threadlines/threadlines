@@ -11,6 +11,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import {
   createSnapshotForTargetUser,
   DEFAULT_VIEWPORT,
+  isoAt,
   mountChatView,
   registerChatViewSuiteHooks,
   waitForServerConfigToApply,
@@ -28,7 +29,9 @@ vi.mock("../lib/gitStatusState", () => ({
   resetGitStatusStateForTests: () => undefined,
 }));
 
-const NOW = "2026-12-18T10:00:00.000Z";
+const VERIFY_TURN_AT = isoAt(200);
+const VERIFY_STARTED_AT = isoAt(201);
+const VERIFY_FINISHED_AT = isoAt(205);
 const VERIFY_TURN_ID = TurnId.make("turn-verify-1");
 const ASSISTANT_MSG_ID = MessageId.make("msg-assistant-verify-1");
 
@@ -65,9 +68,9 @@ function withVerifyProjectAndTurn(
             latestTurn: {
               turnId: VERIFY_TURN_ID,
               state: "completed",
-              requestedAt: NOW,
-              startedAt: NOW,
-              completedAt: NOW,
+              requestedAt: VERIFY_TURN_AT,
+              startedAt: VERIFY_TURN_AT,
+              completedAt: VERIFY_TURN_AT,
               assistantMessageId: ASSISTANT_MSG_ID,
             },
             messages: [
@@ -78,8 +81,8 @@ function withVerifyProjectAndTurn(
                 text: "Updated the parser and tests.",
                 turnId: VERIFY_TURN_ID,
                 streaming: false,
-                createdAt: NOW,
-                updatedAt: NOW,
+                createdAt: VERIFY_TURN_AT,
+                updatedAt: VERIFY_TURN_AT,
               },
             ],
             verification,
@@ -158,8 +161,8 @@ describe("ChatView (full app): project verification checks", () => {
           status: "failed",
           attempt: 2,
           maxRetries: 2,
-          startedAt: NOW,
-          finishedAt: NOW,
+          startedAt: VERIFY_STARTED_AT,
+          finishedAt: VERIFY_FINISHED_AT,
           durationMs: 4200,
           exitCode: 1,
           timedOut: false,
@@ -236,7 +239,7 @@ describe("ChatView (full app): project verification checks", () => {
           status: "running",
           attempt: 0,
           maxRetries: 2,
-          startedAt: NOW,
+          startedAt: VERIFY_STARTED_AT,
         },
       ],
     });
