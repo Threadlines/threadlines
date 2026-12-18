@@ -473,6 +473,7 @@ function resolveRowStatusParts(thread: SidebarThreadSummary, status: ThreadStatu
   // In a room, an agent answering on the side while the others are idle: its
   // own name, and a clock from when it was asked.
   const isAnswering = status?.label === "Answering";
+  const isVerifying = status?.label === "Verifying";
   const pillWord = inboxStatusWord(status);
   // Moving to a linked computer, or moved there: frozen here either way, so
   // the one quiet word wins the slot over whatever it last did. A move that
@@ -481,7 +482,11 @@ function resolveRowStatusParts(thread: SidebarThreadSummary, status: ThreadStatu
   const moveWord =
     thread.moveStatus === undefined ||
     (thread.moveStatus === "queued" &&
-      (pillWord !== null || isInFlight || isAnswering || status?.label === "Waiting"))
+      (pillWord !== null ||
+        isInFlight ||
+        isAnswering ||
+        isVerifying ||
+        status?.label === "Waiting"))
       ? null
       : threadMoveStatusWord(thread.moveStatus);
   const statusWord = moveWord ?? pillWord;
@@ -515,12 +520,12 @@ function resolveRowStatusParts(thread: SidebarThreadSummary, status: ThreadStatu
       : formatBackgroundWaitWord(describedAwaitedTasks(thread.session));
   const liveClockStartedAt = isInFlight
     ? inFlightStartedAt
-    : isWaiting
+    : isWaiting || isVerifying
       ? (thread.latestTurn?.completedAt ?? null)
       : isAnswering
         ? (thread.sideTurns?.[0]?.startedAt ?? null)
         : null;
-  const isLive = isInFlight || isWaiting || isAnswering;
+  const isLive = isInFlight || isWaiting || isAnswering || isVerifying;
   // An agent will come back: a countdown to when.
   const checkBackAt =
     status?.label === "Checking back" || status?.label === "Continues at reset"
@@ -535,7 +540,9 @@ function resolveRowStatusParts(thread: SidebarThreadSummary, status: ThreadStatu
     isLive,
     liveWord: isAnswering
       ? "answering"
-      : (waitWord ?? (status?.label === "Starting" ? "starting" : "working")),
+      : isVerifying
+        ? "verifying"
+        : (waitWord ?? (status?.label === "Starting" ? "starting" : "working")),
     liveClockStartedAt,
     hasStatusLabel: statusWord !== null || isLive || checkBackAt !== null,
   };

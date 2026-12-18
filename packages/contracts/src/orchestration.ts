@@ -40,6 +40,7 @@ import {
   ThreadParticipantId,
   TrimmedNonEmptyString,
   TurnId,
+  VerificationRunId,
 } from "./baseSchemas.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 import { PullRequestMergeMethod } from "./pullRequest.ts";
@@ -417,12 +418,43 @@ export const ProjectScriptIcon = Schema.Literals([
 ]);
 export type ProjectScriptIcon = typeof ProjectScriptIcon.Type;
 
+export const DEFAULT_VERIFY_MAX_RETRIES = 2;
+export const MAX_VERIFY_MAX_RETRIES = 5;
+export const DEFAULT_VERIFY_TIMEOUT_SECONDS = 120;
+export const MIN_VERIFY_TIMEOUT_SECONDS = 10;
+export const MAX_VERIFY_TIMEOUT_SECONDS = 600;
+
 export const ProjectScript = Schema.Struct({
   id: TrimmedNonEmptyString,
   name: TrimmedNonEmptyString,
   command: TrimmedNonEmptyString,
   icon: ProjectScriptIcon,
   runOnWorktreeCreate: Schema.Boolean,
+  /**
+   * Run this script automatically after an agent turn edits files.
+   * At most one script per project has this enabled (enforced in decider.ts).
+   * Absent on older rows means false.
+   */
+  verifyOnTurnEnd: Schema.optional(Schema.Boolean),
+  /**
+   * Automatic fix-and-recheck retry cap after a failed verification
+   * (0 reports without retrying, default 2, max 5).
+   */
+  verifyMaxRetries: Schema.optional(
+    Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: MAX_VERIFY_MAX_RETRIES })),
+  ),
+  /**
+   * Per-run timeout in seconds before terminating the process tree
+   * (default 120, range 10..600).
+   */
+  verifyTimeoutSeconds: Schema.optional(
+    Schema.Int.check(
+      Schema.isBetween({
+        minimum: MIN_VERIFY_TIMEOUT_SECONDS,
+        maximum: MAX_VERIFY_TIMEOUT_SECONDS,
+      }),
+    ),
+  ),
 });
 export type ProjectScript = typeof ProjectScript.Type;
 
@@ -1414,6 +1446,7 @@ export const MessageTrigger = Schema.Literals([
   "usageLimitReset",
   "accountSwitch",
   "serverRestart",
+  "verificationRetry",
 ]);
 export type MessageTrigger = typeof MessageTrigger.Type;
 
@@ -2546,6 +2579,74 @@ export const OrchestrationCheckpointSummary = Schema.Struct({
 });
 export type OrchestrationCheckpointSummary = typeof OrchestrationCheckpointSummary.Type;
 
+export const VerificationRunTrigger = Schema.Literals(["auto", "manual"]);
+export type VerificationRunTrigger = typeof VerificationRunTrigger.Type;
+
+export const VerificationRunStatus = Schema.Literals([
+  "running",
+  "passed",
+  "failed",
+  "cancelled",
+  "skipped",
+]);
+export type VerificationRunStatus = typeof VerificationRunStatus.Type;
+
+export const VerificationExhaustedReason = Schema.Literals([
+  "max_retries",
+  "no_changes",
+  "manual",
+  "provider_failed",
+  "timeout",
+  "cancelled",
+  "server_restart",
+]);
+export type VerificationExhaustedReason = typeof VerificationExhaustedReason.Type;
+
+export const SidebarVerificationStatus = Schema.Literals(["running", "passed", "failed"]);
+export type SidebarVerificationStatus = typeof SidebarVerificationStatus.Type;
+
+export const OrchestrationVerificationRun = Schema.Struct({
+  runId: VerificationRunId,
+  /** The turn this run checked, or null for a manual run on an empty thread. */
+  turnId: Schema.NullOr(TurnId),
+  /** Root turn that started this retry chain (same as turnId on attempt 0). */
+  rootTurnId: Schema.NullOr(TurnId),
+  scriptId: TrimmedNonEmptyString,
+  scriptName: TrimmedNonEmptyString,
+  command: TrimmedNonEmptyString,
+  trigger: VerificationRunTrigger,
+  status: VerificationRunStatus,
+  /** 0 for the initial check, 1..maxRetries for rechecks after retry turns. */
+  attempt: NonNegativeInt,
+  maxRetries: NonNegativeInt,
+  /** The agent in a room that made the edit (target for retry turns). */
+  participantId: Schema.optional(Schema.NullOr(ThreadParticipantId)),
+  startedAt: IsoDateTime,
+  finishedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  durationMs: Schema.optional(Schema.NullOr(NonNegativeInt)),
+  exitCode: Schema.optional(Schema.NullOr(Schema.Int)),
+  timedOut: Schema.optional(Schema.Boolean),
+  /** Secret-scrubbed tail of combined stdout/stderr (capped at 16 KB). */
+  outputTail: Schema.optional(Schema.NullOr(Schema.String)),
+  /** True while a failed check has an automatic retry turn in flight. */
+  willRetry: Schema.optional(Schema.Boolean),
+  /** The user-role messageId dispatched for the retry turn. */
+  retryMessageId: Schema.optional(Schema.NullOr(MessageId)),
+  /** Why no further retry will happen (when failed or cancelled). */
+  exhaustedReason: Schema.optional(Schema.NullOr(VerificationExhaustedReason)),
+  /** Why a turn-end check was skipped (e.g. "no_edits", "paused", "plan_mode"). */
+  skipReason: Schema.optional(Schema.NullOr(Schema.String)),
+});
+export type OrchestrationVerificationRun = typeof OrchestrationVerificationRun.Type;
+
+export const OrchestrationThreadVerificationState = Schema.Struct({
+  /** When true, automatic turn-end verification is skipped on this thread. */
+  paused: Schema.Boolean,
+  /** Recent verification runs (capped at last 20), oldest first. */
+  runs: Schema.Array(OrchestrationVerificationRun),
+});
+export type OrchestrationThreadVerificationState = typeof OrchestrationThreadVerificationState.Type;
+
 export const OrchestrationThreadActivityTone = Schema.Literals([
   "info",
   "thinking",
@@ -3556,6 +3657,8 @@ export const OrchestrationThread = Schema.Struct({
     Schema.optional,
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
+  /** Project verification check state and recent runs for this thread. */
+  verification: Schema.optional(Schema.NullOr(OrchestrationThreadVerificationState)),
   peerMessages: Schema.optional(PeerMessageState),
   /** Settings changes its agents asked for: see OrchestrationSettingsChangeRequest. */
   settingsRequests: Schema.Array(OrchestrationSettingsChangeRequest).pipe(
@@ -3855,6 +3958,10 @@ export const OrchestrationThreadShell = Schema.Struct({
     Schema.optional,
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
+  /** Active or latest-turn verification status for sidebar display. */
+  verificationStatus: Schema.optional(Schema.NullOr(SidebarVerificationStatus)),
+  /** True when automatic verification checks are paused for this thread. */
+  verificationPaused: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationThreadShell = typeof OrchestrationThreadShell.Type;
 
@@ -5028,6 +5135,34 @@ const ThreadCommandRequestDismissCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+/** User-triggered manual verification run on the thread's checkout. */
+const ThreadVerificationRunCommand = Schema.Struct({
+  type: Schema.Literal("thread.verification.run"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  scriptId: Schema.optional(TrimmedNonEmptyString),
+  createdAt: IsoDateTime,
+});
+
+/** Stop an in-flight verification check (and cancel any pending auto-retry). */
+const ThreadVerificationCancelCommand = Schema.Struct({
+  type: Schema.Literal("thread.verification.cancel"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  runId: Schema.optional(VerificationRunId),
+  reason: Schema.optional(Schema.Literals(["cancelled", "server_restart"])),
+  createdAt: IsoDateTime,
+});
+
+/** Pause or resume automatic turn-end verification on this thread. */
+const ThreadVerificationPauseSetCommand = Schema.Struct({
+  type: Schema.Literal("thread.verification.pause.set"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  paused: Schema.Boolean,
+  createdAt: IsoDateTime,
+});
+
 const DispatchableClientOrchestrationCommand = Schema.Union([
   ProjectCreateCommand,
   ProjectMetaUpdateCommand,
@@ -5081,6 +5216,9 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ThreadCommandRequestDismissCommand,
   ThreadErrorDismissCommand,
   ThreadContinueAtResetSetCommand,
+  ThreadVerificationRunCommand,
+  ThreadVerificationCancelCommand,
+  ThreadVerificationPauseSetCommand,
 ]);
 export type DispatchableClientOrchestrationCommand =
   typeof DispatchableClientOrchestrationCommand.Type;
@@ -5138,6 +5276,9 @@ export const ClientOrchestrationCommand = Schema.Union([
   ThreadCommandRequestDismissCommand,
   ThreadErrorDismissCommand,
   ThreadContinueAtResetSetCommand,
+  ThreadVerificationRunCommand,
+  ThreadVerificationCancelCommand,
+  ThreadVerificationPauseSetCommand,
 ]);
 export type ClientOrchestrationCommand = typeof ClientOrchestrationCommand.Type;
 
@@ -6624,6 +6765,58 @@ const ThreadTurnResendCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+/** Server only: VerificationReactor started running a verification check. */
+const ThreadVerificationStartCommand = Schema.Struct({
+  type: Schema.Literal("thread.verification.start"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  run: OrchestrationVerificationRun,
+  createdAt: IsoDateTime,
+});
+
+/** Server only: VerificationReactor finished a running verification check. */
+const ThreadVerificationFinishCommand = Schema.Struct({
+  type: Schema.Literal("thread.verification.finish"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  runId: VerificationRunId,
+  status: Schema.Literals(["passed", "failed"]),
+  finishedAt: IsoDateTime,
+  durationMs: NonNegativeInt,
+  exitCode: Schema.NullOr(Schema.Int),
+  timedOut: Schema.Boolean,
+  outputTail: Schema.NullOr(Schema.String),
+  willRetry: Schema.Boolean,
+  retryMessageId: Schema.optional(Schema.NullOr(MessageId)),
+  exhaustedReason: Schema.optional(Schema.NullOr(VerificationExhaustedReason)),
+  createdAt: IsoDateTime,
+});
+
+/** Server only: VerificationReactor recorded a terminal skip decision for a turn. */
+const ThreadVerificationSkipCommand = Schema.Struct({
+  type: Schema.Literal("thread.verification.skip"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  runId: VerificationRunId,
+  turnId: TurnId,
+  scriptId: TrimmedNonEmptyString,
+  scriptName: TrimmedNonEmptyString,
+  command: TrimmedNonEmptyString,
+  skipReason: TrimmedNonEmptyString,
+  createdAt: IsoDateTime,
+});
+
+/** Server only: a verification retry turn failed to start or was withdrawn. */
+const ThreadVerificationRetryFailCommand = Schema.Struct({
+  type: Schema.Literal("thread.verification.retry.fail"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  retryMessageId: MessageId,
+  reason: Schema.Literals(["provider_failed", "cancelled"]),
+  detail: Schema.optional(TrimmedNonEmptyString),
+  createdAt: IsoDateTime,
+});
+
 const InternalOrchestrationCommand = Schema.Union([
   ThreadActionRequestCommand,
   ThreadTurnResendCommand,
@@ -6709,6 +6902,10 @@ const InternalOrchestrationCommand = Schema.Union([
   ThreadAgentRequestSettleCommand,
   ThreadRevertCompleteCommand,
   ThreadPullRequestLinkCommand,
+  ThreadVerificationStartCommand,
+  ThreadVerificationFinishCommand,
+  ThreadVerificationSkipCommand,
+  ThreadVerificationRetryFailCommand,
 ]);
 export type InternalOrchestrationCommand = typeof InternalOrchestrationCommand.Type;
 
@@ -6830,6 +7027,13 @@ export const OrchestrationEventType = Schema.Literals([
   "thread.diffstat-rebased",
   "thread.activity-appended",
   "thread.workflow-run-recorded",
+  "thread.verification-requested",
+  "thread.verification-started",
+  "thread.verification-finished",
+  "thread.verification-skipped",
+  "thread.verification-cancelled",
+  "thread.verification-retry-failed",
+  "thread.verification-pause-set",
 ]);
 export type OrchestrationEventType = typeof OrchestrationEventType.Type;
 
@@ -7921,6 +8125,60 @@ export const ThreadDiffStatRebasedPayload = Schema.Struct({
   occurredAt: IsoDateTime,
 });
 
+export const ThreadVerificationRequestedPayload = Schema.Struct({
+  threadId: ThreadId,
+  scriptId: Schema.optional(TrimmedNonEmptyString),
+  requestedAt: IsoDateTime,
+});
+
+export const ThreadVerificationStartedPayload = Schema.Struct({
+  threadId: ThreadId,
+  run: OrchestrationVerificationRun,
+});
+
+export const ThreadVerificationFinishedPayload = Schema.Struct({
+  threadId: ThreadId,
+  runId: VerificationRunId,
+  turnId: Schema.NullOr(TurnId),
+  status: Schema.Literals(["passed", "failed"]),
+  finishedAt: IsoDateTime,
+  durationMs: NonNegativeInt,
+  exitCode: Schema.NullOr(Schema.Int),
+  timedOut: Schema.Boolean,
+  outputTail: Schema.NullOr(Schema.String),
+  willRetry: Schema.Boolean,
+  retryMessageId: Schema.optional(Schema.NullOr(MessageId)),
+  exhaustedReason: Schema.optional(Schema.NullOr(VerificationExhaustedReason)),
+});
+
+export const ThreadVerificationSkippedPayload = Schema.Struct({
+  threadId: ThreadId,
+  run: OrchestrationVerificationRun,
+});
+
+export const ThreadVerificationCancelledPayload = Schema.Struct({
+  threadId: ThreadId,
+  runId: Schema.NullOr(VerificationRunId),
+  reason: Schema.Literals(["cancelled", "server_restart"]),
+  cancelledAt: IsoDateTime,
+});
+
+export const ThreadVerificationRetryFailedPayload = Schema.Struct({
+  threadId: ThreadId,
+  runId: VerificationRunId,
+  turnId: Schema.NullOr(TurnId),
+  retryMessageId: MessageId,
+  reason: Schema.Literals(["provider_failed", "cancelled"]),
+  detail: Schema.optional(TrimmedNonEmptyString),
+  failedAt: IsoDateTime,
+});
+
+export const ThreadVerificationPauseSetPayload = Schema.Struct({
+  threadId: ThreadId,
+  paused: Schema.Boolean,
+  updatedAt: IsoDateTime,
+});
+
 export const ThreadTurnDiffCompletedPayload = Schema.Struct({
   threadId: ThreadId,
   turnId: TurnId,
@@ -8528,6 +8786,41 @@ export const OrchestrationEvent = Schema.Union([
     ...EventBaseFields,
     type: Schema.Literal("thread.diffstat-rebased"),
     payload: ThreadDiffStatRebasedPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.verification-requested"),
+    payload: ThreadVerificationRequestedPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.verification-started"),
+    payload: ThreadVerificationStartedPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.verification-finished"),
+    payload: ThreadVerificationFinishedPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.verification-skipped"),
+    payload: ThreadVerificationSkippedPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.verification-cancelled"),
+    payload: ThreadVerificationCancelledPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.verification-retry-failed"),
+    payload: ThreadVerificationRetryFailedPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.verification-pause-set"),
+    payload: ThreadVerificationPauseSetPayload,
   }),
   Schema.Struct({
     ...EventBaseFields,

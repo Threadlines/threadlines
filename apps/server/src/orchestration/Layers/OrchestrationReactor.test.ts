@@ -12,6 +12,7 @@ import { ProviderCommandReactor } from "../Services/ProviderCommandReactor.ts";
 import { ProviderRuntimeIngestionService } from "../Services/ProviderRuntimeIngestion.ts";
 import { ThreadDeletionReactor } from "../Services/ThreadDeletionReactor.ts";
 import { ThreadDiffStatBaselineReactor } from "../Services/ThreadDiffStatBaselineReactor.ts";
+import { VerificationReactor } from "../Services/VerificationReactor.ts";
 import { OrchestrationReactor } from "../Services/OrchestrationReactor.ts";
 import { makeOrchestrationReactor } from "./OrchestrationReactor.ts";
 
@@ -96,6 +97,16 @@ describe("OrchestrationReactor", () => {
             drain: Effect.void,
           }),
         ),
+        Layer.provideMerge(
+          Layer.succeed(VerificationReactor, {
+            start: () => {
+              started.push("verification-reactor");
+              return Effect.void;
+            },
+            ensureTurnVerified: () => Effect.void,
+            drain: Effect.void,
+          }),
+        ),
       ),
     );
 
@@ -106,6 +117,7 @@ describe("OrchestrationReactor", () => {
     expect(started).toEqual([
       "provider-runtime-ingestion",
       "provider-command-reactor",
+      "verification-reactor",
       "child-thread-reactor",
       "goal-wait-reactor",
       "checkpoint-reactor",

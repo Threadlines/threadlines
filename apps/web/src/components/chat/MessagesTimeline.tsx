@@ -9,6 +9,8 @@ import {
   type OrchestrationAwaitedBackgroundTask,
   type OrchestrationCheckBack,
   type OrchestrationLatestTurnState,
+  type OrchestrationThreadVerificationState,
+  type OrchestrationVerificationRun,
   type ProjectNoteSuggestion,
   type ProviderDriverKind,
   PROVIDER_DISPLAY_NAMES,
@@ -22,6 +24,11 @@ import {
 } from "@threadlines/contracts";
 import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import { WorkflowRunCard, type WorkflowRunActions } from "./WorkflowRunCard";
+import {
+  VerificationCheckCard,
+  VerificationPausedNotice,
+  type VerificationActions,
+} from "./VerificationCheckCard";
 import { SideRow, WorkingTimer, RoomAgentIcon, formatWorkingDuration } from "./SideBox";
 import {
   createContext,
@@ -407,6 +414,15 @@ interface TimelineRowSharedState {
    *  status rows render there and only there; a receipt keeps its compact
    *  tracker chip but must not repeat those rows above the exchange. */
   anchorOwnsLiveAgents: boolean;
+  /** Visible verification runs grouped onto the terminal assistant message of each turn. */
+  verificationRunsByAssistantMessageId: ReadonlyMap<
+    MessageId,
+    ReadonlyArray<OrchestrationVerificationRun>
+  >;
+  /** Id of the newest visible verification run on the thread. */
+  latestVisibleVerificationRunId: string | null;
+  /** Handlers and state for verification check cards. */
+  verificationActions: VerificationActions | null;
 }
 
 /** The turn's spawned agents, summarized on the turn's activity row. */
@@ -1049,6 +1065,10 @@ interface MessagesTimelineProps {
   scheduledRunLabel?: string | null | undefined;
   /** The run was an event task's (a webhook glyph on the line, not a clock). */
   scheduledRunEvent?: boolean | undefined;
+  /** Project verification check runs and pause state for this thread. */
+  verification?: OrchestrationThreadVerificationState | null | undefined;
+  /** Actions for stopping, re-running, pausing, or asking the agent to fix verification checks. */
+  verificationActions?: VerificationActions | null | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -1126,6 +1146,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   onOpenThread: onOpenThreadProp = null,
   scheduledRunLabel = null,
   scheduledRunEvent = false,
+  verification = null,
+  verificationActions = null,
 }: MessagesTimelineProps) {
   // What every row reads changes only when something rows show changes: the
   // chat rebuilds its callbacks and some of its lookups on every update to
@@ -2472,6 +2494,87 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         : { messageId: runMessageId, label: scheduledRunLabel, event: scheduledRunEvent },
     [runMessageId, scheduledRunEvent, scheduledRunLabel],
   );
+  const {
+    verificationRunsByAssistantMessageId,
+    standaloneVerificationRuns,
+    latestVisibleVerificationRunId,
+  } = useMemo(() => {
+    const visibleRuns = (verification?.runs ?? []).filter((run) => run.status !== "skipped");
+    if (visibleRuns.length === 0) {
+      return {
+        verificationRunsByAssistantMessageId: new Map<
+          MessageId,
+          ReadonlyArray<OrchestrationVerificationRun>
+        >(),
+        standaloneVerificationRuns: [] as ReadonlyArray<OrchestrationVerificationRun>,
+        latestVisibleVerificationRunId: null as string | null,
+      };
+    }
+    const lastAssistantByTurnId = new Map<TurnId, MessageId>();
+    for (const row of rows) {
+      if (
+        row.kind === "message" &&
+        row.message.role === "assistant" &&
+        row.message.sideTurnId === undefined &&
+        row.message.turnId
+      ) {
+        lastAssistantByTurnId.set(row.message.turnId, row.message.id);
+      }
+    }
+    const byMessageId = new Map<MessageId, Array<OrchestrationVerificationRun>>();
+    const standalone: Array<OrchestrationVerificationRun> = [];
+    for (const run of visibleRuns) {
+      const targetMessageId =
+        run.turnId !== null ? lastAssistantByTurnId.get(run.turnId) : undefined;
+      if (targetMessageId !== undefined) {
+        const list = byMessageId.get(targetMessageId);
+        if (list) {
+          list.push(run);
+        } else {
+          byMessageId.set(targetMessageId, [run]);
+        }
+      } else {
+        standalone.push(run);
+      }
+    }
+    return {
+      verificationRunsByAssistantMessageId: byMessageId,
+      standaloneVerificationRuns: standalone,
+      latestVisibleVerificationRunId: visibleRuns.at(-1)?.runId ?? null,
+    };
+  }, [rows, verification?.runs]);
+
+  const showPausedVerificationNotice = Boolean(
+    verificationActions?.hasVerifyScript && verificationActions.paused,
+  );
+  const listFooter = useMemo(() => {
+    if (standaloneVerificationRuns.length === 0 && !showPausedVerificationNotice) {
+      return TIMELINE_LIST_FOOTER;
+    }
+    return (
+      <div className="mx-auto w-full min-w-0 max-w-4xl px-2 pb-3 sm:pb-4">
+        <div className="px-1">
+          {standaloneVerificationRuns.map((run) => (
+            <VerificationCheckCard
+              key={run.runId}
+              run={run}
+              isLatestRun={run.runId === latestVisibleVerificationRunId}
+              actions={verificationActions}
+            />
+          ))}
+          {showPausedVerificationNotice && verificationActions ? (
+            <VerificationPausedNotice onResume={() => verificationActions.onTogglePaused(false)} />
+          ) : null}
+        </div>
+      </div>
+    );
+  }, [
+    latestVisibleVerificationRunId,
+    showPausedVerificationNotice,
+    standaloneVerificationRuns,
+    verificationActions,
+  ]);
+
   const sharedState = useMemo<TimelineRowSharedState>(
     () => ({
       timestampFormat,
@@ -2520,6 +2623,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       threadStartCallsByTurn,
       runMessage,
       anchorOwnsLiveAgents,
+      verificationRunsByAssistantMessageId,
+      latestVisibleVerificationRunId,
+      verificationActions,
     }),
     [
       timestampFormat,
@@ -2568,6 +2674,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       threadStartCallsByTurn,
       runMessage,
       anchorOwnsLiveAgents,
+      verificationRunsByAssistantMessageId,
+      latestVisibleVerificationRunId,
+      verificationActions,
     ],
   );
   const activityState = useMemo<TimelineRowActivityState>(
@@ -2592,7 +2701,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     [],
   );
 
-  if (rows.length === 0 && !isWorking) {
+  if (rows.length === 0 && !isWorking && standaloneVerificationRuns.length === 0) {
     if (detailPending) {
       return <PendingThreadDetailState savedEnvironmentConnected={savedEnvironmentConnected} />;
     }
@@ -2674,7 +2783,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                     data-chat-messages-list="true"
                     className="page-gutters h-full overflow-x-hidden overscroll-y-contain [--side-gutter:--spacing(3)] sm:[--side-gutter:--spacing(5)] [scrollbar-gutter:stable_both-edges]"
                     ListHeaderComponent={TIMELINE_LIST_HEADER}
-                    ListFooterComponent={TIMELINE_LIST_FOOTER}
+                    ListFooterComponent={listFooter}
                   />
                   {/* Dissolve rows into the background at the viewport's bottom edge so
               scrolled-under content fades out instead of hard-clipping right
@@ -3336,6 +3445,7 @@ const MESSAGE_TRIGGER_LABELS: Record<MessageTrigger, string> = {
   usageLimitReset: "Sent at reset",
   accountSwitch: "Sent on switching accounts",
   serverRestart: "Sent after a restart",
+  verificationRetry: "Automatic verification retry",
 };
 
 function MessageTriggerLabel({ message }: { message: ChatMessage }) {
@@ -4528,6 +4638,14 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
             resolvedTheme={ctx.resolvedTheme}
             onOpenTurnDiff={ctx.onOpenTurnDiff}
           />
+          {ctx.verificationRunsByAssistantMessageId.get(row.message.id)?.map((run) => (
+            <VerificationCheckCard
+              key={run.runId}
+              run={run}
+              isLatestRun={run.runId === ctx.latestVisibleVerificationRunId}
+              actions={ctx.verificationActions}
+            />
+          ))}
         </div>
       </div>
     </>

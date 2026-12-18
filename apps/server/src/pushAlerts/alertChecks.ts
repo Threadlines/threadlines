@@ -19,13 +19,14 @@ import {
   collectOpenPendingRequests,
   USER_INPUT_ACTIVITY_KINDS,
 } from "@threadlines/shared/pendingRequests";
+import { isVerificationLive, verificationRunForTurn } from "@threadlines/shared/threadVerification";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
 import { LinkRequestRepository, type LinkRequestRow } from "../links/LinkRequestRepository.ts";
 import { childHasLiveWork } from "../orchestration/childThreadDecisions.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
-import { type PushAlertReason, turnAlertId } from "./pushAlertRules.ts";
+import { ALERT_LIFETIME_MS, type PushAlertReason, turnAlertId } from "./pushAlertRules.ts";
 
 /** What an alert is about, as both its owners keep it. */
 export interface AlertSubject {
@@ -48,7 +49,12 @@ export type AlertVerdict =
       readonly planId: string | null;
     }
   | { readonly type: "drop" }
-  | { readonly type: "defer"; readonly untilMs: number };
+  | {
+      readonly type: "defer";
+      readonly untilMs: number;
+      /** Extends alert lifetime while long-running verification stays in flight. */
+      readonly extendExpiryMs?: number | undefined;
+    };
 
 /** The scheduled-task changes waiting for the user, as the alert's owner last heard. */
 export interface ScheduleRequestsSeen {
@@ -219,8 +225,29 @@ export const makeAlertChecks = Effect.gen(function* () {
           if (alert.alertId.startsWith("turn:")) {
             // A newer turn took over: that one alerts for itself.
             if (thread.latestTurn?.turnId !== alert.subjectId) return DROP;
+            const verificationRun = verificationRunForTurn(
+              thread.verification,
+              thread.latestTurn.turnId,
+            );
+            if (
+              verificationRun?.status === "failed" &&
+              verificationRun.willRetry !== true &&
+              verificationRun.exhaustedReason !== "cancelled" &&
+              verificationRun.exhaustedReason !== "server_restart"
+            ) {
+              return DROP;
+            }
             const plan = actionablePlanOf(thread, alert.subjectId);
             if (plan !== undefined) return send("needs_you", "plan", plan.id);
+          }
+          // Long-running verification checks can exceed the normal 10-minute
+          // finished-alert lifetime; extend expiry while checks are live.
+          if (isVerificationLive(thread.verification)) {
+            return {
+              type: "defer",
+              untilMs: now + LIVE_WORK_RECHECK_MS,
+              extendExpiryMs: now + ALERT_LIFETIME_MS.finished,
+            } satisfies AlertVerdict;
           }
           // More work going (a queued message, a side answer, awaited tasks, a
           // request): not finished yet. Looked at again until it expires.

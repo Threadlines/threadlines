@@ -99,6 +99,8 @@ import {
   lastAnswerOfTurn,
   staleOwedReports,
 } from "../childThreadDelivery.ts";
+import { verifyProjectScript } from "@threadlines/shared/projectScripts";
+import { hasTerminalVerificationForTurn } from "@threadlines/shared/threadVerification";
 import { RemoteRequestTurnEnds } from "../Services/RemoteRequestTurnEnds.ts";
 import { ScheduledRunTurnEnds } from "../Services/ScheduledRunTurnEnds.ts";
 import { RealtimeVoiceDevices } from "../Services/RealtimeVoiceDevices.ts";
@@ -3172,6 +3174,23 @@ const make = Effect.gen(function* () {
     if (child === undefined || child === null) {
       return;
     }
+    const childProject =
+      input.outcome === "completed" &&
+      child.verification?.paused !== true &&
+      child.interactionMode !== "plan" &&
+      !hasTerminalVerificationForTurn(child.verification, input.turnId)
+        ? yield* projectionSnapshotQuery.getProjectShellById(child.projectId).pipe(
+            Effect.map(Option.getOrUndefined),
+            Effect.orElseSucceed(() => undefined),
+          )
+        : undefined;
+    const holdForVerification =
+      input.outcome === "completed" &&
+      childProject?.kind === "workspace" &&
+      verifyProjectScript(childProject.scripts) !== null &&
+      child.verification?.paused !== true &&
+      child.interactionMode !== "plan" &&
+      !hasTerminalVerificationForTurn(child.verification, input.turnId);
     // A thread a linked computer's agent started here answers through the
     // link ledger (docs/design/fleet.md, "Records on B"), by the same rules.
     if ((child.remoteOrigin ?? null) !== null) {
@@ -3186,6 +3205,7 @@ const make = Effect.gen(function* () {
           child,
           end: { turnId: input.turnId, outcome: input.outcome, error: input.error },
           pendingMessageId: turn?.pendingMessageId ?? null,
+          holdForVerification,
           createdAt: input.createdAt,
         });
       }
@@ -3217,6 +3237,7 @@ const make = Effect.gen(function* () {
       end: { turnId: input.turnId, outcome: input.outcome, error: input.error },
       pendingMessageId: turn?.pendingMessageId ?? null,
       awaitedBackgroundTaskCount: child.session?.awaitedBackgroundTaskCount ?? 0,
+      holdForVerification,
     });
     if (delivery === null) {
       return;

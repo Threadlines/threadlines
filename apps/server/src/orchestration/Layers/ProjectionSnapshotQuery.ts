@@ -38,6 +38,8 @@ import {
   ModelSelection,
   OrchestrationCheckBack,
   OrchestrationThreadGoal,
+  OrchestrationThreadVerificationState,
+  SidebarVerificationStatus,
   OrchestrationQueuedFollowUp,
   OrchestrationThreadLinkedPullRequest,
   OrchestrationThreadParticipant,
@@ -346,6 +348,9 @@ const ProjectionThreadDbRowSchema = ProjectionThread.mapFields(
       Schema.NullOr(Schema.fromJsonString(Schema.Array(OrchestrationSettingsChangeRequest))),
     ),
     peerMessages: Schema.optional(Schema.NullOr(Schema.fromJsonString(PeerMessageState))),
+    verification: Schema.optional(
+      Schema.NullOr(Schema.fromJsonString(OrchestrationThreadVerificationState)),
+    ),
     secretRequests: Schema.optional(
       Schema.NullOr(Schema.fromJsonString(Schema.Array(OrchestrationSecretRequest))),
     ),
@@ -365,7 +370,11 @@ const ProjectionThreadDbRowSchema = ProjectionThread.mapFields(
   }),
 );
 const ProjectionThreadShellDbRowSchema = ProjectionThreadDbRowSchema.mapFields(
-  Struct.assign({ pendingPeerMessage: Schema.Number }),
+  Struct.assign({
+    pendingPeerMessage: Schema.Number,
+    verificationStatus: Schema.optional(Schema.NullOr(SidebarVerificationStatus)),
+    verificationPaused: Schema.optional(Schema.Number),
+  }),
 );
 const ProjectionThreadActivityDbRowSchema = ProjectionThreadActivity.mapFields(
   Struct.assign({
@@ -731,6 +740,8 @@ function mapThreadShellRow(
     hasActionableProposedPlan: row.hasActionableProposedPlan > 0,
     cumulativeDiffStat: mapThreadDiffStat(related.diffStat),
     diffStatBaselineTurnCount: row.diffStatBaselineTurnCount ?? 0,
+    ...(row.verificationStatus ? { verificationStatus: row.verificationStatus } : {}),
+    ...(row.verificationPaused && row.verificationPaused > 0 ? { verificationPaused: true } : {}),
   };
 }
 
@@ -1085,6 +1096,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           child_requests AS "childRequests",
           settings_requests AS "settingsRequests",
           peer_messages AS "peerMessages",
+          verification_json AS "verification",
           secret_requests AS "secretRequests",
           remote_origin_json AS "remoteOrigin",
           scheduled_run_json AS "scheduledRun",
@@ -1167,6 +1179,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           child_requests AS "childRequests",
           settings_requests AS "settingsRequests",
           ${pendingPeerMessageColumn},
+          verification_status AS "verificationStatus",
+          verification_paused AS "verificationPaused",
           secret_requests AS "secretRequests",
           remote_origin_json AS "remoteOrigin",
           scheduled_run_json AS "scheduledRun",
@@ -1246,6 +1260,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           child_requests AS "childRequests",
           settings_requests AS "settingsRequests",
           ${pendingPeerMessageColumn},
+          verification_status AS "verificationStatus",
+          verification_paused AS "verificationPaused",
           secret_requests AS "secretRequests",
           remote_origin_json AS "remoteOrigin",
           scheduled_run_json AS "scheduledRun",
@@ -2108,6 +2124,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           child_requests AS "childRequests",
           settings_requests AS "settingsRequests",
           peer_messages AS "peerMessages",
+          verification_json AS "verification",
           secret_requests AS "secretRequests",
           remote_origin_json AS "remoteOrigin",
           scheduled_run_json AS "scheduledRun",
@@ -3152,6 +3169,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
                 commandRuns: commandRunsByThread.get(row.threadId) ?? [],
                 settingsRequests: row.settingsRequests ?? [],
                 ...(row.peerMessages ? { peerMessages: row.peerMessages } : {}),
+                ...(row.verification ? { verification: row.verification } : {}),
                 secretRequests: row.secretRequests ?? [],
                 activities: dropStaleContextWindowActivities(
                   retainThreadActivities(
@@ -3258,6 +3276,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           child_requests AS "childRequests",
           settings_requests AS "settingsRequests",
           peer_messages AS "peerMessages",
+          verification_json AS "verification",
           secret_requests AS "secretRequests",
           remote_origin_json AS "remoteOrigin",
           scheduled_run_json AS "scheduledRun",
@@ -3665,6 +3684,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         commandRuns: commandRunsByThread.get(row.threadId) ?? [],
         settingsRequests: row.settingsRequests ?? [],
         ...(row.peerMessages ? { peerMessages: row.peerMessages } : {}),
+        ...(row.verification ? { verification: row.verification } : {}),
         secretRequests: row.secretRequests ?? [],
         activities: [
           ...(questionsByThread.get(row.threadId) ?? []),
@@ -4834,6 +4854,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     child_requests AS "childRequests",
     settings_requests AS "settingsRequests",
     ${pendingPeerMessageColumn},
+    verification_status AS "verificationStatus",
+    verification_paused AS "verificationPaused",
     secret_requests AS "secretRequests",
     remote_origin_json AS "remoteOrigin",
     scheduled_run_json AS "scheduledRun",
@@ -5475,6 +5497,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         commandRuns: commandRunRows.map((row) => row.json).slice(-MAX_THREAD_COMMAND_RUNS),
         settingsRequests: threadRow.value.settingsRequests ?? [],
         ...(threadRow.value.peerMessages ? { peerMessages: threadRow.value.peerMessages } : {}),
+        ...(threadRow.value.verification ? { verification: threadRow.value.verification } : {}),
         secretRequests: threadRow.value.secretRequests ?? [],
         // The whole window, superseded context-window readings included: it is
         // what the live feed holds, and the chat tells that older turns' steps

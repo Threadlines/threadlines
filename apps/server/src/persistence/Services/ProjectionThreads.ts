@@ -13,6 +13,7 @@ import {
   NonNegativeInt,
   OrchestrationCheckBack,
   OrchestrationThreadGoal,
+  OrchestrationThreadVerificationState,
   OrchestrationQueuedFollowUp,
   OrchestrationThreadLinkedPullRequest,
   OrchestrationThreadParticipant,
@@ -243,6 +244,7 @@ export const ProjectionThread = Schema.Struct({
    */
   secretRequests: Schema.optional(Schema.NullOr(Schema.Array(OrchestrationSecretRequest))),
   peerMessages: Schema.optional(Schema.NullOr(PeerMessageState)),
+  verification: Schema.optional(Schema.NullOr(OrchestrationThreadVerificationState)),
   /**
    * The user's explicit inbox filing and its stamp. Optional so rows written
    * before migration 042 decode; absent reads as "never filed". Kept as two
@@ -352,6 +354,12 @@ export interface ProjectionThreadRepositoryShape {
 
   /** Active, attached children that still owe a report, in sidebar snapshot order. */
   readonly listChildIdsWithOwedReports: () => Effect.Effect<
+    ReadonlyArray<ThreadId>,
+    ProjectionRepositoryError
+  >;
+
+  /** Active threads that have persisted verification state (for startup recovery). */
+  readonly listThreadIdsWithVerification: () => Effect.Effect<
     ReadonlyArray<ThreadId>,
     ProjectionRepositoryError
   >;

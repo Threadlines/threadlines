@@ -152,7 +152,8 @@ export function threadStatus(
     (session !== null &&
       (session.activeTurnId !== null ||
         session.status === "running" ||
-        session.status === "starting"))
+        session.status === "starting")) ||
+    thread.verificationStatus === "running"
   ) {
     return statusOf("working");
   }

@@ -487,6 +487,10 @@
       "types": "./src/projectLead.ts",
       "import": "./src/projectLead.ts"
     },
+    "./threadVerification": {
+      "types": "./src/threadVerification.ts",
+      "import": "./src/threadVerification.ts"
+    },
     "./threadFiling": {
       "types": "./src/threadFiling.ts",
       "import": "./src/threadFiling.ts"

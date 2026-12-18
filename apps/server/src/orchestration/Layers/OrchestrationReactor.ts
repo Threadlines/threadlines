@@ -12,6 +12,7 @@ import { ProviderCommandReactor } from "../Services/ProviderCommandReactor.ts";
 import { ProviderRuntimeIngestionService } from "../Services/ProviderRuntimeIngestion.ts";
 import { ThreadDeletionReactor } from "../Services/ThreadDeletionReactor.ts";
 import { ThreadDiffStatBaselineReactor } from "../Services/ThreadDiffStatBaselineReactor.ts";
+import { VerificationReactor } from "../Services/VerificationReactor.ts";
 
 export const makeOrchestrationReactor = Effect.gen(function* () {
   const providerRuntimeIngestion = yield* ProviderRuntimeIngestionService;
@@ -21,10 +22,13 @@ export const makeOrchestrationReactor = Effect.gen(function* () {
   const checkpointReactor = yield* CheckpointReactor;
   const threadDeletionReactor = yield* ThreadDeletionReactor;
   const threadDiffStatBaselineReactor = yield* ThreadDiffStatBaselineReactor;
+  const verificationReactor = yield* VerificationReactor;
 
   const start: OrchestrationReactorShape["start"] = Effect.fn("start")(function* () {
     yield* providerRuntimeIngestion.start();
     yield* providerCommandReactor.start();
+    // Cancel in-flight verifications from a previous process before child recovery inspects them.
+    yield* verificationReactor.start();
     // After the sessions the previous process left are settled.
     yield* childThreadReactor.start();
     yield* goalWaitReactor.start();

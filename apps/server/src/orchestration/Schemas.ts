@@ -95,6 +95,13 @@ import {
   ThreadSessionStopRequestedPayload as ContractsThreadSessionStopRequestedPayloadSchema,
   ThreadBackgroundTaskStopRequestedPayload as ContractsThreadBackgroundTaskStopRequestedPayloadSchema,
   ThreadWorkflowRunRecordedPayload as ContractsThreadWorkflowRunRecordedPayloadSchema,
+  ThreadVerificationRequestedPayload as ContractsThreadVerificationRequestedPayloadSchema,
+  ThreadVerificationStartedPayload as ContractsThreadVerificationStartedPayloadSchema,
+  ThreadVerificationFinishedPayload as ContractsThreadVerificationFinishedPayloadSchema,
+  ThreadVerificationSkippedPayload as ContractsThreadVerificationSkippedPayloadSchema,
+  ThreadVerificationCancelledPayload as ContractsThreadVerificationCancelledPayloadSchema,
+  ThreadVerificationRetryFailedPayload as ContractsThreadVerificationRetryFailedPayloadSchema,
+  ThreadVerificationPauseSetPayload as ContractsThreadVerificationPauseSetPayloadSchema,
 } from "@threadlines/contracts";
 
 // Server-internal alias surface, backed by contract schemas as the source of truth.
@@ -220,3 +227,11 @@ export const ThreadSessionStopRequestedPayload = ContractsThreadSessionStopReque
 export const ThreadBackgroundTaskStopRequestedPayload =
   ContractsThreadBackgroundTaskStopRequestedPayloadSchema;
 export const ThreadWorkflowRunRecordedPayload = ContractsThreadWorkflowRunRecordedPayloadSchema;
+export const ThreadVerificationRequestedPayload = ContractsThreadVerificationRequestedPayloadSchema;
+export const ThreadVerificationStartedPayload = ContractsThreadVerificationStartedPayloadSchema;
+export const ThreadVerificationFinishedPayload = ContractsThreadVerificationFinishedPayloadSchema;
+export const ThreadVerificationSkippedPayload = ContractsThreadVerificationSkippedPayloadSchema;
+export const ThreadVerificationCancelledPayload = ContractsThreadVerificationCancelledPayloadSchema;
+export const ThreadVerificationRetryFailedPayload =
+  ContractsThreadVerificationRetryFailedPayloadSchema;
+export const ThreadVerificationPauseSetPayload = ContractsThreadVerificationPauseSetPayloadSchema;

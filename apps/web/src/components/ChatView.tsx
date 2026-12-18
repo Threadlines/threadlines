@@ -39,6 +39,7 @@ import {
   type KeybindingCommand,
   type OrchestrationQueuedFollowUp,
   type OrchestrationThreadGoal,
+  type OrchestrationVerificationRun,
   OrchestrationThreadActivity,
   ProviderInteractionMode,
   ProviderDriverKind,
@@ -64,7 +65,11 @@ import {
 import { isAcpRegistryInstanceId } from "@threadlines/shared/acpRegistry";
 import { createModelSelection, normalizeModelSlug } from "@threadlines/shared/model";
 import { normalizeTerminalActivityCommand } from "@threadlines/shared/terminalCommandTracker";
-import { projectScriptRuntimeEnv } from "@threadlines/shared/projectScripts";
+import { projectScriptRuntimeEnv, verifyProjectScript } from "@threadlines/shared/projectScripts";
+import {
+  buildManualVerificationFixPrompt,
+  isVerificationRunning,
+} from "@threadlines/shared/threadVerification";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import { formatForkSourceExcerpt, truncate } from "@threadlines/shared/String";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
@@ -372,6 +377,7 @@ import {
   type TimelineProposedPlanState,
   type TimelineTurnAgentsState,
 } from "./chat/MessagesTimeline";
+import type { VerificationActions } from "./chat/VerificationCheckCard";
 import { DraftEmptyState, type DraftWorktreePickup } from "./chat/DraftEmptyState";
 import { useHomeDraftSurface } from "./chat/draftSurface";
 import { addWorktreeThreads } from "../worktreePickup";
@@ -5110,21 +5116,39 @@ export default function ChatView(props: ChatViewProps) {
         input.name,
         activeProject.scripts.map((script) => script.id),
       );
+      const enableVerify = input.verifyOnTurnEnd === true;
       const nextScript: ProjectScript = {
         id: nextId,
         name: input.name,
         command: input.command,
         icon: input.icon,
         runOnWorktreeCreate: input.runOnWorktreeCreate,
+        ...(enableVerify
+          ? {
+              verifyOnTurnEnd: true,
+              ...(input.verifyMaxRetries !== undefined
+                ? { verifyMaxRetries: input.verifyMaxRetries }
+                : {}),
+              ...(input.verifyTimeoutSeconds !== undefined
+                ? { verifyTimeoutSeconds: input.verifyTimeoutSeconds }
+                : {}),
+            }
+          : {}),
       };
-      const nextScripts = input.runOnWorktreeCreate
-        ? [
-            ...activeProject.scripts.map((script) =>
-              script.runOnWorktreeCreate ? { ...script, runOnWorktreeCreate: false } : script,
-            ),
-            nextScript,
-          ]
-        : [...activeProject.scripts, nextScript];
+      const nextScripts = [
+        ...activeProject.scripts.map((script) => {
+          let next = script;
+          if (input.runOnWorktreeCreate && next.runOnWorktreeCreate) {
+            next = { ...next, runOnWorktreeCreate: false };
+          }
+          if (enableVerify && next.verifyOnTurnEnd) {
+            const { verifyOnTurnEnd: _cleared, ...rest } = next;
+            next = rest;
+          }
+          return next;
+        }),
+        nextScript,
+      ];
 
       await persistProjectScripts({
         projectId: activeProject.id,
@@ -5145,20 +5169,45 @@ export default function ChatView(props: ChatViewProps) {
         throw new Error("Script not found.");
       }
 
+      const enableVerify = input.verifyOnTurnEnd === true;
+      const {
+        verifyOnTurnEnd: _oldVerify,
+        verifyMaxRetries: _oldRetries,
+        verifyTimeoutSeconds: _oldTimeout,
+        ...existingBase
+      } = existingScript;
       const updatedScript: ProjectScript = {
-        ...existingScript,
+        ...existingBase,
         name: input.name,
         command: input.command,
         icon: input.icon,
         runOnWorktreeCreate: input.runOnWorktreeCreate,
+        ...(enableVerify
+          ? {
+              verifyOnTurnEnd: true,
+              ...(input.verifyMaxRetries !== undefined
+                ? { verifyMaxRetries: input.verifyMaxRetries }
+                : {}),
+              ...(input.verifyTimeoutSeconds !== undefined
+                ? { verifyTimeoutSeconds: input.verifyTimeoutSeconds }
+                : {}),
+            }
+          : {}),
       };
-      const nextScripts = activeProject.scripts.map((script) =>
-        script.id === scriptId
-          ? updatedScript
-          : input.runOnWorktreeCreate
-            ? { ...script, runOnWorktreeCreate: false }
-            : script,
-      );
+      const nextScripts = activeProject.scripts.map((script) => {
+        if (script.id === scriptId) {
+          return updatedScript;
+        }
+        let next = script;
+        if (input.runOnWorktreeCreate && next.runOnWorktreeCreate) {
+          next = { ...next, runOnWorktreeCreate: false };
+        }
+        if (enableVerify && next.verifyOnTurnEnd) {
+          const { verifyOnTurnEnd: _cleared, ...rest } = next;
+          next = rest;
+        }
+        return next;
+      });
 
       await persistProjectScripts({
         projectId: activeProject.id,
@@ -10037,6 +10086,158 @@ export default function ChatView(props: ChatViewProps) {
     ],
   );
 
+  const activeVerifyScript = useMemo(
+    () =>
+      activeProject && !isGeneralChatThread ? verifyProjectScript(activeProject.scripts) : null,
+    [activeProject, isGeneralChatThread],
+  );
+  const verificationRunning =
+    isVerificationRunning(activeThread?.verification) ||
+    activeThread?.verificationStatus === "running";
+  const verificationPaused =
+    activeThread?.verification?.paused ?? activeThread?.verificationPaused ?? false;
+
+  const runThreadVerification = useCallback(() => {
+    if (
+      !activeThread ||
+      !isServerThread ||
+      activeThread.archivedAt !== null ||
+      !activeVerifyScript
+    ) {
+      return;
+    }
+    const api = readEnvironmentApi(environmentId);
+    if (!api) return;
+    void api.orchestration
+      .dispatchCommand({
+        type: "thread.verification.run",
+        commandId: newCommandId(),
+        threadId: activeThread.id,
+        createdAt: new Date().toISOString(),
+      })
+      .catch((error) => {
+        toastManager.add(
+          failureNotice({
+            title: "Couldn't run verification",
+            error,
+          }),
+        );
+      });
+  }, [activeThread, activeVerifyScript, environmentId, isServerThread]);
+
+  const cancelThreadVerification = useCallback(() => {
+    if (!activeThread || !isServerThread) return;
+    const api = readEnvironmentApi(environmentId);
+    if (!api) return;
+    void api.orchestration
+      .dispatchCommand({
+        type: "thread.verification.cancel",
+        commandId: newCommandId(),
+        threadId: activeThread.id,
+        reason: "cancelled",
+        createdAt: new Date().toISOString(),
+      })
+      .catch((error) => {
+        toastManager.add(
+          failureNotice({
+            title: "Couldn't stop verification",
+            error,
+          }),
+        );
+      });
+  }, [activeThread, environmentId, isServerThread]);
+
+  const toggleThreadVerificationPaused = useCallback(
+    (paused: boolean) => {
+      if (!activeThread || !isServerThread || activeThread.archivedAt !== null) return;
+      const api = readEnvironmentApi(environmentId);
+      if (!api) return;
+      void api.orchestration
+        .dispatchCommand({
+          type: "thread.verification.pause.set",
+          commandId: newCommandId(),
+          threadId: activeThread.id,
+          paused,
+          createdAt: new Date().toISOString(),
+        })
+        .catch((error) => {
+          toastManager.add(
+            failureNotice({
+              title: paused ? "Couldn't pause verification" : "Couldn't resume verification",
+              error,
+            }),
+          );
+        });
+    },
+    [activeThread, environmentId, isServerThread],
+  );
+
+  const askAgentToFixVerification = useCallback(
+    (run: OrchestrationVerificationRun) => {
+      if (!activeThread || !isServerThread || activeThread.archivedAt !== null) return;
+      const api = readEnvironmentApi(environmentId);
+      if (!api) return;
+      const modelSelection =
+        composerRef.current?.getSendContext().selectedModelSelection ?? activeThread.modelSelection;
+      const createdAt = new Date().toISOString();
+      void api.orchestration
+        .dispatchCommand({
+          type: "thread.turn.start",
+          commandId: newCommandId(),
+          threadId: activeThread.id,
+          message: {
+            messageId: newMessageId(),
+            role: "user",
+            text: buildManualVerificationFixPrompt(run),
+            attachments: [],
+          },
+          modelSelection,
+          titleSeed: activeThread.title,
+          runtimeMode,
+          interactionMode: "default",
+          createdAt,
+        })
+        .catch((error) => {
+          toastManager.add(
+            failureNotice({
+              title: "Couldn't ask the agent to fix",
+              error,
+            }),
+          );
+        });
+    },
+    [activeThread, environmentId, isServerThread, runtimeMode],
+  );
+
+  const canControlVerification =
+    isServerThread && activeThread !== undefined && activeThread.archivedAt === null;
+  const verificationActions = useMemo<VerificationActions | null>(
+    () =>
+      canControlVerification
+        ? {
+            hasVerifyScript: activeVerifyScript !== null,
+            paused: verificationPaused,
+            isRunning: verificationRunning,
+            isWorking,
+            onRun: runThreadVerification,
+            onCancel: cancelThreadVerification,
+            onTogglePaused: toggleThreadVerificationPaused,
+            onAskAgentToFix: askAgentToFixVerification,
+          }
+        : null,
+    [
+      activeVerifyScript,
+      askAgentToFixVerification,
+      canControlVerification,
+      cancelThreadVerification,
+      isWorking,
+      runThreadVerification,
+      toggleThreadVerificationPaused,
+      verificationPaused,
+      verificationRunning,
+    ],
+  );
+
   const chatHeaderBottomVarRef = useChatHeaderBottomVarRef();
 
   // The header is memoized, but this view redraws on every streamed word and
@@ -10050,6 +10251,12 @@ export default function ChatView(props: ChatViewProps) {
     onAddProjectScript: saveProjectScript,
     onUpdateProjectScript: updateProjectScript,
     onDeleteProjectScript: deleteProjectScript,
+    onRunVerification:
+      canControlVerification && activeVerifyScript !== null ? runThreadVerification : undefined,
+    onToggleVerificationPaused:
+      canControlVerification && activeVerifyScript !== null
+        ? toggleThreadVerificationPaused
+        : undefined,
     onToggleBackgroundRunTerminal: toggleBackgroundRunTerminal,
     onStopBackgroundRun: stopBackgroundRun,
     onOpenWorkflowRun: openWorkflowRun,
@@ -10139,6 +10346,10 @@ export default function ChatView(props: ChatViewProps) {
       onAddProjectScript={headerHandlers.onAddProjectScript}
       onUpdateProjectScript={headerHandlers.onUpdateProjectScript}
       onDeleteProjectScript={headerHandlers.onDeleteProjectScript}
+      verificationPaused={verificationPaused}
+      verificationRunning={verificationRunning || isWorking}
+      onRunVerification={headerHandlers.onRunVerification}
+      onToggleVerificationPaused={headerHandlers.onToggleVerificationPaused}
       onToggleBackgroundRunTerminal={headerHandlers.onToggleBackgroundRunTerminal}
       onStopBackgroundRun={headerHandlers.onStopBackgroundRun}
       workflowRuns={runningWorkflowRuns}
@@ -10447,6 +10658,8 @@ export default function ChatView(props: ChatViewProps) {
                   onOpenThread={onOpenForkSourceThread}
                   scheduledRunLabel={scheduledRunLabel}
                   scheduledRunEvent={activeThread.scheduledRun?.event === true}
+                  verification={activeThread.verification}
+                  verificationActions={verificationActions}
                 />
               </CommandRunActionsContext>
               {/* An MCP app open beside the chat: outside the timeline, so it keeps

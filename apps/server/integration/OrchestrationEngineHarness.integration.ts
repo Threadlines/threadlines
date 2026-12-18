@@ -69,6 +69,7 @@ import {
 } from "../src/orchestration/Services/OrchestrationEngine.ts";
 import { ThreadDeletionReactor } from "../src/orchestration/Services/ThreadDeletionReactor.ts";
 import { ThreadDiffStatBaselineReactor } from "../src/orchestration/Services/ThreadDiffStatBaselineReactor.ts";
+import { VerificationReactor } from "../src/orchestration/Services/VerificationReactor.ts";
 import { OrchestrationReactor } from "../src/orchestration/Services/OrchestrationReactor.ts";
 import { ProjectionSnapshotQuery } from "../src/orchestration/Services/ProjectionSnapshotQuery.ts";
 import {
@@ -440,6 +441,13 @@ export const makeOrchestrationIntegrationHarness = (
       Layer.provideMerge(
         Layer.succeed(ThreadDiffStatBaselineReactor, {
           start: () => Effect.void,
+          drain: Effect.void,
+        }),
+      ),
+      Layer.provideMerge(
+        Layer.succeed(VerificationReactor, {
+          start: () => Effect.void,
+          ensureTurnVerified: () => Effect.void,
           drain: Effect.void,
         }),
       ),

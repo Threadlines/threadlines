@@ -1,0 +1,208 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+
+import { makeSecretScrubber, SecretScrubber } from "../secrets/SecretScrubber.ts";
+import { VerificationRunner, VerificationRunnerLive } from "./VerificationRunner.ts";
+
+const runnerLayer = VerificationRunnerLive.pipe(
+  Layer.provide(Layer.sync(SecretScrubber, () => makeSecretScrubber())),
+);
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForPidExit(pid: number, timeoutMs = 4_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  return !isPidAlive(pid);
+}
+
+describe("VerificationRunner", () => {
+  it("runs a passing command quietly and captures trimmed output", async () => {
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        const runner = yield* VerificationRunner;
+        return yield* runner.run({
+          command: "echo verification-ok",
+          cwd: os.tmpdir(),
+          timeoutMs: 10_000,
+        });
+      }).pipe(Effect.provide(runnerLayer)),
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(result.timedOut).toBe(false);
+    expect(result.cancelled).toBe(false);
+    expect(result.outputTail).toBe("verification-ok");
+    expect(result.durationMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("captures non-zero exit code and combined stderr/stdout", async () => {
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        const runner = yield* VerificationRunner;
+        return yield* runner.run({
+          command: "echo out-line && echo err-line >&2 && exit 3",
+          cwd: os.tmpdir(),
+          timeoutMs: 10_000,
+        });
+      }).pipe(Effect.provide(runnerLayer)),
+    );
+
+    expect(result.exitCode).toBe(3);
+    expect(result.timedOut).toBe(false);
+    expect(result.outputTail).toContain("out-line");
+    expect(result.outputTail).toContain("err-line");
+  });
+
+  it("scrubs secrets from verification output", async () => {
+    const fakeKey = "sk-ant-api03-TESTSECRETVALUE1234567890ABCDEF";
+    const scrubber = makeSecretScrubber();
+    expect(scrubber.watch("API_KEY", fakeKey)).toBe(true);
+    const scrubbingLayer = VerificationRunnerLive.pipe(
+      Layer.provide(Layer.succeed(SecretScrubber, scrubber)),
+    );
+
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        const runner = yield* VerificationRunner;
+        return yield* runner.run({
+          command: `echo "token=${fakeKey}"`,
+          cwd: os.tmpdir(),
+          timeoutMs: 10_000,
+        });
+      }).pipe(Effect.provide(scrubbingLayer)),
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(result.outputTail).not.toBeNull();
+    expect(result.outputTail!).toContain("API_KEY");
+    expect(result.outputTail!).not.toContain(fakeKey);
+  });
+
+  it("fails closed when the secret scrubber throws", async () => {
+    const fakeKey = "sk-ant-api03-MUSTNOTLEAK1234567890";
+    const brokenScrubber = {
+      ...makeSecretScrubber(),
+      scrubText: () => {
+        throw new Error("scrubber crash");
+      },
+    };
+    const brokenLayer = VerificationRunnerLive.pipe(
+      Layer.provide(Layer.succeed(SecretScrubber, brokenScrubber)),
+    );
+
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        const runner = yield* VerificationRunner;
+        return yield* runner.run({
+          command: `echo "${fakeKey}"`,
+          cwd: os.tmpdir(),
+          timeoutMs: 10_000,
+        });
+      }).pipe(Effect.provide(brokenLayer)),
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(result.outputTail).toBe("[Verification output redacted: secret scrubbing failed.]");
+    expect(result.outputTail).not.toContain(fakeKey);
+  });
+
+  it("caps large output to the clipped 16 KB tail", async () => {
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        const runner = yield* VerificationRunner;
+        return yield* runner.run({
+          command: `node -e "process.stdout.write('A'.repeat(100000) + 'TAIL_MARKER')"`,
+          cwd: os.tmpdir(),
+          timeoutMs: 10_000,
+        });
+      }).pipe(Effect.provide(runnerLayer)),
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(result.outputTail).not.toBeNull();
+    expect(result.outputTail!).toContain("characters truncated");
+    expect(result.outputTail!).toContain("TAIL_MARKER");
+    expect(result.outputTail!.length).toBeLessThan(17_000);
+  });
+
+  it("kills the descendant process tree on timeout", async () => {
+    if (process.platform === "win32") return;
+    const pidFile = path.join(os.tmpdir(), `tl-verify-timeout-${Date.now()}-${Math.random()}.pid`);
+    try {
+      const result = await Effect.runPromise(
+        Effect.gen(function* () {
+          const runner = yield* VerificationRunner;
+          return yield* runner.run({
+            command: `sleep 30 & echo $! > '${pidFile}'; wait`,
+            cwd: os.tmpdir(),
+            timeoutMs: 400,
+          });
+        }).pipe(Effect.provide(runnerLayer)),
+      );
+
+      expect(result.timedOut).toBe(true);
+      expect(fs.existsSync(pidFile)).toBe(true);
+      const childPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+      expect(Number.isInteger(childPid)).toBe(true);
+      const exited = await waitForPidExit(childPid);
+      expect(exited).toBe(true);
+    } finally {
+      fs.rmSync(pidFile, { force: true });
+    }
+  });
+
+  it("kills the descendant process tree when the Effect fiber is interrupted", async () => {
+    if (process.platform === "win32") return;
+    const pidFile = path.join(
+      os.tmpdir(),
+      `tl-verify-interrupt-${Date.now()}-${Math.random()}.pid`,
+    );
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const runner = yield* VerificationRunner;
+          const fiber = yield* Effect.forkChild(
+            runner.run({
+              command: `sleep 30 & echo $! > '${pidFile}'; wait`,
+              cwd: os.tmpdir(),
+              timeoutMs: 30_000,
+            }),
+          );
+          yield* Effect.promise(async () => {
+            const deadline = Date.now() + 3_000;
+            while (!fs.existsSync(pidFile) && Date.now() < deadline) {
+              await new Promise((resolve) => setTimeout(resolve, 25));
+            }
+          });
+          yield* Fiber.interrupt(fiber);
+        }).pipe(Effect.provide(runnerLayer)),
+      );
+
+      expect(fs.existsSync(pidFile)).toBe(true);
+      const childPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+      expect(Number.isInteger(childPid)).toBe(true);
+      const exited = await waitForPidExit(childPid);
+      expect(exited).toBe(true);
+    } finally {
+      fs.rmSync(pidFile, { force: true });
+    }
+  });
+});

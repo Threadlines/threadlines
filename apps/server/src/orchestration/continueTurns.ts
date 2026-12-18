@@ -62,7 +62,12 @@ export function latestTurnStartFor(
  * of these: continuing it would not finish the run or answer the request.
  */
 export function userAskedForTurn(message: OrchestrationMessage): boolean {
-  return message.composer !== undefined || message.trigger !== undefined;
+  return (
+    message.composer !== undefined ||
+    message.trigger === "usageLimitReset" ||
+    message.trigger === "accountSwitch" ||
+    message.trigger === "serverRestart"
+  );
 }
 
 function isRoomReply(message: OrchestrationMessage): boolean {

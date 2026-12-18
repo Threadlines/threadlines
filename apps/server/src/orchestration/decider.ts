@@ -77,6 +77,13 @@ import {
   stopReachOf,
 } from "@threadlines/shared/childThreads";
 import { leadSetRefusal } from "@threadlines/shared/projectLead";
+import { verifyProjectScript } from "@threadlines/shared/projectScripts";
+import {
+  activeVerificationRun,
+  isVerificationLive,
+  pendingVerificationRetryRun,
+  verificationRunForRetryMessage,
+} from "@threadlines/shared/threadVerification";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 
 import { OrchestrationCommandInvariantError } from "./Errors.ts";
@@ -1506,6 +1513,62 @@ function heldRequestsOf(
 }
 
 /**
+ * The parent's `awaiting_background` requests held by a child's verification
+ * retry chain: matching the failed verification run's `turnId` so a
+ * `verificationRetry` turn rebinds them instead of settling them early.
+ */
+function verificationHeldRequestsOf(
+  readModel: OrchestrationReadModel,
+  child: OrchestrationThread,
+  retryMessageId: MessageId,
+): {
+  readonly parent: OrchestrationThread;
+  readonly held: OrchestrationThread["childRequests"]["open"];
+  readonly failedTurnId: TurnId;
+} | null {
+  const retryRun = verificationRunForRetryMessage(child.verification, retryMessageId);
+  const failedTurnId = retryRun?.willRetry === true ? (retryRun.turnId ?? null) : null;
+  if (failedTurnId === null || !isAttachedChild(child) || child.parentThreadId === null) {
+    return null;
+  }
+  const parent = readModel.threads.find((entry) => entry.id === child.parentThreadId);
+  if (parent === undefined) return null;
+  const held = parent.childRequests.open.filter(
+    (request) =>
+      request.childThreadId === child.id &&
+      request.remote === undefined &&
+      request.status === "awaiting_background" &&
+      request.candidateTurnId === failedTurnId,
+  );
+  return held.length === 0 ? null : { parent, held, failedTurnId };
+}
+
+function verificationCancelEvents(
+  thread: OrchestrationThread,
+  base: () => Omit<OrchestrationEvent, "sequence" | "type" | "payload">,
+  createdAt: string,
+  reason: "cancelled" | "server_restart" = "cancelled",
+): ReadonlyArray<PlannedOrchestrationEvent> {
+  if (!isVerificationLive(thread.verification)) return [];
+  const targetRunId =
+    activeVerificationRun(thread.verification)?.runId ??
+    pendingVerificationRetryRun(thread.verification)?.runId ??
+    null;
+  return [
+    {
+      ...base(),
+      type: "thread.verification-cancelled",
+      payload: {
+        threadId: thread.id,
+        runId: targetRunId,
+        reason,
+        cancelledAt: createdAt,
+      },
+    },
+  ];
+}
+
+/**
  * A child's wait to continue after a usage limit ends without its continue
  * (Stop, the switch turned off, the user or another message starting a turn,
  * a new failure): the request it held settles in the same decision
@@ -1751,6 +1814,15 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         projectId: command.projectId,
       });
+      if (
+        command.scripts !== undefined &&
+        command.scripts.filter((script) => script.verifyOnTurnEnd === true).length > 1
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "At most one project script may be set to verify after edits.",
+        });
+      }
       const occurredAt = yield* nowIso;
       return {
         ...withEventBase({
@@ -2293,6 +2365,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           ? undefined
           : new Set(alsoDeleteTargets.map((child) => child.id));
       const familyEvents = [
+        ...verificationCancelEvents(
+          thread,
+          () => childEventBase(command, occurredAt)(thread.id),
+          occurredAt,
+        ),
         ...(thread.queuedFollowUps ?? []).flatMap((queued) =>
           peerDeliveryFailure(
             readModel,
@@ -2395,6 +2472,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       // parent stops waiting on it.
       const plan = childArchivePlan(readModel, thread);
       const familyEvents: ReadonlyArray<PlannedOrchestrationEvent> = [
+        ...verificationCancelEvents(thread, () => baseFor(thread.id), occurredAt),
         ...expirePeerMessagesForRemovedThreads(
           readModel,
           thread.projectId,
@@ -4671,6 +4749,65 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       const queuedMessage = targetThread.messages.find(
         (message) => message.id === command.message.messageId,
       );
+      if (command.trigger === "verificationRetry") {
+        const pendingRetry = pendingVerificationRetryRun(targetThread.verification);
+        if (
+          pendingRetry === undefined ||
+          pendingRetry.retryMessageId !== command.message.messageId ||
+          targetThread.verification?.paused === true ||
+          (pendingRetry.turnId !== null && targetThread.latestTurn?.turnId !== pendingRetry.turnId)
+        ) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: "Verification retry is no longer pending.",
+          });
+        }
+      }
+      const verificationHeld =
+        command.trigger === "verificationRetry"
+          ? verificationHeldRequestsOf(readModel, targetThread, command.message.messageId)
+          : null;
+      const retryVerificationRun =
+        command.trigger === "verificationRetry"
+          ? pendingVerificationRetryRun(targetThread.verification)
+          : undefined;
+      const replacedOwedReportEvents: ReadonlyArray<PlannedOrchestrationEvent> =
+        retryVerificationRun?.turnId != null &&
+        (targetThread.childRequests.owedReports ?? []).some((entry) =>
+          isOwedReport(entry, { turnId: retryVerificationRun.turnId! }),
+        )
+          ? [
+              {
+                ...withEventBase({
+                  aggregateKind: "thread",
+                  aggregateId: command.threadId,
+                  occurredAt: command.createdAt,
+                  commandId: command.commandId,
+                }),
+                type: "thread.child-report-dropped",
+                payload: {
+                  threadId: command.threadId,
+                  owed: { turnId: retryVerificationRun.turnId },
+                  turnId: retryVerificationRun.turnId,
+                  createdAt: command.createdAt,
+                },
+              },
+            ]
+          : [];
+      const verificationReboundEvents: ReadonlyArray<PlannedOrchestrationEvent> =
+        verificationHeld === null
+          ? []
+          : verificationHeld.held.map((request) => ({
+              ...childEventBase(command, command.createdAt)(verificationHeld.parent.id),
+              type: "thread.child-request-updated" as const,
+              payload: {
+                threadId: verificationHeld.parent.id,
+                requestId: request.requestId,
+                status: "running" as const,
+                childMessageId: command.message.messageId,
+                updatedAt: command.createdAt,
+              },
+            }));
       const owesReport = turnStartOwesReport(
         readModel,
         targetThread,
@@ -4681,8 +4818,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               ? undefined
               : continuedTurnMessage(targetThread, participantId, command.message.messageId),
           answersRequest:
-            command.trigger === "usageLimitReset" &&
-            heldRequestsOf(readModel, targetThread) !== null,
+            (command.trigger === "usageLimitReset" &&
+              heldRequestsOf(readModel, targetThread) !== null) ||
+            verificationHeld !== null,
         },
       );
       const turnStartRequestedEvent: Omit<OrchestrationEvent, "sequence"> = {
@@ -4814,14 +4952,21 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           : [];
       return [
         ...expireThreadActionReview(targetThread, turnBase, command.createdAt),
+        ...(command.trigger !== "verificationRetry"
+          ? verificationCancelEvents(targetThread, turnBase, command.createdAt)
+          : []),
+        ...replacedOwedReportEvents,
         // A parent's request still waiting on this child's background work
-        // settles with its answer so far, whatever starts this turn (rule 4).
-        ...settleWaitingAnswer(
-          readModel,
-          targetThread,
-          childEventBase(command, command.createdAt),
-          command.createdAt,
-        ),
+        // settles with its answer so far, whatever starts this turn (rule 4),
+        // unless a verification retry turn is rebinding it instead.
+        ...(verificationHeld !== null
+          ? verificationReboundEvents
+          : settleWaitingAnswer(
+              readModel,
+              targetThread,
+              childEventBase(command, command.createdAt),
+              command.createdAt,
+            )),
         userMessageEvent,
         ...(titleSeedEvent ? [titleSeedEvent] : []),
         ...(handsOverSlot
@@ -5858,6 +6003,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           keepHold: stoppingSwitch,
         }),
         ...childStopEvents(readModel, thread, command, command.createdAt),
+        ...verificationCancelEvents(thread, base, command.createdAt),
         ...holdCommandOutputOnStop(thread, base, command.createdAt),
         ...endCheckBacksOnStop(thread, base, command.createdAt),
         // Stop is the user's say: a goal paused for a wait stays as Stop
@@ -6221,13 +6367,16 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: "A workflow is still running. Stop it first.",
         });
       }
-      return {
-        ...withEventBase({
+      const base = () =>
+        withEventBase({
           aggregateKind: "thread",
           aggregateId: command.threadId,
           occurredAt: command.createdAt,
           commandId: command.commandId,
-        }),
+        });
+      const cancelEvents = verificationCancelEvents(thread, base, command.createdAt);
+      const revertEvent: PlannedOrchestrationEvent = {
+        ...base(),
         type: "thread.checkpoint-revert-requested",
         payload: {
           threadId: command.threadId,
@@ -6235,6 +6384,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           createdAt: command.createdAt,
         },
       };
+      return cancelEvents.length > 0 ? [...cancelEvents, revertEvent] : revertEvent;
     }
 
     case "thread.session.stop": {
@@ -6292,6 +6442,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           command.createdAt,
         ),
         ...holdCommandOutputOnStop(thread, base, command.createdAt),
+        ...verificationCancelEvents(thread, base, command.createdAt),
         ...(command.cause !== "cleanup"
           ? endCheckBacksOnStop(thread, base, command.createdAt)
           : []),
@@ -8409,6 +8560,242 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         payload: {
           threadId: command.threadId,
           activity: command.activity,
+        },
+      };
+    }
+
+    case "thread.verification.run": {
+      const thread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const project = yield* requireWorkspaceProject({
+        readModel,
+        command,
+        projectId: thread.projectId,
+      });
+      const script =
+        command.scriptId !== undefined
+          ? project.scripts.find((entry) => entry.id === command.scriptId)
+          : verifyProjectScript(project.scripts);
+      if (!script) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "No verification script is configured for this project.",
+        });
+      }
+      if (
+        thread.latestTurn?.state === "running" ||
+        thread.session?.status === "running" ||
+        thread.session?.status === "starting" ||
+        thread.session?.activeTurnId != null
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Wait for the current turn to finish before running verification.",
+        });
+      }
+      return {
+        ...withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        }),
+        type: "thread.verification-requested",
+        payload: {
+          threadId: command.threadId,
+          scriptId: script.id,
+          requestedAt: command.createdAt,
+        },
+      };
+    }
+
+    case "thread.verification.cancel": {
+      const thread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const targetRunId =
+        command.runId ??
+        activeVerificationRun(thread.verification)?.runId ??
+        pendingVerificationRetryRun(thread.verification)?.runId ??
+        null;
+      return {
+        ...withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        }),
+        type: "thread.verification-cancelled",
+        payload: {
+          threadId: command.threadId,
+          runId: targetRunId,
+          reason: command.reason ?? "cancelled",
+          cancelledAt: command.createdAt,
+        },
+      };
+    }
+
+    case "thread.verification.pause.set": {
+      const thread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const base = () =>
+        withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        });
+      const pauseEvent: PlannedOrchestrationEvent = {
+        ...base(),
+        type: "thread.verification-pause-set",
+        payload: {
+          threadId: command.threadId,
+          paused: command.paused,
+          updatedAt: command.createdAt,
+        },
+      };
+      const cancelEvents = command.paused
+        ? verificationCancelEvents(thread, base, command.createdAt)
+        : [];
+      return cancelEvents.length > 0 ? [pauseEvent, ...cancelEvents] : pauseEvent;
+    }
+
+    case "thread.verification.start": {
+      yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      return {
+        ...withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        }),
+        type: "thread.verification-started",
+        payload: {
+          threadId: command.threadId,
+          run: command.run,
+        },
+      };
+    }
+
+    case "thread.verification.finish": {
+      const thread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const existing = thread.verification?.runs.find((entry) => entry.runId === command.runId);
+      if (!existing || existing.status !== "running") {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Verification run is no longer running.",
+        });
+      }
+      return {
+        ...withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        }),
+        type: "thread.verification-finished",
+        payload: {
+          threadId: command.threadId,
+          runId: command.runId,
+          turnId: existing.turnId,
+          status: command.status,
+          finishedAt: command.finishedAt,
+          durationMs: command.durationMs,
+          exitCode: command.exitCode,
+          timedOut: command.timedOut,
+          outputTail: command.outputTail,
+          willRetry: command.willRetry,
+          ...(command.retryMessageId !== undefined
+            ? { retryMessageId: command.retryMessageId }
+            : {}),
+          ...(command.exhaustedReason !== undefined
+            ? { exhaustedReason: command.exhaustedReason }
+            : {}),
+        },
+      };
+    }
+
+    case "thread.verification.skip": {
+      yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      return {
+        ...withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        }),
+        type: "thread.verification-skipped",
+        payload: {
+          threadId: command.threadId,
+          run: {
+            runId: command.runId,
+            turnId: command.turnId,
+            rootTurnId: command.turnId,
+            scriptId: command.scriptId,
+            scriptName: command.scriptName,
+            command: command.command,
+            trigger: "auto",
+            status: "skipped",
+            attempt: 0,
+            maxRetries: 0,
+            startedAt: command.createdAt,
+            finishedAt: command.createdAt,
+            durationMs: 0,
+            skipReason: command.skipReason,
+          },
+        },
+      };
+    }
+
+    case "thread.verification.retry.fail": {
+      const thread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const existing = verificationRunForRetryMessage(thread.verification, command.retryMessageId);
+      if (!existing || existing.willRetry !== true) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "No verification retry is waiting on that message.",
+        });
+      }
+      return {
+        ...withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        }),
+        type: "thread.verification-retry-failed",
+        payload: {
+          threadId: command.threadId,
+          runId: existing.runId,
+          turnId: existing.turnId,
+          retryMessageId: command.retryMessageId,
+          reason: command.reason,
+          ...(command.detail !== undefined ? { detail: command.detail } : {}),
+          failedAt: command.createdAt,
         },
       };
     }

@@ -20,10 +20,12 @@ import {
   TouchProjectionThreadUpdatedAtInput,
   sideTurnsColumnValue,
 } from "../Services/ProjectionThreads.ts";
+import { sidebarVerificationStatusOf } from "@threadlines/shared/threadVerification";
 import {
   ModelSelection,
   OrchestrationCheckBack,
   OrchestrationThreadGoal,
+  OrchestrationThreadVerificationState,
   OrchestrationQueuedFollowUp,
   OrchestrationThreadLinkedPullRequest,
   OrchestrationThreadParticipant,
@@ -68,6 +70,9 @@ const ProjectionThreadDbRow = ProjectionThread.mapFields(
       Schema.NullOr(Schema.fromJsonString(Schema.Array(OrchestrationSettingsChangeRequest))),
     ),
     peerMessages: Schema.optional(Schema.NullOr(Schema.fromJsonString(PeerMessageState))),
+    verification: Schema.optional(
+      Schema.NullOr(Schema.fromJsonString(OrchestrationThreadVerificationState)),
+    ),
     secretRequests: Schema.optional(
       Schema.NullOr(Schema.fromJsonString(Schema.Array(OrchestrationSecretRequest))),
     ),
@@ -140,6 +145,9 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
           child_requests,
           settings_requests,
           peer_messages,
+          verification_json,
+          verification_status,
+          verification_paused,
           secret_requests,
           remote_origin_json,
           scheduled_run_json,
@@ -216,6 +224,9 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
               : null
           },
           ${row.peerMessages ? JSON.stringify(row.peerMessages) : null},
+          ${row.verification ? JSON.stringify(row.verification) : null},
+          ${sidebarVerificationStatusOf(row.verification, row.latestTurnId)},
+          ${row.verification?.paused ? 1 : 0},
           ${
             row.secretRequests && row.secretRequests.length > 0
               ? JSON.stringify(row.secretRequests)
@@ -288,6 +299,9 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
           child_requests = excluded.child_requests,
           settings_requests = excluded.settings_requests,
           peer_messages = excluded.peer_messages,
+          verification_json = excluded.verification_json,
+          verification_status = excluded.verification_status,
+          verification_paused = excluded.verification_paused,
           secret_requests = excluded.secret_requests,
           remote_origin_json = excluded.remote_origin_json,
           scheduled_run_json = excluded.scheduled_run_json,
@@ -363,6 +377,7 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
           child_requests AS "childRequests",
           settings_requests AS "settingsRequests",
           peer_messages AS "peerMessages",
+          verification_json AS "verification",
           secret_requests AS "secretRequests",
           remote_origin_json AS "remoteOrigin",
           scheduled_run_json AS "scheduledRun",
@@ -440,6 +455,7 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
           child_requests AS "childRequests",
           settings_requests AS "settingsRequests",
           peer_messages AS "peerMessages",
+          verification_json AS "verification",
           secret_requests AS "secretRequests",
           remote_origin_json AS "remoteOrigin",
           scheduled_run_json AS "scheduledRun",
@@ -527,6 +543,19 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
       `,
   });
 
+  const listThreadIdsWithVerificationRows = SqlSchema.findAll({
+    Request: Schema.Void,
+    Result: Schema.Struct({ threadId: ThreadId }),
+    execute: () =>
+      sql`
+        SELECT thread_id AS "threadId"
+        FROM projection_threads
+        WHERE deleted_at IS NULL
+          AND verification_json IS NOT NULL
+        ORDER BY updated_at DESC, thread_id ASC
+      `,
+  });
+
   const touchProjectionThreadUpdatedAtRow = SqlSchema.findOneOption({
     Request: TouchProjectionThreadUpdatedAtInput,
     Result: Schema.Struct({ threadId: ThreadId }),
@@ -602,6 +631,15 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
         ),
       );
 
+  const listThreadIdsWithVerification: ProjectionThreadRepositoryShape["listThreadIdsWithVerification"] =
+    () =>
+      listThreadIdsWithVerificationRows(undefined).pipe(
+        Effect.map((rows) => rows.map((row) => row.threadId)),
+        Effect.mapError(
+          toPersistenceSqlError("ProjectionThreadRepository.listThreadIdsWithVerification:query"),
+        ),
+      );
+
   const deleteById: ProjectionThreadRepositoryShape["deleteById"] = (input) =>
     deleteProjectionThreadRow(input).pipe(
       Effect.mapError(toPersistenceSqlError("ProjectionThreadRepository.deleteById:query")),
@@ -616,6 +654,7 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
     listAdoptedChildIds,
     listAttachedChildIds,
     listChildIdsWithOwedReports,
+    listThreadIdsWithVerification,
     deleteById,
   } satisfies ProjectionThreadRepositoryShape;
 });

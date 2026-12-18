@@ -55,6 +55,7 @@ import {
 } from "@threadlines/shared/pendingRequests";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import { liveSideTurns } from "@threadlines/shared/sideTurns";
+import { isVerificationLive } from "@threadlines/shared/threadVerification";
 import { isValidParticipantId } from "@threadlines/shared/threadParticipants";
 
 import { arrivalMessageText, resumedGoalMessageText } from "../moves/arrivalMessage.ts";
@@ -546,6 +547,9 @@ function workWaits(
     found.push(wait("question"));
   }
   if (liveSideTurns(thread).length > 0) found.push(wait("side_turn"));
+  if (isVerificationLive(thread.verification)) {
+    found.push(wait("turn", "Verification is running on this thread."));
+  }
   if (options.rooms) {
     const open = thread.agentRequests.open;
     // An invite waiting for the user's answer; the rest are agents at work.

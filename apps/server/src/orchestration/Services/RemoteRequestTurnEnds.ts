@@ -19,6 +19,7 @@ export interface RemoteRequestTurnEndsShape {
     readonly end: ChildTurnEnd;
     /** The message that started the ended turn, if any. */
     readonly pendingMessageId: MessageId | null;
+    readonly holdForVerification?: boolean | undefined;
     readonly createdAt: string;
   }) => Effect.Effect<void>;
 }

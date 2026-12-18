@@ -286,6 +286,26 @@ const make = Effect.gen(function* () {
 
   // ----- finding alerts ----------------------------------------------------------
 
+  const releasedFinishedThreadIdForEvent = (event: {
+    readonly type: string;
+    readonly payload: unknown;
+  }): ThreadId | null => {
+    if (
+      event.type === "thread.verification-skipped" ||
+      event.type === "thread.verification-cancelled"
+    ) {
+      return (event.payload as { readonly threadId: ThreadId }).threadId;
+    }
+    if (event.type === "thread.verification-finished") {
+      const payload = event.payload as {
+        readonly threadId: ThreadId;
+        readonly status: string;
+      };
+      return payload.status === "passed" ? payload.threadId : null;
+    }
+    return null;
+  };
+
   /** One pass through the event log; true when more is waiting. */
   const discoverOnce = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
@@ -302,7 +322,12 @@ const make = Effect.gen(function* () {
     if (!last) return false;
     const anyPhone = (yield* repo.listRegistrations).length > 0;
     const actions: PushAlertAction[] = [];
+    const releasedFinishedThreads = new Set<ThreadId>();
     for (const event of events) {
+      const releasedThreadId = releasedFinishedThreadIdForEvent(event);
+      if (releasedThreadId !== null) {
+        releasedFinishedThreads.add(releasedThreadId);
+      }
       const fresh = now - Date.parse(event.occurredAt) <= ALERT_EVENT_MAX_AGE_MS;
       // A turn's alert says "finished" until it goes out, when a plan it left
       // makes it "needs you". A plan on screen is still waiting, so seeing the
@@ -324,7 +349,12 @@ const make = Effect.gen(function* () {
       }
     }
     yield* repo.applyActions({ actions, cursor: last.sequence, now });
-    if (actions.some((action) => action.type === "add")) yield* Queue.offer(senderBell, undefined);
+    for (const threadId of releasedFinishedThreads) {
+      yield* repo.releaseFinishedAlerts(threadId, iso(now));
+    }
+    if (actions.some((action) => action.type === "add") || releasedFinishedThreads.size > 0) {
+      yield* Queue.offer(senderBell, undefined);
+    }
     return events.length === EVENT_BATCH;
   });
 
@@ -405,7 +435,11 @@ const make = Effect.gen(function* () {
       const verdict = yield* evaluate(alert, now);
       if (verdict.type === "drop") return yield* repo.finishAlert(alert.alertId, "dropped");
       if (verdict.type === "defer")
-        return yield* repo.deferAlert(alert.alertId, iso(verdict.untilMs));
+        return yield* repo.deferAlert(
+          alert.alertId,
+          iso(verdict.untilMs),
+          verdict.extendExpiryMs !== undefined ? iso(verdict.extendExpiryMs) : undefined,
+        );
       if (verdict.kind !== alert.kind || verdict.reason !== alert.reason) {
         yield* repo.retypeAlert(alert.alertId, verdict.kind, verdict.reason);
       }
@@ -564,7 +598,8 @@ const make = Effect.gen(function* () {
       // cursor. The idle wake moves the cursor past the rest.
       yield* Effect.forkScoped(
         Stream.runForEach(engine.streamDomainEvents, (event) =>
-          pushAlertActionsForEvent(event).length > 0
+          pushAlertActionsForEvent(event).length > 0 ||
+          releasedFinishedThreadIdForEvent(event) !== null
             ? Queue.offer(discoveryBell, undefined)
             : Effect.void,
         ),

@@ -77,6 +77,9 @@ export type CommandRequestId = typeof CommandRequestId.Type;
 /** One time the user ran a suggested command, or put it in the terminal. */
 export const CommandRunId = makeEntityId("CommandRunId");
 export type CommandRunId = typeof CommandRunId.Type;
+/** One run of a project's verification script against a thread's checkout. */
+export const VerificationRunId = makeEntityId("VerificationRunId");
+export type VerificationRunId = typeof VerificationRunId.Type;
 /** A settings change an agent asked for (`settings_change`), answered on a card. */
 export const SettingsChangeRequestId = makeEntityId("SettingsChangeRequestId");
 export type SettingsChangeRequestId = typeof SettingsChangeRequestId.Type;

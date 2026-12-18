@@ -61,7 +61,12 @@ import {
 } from "@threadlines/contracts";
 import { hasLiveCheckBack } from "@threadlines/shared/checkBacks";
 import { requestCeilingRefusal, sameRemoteThreadFiling } from "@threadlines/shared/childThreads";
+import { verifyProjectScript } from "@threadlines/shared/projectScripts";
 import { remoteThreadFilingOf } from "@threadlines/shared/threadFiling";
+import {
+  hasTerminalVerificationForTurn,
+  verificationRunForRetryMessage,
+} from "@threadlines/shared/threadVerification";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -105,6 +110,7 @@ import {
   type RemoteRequestTurnEndsShape,
 } from "../orchestration/Services/RemoteRequestTurnEnds.ts";
 import { ThreadBootstrap } from "../orchestration/Services/ThreadBootstrap.ts";
+import { VerificationReactor } from "../orchestration/Services/VerificationReactor.ts";
 import { ProjectionThreadRepository } from "../persistence/Services/ProjectionThreads.ts";
 import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
 import { RepositoryIdentityResolver } from "../project/Services/RepositoryIdentityResolver.ts";
@@ -362,6 +368,7 @@ const make = Effect.gen(function* () {
   const threadRows = yield* ProjectionThreadRepository;
   const ledger = yield* LinkRequestRepository;
   const devices = yield* RelayDeviceRepository;
+  const verificationReactorOption = yield* Effect.serviceOption(VerificationReactor);
   const providers = yield* ProviderRegistry;
   const settings = yield* ServerSettingsService;
   const identities = yield* RepositoryIdentityResolver;
@@ -681,6 +688,7 @@ const make = Effect.gen(function* () {
       readonly status: PeerRequestStatus;
       /** Only from these statuses (it may have moved on meanwhile). */
       readonly from?: ReadonlyArray<PeerRequestStatus>;
+      readonly messageId?: MessageId;
       readonly turnId?: TurnId | null;
       readonly candidateTurnId?: TurnId | null;
     },
@@ -1938,8 +1946,41 @@ const make = Effect.gen(function* () {
 
   const onTurnEnd: LinkRequestsShape["onTurnEnd"] = (input) =>
     Effect.gen(function* () {
-      const rows = yield* openRowsForThread(input.child);
-      if (rows.length === 0) return;
+      const initialRows = yield* openRowsForThread(input.child);
+      if (initialRows.length === 0) return;
+      // Eagerly rebind any awaiting_background row held for a verification retry
+      // if this retry turn ended before `thread.turn-start-requested` reached onEvent.
+      const retryRun =
+        input.pendingMessageId !== null
+          ? verificationRunForRetryMessage(input.child.verification, input.pendingMessageId)
+          : undefined;
+      const rows: LinkRequestRow[] = [];
+      for (const row of initialRows) {
+        if (
+          input.pendingMessageId !== null &&
+          retryRun?.turnId != null &&
+          row.status === "awaiting_background" &&
+          row.candidateTurnId === retryRun.turnId
+        ) {
+          turnsStartedHere.add(input.pendingMessageId);
+          yield* progress(row, {
+            status: "running",
+            from: ["awaiting_background"],
+            messageId: input.pendingMessageId,
+            turnId: null,
+            candidateTurnId: null,
+          });
+          rows.push({
+            ...row,
+            status: "running",
+            messageId: input.pendingMessageId,
+            turnId: null,
+            candidateTurnId: null,
+          });
+        } else {
+          rows.push(row);
+        }
+      }
       const delivery = childDeliveryForTurnEnd({
         // The turn its own message started answers it, even if the ledger
         // hasn't heard yet that it started.
@@ -1955,6 +1996,7 @@ const make = Effect.gen(function* () {
         end: input.end,
         pendingMessageId: input.pendingMessageId,
         awaitedBackgroundTaskCount: input.child.session?.awaitedBackgroundTaskCount ?? 0,
+        holdForVerification: input.holdForVerification,
         continuesWaitingAnswer: true,
       });
       if (delivery === null) return;
@@ -1964,6 +2006,14 @@ const make = Effect.gen(function* () {
         yield* progress(row, { status: row.status, turnId: input.end.turnId });
       }
       yield* settleDelivery(row, delivery);
+      // If verification already finished between hold computation and writing
+      // `awaiting_background`, reconcile immediately so the request cannot strand.
+      if (
+        delivery.type === "thread.child-request.update" &&
+        delivery.status === "awaiting_background"
+      ) {
+        yield* settleIfStillQuiet(input.child.id, row);
+      }
     }).pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning("link requests could not record a turn's end", {
@@ -1983,6 +2033,25 @@ const make = Effect.gen(function* () {
       const request = deliveryRequest(current.value);
       if (current.value.status !== "awaiting_background" || !isQuietCandidate(thread, request)) {
         return;
+      }
+      if (
+        request.candidateTurnId !== undefined &&
+        Option.isSome(verificationReactorOption) &&
+        thread.verification?.paused !== true &&
+        thread.interactionMode !== "plan" &&
+        !hasTerminalVerificationForTurn(thread.verification, request.candidateTurnId)
+      ) {
+        const project = yield* snapshots.getProjectShellById(thread.projectId).pipe(
+          Effect.map(Option.getOrUndefined),
+          Effect.orElseSucceed(() => undefined),
+        );
+        if (project?.kind === "workspace" && verifyProjectScript(project.scripts) !== null) {
+          yield* verificationReactorOption.value.ensureTurnVerified(
+            thread.id,
+            request.candidateTurnId,
+          );
+          return;
+        }
       }
       const delivery = childDeliveryForQuietCandidate(thread, request);
       if (delivery !== null) yield* settleDelivery(current.value, delivery);
@@ -2117,6 +2186,30 @@ const make = Effect.gen(function* () {
         case "thread.turn-start-requested": {
           const origin = event.payload.fromThread;
           if (origin?.kind !== "request" || origin.environmentId === undefined) {
+            const thread = yield* readThread(event.payload.threadId);
+            if (thread !== undefined && (thread.remoteOrigin ?? null) !== null) {
+              const retryRun = verificationRunForRetryMessage(
+                thread.verification,
+                event.payload.messageId,
+              );
+              if (retryRun?.turnId != null && retryRun.willRetry === true) {
+                for (const row of yield* openRowsForThread(thread)) {
+                  if (
+                    row.status === "awaiting_background" &&
+                    row.candidateTurnId === retryRun.turnId
+                  ) {
+                    turnsStartedHere.add(event.payload.messageId);
+                    yield* progress(row, {
+                      status: "running",
+                      from: ["awaiting_background"],
+                      messageId: event.payload.messageId,
+                      turnId: null,
+                      candidateTurnId: null,
+                    });
+                  }
+                }
+              }
+            }
             yield* publishThreadStatus(event.payload.threadId);
             return;
           }
@@ -2135,6 +2228,26 @@ const make = Effect.gen(function* () {
         }
         case "thread.session-set":
           yield* onSession(event.payload.threadId);
+          return;
+        case "thread.verification-finished":
+        case "thread.verification-skipped":
+        case "thread.verification-cancelled":
+        case "thread.verification-retry-failed": {
+          yield* publishThreadStatus(event.payload.threadId);
+          if (event.type === "thread.verification-finished" && event.payload.willRetry) {
+            return;
+          }
+          const thread = yield* readThread(event.payload.threadId);
+          if (thread === undefined || (thread.remoteOrigin ?? null) === null) return;
+          for (const row of yield* openRowsForThread(thread)) {
+            if (row.status === "awaiting_background") {
+              yield* settleIfStillQuiet(thread.id, row);
+            }
+          }
+          return;
+        }
+        case "thread.verification-started":
+          yield* publishThreadStatus(event.payload.threadId);
           return;
         // Everything the asking computer files the thread by. A turn ends on
         // `thread.turn-completed`, or on its checkpoint when it has one.

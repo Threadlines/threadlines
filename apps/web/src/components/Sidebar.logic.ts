@@ -54,6 +54,7 @@ export interface ThreadStatusPill {
   label:
     | "Working"
     | "Starting"
+    | "Verifying"
     | "Completed"
     | "Pending Approval"
     | "Awaiting Input"
@@ -65,6 +66,7 @@ export interface ThreadStatusPill {
     | "Switching accounts"
     | "Goal Blocked"
     | "Goal Budget"
+    | "Checks Failed"
     | "Failed";
   colorClass: string;
   dotClass: string;
@@ -112,6 +114,7 @@ type ThreadStatusInput = Pick<
   | "awaitedChildThreadCount"
   | "checkBacks"
   | "goalStatus"
+  | "verificationStatus"
 > & {
   lastVisitedAt?: string | undefined;
 };
@@ -345,9 +348,23 @@ const ANSWERING_PILL: ThreadStatusPill = Object.freeze({
   pulse: true,
 });
 
+const VERIFYING_PILL: ThreadStatusPill = Object.freeze({
+  label: "Verifying",
+  colorClass: WAITING_STATUS_TONE,
+  dotClass: THREAD_STATUS_DOT_CLASSES.cyan,
+  pulse: true,
+});
+
 const FAILED_PILL: ThreadStatusPill = Object.freeze({
   label: "Failed",
   colorClass: "text-red-600 dark:text-red-400/90",
+  dotClass: THREAD_STATUS_DOT_CLASSES.red,
+  pulse: false,
+});
+
+const CHECKS_FAILED_PILL: ThreadStatusPill = Object.freeze({
+  label: "Checks Failed",
+  colorClass: FAILED_PILL.colorClass,
   dotClass: THREAD_STATUS_DOT_CLASSES.red,
   pulse: false,
 });
@@ -413,6 +430,11 @@ export function resolveThreadStatusPill(input: {
     return ANSWERING_PILL;
   }
 
+  // A project verification script is running in the background.
+  if (thread.verificationStatus === "running") {
+    return VERIFYING_PILL;
+  }
+
   // Once work stops, the open question takes the status slot.
   if (thread.hasPendingUserInput) {
     return AWAITING_INPUT_PILL;
@@ -435,6 +457,10 @@ export function resolveThreadStatusPill(input: {
     // Failed threads previously showed nothing -- indistinguishable from
     // healthy idle ones, which is the worst place for a failure to hide.
     return FAILED_PILL;
+  }
+
+  if (thread.verificationStatus === "failed") {
+    return CHECKS_FAILED_PILL;
   }
 
   if (thread.goalStatus === "blocked") {
@@ -505,7 +531,9 @@ export function resolveThreadStatusPill(input: {
 
 /** True when the thread's status calls for the user's attention. */
 export function isNeedsUserStatus(status: ThreadStatusPill | null): boolean {
-  return status?.label === "Failed" || isWaitingOnUserStatus(status);
+  return (
+    status?.label === "Failed" || status?.label === "Checks Failed" || isWaitingOnUserStatus(status)
+  );
 }
 
 /**
@@ -536,6 +564,7 @@ const INBOX_STATUS_WORDS: Partial<Record<ThreadStatusPill["label"], string>> = {
   "Goal Blocked": "blocked",
   "Goal Budget": "budget",
   "Switching accounts": "switching",
+  "Checks Failed": "checks failed",
   Failed: "failed",
 };
 
@@ -720,6 +749,7 @@ type InboxLifecycleInput = Pick<
   | "handedBackTurnId"
   | "queuedFollowUpCount"
   | "checkBacks"
+  | "verificationStatus"
 > & {
   lastVisitedAt?: string | undefined;
 };
@@ -787,10 +817,11 @@ export function canMarkThreadDone(
   if (status !== null && status.label !== "Checking back") {
     const handedBack = status.label === "Completed" && options.handedBackCompletionSeen === true;
     if (!handedBack) {
-      if (status.label !== "Failed") return false;
+      if (status.label !== "Failed" && status.label !== "Checks Failed") return false;
       // Failed persists as a diagnostic status after a visit, unlike Completed,
       // so compare its session timestamp explicitly before allowing dismissal.
-      if (hasUnseenSessionFailure(thread)) return false;
+      if (status.label === "Failed" && hasUnseenSessionFailure(thread)) return false;
+      if (status.label === "Checks Failed" && hasUnseenCompletion(thread)) return false;
     }
   }
   if (hasQueuedTurnStart(thread, options)) return false;
@@ -1167,6 +1198,7 @@ export function fileInboxThreads(input: {
 const FINISHED_WORK_LABELS: ReadonlySet<ThreadStatusPill["label"]> = new Set([
   "Completed",
   "Plan Ready",
+  "Checks Failed",
   "Failed",
 ]);
 
@@ -1802,6 +1834,7 @@ export function isChildThreadNeedingYou(entry: InboxFamilyStatus): boolean {
 const IN_FLIGHT: ReadonlySet<ThreadStatusPill["label"]> = new Set([
   "Working",
   "Starting",
+  "Verifying",
   "Answering",
   "Waiting",
   "Switching accounts",
@@ -1852,6 +1885,7 @@ export function stillGoingInputOfSummary(
     openRequestCount: (thread.awaitedChildThreadCount ?? 0) + (thread.pendingChildApproval ? 1 : 0),
     waitsForReset: waitsForUsage(session),
     sideAnswerRunning: hasLiveSideTurn(thread),
+    verificationRunning: thread.verificationStatus === "running",
     checkBacks: thread.checkBacks,
   };
 }
@@ -1872,6 +1906,7 @@ export function resolveThreadAttention(
   if (status === null) return null;
   if (isWaitingOnUserStatus(status)) return "needs-you";
   if (status.label === "Failed") return hasUnseenSessionFailure(thread) ? "needs-you" : null;
+  if (status.label === "Checks Failed") return hasUnseenCompletion(thread) ? "needs-you" : null;
   return IN_FLIGHT.has(status.label) ? "working" : null;
 }
 

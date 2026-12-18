@@ -37,6 +37,7 @@ const threadCache = new WeakMap<
     subagents: Thread["subagents"];
     commandRequests: Thread["commandRequests"];
     commandRuns: Thread["commandRuns"];
+    verification: Thread["verification"];
     thread: Thread;
   }
 >();
@@ -138,6 +139,7 @@ export function getThreadFromEnvironmentState(
   const subagents = state.subagentsByThreadId?.[threadId];
   const commandRequests = state.commandRequestsByThreadId?.[threadId];
   const commandRuns = state.commandRunsByThreadId?.[threadId];
+  const verification = state.verificationByThreadId?.[threadId];
   const cached = threadCache.get(shell);
 
   if (
@@ -157,7 +159,8 @@ export function getThreadFromEnvironmentState(
     cached.workflowRuns === workflowRuns &&
     cached.subagents === subagents &&
     cached.commandRequests === commandRequests &&
-    cached.commandRuns === commandRuns
+    cached.commandRuns === commandRuns &&
+    cached.verification === verification
   ) {
     return cached.thread;
   }
@@ -181,6 +184,7 @@ export function getThreadFromEnvironmentState(
     ...(subagents !== undefined ? { subagents } : {}),
     ...(commandRequests !== undefined ? { commandRequests } : {}),
     ...(commandRuns !== undefined ? { commandRuns } : {}),
+    ...(verification !== undefined ? { verification } : {}),
   };
 
   threadCache.set(shell, {
@@ -200,6 +204,7 @@ export function getThreadFromEnvironmentState(
     subagents,
     commandRequests,
     commandRuns,
+    verification,
     thread,
   });
 
