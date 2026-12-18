@@ -21,6 +21,7 @@ import { ChoiceToolkit } from "../mcp/choiceTools.ts";
 import { ProjectNoteToolkit } from "../mcp/projectNoteTools.ts";
 import { BrowserScreenshotToolkit, BrowserStandardToolkit } from "../mcp/browserTools.ts";
 import { AskUserToRunTool } from "../mcp/commandTools.ts";
+import { COMPUTER_TOOLS } from "../mcp/computerTools.ts";
 import { DEVICE_TOOLS } from "../mcp/deviceTools.ts";
 import { GuideToolkit } from "../mcp/guideTools.ts";
 import { PreviewPageTool, ShowPageTool } from "../mcp/pageTools.ts";
@@ -106,6 +107,8 @@ const MAX_SINGLE_TOOL_DEFINITION_BYTES = 2048;
 it("what a Claude thread is sent on every request matches the committed budget", () => {
   const upFront = threadTools.filter(isLoadedUpFront);
   const onDemand = threadTools.filter((tool) => !isLoadedUpFront(tool));
+  const computerUpFront = COMPUTER_TOOLS.filter(isLoadedUpFront);
+  const computerOnDemand = COMPUTER_TOOLS.filter((tool) => !isLoadedUpFront(tool));
   const measured = {
     // Every optional section on, as in a thread with pages, artifacts,
     // command requests, devices, schedules and the room tools, in a
@@ -123,6 +126,21 @@ it("what a Claude thread is sent on every request matches the committed budget",
         }),
       ),
     ),
+    // Same thread with real Chrome control enabled (Linux has Chrome only; macOS adds native apps).
+    claudeSystemAppendWithComputerBytes: utf8Bytes(
+      onLinux(() =>
+        buildClaudeSystemPromptAppend({
+          pageAssetsDir: "/tmp/threadlines-page-assets/thread",
+          artifacts: true,
+          commandRequests: true,
+          deviceTools: true,
+          computerTools: true,
+          room: { tools: roomToolsFor(undefined), schedules: true },
+          lockdown: false,
+          managedWorktree: true,
+        }),
+      ),
+    ),
     // In the prompt from the first turn. `mark_long_running`, Claude's own
     // in-process tool, is there too and is not measured here.
     upFrontTools: upFront.map((tool) => tool.name).toSorted(),
@@ -131,6 +149,10 @@ it("what a Claude thread is sent on every request matches the committed budget",
     onDemandToolDefinitionBytes: definitionBytes(onDemand),
     // Separate MCP server attached when device access is enabled.
     deviceToolDefinitionBytes: definitionBytes(DEVICE_TOOLS),
+    // Separate MCP server attached when computer or real Chrome access is enabled.
+    computerUpFrontTools: computerUpFront.map((tool) => tool.name).toSorted(),
+    computerUpFrontToolDefinitionBytes: definitionBytes(computerUpFront),
+    computerOnDemandToolDefinitionBytes: definitionBytes(computerOnDemand),
   };
 
   expect(
@@ -140,7 +162,7 @@ it("what a Claude thread is sent on every request matches the committed budget",
 });
 
 it("keeps every Threadlines MCP tool definition under the per-tool size ceiling", () => {
-  for (const tool of [...threadTools, ScheduledRunFinishTool, ...DEVICE_TOOLS]) {
+  for (const tool of [...threadTools, ScheduledRunFinishTool, ...DEVICE_TOOLS, ...COMPUTER_TOOLS]) {
     expect(
       toolDefinitionBytes(tool),
       `${tool.name} exceeds ${MAX_SINGLE_TOOL_DEFINITION_BYTES} bytes; trim its description or move long guides behind a guide: true parameter.`,

@@ -131,6 +131,26 @@ export function windowsTools(
   };
 }
 
+export type UnixComputerTools = {
+  readonly browser: boolean;
+  readonly nativeApps: boolean;
+};
+
+export function unixComputerTools(
+  settings:
+    | {
+        readonly enableComputerUse?: boolean;
+        readonly enableChromeControl?: boolean;
+      }
+    | undefined,
+  platform: NodeJS.Platform = process.platform,
+): UnixComputerTools {
+  return {
+    browser: settings?.enableChromeControl === true,
+    nativeApps: platform === "darwin" && settings?.enableComputerUse === true,
+  };
+}
+
 // Provider adapters build prompts synchronously, outside the Effect context.
 // One desktop backend owns the provider sessions for this process.
 let providerSelection: WindowsTools | undefined;
@@ -148,9 +168,30 @@ export function providerWindowsTools() {
     }
   );
 }
+let providerUnixSelection: UnixComputerTools | undefined;
+export function setProviderUnixComputerTools(next: UnixComputerTools | undefined) {
+  providerUnixSelection = next;
+}
+export function providerUnixComputerTools(
+  platform: NodeJS.Platform = process.platform,
+): UnixComputerTools {
+  const nativeApps = platform === "darwin";
+  if (providerUnixSelection === undefined) {
+    return { browser: true, nativeApps };
+  }
+  return {
+    browser: providerUnixSelection.browser,
+    nativeApps: nativeApps && providerUnixSelection.nativeApps,
+  };
+}
 // A warm provider may already have cached its MCP tool list.
 export function computerStandbyKey(attached: boolean) {
-  return attached && process.platform === "win32" ? providerWindowsTools() : attached;
+  if (!attached) return false;
+  return process.platform === "win32" ? providerWindowsTools() : providerUnixComputerTools();
+}
+
+export function enabledUnixTool(name: string, flags: UnixComputerTools) {
+  return name.startsWith("chrome_") ? flags.browser : flags.nativeApps;
 }
 
 export function enabledWindowsTool(name: string, flags: WindowsTools) {

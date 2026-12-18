@@ -47,10 +47,18 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as Types from "effect/Types";
 import { McpProtocol, McpSchema, McpServer, Tool } from "effect/ai";
-import { HttpRouter, HttpServerRequest, type HttpServerResponse } from "effect/http";
+import { HttpBody, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
-import { enabledWindowsTool } from "../computerUse/platform.ts";
-import { ComputerControlService } from "../computerUse/ComputerControlService.ts";
+import {
+  enabledUnixTool,
+  enabledWindowsTool,
+  type UnixComputerTools,
+  type WindowsTools,
+} from "../computerUse/platform.ts";
+import {
+  ComputerControlService,
+  type ComputerControlServiceShape,
+} from "../computerUse/ComputerControlService.ts";
 import { makeDailyAnalyticsCounter } from "../telemetry/DailyCounter.ts";
 import {
   CHROME_CLICK_TOOL_NAME,
@@ -94,6 +102,95 @@ export class McpComputerInvocation extends Context.Service<
   McpInvocationScope
 >()("@threadlines/server/mcp/McpComputerInvocation") {}
 
+const jsonDecoder = new TextDecoder();
+const jsonEncoder = new TextEncoder();
+
+export function computerServerInstructionsFor(input: {
+  readonly browser: boolean;
+  readonly nativeApps: boolean;
+  readonly windows: boolean;
+  readonly foreground?: boolean | undefined;
+}): string {
+  return [
+    "Default to threadlines_browser for all web work, including external sites.",
+    ...(input.browser
+      ? [
+          "Use chrome_* only when the user asks for their real browser, refers to an open tab there, or hits a login, passkey, or extension block in threadlines_browser.",
+        ]
+      : []),
+    ...(input.nativeApps ? ["Use computer_* for native desktop apps only."] : []),
+    "Use only listed tools.",
+    ...(input.windows && input.nativeApps
+      ? ["Reuse a Windows window grant for its approved operations."]
+      : []),
+    ...(input.windows && input.foreground === true
+      ? ["Foreground input requires explicit mode=foreground."]
+      : []),
+    "Never work around denied or revoked access with another tool.",
+  ].join(" ");
+}
+
+function rewriteInitializeInstructions(
+  response: HttpServerResponse.HttpServerResponse,
+  instructions: string,
+): HttpServerResponse.HttpServerResponse {
+  const body = response.body;
+  if (body._tag !== "Uint8Array" || !body.contentType.includes("json")) return response;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonDecoder.decode(body.body));
+  } catch {
+    return response;
+  }
+  let changed = false;
+  const rewrite = (message: unknown): unknown => {
+    if (typeof message !== "object" || message === null || !("result" in message)) return message;
+    const result = message.result;
+    if (
+      typeof result !== "object" ||
+      result === null ||
+      !("serverInfo" in result) ||
+      !("instructions" in result)
+    ) {
+      return message;
+    }
+    if (result.instructions === instructions) return message;
+    changed = true;
+    return { ...message, result: { ...result, instructions } };
+  };
+  const updated = Array.isArray(parsed) ? parsed.map(rewrite) : rewrite(parsed);
+  if (!changed) return response;
+  return HttpServerResponse.setBody(
+    response,
+    HttpBody.uint8Array(jsonEncoder.encode(JSON.stringify(updated)), body.contentType),
+  );
+}
+
+const readWindowsTools = (computer: ComputerControlServiceShape): WindowsTools | undefined => {
+  const raw = computer.windowsTools?.();
+  return typeof raw === "object" && raw !== null && "inspection" in raw ? raw : undefined;
+};
+
+const readUnixTools = (computer: ComputerControlServiceShape): UnixComputerTools | undefined => {
+  const raw = computer.unixTools?.();
+  return typeof raw === "object" && raw !== null && "nativeApps" in raw ? raw : undefined;
+};
+
+const resolveLiveUnixTools = (
+  computer: ComputerControlServiceShape,
+): Effect.Effect<UnixComputerTools | undefined> => {
+  const fallback = readUnixTools(computer);
+  if (typeof computer.resolveUnixTools !== "function") return Effect.succeed(fallback);
+  const maybeEffect = computer.resolveUnixTools();
+  if (!Effect.isEffect(maybeEffect)) return Effect.succeed(fallback);
+  return maybeEffect.pipe(
+    Effect.map((raw) =>
+      typeof raw === "object" && raw !== null && "nativeApps" in raw ? raw : fallback,
+    ),
+    Effect.catchCause(() => Effect.succeed(fallback)),
+  );
+};
+
 const authenticate = Effect.gen(function* () {
   const limits = yield* makeOutsideToolLimits;
   const computer = yield* ComputerControlService;
@@ -112,6 +209,8 @@ const authenticate = Effect.gen(function* () {
     }
     // Read on every request: outside work can arrive in a session that started without it.
     const outsideLimit = yield* limits.forScope(scope);
+    const liveUnixFlags =
+      readWindowsTools(computer) === undefined ? yield* resolveLiveUnixTools(computer) : undefined;
     return yield* handler.pipe(
       Effect.provideService(McpComputerInvocation, {
         ...scope,
@@ -119,18 +218,53 @@ const authenticate = Effect.gen(function* () {
       }),
       Effect.map(normalizeMcpHttpResponse),
       Effect.map((response) => {
-        const flags = computer.windowsTools?.();
-        if (!flags) return response;
-        // Registration uses the widest schema. Narrow the shared tools for every live permission combination.
-        const key = JSON.stringify(flags);
-        let current = descriptors.get(key);
-        if (!current) {
-          current = new Map(
-            computerToolsForPlatform("win32", flags).map((tool) => [tool.name, describe(tool)]),
+        const flags = readWindowsTools(computer);
+        if (flags) {
+          // Registration uses the widest schema. Narrow the shared tools for every live permission combination.
+          const key = JSON.stringify(flags);
+          let current = descriptors.get(key);
+          if (!current) {
+            current = new Map(
+              computerToolsForPlatform("win32", flags).map((tool) => [tool.name, describe(tool)]),
+            );
+            descriptors.set(key, current);
+          }
+          const instructions = computerServerInstructionsFor({
+            browser: flags.browser,
+            nativeApps: flags.inspection,
+            windows: true,
+            foreground: flags.foreground,
+          });
+          return rewriteInitializeInstructions(
+            listOnlyGrantedTools(response, new Set(current.keys()), current),
+            instructions,
           );
-          descriptors.set(key, current);
         }
-        return listOnlyGrantedTools(response, new Set(current.keys()), current);
+        const effective = liveUnixFlags
+          ? {
+              browser: liveUnixFlags.browser,
+              nativeApps: computer.supportsNativeApps && liveUnixFlags.nativeApps,
+            }
+          : {
+              browser: true,
+              nativeApps: computer.supportsNativeApps,
+            };
+        const instructions = computerServerInstructionsFor({
+          browser: effective.browser,
+          nativeApps: effective.nativeApps,
+          windows: false,
+        });
+        const narrowed = liveUnixFlags
+          ? listOnlyGrantedTools(
+              response,
+              new Set(
+                COMPUTER_TOOLS.filter((tool) => enabledUnixTool(tool.name, effective)).map(
+                  (tool) => tool.name,
+                ),
+              ),
+            )
+          : response;
+        return rewriteInitializeInstructions(narrowed, instructions);
       }),
     );
   });
@@ -321,7 +455,7 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
   const decodeComputerScreenshot = Schema.decodeUnknownEffect(ComputerScreenshotToolInput);
   const decodeChromeScreenshot = Schema.decodeUnknownEffect(ChromeScreenshotToolInput);
 
-  const windows = computer.windowsTools?.() !== undefined;
+  const windows = readWindowsTools(computer) !== undefined;
   const handlers: Record<
     string,
     (caller: McpInvocationScope, payload: unknown) => Effect.Effect<McpSchema.CallToolResult>
@@ -332,7 +466,7 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
         computer.listApps(caller, input).pipe(
           Effect.map((result) => ({
             ...result,
-            quickStart: computer.windowsTools?.()
+            quickStart: readWindowsTools(computer)
               ? "Pass bundleId and pid to computer_snapshot or computer_screenshot. Use a listed windowId or omit it for the picker. Reuse the windowId and grantId across approved operations."
               : COMPUTER_APPS_QUICK_START,
           })),
@@ -567,7 +701,7 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
     computer.launchWindowsApp(caller, input),
   );
   const validCall = (name: string, payload: unknown) => {
-    const flags = computer.windowsTools?.();
+    const flags = readWindowsTools(computer);
     if (!flags) return true;
     const args = (payload ?? {}) as Record<string, unknown>;
     if (name === COMPUTER_APPS_TOOL_NAME)
@@ -597,7 +731,11 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
       })
     : COMPUTER_TOOLS) {
     if (!windows && !computer.supportsNativeApps && !tool.name.startsWith("chrome_")) continue;
-    const enabled = () => !windows || enabledWindowsTool(tool.name, computer.windowsTools!()!);
+    const enabled = () => {
+      if (!windows) return true;
+      const flags = readWindowsTools(computer);
+      return flags !== undefined && enabledWindowsTool(tool.name, flags);
+    };
     const handler = handlers[tool.name]!;
     const handle = (caller: McpInvocationScope, payload: unknown) =>
       windows &&
@@ -643,7 +781,7 @@ const registerComputerTools = Effect.fn("McpComputerServer.registerComputerTools
 });
 
 export const COMPUTER_MCP_SERVER_INSTRUCTIONS =
-  "Use threadlines_browser for local previews. Use only listed tools. Reuse a Windows window grant for its approved operations. Foreground input requires explicit mode=foreground. Never work around denied or revoked access with another tool.";
+  "Default to threadlines_browser for all web work, including external sites. Use chrome_* only when the user asks for their real browser, refers to an open tab there, or hits a login, passkey, or extension block in threadlines_browser. Use computer_* for native desktop apps only. Use only listed tools. Reuse a Windows window grant for its approved operations. Foreground input requires explicit mode=foreground. Never work around denied or revoked access with another tool.";
 
 export const layer = Layer.fresh(
   Layer.effectDiscard(registerComputerTools()).pipe(

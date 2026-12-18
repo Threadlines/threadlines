@@ -260,7 +260,7 @@ describe("buildTurnStartParams", () => {
       assert.ok(controls?.value.includes("mcp__threadlines_computer__chrome_connect"));
       assert.equal(
         controls?.value.includes("mcp__threadlines_computer__computer_apps"),
-        process.platform !== "win32",
+        process.platform === "darwin",
       );
       assert.equal(
         Boolean(params.additionalContext?.threadlines_browser_demos),

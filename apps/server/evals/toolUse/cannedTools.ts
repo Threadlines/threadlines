@@ -266,9 +266,18 @@ const notInEvals = (calls: Array<ToolCall>, tool: string) => (input: Record<stri
 /** Use the production tools with no bridge to the user's desktop. */
 export function makeCannedComputerLayer(calls: Array<ToolCall>) {
   const grantId = "eval-grant";
+  const openGrantId = "eval-open-grant";
   const app = { bundleId: "com.apple.TextEdit", pid: 4242, windowId: 101 };
+  let openedUrl = "https://billing.example.test/invoices";
+  const chromeHeadingFor = (url: string) => {
+    if (url.includes("sso.example.test")) return "Admin overview";
+    if (url.includes("billing.example.test")) return "Monthly invoices";
+    return "Real Chrome page";
+  };
   return Layer.mock(ComputerControlService)({
     supportsNativeApps: true,
+    windowsTools: () => undefined,
+    unixTools: () => ({ browser: true, nativeApps: true }),
     connectChromeTab: (_, input) =>
       Effect.sync(() => {
         calls.push({ tool: "chrome_connect", input });
@@ -281,6 +290,21 @@ export function makeCannedComputerLayer(calls: Array<ToolCall>) {
           sanitizedUrl: "https://example.test/dashboard",
         };
       }),
+    openChromeTab: (_, input) =>
+      Effect.sync(() => {
+        calls.push({ tool: "chrome_open_tab", input });
+        openedUrl = input.url;
+        const parsed = new URL(input.url);
+        return {
+          grantId: openGrantId,
+          browserId: "chrome" as const,
+          targetId: "eval-open-tab",
+          origin: parsed.origin,
+          title: chromeHeadingFor(input.url),
+          sanitizedUrl: `${parsed.origin}${parsed.pathname}`,
+          documentGeneration: 1,
+        };
+      }),
     invokeChromeOp: (_, id, op) =>
       Effect.sync(() => {
         calls.push({ tool: `chrome_${op.op}`, input: { grantId: id, ...op } });
@@ -289,7 +313,13 @@ export function makeCannedComputerLayer(calls: Array<ToolCall>) {
             documentGeneration: 1,
             snapshot: '- heading "Weekly orders" [level=1] [ref=e1]',
           };
-        if (id === grantId && op.op === "release") return { released: true };
+        if (id === openGrantId && op.op === "snapshot")
+          return {
+            documentGeneration: 1,
+            snapshot: `- heading "${chromeHeadingFor(openedUrl)}" [level=1] [ref=e1]`,
+          };
+        if ((id === grantId || id === openGrantId) && op.op === "release")
+          return { released: true };
         throw new Error("Unexpected Chrome operation");
       }),
     listApps: (_, input) =>
@@ -324,24 +354,86 @@ export function makeCannedComputerLayer(calls: Array<ToolCall>) {
   });
 }
 
-/** Serve a fixed page for snapshot checks. Refuse all other browser actions. */
+/** Serve canned pages for snapshot, open_tab, navigate, and status checks. Refuse other actions. */
 export function makeCannedBrowserHandlers(calls: Array<ToolCall>) {
+  let tabSeq = 0;
+  let activeTabId = "eval-tab";
+  const tabUrls = new Map<string, string>([["eval-tab", "https://example.test/"]]);
+  const pageFor = (url: string) => {
+    if (url.includes("docs.example.test")) {
+      return {
+        title: "Pricing",
+        page: '- heading "Pricing plans" [level=1] [ref=e1]',
+      };
+    }
+    if (url.includes("staging.example.test")) {
+      return {
+        title: "Staging dashboard",
+        page: '- heading "Staging build 42" [level=1] [ref=e1]',
+      };
+    }
+    if (url.includes("sso.example.test")) {
+      return {
+        title: "Sign in",
+        page: '- heading "Corporate passkey required" [level=1] [ref=e1]\n- text "Sign-in requires a Chrome hardware passkey not supported in embedded browsers."',
+      };
+    }
+    return {
+      title: "Events",
+      page: '- heading "Summer schedule" [level=1] [ref=e1]',
+    };
+  };
+  const statusFor = (tabId: string) => {
+    const url = tabUrls.get(tabId) ?? "https://example.test/";
+    return {
+      tabId,
+      url,
+      title: pageFor(url).title,
+      loading: false,
+      width: 1024,
+      height: 768,
+    };
+  };
   return {
     standard: BrowserStandardToolkit.toLayer({
       ...(Object.fromEntries(
         Object.keys(BrowserStandardToolkit.tools).map((tool) => [tool, notInEvals(calls, tool)]),
       ) as unknown as Toolkit.HandlersFrom<typeof BrowserStandardToolkit.tools>),
+      browser_status: (input) =>
+        Effect.sync(() => {
+          calls.push({ tool: "browser_status", input: { ...input } });
+          return statusFor(activeTabId);
+        }),
+      browser_open_tab: (input) =>
+        Effect.sync(() => {
+          calls.push({ tool: "browser_open_tab", input: { ...input } });
+          const tabId = `eval-agent-tab-${++tabSeq}`;
+          activeTabId = tabId;
+          tabUrls.set(tabId, input.url ?? "about:blank");
+          return statusFor(tabId);
+        }),
+      browser_navigate: (input) =>
+        Effect.sync(() => {
+          calls.push({ tool: "browser_navigate", input: { ...input } });
+          const tabId = input.tabId ?? activeTabId;
+          activeTabId = tabId;
+          tabUrls.set(tabId, input.url);
+          return statusFor(tabId);
+        }),
       browser_snapshot: (input) =>
         Effect.sync(() => {
           calls.push({ tool: "browser_snapshot", input: { ...input } });
+          const tabId = input.tabId ?? activeTabId;
+          const url = tabUrls.get(tabId) ?? "https://example.test/";
+          const { title, page } = pageFor(url);
           return {
-            tabId: "eval-tab",
-            url: "https://example.test/",
-            title: "Events",
+            tabId,
+            url,
+            title,
             loading: false,
             width: 1024,
             height: 768,
-            page: '- heading "Summer schedule" [level=1] [ref=e1]',
+            page,
             console: [],
             networkFailures: [],
           };

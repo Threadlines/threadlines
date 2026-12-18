@@ -99,6 +99,8 @@ import { ProjectContext } from "../../projectContext/ProjectContext.ts";
 import { ServerConfig } from "../../config.ts";
 import {
   computerToolsEnabled,
+  setProviderUnixComputerTools,
+  unixComputerTools,
   windowsBrowserControlAvailable,
   windowsInteractionAvailable,
   windowsLaunchAvailable,
@@ -764,9 +766,16 @@ const make = Effect.gen(function* () {
   const canAttachComputerTools =
     process.platform !== "win32" ||
     windowsBrowserControlAvailable(Option.getOrUndefined(serverConfig));
+  const syncUnixComputerSelection = (settings: Parameters<typeof computerToolsEnabled>[0]) => {
+    if (process.platform === "win32" || Option.isNone(computerControl)) return;
+    setProviderUnixComputerTools(unixComputerTools(settings ?? undefined));
+  };
   const computerMode = (settings: Parameters<typeof computerToolsEnabled>[0]) => {
     if (!canAttachComputerTools) return "";
-    if (process.platform !== "win32") return computerToolsEnabled(settings) ? "enabled" : "";
+    if (process.platform !== "win32") {
+      const flags = unixComputerTools(settings ?? undefined);
+      return (flags.browser ? "browser" : "") + (flags.nativeApps ? "native" : "");
+    }
     const flags = windowsTools(
       settings ?? undefined,
       windowsInspectionAvailable(Option.getOrUndefined(serverConfig)),
@@ -1011,7 +1020,7 @@ const make = Effect.gen(function* () {
    * session starts again with the thread as it is then.
    */
   const sessionsStartedFenced = new Set<ThreadId>();
-  // Restart on the next idle turn if the provider cached a different Windows tool set.
+  // Restart on the next idle turn if the provider cached a different computer tool set.
   const sessionsStartedWithComputerTools = new Map<ThreadId, string>();
 
   /**
@@ -2103,6 +2112,7 @@ const make = Effect.gen(function* () {
       (thread.remoteOrigin ?? null) !== null ||
       (thread.scheduledRun ?? null) !== null ||
       (thread.outsideOrigin ?? null) !== null;
+    syncUnixComputerSelection(toolSettings);
     const computerToolsWanted = fencedOff ? "" : computerMode(toolSettings);
     const noteSessionFence = Effect.sync(() => {
       if (fencedOff) sessionsStartedFenced.add(sessionKey);
@@ -2835,10 +2845,7 @@ const make = Effect.gen(function* () {
             appToolsExpanded));
       const computerToolsMissing =
         activeSession !== undefined &&
-        (process.platform === "win32"
-          ? (sessionsStartedWithComputerTools.get(sessionKey) ?? "") !== computerToolsWanted
-          : Boolean(computerToolsWanted) &&
-            sessionsStartedWithComputerTools.get(sessionKey) === "");
+        (sessionsStartedWithComputerTools.get(sessionKey) ?? "") !== computerToolsWanted;
       const roomToolsMissing =
         (roomToolsWanted && activeSession?.roomTools === undefined) ||
         roomScopeExpanded ||
@@ -11375,7 +11382,12 @@ const make = Effect.gen(function* () {
         settings.agentDeviceAccess === true
           ? { deviceTools: true }
           : {}),
-        ...(computerMode(settings) ? { computerTools: true } : {}),
+        ...(computerMode(settings)
+          ? (() => {
+              syncUnixComputerSelection(settings);
+              return { computerTools: true };
+            })()
+          : {}),
         ...(suppressStartupSuggestions ? { promptSuggestions: false } : {}),
       });
 
@@ -11723,7 +11735,12 @@ const make = Effect.gen(function* () {
           settings.agentDeviceAccess === true
             ? { deviceTools: true }
             : {}),
-          ...(!fencedOff && computerMode(settings) ? { computerTools: true } : {}),
+          ...(!fencedOff && computerMode(settings)
+            ? (() => {
+                syncUnixComputerSelection(settings);
+                return { computerTools: true };
+              })()
+            : {}),
         })
         .pipe(Effect.forkIn(reactorScope), Effect.asVoid);
     }).pipe(

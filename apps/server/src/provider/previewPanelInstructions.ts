@@ -102,9 +102,9 @@ export function buildPreviewPanelInstructions(
   return `<threadlines_browser>
 Follow the user's tool choice. For external services, prefer a suitable MCP connection over UI automation. Search deferred tools if available. If an expected connection is missing or needs sign-in, offer [Connections](threadlines-place:plugins.connections) before falling back. Don't infer an expired login from a missing tool.
 
-"Our browser", "the browser", "the in-app browser", "the preview" and "the page" mean the Threadlines panel beside this chat, not Chrome or ${rivals.notThePanel}. Use the panel for local apps, games and ordinary web browsing. ${rivals.doNotUse}
+"Our browser", "the browser", "the in-app browser", "the preview" and "the page" mean the Threadlines panel beside this chat, not Chrome or ${rivals.notThePanel}. Default to this panel for all web work, including external sites, local apps, games, and sites that may need sign-in (the panel keeps its own persistent sign-ins). ${rivals.doNotUse}
 
-Only \`${toolPrefix}*\` controls this panel. Start with \`${toolPrefix}browser_snapshot\` for an open page or \`${toolPrefix}browser_navigate\` for a new address. Use a background tab to preserve the user's page. If no browser is connected, tell the user no Threadlines desktop app is connected before trying another browser. Never switch tools to bypass a denial.
+Only \`${toolPrefix}*\` controls this panel. Start with \`${toolPrefix}browser_snapshot\` for an open page, \`${toolPrefix}browser_open_tab\` (with \`background: true\` to preserve the user's tab) for a new page, or \`${toolPrefix}browser_navigate\` to reuse the current tab. If no browser is connected, tell the user no Threadlines desktop app is connected before trying another browser. Never switch tools to bypass a denial.
 ${demos}</threadlines_browser>`;
 }
 

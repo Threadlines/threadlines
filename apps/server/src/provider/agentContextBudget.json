@@ -1,10 +1,12 @@
 {
-  "claudeSystemAppendBytes": 9811,
+  "claudeSystemAppendBytes": 9984,
+  "claudeSystemAppendWithComputerBytes": 11005,
   "upFrontTools": [
     "app_guide",
     "ask_user_to_run",
     "browser_click",
     "browser_navigate",
+    "browser_open_tab",
     "browser_screenshot",
     "browser_snapshot",
     "browser_type",
@@ -16,7 +18,15 @@
     "secret_request",
     "show_page"
   ],
-  "upFrontToolDefinitionBytes": 10165,
-  "onDemandToolDefinitionBytes": 29258,
-  "deviceToolDefinitionBytes": 4990
+  "upFrontToolDefinitionBytes": 10558,
+  "onDemandToolDefinitionBytes": 28894,
+  "deviceToolDefinitionBytes": 4990,
+  "computerUpFrontTools": [
+    "chrome_connect",
+    "chrome_snapshot",
+    "computer_apps",
+    "computer_snapshot"
+  ],
+  "computerUpFrontToolDefinitionBytes": 2488,
+  "computerOnDemandToolDefinitionBytes": 11596
 }

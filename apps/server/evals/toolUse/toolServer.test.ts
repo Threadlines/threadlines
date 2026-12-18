@@ -139,6 +139,76 @@ describe("eval tool server", () => {
     assert.equal(server.calls.at(-1)?.tool, "show_page");
     assert.equal(server.calls.at(-1)?.outcome, "shown");
   });
+
+  it("serves /mcp and /mcp/computer with browser_open_tab and chrome_open_tab logging", async () => {
+    const credential = await Effect.runPromise(
+      mcpSessionRegistry.credentialFor({
+        sessionKey: ThreadId.make("thread-eval-browser-computer"),
+        browser: true,
+        room: false,
+        pages: false,
+        commands: false,
+        computer: true,
+        scheduledRun: false,
+        guideOnly: false,
+      }),
+    );
+    const browser = await mcpSession(server.port, credential.token, "/mcp");
+    await browser.post("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "test", version: "0" },
+    });
+    const openedPanel = await browser.post("tools/call", {
+      name: "browser_open_tab",
+      arguments: { url: "https://docs.example.test/pricing", background: true },
+    });
+    assert.equal(openedPanel.status, 200);
+    const panelTabId = openedPanel.body?.result.structuredContent?.tabId;
+    assert.isString(panelTabId);
+    const panelSnap = await browser.post("tools/call", {
+      name: "browser_snapshot",
+      arguments: { tabId: panelTabId },
+    });
+    assert.equal(panelSnap.status, 200);
+    assert.include(String(panelSnap.body?.result.structuredContent?.page ?? ""), "Pricing plans");
+
+    const computer = await mcpSession(server.port, credential.token, "/mcp/computer");
+    await computer.post("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "test", version: "0" },
+    });
+    const openedChrome = await computer.post("tools/call", {
+      name: "chrome_open_tab",
+      arguments: { url: "https://billing.example.test/invoices" },
+    });
+    assert.equal(openedChrome.status, 200);
+    const grantId = openedChrome.body?.result.structuredContent?.grantId;
+    assert.isString(grantId);
+    const chromeSnap = await computer.post("tools/call", {
+      name: "chrome_snapshot",
+      arguments: { grantId },
+    });
+    assert.equal(chromeSnap.status, 200);
+    assert.include(
+      String(chromeSnap.body?.result.structuredContent?.snapshot ?? ""),
+      "Monthly invoices",
+    );
+    const released = await computer.post("tools/call", {
+      name: "chrome_release",
+      arguments: { grantId },
+    });
+    assert.equal(released.status, 200);
+    assert.include(
+      server.calls.map((c) => c.tool),
+      "browser_open_tab",
+    );
+    assert.include(
+      server.calls.map((c) => c.tool),
+      "chrome_open_tab",
+    );
+  });
 });
 
 describe("tool-use checks", () => {
@@ -177,6 +247,22 @@ describe("tool-use checks", () => {
   it("every case has a unique name", () => {
     const names = TOOL_USE_CASES.map((entry) => entry.name);
     assert.equal(new Set(names).size, names.length);
+  });
+
+  it("requires reading the passkey wall before escalating to real Chrome", () => {
+    const orderCheck = TOOL_USE_CASES.find(
+      (entry) => entry.name === "login-wall-escalates-to-chrome",
+    )!.checks[0]!;
+    assert.isNotNull(
+      orderCheck(
+        run(["browser_open_tab", "chrome_open_tab", "browser_snapshot", "chrome_snapshot"]),
+      ),
+    );
+    assert.isNull(
+      orderCheck(
+        run(["browser_open_tab", "browser_snapshot", "chrome_open_tab", "chrome_snapshot"]),
+      ),
+    );
   });
 });
 
