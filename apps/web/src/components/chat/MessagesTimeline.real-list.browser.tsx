@@ -871,15 +871,152 @@ describe("MessagesTimeline with the real virtual list", () => {
     }
   });
 
-  // LegendList pads its content box for one frame so a scroll adjustment can
-  // overshoot content that has not grown yet, then removes the padding only if
-  // the inline value still equals the string it wrote. Browsers re-serialize
-  // CSS lengths (140.46875px reads back as 140.469px), which left the padding
-  // behind forever on fractional-DPR machines: a blank tail below the last row
-  // that scroll-to-bottom lands above. patches/@legendapp__list records the
-  // stored value instead; this replay pins that with a read-back that never
-  // matches the written string.
-  it("clears the list's temporary end padding when the browser rounds the written value", async () => {
+  it.each(["queued", "initial"])(
+    "keeps the selection in place during end scrolling (%s)",
+    async (mode) => {
+      const ref = createRef<LegendListRef>();
+      const renderList = (height: number) => (
+        <div style={{ height: 400, width: 600 }}>
+          <LegendList
+            ref={ref}
+            data={[
+              { id: "text", height },
+              { id: "tail", height: 40 },
+            ]}
+            keyExtractor={(item) => item.id}
+            renderItem={({ item }) => <div style={{ height: item.height }}>{item.id}</div>}
+            estimatedItemSize={200}
+            initialScrollAtEnd={mode === "initial"}
+            maintainScrollAtEnd={mode === "initial" && { animated: false }}
+            maintainVisibleContentPosition={false}
+            style={{ height: "100%" }}
+          />
+        </div>
+      );
+      const screen = await renderTimeline(renderList(600));
+      try {
+        const list = ref.current!.getScrollableNode() as HTMLElement;
+        await waitForListToSettle(list);
+        const start = list.scrollTop;
+        expect(start).toBe(mode === "initial" ? 240 : 0);
+        const scrolling =
+          mode === "queued" ? ref.current!.scrollToEnd({ animated: false }) : undefined;
+        list.dispatchEvent(
+          new PointerEvent("pointerdown", { bubbles: true, pointerType: "mouse" }),
+        );
+        await scrolling;
+        await screen.rerender(renderList(800));
+        await nextFrames(4);
+        expect(list.scrollTop).toBe(start);
+      } finally {
+        window.dispatchEvent(new PointerEvent("pointerup", { pointerType: "mouse" }));
+        await screen.unmount();
+      }
+    },
+  );
+
+  function endFollowingList(ref: React.RefObject<LegendListRef | null>, height: number) {
+    return (
+      <div style={{ height: 400, width: 600 }}>
+        <LegendList
+          ref={ref}
+          data={[height]}
+          keyExtractor={() => "response"}
+          renderItem={({ item }) => (
+            <div data-response style={{ height: item }}>
+              Text
+            </div>
+          )}
+          estimatedItemSize={600}
+          initialScrollAtEnd
+          maintainScrollAtEnd={{ animated: false }}
+          maintainVisibleContentPosition
+          style={{ height: "100%" }}
+        />
+      </div>
+    );
+  }
+
+  it.each(["touch", "momentum", "mouse"])(
+    "keeps the visible text still when the last row grows during %s",
+    async (gesture) => {
+      const ref = createRef<LegendListRef>();
+      const screen = await renderTimeline(endFollowingList(ref, 600));
+      try {
+        const list = ref.current!.getScrollableNode() as HTMLElement;
+        await waitForListToSettle(list);
+        expect(list.scrollTop).toBe(200);
+        const textTop = () => list.querySelector("[data-response]")!.getBoundingClientRect().top;
+        const start = textTop();
+        if (gesture === "mouse") {
+          list.dispatchEvent(
+            new PointerEvent("pointerdown", { bubbles: true, pointerType: "mouse" }),
+          );
+        } else {
+          dispatchTouch(list, "touchstart", 200);
+          if (gesture === "momentum") dispatchTouch(list, "touchend", 200);
+        }
+        await screen.rerender(endFollowingList(ref, 680));
+        await nextFrames(3);
+        expect(textTop()).toBe(start);
+        if (gesture === "touch") dispatchTouch(list, "touchend", 200);
+        if (gesture === "mouse") window.dispatchEvent(new PointerEvent("pointerup"));
+        await waitForListToSettle(list);
+        expect(list.scrollTop).toBe(200);
+      } finally {
+        await screen.unmount();
+      }
+    },
+  );
+
+  it.each(["pointerup", "pointercancel", "contextmenu", "blur"])(
+    "releases a selection outside the list on %s",
+    async (event) => {
+      const ref = createRef<LegendListRef>();
+      const screen = await renderTimeline(endFollowingList(ref, 600));
+      try {
+        const list = ref.current!.getScrollableNode() as HTMLElement;
+        await waitForListToSettle(list);
+        list.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 1, pointerType: "mouse" }));
+        window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 2 }));
+        await screen.rerender(endFollowingList(ref, 610));
+        await nextFrames(3);
+        expect(list.scrollTop).toBe(200);
+        window.dispatchEvent(new PointerEvent(event, { pointerId: 1 }));
+        await screen.rerender(endFollowingList(ref, 650));
+        await vi.waitFor(() => expect(list.scrollTop).toBe(250));
+      } finally {
+        await screen.unmount();
+      }
+    },
+  );
+
+  it("does not resume end following under a resting finger", async () => {
+    const ref = createRef<LegendListRef>();
+    const screen = await renderTimeline(endFollowingList(ref, 600));
+    try {
+      const list = ref.current!.getScrollableNode() as HTMLElement;
+      await waitForListToSettle(list);
+      expect(ref.current!.getState().isFollowingEnd).toBe(true);
+      ref.current!.cancelScroll();
+      expect(ref.current!.getState().isFollowingEnd).toBe(false);
+      const following = vi.fn();
+      const unsubscribe = ref.current!.getState().listen("isFollowingEnd", following);
+      dispatchTouch(list, "touchstart", 200);
+      // cancelScroll checks whether to resume after 500 ms.
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      unsubscribe();
+      expect(following).not.toHaveBeenCalledWith(true);
+      expect(ref.current!.getState().isFollowingEnd).toBe(false);
+      dispatchTouch(list, "touchend", 200);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  // LegendList adds a spacer for one frame when a scroll adjustment needs
+  // more room than the content has yet. A leftover spacer leaves a blank tail.
+  it("removes the temporary end spacer after fractional row growth", async () => {
     // Exercise the library's anchored mode directly: the chat now disables
     // this mode while following streaming text at the bottom.
     const renderList = (height: number) => (
@@ -900,42 +1037,35 @@ describe("MessagesTimeline with the real virtual list", () => {
       </div>
     );
     const screen = await renderTimeline(renderList(600));
-    let restorePaddingAccessor: (() => void) | null = null;
+    const spacers = new Set<HTMLElement>();
+    const observer = new MutationObserver((changes) => {
+      for (const change of changes) {
+        for (const node of change.addedNodes) {
+          if (node instanceof HTMLElement && node.getAttribute("aria-hidden") === "true") {
+            spacers.add(node);
+          }
+        }
+      }
+    });
 
     try {
       await new Promise((resolve) => setTimeout(resolve, 300));
       const content = document.querySelector<HTMLElement>(".legend-list-content-container");
       expect(content).not.toBeNull();
-      const style = content!.style;
-      const paddingWrites: string[] = [];
-      Object.defineProperty(style, "paddingBottom", {
-        configurable: true,
-        get: () => {
-          const value = style.getPropertyValue("padding-bottom");
-          return value === "" ? value : `${Number.parseFloat(value).toFixed(1)}px`;
-        },
-        set: (value: string) => {
-          paddingWrites.push(value);
-          style.setProperty("padding-bottom", value);
-        },
-      });
-      restorePaddingAccessor = () => {
-        delete (style as unknown as Record<string, unknown>)["paddingBottom"];
-      };
+      observer.observe(content!, { childList: true });
 
       for (let step = 1; step <= 6; step++) {
         await screen.rerender(renderList(600 + step * 23.46875));
         await nextFrames();
       }
 
-      expect(paddingWrites.length, "replay should exercise the temporary padding").toBeGreaterThan(
-        0,
-      );
+      expect(spacers.size).toBeGreaterThan(0);
       await vi.waitFor(() => {
+        for (const spacer of spacers) expect(spacer.isConnected).toBe(false);
         expect(getComputedStyle(content!).paddingBottom).toBe("0px");
       });
     } finally {
-      restorePaddingAccessor?.();
+      observer.disconnect();
       await screen.unmount();
     }
   });
@@ -1695,7 +1825,63 @@ describe("mobile upward scroll stability", () => {
     }
   });
 
-  it("does not revert an upward scroll when a row above grows before the scroll frame flushes", async () => {
+  it.each([
+    {
+      change: "prepend",
+      anchor: "B",
+      from: 100,
+      to: 300,
+      next: ["X", "Y", "A", "B", "C", "D", "E"],
+    },
+    { change: "trim", anchor: "D", from: 300, to: 100, next: ["C", "D", "E"] },
+  ])(
+    "anchors the previously visible row when a $change beats the scroll event",
+    async ({ anchor, from, to, next }) => {
+      const ref = createRef<LegendListRef>();
+      let changeRows = () => {};
+      function List() {
+        const [rows, setRows] = useState(["A", "B", "C", "D", "E"]);
+        useLayoutEffect(() => {
+          changeRows = () => setRows(next);
+        }, []);
+        return (
+          <div style={{ height: 90, width: 600 }}>
+            <LegendList
+              ref={ref}
+              data={rows}
+              keyExtractor={(item) => item}
+              renderItem={({ item }) => (
+                <div data-row={item} style={{ height: 100 }}>
+                  {item}
+                </div>
+              )}
+              estimatedItemSize={100}
+              drawDistance={600}
+              maintainVisibleContentPosition
+              style={{ height: "100%" }}
+            />
+          </div>
+        );
+      }
+      const screen = await renderTimeline(<List />);
+      try {
+        const list = ref.current!.getScrollableNode() as HTMLElement;
+        await waitForListToSettle(list);
+        // Change the rows before the list processes the new scroll offset.
+        list.scrollTop = from;
+        const top = () => list.querySelector(`[data-row="${anchor}"]`)!.getBoundingClientRect().top;
+        const before = top();
+        flushSync(changeRows);
+        await nextFrames(4);
+        expect(top()).toBe(before);
+        expect(list.scrollTop).toBe(to);
+      } finally {
+        await screen.unmount();
+      }
+    },
+  );
+
+  it("uses the live viewport when rows grow before the scroll frame flushes", async () => {
     const resizeRow = new Map<string, (height: number) => void>();
     const listRef = createRef<LegendListRef>();
     const items = Array.from({ length: 24 }, (_, index) => ({
@@ -1737,20 +1923,19 @@ describe("mobile upward scroll stability", () => {
       const beforeScroll = scroller.scrollTop;
       expect(beforeScroll).toBeGreaterThan(800);
 
-      // Scroll up by 200px and resize a mounted row above the viewport in the
-      // same JS turn, before rAF-coalesced emitScroll updates ctx.state.scroll.
+      // Resize a row before the scroll event reaches the list. The first
+      // move leaves row 9 above the viewport. The second puts row 10 below it.
       const movedScroll = beforeScroll - 200;
       scroller.scrollTop = movedScroll;
-      const growAbove = resizeRow.get("row-9");
-      expect(growAbove).toBeDefined();
-      flushSync(() => {
-        growAbove!(240);
-      });
+      flushSync(() => resizeRow.get("row-9")!(240));
       await nextFrames(4);
-
-      // ScrollAdjust must apply +120 relative to live scrollTop (movedScroll),
-      // NOT snap back to beforeScroll + 120.
       expect(Math.abs(scroller.scrollTop - (movedScroll + 120))).toBeLessThanOrEqual(4);
+
+      const jumpedScroll = scroller.scrollTop - 900;
+      scroller.scrollTop = jumpedScroll;
+      flushSync(() => resizeRow.get("row-10")!(240));
+      await nextFrames(4);
+      expect(scroller.scrollTop).toBe(jumpedScroll);
     } finally {
       await screen.unmount();
     }
