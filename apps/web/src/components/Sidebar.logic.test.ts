@@ -1,3 +1,4 @@
+import { createDestinationAttentionSelector } from "./sidebar/NavigationRail.attention";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { ProviderDriverKind } from "@threadlines/contracts";
 
@@ -25,6 +26,8 @@ import {
 } from "./Sidebar.logic";
 import {
   buildInboxSections,
+  createInboxRowCache,
+  inboxThreadKey,
   buildProjectScopeOptions,
   childThreadsSummaryText,
   countInboxRowAttention,
@@ -2094,6 +2097,7 @@ describe("child thread families", () => {
     wrappedByUser: options.wrappedByUser ?? false,
     parent: options.parent ?? null,
   });
+  const rowCache = createInboxRowCache<Entry>();
   const sections = (
     entries: readonly Entry[],
     options: {
@@ -2107,6 +2111,7 @@ describe("child thread families", () => {
   ) =>
     buildInboxSections({
       entries,
+      rowCache,
       parentKeyOf: (candidate) => candidate.parent,
       inScope: options.inScope ?? (() => true),
       isFamilyOpen: (key) => options.open?.includes(key) ?? false,
@@ -2116,6 +2121,19 @@ describe("child thread families", () => {
       sortLive: (heads) => [...heads],
       sortDone: (heads) => [...heads],
     });
+
+  it("keeps unchanged rows through a stream and refreshes a parent when a child arrives", () => {
+    const parent = entry("parent");
+    const wrapped = entry("wrapped", { done: true });
+    const before = sections([parent, wrapped, entry("stream")]);
+    const after = sections([parent, wrapped, entry("stream", { status: status("Working") })]);
+    expect(after.live[0]).toBe(before.live[0]);
+    expect(after.done[0]).toBe(before.done[0]);
+    expect(after.live[1]).not.toBe(before.live[1]);
+    const child = entry("child", { parent: "parent" });
+    expect(sections([parent, child]).live[0]?.children).toEqual([child]);
+    expect(sections([parent]).live[0]?.children).toEqual([]);
+  });
 
   it("shortens a family's titles over every child, drawn or folded, as the tabs do", () => {
     const entries = [
@@ -3243,6 +3261,124 @@ describe("unread finished work", () => {
       ...overrides,
     };
   }
+
+  it("updates destination counts across streaming, visits, approvals, links and project changes", () => {
+    const chat = summary("chat");
+    const project = {
+      id: chat.projectId,
+      environmentId: chat.environmentId,
+      kind: "general-chat" as const,
+    };
+    const seen = { seenThreadOverlays: {}, threadSeedVisitedAtById: {} };
+    const select = createDestinationAttentionSelector([project]);
+    const working = summary("stream", {
+      projectId: ProjectId.make("other"),
+      session: { status: "running" } as never,
+    });
+    const counts = {
+      threadsWorking: 1,
+      threadsNeedYou: 0,
+      chatsWorking: 0,
+      chatsNeedYou: 0,
+      chatsUnread: true,
+    };
+    expect(select([working, chat], 0, seen)).toEqual(counts);
+    const chunk = { ...working, updatedAt: NOW };
+    const threads = [chunk, chat];
+    expect(select(threads, 0, seen)).toEqual(counts);
+    expect(select(threads, 2, seen)).toEqual({ ...counts, threadsNeedYou: 2 });
+    const blocked = { ...chunk, hasPendingApprovals: true };
+    expect(select([chat, blocked], 0, seen)).toEqual({
+      ...counts,
+      threadsWorking: 0,
+      threadsNeedYou: 1,
+    });
+    expect(select([{ ...chat, archivedAt: NOW }], 0, seen)).toEqual({
+      ...counts,
+      threadsWorking: 0,
+      chatsUnread: false,
+    });
+    expect(select([working, { ...chat, hasPendingUserInput: true }], 0, seen)).toEqual({
+      ...counts,
+      chatsNeedYou: 1,
+      chatsUnread: false,
+    });
+    expect(select([working, { ...chat, session: working.session }], 0, seen)).toEqual({
+      ...counts,
+      chatsWorking: 1,
+      chatsUnread: false,
+    });
+    const visit = {
+      ...seen,
+      seenThreadOverlays: { [inboxThreadKey(chat)]: { at: NOW } },
+    };
+    expect(select(threads, 0, visit)).toEqual({ ...counts, chatsUnread: false });
+    expect(createDestinationAttentionSelector([])(threads, 0, seen)).toEqual({
+      ...counts,
+      chatsUnread: false,
+    });
+    expect(select(threads, 0, seen)).toEqual(counts);
+  });
+
+  it("refiles changed threads and children of a newly wrapped parent", () => {
+    const parent = summary("parent", { lastSeenAt: NOW });
+    const child = summary("child", {
+      lastSeenAt: NOW,
+      parentThreadId: parent.id,
+      attachedToParent: true,
+    });
+    const other = summary("other");
+    const key = inboxThreadKey(parent);
+    const input = {
+      threads: [child, parent, other],
+      seenSources: { seenThreadOverlays: {}, threadSeedVisitedAtById: {} },
+      doneOverlays: {},
+      now: NOW,
+      wrapUpChildThreadsOnFinish: true,
+      wrapUpIdleThreads: true,
+      pullRequestSettledAt: () => null,
+    };
+    const before = fileInboxThreads(input);
+    const changed = fileInboxThreads({
+      ...input,
+      threads: [child, parent, { ...other, updatedAt: NOW }],
+    });
+    expect(changed[0]).toBe(before[0]);
+    expect(changed[1]).toBe(before[1]);
+    expect(changed[2]).not.toBe(before[2]);
+    expect(before.map((e) => e.isDone)).toEqual([false, false, false]);
+    const wrapped = fileInboxThreads({
+      ...input,
+      doneOverlays: { [key]: { state: "done", at: NOW } },
+    });
+    expect(wrapped.map((e) => e.isDone)).toEqual([true, true, false]);
+    expect(wrapped[2]).toBe(before[2]);
+    const landed = {
+      ...input,
+      pullRequestSettledAt: (thread: SidebarThreadSummary) => (thread === parent ? NOW : null),
+    };
+    expect(fileInboxThreads(landed).map((e) => e.isDone)).toEqual([true, true, false]);
+    expect(
+      fileInboxThreads({ ...landed, leadThreadKeys: new Set([key]) }).map((e) => e.isDone),
+    ).toEqual([false, false, false]);
+    const later = { ...input, now: "2026-08-08T12:00:00Z" };
+    expect(fileInboxThreads(later).map((e) => e.isDone)).toEqual([true, true, false]);
+    const seen = {
+      ...input.seenSources,
+      threadSeedVisitedAtById: { [inboxThreadKey(other)]: NOW },
+    };
+    expect(fileInboxThreads({ ...later, seenSources: seen })[2]).toMatchObject({
+      status: null,
+      isDone: true,
+      seenAt: undefined,
+    });
+    expect(
+      fileInboxThreads({
+        ...later,
+        seenSources: { ...seen, seenThreadOverlays: { [inboxThreadKey(other)]: { at: NOW } } },
+      })[2]?.seenAt,
+    ).toBe(NOW);
+  });
 
   it("counts what the inbox still shows as finished and unopened", () => {
     const threads = [

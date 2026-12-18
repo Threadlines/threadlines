@@ -1,10 +1,5 @@
-import {
-  parseScopedThreadKey,
-  scopedProjectKey,
-  scopedThreadKey,
-  scopeProjectRef,
-  scopeThreadRef,
-} from "@threadlines/client-runtime";
+import { createDestinationAttentionSelector } from "./NavigationRail.attention";
+import { parseScopedThreadKey } from "@threadlines/client-runtime";
 import { type KeybindingCommand, TERMINALS_PAGE_THREAD_ID } from "@threadlines/contracts";
 import { formatTokensCompact } from "@threadlines/shared/usageFormat";
 import { useQuery } from "@tanstack/react-query";
@@ -42,15 +37,7 @@ import {
 import { selectThreadTerminalState, useTerminalStateStore } from "../../terminalStateStore";
 import { resolveThreadRouteRef, resolveThreadRouteTarget } from "../../threadRoutes";
 import { countNeedsYou } from "../pull-requests/pullRequests.logic";
-import {
-  countThreadAttention,
-  isUnreadResultStatus,
-  resolveInboxThreadStatus,
-  resolveThreadAttention,
-  THREAD_STATUS_DOT_CLASSES,
-  type ThreadAttention,
-  type ThreadAttentionCounts,
-} from "../Sidebar.logic";
+import { THREAD_STATUS_DOT_CLASSES, type ThreadAttentionCounts } from "../Sidebar.logic";
 import { ChromeIconButton, ChromeTooltip } from "./ChromeIconButton";
 import { destinationHasList } from "./destinationLists";
 import { usePendingLinkRequests } from "./linkedComputers";
@@ -245,51 +232,18 @@ function useDestinationAttention(): {
 } {
   const seenSources = useThreadSeenSources();
   const pendingLinkRequestCount = usePendingLinkRequests().length;
-  // Counted inside the store read, so only a changed count redraws the rail:
-  // a streaming thread changes its sidebar row many times a second.
+  const projects = useStore(useShallow(selectProjectsAcrossEnvironments));
+  const select = useMemo(() => createDestinationAttentionSelector(projects), [projects]);
   const counts = useStore(
     useShallow(
       useCallback(
-        (state: AppState) => {
-          const generalChatProjectKeys = new Set(
-            selectProjectsAcrossEnvironments(state)
-              .filter((project) => project.kind === "general-chat")
-              .map((project) =>
-                scopedProjectKey(scopeProjectRef(project.environmentId, project.id)),
-              ),
-          );
-          const threadAttention: Array<ThreadAttention | null> = [];
-          const chatAttention: Array<ThreadAttention | null> = [];
-          let chatsUnread = false;
-          for (const thread of selectSidebarThreadsAcrossEnvironments(state)) {
-            if (thread.archivedAt !== null) continue;
-            const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
-            const { lastVisitedAt, status } = resolveInboxThreadStatus(
-              thread,
-              threadKey,
-              seenSources,
-            );
-            const attention = resolveThreadAttention(
-              { ...thread, ...(lastVisitedAt !== undefined ? { lastVisitedAt } : {}) },
-              status,
-            );
-            const isGeneralChat = generalChatProjectKeys.has(
-              scopedProjectKey(scopeProjectRef(thread.environmentId, thread.projectId)),
-            );
-            (isGeneralChat ? chatAttention : threadAttention).push(attention);
-            if (isGeneralChat && isUnreadResultStatus(status)) chatsUnread = true;
-          }
-          const threadCounts = countThreadAttention(threadAttention);
-          const chatCounts = countThreadAttention(chatAttention);
-          return {
-            threadsNeedYou: threadCounts.needsYou + pendingLinkRequestCount,
-            threadsWorking: threadCounts.working,
-            chatsNeedYou: chatCounts.needsYou,
-            chatsWorking: chatCounts.working,
-            chatsUnread,
-          };
-        },
-        [pendingLinkRequestCount, seenSources],
+        (state: AppState) =>
+          select(
+            selectSidebarThreadsAcrossEnvironments(state),
+            pendingLinkRequestCount,
+            seenSources,
+          ),
+        [select, pendingLinkRequestCount, seenSources],
       ),
     ),
   );
