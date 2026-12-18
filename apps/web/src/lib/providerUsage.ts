@@ -491,6 +491,58 @@ export interface ComposerUsageRing {
   readonly usedPercent: number;
   readonly warning: boolean;
   readonly reachedLimit: boolean;
+  /**
+   * How much of the window has passed (0-100), where the ring draws its pace
+   * mark. Unset for a spend control or when the window's length is unknown.
+   */
+  readonly elapsedPercent?: number;
+}
+
+/**
+ * The pace mark on one usage ring, in the ring's own angle (0 at the start of
+ * the fill, clockwise): a hairline tick through the track, or over the fill a
+ * plain cut so nothing grey is painted on the color.
+ */
+export interface UsageRingPaceMark {
+  readonly kind: "tick" | "notch";
+  /** Where the mark sits, in radians from the start of the ring. */
+  readonly angle: number;
+  /** How wide the cut through the ring is, in viewBox units. */
+  readonly cutWidth: number;
+}
+
+/** Width of the gap a tick sits in, and of a cut over the fill per unit of stroke. */
+const PACE_TICK_CUT_WIDTH = 2.3;
+const PACE_NOTCH_CUT_RATIO = 0.55;
+
+/**
+ * Where a ring of `radius` and `strokeWidth` draws its pace mark, or null
+ * when it draws none: no known pace, a limit already reached, or a mark that
+ * would run into the fill's rounded end or the top of the ring, where the
+ * arc starts and ends.
+ */
+export function usageRingPaceMark(
+  ring: Pick<ComposerUsageRing, "usedPercent" | "reachedLimit" | "elapsedPercent">,
+  radius: number,
+  strokeWidth: number,
+): UsageRingPaceMark | null {
+  const elapsed = ring.elapsedPercent;
+  if (elapsed === undefined || ring.reachedLimit || Math.round(ring.usedPercent) >= 100) {
+    return null;
+  }
+  const used = Math.max(0, Math.min(100, ring.usedPercent));
+  const length = 2 * Math.PI * radius;
+  const paceAt = (elapsed / 100) * length;
+  // How far the fill runs past the mark (negative: short of it), along the ring.
+  const lead = ((used - elapsed) / 100) * length;
+  const kind = lead > 0 ? "notch" : "tick";
+  const cutWidth = kind === "notch" ? PACE_NOTCH_CUT_RATIO * strokeWidth : PACE_TICK_CUT_WIDTH;
+  const clearInside = 0.65 * strokeWidth + cutWidth / 2;
+  const clearOutside = strokeWidth / 2 + cutWidth / 2 + 0.5;
+  if (used > 0 && lead > 0 && lead < clearInside) return null;
+  if (used > 0 && lead <= 0 && -lead < clearOutside) return null;
+  if (paceAt < clearInside || paceAt > length - clearOutside) return null;
+  return { kind, angle: (2 * Math.PI * elapsed) / 100, cutWidth };
 }
 
 /** The most rings the composer meter draws inside its 24px circle. */
@@ -581,6 +633,7 @@ export function composerUsageRings(
       usedPercent: window.reachedLimit ? 100 : window.usedPercent,
       warning: window.warning,
       reachedLimit: window.reachedLimit,
+      ...(window.elapsedPercent !== undefined ? { elapsedPercent: window.elapsedPercent } : {}),
       order: candidates.length,
     });
   }
