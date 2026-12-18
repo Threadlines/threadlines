@@ -192,7 +192,8 @@ import {
 } from "../pi/PiToolItems.ts";
 import { buildPreviewPanelInstructions } from "../previewPanelInstructions.ts";
 import { withFailureCategory } from "../providerFailureCategory.ts";
-import { sanitizePromptSuggestion } from "../promptSuggestions.ts";
+import { makeSuggestionPageReader } from "../promptSuggestionPages.ts";
+import { PROMPT_SUGGESTION_MAX_MESSAGES, sanitizePromptSuggestion } from "../promptSuggestions.ts";
 import type { PiAdapterShape } from "../Services/PiAdapter.ts";
 import type { EventNdjsonLogger } from "./EventNdjsonLogger.ts";
 
@@ -410,6 +411,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
   return Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const serverConfig = yield* ServerConfig;
+    const readSuggestionPages = yield* makeSuggestionPageReader(serverConfig.pagesDir);
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
     const boundInstanceId = options.instanceId;
@@ -789,7 +791,13 @@ export function makePiAdapter(options: PiAdapterOptions) {
               if (oldest !== undefined) ctx.suggestionConsentByTurnId.delete(oldest);
             }
           }
-          yield* markTurn(ctx, proc, turn.turnId, "end", suggest);
+          const pages = suggest
+            ? yield* readSuggestionPages(
+                ctx.threadId,
+                ctx.turns.slice(-PROMPT_SUGGESTION_MAX_MESSAGES).map((turn) => turn.id),
+              )
+            : undefined;
+          yield* markTurn(ctx, proc, turn.turnId, "end", suggest, pages);
         }).pipe(Effect.ensuring(Deferred.succeed(turn.done, undefined)));
         yield* reportContextUsage(ctx, { requireIdle: true }).pipe(
           Effect.ignore,
@@ -1826,12 +1834,13 @@ export function makePiAdapter(options: PiAdapterOptions) {
       turnId: TurnId,
       mark: PiTurnMark | undefined,
       suggest = false,
+      pages?: ReadonlyMap<TurnId, string>,
     ) =>
       proc.rpc
         .request(
           {
             type: "prompt",
-            message: piTurnCommandText({ nonce: proc.nonce, turnId, mark, suggest }),
+            message: piTurnCommandText({ nonce: proc.nonce, turnId, mark, suggest, pages }),
             streamingBehavior: "steer",
           },
           { timeout: STOP_STEP_TIMEOUT },

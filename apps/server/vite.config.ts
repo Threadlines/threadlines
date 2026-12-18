@@ -15,6 +15,7 @@ const bundledPackagePrefixes = [
   "@threadlines/",
   "effect-acp",
   "effect-codex-app-server",
+  "parse5",
 ];
 
 export function resolveBundledTelemetryConfig(env: NodeJS.ProcessEnv = process.env): {

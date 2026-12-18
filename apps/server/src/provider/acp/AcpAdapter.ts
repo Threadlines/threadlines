@@ -116,6 +116,7 @@ import {
   roomSideKindOf,
 } from "../../mcp/roomToolAccess.ts";
 import { buildScheduleInstructions } from "../../mcp/scheduleTools.ts";
+import { makeSuggestionPageReader } from "../promptSuggestionPages.ts";
 import { ensurePageAssetsDir } from "../../pages/PageStore.ts";
 import { withoutProjectNoteWriteInstruction } from "../../projectContext/projectNotesAccess.ts";
 import { isLinkedWorktreeCheckout } from "../../vcs/CheckoutPresence.ts";
@@ -565,7 +566,7 @@ interface AcpSessionContext {
   /** Captured text emitted during a suppressed control prompt. */
   activeControlReplyText: string;
   /** Rolling recent user and assistant messages, for isolated prompt suggestions. */
-  readonly recentMessages: Array<PromptSuggestionMessage>;
+  readonly recentMessages: Array<PromptSuggestionMessage & { readonly turnId?: TurnId }>;
   /** Whether prompt suggestions are allowed for this session (not lockdown and not suppressed). */
   readonly promptSuggestionsAllowed: boolean;
   /** Whether the currently running turn qualifies for a follow-up prompt suggestion. */
@@ -1204,6 +1205,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
     const path = yield* Path.Path;
     const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const serverConfig = yield* Effect.service(ServerConfig);
+    const readSuggestionPages = yield* makeSuggestionPageReader(serverConfig.pagesDir);
     const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
     const nativeEventLogger =
       options?.nativeEventLogger ??
@@ -1786,16 +1788,21 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       ctx: AcpSessionContext,
       role: PromptSuggestionMessage["role"],
       rawText: string,
+      turnId?: TurnId,
     ) => {
       const trimmed = rawText.trim();
-      if (trimmed.length === 0) return;
+      if (trimmed.length === 0 && turnId === undefined) return;
       const text =
         trimmed.length <= PROMPT_SUGGESTION_MAX_CHARS_PER_MESSAGE
           ? trimmed
           : trimmed.slice(trimmed.length - PROMPT_SUGGESTION_MAX_CHARS_PER_MESSAGE);
-      ctx.recentMessages.push({ role, text });
-      if (ctx.recentMessages.length > PROMPT_SUGGESTION_MAX_MESSAGES) {
-        ctx.recentMessages.splice(0, ctx.recentMessages.length - PROMPT_SUGGESTION_MAX_MESSAGES);
+      ctx.recentMessages.push({ role, text, ...(turnId !== undefined ? { turnId } : {}) });
+      // Keep possible page-only turns separately counted until we can check publication.
+      // An empty reply without a page must not evict one of the eight actual messages.
+      const sameKind = (message: PromptSuggestionMessage) =>
+        Boolean(message.text) === Boolean(text);
+      if (ctx.recentMessages.filter(sameKind).length > PROMPT_SUGGESTION_MAX_MESSAGES) {
+        ctx.recentMessages.splice(ctx.recentMessages.findIndex(sameKind), 1);
       }
     };
 
@@ -1868,11 +1875,35 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             return yield* record("provider-ineligible");
           if (!(yield* target.ready)) return yield* record("thread-ineligible");
           if (!current()) return yield* record("superseded");
+          const pages = yield* readSuggestionPages(
+            ctx.threadId,
+            messages.flatMap((message) => (message.turnId ? [message.turnId] : [])),
+          );
+          if (!current()) return yield* record("superseded");
+          // A turn may have several seeded assistant segments. Annotate only its last one.
+          const transcript = messages
+            .map(({ role, text, turnId }, index) => {
+              const shown =
+                turnId && !messages.slice(index + 1).some((next) => next.turnId === turnId)
+                  ? pages.get(turnId)
+                  : undefined;
+              return {
+                role,
+                text: shown
+                  ? [text, shown]
+                      .filter(Boolean)
+                      .join("\n")
+                      .slice(-PROMPT_SUGGESTION_MAX_CHARS_PER_MESSAGE)
+                  : text,
+              };
+            })
+            .filter((message) => message.text.length > 0)
+            .slice(-PROMPT_SUGGESTION_MAX_MESSAGES);
           let retrying = false;
           const sampled = yield* promptSuggestions.sample({
             cwd: ctx.session.cwd ?? ctx.cwdRoots[0] ?? process.cwd(),
             model: target.model,
-            messages,
+            messages: transcript,
             retryIf: Effect.gen(function* () {
               retrying = true;
               return current() && empty() && (yield* target.ready) && current() && empty();
@@ -2147,9 +2178,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         if (ctx.agentTurnAhead?.turnId === agentTurn.turnId) ctx.agentTurnAhead = undefined;
         if (ctx.activeTurnId === agentTurn.turnId) ctx.activeTurnId = undefined;
         ctx.session = { ...ctx.session, activeTurnId: undefined, updatedAt: yield* nowIso };
-        if (ctx.activeTurnReplyTail.trim().length > 0) {
-          pushRecentMessage(ctx, "assistant", ctx.activeTurnReplyTail);
-        }
+        pushRecentMessage(ctx, "assistant", ctx.activeTurnReplyTail, agentTurn.turnId);
         const stamp = yield* makeEventStamp();
         yield* offerRuntimeEvent({
           type: "turn.completed",
@@ -4512,7 +4541,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             suppressControlTurnOutput: false,
             activeControlReplyText: "",
             recentMessages: (input.contextSeed?.entries ?? [])
-              .flatMap((entry): ReadonlyArray<PromptSuggestionMessage> => {
+              .flatMap((entry): AcpSessionContext["recentMessages"] => {
                 if (
                   entry.kind !== "message" ||
                   (entry.role !== "user" && entry.role !== "assistant")
@@ -4524,6 +4553,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 return [
                   {
                     role: entry.role,
+                    ...(entry.role === "assistant" && entry.turnId ? { turnId: entry.turnId } : {}),
                     text:
                       text.length <= PROMPT_SUGGESTION_MAX_CHARS_PER_MESSAGE
                         ? text
@@ -6460,9 +6490,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                       stopReason: null,
                       errorMessage: `${descriptor.presentation.displayName} stopped before its work finished.`,
                     };
-        if (ctx.activeTurnReplyTail.trim().length > 0) {
-          pushRecentMessage(ctx, "assistant", ctx.activeTurnReplyTail);
-        }
+        pushRecentMessage(ctx, "assistant", ctx.activeTurnReplyTail, id);
         yield* applyObservedGoal(ctx, "assistant", ctx.activeTurnGoalTail);
         yield* settleActiveCompactions(ctx, {
           match: (_id, compaction) => compaction.turnId === id,
@@ -7005,9 +7033,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               updatedAt: yield* nowIso,
               ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
             };
-            if (ctx.activeTurnReplyTail.trim().length > 0) {
-              pushRecentMessage(ctx, "assistant", ctx.activeTurnReplyTail);
-            }
+            pushRecentMessage(ctx, "assistant", ctx.activeTurnReplyTail, turnId);
             const completedStamp = yield* makeEventStamp();
             const completedPayload = answeredTurnPayload(
               result.stopReason,
