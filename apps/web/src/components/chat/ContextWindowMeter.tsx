@@ -65,10 +65,6 @@ function usageRingGeometry(count: number) {
   return USAGE_RING_GEOMETRY[Math.max(1, Math.min(3, count))]!;
 }
 
-/** The pace tick's hairline, as quiet as the popover bars' pace mark. */
-const PACE_TICK_STROKE = "color-mix(in oklab, var(--color-foreground) 55%, transparent)";
-const PACE_TICK_WIDTH = 0.9;
-
 /** A radial segment of the ring at `angle`, from radius `inner` to `outer`. */
 function radialSegment(angle: number, inner: number, outer: number) {
   const cos = Math.cos(angle);
@@ -350,9 +346,7 @@ export function ContextWindowMeter(props: {
   const ringGeometry = usageRingGeometry(rings.length);
   // Mask ids are document-wide: each meter keeps its own.
   const paceMaskIdBase = `usage-ring-pace-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
-  const ringPaceMarks = rings.map((ring, index) =>
-    usageRingPaceMark(ring, ringGeometry.radii[index]!, ringGeometry.strokeWidth),
-  );
+  const ringPaceMarks = rings.map((ring) => usageRingPaceMark(ring, ringGeometry.strokeWidth));
   const ringIndexByKey = new Map(rings.map((ring, index) => [ring.key, index]));
   const ringLegend = (key: string) => {
     const index = ringIndexByKey.get(key);
@@ -568,7 +562,7 @@ export function ContextWindowMeter(props: {
                       <g
                         key={ring.key}
                         data-usage-ring={ring.key}
-                        data-usage-ring-pace={paceMark?.kind}
+                        data-usage-ring-pace={paceMark ? "notch" : undefined}
                       >
                         <circle
                           mask={paceMask}
@@ -598,19 +592,6 @@ export function ContextWindowMeter(props: {
                             data-usage-ring-fill={ring.warning ? "warning" : "normal"}
                             mask={paceMask}
                             className="transition-[stroke-dashoffset,stroke] duration-500 ease-out motion-reduce:transition-none"
-                          />
-                        ) : null}
-                        {/* Over the track the cut holds a hairline; over the fill it stays empty. */}
-                        {paceMark?.kind === "tick" ? (
-                          <line
-                            {...radialSegment(
-                              paceMark.angle,
-                              ringRadius - ringGeometry.strokeWidth / 2,
-                              ringRadius + ringGeometry.strokeWidth / 2,
-                            )}
-                            stroke={PACE_TICK_STROKE}
-                            strokeWidth={PACE_TICK_WIDTH}
-                            data-usage-ring-pace-tick=""
                           />
                         ) : null}
                       </g>

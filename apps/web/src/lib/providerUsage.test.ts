@@ -2153,49 +2153,26 @@ describe("usage ring pace marks", () => {
     expect("elapsedPercent" in rings[0]!).toBe(false);
   });
 
-  // The outer of three rings, and the inner one.
-  const OUTER = { radius: 10.8, strokeWidth: 2.1 };
-  const INNER = { radius: 4.3, strokeWidth: 2.1 };
-  const mark = (
-    usedPercent: number,
-    elapsedPercent: number | undefined,
-    ring = OUTER,
-    reachedLimit = false,
-  ) =>
-    usageRingPaceMark(
-      { usedPercent, reachedLimit, ...(elapsedPercent !== undefined ? { elapsedPercent } : {}) },
-      ring.radius,
-      ring.strokeWidth,
-    );
+  const mark = (elapsedPercent: number | undefined, strokeWidth = 2.1) =>
+    usageRingPaceMark(elapsedPercent !== undefined ? { elapsedPercent } : {}, strokeWidth);
 
-  it("draws a tick on the track when usage is behind pace", () => {
-    expect(mark(24, 47)).toEqual({ kind: "tick", angle: (2 * Math.PI * 47) / 100, cutWidth: 2.3 });
-    // An empty ring has no fill end to collide with.
-    expect(mark(0, 50)?.kind).toBe("tick");
+  it("cuts a proportional notch at the elapsed angle regardless of usage level", () => {
+    expect(mark(47)).toEqual({
+      angle: (2 * Math.PI * 47) / 100,
+      cutWidth: 0.55 * 2.1,
+    });
+    expect(mark(58, 2.5)).toEqual({
+      angle: (2 * Math.PI * 58) / 100,
+      cutWidth: 0.55 * 2.5,
+    });
+    // Marks near the start/end of the window stay visible instead of hiding clashes.
+    expect(mark(2)).toEqual({ angle: (2 * Math.PI * 2) / 100, cutWidth: 0.55 * 2.1 });
+    expect(mark(98)).toEqual({ angle: (2 * Math.PI * 98) / 100, cutWidth: 0.55 * 2.1 });
   });
 
-  it("cuts the fill, painting nothing, when usage is ahead of pace", () => {
-    const ahead = mark(62, 30);
-    expect(ahead?.kind).toBe("notch");
-    expect(ahead?.cutWidth).toBeCloseTo(0.55 * 2.1);
-  });
-
-  it("hides the mark where it would run into the fill's end or the top of the ring", () => {
-    // 3 points short of pace on the outer ring: inside the fill's rounded end.
-    expect(mark(44, 47)).toBeNull();
-    expect(mark(49, 47)).toBeNull();
-    // The inner ring is short, so the same gap in points is smaller there.
-    expect(mark(40, 47, INNER)).toBeNull();
-    expect(mark(30, 47, INNER)?.kind).toBe("tick");
-    // Next to the top, where the arc starts and the full ring closes.
-    expect(mark(0, 2)).toBeNull();
-    expect(mark(0, 98)).toBeNull();
-  });
-
-  it("draws no mark without a pace or once the limit is reached", () => {
-    expect(mark(30, undefined)).toBeNull();
-    expect(mark(100, 40, OUTER, true)).toBeNull();
-    expect(mark(40, 20, OUTER, true)).toBeNull();
-    expect(mark(99.6, 40)).toBeNull();
+  it("draws no notch when elapsed pace is missing or at 0% / 100%", () => {
+    expect(mark(undefined)).toBeNull();
+    expect(mark(0)).toBeNull();
+    expect(mark(100)).toBeNull();
   });
 });
