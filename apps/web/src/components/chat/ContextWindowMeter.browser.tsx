@@ -5,7 +5,11 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
 
 import type { ContextWindowSnapshot } from "../../lib/contextWindow";
-import type { ProviderAccountUsagePresentation } from "../../lib/providerUsage";
+import {
+  type ProviderAccountUsagePresentation,
+  type ProviderAccountUsageWindowPresentation,
+  usageMeterColor,
+} from "../../lib/providerUsage";
 import { ContextWindowMeter } from "./ContextWindowMeter";
 
 const TEST_CONTEXT_WINDOW: ContextWindowSnapshot = {
@@ -395,6 +399,249 @@ describe("ContextWindowMeter", () => {
       await page.getByRole("button", { name: "Show thread usage breakdown" }).click();
       await expect.element(page.getByText("gpt-6.2-sol (high)")).toBeVisible();
       await expect.element(page.getByText("gpt-6.1-sol (medium)")).toBeVisible();
+    } finally {
+      await screen.unmount();
+    }
+  });
+});
+
+describe("ContextWindowMeter usage rings", () => {
+  const usageWindow = (
+    key: string,
+    label: string,
+    usedPercent: number,
+    extra: Partial<ProviderAccountUsageWindowPresentation> = {},
+  ): ProviderAccountUsageWindowPresentation => ({
+    key,
+    label,
+    detail: usedPercent >= 100 ? "limit reached" : `${usedPercent}% used`,
+    usedPercent,
+    remainingPercent: 100 - usedPercent,
+    reachedLimit: usedPercent >= 100,
+    warning: usedPercent >= 75,
+    ...extra,
+  });
+  const modelCap = (key: string, name: string, usedPercent: number) =>
+    usageWindow(key, `${name} (weekly)`, usedPercent, {
+      shortLabel: name,
+      windowDurationMins: 10_080,
+      scope: { name, period: "Weekly", resetDetail: "resets in 3d" },
+    });
+  const claudeMax = (fiveHour: number, weekly: number, opus: number, sonnet: number) => ({
+    label: "Claude usage",
+    reachedLimit: false,
+    windows: [
+      usageWindow("primary", "5h", fiveHour, { windowDurationMins: 300 }),
+      usageWindow("secondary", "Weekly", weekly, { windowDurationMins: 10_080 }),
+      modelCap("scoped-0", "Opus", opus),
+      modelCap("scoped-1", "Sonnet", sonnet),
+    ],
+  });
+  const OPUS = ["Claude Opus 5.5", "Opus 5.5", "claude-opus-5-5"];
+  const meterButton = () =>
+    document.querySelector<HTMLButtonElement>('button[aria-label^="Context window"]');
+  const ringKeys = () =>
+    Array.from(document.querySelectorAll("[data-usage-ring]")).map((ring) =>
+      ring.getAttribute("data-usage-ring"),
+    );
+  const ringFill = (key: string) =>
+    document.querySelector(`[data-usage-ring="${key}"] [data-usage-ring-fill]`);
+  const ringRadii = () =>
+    Array.from(document.querySelectorAll("[data-usage-ring] > circle:first-child")).map((circle) =>
+      Number(circle.getAttribute("r")),
+    );
+
+  it("draws one ring per limit for the model, longest window outside, in place of the number", async () => {
+    const screen = await render(
+      <ContextWindowMeter
+        usage={TEST_CONTEXT_WINDOW}
+        accountUsage={claudeMax(62, 34, 40, 20)}
+        modelNames={OPUS}
+        modelLabel="Opus 5.5"
+      />,
+    );
+    try {
+      await vi.waitFor(() => expect(ringKeys()).toEqual(["secondary", "primary", "scoped-0"]));
+      expect(ringRadii()).toEqual([10.8, 7.55, 4.3]);
+      expect(
+        document
+          .querySelector("[data-usage-ring] > circle:first-child")
+          ?.getAttribute("stroke-width"),
+      ).toBe("2.1");
+      // The rings replace the context number.
+      expect(meterButton()?.textContent).toBe("");
+      expect(meterButton()?.getAttribute("aria-label")).toBe(
+        "Context window 25% used, Weekly 34% used, 5h 62% used, Opus (weekly) 40% used",
+      );
+      expect(ringFill("secondary")?.getAttribute("stroke")).toBe("var(--color-primary)");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("uses the one- and two-ring sizes and leaves an empty limit as a bare track", async () => {
+    const screen = await render(
+      <ContextWindowMeter
+        usage={TEST_CONTEXT_WINDOW}
+        accountUsage={{
+          label: "Codex usage",
+          reachedLimit: false,
+          windows: [usageWindow("primary", "5h", 0, { windowDurationMins: 300 })],
+        }}
+      />,
+    );
+    try {
+      await vi.waitFor(() => expect(ringRadii()).toEqual([9.75]));
+      // A round cap on a zero-length arc would draw a stray dot.
+      expect(ringFill("primary")).toBeNull();
+
+      await screen.rerender(
+        <ContextWindowMeter
+          usage={TEST_CONTEXT_WINDOW}
+          accountUsage={{
+            label: "Codex usage",
+            reachedLimit: false,
+            windows: [
+              usageWindow("primary", "5h", 30, { windowDurationMins: 300 }),
+              usageWindow("secondary", "Weekly", 17, { windowDurationMins: 10_080 }),
+            ],
+          }}
+        />,
+      );
+      await vi.waitFor(() => expect(ringRadii()).toEqual([10.25, 6.25]));
+      expect(ringKeys()).toEqual(["secondary", "primary"]);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("turns only the ring near its limit amber, then red", async () => {
+    const meter = (fiveHour: number) => (
+      <ContextWindowMeter
+        usage={TEST_CONTEXT_WINDOW}
+        accountUsage={claudeMax(fiveHour, 34, 40, 20)}
+        modelNames={OPUS}
+      />
+    );
+    const screen = await render(meter(75));
+    try {
+      await vi.waitFor(() =>
+        expect(ringFill("primary")?.getAttribute("data-usage-ring-fill")).toBe("warning"),
+      );
+      expect(ringFill("primary")?.getAttribute("stroke")).toBe(usageMeterColor(75, true));
+      expect(ringFill("primary")?.getAttribute("stroke")).toContain("var(--color-destructive) 0%");
+      expect(ringFill("secondary")?.getAttribute("data-usage-ring-fill")).toBe("normal");
+
+      await screen.rerender(meter(100));
+      await vi.waitFor(() =>
+        expect(ringFill("primary")?.getAttribute("stroke")).toContain(
+          "var(--color-destructive) 100%",
+        ),
+      );
+      expect(meterButton()?.getAttribute("aria-label")).toContain("5h limit reached");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("puts a dot in the middle once context rounds to 75%", async () => {
+    const meter = (usedPercentage: number) => (
+      <ContextWindowMeter
+        usage={{
+          ...TEST_CONTEXT_WINDOW,
+          usedPercentage,
+          remainingPercentage: 100 - usedPercentage,
+        }}
+        accountUsage={claudeMax(30, 17, 10, 5)}
+        modelNames={OPUS}
+      />
+    );
+    const screen = await render(meter(74.4));
+    try {
+      await vi.waitFor(() => expect(ringKeys()).toHaveLength(3));
+      expect(document.querySelector("[data-context-dot]")).toBeNull();
+
+      await screen.rerender(meter(74.5));
+      await vi.waitFor(() => expect(document.querySelector("[data-context-dot]")).not.toBeNull());
+      expect(document.querySelector("[data-context-dot]")?.getAttribute("r")).toBe("1.45");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("keeps today's context ring when no limit has a percentage", async () => {
+    const screen = await render(
+      <ContextWindowMeter
+        usage={TEST_CONTEXT_WINDOW}
+        accountUsage={{
+          label: "Codex usage",
+          reachedLimit: false,
+          windows: [],
+          balances: [
+            { key: "credits", label: "Credits", shortLabel: "$4.99 left", detail: "$4.99 left" },
+          ],
+        }}
+      />,
+    );
+    try {
+      await vi.waitFor(() => expect(meterButton()?.textContent).toBe("25"));
+      expect(ringKeys()).toEqual([]);
+      expect(meterButton()?.getAttribute("aria-label")).toBe("Context window 25% used");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("draws one full red ring for an account that is out with no windows", async () => {
+    const screen = await render(
+      <ContextWindowMeter
+        usage={{ ...TEST_CONTEXT_WINDOW, usedPercentage: 80, remainingPercentage: 20 }}
+        accountUsage={{ label: "Codex usage", reachedLimit: true, windows: [] }}
+      />,
+    );
+    try {
+      await vi.waitFor(() => expect(ringKeys()).toEqual(["account-limit"]));
+      expect(ringFill("account-limit")?.getAttribute("stroke")).toBe(usageMeterColor(100, true));
+      expect(ringFill("account-limit")?.getAttribute("stroke-dashoffset")).toBe("0");
+      expect(document.querySelector("[data-context-dot]")?.getAttribute("r")).toBe("2.5");
+      expect(meterButton()?.getAttribute("aria-label")).toBe(
+        "Context window 80% used, limit reached",
+      );
+
+      await page.getByRole("button", { name: /^Context window/ }).click();
+      await expect.element(page.getByText("Limit reached")).toBeVisible();
+      expect(document.querySelector('[data-usage-ring-legend="0"]')).not.toBeNull();
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("keys popover rows to their rings and dims another model's cap", async () => {
+    const screen = await render(
+      <ContextWindowMeter
+        usage={TEST_CONTEXT_WINDOW}
+        accountUsage={claudeMax(62, 34, 40, 90)}
+        modelNames={OPUS}
+        modelLabel="Opus 5.5"
+      />,
+    );
+    try {
+      // Sonnet's cap is near its limit but doesn't count for Opus: no ring.
+      await vi.waitFor(() => expect(ringKeys()).toEqual(["secondary", "primary", "scoped-0"]));
+
+      await page.getByRole("button", { name: /^Context window/ }).click();
+      await expect.element(page.getByText("Not counted for Opus 5.5")).toBeVisible();
+      const legends = Array.from(document.querySelectorAll("[data-usage-ring-legend]")).map(
+        (legend) => legend.getAttribute("data-usage-ring-legend"),
+      );
+      // Context header first, then 5h (middle ring), Weekly (outer), Opus (inner).
+      expect(legends).toEqual(["context", "1", "0", "2"]);
+
+      const others = document.querySelector("[data-usage-other-models]");
+      expect(others?.textContent).toContain("Sonnet (weekly)");
+      expect(others?.textContent).not.toContain("Opus (weekly)");
+      expect(others?.querySelector("[data-usage-ring-legend]")).toBeNull();
+      expect(others?.querySelector('[role="meter"]')?.classList.contains("opacity-50")).toBe(true);
     } finally {
       await screen.unmount();
     }

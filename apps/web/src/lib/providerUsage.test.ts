@@ -6,7 +6,11 @@ import {
 } from "@threadlines/contracts";
 
 import {
+  COMPOSER_USAGE_RING_LIMIT,
+  type ProviderAccountUsagePresentation,
+  type ProviderAccountUsageWindowPresentation,
   compactUsageMeters,
+  composerUsageRings,
   deriveProviderAccountUsagePresentation,
   deriveProviderAccountUsagePresentationForProvider,
   formatProviderTokenCount,
@@ -64,6 +68,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
       windows: [
         {
           key: "primary",
+          windowDurationMins: 300,
           label: "5h",
           detail: "37% used · resets in 1h",
           usedPercent: 37,
@@ -113,6 +118,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
       windows: [
         {
           key: "primary",
+          windowDurationMins: 300,
           label: "5h",
           detail: "37% used · resets in 1h",
           usedPercent: 37,
@@ -124,6 +130,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
         },
         {
           key: "secondary",
+          windowDurationMins: 10_080,
           label: "Weekly",
           detail: "64% used · ahead of pace · resets in 7d",
           usedPercent: 64,
@@ -179,6 +186,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
       windows: [
         {
           key: "primary",
+          windowDurationMins: 300,
           label: "5h",
           detail: "95% used",
           usedPercent: 95,
@@ -392,6 +400,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
       windows: [
         {
           key: "primary",
+          windowDurationMins: 300,
           label: "5h",
           detail: "37% used · resets in 1h",
           usedPercent: 37,
@@ -475,6 +484,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
       windows: [
         {
           key: "primary",
+          windowDurationMins: 300,
           label: "5h",
           detail: "31% used · resets in 2h 32m",
           usedPercent: 31,
@@ -486,6 +496,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
         },
         {
           key: "secondary",
+          windowDurationMins: 10_080,
           label: "Weekly",
           detail: "69% used · ahead of pace · resets in 7d",
           usedPercent: 69,
@@ -537,6 +548,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
     expect(presentation?.windows).toEqual([
       {
         key: "primary",
+        windowDurationMins: 300,
         label: "5h",
         detail: "35% used · resets in 2h 32m",
         usedPercent: 35,
@@ -548,6 +560,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
       },
       {
         key: "secondary",
+        windowDurationMins: 10_080,
         label: "Weekly",
         detail: "39% used · ahead of pace · resets in 7d",
         usedPercent: 39,
@@ -559,6 +572,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
       },
       {
         key: "scoped-0",
+        windowDurationMins: 10_080,
         label: "Fable (weekly)",
         shortLabel: "Fable",
         detail: "78% used · ahead of pace · resets in 7d",
@@ -606,6 +620,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
     expect(presentation?.windows).toEqual([
       {
         key: "primary",
+        windowDurationMins: 300,
         label: "5h",
         detail: "35% used",
         usedPercent: 35,
@@ -615,6 +630,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
       },
       {
         key: "scoped-0",
+        windowDurationMins: 10_080,
         label: "Fable (weekly)",
         shortLabel: "Fable",
         detail: "limit reached · resets in 7d",
@@ -661,6 +677,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
       windows: [
         {
           key: "primary",
+          windowDurationMins: 300,
           label: "5h",
           detail: "limit reached \u00b7 resets in 3h 20m",
           usedPercent: 100,
@@ -672,6 +689,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
         },
         {
           key: "secondary",
+          windowDurationMins: 10_080,
           label: "Weekly",
           detail: "9% used \u00b7 blocked by 5h limit \u00b7 resets in 1d 11h",
           usedPercent: 9,
@@ -722,6 +740,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
       windows: [
         {
           key: "primary",
+          windowDurationMins: 300,
           label: "5h",
           detail: "limit reached \u00b7 resets in 3h 20m",
           usedPercent: 100,
@@ -733,6 +752,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
         },
         {
           key: "secondary",
+          windowDurationMins: 10_080,
           label: "Weekly",
           detail: "64% used \u00b7 blocked by 5h limit \u00b7 resets in 1d 11h",
           usedPercent: 64,
@@ -783,6 +803,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
       windows: [
         {
           key: "primary",
+          windowDurationMins: 300,
           label: "5h",
           detail: "42% used \u00b7 blocked by weekly limit \u00b7 resets in 3h 20m",
           usedPercent: 42,
@@ -794,6 +815,7 @@ describe("deriveProviderAccountUsagePresentation", () => {
         },
         {
           key: "secondary",
+          windowDurationMins: 10_080,
           label: "Weekly",
           detail: "limit reached \u00b7 resets in 1d 11h",
           usedPercent: 100,
@@ -1842,5 +1864,248 @@ describe("unlimited spend controls, spendControlReached, and Claude extraUsage",
         shortLabel: "No usage yet",
       },
     });
+  });
+});
+
+describe("composerUsageRings", () => {
+  const window = (
+    key: string,
+    label: string,
+    usedPercent: number,
+    extra: Partial<ProviderAccountUsageWindowPresentation> = {},
+  ): ProviderAccountUsageWindowPresentation => ({
+    key,
+    label,
+    detail: `${usedPercent}% used`,
+    usedPercent,
+    remainingPercent: 100 - usedPercent,
+    reachedLimit: usedPercent >= 100,
+    warning: usedPercent >= 75,
+    ...extra,
+  });
+  const scoped = (key: string, name: string, usedPercent: number) =>
+    window(key, `${name} (weekly)`, usedPercent, {
+      shortLabel: name,
+      windowDurationMins: 10_080,
+      scope: { name, period: "Weekly", resetDetail: "resets in 3d" },
+    });
+  const presentation = (
+    windows: ReadonlyArray<ProviderAccountUsageWindowPresentation>,
+    extra: Partial<ProviderAccountUsagePresentation> = {},
+  ): ProviderAccountUsagePresentation => ({
+    label: "Claude usage",
+    reachedLimit: windows.some((entry) => entry.reachedLimit),
+    windows,
+    ...extra,
+  });
+  const fiveHour = window("primary", "5h", 62, { windowDurationMins: 300 });
+  const weekly = window("secondary", "Weekly", 34, { windowDurationMins: 10_080 });
+
+  it("draws no rings without percentage limits", () => {
+    expect(composerUsageRings(null).rings).toEqual([]);
+    expect(composerUsageRings(presentation([])).rings).toEqual([]);
+    // A balance or an uncapped spend control has nothing to fill.
+    expect(
+      composerUsageRings(
+        presentation([], {
+          balances: [
+            { key: "credits", label: "Credits", shortLabel: "$4.99 left", detail: "$4.99 left" },
+          ],
+          spendControl: {
+            label: "Monthly",
+            detail: "$12.50 used · no cap",
+            usedPercent: 0,
+            remainingPercent: 100,
+            reachedLimit: false,
+            warning: false,
+            unlimited: true,
+          },
+        }),
+      ).rings,
+    ).toEqual([]);
+  });
+
+  it("puts the longest window outside, then shorter windows, then the model's own cap", () => {
+    const { rings } = composerUsageRings(
+      presentation([fiveHour, weekly, scoped("scoped-0", "Opus", 81)]),
+      ["Claude Opus 5.5", "Opus 5.5", "claude-opus-5-5"],
+    );
+    expect(rings.map((ring) => ring.key)).toEqual(["secondary", "primary", "scoped-0"]);
+    expect(rings.map((ring) => ring.warning)).toEqual([false, false, true]);
+  });
+
+  it("orders by window length rather than key, and the spend control outermost", () => {
+    // Codex free plans report their week as the primary window.
+    const { rings } = composerUsageRings(
+      presentation(
+        [
+          window("primary", "Weekly", 20, { windowDurationMins: 10_080 }),
+          window("secondary", "5h", 10, { windowDurationMins: 300 }),
+        ],
+        {
+          spendControl: {
+            label: "Monthly",
+            detail: "$40 of $100 used",
+            usedPercent: 40,
+            remainingPercent: 60,
+            reachedLimit: false,
+            warning: false,
+          },
+        },
+      ),
+    );
+    expect(rings.map((ring) => ring.key)).toEqual(["spend-control", "primary", "secondary"]);
+  });
+
+  it("counts a model's own cap only for that model", () => {
+    const usage = presentation([
+      weekly,
+      scoped("scoped-0", "Fable", 91),
+      scoped("scoped-1", "Sonnet", 20),
+    ]);
+    const forOpus = composerUsageRings(usage, ["Claude Opus 5.5", "Opus 5.5", "opus"]);
+    expect(forOpus.rings.map((ring) => ring.key)).toEqual(["secondary"]);
+    expect(forOpus.applicableWindows.map((entry) => entry.key)).toEqual(["secondary"]);
+    expect(forOpus.otherModelWindows.map((entry) => entry.key)).toEqual(["scoped-0", "scoped-1"]);
+
+    // An alias or short name matches as well as the display name.
+    const forFable = composerUsageRings(usage, ["claude-fable-5-2", "fable"]);
+    expect(forFable.rings.map((ring) => ring.key)).toEqual(["secondary", "scoped-0"]);
+    expect(forFable.otherModelWindows.map((entry) => entry.key)).toEqual(["scoped-1"]);
+
+    // With no model named, every window counts.
+    expect(composerUsageRings(usage).rings.map((ring) => ring.key)).toEqual([
+      "secondary",
+      "scoped-0",
+      "scoped-1",
+    ]);
+  });
+
+  it("keeps reached and warning limits first when more than three apply", () => {
+    const { rings } = composerUsageRings(
+      presentation(
+        [
+          window("primary", "5h", 20, { windowDurationMins: 300 }),
+          window("secondary", "Weekly", 30, { windowDurationMins: 10_080 }),
+          scoped("scoped-0", "Opus", 100),
+          window("daily", "Daily", 80, { windowDurationMins: 1_440 }),
+        ],
+        {
+          spendControl: {
+            label: "Monthly",
+            detail: "$10 of $100 used",
+            usedPercent: 10,
+            remainingPercent: 90,
+            reachedLimit: false,
+            warning: false,
+          },
+        },
+      ),
+      ["Claude Opus 5.5"],
+    );
+    expect(COMPOSER_USAGE_RING_LIMIT).toBe(3);
+    // Reached, then warning, then the outermost; drawn back in ring order.
+    expect(rings.map((ring) => ring.key)).toEqual(["spend-control", "daily", "scoped-0"]);
+  });
+
+  it("fills a reached limit all the way", () => {
+    const { rings } = composerUsageRings(
+      presentation([window("primary", "5h", 40, { reachedLimit: true, warning: true })]),
+    );
+    expect(rings).toEqual([
+      { key: "primary", label: "5h", usedPercent: 100, warning: true, reachedLimit: true },
+    ]);
+  });
+
+  it("draws one full ring for an account that is out with nothing to draw", () => {
+    const out = {
+      key: "account-limit",
+      label: "Limit reached",
+      usedPercent: 100,
+      warning: true,
+      reachedLimit: true,
+    };
+    // Codex can report the account out with no windows.
+    expect(composerUsageRings(presentation([], { reachedLimit: true })).rings).toEqual([out]);
+    // An uncapped spend control reported reached.
+    expect(
+      composerUsageRings(
+        presentation([], {
+          reachedLimit: true,
+          spendControl: {
+            label: "Monthly",
+            detail: "limit reached",
+            usedPercent: 0,
+            remainingPercent: 100,
+            reachedLimit: true,
+            warning: true,
+            unlimited: true,
+          },
+        }),
+      ).rings,
+    ).toEqual([
+      {
+        key: "spend-control",
+        label: "Monthly",
+        usedPercent: 100,
+        warning: true,
+        reachedLimit: true,
+      },
+    ]);
+    // Another model's cap being reached is not this model being out.
+    expect(
+      composerUsageRings(presentation([scoped("scoped-0", "Fable", 100)]), ["Claude Opus 5.5"])
+        .rings,
+    ).toEqual([]);
+  });
+});
+
+describe("composerUsageRings with real readings", () => {
+  it("keeps a Codex account reported out with no windows, and draws it as one full ring", () => {
+    const presentation = deriveProviderAccountUsagePresentation(
+      {
+        source: "codex-rate-limits",
+        checkedAt: "2026-04-10T00:00:00.000Z",
+        primaryLimitId: "codex",
+        limits: [
+          { limitId: "codex", rateLimitReachedType: "workspace_member_usage_limit_reached" },
+        ],
+      },
+      1_800_000_000_000,
+    );
+    expect(presentation?.reachedLimit).toBe(true);
+    expect(presentation?.windows).toEqual([]);
+    expect(
+      composerUsageRings(presentation, ["GPT-6.3 Astra"]).rings.map((ring) => ring.key),
+    ).toEqual(["account-limit"]);
+  });
+
+  it("counts a scoped window named for a period, like OpenCode Go's monthly meter, for every model", () => {
+    const presentation = deriveProviderAccountUsagePresentation(
+      {
+        source: "codex-rate-limits",
+        checkedAt: "2026-04-10T00:00:00.000Z",
+        primaryLimitId: "go",
+        limits: [
+          {
+            limitId: "go",
+            primary: { usedPercent: 20, remainingPercent: 80, windowDurationMins: 300 },
+            scoped: [
+              {
+                scopeLabel: "Monthly",
+                usedPercent: 90,
+                remainingPercent: 10,
+                windowDurationMins: 43_200,
+              },
+            ],
+          },
+        ],
+      },
+      1_800_000_000_000,
+    );
+    const result = composerUsageRings(presentation, ["Claude Opus 4.5"]);
+    expect(result.rings.map((ring) => ring.key)).toEqual(["scoped-0", "primary"]);
+    expect(result.rings[0]?.warning).toBe(true);
+    expect(result.otherModelWindows).toEqual([]);
   });
 });

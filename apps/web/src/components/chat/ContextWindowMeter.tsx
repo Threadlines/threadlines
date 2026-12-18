@@ -12,8 +12,9 @@ import {
   formatThreadUsageUsd,
 } from "~/lib/contextWindow";
 import {
+  type ComposerUsageRing,
   type ProviderAccountUsagePresentation,
-  providerUsageNearLimitColor,
+  composerUsageRings,
   usageMeterColor,
 } from "~/lib/providerUsage";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
@@ -28,9 +29,75 @@ const contextWindowActionButtonClassName =
   "h-5 shrink-0 cursor-pointer rounded-sm border border-border/70 px-1.5 font-medium text-[10px] text-foreground leading-none transition-colors hover:border-border hover:bg-muted hover:text-foreground focus-visible:border-focus-ring focus-visible:bg-muted focus-visible:outline-none disabled:pointer-events-none disabled:cursor-default disabled:opacity-55";
 
 /**
+ * Where each usage ring sits inside the meter's 24px circle, by how many it
+ * draws: one ring as thick as the context ring, three as thin as stays
+ * legible. `dot` is the context dot in the middle.
+ */
+const USAGE_RING_GEOMETRY: Readonly<
+  Record<
+    number,
+    { readonly radii: ReadonlyArray<number>; readonly strokeWidth: number; readonly dot: number }
+  >
+> = {
+  1: { radii: [9.75], strokeWidth: 3, dot: 2.5 },
+  2: { radii: [10.25, 6.25], strokeWidth: 2.5, dot: 2.1 },
+  3: { radii: [10.8, 7.55, 4.3], strokeWidth: 2.1, dot: 1.45 },
+};
+
+/** Context at or above this (rounded) puts a dot in the middle of the usage rings. */
+export const CONTEXT_DOT_THRESHOLD_PERCENT = 75;
+
+/** A ring's track: holds up on light, dark and custom themes alike. */
+const USAGE_RING_TRACK = "color-mix(in oklab, var(--color-muted-foreground) 17%, transparent)";
+const LEGEND_ON = "color-mix(in oklab, var(--color-foreground) 80%, transparent)";
+const LEGEND_OFF = "color-mix(in oklab, var(--color-muted-foreground) 30%, transparent)";
+
+function usageRingGeometry(count: number) {
+  return USAGE_RING_GEOMETRY[Math.max(1, Math.min(3, count))]!;
+}
+
+function usageRingFill(ring: ComposerUsageRing): string {
+  return usageMeterColor(ring.usedPercent, ring.warning) ?? "var(--color-primary)";
+}
+
+/**
+ * A small copy of the meter beside a popover row, with the ring (or the
+ * context dot) that row is drawn as picked out.
+ */
+function UsageRingLegend(props: { count: number; ringIndex?: number; context?: boolean }) {
+  const geometry = usageRingGeometry(props.count);
+  const strokeWidth = Math.max(2.4, geometry.strokeWidth);
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className="size-3.5 shrink-0"
+      aria-hidden="true"
+      data-usage-ring-legend={props.context ? "context" : String(props.ringIndex)}
+    >
+      <g transform="rotate(-90 12 12)">
+        {geometry.radii.slice(0, props.count).map((radius, index) => (
+          <circle
+            key={radius}
+            cx="12"
+            cy="12"
+            r={radius}
+            fill="none"
+            stroke={index === props.ringIndex ? LEGEND_ON : LEGEND_OFF}
+            strokeWidth={strokeWidth}
+          />
+        ))}
+      </g>
+      {props.context ? <circle cx="12" cy="12" r={geometry.dot + 0.6} fill={LEGEND_ON} /> : null}
+    </svg>
+  );
+}
+
+/**
  * One account usage line: its label and detail over a bar, with the pace mark
  * when the window's length is known. With `onOpen` the whole line is a button
  * (the Usage page), plain until hover like the rest of a popover's rows.
+ * `legend` shows which ring of the meter the line is; `dimmed` marks a
+ * limit the next message doesn't spend.
  */
 function AccountUsageBar(props: {
   usageLabel: string;
@@ -42,6 +109,8 @@ function AccountUsageBar(props: {
   elapsedPercent?: number | undefined;
   paceDetail?: string | undefined;
   onOpen?: (() => void) | undefined;
+  legend?: ReactNode;
+  dimmed?: boolean | undefined;
 }) {
   const meterColor = usageMeterColor(props.usedPercent, props.warning);
   const meterLabel = props.unlimited
@@ -52,7 +121,15 @@ function AccountUsageBar(props: {
   const content = (
     <>
       <span className="flex min-w-0 items-baseline justify-between gap-3 text-xs">
-        <span className="shrink-0 font-medium text-foreground">{props.rowLabel}</span>
+        <span
+          className={cn(
+            "inline-flex shrink-0 items-center gap-1.5",
+            props.dimmed ? "text-muted-foreground" : "font-medium text-foreground",
+          )}
+        >
+          {props.rowLabel}
+          {props.legend}
+        </span>
         <span className="min-w-0 text-right text-muted-foreground">{props.detail}</span>
       </span>
       {!props.unlimited ? (
@@ -62,7 +139,7 @@ function AccountUsageBar(props: {
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={props.usedPercent}
-          className="relative block h-1"
+          className={cn("relative block h-1", props.dimmed && "opacity-50")}
         >
           <span
             className="block h-full w-full overflow-hidden rounded-full bg-muted"
@@ -207,6 +284,14 @@ export function ContextWindowMeter(props: {
   contextCompactDisabled?: boolean | undefined;
   contextCompactInFlight?: boolean | undefined;
   contextCompactDisabledReason?: string | null | undefined;
+  /**
+   * Names of the model the next message goes to (display name, short name,
+   * slug, aliases). Only limits that count for it become rings; another
+   * model's own caps sit dimmed in the popover. Unset: every limit counts.
+   */
+  modelNames?: ReadonlyArray<string> | undefined;
+  /** That model's name as shown, for "Not counted for Opus 5.5". */
+  modelLabel?: string | null | undefined;
 }) {
   const { usage, contextWindowLabel } = props;
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -227,9 +312,28 @@ export function ContextWindowMeter(props: {
       props.accountUsage.spendControl ||
       props.accountUsage.extraUsage ||
       props.accountUsage.resetCredits ||
-      props.accountUsage.externalResets)
+      props.accountUsage.externalResets ||
+      props.accountUsage.reachedLimit)
       ? props.accountUsage
       : null;
+  const { modelNames } = props;
+  const usageRings = useMemo(
+    () => composerUsageRings(props.accountUsage, modelNames),
+    [props.accountUsage, modelNames],
+  );
+  const rings = usageRings.rings;
+  const ringGeometry = usageRingGeometry(rings.length);
+  const ringIndexByKey = new Map(rings.map((ring, index) => [ring.key, index]));
+  const ringLegend = (key: string) => {
+    const index = ringIndexByKey.get(key);
+    return index === undefined ? undefined : (
+      <UsageRingLegend count={rings.length} ringIndex={index} />
+    );
+  };
+  const contextRoundedPercent =
+    usage?.usedPercentage != null ? Math.round(usage.usedPercentage) : null;
+  const showContextDot =
+    contextRoundedPercent !== null && contextRoundedPercent >= CONTEXT_DOT_THRESHOLD_PERCENT;
   const breakdownSegments = buildContextBreakdownSegments(usage);
   const hasContextCategories = (usage?.contextCategories?.length ?? 0) > 0;
   const threadUsage = usage?.threadUsage ?? null;
@@ -253,8 +357,6 @@ export function ContextWindowMeter(props: {
         cachedInputRate.cachedTokens,
       )} of ${formatContextWindowTokens(cachedInputRate.inputTokens)} input tokens`
     : null;
-  const usageNearLimitColor = providerUsageNearLimitColor(accountUsage);
-  const usageNearLimit = usageNearLimitColor !== undefined;
   const usedPercentage = formatContextWindowPercentage(usage?.usedPercentage ?? null);
   const normalizedPercentage = Math.max(0, Math.min(100, usage?.usedPercentage ?? 0));
   const radius = 9.75;
@@ -277,6 +379,15 @@ export function ContextWindowMeter(props: {
     : usage.maxTokens !== null && usedPercentage
       ? `Context window ${usedPercentage} used`
       : `Context window ${formatContextWindowTokens(usage.usedTokens)} tokens used`;
+  const usageAriaLabel = rings
+    .map((ring) =>
+      ring.key === "account-limit"
+        ? "limit reached"
+        : ring.reachedLimit
+          ? `${ring.label} limit reached`
+          : `${ring.label} ${Math.round(ring.usedPercent)}% used`,
+    )
+    .join(", ");
   const onOpenChange = useCallback((nextOpen: boolean) => {
     if (nextOpen && suppressHoverOpenRef.current) {
       return;
@@ -360,9 +471,7 @@ export function ContextWindowMeter(props: {
             )}
             aria-expanded={isOpen}
             aria-label={
-              usageNearLimit && accountUsage
-                ? `${contextAriaLabel}, ${accountUsage.label} near limit`
-                : contextAriaLabel
+              usageAriaLabel ? `${contextAriaLabel}, ${usageAriaLabel}` : contextAriaLabel
             }
             onClickCapture={(event) => {
               event.preventDefault();
@@ -372,54 +481,97 @@ export function ContextWindowMeter(props: {
             onPointerLeave={allowHoverOpen}
           >
             <span className="relative flex h-6 w-6 items-center justify-center">
-              <svg
-                viewBox="0 0 24 24"
-                className="-rotate-90 absolute inset-0 h-full w-full transform-gpu"
-                aria-hidden="true"
-              >
-                <circle
-                  cx="12"
-                  cy="12"
-                  r={radius}
-                  fill="none"
-                  stroke="color-mix(in oklab, var(--color-muted) 70%, transparent)"
-                  strokeWidth="3"
-                  className="transition-[stroke] duration-200 group-hover/context-meter:stroke-muted-foreground/35 group-focus-visible/context-meter:stroke-muted-foreground/35 motion-reduce:transition-none"
-                />
-                {usage ? (
-                  <circle
-                    cx="12"
-                    cy="12"
-                    r={radius}
-                    fill="none"
-                    stroke="var(--color-primary)"
-                    strokeWidth="3"
-                    strokeLinecap="round"
-                    strokeDasharray={circumference}
-                    strokeDashoffset={dashOffset}
-                    className="transition-[stroke-dashoffset] duration-500 ease-out motion-reduce:transition-none"
-                  />
-                ) : null}
-              </svg>
-              {usage ? (
-                <span
-                  className={cn(
-                    "relative flex h-[15px] w-[15px] items-center justify-center rounded-full bg-background text-[8px] font-medium",
-                    "text-muted-foreground",
-                  )}
-                >
-                  {usage.usedPercentage !== null
-                    ? Math.trunc(usage.usedPercentage)
-                    : formatContextWindowTokens(usage.usedTokens)}
-                </span>
-              ) : null}
-              {usageNearLimit ? (
-                <span
-                  className="absolute -right-px -top-px h-1.5 w-1.5 rounded-full ring-2 ring-background"
-                  style={{ backgroundColor: usageNearLimitColor }}
+              {rings.length > 0 ? (
+                <svg
+                  viewBox="0 0 24 24"
+                  className="-rotate-90 absolute inset-0 h-full w-full transform-gpu"
                   aria-hidden="true"
-                />
-              ) : null}
+                  data-usage-rings={rings.length}
+                >
+                  {rings.map((ring, index) => {
+                    const ringRadius = ringGeometry.radii[index]!;
+                    const ringCircumference = 2 * Math.PI * ringRadius;
+                    const ringPercent = Math.max(0, Math.min(100, ring.usedPercent));
+                    return (
+                      <g key={ring.key} data-usage-ring={ring.key}>
+                        <circle
+                          cx="12"
+                          cy="12"
+                          r={ringRadius}
+                          fill="none"
+                          stroke={USAGE_RING_TRACK}
+                          strokeWidth={ringGeometry.strokeWidth}
+                          className="transition-[stroke] duration-200 group-hover/context-meter:stroke-muted-foreground/35 group-focus-visible/context-meter:stroke-muted-foreground/35 motion-reduce:transition-none"
+                        />
+                        {/* An empty limit keeps a clean track: a round cap would draw a dot. */}
+                        {ringPercent > 0 ? (
+                          <circle
+                            cx="12"
+                            cy="12"
+                            r={ringRadius}
+                            fill="none"
+                            stroke={usageRingFill(ring)}
+                            strokeWidth={ringGeometry.strokeWidth}
+                            strokeLinecap="round"
+                            strokeDasharray={ringCircumference}
+                            strokeDashoffset={ringCircumference * (1 - ringPercent / 100)}
+                            data-usage-ring-fill={ring.warning ? "warning" : "normal"}
+                            className="transition-[stroke-dashoffset,stroke] duration-500 ease-out motion-reduce:transition-none"
+                          />
+                        ) : null}
+                      </g>
+                    );
+                  })}
+                  {showContextDot ? (
+                    <circle
+                      cx="12"
+                      cy="12"
+                      r={ringGeometry.dot}
+                      fill="var(--color-primary)"
+                      data-context-dot=""
+                    />
+                  ) : null}
+                </svg>
+              ) : (
+                <>
+                  <svg
+                    viewBox="0 0 24 24"
+                    className="-rotate-90 absolute inset-0 h-full w-full transform-gpu"
+                    aria-hidden="true"
+                  >
+                    <circle
+                      cx="12"
+                      cy="12"
+                      r={radius}
+                      fill="none"
+                      stroke="color-mix(in oklab, var(--color-muted) 70%, transparent)"
+                      strokeWidth="3"
+                      className="transition-[stroke] duration-200 group-hover/context-meter:stroke-muted-foreground/35 group-focus-visible/context-meter:stroke-muted-foreground/35 motion-reduce:transition-none"
+                    />
+                    {usage ? (
+                      <circle
+                        cx="12"
+                        cy="12"
+                        r={radius}
+                        fill="none"
+                        stroke="var(--color-primary)"
+                        strokeWidth="3"
+                        strokeLinecap="round"
+                        strokeDasharray={circumference}
+                        strokeDashoffset={dashOffset}
+                        className="transition-[stroke-dashoffset] duration-500 ease-out motion-reduce:transition-none"
+                      />
+                    ) : null}
+                  </svg>
+                  {usage ? (
+                    <span className="relative flex h-[15px] w-[15px] items-center justify-center rounded-full bg-background font-medium text-[8px] text-muted-foreground">
+                      {usage.usedPercentage !== null
+                        ? Math.trunc(usage.usedPercentage)
+                        : formatContextWindowTokens(usage.usedTokens)}
+                    </span>
+                  ) : null}
+                </>
+              )}
             </span>
           </button>
         }
@@ -433,8 +585,9 @@ export function ContextWindowMeter(props: {
       >
         <div className="space-y-2 leading-tight">
           <div className="space-y-1.5">
-            <div className="text-[11px] font-medium uppercase tracking-[0.08em] text-muted-foreground">
+            <div className="flex items-center gap-1.5 font-medium text-[11px] text-muted-foreground uppercase tracking-[0.08em]">
               Context window
+              {rings.length > 0 ? <UsageRingLegend count={rings.length} context /> : null}
             </div>
             <div className="flex min-w-0 items-center justify-between gap-2">
               {!usage ? (
@@ -703,9 +856,10 @@ export function ContextWindowMeter(props: {
                   warning={accountUsage.spendControl.warning}
                   unlimited={accountUsage.spendControl.unlimited}
                   onOpen={openUsage}
+                  legend={ringLegend("spend-control")}
                 />
               ) : null}
-              {accountUsage.windows.map((window) => (
+              {usageRings.applicableWindows.map((window) => (
                 <AccountUsageBar
                   key={window.key}
                   usageLabel={accountUsage.label}
@@ -716,8 +870,15 @@ export function ContextWindowMeter(props: {
                   elapsedPercent={window.elapsedPercent}
                   paceDetail={window.paceDetail}
                   onOpen={openUsage}
+                  legend={ringLegend(window.key)}
                 />
               ))}
+              {ringIndexByKey.has("account-limit") ? (
+                <div className="flex min-w-0 items-center gap-1.5 font-medium text-destructive text-xs">
+                  Limit reached
+                  {ringLegend("account-limit")}
+                </div>
+              ) : null}
               {accountUsage.extraUsage ? (
                 <AccountUsageBar
                   usageLabel={accountUsage.label}
@@ -736,6 +897,27 @@ export function ContextWindowMeter(props: {
                 >
                   <span className="min-w-0 flex-1 basis-40">{accountUsage.notice.text}</span>
                   {accountUsage.notice.signIn ? props.accountUsageSignIn : null}
+                </div>
+              ) : null}
+              {usageRings.otherModelWindows.length > 0 ? (
+                <div className="space-y-1.5" data-usage-other-models="">
+                  <div className="pt-1 text-[11px] text-muted-foreground">
+                    Not counted for {props.modelLabel || "this model"}
+                  </div>
+                  {usageRings.otherModelWindows.map((window) => (
+                    <AccountUsageBar
+                      key={window.key}
+                      usageLabel={accountUsage.label}
+                      rowLabel={window.label}
+                      detail={window.detail}
+                      usedPercent={window.usedPercent}
+                      warning={window.warning}
+                      elapsedPercent={window.elapsedPercent}
+                      paceDetail={window.paceDetail}
+                      onOpen={openUsage}
+                      dimmed
+                    />
+                  ))}
                 </div>
               ) : null}
             </div>
