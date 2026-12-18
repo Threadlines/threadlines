@@ -281,10 +281,112 @@ type TraceTailState = {
   remainder: string;
 };
 
-class RemoteRefsRefreshCacheKey extends Data.Class<{
-  gitCommonDir: string;
-  includeTags: boolean;
-}> {}
+const normalizeGitCommonDirKey = (gitCommonDir: string, platform = process.platform): string =>
+  platform === "win32" ? normalizeFilesystemPathForComparison(gitCommonDir) : gitCommonDir;
+
+type RemoteRefKind = "branches" | "tags";
+
+class RemoteRefsRefreshCacheKey extends Data.Class<{ directory: string; kind: RemoteRefKind }> {
+  // Effect also compares prototype getters. Keep the original spelling in a
+  // private field behind a method so it never participates in cache equality.
+  readonly #gitCommonDir: string;
+
+  constructor(gitCommonDir: string, kind: RemoteRefKind, platform: NodeJS.Platform) {
+    super({ directory: normalizeGitCommonDirKey(gitCommonDir, platform), kind });
+    this.#gitCommonDir = gitCommonDir;
+  }
+
+  executionDirectory() {
+    return this.#gitCommonDir;
+  }
+}
+
+export const makeRemoteRefsRefresh = Effect.fn("makeRemoteRefsRefresh")(function* (
+  fetch: (gitCommonDir: string, kind: RemoteRefKind) => Effect.Effect<void, GitCommandError>,
+  platform = process.platform,
+) {
+  let completed = 0;
+  const cache = yield* Cache.makeWith(
+    (key: RemoteRefsRefreshCacheKey) =>
+      fetch(key.executionDirectory(), key.kind).pipe(
+        Effect.result,
+        Effect.map((result) => ({ result, sequence: ++completed })),
+      ),
+    {
+      capacity: REMOTE_REFS_REFRESH_CACHE_CAPACITY,
+      timeToLive: (exit) =>
+        Exit.isSuccess(exit) && Result.isSuccess(exit.value.result)
+          ? REMOTE_REFS_REFRESH_INTERVAL
+          : REMOTE_REFS_REFRESH_FAILURE_COOLDOWN,
+    },
+  );
+
+  return {
+    refresh: Effect.fn("refreshRemoteRefs")(function* (
+      resolveDirectory: Effect.Effect<string, GitCommandError>,
+      options?: { readonly includeTags?: boolean; readonly force?: boolean },
+    ) {
+      const beforeRequest = completed;
+      const gitCommonDir = yield* resolveDirectory;
+      const branches = new RemoteRefsRefreshCacheKey(gitCommonDir, "branches", platform);
+      if (options?.force) {
+        // invalidateWhen waits for pending lookups and only removes the same entry.
+        // Keep any fetch that finished while this caller was resolving its checkout.
+        yield* Cache.invalidateWhen(cache, branches, (entry) => entry.sequence <= beforeRequest);
+      }
+      const { result } = yield* Cache.get(cache, branches);
+      if (options?.includeTags) {
+        // The lookup logs tag failures once. Branches remain usable during the cooldown.
+        yield* Cache.get(cache, new RemoteRefsRefreshCacheKey(gitCommonDir, "tags", platform));
+      }
+      if (Result.isFailure(result)) return yield* result.failure;
+    }),
+    // Detach even pending lookups after a mutation. The next callers share one
+    // replacement behind the repository's existing mutation permit.
+    invalidate: Effect.fnUntraced(function* (gitCommonDir: string, changed: "branches" | "all") {
+      yield* Cache.invalidate(
+        cache,
+        new RemoteRefsRefreshCacheKey(gitCommonDir, "branches", platform),
+      );
+      if (changed === "all") {
+        yield* Cache.invalidate(
+          cache,
+          new RemoteRefsRefreshCacheKey(gitCommonDir, "tags", platform),
+        );
+      }
+    }),
+  };
+});
+
+export function* missingTagBatches(remote: string, local: string) {
+  const known = new Set(local.split(/\r?\n/u));
+  let batch: string[] = [];
+  let bytes = 0;
+  for (const line of remote.split(/\r?\n/u)) {
+    const ref = /^[\da-f]+\t(refs\/tags\/[^\s:*^]+)$/u.exec(line)?.[1];
+    if (!ref || known.has(ref)) continue;
+    known.add(ref);
+    const spec = `${ref}:${ref}`;
+    const size = Buffer.byteLength(spec) + 1;
+    if (batch.length && (batch.length >= 128 || bytes + size > 8192)) {
+      yield batch;
+      bytes = 0;
+      batch = [];
+    }
+    batch.push(spec);
+    bytes += size;
+  }
+  if (batch.length) yield batch;
+}
+
+function tagRefreshDiagnostic(stderr: string) {
+  // Git can echo credentials, server output and arbitrary ref names. Log only known error phrases.
+  return (
+    stderr.match(
+      /authentication failed|permission denied|could not resolve host|couldn't find remote ref|some local refs could not be updated|cannot lock ref|would clobber existing tag|repository not found|connection (?:refused|reset|timed out)|unable to access|could not read from remote repository|invalid refspec|unable to update local ref|timed out/iu,
+    )?.[0] ?? (stderr.trim() ? "unrecognized Git error" : "empty stderr")
+  );
+}
 
 class ListRefsSnapshotCacheKey extends Data.Class<{
   gitCommonDir: string;
@@ -1518,10 +1620,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     gitCommonDir: string,
   ): Effect.Effect<Semaphore.Semaphore> =>
     Effect.sync(() => {
-      const key =
-        process.platform === "win32"
-          ? normalizeFilesystemPathForComparison(gitCommonDir)
-          : gitCommonDir;
+      const key = normalizeGitCommonDirKey(gitCommonDir);
       const existing = gitMutationSemaphores.get(key);
       if (existing) return existing;
       const semaphore = Semaphore.makeUnsafe(1);
@@ -1803,11 +1902,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const statusRemoteBranchPushGens = new Map<string, Map<string, number>>();
   const recentStatusRemoteBranches = new Map<string, Map<string, number>>();
   let statusRemotePushGenSeq = 0;
-
-  const normalizeGitCommonDirKey = (gitCommonDir: string): string =>
-    process.platform === "win32"
-      ? normalizeFilesystemPathForComparison(gitCommonDir)
-      : gitCommonDir;
 
   const statusRemoteScopeKey = (gitCommonDir: string, remoteName: string) =>
     `${normalizeGitCommonDirKey(gitCommonDir)}\0${remoteName}`;
@@ -2404,7 +2498,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const fetchRemoteRefsForRemote = Effect.fn("fetchRemoteRefsForRemote")(function* (
     gitCommonDir: string,
     remoteName: string,
-    options?: { readonly includeTags?: boolean },
   ) {
     const prune = (yield* readServerSettings()).gitFetchPrune;
     yield* withGitMutationPermitForCommonDir(
@@ -2421,7 +2514,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           GIT_FETCH_NO_WRITE_FETCH_HEAD,
           "--quiet",
           "--no-tags",
+          "--no-prune-tags",
+          // Ignore configured tracking destinations, which can include local tags.
+          "--refmap=",
           prune ? "--prune" : "--no-prune",
+          "--",
           remoteName,
           `+refs/heads/*:refs/remotes/${remoteName}/*`,
         ];
@@ -2443,51 +2540,95 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             result.stderr.trim() || "git fetch remote refs failed",
           );
         }
-
-        if (options?.includeTags !== true) {
-          return;
-        }
-
-        const tagArgs = [
-          "--git-dir",
-          gitCommonDir,
-          "fetch",
-          GIT_FETCH_NO_WRITE_FETCH_HEAD,
-          "--quiet",
-          "--no-tags",
-          ...(prune ? [] : ["--no-prune"]),
-          remoteName,
-          "refs/tags/*:refs/tags/*",
-        ];
-        const tagResult = yield* executeGit(
-          "GitVcsDriver.fetchRemoteTagsForRemote",
-          fetchCwd,
-          tagArgs,
-          {
-            allowNonZeroExit: true,
-            env: BACKGROUND_GIT_FETCH_ENV,
-            timeoutMs: Duration.toMillis(REMOTE_REFS_REFRESH_TIMEOUT),
-          },
-        );
-        if (tagResult.exitCode !== 0) {
-          yield* Effect.logWarning(
-            `GitVcsDriver.fetchRemoteTagsForRemote: tag ref refresh failed for ${fetchCwd}: ${
-              tagResult.stderr.trim() || "git fetch remote tags failed"
-            }`,
-          );
-        }
       }),
     );
   });
 
-  const refreshRemoteRefsCacheEntry = Effect.fn("refreshRemoteRefsCacheEntry")(function* (
-    cacheKey: RemoteRefsRefreshCacheKey,
+  const fetchRemoteTagsForRemote = Effect.fn("fetchRemoteTagsForRemote")(function* (
+    gitCommonDir: string,
+    remoteName: string,
   ) {
-    const metadataCwd = gitCommonDirMetadataCwd(cacheKey.gitCommonDir);
+    const cwd = path.basename(gitCommonDir) === ".git" ? path.dirname(gitCommonDir) : gitCommonDir;
+    const run = Effect.fnUntraced(function* (operation: string, args: string[], stdin?: string) {
+      const result = yield* executeGit(operation, cwd, ["--git-dir", gitCommonDir, ...args], {
+        allowNonZeroExit: true,
+        env: { ...BACKGROUND_GIT_FETCH_ENV, LC_ALL: "C" },
+        timeoutMs: Duration.toMillis(REMOTE_REFS_REFRESH_TIMEOUT),
+        maxOutputBytes: LIST_REFS_MAX_OUTPUT_BYTES,
+        ...(stdin === undefined ? {} : { stdin }),
+      });
+      if (result.exitCode !== 0 || result.stdoutTruncated) {
+        const reason = result.stdoutTruncated
+          ? "truncated tag listing"
+          : tagRefreshDiagnostic(result.stderr);
+        return yield* createGitCommandError(
+          operation,
+          cwd,
+          [],
+          `exit ${result.exitCode}: ${reason}`,
+        );
+      }
+      return result.stdout;
+    });
+    yield* Effect.gen(function* () {
+      const remote = yield* run("GitVcsDriver.listRemoteTags", [
+        "ls-remote",
+        "--tags",
+        "--refs",
+        "--",
+        remoteName,
+      ]);
+      if (!remote) return;
+      const local = yield* run("GitVcsDriver.listLocalTags", [
+        "for-each-ref",
+        "--format=%(refname)",
+        "refs/tags/",
+      ]);
+      for (const batch of missingTagBatches(remote, local)) {
+        // Keep ref names off the Windows command line, even for a single very long tag.
+        // Let status and other mutations run between batches on a cold repository.
+        yield* withGitMutationPermitForCommonDir(
+          gitCommonDir,
+          run(
+            "GitVcsDriver.fetchRemoteTagsForRemote",
+            [
+              "fetch",
+              GIT_FETCH_NO_WRITE_FETCH_HEAD,
+              "--no-progress",
+              "--no-tags",
+              "--no-prune",
+              "--no-prune-tags",
+              "--refmap=",
+              "--stdin",
+              "--",
+              remoteName,
+            ],
+            batch.join("\n") + "\n",
+          ),
+        );
+      }
+    }).pipe(
+      Effect.tapError((error) =>
+        Effect.logWarning("Git tag refresh failed", {
+          remote: sanitizeRemoteName(remoteName).slice(0, 100),
+          operation: error.operation,
+          detail: error.detail.startsWith("exit ")
+            ? error.detail
+            : tagRefreshDiagnostic(error.detail),
+        }),
+      ),
+    );
+  });
+
+  const refreshRemoteRefsCacheEntry = Effect.fn("refreshRemoteRefsCacheEntry")(function* (
+    gitCommonDir: string,
+    kind: RemoteRefKind,
+  ) {
+    const metadataCwd = gitCommonDirMetadataCwd(gitCommonDir);
     const remoteNamesResult = yield* executeGit(
       "GitVcsDriver.refreshRemoteRefs.remoteNames",
       metadataCwd,
-      ["--git-dir", cacheKey.gitCommonDir, "remote"],
+      ["--git-dir", gitCommonDir, "remote"],
       {
         allowNonZeroExit: true,
         timeoutMs: 5_000,
@@ -2497,46 +2638,34 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       return yield* createGitCommandError(
         "GitVcsDriver.refreshRemoteRefs.remoteNames",
         metadataCwd,
-        ["--git-dir", cacheKey.gitCommonDir, "remote"],
+        ["--git-dir", gitCommonDir, "remote"],
         remoteNamesResult.stderr.trim() || "git remote failed",
       );
     }
 
     const remoteNames = parseRemoteNames(remoteNamesResult.stdout);
-    if (remoteNames.length === 0) {
-      return true as const;
+    if (remoteNames.length === 0) return;
+    if (kind === "tags") {
+      // A broken remote must not cancel discovery on the others.
+      const results = yield* Effect.forEach(remoteNames, (name) =>
+        Effect.result(fetchRemoteTagsForRemote(gitCommonDir, name)),
+      );
+      const failed = results.find(Result.isFailure);
+      if (failed) return yield* failed.failure;
+      return;
     }
     yield* Effect.forEach(
       remoteNames,
-      (remoteName) =>
-        fetchRemoteRefsForRemote(cacheKey.gitCommonDir, remoteName, {
-          includeTags: cacheKey.includeTags,
-        }),
+      (remoteName) => fetchRemoteRefsForRemote(gitCommonDir, remoteName),
       { discard: true, concurrency: "unbounded" },
-    ).pipe(Effect.ensuring(markRemoteRefsFetchedByCommonDir(cacheKey.gitCommonDir)));
-    return true as const;
+    ).pipe(Effect.ensuring(markRemoteRefsFetchedByCommonDir(path.normalize(gitCommonDir))));
   });
 
-  const remoteRefsRefreshCache = yield* Cache.makeWith(refreshRemoteRefsCacheEntry, {
-    capacity: REMOTE_REFS_REFRESH_CACHE_CAPACITY,
-    timeToLive: (exit) =>
-      Exit.isSuccess(exit) ? REMOTE_REFS_REFRESH_INTERVAL : REMOTE_REFS_REFRESH_FAILURE_COOLDOWN,
-  });
-
-  const refreshRemoteRefs = Effect.fn("refreshRemoteRefs")(function* (
+  const remoteRefs = yield* makeRemoteRefsRefresh(refreshRemoteRefsCacheEntry);
+  const refreshRemoteRefs = (
     cwd: string,
     options?: { readonly includeTags?: boolean; readonly force?: boolean },
-  ) {
-    const gitCommonDir = yield* resolveGitCommonDir(cwd);
-    const cacheKey = new RemoteRefsRefreshCacheKey({
-      gitCommonDir,
-      includeTags: options?.includeTags === true,
-    });
-    if (options?.force === true) {
-      yield* Cache.invalidate(remoteRefsRefreshCache, cacheKey);
-    }
-    yield* Cache.get(remoteRefsRefreshCache, cacheKey);
-  });
+  ) => remoteRefs.refresh(resolveGitCommonDir(cwd), options);
 
   const refreshRemoteRefsIfStale = (cwd: string, options?: { readonly includeTags?: boolean }) =>
     refreshRemoteRefs(cwd, options);
@@ -3610,7 +3739,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       return NON_REPOSITORY_REMOTE_STATUS_DETAILS;
     }
     if (options?.forceRefresh === true) {
-      yield* refreshRemoteRefs(cwd, { includeTags: true, force: true }).pipe(
+      yield* refreshRemoteRefs(cwd, { force: true }).pipe(
         Effect.catchIf(isMissingGitCwdError, () => Effect.void),
       );
       return yield* readStatusDetailsRemote(cwd, yield* makeStatusReads(cwd));
@@ -7279,9 +7408,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         }),
       );
     });
-  const invalidateListRefsSnapshot = (cwd: string): Effect.Effect<void> =>
+  const invalidateRefCaches = (
+    cwd: string,
+    remoteChanged?: "branches" | "all",
+  ): Effect.Effect<void> =>
     resolveGitCommonDir(cwd).pipe(
-      Effect.flatMap(invalidateListRefsSnapshotByCommonDir),
+      Effect.tap((dir) =>
+        remoteChanged ? remoteRefs.invalidate(dir, remoteChanged) : Effect.void,
+      ),
+      // Match the spelling used by readListRefsRepositoryContext on Windows.
+      Effect.flatMap((dir) => invalidateListRefsSnapshotByCommonDir(path.normalize(dir))),
       Effect.catch(() => Effect.void),
     );
 
@@ -10740,10 +10876,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const withListRefsInvalidation = <A, E, R>(
     cwd: string,
     effect: Effect.Effect<A, E, R>,
-  ): Effect.Effect<A, E, R> => effect.pipe(Effect.ensuring(invalidateListRefsSnapshot(cwd)));
+    remoteChanged?: "branches" | "all",
+  ): Effect.Effect<A, E, R> =>
+    effect.pipe(Effect.ensuring(invalidateRefCaches(cwd, remoteChanged)));
 
   return GitVcsDriver.GitVcsDriver.of({
-    execute,
+    execute: (input) =>
+      input.args[0] === "push" || input.args[0] === "pull"
+        ? withListRefsInvalidation(
+            input.cwd,
+            execute(input),
+            input.args[0] === "push" ? "all" : "branches",
+          )
+        : execute(input),
     status,
     statusDetails,
     statusDetailsLocal,
@@ -10754,10 +10899,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     commit: (cwd, subject, body, options) =>
       withListRefsInvalidation(cwd, commit(cwd, subject, body, options)),
     pushCurrentBranch: (cwd, fallbackBranch, options) =>
-      withListRefsInvalidation(cwd, pushCurrentBranch(cwd, fallbackBranch, options)),
+      withListRefsInvalidation(cwd, pushCurrentBranch(cwd, fallbackBranch, options), "branches"),
     isPushTargetingDefaultBranch,
     inspectForcePush,
-    pullCurrentBranch: (input) => withListRefsInvalidation(input.cwd, pullCurrentBranch(input)),
+    pullCurrentBranch: (input) =>
+      withListRefsInvalidation(input.cwd, pullCurrentBranch(input), "branches"),
     listStashes,
     createStash,
     applyStash,
@@ -10780,7 +10926,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     resolveFreshWorktreeBase,
     resolveFreshWorktreeBaseCommit,
     resolveCommitSha,
-    invalidateListRefsCache: invalidateListRefsSnapshot,
+    invalidateListRefsCache: invalidateRefCaches,
     prefetchWorktreeBase,
     fetchPullRequestBranch: (input) =>
       withListRefsInvalidation(input.cwd, fetchPullRequestBranch(input)),

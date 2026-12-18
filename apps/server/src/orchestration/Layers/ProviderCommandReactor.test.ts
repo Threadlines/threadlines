@@ -11903,7 +11903,9 @@ describe("ProviderCommandReactor", () => {
       oldBranch: "t3code/1234abcd",
       newBranch: expect.stringMatching(/^feat\/[a-z0-9-]+$/),
     });
-    expect(harness.refreshStatus.mock.calls[0]?.[0]).toBe(PROJECT_WORKTREE_ROOT);
+    expect(harness.refreshStatus).toHaveBeenCalledWith(PROJECT_WORKTREE_ROOT, {
+      skipUpstreamFetch: true,
+    });
   });
 
   it("generates thread title and worktree branch in a single call when they share one model", async () => {
