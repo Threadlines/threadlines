@@ -416,6 +416,7 @@ async function listNames(path: string, limit: number): Promise<Array<string> | u
   } catch {
     return undefined;
   }
+  names.sort();
   return names;
 }
 
