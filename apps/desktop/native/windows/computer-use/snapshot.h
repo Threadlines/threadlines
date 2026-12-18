@@ -215,7 +215,7 @@ class WindowTree {
         k.automationId = id.text(256);
         n.hidden = sensitive(known, password != FALSE, k.automationId);
         if (n.hidden || FAILED(e->get_CachedControlType(&k.type))) return n;
-        n.enabled = SUCCEEDED(e->get_CachedIsEnabled(&enabled)) && enabled;
+        n.enabled = SUCCEEDED(e->get_CachedIsEnabled(&enabled)) && enabled && IsWindowEnabled(host ? host : hwnd);
         if (FAILED(e->get_CachedName(&name.data))) return n;
         k.name = name.text(160);
         for (unsigned i = 0; i < availability.size(); ++i) {
@@ -427,7 +427,7 @@ public:
                 put(node, L"title", n.key.name);
                 tree.append((path.size() - 1) * 2, L' ');
                 tree += roleText + L" " + Text(JsonValue::CreateStringValue(n.key.name).Stringify()) +
-                        L" [ref=" + ref + L"]\n";
+                        L" [ref=" + ref + (n.enabled ? L"]\n" : L" disabled]\n");
                 flag(node, L"enabled", n.enabled);
                 BOOL focus{};
                 if (SUCCEEDED(e->get_CachedHasKeyboardFocus(&focus))) flag(node, L"focused", focus != FALSE);

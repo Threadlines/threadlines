@@ -442,7 +442,7 @@ struct Broker {
             prepared = true;
             auto info = exchange(task.line);
             input.check(task.ticket, *a);
-            InputMonitor monitor(*a);
+            InputMonitor monitor(*a,input.history);
             action.pin(integer(request.params, L"pid"), info);
             if (!task.overlayId.empty()) {
                 auto cue = cueFor(task,request,action.hwnd,info);

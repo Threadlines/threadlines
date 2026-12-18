@@ -15,11 +15,28 @@ inline ULONG_PTR inputTag() {
     return tag;
 }
 
+// Extend the OS's 32-bit input time against the current boot clock.
+// Only an exact match with a tagged hook event may skip the user pause.
+struct InputHistory {
+    ULONGLONG synthetic{}, human{};
+    ULONGLONG lastHuman(ULONGLONG now, DWORD tick) const {
+        auto age = DWORD(DWORD(now) - tick);
+        if (age > now || age > UINT32_MAX-1500) return now;
+        auto recent = now - age;
+        return synthetic && synthetic == recent ? human : std::max(human,recent);
+    }
+    ULONGLONG read() const {
+        LASTINPUTINFO info{sizeof(info)};
+        if (!GetLastInputInfo(&info)) return GetTickCount64();
+        return lastHuman(GetTickCount64(),info.dwTime);
+    }
+};
+
 // Only the pump updates motion accumulators. A physical down overlapping a
 // synthetic hold transfers ownership to the user. Never store a key stream.
 struct Activity {
     const ULONG_PTR tag = inputTag();
-    std::atomic<ULONGLONG> beat{}, last{};
+    std::atomic<ULONGLONG> beat{}, last{}, synthetic{};
     std::atomic<bool> armed{}, taken{}, failed{};
     std::atomic<int> radius{12};
     // Only keys in the current synthetic batch are watched.
@@ -46,12 +63,19 @@ struct Activity {
             anchored = false;
         }
     }
+    void tagged(DWORD tick) {
+        auto now = GetTickCount64();
+        auto age = DWORD(DWORD(now)-tick);
+        synthetic = age <= 250 && age <= now ? now-age : 0;
+    }
     void mouse(UINT message, MSLLHOOKSTRUCT const& e) {
         bool injected = (e.flags & LLMHF_INJECTED) != 0;
         if (own(injected, e.dwExtraInfo)) {
+            tagged(e.time);
             if (message == WM_MOUSEMOVE) { anchor = e.pt; anchored = true; }
             return;
         }
+        last = GetTickCount64();
         if (injected || message != WM_MOUSEMOVE) {
             signal(message == WM_LBUTTONDOWN ? VK_LBUTTON :
                    message == WM_RBUTTONDOWN ? VK_RBUTTON : 0);
@@ -61,8 +85,8 @@ struct Activity {
         } else motion(int64_t(e.pt.x) - anchor.x, int64_t(e.pt.y) - anchor.y);
     }
     void keyboard(KBDLLHOOKSTRUCT const& e) {
-        if (!own((e.flags & LLKHF_INJECTED) != 0, e.dwExtraInfo))
-            signal(e.flags & LLKHF_UP ? 0 : e.vkCode);
+        if (own((e.flags & LLKHF_INJECTED) != 0, e.dwExtraInfo)) tagged(e.time);
+        else signal(e.flags & LLKHF_UP ? 0 : e.vkCode);
     }
     void raw(HRAWINPUT input) {
         RAWINPUT data{};
@@ -77,6 +101,7 @@ struct Activity {
         // A null device can be a synthetic echo or a precision touchpad.
         // Classify those in the hooks, which have the full tag and flags.
         if (!data.header.hDevice) return;
+        last = GetTickCount64();
         if (data.header.dwType == RIM_TYPEKEYBOARD) {
             signal();
         } else if (data.header.dwType == RIM_TYPEMOUSE) {
@@ -104,7 +129,9 @@ inline bool anyKeyDown() { return anyKeyDown(GetAsyncKeyState); }
 class InputMonitor {
     static inline thread_local Activity* events{};
     Activity& state;
+    InputHistory& history;
     std::atomic<bool> done{};
+    ULONGLONG drainedAfter{};
     std::thread pump;
 
     static LRESULT CALLBACK mouse(int code, WPARAM w, LPARAM l) {
@@ -137,7 +164,7 @@ class InputMonitor {
             state.failed = true;
         } else {
             state.anchored = GetCursorPos(&state.anchor) != FALSE;
-            state.last = GetTickCount64();
+            state.last = std::max(state.last.load(),history.read());
             while (!done && !state.failed) {
                 MSG msg;
                 while (!done && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
@@ -145,6 +172,17 @@ class InputMonitor {
                 state.beat = GetTickCount64();
                 if (MsgWaitForMultipleObjectsEx(0, nullptr, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
                     == WAIT_FAILED) state.failed = true;
+            }
+            // Drain queued hooks and raw input after the last injection tick.
+            // If the pump is overloaded, do not grant a synthetic exemption.
+            auto before = GetTickCount64();
+            MSG pending;
+            for (int i = 0; i < 256 && !state.failed; ++i) {
+                if (!PeekMessageW(&pending,nullptr,0,0,PM_REMOVE)) {
+                    drainedAfter = before;
+                    break;
+                }
+                DispatchMessageW(&pending);
             }
             for (auto& device : devices) {
                 device.dwFlags = RIDEV_REMOVE;
@@ -157,19 +195,37 @@ class InputMonitor {
         if (window) DestroyWindow(window);
     }
 public:
-    explicit InputMonitor(Activity& activity) : state(activity), pump([this]{ run(); }) {}
-    ~InputMonitor() { done = true; pump.join(); }
+    InputMonitor(Activity& activity, InputHistory& recent)
+        : state(activity), history(recent), pump([this]{ run(); }) {}
+    ~InputMonitor() {
+        // Keep listening past the injected tick. A later physical event with
+        // the same coarse timestamp must still be observed by this pump.
+        auto tick = state.synthetic.load();
+        if (tick && tick >= GetTickCount64()) Sleep(25);
+        done = true;
+        pump.join();
+        history.human = state.last;
+        history.synthetic = !state.taken && !state.failed && tick == state.synthetic &&
+                            tick > history.human && tick < drainedAfter ? tick : 0;
+    }
     template<class F> void waitForPause(F check) {
+        wait(state,check, [&]{ return history.read(); }, []{ return anyKeyDown(); });
+    }
+    template<class F, class Read, class Held>
+    static void wait(Activity& state, F check, Read read, Held held) {
         auto start = GetTickCount64();
+        ULONGLONG ready{};
         for (;;) {
             check();
             auto now = GetTickCount64();
             if (state.failed || (now > start + 250 && !state.healthy(now))) throw monitorLost;
             if (now >= start + 4000)
                 throw Failure{L"USER_ACTIVE_BUSY", L"Wait for the user to finish."};
-            if (state.healthy(now) && now >= state.last + 1500 && !anyKeyDown()) {
+            if (!ready && state.healthy(now)) ready = now;
+            if (ready && now >= ready + 30 && state.healthy(now) &&
+                now >= std::max(state.last.load(),read()) + 1500 && !held()) {
                 state.armed = true;
-                if (GetTickCount64() < state.last + 1500 || anyKeyDown()) {
+                if (GetTickCount64() < std::max(state.last.load(),read()) + 1500 || held() || state.taken) {
                     state.taken = true;
                     throw takeover;
                 }

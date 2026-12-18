@@ -37,6 +37,8 @@ void selectionTests() {
     require(caret == Selection::caret && partial == Selection::partial &&
             full == Selection::full, "classify selections");
     verifySelection(caret, false, false);
+    try { verifySelection(full,false,false); }
+    catch (Failure const& e) { require(Text(e.message).find(L"clear=true")!=Text::npos,"selection guidance"); }
     verifySelection(full, true, true);
     fails(L"UNSUPPORTED_ACTION", [&]{ verifySelection(partial, false, false); });
     fails(L"UNSUPPORTED_ACTION", [&]{ verifySelection(full, false, false); });
@@ -88,6 +90,12 @@ void embeddedPolicyTests() {
     fails(L"TARGET_ELEVATED", []{ requireNormalIntegrity(SECURITY_MANDATORY_HIGH_RID, 0); });
     fails(L"TARGET_ELEVATED", []{ requireNormalIntegrity(SECURITY_MANDATORY_MEDIUM_RID, 1); });
     Parents parents{{1,0}, {2,1}, {3,2}, {4,5}, {5,0}, {6,7}, {7,6}};
+    auto shell = parents;
+    shell[1] = 7;
+    shell[7] = 9;
+    auto images = [](DWORD p) { return Text(p==9 ? L"electron.exe" : p==7 ? L"pwsh.exe" :
+                                            p==1 ? L"app.exe" : L"msedgewebview2.exe"); };
+    require(webViewChain(3,1,9,shell,images)==std::vector<DWORD>{2,3},"WebView2 under shell app");
     auto chain = webViewChain(3, 1, 9, parents);
     require(chain == std::vector<DWORD>{2,3} && webViewChain(2,1,9,parents) == std::vector<DWORD>{2},
             "browser and renderer ancestry");
@@ -127,7 +135,34 @@ void embeddedPolicyTests() {
     std::cout << "WebView2 ancestry, signer, integrity and deep hit path tests passed" << std::endl;
 }
 
+void inputPauseTests() {
+    constexpr ULONGLONG wrap = 1ULL << 32;
+    require(InputHistory{}.lastHuman(wrap+25,UINT32_MAX-9)==wrap-10,"idle timestamp across wrap");
+    require(InputHistory{}.lastHuman(wrap+25,26)==wrap+25,"future tick cannot look idle");
+    auto pause = [](bool physical, bool synthetic) {
+        Activity state;
+        auto start = GetTickCount64();
+        InputHistory history{synthetic ? start : 0,0};
+        auto tick = DWORD(physical || synthetic ? start : start-2000);
+        state.last = history.lastHuman(start,tick);
+        InputMonitor::wait(state,[&]{ state.beat = GetTickCount64(); },
+            [&]{ return history.lastHuman(GetTickCount64(),tick); },[]{ return false; });
+        auto elapsed = GetTickCount64()-start;
+        require(state.armed && (physical ? elapsed>=1500 : elapsed<200),"wait only for recent physical input");
+        state.keyboard(KBDLLHOOKSTRUCT{});
+        require(state.taken,"takeover immediately after arming");
+    };
+    pause(false,false);
+    pause(false,true);
+    pause(true,false);
+    auto now = GetTickCount64();
+    require(InputHistory{now-50,now-80}.lastHuman(now,DWORD(now-50))==now-80 &&
+            InputHistory{now-50,0}.lastHuman(now,DWORD(now-49))==now-49,"preserve real input near injection");
+    std::cout << "Idle, synthetic, physical pause and takeover passed" << std::endl;
+}
+
 void foregroundTests() {
+    inputPauseTests();
     embeddedPolicyTests();
     landingTests();
     selectionTests();
@@ -265,12 +300,29 @@ void foregroundTests() {
     std::cout << "Native foreground tests passed" << std::endl;
 }
 
-// The helper test client is a child of the fixture process. Only target that
-// parent's disposable window, on a hosted CI desktop, at normal integrity.
+bool liveForegroundOptIn() {
+    wchar_t value[3]{};
+    return GetEnvironmentVariableW(L"GITHUB_ACTIONS",nullptr,0) ||
+           (GetEnvironmentVariableW(L"THREADLINES_LIVE_FOREGROUND",value,3)==1 && value[0]==L'1');
+}
+
+// Keep the disposable fixture distinct from the broker parent, which is protected.
 int foregroundClient(DWORD parent) {
-    if (!GetEnvironmentVariableW(L"GITHUB_ACTIONS", nullptr, 0) ||
-        processParents().at(GetCurrentProcessId()) != parent) return 1;
+    if (!liveForegroundOptIn()) return 1;
     try {
+        auto parents = processParents();
+        auto self = GetCurrentProcessId(), caller = parents.at(self);
+        if (canonicalImage(parent)!=canonicalImage(self) || canonicalImage(caller)!=canonicalImage(self)) return 1;
+        if (caller==parent) {
+            Worker client(parent,true,false,true);
+            DWORD code{};
+            if (WaitForSingleObject(client.process.get(),15000)!=WAIT_OBJECT_0 ||
+                !GetExitCodeProcess(client.process.get(),&code)) return 1;
+            std::string diag;
+            if (code && client.reader.line(diag,4096)) std::cout << diag << std::endl;
+            return int(code);
+        }
+        if (parents.at(caller)!=parent) return 1;
         checkIntegrity(GetCurrentProcess());
         checkDesktop();
         auto owner = GetCurrentProcessId();
@@ -291,7 +343,7 @@ int foregroundClient(DWORD parent) {
         InputState input;
         auto activity = std::make_shared<Activity>();
         input.begin(0, activity);
-        InputMonitor monitor(*activity);
+        InputMonitor monitor(*activity,input.history);
         ForegroundRun action{owner, input, 0, *activity, [&](Object const& args){ target.verify(args); }};
         action.pin(parent, info);
         monitor.waitForPause([&]{ action.check(); });
@@ -332,7 +384,10 @@ int foregroundClient(DWORD parent) {
     }
 }
 void liveForegroundTests() {
-    if (!GetEnvironmentVariableW(L"GITHUB_ACTIONS", nullptr, 0)) return;
+    if (!liveForegroundOptIn()) {
+        std::cout << "Live foreground SendInput skipped. Set THREADLINES_LIVE_FOREGROUND=1 to opt in." << std::endl;
+        return;
+    }
     try { checkIntegrity(GetCurrentProcess()); checkDesktop(); }
     catch (Failure const& e) {
         std::cout << "Live foreground SendInput skipped: " << to_string(e.code) << std::endl;
@@ -341,7 +396,7 @@ void liveForegroundTests() {
     Fixture f(WS_POPUP);
     Worker client(GetCurrentProcessId(), true, false, true);
     DWORD code{};
-    bool exited = WaitForSingleObject(client.process.get(), 10000) == WAIT_OBJECT_0 &&
+    bool exited = WaitForSingleObject(client.process.get(), 20000) == WAIT_OBJECT_0 &&
                   GetExitCodeProcess(client.process.get(), &code);
     if (!exited || code != 0) {
         std::string diag;

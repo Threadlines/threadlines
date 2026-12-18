@@ -4654,6 +4654,7 @@ export const makeComputerControlService = (
           const result = yield* postBridge<{
             launched: boolean;
             bound: boolean;
+            disabled?: boolean;
             reason?: string;
             pid: number;
             bundleId: string;
@@ -4767,6 +4768,7 @@ export const makeComputerControlService = (
               return {
                 launched: true,
                 bound: true,
+                ...(result.disabled === true ? { disabled: true } : {}),
                 ...identity,
                 windowId,
                 title,

@@ -223,6 +223,8 @@ inline Object performAction(HWND hwnd, DWORD pid, History& history, Request cons
         auto const& node = path.back();
         markTarget(hwnd, node.element.get());
         tree.checkRoot();
+        // An invocation can legitimately disable its owner by opening a dialog.
+        if (!IsWindowEnabled(hwnd)) throw disabledWindow;
         if (req.method == L"click") activate(node, saved, dispatch);
         else if (req.method == L"type") replaceValue(node, saved, req.params, dispatch);
         else scrollControl(path, saved, req.params, dispatch);

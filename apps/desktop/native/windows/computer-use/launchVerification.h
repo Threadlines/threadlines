@@ -8,7 +8,13 @@ inline bool launchDenied(Metadata const& m) {
     description.filename = m.description;
     if (protectedApp(m) || protectedApp(description)) return true;
     for (auto field : {&m.filename, &m.original, &m.product, &m.description, &m.family, &m.aumid}) {
-        auto name = lower(*field);
+        auto name = lower(trimmed(*field));
+        if (name.starts_with(L"unins")) return true;
+        for (auto tag : {L"uninstall", L"setup", L"installer", L"update", L"squirrel", L"crashreporter",
+                         L"crash reporter", L"crashpad", L"setlang", L"msoadfsb", L"msoxmled",
+                         L"acrobatinfo", L"eisregistration", L"elevation_service", L"elevation service",
+                         L"helper", L"maintenance service"})
+            if (name.find(tag) != Text::npos) return true;
         for (auto tag : {L"powershell", L"windowsterminal", L"windows terminal", L"command prompt",
                          L"script host", L"applicationframehost", L"systemsettings", L"registry editor",
                          L"task manager", L"windows explorer", L"file explorer", L"management console",
@@ -139,7 +145,7 @@ inline void checkElevation(Text const& path) {
 }
 
 struct LaunchSource {
-    Text path, source, family, aumid, package;
+    Text path, source, family, aumid, package, displayName, shortcut, registeredPath;
     bool operator==(LaunchSource const&) const = default;
 };
 struct LaunchEntry {
@@ -160,7 +166,8 @@ struct LaunchEntry {
     }
 };
 
-inline LaunchEntry verifyLaunch(LaunchSource target, handle& file, Text const& query = {}) {
+using FileStamp = std::array<DWORD,7>;
+inline FileStamp pinLaunch(LaunchSource& target, handle& file) {
     if (!lower(target.path).ends_with(L".exe")) blocked();
     file = pinLocalFile(target.path);
     wchar_t buffer[MAX_PATH+4]{};
@@ -169,8 +176,18 @@ inline LaunchEntry verifyLaunch(LaunchSource target, handle& file, Text const& q
     Text path(buffer);
     if (!path.starts_with(L"\\\\?\\") || !localPath(path.substr(4)) || !lower(path).ends_with(L".exe")) blocked();
     target.path = path.substr(4);
+    BY_HANDLE_FILE_INFORMATION i{};
+    if (!GetFileInformationByHandle(file.get(),&i)) blocked();
+    return {i.dwVolumeSerialNumber, i.nFileIndexHigh, i.nFileIndexLow,
+            i.ftLastWriteTime.dwHighDateTime, i.ftLastWriteTime.dwLowDateTime,
+            i.nFileSizeHigh, i.nFileSizeLow};
+}
+
+inline LaunchEntry verifyLaunch(LaunchSource const& target, handle const& file, Text const& query, Text& search) {
+    Text path = L"\\\\?\\" + target.path;
     Metadata m;
     m.filename = path.substr(path.find_last_of(L'\\')+1);
+    m.product = target.displayName;
     m.family = target.family;
     m.aumid = target.aumid;
     if (launchDenied(m)) blocked();
@@ -182,11 +199,12 @@ inline LaunchEntry verifyLaunch(LaunchSource target, handle& file, Text const& q
         if (launchDenied(m)) blocked();
     });
     // Reject nonmatches cheaply before hashing. The search hint never establishes trust.
-    if (lower(m.filename).find(query) == Text::npos && lower(m.product).find(query) == Text::npos &&
-        lower(m.description).find(query) == Text::npos) blocked();
+    search = lower(m.filename + L"\n" + m.product + L"\n" + m.description + L"\n" + target.displayName);
+    if (search.find(query) == Text::npos) blocked();
     m.publisher = verifiedPublisher(path,file.get());
     if (m.publisher.empty() || m.original.empty() || launchDenied(m)) blocked();
     checkElevation(target.path);
-    return {target, appId(m,path,{},{}), appLabel(m).substr(0,128), m.publisher, contentHash(file.get())};
+    auto label = target.displayName.empty() ? appLabel(m) : target.displayName;
+    return {target, appId(m,path,{},{}), trimmed(label.substr(0,128)), m.publisher, contentHash(file.get())};
 }
 } // namespace tl

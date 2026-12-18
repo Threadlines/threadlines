@@ -66,7 +66,8 @@ inline Selection currentSelection(IUIAutomationElement* element, HWND focus, UIN
 
 inline void verifySelection(Selection selection, bool clear, bool selected) {
     if (selected && selection != Selection::full) throw selectionPending;
-    if (!clear && selection != Selection::caret) throw unsupported;
+    if (!clear && selection != Selection::caret)
+        throw Failure{L"UNSUPPORTED_ACTION", L"The field already has selected text. Pass clear=true to replace it."};
 }
 
 // Check every ancestor, including non-control nodes in an embedded document.
@@ -253,7 +254,10 @@ struct ForegroundTarget {
             auto& n = path.back();
             checkLive(n);
             BOOL equal{};
-            if (FAILED(client->CompareElements(n.element.get(), hit.get(), &equal)) || !equal) throw lostFocus;
+            if (FAILED(client->CompareElements(n.element.get(), hit.get(), &equal)) || !equal) {
+                if (typing) throw Failure{L"FOREGROUND_DENIED", L"The field is not focused. Click the field first before foreground typing."};
+                throw lostFocus;
+            }
             if (typing) verifyEdit(n, p, reinterpret_cast<HWND>(UINT_PTR(std::stoull(
                 Text(p.GetNamedString(L"focus"))))));
         }
