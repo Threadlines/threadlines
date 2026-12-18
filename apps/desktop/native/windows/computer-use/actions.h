@@ -85,7 +85,13 @@ inline void checkLive(Node const& node) {
 
 inline void activate(Node const& n, Ref const& ref, Dispatch& dispatch) {
     auto op = activation(n);
-    if (op.empty() || ref.activation.empty()) foreground();
+    if (op.empty() || ref.activation.empty()) {
+        if (ref.writable && !ref.original.empty) throw Failure{L"UNSUPPORTED_ACTION",
+            L"This field already contains text. Use computer_type with clear=true only if asked to replace it."};
+        if (ref.writable) throw Failure{L"UNSUPPORTED_ACTION",
+            L"Use computer_type directly on this field in the background without clicking it first."};
+        foreground();
+    }
     if (op != ref.activation) expired();
     if (op == L"invoke") {
         auto p = requiredPattern<IUIAutomationInvokePattern>(n, UIA_InvokePatternId);
@@ -221,7 +227,7 @@ inline Object performAction(HWND hwnd, DWORD pid, History& history, Request cons
         revalidate();
         refreshPath(tree, path);
         auto const& node = path.back();
-        markTarget(hwnd, node.element.get());
+        if (req.method != L"click" || !saved.activation.empty()) markTarget(hwnd, node.element.get());
         tree.checkRoot();
         // An invocation can legitimately disable its owner by opening a dialog.
         if (!IsWindowEnabled(hwnd)) throw disabledWindow;

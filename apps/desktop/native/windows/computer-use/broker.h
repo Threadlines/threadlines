@@ -354,11 +354,7 @@ struct Broker {
         if (task.overlayId.empty() || task.visual != overlay.epoch) return cue;
         cue.click = r.method == L"menu" || r.method == L"click" || r.method == L"foreground_click";
         cue.drag = r.method == L"foreground_drag";
-        if (r.method == L"scroll" || r.method == L"foreground_scroll") {
-            auto direction = [](double n){ return (n>0)-(n<0); };
-            cue.dx = direction(r.params.GetNamedNumber(L"deltaX",0));
-            cue.dy = direction(r.params.GetNamedNumber(L"deltaY",0));
-        }
+        cue.foreground = task.foreground;
         MONITORINFO info{sizeof(info)};
         if (GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&info)) {
             Object e;
