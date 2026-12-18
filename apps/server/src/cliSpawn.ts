@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import { recordSyncOperation } from "@threadlines/shared/syncOperationTracker";
 import { readFileSync, statSync } from "node:fs";
 import { win32 as WindowsPath } from "node:path";
 import {
@@ -33,8 +34,14 @@ interface ResolveOptions {
 
 const defaultCliSpawnFileSystem: CliSpawnFileSystem = {
   ...defaultCommandFileSystem,
-  readSmallTextFile: (filePath) =>
-    statSync(filePath).size <= MAX_SHIM_BYTES ? readFileSync(filePath, "utf8") : null,
+  readSmallTextFile: (filePath) => {
+    const start = performance.now();
+    try {
+      return statSync(filePath).size <= MAX_SHIM_BYTES ? readFileSync(filePath, "utf8") : null;
+    } finally {
+      recordSyncOperation("fs.readShim", start);
+    }
+  },
 };
 
 /**
@@ -246,11 +253,14 @@ export function clearCliSpawnCache(): void {
 }
 
 function readFileStatKey(filePath: string): string | null {
+  const start = performance.now();
   try {
     const stat = statSync(filePath);
     return stat.isFile() ? `${stat.size}:${stat.mtimeMs}` : null;
   } catch {
     return null;
+  } finally {
+    recordSyncOperation("fs.stat", start);
   }
 }
 

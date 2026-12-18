@@ -21,7 +21,14 @@ import type { Connection } from "effect/sql/SqlConnection";
 import { SqlError, classifySqliteError } from "effect/sql/SqlError";
 import * as Statement from "effect/sql/Statement";
 
-import { timeDatabaseCall } from "../observability/databaseCallTime.ts";
+import {
+  openDatabase,
+  closeDatabase,
+  prepareStatement,
+  statementAll,
+  statementRun,
+  timeDatabaseCall,
+} from "../observability/databaseCallTime.ts";
 
 const ATTR_DB_SYSTEM_NAME = "db.system.name";
 
@@ -86,9 +93,25 @@ interface PreparedStatementEntry {
   readonly expiresAt: number;
 }
 
+const statementColumns = timeDatabaseCall("sqlite.columns", (statement: StatementSync) =>
+  statement.columns(),
+);
+const setReadBigInts = timeDatabaseCall(
+  "sqlite.setReadBigInts",
+  (statement: StatementSync, enabled: boolean) => statement.setReadBigInts(enabled),
+);
+const setReturnArrays = timeDatabaseCall(
+  "sqlite.setReturnArrays",
+  (statement: StatementSync, enabled: boolean) => statement.setReturnArrays(enabled),
+);
+const inTransaction = timeDatabaseCall(
+  "sqlite.isTransaction",
+  (db: DatabaseSync) => db.isTransaction,
+);
+
 const makeWithDatabase = Effect.fn("makeWithDatabase")(function* (
   options: SqliteClientConfig,
-  openDatabase: () => DatabaseSync,
+  createDatabase: () => DatabaseSync,
 ): Effect.fn.Return<Client.SqlClient, never, Scope.Scope | Reactivity.Reactivity> {
   yield* checkNodeSqliteCompat();
 
@@ -99,10 +122,10 @@ const makeWithDatabase = Effect.fn("makeWithDatabase")(function* (
 
   const makeConnection = Effect.gen(function* () {
     const scope = yield* Effect.scope;
-    const db = openDatabase();
+    const db = openDatabase(createDatabase);
     yield* Scope.addFinalizer(
       scope,
-      Effect.sync(() => db.close()),
+      Effect.sync(() => closeDatabase(db)),
     );
 
     const prepareCacheCapacity = options.prepareCacheSize ?? 1024;
@@ -123,12 +146,13 @@ const makeWithDatabase = Effect.fn("makeWithDatabase")(function* (
     };
 
     const prepareEntrySync = (sql: string, expiresAt: number): PreparedStatementEntry => {
-      const statement = timeDatabaseCall(() => db.prepare(sql));
+      const statement = prepareStatement(db, sql);
       return {
         statement,
         // incremental_vacuum yields a zero-column row per page. run() stops
         // after the first page, so drain the whole bounded batch with all().
-        hasRows: statement.columns().length > 0 || /^\s*PRAGMA\s+incremental_vacuum\b/i.test(sql),
+        hasRows:
+          statementColumns(statement).length > 0 || /^\s*PRAGMA\s+incremental_vacuum\b/i.test(sql),
         isWrite: onWrite !== undefined && WRITE_STATEMENT_PATTERN.test(sql),
         readBigInts: false,
         expiresAt,
@@ -182,16 +206,16 @@ const makeWithDatabase = Effect.fn("makeWithDatabase")(function* (
       wantBigInts: boolean,
     ): Effect.Effect<ReadonlyArray<any>, SqlError> => {
       if (entry.readBigInts !== wantBigInts) {
-        entry.statement.setReadBigInts(wantBigInts);
+        setReadBigInts(entry.statement, wantBigInts);
         entry.readBigInts = wantBigInts;
       }
       try {
         if (entry.hasRows) {
-          const rows = timeDatabaseCall(() => entry.statement.all(...(params as any)));
+          const rows = statementAll(entry.statement, params);
           if (entry.isWrite) notifyWrite();
           return Effect.succeed(rows);
         }
-        const result = timeDatabaseCall(() => entry.statement.run(...(params as any)));
+        const result = statementRun(entry.statement, params);
         if (entry.isWrite) notifyWrite();
         return Effect.succeed(raw ? (result as unknown as ReadonlyArray<any>) : []);
       } catch (cause) {
@@ -212,24 +236,24 @@ const makeWithDatabase = Effect.fn("makeWithDatabase")(function* (
       wantBigInts: boolean,
     ): Effect.Effect<ReadonlyArray<ReadonlyArray<unknown>>, SqlError> => {
       if (entry.readBigInts !== wantBigInts) {
-        entry.statement.setReadBigInts(wantBigInts);
+        setReadBigInts(entry.statement, wantBigInts);
         entry.readBigInts = wantBigInts;
       }
       try {
         if (entry.hasRows) {
-          entry.statement.setReturnArrays(true);
+          setReturnArrays(entry.statement, true);
           try {
             // Safe to cast to array after we've setReturnArrays(true)
-            const rows = timeDatabaseCall(() =>
-              entry.statement.all(...(params as any)),
-            ) as unknown as ReadonlyArray<ReadonlyArray<unknown>>;
+            const rows = statementAll(entry.statement, params) as unknown as ReadonlyArray<
+              ReadonlyArray<unknown>
+            >;
             if (entry.isWrite) notifyWrite();
             return Effect.succeed(rows);
           } finally {
-            entry.statement.setReturnArrays(false);
+            setReturnArrays(entry.statement, false);
           }
         }
-        timeDatabaseCall(() => entry.statement.run(...(params as any)));
+        statementRun(entry.statement, params);
         if (entry.isWrite) notifyWrite();
         return Effect.succeed([]);
       } catch (cause) {
@@ -317,7 +341,7 @@ const makeWithDatabase = Effect.fn("makeWithDatabase")(function* (
     }
 
     const connection = identity<SqliteConnection>({
-      isTransaction: () => db.isTransaction,
+      isTransaction: () => inTransaction(db),
       execute(sql, params, rowTransform) {
         return rowTransform ? Effect.map(run(sql, params), rowTransform) : run(sql, params);
       },

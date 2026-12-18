@@ -37,10 +37,9 @@
  * Only the latest freeze is kept, and only reported for ten minutes after it
  * ended. Sampling reads clocks and counters only; the load average is read
  * once a gap is found (`os.cpus()` is too slow on some Linux machines to read
- * twice a second). When the cause lies outside Threadlines (`overloaded`,
- * `unknown`), the log line also names the busiest programs on the computer,
- * read with `ps` after the freeze: program names and CPU shares only, never
- * their arguments, and only into the local log.
+ * twice a second). For `overloaded` and `unknown` freezes,
+ * a separate local log entry names the busiest programs after the freeze.
+ * It includes CPU shares and program names only, never their arguments.
  */
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -48,13 +47,18 @@ import os from "node:os";
 import { performance } from "node:perf_hooks";
 
 import type { ServerStall, ServerStallCause } from "@threadlines/contracts";
-import { runWindowsPowerShellQuery } from "@threadlines/shared/windowsPowerShellWorker";
+import {
+  readSlowSyncOperationsBetween,
+  recordSyncOperation,
+} from "@threadlines/shared/syncOperationTracker";
+import { runWindowsPowerShellQueryWithStatus } from "@threadlines/shared/windowsPowerShellWorker";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
@@ -183,7 +187,7 @@ function readMachineLoad(): MachineLoad {
 
 /** How many of the busiest programs a freeze's log line names. */
 const TOP_PROCESS_COUNT = 5;
-/** How long reading the process table may take before the line is logged without it. */
+/** Time budget for the process probe. */
 const TOP_PROCESS_TIMEOUT_MS = 1_500;
 
 /**
@@ -239,44 +243,65 @@ const WINDOWS_TOP_PROCESSES_SCRIPT = [
   "$out | Sort-Object Pct -Descending | Select-Object -First 5 | ForEach-Object { [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0:F1} {1}', $_.Pct, $_.Name) }",
 ].join(" ");
 
-/**
- * The busiest programs right now, or none when the probe can't start, fails,
- * or is slow. On POSIX uses `ps`; on Windows samples CPU deltas in the warm
- * PowerShell worker (names only, never arguments).
- */
-const readTopProcesses: Effect.Effect<ReadonlyArray<string>> =
+type ProcessProbeResult =
+  | { readonly status: "ok"; readonly stdout: string }
+  | { readonly status: "timeout" | "failed" };
+
+const readTopProcesses: Effect.Effect<ProcessProbeResult> =
   process.platform === "win32"
     ? Effect.tryPromise(() =>
-        runWindowsPowerShellQuery(WINDOWS_TOP_PROCESSES_SCRIPT, TOP_PROCESS_TIMEOUT_MS),
-      ).pipe(
-        Effect.map((stdout) => (stdout ? parseTopProcesses(stdout) : [])),
-        Effect.timeoutOption(Duration.millis(TOP_PROCESS_TIMEOUT_MS + 500)),
-        Effect.map(Option.getOrElse((): ReadonlyArray<string> => [])),
-        Effect.orElseSucceed((): ReadonlyArray<string> => []),
-      )
-    : Effect.callback<ReadonlyArray<string>>((resume) => {
+        runWindowsPowerShellQueryWithStatus(WINDOWS_TOP_PROCESSES_SCRIPT, TOP_PROCESS_TIMEOUT_MS),
+      ).pipe(Effect.orElseSucceed(() => ({ status: "failed" as const })))
+    : Effect.callback<ProcessProbeResult>((resume) => {
+        const start = performance.now();
         try {
           const child = execFile(
             "ps",
             ["-A", "-o", "pcpu=,comm="],
             {
-              timeout: TOP_PROCESS_TIMEOUT_MS,
-              killSignal: "SIGKILL",
               maxBuffer: 4 * 1024 * 1024,
               // A decimal point, not a locale's comma.
               env: { ...process.env, LC_ALL: "C" },
             },
-            (error, stdout) => resume(Effect.succeed(error ? [] : parseTopProcesses(stdout))),
+            (error, stdout) =>
+              resume(
+                Effect.succeed<ProcessProbeResult>(
+                  error ? { status: "failed" } : { status: "ok", stdout },
+                ),
+              ),
           );
           return Effect.sync(() => child.kill("SIGKILL"));
         } catch {
-          resume(Effect.succeed([]));
+          resume(Effect.succeed({ status: "failed" }));
           return;
+        } finally {
+          recordSyncOperation("process.spawnPs", start);
         }
-      }).pipe(
-        Effect.timeoutOption(Duration.millis(TOP_PROCESS_TIMEOUT_MS + 500)),
-        Effect.map(Option.getOrElse((): ReadonlyArray<string> => [])),
-      );
+      });
+
+const logProcesses = (stallId: string, probe: Effect.Effect<ProcessProbeResult>) =>
+  Effect.gen(function* () {
+    const probeStartedAtWallMs = Date.now();
+    const started = performance.now();
+    // Also bound time spent queued behind other Windows worker requests.
+    const result = yield* probe.pipe(
+      Effect.timeoutOption(
+        Duration.millis(TOP_PROCESS_TIMEOUT_MS + (process.platform === "win32" ? 500 : 0)),
+      ),
+      Effect.map(Option.getOrElse(() => ({ status: "timeout" as const }))),
+    );
+    const probeCompletedAtWallMs = Date.now();
+    const probeDurationMs = Math.round(performance.now() - started);
+    const topProcesses = result.status === "ok" ? parseTopProcesses(result.stdout) : [];
+    yield* Effect.logWarning("server froze processes", {
+      stallId,
+      probeStartedAtWallMs,
+      probeCompletedAtWallMs,
+      probeDurationMs,
+      probeStatus: result.status === "ok" && topProcesses.length === 0 ? "empty" : result.status,
+      ...(topProcesses.length > 0 ? { topProcesses } : {}),
+    });
+  });
 
 export interface RecordedStall extends ClassifiedStall {
   readonly id: string;
@@ -324,6 +349,37 @@ export class StallMonitor extends Context.Service<StallMonitor, StallMonitorShap
   "threadlines/observability/StallMonitor",
 ) {}
 
+export const logStall = (
+  stall: RecordedStall,
+  previous: StallSample,
+  next: StallSample,
+  scope: Scope.Scope,
+  probe = readTopProcesses,
+) =>
+  Effect.gen(function* () {
+    const monoGap = next.monoMs - previous.monoMs;
+    const loopActiveMs = next.loopActiveMs - previous.loopActiveMs;
+    const slowSyncOps = readSlowSyncOperationsBetween(previous.monoMs, next.monoMs);
+    yield* Effect.logWarning("server froze", {
+      id: stall.id,
+      cause: stall.cause,
+      startedAtWallMs: Math.round(previous.wallMs),
+      endedAtWallMs: Math.round(next.wallMs),
+      durationMs: stall.durationMs,
+      timerLatenessMs: Math.max(0, Math.round(monoGap - STALL_SAMPLE_INTERVAL_MS)),
+      loopActiveMs: Math.round(loopActiveMs),
+      loopBusyShare: Math.min(1, Math.max(0, Math.round((loopActiveMs / monoGap) * 1000) / 1000)),
+      processCpuMs: Math.round(next.cpuMs - previous.cpuMs),
+      databaseCallMs: Math.round(next.databaseMs - previous.databaseMs),
+      ...(stall.databaseMs !== undefined ? { databaseMs: stall.databaseMs } : {}),
+      ...(stall.load ? { load: stall.load } : {}),
+      ...(slowSyncOps.length > 0 ? { slowSyncOps } : {}),
+    });
+    if (stall.cause === "overloaded" || stall.cause === "unknown") {
+      yield* Effect.forkIn(logProcesses(stall.id, probe), scope);
+    }
+  });
+
 const make = Effect.gen(function* () {
   const scope = yield* Effect.scope;
   const stallCounter = yield* makeDailyAnalyticsCounter<{
@@ -350,54 +406,37 @@ const make = Effect.gen(function* () {
       : Effect.void,
   );
 
-  const logStall = (stall: RecordedStall, topProcesses: ReadonlyArray<string>) =>
-    Effect.logWarning("server froze", {
-      cause: stall.cause,
-      durationMs: stall.durationMs,
-      ...(stall.databaseMs !== undefined ? { databaseMs: stall.databaseMs } : {}),
-      ...(stall.load ? { load: stall.load } : {}),
-      ...(topProcesses.length > 0 ? { topProcesses } : {}),
-    });
-
-  // When something outside Threadlines froze it, the log names the busiest
-  // programs. The process table is read in its own fiber, so the sampling
-  // and what clients are told never wait on it.
-  const record = (stall: RecordedStall) =>
+  const record = (stall: RecordedStall, before: StallSample, next: StallSample) =>
     Effect.gen(function* () {
+      yield* logStall(stall, before, next, scope);
       stallCounter.increment({
         cause: stall.cause,
         durationBucket: stallDurationBucket(stall.durationMs),
         heldByDatabase: stall.databaseMs !== undefined,
       });
-      if (stall.cause === "overloaded" || stall.cause === "unknown") {
-        yield* Effect.forkIn(
-          Effect.flatMap(readTopProcesses, (top) => logStall(stall, top)),
-          scope,
-        );
-      } else {
-        yield* logStall(stall, []);
-      }
       if (stall.durationMs >= STALL_MIN_MS) {
         yield* SubscriptionRef.set(latest, Option.some(stall));
       }
     });
 
-  const watch = Effect.sync(() => {
+  const watch = Effect.suspend(() => {
+    const before = previous;
     const next = readSample();
-    const stall = classifyStall(previous, next, readMachineLoad);
+    const stall = classifyStall(before, next, readMachineLoad);
     previous = next;
-    if (stall === null) return Option.none<RecordedStall>();
+    if (stall === null) return expireOld;
     sequence += 1;
-    return Option.some<RecordedStall>({
-      ...stall,
-      id: `${runId}-${sequence}`,
-      endedAtMonoMs: next.monoMs,
-      endedAtWallMs: next.wallMs,
-    });
-  }).pipe(
-    Effect.flatMap((recorded) => (Option.isSome(recorded) ? record(recorded.value) : expireOld)),
-    Effect.repeat(Schedule.spaced(Duration.millis(STALL_SAMPLE_INTERVAL_MS))),
-  );
+    return record(
+      {
+        ...stall,
+        id: `${runId}-${sequence}`,
+        endedAtMonoMs: next.monoMs,
+        endedAtWallMs: next.wallMs,
+      },
+      before,
+      next,
+    );
+  }).pipe(Effect.repeat(Schedule.spaced(Duration.millis(STALL_SAMPLE_INTERVAL_MS))));
 
   // The first gap is measured from the start, not from when the monitor was
   // built: the migrations run in between.

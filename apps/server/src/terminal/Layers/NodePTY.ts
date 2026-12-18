@@ -6,6 +6,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import { resolveCommandPath, resolveWindowsSystemExecutable } from "@threadlines/shared/shell";
+import { recordSyncOperation } from "@threadlines/shared/syncOperationTracker";
 import { withUsualCommandLookup } from "@threadlines/shared/windowsCommandLookup";
 import { PtyAdapter } from "../Services/PTY.ts";
 import {
@@ -85,10 +86,16 @@ class NodePtyProcess implements PtyProcess {
   }
 
   write(data: string): void {
-    this.process.write(data);
+    const start = performance.now();
+    try {
+      this.process.write(data);
+    } finally {
+      recordSyncOperation("pty.write", start);
+    }
   }
 
   resize(cols: number, rows: number): void {
+    const start = performance.now();
     try {
       this.process.resize(cols, rows);
     } catch {
@@ -96,6 +103,8 @@ class NodePtyProcess implements PtyProcess {
       // exit but defers emitting `'exit'` by ~1s while flushing buffered output;
       // resizing during that window throws "Cannot resize a pty that has already
       // exited". Treat post-exit resizes as a harmless no-op.
+    } finally {
+      recordSyncOperation("pty.resize", start);
     }
   }
 
@@ -115,10 +124,13 @@ class NodePtyProcess implements PtyProcess {
         () => undefined,
       );
     }
+    const start = performance.now();
     try {
       this.process.kill(signal);
     } catch {
       // Already exited or closed.
+    } finally {
+      recordSyncOperation("pty.kill", start);
     }
   }
 
@@ -193,14 +205,20 @@ export const layer = Layer.effect(
           });
         }
         const ptyProcess = yield* Effect.try({
-          try: () =>
-            nodePty.spawn(resolvedShell, input.args ?? [], {
-              cwd: input.cwd,
-              cols: input.cols,
-              rows: input.rows,
-              env,
-              name: globalThis.process.platform === "win32" ? "xterm-color" : "xterm-256color",
-            }),
+          try: () => {
+            const start = performance.now();
+            try {
+              return nodePty.spawn(resolvedShell, input.args ?? [], {
+                cwd: input.cwd,
+                cols: input.cols,
+                rows: input.rows,
+                env,
+                name: globalThis.process.platform === "win32" ? "xterm-color" : "xterm-256color",
+              });
+            } finally {
+              recordSyncOperation("pty.spawn", start);
+            }
+          },
           catch: (cause) =>
             new PtySpawnError({
               adapter: "node-pty",

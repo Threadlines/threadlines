@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
+import { readDatabaseCallMs } from "../observability/databaseCallTime.ts";
 import { readOpenCodeUsage } from "./usageOpenCode.ts";
 
 const folders: string[] = [];
@@ -97,7 +98,9 @@ describe("readOpenCodeUsage", () => {
     });
     database.close();
 
+    const before = readDatabaseCallMs();
     const records = readOpenCodeUsage(path, 0);
+    expect(readDatabaseCallMs()).toBeGreaterThan(before);
 
     expect(records?.map((record) => record.dedupeKey)).toEqual(["msg_1", "msg_2", "msg_3"]);
     expect(records?.[0]).toEqual({

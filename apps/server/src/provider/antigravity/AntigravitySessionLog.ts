@@ -32,8 +32,13 @@
  */
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 
+import {
+  closeDatabase,
+  prepareStatement,
+  timeDatabaseCall,
+} from "../../observability/databaseCallTime.ts";
 import { measurePathBytes } from "../../storage/measurePathBytes.ts";
 
 import * as Effect from "effect/Effect";
@@ -180,17 +185,33 @@ export async function openAntigravityProfileFile(
   return { path: entry.path, handle: opened.handle, size: opened.size, stillHeld };
 }
 
+const openLog = timeDatabaseCall(
+  "sqlite.open",
+  (file: string) => new DatabaseSync(file, { readOnly: true }),
+);
+const setBusyTimeout = timeDatabaseCall("sqlite.exec", (db: DatabaseSync) =>
+  db.exec("PRAGMA busy_timeout = 0"),
+);
+const getRow = timeDatabaseCall("sqlite.get", (statement: StatementSync) => statement.get());
+const getStep = timeDatabaseCall(
+  "sqlite.get",
+  (statement: StatementSync, first: number, second: number) => statement.get(first, second),
+);
+
 function readLogOnce<A>(file: string, read: (database: DatabaseSync) => A): A | undefined {
-  const database = new DatabaseSync(file, { readOnly: true });
+  const database = openLog(file);
   try {
-    database.exec("PRAGMA busy_timeout = 0");
+    setBusyTimeout(database);
     const hasSteps =
-      database
-        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps'")
-        .get() !== undefined;
+      getRow(
+        prepareStatement(
+          database,
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps'",
+        ),
+      ) !== undefined;
     return hasSteps ? read(database) : undefined;
   } finally {
-    database.close();
+    closeDatabase(database);
   }
 }
 
@@ -268,7 +289,7 @@ export const antigravityLogPosition = (profileDir: string, sessionId: string) =>
         return cached.index;
       }
       const value = await readLogAsync(file.path, (database) => {
-        const raw = database.prepare("SELECT max(idx) AS idx FROM steps").get()?.idx;
+        const raw = getRow(prepareStatement(database, "SELECT max(idx) AS idx FROM steps"))?.idx;
         return typeof raw === "number" ? raw : -1;
       });
       if (!(await file.stillHeld())) return undefined;
@@ -293,21 +314,29 @@ export const antigravityTurnSteps = (profileDir: string, sessionId: string, afte
     try {
       const preSignature = await sessionLogSignature(file.path);
       const result = await readLogAsync(file.path, (database) => {
-        const maxRow = database.prepare("SELECT max(idx) AS idx FROM steps").get()?.idx;
+        const maxRow = getRow(prepareStatement(database, "SELECT max(idx) AS idx FROM steps"))?.idx;
         const maxIdx = typeof maxRow === "number" ? maxRow : -1;
-        const last = database
-          .prepare(
+        const last = getStep(
+          prepareStatement(
+            database,
             `SELECT step_type AS type, substr(step_payload, 1, ?) AS payload
              FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1`,
-          )
-          .get(MAX_ERROR_PAYLOAD_BYTES, afterIndex);
+          ),
+          MAX_ERROR_PAYLOAD_BYTES,
+          afterIndex,
+        );
         if (typeof last?.type !== "number") {
           return { steps: { errorText: undefined, reachedModel: false }, maxIdx };
         }
         const reachedModel =
-          database
-            .prepare("SELECT 1 FROM steps WHERE idx > ? AND step_type = ? LIMIT 1")
-            .get(afterIndex, MODEL_REPLY_STEP_TYPE) !== undefined;
+          getStep(
+            prepareStatement(
+              database,
+              "SELECT 1 FROM steps WHERE idx > ? AND step_type = ? LIMIT 1",
+            ),
+            afterIndex,
+            MODEL_REPLY_STEP_TYPE,
+          ) !== undefined;
         const payload = last.payload;
         const errorText =
           last.type === ERROR_STEP_TYPE

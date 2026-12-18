@@ -1,13 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import { execFile } from "node:child_process";
-import { statSync } from "node:fs";
 import { win32 as WindowsPath } from "node:path";
 
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import { validateCustomGitBinaryPath } from "@threadlines/shared/git";
-import { resolveCommandPath } from "@threadlines/shared/shell";
+import { defaultCommandFileSystem, resolveCommandPath } from "@threadlines/shared/shell";
 
 export class InvalidGitBinaryPathError extends Data.TaggedError("InvalidGitBinaryPathError")<{
   readonly message: string;
@@ -466,7 +465,7 @@ const defaultProbe: GitInstallProbeShape = {
   findOnPath: (env) => resolveCommandPath("git", { platform: "win32", env }),
   isFile: (path) => {
     try {
-      return statSync(path).isFile();
+      return defaultCommandFileSystem.isFile(path);
     } catch {
       return false;
     }
