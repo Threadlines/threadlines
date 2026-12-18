@@ -2,6 +2,7 @@ import {
   type ChildRequestId,
   type ChildThreadCheckout,
   CommandId,
+  isProviderAvailable,
   type MessageId,
   type OrchestrationChildRequest,
   type OrchestrationCommand,
@@ -15,19 +16,21 @@ import {
 import { makeDrainableWorker } from "@threadlines/shared/DrainableWorker";
 import { agentThreadsMode, agentThreadsShareWorktrees } from "@threadlines/shared/serverSettings";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 
 import { ProjectionThreadRepositoryLive } from "../../persistence/Layers/ProjectionThreads.ts";
 import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/ProjectionTurns.ts";
 import { ProjectionThreadRepository } from "../../persistence/Services/ProjectionThreads.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
-import { freshOrCurrentSnapshot } from "../../provider/freshProviderSnapshot.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { effectiveRequestCeiling, narrowerModeCeiling } from "@threadlines/shared/childThreads";
@@ -84,10 +87,23 @@ const LATE_TURN_END_GRACE = Duration.seconds(20);
 /** How long a child waits for its provider's check before it gives up. */
 const PROVIDER_CHECK_WAIT = Duration.minutes(2);
 
+/** How often a pending check re-reads the registry as a backstop to `streamChanges`. */
+const PENDING_CHECK_POLL_INTERVAL = Duration.seconds(1);
+
+/** Whether a provider says its check is still running. */
+const isPendingCheck = (provider: ServerProvider): boolean =>
+  provider.enabled &&
+  isProviderAvailable(provider) &&
+  provider.auth.status !== "unauthenticated" &&
+  provider.statusReason === "provider_probe_pending";
+
 /** Whether a provider says its check is still running or timed out. */
 const hasUnfinishedCheck = (provider: ServerProvider): boolean =>
-  provider.statusReason === "provider_probe_pending" ||
-  provider.statusReason === "provider_probe_timeout";
+  provider.enabled &&
+  isProviderAvailable(provider) &&
+  provider.auth.status !== "unauthenticated" &&
+  (provider.statusReason === "provider_probe_pending" ||
+    provider.statusReason === "provider_probe_timeout");
 
 /**
  * Whether another check could settle a provider's sign-in and billing: its
@@ -101,10 +117,20 @@ const isUnchecked = (
 ): boolean => {
   const provider = providers.find((entry) => entry.instanceId === instanceId);
   return (
-    provider?.enabled === true &&
+    provider !== undefined &&
+    provider.enabled &&
+    isProviderAvailable(provider) &&
     (hasUnfinishedCheck(provider) ||
       (provider.auth.status === "unknown" && provider.status !== "ready"))
   );
+};
+
+const isStillPending = (
+  providers: ReadonlyArray<ServerProvider>,
+  instanceId: ProviderInstanceId,
+): boolean => {
+  const provider = providers.find((entry) => entry.instanceId === instanceId);
+  return provider !== undefined && isPendingCheck(provider);
 };
 
 type ReactorEvent = Extract<
@@ -252,6 +278,79 @@ export const makeChildThreadReactor = Effect.gen(function* () {
   const settingUp = new Set<ChildRequestId>();
   const quietChecks = new Set<ChildRequestId>();
   const stopChecks = new Set<ThreadId>();
+  // One in-flight refresh per provider instance so a batch of children waiting
+  // on one timed-out or failed provider shares a single probe instead of
+  // queueing N probes in a row. Detached so a timeout never interrupts an
+  // agent's CLI mid sign-in renewal (freshProviderSnapshot).
+  const providerRefreshes = new Map<
+    ProviderInstanceId,
+    Deferred.Deferred<ReadonlyArray<ServerProvider>>
+  >();
+
+  /**
+   * Waits up to `wait` for an in-flight startup or settings probe to publish,
+   * without starting a duplicate probe behind it. Uses `streamChanges` for an
+   * immediate wakeup and polls as a backstop if the update landed before
+   * subscription; the caller always re-reads `getProviders` afterward so an
+   * older stream emission can never authorize a child.
+   */
+  const waitForPendingCheck = (
+    instanceId: ProviderInstanceId,
+    wait: Duration.Duration,
+  ): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const fromStream = providerRegistry.streamChanges.pipe(
+        Stream.filter((providers) => !isStillPending(providers, instanceId)),
+        Stream.runHead,
+        Effect.flatMap(Option.match({ onNone: () => Effect.never, onSome: () => Effect.void })),
+      );
+      const fromPoll = Effect.gen(function* () {
+        while (true) {
+          const current = yield* providerRegistry.getProviders;
+          if (!isStillPending(current, instanceId)) {
+            return;
+          }
+          yield* Effect.sleep(PENDING_CHECK_POLL_INTERVAL);
+        }
+      });
+      yield* Effect.raceFirst(fromStream, fromPoll).pipe(Effect.timeoutOption(wait));
+    });
+
+  /** Runs at most one detached `refreshInstance` at a time per provider. */
+  const refreshProviderOnce = (
+    instanceId: ProviderInstanceId,
+    wait: Duration.Duration,
+  ): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      // Atomic lookup-or-insert (no yield between get and set) so concurrent
+      // children never start two refreshes for the same provider.
+      let inflight = providerRefreshes.get(instanceId);
+      if (inflight === undefined) {
+        const deferred = Deferred.makeUnsafe<ReadonlyArray<ServerProvider>>();
+        providerRefreshes.set(instanceId, deferred);
+        inflight = deferred;
+        const clear = Effect.sync(() => {
+          if (providerRefreshes.get(instanceId) === deferred) {
+            providerRefreshes.delete(instanceId);
+          }
+        });
+        yield* providerRegistry.refreshInstance(instanceId).pipe(
+          Effect.exit,
+          Effect.flatMap((exit) =>
+            clear.pipe(
+              Effect.andThen(
+                Exit.isSuccess(exit)
+                  ? Deferred.succeed(deferred, exit.value)
+                  : Deferred.failCause(deferred, exit.cause),
+              ),
+            ),
+          ),
+          Effect.ensuring(clear),
+          Effect.forkDetach,
+        );
+      }
+      yield* Deferred.await(inflight).pipe(Effect.timeoutOption(wait));
+    });
 
   /**
    * Set a child up: staged and resumable (ThreadBootstrap.startChild). Its
@@ -271,20 +370,49 @@ export const makeChildThreadReactor = Effect.gen(function* () {
           return;
         }
         // Checked once, before the child exists: a setup resumed after its
-        // start landed must not fail a thread that is already working.
-        const isNew = (yield* readThread(starting.request.childThreadId)) === undefined;
+        // start landed must not fail a thread that is already working. A
+        // transient read failure bails out rather than treating an existing
+        // child as new.
+        const existingChild = yield* snapshots
+          .getThreadDetailById(starting.request.childThreadId)
+          .pipe(Effect.result);
+        if (Result.isFailure(existingChild)) {
+          return;
+        }
+        const isNew = Option.isNone(existingChild.success);
         const instanceId = starting.request.launch?.modelSelection.instanceId;
         let providers = yield* providerRegistry.getProviders;
         if (isNew && instanceId !== undefined && isUnchecked(providers, instanceId)) {
-          providers = yield* freshOrCurrentSnapshot(
-            providerRegistry.refreshInstance(instanceId),
-            providerRegistry.getProviders,
-            PROVIDER_CHECK_WAIT,
+          const deadlineMs =
+            (yield* Clock.currentTimeMillis) + Duration.toMillis(PROVIDER_CHECK_WAIT);
+          const remainingWait = Effect.map(Clock.currentTimeMillis, (nowMs) =>
+            Duration.millis(Math.max(0, deadlineMs - nowMs)),
           );
-          // The request may have been stopped during the wait.
-          starting = yield* readStarting(parentId, requestId);
-          if (starting === undefined) {
-            return;
+          if (isStillPending(providers, instanceId)) {
+            yield* waitForPendingCheck(instanceId, yield* remainingWait);
+            providers = yield* providerRegistry.getProviders;
+            // The request may have been stopped while waiting for the startup probe.
+            starting = yield* readStarting(parentId, requestId);
+            if (starting === undefined) {
+              return;
+            }
+          }
+          // If the check is not pending (or the startup probe finished with a
+          // timeout or unknown-auth failure), run one shared refresh within
+          // the remaining wait budget.
+          const wait = yield* remainingWait;
+          if (
+            Duration.toMillis(wait) > 0 &&
+            !isStillPending(providers, instanceId) &&
+            isUnchecked(providers, instanceId)
+          ) {
+            yield* refreshProviderOnce(instanceId, wait);
+            providers = yield* providerRegistry.getProviders;
+            // The request may have been stopped during the refresh.
+            starting = yield* readStarting(parentId, requestId);
+            if (starting === undefined) {
+              return;
+            }
           }
         }
         const { parent, request } = starting;
@@ -308,7 +436,7 @@ export const makeChildThreadReactor = Effect.gen(function* () {
             (entry) => entry.instanceId === launch.modelSelection.instanceId,
           );
           const agentBlocked =
-            agent?.enabled === true && hasUnfinishedCheck(agent)
+            agent !== undefined && hasUnfinishedCheck(agent)
               ? "its agent's sign-in could not be checked. Try again in a few minutes."
               : childModelRefusal({
                   selection: launch.modelSelection,

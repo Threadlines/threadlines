@@ -26,6 +26,7 @@ import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
+import { PersistenceSqlError } from "../../persistence/Errors.ts";
 import { ProjectionThreadRepository } from "../../persistence/Services/ProjectionThreads.ts";
 import {
   ProjectionTurnRepository,
@@ -154,6 +155,8 @@ interface Harness {
   readonly startChildRuntimeModes: string[];
   readonly events: PubSub.PubSub<OrchestrationEvent>;
   readonly providerChecks: ProviderInstanceId[];
+  readonly setProviders: (next: ReadonlyArray<ServerProvider>) => void;
+  readonly publishProviders: (published: ReadonlyArray<ServerProvider>) => Effect.Effect<void>;
 }
 
 /** The reactor over fakes: threads in a map, dispatches recorded, setup scripted. */
@@ -175,10 +178,29 @@ function withReactor<A, E>(
     readonly providers?: ReadonlyArray<ServerProvider>;
     /** What a check asked for finds, after 30 seconds (default: it never ends). */
     readonly checkedProviders?: ReadonlyArray<ServerProvider>;
+    /** What an in-flight startup probe publishes after 30 seconds (defaults to `checkedProviders`). */
+    readonly startupCheckedProviders?: ReadonlyArray<ServerProvider>;
+    /** Optional override for `getThreadDetailById` to simulate a transient read error. */
+    readonly failReadThreadId?: ThreadId;
   },
   body: (harness: Harness) => Effect.Effect<A, E>,
 ) {
   return Effect.gen(function* () {
+    const initialProviders = options.providers ?? [provider()];
+    let currentProviders: ReadonlyArray<ServerProvider> = initialProviders;
+    const providerChanges = yield* PubSub.unbounded<ReadonlyArray<ServerProvider>>();
+    const publishAfter = (next: ReadonlyArray<ServerProvider> | undefined) =>
+      next === undefined
+        ? Effect.never
+        : Effect.sleep("30 seconds").pipe(
+            Effect.andThen(
+              Effect.gen(function* () {
+                currentProviders = next;
+                yield* PubSub.publish(providerChanges, currentProviders);
+                return currentProviders;
+              }),
+            ),
+          );
     const harness: Harness = {
       threads: new Map(threads.map((entry) => [entry.id, entry])),
       detailReads: [],
@@ -187,6 +209,11 @@ function withReactor<A, E>(
       startChildRuntimeModes: [],
       events: yield* PubSub.unbounded<OrchestrationEvent>(),
       providerChecks: [],
+      setProviders: (next) => {
+        currentProviders = next;
+      },
+      publishProviders: (published) =>
+        PubSub.publish(providerChanges, published).pipe(Effect.asVoid),
     };
     const layers = Layer.mergeAll(
       Layer.succeed(OrchestrationEngineService, {
@@ -201,10 +228,17 @@ function withReactor<A, E>(
       } as unknown as OrchestrationEngineShape),
       Layer.succeed(ProjectionSnapshotQuery, {
         getThreadDetailById: (id: ThreadId) =>
-          Effect.sync(() => {
-            harness.detailReads.push(id);
-            return Option.fromNullishOr(harness.threads.get(id));
-          }),
+          options.failReadThreadId === id
+            ? Effect.fail(
+                new PersistenceSqlError({
+                  operation: "getThreadDetailById",
+                  detail: "transient read failure",
+                }),
+              )
+            : Effect.sync(() => {
+                harness.detailReads.push(id);
+                return Option.fromNullishOr(harness.threads.get(id));
+              }),
         listThreadShells: () =>
           Effect.succeed(
             [...harness.threads.values()].map((entry) => ({
@@ -266,13 +300,12 @@ function withReactor<A, E>(
           ),
       } as unknown as ProjectionTurnRepositoryShape),
       Layer.mock(ProviderRegistry)({
-        getProviders: Effect.succeed(options.providers ?? [provider()]),
+        getProviders: Effect.sync(() => currentProviders),
+        streamChanges: Stream.fromPubSub(providerChanges),
         refreshInstance: (instanceId) =>
           Effect.suspend(() => {
             harness.providerChecks.push(instanceId);
-            return options.checkedProviders === undefined
-              ? Effect.never
-              : Effect.succeed(options.checkedProviders).pipe(Effect.delay("30 seconds"));
+            return publishAfter(options.checkedProviders);
           }),
       }),
       ServerSettingsService.layerTest(
@@ -282,6 +315,13 @@ function withReactor<A, E>(
     // This process starts after everything the fixtures wrote.
     yield* TestClock.setTime(Date.parse(now) + 60_000);
     return yield* Effect.gen(function* () {
+      const startupNext = options.startupCheckedProviders ?? options.checkedProviders;
+      if (
+        startupNext !== undefined &&
+        initialProviders.some((entry) => entry.statusReason === "provider_probe_pending")
+      ) {
+        yield* Effect.forkScoped(publishAfter(startupNext));
+      }
       const reactor = yield* makeChildThreadReactor;
       yield* reactor.start();
       return yield* body(harness);
@@ -1052,13 +1092,56 @@ describe("ChildThreadReactor", () => {
       ),
     );
 
+    it.effect("refuses a signed-out agent immediately even when a pending reason still shows", () =>
+      withReactor(
+        [starting()],
+        {
+          providers: [
+            provider({
+              status: "warning",
+              statusReason: "provider_probe_pending",
+              auth: { status: "unauthenticated" },
+            }),
+          ],
+          checkedProviders: [provider()],
+        },
+        (harness) =>
+          Effect.gen(function* () {
+            yield* settle;
+            expect(harness.providerChecks).toEqual([]);
+            expect(harness.startChildCalls).toEqual([]);
+            expect(settles(harness)[0]?.reply?.text).toContain(
+              "turned off, not installed or signed out",
+            );
+          }),
+      ),
+    );
+
+    it.effect("waits for an in-flight startup check without requesting a duplicate probe", () =>
+      withReactor(
+        [starting()],
+        { providers: [uncheckedProvider], checkedProviders: [provider()] },
+        (harness) =>
+          Effect.gen(function* () {
+            yield* settle;
+            expect(harness.providerChecks).toEqual([]);
+            expect(harness.startChildCalls).toEqual([]);
+
+            yield* TestClock.adjust("30 seconds");
+            yield* settle;
+            expect(harness.providerChecks).toEqual([]);
+            expect(harness.startChildCalls).toEqual([REQUEST]);
+            expect(settles(harness)).toEqual([]);
+          }),
+      ),
+    );
+
     // Only the reason marks this one: an earlier sign-in still shows.
     const timedOutProvider = provider({ statusReason: "provider_probe_timeout" });
     // Not every provider says that its check timed out.
     const unmarkedError = provider({ status: "error", auth: { status: "unknown" } });
     const unmarkedWarning = provider({ status: "warning", auth: { status: "unknown" } });
     for (const [what, unchecked] of [
-      ["hasn't been checked since a restart", uncheckedProvider],
       ["timed out when it was checked", timedOutProvider],
       ["failed without saying it timed out", unmarkedError],
       ["has a warning and an unknown sign-in", unmarkedWarning],
@@ -1081,6 +1164,68 @@ describe("ChildThreadReactor", () => {
         ),
       );
     }
+
+    it.effect("shares one refresh across parallel children waiting on a timed-out agent", () => {
+      const request2 = ChildRequestId.make("request-2");
+      const child2 = ThreadId.make("child-2");
+      const childMessage2 = MessageId.make("child-message-2");
+      const batchParent = parentWith([
+        request({ status: "starting" }),
+        request({
+          requestId: request2,
+          childThreadId: child2,
+          childMessageId: childMessage2,
+          status: "starting",
+        }),
+      ]);
+      return withReactor(
+        [batchParent],
+        { providers: [timedOutProvider], checkedProviders: [provider()] },
+        (harness) =>
+          Effect.gen(function* () {
+            yield* settle;
+            expect(harness.providerChecks).toEqual([model.instanceId]);
+            expect(harness.startChildCalls).toEqual([]);
+
+            yield* TestClock.adjust("30 seconds");
+            yield* settle;
+            expect(harness.providerChecks).toEqual([model.instanceId]);
+            expect(harness.startChildCalls).toEqual([REQUEST, request2]);
+            expect(settles(harness)).toEqual([]);
+          }),
+      );
+    });
+
+    it.effect("starts parallel children together when an in-flight startup check finishes", () => {
+      const request2 = ChildRequestId.make("request-2");
+      const child2 = ThreadId.make("child-2");
+      const childMessage2 = MessageId.make("child-message-2");
+      const batchParent = parentWith([
+        request({ status: "starting" }),
+        request({
+          requestId: request2,
+          childThreadId: child2,
+          childMessageId: childMessage2,
+          status: "starting",
+        }),
+      ]);
+      return withReactor(
+        [batchParent],
+        { providers: [uncheckedProvider], checkedProviders: [provider()] },
+        (harness) =>
+          Effect.gen(function* () {
+            yield* settle;
+            expect(harness.providerChecks).toEqual([]);
+            expect(harness.startChildCalls).toEqual([]);
+
+            yield* TestClock.adjust("30 seconds");
+            yield* settle;
+            expect(harness.providerChecks).toEqual([]);
+            expect(harness.startChildCalls).toEqual([REQUEST, request2]);
+            expect(settles(harness)).toEqual([]);
+          }),
+      );
+    });
 
     it.effect("starts nothing when the check finds billing per use", () =>
       withReactor(
@@ -1125,6 +1270,57 @@ describe("ChildThreadReactor", () => {
             yield* settle;
             harness.threads.set(PARENT, parentWith([]));
             yield* TestClock.adjust("30 seconds");
+            yield* settle;
+            expect(harness.startChildCalls).toEqual([]);
+            expect(settles(harness)).toEqual([]);
+          }),
+      ),
+    );
+
+    it.effect("re-reads current providers after a stale stream notification", () =>
+      withReactor([starting()], { providers: [uncheckedProvider] }, (harness) =>
+        Effect.gen(function* () {
+          yield* settle;
+          // Registry now holds an API key, while an older plan snapshot publishes late.
+          harness.setProviders([apiKey]);
+          yield* harness.publishProviders([provider()]);
+          yield* settle;
+          expect(harness.startChildCalls).toEqual([]);
+          expect(settles(harness)[0]?.reply?.text).toContain("it is billed per use");
+        }),
+      ),
+    );
+
+    it.effect("retries once when an in-flight startup check finishes with a timeout", () =>
+      withReactor(
+        [starting()],
+        {
+          providers: [uncheckedProvider],
+          startupCheckedProviders: [timedOutProvider],
+          checkedProviders: [provider()],
+        },
+        (harness) =>
+          Effect.gen(function* () {
+            yield* settle;
+            expect(harness.providerChecks).toEqual([]);
+            yield* TestClock.adjust("30 seconds");
+            yield* settle;
+            expect(harness.providerChecks).toEqual([model.instanceId]);
+            expect(harness.startChildCalls).toEqual([]);
+            yield* TestClock.adjust("30 seconds");
+            yield* settle;
+            expect(harness.startChildCalls).toEqual([REQUEST]);
+            expect(settles(harness)).toEqual([]);
+          }),
+      ),
+    );
+
+    it.effect("does not fail a request when reading the child thread errors transiently", () =>
+      withReactor(
+        [starting(), thread(CHILD)],
+        { providers: [apiKey], failReadThreadId: CHILD },
+        (harness) =>
+          Effect.gen(function* () {
             yield* settle;
             expect(harness.startChildCalls).toEqual([]);
             expect(settles(harness)).toEqual([]);
