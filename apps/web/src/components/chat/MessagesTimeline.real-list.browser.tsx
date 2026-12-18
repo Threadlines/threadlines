@@ -1121,6 +1121,18 @@ describe("MessagesTimeline with the real virtual list", () => {
     const tops = { answer: [] as number[], reply: [] as number[] };
     let stopReading = () => {};
     try {
+      // An agent's side question starts folded. Open it to watch the answer.
+      const toggle = await vi.waitFor(() => {
+        const button = document.querySelector<HTMLButtonElement>(
+          '[data-timeline-row-id="review-arrival:side-ask"] [data-side-summary] button',
+        );
+        expect(button?.getAttribute("aria-expanded")).toBe("false");
+        return button!;
+      });
+      toggle.click();
+      await vi.waitFor(() =>
+        expect(document.querySelector(`[data-message-id="${answer.id}"]`)).toBeTruthy(),
+      );
       await new Promise((resolve) => setTimeout(resolve, 300));
       stopReading = readAfterEachPaint(() => {
         tops.answer.push(assistantBodyTop(answer.id));
@@ -2933,29 +2945,36 @@ const riseAgents = new Map(
     },
   ]),
 );
-function reviewViews(count: number): SideAnswerView[] {
+// Two reviews asked by the main agent, or two side questions you asked.
+function reviewViews(count: number, kind: "review" | "ask" = "review"): SideAnswerView[] {
   return [1, 2].map((i) => {
     const id = SideTurnId.make("test-" + i);
     const participantId = ThreadParticipantId.make("agent" + i);
-    const askedBy = { participantId: null };
+    const askedBy = kind === "review" ? { participantId: null } : null;
     const done = i <= count;
-    const question = {
+    const asked = {
       ...chatMessage("question-" + i, "user", "Check the timeout for races.", 85),
-      requestKind: "review" as const,
-      fromAgent: askedBy,
       sideTurnId: id,
       participantId,
-      reviewInput: {
-        batchId: CommandId.make("two"),
-        basis: {
-          kind: "uncommitted" as const,
-          files: 2,
-          capturedAt: "2026-04-13T12:00:05.000Z",
-          truncated: false,
-        },
-        diff: "+test",
-      },
     };
+    const question =
+      kind === "ask"
+        ? asked
+        : {
+            ...asked,
+            requestKind: "review" as const,
+            fromAgent: { participantId: null },
+            reviewInput: {
+              batchId: CommandId.make("two"),
+              basis: {
+                kind: "uncommitted" as const,
+                files: 2,
+                capturedAt: "2026-04-13T12:00:05.000Z",
+                truncated: false,
+              },
+              diff: "+test",
+            },
+          };
     const answer = done
       ? {
           ...chatMessage(
@@ -2976,7 +2995,7 @@ function reviewViews(count: number): SideAnswerView[] {
       askedBy,
       question,
       answer,
-      kind: "review",
+      kind,
       steps: [],
       state: done ? "answered" : "answering",
       error: null,
@@ -3008,10 +3027,18 @@ const riseEntries: TimelineEntry[] = [
   ),
   { id: riseWork.id, kind: "work", entry: riseWork, createdAt: riseWork.createdAt },
 ];
-function RiseList({ count, stop }: { count: number; stop: (id: SideTurnId) => void }) {
+function RiseList({
+  count,
+  stop,
+  kind = "review",
+}: {
+  count: number;
+  stop: (id: SideTurnId) => void;
+  kind?: "review" | "ask";
+}) {
   const [props] = useState(buildProps);
   const [atEnd, setAtEnd] = useState(true);
-  const views = reviewViews(count);
+  const views = reviewViews(count, kind);
   const { column, pending, visible, changed, unseen, setFollowing } = useSideRise(
     "test",
     views,
@@ -3068,10 +3095,10 @@ describe("side arrivals on the real list", () => {
     queryClient.clear();
     await resetTestPage();
   });
-  async function start(count = 0) {
+  async function start(count = 0, kind: "review" | "ask" = "review") {
     await waitForProductionStyles();
     const stop = vi.fn();
-    const renderList = (n: number) => <RiseList count={n} stop={stop} />;
+    const renderList = (n: number) => <RiseList count={n} stop={stop} kind={kind} />;
     const screen = await renderTimeline(renderList(count));
     const list = document.querySelector<HTMLElement>("[data-chat-messages-list]")!;
     await userEvent.hover(page.getByText("Check the timeout for races.").first());
@@ -3159,7 +3186,7 @@ describe("side arrivals on the real list", () => {
   }
   // Measuring a descendant alone misses a transform cropped by the list's
   // paint containment. Check the clip, hit target and composer seam every frame.
-  function watchLanding(list: HTMLElement) {
+  function watchLanding(list: HTMLElement, { reviews = true } = {}) {
     const work = document.querySelector<HTMLElement>('[data-timeline-row-id="work-land"]')!;
     const composer = document.querySelector<HTMLElement>("[data-test-composer]")!;
     const lower = box()!.querySelector<HTMLElement>('[data-side-seat="test-2"]')!;
@@ -3193,7 +3220,7 @@ describe("side arrivals on the real list", () => {
       if (bottom !== initialBottom || (edge && Math.abs(edge.bottom - bottom) > 0.1))
         failures.add("detached box");
       if (shell && getComputedStyle(shell).overflow !== "hidden") failures.add("unclipped shell");
-      if (shell) {
+      if (shell && reviews) {
         const header = shell.querySelector("[data-side-header]");
         if (!header?.textContent?.includes("Independent reviews"))
           failures.add("empty closing shell");
@@ -3207,9 +3234,9 @@ describe("side arrivals on the real list", () => {
           failures.add("detached closing header");
       }
       if (panel && edge) {
-        const header = panel.querySelector("[data-side-header]")!.getBoundingClientRect();
-        headerTops.push(header.top);
-        if (!hiddenTop && Math.abs(header.top - edge.top - 1) > 1)
+        const header = panel.querySelector("[data-side-header]")?.getBoundingClientRect();
+        if (header) headerTops.push(header.top);
+        if (header && !hiddenTop && Math.abs(header.top - edge.top - 1) > 1)
           failures.add("header left the top edge");
         if (lower.isConnected && Math.abs(lower.getBoundingClientRect().top - initialLower) > 0.1)
           failures.add("lower row moved");
@@ -3582,5 +3609,282 @@ describe("side arrivals on the real list", () => {
     } finally {
       await test.close();
     }
+  });
+
+  it("opens an agent's folded side question for a match inside it", async () => {
+    await waitForProductionStyles();
+    const props = buildProps();
+    const id = SideTurnId.make("agent-ask");
+    const participantId = ThreadParticipantId.make("agent1");
+    const askedBy = { participantId: null };
+    const lines = [
+      "Is the timer safe?",
+      "Line two.",
+      "Line three.",
+      "Line four.",
+      "Check the walrus case.",
+    ];
+    const view: SideAnswerView = {
+      sideTurnId: id,
+      participantId,
+      askedBy,
+      kind: "ask",
+      question: {
+        ...chatMessage("agent-question", "user", lines.join("\n"), 85),
+        sideTurnId: id,
+        participantId,
+        fromAgent: askedBy,
+        requestKind: "ask",
+      },
+      answer: {
+        ...chatMessage(
+          "agent-answer",
+          "assistant",
+          "It is safe.\n\nThe pelican case needs a test.",
+          92,
+        ),
+        sideTurnId: id,
+        participantId,
+      },
+      steps: [],
+      state: "answered",
+      error: null,
+    };
+    const screen = await renderTimeline(
+      <div style={{ height: 520, width: 700 }}>
+        <MessagesTimeline
+          {...props}
+          timelineEntries={riseEntries}
+          roomAgents={riseAgents}
+          sideAnswers={[view]}
+        />
+      </div>,
+    );
+    try {
+      const row = () =>
+        document.querySelector<HTMLButtonElement>(
+          '[data-timeline-row-id="review-arrival:agent-ask"] [data-side-summary] button',
+        );
+      const step = () =>
+        document.querySelector<HTMLButtonElement>("[data-side-question] button[aria-expanded]");
+      await vi.waitFor(() => expect(row()?.getAttribute("aria-expanded")).toBe("false"));
+      expect(document.querySelector('[data-timeline-row-id="agent-answer"]')).toBeNull();
+      await vi.waitFor(() => expect(step()?.getAttribute("aria-expanded")).toBe("false"));
+      await openFind("pelican");
+      await vi.waitFor(() => {
+        expect(row()?.getAttribute("aria-expanded")).toBe("true");
+        expect(currentFindHighlight()?.text).toBe("pelican");
+      }, FIND_JUMP_WAIT);
+      await userEvent.fill(page.getByTestId("chat-find-input"), "walrus");
+      await vi.waitFor(() => {
+        expect(step()?.getAttribute("aria-expanded")).toBe("true");
+        expect(currentFindHighlight()?.text).toBe("walrus");
+      }, FIND_JUMP_WAIT);
+    } finally {
+      await screen.unmount();
+    }
+  });
+  describe("your side questions", () => {
+    const toggle = (id: string) =>
+      document.querySelector<HTMLButtonElement>(
+        `[data-timeline-row-id="review-arrival:${id}"] [data-side-summary] button`,
+      );
+    // The list paints each row inside its own box (contain: paint), so the
+    // link and the note must sit inside their rows to show and take clicks.
+    const expectHittable = (element: HTMLElement) => {
+      const r = element.getBoundingClientRect();
+      expect(r.height).toBeGreaterThanOrEqual(16);
+      for (const y of [r.top + 2, r.top + r.height / 2, r.bottom - 2]) {
+        const hit = document.elementFromPoint(r.left + r.width / 2, y);
+        expect(hit && element.contains(hit), `${element.textContent} at ${y}`).toBe(true);
+      }
+    };
+    it("shows the whole link under an answered question and opens its row from it", async () => {
+      const test = await start(1, "ask");
+      try {
+        await vi.waitFor(() =>
+          expect(toggle("test-1")?.getAttribute("aria-expanded")).toBe("true"),
+        );
+        await userEvent.click(toggle("test-1")!);
+        await vi.waitFor(() =>
+          expect(toggle("test-1")?.getAttribute("aria-expanded")).toBe("false"),
+        );
+        const link = page.getByRole("button", { name: "Answered below" });
+        await expect.element(link).toBeVisible();
+        expectHittable(link.element() as HTMLElement);
+        await link.click();
+        await vi.waitFor(() =>
+          expect(toggle("test-1")?.getAttribute("aria-expanded")).toBe("true"),
+        );
+      } finally {
+        await test.close();
+      }
+    });
+    it("shows the whole note under a question that ended with no answer", async () => {
+      await waitForProductionStyles();
+      const views = reviewViews(0, "ask").map((view) =>
+        view.sideTurnId === "test-1" ? { ...view, state: "stopped" as const } : view,
+      );
+      const screen = await renderTimeline(
+        <div style={{ height: 520, width: 700 }}>
+          <MessagesTimeline
+            {...buildProps()}
+            timelineEntries={riseEntries}
+            roomAgents={riseAgents}
+            sideAnswers={views}
+          />
+        </div>,
+      );
+      try {
+        const note = await vi.waitFor(() => {
+          const element = document.querySelector<HTMLElement>(
+            '[data-side-answer-status="stopped"]',
+          );
+          expect(element?.textContent).toBe("Stopped before Astra finished.");
+          return element!;
+        });
+        expectHittable(note);
+      } finally {
+        await screen.unmount();
+      }
+    });
+    it("lands an answer open on the row it left in the box", async () => {
+      const test = await start(0, "ask");
+      try {
+        expect(box()?.querySelectorAll("[data-side-seat]")).toHaveLength(2);
+        expect(document.querySelector("[data-side-answer-status]")).toBeNull();
+        const finish = watchLanding(test.list, { reviews: false });
+        await test.finish(1);
+        await vi.waitFor(
+          () => expect(document.querySelectorAll("[data-side-flight]")).toHaveLength(1),
+          { timeout: 2000, interval: 20 },
+        );
+        await wait(1240);
+        const { points, times } = finish();
+        console.log("ASKLAND", JSON.stringify(points));
+        if (Math.max(...points) - Math.min(...points) > 1) expectEased(points, times);
+        expect(document.querySelector("[data-side-flight]")).toBeNull();
+        expect(document.querySelectorAll(arrival)).toHaveLength(1);
+        expect(toggle("test-1")?.getAttribute("aria-expanded")).toBe("true");
+        expect(toggle("test-1")?.textContent).toContain("Answered you");
+        await expect.element(page.getByText("A delayed timer fires twice.").last()).toBeVisible();
+        expect(box()?.querySelectorAll("[data-side-seat]")).toHaveLength(1);
+        expect(page.getByText("Answered below").elements()).toHaveLength(1);
+      } finally {
+        await test.close();
+      }
+    });
+    it("publishes two side questions that finish together in box order", async () => {
+      const test = await start(0, "ask");
+      try {
+        const finish = watchLanding(test.list, { reviews: false });
+        await test.finish(2);
+        expect(document.querySelector(arrival)).toBeNull();
+        await vi.waitFor(
+          () => expect(document.querySelectorAll("[data-side-flight]")).toHaveLength(2),
+          { timeout: 2000, interval: 20 },
+        );
+        expect(box()).toBeNull();
+        expect(
+          [...document.querySelectorAll(arrival)].map((r) =>
+            r.getAttribute("data-timeline-row-id"),
+          ),
+        ).toEqual(["review-arrival:test-1", "review-arrival:test-2"]);
+        // The flights end about 460ms on, as reviews' do. A busy runner can take longer.
+        await vi.waitFor(
+          () => expect(document.querySelector("[data-side-flight]")).toBeNull(),
+          FIND_JUMP_WAIT,
+        );
+        finish();
+        expect(toggle("test-2")?.getAttribute("aria-expanded")).toBe("true");
+      } finally {
+        await test.close();
+      }
+    });
+    it("counts an answer that lands while you read further up", async () => {
+      const test = await start(0, "ask");
+      let stopReading: (() => void) | undefined;
+      try {
+        wheelScroll(test.list, -1800);
+        await waitForListToSettle(test.list);
+        const bounds = test.list.getBoundingClientRect();
+        const anchor = [...test.list.querySelectorAll<HTMLElement>("[data-timeline-row-id]")].find(
+          (el) => {
+            const r = el.getBoundingClientRect();
+            return r.top >= bounds.top && r.bottom <= bounds.bottom;
+          },
+        )!;
+        const key = anchor.dataset.timelineRowId;
+        const top = anchor.getBoundingClientRect().top;
+        const shifts: number[] = [];
+        stopReading = readAfterEachPaint(() => {
+          const row = test.list.querySelector(`[data-timeline-row-id="${key}"]`);
+          shifts.push(Math.abs((row?.getBoundingClientRect().top ?? Infinity) - top));
+        });
+        await test.finish(1);
+        await vi.waitFor(
+          () =>
+            expect(document.querySelector("[data-side-bottom]")?.getAttribute("aria-label")).toBe(
+              "Scroll to bottom, Astra, A delayed timer fires twice.",
+            ),
+          { timeout: 2500 },
+        );
+        await vi.waitFor(
+          () => expect(document.querySelector("[data-side-flight]")).toBeNull(),
+          FIND_JUMP_WAIT,
+        );
+        stopReading();
+        stopReading = undefined;
+        expect(shifts.length).toBeGreaterThan(10);
+        expect(Math.max(...shifts)).toBeLessThanOrEqual(1);
+        document.querySelector<HTMLButtonElement>("[data-side-bottom]")!.click();
+        await vi.waitFor(() =>
+          expect(document.querySelectorAll(arrival + " .place-arrival-overlay")).toHaveLength(1),
+        );
+        expect(toggle("test-1")?.getAttribute("aria-expanded")).toBe("true");
+      } finally {
+        stopReading?.();
+        await test.close();
+      }
+    });
+    it("lands without travel for reduced motion", async () => {
+      const original = window.matchMedia.bind(window);
+      vi.spyOn(window, "matchMedia").mockImplementation((q) =>
+        q.includes("prefers-reduced-motion") ? original("all") : original(q),
+      );
+      const test = await start(0, "ask");
+      try {
+        await test.finish(2);
+        await vi.waitFor(() => expect(document.querySelectorAll(arrival)).toHaveLength(2), {
+          timeout: 2000,
+        });
+        const effects = document.getAnimations().filter((a) => a.id === "side-rise");
+        expect(effects.length).toBeGreaterThan(0);
+        for (const a of effects)
+          expect((a.effect as KeyframeEffect).getKeyframes().some((f) => f.transform)).toBe(false);
+      } finally {
+        await test.close();
+      }
+    });
+    it("holds a hovered answer in the box until the pointer leaves", async () => {
+      const test = await start(0, "ask");
+      try {
+        await userEvent.hover(
+          box()!.querySelector<HTMLElement>('[data-side-seat="test-1"] .side-name')!,
+        );
+        await test.finish(1);
+        await vi.waitFor(
+          () => expect(document.querySelector(arrival)).toBeTruthy(),
+          FIND_JUMP_WAIT,
+        );
+        expect(document.querySelector("[data-side-flight]")).toBeNull();
+        expect(box()?.querySelector('[data-side-seat="test-1"]')).toBeTruthy();
+        await userEvent.hover(page.getByText("Check the timeout for races.").first());
+        await vi.waitFor(() => expect(box()?.querySelectorAll("[data-side-seat]")).toHaveLength(1));
+        expect(box()?.querySelector('[data-side-seat="test-2"]')).toBeTruthy();
+      } finally {
+        await test.close();
+      }
+    });
   });
 });

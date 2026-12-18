@@ -117,7 +117,6 @@ import {
 import { ScheduledRunIcon } from "../scheduled/ScheduledRunIcon";
 import {
   ArrowDownIcon,
-  ArrowUpIcon,
   CheckIcon,
   ChevronRightIcon,
   CircleAlertIcon,
@@ -128,6 +127,7 @@ import {
   KeyRoundIcon,
   LoaderIcon,
   LogInIcon,
+  MessageCircleQuestionMarkIcon,
   MonitorDownIcon,
   NotebookPenIcon,
   RefreshCwIcon,
@@ -209,11 +209,7 @@ import {
   type TurnSummary,
   type MessagesTimelineRow,
 } from "./MessagesTimeline.logic";
-import {
-  isSettledThreadStartEntry,
-  type SideAnswerContext,
-  threadStartTurnKey,
-} from "./timelineRowsShared";
+import { isSettledThreadStartEntry, threadStartTurnKey } from "./timelineRowsShared";
 import { TerminalContextInlineChip } from "./TerminalContextInlineChip";
 import {
   PickedElementContextChip,
@@ -301,7 +297,13 @@ import {
 import { useKept, useStableHandlers } from "../../hooks/useStableIdentity";
 import { shallow } from "zustand/vanilla/shallow";
 import { RoomReviewTag } from "./RoomReviewTag";
-import { foldedReviews, sideResult, type SideAnswerView } from "./sideAnswers";
+import {
+  foldedSideExchanges,
+  sideLive,
+  sideResult,
+  sideStatus,
+  type SideAnswerView,
+} from "./sideAnswers";
 import { ChatFind } from "./chatFind/ChatFind";
 import { TranscriptSelectionLayer } from "./TranscriptSelectionPopover";
 import type { ChatFindRowContext } from "./chatFind/chatFindRows";
@@ -339,8 +341,6 @@ interface TimelineRowSharedState {
   agentModelLabeler: AgentModelLabeler | null;
   /** Agent messages that start a new speaker's stretch and carry an author line. */
   authorLineMessageIds: ReadonlySet<MessageId>;
-  /** A side answer's review or question, for the name its steps carry. */
-  sideAnswerContext: ReadonlyMap<SideTurnId, SideAnswerContext>;
   /** Room requests still open, by their request message. */
   openAgentRequestByMessageId: ReadonlyMap<MessageId, OrchestrationAgentRequest>;
   queuedFollowUpIds: ReadonlySet<string>;
@@ -376,9 +376,9 @@ interface TimelineRowSharedState {
   onAddTranscriptHighlightContext?:
     | ((selection: TranscriptHighlightContextSelection) => void)
     | undefined;
-  /** Opens or closes a landed review. */
-  onToggleSideAnswer: (sideTurnId: SideTurnId) => void;
-  /** Scrolls to a message: a side answer posted below, or its question. */
+  /** Opens or folds a side exchange's row in the chat. */
+  onSetSideAnswerOpen: (sideTurnId: SideTurnId, open: boolean) => void;
+  /** Scrolls to a message, or to a side exchange's row by its id. */
   onRevealMessage: (messageId: MessageId) => void;
   /** Shows a sent message's picked element again in the preview; absent
    *  outside the desktop app. */
@@ -660,7 +660,10 @@ function timelineMessageIndex(rows: ReadonlyArray<TimelineRow>, id: MessageId) {
   return rows.findIndex(
     (row) =>
       row.kind === "review-arrival" &&
-      (row.view.question.id === id || row.delivery?.id === id || row.view.answer?.id === id),
+      (row.id === id ||
+        row.view.question.id === id ||
+        row.delivery?.id === id ||
+        row.view.answer?.id === id),
   );
 }
 
@@ -891,7 +894,7 @@ export type NoteSuggestionResolver = (
   suggestion: ProjectNoteSuggestion,
   decision: "keep" | "discard",
 ) => Promise<void>;
-const NO_EXPANDED_SIDE_ANSWERS: ReadonlySet<SideTurnId> = new Set();
+const NO_OPENED_SIDE_TURNS: ReadonlyMap<SideTurnId, boolean> = new Map();
 const NO_FIND_OPEN_REQUESTS: ReadonlyMap<string, number> = new Map();
 /** Keys that scroll the list when it has focus. */
 const SCROLL_KEYS: ReadonlySet<string> = new Set([
@@ -1179,16 +1182,15 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     () => liveAgentTrackerSignature(turnAgents?.subagents ?? []),
     [turnAgents?.subagents],
   );
-  const [expandedSideTurnIds, setExpandedSideTurnIds] =
-    useState<ReadonlySet<SideTurnId>>(NO_EXPANDED_SIDE_ANSWERS);
-  const onToggleSideAnswer = useCallback((sideTurnId: SideTurnId) => {
-    setExpandedSideTurnIds((current) => {
-      const next = new Set(current);
-      if (!next.delete(sideTurnId)) {
-        next.add(sideTurnId);
-      }
-      return next;
-    });
+  // Side exchange rows the reader opened or folded. Each keeps its default
+  // until then (sideOpensByDefault). Kept here, so a row the list remounts
+  // keeps its fold.
+  const [openedSideTurns, setOpenedSideTurns] =
+    useState<ReadonlyMap<SideTurnId, boolean>>(NO_OPENED_SIDE_TURNS);
+  const onSetSideAnswerOpen = useCallback((sideTurnId: SideTurnId, open: boolean) => {
+    setOpenedSideTurns((current) =>
+      current.get(sideTurnId) === open ? current : new Map(current).set(sideTurnId, open),
+    );
   }, []);
   const roomAgentNames = useRoomAgentNames(roomAgents);
   // In a room with teammates each agent goes by its name there. Anywhere else
@@ -1232,7 +1234,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       revertTurnCountByUserMessageId,
       sideAnswers,
       pendingSideTurnIds,
-      expandedSideTurnIds,
+      openedSideTurns,
       openAgentRequestByMessageId,
       workingParticipantId,
       roomAgentNames,
@@ -1245,7 +1247,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       sideAnswers,
       pendingSideTurnIds,
       openAgentRequestByMessageId,
-      expandedSideTurnIds,
+      openedSideTurns,
       timelineEntries,
       isWorking,
       liveAgentCount,
@@ -1271,22 +1273,19 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const {
     anchorOwnsLiveAgents,
     authorLineMessageIds,
-    sideAnswerContext,
     sideAnswerRequests,
     threadStartCallsByTurn,
     resolvedProviderAuthReconnectIds,
   } = rowsShared;
-  // Index the full text of folded reviews once they land.
+  // Index the full text of folded side exchanges.
   const findOpen = useChatFindStore((state) => state.open);
   const findRows = useMemo(() => {
-    const folded = findOpen ? foldedReviews(sideAnswers, expandedSideTurnIds) : [];
-    return folded.length === 0
-      ? rows
-      : deriveMessagesTimelineRows({
-          ...rowsInput,
-          expandedSideTurnIds: new Set([...expandedSideTurnIds, ...folded]),
-        });
-  }, [expandedSideTurnIds, findOpen, rows, rowsInput, sideAnswers]);
+    const folded = findOpen ? foldedSideExchanges(sideAnswers, openedSideTurns) : [];
+    if (folded.length === 0) return rows;
+    const opened = new Map(openedSideTurns);
+    for (const sideTurnId of folded) opened.set(sideTurnId, true);
+    return deriveMessagesTimelineRows({ ...rowsInput, openedSideTurns: opened });
+  }, [findOpen, openedSideTurns, rows, rowsInput, sideAnswers]);
   // How many times find asked each folded row to open: each ask opens it,
   // even after the reader folded it again.
   const [findOpenRequests, setFindOpenRequests] =
@@ -1299,11 +1298,10 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     },
     [routeThreadKey],
   );
-  const onFindOpenSideExchange = useCallback((sideTurnId: SideTurnId) => {
-    setExpandedSideTurnIds((current) =>
-      current.has(sideTurnId) ? current : new Set([...current, sideTurnId]),
-    );
-  }, []);
+  const onFindOpenSideExchange = useCallback(
+    (sideTurnId: SideTurnId) => onSetSideAnswerOpen(sideTurnId, true),
+    [onSetSideAnswerOpen],
+  );
   // Read by the list's viewability callback, which the list keeps across renders.
   const visibleTurnReportRef = useRef({ rows, onVisibleTurnIdsChange });
   useEffect(() => {
@@ -2481,7 +2479,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       roomAgentNames,
       agentModelLabeler,
       authorLineMessageIds,
-      sideAnswerContext,
       openAgentRequestByMessageId,
       queuedFollowUpIds,
       sideAnswerRequests,
@@ -2500,7 +2497,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       ...(onContinueInNewThread ? { onContinueInNewThread } : {}),
       ...(onStopSideAnswer ? { onStopSideAnswer } : {}),
       ...(onInterrupt ? { onInterrupt } : {}),
-      onToggleSideAnswer,
+      onSetSideAnswerOpen,
       onRevealMessage,
       ...(onRevealPickedElement ? { onRevealPickedElement } : {}),
       onImageExpand,
@@ -2530,7 +2527,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       roomAgentNames,
       agentModelLabeler,
       authorLineMessageIds,
-      sideAnswerContext,
       openAgentRequestByMessageId,
       queuedFollowUpIds,
       sideAnswerRequests,
@@ -2549,7 +2545,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       onContinueInNewThread,
       onStopSideAnswer,
       onInterrupt,
-      onToggleSideAnswer,
+      onSetSideAnswerOpen,
       onRevealMessage,
       onRevealPickedElement,
       onImageExpand,
@@ -2804,6 +2800,10 @@ function rowBottomPadding(row: TimelineRow): string {
   switch (row.kind) {
     case "message":
       if (row.message.role !== "assistant") {
+        // Your side question's link or note sits 6px under the bubble.
+        if (row.noteBelow) return "pb-1.5";
+        // An agent's side question has its reply's row right under it.
+        if (row.message.fromAgent !== undefined && row.message.sideTurnId !== undefined) return "";
         // A question one agent asks another inside its own stretch keeps its
         // answer close under it.
         return row.message.fromAgent !== undefined && row.agentLine?.placement === "through"
@@ -2811,6 +2811,7 @@ function rowBottomPadding(row: TimelineRow): string {
           : "pb-4";
       }
       return row.turnSummary === null ? "pb-1" : "pb-2";
+    case "side-status":
     case "work":
     case "subagent-result":
     case "workflow-run":
@@ -2875,7 +2876,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
         rowBottomPadding(row),
         row.padTop && "pt-2",
         agentLine?.nested
-          ? (row.kind === "work" || row.kind === "message") && row.sideReview
+          ? (row.kind === "work" || row.kind === "message") && row.sideDetail
             ? "pl-14"
             : "pl-10"
           : "pl-5",
@@ -2883,7 +2884,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
         isActiveSearchTarget && "thread-search-target-pulse",
       )}
       data-review-detail={
-        (row.kind === "work" || row.kind === "message") && row.sideReview ? "" : undefined
+        (row.kind === "work" || row.kind === "message") && row.sideDetail ? "" : undefined
       }
       data-agent-line={agentLine?.placement}
       data-agent-nested-line={agentLine?.nested ?? undefined}
@@ -3430,8 +3431,19 @@ function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "me
   return (
     <div className="flex flex-col items-end">
       {addressee ? (
-        <div className="mb-1 pr-1 font-mono text-[10.5px] text-muted-foreground">
-          to {addressee.name}
+        <div
+          className="mb-1 pr-1 text-xs leading-4 text-muted-foreground select-none"
+          data-message-addressee=""
+        >
+          to{" "}
+          {addressee.entry ? (
+            <RoomAgentIcon
+              entry={addressee.entry}
+              className="mr-1 inline-flex size-3 align-[-2px]"
+              iconClassName="size-3"
+            />
+          ) : null}
+          <span className="font-medium text-foreground">{addressee.name}</span>
           {onTheSide ? " · on the side" : null}
         </div>
       ) : null}
@@ -3634,8 +3646,21 @@ function AgentMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "m
     return null;
   }
   const agentLine = row.agentLine;
+  // Asked from inside the asking agent's own stretch: its line says who asked.
+  const fromOwnStretch =
+    agentLine !== undefined && agentLine.agent === message.fromAgent?.participantId;
+  if (message.sideTurnId !== undefined) {
+    return (
+      <SideQuestionStep
+        row={row}
+        asked={
+          fromOwnStretch ? `Asked ${description.to}` : `${description.from} asked ${description.to}`
+        }
+      />
+    );
+  }
   // How the request ended, under its text: indented with the text when it
-  // is quoted. A side request's ending shows at the end of its block instead.
+  // is quoted. A side request's ending shows on its reply's row instead.
   const outcome = (quoted: boolean) =>
     description.outcomeNote !== null && message.sideTurnId === undefined ? (
       <p
@@ -3704,9 +3729,6 @@ function AgentMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "m
       </div>
     );
   }
-  // Asked from inside the asking agent's own stretch: its line says who asked.
-  const fromOwnStretch =
-    agentLine !== undefined && agentLine.agent === message.fromAgent?.participantId;
   return (
     <div
       className="group min-w-0 px-1 py-0.5"
@@ -3744,6 +3766,93 @@ function AgentMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "m
       {/* Inside the asker's stretch its line already sets the question off. */}
       {fromOwnStretch ? body : <div className="border-l border-border pl-3">{body}</div>}
       {outcome(!fromOwnStretch)}
+    </div>
+  );
+}
+
+/**
+ * An agent's question on the side, as a step in its line: "Asked Opus 5.5",
+ * then the question, at most three lines until it is opened. The row for the
+ * reply follows right under it. Opened, it stays open across remounts and
+ * find opens it for a match (agentMessageFolds.ts).
+ */
+function SideQuestionStep({
+  row,
+  asked,
+}: {
+  row: Extract<TimelineRow, { kind: "message" }>;
+  /** "Asked Opus 5.5", or "Neon asked Opus 5.5" outside the asker's line. */
+  asked: string;
+}) {
+  const ctx = use(TimelineRowCtx);
+  const { message } = row;
+  const text = message.text.trim();
+  const opened = useAgentMessageOpened(ctx.routeThreadKey, row.id);
+  // Kept in state: the text remounts when the step becomes a button.
+  const [textElement, setTextElement] = useState<HTMLSpanElement | null>(null);
+  // Whether three lines hide part of it, so there is more to open.
+  const [clamped, setClamped] = useState(false);
+  useLayoutEffect(() => {
+    const element = textElement;
+    // Measured again for new text, which can fill the same three lines.
+    if (!element || opened || text.length === 0) return;
+    const measure = () => {
+      if (element.isConnected) setClamped(element.scrollHeight > element.clientHeight + 1);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [opened, text, textElement]);
+  const opens = opened || clamped;
+  const content = (
+    <>
+      <MessageCircleQuestionMarkIcon aria-hidden className="mt-[3px] size-3.5 shrink-0" />
+      <span
+        ref={setTextElement}
+        className={cn("min-w-0 whitespace-pre-line wrap-anywhere", !opened && "line-clamp-3")}
+      >
+        <span className="font-medium text-foreground/80">{asked}</span>
+        {" · "}
+        {/* All of it is counted (chatFindRows): a match it hides opens it. */}
+        <span data-chat-find-body="" data-chat-find-folded={!opened && clamped ? "" : undefined}>
+          {text}
+        </span>
+      </span>
+    </>
+  );
+  const stepClass = "flex min-w-0 flex-1 items-start gap-[7px] text-left text-xs leading-5";
+  return (
+    <div
+      className="group flex min-w-0 items-start gap-1 px-1 py-0.5 text-muted-foreground"
+      data-room-agent-message="ask"
+      data-side-question=""
+      title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
+    >
+      {opens ? (
+        <button
+          type="button"
+          aria-expanded={opened}
+          data-scroll-anchor-ignore
+          className={cn(stepClass, "cursor-pointer transition-colors hover:text-foreground")}
+          onClick={() => setAgentMessageOpened(ctx.routeThreadKey, row.id, !opened)}
+        >
+          {content}
+        </button>
+      ) : (
+        <div className={stepClass}>{content}</div>
+      )}
+      {text.length > 0 ? (
+        <div className={AGENT_MESSAGE_COPY_CLASS}>
+          <MessageCopyButton
+            text={message.text}
+            ariaLabel="Copy question"
+            size="icon-xs"
+            variant="ghost"
+            className="-my-0.5 text-muted-foreground hover:text-foreground"
+          />
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -4374,9 +4483,6 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
                 row.message.agentModels?.[roomAgentKey(row.message.participantId)] ??
                 null
               }
-              onTheSide={row.message.sideTurnId !== undefined}
-
-              replyTo={row.sideReplyTo}
             />
           ) : null}
           {row.sideReview && (
@@ -5202,6 +5308,37 @@ function ReviewArrival({ row }: { row: Extract<TimelineRow, { kind: "review-arri
   const ctx = use(TimelineRowCtx);
   const view = row.view;
   const agents = messageAgentLabels(ctx.roomAgents, view.question, ctx.agentModelLabeler);
+  const live = sideLive(view);
+  const askerName = view.askedBy
+    ? (agents?.get(roomAgentKey(view.askedBy.participantId))?.name ?? null)
+    : null;
+  // Open, a question's row says who it answered: the answer is right below.
+  // One that ended any other way says how.
+  const tail =
+    view.kind === "review" || !row.expanded || live
+      ? undefined
+      : view.state === "answered"
+        ? `Answered ${view.askedBy ? (askerName ?? "the agent") : "you"}`
+        : (sideStatus(view) ?? sideResult(view));
+  const note =
+    row.delivery && ctx.queuedFollowUpIds.has(row.delivery.id)
+      ? `queued for ${askerName ?? "the caller"}`
+      : // Not while stopping: a cancelled answer is not delivered.
+        view.state === "answering" &&
+          askerName &&
+          ctx.openAgentRequestByMessageId.get(view.question.id)?.replyAsMessage
+        ? `goes to ${askerName} when done`
+        : null;
+  // An agent's request says why it ended (a timeout, the agent leaving). A
+  // failure keeps the answer's own error.
+  const outcomeNote =
+    view.kind === "ask" && view.askedBy && view.question.requestOutcome !== "failed"
+      ? (describeRoomAgentMessage({
+          message: view.question,
+          labels: agents ?? null,
+          openStatus: null,
+        })?.outcomeNote ?? null)
+      : null;
   return (
     <div className={row.agentLine ? "pl-4" : "-ml-5"}>
       {row.expanded && (view.answer || view.steps.length > 0) && (
@@ -5213,116 +5350,53 @@ function ReviewArrival({ row }: { row: Extract<TimelineRow, { kind: "review-arri
         agents={agents ?? null}
         names={ctx.roomAgentNames}
         open={row.expanded}
-        queued={!!row.delivery && ctx.queuedFollowUpIds.has(row.delivery.id)}
-        toggle={() => ctx.onToggleSideAnswer(view.sideTurnId)}
+        note={note}
+        {...(tail !== undefined ? { tail } : {})}
+        {...(live && ctx.onStopSideAnswer ? { stop: ctx.onStopSideAnswer } : {})}
+        toggle={() => ctx.onSetSideAnswerOpen(view.sideTurnId, !row.expanded)}
       />
-      {row.expanded && !view.answer && (
-        <p className="pb-2 pl-6 text-xs wrap-anywhere">{sideResult(view)}</p>
+      {/* Why it ended, above any steps and partial answer. */}
+      {row.expanded && !live && (outcomeNote !== null || !view.answer) && (
+        <p className="pb-2 pl-6 text-xs wrap-anywhere text-muted-foreground" data-side-outcome="">
+          {outcomeNote ?? sideResult(view)}
+        </p>
       )}
     </div>
   );
 }
 
 function SideStatusTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "side-status" }> }) {
-  const {
-    roomAgents,
-    agentModelLabeler,
-    openAgentRequestByMessageId,
-    onStopSideAnswer,
-    onRevealMessage,
-  } = use(TimelineRowCtx);
+  const { roomAgents, agentModelLabeler, onRevealMessage } = use(TimelineRowCtx);
   // The question names its answerer as it was asked.
   const labels = messageAgentLabels(roomAgents, row.question, agentModelLabeler);
-  const agent = labels?.get(roomAgentKey(row.participantId));
-  const name = agent?.name ?? "The agent";
-  const underYourQuestion = row.question.fromAgent === undefined;
+  const name = labels?.get(roomAgentKey(row.participantId))?.name ?? "The agent";
   if (row.state === "answered-below") {
-    // The working agent went on while this was answered: the answer was
-    // posted where the chat had got to, and this line leads to it.
-    const answerMessageId = row.answerMessageId;
+    // The main agent went on while this was answered: the answer landed where
+    // the chat had got to, and this link leads down to its row.
     return (
-      <div
-        className={cn("py-1", underYourQuestion && "flex justify-end")}
-        data-side-answer-status={row.state}
-      >
+      <div className="flex justify-end" data-side-answer-status={row.state}>
         <button
           type="button"
-          disabled={answerMessageId === null}
-          className="inline-flex max-w-full cursor-pointer items-center gap-1 pl-1 text-xs leading-4 text-muted-foreground/70 transition-colors hover:text-foreground disabled:cursor-default"
-          onClick={() => {
-            if (answerMessageId !== null) onRevealMessage(answerMessageId);
-          }}
+          className="inline-flex max-w-full cursor-pointer items-center gap-1 pr-1 text-xs leading-4 text-muted-foreground transition-colors select-none hover:text-foreground"
+          onClick={() => onRevealMessage(row.rowId as MessageId)}
         >
           <ArrowDownIcon aria-hidden className="size-3 shrink-0" />
-
-          <span className="min-w-0 truncate">{name}&rsquo;s answer is below</span>
+          Answered below
         </button>
       </div>
     );
   }
-  if (row.state === "answering" || row.state === "stopping") {
-    const stopping = row.state === "stopping";
-    if (row.compact)
-      return (
-        <p
-          data-side-answer-status={row.state}
-          className="py-1 text-right text-xs leading-4 text-muted-foreground"
-        >
-          {name} is {stopping ? "stopping" : "answering"}
-        </p>
-      );
-    return (
-      <div
-        className="flex flex-wrap items-center gap-1.5 py-1 pl-1 text-xs leading-4 text-muted-foreground/70"
-        data-side-answer-status={row.state}
-      >
-        <WorkingAnchorDots state="working" className="relative -top-px -mr-0.5 shrink-0" />
-        <span className="min-w-0 truncate">
-          {name} · {stopping ? "stopping" : (row.liveStep ?? "answering")}
-          {!stopping &&
-            openAgentRequestByMessageId.get(row.question.id)?.replyAsMessage &&
-            labels?.get(roomAgentKey(row.question.fromAgent?.participantId)) &&
-            ` · goes to ${labels.get(roomAgentKey(row.question.fromAgent?.participantId))!.name} when done`}
-        </span>
-        {!stopping && onStopSideAnswer && (
-          <>
-            <span className="text-muted-foreground/35">·</span>
-            <button
-              type="button"
-              className="hover:text-foreground"
-              onClick={() => onStopSideAnswer(row.sideTurnId)}
-            >
-              Stop
-            </button>
-          </>
-        )}
-      </div>
-    );
-  }
-  // An agent's request says why it ended (a timeout, the agent leaving); a
-  // failure keeps the side answer's own error.
-  const outcomeNote =
-    row.question.requestOutcome === "failed"
-      ? null
-      : (describeRoomAgentMessage({
-          message: row.question,
-          labels,
-          openStatus: null,
-        })?.outcomeNote ?? null);
   return (
     <p
       className={cn(
-        "pl-1 text-xs leading-4",
-        row.state === "failed" && outcomeNote === null
-          ? "text-destructive-foreground"
-          : "text-muted-foreground/70",
+        "pr-1 text-right text-xs leading-4",
+        row.state === "failed" ? "text-destructive-foreground" : "text-muted-foreground",
       )}
       data-side-answer-status={row.state}
     >
-      {outcomeNote ??
-        (row.state === "failed"
-          ? `${name} couldn't answer${row.error ? `: ${row.error}` : "."}`
-          : `Stopped before ${name} finished.`)}
+      {row.state === "failed"
+        ? `${name} couldn't answer${row.error ? `: ${row.error}` : "."}`
+        : `Stopped before ${name} finished.`}
     </p>
   );
 }
@@ -5348,7 +5422,6 @@ const WorkGroupSection = memo(function WorkGroupSection({
     turnDiffSummaryByTurnId,
     onOpenAgentsPanel,
     anchorOwnsLiveAgents,
-    sideAnswerContext,
     threadStartCallsByTurn,
     resolvedProviderAuthReconnectIds,
   } = use(TimelineRowCtx);
@@ -5462,12 +5535,6 @@ const WorkGroupSection = memo(function WorkGroupSection({
           agent={row.agentLine.agent}
           turnId={row.agentLine.turnId}
           asWritten={row.agentLine.asWritten}
-          onTheSide={row.sideTurnId !== undefined}
-          replyTo={
-            row.sideTurnId !== undefined
-              ? sideAnswerContext.get(row.sideTurnId)?.replyTo
-              : undefined
-          }
         />
       ) : null}
       {showTracker && onOpenAgentsPanel ? (
@@ -6897,9 +6964,6 @@ function AgentAuthorLine({
   agent,
   turnId,
   asWritten,
-  onTheSide = false,
-
-  replyTo,
   children,
 }: {
   /** A room agent, or null for the thread's own. */
@@ -6910,13 +6974,7 @@ function AgentAuthorLine({
   asWritten: MessageAgentModel | null;
   /** More about the message after the name: who it went to, and why. */
   children?: ReactNode;
-  /** A read-only answer given while another agent worked. */
-  onTheSide?: boolean;
-  /** A side answer posted below the work that went on after its question:
-   *  the question, to go back to. */
-  replyTo?: ChatMessage | undefined;
 }) {
-  const { onRevealMessage } = use(TimelineRowCtx);
   const label = use(TimelineAgentLabelCtx)(agent, turnId, asWritten);
   if (!label) {
     // The thread's own agent with no name to give (MessagesTimeline's
@@ -6940,24 +6998,6 @@ function AgentAuthorLine({
         </>
       ) : null}
       {children}
-      {onTheSide && label.reasoning ? <span className="text-muted-foreground/50">·</span> : null}
-      {onTheSide ? <span className="text-muted-foreground">on the side</span> : null}
-      {replyTo ? (
-        <button
-          type="button"
-          className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1 text-muted-foreground transition-colors hover:text-foreground"
-          onClick={() => onRevealMessage(replyTo.id)}
-        >
-          <ArrowUpIcon aria-hidden className="size-3 shrink-0" />
-          <span className="min-w-0 truncate">{`answering “${questionSnippet(replyTo.text)}”`}</span>
-        </button>
-      ) : null}
     </div>
   );
-}
-
-/** A question's first words, for a link back to it. */
-function questionSnippet(text: string): string {
-  const line = text.trim().replace(/\s+/g, " ");
-  return line.length > 48 ? `${line.slice(0, 47).trimEnd()}…` : line;
 }

@@ -230,7 +230,7 @@ export default function ChatFindSession(props: ChatFindSessionProps) {
       if (findRow.kind === "review-arrival") callbacks.onOpenSideExchange(findRow.view.sideTurnId);
       const drawnIndex = rowsRef.current.findIndex((row) => row.id === match.rowId);
       if (drawnIndex < 0) {
-        // Folded out of the list (a landed review): open
+        // Folded out of the list (a side exchange's folded row): open
         // its exchange, and jump once the list draws it.
         if (findRow.kind === "message" && findRow.message.sideTurnId !== undefined) {
           callbacks.onOpenSideExchange(findRow.message.sideTurnId);

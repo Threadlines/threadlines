@@ -1,20 +1,15 @@
 /**
  * What the chat's rows read from the rows as a whole, through the timeline's
- * shared row context: which messages carry an author line, what a side
- * answer's steps are named by, the room requests messages answer, each turn's
- * `thread_start` calls, and which sign-in steps a later reply resolved.
+ * shared row context: which messages carry an author line, the room requests
+ * messages answer, each turn's `thread_start` calls, and which sign-in steps a
+ * later reply resolved.
  *
  * The rows change on every live update (a step starting, a reply streaming
  * in), and a new context value redraws every row on screen. So each part
  * keeps its identity from last time while what it holds is the same, and a
  * live update redraws only the rows it changed.
  */
-import type {
-  MessageId,
-  RoomAgentRequestId,
-  SideTurnId,
-  ThreadParticipantId,
-} from "@threadlines/contracts";
+import type { MessageId, RoomAgentRequestId, ThreadParticipantId } from "@threadlines/contracts";
 import { shallow } from "zustand/vanilla/shallow";
 
 import { parseThreadStartResult, type ThreadStartCall } from "../../childThreads";
@@ -24,18 +19,12 @@ import type { MessagesTimelineRow } from "./MessagesTimeline.logic";
 
 type TimelineWorkEntry = Extract<MessagesTimelineRow, { kind: "work" }>["groupedEntries"][number];
 
-/** What a side answer's name says when its steps carry it: the question it links back to. */
-export interface SideAnswerContext {
-  readonly replyTo?: ChatMessage;
-}
-
 export interface TimelineRowsShared {
   /** The working anchor is mounted at the tail: live agents' status rows
    *  render there and only there. */
   readonly anchorOwnsLiveAgents: boolean;
   /** Agent messages that head their agent's stretch or side answer. */
   readonly authorLineMessageIds: ReadonlySet<MessageId>;
-  readonly sideAnswerContext: ReadonlyMap<SideTurnId, SideAnswerContext>;
   /** The messages that made room requests (asks, reviews, invites). */
   readonly sideAnswerRequests: ReadonlyMap<RoomAgentRequestId, ChatMessage>;
   /** Every finished `thread_start` call, by turn: a call's record reads its turn's. */
@@ -47,7 +36,6 @@ export interface TimelineRowsShared {
 export const NO_TIMELINE_ROWS_SHARED: TimelineRowsShared = {
   anchorOwnsLiveAgents: false,
   authorLineMessageIds: new Set(),
-  sideAnswerContext: new Map(),
   sideAnswerRequests: new Map(),
   threadStartCallsByTurn: new Map(),
   resolvedProviderAuthReconnectIds: new Set(),
@@ -67,9 +55,6 @@ export function deriveTimelineRowsShared(
       previous.authorLineMessageIds,
       collectAuthorLineMessageIds(rows),
       shallow,
-    ),
-    sideAnswerContext: keep(previous.sideAnswerContext, collectSideAnswerContext(rows), (a, b) =>
-      sameMap(a, b, shallow),
     ),
     sideAnswerRequests: keep(previous.sideAnswerRequests, collectSideAnswerRequests(rows), shallow),
     threadStartCallsByTurn: keep(
@@ -115,18 +100,6 @@ function collectAuthorLineMessageIds(rows: ReadonlyArray<MessagesTimelineRow>): 
     }
   }
   return ids;
-}
-
-function collectSideAnswerContext(
-  rows: ReadonlyArray<MessagesTimelineRow>,
-): Map<SideTurnId, SideAnswerContext> {
-  const context = new Map<SideTurnId, SideAnswerContext>();
-  for (const row of rows) {
-    if (row.kind === "message" && row.message.sideTurnId !== undefined) {
-      if (row.sideReplyTo) context.set(row.message.sideTurnId, { replyTo: row.sideReplyTo });
-    }
-  }
-  return context;
 }
 
 function collectSideAnswerRequests(
