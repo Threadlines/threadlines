@@ -8,7 +8,13 @@ import {
   COMPOSER_INLINE_SKILL_CHIP_CLASS_NAME,
   SKILL_CHIP_ICON_SVG,
 } from "../composerInlineChip";
-import { splitSearchTextHighlightSegments } from "../../lib/searchTextHighlight";
+import {
+  findSearchTextHighlightSpans,
+  sliceSearchTextHighlightSegments,
+  splitSearchTextHighlightSegments,
+  type SearchTextHighlightSegment,
+  type SearchTextHighlightSpan,
+} from "../../lib/searchTextHighlight";
 import { findInlineTokenSpans, type InlineSkill } from "../../lib/inlineMarkdownTokens";
 import { ChatWebLink } from "./ChatWebLink";
 
@@ -37,43 +43,10 @@ interface InlineToken {
   readonly node: ReactNode;
 }
 
-/** The nodes that replace each token span, in order. */
-function collectInlineTokens(text: string, context: InlineMarkdownContext): InlineToken[] {
-  const renderBareImagePath = context.renderBareImagePath;
-  return findInlineTokenSpans(text, {
-    skills: context.skills,
-    bareImagePaths: renderBareImagePath !== undefined,
-  }).map((span) => ({
-    start: span.start,
-    end: span.end,
-    node:
-      span.kind === "skill" ? (
-        <SkillChip
-          key={`${span.start}:${span.skill.name}`}
-          skill={span.skill}
-          rawText={span.rawText}
-        />
-      ) : span.kind === "localhost" ? (
-        <ChatWebLink
-          key={`link:${span.start}`}
-          href={span.url}
-          threadRef={context.threadRef ?? null}
-        >
-          {span.text}
-        </ChatWebLink>
-      ) : (
-        renderBareImagePath?.({ path: span.path, key: `image:${span.start}` })
-      ),
-  }));
-}
-
-export function SearchHighlightedInlineText(props: { text: string; query?: string | undefined }) {
-  if (!props.query) {
-    return <>{props.text}</>;
-  }
+function renderHighlightSegments(segments: ReadonlyArray<SearchTextHighlightSegment>): ReactNode {
   return (
     <>
-      {splitSearchTextHighlightSegments(props.text, props.query).map((segment) =>
+      {segments.map((segment) =>
         segment.highlighted ? (
           <mark
             key={`match:${segment.start}:${segment.end}`}
@@ -89,10 +62,65 @@ export function SearchHighlightedInlineText(props: { text: string; query?: strin
   );
 }
 
+/** The nodes that replace each token span, in order. */
+function collectInlineTokens(
+  text: string,
+  context: InlineMarkdownContext,
+  highlightSpans: ReadonlyArray<SearchTextHighlightSpan>,
+): InlineToken[] {
+  const renderBareImagePath = context.renderBareImagePath;
+  return findInlineTokenSpans(text, {
+    skills: context.skills,
+    bareImagePaths: renderBareImagePath !== undefined,
+  }).map((span) => ({
+    start: span.start,
+    end: span.end,
+    node:
+      span.kind === "skill" ? (
+        <SkillChip
+          key={`${span.start}:${span.skill.name}`}
+          skill={span.skill}
+          rawText={span.rawText}
+        />
+      ) : span.kind === "localhost" || span.kind === "web-link" ? (
+        <ChatWebLink
+          key={`link:${span.start}`}
+          href={span.url}
+          threadRef={context.threadRef ?? null}
+          className="web-link"
+        >
+          {highlightSpans.length > 0
+            ? renderHighlightSegments(
+                sliceSearchTextHighlightSegments(text, highlightSpans, span.start, span.end),
+              )
+            : span.text}
+        </ChatWebLink>
+      ) : (
+        renderBareImagePath?.({ path: span.path, key: `image:${span.start}` })
+      ),
+  }));
+}
+
+export function SearchHighlightedInlineText(props: { text: string; query?: string | undefined }) {
+  if (!props.query) {
+    return <>{props.text}</>;
+  }
+  return renderHighlightSegments(splitSearchTextHighlightSegments(props.text, props.query));
+}
+
 export function SkillInlineText(props: { text: string } & InlineMarkdownContext) {
-  const tokens = collectInlineTokens(props.text, props);
+  const highlightSpans = props.searchHighlightQuery
+    ? findSearchTextHighlightSpans(props.text, props.searchHighlightQuery)
+    : [];
+  const tokens = collectInlineTokens(props.text, props, highlightSpans);
   if (tokens.length === 0) {
-    return <SearchHighlightedInlineText text={props.text} query={props.searchHighlightQuery} />;
+    return highlightSpans.length > 0 ? (
+      renderHighlightSegments(
+        sliceSearchTextHighlightSegments(props.text, highlightSpans, 0, props.text.length),
+      )
+    ) : (
+      <>{props.text}</>
+    );
   }
 
   const nodes: ReactNode[] = [];
@@ -100,11 +128,15 @@ export function SkillInlineText(props: { text: string } & InlineMarkdownContext)
   for (const token of tokens) {
     if (token.start > cursor) {
       nodes.push(
-        <SearchHighlightedInlineText
-          key={`text:${cursor}:${token.start}`}
-          text={props.text.slice(cursor, token.start)}
-          query={props.searchHighlightQuery}
-        />,
+        highlightSpans.length > 0 ? (
+          <span key={`text:${cursor}:${token.start}`}>
+            {renderHighlightSegments(
+              sliceSearchTextHighlightSegments(props.text, highlightSpans, cursor, token.start),
+            )}
+          </span>
+        ) : (
+          <span key={`text:${cursor}:${token.start}`}>{props.text.slice(cursor, token.start)}</span>
+        ),
       );
     }
     nodes.push(token.node);
@@ -113,11 +145,15 @@ export function SkillInlineText(props: { text: string } & InlineMarkdownContext)
 
   if (cursor < props.text.length) {
     nodes.push(
-      <SearchHighlightedInlineText
-        key={`text:${cursor}:${props.text.length}`}
-        text={props.text.slice(cursor)}
-        query={props.searchHighlightQuery}
-      />,
+      highlightSpans.length > 0 ? (
+        <span key={`text:${cursor}:${props.text.length}`}>
+          {renderHighlightSegments(
+            sliceSearchTextHighlightSegments(props.text, highlightSpans, cursor, props.text.length),
+          )}
+        </span>
+      ) : (
+        <span key={`text:${cursor}:${props.text.length}`}>{props.text.slice(cursor)}</span>
+      ),
     );
   }
   return <>{nodes}</>;

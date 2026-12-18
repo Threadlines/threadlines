@@ -985,11 +985,7 @@ function MarkdownCode({
   if (localhostUrl) {
     return (
       <code {...props} className={className}>
-        <ChatWebLink
-          href={localhostUrl}
-          threadRef={threadRef}
-          className={CLICKABLE_INLINE_CODE_CLASS_NAME}
-        >
+        <ChatWebLink href={localhostUrl} threadRef={threadRef}>
           {renderedChildren}
         </ChatWebLink>
       </code>

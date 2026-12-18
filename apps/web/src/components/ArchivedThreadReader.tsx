@@ -5,7 +5,11 @@ import { useEffect } from "react";
 
 import { readEnvironmentApi } from "../environmentApi";
 import { useThreadActions } from "../hooks/useThreadActions";
-import { splitSearchTextHighlightSegments } from "../lib/searchTextHighlight";
+import { LinkifiedText } from "../lib/linkifiedText";
+import {
+  findSearchTextHighlightSpans,
+  sliceSearchTextHighlightSegments,
+} from "../lib/searchTextHighlight";
 import type { EnvironmentArchivedThread } from "../lib/threadSearchReactQuery";
 import { selectSidebarThreadSummaryByRef, useStore } from "../store";
 import { buildThreadRouteParams } from "../threadRoutes";
@@ -111,23 +115,38 @@ export function ArchivedThreadReader({
         ) : (
           conversation.data.messages.map((message) => {
             const selected = message.id === thread.message?.messageId;
+            const highlightSpans = selected
+              ? findSearchTextHighlightSpans(message.text, query)
+              : [];
             return (
               <div key={message.id} ref={selected ? revealMatch : undefined}>
                 <p className="mb-1 text-xs font-medium text-muted-foreground">
                   {{ user: "You", assistant: "Assistant", system: "System" }[message.role]}
                 </p>
                 <div className="whitespace-pre-wrap wrap-anywhere select-text">
-                  {selected
-                    ? splitSearchTextHighlightSegments(message.text, query).map((segment) =>
-                        segment.highlighted ? (
-                          <mark key={segment.start} className="thread-search-palette-match">
-                            {segment.text}
-                          </mark>
-                        ) : (
-                          segment.text
-                        ),
-                      )
-                    : message.text}
+                  <LinkifiedText
+                    text={message.text}
+                    threadRef={null}
+                    renderText={
+                      highlightSpans.length > 0
+                        ? (segmentText, segmentStart) =>
+                            sliceSearchTextHighlightSegments(
+                              message.text,
+                              highlightSpans,
+                              segmentStart,
+                              segmentStart + segmentText.length,
+                            ).map((segment) =>
+                              segment.highlighted ? (
+                                <mark key={segment.start} className="thread-search-palette-match">
+                                  {segment.text}
+                                </mark>
+                              ) : (
+                                segment.text
+                              ),
+                            )
+                        : undefined
+                    }
+                  />
                 </div>
                 {message.attachments?.map((file) => (
                   <p key={file.id} className="truncate text-muted-foreground">

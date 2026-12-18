@@ -10,6 +10,7 @@ import {
   type ComposerPromptEditorHandle,
   type ComposerSkillAvailability,
 } from "./ComposerPromptEditor";
+import { isMacPlatform } from "../lib/utils";
 import { resetTestPage } from "../lib/testPage.browser-harness";
 
 function EditorHarness(props: {
@@ -17,6 +18,7 @@ function EditorHarness(props: {
   initialValue?: string;
   skillAvailability?: ComposerSkillAvailability;
   highlightWorkflowKeyword?: boolean;
+  disabled?: boolean;
 }) {
   const [value, setValue] = useState(props.initialValue ?? "");
   const [cursor, setCursor] = useState(0);
@@ -30,7 +32,7 @@ function EditorHarness(props: {
         terminalContexts={[]}
         skills={[]}
         recognizedSlashCommands={props.recognizedSlashCommands}
-        disabled={false}
+        disabled={props.disabled ?? false}
         placeholder="Type here"
         onRemoveTerminalContext={vi.fn()}
         onChange={(nextValue, nextCursor) => {
@@ -198,6 +200,292 @@ describe("ComposerPromptEditor skill chip", () => {
     await expect
       .poll(() => document.querySelectorAll("[data-composer-skill-stale]"))
       .toHaveLength(1);
+    await screen.unmount();
+  });
+});
+
+describe("ComposerPromptEditor web links", () => {
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await resetTestPage();
+  });
+
+  const linkTokens = () =>
+    [...document.querySelectorAll<HTMLElement>(".composer-link-token")].map(
+      (node) => node.textContent,
+    );
+
+  it("styles typed URLs and bare localhost addresses while keeping plain text and editing intact", async () => {
+    const screen = await render(
+      <EditorHarness recognizedSlashCommands={[]} highlightWorkflowKeyword />,
+    );
+    await typeIntoEditor("check https://x.com/ultracode and localhost:5173.");
+    await expect.poll(linkTokens).toEqual(["https://x.com/ultracode", "localhost:5173"]);
+    expect(document.querySelectorAll(".composer-keyword-token")).toHaveLength(0);
+    expect(document.querySelector(".composer-link-token")?.getAttribute("spellcheck")).toBe(
+      "false",
+    );
+    await expect
+      .poll(() => page.getByTestId("composer-prompt-value").query()?.textContent)
+      .toBe("check https://x.com/ultracode and localhost:5173.");
+    // Typing a URL never opens the floating link pill.
+    expect(document.querySelector("[data-composer-link-pill]")).toBeNull();
+    await screen.unmount();
+  });
+
+  it("extends a typed URL cleanly and demotes it when broken", async () => {
+    const screen = await render(<EditorHarness recognizedSlashCommands={[]} />);
+    await typeIntoEditor("https://example.com");
+    await expect.poll(linkTokens).toEqual(["https://example.com"]);
+
+    await userEvent.keyboard("/docs next");
+    await expect.poll(linkTokens).toEqual(["https://example.com/docs"]);
+    await expect
+      .poll(() => page.getByTestId("composer-prompt-value").query()?.textContent)
+      .toBe("https://example.com/docs next");
+
+    // Prefixing a letter before the scheme breaks the URL and demotes it to plain text.
+    await screen.unmount();
+    const screen2 = await render(
+      <EditorHarness recognizedSlashCommands={[]} initialValue="https://example.com" />,
+    );
+    await expect.poll(linkTokens).toEqual(["https://example.com"]);
+    await page.getByTestId("composer-editor").click();
+    await userEvent.keyboard("{ArrowLeft>19/}x");
+    await expect
+      .poll(() => page.getByTestId("composer-prompt-value").query()?.textContent)
+      .toBe("xhttps://example.com");
+    await expect.poll(linkTokens).toEqual([]);
+    await screen2.unmount();
+  });
+
+  it("opens the floating link pill on click, marks the link active, copies, and dismisses cleanly", async () => {
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const screen = await render(
+      <div style={{ paddingTop: "80px" }}>
+        <EditorHarness
+          recognizedSlashCommands={[]}
+          initialValue="compare with https://linear.app/docs/display and localhost:5173"
+        />
+      </div>,
+    );
+    await expect.poll(linkTokens).toEqual(["https://linear.app/docs/display", "localhost:5173"]);
+
+    const linkSpan = document.querySelector<HTMLElement>(".composer-link-token")!;
+    await userEvent.click(linkSpan);
+
+    const toolbar = page.getByRole("toolbar", { name: "Link actions" });
+    await expect.element(toolbar).toBeVisible();
+    expect(linkSpan.hasAttribute("data-link-active")).toBe(true);
+
+    const openLink = page.getByRole("link", { name: "Open" });
+    await expect.element(openLink).toHaveAttribute("href", "https://linear.app/docs/display");
+    await expect.element(openLink).toHaveAttribute("target", "_blank");
+
+    // Pressing Escape dismisses the pill and clears data-link-active.
+    await userEvent.keyboard("{Escape}");
+    await expect.poll(() => document.querySelector("[data-composer-link-pill]")).toBeNull();
+    expect(linkSpan.hasAttribute("data-link-active")).toBe(false);
+
+    // Clicking the bare localhost link opens the pill with the http:// href and Copy copies it.
+    const localhostSpan = document.querySelectorAll<HTMLElement>(".composer-link-token")[1]!;
+    await userEvent.click(localhostSpan);
+    await expect.element(page.getByRole("toolbar", { name: "Link actions" })).toBeVisible();
+    await expect
+      .element(page.getByRole("link", { name: "Open" }))
+      .toHaveAttribute("href", "http://localhost:5173");
+
+    await page.getByRole("button", { name: "Copy" }).click();
+    expect(writeText).toHaveBeenCalledWith("http://localhost:5173");
+    await expect.poll(() => document.querySelector("[data-composer-link-pill]")).toBeNull();
+    await screen.unmount();
+  });
+
+  it("uses touch placement above the composer edge after a touch tap", async () => {
+    const screen = await render(
+      <div style={{ paddingTop: "80px" }}>
+        <EditorHarness
+          recognizedSlashCommands={[]}
+          initialValue="check https://example.com/mobile"
+        />
+      </div>,
+    );
+    await expect.poll(linkTokens).toEqual(["https://example.com/mobile"]);
+
+    const linkSpan = document.querySelector<HTMLElement>(".composer-link-token")!;
+    const editorEl = page.getByTestId("composer-editor").element() as HTMLElement;
+    editorEl.focus();
+    const textNode = linkSpan.firstChild;
+    if (textNode) {
+      const range = document.createRange();
+      range.setStart(textNode, 8);
+      range.collapse(true);
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+    }
+    linkSpan.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        pointerType: "touch",
+        clientX: 40,
+        clientY: 90,
+      }),
+    );
+    linkSpan.dispatchEvent(
+      new MouseEvent("click", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        clientX: 40,
+        clientY: 90,
+      }),
+    );
+
+    await expect
+      .poll(() =>
+        document
+          .querySelector("[data-composer-link-pill]")
+          ?.getAttribute("data-composer-link-pill"),
+      )
+      .toBe("touch");
+    await screen.unmount();
+  });
+
+  it("tracks modifier state and opens the link on Cmd/Ctrl+click without showing the pill", async () => {
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    const isMac = isMacPlatform(navigator.platform);
+    const screen = await render(
+      <EditorHarness
+        recognizedSlashCommands={[]}
+        initialValue="open https://vite.dev/config/server-options please"
+      />,
+    );
+    await expect.poll(linkTokens).toEqual(["https://vite.dev/config/server-options"]);
+
+    const editorEl = page.getByTestId("composer-editor").element() as HTMLElement;
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: isMac ? "Meta" : "Control",
+        metaKey: isMac,
+        ctrlKey: !isMac,
+      }),
+    );
+    await expect.poll(() => editorEl.hasAttribute("data-link-modifier")).toBe(true);
+
+    const linkSpan = document.querySelector<HTMLElement>(".composer-link-token")!;
+    linkSpan.dispatchEvent(
+      new MouseEvent("mousedown", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        metaKey: isMac,
+        ctrlKey: !isMac,
+      }),
+    );
+    linkSpan.dispatchEvent(
+      new MouseEvent("click", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        metaKey: isMac,
+        ctrlKey: !isMac,
+      }),
+    );
+
+    expect(openSpy).toHaveBeenCalledWith(
+      "https://vite.dev/config/server-options",
+      "_blank",
+      "noopener,noreferrer",
+    );
+    expect(document.querySelector("[data-composer-link-pill]")).toBeNull();
+
+    window.dispatchEvent(
+      new KeyboardEvent("keyup", {
+        key: isMac ? "Meta" : "Control",
+        metaKey: false,
+        ctrlKey: false,
+      }),
+    );
+    await expect.poll(() => editorEl.hasAttribute("data-link-modifier")).toBe(false);
+    await screen.unmount();
+  });
+
+  it("keeps the preceding plain-text DOM node intact when promoting a typed URL", async () => {
+    const screen = await render(<EditorHarness recognizedSlashCommands={[]} />);
+    await typeIntoEditor("mispeling before https://");
+    const editorEl = page.getByTestId("composer-editor").element() as HTMLElement;
+    const findLeadingTextNode = () => {
+      const walker = document.createTreeWalker(editorEl, NodeFilter.SHOW_TEXT);
+      return walker.nextNode();
+    };
+    const beforeTextNode = findLeadingTextNode();
+    expect(beforeTextNode?.textContent).toBe("mispeling before https://");
+
+    await userEvent.keyboard("x");
+    await expect.poll(linkTokens).toEqual(["https://x"]);
+    const afterTextNode = findLeadingTextNode();
+    expect(afterTextNode).toBe(beforeTextNode);
+    expect(afterTextNode?.textContent).toBe("mispeling before ");
+    await screen.unmount();
+  });
+
+  it("dismisses the link pill permanently when the editor is disabled", async () => {
+    const screen = await render(
+      <div style={{ paddingTop: "80px" }}>
+        <EditorHarness
+          recognizedSlashCommands={[]}
+          initialValue="visit https://example.com/docs"
+          disabled={false}
+        />
+      </div>,
+    );
+    await expect.poll(linkTokens).toEqual(["https://example.com/docs"]);
+
+    const linkSpan = document.querySelector<HTMLElement>(".composer-link-token")!;
+    await userEvent.click(linkSpan);
+    await expect.element(page.getByRole("toolbar", { name: "Link actions" })).toBeVisible();
+
+    await screen.rerender(
+      <div style={{ paddingTop: "80px" }}>
+        <EditorHarness
+          recognizedSlashCommands={[]}
+          initialValue="visit https://example.com/docs"
+          disabled={true}
+        />
+      </div>,
+    );
+    await expect.poll(() => document.querySelector("[data-composer-link-pill]")).toBeNull();
+
+    await screen.rerender(
+      <div style={{ paddingTop: "80px" }}>
+        <EditorHarness
+          recognizedSlashCommands={[]}
+          initialValue="visit https://example.com/docs"
+          disabled={false}
+        />
+      </div>,
+    );
+    expect(document.querySelector("[data-composer-link-pill]")).toBeNull();
+    await screen.unmount();
+  });
+
+  it("promotes hundreds of pasted URLs cleanly without losing text", async () => {
+    const manyUrls = Array.from({ length: 400 }, (_, index) => `https://example.com/${index}`).join(
+      " ",
+    );
+    const screen = await render(
+      <EditorHarness recognizedSlashCommands={[]} initialValue={manyUrls} />,
+    );
+    await expect.poll(() => document.querySelectorAll(".composer-link-token").length).toBe(400);
+    await expect
+      .poll(() => page.getByTestId("composer-prompt-value").query()?.textContent)
+      .toBe(manyUrls);
     await screen.unmount();
   });
 });

@@ -3,13 +3,14 @@
  *
  * @module threadErrorNotice
  */
-import type { OrchestrationUsageLimitWindow } from "@threadlines/contracts";
+import type { OrchestrationUsageLimitWindow, ScopedThreadRef } from "@threadlines/contracts";
 import { isProviderPlanGateMessage } from "@threadlines/shared/providerPlan";
 import { ChevronDownIcon, ExternalLinkIcon, RefreshCwIcon, RotateCcwIcon } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { useRelativeTimeTick } from "~/hooks/useRelativeTimeTick";
 import { openExternalUrl } from "../../lib/externalLinks";
+import { LinkifiedText } from "../../lib/linkifiedText";
 import type { ProviderAuthReconnectPrompt } from "../ChatView.logic";
 import { formatProviderRateLimitResetCreditTooltip } from "../ProviderRateLimitResetCredit";
 import { Button } from "../ui/button";
@@ -89,6 +90,7 @@ export function buildThreadErrorNotice({
   accountSwitch,
   planUpgradeUrl,
   signIn,
+  threadRef = null,
   onDismiss,
 }: {
   error: string | null;
@@ -106,6 +108,7 @@ export function buildThreadErrorNotice({
   planUpgradeUrl?: string | null;
   /** Live state of the active instance's sign-in flow. */
   signIn?: ProviderSignInFlowView | undefined;
+  threadRef?: ScopedThreadRef | null;
   onDismiss?: () => void;
 }): ComposerNotice | null {
   // Keep cancellation reachable even if another warning suppresses informational notices.
@@ -139,7 +142,12 @@ export function buildThreadErrorNotice({
       id: "thread-error-plan",
       severity: "warning",
       lead: `${providerLabel?.trim() || "This provider"} plan limit.`,
-      detail: `${error} Pick another model, or upgrade your ${providerLabel?.trim() || "provider"} plan.`,
+      detail: (
+        <>
+          <LinkifiedText text={error} threadRef={threadRef} /> Pick another model, or upgrade your{" "}
+          {providerLabel?.trim() || "provider"} plan.
+        </>
+      ),
       actions: (
         <Button
           size="xs"
@@ -160,7 +168,11 @@ export function buildThreadErrorNotice({
       id: "thread-error-auth",
       providerLabel: providerLabel?.trim() || "Provider",
       instruction: "Sign in, then retry your message.",
-      detailSuffix: `Last error: ${error}`,
+      detailSuffix: (
+        <>
+          Last error: <LinkifiedText text={error} threadRef={threadRef} />
+        </>
+      ),
       signIn,
       ...(onDismiss ? { onDismiss } : {}),
     });
@@ -203,6 +215,7 @@ export function buildThreadErrorNotice({
       agentLabel: agentLabel?.trim() || providerLabel?.trim() || "This agent",
       usageResetAction,
       retry: retry ?? null,
+      threadRef,
       ...(onDismiss ? { onDismiss } : {}),
     });
   }
@@ -212,9 +225,11 @@ export function buildThreadErrorNotice({
     id: "thread-error",
     severity: isOpenElsewhere ? "warning" : "error",
     lead: isOpenElsewhere ? "Conversation open elsewhere." : "Turn failed.",
-    detail: isOpenElsewhere
-      ? "Close this conversation in the other Codex window, then retry. Your saved messages are still here."
-      : error,
+    detail: isOpenElsewhere ? (
+      "Close this conversation in the other Codex window, then retry. Your saved messages are still here."
+    ) : (
+      <LinkifiedText text={error} threadRef={threadRef} />
+    ),
     actions: (
       <>
         {retry ? (
@@ -250,6 +265,7 @@ function buildUsageLimitNotice({
   agentLabel,
   usageResetAction,
   retry,
+  threadRef,
   onDismiss,
 }: {
   error: string;
@@ -258,6 +274,7 @@ function buildUsageLimitNotice({
   agentLabel: string;
   usageResetAction: ReactNode;
   retry: TurnRetryAction | null;
+  threadRef: ScopedThreadRef | null;
   onDismiss?: () => void;
 }): ComposerNotice {
   const limitLabel = USAGE_LIMIT_WINDOW_LABELS[usageLimit.window];
@@ -335,7 +352,7 @@ function buildUsageLimitNotice({
     detail:
       resetsAt === null ? (
         waiting ? undefined : (
-          error
+          <LinkifiedText text={error} threadRef={threadRef} />
         )
       ) : waiting ? (
         <>

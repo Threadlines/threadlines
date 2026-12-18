@@ -1,35 +1,35 @@
 /**
- * Plain text with its http(s) URLs rendered as links.
+ * Plain text with its web addresses rendered as clickable links.
  *
- * Provider status details are written by the server as prose, and some of
- * them name an install page ("Install Claude Code from https://..."). Rendered
- * as a bare string that address is dead text the user has to retype, so the
- * surfaces that show provider detail run it through here instead.
- *
- * Deliberately not a Markdown renderer: this text is not authored as Markdown
- * and the only thing worth promoting in it is a URL.
+ * Notices, archived transcripts, peer messages, and provider status details are
+ * plain text rather than Markdown. Running them through here promotes http(s)
+ * URLs and bare localhost addresses into real links using the shared web-link
+ * detector and appearance.
  *
  * @module linkifiedText
  */
+import type { ScopedThreadRef } from "@threadlines/contracts";
+import { findWebLinkSpans } from "@threadlines/shared/chatLinks";
 import { Fragment, type ReactNode } from "react";
 
+import { ChatWebLink } from "../components/chat/ChatWebLink";
 import { cn } from "./utils";
 
-/**
- * Stops at whitespace and at the characters that normally surround a URL in a
- * sentence rather than belonging to it, so "(see https://x.dev/install)"
- * does not swallow the closing bracket.
- */
-const URL_PATTERN = /https?:\/\/[^\s<>"'`)\]}]+/gu;
-/** Sentence punctuation that trails a URL far more often than it ends one. */
-const TRAILING_PUNCTUATION = /[.,;:!?]+$/u;
-
-export interface LinkifiedTextSegment {
-  readonly kind: "text" | "link";
-  readonly value: string;
-  /** Offset in the source text. Unique per segment, so it doubles as a key. */
-  readonly start: number;
-}
+export type LinkifiedTextSegment =
+  | {
+      readonly kind: "text";
+      readonly value: string;
+      /** Offset in the source text. Unique per segment, so it doubles as a key. */
+      readonly start: number;
+    }
+  | {
+      readonly kind: "link";
+      readonly value: string;
+      /** Loadable URL (`http://` prepended for bare localhost addresses). */
+      readonly href: string;
+      /** Offset in the source text. Unique per segment, so it doubles as a key. */
+      readonly start: number;
+    };
 
 /**
  * Splits text into alternating plain and link runs. Concatenating every
@@ -40,17 +40,12 @@ export function splitTextIntoLinkSegments(text: string): ReadonlyArray<Linkified
   const segments: LinkifiedTextSegment[] = [];
   let cursor = 0;
 
-  for (const match of text.matchAll(URL_PATTERN)) {
-    const matchIndex = match.index;
-    const href = match[0].replace(TRAILING_PUNCTUATION, "");
-    if (href.length === 0) {
-      continue;
+  for (const span of findWebLinkSpans(text)) {
+    if (span.start > cursor) {
+      segments.push({ kind: "text", value: text.slice(cursor, span.start), start: cursor });
     }
-    if (matchIndex > cursor) {
-      segments.push({ kind: "text", value: text.slice(cursor, matchIndex), start: cursor });
-    }
-    segments.push({ kind: "link", value: href, start: matchIndex });
-    cursor = matchIndex + href.length;
+    segments.push({ kind: "link", value: span.text, href: span.url, start: span.start });
+    cursor = span.end;
   }
 
   if (cursor < text.length) {
@@ -60,36 +55,43 @@ export function splitTextIntoLinkSegments(text: string): ReadonlyArray<Linkified
 }
 
 /**
- * Renders `text` with its URLs as new-tab anchors. Text without a URL renders
- * as a plain string, so callers can use this anywhere a string used to sit.
+ * Renders `text` with its web addresses as clickable links. Text without a URL
+ * renders directly (via `renderText` when given, else as a plain string), so
+ * callers can use this anywhere a string used to sit.
  */
 export function LinkifiedText({
   text,
   className,
+  threadRef = null,
+  renderText,
 }: {
   readonly text: string;
   readonly className?: string;
+  readonly threadRef?: ScopedThreadRef | null;
+  /** Optional inline transform (such as search-match highlighting) applied to both plain and linked text. */
+  readonly renderText?: ((value: string, start: number) => ReactNode) | undefined;
 }): ReactNode {
   const segments = splitTextIntoLinkSegments(text);
   if (!segments.some((segment) => segment.kind === "link")) {
-    return text;
+    return renderText ? renderText(text, 0) : text;
   }
 
   return (
     <>
       {segments.map((segment) =>
         segment.kind === "link" ? (
-          <a
+          <ChatWebLink
             key={segment.start}
-            href={segment.value}
-            target="_blank"
-            rel="noopener noreferrer"
-            className={cn("underline underline-offset-2 hover:text-foreground", className)}
+            href={segment.href}
+            threadRef={threadRef}
+            className={cn("web-link", className)}
           >
-            {segment.value}
-          </a>
+            {renderText ? renderText(segment.value, segment.start) : segment.value}
+          </ChatWebLink>
         ) : (
-          <Fragment key={segment.start}>{segment.value}</Fragment>
+          <Fragment key={segment.start}>
+            {renderText ? renderText(segment.value, segment.start) : segment.value}
+          </Fragment>
         ),
       )}
     </>

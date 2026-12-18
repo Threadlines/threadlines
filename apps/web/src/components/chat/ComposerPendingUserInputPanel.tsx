@@ -1,4 +1,4 @@
-import { type ApprovalRequestId } from "@threadlines/contracts";
+import { type ApprovalRequestId, type ScopedThreadRef } from "@threadlines/contracts";
 import { memo, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { type PendingUserInput } from "../../session-logic";
 import {
@@ -6,6 +6,7 @@ import {
   type PendingUserInputDraftAnswer,
 } from "../../pendingUserInput";
 import { ChevronsDownUpIcon, ChevronsUpDownIcon, PencilLineIcon, XIcon } from "lucide-react";
+import { LinkifiedText } from "~/lib/linkifiedText";
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import { ComposerChoiceIndicator } from "./ComposerChoiceIndicator";
@@ -25,6 +26,7 @@ interface PendingUserInputPanelProps {
   onCustomAnswerChange: (questionId: string, value: string) => void;
   isUnavailable?: boolean;
   isAgentRunning: boolean;
+  threadRef?: ScopedThreadRef | null;
   onRespond?: (requestId: ApprovalRequestId, answers: Record<string, unknown>) => void;
   /**
    * The ways out of a question the agent can be told about
@@ -48,6 +50,7 @@ export const ComposerPendingUserInputPanel = memo(function ComposerPendingUserIn
   onCustomAnswerChange,
   isUnavailable = false,
   isAgentRunning,
+  threadRef = null,
   onRespond,
   onSkip,
   onClose,
@@ -82,6 +85,7 @@ export const ComposerPendingUserInputPanel = memo(function ComposerPendingUserIn
       onCustomAnswerChange={onCustomAnswerChange}
       isUnavailable={isUnavailable}
       isAgentRunning={isAgentRunning}
+      threadRef={threadRef}
       leaveUnanswered={
         activePrompt.canLeaveUnanswered === true && onSkip && onClose && onReplyInChat
           ? { onSkip, onClose, onReplyInChat }
@@ -103,6 +107,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
   onCustomAnswerChange,
   isUnavailable,
   isAgentRunning,
+  threadRef,
   leaveUnanswered,
 }: {
   prompt: PendingUserInput;
@@ -116,6 +121,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
   onCustomAnswerChange: (questionId: string, value: string) => void;
   isUnavailable: boolean;
   isAgentRunning: boolean;
+  threadRef: ScopedThreadRef | null;
   leaveUnanswered: {
     readonly onSkip: () => void;
     readonly onClose: () => void;
@@ -275,7 +281,9 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
           </>
         ) : null}
       </div>
-      <p className="mt-1 text-sm wrap-anywhere text-foreground/90">{activeQuestion.question}</p>
+      <p className="mt-1 text-sm wrap-anywhere text-foreground/90">
+        <LinkifiedText text={activeQuestion.question} threadRef={threadRef} />
+      </p>
       {/* Blocking questions need no hint: the transcript already says the turn
           is waiting. Async ones do, since answering later is the new behavior. */}
       {prompt.isBlocking === false ? (

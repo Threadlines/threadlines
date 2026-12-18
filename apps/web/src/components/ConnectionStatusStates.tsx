@@ -245,7 +245,7 @@ const PAIRING_STEPS = [
       <>
         On your computer, install {APP_BASE_NAME} from{" "}
         <a
-          className="font-mono text-foreground underline underline-offset-2"
+          className="web-link font-mono"
           href={DESKTOP_DOWNLOAD_URL}
           target="_blank"
           rel="noopener noreferrer"

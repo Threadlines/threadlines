@@ -207,7 +207,7 @@ export function inlineTokensText(
     text +=
       span.kind === "skill"
         ? formatProviderSkillDisplayName(span.skill)
-        : span.kind === "localhost"
+        : span.kind === "localhost" || span.kind === "web-link"
           ? span.text
           : (options.bareImageLabel?.(span.path) ?? span.path);
     cursor = span.end;

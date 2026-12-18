@@ -42,7 +42,7 @@ export function buildProviderSignInNotice({
   providerLabel: string;
   /** What happens once the sign-in lands. */
   instruction?: string;
-  detailSuffix?: string;
+  detailSuffix?: ReactNode;
   extraActions?: ReactNode;
   /** Live state of this instance's sign-in flow, when the surface has one. */
   signIn?: ProviderSignInFlowView | undefined;
@@ -53,7 +53,7 @@ export function buildProviderSignInNotice({
   const detail: ReactNode = flowStatus ?? (
     <>
       {instruction}
-      {detailSuffix ? ` ${detailSuffix}` : null}
+      {detailSuffix ? <> {detailSuffix}</> : null}
     </>
   );
 

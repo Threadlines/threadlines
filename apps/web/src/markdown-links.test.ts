@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   findBareImagePaths,
   findBareLocalhostUrls,
+  findWebLinkSpans,
   isAbsoluteInlineFilePath,
   localhostUrlFromText,
   resolveMarkdownFileLinkMeta,
@@ -202,6 +203,94 @@ describe("findBareLocalhostUrls", () => {
     ]);
     expect(findBareLocalhostUrls("(localhost:5173/app)").map((match) => match.text)).toEqual([
       "localhost:5173/app",
+    ]);
+  });
+});
+
+describe("findWebLinkSpans", () => {
+  it("finds explicit http(s) URLs and bare localhost addresses in order", () => {
+    const text =
+      "Compare https://vite.dev/config with localhost:5173/app and http://127.0.0.1:8080";
+    expect(findWebLinkSpans(text)).toEqual([
+      {
+        start: 8,
+        end: 31,
+        text: "https://vite.dev/config",
+        url: "https://vite.dev/config",
+        kind: "http",
+      },
+      {
+        start: 37,
+        end: 55,
+        text: "localhost:5173/app",
+        url: "http://localhost:5173/app",
+        kind: "localhost",
+      },
+      {
+        start: 60,
+        end: 81,
+        text: "http://127.0.0.1:8080",
+        url: "http://127.0.0.1:8080",
+        kind: "http",
+      },
+    ]);
+  });
+
+  it("keeps balanced brackets inside URLs and drops unmatched enclosing brackets and punctuation", () => {
+    expect(
+      findWebLinkSpans("Wikipedia (https://en.wikipedia.org/wiki/Link_(disambiguation)).").map(
+        (span) => span.text,
+      ),
+    ).toEqual(["https://en.wikipedia.org/wiki/Link_(disambiguation)"]);
+
+    expect(
+      findWebLinkSpans("(see https://x.dev/install), [https://a.dev/b], {localhost:5173/c}!").map(
+        (span) => span.text,
+      ),
+    ).toEqual(["https://x.dev/install", "https://a.dev/b", "localhost:5173/c"]);
+
+    expect(
+      findWebLinkSpans("Bold **https://example.com/docs**, italic _https://example.com/it_~").map(
+        (span) => span.text,
+      ),
+    ).toEqual(["https://example.com/docs", "https://example.com/it"]);
+
+    expect(
+      findWebLinkSpans("[https://x.dev/docs](https://x.dev/docs)").map((span) => span.url),
+    ).toEqual(["https://x.dev/docs", "https://x.dev/docs"]);
+
+    expect(findWebLinkSpans("(https://x.dev/docs)—then").map((span) => span.url)).toEqual([
+      "https://x.dev/docs",
+    ]);
+
+    expect(
+      findWebLinkSpans("See localhost:5173: it works and _localhost:3000_").map(
+        (span) => span.text,
+      ),
+    ).toEqual(["localhost:5173", "localhost:3000"]);
+
+    expect(
+      findWebLinkSpans("Skip my_localhost:5173, localhost:5173:8080, and localhost:5173_foo"),
+    ).toEqual([]);
+  });
+
+  it("ignores bare domains, www hosts, emails, incomplete schemes, and word-prefixed schemes", () => {
+    expect(
+      findWebLinkSpans(
+        "Edit next.config.js, README.md, www.example.com, hi@example.com, https://, https://., foohttps://example.com",
+      ),
+    ).toEqual([]);
+  });
+
+  it("does not double-match an http://localhost address", () => {
+    expect(findWebLinkSpans("Open http://localhost:5173/admin now")).toEqual([
+      {
+        start: 5,
+        end: 32,
+        text: "http://localhost:5173/admin",
+        url: "http://localhost:5173/admin",
+        kind: "http",
+      },
     ]);
   });
 });

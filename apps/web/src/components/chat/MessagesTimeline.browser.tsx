@@ -1586,9 +1586,84 @@ describe("MessagesTimeline", () => {
     );
     try {
       await page.getByRole("button", { name: /Searched the web/ }).click();
+      const releasesLink = page.getByRole("link", { name: "Codex releases" });
       await expect
-        .element(page.getByRole("link", { name: "Codex releases" }))
+        .element(releasesLink)
         .toHaveAttribute("href", "https://github.com/openai/codex/releases");
+      await expect.element(releasesLink).toHaveAttribute("data-standalone", "");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("renders clickable web links and bare localhost addresses in user messages", async () => {
+    const screen = await renderTimeline(
+      <MessagesTimeline
+        {...buildProps()}
+        timelineEntries={[
+          {
+            id: "entry-user-links",
+            kind: "message",
+            createdAt: "2026-04-13T12:00:00.000Z",
+            message: {
+              id: MessageId.make("msg-user-links"),
+              role: "user",
+              text: "Check https://github.com/vitejs/vite/issues/1234 and localhost:5173/app please.",
+              createdAt: "2026-04-13T12:00:00.000Z",
+              streaming: false,
+            },
+          },
+        ]}
+      />,
+    );
+    try {
+      const issueLink = page.getByRole("link", {
+        name: "https://github.com/vitejs/vite/issues/1234",
+      });
+      await expect
+        .element(issueLink)
+        .toHaveAttribute("href", "https://github.com/vitejs/vite/issues/1234");
+      await expect.element(issueLink).toHaveClass("web-link");
+
+      const localLink = page.getByRole("link", { name: "localhost:5173/app" });
+      await expect.element(localLink).toHaveAttribute("href", "http://localhost:5173/app");
+      await expect.element(localLink).toHaveClass("web-link");
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("highlights search queries that cross a user message link boundary", async () => {
+    const messageId = MessageId.make("msg-user-link-search");
+    const screen = await renderTimeline(
+      <MessagesTimeline
+        {...buildProps()}
+        searchTarget={{
+          messageId,
+          query: "(https://example.com/guide)",
+          requestKey: "user-link-search-1",
+        }}
+        timelineEntries={[
+          {
+            id: "entry-user-link-search",
+            kind: "message",
+            createdAt: "2026-04-13T12:00:00.000Z",
+            message: {
+              id: messageId,
+              role: "user",
+              text: "See (https://example.com/guide) next.",
+              createdAt: "2026-04-13T12:00:00.000Z",
+              streaming: false,
+            },
+          },
+        ]}
+      />,
+    );
+    try {
+      const marks = [...screen.container.querySelectorAll("mark.thread-search-inline-match")].map(
+        (mark) => mark.textContent,
+      );
+      expect(marks).toEqual(["(", "https://example.com/guide", ")"]);
     } finally {
       await screen.unmount();
     }

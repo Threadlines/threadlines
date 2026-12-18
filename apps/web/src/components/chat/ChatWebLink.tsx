@@ -33,7 +33,7 @@ export interface ChatWebLinkProps extends Omit<
   href: string;
   /** Null when the transcript is rendered without a thread to open pages in. */
   threadRef: ScopedThreadRef | null;
-  children: ReactNode;
+  children?: ReactNode;
   className?: string | undefined;
   /** The markdown link title, if the author wrote one. */
   title?: string | undefined;

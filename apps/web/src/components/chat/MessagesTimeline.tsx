@@ -6629,10 +6629,18 @@ function MessageFoldButton(props: { expanded: boolean; onToggle: () => void }) {
 }
 
 function UserMessageText(props: React.ComponentProps<typeof SkillInlineText>) {
-  if (!props.text.includes("@thread_peer_send(")) return <SkillInlineText {...props} />;
-  const { activeThreadEnvironmentId } = use(TimelineRowCtx);
+  const { activeThreadEnvironmentId, activeThreadId } = use(TimelineRowCtx);
+  const threadRef =
+    props.threadRef !== undefined
+      ? props.threadRef
+      : activeThreadId !== null
+        ? { environmentId: activeThreadEnvironmentId, threadId: activeThreadId }
+        : null;
+  if (!props.text.includes("@thread_peer_send(")) {
+    return <SkillInlineText {...props} threadRef={threadRef} />;
+  }
   return renderPeerDestinations(props.text, activeThreadEnvironmentId, (text, key) => (
-    <SkillInlineText key={key} {...props} text={text} />
+    <SkillInlineText key={key} {...props} text={text} threadRef={threadRef} />
   ));
 }
 

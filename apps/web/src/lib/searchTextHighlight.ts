@@ -43,36 +43,61 @@ export function splitSearchTextHighlightSegments(
   text: string,
   query: string,
 ): SearchTextHighlightSegment[] {
-  const spans = findSearchTextHighlightSpans(text, query);
-  if (spans.length === 0) {
-    return text.length > 0 ? [{ text, highlighted: false, start: 0, end: text.length }] : [];
-  }
+  return sliceSearchTextHighlightSegments(
+    text,
+    findSearchTextHighlightSpans(text, query),
+    0,
+    text.length,
+  );
+}
 
+/**
+ * Intersects full-string highlight spans with a `[sliceStart, sliceEnd)` slice
+ * of `fullText`, so a query spanning a link boundary (such as `(https://...)`)
+ * highlights across both the surrounding text and the link label.
+ */
+export function sliceSearchTextHighlightSegments(
+  fullText: string,
+  spans: ReadonlyArray<SearchTextHighlightSpan>,
+  sliceStart: number,
+  sliceEnd: number,
+): SearchTextHighlightSegment[] {
+  if (sliceEnd <= sliceStart) {
+    return [];
+  }
   const segments: SearchTextHighlightSegment[] = [];
-  let cursor = 0;
+  let cursor = sliceStart;
   for (const span of spans) {
-    if (span.start > cursor) {
+    if (span.end <= sliceStart) {
+      continue;
+    }
+    if (span.start >= sliceEnd) {
+      break;
+    }
+    const overlapStart = Math.max(span.start, sliceStart);
+    const overlapEnd = Math.min(span.end, sliceEnd);
+    if (overlapStart > cursor) {
       segments.push({
-        text: text.slice(cursor, span.start),
+        text: fullText.slice(cursor, overlapStart),
         highlighted: false,
         start: cursor,
-        end: span.start,
+        end: overlapStart,
       });
     }
     segments.push({
-      text: text.slice(span.start, span.end),
+      text: fullText.slice(overlapStart, overlapEnd),
       highlighted: true,
-      start: span.start,
-      end: span.end,
+      start: overlapStart,
+      end: overlapEnd,
     });
-    cursor = span.end;
+    cursor = overlapEnd;
   }
-  if (cursor < text.length) {
+  if (cursor < sliceEnd) {
     segments.push({
-      text: text.slice(cursor),
+      text: fullText.slice(cursor, sliceEnd),
       highlighted: false,
       start: cursor,
-      end: text.length,
+      end: sliceEnd,
     });
   }
   return segments;
