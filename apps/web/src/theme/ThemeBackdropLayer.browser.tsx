@@ -3,10 +3,14 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
 
 import { useStore } from "../store";
+import { resolveThemeTokens } from "@threadlines/shared/themeTokens";
+import { glassFloors } from "./glass";
 import {
   selectBackdropActivitySummary,
   useBackdropAttentionState,
+  useBackdropConditions,
   useBackdropIdle,
+  useBackdropLayout,
 } from "./ThemeBackdropLayer";
 
 function IdleHarness({
@@ -220,6 +224,152 @@ describe("ThemeBackdropLayer", () => {
       await expect.element(screen.getByTestId("attention")).toHaveTextContent("active");
     } finally {
       await screen.unmount();
+    }
+  });
+});
+
+const TOKENS = resolveThemeTokens({
+  base: "dark",
+  colors: {
+    background: "#0a1029",
+    foreground: "#e7ecff",
+    mutedForeground: "#a3aed2",
+    accent: "#2fd6b0",
+    accentForeground: "#03231c",
+  },
+});
+const GLASS = { frame: 0.3, list: 0.4, column: 0.6, composer: 0.5, blur: 18 };
+const FLOORS = {
+  solid: glassFloors(GLASS, 0),
+  nearlySolid: glassFloors(GLASS, 1),
+};
+
+/** The layer's layout and conditions, over a page standing in for the app's. */
+function LayoutHarness({ glass }: { readonly glass: keyof typeof FLOORS }) {
+  const layout = useBackdropLayout(TOKENS, FLOORS[glass]);
+  const conditions = useBackdropConditions({
+    motionSetting: "live",
+    tooHeavy: false,
+    slowdown: 0,
+    artShown: layout.artShown,
+    artCovered: layout.artCovered,
+    phone: false,
+  });
+  const list = layout.zones.find((zone) => zone.id === "list");
+  return (
+    <output
+      data-testid="layout"
+      data-visible={conditions.visible}
+      data-hold={conditions.hold === true}
+      data-list-width={list?.rect.w}
+      data-zones={layout.zones.map((zone) => zone.id).join(" ")}
+    />
+  );
+}
+
+const PAGE = `
+  <div data-slot="app-panel" style="position:fixed;inset:0">
+    <div data-slot="sidebar">
+      <div data-slot="sidebar-inner" style="position:absolute;left:0;top:0;bottom:0;width:200px">
+        <div data-row><span data-clock>1s</span></div>
+      </div>
+    </div>
+    <div data-chat-view style="position:absolute;left:200px;top:0;right:0;bottom:0">
+      <div data-chat-column style="height:100%">
+        <div data-timeline-root style="height:100%;margin:0 auto"><p style="margin:0">Hello</p></div>
+      </div>
+    </div>
+  </div>`;
+
+describe("the backdrop's layout", () => {
+  const mountPage = () => {
+    const page = document.createElement("div");
+    page.innerHTML = PAGE;
+    document.body.append(page);
+    const find = (selector: string) => page.querySelector<HTMLElement>(selector)!;
+    return { page, find };
+  };
+  const layout = () => document.querySelector<HTMLElement>('[data-testid="layout"]')!.dataset;
+
+  it("holds the art while Solid glass hides all of it, and lets it go the moment any shows", async () => {
+    const { page, find } = mountPage();
+    const screen = await render(<LayoutHarness glass="solid" />);
+    try {
+      // The messages fill the column: opaque glass from edge to edge.
+      await vi.waitFor(() => expect(layout()).toMatchObject({ hold: "true", visible: "true" }));
+      // The slider leaves Solid.
+      await screen.rerender(<LayoutHarness glass="nearlySolid" />);
+      await vi.waitFor(() => expect(layout().hold).toBe("false"));
+      await screen.rerender(<LayoutHarness glass="solid" />);
+      await vi.waitFor(() => expect(layout().hold).toBe("true"));
+      // Still Solid, in a window wide enough to show art beside the messages.
+      find("[data-timeline-root]").style.width = "40%";
+      await vi.waitFor(() => expect(layout().hold).toBe("false"));
+    } finally {
+      await screen.unmount();
+      page.remove();
+    }
+  });
+
+  it("doesn't measure for what changes inside the thread list, and does when glass can move", async () => {
+    const { page, find } = mountPage();
+    const inner = find('[data-slot="sidebar-inner"]');
+    const measured = vi.spyOn(inner, "getBoundingClientRect");
+    const settled = () => new Promise((resolve) => setTimeout(resolve, 450));
+    const screen = await render(<LayoutHarness glass="solid" />);
+    const expectMeasures = async (change: () => void, expected: boolean) => {
+      await settled();
+      measured.mockClear();
+      change();
+      await settled();
+      expect([change.toString(), measured.mock.calls.length > 0]).toEqual([
+        change.toString(),
+        expected,
+      ]);
+    };
+    try {
+      const clock = find("[data-clock]");
+      await expectMeasures(() => (clock.firstChild!.nodeValue = "2s"), false);
+      await expectMeasures(() => (clock.textContent = "3s"), false);
+      await expectMeasures(() => find("[data-row]").after(document.createElement("div")), false);
+      await expectMeasures(() => find("[data-row]").setAttribute("data-state", "open"), false);
+
+      // The list itself: its state, its size, a glass surface inside it, and its removal.
+      await expectMeasures(() => inner.setAttribute("data-state", "open"), true);
+      await expectMeasures(() => (inner.style.width = "260px"), true);
+      expect(layout().listWidth).toBe("262");
+      const surface = document.createElement("div");
+      surface.innerHTML = '<div data-glass-surface="menu"></div>';
+      await expectMeasures(() => inner.append(surface), true);
+      await expectMeasures(() => surface.remove(), true);
+      await expectMeasures(() => find("[data-chat-column]").append("a notice"), true);
+      inner.remove();
+      await vi.waitFor(() => expect(layout().zones).not.toContain("list"));
+    } finally {
+      await screen.unmount();
+      page.remove();
+    }
+  });
+
+  it("follows a new thread's text as it changes in place, but not the list's beside it", async () => {
+    const { page, find } = mountPage();
+    find("[data-timeline-root]").outerHTML =
+      '<div data-draft-stacked style="height:100%"><p>What next?</p></div>';
+    const inner = find('[data-slot="sidebar-inner"]');
+    const measured = vi.spyOn(inner, "getBoundingClientRect");
+    const settled = () => new Promise((resolve) => setTimeout(resolve, 450));
+    const screen = await render(<LayoutHarness glass="solid" />);
+    try {
+      await settled();
+      measured.mockClear();
+      find("[data-clock]").firstChild!.nodeValue = "2s";
+      await settled();
+      expect(measured).not.toHaveBeenCalled();
+      find("[data-draft-stacked] p").firstChild!.nodeValue = "What next, then?";
+      await vi.waitFor(() => expect(measured).toHaveBeenCalled());
+    } finally {
+      await screen.unmount();
+      page.remove();
     }
   });
 });

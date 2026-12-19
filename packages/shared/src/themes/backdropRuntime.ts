@@ -9,8 +9,8 @@
  *
  * `backdropFrameRuntime` is closed (it refers to nothing outside itself
  * except platform globals) so backdropFrame.ts can inline its source into
- * the walled-off frame. The tint math and the worker prelude come in as
- * arguments for the same reason.
+ * the walled-off frame. The tint math, the worker prelude and the coverage
+ * check come in as arguments for the same reason.
  *
  * Conversation with the app (packages/contracts themes.ts): the frame takes
  * only messages whose source is its parent, checked by hand against the
@@ -40,6 +40,7 @@ import type {
   GLHandle,
 } from "./backdropDom.ts";
 import type { BackdropTintBox, BackdropTintMath } from "./backdropTint.ts";
+import type { opaqueGlassCovers } from "./glassFloors.ts";
 
 /** The runtime's tuning, passed in from backdropFrame.ts (where each value is documented). */
 export interface BackdropRuntimeTiming {
@@ -66,6 +67,7 @@ export interface BackdropRuntimeTiming {
   readonly maxFrameDevicePixels: number;
   readonly maxFrameDpr: number;
   readonly minFps: number;
+  readonly tintMapMs: number;
 }
 
 export interface BackdropRuntimeLimits {
@@ -103,6 +105,7 @@ export interface BackdropFrameRuntimeOptions {
 export function backdropFrameRuntime(
   math: BackdropTintMath,
   options: BackdropFrameRuntimeOptions,
+  glassCovers: typeof opaqueGlassCovers,
 ): void {
   "use strict";
   const { limits, timing } = options;
@@ -1042,6 +1045,8 @@ void main() {
     fadeHeldAt = null;
     if (gl && fadeFrom) dropTarget(gl, fadeFrom);
     fadeFrom = null;
+    // The first frame without the faded picture gets tints of its own.
+    tintMapAt = Number.NEGATIVE_INFINITY;
   };
 
   /** Device size of the visible canvas: the window at the frame's pixel ratio, capped. */
@@ -1114,6 +1119,7 @@ void main() {
       dropTarget(gl, gpu.tintMap);
       gpu.tintMap = makeTarget(gl, mapWidth, mapHeight, 1);
       tintMapStale = true;
+      tintMapAt = Number.NEGATIVE_INFINITY;
     }
   };
 
@@ -1933,6 +1939,30 @@ void main() {
   };
 
   /**
+   * Whether any pixel can show frost. Opaque zones count: their feathers and
+   * rounded edges still mix it in, so it is skipped only at Clear, with no
+   * zones, or when opaque glass hides the whole window.
+   */
+  const needsFrost = () =>
+    theme !== null && zones.length > 0 && theme.clarity < 0.999 && !windowCovered;
+
+  /**
+   * Whether a newly drawn frame works its patch tints out again or keeps the
+   * last ones until the next. Only running art may wait, since its next frame
+   * catches up (`settleTintMap` does when it stops instead).
+   */
+  const tintMapDue = () =>
+    fadeFrom !== null ||
+    conditions?.motion !== "live" ||
+    runState() !== "running" ||
+    now() - tintMapAt >= timing.tintMapMs;
+
+  /** The art stopped on a frame whose tints were still waiting: works them out for it. */
+  const settleTintMap = () => {
+    if (tintMapStale && artHeld && conditions?.visible === true && needsFrost()) recomposite();
+  };
+
+  /**
    * Puts the kept frame on screen: the art and, when glass uses it, its frost
    * and patch tint map, then the composite. All on the GPU, nothing read back.
    */
@@ -1940,10 +1970,10 @@ void main() {
     if (!theme || !gl || !gpu || contextLost) return;
     sizeTargets();
     if (!drawArt()) return;
-    const needsFrost = zones.length > 0 && theme.clarity < 0.999;
-    if (needsFrost) blurArt();
+    const frosted = needsFrost();
+    if (frosted) blurArt();
     drawZoneMask();
-    if (needsFrost && tintMapStale) drawTintMap();
+    if (frosted && tintMapStale && tintMapDue()) drawTintMap();
     present();
   };
 
@@ -1958,10 +1988,10 @@ void main() {
     if (!artHeld || fadeFrom !== null) {
       if (!drawArt()) return;
     }
-    const needsFrost = zones.length > 0 && theme.clarity < 0.999;
-    if (needsFrost && frostStale) blurArt();
+    const frosted = needsFrost();
+    if (frosted && frostStale) blurArt();
     drawZoneMask();
-    if (needsFrost && tintMapStale) drawTintMap();
+    if (frosted && tintMapStale) drawTintMap();
     present();
   };
 
@@ -1986,6 +2016,13 @@ void main() {
   let frostStale = true;
   /** The patch tint map does not match the current frost, zones, or text bounds yet. */
   let tintMapStale = true;
+  /** When the tint map was last drawn; never, once something it must not wait for changed. */
+  let tintMapAt = Number.NEGATIVE_INFINITY;
+  /** Opaque zones hide the whole window (`opaqueGlassCovers`). */
+  let windowCovered = false;
+  /** Tests: how many times the frost and the tint map were drawn. */
+  let frostPasses = 0;
+  let tintMapPasses = 0;
   /** Reused uniform buffer for `drawArt()` background stops (avoids per-frame allocation). */
   const backgroundStopData = new Float32Array(8 * 3);
   /** Cached composite uniforms for `zoneClasses`, rebuilt only when zones change. */
@@ -2032,6 +2069,7 @@ void main() {
       eitherCount: either.length / 2,
     };
     tintMapStale = true;
+    tintMapAt = Number.NEGATIVE_INFINITY;
   };
 
   const blurKernelFor = (blur: number) => {
@@ -2094,6 +2132,22 @@ void main() {
     }
     maskStale = true;
     tintMapStale = true;
+    tintMapAt = Number.NEGATIVE_INFINITY;
+    updateCover();
+  };
+
+  const updateCover = () => {
+    windowCovered = glassCovers(
+      zones.map(({ soft, rect, core, radii, tint }) => ({
+        edge: soft ? "soft" : "hard",
+        rect,
+        core,
+        radii,
+        tint,
+      })),
+      viewport,
+    );
+    if (windowCovered) pendingClicks = [];
   };
 
   /**
@@ -2225,7 +2279,11 @@ void main() {
     if (!theme || !gl || !gpu) return;
     const { quarterA, tintMap } = gpu;
     if (!quarterA || !tintMap) return;
-    if (tintChannels.length === 0) return;
+    if (tintChannels.length === 0) {
+      // No zone reads the map.
+      tintMapStale = false;
+      return;
+    }
     const { darkFloor, lightCeiling, eitherData, eitherCount } = cachedTextBounds;
     gl.bindFramebuffer(gl.FRAMEBUFFER, tintMap.framebuffer);
     gl.viewport(0, 0, tintMap.width, tintMap.height);
@@ -2292,6 +2350,9 @@ void main() {
     gl.disable(gl.SCISSOR_TEST);
     gl.colorMask(true, true, true, true);
     tintMapStale = false;
+    // The ground before the art's first frame says nothing about that frame's tints.
+    tintMapAt = shown ? now() : Number.NEGATIVE_INFINITY;
+    tintMapPasses += 1;
   };
 
   /** Draws the art and any active fade into the art target. False when targets are absent. */
@@ -2449,6 +2510,7 @@ void main() {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     frostStale = false;
     tintMapStale = true;
+    frostPasses += 1;
   };
 
   /**
@@ -2686,9 +2748,11 @@ void main() {
     if (state === "paused") {
       stopArt();
       releasePausedGpu();
+      settleTintMap();
       return;
     }
     if (state === "hold") {
+      settleTintMap();
       if (tickTimer !== null) win.clearTimeout(tickTimer);
       tickTimer = null;
       lastTickAt = null;
@@ -2963,6 +3027,8 @@ void main() {
         )
           return;
         viewport = next;
+        updateCover();
+        tintMapAt = Number.NEGATIVE_INFINITY;
         // A frame standing for Still was drawn for the old size.
         stillStale = true;
         if (shown && shown.kind === "pixels" && art?.definition) {
@@ -3031,6 +3097,9 @@ void main() {
         // Keep clicks while live art's worker lives (running or brief busy hold), drop while paused.
         if (runState() === "paused" || conditions?.motion !== "live" || !art) return;
         lastClickAt = now();
+        // Nobody sees the art answer behind opaque glass, and the art may hold there
+        // for long: clicks kept for it would all go off at once when it shows again.
+        if (windowCovered) return;
         pendingClicks.push({ x, y });
         // Bounded newest-N buffer per tick: rapid burst clicks beyond the cap drop the oldest.
         if (pendingClicks.length > limits.maxPendingClicks) pendingClicks.shift();
@@ -3120,6 +3189,9 @@ void main() {
         state: runState(),
         fading: fadeFrom !== null,
         hasMask: gpu?.mask !== null,
+        frostPasses,
+        tintMapPasses,
+        tintMapStale,
       } as unknown as { type: "test:probe" });
       return;
     }

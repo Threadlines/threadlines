@@ -10,7 +10,8 @@
  * - conditions: motion (the Motion setting, Reduce Motion, the desktop
  *   watchdog, and phones, which always draw one frame at their own size and
  *   stand on it), visibility (the window, and whether a chat is on screen),
- *   busy (resizing the window, dragging a divider: the art holds), idle
+ *   busy (resizing the window, dragging a divider: the art holds), hold
+ *   (the window is behind another, or opaque glass hides all of the art), idle
  *   (two minutes without input or agent work), power and heat (desktop, else
  *   the Battery API);
  * - activity: working and waiting agents across every computer, and a
@@ -53,6 +54,7 @@ import {
   type MeasuredBackdropLayout,
   sameBackdropZones,
 } from "./backdropZones";
+import { opaqueGlassCovers } from "@threadlines/shared/themeGlassFloors";
 import {
   cssGlassTints,
   glassClarity,
@@ -131,6 +133,7 @@ export function ThemeBackdropLayer(props: {
     tooHeavy,
     slowdown,
     artShown: layout.artShown,
+    artCovered: layout.artCovered,
     phone,
   });
 
@@ -191,7 +194,12 @@ export function ThemeBackdropLayer(props: {
 // ---------------------------------------------------------------------------
 // Zones
 
-const EMPTY_LAYOUT: MeasuredBackdropLayout = { zones: [], artShown: true };
+interface BackdropLayout extends MeasuredBackdropLayout {
+  /** Opaque glass hides every bit of the art: Solid, where the zones fill the window. */
+  readonly artCovered: boolean;
+}
+
+const EMPTY_LAYOUT: BackdropLayout = { zones: [], artShown: true, artCovered: false };
 
 /** The new-thread screen: its zones are patches around its text. */
 const DRAFT_SCREEN_SELECTOR = "[data-draft-stacked]";
@@ -219,22 +227,45 @@ const MEASURED_SELECTORS = [
   ".thread-terminal-drawer",
 ].join(", ");
 
-function recordsAffectBackdropLayout(records: readonly MutationRecord[]): boolean {
-  for (const record of records) {
-    if (record.type !== "childList") return true;
-    const target = record.target;
-    if (!(target instanceof Element) || target.closest("[data-timeline-root]") === null) {
-      return true;
-    }
+/**
+ * The thread list and the rail: each one zone whatever its rows hold, its box
+ * watched by the resize observer. Rows tick, sort and open menus all day
+ * without moving any glass.
+ */
+const SINGLE_ZONE_SELECTOR = '[data-slot="sidebar-inner"], [data-slot="navigation-rail"]';
+
+/** Where text gets patches of its own, so text changing in place can move one (backdropZones.ts). */
+const PATCHED_TEXT_SELECTOR = "[data-chat-column], [data-empty-home]";
+
+const holdsMeasuredElement = (node: Node): boolean =>
+  node instanceof Element &&
+  (node.matches(MEASURED_SELECTORS) || node.querySelector(MEASURED_SELECTORS) !== null);
+
+/** Whether a change to the page can move a zone, add one or remove one. */
+function recordAffectsBackdropLayout(record: MutationRecord, textPatches: boolean): boolean {
+  const { target } = record;
+  const element = target instanceof Element ? target : target.parentElement;
+  if (record.type === "characterData") {
+    return textPatches && element?.closest(PATCHED_TEXT_SELECTOR) != null;
   }
-  return false;
+  if (element === null) return true;
+  if (element.closest(SINGLE_ZONE_SELECTOR) !== null) {
+    // Only the zone's own element, or one measured for itself inside it.
+    return record.type === "attributes"
+      ? holdsMeasuredElement(element)
+      : [...record.addedNodes, ...record.removedNodes].some(holdsMeasuredElement);
+  }
+  if (record.type === "childList" && !textPatches) {
+    return element.closest("[data-timeline-root]") === null;
+  }
+  return true;
 }
 
-function useBackdropLayout(
+export function useBackdropLayout(
   tokens: ThemeTokens,
   floors: ReturnType<typeof glassFloors>,
-): MeasuredBackdropLayout {
-  const [layout, setLayout] = useState<MeasuredBackdropLayout>(EMPTY_LAYOUT);
+): BackdropLayout {
+  const [layout, setLayout] = useState<BackdropLayout>(EMPTY_LAYOUT);
 
   useEffect(() => {
     let frame = 0;
@@ -285,18 +316,17 @@ function useBackdropLayout(
     const measure = () => {
       frame = 0;
       lastRun = performance.now();
-      const next = measureBackdropZones(
-        document,
-        { width: window.innerWidth, height: window.innerHeight },
-        tokens,
-        floors,
-      );
+      const viewport = { width: window.innerWidth, height: window.innerHeight };
+      const measured = measureBackdropZones(document, viewport, tokens, floors);
+      const next = { ...measured, artCovered: opaqueGlassCovers(measured.zones, viewport) };
       draftPatches = document.querySelector(DRAFT_SCREEN_SELECTOR) !== null;
       syncTextPatchObservers(
         draftPatches || document.querySelector(TEXT_PATCH_SCREEN_SELECTOR) !== null,
       );
       setLayout((previous) =>
-        previous.artShown === next.artShown && sameBackdropZones(previous.zones, next.zones)
+        previous.artShown === next.artShown &&
+        previous.artCovered === next.artCovered &&
+        sameBackdropZones(previous.zones, next.zones)
           ? previous
           : next,
       );
@@ -348,10 +378,9 @@ function useBackdropLayout(
 
     const resizeObserver = new ResizeObserver(schedule);
     const mutationObserver = new MutationObserver((records) => {
-      if (!watchingTextPatchScreen && !recordsAffectBackdropLayout(records)) {
-        return;
+      if (records.some((record) => recordAffectsBackdropLayout(record, watchingTextPatchScreen))) {
+        schedule();
       }
-      schedule();
     });
     window.addEventListener("resize", schedule);
     // A phone's keyboard shrinks and pans the visible page without resizing the window.
@@ -597,11 +626,12 @@ function usePowerState(): DesktopPowerState {
   return state;
 }
 
-function useBackdropConditions(input: {
+export function useBackdropConditions(input: {
   readonly motionSetting: "live" | "still";
   readonly tooHeavy: boolean;
   readonly slowdown: number;
   readonly artShown: boolean;
+  readonly artCovered: boolean;
   /** Phones never animate the art (battery): one frame, drawn for the phone's screen. */
   readonly phone: boolean;
 }): BackdropConditions {
@@ -625,7 +655,10 @@ function useBackdropConditions(input: {
   // Keep running at full rate during the brief 1.5 s blur grace before holding
   // so losing focus never flashes a stutter before resting cleanly.
   const effectiveFocused = focused || (!unfocusedHold && !idle);
-  const hold = motion === "live" && unfocusedHold;
+  // Art nobody can see holds too: the worker stays warm and the frame keeps
+  // recompositing what the zones and the Glass slider change, so dragging
+  // Glass up from Solid shows the art at once, where it left off.
+  const hold = motion === "live" && (unfocusedHold || input.artCovered);
   const { slowdown } = input;
   return useMemo(
     () => ({

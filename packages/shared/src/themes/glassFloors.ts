@@ -58,3 +58,62 @@ export function glassFloors(glass: ThemeGlass, level: number): GlassFloors {
     page: column,
   };
 }
+
+interface CoverRect {
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+}
+
+/**
+ * Whether opaque glass hides the whole window, so nothing of the art behind
+ * it (crisp, frosted or feathered) can show. Solid glass alone doesn't: wide
+ * windows leave raw art beside the reading column and between a new thread's
+ * patches. Counts only what an opaque zone fills completely: a soft zone's
+ * core without its feather, a rounded one without its corner rows.
+ *
+ * Closed, like the backdrop frame's runtime, which inlines its source.
+ */
+export function opaqueGlassCovers(
+  zones: ReadonlyArray<{
+    readonly edge: "hard" | "soft";
+    readonly rect: CoverRect;
+    readonly core: CoverRect;
+    readonly radii?: ReadonlyArray<number> | undefined;
+    readonly tint: number;
+  }>,
+  viewport: { readonly width: number; readonly height: number },
+): boolean {
+  // What no opaque zone covers yet, as rectangles: left, top, right, bottom.
+  let open: Array<readonly [number, number, number, number]> = [
+    [0, 0, viewport.width, viewport.height],
+  ];
+  for (const zone of zones) {
+    if (zone.tint < 1) continue;
+    const box = zone.edge === "soft" ? zone.core : zone.rect;
+    const radii = zone.edge === "soft" ? undefined : zone.radii;
+    const left = box.x;
+    const right = box.x + box.w;
+    const top = box.y + Math.max(radii?.[0] ?? 0, radii?.[1] ?? 0);
+    const bottom = box.y + box.h - Math.max(radii?.[2] ?? 0, radii?.[3] ?? 0);
+    if (right <= left || bottom <= top) continue;
+    const next: typeof open = [];
+    for (const part of open) {
+      const [x0, y0, x1, y1] = part;
+      if (left >= x1 || right <= x0 || top >= y1 || bottom <= y0) {
+        next.push(part);
+        continue;
+      }
+      const midTop = Math.max(y0, top);
+      const midBottom = Math.min(y1, bottom);
+      if (y0 < top) next.push([x0, y0, x1, top]);
+      if (bottom < y1) next.push([x0, bottom, x1, y1]);
+      if (x0 < left) next.push([x0, midTop, left, midBottom]);
+      if (right < x1) next.push([right, midTop, x1, midBottom]);
+    }
+    open = next;
+    if (open.length === 0) return true;
+  }
+  return open.length === 0;
+}

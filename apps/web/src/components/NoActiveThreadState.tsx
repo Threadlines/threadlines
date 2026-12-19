@@ -13,6 +13,7 @@ import { PageTitlebar } from "./PageTitlebar";
 import { riseDelay, ThreadlinesFigure } from "./ThreadlinesFigure";
 import { Button } from "./ui/button";
 import { SidebarInset } from "./ui/sidebar";
+import { GraphNodeHalo } from "./ui/threadline";
 
 /** Home with no project yet: the first run, a page of its own. */
 export function NoActiveThreadState() {
@@ -147,12 +148,12 @@ function FirstRun() {
               <circle cx="94" cy="24" fill="var(--muted-foreground)" opacity="0.45" r="2.2" />
             ) : null}
             <circle cx="120" cy="24" fill="var(--muted-foreground)" opacity="0.58" r="2.6" />
-            <circle className="no-thread-halo" cx="248" cy="78" fill="var(--primary-graph)" r="5" />
             <circle cx="248" cy="78" fill="var(--primary-graph)" r="3.2" />
             {startGeneralChat ? (
               <circle cx="248" cy="136" fill="var(--muted-foreground)" opacity="0.55" r="2.6" />
             ) : null}
           </svg>
+          <GraphNodeHalo animation="no-thread-halo" cx={248} cy={78} r={5} />
           <div
             className="no-thread-rise absolute top-[62px] left-[266px]"
             style={riseDelay("0.45s")}
@@ -209,7 +210,6 @@ function FirstRun() {
               strokeLinecap="round"
               strokeWidth="1.4"
             />
-            <circle className="no-thread-halo" cx="52" cy="42" fill="var(--primary-graph)" r="5" />
             <circle cx="52" cy="42" fill="var(--primary-graph)" r="3.2" />
             {startGeneralChat ? (
               <>
@@ -224,6 +224,7 @@ function FirstRun() {
               </>
             ) : null}
           </svg>
+          <GraphNodeHalo animation="no-thread-halo" cx={52} cy={42} r={5} />
           <Button
             className="no-thread-rise"
             data-testid="no-thread-add-project-button-narrow"

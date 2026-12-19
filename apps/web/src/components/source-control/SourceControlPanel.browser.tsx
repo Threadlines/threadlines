@@ -2150,6 +2150,35 @@ describe("SourceControlPanel changes", () => {
     }
   });
 
+  it("pulses the current commit's halo between the graph's lanes and its node, off the main thread", async () => {
+    const mounted = await renderPanel();
+    try {
+      const halo = await vi.waitFor(() => {
+        const found = document.querySelectorAll(".thread-halo[data-graph-node-halo]");
+        expect(found).toHaveLength(1);
+        return found[0]!;
+      });
+      expect(halo).toBeInstanceOf(HTMLElement);
+      expect(document.querySelectorAll("svg .thread-halo")).toHaveLength(0);
+      const lanes = halo.previousElementSibling!;
+      const node = halo.nextElementSibling!;
+      expect([lanes.tagName, node.tagName]).toEqual(["svg", "svg"]);
+      for (const key of ["left", "top", "width", "height"] as const) {
+        expect(node.getBoundingClientRect()[key]).toBe(lanes.getBoundingClientRect()[key]);
+      }
+      for (const animation of halo.getAnimations()) {
+        animation.pause();
+        animation.currentTime = Number(animation.effect!.getTiming().delay);
+      }
+      const ring = halo.querySelector("circle")!.getBoundingClientRect();
+      const dot = node.querySelector("circle")!.getBoundingClientRect();
+      expect(ring.left + ring.width / 2).toBeCloseTo(dot.left + dot.width / 2, 1);
+      expect(ring.top + ring.height / 2).toBeCloseTo(dot.top + dot.height / 2, 1);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("renders provider-aware links and closes them through the no-drag menu backdrop", async () => {
     const mounted = await renderPanel({
       status: makeStatus({

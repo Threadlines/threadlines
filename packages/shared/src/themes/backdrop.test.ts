@@ -7,6 +7,7 @@ import {
 } from "./backdropFrame.ts";
 import { backdropTintMath } from "./backdropTint.ts";
 import { colorBox, minimumGlassTint, relativeLuminance } from "./color.ts";
+import { opaqueGlassCovers } from "./glassFloors.ts";
 
 /** A seeded generator, so a failure names inputs that reproduce. */
 function random(seed: number) {
@@ -54,6 +55,51 @@ describe("backdrop tint math", () => {
       );
       expect(actual).toBe(expected);
     }
+  });
+});
+
+describe("opaqueGlassCovers", () => {
+  // Inlined into the frame from source, so tested from source.
+  const covers = fromSource<typeof opaqueGlassCovers>(opaqueGlassCovers);
+  const viewport = { width: 1000, height: 600 };
+  const box = (x: number, y: number, w: number, h: number) => ({ x, y, w, h });
+  const hard = (rect: ReturnType<typeof box>, tint = 1, radii?: number[]) => ({
+    edge: "hard" as const,
+    rect,
+    core: rect,
+    tint,
+    radii,
+  });
+  const soft = (core: ReturnType<typeof box>, rect = core, tint = 1) => ({
+    edge: "soft" as const,
+    rect,
+    core,
+    tint,
+  });
+
+  it("is covered when opaque zones tile the window, whatever lies on top of them", () => {
+    const tiled = [
+      hard(box(-1, -1, 1002, 42)),
+      hard(box(-1, 39, 302, 562)),
+      soft(box(300, 40, 700, 560)),
+    ];
+    expect(covers(tiled, viewport)).toBe(true);
+    expect(covers([...tiled, hard(box(400, 500, 300, 80), 0.4, [20, 20, 20, 20])], viewport)).toBe(
+      true,
+    );
+  });
+
+  it("isn't covered where art still shows: none, a gap, a feather, rounded corners, any clear zone", () => {
+    const list = hard(box(-1, -1, 302, 602));
+    expect(covers([], viewport)).toBe(false);
+    // Beside the reading column in a wide window.
+    expect(covers([list, soft(box(400, 0, 500, 600))], viewport)).toBe(false);
+    // The column's feather fills the gap, but lets the art through.
+    expect(covers([list, soft(box(330, 0, 640, 600), box(300, 0, 700, 600))], viewport)).toBe(
+      false,
+    );
+    expect(covers([hard(box(0, 0, 1000, 600), 1, [12, 0, 0, 0])], viewport)).toBe(false);
+    expect(covers([list, soft(box(300, 0, 700, 600), undefined, 0.99)], viewport)).toBe(false);
   });
 });
 

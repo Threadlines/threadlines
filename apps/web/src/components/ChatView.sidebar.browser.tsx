@@ -3254,6 +3254,23 @@ describe("ChatView (full app): sidebar", () => {
         const liveNode = liveSvg!.querySelector<SVGCircleElement>("circle");
         expect(liveNode).not.toBeNull();
         const liveLineX = svgLeft + Number(liveNode!.getAttribute("cx"));
+        // The pulse stands on the node, as an HTML layer the compositor can move.
+        const halo = document.querySelector("[data-chat-column] > span > .no-thread-halo");
+        expect(halo).toBeInstanceOf(HTMLElement);
+        const haloStyle = getComputedStyle(halo!);
+        const haloBox = halo!.parentElement!.getBoundingClientRect();
+        const [originX, originY] = haloStyle.transformOrigin.split(" ").map(Number.parseFloat);
+        expect(haloBox.left + Number.parseFloat(haloStyle.left) + originX!).toBeCloseTo(
+          liveLineX,
+          1,
+        );
+        expect(
+          haloBox.top -
+            liveSvg!.getBoundingClientRect().top +
+            Number.parseFloat(haloStyle.top) +
+            originY!,
+        ).toBeCloseTo(Number(liveNode!.getAttribute("cy")), 1);
+        expect(liveSvg!.querySelector(".no-thread-halo")).toBeNull();
         const nowX = nowAnchor!.getBoundingClientRect().left;
 
         // The live line bends rightward from the target project's now dot into

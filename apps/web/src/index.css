@@ -1826,9 +1826,11 @@ label:has(> select#reasoning-effort) select {
   }
 }
 
+/* Halos go on HTML elements only: on a scaled display an SVG shape's transform
+   animates on the main thread. GraphNodeHalo (components/ui/threadline.tsx) puts
+   one over a graph. */
 .no-thread-halo {
   opacity: 0;
-  transform-box: fill-box;
   transform-origin: center;
 }
 
@@ -1881,10 +1883,9 @@ label:has(> select#reasoning-effort) select {
 }
 
 /* Brand live node halo: the one allowed infinite animation per surface.
-   transform/opacity only; transform-box makes it work on SVG circles too. */
+   transform/opacity only, on HTML elements only (see .no-thread-halo). */
 .thread-halo {
   opacity: 0;
-  transform-box: fill-box;
   transform-origin: center;
 }
 
