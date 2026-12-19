@@ -24,6 +24,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
 
 import { CLIENT_SETTINGS_STORAGE_KEY } from "../clientPersistenceStorage";
+import { useChatFindStore } from "../chatFindStore";
 import { useComposerDraftStore } from "../composerDraftStore";
 import type { SidebarThreadSummary } from "../types";
 import {
@@ -475,6 +476,78 @@ describe("ChatView (full app): sidebar", () => {
     await vi.waitFor(() => expect(document.querySelector("[data-timeline-row-id]")).toBeNull());
     return { rowId, top };
   };
+
+  it("remembers the live row and clears find and selection between two long chats", async () => {
+    const snapshot = addThreadToSnapshot(
+      createSnapshotForTargetUser({
+        targetMessageId: "msg-user-switch" as MessageId,
+        targetText: "switch target",
+      }),
+      SCROLL_OTHER_THREAD,
+    );
+    const messages = snapshot.threads[0]!.messages.map((message) => ({
+      ...message,
+      id: MessageId.make(`other-${message.id}`),
+    }));
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...snapshot,
+        threads: snapshot.threads.map((thread) =>
+          thread.id === SCROLL_OTHER_THREAD ? { ...thread, messages } : thread,
+        ),
+      },
+    });
+    try {
+      const list = await waitForElement(chatList, "The chat should show its messages.");
+      await vi.waitFor(() => expect(listAtEnd(list)).toBe(true), { timeout: 5_000 });
+      useChatFindStore.getState().requestOpen();
+      await expect.element(page.getByTestId("chat-find-input")).toBeVisible();
+      const touch = new Touch({ identifier: 1, target: list, clientY: 300 });
+      list.dispatchEvent(new TouchEvent("touchstart", { bubbles: true, touches: [touch] }));
+      list.scrollTop -= 450;
+      await nextFrames(2);
+      const rowId = firstRowInView(list)!;
+      const top = rowTop(list, rowId)!;
+      expect(listAtEnd(list)).toBe(false);
+      await openThread(mounted, SCROLL_OTHER_THREAD);
+      await vi.waitFor(
+        () => {
+          expect(rowTop(chatList()!, "other-msg-assistant-21")).not.toBeNull();
+          expect(listAtEnd(chatList()!)).toBe(true);
+          expect(useChatFindStore.getState().open).toBe(false);
+        },
+        { timeout: 5_000 },
+      );
+      await waitForLayout();
+      const body = await waitForElement(
+        () =>
+          chatList()?.querySelector<HTMLElement>(
+            '[data-transcript-message-id="other-msg-assistant-21"]',
+          ) ?? null,
+        "The other chat should show its last reply.",
+      );
+      body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      const text = document.createTreeWalker(body, NodeFilter.SHOW_TEXT).nextNode()!;
+      window.getSelection()!.setBaseAndExtent(text, 0, text, text.textContent!.length);
+      body.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      const selectionActions = () => document.querySelector("[data-transcript-selection-popover]");
+      await vi.waitFor(() => expect(selectionActions()).not.toBeNull(), { timeout: 5_000 });
+
+      await openThread(mounted, THREAD_ID);
+      await vi.waitFor(
+        () => {
+          expect(selectionActions()).toBeNull();
+          const restored = rowTop(chatList()!, rowId);
+          expect(restored).not.toBeNull();
+          expect(Math.abs(restored! - top)).toBeLessThanOrEqual(2);
+        },
+        { timeout: 5_000 },
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
 
   it("opens a chat where it was left, from the first frame it draws", async () => {
     const mounted = await mountTwoThreads();

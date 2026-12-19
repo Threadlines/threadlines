@@ -1613,6 +1613,52 @@ describe("MessagesTimeline with the real virtual list", () => {
     }
   });
 
+  it("keeps messages folded when they replace expanded messages after a scroll", async () => {
+    const longText = Array.from({ length: 30 }, (_, i) => `Line ${i} of a long message.`).join(
+      "\n",
+    );
+    const entries = messageEntries(
+      Array.from({ length: 80 }, (_, i) => chatMessage(`long-${i}`, "user", longText, i)),
+    );
+    const screen = await renderTimeline(
+      <div style={{ height: 400, width: 600 }}>
+        <MessagesTimeline
+          {...buildProps()}
+          isWorking={false}
+          activeTurnInProgress={false}
+          timelineEntries={entries}
+        />
+      </div>,
+    );
+    try {
+      const list = document.querySelector<HTMLElement>("[data-chat-messages-list]")!;
+      await waitForListToSettle(list);
+      // Expand every mounted message so the result is independent of which
+      // slot the list chooses for the first message.
+      const slots = new Set(list.querySelectorAll("[data-timeline-root]"));
+      const buttons = [...list.querySelectorAll("button")].filter(
+        (button) => button.textContent === "Show full message",
+      );
+      expect(buttons.length).toBeGreaterThan(0);
+      for (const button of buttons) button.click();
+      const expanded = '[data-user-message-collapsed="false"]';
+      await vi.waitFor(() => expect(list.querySelector(expanded)).not.toBeNull());
+
+      wheelScroll(list, -list.scrollHeight);
+      await vi.waitFor(() => {
+        expect(
+          list.querySelector('[data-message-id="long-0"] [data-user-message-collapsed="true"]'),
+        ).not.toBeNull();
+        expect(list.querySelector(expanded)).toBeNull();
+      }, AFTER_SCROLL);
+      expect(
+        [...list.querySelectorAll("[data-timeline-root]")].some((slot) => slots.has(slot)),
+      ).toBe(true);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
   it("keeps mounted row DOM and state intact when a live working anchor settles", async () => {
     const turnId = "turn-settles-preserve-dom" as TurnId;
     // Use enough earlier rows that the tail sits far beyond the virtualized

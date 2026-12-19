@@ -186,7 +186,7 @@ export function playRise(
       slide.effect?.updateTiming({ fill: "both" });
       cleanup.push(() => clip.remove());
     }
-    const flips = new Map<HTMLElement, { top: number; anim: Animation }>();
+    const flips = new Map<HTMLElement, { row: HTMLElement; top: number; anim: Animation }>();
     // Retargeted rows continue on one animation clock that starts with the
     // first painted frame. A wall clock from this effect would make them
     // skip ahead by however long a slow commit took to paint.
@@ -199,6 +199,13 @@ export function playRise(
     // LegendList clips each positioned row. Move its own container so
     // the clip travels with the text.
     const align = () => {
+      // The list can reuse a moving container for a different row.
+      for (const [layer, flip] of flips) {
+        if (!layer.contains(flip.row)) {
+          flip.anim.cancel();
+          flips.delete(layer);
+        }
+      }
       if (origin !== null && Number(document.timeline.currentTime) - origin >= 300) return;
       const state = list?.getState();
       if (!state) return;
@@ -223,7 +230,7 @@ export function playRise(
           easing,
         );
         if (origin !== null) anim.startTime = origin;
-        flips.set(layer, { top: delta, anim });
+        flips.set(layer, { row: node, top: delta, anim });
       };
       const seams = new Map<number, number>();
       for (const { node, row, rect } of before) {
