@@ -352,8 +352,12 @@ describe("ChatMarkdown", () => {
     expect(styleOf("blockquote > h2").marginTop).toBe("0px");
     for (const selector of ["h2 + ul li h3", "h2 + ol li p", "h2 + blockquote p"]) {
       const first = document.querySelector(selector)!;
-      const heading = first.closest("ul, ol, blockquote")!.previousElementSibling!;
-      expect(first.getBoundingClientRect().top - heading.getBoundingClientRect().bottom).toBe(6);
+      const container = first.closest("ul, ol, blockquote")!;
+      const heading = container.previousElementSibling!;
+      expect(getComputedStyle(first).marginTop).toBe("0px");
+      expect(
+        container.getBoundingClientRect().top - heading.getBoundingClientRect().bottom,
+      ).toBeCloseTo(6, 1);
     }
   });
 
