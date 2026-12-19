@@ -53,10 +53,31 @@ function commandLabel(command: string, args: ReadonlyArray<string>): string {
   return [command, ...args].join(" ");
 }
 
+// Keep the sampled process span useful without recording paths, arguments or environment values.
+const checkpointCommands = new Set([
+  "read-tree",
+  "ls-tree",
+  "ls-files",
+  "check-ignore",
+  "add",
+  "status",
+  "write-tree",
+  "commit-tree",
+]);
+
 export const make = Effect.fn("makeVcsProcess")(function* () {
   const processRunner = yield* ProcessRunner;
 
   const run = Effect.fn("VcsProcess.run")(function* (input: VcsProcessInput) {
+    if (input.command === "git") {
+      const start = input.args[0] === "-C" ? 2 : 0;
+      const flag = input.args[start];
+      const command =
+        flag === "--no-optional-locks" || flag === "--no-lazy-fetch" ? input.args[start + 1] : flag;
+      if (command && checkpointCommands.has(command)) {
+        yield* Effect.annotateCurrentSpan("git.subcommand", command);
+      }
+    }
     const label = commandLabel(input.command, input.args);
     const baseError = {
       operation: input.operation,
@@ -100,6 +121,7 @@ export const make = Effect.fn("makeVcsProcess")(function* () {
       return yield* VcsOutputDecodeError.missingExitCode(baseError);
     }
 
+    yield* Effect.annotateCurrentSpan("process.exit_code", result.code);
     if (!input.allowNonZeroExit && result.code !== 0) {
       return yield* new VcsProcessExitError({
         operation: input.operation,

@@ -9,6 +9,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -939,7 +940,9 @@ interface CachedIgnoredTrackedEntry {
   readonly paths: ReadonlyArray<string>;
 }
 
-export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* () {
+export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (options?: {
+  readonly speculativeCommitTree?: boolean;
+}) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const vcsProcess = yield* VcsProcess.VcsProcess;
@@ -1975,13 +1978,30 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
               detail: "git commit-tree returned an empty commit oid.",
             });
           }
-          if (dirs.gitCommonDir) {
-            fastRefs.rememberKnownCommit(dirs.gitCommonDir, commitOid);
-          }
-          return {
-            commitOid,
-            headCommit: head.headCommit,
-          } satisfies VcsDriver.VcsStagedCheckpoint;
+          return { commitOid, headCommit } satisfies VcsDriver.VcsStagedCheckpoint;
+        });
+
+      // Windows can spend seconds finalizing a loose object after checkout.
+      // Only write an object here. Validation still owns the choice of tree.
+      const headTree = head.headTree;
+      const speculate =
+        (options?.speculativeCommitTree ?? process.platform === "win32") &&
+        headCommit !== null &&
+        headTree !== null;
+      let speculative = speculate
+        ? yield* commitTree(headTree, commitEnv).pipe(Effect.result, Effect.forkScoped)
+        : undefined;
+      const commitActualTree = (treeOid: string, env: NodeJS.ProcessEnv) =>
+        Effect.gen(function* () {
+          if (!speculative) return yield* commitTree(treeOid, env);
+          // Wait for process cleanup without delaying the real commit on Windows.
+          const discarded = speculative;
+          speculative = undefined;
+          const [, staged] = yield* Effect.all(
+            [Fiber.interrupt(discarded), commitTree(treeOid, env)],
+            { concurrency: 2 },
+          );
+          return staged;
         });
 
       type StageOutcome =
@@ -2002,10 +2022,16 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         git: (args, env, options) => execute({ operation, cwd: input.cwd, args, env, ...options }),
         stageCheckout: true,
         ...(precomputedDirs !== undefined ? { precomputedDirs } : {}),
-        onCleanTree: (treeOid, env) =>
-          commitTree(treeOid, env).pipe(
+        onCleanTree: (treeOid, env) => {
+          if (speculative && treeOid === headTree) {
+            return Effect.succeed({ kind: "tree" as const, treeOid });
+          }
+          // Commit a reused dirty tree inside the callback so scratch can
+          // rebuild it if Git has already pruned the unreachable tree.
+          return commitActualTree(treeOid, env).pipe(
             Effect.map((staged): StageOutcome => ({ kind: "committed", staged })),
-          ),
+          );
+        },
         extractStagedTreeOid: (value) => (value.kind === "tree" ? value.treeOid : undefined),
         // Keep `commit-tree` outside `use` so warm-index cold-rebuild retries
         // only run when `write-tree` fails on the scratch index, not when
@@ -2031,10 +2057,31 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             return { kind: "tree" as const, treeOid };
           }),
       });
-      return outcome.kind === "committed"
-        ? outcome.staged
-        : yield* commitTree(outcome.treeOid, commitEnv);
+      const accept = (staged: VcsDriver.VcsStagedCheckpoint) => {
+        if (dirs.gitCommonDir) fastRefs.rememberKnownCommit(dirs.gitCommonDir, staged.commitOid);
+        return staged;
+      };
+      if (speculative && outcome.kind === "tree" && outcome.treeOid === headTree) {
+        const result = yield* Fiber.join(speculative);
+        if (Result.isSuccess(result)) {
+          yield* Effect.annotateCurrentSpan("checkpoint.speculative_commit_tree", "hit");
+          return accept(result.success);
+        }
+        yield* Effect.annotateCurrentSpan("checkpoint.speculative_commit_tree", "fallback_error");
+        speculative = undefined;
+      } else {
+        yield* Effect.annotateCurrentSpan(
+          "checkpoint.speculative_commit_tree",
+          speculate ? "miss_dirty" : "disabled",
+        );
+      }
+      return accept(
+        outcome.kind === "committed"
+          ? outcome.staged
+          : yield* commitActualTree(outcome.treeOid, commitEnv),
+      );
     },
+    Effect.scoped,
   );
 
   const REF_LOCK_RETRY_DELAYS = [
