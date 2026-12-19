@@ -7808,11 +7808,25 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ),
     );
 
+    // Capture Git's checkout before submodules or .worktreeinclude can change it.
+    const checkoutCommonDir = yield* scratchIndexes.recordCheckout(
+      worktreePath,
+      (args, env, options) =>
+        executeWithIndexLockRetry({
+          operation: "GitVcsDriver.createWorktree.recordCheckout",
+          cwd: worktreePath,
+          args,
+          ...options,
+          env,
+          timeoutMs: 5_000,
+        }),
+    );
+
     const warnings: string[] = [];
     const copyIncludeAllowed = input.copyWorktreeInclude !== false;
-    const createdCommonDir = yield* resolveGitCommonDir(worktreePath).pipe(
-      Effect.catch(() => Effect.succeed(null)),
-    );
+    const createdCommonDir =
+      checkoutCommonDir ??
+      (yield* resolveGitCommonDir(worktreePath).pipe(Effect.catch(() => Effect.succeed(null))));
     yield* writeWorktreeOriginMarker({
       worktreePath,
       copyWorktreeInclude: copyIncludeAllowed,

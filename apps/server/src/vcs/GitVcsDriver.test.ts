@@ -73,6 +73,51 @@ runVcsDriverContractSuite<GitVcsDriver.GitVcsDriver, GitContractError>({
   },
 });
 
+it.effect("warms the checkpoint cache from a worktree created by the separate Git driver", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped();
+    const cwd = path.join(root, "linked");
+    yield* runGit(root, ["init"]);
+    yield* runGit(root, ["config", "user.email", "test@test.com"]);
+    yield* runGit(root, ["config", "user.name", "Test"]);
+    yield* runGit(root, ["config", "core.autocrlf", "true"]);
+    yield* fs.writeFileString(path.join(root, ".gitattributes"), "* text=auto eol=lf\n");
+    yield* fs.writeFileString(path.join(root, "file.txt"), "content\n");
+    yield* runGit(root, ["add", "."]);
+    yield* runGit(root, ["commit", "-qm", "base"]);
+    const driver = yield* GitVcsDriver.GitVcsDriver;
+    yield* driver.createWorktree({ cwd: root, path: cwd, refName: "HEAD", newRefName: "topic" });
+    const checkpoints = (yield* VcsDriverService.VcsDriver).checkpoints!;
+    const spans: Tracer.Span[] = [];
+    const tracer = Tracer.make({
+      span: (options) => {
+        const span = new Tracer.NativeSpan(options);
+        spans.push(span);
+        return span;
+      },
+    });
+    yield* checkpoints.warmScratchIndex!({ cwd }).pipe(Effect.withTracer(tracer));
+    const warm = spans.find((span) => span.name === "scratchIndex.warm");
+    assert.equal(warm?.attributes.get("scratchIndex.seed"), "fresh_checkout");
+    assert.isNumber(warm?.attributes.get("scratchIndex.checkout_elapsed_ms"));
+    yield* checkpoints.stageCheckpoint!({
+      cwd,
+      checkpointRef: CheckpointRef.make("refs/threadlines/checkpoints/test/turn/1"),
+    }).pipe(Effect.withTracer(tracer));
+    assert.equal(
+      spans.find((span) => span.name === "scratchIndex.stage")?.attributes.get("scratchIndex.seed"),
+      "cached_index",
+    );
+    assert.isFalse(
+      spans.some((span) =>
+        ["read-tree", "add", "write-tree"].includes(String(span.attributes.get("git.subcommand"))),
+      ),
+    );
+  }).pipe(Effect.provide(GitContractLayer)),
+);
+
 it.effect("GitVcsDriver forwards execute env to the VCS process", () => {
   let observedEnv: NodeJS.ProcessEnv | undefined;
   let observedAppendTruncationMarker: boolean | undefined;

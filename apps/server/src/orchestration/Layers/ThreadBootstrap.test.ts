@@ -105,6 +105,7 @@ const makeWorld = (options?: {
   const createWorktreeCalls: unknown[] = [];
   const removedWorktrees: string[] = [];
   const deletedBranches: string[] = [];
+  const refreshes: unknown[] = [];
   const setupRuns: unknown[] = [];
   /** Whether any thread existed while each worktree was cut. */
   const threadsWhileCutting: boolean[] = [];
@@ -294,7 +295,10 @@ const makeWorld = (options?: {
             }),
         }),
         Layer.mock(VcsStatusBroadcaster)({
-          refreshStatus: () => Effect.succeed({} as never),
+          refreshStatus: (cwd, options) => {
+            refreshes.push({ cwd, options });
+            return Effect.succeed({} as never);
+          },
         }),
         Layer.mock(ProjectSetupScriptRunner)({
           runForThread: (request) =>
@@ -323,6 +327,7 @@ const makeWorld = (options?: {
     createWorktreeCalls,
     removedWorktrees,
     deletedBranches,
+    refreshes,
     setupRuns,
     threadsWhileCutting,
     failOn: (matches: (command: OrchestrationCommand) => boolean, how: FailHow = "refuse") => {
@@ -352,6 +357,9 @@ describe("ThreadBootstrap.startChild", () => {
 
         expect(world.createWorktreeCalls).toEqual([
           { cwd: PROJECT_CWD, projectId: PROJECT, refName: BASE, newRefName: branch, path: null },
+        ]);
+        expect(world.refreshes).toEqual([
+          { cwd: worktreePathFor(branch), options: { skipUpstreamFetch: true } },
         ]);
         // Nothing could reach the thread while its worktree was cut: it didn't exist.
         expect(world.threadsWhileCutting).toEqual([false]);

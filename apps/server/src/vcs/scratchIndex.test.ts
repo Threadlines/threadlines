@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import { execFileSync, spawnSync } from "node:child_process";
-import { rmSync } from "node:fs";
+import { rmSync, symlinkSync } from "node:fs";
 import path from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -19,6 +19,7 @@ import { VcsProcessTimeoutError } from "@threadlines/contracts";
 
 import {
   attributeProbeMode,
+  checkoutPathKey,
   makeScratchIndexes,
   SCRATCH_INDEX_CACHE_PREFIX,
   type ScratchIndexGit,
@@ -584,6 +585,358 @@ describe("makeScratchIndexes", () => {
         expect(yield* capture).not.toBe(treeId);
         expect(commands.some(([cmd]) => cmd === "read-tree" || cmd === "ls-files")).toBe(false);
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it("keys Windows drive and UNC aliases by the same checkout", () => {
+    expect(checkoutPathKey("\\\\?\\C:\\Work\\Repo")).toBe(checkoutPathKey("c:/work/REPO/"));
+    expect(checkoutPathKey("\\\\?\\UNC\\Server\\Share\\Repo")).toBe(
+      checkoutPathKey("//server/share/repo"),
+    );
+  });
+
+  it("ignores trailing POSIX separators but keeps the root and path case", () => {
+    expect(checkoutPathKey("/Work/Repo///")).toBe(checkoutPathKey("/Work/Repo"));
+    expect(checkoutPathKey("/")).toBe("/");
+    expect(checkoutPathKey("/Work/Repo")).not.toBe(checkoutPathKey("/work/repo"));
+  });
+
+  it.effect.each([
+    "clean",
+    "lock",
+    "foreground",
+    "aliased worktree and common directory",
+    "aliased git directory",
+    "plain expired",
+    "plain new commit",
+    "plain same tree commit",
+    "dirty",
+    "untracked",
+    "unmerged",
+    "hook",
+    "force ignored",
+    "assume-unchanged",
+    "skip-worktree",
+    "staged",
+    "staged then edited",
+    "staged then restored",
+    "mode",
+    "info attributes",
+    "root attributes",
+    "nested ignored attributes",
+    "autocrlf",
+    "eol",
+    "filter config",
+    "filter",
+    "forced text",
+    "quoted pattern",
+    "gitlink",
+    "removed gitlink",
+    "split",
+    "sparse",
+    "different head",
+    "unrecorded",
+    "expired",
+  ] as const)("captures a fresh CRLF checkout like a cold index (%s)", (scenario) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "fresh-checkout-" });
+      const cwd = path.join(root, "linked");
+      const env = {
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_ATTR_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: path.join(root, "empty-global"),
+        XDG_CONFIG_HOME: path.join(root, "empty-xdg"),
+      };
+      const run = (args: string[], dir = cwd, extra: NodeJS.ProcessEnv = {}) =>
+        execFileSync("git", args, {
+          cwd: dir,
+          env: { ...process.env, ...env, ...extra },
+          encoding: "utf8",
+          stdio: "pipe",
+        });
+      const write = (name: string, text: string) => fs.writeFileString(path.join(cwd, name), text);
+      const attrs = "* text=auto eol=lf\n*.dat -text\n";
+      run(["init", "-q"], root);
+      run(["config", "user.name", "Test"], root);
+      run(["config", "user.email", "test@example.com"], root);
+      const plain = scenario.startsWith("plain ");
+      const aliased = scenario.startsWith("aliased ");
+      run(["config", "core.autocrlf", plain ? "false" : "true"], root);
+      yield* fs.makeDirectory(path.join(root, "nested"));
+      if (!plain) {
+        yield* fs.writeFileString(
+          path.join(root, ".gitattributes"),
+          attrs + (scenario === "filter" ? "a.txt filter=sample\n" : ""),
+        );
+      }
+      if (aliased) {
+        yield* fs.writeFileString(path.join(root, ".git/info/attributes"), "*.txt text=auto\n");
+      }
+      yield* fs.writeFileString(
+        path.join(root, "nested/.gitignore"),
+        "*.ignored\n.gitattributes\n",
+      );
+      if (scenario === "quoted pattern") {
+        yield* fs.writeFileString(path.join(root, "my text=auto file.dat"), "quoted\r\n");
+      }
+      yield* fs.writeFileString(path.join(root, "nested/raw.dat"), "raw\r\n");
+      yield* fs.writeFileString(path.join(root, "a.txt"), "before\n");
+      yield* fs.writeFileString(path.join(root, "b.txt"), "delete\n");
+      run(["add", "."], root);
+      run(["commit", "-qm", "initial"], root);
+      if (scenario === "filter") {
+        run(["config", "filter.sample.smudge", "tr a-z A-Z"], root);
+        run(["config", "filter.sample.clean", "cat"], root);
+      }
+      if (scenario === "hook") {
+        yield* fs.writeFileString(
+          path.join(root, ".git/hooks/post-checkout"),
+          "#!/bin/sh\nexit 0\n",
+        );
+      }
+      if (scenario === "forced text" || scenario === "quoted pattern") {
+        yield* fs.writeFileString(
+          path.join(root, ".gitattributes"),
+          scenario === "forced text"
+            ? "* text=auto eol=lf\n*.dat !text\n"
+            : '"my text=auto file.dat" eol=lf\n',
+        );
+        run(["add", ".gitattributes"], root);
+        run(["commit", "-qm", "force normalization"], root);
+      }
+      if (scenario === "gitlink") {
+        run(
+          [
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000",
+            run(["rev-parse", "HEAD"], root).trim(),
+            "sub",
+          ],
+          root,
+        );
+        run(["commit", "-qm", "add gitlink"], root);
+      }
+      run(["worktree", "add", "-q", "-b", "topic", cwd], root);
+      const index = run(["rev-parse", "--git-path", "index"]).trim();
+      let gitCwd = cwd;
+      const commands: Array<ReadonlyArray<string>> = [];
+      const git: ScratchIndexGit<TestFailure> = (args, extra, options) =>
+        Effect.try({
+          try: () => {
+            commands.push(args);
+            const result = spawnSync("git", args, {
+              cwd: gitCwd,
+              env: { ...process.env, ...env, ...extra },
+              encoding: "utf8",
+              input: options?.stdin,
+            });
+            if (result.status !== 0 && !options?.allowNonZeroExit) throw new Error(result.stderr);
+            return { stdout: result.stdout, exitCode: result.status ?? 1 };
+          },
+          catch: (error) => new TestFailure({ message: String(error) }),
+        });
+      if (scenario !== "unrecorded")
+        yield* (yield* makeScratchIndexes).recordCheckout(cwd, git, env);
+      yield* write("nested/secret.ignored", "secret");
+      switch (scenario) {
+        case "lock":
+          yield* fs.writeFileString(index + ".lock", "user lock");
+          break;
+        case "dirty":
+          yield* write("a.txt", "modified\n");
+          yield* fs.remove(path.join(cwd, "b.txt"));
+          yield* write("nested/new.txt", "new\n");
+          break;
+        case "untracked":
+          yield* write("nested/new.txt", "untracked\n");
+          break;
+        case "unmerged": {
+          const blob = run(["rev-parse", "HEAD:a.txt"]).trim();
+          run(["update-index", "--force-remove", "a.txt"]);
+          execFileSync("git", ["update-index", "--index-info"], {
+            cwd,
+            env: { ...process.env, ...env },
+            input: "100644 " + blob + " 2\ta.txt\n",
+          });
+          break;
+        }
+        case "force ignored":
+          run(["add", "-f", "nested/secret.ignored"]);
+          break;
+        case "assume-unchanged":
+        case "skip-worktree":
+          run(["update-index", "--" + scenario, "a.txt"]);
+          yield* write("a.txt", "hidden edit\n");
+          break;
+        case "staged":
+        case "staged then edited":
+        case "staged then restored":
+          yield* write("a.txt", "staged\n");
+          run(["add", "a.txt"]);
+          if (scenario !== "staged")
+            yield* write("a.txt", scenario === "staged then edited" ? "later\n" : "before\n");
+          break;
+        case "mode":
+          run(["update-index", "--chmod=+x", "a.txt"]);
+          break;
+        case "info attributes":
+          yield* fs.writeFileString(path.join(root, ".git/info/attributes"), "*.dat text\n");
+          break;
+        case "root attributes":
+          yield* write(".gitattributes", "* text=auto eol=lf\n*.dat text\n");
+          break;
+        case "nested ignored attributes":
+          yield* write("nested/.gitattributes", "*.dat text\n");
+          break;
+        case "autocrlf":
+          run(["config", "core.autocrlf", "false"]);
+          break;
+        case "eol":
+          run(["config", "core.eol", "crlf"]);
+          break;
+        case "filter config":
+          run(["config", "filter.example.clean", "cat"]);
+          break;
+        case "removed gitlink":
+          run(["init", "-q", "sub"]);
+          yield* write("sub/content", "nested\n");
+          run(["-C", "sub", "add", "."]);
+          run([
+            "-C",
+            "sub",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "nested",
+          ]);
+          run(["add", "sub"]);
+          yield* fs.remove(path.join(cwd, "sub/.git"), { recursive: true });
+          break;
+        case "split":
+          run(["update-index", "--split-index"]);
+          break;
+        case "sparse":
+          run(["config", "core.sparseCheckout", "true"]);
+          break;
+        case "different head":
+        case "plain same tree commit":
+          run(["commit", "--allow-empty", "-qm", "same tree"]);
+          break;
+        case "plain new commit":
+          yield* write("a.txt", "committed\n");
+          run(["commit", "-qam", "new tree"]);
+          break;
+        case "expired":
+        case "plain expired":
+          yield* TestClock.adjust("11 minutes");
+          break;
+      }
+      const original = yield* fs.readFile(index);
+      const scratch = yield* makeScratchIndexes;
+      let precomputedDirs;
+      if (aliased) {
+        // Git normally resolves the alias itself. Supply the paths a caller can cache.
+        const alias = path.join(yield* fs.makeTempDirectoryScoped(), "repo");
+        symlinkSync(root, alias, "junction");
+        gitCwd = path.join(alias, "linked");
+        const gitCommonDir = path.join(alias, ".git");
+        const gitDir = path.dirname(index);
+        precomputedDirs = {
+          toplevel: gitCwd,
+          gitCommonDir,
+          gitDir:
+            scenario === "aliased git directory"
+              ? path.join(gitCommonDir, "worktrees", path.basename(gitDir))
+              : gitDir,
+          showPrefix: "",
+          treeId: run(["rev-parse", "HEAD^{tree}"]).trim(),
+        };
+      }
+      const input = {
+        cwd: gitCwd,
+        git,
+        env,
+        tree: "HEAD",
+        treeIsHead: true,
+        ...(precomputedDirs !== undefined ? { precomputedDirs } : {}),
+      };
+      const capture = () =>
+        scratch.withScratchIndex({
+          ...input,
+          purpose: "checkpoint",
+          stageCheckout: true,
+          onCleanTree: (oid) => Effect.succeed(oid),
+          use: (extra) => git(["write-tree"], extra).pipe(Effect.map((r) => r.stdout.trim())),
+        });
+      commands.length = 0;
+      const warmed = scenario === "clean" || scenario === "lock";
+      const clean = warmed || scenario === "foreground" || aliased || plain;
+      if (warmed) {
+        yield* scratch.warmScratchIndex(input);
+        expect(
+          commands.some(
+            (args) => args.includes("--no-renames") && args.includes("--untracked-files=all"),
+          ),
+        ).toBe(true);
+        expect(commands.some((args) => args.includes("-v") && args.includes("ls-files"))).toBe(
+          true,
+        );
+        const cache = (yield* fs.readDirectory(path.dirname(index))).find((name) =>
+          name.startsWith(SCRATCH_INDEX_CACHE_PREFIX),
+        );
+        expect(yield* fs.readFile(path.join(path.dirname(index), cache!))).toEqual(original);
+        expect(commands.some((args) => ["add", "read-tree", "write-tree"].includes(args[0]!))).toBe(
+          false,
+        );
+        commands.length = 0;
+      }
+      const spans: Tracer.Span[] = [];
+      const actual = yield* capture().pipe(
+        Effect.withTracer(
+          Tracer.make({
+            span: (options) => {
+              const span = new Tracer.NativeSpan(options);
+              spans.push(span);
+              return span;
+            },
+          }),
+        ),
+      );
+      const attributes = spans.find((span) => span.name === "scratchIndex.stage")?.attributes;
+      if (!clean) expect(attributes?.get("scratchIndex.seed_reject_reason")).toBeTypeOf("string");
+      if (scenario === "foreground" || aliased)
+        expect(attributes?.get("scratchIndex.seed")).toBe("fresh_checkout");
+      if (plain) {
+        expect(attributes?.get("scratchIndex.checkout_elapsed_ms")).toBeTypeOf("number");
+        expect(attributes?.get("scratchIndex.seed")).toBe("cached_index");
+      }
+      if (scenario === "expired" || scenario === "different head")
+        expect(attributes?.get("scratchIndex.seed_reject_reason")).toBe("checkout_mismatch");
+      if (scenario === "info attributes")
+        expect(attributes?.get("scratchIndex.seed_reject_reason")).toBe("rules_mismatch");
+      const coldEnv = { GIT_INDEX_FILE: path.join(root, ".git/cold-index") };
+      run(["read-tree", "HEAD"], cwd, coldEnv);
+      run(["add", "-A", "--", "."], cwd, coldEnv);
+      expect(actual).toBe(run(["write-tree"], cwd, coldEnv).trim());
+      expect(commands.some((args) => args[0] === "add")).toBe(!clean);
+      expect(commands.some((args) => args[0] === "read-tree")).toBe(!clean);
+      if (warmed)
+        expect(commands.some((args) => args[0] === "write-tree" || args[0] === "ls-files")).toBe(
+          false,
+        );
+      if (scenario.includes("attributes") || scenario === "forced text") {
+        expect(run(["show", actual + ":nested/raw.dat"])).toBe("raw\n");
+      }
+      if (scenario === "quoted pattern")
+        expect(run(["show", actual + ":my text=auto file.dat"])).toBe("quoted\n");
+      if (scenario === "lock") expect(yield* fs.readFileString(index + ".lock")).toBe("user lock");
+      expect(yield* fs.readFile(index)).toEqual(original);
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect(
