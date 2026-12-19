@@ -10,23 +10,31 @@ import {
 } from "@threadlines/contracts";
 import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 import {
-  hashKey,
+  onlineManager,
+  replaceEqualDeep,
   queryOptions,
   useQueryClient,
   useQueries,
   type QueryClient,
   type UseQueryResult,
 } from "@tanstack/react-query";
-import { useCallback, useEffect, useEffectEvent, useMemo } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef } from "react";
 
 import {
+  pullRequestLookupKey,
+  pullRequestRepositoryScope,
   threadPullRequestFromLookup,
+  type PullRequestEntry,
   type PullRequestLookupAnswer,
   type PullRequestLookupAnswers,
   type PullRequestLookupRequest,
 } from "~/components/pull-requests/pullRequests.logic";
 import { ensureEnvironmentApi } from "~/environmentApi";
-import { readPullRequestRecord } from "~/environments/pullRequests/pullRequestRecordsStore";
+import {
+  readPullRequestRecord,
+  pullRequestRecordKey,
+  usePullRequestRecordsStore,
+} from "~/environments/pullRequests/pullRequestRecordsStore";
 import { useKept } from "~/hooks/useStableIdentity";
 
 import {
@@ -44,6 +52,8 @@ export type PullRequestLookupData =
       /** When the host gave the answer; the server may have kept it a while. */
       readonly answeredAt: string;
       readonly cacheAgeMs?: number;
+      /** Consecutive unchanged host reads, capped at the last backoff step. */
+      readonly unchanged?: number;
       /** When the read behind it began; absent from older servers. */
       readonly observedAt?: string;
     }
@@ -59,43 +69,40 @@ const PULL_REQUEST_LOOKUP_BATCH_WINDOW_MS = 25;
 const MAX_ACTIVE_LOOKUP_BATCHES = 4;
 const LOOKUP_POLL_TICK_MS = 60_000;
 
-/**
- * How soon an answer is asked for again: an open pull request at the open
- * listing's pace, anything settled or missing at the settled listings' pace. A
- * merged number never changes, and a host that cannot be asked never will be.
- * A branch can always take a new pull request, so its answer is never final.
- */
+// First check when the shared server answer expires. Repeated identical reads
+// back off, but even a branch absent from every capped list gets checked again.
+const HISTORY_MINUTES = [15, 30, 60, 240] as const;
+type LookupMode = "background" | "active";
+
 function lookupRefetchIntervalMs(
   item: PullRequestLookupItem,
   data: PullRequestLookupData | undefined,
+  mode: LookupMode,
 ): number | false {
-  if (data?.supported === false) {
-    return false;
-  }
+  if (data?.supported === false) return false;
   const state = data?.pullRequest?.state;
-  if ("number" in item && state === "merged") {
-    return false;
+  if ("number" in item && state === "merged") return false;
+  if (state === "open") return PULL_REQUEST_COUNT_REFETCH_INTERVAL_MS;
+  if (mode === "active" || !data || ("number" in item && !state)) {
+    return PULL_REQUEST_SETTLED_REFETCH_INTERVAL_MS;
   }
-  return state === "open"
-    ? PULL_REQUEST_COUNT_REFETCH_INTERVAL_MS
-    : PULL_REQUEST_SETTLED_REFETCH_INTERVAL_MS;
+  const step = (state ? 1 : 0) + (data.unchanged ?? 0);
+  return HISTORY_MINUTES[Math.min(step, HISTORY_MINUTES.length - 1)]! * 60_000;
 }
 
 function lookupStaleTimeMs(
   item: PullRequestLookupItem,
   data: PullRequestLookupData | undefined,
+  mode: LookupMode = "background",
 ): number {
-  const refetchIntervalMs = lookupRefetchIntervalMs(item, data);
-  if (refetchIntervalMs === false) {
-    return Number.POSITIVE_INFINITY;
-  }
+  const interval = lookupRefetchIntervalMs(item, data, mode);
+  if (interval === false) return Number.POSITIVE_INFINITY;
+  if (!data?.supported) return 0;
   const lifetime =
-    data?.supported &&
-    data.pullRequest?.state !== "open" &&
-    ("branch" in item || data.pullRequest?.state === "closed")
-      ? refetchIntervalMs
-      : PULL_REQUEST_LOOKUP_STALE_TIME_MS;
-  return Math.max(0, lifetime - (data?.supported ? (data.cacheAgeMs ?? 0) : 0));
+    data.pullRequest?.state === "open" || ("number" in item && !data.pullRequest)
+      ? PULL_REQUEST_LOOKUP_STALE_TIME_MS
+      : interval;
+  return Math.max(0, lifetime - (data.cacheAgeMs ?? 0));
 }
 
 interface PendingLookup {
@@ -329,7 +336,10 @@ async function sendPullRequestLookups(
   }
 }
 
-export function pullRequestLookupQueryOptions(request: PullRequestLookupRequest) {
+export function pullRequestLookupQueryOptions(
+  request: PullRequestLookupRequest,
+  mode: LookupMode = "background",
+) {
   return queryOptions({
     queryKey: pullRequestQueryKeys.lookup(
       request.environmentId,
@@ -338,14 +348,40 @@ export function pullRequestLookupQueryOptions(request: PullRequestLookupRequest)
       request.item,
       request.host,
     ),
-    queryFn: ({ client, signal, queryKey }) =>
-      requestPullRequestLookup(
-        request,
-        client,
-        signal,
-        client.getQueryState(queryKey)?.isInvalidated === true,
-      ),
-    staleTime: (query) => lookupStaleTimeMs(request.item, query.state.data),
+    queryFn: async ({ client, signal, queryKey }): Promise<PullRequestLookupData> => {
+      const state = client.getQueryState<PullRequestLookupData>(queryKey);
+      const previous = state?.data;
+      // A visible closed row and the open chat refresh sooner than the server
+      // expires history. A cached response there would already be overdue.
+      const force =
+        state?.isInvalidated === true ||
+        (mode === "active" &&
+          previous?.supported === true &&
+          previous.pullRequest?.state !== "open");
+      const next = await requestPullRequestLookup(request, client, signal, force);
+      if (
+        force ||
+        !previous?.supported ||
+        !next.supported ||
+        next.pullRequest?.state === "open" ||
+        replaceEqualDeep(previous.pullRequest, next.pullRequest) !== previous.pullRequest
+      )
+        return next;
+      const unchanged = (previous.unchanged ?? 0) + Number(previous.answeredAt !== next.answeredAt);
+      return { ...next, unchanged: Math.min(unchanged, HISTORY_MINUTES.length - 1) };
+    },
+    staleTime: (query) => lookupStaleTimeMs(request.item, query.state.data, mode),
+    // A Fleet reconnect can remount the entire inbox. The minute timer
+    // picks up stale history, while a selected chat reads it immediately.
+    // An offline cold mount would otherwise create hundreds of paused reads.
+    // React Query resumes those even with refetchOnReconnect disabled.
+    enabled: ({ state }) =>
+      mode === "active" || state.data !== undefined || onlineManager.isOnline(),
+    refetchOnMount: ({ state }) =>
+      mode === "active" ||
+      state.isInvalidated ||
+      (state.data?.supported === true && state.data.pullRequest?.state === "open"),
+    refetchOnReconnect: false,
     gcTime: PULL_REQUEST_LOOKUP_GC_TIME_MS,
     refetchOnWindowFocus: false,
     retry: 2,
@@ -375,42 +411,106 @@ function sameLookupRequests(
 /**
  * The answers to every lookup asked for, by `pullRequestLookupKey`. A thread
  * list rebuilt on every update keeps the same queries while it asks for the
- * same things. A lookup that starts again on a pull request it has an answer
- * for re-reads past a stale one at once, which is how a pull request that just
- * left the open listing is read the moment it does.
+ * same things. The selected chat refreshes independently of the inbox queue.
  */
 export function usePullRequestLookups(
   requests: readonly PullRequestLookupRequest[],
+  {
+    mode = "background",
+    openEntries,
+    settledEntries,
+  }: {
+    mode?: LookupMode;
+    openEntries?: readonly PullRequestEntry[];
+    settledEntries?: readonly PullRequestEntry[];
+  } = {},
 ): PullRequestLookupAnswers {
   const keptRequests = useKept(requests, sameLookupRequests);
-  const queries = useMemo(() => keptRequests.map(pullRequestLookupQueryOptions), [keptRequests]);
+  const queries = useMemo(
+    () =>
+      keptRequests.map((request) => ({
+        ...pullRequestLookupQueryOptions(request, mode),
+        notifyOnChangeProps: ["data" as const],
+      })),
+    [keptRequests, mode],
+  );
   const attended = useSurfaceAttended();
   const client = useQueryClient();
-  // One clock for the whole surface. Network latency and changes to the thread
-  // list must not restart hundreds of independent intervals. Round due times
-  // to the nearest minute so rows that finished seconds apart travel together.
+  // When the open list takes over a branch or number, don't let its old
+  // history hide a landing on return. Losing a connection alone is not news.
+  const previousRequests = useRef(keptRequests);
+  useEffect(() => {
+    const previous = previousRequests.current;
+    previousRequests.current = keptRequests;
+    if (!openEntries?.length || previous === keptRequests) return;
+    const covered = new Set<string>();
+    for (const entry of openEntries) {
+      if (entry.origin === "authored") continue;
+      const scope = pullRequestRepositoryScope(entry);
+      covered.add(pullRequestLookupKey(scope, { branch: entry.headBranch }));
+      covered.add(pullRequestLookupKey(scope, { number: entry.number }));
+    }
+    for (const request of previous) {
+      if (!covered.has(request.key)) continue;
+      const { queryKey } = pullRequestLookupQueryOptions(request);
+      const data = client.getQueryData(queryKey);
+      if (!data?.supported || lookupRefetchIntervalMs(request.item, data, mode) === false) continue;
+      void client.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
+    }
+  }, [client, keptRequests, mode, openEntries]);
+
+  // Serve the oldest due repository first, one full batch per minute. Even
+  // after a night asleep we drain the backlog at the same pace. Open PRs and
+  // the selected chat never wait for this queue.
   const poll = useEffectEvent(() => {
+    if (!onlineManager.isOnline()) return;
     const now = Date.now();
-    const due = new Set<string>();
+    const history: { index: number; dueAt: number }[] = [];
+    const refresh = (index: number) => {
+      void client.fetchQuery({ ...queries[index]!, staleTime: 0 }).catch(() => undefined);
+    };
     for (const [index, { queryKey }] of queries.entries()) {
       const state = client.getQueryState(queryKey);
       if (!state || state.fetchStatus !== "idle") continue;
-      const interval = lookupRefetchIntervalMs(keptRequests[index]!.item, state.data);
+      const interval = lookupRefetchIntervalMs(keptRequests[index]!.item, state.data, mode);
       if (interval === false) continue;
-      const updated = Math.max(state.dataUpdatedAt, state.errorUpdatedAt);
-      if (now - updated >= interval - LOOKUP_POLL_TICK_MS / 2) due.add(hashKey(queryKey));
+      const open = state.data?.supported && state.data.pullRequest?.state === "open";
+      const age = !open && state.data?.supported ? (state.data.cacheAgeMs ?? 0) : 0;
+      const dueAt = Math.max(state.dataUpdatedAt - age, state.errorUpdatedAt) + interval;
+      if (open || mode === "active") {
+        if (dueAt <= now + LOOKUP_POLL_TICK_MS / 2) refresh(index);
+      } else if (dueAt <= now) {
+        history.push({ index, dueAt });
+      }
     }
-    if (due.size > 0) {
-      void client.refetchQueries(
-        {
-          type: "active",
-          queryKey: ["pull-requests", "lookup"],
-          predicate: (query) => due.has(query.queryHash),
-        },
-        { cancelRefetch: false },
-      );
+    history.sort((a, b) => a.dueAt - b.dueAt);
+    if (!history.length) return;
+    const first = queries[history[0]!.index]!.queryKey;
+    let count = 0;
+    for (const { index } of history) {
+      const key = queries[index]!.queryKey;
+      if (key[2] !== first[2] || key[3] !== first[3] || key[4] !== first[4] || key[5] !== first[5])
+        continue;
+      refresh(index);
+      if (++count === PULL_REQUEST_LOOKUP_LIMIT) break;
     }
   });
+  // The shared attention listener leaves history to this hook. Only the
+  // selected chat should immediately recheck its own expired history.
+  const refreshChat = useEffectEvent(() => {
+    if (!onlineManager.isOnline()) return;
+    for (const query of queries) {
+      void client.fetchQuery(query).catch(() => undefined);
+    }
+  });
+  useEffect(() => {
+    if (!attended || mode !== "active") return;
+    refreshChat();
+    return onlineManager.subscribe((online) => {
+      if (online) refreshChat();
+    });
+  }, [attended, mode]);
+
   const hasRequests = keptRequests.length > 0;
   useEffect(() => {
     if (!attended || !hasRequests) return;
@@ -418,39 +518,108 @@ export function usePullRequestLookups(
     return () => clearInterval(timer);
   }, [attended, hasRequests]);
 
-  const combine = useCallback(
-    (results: UseQueryResult<PullRequestLookupData>[]): PullRequestLookupAnswers => {
-      const answers = new Map<string, PullRequestLookupAnswer>();
-      results.forEach((result, index) => {
-        const request = keptRequests[index];
-        const data = result.data;
-        if (request === undefined || data === undefined || !data.supported) {
-          return;
-        }
-        const answeredAt = Date.parse(data.answeredAt) || result.dataUpdatedAt;
-        // Weighed against the shared record by when its read began, as the
-        // record is; an older server's answer cannot say, and yields to it.
-        const observedAt = data.observedAt === undefined ? null : Date.parse(data.observedAt);
-        answers.set(request.key, {
-          pullRequest:
-            data.pullRequest === null
-              ? null
-              : threadPullRequestFromLookup(
-                  data.pullRequest,
-                  request.repository,
-                  observedAt,
-                  request.host,
-                ),
-          updatedAt: data.pullRequest === null ? null : Date.parse(data.pullRequest.updatedAt) || 0,
-          answeredAt,
-        });
+  // The chat needs every observation time for comparisons with PR details.
+  // Only the inbox needs to check records across computers here.
+  const records = usePullRequestRecordsStore((state) =>
+    mode === "active" ? undefined : state.byEnvironmentId,
+  );
+  const listed = useMemo(() => {
+    const byBranch = new Map<string, PullRequestEntry>();
+    for (const entry of settledEntries ?? []) {
+      if (entry.origin === "authored") continue;
+      const key = pullRequestLookupKey(pullRequestRepositoryScope(entry), {
+        branch: entry.headBranch,
       });
-      return answers;
-    },
-    [keptRequests],
+      if (!byBranch.has(key)) byBranch.set(key, entry);
+    }
+    return byBranch;
+  }, [settledEntries]);
+  const combineAnswers = useMemo(() => createLookupCombiner(keptRequests), [keptRequests]);
+  // Reconsider the latest query timestamps when a competing source arrives,
+  // even if an earlier poll had no reason to publish them.
+  const combine = useCallback(
+    (results: UseQueryResult<PullRequestLookupData>[]) => combineAnswers(results, listed, records),
+    [combineAnswers, listed, records],
   );
   return useQueries({
     queries,
     combine,
   });
+}
+
+// React Query shares equal payloads but cannot structurally share a Map.
+// Keep the published snapshot immutable and copy it only on the first change.
+function createLookupCombiner(requests: readonly PullRequestLookupRequest[]) {
+  let answers = new Map<string, PullRequestLookupAnswer>();
+  const previous: (PullRequestLookupData | undefined)[] = [];
+  let previousListings: ReadonlyMap<string, PullRequestEntry> | undefined;
+  type Records = ReturnType<typeof usePullRequestRecordsStore.getState>["byEnvironmentId"];
+  let previousRecords: Records | undefined;
+  return (
+    results: UseQueryResult<PullRequestLookupData>[],
+    listed: ReadonlyMap<string, PullRequestEntry>,
+    records: Records | undefined,
+  ): PullRequestLookupAnswers => {
+    let next = answers;
+    const changedSources = previousListings !== listed || previousRecords !== records;
+    previousListings = listed;
+    previousRecords = records;
+    results.forEach(({ data, dataUpdatedAt }, index) => {
+      const before = previous[index];
+      if (before === data && !changedSources) return;
+      previous[index] = data;
+      const request = requests[index]!;
+      const held = answers.get(request.key);
+      if (!data?.supported) {
+        if (!held) return;
+        if (next === answers) next = new Map(answers);
+        next.delete(request.key);
+        return;
+      }
+      const answeredAt = Date.parse(data.answeredAt) || dataUpdatedAt;
+      const observedAt = data.observedAt === undefined ? null : Date.parse(data.observedAt);
+      if (held && before?.supported && before.pullRequest === data.pullRequest) {
+        const row = listed.get(request.key);
+        const createdAt =
+          row && row.number !== held.pullRequest?.number ? Date.parse(row.createdAt) : 0;
+        const listedWon = createdAt > held.answeredAt;
+        const listedWins = createdAt > answeredAt;
+        const oldTime = held.pullRequest?.observedAt ?? null;
+        // A branch can be shared by threads on different computers. Compare
+        // each record that can override it. The chat also compares details.
+        const key =
+          held.pullRequest && oldTime !== observedAt
+            ? pullRequestRecordKey(held.pullRequest)
+            : null;
+        const recordChanged =
+          key !== null &&
+          (records === undefined ||
+            Object.values(records).some((rows) => {
+              const record = rows?.[key];
+              if (!record) return false;
+              const at = Date.parse(record.observedAt);
+              return (
+                (oldTime !== null && oldTime > at) !== (observedAt !== null && observedAt > at)
+              );
+            }));
+        if (listedWon === listedWins && !recordChanged) return;
+      }
+      if (next === answers) next = new Map(answers);
+      next.set(request.key, {
+        pullRequest:
+          data.pullRequest === null
+            ? null
+            : threadPullRequestFromLookup(
+                data.pullRequest,
+                request.repository,
+                observedAt,
+                request.host,
+              ),
+        updatedAt: data.pullRequest === null ? null : Date.parse(data.pullRequest.updatedAt) || 0,
+        answeredAt,
+      });
+    });
+    answers = next;
+    return answers;
+  };
 }

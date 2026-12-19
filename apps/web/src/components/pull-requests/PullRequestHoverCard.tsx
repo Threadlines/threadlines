@@ -15,6 +15,7 @@
  * @module PullRequestHoverCard
  */
 import { useSurfaceAttended } from "~/lib/pageAttention";
+import { PULL_REQUEST_WATCH_CLOSED_MS } from "~/lib/pullRequestWatch.logic";
 import { pullRequestLookupQueryOptions } from "~/lib/pullRequestLookups";
 import {
   pullRequestRecordKey,
@@ -256,20 +257,25 @@ function PullRequestLinkReadQuery({ payload }: { readonly payload: PullRequestHo
   const attended = useSurfaceAttended();
   const host = canonicalSourceControlHost(payload.reference.host) ?? "github.com";
   useQuery({
-    ...pullRequestLookupQueryOptions({
-      key: `${host}/${payload.reference.repository.toLowerCase()}#${payload.reference.number}`,
-      environmentId: payload.environmentId,
-      projectId: payload.reference.projectId,
-      host,
-      repository: payload.reference.repository,
-      item: { number: payload.reference.number },
-    }),
+    ...pullRequestLookupQueryOptions(
+      {
+        key: `${host}/${payload.reference.repository.toLowerCase()}#${payload.reference.number}`,
+        environmentId: payload.environmentId,
+        projectId: payload.reference.projectId,
+        host,
+        repository: payload.reference.repository,
+        item: { number: payload.reference.number },
+      },
+      "active",
+    ),
     enabled: attended,
     refetchInterval: (query) =>
       attended &&
       query.state.data?.supported !== false &&
       query.state.data?.pullRequest?.state !== "merged"
-        ? PULL_REQUEST_LINK_ON_SCREEN_POLL_INTERVAL_MS
+        ? query.state.data?.pullRequest?.state === "closed"
+          ? PULL_REQUEST_WATCH_CLOSED_MS
+          : PULL_REQUEST_LINK_ON_SCREEN_POLL_INTERVAL_MS
         : false,
   });
   return null;

@@ -774,8 +774,8 @@ function toLookupEntry(row: ProviderChangeRequestSummary): PullRequestLookupEntr
   };
 }
 
-const SETTLED_LOOKUP_TTL_MS = 5 * 60_000;
-const MISSING_BRANCH_TTL_MS = 2 * 60_000;
+const SETTLED_LOOKUP_TTL_MS = 30 * 60_000;
+const MISSING_BRANCH_TTL_MS = 15 * 60_000;
 
 function lookupExpiresAtMs(
   item: PullRequestLookupItem,
@@ -1921,9 +1921,14 @@ export const make = Effect.fn("makePullRequestService")(function* () {
     );
 
   const lookup = Effect.fn("PullRequestService.lookup")(function* (input: PullRequestLookupInput) {
+    yield* Effect.annotateCurrentSpan({
+      input_count: input.items.length,
+      force: input.force === true,
+    });
     const target = yield* requireTarget("lookup", input.projectId, input.repository, input.host);
     const host = target.provider.lookupChangeRequests;
     if (host === undefined) {
+      yield* Effect.annotateCurrentSpan({ cache_hits: 0, in_flight_joins: 0, provider_count: 0 });
       return { supported: false, answers: [] } satisfies PullRequestLookupResult;
     }
     const repositoryKey = lookupRepositoryKey(target.project, target.repository);
@@ -1987,6 +1992,13 @@ export const make = Effect.fn("makePullRequestService")(function* () {
     // still goes back, and the caller asks again later.
     const readClaimed = (claimed: LookupClaim) =>
       Effect.gen(function* () {
+        // Count each unique item once. A number refreshed alongside a miss
+        // also has a cached fallback in known.
+        yield* Effect.annotateCurrentSpan({
+          cache_hits: items.length - claimed.mine.size - claimed.awaiting.size,
+          in_flight_joins: claimed.awaiting.size,
+          provider_count: claimed.mine.size,
+        });
         const answered = new Map<string, LookupCacheEntry>();
         if (claimed.mine.size === 0) {
           return answered;

@@ -784,13 +784,15 @@ export function gitRunStackedActionMutationOptions(input: {
         ...(onProgress ? [{ onProgress }] : []),
       );
     },
-    onSuccess: ({ pr }) => {
-      if (!input.environmentId || pr.status === "skipped_not_requested") return;
-      if (pr.headBranch)
+    onSuccess: ({ pr, push }) => {
+      if (!input.environmentId) return;
+      const branch = pr.headBranch ?? (push.status === "pushed" ? push.branch : undefined);
+      if (branch)
         invalidateBranchLookup(input.queryClient, input.environmentId, {
           projectId: input.projectId,
-          branch: pr.headBranch,
+          branch,
         });
+      if (pr.status === "skipped_not_requested") return;
       markPullRequestListSettled(input.queryClient, {
         environmentId: input.environmentId,
         state: "open",

@@ -213,6 +213,24 @@ describe("pull request lookups", () => {
     expect(sizes).toEqual([50, 1]);
   });
 
+  it("never polls unsupported hosts or merged numbers, even in the selected chat", async () => {
+    const client = new QueryClient();
+    const lookup = vi.fn();
+    vi.mocked(ensureEnvironmentApi).mockReturnValue({ pullRequests: { lookup } } as never);
+    const unsupported = pullRequestLookupQueryOptions(lookupRequest(1), "active");
+    const merged = pullRequestLookupQueryOptions(lookupRequest(2), "active");
+    client.setQueryData(unsupported.queryKey, { supported: false });
+    client.setQueryData(merged.queryKey, {
+      supported: true,
+      answeredAt: new Date().toISOString(),
+      pullRequest: { state: "merged", number: 2 },
+    } as never);
+    vi.setSystemTime(Date.now() + 24 * 60 * 60_000);
+    await client.fetchQuery(unsupported);
+    await client.fetchQuery(merged);
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
   it("keeps only the remaining lifetime of a cached answer even when the clocks differ", async () => {
     const lookup = vi.fn(async (input: PullRequestLookupInput) => ({
       supported: true,
@@ -235,7 +253,7 @@ describe("pull request lookups", () => {
     expect(lookup).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps settled and missing branches fresh until ten minutes and open branches for thirty seconds", async () => {
+  it("expires missing branches after 15 minutes, settled after 30 and open after 30 seconds", async () => {
     const client = new QueryClient();
     const lookup = vi.fn(async (input: PullRequestLookupInput) => ({
       supported: true,
@@ -259,16 +277,66 @@ describe("pull request lookups", () => {
     vi.setSystemTime(Date.now() + 30_000);
     await mount();
     expect(lookup.mock.calls[0]![0].items).toEqual([{ branch: "open" }]);
-    vi.setSystemTime(Date.now() + 570_000);
+    vi.setSystemTime(Date.now() + 870_000);
     await mount();
-    expect(lookup.mock.calls[1]![0].items).toEqual([
+    expect(lookup.mock.calls[1]![0].items).toEqual([{ branch: "missing" }]);
+    vi.setSystemTime(Date.now() + 900_000);
+    await mount();
+    expect(lookup.mock.calls[2]![0].items).toEqual([
+      { branch: "open" },
       { branch: "merged" },
       { branch: "closed" },
-      { branch: "missing" },
     ]);
   });
 
-  it("rechecks the affected branch after PR creation and newer checkout observations", async () => {
+  it("backs off identical reads and resets after a write, payload change or active chat read", async () => {
+    const client = new QueryClient();
+    const request = { ...lookupRequest(1), item: { branch: "topic" } };
+    const lookup = vi.fn(async (input: PullRequestLookupInput) => ({
+      supported: true,
+      answers: input.items.map((item) => ({
+        item,
+        answeredAt: new Date().toISOString(),
+        pullRequest: null,
+      })),
+    }));
+    vi.mocked(ensureEnvironmentApi).mockReturnValue({ pullRequests: { lookup } } as never);
+    const options = pullRequestLookupQueryOptions(request);
+    const read = (minutes: number) => {
+      vi.setSystemTime(Date.now() + minutes * 60_000);
+      return client.fetchQuery(options);
+    };
+    await read(0);
+    for (const interval of [15, 30, 60, 240, 240]) {
+      const before = lookup.mock.calls.length;
+      await read(interval - 1);
+      expect(lookup).toHaveBeenCalledTimes(before);
+      await read(1);
+      expect(lookup).toHaveBeenCalledTimes(before + 1);
+    }
+    invalidateBranchLookup(client, ENVIRONMENT, { branch: "topic" });
+    await read(0);
+    expect(lookup.mock.calls.at(-1)?.[0].force).toBe(true);
+    await read(15);
+    expect(lookup).toHaveBeenCalledTimes(8);
+    await read(10);
+    expect(lookup).toHaveBeenCalledTimes(8);
+    await client.fetchQuery(pullRequestLookupQueryOptions(request, "active"));
+    expect(lookup.mock.calls.at(-1)?.[0].force).toBe(true);
+    await read(15);
+    expect(lookup).toHaveBeenCalledTimes(10);
+    client.setQueryData(options.queryKey, {
+      supported: true,
+      pullRequest: { state: "closed", number: 1 },
+      answeredAt: new Date().toISOString(),
+      unchanged: 3,
+    } as never);
+    await read(240);
+    await read(15);
+    expect(lookup).toHaveBeenCalledTimes(12);
+  });
+
+  it("rechecks just the affected branches after push, PR creation and checkout observations", async () => {
     const queryClient = new QueryClient();
     const lookup = vi.fn(async (input: PullRequestLookupInput) => ({
       supported: true,
@@ -279,7 +347,7 @@ describe("pull request lookups", () => {
       })),
     }));
     vi.mocked(ensureEnvironmentApi).mockReturnValue({ pullRequests: { lookup } } as never);
-    const options = ["new", "active", "unrelated"].map((branch) =>
+    const options = ["new", "active", "pushed", "unrelated"].map((branch) =>
       pullRequestLookupQueryOptions({ ...lookupRequest(1), host: "github.com", item: { branch } }),
     );
     const mount = () => Promise.all(options.map((opt) => queryClient.fetchQuery(opt)));
@@ -292,6 +360,15 @@ describe("pull request lookups", () => {
     });
     await action.onSuccess!(
       { pr: { status: "created", headBranch: "new" } } as never,
+      {} as never,
+      undefined,
+      undefined as never,
+    );
+    await action.onSuccess!(
+      {
+        pr: { status: "skipped_not_requested" },
+        push: { status: "pushed", branch: "pushed" },
+      } as never,
       {} as never,
       undefined,
       undefined as never,
@@ -315,7 +392,7 @@ describe("pull request lookups", () => {
     await mount();
     expect(lookup.mock.calls[1]![0]).toMatchObject({
       force: true,
-      items: [{ branch: "new" }, { branch: "active" }],
+      items: [{ branch: "new" }, { branch: "active" }, { branch: "pushed" }],
     });
     expect(lookup).toHaveBeenCalledTimes(2);
   });
@@ -408,7 +485,7 @@ describe("pull request lookups", () => {
 
     // Past the settled poll interval the closed one is due too; the merged one never is.
     asked.length = 0;
-    vi.setSystemTime(new Date("2026-10-25T12:12:00.000Z"));
+    vi.setSystemTime(new Date("2026-10-25T12:32:00.000Z"));
     await mount();
     expect(asked.toSorted()).toEqual([1, 3]);
   });

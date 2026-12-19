@@ -41,14 +41,17 @@ function readDuePullRequests(queryClient: QueryClient): void {
   for (const pullRequest of watchedPullRequestsOnScreen()) {
     const host =
       canonicalSourceControlHost(pullRequest.host) ?? canonicalHostFromUrl(pullRequest.url);
-    const options = pullRequestLookupQueryOptions({
-      key: `${host ?? ""}/${pullRequest.repository.toLowerCase()}#${pullRequest.number}`,
-      environmentId: pullRequest.environmentId,
-      projectId: pullRequest.projectId,
-      ...(host ? { host } : {}),
-      repository: pullRequest.repository,
-      item: { number: pullRequest.number },
-    });
+    const options = pullRequestLookupQueryOptions(
+      {
+        key: `${host ?? ""}/${pullRequest.repository.toLowerCase()}#${pullRequest.number}`,
+        environmentId: pullRequest.environmentId,
+        projectId: pullRequest.projectId,
+        ...(host ? { host } : {}),
+        repository: pullRequest.repository,
+        item: { number: pullRequest.number },
+      },
+      "active",
+    );
     const query = queryClient.getQueryState(options.queryKey);
     if (query?.fetchStatus === "fetching") continue;
     const data = query?.data;
