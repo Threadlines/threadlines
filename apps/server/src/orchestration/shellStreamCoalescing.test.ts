@@ -13,13 +13,17 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { describe, it } from "vite-plus/test";
 
-import { coalesceLatestAggregateEvents } from "./shellStreamCoalescing.ts";
+import {
+  coalesceLatestAggregateEvents,
+  isShellStreamRelevantEvent,
+} from "./shellStreamCoalescing.ts";
 
 function makeEvent(input: {
   sequence: number;
   aggregateKind: OrchestrationEvent["aggregateKind"];
   aggregateId: string;
   type?: OrchestrationEvent["type"];
+  payload?: unknown;
 }): OrchestrationEvent {
   return {
     sequence: input.sequence,
@@ -37,7 +41,7 @@ function makeEvent(input: {
     causationEventId: null,
     correlationId: null,
     metadata: {},
-    payload: {} as never,
+    payload: (input.payload ?? {}) as never,
   } as OrchestrationEvent;
 }
 
@@ -121,6 +125,153 @@ describe("coalesceLatestAggregateEvents", () => {
 
         assert.deepStrictEqual(sequencesOf(collected), [1, 2, 3]);
       }).pipe(Effect.provide(TestClock.layer())),
+    );
+  });
+
+  it("preserves lifecycle events when streaming noise is filtered before coalescing", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const source = Stream.fromIterable([
+          makeEvent({
+            sequence: 10,
+            aggregateKind: "thread",
+            aggregateId: "thread-a",
+            type: "thread.session-set",
+          }),
+          makeEvent({
+            sequence: 11,
+            aggregateKind: "thread",
+            aggregateId: "thread-a",
+            type: "thread.message-sent",
+            payload: { role: "assistant", streaming: true },
+          }),
+          makeEvent({
+            sequence: 12,
+            aggregateKind: "thread",
+            aggregateId: "thread-a",
+            type: "thread.activity-appended",
+            payload: { activity: { kind: "tool.output.updated" } },
+          }),
+          makeEvent({
+            sequence: 13,
+            aggregateKind: "thread",
+            aggregateId: "thread-a",
+            type: "thread.command-run-output-recorded",
+          }),
+        ]);
+
+        const collected = yield* Stream.runCollect(
+          coalesceLatestAggregateEvents(source.pipe(Stream.filter(isShellStreamRelevantEvent))),
+        );
+
+        assert.deepStrictEqual(sequencesOf(collected), [10]);
+      }).pipe(Effect.provide(TestClock.layer())),
+    );
+  });
+});
+
+describe("isShellStreamRelevantEvent", () => {
+  it("drops streaming assistant deltas, routine activities, and command output", () => {
+    assert.equal(
+      isShellStreamRelevantEvent(
+        makeEvent({
+          sequence: 1,
+          aggregateKind: "thread",
+          aggregateId: "thread-a",
+          type: "thread.message-sent",
+          payload: { role: "assistant", streaming: true },
+        }),
+      ),
+      false,
+    );
+    for (const kind of [
+      "thinking.progress",
+      "tool.output.updated",
+      "tool.started",
+      "tool.completed",
+    ]) {
+      assert.equal(
+        isShellStreamRelevantEvent(
+          makeEvent({
+            sequence: 2,
+            aggregateKind: "thread",
+            aggregateId: "thread-a",
+            type: "thread.activity-appended",
+            payload: { activity: { kind } },
+          }),
+        ),
+        false,
+      );
+    }
+    assert.equal(
+      isShellStreamRelevantEvent(
+        makeEvent({
+          sequence: 3,
+          aggregateKind: "thread",
+          aggregateId: "thread-a",
+          type: "thread.command-run-output-recorded",
+        }),
+      ),
+      false,
+    );
+  });
+
+  it("keeps settled messages, user messages, approval/user-input activities, and lifecycle events", () => {
+    assert.equal(
+      isShellStreamRelevantEvent(
+        makeEvent({
+          sequence: 1,
+          aggregateKind: "thread",
+          aggregateId: "thread-a",
+          type: "thread.message-sent",
+          payload: { role: "assistant", streaming: false },
+        }),
+      ),
+      true,
+    );
+    assert.equal(
+      isShellStreamRelevantEvent(
+        makeEvent({
+          sequence: 2,
+          aggregateKind: "thread",
+          aggregateId: "thread-a",
+          type: "thread.message-sent",
+          payload: { role: "user", streaming: false },
+        }),
+      ),
+      true,
+    );
+    for (const kind of [
+      "approval.requested",
+      "approval.resolved",
+      "provider.approval.respond.failed",
+      "user-input.requested",
+      "user-input.resolved",
+      "provider.user-input.respond.failed",
+    ]) {
+      assert.equal(
+        isShellStreamRelevantEvent(
+          makeEvent({
+            sequence: 3,
+            aggregateKind: "thread",
+            aggregateId: "thread-a",
+            type: "thread.activity-appended",
+            payload: { activity: { kind } },
+          }),
+        ),
+        true,
+      );
+    }
+    assert.equal(
+      isShellStreamRelevantEvent(
+        makeEvent({
+          sequence: 4,
+          aggregateKind: "thread",
+          aggregateId: "thread-a",
+          type: "thread.session-set",
+        }),
+      ),
+      true,
     );
   });
 });

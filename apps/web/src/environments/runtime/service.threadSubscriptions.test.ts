@@ -24,6 +24,7 @@ const mockGetPrimaryKnownEnvironment = vi.hoisted(() => vi.fn());
 const mockFetchRemoteSessionState = vi.fn();
 const mockConnectionReconnects: Array<ReturnType<typeof vi.fn>> = [];
 let savedEnvironmentRegistryListener: (() => void) | null = null;
+let mockSavedEnvironmentRuntimeById: Record<string, { route?: "direct" | "relay" | null }> = {};
 
 function MockWsTransport() {
   return undefined;
@@ -62,10 +63,17 @@ vi.mock("./catalog", () => ({
   },
   useSavedEnvironmentRuntimeStore: {
     getState: () => ({
-      byId: {},
+      byId: mockSavedEnvironmentRuntimeById,
       ensure: vi.fn(),
-      patch: vi.fn(),
-      clear: vi.fn(),
+      patch: vi.fn((environmentId: string, patch: { route?: "direct" | "relay" | null }) => {
+        mockSavedEnvironmentRuntimeById[environmentId] = {
+          ...mockSavedEnvironmentRuntimeById[environmentId],
+          ...patch,
+        };
+      }),
+      clear: vi.fn((environmentId: string) => {
+        delete mockSavedEnvironmentRuntimeById[environmentId];
+      }),
     }),
   },
   waitForSavedEnvironmentRegistryHydration: mockWaitForSavedEnvironmentRegistryHydration,
@@ -278,6 +286,9 @@ describe("retainThreadDetailSubscription", () => {
           },
         })),
       },
+      relay: {
+        directRoutes: vi.fn(async () => ({ routes: [] })),
+      },
       isHeartbeatFresh: vi.fn(() => true),
       orchestration: {
         subscribeThread: mockSubscribeThread,
@@ -297,11 +308,13 @@ describe("retainThreadDetailSubscription", () => {
       };
     });
     savedEnvironmentRegistryListener = null;
+    mockSavedEnvironmentRuntimeById = {};
     mockSavedEnvironmentRegistrySubscribe.mockImplementation((listener: () => void) => {
       savedEnvironmentRegistryListener = listener;
       return () => {
         if (savedEnvironmentRegistryListener === listener) {
           savedEnvironmentRegistryListener = null;
+          mockSavedEnvironmentRuntimeById = {};
         }
       };
     });
@@ -1736,5 +1749,308 @@ describe("retainThreadDetailSubscription", () => {
     cancelPrewarm();
     stop();
     await resetEnvironmentServiceForTests();
+  });
+
+  it("skips background warming and evicts left running chats quickly on metered relay routes", async () => {
+    const environmentId = EnvironmentId.make("env-relay-metered");
+    const runningThreadId = ThreadId.make("thread-relay-running");
+    const foregroundThreadId = ThreadId.make("thread-relay-foreground");
+    const record = {
+      environmentId,
+      label: "Relay Mac",
+      httpBaseUrl: "https://relay.example.test",
+      wsBaseUrl: "wss://relay.example.test",
+      createdAt: "2026-05-01T00:00:00.000Z",
+      lastConnectedAt: "2026-05-01T00:00:00.000Z",
+      relay: {
+        version: 2 as const,
+        relayUrl: "wss://relay.example.test",
+        hostId: "host-1",
+      },
+    };
+    mockListSavedEnvironmentRecords.mockReturnValue([record]);
+    mockGetSavedEnvironmentRecord.mockReturnValue(record);
+    mockReadSavedEnvironmentBearerToken.mockResolvedValue("relay-device-token");
+    mockSavedEnvironmentRuntimeById[environmentId] = { route: "relay" };
+    mockCreateWsRpcClient.mockReturnValue({
+      server: {
+        getConfig: vi.fn(async () => ({
+          environment: {
+            environmentId,
+            label: "Relay Mac",
+            platform: { os: "darwin", arch: "arm64" },
+            serverVersion: "0.0.0-test",
+            capabilities: { repositoryIdentity: true },
+          },
+        })),
+      },
+      relay: {
+        directRoutes: vi.fn(async () => ({ routes: [] })),
+      },
+      isHeartbeatFresh: vi.fn(() => true),
+      orchestration: {
+        subscribeThread: mockSubscribeThread,
+      },
+    });
+
+    const {
+      retainThreadDetailSubscription,
+      startEnvironmentConnectionService,
+      resetEnvironmentServiceForTests,
+    } = await import("./service");
+    const { RELAY_THREAD_DETAIL_EVICTION_MS } = await import("./threadDetailSubscriptions");
+
+    const stop = startEnvironmentConnectionService(new QueryClient());
+    savedEnvironmentRegistryListener?.();
+    await flushSavedEnvironmentConnect();
+
+    const remoteConnectionInput = mockCreateEnvironmentConnection.mock.calls.find(
+      ([input]) => input.knownEnvironment.environmentId === environmentId,
+    )?.[0];
+    expect(remoteConnectionInput).toBeDefined();
+
+    remoteConnectionInput.syncShellSnapshot(
+      makeShellSnapshot([
+        { threadId: runningThreadId, sessionStatus: "running" },
+        { threadId: foregroundThreadId, sessionStatus: "running" },
+      ]),
+      environmentId,
+    );
+    // Metered relay must not warm off-screen running threads in the background.
+    expect(subscribedThreadIds()).toEqual([]);
+
+    // Opening a chat in the foreground still subscribes normally.
+    const release = retainThreadDetailSubscription(environmentId, foregroundThreadId);
+    expect(subscribedThreadIds()).toEqual([foregroundThreadId]);
+
+    // Open a second foreground chat to confirm streaming traffic in the same
+    // environment does not reset the left chat's 15s eviction deadline.
+    const releaseOther = retainThreadDetailSubscription(environmentId, runningThreadId);
+    expect(subscribedThreadIds()).toEqual([foregroundThreadId, runningThreadId]);
+
+    const deliverStreamDelta = (threadId: ThreadId, sequence: number) =>
+      mockSubscribeThread.mock.calls.findLast(([input]) => input.threadId === threadId)?.[1]({
+        kind: "event",
+        event: {
+          sequence,
+          eventId: EventId.make(`relay-delta-${sequence}`),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: "2026-04-13T00:00:02.000Z",
+          commandId: null,
+          causationEventId: null,
+          correlationId: null,
+          metadata: {},
+          type: "thread.message-sent",
+          payload: {
+            threadId,
+            messageId: `message-${threadId}`,
+            role: "assistant",
+            text: "delta ",
+            turnId: TurnId.make("turn-1"),
+            streaming: true,
+            createdAt: "2026-04-13T00:00:02.000Z",
+            updatedAt: "2026-04-13T00:00:02.000Z",
+          },
+        },
+      });
+
+    // Leaving that running chat evicts it after the short relay grace window
+    // even while both it and another open chat stream every second.
+    release();
+    for (let second = 1; second < RELAY_THREAD_DETAIL_EVICTION_MS / 1_000; second += 1) {
+      await vi.advanceTimersByTimeAsync(1_000);
+      deliverStreamDelta(foregroundThreadId, second * 2);
+      deliverStreamDelta(runningThreadId, second * 2 + 1);
+      expect(mockThreadUnsubscribe).not.toHaveBeenCalled();
+    }
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(mockThreadUnsubscribe).toHaveBeenCalledTimes(1);
+
+    releaseOther();
+    stop();
+    await resetEnvironmentServiceForTests();
+  });
+
+  it("warms running threads when a v2 relay environment is on a direct route", async () => {
+    const environmentId = EnvironmentId.make("env-relay-direct");
+    const runningThreadId = ThreadId.make("thread-direct-running");
+    const record = {
+      environmentId,
+      label: "Direct Mac",
+      httpBaseUrl: "https://relay.example.test",
+      wsBaseUrl: "wss://relay.example.test",
+      createdAt: "2026-05-01T00:00:00.000Z",
+      lastConnectedAt: "2026-05-01T00:00:00.000Z",
+      relay: {
+        version: 2 as const,
+        relayUrl: "wss://relay.example.test",
+        hostId: "host-2",
+      },
+    };
+    mockListSavedEnvironmentRecords.mockReturnValue([record]);
+    mockGetSavedEnvironmentRecord.mockReturnValue(record);
+    mockReadSavedEnvironmentBearerToken.mockResolvedValue("relay-device-token");
+    mockSavedEnvironmentRuntimeById[environmentId] = { route: "direct" };
+    mockCreateWsRpcClient.mockReturnValue({
+      server: {
+        getConfig: vi.fn(async () => ({
+          environment: {
+            environmentId,
+            label: "Direct Mac",
+            platform: { os: "darwin", arch: "arm64" },
+            serverVersion: "0.0.0-test",
+            capabilities: { repositoryIdentity: true },
+          },
+        })),
+      },
+      relay: {
+        directRoutes: vi.fn(async () => ({ routes: [] })),
+      },
+      isHeartbeatFresh: vi.fn(() => true),
+      orchestration: {
+        subscribeThread: mockSubscribeThread,
+      },
+    });
+
+    const { startEnvironmentConnectionService, resetEnvironmentServiceForTests } =
+      await import("./service");
+
+    const stop = startEnvironmentConnectionService(new QueryClient());
+    savedEnvironmentRegistryListener?.();
+    await flushSavedEnvironmentConnect();
+
+    const remoteConnectionInput = mockCreateEnvironmentConnection.mock.calls.find(
+      ([input]) => input.knownEnvironment.environmentId === environmentId,
+    )?.[0];
+    expect(remoteConnectionInput).toBeDefined();
+
+    remoteConnectionInput.syncShellSnapshot(
+      makeShellSnapshot([{ threadId: runningThreadId, sessionStatus: "running" }]),
+      environmentId,
+    );
+    expect(subscribedThreadIds()).toEqual([runningThreadId]);
+
+    stop();
+    await resetEnvironmentServiceForTests();
+  });
+
+  it("reconciles background streams when switching between direct and metered relay routes", async () => {
+    const { createThreadDetailSubscriptions } = await import("./threadDetailSubscriptions");
+    const { useStore } = await import("../../store");
+
+    const environmentId = EnvironmentId.make("env-route-switch");
+    const foregroundThreadId = ThreadId.make("thread-route-fg");
+    const backgroundThreadId = ThreadId.make("thread-route-bg");
+    const idleThreadId = ThreadId.make("thread-route-idle");
+    const unsubscribesByThread = new Map<string, ReturnType<typeof vi.fn>>();
+    const listenersByThread = new Map<string, (event: unknown) => void>();
+    const subscribeThread = vi.fn(
+      (input: { threadId: ThreadId }, listener: (event: unknown) => void) => {
+        const unsubscribe = vi.fn();
+        unsubscribesByThread.set(input.threadId, unsubscribe);
+        listenersByThread.set(input.threadId, listener);
+        return unsubscribe;
+      },
+    );
+    let metered = false;
+
+    const connection = {
+      kind: "saved" as const,
+      environmentId,
+      knownEnvironment: {
+        id: environmentId,
+        label: "Switch Mac",
+        source: "saved" as const,
+        target: {
+          httpBaseUrl: "https://relay.example.test",
+          wsBaseUrl: "wss://relay.example.test",
+        },
+        environmentId,
+      },
+      client: {
+        orchestration: { subscribeThread },
+      },
+      ensureBootstrapped: vi.fn(async () => undefined),
+      reconnect: vi.fn(async () => undefined),
+      dispose: vi.fn(async () => undefined),
+    };
+
+    const subscriptions = createThreadDetailSubscriptions({
+      readConnection: (id) => (id === environmentId ? (connection as never) : null),
+      subscribeConnections: () => () => undefined,
+      applyThreadDetailEvent: () => undefined,
+      isMeteredRoute: (id) => id === environmentId && metered,
+    });
+
+    const snapshot = makeShellSnapshot([
+      { threadId: foregroundThreadId, sessionStatus: "running" },
+      { threadId: backgroundThreadId, sessionStatus: "running" },
+      { threadId: idleThreadId },
+    ]);
+    useStore.getState().syncServerShellSnapshot(snapshot, environmentId);
+
+    const releaseForeground = subscriptions.retain(environmentId, foregroundThreadId, "foreground");
+    // Hydrate the foreground thread so foreground loading does not block idle prewarm.
+    listenersByThread.get(foregroundThreadId)?.({
+      kind: "snapshot",
+      snapshot: {
+        snapshotSequence: 1,
+        thread: {
+          ...snapshot.threads[0]!,
+          messages: [],
+          activities: [],
+          proposedPlans: [],
+          checkpoints: [],
+          deletedAt: null,
+        },
+      },
+    });
+    subscriptions.warmNonIdle(environmentId, snapshot.threads);
+    expect(subscribeThread.mock.calls.map(([input]) => input.threadId)).toEqual([
+      foregroundThreadId,
+      backgroundThreadId,
+    ]);
+
+    // Switching to metered drops background streams immediately but keeps the open foreground chat.
+    metered = true;
+    subscriptions.reconcileRouteForEnvironment(environmentId);
+    expect(unsubscribesByThread.get(backgroundThreadId)).toHaveBeenCalledTimes(1);
+    expect(unsubscribesByThread.get(foregroundThreadId)).not.toHaveBeenCalled();
+
+    // Idle prewarm skips metered environments even though the foreground chat is already hydrated.
+    const cancelMeteredIdle = subscriptions.requestIdlePrewarm([
+      scopeThreadRef(environmentId, idleThreadId),
+    ]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(subscribeThread.mock.calls.map(([input]) => input.threadId)).toEqual([
+      foregroundThreadId,
+      backgroundThreadId,
+    ]);
+    cancelMeteredIdle();
+
+    // Upgrading back to a direct route warms the active background thread and allows idle prewarm again.
+    metered = false;
+    subscriptions.reconcileRouteForEnvironment(environmentId);
+    expect(subscribeThread.mock.calls.map(([input]) => input.threadId)).toEqual([
+      foregroundThreadId,
+      backgroundThreadId,
+      backgroundThreadId,
+    ]);
+    const cancelDirectIdle = subscriptions.requestIdlePrewarm([
+      scopeThreadRef(environmentId, idleThreadId),
+    ]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(subscribeThread.mock.calls.map(([input]) => input.threadId)).toEqual([
+      foregroundThreadId,
+      backgroundThreadId,
+      backgroundThreadId,
+      idleThreadId,
+    ]);
+    cancelDirectIdle();
+
+    releaseForeground();
+    subscriptions.resetForTests();
   });
 });

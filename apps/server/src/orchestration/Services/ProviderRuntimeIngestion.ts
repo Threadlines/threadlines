@@ -6,6 +6,7 @@
  *
  * @module ProviderRuntimeIngestionService
  */
+import type { SideTurnId, ThreadId } from "@threadlines/contracts";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
@@ -30,6 +31,12 @@ export interface ProviderRuntimeIngestionShape {
    * Intended for test use to replace timing-sensitive sleeps.
    */
   readonly drain: Effect.Effect<void>;
+
+  /**
+   * Flushes any deferred runtime activity streams for a live side turn on the
+   * thread's sequential ingestion worker before forced side-turn settlement.
+   */
+  readonly flushSideTurn?: (threadId: ThreadId, sideTurnId: SideTurnId) => Effect.Effect<void>;
 }
 
 /**

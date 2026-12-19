@@ -197,6 +197,7 @@ const threadDetails = createThreadDetailSubscriptions({
   readConnection: readEnvironmentConnection,
   subscribeConnections: subscribeEnvironmentConnections,
   applyThreadDetailEvent: applyEnvironmentThreadDetailEvent,
+  isMeteredRoute: isMeteredRelayRoute,
 });
 
 /** How many jump-hinted threads are prewarmed while the hints are on screen. */
@@ -846,6 +847,19 @@ function setRuntimeDisconnected(environmentId: EnvironmentId, reason?: string | 
 function isRelayV2Record(record: SavedEnvironmentRecord | null | undefined): boolean {
   const relay = record?.relay;
   return Boolean(relay && "version" in relay && relay.version === 2);
+}
+
+/**
+ * Whether an environment currently runs over a metered relay rather than a
+ * local or direct (LAN/Tailscale) connection. Relay v2 records default to
+ * metered until `onRoute("direct")` confirms a direct path.
+ */
+function isMeteredRelayRoute(environmentId: EnvironmentId): boolean {
+  const record = getSavedEnvironmentRecord(environmentId);
+  if (!record?.relay) return false;
+  if (!isRelayV2Record(record)) return true;
+  const route = useSavedEnvironmentRuntimeStore.getState().byId[environmentId]?.route ?? null;
+  return route !== "direct";
 }
 
 type RelayHoldKind = "offline" | "limit" | "replaced" | "access-removed";
@@ -2097,6 +2111,7 @@ function createSavedEnvironmentClient(
                 resolveTarget: () => resolveSecureRelayTarget(environmentId),
                 onRoute: (route) => {
                   useSavedEnvironmentRuntimeStore.getState().patch(environmentId, { route });
+                  threadDetails.reconcileRouteForEnvironment(environmentId);
                   if (route === "relay") {
                     if (relayDirectUpgradePending.delete(environmentId)) {
                       // An upgrade reconnect landed back on relay: stop

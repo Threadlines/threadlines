@@ -475,8 +475,8 @@ const ReactorLayerLive = Layer.empty.pipe(
   // on exists.
   Layer.provideMerge(Layer.mergeAll(PushAlertsLive, AssistantEventsLive)),
   Layer.provideMerge(OrchestrationReactorLive),
-  Layer.provideMerge(ProviderRuntimeIngestionLive),
   Layer.provideMerge(ProviderCommandReactorLive),
+  Layer.provideMerge(ProviderRuntimeIngestionLive),
   // Both reactors above take the remote request layers (optionally), so they
   // come after them. The goal wait reactor (started by the orchestration
   // reactor) and auto-archive sweeper read the scheduler's waiting cards, so

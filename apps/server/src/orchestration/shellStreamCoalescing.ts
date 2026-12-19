@@ -16,6 +16,40 @@ import * as Stream from "effect/Stream";
  */
 export const SHELL_STREAM_COALESCE_WINDOW_MILLIS = 150;
 
+export function activityMayAffectThreadShellSummary(activity: { readonly kind: string }): boolean {
+  switch (activity.kind) {
+    case "approval.requested":
+    case "approval.resolved":
+    case "provider.approval.respond.failed":
+    case "user-input.requested":
+    case "user-input.resolved":
+    case "provider.user-input.respond.failed":
+      return true;
+    default:
+      return false;
+  }
+}
+
+/**
+ * Whether an orchestration event can change any field shown in a sidebar shell
+ * row beyond bumping `updatedAt` while streaming. Filtering these before
+ * `coalesceLatestAggregateEvents` avoids 150ms sidebar fanout churn during
+ * active turns without letting a skipped delta overwrite a lifecycle change
+ * from the same coalescing window.
+ */
+export function isShellStreamRelevantEvent(event: OrchestrationEvent): boolean {
+  switch (event.type) {
+    case "thread.message-sent":
+      return !(event.payload.role === "assistant" && event.payload.streaming);
+    case "thread.activity-appended":
+      return activityMayAffectThreadShellSummary(event.payload.activity);
+    case "thread.command-run-output-recorded":
+      return false;
+    default:
+      return true;
+  }
+}
+
 function removesShellAggregate(event: OrchestrationEvent): boolean {
   return (
     event.type === "project.deleted" ||

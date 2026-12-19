@@ -41,15 +41,23 @@ import type {
 import { parseScopedThreadKey, scopedThreadKey, scopeThreadRef } from "@threadlines/client-runtime";
 
 import {
+  selectEnvironmentState,
   selectSidebarThreadSummaryByRef,
   selectThreadByRef,
   selectThreadExistsByRef,
   useStore,
 } from "~/store";
+import type { SidebarThreadSummary } from "~/types";
 import type { EnvironmentConnection } from "./connection";
 import { restoreSharedPayloadValues } from "@threadlines/shared/activityPayloadRefs";
 
 const THREAD_DETAIL_SUBSCRIPTION_IDLE_EVICTION_MS = 15 * 60 * 1000;
+/**
+ * On metered relay routes, unreferenced thread detail streams (including
+ * running background threads) close shortly after leaving the chat so off-screen
+ * agents do not burn the daily relay frame allowance.
+ */
+export const RELAY_THREAD_DETAIL_EVICTION_MS = 15_000;
 const MAX_CACHED_THREAD_DETAIL_SUBSCRIPTIONS = 32;
 /** At launch, how long warm threads wait for the foreground chat's detail. */
 export const BOOT_WARM_HOLD_CAP_MS = 1_500;
@@ -96,6 +104,7 @@ type ThreadDetailSubscriptionEntry = {
   readonly refsByPriority: Record<ThreadDetailPriority, number>;
   lastAccessedAt: number;
   evictionTimeoutId: ReturnType<typeof setTimeout> | null;
+  evictionDelayMs: number | null;
   readonly createdAt: number;
   /** When the current stream opened; null while it waits for a connection. */
   attachedAt: number | null;
@@ -146,6 +155,12 @@ export interface ThreadDetailSubscriptionHost {
     event: OrchestrationEvent,
     environmentId: EnvironmentId,
   ) => void;
+  /**
+   * Whether `environmentId` currently rides a metered relay route. On metered
+   * routes, background warming and idle prewarming are skipped and unreferenced
+   * detail streams evict quickly instead of staying sticky while running.
+   */
+  readonly isMeteredRoute?: (environmentId: EnvironmentId) => boolean;
 }
 
 export type ThreadDetailSubscriptions = ReturnType<typeof createThreadDetailSubscriptions>;
@@ -174,6 +189,28 @@ export function shouldWarmThreadShell(thread: OrchestrationThreadShell): boolean
     sessionStatus === "running" ||
     thread.latestTurn?.state === "running" ||
     hasLiveSideTurn(thread)
+  );
+}
+
+function shouldWarmSidebarThreadSummary(summary: SidebarThreadSummary): boolean {
+  if (
+    summary.hasPendingApprovals ||
+    summary.pendingChildApproval === true ||
+    summary.pendingSettingsChange === true ||
+    summary.pendingPeerMessage === true ||
+    summary.pendingSecretRequest === true ||
+    summary.hasPendingUserInput ||
+    summary.hasActionableProposedPlan
+  ) {
+    return true;
+  }
+
+  const orchestrationStatus = summary.session?.orchestrationStatus;
+  return (
+    orchestrationStatus === "starting" ||
+    orchestrationStatus === "running" ||
+    summary.latestTurn?.state === "running" ||
+    hasLiveSideTurn(summary)
   );
 }
 
@@ -288,15 +325,22 @@ export function createThreadDetailSubscriptions(host: ThreadDetailSubscriptionHo
       clearTimeout(entry.evictionTimeoutId);
       entry.evictionTimeoutId = null;
     }
+    entry.evictionDelayMs = null;
   }
 
   const disconnectedEnvironments = new Set<EnvironmentId>();
+  const isMetered = (environmentId: EnvironmentId): boolean =>
+    host.isMeteredRoute?.(environmentId) ?? false;
+  const evictionDelayMsFor = (environmentId: EnvironmentId): number =>
+    isMetered(environmentId)
+      ? RELAY_THREAD_DETAIL_EVICTION_MS
+      : THREAD_DETAIL_SUBSCRIPTION_IDLE_EVICTION_MS;
 
   function shouldEvict(entry: ThreadDetailSubscriptionEntry): boolean {
     return (
       entry.refCount === 0 &&
       !disconnectedEnvironments.has(entry.environmentId) &&
-      !isNonIdleThread(entry.environmentId, entry.threadId)
+      (isMetered(entry.environmentId) || !isNonIdleThread(entry.environmentId, entry.threadId))
     );
   }
 
@@ -409,6 +453,7 @@ export function createThreadDetailSubscriptions(host: ThreadDetailSubscriptionHo
       refsByPriority: { foreground: 0, intent: 0, idle: 0 },
       lastAccessedAt: now,
       evictionTimeoutId: null,
+      evictionDelayMs: null,
       createdAt: now,
       attachedAt: null,
       speculative,
@@ -446,6 +491,8 @@ export function createThreadDetailSubscriptions(host: ThreadDetailSubscriptionHo
       return;
     }
 
+    const delayMs = evictionDelayMsFor(entry.environmentId);
+    entry.evictionDelayMs = delayMs;
     entry.evictionTimeoutId = setTimeout(() => {
       const currentEntry = entries.get(entry.key);
       if (!currentEntry) {
@@ -453,11 +500,12 @@ export function createThreadDetailSubscriptions(host: ThreadDetailSubscriptionHo
       }
 
       currentEntry.evictionTimeoutId = null;
+      currentEntry.evictionDelayMs = null;
       if (!shouldEvict(currentEntry)) {
         return;
       }
       disposeByKey(entry.key);
-    }, THREAD_DETAIL_SUBSCRIPTION_IDLE_EVICTION_MS);
+    }, delayMs);
   }
 
   function evictIdleToCapacity(): void {
@@ -478,8 +526,13 @@ export function createThreadDetailSubscriptions(host: ThreadDetailSubscriptionHo
   }
 
   function reconcileEvictionState(entry: ThreadDetailSubscriptionEntry): void {
-    clearEviction(entry);
     if (!shouldEvict(entry)) {
+      clearEviction(entry);
+      return;
+    }
+
+    const targetDelayMs = evictionDelayMsFor(entry.environmentId);
+    if (entry.evictionTimeoutId !== null && entry.evictionDelayMs === targetDelayMs) {
       return;
     }
 
@@ -553,7 +606,7 @@ export function createThreadDetailSubscriptions(host: ThreadDetailSubscriptionHo
     // Held warms are re-checked against the store: a thread that finished or
     // was removed while it waited no longer needs its detail.
     for (const ref of gate.heldWarms.values()) {
-      if (isNonIdleThread(ref.environmentId, ref.threadId)) {
+      if (!isMetered(ref.environmentId) && isNonIdleThread(ref.environmentId, ref.threadId)) {
         ensureWarm(ref.environmentId, ref.threadId);
       }
     }
@@ -738,7 +791,11 @@ export function createThreadDetailSubscriptions(host: ThreadDetailSubscriptionHo
     }
     while (idleQueue.length > 0) {
       const request = idleQueue.shift()!;
-      if (request.cancelled || !selectThreadExistsByRef(useStore.getState(), request.ref)) {
+      if (
+        request.cancelled ||
+        isMetered(request.ref.environmentId) ||
+        !selectThreadExistsByRef(useStore.getState(), request.ref)
+      ) {
         continue;
       }
       request.release = retain(request.ref.environmentId, request.ref.threadId, "idle");
@@ -845,7 +902,7 @@ export function createThreadDetailSubscriptions(host: ThreadDetailSubscriptionHo
           entry.speculative &&
           !entry.hydrated &&
           entries.get(entry.key) === entry &&
-          !isNonIdleThread(entry.environmentId, entry.threadId)
+          (isMetered(entry.environmentId) || !isNonIdleThread(entry.environmentId, entry.threadId))
         ) {
           disposeByKey(entry.key);
         } else {
@@ -857,8 +914,11 @@ export function createThreadDetailSubscriptions(host: ThreadDetailSubscriptionHo
     };
   }
 
-  /** Opens a warm thread's stream; held back during launch. */
+  /** Opens a warm thread's stream; held back during launch and skipped on metered relay routes. */
   function ensureWarm(environmentId: EnvironmentId, threadId: ThreadId): void {
+    if (isMetered(environmentId)) {
+      return;
+    }
     const ref = scopeThreadRef(environmentId, threadId);
     if (bootGate && !entries.has(scopedThreadKey(ref))) {
       holdWarmUntilForegroundLoads(bootGate, ref);
@@ -1014,7 +1074,7 @@ export function createThreadDetailSubscriptions(host: ThreadDetailSubscriptionHo
           continue;
         }
         bootGate.heldWarms.delete(key);
-        if (isNonIdleThread(ref.environmentId, ref.threadId)) {
+        if (!isMetered(ref.environmentId) && isNonIdleThread(ref.environmentId, ref.threadId)) {
           openWarm(ref.environmentId, ref.threadId);
         }
       }
@@ -1093,6 +1153,41 @@ export function createThreadDetailSubscriptions(host: ThreadDetailSubscriptionHo
     evictIdleToCapacity();
   }
 
+  /**
+   * Re-evaluates background warming and cached streams when an environment
+   * switches between a metered relay route and a direct route.
+   */
+  function reconcileRouteForEnvironment(environmentId: EnvironmentId): void {
+    if (isMetered(environmentId)) {
+      if (bootGate) {
+        for (const [key, ref] of bootGate.heldWarms) {
+          if (ref.environmentId === environmentId) {
+            bootGate.heldWarms.delete(key);
+          }
+        }
+      }
+      for (const entry of entries.values()) {
+        if (entry.environmentId === environmentId && entry.refCount === 0) {
+          disposeByKey(entry.key);
+        }
+      }
+      evaluateScheduling();
+      return;
+    }
+    reconcileEvictionForEnvironment(environmentId);
+    const state = useStore.getState();
+    for (const threadId of selectEnvironmentState(state, environmentId).threadIds) {
+      const summary = selectSidebarThreadSummaryByRef(
+        state,
+        scopeThreadRef(environmentId, threadId),
+      );
+      if (summary && shouldWarmSidebarThreadSummary(summary)) {
+        ensureWarm(environmentId, threadId);
+      }
+    }
+    evaluateScheduling();
+  }
+
   function resetForTests(): void {
     for (const key of entries.keys()) {
       disposeByKey(key);
@@ -1147,6 +1242,7 @@ export function createThreadDetailSubscriptions(host: ThreadDetailSubscriptionHo
     reconcileEvictionForEnvironment,
     reconcileEvictionForThread,
     reconcileForEnvironment,
+    reconcileRouteForEnvironment,
     refresh,
     requestIdlePrewarm,
     resetForTests,
