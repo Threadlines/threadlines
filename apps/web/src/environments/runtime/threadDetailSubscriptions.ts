@@ -165,26 +165,24 @@ export interface ThreadDetailSubscriptionHost {
 
 export type ThreadDetailSubscriptions = ReturnType<typeof createThreadDetailSubscriptions>;
 
-/**
- * Whether a thread's detail is worth loading before anyone opens it: it waits
- * on the user (an approval, a question, a plan to act on) or a turn is
- * running. A session that is merely open (ready, interrupted) is not.
- */
-export function shouldWarmThreadShell(thread: OrchestrationThreadShell): boolean {
-  if (
+function hasPendingThreadPrompt(thread: OrchestrationThreadShell | SidebarThreadSummary): boolean {
+  return Boolean(
     thread.hasPendingApprovals ||
     thread.pendingChildApproval ||
     thread.pendingSettingsChange ||
     thread.pendingPeerMessage ||
     thread.pendingSecretRequest ||
     thread.hasPendingUserInput ||
-    thread.hasActionableProposedPlan
-  ) {
-    return true;
-  }
+    thread.hasActionableProposedPlan,
+  );
+}
 
-  const sessionStatus = thread.session?.status;
+function shouldWarmThreadState(
+  thread: OrchestrationThreadShell | SidebarThreadSummary,
+  sessionStatus: string | null | undefined,
+): boolean {
   return (
+    hasPendingThreadPrompt(thread) ||
     sessionStatus === "starting" ||
     sessionStatus === "running" ||
     thread.latestTurn?.state === "running" ||
@@ -192,26 +190,13 @@ export function shouldWarmThreadShell(thread: OrchestrationThreadShell): boolean
   );
 }
 
-function shouldWarmSidebarThreadSummary(summary: SidebarThreadSummary): boolean {
-  if (
-    summary.hasPendingApprovals ||
-    summary.pendingChildApproval === true ||
-    summary.pendingSettingsChange === true ||
-    summary.pendingPeerMessage === true ||
-    summary.pendingSecretRequest === true ||
-    summary.hasPendingUserInput ||
-    summary.hasActionableProposedPlan
-  ) {
-    return true;
-  }
-
-  const orchestrationStatus = summary.session?.orchestrationStatus;
-  return (
-    orchestrationStatus === "starting" ||
-    orchestrationStatus === "running" ||
-    summary.latestTurn?.state === "running" ||
-    hasLiveSideTurn(summary)
-  );
+/**
+ * Whether a thread's detail is worth loading before anyone opens it: it waits
+ * on the user (an approval, a question, a plan to act on) or a turn is
+ * running. A session that is merely open (ready, interrupted) is not.
+ */
+export function shouldWarmThreadShell(thread: OrchestrationThreadShell): boolean {
+  return shouldWarmThreadState(thread, thread.session?.status);
 }
 
 function isNonIdleThread(environmentId: EnvironmentId, threadId: ThreadId): boolean {
@@ -222,28 +207,15 @@ function isNonIdleThread(environmentId: EnvironmentId, threadId: ThreadId): bool
   // Prefer shell/sidebar state first because it carries the coarse thread
   // readiness flags used throughout the UI (pending approvals/input/plan).
   if (sidebarThread) {
-    if (
-      sidebarThread.hasPendingApprovals ||
-      sidebarThread.pendingChildApproval === true ||
-      sidebarThread.pendingSettingsChange === true ||
-      sidebarThread.pendingPeerMessage === true ||
-      sidebarThread.pendingSecretRequest === true ||
-      sidebarThread.hasPendingUserInput ||
-      sidebarThread.hasActionableProposedPlan
-    ) {
-      return true;
-    }
-
     const orchestrationStatus = sidebarThread.session?.orchestrationStatus;
     if (
-      orchestrationStatus &&
-      orchestrationStatus !== "idle" &&
-      orchestrationStatus !== "stopped"
+      hasPendingThreadPrompt(sidebarThread) ||
+      (orchestrationStatus &&
+        orchestrationStatus !== "idle" &&
+        orchestrationStatus !== "stopped") ||
+      sidebarThread.latestTurn?.state === "running" ||
+      hasLiveSideTurn(sidebarThread)
     ) {
-      return true;
-    }
-
-    if (sidebarThread.latestTurn?.state === "running" || hasLiveSideTurn(sidebarThread)) {
       return true;
     }
   }
@@ -1100,6 +1072,17 @@ export function createThreadDetailSubscriptions(host: ThreadDetailSubscriptionHo
     disposeByKey(scopedThreadKey(scopeThreadRef(environmentId, threadId)));
   }
 
+  function clearHeldWarmsForEnvironment(environmentId: EnvironmentId): void {
+    if (!bootGate) {
+      return;
+    }
+    for (const [key, ref] of bootGate.heldWarms) {
+      if (ref.environmentId === environmentId) {
+        bootGate.heldWarms.delete(key);
+      }
+    }
+  }
+
   function disposeForEnvironment(environmentId: EnvironmentId): void {
     disconnectedEnvironments.delete(environmentId);
     for (const entry of entries.values()) {
@@ -1107,13 +1090,7 @@ export function createThreadDetailSubscriptions(host: ThreadDetailSubscriptionHo
         disposeByKey(entry.key);
       }
     }
-    if (bootGate) {
-      for (const [key, ref] of bootGate.heldWarms) {
-        if (ref.environmentId === environmentId) {
-          bootGate.heldWarms.delete(key);
-        }
-      }
-    }
+    clearHeldWarmsForEnvironment(environmentId);
   }
 
   /** Drops streams for threads an environment no longer lists. */
@@ -1159,13 +1136,7 @@ export function createThreadDetailSubscriptions(host: ThreadDetailSubscriptionHo
    */
   function reconcileRouteForEnvironment(environmentId: EnvironmentId): void {
     if (isMetered(environmentId)) {
-      if (bootGate) {
-        for (const [key, ref] of bootGate.heldWarms) {
-          if (ref.environmentId === environmentId) {
-            bootGate.heldWarms.delete(key);
-          }
-        }
-      }
+      clearHeldWarmsForEnvironment(environmentId);
       for (const entry of entries.values()) {
         if (entry.environmentId === environmentId && entry.refCount === 0) {
           disposeByKey(entry.key);
@@ -1181,7 +1152,7 @@ export function createThreadDetailSubscriptions(host: ThreadDetailSubscriptionHo
         state,
         scopeThreadRef(environmentId, threadId),
       );
-      if (summary && shouldWarmSidebarThreadSummary(summary)) {
+      if (summary && shouldWarmThreadState(summary, summary.session?.orchestrationStatus)) {
         ensureWarm(environmentId, threadId);
       }
     }

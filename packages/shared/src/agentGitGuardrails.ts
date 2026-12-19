@@ -5,12 +5,15 @@ import {
   type ServerSettings,
 } from "@threadlines/contracts";
 
+import { normalizeAgentGitBlockedScopes } from "./agentGitScopes.ts";
 import {
   extractShellCommands,
   type ExtractedShellCommand,
   type ShellDialect,
 } from "./shellCommandSafety.ts";
 import { stripAiCoAuthorTrailers } from "./sourceControl.ts";
+
+export { normalizeAgentGitBlockedScopes };
 
 export type AgentGitActionKind =
   | "commits"
@@ -70,26 +73,6 @@ const AGENT_GIT_SCOPE_SHORT_LABELS: Readonly<Record<AgentGitScope, string>> = {
   goals: "/goal runs",
   scheduledTasks: "scheduled tasks",
 };
-
-const SCOPE_RANK = new Map<AgentGitScope, number>(
-  AGENT_GIT_SCOPES.map((scope, index) => [scope, index]),
-);
-
-/** Deduplicates and sorts blocked scopes into canonical `AGENT_GIT_SCOPES` order. */
-export function normalizeAgentGitBlockedScopes(
-  scopes: ReadonlyArray<AgentGitScope> | undefined,
-): ReadonlyArray<AgentGitScope> {
-  if (!scopes || scopes.length === 0) {
-    return [];
-  }
-  const unique = new Set<AgentGitScope>();
-  for (const scope of scopes) {
-    if (SCOPE_RANK.has(scope)) {
-      unique.add(scope);
-    }
-  }
-  return AGENT_GIT_SCOPES.filter((scope) => unique.has(scope));
-}
 
 export function areAgentGitBlockedScopesEqual(
   left: ReadonlyArray<AgentGitScope>,
