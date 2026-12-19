@@ -106,12 +106,13 @@ export function CommandPalette({ children }: { children: ReactNode }) {
 
   return (
     <ComposerHandleContext value={composerHandleRef}>
+      {children}
+      {/* Siblings of the app shell, not wrapping it: dialogs and drawers inside
+          the shell must not count as nested in the palette, and a trigger
+          inside a drawer cannot inherit the drawer's own dialog context. */}
       <CommandDialog open={open} onOpenChange={setOpen}>
-        {children}
         <CommandPaletteDialog />
       </CommandDialog>
-      {/* Siblings, not children, of the palette's dialog: the palette hands
-          over to them and closes, so they must not count as nested in it. */}
       <AddProjectDialog />
       <CodexSessionImportDialog />
     </ComposerHandleContext>

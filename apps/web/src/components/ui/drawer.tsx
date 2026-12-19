@@ -82,11 +82,8 @@ function DrawerPopup({
     <DrawerPrimitive.Portal keepMounted={keepMounted}>
       {backdrop ? (
         <DrawerPrimitive.Backdrop
-          // Always drawn when asked for. The whole app sits inside the command
-          // palette's dialog (CommandPalette wraps it so its triggers work
-          // anywhere), and Base UI leaves the backdrop out of a drawer inside
-          // another dialog: the page beside the panel stayed bright, and a
-          // press on it did not close a sheet that closes from its backdrop.
+          // Always draw the backdrop when requested, even if this drawer sits
+          // inside another dialog.
           forceRender
           {...backdropProps}
           className={cn(

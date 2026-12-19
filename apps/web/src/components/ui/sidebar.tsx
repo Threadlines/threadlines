@@ -4,6 +4,7 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { PanelLeftCloseIcon, PanelLeftIcon } from "lucide-react";
 import * as React from "react";
 import { isIosHomeScreenApp } from "~/env";
+import { isKeyboardOwnedByDialog } from "~/commands/shortcutBlock";
 import { useScreenEdgeClaimed } from "~/screenEdgeClaims";
 import { cn } from "~/lib/utils";
 import { Button } from "~/components/ui/button";
@@ -317,6 +318,21 @@ function SidebarProvider({
   );
 }
 
+function shouldReturnMobileSidebarFocus(popup: HTMLElement | null): boolean {
+  if (isKeyboardOwnedByDialog()) return false;
+  const active = document.activeElement;
+  if (
+    active !== null &&
+    active !== document.body &&
+    active !== document.documentElement &&
+    popup !== null &&
+    !popup.contains(active)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function Sidebar({
   side = "left",
   variant = "sidebar",
@@ -339,6 +355,7 @@ function Sidebar({
   const animateLayout = motion === "animated";
   const floatsOpen = overlay && state === "expanded" && !isMobile;
   const rootRef = React.useRef<HTMLDivElement | null>(null);
+  const mobilePopupRef = React.useRef<HTMLDivElement | null>(null);
   useFloatingListDismiss(rootRef, floatsOpen, setOpen);
   const switchingMode = useSwitchingMode(overlay);
   const { sliding: overlaySliding, onTransitionEnd: handleOverlayTransitionEnd } =
@@ -396,10 +413,12 @@ function Sidebar({
             <DrawerSwipeArea side={side} className="top-[var(--chat-header-bottom,4rem)]" />
           ) : null}
           <DrawerPopup
+            ref={mobilePopupRef}
             className={cn("w-(--sidebar-width) bg-sidebar p-0 text-sidebar-foreground", className)}
             data-mobile="true"
             data-sidebar="sidebar"
             data-slot="sidebar"
+            finalFocus={() => shouldReturnMobileSidebarFocus(mobilePopupRef.current)}
             side={side}
             style={
               {
