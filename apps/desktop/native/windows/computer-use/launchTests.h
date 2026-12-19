@@ -23,8 +23,10 @@ void launchPolicyTests() {
     require(packaged.size()==2 && packaged.front().aumid==L"Family!Editor" && packaged.back().aumid==L"Family!Modern","exclude CoreWindow apps");
 
     require(packaged.front().displayName==L"Editor" && packaged.back().displayName==L"Example Suite","package labels");
+    require(!launchDenied({L"Rockstar Games Launcher Patcher.exe"}), "launcher patcher remains eligible");
     for (auto exe : {L"unins000.exe",L"Remove Uninstaller",L"setup.exe",L"Installer",L"Adobe Update",
                      L"TeamsUpdater.exe",L"Squirrel.exe",L"CrashReporter",L"crashpad_handler.exe",L"Helper.exe",
+                     L"EA Error Reporter",L"ErrorReporter.exe",L"Bug Reporter",L"BugReporter.exe",
                      L"SETLANG",L"msoadfsb",L"MSOXMLED",L"AcrobatInfo.exe",L"EISRegistration",L"elevation_service",
                      L"cmd.exe",L"powershell.exe",L"pwsh.exe",L"wscript.exe",L"cscript.exe",
                      L"mshta.exe",L"rundll32.exe",L"explorer.exe",L"msedge.exe",L"1password.exe",

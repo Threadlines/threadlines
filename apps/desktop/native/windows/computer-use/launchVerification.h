@@ -11,7 +11,8 @@ inline bool launchDenied(Metadata const& m) {
         auto name = lower(trimmed(*field));
         if (name.starts_with(L"unins")) return true;
         for (auto tag : {L"uninstall", L"setup", L"installer", L"update", L"squirrel", L"crashreporter",
-                         L"crash reporter", L"crashpad", L"setlang", L"msoadfsb", L"msoxmled",
+                         L"crash reporter", L"error reporter", L"errorreporter", L"bug reporter", L"bugreporter",
+                         L"crashpad", L"setlang", L"msoadfsb", L"msoxmled",
                          L"acrobatinfo", L"eisregistration", L"elevation_service", L"elevation service",
                          L"helper", L"maintenance service"})
             if (name.find(tag) != Text::npos) return true;

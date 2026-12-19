@@ -135,7 +135,8 @@ inline void activate(Node const& n, Ref const& ref, Dispatch& dispatch) {
     }
 }
 
-inline void replaceValue(Node const& node, Ref const& ref, Object const& params, Dispatch& dispatch) {
+inline void replaceValue(Node const& node, Ref const& ref, Object const& params, Dispatch& dispatch,
+                         bool allowForeground = false) {
     if (node.key.type != UIA_EditControlTypeId) foreground();
     auto p = requiredPattern<IUIAutomationValuePattern>(node, UIA_ValuePatternId);
     BOOL locked{};
@@ -158,7 +159,11 @@ inline void replaceValue(Node const& node, Ref const& ref, Object const& params,
     auto current = fieldValue(before);
     if (current.tooLarge) tooLarge();
     if (current.hash != ref.original.hash) expired();
-    if (!current.empty && !clear) foreground();
+    if (!current.empty && !clear) {
+        Text message = L"This field already contains text. Use computer_type with clear=true only if asked to replace it";
+        message += allowForeground ? L", or mode=foreground to insert at the caret." : L".";
+        throw Failure{L"UNSUPPORTED_ACTION", message};
+    }
     if (before.size() == text.size() && before.text(valueLimit) == text) return;
     dispatch.once([&]{ return p->SetValue(replacement.data); }, &ref);
     BString after;
@@ -219,7 +224,7 @@ inline void markTarget(HWND hwnd, IUIAutomationElement* element = nullptr) {
 }
 
 inline Object performAction(HWND hwnd, DWORD pid, History& history, Request const& req,
-                            std::function<void()> const& revalidate) {
+                            std::function<void()> const& revalidate, bool allowForeground = false) {
     validateOptions(req.method, req.params);
     if (Text(req.params.GetNamedString(L"ref", L"")).starts_with(L"t")) {
         if (req.method == L"type") throw unsupported;
@@ -233,12 +238,16 @@ inline Object performAction(HWND hwnd, DWORD pid, History& history, Request cons
         revalidate();
         refreshPath(tree, path);
         auto const& node = path.back();
-        if (req.method != L"click" || !saved.activation.empty()) markTarget(hwnd, node.element.get());
+        if ((req.method == L"click" && !saved.activation.empty()) ||
+            (req.method == L"type" && saved.writable && !saved.original.tooLarge &&
+             (saved.original.empty || option(req.params, L"clear"))) ||
+            (req.method == L"scroll" && !saved.scrollTarget.empty()))
+            markTarget(hwnd, node.element.get());
         tree.checkRoot();
         // An invocation can legitimately disable its owner by opening a dialog.
         if (!IsWindowEnabled(hwnd)) throw disabledWindow;
         if (req.method == L"click") activate(node, saved, dispatch);
-        else if (req.method == L"type") replaceValue(node, saved, req.params, dispatch);
+        else if (req.method == L"type") replaceValue(node, saved, req.params, dispatch, allowForeground);
         else scrollControl(path, saved, req.params, dispatch);
         revalidate();
         Object result;

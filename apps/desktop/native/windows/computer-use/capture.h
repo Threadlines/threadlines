@@ -42,10 +42,85 @@ inline GraphicsCaptureItem windowItem(HWND hwnd) {
     return item;
 }
 
-inline std::vector<uint8_t> captureWindow(HWND hwnd, Bounds bounds, Crop crop) {
+// Windows can stretch a legacy app's bitmap on screen while PrintWindow still
+// uses its original size. Masks and click targets require physical pixels.
+inline void checkPrintScale(HWND hwnd, int width, int height) {
+    if (GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd)) ==
+        DPI_AWARENESS_PER_MONITOR_AWARE) return;
+    auto dc = GetWindowDC(hwnd);
+    if (!dc) unavailable();
+    BITMAP bitmap{};
+    auto image = GetCurrentObject(dc, OBJ_BITMAP);
+    bool measured = image && GetObjectW(image, sizeof(bitmap), &bitmap) == sizeof(bitmap);
+    ReleaseDC(hwnd, dc);
+    if (!measured || bitmap.bmWidth != width || bitmap.bmHeight != height) unavailable();
+}
+
+// Print only the verified window, never the desktop behind or in front of it.
+// PrintWindow renders the outer rectangle, including invisible resize borders.
+inline std::vector<uint8_t> printWindow(HWND hwnd, Bounds bounds, Crop crop) {
+    checkCapture(hwnd);
+    RECT outer{};
+    if (!GetWindowRect(hwnd, &outer) || boundsOf(hwnd) != bounds) unavailable();
+    auto width = int64_t(outer.right) - outer.left;
+    auto height = int64_t(outer.bottom) - outer.top;
+    if (width <= 0 || height <= 0 || width > 40'000'000 || width * height > 40'000'000) unavailable();
+    checkPrintScale(hwnd, int(width), int(height));
+    crop = frameCrop(bounds, outer, int(width), int(height), crop);
+    if (crop.x < 0 || crop.y < 0 || crop.width <= 0 || crop.height <= 0 ||
+        crop.x + int64_t(crop.width) > width || crop.y + int64_t(crop.height) > height) unavailable();
+
+    std::vector<uint8_t> pixels(size_t(crop.width) * crop.height * 4);
+    BITMAPINFO info{};
+    auto& header = info.bmiHeader;
+    header.biSize = sizeof(header);
+    header.biWidth = LONG(width);
+    header.biHeight = -LONG(height);
+    header.biPlanes = 1;
+    header.biBitCount = 32;
+    void* bits{};
+    auto dc = CreateCompatibleDC(nullptr);
+    if (!dc) unavailable();
+    auto bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    auto old = bitmap ? SelectObject(dc, bitmap) : nullptr;
+    bool printed = old && PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT);
+    if (printed) {
+        GdiFlush();
+        for (int row = 0; row < crop.height; ++row) {
+            auto offset = (size_t(crop.y + row) * size_t(width) + crop.x) * 4;
+            memcpy(pixels.data() + size_t(row) * crop.width * 4,
+                   static_cast<BYTE*>(bits) + offset, size_t(crop.width) * 4);
+        }
+    }
+    if (old) SelectObject(dc, old);
+    if (bitmap) DeleteObject(bitmap);
+    DeleteDC(dc);
+    checkCapture(hwnd);
+    RECT current{};
+    if (!printed || boundsOf(hwnd) != bounds || !GetWindowRect(hwnd, &current) ||
+        !EqualRect(&outer, &current)) unavailable();
+    checkPrintScale(hwnd, int(width), int(height));
+    for (size_t i = 3; i < pixels.size(); i += 4) pixels[i] = 255;
+    return pixels;
+}
+
+inline std::vector<uint8_t> printPopup(HWND host, DWORD pid, HWND popup, Bounds b) {
+    if (!isOwnedPopup(host, pid, popup)) unavailable();
+    auto pixels = printWindow(popup, b, {0, 0, b.width, b.height});
+    if (!isOwnedPopup(host, pid, popup)) unavailable();
+    return pixels;
+}
+
+inline std::vector<uint8_t> captureWindow(HWND hwnd, Bounds bounds, Crop crop, bool popup = false) {
     checkCapture(hwnd);
     if (!GraphicsCaptureSession::IsSupported()) unavailable();
-    auto item = windowItem(hwnd);
+    GraphicsCaptureItem item{nullptr};
+    try { item = windowItem(hwnd); }
+    catch (hresult_error const&) {
+        // Owned popups have a separate fallback that rechecks ownership.
+        if (popup || !(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) throw;
+        return printWindow(hwnd, bounds, crop);
+    }
     auto size = item.Size();
     RECT outer{};
     if (!GetWindowRect(hwnd, &outer) || boundsOf(hwnd) != bounds ||
@@ -106,41 +181,6 @@ inline std::vector<uint8_t> captureWindow(HWND hwnd, Bounds bounds, Crop crop) {
     return pixels;
 }
 
-// Some transient popups do not expose a WGC item.
-// Print only the verified popup, never the desktop behind or in front of it.
-inline std::vector<uint8_t> printPopup(HWND host, DWORD pid, HWND popup, Bounds b) {
-    RECT rect{};
-    checkCapture(popup);
-    if (!isOwnedPopup(host, pid, popup) || !GetWindowRect(popup, &rect) ||
-        rect.left != b.x || rect.top != b.y || rect.right != b.x+b.width ||
-        rect.bottom != b.y+b.height) unavailable();
-    std::vector<uint8_t> pixels(size_t(b.width)*b.height*4);
-    BITMAPINFO info{};
-    auto& header = info.bmiHeader;
-    header.biSize = sizeof(header);
-    header.biWidth = b.width;
-    header.biHeight = -b.height;
-    header.biPlanes = 1;
-    header.biBitCount = 32;
-    void* bits{};
-    auto dc = CreateCompatibleDC(nullptr);
-    if (!dc) unavailable();
-    auto bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-    auto old = bitmap ? SelectObject(dc, bitmap) : nullptr;
-    bool printed = old && PrintWindow(popup, dc, PW_RENDERFULLCONTENT);
-    if (printed) {
-        GdiFlush();
-        memcpy(pixels.data(), bits, pixels.size());
-    }
-    if (old) SelectObject(dc, old);
-    if (bitmap) DeleteObject(bitmap);
-    DeleteDC(dc);
-    checkCapture(popup);
-    if (!printed || !isOwnedPopup(host, pid, popup) || boundsOf(popup) != b) unavailable();
-    for (size_t i=3; i<pixels.size(); i+=4) pixels[i]=255;
-    return pixels;
-}
-
 inline std::vector<uint8_t> captureWithPopups(HWND hwnd, Bounds b, Crop crop) {
     auto pid = windowPid(hwnd);
     auto popups = activePopups(hwnd, pid);
@@ -156,7 +196,7 @@ inline std::vector<uint8_t> captureWithPopups(HWND hwnd, Bounds b, Crop crop) {
         if (int64_t(box.width)*box.height > 16000000) unavailable();
         OcrMasks before(w);
         std::vector<uint8_t> layer;
-        try { layer = captureWindow(w, box, {0,0,box.width,box.height}); }
+        try { layer = captureWindow(w, box, {0,0,box.width,box.height}, true); }
         catch (hresult_error const&) { layer = printPopup(hwnd, pid, w, box); }
         catch (Failure const&) { layer = printPopup(hwnd, pid, w, box); }
         OcrMasks after(w);

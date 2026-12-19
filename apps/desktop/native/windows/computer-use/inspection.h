@@ -29,12 +29,22 @@ inline std::vector<HWND> visibleWindows() {
 
 inline bool listableWindow(HWND hwnd, DWORD pid) {
     checkWindow(hwnd,pid);
-    if (GetWindowLongPtrW(hwnd,GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return false;
+    auto ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    auto style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     bool titled = GetWindowTextLengthW(hwnd) > 0;
-    if (IsIconic(hwnd)) return titled || (GetWindowLongPtrW(hwnd,GWL_STYLE) & WS_CAPTION) == WS_CAPTION;
+    bool captioned = (style & WS_CAPTION) == WS_CAPTION;
+    if ((ex & WS_EX_TOOLWINDOW) && ((ex & WS_EX_NOACTIVATE) || !titled || !captioned)) return false;
+    if (IsIconic(hwnd)) return titled || captioned;
     RECT rect{};
     if (!GetWindowRect(hwnd,&rect)) return false;
     return std::min(rect.right-rect.left,rect.bottom-rect.top) >= (titled ? 24 : 48);
+}
+
+inline bool launchWindowCandidate(HWND hwnd, DWORD pid) {
+    return listableWindow(hwnd, pid) && !IsIconic(hwnd) && !GetWindow(hwnd, GW_OWNER) &&
+           !(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) &&
+           (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION) &&
+           lower(windowClass(hwnd)).find(L"splash") == Text::npos;
 }
 
 struct LaunchWindows {
@@ -196,10 +206,7 @@ class Inspection {
                     DWORD pid = windowPid(hwnd);
                     if (!newLaunchProcess(pid,expected,explorer,parents,prior.processes) ||
                         std::find(prior.windows.begin(),prior.windows.end(),hwnd)!=prior.windows.end()) continue;
-                    if (!listableWindow(hwnd,pid) || IsIconic(hwnd) || GetWindow(hwnd,GW_OWNER) ||
-                        (GetWindowLongPtrW(hwnd,GWL_EXSTYLE) & (WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE)) ||
-                        !(GetWindowLongPtrW(hwnd,GWL_STYLE) & WS_CAPTION) ||
-                        lower(windowClass(hwnd)).find(L"splash")!=Text::npos) continue;
+                    if (!launchWindowCandidate(hwnd, pid)) continue;
                     boundsOf(hwnd);
                     if (!match || pid!=match->pid) {
                         handle process{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid)};
@@ -229,7 +236,7 @@ class Inspection {
                 put(result,L"appName",match->appName);
                 put(result,L"blockId",match->blockId);
                 for (auto hwnd : found) {
-                    if (!listableWindow(hwnd,match->pid) || (!IsWindowEnabled(hwnd)) != candidates.disabled) stale();
+                    if (!launchWindowCandidate(hwnd, match->pid) || (!IsWindowEnabled(hwnd)) != candidates.disabled) stale();
                     auto id = registerWindow(hwnd,*match,windowClass(hwnd));
                     auto const& target = targets.at(id);
                     auto row = windowInfo(target,id);
@@ -315,7 +322,8 @@ public:
         if (method == L"menu")
             return menuCommand(t.hwnd, t.app.pid, t.history, p, [&]{ revalidate(t); });
         if (mutation(method))
-            return performAction(t.hwnd, t.app.pid, t.history, request, [&]{ revalidate(t); });
+            return performAction(t.hwnd, t.app.pid, t.history, request, [&]{ revalidate(t); },
+                                 foregroundEnabled && interact && option(p, L"_foregroundHint"));
         if (method == L"window_info") {
             auto info = windowInfo(t, id);
             revalidate(t);
