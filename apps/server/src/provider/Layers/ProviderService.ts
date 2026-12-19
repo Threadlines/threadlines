@@ -604,6 +604,12 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         yield* adapterOption.value.discardStandby(entry.discardKey, options).pipe(Effect.ignore);
       }
     });
+  const discardOtherThreadStandby = (threadId: ThreadId, instanceId: ProviderInstanceId) => {
+    const entry = activeStandbys.get(threadId);
+    return entry !== undefined && entry.instanceId !== instanceId
+      ? evictStandbyEntry(threadId, entry, { awaitInterrupt: true })
+      : Effect.void;
+  };
   const pruneExpiredStandbys = (nowMs: number) =>
     Effect.gen(function* () {
       const expired: Array<readonly [string, ActiveStandbyEntry]> = [];
@@ -748,14 +754,36 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             ? {
                 sessionStartKind: latency.sessionStart.kind,
                 agentStartMs: latency.sessionStart.startMs,
+                ...(latency.sessionStart.standbyAdopted !== undefined
+                  ? { standbyAdopted: latency.sessionStart.standbyAdopted }
+                  : {}),
               }
             : {}),
           handoffMs: latency.handoffMs,
+          ...(latency.routeMs !== undefined ? { handoffRouteMs: latency.routeMs } : {}),
           ...(latency.handoffSteps !== undefined
             ? {
                 handoffQueueMs: latency.handoffSteps.queueMs,
                 handoffPrepareMs: latency.handoffSteps.prepareMs,
                 handoffCheckpointMs: latency.handoffSteps.checkpointMs,
+                ...(latency.handoffSteps.beforePrepareMs !== undefined
+                  ? { handoffBeforePrepareMs: latency.handoffSteps.beforePrepareMs }
+                  : {}),
+                ...(latency.handoffSteps.restoreMs !== undefined
+                  ? { handoffRestoreMs: latency.handoffSteps.restoreMs }
+                  : {}),
+                ...(latency.handoffSteps.buildRequestMs !== undefined
+                  ? { handoffBuildRequestMs: latency.handoffSteps.buildRequestMs }
+                  : {}),
+                ...(latency.handoffSteps.stageMs !== undefined
+                  ? { handoffStageMs: latency.handoffSteps.stageMs }
+                  : {}),
+                ...(latency.handoffSteps.claimWaitMs !== undefined
+                  ? { handoffClaimWaitMs: latency.handoffSteps.claimWaitMs }
+                  : {}),
+                ...(latency.handoffSteps.fallbackMs !== undefined
+                  ? { handoffFallbackMs: latency.handoffSteps.fallbackMs }
+                  : {}),
                 ...(latency.handoffSteps.checkpointFailed !== undefined
                   ? { handoffCheckpointFailed: latency.handoffSteps.checkpointFailed }
                   : {}),
@@ -1416,6 +1444,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
 
         const startBeganAtMs = yield* Clock.currentTimeMillis;
         const startBeganNanos = yield* Clock.monotonicTimeNanos;
+        yield* discardOtherThreadStandby(input.binding.threadId, bindingInstanceId);
         const resumed = yield* adapter.startSession(
           yield* withProjectInstructions({
             threadId: input.binding.threadId,
@@ -1460,6 +1489,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             runtimeMode: input.binding.runtimeMode ?? "full-access",
           }),
         );
+        if (activeStandbys.get(input.binding.threadId)?.instanceId === bindingInstanceId) {
+          activeStandbys.delete(input.binding.threadId);
+        }
         if (resumed.provider !== adapter.provider) {
           return yield* toValidationError(
             input.operation,
@@ -1468,11 +1500,13 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         }
 
         const startMs = yield* millisSince(startBeganNanos);
+        const standby =
+          resumed.standbyAdopted !== undefined ? { standbyAdopted: resumed.standbyAdopted } : {};
         turnLatency.sessionStarted(input.binding.threadId, {
           beganAtMs: startBeganAtMs,
           atMs: yield* Clock.currentTimeMillis,
           instanceId: bindingInstanceId,
-          timing: { kind: "resume", startMs },
+          timing: { kind: "resume", startMs, ...standby },
         });
         // As after any start: a conversation it couldn't reopen owes the
         // thread's history, kept in the binding until a send carries it.
@@ -1488,6 +1522,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             communityAgentId: yield* communityAgentIdOf(bindingInstanceId),
           }),
           strategy: "resume-thread",
+          ...standby,
           hasResumeCursor: resumed.resumeCursor !== undefined,
           resumeFailed: historyOwed,
           startMs,
@@ -1798,6 +1833,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           bumpHandoffEpoch(threadId);
           startingInstancesByThread.set(threadId, inFlightHandoff);
         });
+        yield* discardOtherThreadStandby(threadId, resolvedInstanceId);
         const session = yield* adapter.startSession(
           yield* withProjectInstructions({
             ...startInput,
@@ -1818,7 +1854,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         );
         // Release any standby that this start adopted or discarded (never drop
         // a cwd-scoped pool entry that belonged to a different checkout).
-        activeStandbys.delete(threadId);
+        if (activeStandbys.get(threadId)?.instanceId === resolvedInstanceId) {
+          activeStandbys.delete(threadId);
+        }
         const poolEntry = activeStandbys.get(`pool:${resolvedInstanceId}`);
         if (poolEntry !== undefined && poolStandbyMatchesStart(poolEntry, input.cwd)) {
           activeStandbys.delete(`pool:${resolvedInstanceId}`);
@@ -1831,6 +1869,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           );
         }
         const sessionStart = {
+          ...(session.standbyAdopted !== undefined
+            ? { standbyAdopted: session.standbyAdopted }
+            : {}),
           kind: classifyProviderSessionStart({
             hasPreviousBinding: persistedBinding !== undefined,
             previousProvider: persistedBinding?.provider,
@@ -1910,6 +1951,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           communityAgentId: instanceInfo.communityAgentId,
         }),
         sessionStartKind: sessionStart.kind,
+        ...(sessionStart.standbyAdopted !== undefined
+          ? { standbyAdopted: sessionStart.standbyAdopted }
+          : {}),
         startMs: sessionStart.startMs,
         previousProvider: persistedBinding?.provider ?? "none",
         providerChanged:
@@ -2064,7 +2108,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     // Transfer any standby slot this early start will actually adopt (thread
     // slot, process pool, or matching-cwd pool); a mismatched cwd pool stays
     // counted so budget eviction discards it cleanly instead of leaking a 3rd.
-    activeStandbys.delete(threadId);
+    yield* discardOtherThreadStandby(threadId, input.providerInstanceId);
+    if (activeStandbys.get(threadId)?.instanceId === input.providerInstanceId) {
+      activeStandbys.delete(threadId);
+    }
     const poolSlotKey = `pool:${input.providerInstanceId}`;
     const poolEntry = activeStandbys.get(poolSlotKey);
     if (poolEntry !== undefined && poolStandbyMatchesStart(poolEntry, input.cwd)) {
@@ -2682,6 +2729,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     return yield* withTurnAdmissionInFlight(
       input.threadId,
       Effect.gen(function* () {
+        const routeStartedAt = yield* Clock.currentTimeMillis;
         // Using an early session makes it the thread's.
         yield* adoptEarlySession(input.threadId);
         const sessionStartedEarly = earlySessions.takeFirstTurn(input.threadId);
@@ -2712,9 +2760,11 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           input.requestedAt !== undefined ? Date.parse(input.requestedAt) : Number.NaN;
         let latencySendId: number | undefined;
         if (Number.isFinite(requestedAtMs)) {
+          const nowMs = yield* Clock.currentTimeMillis;
           const { handoffMs, sendId } = turnLatency.sending(input.threadId, {
             requestedAtMs,
-            nowMs: yield* Clock.currentTimeMillis,
+            nowMs,
+            routeMs: Math.max(0, nowMs - routeStartedAt),
             provider: routed.adapter.provider,
             communityAgentId,
             instanceId: routed.instanceId,

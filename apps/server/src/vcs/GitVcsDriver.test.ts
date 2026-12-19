@@ -311,7 +311,7 @@ it.effect.each(["hit", "miss_dirty", "fallback_error", "scratch_failure", "timeo
       yield* git("init");
       yield* git("config", "user.email", "test@test.com");
       yield* git("config", "user.name", "Test");
-      // Force a cold build even when the user's index is eligible.
+      // Include a conversion rule on a fresh checkout.
       yield* fs.writeFileString(path.join(cwd, ".gitattributes"), "*.txt text\n");
       yield* fs.writeFileString(path.join(cwd, "a.txt"), "before\n");
       yield* git("add", ".");
@@ -415,7 +415,10 @@ it.effect.each(["hit", "miss_dirty", "fallback_error", "scratch_failure", "timeo
       assert.strictEqual(scratch?.attributes.get("scratchIndex.attribute_probe"), "direct");
       assert.strictEqual(scratch?.attributes.get("scratchIndex.folder_count"), 1);
       const processes = spans.filter((span) => span.name === "VcsProcess.run");
-      for (const cmd of ["read-tree", "ls-files", "add", "write-tree", "commit-tree"]) {
+      assert.isFalse(
+        processes.some((span) => span.attributes.get("git.subcommand") === "ls-files"),
+      );
+      for (const cmd of ["read-tree", "add", "write-tree", "commit-tree"]) {
         assert.isTrue(
           processes.some(
             (span) =>
@@ -508,6 +511,16 @@ it.effect(
       assert.include(observedSubcommands, "status");
       for (const cmd of ["add", "ls-files", "write-tree"])
         assert.notInclude(observedSubcommands, cmd);
+
+      observedSubcommands.length = 0;
+      const repeated = yield* checkpoints.stageCheckpoint!({ cwd, checkpointRef });
+      assert.strictEqual(
+        (yield* runReal(["show", `${repeated.commitOid}:a.txt`])).stdout.trim(),
+        "v2",
+      );
+      assert.strictEqual(observedSubcommands.filter((cmd) => cmd === "commit-tree").length, 1);
+      assert.include(observedSubcommands, "status");
+      assert.notInclude(observedSubcommands, "add");
 
       // No ref protects the dirty tree. Git can prune it between captures.
       yield* runReal(["prune", "--expire=now"]);

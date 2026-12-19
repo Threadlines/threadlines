@@ -1054,6 +1054,7 @@ describe("ClaudeAdapterLive", () => {
           ...fresh,
           projectInstructions: "final instructions",
         });
+        assert.equal(session.standbyAdopted, !refusal || refusal.startsWith("option_not_applied"));
         assert.isUndefined(harness.host?.cwd);
         assert.isUndefined(harness.host?.sessionId);
         assert.isFunction(harness.host?.canUseTool);

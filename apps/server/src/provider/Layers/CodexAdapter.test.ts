@@ -4532,7 +4532,7 @@ it.effect(
         yield* adapter.warmUpStandby!({ ...resume, poolOnly: true });
         assert.equal(runtimeFactory.factory.mock.calls.length, 1);
         yield* adapter.warmUpStandby!(resume);
-        yield* adapter.startSession(resume);
+        assert.equal((yield* adapter.startSession(resume)).standbyAdopted, true);
         assert.equal(runtimeFactory.factory.mock.calls.length, 2);
         const resumed = runtimeFactory.lastRuntime!;
         assert.equal(resumed.initializeOnlyImpl.mock.calls.length, 1);

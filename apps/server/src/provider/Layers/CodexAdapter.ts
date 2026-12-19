@@ -4429,7 +4429,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           yield* scheduleSkillsRefresh(input.threadId);
         }
 
-        return started;
+        return { ...started, standbyAdopted: adoptedStandby !== undefined };
       }),
     );
 

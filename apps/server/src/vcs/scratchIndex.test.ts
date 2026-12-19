@@ -415,10 +415,16 @@ describe("makeScratchIndexes", () => {
 
         // Creating .gitattributes mid-flight during onCleanTree triggers cold rebuild.
         const driftedTree = yield* captureTree(() =>
-          fileSystem
-            .writeFileString(path.join(repo, ".gitattributes"), "*.txt text=auto\n")
-            .pipe(Effect.orDie),
+          Effect.gen(function* () {
+            // Let pending file reads finish before changing the rules.
+            yield* fileSystem.readFileString(path.join(repo, "file.txt"));
+            yield* fileSystem.writeFileString(
+              path.join(repo, ".gitattributes"),
+              "*.txt text=auto\n",
+            );
+          }).pipe(Effect.orDie),
         );
+        expect(cleanHits).toBe(3);
         expect(driftedTree).toBe(coldTree());
 
         // Untracked file falls back to staging and matches coldTree.
@@ -433,7 +439,7 @@ describe("makeScratchIndexes", () => {
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect.each(["joined", "timed_out", "warm_skipped", "interrupted"] as const)(
+  it.effect.each(["joined", "timed_out", "warm_skipped", "interrupted", "tree_changed"] as const)(
     "coordinates a slow cold warm and foreground stage (%s)",
     (scenario) =>
       Effect.gen(function* () {
@@ -476,7 +482,7 @@ describe("makeScratchIndexes", () => {
               if (addCount === 1) {
                 yield* Deferred.succeed(addStarted, undefined);
                 // A Windows process can take time to exit even after cancellation.
-                yield* scenario === "timed_out"
+                yield* scenario === "timed_out" || scenario === "tree_changed"
                   ? Effect.uninterruptible(Deferred.await(releaseAdd))
                   : Deferred.await(releaseAdd);
               }
@@ -504,7 +510,7 @@ describe("makeScratchIndexes", () => {
           });
 
         const { withScratchIndex, warmScratchIndex } = yield* makeScratchIndexes;
-        const treeId = run(["rev-parse", "HEAD^{tree}"]).trim();
+        let treeId = run(["rev-parse", "HEAD^{tree}"]).trim();
         const gitDir = path.join(repo, ".git");
         const input = {
           cwd: repo,
@@ -529,6 +535,16 @@ describe("makeScratchIndexes", () => {
           yield* Fiber.interrupt(stage);
           yield* warm;
           expect(addCount).toBe(2);
+        } else if (scenario === "tree_changed") {
+          const warming = yield* warm.pipe(Effect.forkChild);
+          yield* Deferred.await(addStarted);
+          yield* fileSystem.writeFileString(path.join(repo, "a.txt"), "new head\n");
+          run(["commit", "-qam", "move HEAD"]);
+          treeId = run(["rev-parse", "HEAD^{tree}"]).trim();
+          input.precomputedDirs.treeId = treeId;
+          expect(yield* capture).toBe(treeId);
+          yield* Deferred.succeed(releaseAdd, undefined);
+          yield* Fiber.join(warming);
         } else if (scenario === "warm_skipped") {
           const stage = yield* capture.pipe(Effect.forkChild);
           yield* Deferred.await(addStarted);
@@ -563,7 +579,7 @@ describe("makeScratchIndexes", () => {
           }
         }
         if (scenario !== "interrupted") {
-          expect(addCount).toBe(scenario === "timed_out" ? 2 : 1);
+          expect(addCount).toBe(scenario === "timed_out" || scenario === "tree_changed" ? 2 : 1);
           expect(
             spans.some((span) => span.attributes.get("scratchIndex.warm_join") === scenario),
           ).toBe(true);
@@ -725,6 +741,12 @@ describe("makeScratchIndexes", () => {
       const git: ScratchIndexGit<TestFailure> = (args, extra, options) =>
         Effect.try({
           try: () => {
+            if (args.includes("status") && args.includes("--no-renames")) {
+              expect(extra.GIT_INDEX_FILE).toBeDefined();
+              expect(extra.GIT_INDEX_FILE).not.toBe(index);
+              expect(extra.GIT_OPTIONAL_LOCKS).toBe("1");
+              expect(args).not.toContain("--no-optional-locks");
+            }
             commands.push(args);
             const result = spawnSync("git", args, {
               cwd: gitCwd,
@@ -875,7 +897,7 @@ describe("makeScratchIndexes", () => {
         });
       commands.length = 0;
       const warmed = scenario === "clean" || scenario === "lock";
-      const clean = warmed || scenario === "foreground" || aliased || plain;
+      const clean = warmed || scenario === "foreground" || aliased;
       if (warmed) {
         yield* scratch.warmScratchIndex(input);
         expect(
@@ -913,7 +935,7 @@ describe("makeScratchIndexes", () => {
         expect(attributes?.get("scratchIndex.seed")).toBe("fresh_checkout");
       if (plain) {
         expect(attributes?.get("scratchIndex.checkout_elapsed_ms")).toBeTypeOf("number");
-        expect(attributes?.get("scratchIndex.seed")).toBe("cached_index");
+        expect(attributes?.get("scratchIndex.seed_reject_reason")).toBe("checkout_mismatch");
       }
       if (scenario === "expired" || scenario === "different head")
         expect(attributes?.get("scratchIndex.seed_reject_reason")).toBe("checkout_mismatch");
@@ -940,7 +962,7 @@ describe("makeScratchIndexes", () => {
   );
 
   it.effect(
-    "seeds a cold checkout from .git/index without add -A and bails out when ineligible",
+    "builds a cold checkpoint independently of stat-clean, hidden or staged user changes",
     () =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
@@ -962,8 +984,6 @@ describe("makeScratchIndexes", () => {
         run(["init", "-q"]);
         run(["config", "user.email", "test@test.com"]);
         run(["config", "user.name", "Test"]);
-        // Unused global/local clean filters (such as git-lfs on CI runners)
-        // cannot bind without an attributes file, so cold seeding stays enabled.
         run(["config", "filter.lfs.clean", "git-lfs clean -- %f"]);
         run(["config", "filter.lfs.process", "git-lfs filter-process"]);
         yield* fileSystem.writeFileString(path.join(repo, "a.txt"), "hello\n");
@@ -1010,138 +1030,125 @@ describe("makeScratchIndexes", () => {
 
         const { withScratchIndex, warmScratchIndex } = yield* makeScratchIndexes;
 
-        // Brand-new cold checkout with no scratch cache: copies .git/index,
-        // hits onCleanTree with zero `add -A`, and writes the cache file.
+        // The first capture fingerprints tracked folders and stages once.
         let cleanHits = 0;
-        const firstTree = yield* withScratchIndex({
-          cwd: repo,
-          purpose: "checkpoint",
-          tree: "HEAD",
-          treeIsHead: true,
-          git,
-          stageCheckout: true,
-          onCleanTree: (treeOid) =>
-            Effect.sync(() => {
-              cleanHits += 1;
-              return treeOid;
-            }),
-          use: (env) => git(["write-tree"], env).pipe(Effect.map((r) => r.stdout.trim())),
-        });
-        expect(cleanHits).toBe(1);
+        const capture = () =>
+          withScratchIndex({
+            extractStagedTreeOid: (oid: string) => oid,
+            cwd: repo,
+            purpose: "checkpoint",
+            tree: "HEAD",
+            treeIsHead: true,
+            git,
+            stageCheckout: true,
+            onCleanTree: (treeOid) =>
+              Effect.sync(() => {
+                cleanHits += 1;
+                return treeOid;
+              }),
+            use: (env) => git(["write-tree"], env).pipe(Effect.map((r) => r.stdout.trim())),
+          });
+        const firstTree = yield* capture();
+        expect(cleanHits).toBe(0);
         expect(firstTree).toBe(coldTree());
-        expect(commands.some((args) => args[0] === "add" || args[0] === "read-tree")).toBe(false);
+        expect(commands.some((args) => args.includes("--others"))).toBe(false);
+        expect(commands.filter(([cmd]) => cmd === "add")).toHaveLength(1);
         const cachesAfterCold = (yield* fileSystem.readDirectory(path.join(repo, ".git"))).filter(
           (name) => name.startsWith("t3-scratch-index-cache-"),
         );
         expect(cachesAfterCold.length).toBe(1);
 
-        // Background warmScratchIndex with treeIsHead=true also seeds cold without `add -A`.
+        // Include an untracked folder with its own conversion rule. Warming
+        // must cover it before add so the foreground can reuse the result.
+        const extra = path.join(repo, "new-folder");
+        yield* fileSystem.makeDirectory(extra);
+        yield* fileSystem.writeFileString(
+          path.join(extra, ".gitattributes"),
+          "*.txt text eol=lf\n",
+        );
+        yield* fileSystem.writeFileString(path.join(extra, "new.txt"), "new\r\n");
         yield* clearCaches;
         commands.length = 0;
         yield* warmScratchIndex({ cwd: repo, tree: "HEAD", treeIsHead: true, git });
-        expect(commands.some((args) => args[0] === "add" || args[0] === "read-tree")).toBe(false);
+        expect(commands.some((args) => args.includes("--others"))).toBe(true);
+        const warmedTree = yield* capture();
+        expect(warmedTree).toBe(coldTree());
+        expect(cleanHits).toBe(1);
+        cleanHits = 0;
+        expect(commands.filter(([cmd]) => cmd === "add")).toHaveLength(1);
 
-        // Ineligible case 1: assume-unchanged hides a working-tree edit from .git/index.
+        // A foreground miss still returns the staged tree. The next capture
+        // must discover the new folder before trusting any conversion rules.
+        yield* clearCaches;
+        commands.length = 0;
+        expect(yield* capture()).toBe(warmedTree);
+        expect(commands.some((args) => args.includes("--others"))).toBe(false);
+        yield* fileSystem.writeFileString(path.join(extra, ".gitattributes"), "*.txt -text\n");
+        const changedRules = yield* capture();
+        expect(changedRules).toBe(coldTree());
+        expect(changedRules).not.toBe(warmedTree);
+        expect(commands.some((args) => args.includes("--others"))).toBe(true);
+        yield* fileSystem.remove(extra, { recursive: true });
+
+        // Case 1: assume-unchanged hides a working-tree edit from .git/index.
         yield* clearCaches;
         run(["update-index", "--assume-unchanged", "a.txt"]);
         yield* fileSystem.writeFileString(path.join(repo, "a.txt"), "edited-hidden\n");
-        const assumeTree = yield* withScratchIndex({
-          cwd: repo,
-          purpose: "checkpoint",
-          tree: "HEAD",
-          treeIsHead: true,
-          git,
-          stageCheckout: true,
-          onCleanTree: (treeOid) =>
-            Effect.sync(() => {
-              cleanHits += 1;
-              return treeOid;
-            }),
-          use: (env) => git(["write-tree"], env).pipe(Effect.map((r) => r.stdout.trim())),
-        });
-        expect(cleanHits).toBe(1);
+        const assumeTree = yield* capture();
+        expect(cleanHits).toBe(0);
         expect(assumeTree).toBe(coldTree());
         run(["update-index", "--no-assume-unchanged", "a.txt"]);
         yield* fileSystem.writeFileString(path.join(repo, "a.txt"), "hello\n");
 
-        // Ineligible case 2: skip-worktree flag bails out to cold build.
+        // Case 2: skip-worktree flag bails out to cold build.
         yield* clearCaches;
         run(["update-index", "--skip-worktree", "b.txt"]);
         yield* fileSystem.writeFileString(path.join(repo, "b.txt"), "edited-skip\n");
-        const skipTree = yield* withScratchIndex({
-          cwd: repo,
-          purpose: "checkpoint",
-          tree: "HEAD",
-          treeIsHead: true,
-          git,
-          stageCheckout: true,
-          onCleanTree: (treeOid) =>
-            Effect.sync(() => {
-              cleanHits += 1;
-              return treeOid;
-            }),
-          use: (env) => git(["write-tree"], env).pipe(Effect.map((r) => r.stdout.trim())),
-        });
-        expect(cleanHits).toBe(1);
+        const skipTree = yield* capture();
+        expect(cleanHits).toBe(0);
         expect(skipTree).toBe(coldTree());
         run(["update-index", "--no-skip-worktree", "b.txt"]);
         yield* fileSystem.writeFileString(path.join(repo, "b.txt"), "world\n");
 
-        // Ineligible case 3: staged change in .git/index differs from HEAD.
+        // Case 3: staged change in .git/index differs from HEAD.
         yield* clearCaches;
         yield* fileSystem.writeFileString(path.join(repo, "a.txt"), "staged-change\n");
         run(["add", "a.txt"]);
-        const stagedTree = yield* withScratchIndex({
-          cwd: repo,
-          purpose: "checkpoint",
-          tree: "HEAD",
-          treeIsHead: true,
-          git,
-          stageCheckout: true,
-          onCleanTree: (treeOid) =>
-            Effect.sync(() => {
-              cleanHits += 1;
-              return treeOid;
-            }),
-          use: (env) => git(["write-tree"], env).pipe(Effect.map((r) => r.stdout.trim())),
-        });
-        expect(cleanHits).toBe(1);
+        const stagedTree = yield* capture();
+        expect(cleanHits).toBe(0);
         expect(stagedTree).toBe(coldTree());
         run(["reset", "--hard", "-q", "HEAD"]);
 
-        // Ineligible case 4: core.autocrlf=true forces cold build.
+        // Case 4: core.autocrlf=true forces cold build.
         yield* clearCaches;
         run(["config", "core.autocrlf", "true"]);
         commands.length = 0;
-        const crlfTree = yield* withScratchIndex({
-          cwd: repo,
-          purpose: "checkpoint",
-          tree: "HEAD",
-          treeIsHead: true,
-          git,
-          stageCheckout: true,
-          onCleanTree: (treeOid) =>
-            Effect.sync(() => {
-              cleanHits += 1;
-              return treeOid;
-            }),
-          use: (env) => git(["write-tree"], env).pipe(Effect.map((r) => r.stdout.trim())),
-        });
-        expect(cleanHits).toBe(1);
+        const crlfTree = yield* capture();
+        expect(cleanHits).toBe(0);
         expect(commands.some((args) => args[0] === "add")).toBe(true);
         expect(crlfTree).toBe(coldTree());
+        // The checkout keeps CRLF bytes and looks clean to the user's index
+        // even after the setting changes. A cold snapshot must read those bytes.
+        yield* clearCaches;
+        yield* fileSystem.remove(path.join(repo, "a.txt"));
+        run(["checkout", "--", "a.txt"]);
+        run(["config", "core.autocrlf", "false"]);
+        expect(yield* fileSystem.readFileString(path.join(repo, "a.txt"))).toBe("hello\r\n");
+        const flipped = yield* capture();
+        expect(flipped).toBe(coldTree());
+        expect(flipped).not.toBe(run(["rev-parse", "HEAD^{tree}"]).trim());
         run(["config", "--unset", "core.autocrlf"]);
 
-        // Ineligible case 5: core.ignoreStat disables caching so warmScratchIndex skips build.
+        // Case 5: core.ignoreStat prevents warming.
         yield* clearCaches;
         run(["config", "core.ignoreStat", "true"]);
         commands.length = 0;
         yield* warmScratchIndex({ cwd: repo, tree: "HEAD", treeIsHead: true, git });
-        expect(commands.some((args) => args[0] === "add" || args[0] === "read-tree")).toBe(false);
+        expect(commands.some((args) => args[0] === "add")).toBe(false);
         expect(commands.some((args) => args[0] === "write-tree")).toBe(false);
         run(["config", "--unset", "core.ignoreStat"]);
 
-        // Ineligible case 6: tracked .gitattributes forces cold build so un-renormalized files match coldTree.
+        // Case 6: tracked .gitattributes forces cold build so un-renormalized files match coldTree.
         yield* clearCaches;
         yield* fileSystem.writeFileString(path.join(repo, "raw.txt"), "one\r\n");
         const rawBlob = run(["hash-object", "-w", "--no-filters", "raw.txt"]).trim();
@@ -1150,21 +1157,8 @@ describe("makeScratchIndexes", () => {
         run(["add", ".gitattributes"]);
         run(["commit", "-qm", "crlf with tracked gitattributes"]);
         commands.length = 0;
-        const attrTree = yield* withScratchIndex({
-          cwd: repo,
-          purpose: "checkpoint",
-          tree: "HEAD",
-          treeIsHead: true,
-          git,
-          stageCheckout: true,
-          onCleanTree: (treeOid) =>
-            Effect.sync(() => {
-              cleanHits += 1;
-              return treeOid;
-            }),
-          use: (env) => git(["write-tree"], env).pipe(Effect.map((r) => r.stdout.trim())),
-        });
-        expect(cleanHits).toBe(1);
+        const attrTree = yield* capture();
+        expect(cleanHits).toBe(0);
         expect(attrTree).toBe(coldTree());
       }).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -1301,7 +1295,7 @@ describe("makeScratchIndexes", () => {
   );
 
   it.effect(
-    "skips speculative git status on cold checkouts when root or nested .gitattributes makes .git/index seeding ineligible",
+    "stages root and nested .gitattributes on cold checkouts without speculative status",
     () =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
@@ -1492,7 +1486,9 @@ describe("makeScratchIndexes", () => {
         const old = new Date(Date.now() - 10000);
         yield* fileSystem.utimes(configPath, old, old);
 
-        // Turn 1 (clean): creates the HEAD-parity cache.
+        // Prime the trusted index before exercising the clean and dirty paths.
+        expect(yield* capture()).toBe(coldTree());
+        expect(cleanHits).toBe(0);
         expect(yield* capture()).toBe(coldTree());
         expect(cleanHits).toBe(1);
 
@@ -1866,6 +1862,12 @@ describe("makeScratchIndexes", () => {
         expect(fastHits).toBe(1);
         expect(commands.some((args) => args[0] === "add" || args[0] === "write-tree")).toBe(false);
 
+        commands.length = 0;
+        expect(yield* capture()).toBe(dirtyTree1);
+        expect(commands.filter(([cmd]) => cmd === "check-ignore")).toHaveLength(1);
+        expect(commands.some((args) => args.includes("status"))).toBe(true);
+        expect(fastHits).toBe(2);
+
         // 2b. Case-only rename of an added file rejects reuse and captures the new spelling.
         const hitsBeforeCaseRename = fastHits;
         yield* fileSystem.rename(path.join(repo, "added.txt"), path.join(repo, "ADDED.txt"));
@@ -1884,7 +1886,7 @@ describe("makeScratchIndexes", () => {
         );
         const afterExclude = yield* capture();
         expect(afterExclude).toBe(coldTree());
-        expect(fastHits).toBe(1);
+        expect(fastHits).toBe(2);
         yield* fileSystem.writeFileString(path.join(repo, ".git", "info", "exclude"), "");
 
         const excludes = path.join(repo, ".git", "custom-excludes");

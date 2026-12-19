@@ -72,6 +72,8 @@ export const ProviderSession = Schema.Struct({
   roomTools: Schema.optional(Schema.Boolean),
   /** The reviewer receives only the request and captured diff. */
   snapshotReviewOnly: Schema.optional(Schema.Boolean),
+  /** The adapter reused an initialized process when opening this session. */
+  standbyAdopted: Schema.optional(Schema.Boolean),
   /**
    * Extensions (MCP connections, plugins, or skills) changed after this
    * runtime started, and this driver reloads them by restarting the process
@@ -412,6 +414,15 @@ export const ProviderTurnHandoffSteps = Schema.Struct({
   queueMs: NonNegativeInt,
   prepareMs: NonNegativeInt,
   checkpointMs: NonNegativeInt,
+  /** Work between leaving the thread queue and preparing the session. */
+  beforePrepareMs: Schema.optional(NonNegativeInt),
+  /** These run inside prepareMs. Building the request and staging can overlap. */
+  restoreMs: Schema.optional(NonNegativeInt),
+  buildRequestMs: Schema.optional(NonNegativeInt),
+  stageMs: Schema.optional(NonNegativeInt),
+  /** Inside checkpointMs. Only present when waiting for another capture or retrying. */
+  claimWaitMs: Schema.optional(NonNegativeInt),
+  fallbackMs: Schema.optional(NonNegativeInt),
   checkpointFailed: Schema.optional(Schema.Boolean),
   checkpointFailKind: Schema.optional(ProviderTurnHandoffCheckpointFailKind),
 });
