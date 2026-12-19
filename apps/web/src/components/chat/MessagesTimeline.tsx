@@ -2641,7 +2641,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         className="mx-auto w-full min-w-0 max-w-4xl overflow-x-clip px-2"
         data-timeline-root="true"
       >
-        <TimelineRowContent row={item} />
+        {/* Reuse the container, but keep folds, previews and other local state with the row. */}
+        <TimelineRowContent key={item.id} row={item} />
       </div>
     ),
     [],
@@ -2687,6 +2688,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                     data={rows}
                     keyExtractor={keyExtractor}
                     renderItem={renderItem}
+                    recycleItems
+                    getItemType={getTimelineItemType}
                     estimatedItemSize={90}
                     getEstimatedItemSize={getEstimatedItemSize}
                     drawDistance={TIMELINE_DRAW_DISTANCE_PX}
@@ -2824,6 +2827,10 @@ function PendingThreadDetailState(props: { savedEnvironmentConnected: boolean | 
       </div>
     </div>
   );
+}
+
+function getTimelineItemType(row: MessagesTimelineRow) {
+  return row.kind === "message" ? row.message.role : row.kind;
 }
 
 function keyExtractor(item: MessagesTimelineRow) {
