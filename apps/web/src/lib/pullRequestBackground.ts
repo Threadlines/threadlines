@@ -110,7 +110,11 @@ export function startPullRequestBackground(queryClient: QueryClient): () => void
   const stopWatch = startPullRequestWatch(queryClient);
   const stopRecords = startPullRequestRecordsSync({
     onStateChange: (environmentId, record, previous) => {
-      invalidateBranchLookup(queryClient, environmentId, { branch: record.headBranch, record });
+      invalidateBranchLookup(queryClient, environmentId, {
+        branch: record.headBranch,
+        record,
+        wasOpen: previous?.state === "open",
+      });
       if (previous && previous.headBranch !== record.headBranch) {
         invalidateBranchLookup(queryClient, environmentId, { branch: previous.headBranch, record });
       }

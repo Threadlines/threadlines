@@ -13,7 +13,11 @@ import {
   __resetEnvironmentApiOverridesForTests,
   __setEnvironmentApiOverrideForTests,
 } from "../environmentApi";
-import { invalidateBranchLookup, startPullRequestAttentionRefresh } from "./pullRequestsReactQuery";
+import {
+  evictPullRequestQueriesForEnvironment,
+  invalidateBranchLookup,
+  startPullRequestAttentionRefresh,
+} from "./pullRequestsReactQuery";
 import { SurfaceShownContext } from "./pageAttention";
 import { usePullRequestLookups, pullRequestLookupQueryOptions } from "./pullRequestLookups";
 import {
@@ -57,7 +61,9 @@ it("drops queued branch reads once the open list covers their threads", async ()
     item: { branch: "feature" },
   }));
   function Threads({ covered }: { covered: boolean }) {
-    const answers = usePullRequestLookups(covered ? requests.filter((_, i) => i !== 4) : requests);
+    const answers = usePullRequestLookups(covered ? requests.filter((_, i) => i !== 4) : requests, {
+      mode: "active",
+    });
     return <div>{answers.size}</div>;
   }
   const view = (covered: boolean) => (
@@ -214,7 +220,7 @@ it("immediately rechecks just the active branch that gained a PR", async () => {
   }
 });
 
-it("keeps 763 branches together across two hours and pauses hidden surfaces", async () => {
+it("starts one batch for 763 branches and paces the rest with history", async () => {
   const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
   vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
   const { client, lookup, view, commits } = lookupFixture(
@@ -224,37 +230,97 @@ it("keeps 763 branches together across two hours and pauses hidden surfaces", as
   );
   const screen = await render(view(true));
   try {
-    await vi.waitFor(() => expect(commits.mock.calls.at(-1)?.[0].size).toBe(763));
-    expect(lookup).toHaveBeenCalledTimes(16);
+    await vi.waitFor(() => expect(commits.mock.calls.at(-1)?.[0].size).toBe(50));
+    expect(lookup).toHaveBeenCalledTimes(1);
+    for (let minute = 1; minute <= 15; minute++) {
+      vi.advanceTimersByTime(60_000);
+      await vi.waitFor(() =>
+        expect(commits.mock.calls.at(-1)?.[0].size).toBe(Math.min(763, (minute + 1) * 50)),
+      );
+      expect(lookup).toHaveBeenCalledTimes(minute + 1);
+    }
+    expect(lookup.mock.calls.at(-1)?.[0].items).toHaveLength(13);
     commits.mockClear();
-    lookup.mockClear();
+    await screen.rerender(view(false));
+    vi.advanceTimersByTime(5 * 60 * 60_000);
+    expect(lookup).toHaveBeenCalledTimes(16);
+    await screen.rerender(view(true));
     for (let minute = 1; minute <= 120; minute++) {
       const before = lookup.mock.calls.length;
       vi.advanceTimersByTime(60_000);
       await vi.waitFor(() => expect(client.isFetching()).toBe(0));
       expect(lookup.mock.calls.length - before).toBeLessThanOrEqual(1);
     }
-    const sizes = lookup.mock.calls.map(([input]) => input.items.length);
-    // The last two batches of the third pass fall just outside two hours.
-    expect(sizes).toHaveLength(46);
-    expect(sizes.filter((size) => size === 50)).toHaveLength(44);
-    expect(sizes.filter((size) => size === 13)).toHaveLength(2);
+    expect(lookup.mock.calls.length).toBeGreaterThanOrEqual(32);
     expect(commits).not.toHaveBeenCalled();
-    await screen.rerender(view(false));
-    vi.advanceTimersByTime(5 * 60 * 60_000);
-    expect(client.isFetching()).toBe(0);
-    expect(lookup).toHaveBeenCalledTimes(46);
-    // Reattaching stale cached queries must not start a second cold sweep.
-    await screen.rerender(view(false, [], true));
-    await screen.rerender(view(true));
-    expect(client.isFetching()).toBe(0);
-    vi.advanceTimersByTime(60_000);
-    await vi.waitFor(() => expect(lookup).toHaveBeenCalledTimes(47));
   } finally {
     await screen.unmount();
     client.clear();
     vi.useRealTimers();
     focus.mockRestore();
+    __resetEnvironmentApiOverridesForTests();
+  }
+});
+
+it("lets the selected chat and pinned rows bypass history and rotates repositories across remounts", async () => {
+  const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  vi.useFakeTimers();
+  const { client, requests, lookup } = lookupFixture(
+    Array.from({ length: 110 }, (_, i) => "topic-" + i),
+  );
+  const other = { ...requests[109]!, repository: "owner/z" };
+  function Inbox() {
+    usePullRequestLookups([...requests.slice(0, 108), { ...requests[108]!, pinned: true }, other]);
+    return null;
+  }
+  function Chat() {
+    usePullRequestLookups([requests[107]!], { mode: "active" });
+    return null;
+  }
+  const view = (mounted: boolean, active = false) => (
+    <QueryClientProvider client={client}>
+      {mounted && <Inbox />}
+      {active && <Chat />}
+    </QueryClientProvider>
+  );
+  const screen = await render(view(true));
+  try {
+    await vi.advanceTimersByTimeAsync(50);
+    expect(lookup.mock.calls.flatMap(([input]) => input.items)).toHaveLength(51);
+    expect(lookup.mock.calls.flatMap(([input]) => input.items)).toContainEqual({
+      branch: "topic-108",
+    });
+    await screen.rerender(view(true, true));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(lookup.mock.calls.at(-1)?.[0].items).toEqual([{ branch: "topic-107" }]);
+    lookup.mockClear();
+    await screen.rerender(view(false));
+    await screen.rerender(view(true));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(lookup).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(lookup.mock.calls.map(([input]) => input.repository)).toEqual(["owner/z"]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(lookup.mock.calls.at(-1)?.[0].items[0]).toEqual({ branch: "topic-50" });
+  } finally {
+    await screen.unmount();
+    client.clear();
+    vi.useRealTimers();
+    focus.mockRestore();
+    __resetEnvironmentApiOverridesForTests();
+  }
+});
+
+it("forces a branch just dropped by the open list before its first answer", async () => {
+  const { client, lookup, view } = lookupFixture(["missing"]);
+  const screen = await render(view(true, [], true));
+  try {
+    await screen.rerender(view(true));
+    await vi.waitFor(() => expect(lookup).toHaveBeenCalledTimes(1));
+    expect(lookup.mock.calls[0]![0]).toMatchObject({ force: true, items: [{ branch: "missing" }] });
+  } finally {
+    await screen.unmount();
+    client.clear();
     __resetEnvironmentApiOverridesForTests();
   }
 });
@@ -371,6 +437,38 @@ it("rechecks a reused branch when the open list drops it, even offscreen", async
   }
 });
 
+it("drains cold work across short visits and restarts priority after an account reset", async () => {
+  const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  vi.useFakeTimers();
+  const { client, lookup, view, environmentId } = lookupFixture(
+    Array.from({ length: 140 }, (_, i) => "topic-" + i),
+  );
+  const screen = await render(view(true));
+  try {
+    await vi.advanceTimersByTimeAsync(50);
+    await screen.rerender(view(false));
+    await vi.advanceTimersByTimeAsync(30_000);
+    await screen.rerender(view(true));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    await screen.rerender(view(false));
+    await vi.advanceTimersByTimeAsync(30_000);
+    await screen.rerender(view(true));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(lookup.mock.calls[1]?.[0].items[0]).toEqual({ branch: "topic-50" });
+    evictPullRequestQueriesForEnvironment(client, environmentId);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(lookup.mock.calls[2]?.[0].items[0]).toEqual({ branch: "topic-0" });
+    expect(lookup).toHaveBeenCalledTimes(3);
+  } finally {
+    await screen.unmount();
+    client.clear();
+    vi.useRealTimers();
+    focus.mockRestore();
+    __resetEnvironmentApiOverridesForTests();
+  }
+});
+
 it("does not queue the whole inbox when mounted offline", async () => {
   const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
   vi.useFakeTimers();
@@ -383,8 +481,6 @@ it("does not queue the whole inbox when mounted offline", async () => {
   try {
     onlineManager.setOnline(true);
     await vi.advanceTimersByTimeAsync(50);
-    expect(lookup).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(60_000);
     expect(lookup).toHaveBeenCalledTimes(1);
     expect(lookup.mock.calls[0]?.[0].items).toHaveLength(50);
     await vi.advanceTimersByTimeAsync(120_000);

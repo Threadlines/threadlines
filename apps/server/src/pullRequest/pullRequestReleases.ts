@@ -16,7 +16,8 @@ import type {
 } from "@threadlines/contracts";
 import { normalizeFilesystemPathForComparison } from "@threadlines/shared/path";
 
-const RELEASE_REFRESH_TTL_MS = Duration.toMillis(Duration.seconds(60));
+const RELEASE_REFRESH_TTL_MS = Duration.toMillis(Duration.minutes(5));
+const FAILED_REFRESH_TTL_MS = Duration.toMillis(Duration.seconds(60));
 const MISSING_SHA_REFETCH_COOLDOWN_MS = Duration.toMillis(Duration.seconds(10));
 const REMOTE_COMMAND_TIMEOUT_MS = 5_000;
 const LOCAL_COMMAND_TIMEOUT_MS = 5_000;
@@ -84,6 +85,8 @@ export interface PullRequestReleaseTrackerShape {
   readonly resolveForProject: (
     project: PullRequestReleaseProjectInput,
     options?: {
+      /** The caller can shorten its own cache lifetime even when local tags provide a fallback. */
+      readonly onRefreshFailure?: () => void;
       readonly force?: boolean;
       readonly expectedShas?: ReadonlyArray<string>;
     },
@@ -470,7 +473,8 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
           !input.force &&
           !needsMissingShaRefresh &&
           cached !== undefined &&
-          nowMs - cached.refreshedAtMs < RELEASE_REFRESH_TTL_MS
+          nowMs - cached.refreshedAtMs <
+            (cached.failed ? FAILED_REFRESH_TTL_MS : RELEASE_REFRESH_TTL_MS)
         ) {
           return cached;
         }
@@ -1052,6 +1056,7 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
       Effect.gen(function* () {
         const gitCommonDir = yield* resolveGitCommonDir(project.workspaceRoot);
         if (gitCommonDir === null) {
+          options?.onRefreshFailure?.();
           return null;
         }
 
@@ -1067,6 +1072,8 @@ export function makePullRequestReleaseTracker(): Effect.Effect<PullRequestReleas
             expectedShas: options?.expectedShas ?? [],
           }),
         );
+
+        if (entry.failed) options?.onRefreshFailure?.();
 
         // The history walk belongs to the snapshot. A missing SHA during
         // cooldown reuses it, as do concurrent lists with different filters.

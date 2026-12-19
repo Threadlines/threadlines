@@ -45,7 +45,7 @@ import {
 import {
   THREAD_MAP_TONE_CLASS,
   useMeasuredWidth,
-  usePassiveMergedPullRequests,
+  useMapMergedPullRequests,
   useThreadStatusLabel,
   useUnsentDraftThreadKeys,
 } from "./ProjectThreadMap";
@@ -89,7 +89,7 @@ function useWorkspaceRows(): readonly WorkspaceRow[] {
   const projects = useStore(useShallow(selectProjectsAcrossEnvironments));
   const statusLabelOf = useThreadStatusLabel();
   const unsentDraftThreadKeys = useUnsentDraftThreadKeys();
-  const merged = usePassiveMergedPullRequests();
+  const merged = useMapMergedPullRequests();
   const nowMs = useRelativeTimeTick(WEEK_CLOCK_INTERVAL_MS);
 
   return useMemo(() => {

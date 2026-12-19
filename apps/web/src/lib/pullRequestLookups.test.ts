@@ -1,4 +1,4 @@
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 vi.mock("../environmentApi", () => ({
@@ -27,7 +27,7 @@ import {
 import { ensureEnvironmentApi } from "../environmentApi";
 import { gitRunStackedActionMutationOptions } from "./gitReactQuery";
 import { invalidateBranchLookup, pullRequestQueryKeys } from "./pullRequestsReactQuery";
-import { pullRequestLookupQueryOptions } from "./pullRequestLookups";
+import { pollPullRequestLookups, pullRequestLookupQueryOptions } from "./pullRequestLookups";
 
 const ENVIRONMENT = EnvironmentId.make("environment-a");
 const PROJECT = ProjectId.make("project-a");
@@ -50,6 +50,203 @@ describe("pull request lookups", () => {
   afterEach(() => {
     vi.useRealTimers();
     clearPullRequestRecordsForEnvironment(ENVIRONMENT);
+  });
+
+  it("paces cold queries across reconnects, putting wrap candidates first and bypassing for explicit reads", async () => {
+    const client = new QueryClient();
+    const lookup = vi.fn(async (input: PullRequestLookupInput) => ({
+      supported: true,
+      answers: input.items.map((item) => ({
+        item,
+        answeredAt: new Date().toISOString(),
+        pullRequest: null,
+      })),
+    }));
+    vi.mocked(ensureEnvironmentApi).mockReturnValue({ pullRequests: { lookup } } as never);
+    const requests = Array.from({ length: 763 }, (_, i) => ({
+      ...lookupRequest(i),
+      item: { branch: "topic-" + i },
+      repository: i < 700 ? "owner/a" : "owner/z",
+    }));
+    const queries = requests.map((request) => pullRequestLookupQueryOptions(request));
+    const mount = () =>
+      queries.map((options) => new QueryObserver(client, options).subscribe(() => {}));
+    let stops = mount();
+    const poll = (initial: boolean) =>
+      pollPullRequestLookups(
+        client,
+        requests,
+        queries,
+        "background",
+        initial,
+        () => new Set(["pr-762"]),
+      );
+    const idle = () => vi.waitFor(() => expect(client.isFetching()).toBe(0));
+    try {
+      expect(client.isFetching()).toBe(0);
+      poll(true);
+      await idle();
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(lookup.mock.calls[0]![0].items).toHaveLength(50);
+      expect(lookup.mock.calls[0]![0].items[0]).toEqual({ branch: "topic-762" });
+      await client.fetchQuery(pullRequestLookupQueryOptions(requests[699]!, "active"));
+      await client.invalidateQueries({ queryKey: queries[698]!.queryKey, exact: true });
+      expect(lookup.mock.calls[1]![0].items).toEqual([{ branch: "topic-699" }]);
+      expect(lookup.mock.calls[2]![0]).toMatchObject({
+        force: true,
+        items: [{ branch: "topic-698" }],
+      });
+      for (const stop of stops) stop();
+      stops = mount();
+      poll(true);
+      expect(client.isFetching()).toBe(0);
+      for (let minute = 1; minute <= 15; minute++) {
+        vi.setSystemTime(Date.now() + 60_000);
+        poll(false);
+        await idle();
+        expect(lookup).toHaveBeenCalledTimes(3 + minute);
+      }
+      expect(lookup.mock.calls.slice(3, 5).map(([input]) => input.repository)).toEqual([
+        "owner/a",
+        "owner/z",
+      ]);
+      expect(queries.every(({ queryKey }) => client.getQueryData(queryKey) !== undefined)).toBe(
+        true,
+      );
+    } finally {
+      for (const stop of stops) stop();
+      client.clear();
+    }
+  });
+
+  it("paces failed cold reads through remounts and retries without forcing the host", async () => {
+    const client = new QueryClient();
+    const requests = Array.from({ length: 110 }, (_, i) => ({
+      ...lookupRequest(i),
+      item: { branch: "topic-" + i },
+    }));
+    const queries = requests.map((request) => pullRequestLookupQueryOptions(request));
+    const lookup = vi.fn(async (_input: PullRequestLookupInput) => {
+      throw new Error("Rate limited");
+    });
+    vi.mocked(ensureEnvironmentApi).mockReturnValue({ pullRequests: { lookup } } as never);
+    const mount = () =>
+      queries.map((options) => new QueryObserver(client, options).subscribe(() => {}));
+    let stops = mount();
+    const tick = async (initial: boolean) => {
+      pollPullRequestLookups(client, requests, queries, "background", initial);
+      await vi.waitFor(() => expect(client.isFetching()).toBe(0));
+    };
+    try {
+      await tick(true);
+      for (const stop of stops) stop();
+      stops = mount();
+      expect(client.isFetching()).toBe(0);
+      for (let i = 0; i < 10; i++) {
+        vi.setSystemTime(Date.now() + 60_000);
+        await tick(false);
+      }
+      expect(lookup.mock.calls.map(([input]) => input.items.length)).toEqual([50, 50, 10, 50]);
+      expect(lookup.mock.calls.every(([input]) => !input.force)).toBe(true);
+    } finally {
+      for (const stop of stops) stop();
+      client.clear();
+    }
+  });
+
+  it("moves past an interrupted cold batch even when every lookup is still unanswered", async () => {
+    const client = new QueryClient();
+    const requests = Array.from({ length: 53 }, (_, i) => ({
+      ...lookupRequest(i),
+      item: { branch: "topic-" + i },
+      repository: i === 52 ? "owner/b" : "owner/a",
+    }));
+    const queries = requests.map((request) => pullRequestLookupQueryOptions(request));
+    const mount = () =>
+      queries.map((options) => new QueryObserver(client, options).subscribe(() => {}));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const lookup = vi.fn(async (input: PullRequestLookupInput) => {
+      await gate;
+      return {
+        supported: true,
+        answers: input.items.map((item) => ({
+          item,
+          answeredAt: new Date().toISOString(),
+          pullRequest: null,
+        })),
+      };
+    });
+    vi.mocked(ensureEnvironmentApi).mockReturnValue({ pullRequests: { lookup } } as never);
+    try {
+      for (let i = 0; i < 3; i++) {
+        const stops = mount();
+        pollPullRequestLookups(client, requests, queries, "background", true);
+        await vi.waitFor(() => expect(lookup).toHaveBeenCalledTimes(i + 1));
+        for (const stop of stops) stop();
+        vi.setSystemTime(Date.now() + 60_000);
+      }
+      expect(lookup.mock.calls.map(([input]) => input.items[0])).toEqual([
+        { branch: "topic-0" },
+        { branch: "topic-52" },
+        { branch: "topic-50" },
+      ]);
+    } finally {
+      release();
+      client.clear();
+    }
+  });
+
+  it("refreshes uncached branches and linked numbers on a landing without sweeping unrelated history", async () => {
+    const client = new QueryClient();
+    const lookup = vi.fn(async (input: PullRequestLookupInput) => ({
+      supported: true,
+      answers: input.items.map((item) => ({
+        item,
+        answeredAt: new Date().toISOString(),
+        pullRequest: null,
+      })),
+    }));
+    vi.mocked(ensureEnvironmentApi).mockReturnValue({ pullRequests: { lookup } } as never);
+    const requests = [
+      lookupRequest(9),
+      lookupRequest(10),
+      { ...lookupRequest(11), item: { branch: "topic" } },
+    ];
+    const stops = requests.map((request) =>
+      new QueryObserver(client, pullRequestLookupQueryOptions(request)).subscribe(() => {}),
+    );
+    const record = {
+      provider: "github" as const,
+      repository: "owner/repo",
+      headBranch: "topic",
+      number: 9,
+      state: "merged" as const,
+      url: "https://github.com/owner/repo/pull/9",
+      title: "Done",
+      sequence: 1,
+      observedAt: new Date().toISOString(),
+    };
+    try {
+      invalidateBranchLookup(client, ENVIRONMENT, { branch: "topic", record, wasOpen: true });
+      await vi.waitFor(() => expect(client.isFetching()).toBe(0));
+      expect(lookup.mock.calls[0]?.[0]).toMatchObject({
+        force: true,
+        items: [{ number: 9 }, { branch: "topic" }],
+      });
+      vi.setSystemTime(Date.now() + 60_000);
+      invalidateBranchLookup(client, ENVIRONMENT, {
+        branch: "topic",
+        record: { ...record, number: 12, observedAt: new Date().toISOString() },
+      });
+      await vi.waitFor(() => expect(client.isFetching()).toBe(0));
+      expect(lookup.mock.calls[1]?.[0].items).toEqual([{ branch: "topic" }]);
+    } finally {
+      for (const stop of stops) stop();
+      client.clear();
+    }
   });
 
   it("bounds simultaneous repository reads and batches late arrivals with queued branches", async () => {

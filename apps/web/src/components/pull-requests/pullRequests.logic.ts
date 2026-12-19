@@ -1354,6 +1354,7 @@ export interface PullRequestLookupRequest {
   readonly host?: string | null;
   readonly repository: string;
   readonly item: PullRequestLookupItem;
+  readonly pinned?: boolean;
 }
 
 /**
@@ -1367,6 +1368,7 @@ export interface PullRequestLookupRequest {
 export function threadPullRequestLookupRequests(input: {
   readonly threads: ReadonlyArray<
     ThreadPullRequestSubject & {
+      readonly pinnedAt?: string | null;
       readonly linkedPullRequests?: ReadonlyArray<
         Pick<OrchestrationThreadLinkedPullRequest, "number"> & {
           readonly url?: string | null;
@@ -1394,7 +1396,7 @@ export function threadPullRequestLookupRequests(input: {
     }
     const add = (item: PullRequestLookupItem) => {
       const key = pullRequestLookupKey(scope, item);
-      if (!requests.has(key)) {
+      if (!requests.has(key) || thread.pinnedAt) {
         requests.set(key, {
           key,
           environmentId: thread.environmentId,
@@ -1402,6 +1404,7 @@ export function threadPullRequestLookupRequests(input: {
           ...(host ? { host } : {}),
           repository,
           item,
+          ...(thread.pinnedAt ? { pinned: true } : {}),
         });
       }
     };

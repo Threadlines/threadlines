@@ -141,17 +141,12 @@ export function useThreadStatusLabel() {
   );
 }
 
-/**
- * The merged pull requests listing, read and never fetched. The sidebar owns
- * this listing and keeps it current on its own slow poll; a second fetching
- * observer here would re-run the host tool across every repository each time
- * a new thread is opened.
- */
-export function usePassiveMergedPullRequests() {
+/** Both maps show the last week of merges while they are on screen. */
+export function useMapMergedPullRequests(enabled = true) {
   const mergedPullRequests = usePullRequestLists({
     state: "merged",
     refetchIntervalMs: PULL_REQUEST_SETTLED_REFETCH_INTERVAL_MS,
-    enabled: false,
+    enabled,
   });
   return {
     known: !mergedPullRequests.isPending && !mergedPullRequests.isUnavailable,
@@ -174,7 +169,7 @@ function useProjectThreadMap(input: {
   const projects = useStore(useShallow(selectProjectsAcrossEnvironments));
   const statusLabelOf = useThreadStatusLabel();
   const unsentDraftThreadKeys = useUnsentDraftThreadKeys();
-  const merged = usePassiveMergedPullRequests();
+  const merged = useMapMergedPullRequests(withMerges);
   // "This week" moves, slowly: a merge ages out of the window on its own.
   const nowMs = useRelativeTimeTick(MERGE_WINDOW_CLOCK_INTERVAL_MS);
 

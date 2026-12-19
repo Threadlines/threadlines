@@ -23,6 +23,7 @@ import {
   familyParentKeyOf,
   fileInboxThreads,
   inboxThreadKey,
+  isThreadDone,
   type FiledInboxThread,
   freshThreadDoneOverride,
   resolveDoneTimestamp,
@@ -42,7 +43,7 @@ import {
 } from "../components/pull-requests/pullRequests.logic";
 import {
   PULL_REQUEST_COUNT_REFETCH_INTERVAL_MS,
-  PULL_REQUEST_SETTLED_REFETCH_INTERVAL_MS,
+  useCachedSettledPullRequests,
   usePullRequestLists,
   type PullRequestListSnapshot,
 } from "../lib/pullRequestsReactQuery";
@@ -159,17 +160,7 @@ function useDerivedInboxThreads(): InboxThreads {
     state: "open",
     refetchIntervalMs: PULL_REQUEST_COUNT_REFETCH_INTERVAL_MS,
   });
-  // What has landed. A merged or closed pull request files its thread under
-  // Wrapped, and it is the only thing that knows: the open listing simply
-  // stops carrying the row. A branch does not un-merge, so these poll slowly.
-  const mergedPullRequests = usePullRequestLists({
-    state: "merged",
-    refetchIntervalMs: PULL_REQUEST_SETTLED_REFETCH_INTERVAL_MS,
-  });
-  const closedPullRequests = usePullRequestLists({
-    state: "closed",
-    refetchIntervalMs: PULL_REQUEST_SETTLED_REFETCH_INTERVAL_MS,
-  });
+  const settledPullRequestEntries = useCachedSettledPullRequests();
   const seenThreadOverlays = useUiStateStore((store) => store.seenThreadOverlays);
   const threadSeedVisitedAtById = useUiStateStore((store) => store.threadSeedVisitedAtById);
   const doneThreadOverlays = useUiStateStore((store) => store.doneThreadOverlays);
@@ -253,6 +244,11 @@ function useDerivedInboxThreads(): InboxThreads {
     return { generalChatThreads, inboxThreads, leads };
   }, [generalChatProjectKeys, leadIds, resolveThreadProjectKey, sidebarThreads]);
 
+  const leadThreadKeys = useKept(
+    useMemo(() => leadThreadKeysOf(projects, leads), [projects, leads]),
+    (a, b) => a.size === b.size && [...a].every((key) => b.has(key)),
+  );
+
   // A stream changes the thread's timestamps, but the listings and lookups
   // only depend on its repository, branch and linked pull requests.
   const pullRequestThreads = useKept(
@@ -267,6 +263,7 @@ function useDerivedInboxThreads(): InboxThreads {
             thread.environmentId === next.environmentId &&
             thread.projectId === next.projectId &&
             thread.branch === next.branch &&
+            thread.pinnedAt === next.pinnedAt &&
             (thread.linkedPullRequests === next.linkedPullRequests ||
               ((thread.linkedPullRequests?.length ?? 0) ===
                 (next.linkedPullRequests?.length ?? 0) &&
@@ -285,10 +282,6 @@ function useDerivedInboxThreads(): InboxThreads {
   // moved, and for every Wrapped row. The listings keep only the newest few
   // settled pull requests, so whatever the open one does not carry is looked
   // up on its own.
-  const settledPullRequestEntries = useMemo(
-    () => [...mergedPullRequests.entries, ...closedPullRequests.entries],
-    [closedPullRequests.entries, mergedPullRequests.entries],
-  );
   const pullRequestLookups = usePullRequestLookups(
     useMemo(
       () =>
@@ -299,7 +292,42 @@ function useDerivedInboxThreads(): InboxThreads {
         }),
       [pullRequestThreads, openPullRequests.entries, projects],
     ),
-    { openEntries: openPullRequests.entries, settledEntries: settledPullRequestEntries },
+    {
+      openEntries: openPullRequests.entries,
+      openList: openPullRequests,
+      settledEntries: settledPullRequestEntries,
+      // Run the filing rules only when choosing a cold batch. A thread
+      // already wrapped by another rule can wait for its historical badge.
+      wrapCandidates: () => {
+        const candidates = fileInboxThreads({
+          threads: inboxThreads,
+          leadThreadKeys,
+          seenSources: { seenThreadOverlays, threadSeedVisitedAtById },
+          doneOverlays: doneThreadOverlays,
+          now: nowIso,
+          wrapUpChildThreadsOnFinish,
+          wrapUpIdleThreads,
+          pullRequestSettledAt: () => null,
+        }).filter(
+          ({ thread, threadKey, isDone, lastVisitedAt, override }) =>
+            !isDone &&
+            !leadThreadKeys.has(threadKey) &&
+            (threadWrapUpOnPullRequestSettledById[threadKey] ?? wrapUpOnPullRequestSettled) &&
+            isThreadDone(thread, override, {
+              now: nowIso,
+              lastVisitedAt,
+              pullRequestSettledAt: nowIso,
+            }),
+        );
+        return new Set(
+          threadPullRequestLookupRequests({
+            threads: candidates.map(({ thread }) => thread),
+            projects,
+            openEntries: openPullRequests.entries,
+          }).map((request) => request.key),
+        );
+      },
+    },
   );
   // What each computer last heard about its pull requests, whoever asked: a
   // merge one read saw files its thread away without waiting for these lists.
@@ -369,11 +397,6 @@ function useDerivedInboxThreads(): InboxThreads {
     pullRequestRecords,
     settledPullRequestEntries,
   ]);
-
-  const leadThreadKeys = useKept(
-    useMemo(() => leadThreadKeysOf(projects, leads), [projects, leads]),
-    (a, b) => a.size === b.size && [...a].every((key) => b.has(key)),
-  );
 
   const toEntry = useMemo(
     () =>

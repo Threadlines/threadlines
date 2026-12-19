@@ -389,7 +389,8 @@ describe("makePullRequestReleaseTracker", () => {
         git(publisherClone, ["tag", "v1.0.1-nightly.20261208.1", c1]);
         git(publisherClone, ["push", "origin", "v1.0.1-nightly.20261208.1"]);
 
-        // Without invalidation, cached 60s snapshot still sees 1 unreleased
+        // A successful snapshot stays fresh across the next few page polls.
+        yield* TestClock.adjust("4 minutes");
         const cached = yield* tracker.resolveForProject({
           projectId,
           workspaceRoot: repo.cloneDir,
@@ -426,7 +427,12 @@ describe("makePullRequestReleaseTracker", () => {
           const tracker = yield* makePullRequestReleaseTracker();
           const project = { projectId, workspaceRoot: repo.cloneDir, remoteName: "origin" };
           git(repo.cloneDir, ["remote", "set-url", "origin", path.join(repo.root, "missing.git")]);
-          const local = yield* tracker.resolveForProject(project);
+          let failures = 0;
+          const onRefreshFailure = () => {
+            failures++;
+          };
+          const local = yield* tracker.resolveForProject(project, { onRefreshFailure });
+          assert.equal(failures, 1);
           assert.equal(local?.track.latestStable?.tag, "v1.0.0");
           git(repo.cloneDir, ["remote", "set-url", "origin", repo.bareRemote]);
           git(repo.cloneDir, ["tag", "v1.0.1", sha]);
@@ -437,7 +443,8 @@ describe("makePullRequestReleaseTracker", () => {
           });
           assert.strictEqual(held, local);
           yield* TestClock.adjust("45 seconds");
-          const recovered = yield* tracker.resolveForProject(project);
+          const recovered = yield* tracker.resolveForProject(project, { onRefreshFailure });
+          assert.equal(failures, 1);
           assert.equal(recovered?.track.latestStable?.tag, "v1.0.1");
         } finally {
           repo.cleanup();

@@ -34,6 +34,7 @@ import {
   useSavedEnvironmentRuntimeStore,
 } from "../../environments/runtime";
 import { AppAtomRegistryProvider, resetAppAtomRegistryForTests } from "../../rpc/atomRegistry";
+import { InboxThreadsProvider, useInboxThreads } from "../../hooks/useInboxThreads";
 import { useStore } from "../../store";
 import {
   evictPullRequestQueriesForEnvironment,
@@ -480,6 +481,109 @@ describe("PullRequestsView", () => {
     resetSavedEnvironmentRuntimeStoreForTests();
     useStore.setState({ activeEnvironmentId: null, environmentStateById: {} } as never);
   });
+
+  it("wraps a thread from a targeted lookup while only the open list runs", async () => {
+    const result = { viewer: "ada", entries: [], errors: [] };
+    const list = vi.fn(async () => result);
+    const api = makeEnvironmentApi(result, list);
+    const now = new Date().toISOString();
+    const lookup = vi.fn(async () => ({
+      supported: true,
+      answers: [
+        {
+          item: { branch: "feature/pull-requests" },
+          answeredAt: now,
+          pullRequest: {
+            ...makeEntry({ state: "merged" }),
+            updatedAt: now,
+            settledAt: now,
+            autoMergeEnabled: false,
+          },
+        },
+      ],
+    }));
+    __setEnvironmentApiOverrideForTests(ENVIRONMENT_ID, {
+      ...api,
+      pullRequests: { ...api.pullRequests, lookup },
+    } as unknown as EnvironmentApi);
+    useSavedEnvironmentRuntimeStore.getState().patch(ENVIRONMENT_ID, {
+      connectionState: "connected",
+      authState: "authenticated",
+      descriptor: DESCRIPTOR,
+    });
+    const current = useStore.getState().environmentStateById[ENVIRONMENT_ID]!;
+    useStore.setState({
+      environmentStateById: {
+        [ENVIRONMENT_ID]: {
+          ...current,
+          threadIds: ["inbox"],
+          sidebarThreadSummaryById: {
+            inbox: {
+              id: "inbox",
+              environmentId: ENVIRONMENT_ID,
+              projectId: PROJECT_ID,
+              title: "Feature",
+              branch: "feature/pull-requests",
+              archivedAt: null,
+              pinnedAt: null,
+              latestTurn: null,
+              session: null,
+              createdAt: now,
+              updatedAt: now,
+              latestUserMessageAt: null,
+              doneOverride: null,
+              lastSeenAt: null,
+            },
+          },
+        },
+      },
+    } as never);
+    function Inbox() {
+      const { entries, pullRequestByThreadKey } = useInboxThreads();
+      const entry = entries[0];
+      return (
+        <div>
+          {entry?.isDone && pullRequestByThreadKey.get(entry.threadKey)?.state === "merged"
+            ? "Wrapped"
+            : "Active"}
+        </div>
+      );
+    }
+    const client = new QueryClient();
+    const router = createTestRouter(
+      <AppAtomRegistryProvider>
+        <QueryClientProvider client={client}>
+          <InboxThreadsProvider>
+            <Inbox />
+          </InboxThreadsProvider>
+        </QueryClientProvider>
+      </AppAtomRegistryProvider>,
+    );
+    const screen = await render(<RouterProvider router={router} />);
+    try {
+      await expect.element(page.getByText("Wrapped")).toBeVisible();
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(list.mock.calls).toEqual([[{ state: "open" }]]);
+    } finally {
+      await screen.unmount();
+      client.clear();
+    }
+  });
+
+  for (const state of ["merged", "closed"] as const) {
+    it("loads and manually refreshes the " + state + " list", async () => {
+      const result = { viewer: "ada", entries: [makeEntry({ state })], errors: [] };
+      const list = vi.fn(async () => result);
+      const screen = await renderPage(result, { list, start: { state } });
+      try {
+        await vi.waitFor(() => expect(list).toHaveBeenCalledWith({ state }));
+        await userEvent.click(page.getByTestId("pull-requests-refresh"));
+        await vi.waitFor(() => expect(list).toHaveBeenCalledWith({ state, force: true }));
+      } finally {
+        await screen.cleanup();
+      }
+    });
+  }
 
   it("shows finished repositories while the sidebar waits for the whole list", async () => {
     const first = {
