@@ -59,6 +59,7 @@ import {
   orderProviderSnapshots,
   readProviderStatusCache,
   resolveProviderStatusCachePath,
+  sanitizeCachedProviderAuth,
   writeProviderStatusCache,
 } from "../providerStatusCache.ts";
 import type { ProviderInstance } from "../ProviderDriver.ts";
@@ -96,14 +97,19 @@ const AUTHORITATIVE_MODEL_LIST_DRIVERS: ReadonlySet<ProviderDriverKind> = new Se
   CLAUDE_DRIVER,
 ]);
 
+const isPendingProviderProbe = (provider: ServerProvider): boolean =>
+  provider.statusReason === "provider_probe_pending";
+
 /**
  * An authoritative list replaces the previous one, so models the provider
  * retired disappear. A list the driver marked "live" (read from the provider
  * itself, e.g. an ACP session's model option) always qualifies; Codex and
- * Claude also qualify when not on a fallback catalog.
+ * Claude also qualify when not on a fallback catalog. A pending placeholder
+ * has not probed the provider yet, so it is never authoritative.
  */
 const hasAuthoritativeModelList = (provider: ServerProvider): boolean =>
   provider.models.length > 0 &&
+  !isPendingProviderProbe(provider) &&
   (provider.modelCatalogSource === "live" ||
     (provider.modelCatalogSource !== "fallback" &&
       AUTHORITATIVE_MODEL_LIST_DRIVERS.has(provider.driver)));
@@ -114,15 +120,28 @@ const hasModelCapabilities = (model: ServerProvider["models"][number]): boolean 
 const mergeProviderModels = (
   previousModels: ReadonlyArray<ServerProvider["models"][number]>,
   nextModels: ReadonlyArray<ServerProvider["models"][number]>,
-  options?: { readonly preserveMissingPreviousModels?: boolean | "non-custom" },
+  options?: {
+    readonly preserveMissingPreviousModels?: boolean | "non-custom";
+    readonly preservePreviousDefault?: boolean;
+  },
 ): ReadonlyArray<ServerProvider["models"][number]> => {
   if (nextModels.length === 0 && previousModels.length > 0) {
     return previousModels;
   }
 
   const previousBySlug = new Map(previousModels.map((model) => [model.slug, model] as const));
+  const nextHasDefault = nextModels.some((model) => model.isDefault === true);
   const mergedModels = nextModels.map((model) => {
     const previousModel = previousBySlug.get(model.slug);
+    if (
+      options?.preservePreviousDefault === true &&
+      !nextHasDefault &&
+      previousModel?.isDefault === true &&
+      !previousModel.isCustom &&
+      model.isCustom
+    ) {
+      return previousModel;
+    }
     if (!previousModel || hasModelCapabilities(model) || !hasModelCapabilities(previousModel)) {
       return model;
     }
@@ -145,7 +164,7 @@ const mergeProviderModels = (
 };
 
 const missingModelPreservation = (provider: ServerProvider): boolean | "non-custom" => {
-  if (provider.modelCatalogSource === "fallback") {
+  if (provider.modelCatalogSource === "fallback" || isPendingProviderProbe(provider)) {
     return "non-custom";
   }
   return !hasAuthoritativeModelList(provider);
@@ -261,12 +280,128 @@ const mergeProviderAccountUsage = (
   };
 };
 
+const hasRetainedProviderState = (
+  previousProvider: ServerProvider,
+  nextProvider: ServerProvider,
+): boolean =>
+  !isPendingProviderProbe(previousProvider) ||
+  previousProvider.status !== "warning" ||
+  previousProvider.auth.status !== "unknown" ||
+  previousProvider.auth.capabilities !== undefined ||
+  previousProvider.version !== null ||
+  previousProvider.runnable === false ||
+  previousProvider.skills.length > 0 ||
+  previousProvider.slashCommands.length > 0 ||
+  previousProvider.accountUsage !== undefined ||
+  (previousProvider.installed && !nextProvider.installed);
+
+const isPendingLiveAuthFailure = (provider: ServerProvider): boolean =>
+  provider.auth.status === "unauthenticated" ||
+  provider.auth.capabilities?.chat?.status === "unavailable";
+
+const isClearingPendingLiveAuthFailure = (
+  previousProvider: ServerProvider,
+  nextProvider: ServerProvider,
+): boolean =>
+  isPendingProviderProbe(previousProvider) &&
+  previousProvider.auth.status === "unauthenticated" &&
+  previousProvider.auth.capabilities?.chat?.status === "unavailable" &&
+  nextProvider.auth.status === "unknown" &&
+  nextProvider.auth.capabilities?.chat === undefined &&
+  previousProvider.checkedAt === nextProvider.checkedAt;
+
 export const mergeProviderSnapshot = (
   previousProvider: ServerProvider | undefined,
   nextProvider: ServerProvider,
 ): ServerProvider => {
-  if (!previousProvider) return nextProvider;
-  if (previousProvider.checkedAt > nextProvider.checkedAt) return previousProvider;
+  // Never merge state across different drivers if an instance id was reassigned.
+  if (!previousProvider || previousProvider.driver !== nextProvider.driver) {
+    return nextProvider;
+  }
+
+  const previousPending = isPendingProviderProbe(previousProvider);
+  const nextPending = isPendingProviderProbe(nextProvider);
+
+  // A pending boot or rebuild placeholder keeps statusReason as
+  // provider_probe_pending so guards wait for the live check, without erasing
+  // cached or previously probed status, auth, skills, or usage.
+  if (nextPending && previousProvider.enabled === nextProvider.enabled) {
+    // ClaudeDriver seeds its own pending snapshot from disk via
+    // `seedClaudeProviderUsage`, so omitting `accountUsage` on a pending
+    // Claude snapshot is intentional (for example a shared-history account
+    // folder with no token calendar, or expired windows).
+    const mergedAccountUsage =
+      nextProvider.driver === CLAUDE_DRIVER
+        ? nextProvider.accountUsage
+        : (nextProvider.accountUsage ?? previousProvider.accountUsage);
+    const mergedModels = mergeProviderModels(previousProvider.models, nextProvider.models, {
+      preserveMissingPreviousModels: missingModelPreservation(nextProvider),
+      preservePreviousDefault: true,
+    });
+
+    // A live chat auth failure (or its live recovery) patched onto the driver's
+    // unhydrated pending snapshot must update status/auth/message/checkedAt
+    // without wiping hydrated install state, version, commands, or skills.
+    if (
+      isPendingLiveAuthFailure(nextProvider) ||
+      isClearingPendingLiveAuthFailure(previousProvider, nextProvider)
+    ) {
+      const { accountUsage: _nextAccountUsage, ...nextWithoutUsage } = nextProvider;
+      return {
+        ...nextWithoutUsage,
+        models: mergedModels,
+        installed: nextProvider.installed || previousProvider.installed,
+        version: nextProvider.version ?? previousProvider.version,
+        slashCommands:
+          nextProvider.slashCommands.length > 0
+            ? nextProvider.slashCommands
+            : previousProvider.slashCommands,
+        skills: nextProvider.skills.length > 0 ? nextProvider.skills : previousProvider.skills,
+        ...(mergedAccountUsage ? { accountUsage: mergedAccountUsage } : {}),
+      };
+    }
+
+    if (hasRetainedProviderState(previousProvider, nextProvider)) {
+      const {
+        message: _nextMessage,
+        accountUsage: _nextAccountUsage,
+        ...nextWithoutMessage
+      } = nextProvider;
+      // On a post-boot settings rebuild (`!previousPending`), strip session-bound
+      // live chat auth markers so a prior session failure cannot override the
+      // rebuilt instance's fresh probe.
+      const retainedAuth = previousPending
+        ? previousProvider.auth
+        : sanitizeCachedProviderAuth(previousProvider.auth);
+      const preservePreviousAuth =
+        retainedAuth.status !== "unknown" ||
+        retainedAuth.capabilities !== undefined ||
+        (nextProvider.auth.email === undefined && nextProvider.auth.usageEmail === undefined);
+      return {
+        ...nextWithoutMessage,
+        models: mergedModels,
+        installed: previousProvider.installed,
+        version: previousProvider.version,
+        status: previousProvider.status,
+        ...(previousProvider.runnable === false ? { runnable: false } : {}),
+        auth: preservePreviousAuth ? retainedAuth : nextProvider.auth,
+        ...(mergedAccountUsage ? { accountUsage: mergedAccountUsage } : {}),
+        checkedAt: previousProvider.checkedAt,
+        slashCommands:
+          previousProvider.slashCommands.length > 0
+            ? previousProvider.slashCommands
+            : nextProvider.slashCommands,
+        skills: previousProvider.skills.length > 0 ? previousProvider.skills : nextProvider.skills,
+        ...(previousProvider.message !== undefined ? { message: previousProvider.message } : {}),
+      };
+    }
+  }
+
+  // A finished probe always replaces a pending placeholder, even if the clock
+  // stepped backwards since the cached snapshot was saved.
+  if (previousProvider.checkedAt > nextProvider.checkedAt && !(previousPending && !nextPending)) {
+    return previousProvider;
+  }
 
   const preserveAccountUsage = shouldPreservePreviousAccountUsage(previousProvider, nextProvider);
   const accountUsage = preserveAccountUsage
@@ -332,11 +467,15 @@ const sanitizeHydratedProviderModels = (
   fallbackProvider: ServerProvider,
 ): ServerProvider => {
   if (!hasAuthoritativeModelList(fallbackProvider)) {
-    if (fallbackProvider.modelCatalogSource === "fallback") {
+    if (
+      fallbackProvider.modelCatalogSource === "fallback" ||
+      isPendingProviderProbe(fallbackProvider)
+    ) {
       return {
         ...cachedProvider,
         models: mergeProviderModels(cachedProvider.models, fallbackProvider.models, {
           preserveMissingPreviousModels: "non-custom",
+          preservePreviousDefault: isPendingProviderProbe(fallbackProvider),
         }),
       };
     }
@@ -612,15 +751,18 @@ export const ProviderRegistryLive = Layer.effect(
           }
 
           const providers = orderProviderSnapshots([...mergedProviders.values()]);
-          const providersToPersist = providers.filter((provider) =>
-            updatedKeys.has(snapshotInstanceKey(provider)),
+          // Never overwrite on-disk cache files with an unchecked boot or
+          // rebuild placeholder.
+          const providersToPersist = providers.filter(
+            (provider) =>
+              updatedKeys.has(snapshotInstanceKey(provider)) && !isPendingProviderProbe(provider),
           );
           return [[previousProviders, providers, providersToPersist] as const, providers];
         },
       );
 
       if (haveProvidersChanged(previousProviders, providers)) {
-        if (options?.persist !== false) {
+        if (options?.persist !== false && providersToPersist.length > 0) {
           yield* Effect.forEach(providersToPersist, persistProvider, {
             concurrency: "unbounded",
             discard: true,
@@ -962,10 +1104,12 @@ export const ProviderRegistryLive = Layer.effect(
 
     // Seed `providersRef` with the boot-time fallback snapshots so
     // consumers calling `getProviders` immediately after layer build see
-    // a populated list — even before the first `syncLiveSources` refresh
-    // resolves. Cached snapshots (already in `providersRef`) merge with
-    // these via `upsertProviders` so on-disk state wins where present
-    // and pending fallbacks fill the gaps.
+    // a populated list, even before the first `syncLiveSources` pass
+    // resolves. Cached snapshots already in `providersRef` merge with
+    // these via `upsertProviders` so on-disk state wins over pending
+    // fallbacks (keeping `statusReason: "provider_probe_pending"` until
+    // the first live check finishes) and pending fallbacks fill the gaps
+    // without overwriting the disk cache.
     yield* upsertProviders(fallbackProviders, { publish: false });
     // Subscribe to registry mutations BEFORE running the initial sync.
     // `subscribeChanges` acquires the `PubSub.Subscription` synchronously

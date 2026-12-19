@@ -91,6 +91,28 @@ describe("shouldShowProviderStatusNotice", () => {
     ).toBe(true);
   });
 
+  it("delays hydrated cached warnings and errors with old checkedAt until the slow probe window passes", () => {
+    const observedAtMs = CHECKED_AT_MS + 24 * 60 * 60 * 1000;
+    for (const status of ["warning", "error"] as const) {
+      const hydrated = makeProvider({
+        status,
+        statusReason: "provider_probe_pending",
+      });
+      expect(
+        shouldShowProviderStatusNotice(hydrated, {
+          nowMs: observedAtMs + PROVIDER_STATUS_SLOW_NOTICE_DELAY_MS - 1,
+          pendingObservedAtMs: observedAtMs,
+        }),
+      ).toBe(false);
+      expect(
+        shouldShowProviderStatusNotice(hydrated, {
+          nowMs: observedAtMs + PROVIDER_STATUS_SLOW_NOTICE_DELAY_MS,
+          pendingObservedAtMs: observedAtMs,
+        }),
+      ).toBe(true);
+    }
+  });
+
   it("hides provider probe timeouts before the timeout notice delay", () => {
     expect(
       shouldShowProviderStatusNotice(

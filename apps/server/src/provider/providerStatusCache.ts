@@ -50,6 +50,38 @@ export const isCachedProviderCorrelated = (input: {
   input.cachedProvider.instanceId === input.fallbackProvider.instanceId &&
   input.cachedProvider.driver === input.fallbackProvider.driver;
 
+const CLAUDE_DRIVER = "claudeAgent";
+
+/**
+ * Drop session-bound live chat auth outcomes (`verified` / `unavailable`) when
+ * hydrating across a restart or instance rebuild so a previous session's failed
+ * live chat cannot override a fresh successful probe on the same account.
+ */
+export const sanitizeCachedProviderAuth = (
+  auth: ServerProvider["auth"],
+): ServerProvider["auth"] => {
+  const chatStatus = auth.capabilities?.chat?.status;
+  if (chatStatus !== "verified" && chatStatus !== "unavailable") {
+    return auth;
+  }
+  const { chat: _chat, ...remainingCapabilities } = auth.capabilities!;
+  const { capabilities: _capabilities, ...restAuth } = auth;
+  return Object.keys(remainingCapabilities).length > 0
+    ? { ...restAuth, capabilities: remainingCapabilities }
+    : restAuth;
+};
+
+const sanitizeCachedAccountUsage = (
+  usage: NonNullable<ServerProvider["accountUsage"]>,
+): NonNullable<ServerProvider["accountUsage"]> => {
+  // A cached snapshot from a previous run cannot prove chat ownership after a restart.
+  if (!usage.matchesChatAccount) {
+    return usage;
+  }
+  const { matchesChatAccount: _matchesChatAccount, ...sanitized } = usage;
+  return sanitized;
+};
+
 export const hydrateCachedProvider = (input: {
   readonly cachedProvider: ServerProvider;
   readonly fallbackProvider: ServerProvider;
@@ -65,7 +97,24 @@ export const hydrateCachedProvider = (input: {
     return input.fallbackProvider;
   }
 
-  const { message: _fallbackMessage, ...fallbackWithoutMessage } = input.fallbackProvider;
+  // ClaudeDriver seeds its own pending snapshot from this cache so expired
+  // windows roll forward, chat ownership proof stays stripped, and accounts
+  // sharing main history do not resurrect a token calendar.
+  const accountUsage =
+    input.fallbackProvider.accountUsage !== undefined
+      ? input.fallbackProvider.accountUsage
+      : input.fallbackProvider.driver === CLAUDE_DRIVER &&
+          input.fallbackProvider.statusReason === "provider_probe_pending"
+        ? undefined
+        : input.cachedProvider.accountUsage
+          ? sanitizeCachedAccountUsage(input.cachedProvider.accountUsage)
+          : undefined;
+
+  const {
+    message: _fallbackMessage,
+    accountUsage: _fallbackAccountUsage,
+    ...fallbackWithoutMessage
+  } = input.fallbackProvider;
   const hydratedProvider: ServerProvider = {
     ...fallbackWithoutMessage,
     models: mergeProviderModels(input.fallbackProvider.models, input.cachedProvider.models),
@@ -73,10 +122,8 @@ export const hydrateCachedProvider = (input: {
     version: input.cachedProvider.version,
     status: input.cachedProvider.status,
     ...(input.cachedProvider.runnable === false ? { runnable: false } : {}),
-    auth: input.cachedProvider.auth,
-    ...(input.cachedProvider.accountUsage
-      ? { accountUsage: input.cachedProvider.accountUsage }
-      : {}),
+    auth: sanitizeCachedProviderAuth(input.cachedProvider.auth),
+    ...(accountUsage ? { accountUsage } : {}),
     checkedAt: input.cachedProvider.checkedAt,
     slashCommands: input.cachedProvider.slashCommands,
     skills: input.cachedProvider.skills,
