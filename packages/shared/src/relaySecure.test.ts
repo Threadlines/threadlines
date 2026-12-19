@@ -6,6 +6,10 @@ import {
   binaryFrameBytes,
   claimProof,
   claimSecrets,
+  decodeAppBatch,
+  decodeSecureCapabilities,
+  encodeAppBatch,
+  encodeSecureCapabilities,
   fromUtf8,
   generateStoredKeyPair,
   handshakeFrame,
@@ -18,10 +22,14 @@ import {
   readHandshakeFrame,
   SecureStream,
   type SecureTransport,
+  SECURE_APP_BATCH_MAX_BYTES,
+  SECURE_CAP_APP_BATCH,
   SECURE_FRAME_DATA_PART,
+  SECURE_MAX_APP_BATCH_ITEMS,
   SECURE_PART_BYTES,
   SECURE_RECORD_ACK,
   SECURE_RECORD_APP,
+  SECURE_RECORD_APP_BATCH,
   SECURE_RECORD_CONFIRM,
   SECURE_RECORD_KEEPALIVE,
   securePrologue,
@@ -295,6 +303,455 @@ describe("SecureStream", () => {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     expect(toHost.length).toBe(3);
+  });
+
+  it("round-trips and validates binary app batches including subarray byte offsets", () => {
+    const items = [utf8("first"), utf8(""), utf8("unicode-🚀-text")];
+    const encoded = encodeAppBatch(items);
+    // Simulate `record.subarray(1)` non-zero byteOffset inside SecureStream.
+    const withPrefix = new Uint8Array(1 + encoded.length);
+    withPrefix[0] = SECURE_RECORD_APP_BATCH;
+    withPrefix.set(encoded, 1);
+    const decoded = decodeAppBatch(withPrefix.subarray(1));
+    expect(decoded?.map((slice) => fromUtf8(slice))).toEqual(["first", "", "unicode-🚀-text"]);
+
+    // Reject empty, truncated header, truncated payload, and trailing bytes.
+    expect(decodeAppBatch(new Uint8Array(0))).toBeNull();
+    expect(decodeAppBatch(new Uint8Array([0, 0, 1]))).toBeNull();
+    expect(decodeAppBatch(new Uint8Array([0, 0, 0, 5, 1, 2]))).toBeNull();
+    expect(decodeAppBatch(new Uint8Array([0, 0, 0, 1, 65, 99]))).toBeNull();
+
+    // Reject batches exceeding SECURE_MAX_APP_BATCH_ITEMS.
+    const tooMany = new Uint8Array(4 * (SECURE_MAX_APP_BATCH_ITEMS + 1));
+    expect(decodeAppBatch(tooMany)).toBeNull();
+
+    // Enforce SECURE_APP_BATCH_MAX_BYTES at the exact boundary and one byte above.
+    const atBoundary = encodeAppBatch([new Uint8Array(SECURE_APP_BATCH_MAX_BYTES - 4)]);
+    expect(atBoundary.length).toBe(SECURE_APP_BATCH_MAX_BYTES);
+    expect(decodeAppBatch(atBoundary)?.length).toBe(1);
+
+    const overBoundary = encodeAppBatch([new Uint8Array(SECURE_APP_BATCH_MAX_BYTES - 3)]);
+    expect(overBoundary.length).toBe(SECURE_APP_BATCH_MAX_BYTES + 1);
+    expect(decodeAppBatch(overBoundary)).toBeNull();
+  });
+
+  it("batches synchronous and paced bursts into single encrypted frames once peer supports it", async () => {
+    const { device, host } = await p256Pair();
+    const transports = await handshake(device, host);
+    const toHost: Array<Uint8Array> = [];
+    const received: Array<string> = [];
+    const errors: Array<string> = [];
+    const sender = new SecureStream({
+      transport: transports.device,
+      sendFrame: (frame) => toHost.push(frame),
+      onRecord: () => undefined,
+      onError: (reason) => errors.push(reason),
+      appBatchWindowMs: 50,
+    });
+    const receiver = new SecureStream({
+      transport: transports.host,
+      sendFrame: () => undefined,
+      onRecord: (type, body) => {
+        if (type === SECURE_RECORD_APP) received.push(fromUtf8(body));
+      },
+      onError: (reason) => errors.push(reason),
+    });
+    const until = async (done: () => boolean) => {
+      for (let waited = 0; !done() && waited < 5_000; waited += 10) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    };
+
+    // Before capability negotiation, every sendText goes out as its own frame.
+    sender.sendText("pre-1");
+    sender.sendText("pre-2");
+    await until(() => toHost.length >= 2);
+    expect(toHost.length).toBe(2);
+
+    // Enable batching after peer confirmation.
+    sender.setPeerSupportsAppBatch(true);
+
+    // Idle synchronous burst flushes on microtask into 1 frame.
+    sender.sendText("burst-1");
+    sender.sendText("burst-2");
+    sender.sendText("burst-3");
+    await until(() => toHost.length >= 3);
+    expect(toHost.length).toBe(3);
+
+    // Follow-up burst inside the 50ms pacing window waits and packs into 1 frame.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    sender.sendText("paced-1");
+    sender.sendText("paced-2");
+    expect(toHost.length).toBe(3);
+
+    await until(() => toHost.length >= 4);
+    expect(toHost.length).toBe(4);
+
+    for (const frame of toHost) receiver.receiveFrame(frame);
+    await until(() => received.length >= 7 || errors.length > 0);
+    expect(errors).toEqual([]);
+    expect(received).toEqual([
+      "pre-1",
+      "pre-2",
+      "burst-1",
+      "burst-2",
+      "burst-3",
+      "paced-1",
+      "paced-2",
+    ]);
+  });
+
+  it("preserves FIFO order across size-cap flushes, oversized messages, and explicit flush()", async () => {
+    const { device, host } = await p256Pair();
+    const transports = await handshake(device, host);
+    const toHost: Array<Uint8Array> = [];
+    const received: Array<string> = [];
+    const errors: Array<string> = [];
+    const sender = new SecureStream({
+      transport: transports.device,
+      sendFrame: (frame) => toHost.push(frame),
+      onRecord: () => undefined,
+      onError: (reason) => errors.push(reason),
+      appBatchWindowMs: 200,
+      appBatchMaxBytes: 1_024,
+    });
+    const receiver = new SecureStream({
+      transport: transports.host,
+      sendFrame: () => undefined,
+      onRecord: (type, body) => {
+        if (type === SECURE_RECORD_APP) received.push(fromUtf8(body));
+      },
+      onError: (reason) => errors.push(reason),
+    });
+    sender.setPeerSupportsAppBatch(true);
+
+    // Trigger leading-edge flush so subsequent messages enter the 200ms pacing window.
+    sender.sendText("lead");
+    await sender.flush();
+    expect(toHost.length).toBe(1);
+
+    // Queue a small message, then an oversized message (> 1024 bytes): the queued small
+    // message must flush first, then the oversized message, then trailing small messages on flush().
+    const oversized = "L".repeat(1_500);
+    sender.sendText("small-before-big");
+    sender.sendText(oversized);
+    sender.sendText("a".repeat(600));
+    sender.sendText("b".repeat(600)); // exceeds 1024 bytes with "a" -> flushes "a" first
+    sender.sendText("tail");
+    await sender.flush();
+
+    for (const frame of toHost) receiver.receiveFrame(frame);
+    for (let waited = 0; received.length < 6 && waited < 5_000; waited += 10) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(errors).toEqual([]);
+    expect(received).toEqual([
+      "lead",
+      "small-before-big",
+      oversized,
+      "a".repeat(600),
+      "b".repeat(600),
+      "tail",
+    ]);
+  });
+
+  it("rejects malformed batches, guarded first-record batches, and halts mid-batch on stop()", async () => {
+    const { device, host } = await p256Pair();
+    const transports = await handshake(device, host);
+    const frames: Array<Uint8Array> = [];
+    const errors: Array<string> = [];
+    const sender = new SecureStream({
+      transport: transports.device,
+      sendFrame: (frame) => frames.push(frame),
+      onRecord: () => undefined,
+      onError: () => undefined,
+    });
+    // Raw sendRecord(SECURE_RECORD_APP_BATCH) requires capability negotiation and preserves FIFO.
+    const pair3 = await p256Pair();
+    const transports3 = await handshake(pair3.device, pair3.host);
+    const frames3: Array<Uint8Array> = [];
+    const received3: Array<string> = [];
+    const sender3 = new SecureStream({
+      transport: transports3.device,
+      sendFrame: (frame) => frames3.push(frame),
+      onRecord: () => undefined,
+      onError: () => undefined,
+      appBatchWindowMs: 200,
+    });
+    const receiver3 = new SecureStream({
+      transport: transports3.host,
+      sendFrame: () => undefined,
+      onRecord: (type, body) => {
+        if (type === SECURE_RECORD_APP) received3.push(fromUtf8(body));
+      },
+      onError: () => undefined,
+    });
+    expect(() =>
+      sender3.sendRecord(SECURE_RECORD_APP_BATCH, encodeAppBatch([utf8("early")])),
+    ).toThrow("Peer does not support batched app records.");
+    sender3.setPeerSupportsAppBatch(true);
+    sender3.sendText("lead");
+    await sender3.flush();
+    sender3.sendText("a");
+    sender3.sendRecord(SECURE_RECORD_APP_BATCH, encodeAppBatch([utf8("b"), utf8("c")]));
+    await sender3.flush();
+    for (const frame of frames3) receiver3.receiveFrame(frame);
+    for (let waited = 0; received3.length < 4 && waited < 5_000; waited += 10) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(received3).toEqual(["lead", "a", "b", "c"]);
+
+    // Receiver rejects an oversized batch (> SECURE_APP_BATCH_MAX_BYTES) before dispatching any items.
+    const pair4 = await p256Pair();
+    const transports4 = await handshake(pair4.device, pair4.host);
+    const frames4: Array<Uint8Array> = [];
+    const received4: Array<string> = [];
+    const errors4: Array<string> = [];
+    const sender4 = new SecureStream({
+      transport: transports4.device,
+      sendFrame: (frame) => frames4.push(frame),
+      onRecord: () => undefined,
+      onError: () => undefined,
+    });
+    const receiver4 = new SecureStream({
+      transport: transports4.host,
+      sendFrame: () => undefined,
+      onRecord: (type, body) => {
+        if (type === SECURE_RECORD_APP) received4.push(fromUtf8(body));
+      },
+      onError: (reason) => errors4.push(reason),
+    });
+    sender4.setPeerSupportsAppBatch(true);
+    sender4.sendRecord(
+      SECURE_RECORD_APP_BATCH,
+      encodeAppBatch([new Uint8Array(SECURE_APP_BATCH_MAX_BYTES - 3)]),
+    );
+    await sender4.flush();
+    for (const frame of frames4) receiver4.receiveFrame(frame);
+    for (let waited = 0; errors4.length === 0 && waited < 5_000; waited += 10) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(errors4).toEqual(["Malformed message batch."]);
+    expect(received4).toEqual([]);
+
+    const guardedReceiver = new SecureStream({
+      transport: transports.host,
+      sendFrame: () => undefined,
+      onRecord: () => undefined,
+      onError: (reason) => errors.push(reason),
+      firstMessageMaxBytes: 64,
+    });
+    sender.setPeerSupportsAppBatch(true);
+    sender.sendRecord(SECURE_RECORD_APP_BATCH, encodeAppBatch([utf8("nope")]));
+    await sender.flush();
+    guardedReceiver.receiveFrame(frames[0]!);
+    for (let waited = 0; errors.length === 0 && waited < 5_000; waited += 10) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(errors).toEqual(["Unexpected first message."]);
+
+    // Mid-batch stop halts delivery of remaining items.
+    const pair2 = await p256Pair();
+    const transports2 = await handshake(pair2.device, pair2.host);
+    const frames2: Array<Uint8Array> = [];
+    const delivered: Array<string> = [];
+    const sender2 = new SecureStream({
+      transport: transports2.device,
+      sendFrame: (frame) => frames2.push(frame),
+      onRecord: () => undefined,
+      onError: () => undefined,
+    });
+    const receiver2 = new SecureStream({
+      transport: transports2.host,
+      sendFrame: () => undefined,
+      onRecord: (type, body) => {
+        if (type === SECURE_RECORD_APP) {
+          delivered.push(fromUtf8(body));
+          if (delivered.length === 1) receiver2.stop();
+        }
+      },
+      onError: () => undefined,
+    });
+    sender2.setPeerSupportsAppBatch(true);
+    sender2.sendRecord(SECURE_RECORD_APP_BATCH, encodeAppBatch([utf8("one"), utf8("two")]));
+    await sender2.flush();
+    receiver2.receiveFrame(frames2[0]!);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(delivered).toEqual(["one"]);
+  });
+
+  it("negotiates app batching on SecureChannel relay routes without breaking older hosts", async () => {
+    const deviceKey = await generateStoredKeyPair();
+    const hostKey = await generateStoredKeyPair();
+    const hostPair = await loadStoredKeyPair(hostKey);
+    const devicePair = await loadStoredKeyPair(deviceKey);
+    const prologue = securePrologue("host-1", "device-1");
+    const OriginalWebSocket = globalThis.WebSocket;
+
+    let advertiseHostCaps = true;
+    const hostSeenRecords: Array<{ type: number; body: Uint8Array }> = [];
+    let deviceRawFramesAfterConfirm = 0;
+    let sawConfirm = false;
+
+    class CapNegotiationSocket extends EventTarget {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+      binaryType = "arraybuffer";
+      readyState = CapNegotiationSocket.CONNECTING;
+      bufferedAmount = 0;
+      private hostStream: SecureStream | null = null;
+
+      constructor(_url: string) {
+        super();
+        queueMicrotask(() => {
+          this.readyState = CapNegotiationSocket.OPEN;
+          this.dispatchEvent(new Event("open"));
+        });
+      }
+
+      send(data: unknown) {
+        const bytes = binaryFrameBytes(data);
+        if (!bytes) return;
+        if (!this.hostStream) {
+          const msg1 = readHandshakeFrame(bytes, kkMessageLength());
+          if (!msg1) return;
+          void (async () => {
+            const responder = await startKKResponder({
+              staticKeyPair: hostPair,
+              remoteStaticPublicKey: devicePair.publicKey,
+              prologue,
+            });
+            await responder.readMessage1(msg1);
+            const reply = await responder.writeMessage2();
+            if (this.readyState !== CapNegotiationSocket.OPEN) return;
+            this.hostStream = new SecureStream({
+              transport: reply.transport,
+              sendFrame: (frame) => {
+                if (this.readyState === CapNegotiationSocket.OPEN) {
+                  this.dispatchEvent(Object.assign(new Event("message"), { data: frame }));
+                }
+              },
+              onRecord: (type, body) => {
+                hostSeenRecords.push({ type, body: body.slice() });
+                if (type === SECURE_RECORD_CONFIRM) {
+                  sawConfirm = true;
+                  if (advertiseHostCaps) {
+                    this.hostStream?.sendRecord(
+                      SECURE_RECORD_ACK,
+                      encodeSecureCapabilities(SECURE_CAP_APP_BATCH),
+                    );
+                  }
+                }
+              },
+              onError: () => undefined,
+            });
+            this.dispatchEvent(
+              Object.assign(new Event("message"), { data: handshakeFrame(reply.message) }),
+            );
+          })();
+          return;
+        }
+        if (sawConfirm) deviceRawFramesAfterConfirm += 1;
+        this.hostStream.receiveFrame(bytes);
+      }
+
+      close() {
+        this.readyState = CapNegotiationSocket.CLOSED;
+      }
+    }
+
+    const waitUntil = async (done: () => boolean) => {
+      for (let waited = 0; !done() && waited < 5_000; waited += 10) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    };
+
+    globalThis.WebSocket = CapNegotiationSocket as unknown as typeof WebSocket;
+    try {
+      // New host advertises capabilities: device replies with capability keepalive once and batches.
+      advertiseHostCaps = true;
+      hostSeenRecords.length = 0;
+      deviceRawFramesAfterConfirm = 0;
+      sawConfirm = false;
+      let opened = false;
+      const channel = new SecureChannel({
+        resolveTarget: async () => ({
+          hostId: "host-1",
+          deviceId: "device-1",
+          hostPublicKey: hostKey.publicKey,
+          deviceKey,
+          directRoutes: [],
+          relay: { url: "wss://relay.test/connect", protocols: [] },
+        }),
+        pageProtocol: "https:",
+        handlers: {
+          onOpen: () => {
+            opened = true;
+          },
+          onMessage: () => undefined,
+          onClose: () => undefined,
+        },
+      });
+      await waitUntil(() => opened && hostSeenRecords.length >= 2);
+      expect(hostSeenRecords[1]?.type).toBe(SECURE_RECORD_KEEPALIVE);
+      expect(decodeSecureCapabilities(hostSeenRecords[1]!.body)).toBe(SECURE_CAP_APP_BATCH);
+
+      const framesBeforeBurst = deviceRawFramesAfterConfirm;
+      channel.send("req-1");
+      channel.send("req-2");
+      channel.send("req-3");
+      await waitUntil(() => hostSeenRecords.length >= 5);
+      expect(hostSeenRecords.slice(2).map((r) => fromUtf8(r.body))).toEqual([
+        "req-1",
+        "req-2",
+        "req-3",
+      ]);
+      // All 3 synchronous requests arrived in 1 single encrypted frame!
+      expect(deviceRawFramesAfterConfirm - framesBeforeBurst).toBe(1);
+
+      // A graceful close right after send() during the 50ms pacing window flushes the queued message first.
+      expect(channel.send("last-before-close")).toBe(true);
+      channel.close(1000, "done");
+      await waitUntil(() => hostSeenRecords.length >= 6);
+      expect(fromUtf8(hostSeenRecords[5]!.body)).toBe("last-before-close");
+
+      // Older host never sends capability ACK: device sends plain unbatched frames and no cap keepalive.
+      advertiseHostCaps = false;
+      hostSeenRecords.length = 0;
+      deviceRawFramesAfterConfirm = 0;
+      sawConfirm = false;
+      opened = false;
+      const legacyChannel = new SecureChannel({
+        resolveTarget: async () => ({
+          hostId: "host-1",
+          deviceId: "device-1",
+          hostPublicKey: hostKey.publicKey,
+          deviceKey,
+          directRoutes: [],
+          relay: { url: "wss://relay.test/connect", protocols: [] },
+        }),
+        pageProtocol: "https:",
+        handlers: {
+          onOpen: () => {
+            opened = true;
+          },
+          onMessage: () => undefined,
+          onClose: () => undefined,
+        },
+      });
+      await waitUntil(() => opened && hostSeenRecords.length >= 1);
+      const legacyBefore = deviceRawFramesAfterConfirm;
+      legacyChannel.send("old-1");
+      legacyChannel.send("old-2");
+      await waitUntil(() => hostSeenRecords.length >= 3);
+      expect(hostSeenRecords.slice(1).map((r) => fromUtf8(r.body))).toEqual(["old-1", "old-2"]);
+      expect(deviceRawFramesAfterConfirm - legacyBefore).toBe(2);
+      legacyChannel.close();
+    } finally {
+      globalThis.WebSocket = OriginalWebSocket;
+    }
   });
 });
 

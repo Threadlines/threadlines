@@ -5,17 +5,22 @@ import {
 } from "@threadlines/contracts";
 import {
   binaryFrameBytes,
+  decodeSecureCapabilities,
+  encodeSecureCapabilities,
   fromUtf8,
   handshakeFrame,
   kkMessageLength,
   type NoiseKeyPair,
   readHandshakeFrame,
+  SECURE_APP_BATCH_MAX_BYTES,
+  SECURE_CAP_APP_BATCH,
   SECURE_CONFIRM_PROBE,
   SECURE_CONFIRM_SESSION,
   SECURE_RECORD_ACK,
   SECURE_RECORD_APP,
   SECURE_RECORD_CONFIRM,
   SECURE_RECORD_KEEPALIVE,
+  SECURE_RELAY_APP_BATCH_WINDOW_MS,
   securePrologue,
   SecureStream,
   startKKResponder,
@@ -169,6 +174,9 @@ export function openSecurePipe(input: {
         close("Unexpected first message.", 1008);
         return;
       }
+      if (input.via === "relay") {
+        stream?.sendRecord(SECURE_RECORD_ACK, encodeSecureCapabilities(SECURE_CAP_APP_BATCH));
+      }
       void openLocalSide();
       return;
     }
@@ -192,9 +200,17 @@ export function openSecurePipe(input: {
         }
         return;
       }
-      case SECURE_RECORD_KEEPALIVE:
+      case SECURE_RECORD_KEEPALIVE: {
+        const peerCaps = decodeSecureCapabilities(body);
+        if (peerCaps !== null) {
+          if (input.via === "relay" && (peerCaps & SECURE_CAP_APP_BATCH) !== 0) {
+            stream?.setPeerSupportsAppBatch(true);
+          }
+          return;
+        }
         stream?.sendRecord(SECURE_RECORD_ACK);
         return;
+      }
       default:
         close("Unexpected message.", 1008);
     }
@@ -222,6 +238,12 @@ export function openSecurePipe(input: {
         // The first record must be the small confirm: until it decrypts, the
         // peer may be a replayed handshake, so nothing bigger is buffered.
         firstMessageMaxBytes: CONFIRM_MESSAGE_MAX_BYTES,
+        ...(input.via === "relay"
+          ? {
+              appBatchWindowMs: SECURE_RELAY_APP_BATCH_WINDOW_MS,
+              appBatchMaxBytes: SECURE_APP_BATCH_MAX_BYTES,
+            }
+          : {}),
       });
       input.duplex.send(handshakeFrame(reply.message));
     } catch {
