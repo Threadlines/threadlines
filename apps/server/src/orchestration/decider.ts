@@ -16,6 +16,7 @@ import {
   type OutsideTurnOrigin,
   SIDE_ANSWER_OUTCOME_ACTIVITY_KIND,
   type SideTurnId,
+  type SourceProposedPlanReference,
   TurnId,
   type ThreadId,
   type ThreadParticipantId,
@@ -1708,10 +1709,30 @@ export function turnBeingStopped(thread: OrchestrationThread): TurnId | undefine
   );
 }
 
+/**
+ * The persisted user message that `thread.turn.retry` or `thread.turn.resend`
+ * targets. Shared with `OrchestrationEngine` so retry recovery can look up the
+ * message's original `thread.turn-start-requested` event.
+ */
+export function findRetryTargetMessage(
+  thread: OrchestrationThread,
+  command: Extract<OrchestrationCommand, { type: "thread.turn.retry" | "thread.turn.resend" }>,
+): OrchestrationMessage | undefined {
+  const queuedIds = new Set((thread.queuedFollowUps ?? []).map((queued) => queued.messageId));
+  const turnMessages = thread.messages.filter(
+    (message) =>
+      !isTurnAside(message) && message.requestOutcome !== "cancelled" && !queuedIds.has(message.id),
+  );
+  return command.type === "thread.turn.resend"
+    ? turnMessages.find((message) => message.role === "user" && message.id === command.messageId)
+    : turnMessages.findLast((message) => message.role === "user");
+}
+
 export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand")(function* ({
   command: submitted,
   readModel,
   drained,
+  retrySourceProposedPlan,
 }: {
   readonly command: OrchestrationCommand;
   readonly readModel: OrchestrationReadModel;
@@ -1721,6 +1742,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
    * hand-off or reply through while a move waits).
    */
   readonly drained?: OrchestrationQueuedFollowUp | undefined;
+  /**
+   * Internal: original `sourceProposedPlan` recovered from the event log for
+   * the message being retried or resent.
+   */
+  readonly retrySourceProposedPlan?: SourceProposedPlanReference | undefined;
 }): Effect.fn.Return<DecideOrchestrationCommandResult, OrchestrationCommandInvariantError> {
   // Route here so the first message of a draft and an attached child's
   // first request go through the same gate as a later composer send.
@@ -5094,12 +5120,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: `Thread '${command.threadId}' was stopped after this message was sent.`,
         });
       }
-      const lastUserMessage =
-        command.type === "thread.turn.resend"
-          ? turnMessages.find(
-              (message) => message.role === "user" && message.id === command.messageId,
-            )
-          : turnMessages.findLast((message) => message.role === "user");
+      const lastUserMessage = findRetryTargetMessage(targetThread, command);
       if (!lastUserMessage) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
@@ -5192,6 +5213,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               targetThread,
               sentAgentModel(targetThread, null),
               command.type,
+              undefined,
+              retrySourceProposedPlan,
             )
           : undefined;
       // Mirrors thread.turn.start, but re-points at the persisted last user
@@ -5270,6 +5293,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           ...(retryParticipantId !== null ? { participantId: retryParticipantId } : {}),
           runtimeMode: targetThread.runtimeMode,
           interactionMode: targetThread.interactionMode,
+          ...(retrySourceProposedPlan !== undefined
+            ? { sourceProposedPlan: retrySourceProposedPlan }
+            : {}),
           ...(lastUserMessage.skills !== undefined ? { skills: lastUserMessage.skills } : {}),
           ...(retryRequestCeiling !== undefined ? { requestCeiling: retryRequestCeiling } : {}),
           ...(lastUserMessage.passBlocked === true ? { passBlocked: true as const } : {}),
@@ -6492,6 +6518,48 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         childEventBase(command, command.createdAt),
       );
+      const namedTurnAccepted =
+        command.turnStartedBy !== undefined &&
+        "messageId" in command.turnStartedBy &&
+        command.turnStartedBy.turnId !== undefined;
+      // Mark the source proposed plan implemented atomically when the provider
+      // accepts a named turn for it. Preserve first implementation and skip
+      // missing, already-implemented, or dismissed plans without rejecting the
+      // session binding.
+      const sourcePlanImplementedEvents: ReadonlyArray<PlannedOrchestrationEvent> = (() => {
+        if (!namedTurnAccepted || command.sourceProposedPlan === undefined) {
+          return [];
+        }
+        const sourceThread = readModel.threads.find(
+          (entry) => entry.id === command.sourceProposedPlan?.threadId,
+        );
+        const sourcePlan = sourceThread?.proposedPlans.find(
+          (entry) => entry.id === command.sourceProposedPlan?.planId,
+        );
+        if (
+          !sourceThread ||
+          !sourcePlan ||
+          sourcePlan.implementedAt !== null ||
+          (sourcePlan.dismissedAt ?? null) !== null
+        ) {
+          return [];
+        }
+        return [
+          {
+            ...childEventBase(command, command.createdAt)(sourceThread.id),
+            type: "thread.proposed-plan-upserted",
+            payload: {
+              threadId: sourceThread.id,
+              proposedPlan: {
+                ...sourcePlan,
+                implementedAt: command.createdAt,
+                implementationThreadId: command.threadId,
+                updatedAt: command.createdAt,
+              },
+            },
+          },
+        ];
+      })();
       const turnAlreadyMovedOn =
         command.turnStartedBy !== undefined &&
         "messageId" in command.turnStartedBy &&
@@ -6509,7 +6577,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             thread.latestTurn.state !== "running"));
       if (command.keepCurrentSession === true || turnAlreadyMovedOn) {
         if (thread.session === null) {
-          return peerEvents;
+          return [...peerEvents, ...sourcePlanImplementedEvents];
         }
         const binding = {
           ...withEventBase({
@@ -6528,7 +6596,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             session: thread.session,
           },
         } as const;
-        return peerEvents.length ? [...peerEvents, binding] : binding;
+        return peerEvents.length > 0 || sourcePlanImplementedEvents.length > 0
+          ? [...peerEvents, ...sourcePlanImplementedEvents, binding]
+          : binding;
       }
       const project = yield* requireProject({
         readModel,
@@ -6675,6 +6745,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         ...providerEntryCorrected,
         ...answeredRequests,
         ...peerEvents,
+        ...sourcePlanImplementedEvents,
       ];
       const switchAvailable =
         command.usageLimit !== undefined &&
@@ -7829,11 +7900,25 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
     }
 
     case "thread.proposed-plan.upsert": {
-      yield* requireThread({
+      const thread = yield* requireThread({
         readModel,
         command,
         threadId: command.threadId,
       });
+      const existingPlan = thread.proposedPlans.find(
+        (entry) => entry.id === command.proposedPlan.id,
+      );
+      // Preserve existing implementation and dismissal markers so a late or
+      // stale plan upsert cannot revert an already-accepted or dismissed plan.
+      const implementedAt = existingPlan?.implementedAt ?? command.proposedPlan.implementedAt;
+      const implementationThreadId =
+        existingPlan?.implementedAt !== null && existingPlan?.implementedAt !== undefined
+          ? existingPlan.implementationThreadId
+          : command.proposedPlan.implementationThreadId;
+      const dismissedAt =
+        implementedAt !== null
+          ? null
+          : (existingPlan?.dismissedAt ?? command.proposedPlan.dismissedAt);
       return {
         ...withEventBase({
           aggregateKind: "thread",
@@ -7844,7 +7929,12 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         type: "thread.proposed-plan-upserted",
         payload: {
           threadId: command.threadId,
-          proposedPlan: command.proposedPlan,
+          proposedPlan: {
+            ...command.proposedPlan,
+            implementedAt,
+            implementationThreadId,
+            dismissedAt,
+          },
         },
       };
     }

@@ -5526,7 +5526,7 @@ describe("ProviderRuntimeIngestion", () => {
     );
   });
 
-  it("marks the source proposed plan implemented only after the target turn starts", async () => {
+  it("does not mark the source proposed plan implemented from a turn.started notification alone", async () => {
     const harness = await createHarness();
     const sourceThreadId = asThreadId("thread-plan");
     const targetThreadId = asThreadId("thread-implement");
@@ -5667,23 +5667,6 @@ describe("ProviderRuntimeIngestion", () => {
       }),
     );
 
-    const sourceThreadBeforeStart = await waitForThread(
-      harness.readModel,
-      (thread) =>
-        thread.proposedPlans.some(
-          (proposedPlan: ProviderRuntimeTestProposedPlan) =>
-            proposedPlan.id === sourcePlan.id && proposedPlan.implementedAt === null,
-        ),
-      2_000,
-      sourceThreadId,
-    );
-    expect(
-      sourceThreadBeforeStart.proposedPlans.find((entry) => entry.id === sourcePlan.id),
-    ).toMatchObject({
-      implementedAt: null,
-      implementationThreadId: null,
-    });
-
     harness.emit({
       type: "turn.started",
       eventId: asEventId("evt-plan-target-started"),
@@ -5693,22 +5676,24 @@ describe("ProviderRuntimeIngestion", () => {
       turnId: targetTurnId,
     });
 
-    const sourceThreadAfterStart = await waitForThread(
+    await waitForThread(
       harness.readModel,
       (thread) =>
-        thread.proposedPlans.some(
-          (proposedPlan: ProviderRuntimeTestProposedPlan) =>
-            proposedPlan.id === sourcePlan.id &&
-            proposedPlan.implementedAt !== null &&
-            proposedPlan.implementationThreadId === targetThreadId,
-        ),
+        thread.session?.status === "running" && thread.session?.activeTurnId === targetTurnId,
       2_000,
-      sourceThreadId,
+      targetThreadId,
     );
+    await harness.drain();
+
+    // Named provider acceptance in ProviderCommandReactor owns plan consumption;
+    // a bare runtime turn.started notification must not consume it.
+    const readModel = await harness.readModel();
+    const sourceThreadAfterStart = readModel.threads.find((entry) => entry.id === sourceThreadId);
     expect(
-      sourceThreadAfterStart.proposedPlans.find((entry) => entry.id === sourcePlan.id),
+      sourceThreadAfterStart?.proposedPlans.find((entry) => entry.id === sourcePlan.id),
     ).toMatchObject({
-      implementationThreadId: "thread-implement",
+      implementedAt: null,
+      implementationThreadId: null,
     });
   });
 

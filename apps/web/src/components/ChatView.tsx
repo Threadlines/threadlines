@@ -162,7 +162,6 @@ import {
   describeLaunchingAgent,
   deriveActiveWorkStartedAt,
   deriveActivePlanState,
-  findSidebarProposedPlan,
   findLatestProposedPlan,
   deriveTurnDispatchedModelSelections,
   hasActionableProposedPlan,
@@ -578,7 +577,7 @@ import {
   isVersionMismatchDismissed,
   resolveServerConfigVersionMismatch,
 } from "../versionSkew";
-import { derivePlanTaskBadge, useThreadPlanCatalog } from "../planPanelState";
+import { derivePlanTaskBadge } from "../planPanelState";
 import {
   deriveDisplayProviderInstanceEntries,
   getProviderInstanceEntry,
@@ -1609,19 +1608,6 @@ export default function ChatView(props: ChatViewProps) {
     return openTerminalThreadKeys.filter((nextThreadKey) => existingThreadKeys.has(nextThreadKey));
   }, [draftThreadKeys, openTerminalServerThreadKeys, openTerminalThreadKeys]);
   const activeLatestTurn = activeThread?.latestTurn ?? null;
-  const threadPlanCatalog = useThreadPlanCatalog(
-    useMemo(() => {
-      const threadIds: ThreadId[] = [];
-      if (activeThread?.id) {
-        threadIds.push(activeThread.id);
-      }
-      const sourceThreadId = activeLatestTurn?.sourceProposedPlan?.threadId;
-      if (sourceThreadId && sourceThreadId !== activeThread?.id) {
-        threadIds.push(sourceThreadId);
-      }
-      return threadIds;
-    }, [activeLatestTurn?.sourceProposedPlan?.threadId, activeThread?.id]),
-  );
   useEffect(() => {
     setMountedTerminalThreadKeys((currentThreadIds) => {
       const nextThreadIds = reconcileMountedTerminalThreadIds({
@@ -2523,28 +2509,35 @@ export default function ChatView(props: ChatViewProps) {
       activeLatestTurn?.turnId ?? null,
     );
   }, [activeLatestTurn?.turnId, activeThread?.proposedPlans, latestTurnSettled]);
-  const sidebarProposedPlan = useMemo(
-    () =>
-      findSidebarProposedPlan({
-        threads: threadPlanCatalog,
-        latestTurn: activeLatestTurn,
-        latestTurnSettled,
-        threadId: activeThread?.id ?? null,
-      }),
-    [activeLatestTurn, activeThread?.id, latestTurnSettled, threadPlanCatalog],
-  );
   const activePlan = useMemo(
     () => deriveActivePlanState(threadActivities, activeLatestTurn?.turnId ?? undefined),
     [activeLatestTurn?.turnId, threadActivities],
   );
-  const taskProgressProposedPlan = hasActionableProposedPlan(sidebarProposedPlan)
-    ? sidebarProposedPlan
+  // Keep the activity popover anchored to this thread's settled, actionable
+  // plan so View, Implement, and Dismiss always target the same plan.
+  const taskProgressProposedPlan = hasActionableProposedPlan(activeProposedPlan)
+    ? activeProposedPlan
     : null;
-  const taskProgressLabel =
-    taskProgressProposedPlan || interactionMode === "plan" ? "Plan" : "Tasks";
+  // A task list is live while the turn that wrote it is still running: only
+  // then do its clocks tick and its current step say what the agent is on.
+  const taskPlanLive =
+    phase === "running" &&
+    activePlan !== null &&
+    activeTurnId !== null &&
+    activePlan.turnId === activeTurnId;
+  // A settled actionable plan takes priority over carried-over task progress
+  // so an older task list cannot hide the Plan badge or its Dismiss/Implement
+  // actions. While a turn is running, live tasks win (`activeProposedPlan` is
+  // null until the turn settles).
+  const displayedTaskPlan = taskProgressProposedPlan !== null && !taskPlanLive ? null : activePlan;
   const taskProgressBadge = useMemo(
-    () => derivePlanTaskBadge({ activePlan, activeProposedPlan: taskProgressProposedPlan }),
-    [activePlan, taskProgressProposedPlan],
+    () =>
+      derivePlanTaskBadge({
+        activePlan: displayedTaskPlan,
+        activeProposedPlan: taskProgressProposedPlan,
+        live: taskPlanLive,
+      }),
+    [displayedTaskPlan, taskPlanLive, taskProgressProposedPlan],
   );
   const sessionStopped = activeThread?.session?.orchestrationStatus === "stopped";
   const subagentActivityState = useMemo(
@@ -3562,47 +3555,41 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadWorktreePath ??
     activeProjectCwd ??
     undefined;
-  // A plan is live while the turn that wrote it is still running: only then do
-  // its clocks tick and its current step say what the agent is on.
-  const taskPlanLive =
-    phase === "running" &&
-    activePlan !== null &&
-    activeTurnId !== null &&
-    activePlan.turnId === activeTurnId;
-  const taskCurrentStepStartedAt = taskPlanLive
-    ? (activePlan?.steps.find((step) => step.status === "inProgress")?.startedAt ?? null)
-    : null;
+  const taskCurrentStepStartedAt =
+    taskPlanLive && displayedTaskPlan
+      ? (displayedTaskPlan.steps.find((step) => step.status === "inProgress")?.startedAt ?? null)
+      : null;
   const taskCurrentWork = useMemo(
     () =>
-      taskPlanLive
+      taskPlanLive && displayedTaskPlan
         ? currentWorkLine(workLogEntries, {
             workspaceRoot: activeWorkspaceRoot,
             roomAgentNames,
             sinceMs: taskCurrentStepStartedAt ? Date.parse(taskCurrentStepStartedAt) : null,
           })
         : null,
-    [activeWorkspaceRoot, roomAgentNames, taskCurrentStepStartedAt, taskPlanLive, workLogEntries],
+    [
+      activeWorkspaceRoot,
+      displayedTaskPlan,
+      roomAgentNames,
+      taskCurrentStepStartedAt,
+      taskPlanLive,
+      workLogEntries,
+    ],
   );
   const taskProgress = useMemo(
     () =>
-      activePlan || taskProgressProposedPlan || taskProgressBadge
+      displayedTaskPlan || taskProgressProposedPlan || taskProgressBadge
         ? {
-            activePlan,
+            activePlan: displayedTaskPlan,
             activeProposedPlan: taskProgressProposedPlan,
             badge: taskProgressBadge,
-            label: taskProgressLabel,
+            label: "Tasks",
             live: taskPlanLive,
             currentWork: taskCurrentWork,
           }
         : null,
-    [
-      activePlan,
-      taskCurrentWork,
-      taskPlanLive,
-      taskProgressBadge,
-      taskProgressLabel,
-      taskProgressProposedPlan,
-    ],
+    [displayedTaskPlan, taskCurrentWork, taskPlanLive, taskProgressBadge, taskProgressProposedPlan],
   );
   const activeMcpAuthProviderInstanceId =
     activeProviderInstanceId ??
@@ -9588,15 +9575,15 @@ export default function ChatView(props: ChatViewProps) {
   }, [activeThread?.id]);
 
   const onViewProposedPlan = useCallback(() => {
-    if (!sidebarProposedPlan) {
+    if (!taskProgressProposedPlan) {
       return;
     }
-    const planId = sidebarProposedPlan.id;
+    const planId = taskProgressProposedPlan.id;
     setPlanScrollTarget((current) => ({
       planId,
       requestKey: (current?.requestKey ?? 0) + 1,
     }));
-  }, [sidebarProposedPlan]);
+  }, [taskProgressProposedPlan]);
 
   const onImplementProposedPlanInThread = useCallback(() => {
     if (!activeProposedPlan) {

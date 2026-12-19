@@ -29,6 +29,7 @@ import {
   type OrchestrationSideTurn,
   type OrchestrationSideTurnOutcome,
   type SideTurnId,
+  type SourceProposedPlanReference,
   type OrchestrationSession,
   ThreadId,
   type ThreadMessageOrigin,
@@ -1407,6 +1408,7 @@ const make = Effect.gen(function* () {
     readonly turnStartedBy?: TurnStartedBy;
     readonly keepCurrentSession?: true;
     readonly peerDelivery?: "failed" | "retried";
+    readonly sourceProposedPlan?: SourceProposedPlanReference;
   }) =>
     orchestrationEngine.dispatch({
       type: "thread.session.set",
@@ -1414,6 +1416,9 @@ const make = Effect.gen(function* () {
       threadId: input.threadId,
       ...(input.turnStartedBy !== undefined ? { turnStartedBy: input.turnStartedBy } : {}),
       ...(input.peerDelivery && { peerDelivery: input.peerDelivery }),
+      ...(input.sourceProposedPlan !== undefined
+        ? { sourceProposedPlan: input.sourceProposedPlan }
+        : {}),
       ...(input.keepCurrentSession === true ? { keepCurrentSession: true as const } : {}),
       // The stored error reaches the thread and phone alerts: no saved key in it.
       session:
@@ -1590,6 +1595,8 @@ const make = Effect.gen(function* () {
     readonly peerDelivery?: "failed" | "retried";
     /** The message the provider took this turn for. */
     readonly messageId: MessageId;
+    /** Proposed plan this turn is implementing, omitted on undelivered sends. */
+    readonly sourceProposedPlan?: SourceProposedPlanReference;
   }) {
     // The turn owes its checkpoint from now on, whether or not its thread is
     // a room yet: an agent added mid-turn must wait for it (checkpointHandover).
@@ -1635,6 +1642,9 @@ const make = Effect.gen(function* () {
             updatedAt,
           },
       ...(input.peerDelivery && { peerDelivery: input.peerDelivery }),
+      ...(input.sourceProposedPlan !== undefined
+        ? { sourceProposedPlan: input.sourceProposedPlan }
+        : {}),
       ...(alreadyMovedOn ? { keepCurrentSession: true as const } : {}),
       createdAt: updatedAt,
       turnStartedBy,
@@ -6215,6 +6225,9 @@ const make = Effect.gen(function* () {
                     threadId: event.payload.threadId,
                     turnId: turn.turnId,
                     messageId: event.payload.messageId,
+                    ...(turn.undelivered !== true && event.payload.sourceProposedPlan !== undefined
+                      ? { sourceProposedPlan: event.payload.sourceProposedPlan }
+                      : {}),
                     ...(message.fromThread?.peer &&
                     (turn.undelivered || event.payload.providerMessageId !== undefined)
                       ? { peerDelivery: turn.undelivered ? "failed" : "retried" }
