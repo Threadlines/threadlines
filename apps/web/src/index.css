@@ -1177,6 +1177,88 @@ label:has(> select#reasoning-effort) select {
   margin: 0.65rem 0;
 }
 
+.chat-markdown :is(h1, h2, h3, h4, h5, h6) {
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.chat-markdown h1 {
+  margin: 1.5rem 0 0.5rem;
+  font-size: 1.2857em; /* 18px */
+  line-height: 1.35;
+  letter-spacing: -0.015em;
+}
+
+.chat-markdown h2 {
+  margin: 1.25rem 0 0.375rem;
+  font-size: 1.1429em; /* 16px */
+  line-height: 1.4;
+  letter-spacing: -0.01em;
+}
+
+.chat-markdown h3 {
+  margin: 1.125rem 0 0.25rem;
+  font-size: 1.0714em; /* 15px */
+  line-height: 1.45;
+  letter-spacing: -0.005em;
+}
+
+.chat-markdown :is(h4, h5, h6) {
+  margin: 0.875rem 0 0.25rem;
+  font-size: 0.9286em; /* 13px */
+  line-height: 1.5;
+}
+
+.chat-markdown h4 {
+  font-size: 1em;
+}
+
+.chat-markdown h6 {
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+
+[data-settled-note] .chat-markdown :is(h1, h2, h3, h4, h5, h6) {
+  color: var(--muted-foreground);
+}
+
+/* The inspector keeps its own block spacing and inline sizes. */
+.chat-markdown:not(:where(.chat-markdown-dense *)) :is(h1, h2, h3, h4, h5, h6) {
+  /* A first paragraph's margin can collapse through a quote or loose list. */
+  & + *,
+  & + :is(.chat-markdown-codeblock-group, .chat-markdown-math-display),
+  & + blockquote > p:first-child,
+  & + :is(ul, ol) > li:first-child > p:first-child {
+    margin-top: 0;
+  }
+
+  & + :is(h1, h2, h3, h4, h5, h6) {
+    margin-top: 0.375rem;
+  }
+
+  & :is(strong, b) {
+    font-weight: inherit;
+  }
+
+  & :is(code, .chat-markdown-file-link, .chat-markdown-pull-request-chip) {
+    font-size: 0.857em;
+  }
+
+  & .chat-markdown-file-link-icon {
+    width: 1.167em;
+    height: 1.167em;
+  }
+
+  & .chat-markdown-pull-request-chip svg {
+    width: 1em;
+    height: 1em;
+  }
+}
+
+.chat-markdown :where(li, blockquote) > :is(h1, h2, h3, h4, h5, h6):first-child {
+  margin-top: 0;
+}
+
 .chat-markdown ul {
   padding-left: 1.25rem;
   list-style-type: disc;
@@ -1431,6 +1513,11 @@ label:has(> select#reasoning-effort) select {
 
 .chat-markdown-dense .chat-markdown > :last-child {
   margin-bottom: 0;
+}
+
+.chat-markdown-dense .chat-markdown :is(h1, h2, h3, h4, h5, h6) {
+  color: inherit;
+  letter-spacing: normal;
 }
 
 .chat-markdown-dense .chat-markdown h1,

@@ -200,6 +200,18 @@ function installFilesystemBrowseEnvironment() {
   } as unknown as EnvironmentApi);
 }
 
+async function waitForProductionStyles() {
+  await vi.waitFor(() => {
+    expect(
+      getComputedStyle(document.documentElement).getPropertyValue("--background").trim(),
+    ).not.toBe("");
+  });
+}
+
+function styleOf(selector: string) {
+  return getComputedStyle(document.querySelector(selector)!);
+}
+
 describe("ChatMarkdown", () => {
   afterEach(async () => {
     setActiveFileViewerContext(null);
@@ -225,6 +237,159 @@ describe("ChatMarkdown", () => {
     writePrimaryEnvironmentDescriptor(null);
     localStorage.clear();
     await resetTestPage();
+  });
+
+  it("steps headings down to body size and keeps them close to their text", async () => {
+    await render(
+      <>
+        <span className="text-foreground" />
+        <span className="text-muted-foreground" />
+        <ChatMarkdown
+          cwd="/repo"
+          text={
+            "# Title\n\n## **Section**\n\nBody\n\n### Detail\n\n#### Four\n\n##### Five\n\n###### Six"
+          }
+        />
+        <div data-settled-note="true">
+          <ChatMarkdown cwd="/repo" text="# Progress" />
+        </div>
+      </>,
+    );
+    await waitForProductionStyles();
+
+    expect(styleOf(".chat-markdown p").fontSize).toBe("14px");
+    for (const [index, size] of [18, 16, 15, 14, 13, 13].entries()) {
+      const heading = styleOf(`.chat-markdown h${index + 1}`);
+      expect(parseFloat(heading.fontSize)).toBeCloseTo(size);
+      expect(heading.fontWeight).toBe(index === 5 ? "500" : "600");
+      expect(heading.color).toBe(
+        styleOf(index === 5 ? ".text-muted-foreground" : ".text-foreground").color,
+      );
+    }
+    expect(styleOf("h2 strong").fontWeight).toBe("600");
+    expect(styleOf("h1").marginTop).toBe("0px");
+    expect(styleOf("h1 + h2").marginTop).toBe("6px");
+    expect(styleOf("h2 + p").marginTop).toBe("0px");
+    expect(styleOf("p + h3").marginTop).toBe("18px");
+    expect(styleOf("h6").marginBottom).toBe("0px");
+    expect(styleOf("[data-settled-note] h1").color).toBe(styleOf(".text-muted-foreground").color);
+  });
+
+  it.each([
+    { className: "text-sm", bodySize: 14 },
+    { className: "text-[12.5px]", bodySize: 12.5 },
+  ])(
+    "scales headings, inline code and chips with a $bodySize px body",
+    async ({ className, bodySize }) => {
+      await renderWithAppProviders(
+        <ChatMarkdown
+          className={className}
+          cwd="/repo"
+          text={`# \`build\` [file](/repo/main.ts) [Alerts](threadlines-place:general.alerts) [PR](${THREAD_PULL_REQUEST_URL})`}
+        />,
+      );
+      await waitForProductionStyles();
+
+      const headingSize = (bodySize * 18) / 14;
+      expect(parseFloat(styleOf("h1").fontSize)).toBeCloseTo(headingSize);
+      for (const selector of [
+        "code",
+        ".chat-markdown-file-link",
+        ".chat-markdown-place-link",
+        ".chat-markdown-pull-request-chip",
+      ]) {
+        expect(parseFloat(styleOf(`h1 ${selector}`).fontSize)).toBeCloseTo(headingSize * 0.857);
+      }
+      expect(parseFloat(styleOf("h1 .chat-markdown-file-link-icon").width)).toBeCloseTo(
+        headingSize,
+        1,
+      );
+    },
+  );
+
+  it("keeps stacked headings and inline content compact in the sidebar inspector", async () => {
+    await render(
+      <div className="chat-markdown-dense">
+        <ChatMarkdown
+          cwd="/repo"
+          text={"# Title\n\n## `build` [file](/repo/main.ts)\n\n### Detail\n\nBody\n\n###### Six"}
+        />
+      </div>,
+    );
+    await waitForProductionStyles();
+
+    expect(styleOf("h1").marginTop).toBe("0px");
+    expect(styleOf("h2").marginTop).toBe("8px");
+    expect(styleOf("h2").marginBottom).toBe("4px");
+    expect(styleOf("h3").marginTop).toBe("6px");
+    expect(styleOf("h3").marginBottom).toBe("2px");
+    expect(styleOf("h3 + p").marginTop).toBe("6px");
+    expect(styleOf("h6").marginBottom).toBe("0px");
+    for (const tag of ["h1", "h2", "h3", "h6"]) {
+      const heading = styleOf(tag);
+      const large = tag === "h1" || tag === "h2";
+      expect(heading.fontSize).toBe(large ? "13px" : "12px");
+      expect(heading.fontWeight).toBe(large ? "600" : "500");
+      expect(heading.letterSpacing).toBe("normal");
+      expect(heading.color).toBe(styleOf(".chat-markdown").color);
+    }
+    expect(styleOf("h2 code").fontSize).toBe("11px");
+    expect(styleOf("h2 .chat-markdown-file-link").fontSize).toBe("11px");
+    expect(styleOf("h2 .chat-markdown-file-link-icon").width).toBe("12px");
+  });
+
+  it("keeps margins inside lists and quotes from widening heading gaps", async () => {
+    await render(
+      <ChatMarkdown
+        cwd="/repo"
+        text={
+          "> ## Note\n\n## Plan\n\n- ### Step\n\n> ## Steps\n>\n> 1. One\n>\n> 2. Two\n\n## Source\n\n> Quote"
+        }
+      />,
+    );
+    await waitForProductionStyles();
+
+    expect(styleOf("blockquote > h2").marginTop).toBe("0px");
+    for (const selector of ["h2 + ul li h3", "h2 + ol li p", "h2 + blockquote p"]) {
+      const first = document.querySelector(selector)!;
+      const heading = first.closest("ul, ol, blockquote")!.previousElementSibling!;
+      expect(first.getBoundingClientRect().top - heading.getBoundingClientRect().bottom).toBe(6);
+    }
+  });
+
+  it("uses the heading gap above code, diagrams and display math", async () => {
+    await render(
+      <ChatMarkdown
+        cwd="/repo"
+        text={[
+          "## Command",
+          "```sh\nls\n```",
+          "## Diagram",
+          "```mermaid\nflowchart LR\n  Start --> Done\n```",
+          "## Formula",
+          "$$\nx^2\n$$",
+        ].join("\n\n")}
+      />,
+    );
+    await waitForProductionStyles();
+
+    await vi.waitFor(
+      () => {
+        expect(document.querySelector("h2 + .chat-markdown-math-display")).not.toBeNull();
+      },
+      { timeout: 10_000 },
+    );
+    const blocks = document.querySelectorAll(
+      "h2 + .chat-markdown-codeblock-group, h2 + .chat-markdown-math-display",
+    );
+    expect(blocks).toHaveLength(3);
+    for (const block of blocks) {
+      expect(getComputedStyle(block).marginTop).toBe("0px");
+    }
+    document.querySelector(".chat-markdown")!.parentElement!.classList.add("chat-markdown-dense");
+    for (const block of blocks) {
+      expect(getComputedStyle(block).marginTop).toBe("10.4px");
+    }
   });
 
   it("plays a recorded tab inline and keeps its bytes private to the recording agent", async () => {
