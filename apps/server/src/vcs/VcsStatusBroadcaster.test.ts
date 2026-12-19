@@ -507,6 +507,12 @@ describe("VcsStatusBroadcaster", () => {
       }
       yield* broadcaster.refreshStatus("/repo-a");
       assert.equal(state.remoteStatusCalls, 7);
+      if (process.platform === "win32") {
+        assert.equal(
+          Duration.toMillis(VcsStatusBroadcaster.monitorDelay("C:\\Repo\\Sub", interval)),
+          Duration.toMillis(VcsStatusBroadcaster.monitorDelay("c:/repo/sub", interval)),
+        );
+      }
     }).pipe(Effect.scoped, Effect.provide(Layer.merge(makeTestLayer(state), TestClock.layer())));
   });
 

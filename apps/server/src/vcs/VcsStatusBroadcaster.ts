@@ -54,10 +54,10 @@ const CRITICAL_WATCH_ROOT_KINDS: ReadonlySet<GitDirWatchRootKind> = new Set([
 ]);
 
 const cwdCacheKey = (cwd: string): string =>
-  process.platform === "win32" ? cwd.toLowerCase() : cwd;
+  process.platform === "win32" ? cwd.replaceAll("\\", "/").toLowerCase() : cwd;
 
-// Windows shares a watcher across case variants. Stored worktrees still
-// need the original spelling of the path when a checkout disappears.
+// Windows shares a watcher across case and separator variants. Stored worktrees
+// still need the original spelling of the path when a checkout disappears.
 class CheckoutPath implements Equal.Equal {
   readonly cwd: string;
   constructor(cwd: string) {
