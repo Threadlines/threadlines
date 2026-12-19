@@ -273,7 +273,7 @@ const make = Effect.gen(function* () {
 
   const refreshGitStatus = (cwd: string) =>
     vcsStatusBroadcaster
-      .refreshStatus(cwd)
+      .refreshStatus(cwd, { skipUpstreamFetch: true })
       .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach, Effect.asVoid);
 
   /** The thread as the read model has it; archived and deleted threads read as gone. */
