@@ -7,18 +7,23 @@ import {
 import {
   binaryFrameBytes,
   decodePublicKey,
+  decodeSecureCapabilities,
+  encodeSecureCapabilities,
   fromUtf8,
   handshakeFrame,
   kkMessageLength,
   loadStoredKeyPair,
   type NoiseKeyPair,
   readHandshakeFrame,
+  SECURE_APP_BATCH_MAX_BYTES,
+  SECURE_CAP_APP_BATCH,
   SECURE_CONFIRM_PROBE,
   SECURE_CONFIRM_SESSION,
   SECURE_RECORD_ACK,
   SECURE_RECORD_APP,
   SECURE_RECORD_CONFIRM,
   SECURE_RECORD_KEEPALIVE,
+  SECURE_RELAY_APP_BATCH_WINDOW_MS,
   type SecureTransport,
   securePrologue,
   SecureStream,
@@ -68,6 +73,8 @@ const WATCHDOG_INTERVAL_MS = 15_000;
 /** Pauses multi-chunk uploads once the socket holds this much so heartbeats can slip through. */
 const SEND_BUFFER_HIGH_WATER_BYTES = 1024 * 1024;
 const SEND_BUFFER_POLL_MS = 40;
+/** Cap on how long a graceful local close waits for queued outbound records to flush. */
+const GRACEFUL_CLOSE_FLUSH_TIMEOUT_MS = 2_000;
 
 /**
  * Direct routes a page can use: an https page can't open `ws://` (mixed
@@ -597,7 +604,9 @@ export class SecureChannel {
   private keepaliveQueued = false;
   private keepaliveSentAt = 0;
   private keepaliveGraceSent = false;
+  private capabilitiesSent = false;
   private watchdog: ReturnType<typeof setInterval> | null = null;
+  private gracefulCloseTimer: ReturnType<typeof setTimeout> | null = null;
   private closeReported = false;
   private readonly options: SecureChannelOptions;
 
@@ -796,6 +805,12 @@ export class SecureChannel {
       waitForDrain: () => this.waitForSocketDrain(link.socket),
       onRecord: (type, body) => this.onRecord(type, body),
       onError: () => this.shutDown(SECURE_CLOSE_CODE_PROTOCOL, "The connection was tampered with."),
+      ...(link.via === "relay"
+        ? {
+            appBatchWindowMs: SECURE_RELAY_APP_BATCH_WINDOW_MS,
+            appBatchMaxBytes: SECURE_APP_BATCH_MAX_BYTES,
+          }
+        : {}),
     });
     this.stream = stream;
     const attached = link.attach({
@@ -843,6 +858,20 @@ export class SecureChannel {
     }
     if (type !== SECURE_RECORD_ACK) {
       this.shutDown(SECURE_CLOSE_CODE_PROTOCOL, "Unexpected message from the computer.");
+      return;
+    }
+    if (this.link?.via === "relay") {
+      const peerCaps = decodeSecureCapabilities(body);
+      if (peerCaps !== null && (peerCaps & SECURE_CAP_APP_BATCH) !== 0) {
+        this.stream?.setPeerSupportsAppBatch(true);
+        if (!this.capabilitiesSent) {
+          this.capabilitiesSent = true;
+          this.stream?.sendRecord(
+            SECURE_RECORD_KEEPALIVE,
+            encodeSecureCapabilities(SECURE_CAP_APP_BATCH),
+          );
+        }
+      }
     }
   }
 
@@ -916,12 +945,47 @@ export class SecureChannel {
   }
 
   close(code = 1000, reason = ""): void {
+    if (this.readyState === SECURE_CHANNEL_CLOSED) return;
+    const isGraceful = code === 1000 || code === 1001;
+    if (this.readyState === SECURE_CHANNEL_CLOSING) {
+      if (!isGraceful) this.shutDown(code, reason);
+      return;
+    }
+    if (
+      isGraceful &&
+      this.readyState === SECURE_CHANNEL_OPEN &&
+      this.stream &&
+      this.link?.socket.readyState === WebSocket.OPEN &&
+      this.stream.hasPendingOutbound()
+    ) {
+      this.readyState = SECURE_CHANNEL_CLOSING;
+      if (this.watchdog) {
+        clearInterval(this.watchdog);
+        this.watchdog = null;
+      }
+      this.gracefulCloseTimer = setTimeout(() => {
+        this.gracefulCloseTimer = null;
+        this.shutDown(code, reason);
+      }, GRACEFUL_CLOSE_FLUSH_TIMEOUT_MS);
+      void this.stream.flush().then(() => {
+        if (this.gracefulCloseTimer !== null) {
+          clearTimeout(this.gracefulCloseTimer);
+          this.gracefulCloseTimer = null;
+        }
+        this.shutDown(code, reason);
+      });
+      return;
+    }
     this.shutDown(code, reason);
   }
 
   private shutDown(code: number, reason: string): void {
     if (this.readyState === SECURE_CHANNEL_CLOSED) return;
     this.readyState = SECURE_CHANNEL_CLOSING;
+    if (this.gracefulCloseTimer !== null) {
+      clearTimeout(this.gracefulCloseTimer);
+      this.gracefulCloseTimer = null;
+    }
     this.abort.abort();
     this.stream?.stop();
     const socket = this.link?.socket;
@@ -944,8 +1008,15 @@ export class SecureChannel {
     if (this.closeReported) return;
     this.closeReported = true;
     this.readyState = SECURE_CHANNEL_CLOSED;
+    if (this.gracefulCloseTimer !== null) {
+      clearTimeout(this.gracefulCloseTimer);
+      this.gracefulCloseTimer = null;
+    }
     this.abort.abort();
-    if (this.watchdog) clearInterval(this.watchdog);
+    if (this.watchdog) {
+      clearInterval(this.watchdog);
+      this.watchdog = null;
+    }
     this.stream?.stop();
     this.options.handlers.onClose(code, reason);
   }

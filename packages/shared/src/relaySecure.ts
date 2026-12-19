@@ -485,9 +485,62 @@ export const SECURE_RECORD_APP = 0x00;
 export const SECURE_RECORD_CONFIRM = 0x01;
 export const SECURE_RECORD_KEEPALIVE = 0x02;
 export const SECURE_RECORD_ACK = 0x03;
+export const SECURE_RECORD_APP_BATCH = 0x04;
 
 export const SECURE_CONFIRM_SESSION = 0x01;
 export const SECURE_CONFIRM_PROBE = 0x02;
+
+export const SECURE_CAP_VERSION_1 = 0x01;
+export const SECURE_CAP_APP_BATCH = 0x01;
+
+/** Pacing window for batching queued app frames over metered relay routes. */
+export const SECURE_RELAY_APP_BATCH_WINDOW_MS = 50;
+/** Keeps batched app records well below a single SECURE_PART_BYTES frame. */
+export const SECURE_APP_BATCH_MAX_BYTES = 256 * 1024;
+/** Caps individual messages inside one SECURE_RECORD_APP_BATCH record. */
+export const SECURE_MAX_APP_BATCH_ITEMS = 4_096;
+
+export function encodeSecureCapabilities(caps: number): Bytes {
+  return new Uint8Array([SECURE_CAP_VERSION_1, caps & 0xff]);
+}
+
+export function decodeSecureCapabilities(body: Uint8Array): number | null {
+  if (body.length < 2 || body[0] !== SECURE_CAP_VERSION_1) return null;
+  return body[1]!;
+}
+
+/** Length-prefixed binary batch of UTF-8 app messages. */
+export function encodeAppBatch(items: ReadonlyArray<Uint8Array>): Bytes {
+  let total = 0;
+  for (const item of items) total += 4 + item.length;
+  const out = new Uint8Array(total);
+  const view = new DataView(out.buffer);
+  let offset = 0;
+  for (const item of items) {
+    view.setUint32(offset, item.length);
+    offset += 4;
+    out.set(item, offset);
+    offset += item.length;
+  }
+  return out;
+}
+
+/** Decodes a length-prefixed app batch; returns null on any truncation, trailing bytes, or cap overflow. */
+export function decodeAppBatch(body: Bytes): ReadonlyArray<Bytes> | null {
+  if (body.length < 4 || body.length > SECURE_APP_BATCH_MAX_BYTES) return null;
+  const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
+  const items: Array<Bytes> = [];
+  let offset = 0;
+  while (offset < body.length) {
+    if (offset + 4 > body.length || items.length >= SECURE_MAX_APP_BATCH_ITEMS) return null;
+    const length = view.getUint32(offset);
+    offset += 4;
+    if (offset + length > body.length) return null;
+    items.push(body.subarray(offset, offset + length));
+    offset += length;
+  }
+  return items.length > 0 ? items : null;
+}
 
 export function handshakeFrame(message: Uint8Array): Bytes {
   return prependByte(SECURE_FRAME_HANDSHAKE, message);
@@ -530,6 +583,16 @@ export class SecureStream {
   private firstRecordSeen = false;
   private readonly firstMessageMaxBytes: number;
   private readonly guardFirstRecord: boolean;
+  private readonly appBatchWindowMs: number;
+  private readonly appBatchMaxBytes: number;
+  private peerSupportsAppBatch = false;
+  private pendingAppTexts: Array<Bytes> = [];
+  private pendingAppBytes = 0;
+  private appBatchTimer: ReturnType<typeof setTimeout> | null = null;
+  private appBatchMicrotaskGen = 0;
+  private appBatchMicrotaskScheduled = false;
+  private lastAppBatchSentAt = Number.NEGATIVE_INFINITY;
+  private pendingSendCount = 0;
   private stopped = false;
   private readonly transport: SecureTransport;
   private readonly sendFrame: (frame: Bytes) => void;
@@ -550,9 +613,20 @@ export class SecureStream {
      * handshake, and nothing larger is buffered for it.
      */
     readonly firstMessageMaxBytes?: number;
+    /**
+     * Enables leading-edge paced batching of outbound `sendText` frames once
+     * the peer confirms `SECURE_CAP_APP_BATCH` via `setPeerSupportsAppBatch(true)`.
+     */
+    readonly appBatchWindowMs?: number;
+    readonly appBatchMaxBytes?: number;
   }) {
     this.firstMessageMaxBytes = input.firstMessageMaxBytes ?? SECURE_MAX_MESSAGE_BYTES;
     this.guardFirstRecord = input.firstMessageMaxBytes !== undefined;
+    this.appBatchWindowMs = Math.max(0, input.appBatchWindowMs ?? 0);
+    this.appBatchMaxBytes = Math.min(
+      SECURE_APP_BATCH_MAX_BYTES,
+      Math.max(1_024, input.appBatchMaxBytes ?? SECURE_APP_BATCH_MAX_BYTES),
+    );
     this.transport = input.transport;
     this.sendFrame = input.sendFrame;
     this.waitForDrain = input.waitForDrain;
@@ -564,14 +638,39 @@ export class SecureStream {
     return this.stopped;
   }
 
+  /** Whether any app texts are buffered or outbound records are still encrypting/sending. */
+  hasPendingOutbound(): boolean {
+    return this.pendingAppTexts.length > 0 || this.pendingSendCount > 0;
+  }
+
+  setPeerSupportsAppBatch(supported: boolean): void {
+    if (!supported && this.pendingAppTexts.length > 0) {
+      this.flushPendingAppTexts();
+    }
+    this.peerSupportsAppBatch = supported;
+  }
+
+  private clearAppBatchSchedule(): void {
+    if (this.appBatchTimer !== null) {
+      clearTimeout(this.appBatchTimer);
+      this.appBatchTimer = null;
+    }
+    this.appBatchMicrotaskScheduled = false;
+    this.appBatchMicrotaskGen += 1;
+  }
+
   stop(): void {
     this.stopped = true;
+    this.clearAppBatchSchedule();
+    this.pendingAppTexts = [];
+    this.pendingAppBytes = 0;
     this.parts = [];
     this.partBytes = 0;
   }
 
   /** Resolves once all currently queued outbound records have been encrypted and sent. */
   flush(): Promise<void> {
+    this.flushPendingAppTexts();
     return this.sendQueue.then(() => undefined);
   }
 
@@ -581,34 +680,108 @@ export class SecureStream {
     this.onError(reason);
   }
 
+  private flushPendingAppTexts(): void {
+    this.clearAppBatchSchedule();
+    if (this.stopped || this.pendingAppTexts.length === 0) {
+      this.pendingAppTexts = [];
+      this.pendingAppBytes = 0;
+      return;
+    }
+    const batch = this.pendingAppTexts;
+    this.pendingAppTexts = [];
+    this.pendingAppBytes = 0;
+    this.lastAppBatchSentAt = Date.now();
+    if (batch.length === 1) {
+      this.sendRecord(SECURE_RECORD_APP, batch[0]!);
+      return;
+    }
+    this.sendRecord(SECURE_RECORD_APP_BATCH, encodeAppBatch(batch));
+  }
+
+  private scheduleAppBatchFlush(): void {
+    if (this.appBatchTimer !== null || this.appBatchMicrotaskScheduled) return;
+    const elapsed = Date.now() - this.lastAppBatchSentAt;
+    if (elapsed < 0 || elapsed >= this.appBatchWindowMs) {
+      this.appBatchMicrotaskScheduled = true;
+      const gen = ++this.appBatchMicrotaskGen;
+      queueMicrotask(() => {
+        if (this.stopped || gen !== this.appBatchMicrotaskGen) return;
+        this.flushPendingAppTexts();
+      });
+      return;
+    }
+    const delayMs = Math.max(1, this.appBatchWindowMs - elapsed);
+    this.appBatchTimer = setTimeout(() => {
+      this.appBatchTimer = null;
+      this.flushPendingAppTexts();
+    }, delayMs);
+  }
+
   sendRecord(type: number, body: Uint8Array = EMPTY, onSent?: () => void): void {
+    if (this.stopped) return;
+    if (type === SECURE_RECORD_APP_BATCH && !this.peerSupportsAppBatch) {
+      throw new Error("Peer does not support batched app records.");
+    }
+    if (
+      (type === SECURE_RECORD_APP || type === SECURE_RECORD_APP_BATCH) &&
+      this.pendingAppTexts.length > 0
+    ) {
+      this.flushPendingAppTexts();
+    }
     const record = prependByte(type, body);
+    this.pendingSendCount += 1;
     this.sendQueue = this.sendQueue.then(async () => {
-      if (this.stopped) return;
-      let ciphertext: Bytes;
       try {
-        ciphertext = await this.transport.send.encryptWithAd(EMPTY, record);
-      } catch {
-        this.fail("Couldn't encrypt a message.");
-        return;
-      }
-      if (this.stopped) return;
-      for (let offset = 0; offset < ciphertext.length; offset += SECURE_PART_BYTES) {
-        if (this.waitForDrain) {
-          await this.waitForDrain();
-          if (this.stopped) return;
+        if (this.stopped) return;
+        let ciphertext: Bytes;
+        try {
+          ciphertext = await this.transport.send.encryptWithAd(EMPTY, record);
+        } catch {
+          this.fail("Couldn't encrypt a message.");
+          return;
         }
-        const end = Math.min(offset + SECURE_PART_BYTES, ciphertext.length);
-        const frameType =
-          end === ciphertext.length ? SECURE_FRAME_DATA_FINAL : SECURE_FRAME_DATA_PART;
-        this.sendFrame(prependByte(frameType, ciphertext.subarray(offset, end)));
+        if (this.stopped) return;
+        for (let offset = 0; offset < ciphertext.length; offset += SECURE_PART_BYTES) {
+          if (this.waitForDrain) {
+            await this.waitForDrain();
+            if (this.stopped) return;
+          }
+          const end = Math.min(offset + SECURE_PART_BYTES, ciphertext.length);
+          const frameType =
+            end === ciphertext.length ? SECURE_FRAME_DATA_FINAL : SECURE_FRAME_DATA_PART;
+          this.sendFrame(prependByte(frameType, ciphertext.subarray(offset, end)));
+        }
+        onSent?.();
+      } finally {
+        this.pendingSendCount -= 1;
       }
-      onSent?.();
     });
   }
 
   sendText(text: string): void {
-    this.sendRecord(SECURE_RECORD_APP, utf8(text));
+    if (this.stopped) return;
+    const bytes = utf8(text);
+    if (!this.peerSupportsAppBatch || this.appBatchWindowMs <= 0) {
+      this.sendRecord(SECURE_RECORD_APP, bytes);
+      return;
+    }
+    const framedBytes = 4 + bytes.length;
+    if (framedBytes > this.appBatchMaxBytes) {
+      this.flushPendingAppTexts();
+      this.lastAppBatchSentAt = Date.now();
+      this.sendRecord(SECURE_RECORD_APP, bytes);
+      return;
+    }
+    if (
+      this.pendingAppTexts.length > 0 &&
+      (this.pendingAppBytes + framedBytes > this.appBatchMaxBytes ||
+        this.pendingAppTexts.length >= SECURE_MAX_APP_BATCH_ITEMS)
+    ) {
+      this.flushPendingAppTexts();
+    }
+    this.pendingAppTexts.push(bytes);
+    this.pendingAppBytes += framedBytes;
+    this.scheduleAppBatchFlush();
   }
 
   receiveFrame(frame: Uint8Array): void {
@@ -673,8 +846,27 @@ export class SecureStream {
         if (record.length === 0) this.fail("Empty record.");
         return;
       }
+      const recordType = record[0]!;
+      const recordBody = record.subarray(1);
+      if (recordType === SECURE_RECORD_APP_BATCH) {
+        if (this.guardFirstRecord && !this.firstRecordSeen) {
+          this.fail("Unexpected first message.");
+          return;
+        }
+        const items = decodeAppBatch(recordBody);
+        if (!items) {
+          this.fail("Malformed message batch.");
+          return;
+        }
+        this.firstRecordSeen = true;
+        for (const item of items) {
+          if (this.stopped) return;
+          this.onRecord(SECURE_RECORD_APP, item);
+        }
+        return;
+      }
       this.firstRecordSeen = true;
-      this.onRecord(record[0]!, record.subarray(1));
+      this.onRecord(recordType, recordBody);
     });
   }
 }

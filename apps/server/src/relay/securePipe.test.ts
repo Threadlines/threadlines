@@ -1,10 +1,13 @@
 import {
   binaryFrameBytes,
+  decodeSecureCapabilities,
+  encodeSecureCapabilities,
   fromUtf8,
   handshakeFrame,
   P256,
   readHandshakeFrame,
   kkMessageLength,
+  SECURE_CAP_APP_BATCH,
   SECURE_CONFIRM_PROBE,
   SECURE_CONFIRM_SESSION,
   SECURE_RECORD_ACK,
@@ -51,7 +54,9 @@ class FakeLocalSocket extends EventTarget {
 // stretch well past any fixed wait: tests wait for what they check instead.
 const UNTIL = { timeout: 5_000, interval: 10 } as const;
 
-async function setup(options: { readonly deviceKey?: NoiseKeyPair } = {}) {
+async function setup(
+  options: { readonly deviceKey?: NoiseKeyPair; readonly via?: "relay" | "direct" } = {},
+) {
   const [host, device] = await Promise.all([P256.generateKeyPair(), P256.generateKeyPair()]);
   const toDevice: Array<Uint8Array> = [];
   const closes: Array<number> = [];
@@ -59,7 +64,7 @@ async function setup(options: { readonly deviceKey?: NoiseKeyPair } = {}) {
   let localOpens = 0;
   const pipe = openSecurePipe({
     duplex: { send: (data) => toDevice.push(data), close: (code) => closes.push(code) },
-    via: "direct",
+    via: options.via ?? "direct",
     hostKeyPair: host,
     devicePublicKey: device.publicKey,
     hostId: "host-1",
@@ -89,11 +94,20 @@ async function setup(options: { readonly deviceKey?: NoiseKeyPair } = {}) {
       await vi.waitFor(() => expect(toDevice.length).toBeGreaterThan(0), UNTIL);
       const reply = readHandshakeFrame(toDevice.shift()!, kkMessageLength());
       const { transport } = await initiator.readMessage2(reply!);
-      const records: Array<{ readonly type: number; readonly body: string }> = [];
+      const records: Array<{
+        readonly type: number;
+        readonly body: string;
+        readonly raw: Uint8Array;
+      }> = [];
       const stream = new SecureStream({
         transport,
         sendFrame: (frame) => pipe.receive(frame.buffer),
-        onRecord: (type, body) => records.push({ type, body: fromUtf8(body) }),
+        onRecord: (type, body) =>
+          records.push({
+            type,
+            body: type === SECURE_RECORD_APP ? fromUtf8(body) : "",
+            raw: body.slice(),
+          }),
         onError: () => undefined,
       });
       /** Feeds the host's frames to the device until `count` records arrived. */
@@ -127,8 +141,11 @@ describe("openSecurePipe", () => {
     device.stream.sendRecord(SECURE_RECORD_KEEPALIVE);
     await device.receiveRecords(2);
     expect(device.records).toEqual([
-      { type: SECURE_RECORD_APP, body: '{"_tag":"Exit","requestId":"1"}' },
-      { type: SECURE_RECORD_ACK, body: "" },
+      expect.objectContaining({
+        type: SECURE_RECORD_APP,
+        body: '{"_tag":"Exit","requestId":"1"}',
+      }),
+      expect.objectContaining({ type: SECURE_RECORD_ACK, body: "" }),
     ]);
     expect(run.closes).toEqual([]);
   });
@@ -151,7 +168,9 @@ describe("openSecurePipe", () => {
     device.stream.sendRecord(SECURE_RECORD_CONFIRM, new Uint8Array([SECURE_CONFIRM_PROBE]));
     await device.receiveRecords(1);
     await vi.waitFor(() => expect(probe.closes.length).toBe(1), UNTIL);
-    expect(device.records).toEqual([{ type: SECURE_RECORD_ACK, body: "" }]);
+    expect(device.records).toEqual([
+      expect.objectContaining({ type: SECURE_RECORD_ACK, body: "" }),
+    ]);
     expect(probe.localOpens()).toBe(0);
   });
 
@@ -159,6 +178,46 @@ describe("openSecurePipe", () => {
     const run = await setup();
     run.pipe.receive('{"_tag":"Ping"}');
     expect(run.closes.length).toBe(1);
+  });
+
+  it("negotiates relay app batching with capable devices and keeps plain frames for older devices", async () => {
+    const run = await setup({ via: "relay" });
+    run.pipe.receive(handshakeFrame(run.message1));
+    const device = await run.finish();
+
+    device.stream.sendRecord(SECURE_RECORD_CONFIRM, new Uint8Array([SECURE_CONFIRM_SESSION]));
+    await device.receiveRecords(1);
+    expect(device.records[0]?.type).toBe(SECURE_RECORD_ACK);
+    expect(decodeSecureCapabilities(device.records[0]!.raw)).toBe(SECURE_CAP_APP_BATCH);
+
+    // Wait for loopback to attach before delivering bursts.
+    await vi.waitFor(() => expect(run.localOpens()).toBe(1), UNTIL);
+
+    // Before the device advertises capabilities (simulating an older device), the host sends unbatched frames.
+    run.local.deliver("legacy-1");
+    run.local.deliver("legacy-2");
+    await vi.waitFor(() => expect(run.toDevice.length).toBe(2), UNTIL);
+    await device.receiveRecords(3);
+    expect(device.records.slice(1).map((r) => r.body)).toEqual(["legacy-1", "legacy-2"]);
+
+    // Once the device acknowledges batching capability, follow with a normal keepalive
+    // and await its ACK to deterministically synchronize before delivering the burst.
+    device.stream.sendRecord(
+      SECURE_RECORD_KEEPALIVE,
+      encodeSecureCapabilities(SECURE_CAP_APP_BATCH),
+    );
+    device.stream.sendRecord(SECURE_RECORD_KEEPALIVE);
+    await device.receiveRecords(4);
+    expect(device.records[3]?.type).toBe(SECURE_RECORD_ACK);
+    expect(device.records[3]?.raw.length).toBe(0);
+
+    run.local.deliver("batch-1");
+    run.local.deliver("batch-2");
+    run.local.deliver("batch-3");
+    await vi.waitFor(() => expect(run.toDevice.length).toBe(1), UNTIL);
+    await device.receiveRecords(7);
+    expect(device.records.slice(4).map((r) => r.body)).toEqual(["batch-1", "batch-2", "batch-3"]);
+    expect(run.closes).toEqual([]);
   });
 });
 
