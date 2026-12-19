@@ -28,6 +28,7 @@ import {
   type ProviderServiceShape,
 } from "../provider/Services/ProviderService.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
+import { makeScratchIndexes, SCRATCH_INDEX_CACHE_PREFIX } from "./scratchIndex.ts";
 import { makeStandbyWorktreePool, type StandbyWorktreePoolOptions } from "./StandbyWorktreePool.ts";
 
 /**
@@ -133,6 +134,72 @@ const makeHarness = (options?: {
   });
 
 describe("StandbyWorktreePool", () => {
+  it.effect("warms a detached CRLF standby from the verified checkout without staging again", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness();
+      const repoDir = yield* makeTmpDir("standby-checkpoint-");
+      const { branch } = yield* initRepoWithCommit(harness.driver, repoDir);
+      yield* runGit(harness.driver, repoDir, ["config", "core.autocrlf", "true"]);
+      yield* Effect.promise(() =>
+        NodeFs.writeFile(NodePath.join(repoDir, ".gitattributes"), "* text=auto eol=lf\n"),
+      );
+      yield* runGit(harness.driver, repoDir, ["add", ".gitattributes"]);
+      yield* runGit(harness.driver, repoDir, ["commit", "-qm", "attributes"]);
+      const head = yield* runGit(harness.driver, repoDir, ["rev-parse", "HEAD"]);
+      const lease = yield* harness.pool.ensureStandby({
+        projectId: ProjectId.make("proj-standby-index"),
+        repoRoot: repoDir,
+        baseBranch: branch,
+        baseCommitSha: head,
+      });
+      assert.isNotNull(lease);
+      const cwd = lease!.path;
+      const commands: string[] = [];
+      const scratch = yield* makeScratchIndexes;
+      yield* scratch.warmScratchIndex({
+        cwd,
+        tree: head,
+        treeIsHead: true,
+        git: (args, env, options) =>
+          Effect.suspend(() => {
+            commands.push(args.includes("status") ? "status" : args[0]!);
+            return harness.driver.execute({
+              operation: "StandbyWorktreePool.test.warm",
+              cwd,
+              args,
+              env,
+              ...options,
+            });
+          }),
+      });
+      assert.include(commands, "status");
+      for (const cmd of ["read-tree", "add", "write-tree"]) assert.notInclude(commands, cmd);
+      // Model a cache written before the next timestamp tick. The pool's
+      // refresh must also replace that copy, without changing its contents.
+      const dir = yield* runGit(harness.driver, cwd, ["rev-parse", "--absolute-git-dir"]);
+      const names = yield* Effect.promise(() => NodeFs.readdir(dir));
+      const cache = NodePath.join(
+        dir,
+        names.find((name) => name.startsWith(SCRATCH_INDEX_CACHE_PREFIX))!,
+      );
+      const original = yield* Effect.promise(() => NodeFs.readFile(cache));
+      const old = new Date(Date.now() - 60_000);
+      yield* Effect.promise(() => NodeFs.utimes(cache, old, old));
+      yield* TestClock.adjust(Duration.seconds(2));
+      const claimed = yield* harness.pool.claim({
+        repoRoot: repoDir,
+        baseBranch: branch,
+        expectedBaseCommitSha: head,
+        newBranch: "threadlines/standby-index",
+        claimantThreadId: ThreadId.make("standby-index"),
+      });
+      assert.isNotNull(claimed);
+      const updated = yield* Effect.promise(() => NodeFs.stat(cache));
+      assert.isAbove(updated.mtimeMs, old.getTime() + 1000);
+      assert.deepStrictEqual(yield* Effect.promise(() => NodeFs.readFile(cache)), original);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect(
     "creates a locked detached standby, hides it from Cleanup and other servers' Pickup, and claims it cleanly without upstream tracking",
     () =>

@@ -4890,6 +4890,9 @@ describe("ProviderCommandReactor", () => {
     expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
       handoffSteps: {
         queueMs: expect.any(Number),
+        beforePrepareMs: expect.any(Number),
+        restoreMs: expect.any(Number),
+        buildRequestMs: expect.any(Number),
         prepareMs: expect.any(Number),
         checkpointMs: expect.any(Number),
       },
@@ -5044,6 +5047,9 @@ describe("ProviderCommandReactor", () => {
 
     await waitFor(() => harness.sendTurn.mock.calls.length === 1);
     expect(stageCalls).toBe(0);
+    expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+      handoffSteps: { claimWaitMs: expect.any(Number) },
+    });
     expect(publishedCalls).toEqual([]);
     expect(captureCalls).toEqual([]);
 
@@ -5097,6 +5103,9 @@ describe("ProviderCommandReactor", () => {
 
     await waitFor(() => harness2.sendTurn.mock.calls.length === 1);
     expect(stageCalls).toBe(1);
+    expect(harness2.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+      handoffSteps: { claimWaitMs: expect.any(Number), fallbackMs: expect.any(Number) },
+    });
     expect(publishedCalls).toEqual([[preTurnRef]]);
     expect(captureCalls).toEqual([]);
   });
@@ -5217,7 +5226,11 @@ describe("ProviderCommandReactor", () => {
     expect(stageCalls).toBe(1);
     expect(captureCalls).toBe(0);
     expect(harness2.sendTurn.mock.calls[0]?.[0]).toMatchObject({
-      handoffSteps: { checkpointFailed: true, checkpointFailKind: "timeout" },
+      handoffSteps: {
+        stageMs: expect.any(Number),
+        checkpointFailed: true,
+        checkpointFailKind: "timeout",
+      },
     });
 
     // A late CheckpointReactor duplicate event for key2 also sees "failed" and skips retrying.

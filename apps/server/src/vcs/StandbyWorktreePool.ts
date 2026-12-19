@@ -57,6 +57,7 @@ import {
   type StandbyWorktreeRecord,
 } from "../persistence/Services/StandbyWorktrees.ts";
 import { ProviderService } from "../provider/Services/ProviderService.ts";
+import { makeScratchIndexes } from "./scratchIndex.ts";
 import { makeGitFastRefs } from "./gitFastRefs.ts";
 import {
   GIT_ADDING_LOCK_REASON,
@@ -424,6 +425,7 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
     const providerServiceOption = yield* Effect.serviceOption(ProviderService);
     const orchestrationEngineOption = yield* Effect.serviceOption(OrchestrationEngineService);
     const fastRefs = yield* makeGitFastRefs;
+    const scratchIndexes = yield* makeScratchIndexes;
 
     const maxServerStandbys = Math.max(
       1,
@@ -1190,7 +1192,14 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
                     allowNonZeroExit: true,
                     timeoutMs: GIT_QUICK_TIMEOUT_MS,
                   })
-                  .pipe(Effect.ignore),
+                  .pipe(
+                    Effect.flatMap((result) =>
+                      result.exitCode === 0
+                        ? scratchIndexes.standbyIndexRefreshed(entry.realPath)
+                        : Effect.void,
+                    ),
+                    Effect.ignore,
+                  ),
               );
             }),
           ),
@@ -1513,24 +1522,39 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
             return null;
           }
 
-          const [dirIdentity, realPath, headCheck, indexSha256] = yield* Effect.all([
-            Effect.promise(() => readFolderIdentity(record.worktreePath)),
-            Effect.promise(() => realPathOrResolve(record.worktreePath)),
-            git
-              .execute({
-                operation: "StandbyWorktreePool.create.verifyHead",
-                cwd: record.worktreePath,
-                args: ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-                allowNonZeroExit: true,
-                timeoutMs: GIT_QUICK_TIMEOUT_MS,
-              })
-              .pipe(Effect.catch(() => Effect.succeed(null))),
-            Effect.promise(() =>
-              hashFileSha256(
-                NodePath.join(commonDir, "worktrees", record.expectedEntryName, "index"),
+          const [dirIdentity, realPath, headCheck, indexSha256] = yield* Effect.all(
+            [
+              Effect.promise(() => readFolderIdentity(record.worktreePath)),
+              Effect.promise(() => realPathOrResolve(record.worktreePath)),
+              git
+                .execute({
+                  operation: "StandbyWorktreePool.create.verifyHead",
+                  cwd: record.worktreePath,
+                  args: ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+                  allowNonZeroExit: true,
+                  timeoutMs: GIT_QUICK_TIMEOUT_MS,
+                })
+                .pipe(Effect.catch(() => Effect.succeed(null))),
+              Effect.promise(() =>
+                hashFileSha256(
+                  NodePath.join(commonDir, "worktrees", record.expectedEntryName, "index"),
+                ),
               ),
-            ),
-          ]);
+              // Detached standbys bypass GitVcsDriver.createWorktree. Record the
+              // fresh index before anyone can warm it or claim the checkout.
+              scratchIndexes.recordCheckout(record.worktreePath, (args, env, options) =>
+                git.execute({
+                  operation: "StandbyWorktreePool.create.recordCheckout",
+                  cwd: record.worktreePath,
+                  args,
+                  env,
+                  ...options,
+                  timeoutMs: 5_000,
+                }),
+              ),
+            ],
+            { concurrency: "unbounded" },
+          );
 
           const updatedAt = yield* nowIso;
           const readyRecord: StandbyWorktreeRecord = {

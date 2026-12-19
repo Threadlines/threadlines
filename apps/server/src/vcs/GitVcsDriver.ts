@@ -1932,6 +1932,9 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       return { head, dirs };
     });
 
+  // A previous dirty snapshot often still matches at the next turn boundary.
+  // This only predicts which loose object to write. Scratch validates the tree.
+  const recentDirtyTrees = new Map<string, { head: string; tree: string }>();
   const stageCheckpointCommit = Effect.fn("GitVcsDriver.checkpoints.stageCheckpoint")(
     function* (input: { readonly cwd: string; readonly checkpointRef: CheckpointRef }) {
       const operation = "GitVcsDriver.checkpoints.stageCheckpoint";
@@ -1988,12 +1991,26 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         (options?.speculativeCommitTree ?? process.platform === "win32") &&
         headCommit !== null &&
         headTree !== null;
-      let speculative = speculate
-        ? yield* commitTree(headTree, commitEnv).pipe(Effect.result, Effect.forkScoped)
-        : undefined;
+      const previous = recentDirtyTrees.get(input.cwd);
+      const predictedTree = previous?.head === headCommit ? previous.tree : headTree;
+      let usedDirtyPrediction = false;
+      let speculative =
+        speculate && predictedTree !== null
+          ? yield* commitTree(predictedTree, commitEnv).pipe(Effect.result, Effect.forkScoped)
+          : undefined;
       const commitActualTree = (treeOid: string, env: NodeJS.ProcessEnv) =>
         Effect.gen(function* () {
           if (!speculative) return yield* commitTree(treeOid, env);
+          if (treeOid === predictedTree) {
+            const pending = speculative;
+            speculative = undefined;
+            const result = yield* Fiber.join(pending);
+            if (Result.isSuccess(result)) {
+              usedDirtyPrediction = true;
+              return result.success;
+            }
+            return yield* commitTree(treeOid, env);
+          }
           // Wait for process cleanup without delaying the real commit on Windows.
           const discarded = speculative;
           speculative = undefined;
@@ -2005,7 +2022,11 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         });
 
       type StageOutcome =
-        | { readonly kind: "committed"; readonly staged: VcsDriver.VcsStagedCheckpoint }
+        | {
+            readonly kind: "committed";
+            readonly treeOid: string;
+            readonly staged: VcsDriver.VcsStagedCheckpoint;
+          }
         | { readonly kind: "tree"; readonly treeOid: string };
 
       const outcome = yield* scratchIndexes.withScratchIndex<
@@ -2023,13 +2044,13 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         stageCheckout: true,
         ...(precomputedDirs !== undefined ? { precomputedDirs } : {}),
         onCleanTree: (treeOid, env) => {
-          if (speculative && treeOid === headTree) {
+          if (speculative && treeOid === predictedTree && treeOid === headTree) {
             return Effect.succeed({ kind: "tree" as const, treeOid });
           }
           // Commit a reused dirty tree inside the callback so scratch can
           // rebuild it if Git has already pruned the unreachable tree.
           return commitActualTree(treeOid, env).pipe(
-            Effect.map((staged): StageOutcome => ({ kind: "committed", staged })),
+            Effect.map((staged): StageOutcome => ({ kind: "committed", treeOid, staged })),
           );
         },
         extractStagedTreeOid: (value) => (value.kind === "tree" ? value.treeOid : undefined),
@@ -2058,10 +2079,20 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           }),
       });
       const accept = (staged: VcsDriver.VcsStagedCheckpoint) => {
+        if (speculate) {
+          recentDirtyTrees.delete(input.cwd);
+          if (outcome.treeOid !== headTree) {
+            if (recentDirtyTrees.size >= 32) {
+              const oldest = recentDirtyTrees.keys().next();
+              if (!oldest.done) recentDirtyTrees.delete(oldest.value);
+            }
+            recentDirtyTrees.set(input.cwd, { head: headCommit, tree: outcome.treeOid });
+          }
+        }
         if (dirs.gitCommonDir) fastRefs.rememberKnownCommit(dirs.gitCommonDir, staged.commitOid);
         return staged;
       };
-      if (speculative && outcome.kind === "tree" && outcome.treeOid === headTree) {
+      if (speculative && outcome.kind === "tree" && outcome.treeOid === predictedTree) {
         const result = yield* Fiber.join(speculative);
         if (Result.isSuccess(result)) {
           yield* Effect.annotateCurrentSpan("checkpoint.speculative_commit_tree", "hit");
@@ -2072,7 +2103,11 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       } else {
         yield* Effect.annotateCurrentSpan(
           "checkpoint.speculative_commit_tree",
-          speculate ? "miss_dirty" : "disabled",
+          usedDirtyPrediction && outcome.kind === "committed"
+            ? "hit_dirty"
+            : speculate
+              ? "miss_dirty"
+              : "disabled",
         );
       }
       return accept(

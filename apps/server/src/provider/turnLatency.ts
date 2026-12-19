@@ -57,6 +57,7 @@ export interface TurnLatencySample {
   readonly sessionStart?: SessionStartTiming | undefined;
   /** Until Threadlines handed the message to the agent. */
   readonly handoffMs: number;
+  readonly routeMs?: number;
   /** Where that went, when the sender measured it. */
   readonly handoffSteps?: ProviderTurnHandoffSteps | undefined;
   /** Until the agent's first visible output. */
@@ -66,6 +67,7 @@ export interface TurnLatencySample {
 /** One provider session start, as the latency samples describe it. */
 export interface SessionStartTiming {
   readonly kind: AnalyticsSessionStartKind;
+  readonly standbyAdopted?: boolean;
   /** From asking the provider to start until it had started. */
   readonly startMs: number;
 }
@@ -123,6 +125,7 @@ export const makeTurnLatencyTracker = () => {
     sessionStartedEarly: turn.sessionStartedEarly,
     ...(turn.sessionStart !== undefined ? { sessionStart: turn.sessionStart } : {}),
     handoffMs: turn.handoffMs,
+    ...(turn.routeMs !== undefined ? { routeMs: turn.routeMs } : {}),
     ...(turn.handoffSteps !== undefined ? { handoffSteps: turn.handoffSteps } : {}),
     firstOutputMs: Math.max(0, firstOutputAtMs - turn.requestedAtMs),
   });

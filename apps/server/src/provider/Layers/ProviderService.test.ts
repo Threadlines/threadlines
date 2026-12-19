@@ -797,6 +797,16 @@ it.effect(
           threadId,
           input: "hello",
           requestedAt,
+          handoffSteps: {
+            queueMs: 100,
+            prepareMs: 800,
+            checkpointMs: 200,
+            beforePrepareMs: 75,
+            restoreMs: 10,
+            buildRequestMs: 780,
+            stageMs: 720,
+            fallbackMs: 150,
+          },
           roomAgentCount: 3,
         });
         const turnEvent = (eventId: string) => ({
@@ -847,6 +857,12 @@ it.effect(
         agentStartMs: 700,
         attachmentCount: 0,
         handoffMs: 1_200,
+        handoffBeforePrepareMs: 75,
+        handoffRestoreMs: 10,
+        handoffBuildRequestMs: 780,
+        handoffStageMs: 720,
+        handoffFallbackMs: 150,
+        handoffRouteMs: 0,
       });
       const firstOutputMs = Number(sample?.firstOutputMs);
       assert.isAtLeast(firstOutputMs, 2_700);
@@ -1834,6 +1850,21 @@ it.effect(
         assert.equal(claudeWarmUp.mock.calls.length, 0);
         yield* provider.discardStandbysForCwd!(focus.cwd);
         assert.deepEqual(codexDiscards.splice(0), [savedCodex]);
+
+        const switched = asThreadId("thread-budget-switch");
+        yield* provider.warmUpStandby!(switched, {
+          ...focus,
+          threadId: switched,
+          providerInstanceId: codexInstanceId,
+        });
+        assert.equal(codexWarmUps.pop()?.threadId, switched);
+        yield* provider.startSession(switched, {
+          ...focus,
+          threadId: switched,
+          provider: claudeKind,
+          providerInstanceId: claudeAgentInstanceId,
+        });
+        assert.deepEqual(codexDiscards.splice(0), [switched]);
 
         // poolOnly skips thread-scoped Codex without burning a budget slot, and runs on pooled fx.
         yield* provider.warmUpStandby!(t1, {

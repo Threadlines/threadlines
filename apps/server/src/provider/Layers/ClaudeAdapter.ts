@@ -12057,6 +12057,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         threadId,
         provider: PROVIDER,
         providerInstanceId: boundInstanceId,
+        standbyAdopted: parked !== undefined,
         // Requested, it is always attached: Claude takes HTTP MCP servers.
         ...(input.roomTools === true ? { roomTools: true } : {}),
         status: "ready",

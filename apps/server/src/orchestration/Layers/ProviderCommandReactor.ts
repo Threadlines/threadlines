@@ -4945,7 +4945,8 @@ const make = Effect.gen(function* () {
     // On the server's clock, from when the event came in, before any wait
     // behind this thread's earlier work: the event's own time is the sender's.
     const requestedAt = receivedAt ?? (yield* nowIso);
-    const queueMs = Math.max(0, (yield* Clock.currentTimeMillis) - Date.parse(requestedAt));
+    const dequeuedAtMs = yield* Clock.currentTimeMillis;
+    const queueMs = Math.max(0, dequeuedAtMs - Date.parse(requestedAt));
     // A new turn is the user moving on after Stop, and supersedes a message
     // that was waiting on its own release or on a side answer: how this turn
     // ends decides whether the queue moves again.
@@ -5546,6 +5547,7 @@ const make = Effect.gen(function* () {
           ? yield* resolveThread(event.payload.threadId)
           : beforeRestore;
         if (beforeRestore?.worktreePath && (yield* stoppedSinceRequested)) return;
+        const restoreMs = Math.max(0, (yield* Clock.currentTimeMillis) - prepareStartedAtMs);
         const preTurnRequestKey = `${event.commandId ?? ""}:${event.payload.messageId}:${event.payload.createdAt}`;
 
         const preparedTurn = yield* checkpointHandover.withPreTurnClaim(
@@ -5680,10 +5682,11 @@ const make = Effect.gen(function* () {
                   )
                 : Effect.succeed({ ok: true as const, value: { kind: "skip" as const } });
 
-              const [sendTurnRequest, stagedCheckpoint] = yield* Effect.all(
-                [buildRequestEffect, stageCheckpointEffect],
-                { concurrency: 2 },
-              );
+              const [[buildDuration, sendTurnRequest], [stageDuration, stagedCheckpoint]] =
+                yield* Effect.all(
+                  [Effect.timed(buildRequestEffect), Effect.timed(stageCheckpointEffect)],
+                  { concurrency: 2 },
+                );
 
               if (Option.isNone(sendTurnRequest)) {
                 return { kind: "abort" as const };
@@ -5703,6 +5706,10 @@ const make = Effect.gen(function* () {
               }
 
               const checkpointStartedAtMs = yield* Clock.currentTimeMillis;
+              let claimWaitMs: number | undefined;
+              let fallbackMs: number | undefined;
+              const millis = (duration: Duration.Duration) =>
+                Math.max(0, Math.round(Duration.toMillis(duration)));
               const runFallbackCapture = () =>
                 capturePreTurnCheckpointForTurnStart({
                   threadId: event.payload.threadId,
@@ -5725,6 +5732,11 @@ const make = Effect.gen(function* () {
                       },
                     ).pipe(Effect.as(failKind));
                   }),
+                  Effect.timed,
+                  Effect.map(([duration, failure]) => {
+                    fallbackMs = millis(duration);
+                    return failure;
+                  }),
                 );
               let checkpointFailed = false;
               let checkpointFailKind: ProviderTurnHandoffCheckpointFailKind | undefined;
@@ -5734,7 +5746,10 @@ const make = Effect.gen(function* () {
                 // (for example, a 30 s git timeout), skip running the same capture
                 // a second time; otherwise verify refs and HEAD under the lock so
                 // branch switches still recapture.
-                const claimOutcome = yield* preTurnClaim.waitForInFlight;
+                const [waitDuration, claimOutcome] = yield* Effect.timed(
+                  preTurnClaim.waitForInFlight,
+                );
+                claimWaitMs = millis(waitDuration);
                 if (claimOutcome === "failed") {
                   checkpointFailKind = preTurnClaim.getFailureKind() ?? "other";
                   yield* Effect.logWarning(
@@ -6002,6 +6017,14 @@ const make = Effect.gen(function* () {
               return {
                 kind: "ready" as const,
                 sendTurnRequest: sendTurnRequest.value,
+                timings: {
+                  beforePrepareMs: Math.max(0, prepareStartedAtMs - dequeuedAtMs),
+                  restoreMs,
+                  buildRequestMs: millis(buildDuration),
+                  ...(canStagePreTurn ? { stageMs: millis(stageDuration) } : {}),
+                  ...(claimWaitMs !== undefined ? { claimWaitMs } : {}),
+                  ...(fallbackMs !== undefined ? { fallbackMs } : {}),
+                },
                 checkpointStartedAtMs,
                 checkpointEndedAtMs,
                 checkpointFailed,
@@ -6172,6 +6195,7 @@ const make = Effect.gen(function* () {
               : {}),
             ...(resend !== undefined ? { resend } : {}),
             handoffSteps: {
+              ...preparedTurn.timings,
               queueMs,
               prepareMs: checkpointStartedAtMs - prepareStartedAtMs,
               checkpointMs: checkpointEndedAtMs - checkpointStartedAtMs,
