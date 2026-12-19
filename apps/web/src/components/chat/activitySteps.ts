@@ -1171,7 +1171,7 @@ function mcpDraft(rawCall: ResolvedMcpCall, options: StepWordingOptions = {}): S
       };
     }
   }
-  // A command card for the user (docs/terminal-command-runs.md): the card
+  // A command card for the user: the card
   // itself shows in the chat, so the step only says it was asked.
   if (call.server === "threadlines_commands" && tool === "ask_user_to_run") {
     const wording = phrase("Asked you to run a command", "Asking you to run a command");

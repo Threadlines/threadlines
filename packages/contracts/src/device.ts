@@ -1,5 +1,5 @@
 /**
- * Simulators and emulators on the server's machine (docs/design/devices.md).
+ * Simulators and emulators on the server's machine.
  *
  * The server owns them the way it owns terminals; clients watch and touch them
  * through the `device.*` RPCs and the device channel, agents through the

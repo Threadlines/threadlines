@@ -11331,7 +11331,7 @@ describe("Settings search rows", () => {
     await __resetLocalApiForTests();
   });
 
-  // The drift check's rendered half (docs/design/settings-search.md): every
+  // The drift check's rendered half: every
   // live row draws its own place, alone as a result does, and a page draws
   // exactly the live rows the search says are shown here.
   it("draws every live row as its own place, alone and on its page", async () => {

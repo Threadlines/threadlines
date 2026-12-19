@@ -1,6 +1,6 @@
 /**
  * List, boot, shut down and screenshot through the device hub, with the hub's
- * session token on every request (docs/design/devices.md). Ported from T3
+ * session token on every request. Ported from T3
  * Code's DeviceHubOperations.
  */
 import {

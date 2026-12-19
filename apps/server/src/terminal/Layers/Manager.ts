@@ -260,7 +260,7 @@ interface TerminalSessionState {
   historyAppendedTotal: number;
   /** Basename of the shell spawned last, e.g. `zsh`. */
   shellName: string | null;
-  /** A suggested command this tab is carrying out (docs/terminal-command-runs.md). */
+  /** A suggested command this tab is carrying out. */
   commandRun: ActiveCommandRun | null;
   /** An `insert` the user pressed Enter on, followed until the command it started ends. */
   followedInsert: FollowedInsert | null;
@@ -1640,7 +1640,7 @@ interface TerminalManagerOptions {
   logsDir: string;
   /**
    * Hides watched keys in a run's rendered output before it is cut to its
-   * tail, so a cut can't leave part of one (docs/design/secret-scrubbing.md).
+   * tail, so a cut can't leave part of one.
    */
   scrubText?: (text: string, options?: { readonly cutTail?: boolean }) => string;
   historyLineLimit?: number;
@@ -1710,7 +1710,7 @@ function metadataView(event: TerminalStreamEvent): TerminalStreamEvent | null {
   }
 }
 
-/** One tab in a thread's list (docs/terminal.md), as kept on disk. */
+/** One tab in a thread's list, as kept on disk. */
 interface CatalogTab {
   readonly terminalId: string;
   readonly number: number;
@@ -2435,7 +2435,7 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
       );
     });
 
-    // Each thread's tab list (docs/terminal.md): which tabs exist, their
+    // Each thread's tab list: which tabs exist, their
     // numbers and folders, the same for every device. Read from disk the
     // first time it is needed; a thread whose history files predate tab lists
     // gets one built from them, so nobody loses a tab on upgrade. Changed only
@@ -4220,7 +4220,7 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
       });
 
     /**
-     * The first free tab of `candidates` (docs/terminal-command-runs.md): a
+     * The first free tab of `candidates`: a
      * live one (see takeIfFree), or one with no shell and no saved output.
      * Null when none is. Call with the thread's lock held.
      */
@@ -4436,7 +4436,7 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
     /**
      * `open` for one tab, with the thread's lock held. A tab that exists is
      * shown as it is: its shell is never stopped because the thread's folder
-     * or environment moved on (docs/terminal.md). The snapshot's cwd says
+     * or environment moved on. The snapshot's cwd says
      * where it really runs, and moving it is the user's call (`restart`).
      */
     const openTab = Effect.fn("terminal.openTab")(function* (

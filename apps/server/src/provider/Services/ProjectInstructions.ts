@@ -1,6 +1,6 @@
 /**
- * ProjectInstructions: the project's text a provider session starts with
- * (docs/design/project-brief-notes.md, "Delivery"). `ProviderService` asks
+ * ProjectInstructions: the project's text a provider session starts with.
+ * `ProviderService` asks
  * it at every adapter start, recovery included, so a session gets the
  * project as it is when it starts, whoever started it.
  */

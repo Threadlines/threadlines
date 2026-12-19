@@ -1723,7 +1723,7 @@ describe("decider child threads", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Children on a linked computer (docs/design/fleet.md, Part 2)
+// Children on a linked computer
 // ---------------------------------------------------------------------------
 
 const MAC_MINI = EnvironmentId.make("env-mac-mini");

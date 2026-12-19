@@ -1,5 +1,5 @@
 /**
- * The matching behind hiding a printed key (docs/design/secret-scrubbing.md):
+ * The matching behind hiding a printed key:
  * a registry of watched values, each with its forms, and the functions every
  * hook uses to replace them with `[NAME hidden]`. Synchronous and pure apart
  * from its own state, so the provider path pays no effect overhead and the

@@ -105,7 +105,7 @@ export interface EventNdjsonLoggerOptions {
   readonly stream: EventNdjsonStream;
   /**
    * Rewrites each record's JSON line before it is written: the native log
-   * hides saved keys this way (docs/design/secret-scrubbing.md). A value's
+   * hides saved keys this way. A value's
    * JSON-escaped form is one the scrubber looks for, so a key inside a string
    * is found whole.
    */

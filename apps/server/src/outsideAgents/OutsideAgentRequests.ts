@@ -1,7 +1,6 @@
 /**
  * Outside agents' starts, sends and stops, by the caller's request id
- * (migration 089, `outside_agent_requests`; docs/design/outside-agents.md,
- * "Retries").
+ * (migration 089, `outside_agent_requests`).
  *
  * A start or send claims its (connection, requestId) once its checks pass and
  * before it dispatches anything: `starting`, with the input's hash and the

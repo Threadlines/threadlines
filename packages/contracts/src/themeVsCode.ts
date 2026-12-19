@@ -1,5 +1,5 @@
 /**
- * VS Code themes (docs/design/custom-themes.md, "VS Code themes"): color
+ * VS Code themes: color
  * themes from extensions on the Open VSX store, which the server searches and
  * turns into Threadlines themes to try. Only extensions under an open license
  * are listed.

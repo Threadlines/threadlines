@@ -1,6 +1,6 @@
 /**
- * How the latest batch of threads moving to a computer is going
- * (docs/design/fleet.md, Part 3c), for that computer's Fleet row and page:
+ * How the latest batch of threads moving to a computer is going,
+ * for that computer's Fleet row and page:
  * "Moving 3 threads here: 1 moved, 2 waiting for their agents", then, for a
  * while after the last answer, "Moved 3 threads to Windows PC." or how many,
  * naming every one that didn't move and why.

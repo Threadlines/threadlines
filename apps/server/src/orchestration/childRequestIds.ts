@@ -1,5 +1,5 @@
 /**
- * Ids for child threads (docs/design/child-threads.md), derived rather than
+ * Ids for child threads, derived rather than
  * random so every retry lands on the same work.
  *
  * A provider can retry a tool call and the server can crash halfway through

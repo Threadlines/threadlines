@@ -1,5 +1,5 @@
 /**
- * The Scheduled page's pure parts (docs/design/fleet.md, Part 6): how runs
+ * The Scheduled page's pure parts: how runs
  * and times read, the task form's state, checks and the draft it saves, and
  * the agents' check-backs it lists beside the tasks.
  * Which computers it lists and its search params are in scheduledShell.logic.ts.
@@ -512,7 +512,7 @@ export interface WebhookFilterRow {
 }
 
 /**
- * An event task's start as the form edits it (docs/design/event-tasks.md):
+ * An event task's start as the form edits it:
  * every part is kept while another is picked, so switching GitHub to Any
  * service and back loses nothing. `webhookCadenceOf` makes the cadence it
  * saves. The `…Chosen` flags say the user set that part: until then the
@@ -885,7 +885,7 @@ export interface ScheduledTaskForm {
    * then, switching to a cron rule starts from the schedule picked so far.
    */
   readonly cronChosen: boolean;
-  /** An event task's start (docs/design/event-tasks.md), kept while another kind is picked. */
+  /** An event task's start, kept while another kind is picked. */
   readonly webhook: WebhookForm;
   readonly timeZone: string;
   /**
@@ -901,8 +901,7 @@ export interface ScheduledTaskForm {
 
 /**
  * The access a new event task starts with: "ask before changes"
- * (approval-required). Text strangers write lands in its runs' prompts
- * (docs/design/event-tasks.md, Safety defaults).
+ * (approval-required). Text strangers write lands in its runs' prompts.
  */
 export const EVENT_TASK_RUNTIME_MODE: RuntimeMode = "approval-required";
 

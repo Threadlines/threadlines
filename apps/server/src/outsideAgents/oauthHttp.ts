@@ -1,5 +1,5 @@
 /**
- * Outside agents' OAuth routes (docs/design/outside-agents.md, "Endpoints"):
+ * Outside agents' OAuth routes:
  * the server is its own authorization server for `/mcp/connect`.
  *
  * - `GET /.well-known/oauth-protected-resource/mcp/connect` (RFC 9728) and

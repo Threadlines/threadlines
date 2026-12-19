@@ -66,7 +66,7 @@ import {
 } from "./ProjectSetupRepository.ts";
 
 /**
- * The computer a project is set up on (docs/design/fleet.md, Part 8). One
+ * The computer a project is set up on. One
  * start call carries everything, files included; the job then runs here on
  * its own: clone into a staging folder only it made, add the extra remotes
  * and submodules, write the files, move the copy into place (the point of no

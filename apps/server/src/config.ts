@@ -45,7 +45,7 @@ export interface ServerDerivedPaths {
   readonly environmentIdPath: string;
   readonly serverRuntimeStatePath: string;
   readonly secretsDir: string;
-  /** Keys agents asked for, kept for their commands (docs/design/secret-requests.md). */
+  /** Keys agents asked for, kept for their commands. */
   readonly agentSecretsDir: string;
   /** Shared by dev and userdata: speech models are large and platform-wide. */
   readonly speechModelsDir: string;

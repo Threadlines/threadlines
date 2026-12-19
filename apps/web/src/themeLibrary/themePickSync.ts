@@ -1,6 +1,6 @@
 /**
- * "Same theme on all my devices" (docs/design/custom-themes.md, "Storage and
- * devices"). With the device's switch on, it shows the shared pick, the theme
+ * "Same theme on all my devices".
+ * With the device's switch on, it shows the shared pick, the theme
  * last picked on any device with the switch on, and the themes the user
  * picks here become it.
  *

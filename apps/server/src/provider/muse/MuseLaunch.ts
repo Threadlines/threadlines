@@ -1,8 +1,7 @@
 /**
  * How a `muse serve` host is launched for each kind of work: its flags, the
  * permission profile and approval mode its session selects, and its
- * environment. Pure, so the table is tested on its own
- * (docs/providers/muse-code-plan.md, "Launch flags and session settings").
+ * environment. Pure, so the table is tested on its own.
  *
  * A host's flags and its sessions' profile are fixed for the host's life
  * (a same-host resume keeps the old profile), so any change between turns
@@ -61,8 +60,7 @@ export interface MuseHostProfileInput {
 }
 
 /**
- * The flags, profile and approval mode for one host. See the table in
- * docs/providers/muse-code-plan.md.
+ * The flags, profile and approval mode for one host.
  */
 export function museHostProfile(input: MuseHostProfileInput): MuseHostProfile {
   const contributor =

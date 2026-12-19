@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 /**
- * Packing a thread to move it to a linked computer (docs/design/fleet.md,
- * Part 3, "Export on A"): what its checkout holds that the other computer
+ * Packing a thread to move it to a linked computer:
+ * what its checkout holds that the other computer
  * can't get from the remote (unpushed commits as a git bundle, tracked
  * changes as a binary diff, untracked files byte for byte), its messages'
  * attachments, and its history, as one payload file with a part table and a
@@ -610,7 +610,7 @@ export interface MoveExportInput {
   };
   readonly agent: ModelSelection;
   /**
-   * The agent session to carry (docs/design/fleet.md, Part 3d), when the
+   * The agent session to carry, when the
    * other computer takes it and its agent is the same driver. It goes only
    * within both caps; past either, the move goes without it and says why.
    */
@@ -641,7 +641,7 @@ export interface MoveExportInput {
 }
 
 /**
- * A room as the move carries it (docs/design/fleet.md, Part 3f, (i)), for a
+ * A room as the move carries it, for a
  * computer that takes rooms: its agents' records (with the agent each moves
  * as) and the sessions to carry, one per agent of the same driver there.
  * Its messages keep their room fields.
@@ -986,7 +986,7 @@ function writeSharerExport(
 
 /**
  * The attachments a move carries, one part each: its history's messages', and
- * its queued messages' (docs/design/fleet.md, Part 3e, (e)). A missing one
+ * its queued messages'. A missing one
  * travels as its name alone.
  */
 function attachmentParts(
@@ -1201,8 +1201,8 @@ interface ScratchEntry {
 }
 
 /**
- * Every file under a general chat's folder (docs/design/fleet.md, Part 3e,
- * (d)), with Part 3's rules for new files: regular files keep their
+ * Every file under a general chat's folder,
+ * with Part 3's rules for new files: regular files keep their
  * executable bit, symbolic links go as their text, anything else refuses the
  * move. A folder that was never made has no files.
  */
@@ -1353,7 +1353,7 @@ function roomManifestOf(
 }
 
 /**
- * Packs a General Chats thread (docs/design/fleet.md, Part 3e, (d)): every
+ * Packs a General Chats thread: every
  * file in its folder, its attachments and its history, and its session. No
  * bundle and no diff. The folder is listed before and after packing (path,
  * size, time); a change means it packs once more, then gives up.

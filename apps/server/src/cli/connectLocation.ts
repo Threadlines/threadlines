@@ -1,6 +1,6 @@
 /**
- * Where the `threadlines` command finds Threadlines on this computer
- * (docs/design/outside-agents.md, "Finding Threadlines"): the data folder
+ * Where the `threadlines` command finds Threadlines on this computer:
+ * the data folder
  * (`--base-dir`, else THREADLINES_HOME, else `~/.threadlines`), its
  * `userdata` folder (`dev` with `--dev`), the running server's port from
  * `server-runtime.json`, and the command's own sign-ins beside it.

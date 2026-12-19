@@ -1,6 +1,6 @@
 /**
- * The tint glass text needs over a theme's still (docs/design/custom-themes.md,
- * "The fallback can't remeasure"): when the app shows the still instead of the
+ * The tint glass text needs over a theme's still:
+ * when the app shows the still instead of the
  * live frame (phones, Motion: Still, a failed frame), one layout-independent
  * tint covers every text surface. It comes from the per-channel color box of
  * the whole still, measured at its full size so no thin bright or dark

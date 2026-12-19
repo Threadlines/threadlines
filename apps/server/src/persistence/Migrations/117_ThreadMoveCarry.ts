@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * A thread moves with what it had going (docs/design/fleet.md, Part 3e):
+ * A thread moves with what it had going:
  *
  * - `move_restore_owed_json` on `projection_threads`: what a move that didn't
  *   happen owes the thread back (`OrchestrationThread.moveRestoreOwed`), null

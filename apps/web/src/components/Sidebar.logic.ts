@@ -987,7 +987,7 @@ export function isThreadDone(
      */
     readonly childWrapUp?: { readonly parentDone: boolean } | null;
     /**
-     * Its project's lead chat (docs/design/lead-chat.md): kept like a pinned
+     * Its project's lead chat: kept like a pinned
      * thread, so no idle or pull request rule files it away.
      */
     readonly lead?: boolean;
@@ -1286,7 +1286,7 @@ export function isUnreadFinishedWork(entry: {
 
 /**
  * Whether an inbox row stays at the top of its list: pinned, or its project's
- * lead chat (docs/design/lead-chat.md). The sort, the fold, the custom order
+ * lead chat. The sort, the fold, the custom order
  * and the line under the pins all read this one rule.
  */
 export function staysOnTop(entry: {
@@ -1664,7 +1664,7 @@ export function windowInboxThreads<T>(input: {
 // ── Child thread families ────────────────────────────────────────────
 //
 // A thread whose agent started threads of its own heads a family: the parent
-// plus the children still attached to it (docs/design/child-threads.md). The
+// plus the children still attached to it. The
 // inbox shows a family as one row with a summary line that opens in place,
 // so an agent that starts five threads costs the list one seat, not six.
 
@@ -1686,7 +1686,7 @@ export function attachedParentKeyOf(
  * The key of the family a thread sits in: its attached parent on its own
  * computer, or the thread on another computer whose agent started it there
  * (`remoteOrigin`). Keys are environment-scoped, so a family can span two
- * computers (docs/design/fleet.md, Part 5).
+ * computers.
  */
 export function familyParentKeyOf(
   thread: Pick<
@@ -1770,7 +1770,7 @@ export function hasLeftLiveFamily(
  * that computer's status words for a thread it runs, or how far a start has
  * got before there is a thread (`RemoteChildRequestStatus`). `setting_up`:
  * a child started here whose thread isn't made yet (its worktree is cut
- * first, docs/design/thread-setup-state.md).
+ * first).
  */
 export type InboxRemoteChildPhase = AgentThreadStatusWord | RemoteChildRequestStatus | "setting_up";
 
@@ -2111,7 +2111,7 @@ export function wasOpenThreadInLiveFamily<E extends InboxFamilyEntry>(input: {
 
 /**
  * A parent's open family: the members the sidebar draws under its row and
- * the family tabs show (docs/design/lead-chat.md, "Family tabs"). One rule
+ * the family tabs show. One rule
  * for both, so they never disagree. Null when the parent heads no live
  * family (wrapped, or no members left).
  */
@@ -2612,7 +2612,7 @@ export function childThreadsHoverLine(summary: ChildThreadsSummary): string {
 // ── Families across computers ────────────────────────────────────────
 //
 // A thread an agent on one computer started on another belongs to its
-// parent's family (docs/design/fleet.md, Part 5). Where the app has the
+// parent's family. Where the app has the
 // child's computer, the child row is the real thread. Where it doesn't, the
 // parent's own record of the child stands in for it, with its last known
 // status, and so does a start that has no thread there yet.

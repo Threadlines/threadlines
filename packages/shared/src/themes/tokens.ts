@@ -1,6 +1,6 @@
 /**
- * A theme's full token set from its dozen seed colors
- * (docs/design/custom-themes.md, "What a theme is"). The derivation follows
+ * A theme's full token set from its dozen seed colors.
+ * The derivation follows
  * the built-in elevation ladder in apps/web/src/index.css: frame and chrome,
  * canvas, rails, cards and popovers step in OKLCH lightness from the seed
  * background, keeping its hue, and the translucent washes are the theme's own

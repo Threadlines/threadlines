@@ -1,6 +1,6 @@
 /**
- * Hosts a theme's live backdrop behind the window (docs/design/custom-themes.md,
- * "The backdrop runtime"): the sandboxed frame, the still-image fallback, and
+ * Hosts a theme's live backdrop behind the window:
+ * the sandboxed frame, the still-image fallback, and
  * the bridge messages. The app computes zones, conditions and activity and
  * passes them in; this component only relays them and reports status.
  *

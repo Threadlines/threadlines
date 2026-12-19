@@ -1,6 +1,6 @@
 /**
  * What the `threadlines` command prints for each tool's result, and the exit
- * code it ends with (docs/design/outside-agents.md, "Exit codes"). Short
+ * code it ends with. Short
  * plain text: the status, then the newest reply when it waited. `--json`
  * prints the results as they came instead.
  */

@@ -1,6 +1,6 @@
 /**
- * Settings › Appearance, the theme parts (docs/design/custom-themes.md,
- * "Switching", "Library actions" and "Showcase"): New theme and Import, Glass
+ * Settings › Appearance, the theme parts:
+ * New theme and Import, Glass
  * and Motion side by side, what the running art costs on this computer, and
  * the gallery (your themes across computers, the starters and the built-ins,
  * under filters, each library theme with its menu; or the Showcase). The

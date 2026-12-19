@@ -1,6 +1,6 @@
 /**
- * Threads queued to move together (`moves.queueMany`, docs/design/fleet.md,
- * Part 3c): one row per batch, with every thread asked for and the queued
+ * Threads queued to move together (`moves.queueMany`):
+ * one row per batch, with every thread asked for and the queued
  * move each got, and the refusals given at queue time. `moves.batchStatus`
  * reads it with each thread's own move state; nothing else changes it.
  */

@@ -1,6 +1,6 @@
 /**
  * Throwaway homes for side runtimes: the locked-down runtime a room's side
- * answer or review runs in (docs/design/rooms-slice-2.md). A driver whose CLI
+ * answer or review runs in. A driver whose CLI
  * keeps its settings, sign-in and hooks in one folder (Codex's `CODEX_HOME`,
  * Grok's `GROK_HOME`) points the side runtime at a fresh one, so nothing the
  * user set up loads there.

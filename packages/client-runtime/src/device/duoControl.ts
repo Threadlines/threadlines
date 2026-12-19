@@ -1,6 +1,6 @@
 // @effect-diagnostics globalTimers:off - The stream owns this browser control queue and its timeout.
 /**
- * iPhone Duo hinge and stance commands (docs/design/devices.md, "Round 2").
+ * iPhone Duo hinge and stance commands.
  * Ported from T3 Code's duoControl.ts (MIT, see NOTICE) without the pinch
  * gesture of its 3D view. Commands travel as tagged messages on the iOS input
  * socket; one waits for the helper's reply at a time, and a newer one replaces

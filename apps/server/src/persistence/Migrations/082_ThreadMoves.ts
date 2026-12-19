@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * Moving a thread to a linked computer (docs/design/fleet.md, Part 3).
+ * Moving a thread to a linked computer.
  *
  * - `projection_threads.move_json`: on the computer it leaves, the move under
  *   way or done (OrchestrationThreadMove).

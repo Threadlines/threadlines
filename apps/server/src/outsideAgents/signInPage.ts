@@ -1,6 +1,5 @@
 /**
- * The browser page an outside agent opens to sign in
- * (docs/design/outside-agents.md, "What the user does"). One self-contained
+ * The browser page an outside agent opens to sign in. One self-contained
  * page with no external loads: it shows the code to match in Threadlines,
  * polls the sign-in's status, and hands the answer to the agent by going to
  * the callback it is given. Every way a sign-in ends has its own line.

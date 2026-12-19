@@ -1,5 +1,5 @@
 /**
- * Event tasks' public addresses on the relay (docs/design/event-tasks.md),
+ * Event tasks' public addresses on the relay,
  * as the scheduled-task pipeline sees them. The relay mints a hook per event
  * task; webhook requests to it are sealed to this computer's hook key, held
  * at the relay until acknowledged (24 hours at most), and handed over on the

@@ -42,7 +42,7 @@ describe("provider replays", () => {
     }
   }
 
-  // Hiding a printed key (docs/design/secret-scrubbing.md), end to end through
+  // Hiding a printed key, end to end through
   // the real Codex adapter and ingestion: a phrase the recording streams in
   // pieces, and a child's answer that ingestion joins from pieces, are
   // watched. No stored event and nothing in the final thread may hold them,

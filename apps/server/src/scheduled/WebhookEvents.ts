@@ -1,5 +1,5 @@
 /**
- * Event tasks' pipeline (docs/design/event-tasks.md, "The pipeline"): events
+ * Event tasks' pipeline: events
  * from the relay, from this computer's own port, from "Send a test event"
  * and from "Run with this event" are each stored first (`received`), then
  * processed one task at a time, in the order they arrived, through the
@@ -373,8 +373,8 @@ export const makeWebhookEvents = (deps: WebhookPipelineDeps) =>
     // -------------------------------------------------------------------------
 
     /**
-     * The checks, in order, for one event of `task` (docs/design/event-tasks.md
-     * steps 1-8), without writing anything: where it would go, and what its
+     * The checks, in order, for one event of `task`,
+     * without writing anything: where it would go, and what its
      * run would be.
      */
     const check = (

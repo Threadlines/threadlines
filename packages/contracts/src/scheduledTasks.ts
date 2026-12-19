@@ -13,7 +13,7 @@ import {
 import { ModelSelection, ProviderInteractionMode, RuntimeMode } from "./orchestration.ts";
 
 /**
- * Scheduled tasks (docs/design/fleet.md, Part 6). Each computer's server
+ * Scheduled tasks. Each computer's server
  * keeps its own tasks and starts their runs while Threadlines is running on
  * it; a client lists the tasks of every connected computer that has the
  * `scheduledTasks` capability. A run is an ordinary thread (or a follow-up in
@@ -33,7 +33,7 @@ export const ScheduledTaskDate = Schema.String.check(Schema.isPattern(/^\d{4}-\d
 export type ScheduledTaskDate = typeof ScheduledTaskDate.Type;
 
 /**
- * One test on a field of an event (docs/design/event-tasks.md). `path` reads
+ * One test on a field of an event. `path` reads
  * `headers.<name>`, `query.<name>`, or the body (anything else; a `body.`
  * prefix is accepted too); `[]` fans out over an array
  * (`issue.labels[].name`). Values compare as strings; a missing or null field
@@ -120,8 +120,8 @@ export const WebhookSignature = Schema.Struct({
 export type WebhookSignature = typeof WebhookSignature.Type;
 
 /**
- * An event task's start: an outside service sends the computer an event
- * (docs/design/event-tasks.md). `source` "github" carries `github` and always
+ * An event task's start: an outside service sends the computer an event.
+ * `source` "github" carries `github` and always
  * checks GitHub's signature; "any" checks `signature` when set.
  */
 export const ScheduledTaskWebhookCadence = Schema.Struct({
@@ -469,7 +469,7 @@ export const ScheduledTaskListRunsResult = Schema.Struct({
 export type ScheduledTaskListRunsResult = typeof ScheduledTaskListRunsResult.Type;
 
 // ---------------------------------------------------------------------------
-// Event tasks (docs/design/event-tasks.md)
+// Event tasks
 // ---------------------------------------------------------------------------
 
 export const ScheduledTaskIdInput = Schema.Struct({ id: ScheduledTaskId });

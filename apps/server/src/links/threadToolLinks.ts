@@ -1,6 +1,6 @@
 /**
- * The thread tools' view of linked computers (docs/design/fleet.md, "Tools
- * (A)"): which computers there are, what each offers (its peer.describe,
+ * The thread tools' view of linked computers:
+ * which computers there are, what each offers (its peer.describe,
  * reused for five minutes and refreshed on use), and reads of threads there.
  */
 import type { AgentThreadReadResult, EnvironmentId } from "@threadlines/contracts";

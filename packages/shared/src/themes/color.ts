@@ -1,5 +1,5 @@
 /**
- * Color math for themes (docs/design/custom-themes.md): parsing the color
+ * Color math for themes: parsing the color
  * forms the app's tokens use, OKLCH for deriving shades, WCAG contrast, and
  * alpha compositing the way the browser does it (in sRGB).
  *

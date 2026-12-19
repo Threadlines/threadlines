@@ -1246,7 +1246,7 @@ export function projectRuntimeEventToActivities(
                 }
               : {}),
             // The app the call's tool ships; its card loads the rest by the
-            // call's id (docs/mcp-apps.md).
+            // call's id.
             ...(event.payload.mcpApp && event.itemId
               ? {
                   mcpApp: {

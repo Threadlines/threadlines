@@ -1,7 +1,7 @@
 /**
  * The theme store's state machine, apart from the DOM and the network so it
- * can be tested anywhere (docs/design/custom-themes.md, "Applying a theme"
- * and "Trying"). `themeStore.ts` builds the one instance the app uses, with
+ * can be tested anywhere.
+ * `themeStore.ts` builds the one instance the app uses, with
  * the browser's storage, timers and library reads, and applies its active
  * theme to the document.
  *

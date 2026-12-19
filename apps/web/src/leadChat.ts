@@ -1,5 +1,5 @@
 /**
- * A project's lead chat on the client (docs/design/lead-chat.md): which
+ * A project's lead chat on the client: which
  * thread leads each project, what a thread's menu offers about it, and the
  * command that changes it. The rules themselves are the server's
  * (@threadlines/shared/projectLead); the client reads them first so a

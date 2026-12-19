@@ -499,8 +499,8 @@ export const DesktopThemeSchema = Schema.Literals(["light", "dark", "system"]);
 const DesktopWindowColorSchema = Schema.String.check(Schema.isPattern(/^#[0-9a-fA-F]{6}$/));
 
 /**
- * The window's own colors under a custom theme (docs/design/custom-themes.md,
- * "Desktop"): what shows before the page paints, and the Windows and Linux
+ * The window's own colors under a custom theme:
+ * what shows before the page paints, and the Windows and Linux
  * title bar buttons.
  */
 export const DesktopThemeColorsSchema = Schema.Struct({
@@ -521,8 +521,8 @@ export const DesktopThemeAppearanceSchema = Schema.Struct({
 export type DesktopThemeAppearance = typeof DesktopThemeAppearanceSchema.Type;
 
 /**
- * Power and heat, for a theme's live art (docs/design/custom-themes.md,
- * "Performance"): on battery it slows, and a `serious` or `critical` thermal
+ * Power and heat, for a theme's live art:
+ * on battery it slows, and a `serious` or `critical` thermal
  * state or a lowered CPU speed limit makes it still.
  */
 export const DesktopPowerStateSchema = Schema.Struct({
@@ -721,7 +721,7 @@ export const DesktopQuitConfirmationRequestSchema = Schema.Struct({
 });
 
 /**
- * "Move them to <computer> and quit" (docs/design/fleet.md, Part 3c): the
+ * "Move them to <computer> and quit": the
  * page queued the working threads as batch `batchId` (`moves.queueMany`) and
  * hands the quit's wait to the main process (`desktop:quit-after-moves`).
  * From then on hiding or closing the window doesn't answer the quit with no,
@@ -759,7 +759,7 @@ export type DesktopBackgroundOptionsPatch = typeof DesktopBackgroundOptionsPatch
 
 /**
  * The `threadlines` command on this computer's PATH, as the desktop app put
- * it there (docs/design/outside-agents.md, "Putting it on PATH"); Settings ›
+ * it there; Settings ›
  * Connections › Agents shows it.
  */
 export const DesktopCliCommandStatusSchema = Schema.Struct({
@@ -2520,8 +2520,8 @@ export interface EnvironmentApi {
     ) => Promise<ComputerDisconnectChromeResult>;
   };
   /**
-   * Simulators and emulators on the environment's machine
-   * (docs/design/devices.md). Only for servers that advertise `devices`.
+   * Simulators and emulators on the environment's machine.
+   * Only for servers that advertise `devices`.
    */
   device: {
     list: (input: DeviceListInput) => Promise<DeviceServiceState>;
@@ -2633,7 +2633,7 @@ export interface EnvironmentApi {
      *  for the same reason. */
     readCommandOutput?: (input: ProviderCommandOutputInput) => Promise<ProviderCommandOutputResult>;
   };
-  /** MCP app cards (docs/mcp-apps.md). Optional so newer clients can still
+  /** MCP app cards. Optional so newer clients can still
    *  connect to older Threadlines servers. */
   mcpApps?: {
     load: (input: McpAppLoadInput) => Promise<McpAppLoadResult>;
@@ -2735,7 +2735,7 @@ export interface EnvironmentApi {
     reportViewerTheme?: (input: AgentPageViewerThemeInput) => Promise<void>;
   };
   /**
-   * Suggested commands run from the chat (docs/terminal-command-runs.md).
+   * Suggested commands run from the chat.
    * Optional so newer clients can still connect to older servers; the
    * environment descriptor's `commandRuns` capability says it is there.
    */

@@ -1,6 +1,6 @@
 /**
- * The Showcase repository's checks and list (docs/design/custom-themes.md,
- * "Showcase"). Threadlines/themes' workflows run it from a pinned Threadlines
+ * The Showcase repository's checks and list.
+ * Threadlines/themes' workflows run it from a pinned Threadlines
  * commit; it never runs code from the repository it reads.
  *
  *   node scripts/theme-showcase.ts check <repo> [--base <sha> --author <login> [--trusted]]

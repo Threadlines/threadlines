@@ -1,6 +1,6 @@
 /**
- * `threadlines connect` (docs/design/outside-agents.md, "The `threadlines`
- * command" and "Sign-in"): signs the command in to this computer's
+ * `threadlines connect`:
+ * signs the command in to this computer's
  * Threadlines as an ordinary OAuth client of `/mcp/connect`. Nothing on the
  * server is special for it; the user approves it in the app like any agent.
  *

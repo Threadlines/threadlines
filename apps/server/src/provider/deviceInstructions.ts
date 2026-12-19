@@ -1,5 +1,5 @@
 /**
- * The device tools, introduced to a model (docs/design/devices.md).
+ * The device tools, introduced to a model.
  *
  * Sent only to sessions started with `deviceTools`. An agent picks between
  * these tools, `simctl`/`adb` and its own habits before it opens anything, so

@@ -115,7 +115,7 @@ import {
 } from "./ThreadsSettings";
 
 /**
- * How the settings search draws each settings row (docs/design/settings-search.md).
+ * How the settings search draws each settings row.
  *
  * - `live`: the row's own component, the one its page draws, so a result is
  *   the real switch, menu or field and works where it stands.

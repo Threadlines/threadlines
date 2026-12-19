@@ -1,6 +1,6 @@
 /**
  * GoalWaitReactor - pauses a thread's goal while the thread waits, and
- * resumes it when the wait ends (docs/design/goal-wait-pause.md).
+ * resumes it when the wait ends.
  *
  * Watches the events that change what a thread with a goal waits on (its
  * cards, the threads it started, its session, its goal) and the scheduler's

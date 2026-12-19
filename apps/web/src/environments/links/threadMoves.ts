@@ -1,5 +1,5 @@
 /**
- * Moving a thread to a linked computer (docs/design/fleet.md, Part 3), as
+ * Moving a thread to a linked computer, as
  * this app reaches it: the `moves.*` calls go to the computer the thread is
  * on, through this app's own connection to it, and the move is offered only
  * where that computer can make one.

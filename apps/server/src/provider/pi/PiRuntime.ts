@@ -1,6 +1,6 @@
 /**
  * PiRuntime — the copy of Pi that Threadlines installs, for a computer with
- * no `pi` of its own (docs/providers/pi-plan.md, "Install and update").
+ * no `pi` of its own.
  *
  * Pi is an npm package, so it is installed the way npm community agents are
  * (`AcpRegistryInstaller`): `npm install` with Threadlines' own Node.js into

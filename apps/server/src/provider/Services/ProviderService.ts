@@ -99,8 +99,8 @@ export interface ProviderServiceShape {
   ) => Effect.Effect<ProviderSession, ProviderServiceError>;
 
   /**
-   * Starts a session before its first message, while the user types
-   * (docs/early-agent-start.md). Reserves at once and starts in the
+   * Starts a session before its first message, while the user types.
+   * Reserves at once and starts in the
    * background, so it never holds up the caller. It isn't the thread's until something uses
    * it (`adoptEarlySession`, or any turn, goal, review or voice call): until
    * then its events should be ignored, and it stops on its own once the
@@ -421,8 +421,8 @@ export interface ProviderServiceShape {
 
   /**
    * Ends every runtime of a thread and proves it gone, before the thread
-   * moves to another computer (docs/design/fleet.md, Part 3b, "The
-   * barrier"): each session whose key belongs to the thread (its own agent,
+   * moves to another computer:
+   * each session whose key belongs to the thread (its own agent,
    * room agents, side answers, early starts) is stopped, then every driver
    * confirms its processes, and what they started, exited. `unconfirmed`
    * when any can't be proven, with why. It doesn't fence the thread: the
@@ -432,7 +432,7 @@ export interface ProviderServiceShape {
 
   /**
    * The thread's own agent session, to carry with the thread to another
-   * computer (docs/design/fleet.md, Part 3d): read from its saved binding
+   * computer: read from its saved binding
    * through the driver that wrote it. Null when the thread has none, or its
    * driver can't carry one. Read while the thread is quiesced and fenced,
    * so its files no longer change.
@@ -468,7 +468,7 @@ export interface ProviderServiceShape {
   /**
    * Ends the thread's own agent session and forgets its resume cursor, so the
    * next start opens a new conversation: a carried session that can't be
-   * used here (docs/design/fleet.md, Part 3d).
+   * used here.
    */
   readonly dropResumeCursor: (threadId: ThreadId) => Effect.Effect<void, ProviderServiceError>;
 
@@ -551,7 +551,7 @@ export interface ProviderServiceShape {
   /**
    * The running session of one agent of a thread, by its session key, for an
    * operation that must reach exactly that agent's runtime (an MCP app card
-   * calling the MCP server its agent used, docs/mcp-apps.md). `recover`
+   * calling the MCP server its agent used). `recover`
    * starts the session again from its binding; otherwise a session that is
    * not running answers null, as does one bound to another provider instance
    * than `providerInstanceId`.

@@ -45,8 +45,8 @@ export const makeThreadMoveContextReader = Effect.gen(function* () {
         project?.kind === "general-chat"
           ? null
           : (thread.worktreePath ?? project?.workspaceRoot ?? null);
-      // Its attached children, its parent (whose move a child's goes with,
-      // docs/design/fleet.md, Part 3f, (g)), and every other thread in the
+      // Its attached children, its parent (whose move a child's goes with),
+      // and every other thread in the
       // same checkout.
       const neighbors = yield* sql<{ readonly threadId: ThreadId }>`
         SELECT t.thread_id AS "threadId"

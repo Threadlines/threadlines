@@ -1,6 +1,6 @@
 /**
- * The names of a theme's color tokens and the CSS that sets them
- * (docs/design/custom-themes.md, "What a theme is"). Apart from the
+ * The names of a theme's color tokens and the CSS that sets them.
+ * Apart from the
  * derivation in tokens.ts so the app can apply tokens it already has (the
  * pre-paint record) without loading the color math at startup.
  *

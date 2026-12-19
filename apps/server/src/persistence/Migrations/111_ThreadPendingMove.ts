@@ -2,8 +2,8 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * A move waiting for its thread to be free (ThreadPendingMove,
- * docs/design/fleet.md, Part 3b): `pending_move_json` on
+ * A move waiting for its thread to be free (ThreadPendingMove):
+ * `pending_move_json` on
  * `projection_threads`, null for every thread without one.
  *
  * A new column only; no row is rewritten.

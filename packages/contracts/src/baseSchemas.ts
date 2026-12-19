@@ -65,7 +65,7 @@ export type RoomAgentRequestId = typeof RoomAgentRequestId.Type;
 /** One `room_review` call for several agents: its requests share it (and count once). */
 export const RoomAgentBatchId = makeEntityId("RoomAgentBatchId");
 export type RoomAgentBatchId = typeof RoomAgentBatchId.Type;
-/** A page an agent showed in a thread (docs/agent-pages.md). */
+/** A page an agent showed in a thread. */
 export const AgentPageId = makeEntityId("AgentPageId");
 export type AgentPageId = typeof AgentPageId.Type;
 /** One stored version of an agent page. */
@@ -89,18 +89,18 @@ export type SecretRequestId = typeof SecretRequestId.Type;
 /** One piece of work a thread's agent asked of a thread it started. */
 export const ChildRequestId = makeEntityId("ChildRequestId");
 export type ChildRequestId = typeof ChildRequestId.Type;
-/** One move of a thread to a linked computer (docs/design/fleet.md, Part 3). */
+/** One move of a thread to a linked computer. */
 export const ThreadMoveId = makeEntityId("ThreadMoveId");
 export type ThreadMoveId = typeof ThreadMoveId.Type;
-/** One queued move of a thread, waiting for it to be free (docs/design/fleet.md, Part 3b). */
+/** One queued move of a thread, waiting for it to be free. */
 export const ThreadMoveRequestId = makeEntityId("ThreadMoveRequestId");
 export type ThreadMoveRequestId = typeof ThreadMoveRequestId.Type;
-/** Threads queued to move together (`moves.queueMany`, docs/design/fleet.md, Part 3c). */
+/** Threads queued to move together (`moves.queueMany`). */
 export const ThreadMoveBatchId = makeEntityId("ThreadMoveBatchId");
 export type ThreadMoveBatchId = typeof ThreadMoveBatchId.Type;
 /**
- * A parent and the children that move with it (docs/design/fleet.md, Part
- * 3f, (g)): one id on each member's move, so the other computer can tell the
+ * A parent and the children that move with it:
+ * one id on each member's move, so the other computer can tell the
  * family apart and land the parent first.
  */
 export const ThreadMoveFamilyId = makeEntityId("ThreadMoveFamilyId");
@@ -110,13 +110,13 @@ export const ChildRequestBatchId = makeEntityId("ChildRequestBatchId");
 export type ChildRequestBatchId = typeof ChildRequestBatchId.Type;
 export const AuthSessionId = makeEntityId("AuthSessionId");
 export type AuthSessionId = typeof AuthSessionId.Type;
-/** A scheduled task on one computer (docs/design/fleet.md, Part 6). */
+/** A scheduled task on one computer. */
 export const ScheduledTaskId = makeEntityId("ScheduledTaskId");
 export type ScheduledTaskId = typeof ScheduledTaskId.Type;
-/** One project setup on a computer (docs/design/fleet.md, Part 8); made by the app that starts it. */
+/** One project setup on a computer; made by the app that starts it. */
 export const ProjectSetupId = makeEntityId("ProjectSetupId");
 export type ProjectSetupId = typeof ProjectSetupId.Type;
-/** An outside agent's connection to this computer (docs/design/outside-agents.md). */
+/** An outside agent's connection to this computer. */
 export const OutsideAgentConnectionId = makeEntityId("OutsideAgentConnectionId");
 export type OutsideAgentConnectionId = typeof OutsideAgentConnectionId.Type;
 export const AssistantAlertTargetId = makeEntityId("AssistantAlertTargetId");

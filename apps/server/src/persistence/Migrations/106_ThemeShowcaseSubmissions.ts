@@ -2,8 +2,8 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * Themes this computer shared to the Showcase (docs/design/custom-themes.md,
- * "Showcase"), one row per share.
+ * Themes this computer shared to the Showcase,
+ * one row per share.
  *
  * - `theme_showcase_submissions`: written when a share starts, with the
  *   folder (`slug`) and file it publishes, so sending the same share again

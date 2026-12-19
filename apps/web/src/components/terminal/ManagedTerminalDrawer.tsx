@@ -1,6 +1,6 @@
 /**
  * A terminal drawer wired to the terminal store and its server stream: the
- * part a thread's drawer and the Terminals page share (docs/terminal.md). The
+ * part a thread's drawer and the Terminals page share. The
  * caller says where a new tab starts and what close and restart do (they ask
  * first while something runs); this keeps the layout, opens the thread's
  * output stream while it is mounted, and lazy-loads the xterm machinery.

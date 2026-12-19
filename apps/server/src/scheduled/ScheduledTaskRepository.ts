@@ -37,7 +37,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlSchema from "effect/sql/SqlSchema";
 
 /**
- * Scheduled tasks and their runs (docs/design/fleet.md, Part 6), one
+ * Scheduled tasks and their runs, one
  * computer's own. A due slot is claimed in one transaction: the task's next
  * slot moves on only if it is still the one the scheduler read, the slot's
  * run row is inserted (unique on task and slot), and the run is decided
@@ -306,7 +306,7 @@ export const isWorkingRun = (run: Pick<ScheduledRunRow, "status">) =>
   WORKING_RUN_STATUSES.includes(run.status);
 
 export const SKIP_REASON_PREVIOUS_WORKING = "The previous run was still working.";
-/** An event task's runs that may work at once (docs/design/event-tasks.md, step 8). */
+/** An event task's runs that may work at once. */
 export const EVENT_TASK_RUN_CAP = 2;
 export const SKIP_REASON_CAP = `${SCHEDULED_TASK_RUN_CAP} scheduled runs were already working.`;
 
@@ -427,7 +427,7 @@ export interface ScheduledTaskRepositoryShape {
     readonly since: string;
   }) => Effect.Effect<number, ScheduledTaskRepositoryError>;
   /**
-   * Claims a run for an event (docs/design/event-tasks.md, step 8), in one
+   * Claims a run for an event, in one
    * transaction: only while the task is still active at `expectedRevision`,
    * the event still queued, and the issue's subject row as it was read
    * (`changed` otherwise, and nothing is written). It needs fewer than 2 of

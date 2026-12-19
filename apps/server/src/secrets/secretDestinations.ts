@@ -1,6 +1,6 @@
 /**
- * Where a key an agent asked for lands (docs/design/secret-requests.md,
- * "Uses"): a `NAME=value` line in a git-ignored env file in the thread's
+ * Where a key an agent asked for lands:
+ * a `NAME=value` line in a git-ignored env file in the thread's
  * folder, or a private file for the agent's commands under
  * `<state>/agent-secrets/<threadKey>/<requestId>/value`. Threadlines keeps no
  * other copy. Every error here is fixed text or names a path, never a value.

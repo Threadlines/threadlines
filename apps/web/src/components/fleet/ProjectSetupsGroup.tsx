@@ -17,8 +17,8 @@ import { Button } from "../ui/button";
 import { failureNotice, toastManager } from "../ui/toast";
 
 /**
- * A computer's project setups on its Fleet page (docs/design/fleet.md,
- * Part 8): the ones still running and the recent ones, whoever started them,
+ * A computer's project setups on its Fleet page:
+ * the ones still running and the recent ones, whoever started them,
  * with Cancel and Dismiss. Absent while it has none.
  */
 export function ProjectSetupsGroup({

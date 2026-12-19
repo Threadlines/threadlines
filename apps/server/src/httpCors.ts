@@ -25,8 +25,8 @@ const allowAnyOrigin = HttpMiddleware.cors({
 
 /**
  * The browser API's CORS (any origin; the routes check their own
- * credentials), for every route but outside agents' sign-in
- * (docs/design/outside-agents.md): those are for agents and the page an
+ * credentials), for every route but outside agents' sign-in:
+ * those are for agents and the page an
  * agent opens on this computer, never for another site's scripts, so they
  * get no CORS headers and no preflight answer.
  */

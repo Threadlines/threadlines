@@ -3,7 +3,7 @@ import * as Schema from "effect/Schema";
 import { IsoDateTime, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 /**
- * Custom themes (docs/design/custom-themes.md). A theme is one file: a base
+ * Custom themes. A theme is one file: a base
  * (light or dark), a dozen seed colors the app expands into its full token
  * set, optional fonts, glass, and optional live backdrop art. Each computer's
  * server keeps a library of entries; content is stored once per hash and
@@ -183,7 +183,7 @@ export const ThemeGlass = keepingUnknownKeys(
 );
 export type ThemeGlass = typeof ThemeGlass.Type;
 
-/** How a backdrop draws (docs/design/custom-themes.md, "The backdrop runtime"). */
+/** How a backdrop draws. */
 export const ThemeBackdropMode = Schema.Literals(["grid", "pixels", "canvas"]);
 export type ThemeBackdropMode = typeof ThemeBackdropMode.Type;
 
@@ -248,7 +248,7 @@ export type ThemeLicense = typeof ThemeLicense.Type;
 
 /**
  * Who made a theme and how others may use it, as its author chose when they
- * exported it (docs/design/custom-themes.md, "Sharing"). Never filled in by
+ * exported it. Never filled in by
  * an agent; every part is optional.
  */
 export const ThemeCredits = keepingUnknownKeys(

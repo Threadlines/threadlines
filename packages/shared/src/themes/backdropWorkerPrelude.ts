@@ -1,6 +1,6 @@
 /**
- * The art worker's prelude (docs/design/custom-themes.md, "The backdrop
- * runtime"): our code that runs first in every art worker, before the
+ * The art worker's prelude:
+ * our code that runs first in every art worker, before the
  * theme's script, in the same blob.
  *
  * It takes away what art has no use for (spawning workers, scheduling its

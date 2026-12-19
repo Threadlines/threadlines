@@ -2,7 +2,7 @@
  * MuseAdapter — `ProviderAdapterShape` for Muse Code over `muse serve` (the
  * Muse Session Protocol, JSON-RPC over stdio).
  *
- * One host process per thread (docs/providers/muse-code-plan.md): Muse takes
+ * One host process per thread: Muse takes
  * one client command at a time, and a host holds the lease on every session
  * it loaded until it exits, so threads never share one. A host's flags and
  * permission profile are fixed for its life; a change of access level, plan

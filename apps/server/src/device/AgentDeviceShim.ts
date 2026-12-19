@@ -1,8 +1,8 @@
 // @effect-diagnostics globalJsonInEffect:off - JSON string literals embed paths safely into generated JavaScript.
 // @effect-diagnostics nodeBuiltinImport:off - sha256 digest for non-plain device ids.
 /**
- * The `agent-device` launcher `device_open` hands an agent
- * (docs/design/devices.md). One per thread and device, at
+ * The `agent-device` launcher `device_open` hands an agent.
+ * One per thread and device, at
  * `<stateDir>/device/bin/<thread>/<device>/agent-device`, with that thread's
  * agent-device session, config and target flags built in, so the agent passes
  * none and no provider's PATH changes. Ported from T3 Code's AgentDeviceShim:

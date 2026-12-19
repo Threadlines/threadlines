@@ -1,7 +1,7 @@
 /**
  * MCP Apps (SEP-1865): an MCP tool that ships a `ui://` HTML view, shown in
- * the chat as an interactive card under the step that ran the tool
- * (docs/mcp-apps.md). The shared runtime helpers (content policy, bridge
+ * the chat as an interactive card under the step that ran the tool.
+ * The shared runtime helpers (content policy, bridge
  * messages) live in @threadlines/shared/mcpApps.
  */
 import * as Schema from "effect/Schema";

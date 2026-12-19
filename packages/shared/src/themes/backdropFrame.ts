@@ -1,5 +1,5 @@
 /**
- * The backdrop frame (docs/design/custom-themes.md, "The backdrop runtime"):
+ * The backdrop frame:
  * the document the app loads into a sandboxed iframe behind the window. It
  * holds only Threadlines' own runtime (backdropRuntime.ts, with the tint math
  * from backdropTint.ts and the worker prelude from backdropWorkerPrelude.ts):
@@ -72,8 +72,7 @@ export const BACKDROP_FRAME_CONTENT_SECURITY_POLICY =
   "default-src 'none'; script-src 'unsafe-inline'; worker-src blob:; img-src data: blob:";
 
 /**
- * How the runtime paces and judges the art (docs/design/custom-themes.md,
- * "Performance").
+ * How the runtime paces and judges the art.
  *
  * - Frame rate: the theme's own maximum while the window is in front and
  *   for `burstMs` after a finished turn; behind another app, `idleFps` with

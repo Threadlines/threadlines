@@ -1,5 +1,5 @@
 /**
- * A thread's suggested commands (docs/terminal-command-runs.md): the requests
+ * A thread's suggested commands: the requests
  * agents made with `ask_user_to_run` and the runs the user started from a
  * request card or a code block. The server's read model, its SQL projection
  * and the web store all apply events through these, and the server and the

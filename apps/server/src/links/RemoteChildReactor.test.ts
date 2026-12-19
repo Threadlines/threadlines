@@ -680,8 +680,8 @@ it.layer(NodeServices.layer)("RemoteChildReactor", (it) => {
         const computer = yield* makeComputer;
         yield* computer.askForThread;
         yield* computer.recordRemote("running", { status: "accepted", threadId: REMOTE_CHILD });
-        // The parent reads as frozen for its move (docs/design/fleet.md, Part
-        // 3f, (g)), a request still open on it.
+        // The parent reads as frozen for its move,
+        // a request still open on it.
         const frozen = {
           move: {
             transferId: "transfer-1",
@@ -739,7 +739,7 @@ it.layer(NodeServices.layer)("RemoteChildReactor", (it) => {
         yield* computer.askForThread;
         yield* computer.recordRemote("running", { status: "accepted", threadId: REMOTE_CHILD });
         // Its copy here is read-only: it moved to Mac mini (and may have taken
-        // that thread back as its own there, docs/design/fleet.md, Part 3f, (g)).
+        // that thread back as its own there).
         const movedAway = {
           move: {
             transferId: "transfer-1",

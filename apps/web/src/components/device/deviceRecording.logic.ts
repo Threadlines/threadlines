@@ -1,6 +1,6 @@
 /**
- * Turning what a recording heard into the step log the composer gets
- * (docs/design/devices.md, "Record a flow"): touches into taps, swipes and
+ * Turning what a recording heard into the step log the composer gets:
+ * touches into taps, swipes and
  * drags named from the accessibility tree, keystrokes into typed text, and
  * hardware buttons and Tools actions into steps. Pure. Ported from T3 Code's
  * open PR pingdotgg/t3code#38735.

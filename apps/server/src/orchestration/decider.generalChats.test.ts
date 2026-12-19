@@ -568,7 +568,7 @@ describe("resolveThreadProviderCwd", () => {
   });
 });
 
-describe("moving a general chat (docs/design/fleet.md, Part 3e)", () => {
+describe("moving a general chat", () => {
   async function apply(readModel: OrchestrationReadModel, command: OrchestrationCommand) {
     const decided = await Effect.runPromise(decideOrchestrationCommand({ command, readModel }));
     let model = readModel;

@@ -1,5 +1,5 @@
 /**
- * A theme's embedded fonts (docs/design/custom-themes.md, "Fonts"): loaded
+ * A theme's embedded fonts: loaded
  * from their bytes with `FontFace`, never from the network. Its own chunk,
  * fetched when a theme with embedded fonts is shown.
  */

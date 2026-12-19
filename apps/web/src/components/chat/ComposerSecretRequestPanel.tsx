@@ -48,8 +48,8 @@ function showNotice(notice: SecretRequestNotice): void {
 }
 
 /**
- * An agent asks the user for a key (`secret_request`,
- * docs/design/secret-requests.md). Docked above the message box like the
+ * An agent asks the user for a key (`secret_request`).
+ * Docked above the message box like the
  * settings card: the name, the agent's reason in its own words, a masked
  * field, and Threadlines' own two lines about where the value goes. Save
  * sends it once to the thread's computer; Not now saves nothing.

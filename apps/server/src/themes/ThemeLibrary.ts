@@ -1,6 +1,6 @@
 /**
- * This computer's theme library (docs/design/custom-themes.md, "Storage and
- * devices"): the entries the user names, keeps and deletes, and the content
+ * This computer's theme library:
+ * the entries the user names, keeps and deletes, and the content
  * they name, stored once per hash.
  *
  * Every change to an entry sets its revision to one more than the highest

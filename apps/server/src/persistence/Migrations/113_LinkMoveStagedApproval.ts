@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * Receive before allow (docs/design/fleet.md, Part 3c): `staged_approval` on
+ * Receive before allow: `staged_approval` on
  * `link_moves` is 1 when the asking computer sends a move's bytes before this
  * computer's user allows it, 0 for every move made before (and for asking
  * computers that don't).

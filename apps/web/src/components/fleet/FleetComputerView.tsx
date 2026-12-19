@@ -288,7 +288,7 @@ function WaitingLinkGroup({
 }
 
 /**
- * One computer's Fleet page (docs/design/fleet.md, R4.2): its name and where
+ * One computer's Fleet page: its name and where
  * it is, its Connection (for a computer this app connects to), which other
  * computers it works with and how, what is working on it now, and for a
  * saved computer, "Remove from this app". This computer's own page has no

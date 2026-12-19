@@ -1,5 +1,5 @@
 /**
- * Moving a thread to a linked computer (docs/design/fleet.md, Part 3), as the
+ * Moving a thread to a linked computer, as the
  * app words and decides it: when the move is offered, what a move takes with
  * it, how far one got, and whether one can still finish. Pure: the dialog,
  * the composer notice, the sidebar and the request rows read the same rules.
@@ -251,7 +251,7 @@ export function describeThreadMoveProgress(
   options?: {
     readonly sent?: boolean;
     /**
-     * A child moving with its parent (docs/design/fleet.md, Part 3f, (g)):
+     * A child moving with its parent:
      * the parent's title while it hasn't moved yet. The child lands after it.
      */
     readonly withParent?: string | null;
@@ -404,8 +404,8 @@ export interface ThreadMoveRoomAgentRow {
 }
 
 /**
- * A room's agents besides the thread's own, on `target` (docs/design/fleet.md,
- * Part 3f, (i)): each preset to the agent `target` suggests for it, else left
+ * A room's agents besides the thread's own, on `target`:
+ * each preset to the agent `target` suggests for it, else left
  * out, unless the user picked otherwise (`picks`).
  */
 export function threadMoveRoomAgentRows(
@@ -433,7 +433,7 @@ export function threadMoveRoomAgentRows(
 }
 
 // ---------------------------------------------------------------------------
-// A move that waits for the thread to be free (docs/design/fleet.md, Part 3b)
+// A move that waits for the thread to be free
 // ---------------------------------------------------------------------------
 
 /**
@@ -555,7 +555,7 @@ export function describePendingMove(pendingMove: ThreadPendingMove): PendingMove
 }
 
 // ---------------------------------------------------------------------------
-// Several threads at once (docs/design/fleet.md, Part 3c)
+// Several threads at once
 // ---------------------------------------------------------------------------
 
 /**
@@ -795,8 +795,8 @@ const SESSION_OUTCOME_WORDS: Record<ThreadMoveSessionOutcome, string> = {
 };
 
 /**
- * What a move does with the thread's agent session (docs/design/fleet.md,
- * Part 3d), as the dialogs say it under the agent: it keeps its full memory,
+ * What a move does with the thread's agent session,
+ * as the dialogs say it under the agent: it keeps its full memory,
  * or gets a summary of the conversation.
  */
 export function describeThreadMoveSession(outcome: ThreadMoveSessionOutcome): string {
@@ -892,7 +892,7 @@ export function orderMoveCandidates<T extends { readonly threadId: string }>(
   return [...candidates.filter(working), ...candidates.filter((candidate) => !working(candidate))];
 }
 
-// ----- families (docs/design/fleet.md, Part 3f, (g)) --------------------------------------
+// ----- families --------------------------------------
 
 /** A listed thread's family: its parent's id when that parent is listed too, else its own. */
 function familyRootOf<T extends { readonly threadId: string; readonly parentThreadId?: string }>(
@@ -1008,8 +1008,8 @@ export function withMoveFamilies<TThreadId extends string>(
 }
 
 /**
- * A child's choice to move with its family (docs/design/fleet.md, Part 3f,
- * (h)): "Move its whole family (4 threads)", the count when the server gave it.
+ * A child's choice to move with its family:
+ * "Move its whole family (4 threads)", the count when the server gave it.
  */
 export function describeChildFamilyMove(familySize: number | undefined): string {
   return familySize === undefined
@@ -1030,8 +1030,8 @@ export function describeFamilyComing(count: number): string {
  * "2 threads it started on Windows PC stay there. It can't reach them from
  * Mac mini.", one line per computer, for the threads its agent started on
  * other computers. Those already on the computer it moves to become its
- * threads there again when that computer takes them back (`adoptsChildren`,
- * docs/design/fleet.md, Part 3f, (g)): "'Fix tests' on Mac mini becomes its
+ * threads there again when that computer takes them back (`adoptsChildren`):
+ * "'Fix tests' on Mac mini becomes its
  * thread there again." A computer that doesn't (an older one) keeps them
  * apart beside it: "'Fix tests' is already on Mac mini. It stays separate, so
  * this thread can't reach it." A child the server named no computer for (an

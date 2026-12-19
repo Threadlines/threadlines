@@ -1,5 +1,5 @@
 /**
- * This phone's alerts (docs/design/push-alerts.md). The browser holds one
+ * This phone's alerts. The browser holds one
  * push subscription; this module keeps every paired computer registered for
  * it: the subscription's endpoint and the alerts the user wants go to that
  * computer's relay host, with this phone's own device secret, and the keys to

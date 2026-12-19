@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * The theme library (docs/design/custom-themes.md, "Storage and devices").
+ * The theme library.
  *
  * - `theme_entries`: what the user names, keeps and deletes. `entry_id` is a
  *   UUID minted once and the same on every computer the entry reaches;

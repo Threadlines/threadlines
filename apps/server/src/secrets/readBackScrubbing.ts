@@ -1,7 +1,7 @@
 /**
  * Provider text read straight from a provider's files or live state for the
- * app, with saved keys hidden (docs/design/secret-scrubbing.md, "Provider
- * text read back for an app"). Only the fields a person reads are scrubbed:
+ * app, with saved keys hidden.
+ * Only the fields a person reads are scrubbed:
  * ids, cursors and status words go back as they are, so a key that happens
  * to equal one can't break a reply's schema or an import that sends the id
  * back.

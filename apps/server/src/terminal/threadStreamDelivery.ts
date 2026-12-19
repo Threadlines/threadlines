@@ -1,6 +1,6 @@
 /**
- * Delivery of one thread's terminal events to one connection, bounded
- * (docs/terminal.md). A connection that can't keep up (a phone on a slow
+ * Delivery of one thread's terminal events to one connection, bounded.
+ * A connection that can't keep up (a phone on a slow
  * link, a dev server printing nonstop) would otherwise grow the server's
  * queue without limit. Past `maxQueued` waiting events its output is
  * dropped; once the connection has caught up to `resumeAt`, a `resync`

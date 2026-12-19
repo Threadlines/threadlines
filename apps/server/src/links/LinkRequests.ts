@@ -1,6 +1,5 @@
 /**
- * LinkRequests: the child's computer's side of computer links
- * (docs/design/fleet.md, "Records on B").
+ * LinkRequests: the child's computer's side of computer links.
  *
  * Another computer's agent (a `peer` session, over `/peer`) asks this server
  * to start a thread or to send one a message. Each request is written to the
@@ -2314,7 +2313,7 @@ const make = Effect.gen(function* () {
           return;
         }
         // A thread this link started moved on (back to the computer that
-        // started it, docs/design/fleet.md, Part 3f, (h)): what it was asked
+        // started it): what it was asked
         // here ends, as an archive ends it.
         case "thread.moved-away": {
           const rows = yield* ledger

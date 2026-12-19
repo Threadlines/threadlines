@@ -1,6 +1,6 @@
 /**
  * Places in the app: every page, settings section and settings row a user can
- * be sent to (docs/design/app-guide.md). One catalog serves three readers:
+ * be sent to. One catalog serves three readers:
  *
  * - the settings screens take their titles (and default descriptions) from it,
  *   so the words agents use are the words on screen;
@@ -133,8 +133,8 @@ interface AppPlaceSpec {
   /** Gives agents more reach: the guide says only the user can change it. */
   readonly widensAgents?: true;
   /**
-   * An agent may ask to change it, on a card the user accepts
-   * (docs/design/agent-settings-changes.md). Absent: agents can't. This is the
+   * An agent may ask to change it, on a card the user accepts.
+   * Absent: agents can't. This is the
    * whole allowlist.
    */
   readonly edit?: AppPlaceEdit;

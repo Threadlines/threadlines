@@ -1,5 +1,5 @@
 /**
- * Agents outside Threadlines, app-wide (docs/design/outside-agents.md), and
+ * Agents outside Threadlines, app-wide, and
  * assistants (docs/design/assistants.md). Mounted once at the root; for this
  * computer's owner it keeps the agents stream open, shows the approval dialog
  * over whatever page is open while a sign-in of either kind waits (oldest

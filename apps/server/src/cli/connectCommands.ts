@@ -1,7 +1,7 @@
 /**
  * The `threadlines` commands for scripts and for agents that run shell
- * commands but don't speak MCP (docs/design/outside-agents.md, "The
- * `threadlines` command"). The command is one more outside agent: it signs in
+ * commands but don't speak MCP.
+ * The command is one more outside agent: it signs in
  * with `connect`, the user approves it in Threadlines as "Threadlines
  * command", and every other command calls one of `/mcp/connect`'s tools
  * under the same rules as any agent.

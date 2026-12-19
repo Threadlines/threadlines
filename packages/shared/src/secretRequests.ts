@@ -1,6 +1,6 @@
 /**
- * The rules and words of agents' requests for keys
- * (docs/design/secret-requests.md): which names, files and values a use can
+ * The rules and words of agents' requests for keys:
+ * which names, files and values a use can
  * take, how an env file line is written, how a path is quoted for the shell,
  * and what the agent and the card say. Pure, so the server's checks and the
  * card agree. Nothing here keeps a value.
@@ -309,7 +309,7 @@ export function readEnvValue(text: string, name: string): string | undefined {
 }
 
 // ---------------------------------------------------------------------------
-// Hiding a printed key (docs/design/secret-scrubbing.md).
+// Hiding a printed key.
 
 /** The shortest value Threadlines watches for: shorter ones would blank ordinary text. */
 export const MIN_WATCHED_SECRET_LENGTH = 8;

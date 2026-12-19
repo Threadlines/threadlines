@@ -40,7 +40,7 @@ export interface ServerPairingLinkRecord {
 export interface ServerClientSessionRecord {
   readonly sessionId: AuthSessionId;
   readonly subject: string;
-  /** `peer`: another computer's server linked to this one (docs/design/fleet.md). */
+  /** `peer`: another computer's server linked to this one. */
   readonly role: "owner" | "client" | "peer";
   readonly method: "browser-session-cookie" | "bearer-session-token";
   readonly client: AuthClientMetadata;

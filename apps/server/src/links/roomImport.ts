@@ -1,5 +1,5 @@
 /**
- * A moved room arriving (docs/design/fleet.md, Part 3f, (i)), on the computer
+ * A moved room arriving, on the computer
  * it lands on: its agents with this computer's ids (derived from the
  * transfer, so a repeated import names them the same), each as the agent
  * picked here or, when none came for it, as having left; and every room

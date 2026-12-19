@@ -1,6 +1,6 @@
 /**
- * Runs a theme's live art behind the window (docs/design/custom-themes.md,
- * "The backdrop runtime" and "Performance"), from the app's side: it mounts
+ * Runs a theme's live art behind the window,
+ * from the app's side: it mounts
  * the backdrop host (ThemeRuntime.tsx mounts this while the active theme has
  * art, so its code loads only then) and feeds it what it needs, all
  * computed here from the live app:

@@ -1,5 +1,5 @@
 /**
- * What each thread's Device tab shows (docs/design/devices.md, "Round 2"):
+ * What each thread's Device tab shows:
  * the chip order, the names the user gave chips, which chip is on screen
  * (null: the picker), and the device floating over the chat. Keyed by thread
  * key (`<environment>:<thread>`).

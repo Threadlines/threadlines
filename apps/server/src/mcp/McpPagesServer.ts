@@ -1,6 +1,5 @@
 /**
- * The page tools' endpoint, `threadlines_pages` at `/mcp/pages`
- * (docs/agent-pages.md).
+ * The page tools' endpoint, `threadlines_pages` at `/mcp/pages`.
  *
  * Its own MCP server rather than more tools on `/mcp`: Codex approves tool
  * calls per server, and these two may run without asking while the browser
@@ -10,8 +9,8 @@
  *
  * The same bearer credentials as `/mcp` (McpSessionRegistry); a credential
  * reaches this endpoint only if it carries the `pages` grant. The theme
- * tools (`preview_theme`, `show_theme`, `find_vscode_theme`,
- * docs/design/custom-themes.md) live
+ * tools (`preview_theme`, `show_theme`, `find_vscode_theme`)
+ * live
  * here too, under the same grant. Every tool is registered by hand: the
  * previews answer with MCP image blocks, which a toolkit cannot produce, and
  * the show tools keep the same shape beside them.
@@ -230,7 +229,7 @@ const registerPageTools = Effect.fn("McpPagesServer.registerPageTools")(function
       ),
   });
 
-  // Themes (docs/design/custom-themes.md): offered as pages of kind `theme`.
+  // Themes: offered as pages of kind `theme`.
   const decodeShowTheme = Schema.decodeUnknownEffect(ShowThemeParameters);
   const decodePreviewTheme = Schema.decodeUnknownEffect(PreviewThemeParameters);
 

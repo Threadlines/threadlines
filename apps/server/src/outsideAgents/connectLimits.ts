@@ -1,6 +1,6 @@
 /**
- * Limits per outside agent connection (docs/design/outside-agents.md,
- * "Limits per connection"), in memory: a restart starts them over, except
+ * Limits per outside agent connection,
+ * in memory: a restart starts them over, except
  * the daily starts, which the request rows count (OutsideAgentRequests).
  *
  * - Calls: 120 a minute, every tool. Over it, a call answers `limit` with

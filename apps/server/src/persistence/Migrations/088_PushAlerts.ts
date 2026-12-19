@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * Phone alerts (docs/design/push-alerts.md). New tables only.
+ * Phone alerts. New tables only.
  *
  * - `push_registrations`: per paired phone (relay device), the keys this
  *   computer seals its alerts with. The endpoint itself lives at the relay.

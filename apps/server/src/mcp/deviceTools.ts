@@ -1,5 +1,5 @@
 /**
- * The device tools (docs/design/devices.md), served at `/mcp/device` by
+ * The device tools, served at `/mcp/device` by
  * McpDeviceServer: list, open, screenshot, close, plus on-demand inspection
  * and control tools (info, accessibility elements, logs, and device actions).
  * Driving the UI (taps, typing, swipes) happens through the `agent-device`

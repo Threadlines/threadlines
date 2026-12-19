@@ -3,8 +3,8 @@ import * as Schema from "effect/Schema";
 import { SecretRequestId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 /**
- * Answering an agent's request for a key, sent to the thread's own computer
- * (docs/design/secret-requests.md, "Answering"). The value is wrapped so it
+ * Answering an agent's request for a key, sent to the thread's own computer.
+ * The value is wrapped so it
  * prints `<redacted>` wherever the decoded input is logged, and has no checks
  * on the wire: the server checks it and answers with fixed text, so a decode
  * error never quotes it.

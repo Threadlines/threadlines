@@ -1,5 +1,5 @@
 /**
- * A theme's fonts by name (docs/design/custom-themes.md, "Fonts"): the
+ * A theme's fonts by name: the
  * family each slot's CSS names, with the app's own faces as the fallback
  * stack. A `system` font names a family the computer already has; embedded
  * faces load from their bytes (themeFontFaces.ts).

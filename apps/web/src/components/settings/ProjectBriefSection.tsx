@@ -1,5 +1,5 @@
 /**
- * Settings › Instructions › Brief (docs/design/project-brief-notes.md): the
+ * Settings › Instructions › Brief: the
  * picked project's brief, saved on every connected computer that has the
  * project. Shown only when the picked project's computer keeps briefs.
  *

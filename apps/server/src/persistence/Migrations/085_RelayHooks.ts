@@ -2,8 +2,8 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * Event tasks' hooks as this computer wants them at the relay
- * (docs/design/event-tasks.md, "Server side"). One row: the active hooks,
+ * Event tasks' hooks as this computer wants them at the relay.
+ * One row: the active hooks,
  * the last revision this computer used for a hook call, and the revision at
  * which the relay was last known to hold exactly that state. A state the
  * relay hasn't confirmed is sent again on every reconnect, so a retire made

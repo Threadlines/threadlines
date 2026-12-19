@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 /**
- * Moves that wait for their thread to be free (docs/design/fleet.md, Part
- * 3b), on the computer the thread leaves. `queue` checks the link and records
+ * Moves that wait for their thread to be free,
+ * on the computer the thread leaves. `queue` checks the link and records
  * the thread's pending move; `unqueue` cancels it, or the transfer it already
  * started; `retry` looks again now at a held one.
  *
@@ -96,8 +96,8 @@ export interface MoveQueueShape {
   readonly unqueue: (input: ThreadMoveUnqueueInput) => Effect.Effect<void, ThreadMoveError>;
   readonly retry: (input: ThreadMoveRetryInput) => Effect.Effect<void, ThreadMoveError>;
   /**
-   * Queues a move for each thread to one computer, as one batch
-   * (docs/design/fleet.md, Part 3c): each through the same path as `queue`,
+   * Queues a move for each thread to one computer, as one batch:
+   * each through the same path as `queue`,
    * decided on its own, so one refused doesn't stop the others. The batch is
    * recorded before the first thread is queued.
    */
@@ -256,7 +256,7 @@ const localRefusals = (thread: OrchestrationThread) =>
     thread.pendingMove?.targetTakes,
   ).filter((entry) => entry.code !== "child");
 
-/** One thread a queue call moves, with the family it moves in (docs/design/fleet.md, Part 3f, (g)). */
+/** One thread a queue call moves, with the family it moves in. */
 export interface PlannedMove {
   readonly threadId: ThreadId;
   readonly family?: ThreadMoveFamily;
@@ -557,7 +557,7 @@ export const makeMoveQueue = (
         }
         if (yield* settleRefusals(threadId, pending, refusals)) return;
         // Before anything is stopped: whether the target takes what the thread
-        // carries (docs/design/fleet.md, Part 3e). One that doesn't ends the
+        // carries. One that doesn't ends the
         // move here, with nothing to put back; one that can't be reached holds
         // it, its agent still at work.
         if (pending.stage === "waiting") {
@@ -663,7 +663,7 @@ export const makeMoveQueue = (
       });
 
     // -------------------------------------------------------------------------
-    // Put back (docs/design/fleet.md, Part 3e): what a move that didn't happen
+    // Put back: what a move that didn't happen
     // owes the thread, from the record its end left (moveRestoreOwed).
     // -------------------------------------------------------------------------
 
@@ -802,8 +802,8 @@ export const makeMoveQueue = (
      * Checks one move and records it as the thread's queued move: `queue`, and
      * each of a batch. A parent's children that come with it (`children`,
      * planFamilies) are checked first, each as if its parent were queued, and
-     * queued in the same decision as the parent (docs/design/fleet.md, Part
-     * 3f, (g)), so no member packs before every member is known. One refused
+     * queued in the same decision as the parent,
+     * so no member packs before every member is known. One refused
      * stays here (`refusedChildren`, with why).
      */
     const queueOne = (
@@ -904,8 +904,8 @@ export const makeMoveQueue = (
     const newFamilyId = () => ThreadMoveFamilyId.make(randomUUID());
 
     /**
-     * One thread, and the children that come with it (docs/design/fleet.md,
-     * Part 3f, (g)): all of them unless the call says which (`explicit`).
+     * One thread, and the children that come with it:
+     * all of them unless the call says which (`explicit`).
      * The thread is queued first; a child refused stays here, and becomes its
      * own thread if the parent moves.
      */

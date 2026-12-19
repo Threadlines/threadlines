@@ -5,7 +5,7 @@ import { isNeverKeptHeader, WEBHOOK_ALWAYS_KEPT_HEADERS } from "@threadlines/sha
 import { timingSafeEqualString } from "../crypto.ts";
 
 /**
- * Event tasks' public addresses (docs/design/event-tasks.md):
+ * Event tasks' public addresses:
  * `/v2/hooks/{hostId}/{hookId}/{mac}`, where the mac is
  * `base64url(HMAC-SHA256(HOOK_PATH_KEY, "v1|" + hostId + "|" + hookId))`.
  * The worker checks it before anything touches a Durable Object, so a

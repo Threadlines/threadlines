@@ -1,6 +1,6 @@
 /**
- * The `#place=` hash a page opens with to highlight a place
- * (docs/design/app-guide.md, "Place links in the chat"). Apart from
+ * The `#place=` hash a page opens with to highlight a place.
+ * Apart from
  * appPlaceLinks.ts, which reads the place catalog, so ways into a place that
  * load at startup (the project menu's brief link) don't load the catalog.
  */

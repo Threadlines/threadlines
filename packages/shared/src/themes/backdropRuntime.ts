@@ -1,6 +1,6 @@
 /**
- * The backdrop frame's runtime (docs/design/custom-themes.md, "The backdrop
- * runtime" and "Performance"): our code, the only code in the frame
+ * The backdrop frame's runtime:
+ * our code, the only code in the frame
  * document. It owns the clock and the visible canvas, starts and terminates
  * the art worker, draws what the worker returns with WebGL2, frosts the
  * zones the app sends, and tints each zone as much as the text in it needs

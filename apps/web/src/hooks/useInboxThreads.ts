@@ -90,7 +90,7 @@ export interface InboxEntry {
   deliveredAt: string | null;
   /** Wrapped by the user's own word rather than a wrap-up rule. */
   wrappedByUser: boolean;
-  /** Its project's lead chat (docs/design/lead-chat.md); see `staysOnTop`. */
+  /** Its project's lead chat; see `staysOnTop`. */
   isLead: boolean;
 }
 

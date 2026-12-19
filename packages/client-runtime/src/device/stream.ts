@@ -1,6 +1,6 @@
 // @effect-diagnostics globalTimers:off - This browser stream client runs without an Effect runtime.
 /**
- * One device's live screen and input (docs/design/devices.md, "Transport").
+ * One device's live screen and input.
  *
  * Ported from T3 Code's stream client (MIT, see NOTICE) with the 3D and
  * WebRTC paths removed, and every byte carried by a `DeviceHubTransport`

@@ -1,5 +1,5 @@
 /**
- * The web's side of MCP app cards (docs/mcp-apps.md) that does not draw:
+ * The web's side of MCP app cards that does not draw:
  * loading a card's call and view, kept for the app session so a card the
  * timeline unmounts and mounts again does not load twice, and reading the
  * server's refusals.

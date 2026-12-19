@@ -88,7 +88,7 @@ export interface RoomCatchUpInput {
   readonly fresh?: boolean;
   /**
    * The agent was just given the whole conversation another way (a moved
-   * room's summary, docs/design/fleet.md, Part 3f, (i)): the note still says
+   * room's summary): the note still says
    * where it is and who is here, even with nothing new since.
    */
   readonly introduce?: boolean;
@@ -124,8 +124,8 @@ type RoomCatchUpThread = RoomCatchUpInput["thread"];
 
 /**
  * What a reply (requestKind "reply") came back for: the kind of the request
- * that asked for it. An invite's reply is the review the agent asked for (see
- * docs/design/rooms-agent-invites.md); an ask's or review's is an answer that
+ * that asked for it. An invite's reply is the review the agent asked for;
+ * an ask's or review's is an answer that
  * outran its call.
  */
 function repliedRequestKind(

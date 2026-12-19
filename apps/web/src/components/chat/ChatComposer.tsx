@@ -535,7 +535,7 @@ export interface ChatComposerProps {
   } | null;
   /**
    * The thread takes no messages here: it is moving, or moved, to another
-   * computer (docs/design/fleet.md, Part 3). `reason` is the placeholder.
+   * computer. `reason` is the placeholder.
    */
   threadLocked?: { readonly reason: string } | null;
   /**
@@ -1075,7 +1075,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         })
       : null;
   // Start the agent this message is for while it's being written, so it's
-  // ready when sent (docs/early-agent-start.md). Picked the way sending
+  // ready when sent. Picked the way sending
   // picks it, Rooms switch included.
   const warmUpRoute =
     activeThread !== undefined

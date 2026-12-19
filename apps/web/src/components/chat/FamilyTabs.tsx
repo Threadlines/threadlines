@@ -1,5 +1,5 @@
 /**
- * Family tabs (docs/design/lead-chat.md, "Family tabs"): under the chat
+ * Family tabs: under the chat
  * header, one row for the open thread's family, the parent first and then
  * the threads it started. A tab is a thread open: the same chat with its own
  * message box, scroll position and draft.

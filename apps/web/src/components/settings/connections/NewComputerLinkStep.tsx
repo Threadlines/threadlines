@@ -22,8 +22,8 @@ import { toastManager } from "../../ui/toast";
 interface LinkPartner extends ComputerLinkTarget {}
 
 /**
- * Who a newly connected computer could be linked with (docs/design/fleet.md,
- * R4.3): this app's own computer on the desktop or in a browser it serves;
+ * Who a newly connected computer could be linked with:
+ * this app's own computer on the desktop or in a browser it serves;
  * on the hosted app or a phone, the other saved computers. Both must be
  * connected and take links. Null while the new computer is still connecting.
  */

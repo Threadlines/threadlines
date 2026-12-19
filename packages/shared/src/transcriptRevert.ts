@@ -7,7 +7,7 @@
  * not stamped, so the first `turnCount` messages that start a main turn are
  * kept by transcript order (and the same for the answers). What agents did
  * beside a turn never starts one: an invite, and an invited review with its
- * answer (see docs/design/rooms-agent-invites.md). Those stay when they came
+ * answer. Those stay when they came
  * before the first message the revert removes, and go with it otherwise.
  *
  * A thread moved here from another computer keeps what it brought

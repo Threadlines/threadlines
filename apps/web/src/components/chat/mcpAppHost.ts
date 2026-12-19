@@ -1,5 +1,5 @@
 /**
- * The host side of an MCP app card's bridge (docs/mcp-apps.md): JSON-RPC 2.0
+ * The host side of an MCP app card's bridge: JSON-RPC 2.0
  * over postMessage with the card's view, as the MCP Apps spec lays it out
  * (https://github.com/modelcontextprotocol/ext-apps, 2026-01-26).
  *

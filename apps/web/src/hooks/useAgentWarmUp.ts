@@ -12,7 +12,7 @@ import { useCallback, useEffect, useRef } from "react";
 import { readEnvironmentApi } from "../environmentApi";
 
 /**
- * Two-tier composer warm-up (docs/early-agent-start.md):
+ * Two-tier composer warm-up:
  * - Empty composer focus sends a zero-session standby hint (`warmUpStandby`)
  *   after a short settling delay, renewed at most once per renewal window.
  * - Typing sends the full warm-up (`warmUpTurn`) on the leading edge after a

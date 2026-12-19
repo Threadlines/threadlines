@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * Moving several threads at once (docs/design/fleet.md, Part 3c):
+ * Moving several threads at once:
  *
  * - `thread_move_batches`: one row per `moves.queueMany`, with every thread
  *   asked for (and the queued move each got) and the refusals given at queue

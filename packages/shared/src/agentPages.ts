@@ -1,7 +1,6 @@
 /**
  * Agent pages: self-contained HTML pages and Markdown documents an agent
- * shows inline in a thread with Threadlines' `show_page` tool
- * (docs/agent-pages.md).
+ * shows inline in a thread with Threadlines' `show_page` tool.
  *
  * The server stores each version exactly as the agent wrote it. Whoever shows
  * one (the web frame, or the server's preview browser) wraps it with

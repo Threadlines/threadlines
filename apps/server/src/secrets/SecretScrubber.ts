@@ -1,5 +1,5 @@
 /**
- * Hiding a printed key (docs/design/secret-scrubbing.md): one registry of
+ * Hiding a printed key: one registry of
  * watched values for this computer, in memory only, and the functions every
  * hook uses. Values enter when the user presses Save (before the file is
  * written) and at startup, read back from their destinations; they stay

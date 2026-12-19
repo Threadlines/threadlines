@@ -1,5 +1,5 @@
 /**
- * The room tools, described to a model (docs/design/rooms-slice-2.md, Part B).
+ * The room tools, described to a model.
  *
  * As with the browser tools, these sentences are the whole interface. Each
  * says what the tool does and what the other agent sees, because that is the

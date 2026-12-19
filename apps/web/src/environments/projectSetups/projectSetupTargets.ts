@@ -1,5 +1,5 @@
 /**
- * The computers a project can be set up on (docs/design/fleet.md, Part 8),
+ * The computers a project can be set up on,
  * read from what this app knows of each: its connection, its descriptor, its
  * projects and its settings. The rules themselves are client-runtime's
  * (`listProjectSetupTargets`); this module feeds them, read now for menus

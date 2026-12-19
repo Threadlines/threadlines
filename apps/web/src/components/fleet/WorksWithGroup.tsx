@@ -258,8 +258,7 @@ type DirectionName = "outward" | "inward";
  * One other computer, as the page's computer works with it: requests from it
  * waiting for an Allow, then each direction ("Mac's agents can start work on
  * Windows PC" and back) with its settings, or Link. With neither direction
- * linked, one Link makes both; Unlink removes both (docs/design/fleet.md,
- * R4.2).
+ * linked, one Link makes both; Unlink removes both.
  */
 function PairRow({
   pair,

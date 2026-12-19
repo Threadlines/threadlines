@@ -1,5 +1,5 @@
 /**
- * The Terminals page (docs/terminal.md, "The Terminals page"): terminal tabs
+ * The Terminals page: terminal tabs
  * and split panes tied to no chat. Each computer has its own set, kept by its
  * own server; the picker in the title row chooses the project the next tab or
  * split starts in, and picking a project on another computer shows that

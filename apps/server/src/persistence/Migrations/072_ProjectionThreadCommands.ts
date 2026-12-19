@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * Suggested commands (docs/terminal-command-runs.md): the requests agents made
+ * Suggested commands: the requests agents made
  * with `ask_user_to_run`, and the runs the user started from a request card or
  * a code block. Each row keeps its read model as JSON; a run's output, which
  * only the server reads, sits in a column of its own. New tables, nothing

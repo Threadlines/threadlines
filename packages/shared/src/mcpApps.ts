@@ -1,7 +1,7 @@
 /**
  * MCP Apps (SEP-1865, https://github.com/modelcontextprotocol/ext-apps): an
  * MCP tool that ships a `ui://` HTML resource, which the chat shows as an
- * interactive card under the step that ran the tool (docs/mcp-apps.md).
+ * interactive card under the step that ran the tool.
  *
  * What the server and the web share: how servers declare a tool's app and a
  * resource's needs in `_meta.ui`, the content policy a card's frame runs

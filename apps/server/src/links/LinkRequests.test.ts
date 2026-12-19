@@ -350,7 +350,7 @@ const stopsFor = (events: ReadonlyArray<OrchestrationEvent>, threadId: ThreadId)
 
 /**
  * The thread that asked (PARENT on Windows PC) moves here and takes the
- * link's thread back as its child (docs/design/fleet.md, Part 3f, (g)):
+ * link's thread back as its child:
  * released by the link first, then imported, as LinkMoves does it
  * (`release: false` imports only, as if the release had run before
  * something new arrived).

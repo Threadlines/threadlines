@@ -1,6 +1,6 @@
 /**
- * The app's theme as the desktop window sees it (docs/design/custom-themes.md,
- * "Desktop"). The native preference stays apart from colors: built-in System
+ * The app's theme as the desktop window sees it.
+ * The native preference stays apart from colors: built-in System
  * sets `system`, so the OS keeps driving light and dark; a custom theme sets
  * its base and gives the window its own background and title bar symbol
  * colors. Those colors outlive a native appearance change (a theme's window

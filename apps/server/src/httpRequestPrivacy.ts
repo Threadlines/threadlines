@@ -1,14 +1,14 @@
 /**
  * Request paths that carry a credential never reach the server's logs or
  * traces. An event task's address on this computer's port
- * (`/api/hooks/{taskId}/{token}`, docs/design/event-tasks.md) is one: its
+ * (`/api/hooks/{taskId}/{token}`) is one: its
  * token is the only sign-in. The HTTP server's own request logger and tracer
  * would record the path of every request, including a CORS preflight the
  * route never sees, so both are handled here, around everything the server
  * answers: such a request is logged with its path cut to `/api/hooks/…`, and
  * never traced.
  *
- * Outside agents' sign-in routes (docs/design/outside-agents.md) carry the
+ * Outside agents' sign-in routes carry the
  * client id, `state` and the waiting page's secret in their query strings.
  * The request logger drops a query from the path it records, but a failed
  * request (a method no route takes) is logged with its error, whose message

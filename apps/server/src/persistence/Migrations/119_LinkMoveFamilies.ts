@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * Families that move together (docs/design/fleet.md, Part 3f, (g)): on the
+ * Families that move together: on the
  * receiving computer, `link_moves.family_id` is the family's key here (from
  * the link and the family's id) and `source_thread_id` the thread's id on the
  * computer it left, so a child's import can find its parent's and wait for it

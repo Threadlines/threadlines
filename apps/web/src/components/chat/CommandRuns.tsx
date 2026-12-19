@@ -1,5 +1,5 @@
 /**
- * Suggested commands in the chat (docs/terminal-command-runs.md): the Run
+ * Suggested commands in the chat: the Run
  * button on a shell code block in an agent's reply, the card an agent shows
  * with `ask_user_to_run`, how each run is going, and the compact row for the
  * message that hands a run's output back to its agent.

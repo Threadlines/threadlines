@@ -6,8 +6,7 @@
  * start) and whoever asked (a turn, a transcript read, compaction, startup).
  * A command guard can't stop a session that reopens without a command; this
  * can. It refuses while a thread's queued move is ending its sessions
- * (`pendingMove.stage: "quiescing"`) and once the thread moves or moved
- * (docs/design/fleet.md, Part 3b, "The session fence").
+ * (`pendingMove.stage: "quiescing"`) and once the thread moves or moved.
  *
  * @module ThreadSessionAdmission
  */

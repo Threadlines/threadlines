@@ -84,7 +84,7 @@ const STOP_GRACE = Duration.seconds(5);
  * report the session's error first and the turn's end, with a usage limit's
  * reset time, later: Codex refreshes usage first and gives up on that after
  * 15 s (freshProviderSnapshot). The turn's end decides whether the request
- * waits to continue at the reset (docs/design/lead-chat.md, ruling 3).
+ * waits to continue at the reset.
  */
 const LATE_TURN_END_GRACE = Duration.seconds(20);
 

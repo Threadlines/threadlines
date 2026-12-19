@@ -1,6 +1,6 @@
 /**
- * Theme content kept on this device by hash (docs/design/custom-themes.md,
- * "No flash"): the active theme and the last few used, in IndexedDB, so a
+ * Theme content kept on this device by hash:
+ * the active theme and the last few used, in IndexedDB, so a
  * device paints its theme with no server connected. Content never changes
  * for a hash, so a cached copy is always right. Every failure reads as "not
  * cached"; the store then asks the theme's computer.

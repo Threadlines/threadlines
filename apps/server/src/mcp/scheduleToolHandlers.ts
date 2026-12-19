@@ -1,8 +1,8 @@
 /**
- * What the schedule tools do (scheduleTools.ts, docs/design/fleet.md,
- * Part 6). The caller comes from its credential: a thread's main runtime,
+ * What the schedule tools do (scheduleTools.ts).
+ * The caller comes from its credential: a thread's main runtime,
  * never a side one, and never a thread another computer's agent started here
- * (the fence, docs/design/fleet.md "Fence"). Tasks are the caller's
+ * (the fence). Tasks are the caller's
  * project's. A task an agent creates runs with the caller's access at that
  * moment, never more. Changes are checked before anyone is asked, and made
  * by ScheduledTasks.

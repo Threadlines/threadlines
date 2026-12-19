@@ -69,7 +69,7 @@ export class PagePreview extends Context.Service<
     }) => Effect.Effect<Option.Option<ReadonlyArray<readonly [number, number]>>>;
     /**
      * Captures documents in a fixed viewport, each as the whole viewport
-     * after it has run a while (theme specimens: docs/design/custom-themes.md).
+     * after it has run a while (theme specimens).
      * Like `preview`, starts the install and fails with
      * PagePreviewInstallingError while it runs; with `installedOnly`, never
      * waits for an install (starting it in the background) and fails with

@@ -1,6 +1,6 @@
 /**
  * The ids a move across a computer link is known by on the computer it
- * arrives at (docs/design/fleet.md, Part 3c), derived from the link and the
+ * arrives at, derived from the link and the
  * transfer, so every retry there lands on the same thread. The computer the
  * thread left derives them too, from its own device on that computer: a
  * thread coming back is the copy its move made there only when its id is

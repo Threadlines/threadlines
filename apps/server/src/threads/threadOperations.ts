@@ -279,7 +279,7 @@ export const summarizeThread = (
     readonly titleOf: (threadId: ThreadId) => string | undefined;
     /** Threads a scheduled-task card waits in (ScheduledTasks.waitingThreadIds). */
     readonly scheduleAnswerWaiting?: ReadonlySet<ThreadId>;
-    /** The project's lead chat, when it has one (docs/design/lead-chat.md). */
+    /** The project's lead chat, when it has one. */
     readonly leadThreadId?: ThreadId | null;
     /** Its pull requests as already known; see AgentThreadSummary.pullRequests. */
     readonly pullRequests?: ThreadSummary["pullRequests"];

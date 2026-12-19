@@ -1,5 +1,5 @@
 /**
- * Fleet's computers and the links between them (docs/design/fleet.md, Rev 4).
+ * Fleet's computers and the links between them.
  * Pure: the page's hook gathers each connected computer's links snapshot and
  * this decides who is in the list of computers, what each pair of computers
  * says about each direction, what an unlink has to do and where, and which

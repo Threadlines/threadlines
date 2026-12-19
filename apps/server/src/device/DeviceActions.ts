@@ -1,5 +1,5 @@
 /**
- * The Tools drawer (docs/design/devices.md): one typed action per control.
+ * The Tools drawer: one typed action per control.
  * serve-sim's preview drives its own Tools panel with shell commands over its
  * exec channel; proxying that would hand any client command execution on this
  * machine, so these run `simctl`, `adb` and serve-sim's helper binaries

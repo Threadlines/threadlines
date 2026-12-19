@@ -1,7 +1,7 @@
 /**
  * One gate per thread, in this process, between what acts for a thread on
- * its own and the move that freezes it (docs/design/fleet.md, Part 3e,
- * "Review changes" 1). The pull request watcher holds it from the read that
+ * its own and the move that freezes it.
+ * The pull request watcher holds it from the read that
  * decides to act through the act itself (a merge, a turn, a re-queue), and
  * reads the thread's move state again under it. A move takes it around the
  * freeze, so an act already under way finishes first, and every act after

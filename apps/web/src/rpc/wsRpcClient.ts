@@ -505,7 +505,7 @@ export interface WsRpcClient {
     readonly submitJoin: RpcUnaryMethod<typeof WS_METHODS.relaySubmitJoin>;
     readonly directRoutes: RpcUnaryNoArgMethod<typeof WS_METHODS.relayDirectRoutes>;
   };
-  /** Phone alerts (docs/design/push-alerts.md): this phone's registration with the computer. */
+  /** Phone alerts: this phone's registration with the computer. */
   readonly push: {
     readonly register: RpcUnaryMethod<typeof WS_METHODS.pushRegister>;
     readonly unregister: RpcUnaryNoArgMethod<typeof WS_METHODS.pushUnregister>;
@@ -517,7 +517,7 @@ export interface WsRpcClient {
     readonly setViewing: RpcUnaryMethod<typeof WS_METHODS.presenceSetViewing>;
     readonly noteActive: RpcUnaryMethod<typeof WS_METHODS.presenceNoteActive>;
   };
-  /** This computer's theme library (docs/design/custom-themes.md), on servers reporting `themes`. */
+  /** This computer's theme library, on servers reporting `themes`. */
   readonly themes: {
     readonly subscribe: RpcStreamMethod<typeof WS_METHODS.themesSubscribe>;
     readonly read: RpcUnaryMethod<typeof WS_METHODS.themesRead>;
@@ -531,7 +531,7 @@ export interface WsRpcClient {
     readonly pick: RpcUnaryMethod<typeof WS_METHODS.themesPick>;
     readonly mergePick: RpcUnaryMethod<typeof WS_METHODS.themesMergePick>;
   };
-  /** The Showcase (docs/design/custom-themes.md), on servers reporting `themeShowcase`. */
+  /** The Showcase, on servers reporting `themeShowcase`. */
   readonly themeShowcase: {
     readonly list: RpcUnaryMethod<typeof WS_METHODS.themeShowcaseList>;
     readonly picture: RpcUnaryMethod<typeof WS_METHODS.themeShowcasePicture>;
@@ -558,7 +558,7 @@ export interface WsRpcClient {
     readonly updateAppList: RpcUnaryMethod<typeof WS_METHODS.computerUpdateAppList>;
     readonly disconnectChrome: RpcUnaryMethod<typeof WS_METHODS.computerDisconnectChrome>;
   };
-  /** Simulators and emulators (docs/design/devices.md), on servers reporting `devices`. */
+  /** Simulators and emulators, on servers reporting `devices`. */
   readonly device: {
     readonly list: RpcUnaryMethod<typeof WS_METHODS.deviceList>;
     readonly updateTool: RpcUnaryMethod<typeof WS_METHODS.deviceUpdateTool>;
@@ -573,14 +573,14 @@ export interface WsRpcClient {
     readonly channelSend: RpcUnaryMethod<typeof WS_METHODS.deviceChannelSend>;
     readonly channelCredit: RpcUnaryMethod<typeof WS_METHODS.deviceChannelCredit>;
   };
-  /** This computer's project briefs and notes (docs/design/project-brief-notes.md), on servers reporting `projectContext`. */
+  /** This computer's project briefs and notes, on servers reporting `projectContext`. */
   readonly projectContext: {
     readonly subscribe: RpcStreamMethod<typeof WS_METHODS.projectContextSubscribe>;
     readonly setBrief: RpcUnaryMethod<typeof WS_METHODS.projectContextSetBrief>;
     readonly readNote: RpcUnaryMethod<typeof WS_METHODS.projectContextReadNote>;
     readonly changeNote: RpcUnaryMethod<typeof WS_METHODS.projectContextChangeNote>;
   };
-  /** This computer's scheduled tasks (docs/design/fleet.md, Part 6). */
+  /** This computer's scheduled tasks. */
   readonly scheduledTasks: {
     readonly subscribe: RpcStreamMethod<typeof WS_METHODS.scheduledTasksSubscribe>;
     readonly listRuns: RpcUnaryMethod<typeof WS_METHODS.scheduledTasksListRuns>;
@@ -589,7 +589,7 @@ export interface WsRpcClient {
     readonly remove: RpcUnaryMethod<typeof WS_METHODS.scheduledTasksDelete>;
     readonly runNow: RpcUnaryMethod<typeof WS_METHODS.scheduledTasksRunNow>;
     readonly respondRequest: RpcUnaryMethod<typeof WS_METHODS.scheduledTasksRespondRequest>;
-    /** Event tasks (docs/design/event-tasks.md), on servers reporting `eventTasks`. */
+    /** Event tasks, on servers reporting `eventTasks`. */
     readonly webhookAddress: RpcUnaryMethod<typeof WS_METHODS.scheduledTasksWebhookAddress>;
     readonly rotateWebhookAddress: RpcUnaryMethod<
       typeof WS_METHODS.scheduledTasksRotateWebhookAddress
@@ -614,7 +614,7 @@ export interface WsRpcClient {
     >;
   };
   /**
-   * Agents' settings changes (docs/design/agent-settings-changes.md), answered
+   * Agents' settings changes, answered
    * on the thread's own computer: the card's answer, and the claiming app's
    * report of the device changes it made.
    */
@@ -623,7 +623,7 @@ export interface WsRpcClient {
     readonly reportDevice: RpcUnaryMethod<typeof WS_METHODS.settingsChangeReportDevice>;
   };
   /**
-   * Agents' requests for keys (docs/design/secret-requests.md), answered on
+   * Agents' requests for keys, answered on
    * the thread's own computer: the card's Save or Not now (the value goes
    * wrapped in Redacted, never logged), and Remove now on a saved row.
    */
@@ -632,7 +632,7 @@ export interface WsRpcClient {
     readonly remove: RpcUnaryMethod<typeof WS_METHODS.secretRequestRemove>;
   };
   /**
-   * Agents outside Threadlines (docs/design/outside-agents.md): owner only,
+   * Agents outside Threadlines: owner only,
    * on servers whose descriptor reports `outsideAgents`.
    */
   readonly outsideAgents: {
@@ -662,7 +662,7 @@ export interface WsRpcClient {
     readonly alertTargetSecret: RpcUnaryMethod<typeof WS_METHODS.outsideAgentsAlertTargetSecret>;
   };
   /**
-   * Computer links (docs/design/fleet.md): owner and client sessions alike,
+   * Computer links: owner and client sessions alike,
    * on servers whose descriptor reports `computerLinks`.
    */
   readonly links: {
@@ -678,7 +678,7 @@ export interface WsRpcClient {
     readonly noteFleetViewed: RpcUnaryNoArgMethod<typeof WS_METHODS.linksNoteFleetViewed>;
   };
   /**
-   * Moving a thread to a linked computer (docs/design/fleet.md, Part 3), on
+   * Moving a thread to a linked computer, on
    * servers whose descriptor reports `threadMove`.
    */
   readonly moves: {
@@ -703,7 +703,7 @@ export interface WsRpcClient {
     readonly respondMany: RpcUnaryMethod<typeof WS_METHODS.movesRespondMany>;
   };
   /**
-   * Setting up a project on another computer (docs/design/fleet.md, Part 8),
+   * Setting up a project on another computer,
    * on servers whose descriptor reports `projectSetup`: `source` and
    * `readFiles` on the computer that has the project, the rest on the one
    * that gets a copy.

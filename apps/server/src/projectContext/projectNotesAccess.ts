@@ -1,6 +1,6 @@
 /**
- * Who may see a project note, and how a note list reads to an agent
- * (docs/design/project-brief-notes.md, "Who can read and write what"). One
+ * Who may see a project note, and how a note list reads to an agent.
+ * One
  * projection for the list a session starts with and for project_note_read:
  * kept notes only, never suggestions, and a note kept without asking only for
  * an agent within its writer's access.

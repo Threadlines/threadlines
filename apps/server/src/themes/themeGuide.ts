@@ -1,5 +1,5 @@
 /**
- * What agents are told about making themes (docs/design/custom-themes.md):
+ * What agents are told about making themes:
  * the file format, the art's draw contract, the rules for art, and design
  * guidance. Served on demand by `preview_theme({ guide: true })` and the app
  * guide's `themes` topic so the full guide stays out of the tool schema.

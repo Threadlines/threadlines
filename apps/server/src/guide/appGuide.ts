@@ -1,5 +1,5 @@
 /**
- * The app guide behind `app_guide` (docs/design/app-guide.md): answers an
+ * The app guide behind `app_guide`: answers an
  * agent's question about Threadlines itself from the place catalog and the
  * topics, in markdown, with this computer's current values for the places
  * that have one.

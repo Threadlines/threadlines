@@ -1751,7 +1751,7 @@ function SourceControlBranchMenu({
     mergeMutation.isPending;
 
   // A thread this panel sends into a worktree made outside Threadlines is a
-  // guest there (docs/design/worktree-pickup.md).
+  // guest there.
   const { isMadeElsewhere } = useWorktreesMadeElsewhere({
     environmentId: target.environmentId,
     cwd: target.projectCwd,

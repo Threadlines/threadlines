@@ -1,5 +1,5 @@
 /**
- * Keys agents asked the user for on a thread (docs/design/secret-requests.md),
+ * Keys agents asked the user for on a thread,
  * folded from its events. The projector, the projection pipeline and the web
  * store all fold with these, so a snapshot and live events agree on the card,
  * the saved rows and Pending Approval. Each returns the same array when

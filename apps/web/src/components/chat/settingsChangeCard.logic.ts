@@ -1,5 +1,5 @@
 /**
- * The card for an agent's settings change (docs/design/agent-settings-changes.md):
+ * The card for an agent's settings change:
  * what each line says, whether this app can make the device changes, how this
  * device names itself in the claim, and the notice an answer ends with. Pure,
  * so the card and the claim that makes the changes read the same answers.

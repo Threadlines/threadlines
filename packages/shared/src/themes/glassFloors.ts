@@ -1,5 +1,5 @@
 /**
- * The Glass slider's math (docs/design/custom-themes.md, "Glass in the app"):
+ * The Glass slider's math:
  * how much tint each glass surface gets at a Glass level (0 solid, 50 the
  * theme's own, 100 clear), how far the frost has faded, and the contrast text
  * over the art keeps. Pure; the app (apps/web theme/glass.ts) and the

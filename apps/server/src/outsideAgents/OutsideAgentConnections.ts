@@ -1,5 +1,5 @@
 /**
- * Outside agents' connections (docs/design/outside-agents.md), as
+ * Outside agents' connections, as
  * `/mcp/connect` sees them. The sign-in side implements it
  * (OutsideAgentConnectionsLive: OAuth, the approval dialog's RPCs, the
  * connection rows); the MCP endpoint and its tools use it.

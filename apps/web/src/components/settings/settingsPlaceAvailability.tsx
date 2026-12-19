@@ -37,7 +37,7 @@ import { isHostedStaticSettingsSectionPath } from "./settingsPaths";
 import { selectSettingsSearchActive, useSettingsSearchStore } from "./settingsSearchStore";
 
 /**
- * Which settings places are on screen here (docs/design/settings-search.md).
+ * Which settings places are on screen here.
  * A page and the settings search ask the same question, so search counts and
  * results never include a row the page doesn't draw.
  */

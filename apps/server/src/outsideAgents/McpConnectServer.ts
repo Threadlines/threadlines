@@ -1,6 +1,6 @@
 /**
- * The outside agents' endpoint, `/mcp/connect` (docs/design/outside-agents.md,
- * "The MCP server"): coding agents running outside Threadlines, once the user
+ * The outside agents' endpoint, `/mcp/connect`:
+ * coding agents running outside Threadlines, once the user
  * approved them, use the tools in connectTools.ts here.
  *
  * Its own MCP server, built fresh like the room endpoint (McpRoomServer), so

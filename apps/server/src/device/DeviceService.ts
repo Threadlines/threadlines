@@ -1,5 +1,5 @@
 /**
- * Simulators and emulators on this server's machine (docs/design/devices.md).
+ * Simulators and emulators on this server's machine.
  * Ported from T3 Code's DeviceService with one host per server.
  *
  * Owns the state clients subscribe to (`DeviceServiceState`), the sessions

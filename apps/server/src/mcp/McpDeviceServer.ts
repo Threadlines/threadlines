@@ -1,6 +1,5 @@
 /**
- * The device tools' endpoint, `threadlines_device` at `/mcp/device`
- * (docs/design/devices.md).
+ * The device tools' endpoint, `threadlines_device` at `/mcp/device`.
  *
  * Its own MCP server, like McpCommandsServer: a provider lists it only for
  * sessions started with `deviceTools`, and Codex approves calls per server.

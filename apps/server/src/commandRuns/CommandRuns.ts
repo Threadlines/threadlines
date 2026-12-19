@@ -1,5 +1,5 @@
 /**
- * Suggested commands (docs/terminal-command-runs.md): an agent asks the user
+ * Suggested commands: an agent asks the user
  * to run a command (`ask_user_to_run`), or the user clicks Run on a shell code
  * block in a reply. This service records the request, starts each run in a
  * free terminal tab or a new one, follows the tab's run updates into the
@@ -152,7 +152,7 @@ const make = Effect.gen(function* () {
         };
       }
       // A card shows its command, and the run prints it: a saved key in it
-      // would be on screen and in the output (docs/design/secret-scrubbing.md).
+      // would be on screen and in the output.
       const [watched] = secretScrubber.contains([command, reason]);
       if (watched !== undefined) {
         return {

@@ -1,8 +1,7 @@
 /**
  * PiProvider — the Pi provider snapshot: which Pi runs, its version, the
  * models it can use with their thinking levels, and its slash commands and
- * skills (docs/providers/pi-plan.md, "Models and reasoning", "Sign-in and
- * readiness").
+ * skills.
  *
  * The check starts a short-lived `pi --mode rpc --no-session` with the user's
  * extensions loaded, so providers that extensions add count, and asks

@@ -1,6 +1,6 @@
 /**
  * PiTextGeneration — commit messages, PR text, branch names and thread titles
- * through Pi (docs/providers/pi-plan.md, "Titles and commit messages").
+ * through Pi.
  *
  * Each request runs one prompt on a short-lived `pi --mode rpc --no-session
  * --no-tools`: nothing is written to the user's Pi history and the model can

@@ -1,6 +1,5 @@
 /**
- * `ask_user_to_run`'s endpoint, `threadlines_commands` at `/mcp/commands`
- * (docs/terminal-command-runs.md).
+ * `ask_user_to_run`'s endpoint, `threadlines_commands` at `/mcp/commands`.
  *
  * Its own MCP server for the same reason as McpPagesServer: Codex approves
  * tool calls per server, and this one may run without asking (it only shows

@@ -226,7 +226,7 @@ function ConnectedStep({
  * computers. The older paths (address and pairing code, SSH on the desktop
  * app) sit behind "Other ways to connect". Once it is connected, the dialog
  * asks whether the agents on it and on the app's other computer may start
- * work on each other (docs/design/fleet.md, R4.3).
+ * work on each other.
  */
 export function JoinComputerDialog(props: {
   readonly open: boolean;

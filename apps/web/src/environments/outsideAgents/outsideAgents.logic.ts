@@ -1,5 +1,5 @@
 /**
- * Agents outside Threadlines (docs/design/outside-agents.md) and assistants
+ * Agents outside Threadlines and assistants
  * (docs/design/assistants.md), in the words the app shows them: what a
  * connection may do, where, how it signs in (or which linked computer brings
  * it) and when it last called; how each client connects; the sign-ins and

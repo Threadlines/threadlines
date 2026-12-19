@@ -318,7 +318,7 @@ export function claudeCheckBacksFromSessionCrons(
     const description = clip(wakeup?.reason ?? prompt);
     const schedule = cron.recurring ? record?.schedule : undefined;
     // What the agent is told when it comes back, and the cron it set: what a
-    // moved thread's agent sets again elsewhere (docs/design/fleet.md, Part 3e).
+    // moved thread's agent sets again elsewhere.
     const kept = keptPrompt(prompt);
     const cronExpression = asString(cron.schedule)?.trim();
     checkBacks.push({

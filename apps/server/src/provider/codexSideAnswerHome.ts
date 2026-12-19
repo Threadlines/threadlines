@@ -1,8 +1,8 @@
 /**
  * The home a Codex side-answer runtime runs in, and the sign-in it borrows.
  *
- * A room's side answer runs in its own locked-down Codex app server (see
- * docs/design/rooms-slice-2.md). Loading the user's own Codex home would load
+ * A room's side answer runs in its own locked-down Codex app server.
+ * Loading the user's own Codex home would load
  * their MCP servers, plugins, hooks and trusted projects, and turning those
  * off one by one is never complete. So the runtime gets a temporary home of
  * its own, holding only a generated config and, when it answers from an

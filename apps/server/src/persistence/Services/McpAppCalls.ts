@@ -13,8 +13,8 @@ import * as Schema from "effect/Schema";
 import type { ProjectionRepositoryError } from "../Errors.ts";
 
 /**
- * An MCP tool call whose tool ships an app, as stored for its card
- * (docs/mcp-apps.md). `call` is capped: `truncated` says its input and the
+ * An MCP tool call whose tool ships an app, as stored for its card.
+ * `call` is capped: `truncated` says its input and the
  * result's content were dropped to fit.
  */
 export const McpAppCallRecord = Schema.Struct({

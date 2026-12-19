@@ -125,8 +125,8 @@ function CommandPanel({ className, ...props }: React.ComponentProps<"div">) {
 }
 
 /**
- * The parts of a grouped result list (docs/design/command-palette.md, section
- * 8): a section label above its group, outside it, aligned with the row text;
+ * The parts of a grouped result list:
+ * a section label above its group, outside it, aligned with the row text;
  * the group, a quiet filled block (`surface-group`); and its rows, one line
  * each, with an inset hairline above every row but the first that starts at
  * the row's text (past the 16px icon and its 10px gap, the first column). The highlighted row takes the soft

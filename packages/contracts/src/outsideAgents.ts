@@ -20,7 +20,7 @@ import {
 } from "./orchestration.ts";
 
 /**
- * Outside agents (docs/design/outside-agents.md): coding agents running
+ * Outside agents: coding agents running
  * outside Threadlines (Claude Code, Codex, Gemini CLI, Cursor, the
  * `threadlines` command) that sign in to this computer's `/mcp/connect` once
  * the user approves them in the app. These are the shapes Settings' Agents

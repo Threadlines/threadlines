@@ -1,6 +1,5 @@
 /**
- * The room tools' endpoint, `threadlines_room` at `/mcp/room`
- * (docs/design/rooms-slice-2.md, Part B).
+ * The room tools' endpoint, `threadlines_room` at `/mcp/room`.
  *
  * Its own MCP server rather than more tools on `/mcp`: that server's tool list
  * is shared by every client, so every session in every thread would carry
@@ -182,7 +181,7 @@ const ROOM_TOOL_REACH = {
   // Reads the caller's project's notes: beyond its own thread.
   project_note_read: "project",
   // Leaves a note other threads may read: refused while outside work limits
-  // the caller (docs/design/project-brief-notes.md, "What a write becomes").
+  // the caller.
   project_note_write: "changes",
 } as const satisfies Record<
   Exclude<RoomEndpointToolName, typeof GUIDE_TOOL_NAME>,
@@ -439,7 +438,7 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
     const settings = yield* ServerSettingsService;
     const secretScrubber = yield* SecretScrubber;
     const outsideLimits = yield* makeOutsideToolLimits;
-    // Linked computers, when this server has them (docs/design/fleet.md).
+    // Linked computers, when this server has them.
     const linkClient = yield* Effect.serviceOption(ComputerLinkClient);
     const linkRepo = yield* Effect.serviceOption(ComputerLinkRepository);
     const identities = yield* Effect.serviceOption(RepositoryIdentityResolver);
@@ -510,7 +509,7 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
       requests,
       ...(Option.isSome(analytics) ? { recordAnalytics: analytics.value.record } : {}),
     });
-    // Scheduled tasks, when this server has them (docs/design/fleet.md, Part 6).
+    // Scheduled tasks, when this server has them.
     const scheduledTasks = yield* Effect.serviceOption(ScheduledTasks);
     // Moving a thread to a linked computer, when this server has links (Part 3b).
     const moveQueue = yield* Effect.serviceOption(MoveQueue);
@@ -751,7 +750,7 @@ const RoomToolHandlersLive = RoomEndpointToolkit.toLayer(
     /**
      * Refuses a call whose input holds a saved key's value: what these tools
      * carry reaches another agent, a thread, a card or a task's history, none
-     * of which hides one (docs/design/secret-scrubbing.md).
+     * of which hides one.
      */
     const unlessWatched = <A, R = Refused>(
       input: unknown,

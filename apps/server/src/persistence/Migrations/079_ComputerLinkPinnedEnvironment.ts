@@ -2,8 +2,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * Computer links know who they are for (docs/design/fleet.md, "Links RPC for
- * clients").
+ * Computer links know who they are for.
  *
  * - `relay_invites.joiner_environment_id`: the computer a link invite was
  *   made for, as the app that asked for it named it.

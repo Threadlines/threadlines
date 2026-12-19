@@ -1,5 +1,5 @@
 /**
- * Place links in the chat (docs/design/app-guide.md, "Place links in the chat"):
+ * Place links in the chat:
  * what a `threadlines-place:<id>` link does when clicked, and which place a
  * page's `#place=` hash asks to highlight (placeArrival.ts makes the hash).
  * Pure, so the chip (components/chat/PlaceLink.tsx) and the arrival hook

@@ -1,5 +1,5 @@
 /**
- * Agents' requests for keys (docs/design/secret-requests.md): the decider's
+ * Agents' requests for keys: the decider's
  * side. A request goes on its thread's card as `waiting`, bound to its use.
  * Save claims it for the app that pressed it, and only the committed claim
  * authorizes a write; that claim alone ends it (saved, failed, uncertain).

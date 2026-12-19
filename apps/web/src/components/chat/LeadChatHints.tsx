@@ -1,6 +1,6 @@
 /**
- * What tells a user what a lead chat is (docs/design/lead-chat.md, "Saying
- * what a lead is"): the crown's card, which explains a lead where its crown
+ * What tells a user what a lead chat is:
+ * the crown's card, which explains a lead where its crown
  * shows, and the suggestion under the family tabs, which offers one the first
  * time a thread in a project with no lead starts threads of its own.
  * Nothing here makes a lead without the user asking.

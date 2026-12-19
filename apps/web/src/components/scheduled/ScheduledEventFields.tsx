@@ -189,8 +189,8 @@ function moreSummary(webhook: WebhookForm): string {
 }
 
 /**
- * The Schedule section's rows for "When something happens"
- * (docs/design/event-tasks.md, UI): where events come from, what on GitHub
+ * The Schedule section's rows for "When something happens":
+ * where events come from, what on GitHub
  * starts a run and whose events count, or an outside service's signature;
  * then, folded under More, filters, the late and daily limits, and whether
  * the event goes into the message. `webhook` is the form's start as it

@@ -1,6 +1,6 @@
 /**
  * Sessions started early, while the user is still typing the message that
- * will need them (docs/early-agent-start.md), keyed by session key.
+ * will need them, keyed by session key.
  *
  * An early session is not the thread's until something uses it: until then
  * the thread shows nothing of it, its events are withheld (its warnings are

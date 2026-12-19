@@ -1,7 +1,7 @@
 /**
  * The quiet row the timeline draws for the message that told an agent how
- * its request for a key ended (`secret-answer:<requestId>`,
- * docs/design/secret-requests.md, "Telling the agent"): "You saved
+ * its request for a key ended (`secret-answer:<requestId>`):
+ * "You saved
  * STRIPE_SECRET_KEY to .env.local", not a chat bubble. A key kept for the
  * agent's commands says when its file goes and has Remove now while it is
  * there. The row reads the request from the thread, never the message text.

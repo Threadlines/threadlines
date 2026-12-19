@@ -13,8 +13,8 @@ import { pickupCandidates, useWorktreePickupStore } from "../worktreePickup";
 const NO_WORKTREES: ReadonlyArray<VcsWorktreeStatus> = [];
 
 /**
- * A repository's worktrees made outside Threadlines
- * (docs/design/worktree-pickup.md). Empty for a computer whose server
+ * A repository's worktrees made outside Threadlines.
+ * Empty for a computer whose server
  * predates pickup.
  *
  * They come named only, which is cheap enough for a count, a menu, or asking

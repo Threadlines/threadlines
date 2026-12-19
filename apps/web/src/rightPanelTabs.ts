@@ -95,14 +95,13 @@ export const RIGHT_PANEL_SURFACES: Readonly<Record<RightPanelTab, RightPanelSurf
   threads: {
     id: "threads",
     // The project's threads grouped by what needs the user, on every thread of
-    // the project (docs/design/lead-chat.md, "Threads panel").
+    // the project.
     label: "Threads",
     description: "This project's threads.",
   },
   device: {
     id: "device",
-    // A live iOS Simulator or Android Emulator on the thread's computer
-    // (docs/design/devices.md).
+    // A live iOS Simulator or Android Emulator on the thread's computer.
     label: "Device",
     description: "A simulator or emulator to tap and type on.",
   },

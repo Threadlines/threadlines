@@ -2237,7 +2237,6 @@ describe("decider continue at reset", () => {
   });
 });
 
-// docs/design/lead-chat.md, "Usage limits: pause, not failure" and its rulings.
 describe("a usage limit pauses a thread an agent started", () => {
   const parentId = ThreadId.make("thread-parent");
   const childId = ThreadId.make("thread-child");

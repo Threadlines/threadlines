@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 /**
- * Carrying an agent's own session to another computer with a moved thread
- * (docs/design/fleet.md, Part 3d). A driver whose sessions are files
+ * Carrying an agent's own session to another computer with a moved thread.
+ * A driver whose sessions are files
  * (Claude, Codex, Pi) exports the files a session needs and its resume
  * cursor; the driver on the other computer writes them into its own
  * instance's home and returns the cursor that resumes them there.
@@ -94,7 +94,7 @@ const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest(
 
 /**
  * Whether a carried session's failed turn says its contents can't be used on
- * this account or version (docs/design/fleet.md, Part 3d), from the
+ * this account or version, from the
  * providers' own errors. Only signatures checked against a source:
  *
  * - Codex: OpenAI's `invalid_encrypted_content`, for encrypted reasoning made

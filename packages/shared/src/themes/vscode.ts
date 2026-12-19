@@ -1,6 +1,6 @@
 /**
- * VS Code color themes as Threadlines themes (docs/design/custom-themes.md,
- * "VS Code themes"). The server reads them from extensions on Open VSX, the
+ * VS Code color themes as Threadlines themes.
+ * The server reads them from extensions on Open VSX, the
  * app from a file the person imports; both turn them into a theme file here.
  *
  * What comes over: the editor's background and text, a muted text, the

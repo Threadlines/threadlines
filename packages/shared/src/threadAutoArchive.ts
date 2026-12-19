@@ -18,7 +18,7 @@ export interface AutoArchiveThreadFields {
   readonly latestUserMessageAt: string | null;
   readonly archivedAt: string | null;
   readonly pinnedAt: string | null;
-  /** It is its project's lead chat (docs/design/lead-chat.md): kept like a
+  /** It is its project's lead chat: kept like a
    *  pinned thread, since archiving it would end its role. */
   readonly lead?: boolean | undefined;
   readonly parentThreadId?: string | null | undefined;

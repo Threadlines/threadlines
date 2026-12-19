@@ -1,6 +1,6 @@
 /**
- * Search as you type over the app's places and the things listed with them
- * (docs/design/settings-search.md). Settings search ranks its results with
+ * Search as you type over the app's places and the things listed with them.
+ * Settings search ranks its results with
  * it; the server's `app_guide` shares only `searchWords`, so both read words
  * the same way while the guide keeps its own question-style scoring.
  */

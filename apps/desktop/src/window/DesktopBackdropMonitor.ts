@@ -1,6 +1,5 @@
 /**
- * What a theme's live art needs from the desktop (docs/design/custom-themes.md,
- * "Performance" and "The backdrop runtime"):
+ * What a theme's live art needs from the desktop:
  *
  * - power and heat: on battery or AC (`powerMonitor`), the macOS thermal
  *   state, and whether the OS lowered the CPU speed limit, sent to the app

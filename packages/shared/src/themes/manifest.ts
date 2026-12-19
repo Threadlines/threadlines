@@ -1,5 +1,5 @@
 /**
- * Checking and fingerprinting theme files (docs/design/custom-themes.md).
+ * Checking and fingerprinting theme files.
  * `checkThemeManifest` is what the server's save, the agent tools and file
  * import all run: the schema, the extra rules the schema can't say, and the
  * readability table. `themeContentHash` (manifestHash.ts) names a theme's content; the name,

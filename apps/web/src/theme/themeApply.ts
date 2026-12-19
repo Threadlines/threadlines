@@ -1,6 +1,6 @@
 /**
- * Puts the active theme on the document (docs/design/custom-themes.md,
- * "Applying a theme"): one `<style id="tl-theme">` holding the tokens on
+ * Puts the active theme on the document:
+ * one `<style id="tl-theme">` holding the tokens on
  * `html[data-theme]`, `data-theme-version` (the content hash), `.dark` from
  * the theme's base, the theme's fonts, and `data-glass` when it has art.
  * With a built-in theme active all of that is removed and index.css applies

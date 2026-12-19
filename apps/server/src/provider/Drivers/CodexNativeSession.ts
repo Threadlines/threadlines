@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 /**
- * A Codex session carried with a moved thread (docs/design/fleet.md, Part
- * 3d): its rollout, `sessions/YYYY/MM/DD/rollout-<timestamp>-<threadId>.jsonl`
+ * A Codex session carried with a moved thread:
+ * its rollout, `sessions/YYYY/MM/DD/rollout-<timestamp>-<threadId>.jsonl`
  * (or `.jsonl.zst` as found), and the cursor `{ threadId }`.
  *
  * On the other computer the rollout goes under that home's `sessions/` on

@@ -1,6 +1,6 @@
 /**
- * Settings › Appearance, "System themes" (docs/design/custom-themes.md,
- * "Light and dark with your computer"): which theme System shows while the
+ * Settings › Appearance, "System themes":
+ * which theme System shows while the
  * computer is light and which while it is dark. Each side lists the themes
  * of its mode: the built-in (the default), the starters, then the user's
  * own. Picking one switches the device to System with that pair

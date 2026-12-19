@@ -1,6 +1,5 @@
 /**
- * The thread tools, described to a model (child threads,
- * docs/design/child-threads.md, "Agent tools").
+ * The thread tools, described to a model (child threads).
  *
  * They live on the room endpoint beside the room tools and follow the same
  * house rules (roomTools.ts): every decision is an `outcome`, never an

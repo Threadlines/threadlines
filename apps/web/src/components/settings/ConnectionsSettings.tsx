@@ -842,7 +842,7 @@ function NetworkAccessDescription({
  *   outside Threadlines on this computer, and always-on assistants in their
  *   makers' clouds, that may use it.
  * - Computers you use from here: how many, with Open Fleet and "Connect to a
- *   computer" (Fleet manages them, docs/design/fleet.md R4.4).
+ *  computer" (Fleet manages them).
  * - Connection options: Same network, Tailscale, one-time network links.
  * The hosted app (`surface="phone"`) only has the middle-but-one section.
  */
@@ -1327,7 +1327,7 @@ export function ConnectionsSettings({
   );
 
   const relayUsage = relayAccess?.usage ?? null;
-  // Event tasks' events through the relay today (docs/design/event-tasks.md).
+  // Event tasks' events through the relay today.
   const relayEventsLine =
     relayUsage?.hooks !== undefined && relayUsage.hooks > 0
       ? `Events today: ${relayUsage.hooks.toLocaleString()}${
@@ -1440,7 +1440,7 @@ export function ConnectionsSettings({
     </SettingsSection>
   );
 
-  // The computers this app uses live in Fleet now (docs/design/fleet.md, R4.4):
+  // The computers this app uses live in Fleet now:
   // here is only how many, and the two ways there.
   const computersSection = (
     <SettingsSection place="connections.computersFromHere">

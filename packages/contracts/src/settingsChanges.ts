@@ -4,8 +4,8 @@ import { SettingsChangeRequestId, ThreadId, TrimmedNonEmptyString } from "./base
 import { SettingsChangeClaim, SettingsChangeDeviceReport } from "./orchestration.ts";
 
 /**
- * Answering an agent's settings change, sent to the thread's own computer
- * (docs/design/agent-settings-changes.md). Not now changes nothing. Change
+ * Answering an agent's settings change, sent to the thread's own computer.
+ * Not now changes nothing. Change
  * claims the card for the app that pressed it; that app alone makes the
  * device changes, after its claim wins.
  */

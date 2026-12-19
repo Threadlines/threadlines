@@ -113,8 +113,7 @@ export function importExternalProviderThread(
       }
 
       // The provider's own transcript, never through the event hook: saved
-      // keys are hidden once, before any of it is stored
-      // (docs/design/secret-scrubbing.md).
+      // keys are hidden once, before any of it is stored.
       const snapshot = scrubExternalThreadSnapshot(
         services.secretScrubber,
         yield* services.providerService.readExternalThread({

@@ -1,5 +1,5 @@
 /**
- * Ids for work one computer asks of another over a link (docs/design/fleet.md),
+ * Ids for work one computer asks of another over a link,
  * derived from the asking link's device id and the request id, so the asking
  * computer knows the child's thread and message ids before the other one
  * answers, and every retry on either side lands on the same work.

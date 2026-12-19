@@ -1,6 +1,6 @@
 /**
- * Room tools: the decider's side of requests one room agent makes of another
- * (docs/design/rooms-slice-2.md, Part B). Each function returns the events to
+ * Room tools: the decider's side of requests one room agent makes of another.
+ * Each function returns the events to
  * plan, or a refusal to report. The rules for who may ask live in
  * `@threadlines/shared/roomAgentRequests`, shared with the room MCP server.
  */
@@ -273,7 +273,7 @@ function missingAnswerReplyText(error: string | undefined): string {
 
 /**
  * An agent asks the user to bring in an agent the thread does not have, for
- * an independent review (docs/design/rooms-agent-invites.md). The agent is
+ * an independent review. The agent is
  * recorded as a guest in the same step, so its review keeps an author. The
  * invite waits for the user, unless `autoChoice` (the "without asking"
  * setting) decides it now.

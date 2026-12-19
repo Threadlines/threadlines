@@ -1,5 +1,5 @@
 /**
- * Ids for a scheduled task's run (docs/design/fleet.md, Part 6), derived from
+ * Ids for a scheduled task's run, derived from
  * the task and its slot, so every attempt at launching one slot (a retry, a
  * resume after a crash) lands on the same thread, message, worktree branch
  * and command receipts instead of making another.

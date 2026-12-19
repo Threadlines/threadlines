@@ -1,5 +1,5 @@
 /**
- * Scheduled tasks across computers (docs/design/fleet.md, Part 6). Each
+ * Scheduled tasks across computers. Each
  * computer's server keeps its own tasks; this follows every connected
  * computer whose server has the `scheduledTasks` capability (an older
  * Threadlines on another computer simply isn't listed) and keeps each one's

@@ -1,5 +1,5 @@
 /**
- * The Glass slider (docs/design/custom-themes.md, "Glass in the app"), in
+ * The Glass slider, in
  * Settings › Appearance and the `/theme` picker: how much of a theme's art
  * shows through the glass on every page, Solid to Clear, the theme's own in
  * the middle. Dragging moves the glass live; the setting changes once, when

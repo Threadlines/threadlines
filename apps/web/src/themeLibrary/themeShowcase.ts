@@ -1,5 +1,5 @@
 /**
- * The Showcase in the app (docs/design/custom-themes.md, "Showcase"): the
+ * The Showcase in the app: the
  * list and its pictures, read through a computer whose server reports
  * `themeShowcase` (this one first), trying a theme from it, and the shares
  * made from each computer, which the library's tiles show the state of.

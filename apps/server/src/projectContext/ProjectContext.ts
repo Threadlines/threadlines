@@ -98,7 +98,7 @@ export interface ProjectContextShape {
     projectId: ProjectId,
     runtimeMode: RuntimeMode,
   ) => Effect.Effect<ReadonlyArray<ProjectNote>>;
-  /** What an agent's write becomes (docs/design/project-brief-notes.md, "What a write becomes"). */
+  /** What an agent's write becomes. */
   readonly writeAgentNote: (input: AgentNoteWrite) => Effect.Effect<AgentNoteWriteResult>;
   /**
    * A thread's turns were undone: its suggestions from turns no longer kept

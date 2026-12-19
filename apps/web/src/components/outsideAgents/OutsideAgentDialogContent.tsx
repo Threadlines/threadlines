@@ -1,6 +1,6 @@
 /**
- * The body of the dialog an agent outside Threadlines is approved in
- * (docs/design/outside-agents.md, "The dialog"), and changed in later; and
+ * The body of the dialog an agent outside Threadlines is approved in,
+ * and changed in later; and
  * the same for assistants in their makers' clouds (docs/design/assistants.md).
  *
  * For a sign-in it shows who asks and what it would replace: a local agent's

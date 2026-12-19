@@ -1,6 +1,6 @@
 /**
- * Puts a finished device recording into its thread's draft, unsent
- * (docs/design/devices.md, "Record a flow"): the step log is appended to the
+ * Puts a finished device recording into its thread's draft, unsent:
+ * the step log is appended to the
  * prompt and the video and screenshots join the attachments, leaving what is
  * already there alone. Screenshots fill only the slots the draft has free
  * after the video, and none go to a model that takes no images. When the

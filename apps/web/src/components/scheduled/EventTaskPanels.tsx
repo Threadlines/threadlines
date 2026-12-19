@@ -337,8 +337,8 @@ function SigningSecretRow({
 }
 
 /**
- * Where an event task's events go (docs/design/event-tasks.md, Address
- * panel). A GitHub task is connected through Add to GitHub, or set up by
+ * Where an event task's events go.
+ * A GitHub task is connected through Add to GitHub, or set up by
  * hand from the steps here; any other service gets the address and its
  * signing secret. Every task also has an address on this computer, and can
  * get a new one.
@@ -747,7 +747,7 @@ function EventDetailBody({
 }
 
 /**
- * "Send a test event" (docs/design/event-tasks.md): a sample event for the
+ * "Send a test event": a sample event for the
  * task's trigger, sent through every check as a dry run, with the outcome
  * and the exact message its agent would get. "Start a run with it" sends one
  * for real.

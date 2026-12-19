@@ -1,5 +1,5 @@
 /**
- * The card for an agent's request for a key (docs/design/secret-requests.md):
+ * The card for an agent's request for a key:
  * which card the dock shows, how it stands for this app, what an answer
  * means for the typed text, and what the timeline's saved row says. Pure, so
  * the card, its answer and the row read the same rules. Nothing here keeps a

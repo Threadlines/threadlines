@@ -1,5 +1,5 @@
 /**
- * Event tasks' rules (docs/design/event-tasks.md): reading an event's fields,
+ * Event tasks' rules: reading an event's fields,
  * filters, GitHub triggers, who may start a run, summaries, signatures, and
  * the message a run's agent gets. Pure; shared by the server's pipeline, the
  * web form and tests.

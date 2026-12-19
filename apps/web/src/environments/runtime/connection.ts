@@ -165,7 +165,7 @@ export function createEnvironmentConnection(
   );
 
   // Tab lists and activity for every thread; output comes per thread, only
-  // where something shows it (docs/terminal.md).
+  // where something shows it.
   if (input.descriptor) {
     noteTerminalServerCapabilities(environmentId, input.descriptor.capabilities);
   }

@@ -1,6 +1,5 @@
 /**
- * The Threadlines extension that runs inside every chat Pi process
- * (docs/providers/pi-plan.md, "The Threadlines extension").
+ * The Threadlines extension that runs inside every chat Pi process.
  *
  * It has three jobs:
  *

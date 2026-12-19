@@ -302,7 +302,7 @@ function isSamePlacement(a: BorderlessControlsPlacement, b: BorderlessControlsPl
 }
 
 /**
- * An agent page in the chat (docs/agent-pages.md): a quiet panel holding a
+ * An agent page in the chat: a quiet panel holding a
  * title line and the page itself, fitted to its height. The page is part of
  * the answer, so it stands apart from the agent's steps: its title reads as
  * content (a row title with the page's glyph), and once the turn ends the

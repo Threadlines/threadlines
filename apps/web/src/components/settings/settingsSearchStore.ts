@@ -3,7 +3,7 @@ import { create } from "zustand";
 import type { SettingsPagePlaceId } from "./settingsPlaceAvailability";
 
 /**
- * The settings search (docs/design/settings-search.md), shared by its field
+ * The settings search, shared by its field
  * (the settings menu on a wide screen, the section list on a phone) and its
  * results (the settings page area). Not in the URL: a navigation per
  * keystroke would redraw every page that reads its search params. Settings

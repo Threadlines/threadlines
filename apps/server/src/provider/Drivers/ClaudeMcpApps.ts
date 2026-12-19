@@ -1,5 +1,5 @@
 /**
- * MCP Apps for Claude sessions (docs/mcp-apps.md). Claude reports which
+ * MCP Apps for Claude sessions. Claude reports which
  * tools ship an app in `mcpServerStatus()` (each tool's `_meta.ui`, from CLIs
  * that pass it on); a tool call's own messages carry no app. This module
  * keeps a session's view of its tools' apps and turns Claude's tool results

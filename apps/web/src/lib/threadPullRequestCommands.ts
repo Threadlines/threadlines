@@ -101,7 +101,7 @@ export async function setThreadPullRequestDismissed(
 
 /**
  * Turn back on the switches a moved thread had on before its move
- * (ThreadMovedFrom.pullRequestSwitches, docs/design/fleet.md, Part 3e): one
+ * (ThreadMovedFrom.pullRequestSwitches): one
  * `thread.pull-request-automation.set` per pull request, the user's own, as
  * if each switch were flipped here. The first clears the offer. Rejects when
  * the environment is not connected or a command is refused.

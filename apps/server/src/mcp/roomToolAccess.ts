@@ -1,5 +1,5 @@
 /**
- * Which room tools a runtime may use (docs/design/rooms-slice-2.md, Part B).
+ * Which room tools a runtime may use.
  *
  * One table, read by everything that has to agree on it: the credential
  * registry (what a token may call), the room endpoint (what a handler
@@ -8,8 +8,8 @@
  * also refused the others at the endpoint, so a runtime that ignores its list
  * still cannot reach them.
  *
- * The thread tools (child threads, docs/design/child-threads.md) and the
- * schedule tools (docs/design/fleet.md, Part 6) ride on the same endpoint and
+ * The thread tools (child threads) and the
+ * schedule tools ride on the same endpoint and
  * are main-runtime only: a side runtime answers one question read-only and
  * never starts or steers other threads. `scheduled_run_finish` goes only to
  * the runtime of a thread a scheduled run started.

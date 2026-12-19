@@ -1,6 +1,6 @@
 /**
  * A thread's move state after one of its move events: its queued move
- * (ThreadPendingMove, docs/design/fleet.md, Part 3b), its move under way or
+ * (ThreadPendingMove), its move under way or
  * done (OrchestrationThreadMove, Part 3), and how its last move went
  * (ThreadMoveOutcome, Part 3c). One rule for the in-memory projector and the
  * SQLite projection on the server, and the web app's live store, so none of
@@ -299,8 +299,8 @@ export function pullRequestSwitchesWords(switches: MovedPullRequestSwitches): {
 
 /**
  * What the "Moved here" line and the moved thread's notice say about the
- * switches that were on before the move: they arrive off (docs/design/fleet.md,
- * Part 3e, (c)). Null: none was on.
+ * switches that were on before the move: they arrive off.
+ * Null: none was on.
  */
 export function movedPullRequestSwitchesWords(
   switches: MovedPullRequestSwitches,

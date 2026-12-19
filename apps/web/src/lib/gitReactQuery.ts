@@ -1172,8 +1172,8 @@ export function vcsListWorktreesQueryOptions(input: {
 }
 
 /**
- * The repository's worktrees that Threadlines did not make, for picking up
- * (docs/design/worktree-pickup.md). Without `statuses` they are only named,
+ * The repository's worktrees that Threadlines did not make, for picking up.
+ * Without `statuses` they are only named,
  * which is one git call: the new-thread screen asks that for every project
  * it shows, and keeps the answer for minutes. With `statuses` each is read
  * (what changed, how far ahead), which takes seconds on a repository with

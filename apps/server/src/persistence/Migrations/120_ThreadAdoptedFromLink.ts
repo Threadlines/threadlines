@@ -3,8 +3,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 /**
  * A thread another computer's agent started here becomes that agent's
- * thread's child when that thread moves here (docs/design/fleet.md, Part 3f,
- * (g)): `projection_threads.adopted_from_link_json` holds where it was
+ * thread's child when that thread moves here:
+ * `projection_threads.adopted_from_link_json` holds where it was
  * started from and whether it is still fenced
  * (`OrchestrationThread.adoptedFromLink`), null for every other thread.
  *

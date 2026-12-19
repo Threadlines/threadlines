@@ -1,6 +1,5 @@
 /**
- * The calm zones the backdrop frame frosts and tints (docs/design/custom-themes.md,
- * "Where the art shows" and "Frosting and tint happen in the frame"),
+ * The calm zones the backdrop frame frosts and tints,
  * measured from the live layout in window CSS px.
  *
  * - Hard rectangles: the title row, the rail, the thread list, the composer

@@ -112,7 +112,7 @@ function useFocusGuard(frameRef: React.RefObject<HTMLIFrameElement | null>) {
 }
 
 /**
- * One agent page in its sandboxed frame (docs/agent-pages.md). The page
+ * One agent page in its sandboxed frame. The page
  * runs with an opaque origin under the content policy the shared wrapper puts
  * ahead of it; it gets the app's theme as it loads and every change after,
  * reports its height, and asks the app to open links and show its pictures
@@ -121,7 +121,7 @@ function useFocusGuard(frameRef: React.RefObject<HTMLIFrameElement | null>) {
  * server of its own. The desktop app refuses the navigation outright
  * (DesktopWindow). A browser cannot, and here the frame goes on the load
  * that follows: a page that leaves once it has loaded is stopped, one that
- * leaves before its first load finished is not (docs/agent-pages.md).
+ * leaves before its first load finished is not.
  *
  * A frame whose element is moved in the document is another matter: the
  * timeline re-sorts its rows, and a browser that cannot move a frame in place

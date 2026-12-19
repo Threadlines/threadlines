@@ -1,7 +1,7 @@
 /**
  * How a `pi --mode rpc` process is launched for each kind of work: its flags,
  * the user's own extra flags, and its environment. The table is pure, so it
- * is tested on its own (docs/providers/pi-plan.md, "Process and protocol").
+ * is tested on its own.
  *
  * Unlike Muse Code, a Pi process's flags never encode the access level or
  * plan mode: the Threadlines extension reads them from its environment at

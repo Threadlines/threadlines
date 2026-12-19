@@ -1,5 +1,5 @@
 /**
- * Which agents a child thread may run on (docs/design/child-threads.md).
+ * Which agents a child thread may run on.
  *
  * A child needs a provider with a verified sign-in that isn't billed per use.
  * A community agent can be ready even when its sign-in is unknown. If the

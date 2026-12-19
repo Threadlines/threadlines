@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 /**
- * Agent pages (docs/agent-pages.md): what `show_page` and
+ * Agent pages: what `show_page` and
  * `preview_page` do, and how clients read a stored page.
  *
  * A publish is tied to the agent that holds the thread and the turn it is in
@@ -14,8 +14,8 @@
  * (a Claude artifact) put a local file online, and the chat shows that file
  * as a page of the turn that published it, with the link.
  *
- * `showTheme` and `previewTheme` are the theme tools
- * (docs/design/custom-themes.md): a theme an agent shows is a page of kind
+ * `showTheme` and `previewTheme` are the theme tools:
+ * a theme an agent shows is a page of kind
  * `theme`, published the same way, whose version file is the theme's JSON.
  */
 import { randomUUID } from "node:crypto";
@@ -203,7 +203,7 @@ export interface AgentPagesShape {
     input: PreviewPageInput,
   ) => Effect.Effect<PreviewPageOutcome>;
   /**
-   * `show_theme` (docs/design/custom-themes.md): checks the theme, embeds its
+   * `show_theme`: checks the theme, embeds its
    * fonts, captures a still of its art, and shows it as a page of kind
    * `theme` under the same turn rules as every page.
    */
@@ -593,7 +593,7 @@ const make = Effect.gen(function* () {
     /**
      * A page the agent published elsewhere and Threadlines adopts: a saved
      * key in it is hidden, since the call can't be refused. Otherwise a page
-     * holding one is refused (docs/design/secret-scrubbing.md).
+     * holding one is refused.
      */
     readonly adopted?: boolean | undefined;
     /** What the agent is told once it shows. Default: SHOWN_MESSAGE. */

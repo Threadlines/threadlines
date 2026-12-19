@@ -1,6 +1,6 @@
 /**
- * The command palette's search over four kinds of thing
- * (docs/design/command-palette.md, section 5): threads, commands, settings
+ * The command palette's search over four kinds of thing:
+ * threads, commands, settings
  * and projects. Each source's own matcher decides what matches; `matchTier`
  * then puts every match on one scale, so the best row leads whichever kind it
  * is. Pure: the palette hands in each source's entries.

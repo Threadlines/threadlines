@@ -1,5 +1,5 @@
 /**
- * The seam between the device service and the machine (docs/design/devices.md).
+ * The seam between the device service and the machine.
  * One implementation, LocalDeviceHost: a Threadlines server has one device
  * host, its own machine. A Mac linked in Fleet shows its devices through its
  * own server.

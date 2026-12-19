@@ -3,7 +3,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 /**
  * Whose worktree a thread works in when it is not its own
- * (ThreadWorktreeOrigin, docs/design/child-threads.md, "Workspaces"):
+ * (ThreadWorktreeOrigin):
  * `worktree_origin_json` on `projection_threads`, null for every thread that
  * works in a worktree made for it or in the project folder.
  *

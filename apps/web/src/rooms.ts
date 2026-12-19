@@ -742,7 +742,7 @@ export function resolveRoomSend(input: {
 
 /**
  * Whether an agent can answer on the side: in a locked-down, read-only
- * runtime (docs/design/rooms-slice-2.md). Codex and Claude can; the server
+ * runtime. Codex and Claude can; the server
  * refuses the rest, so this keeps the composer from offering it.
  */
 export const canAnswerOnTheSide = (

@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * Two controls over phone alerts (docs/design/push-alerts.md). New columns
+ * Two controls over phone alerts. New columns
  * with constant defaults; no row is rewritten.
  *
  * - `push_registrations.quiet_at_computer`: the phone's own switch, to stay

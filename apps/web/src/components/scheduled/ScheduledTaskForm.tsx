@@ -111,7 +111,7 @@ function defaultModelFor(
 }
 
 /**
- * The editor for a new task or an edited one (docs/design/fleet.md, Part 6),
+ * The editor for a new task or an edited one,
  * laid out like the new-thread screen: "New task in [project]", then the
  * composer's box with the task's name and its schedule button on top, the
  * prompt, and the model and access buttons beside Create task. A sentence

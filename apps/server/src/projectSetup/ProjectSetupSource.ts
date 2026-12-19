@@ -36,7 +36,7 @@ import { RepositoryIdentityResolver } from "../project/Services/RepositoryIdenti
 
 /**
  * The computer that has a project, answering what another computer needs to
- * make its own copy (docs/design/fleet.md, Part 8): what to clone, the
+ * make its own copy: what to clone, the
  * project's scripts, and the ignored files the user may send along. The app
  * carries the answer to the other computer.
  */

@@ -1,6 +1,6 @@
 /**
  * The line above a tab's output naming who holds the port its command found
- * taken (docs/terminal.md, "When a port is taken"). When another tab holds
+ * taken. When another tab holds
  * it, Show goes there (in its own chat, or the Terminals page, if need be) and Stop interrupts the
  * job holding it, as Ctrl+C in that tab would.
  */

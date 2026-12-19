@@ -1,6 +1,6 @@
 /**
  * The new-thread screen's two views of a project's worktrees made outside
- * Threadlines (docs/design/worktree-pickup.md): the list laid out for picking
+ * Threadlines: the list laid out for picking
  * right after the repository is added, and the rows behind the folded count
  * every later visit. Both read what is in each worktree when they are shown;
  * the count that leads to them only needed their names.

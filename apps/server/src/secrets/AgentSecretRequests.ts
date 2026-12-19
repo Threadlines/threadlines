@@ -1,6 +1,6 @@
 /**
- * Answers to agents' requests for keys (docs/design/secret-requests.md,
- * "Answering"). Not now ends a waiting card. Save checks the value against
+ * Answers to agents' requests for keys.
+ * Not now ends a waiting card. Save checks the value against
  * the request's use, claims the card for the app that pressed it, writes the
  * value to its one destination, and settles, handing the asking agent its
  * message in the same decision. The first claim wins; a retry with the same

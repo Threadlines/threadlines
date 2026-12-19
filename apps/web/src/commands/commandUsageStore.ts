@@ -1,6 +1,6 @@
 /**
- * Which commands this device uses, for the palette's Suggested group
- * (docs/design/command-palette.md, section 6). Per command id, and per list
+ * Which commands this device uses, for the palette's Suggested group.
+ * Per command id, and per list
  * item as `<command>:<item>`: a count and when it was last used. Kept on this
  * device only, never sent anywhere.
  */

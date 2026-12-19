@@ -1,6 +1,6 @@
 /**
- * Event tasks on this computer's own port (docs/design/event-tasks.md,
- * "Directly, without the relay"): `POST /api/hooks/{taskId}/{localToken}`,
+ * Event tasks on this computer's own port:
+ * `POST /api/hooks/{taskId}/{localToken}`,
  * for senders that can reach the computer (a script here, a CI runner on the
  * network, a tunnel). No session sign-in: the 32-byte token in the path is
  * the sign-in, checked in constant time before the body is read. The body is

@@ -694,7 +694,7 @@ export const WS_METHODS = {
   pagesRead: "pages.read",
   pagesReportViewerTheme: "pages.reportViewerTheme",
 
-  // Suggested commands run from the chat (docs/terminal-command-runs.md)
+  // Suggested commands run from the chat
   commandRunsStart: "commandRuns.start",
   commandRunsSendOutput: "commandRuns.sendOutput",
 
@@ -958,7 +958,7 @@ export const WS_METHODS = {
   relaySubmitJoin: "relay.submitJoin",
   relayDirectRoutes: "relay.directRoutes",
 
-  // Phone alerts (docs/design/push-alerts.md). A paired phone's own session.
+  // Phone alerts. A paired phone's own session.
   pushRegister: "push.register",
   pushUnregister: "push.unregister",
   pushSendTest: "push.sendTest",
@@ -968,7 +968,7 @@ export const WS_METHODS = {
   /** Every client: this window is in use, so phones that asked to can stay quiet. */
   presenceNoteActive: "presence.noteActive",
 
-  // Computer links (docs/design/fleet.md). Owner and client sessions alike.
+  // Computer links. Owner and client sessions alike.
   linksList: "links.list",
   linksSubscribe: "links.subscribe",
   linksCreateInvite: "links.createInvite",
@@ -979,7 +979,7 @@ export const WS_METHODS = {
   linksReadThread: "links.readThread",
   linksNoteFleetViewed: "links.noteFleetViewed",
 
-  // Scheduled tasks (docs/design/fleet.md, Part 6). Owner and client sessions alike.
+  // Scheduled tasks. Owner and client sessions alike.
   projectContextSubscribe: "projectContext.subscribe",
   projectContextSetBrief: "projectContext.setBrief",
   projectContextReadNote: "projectContext.readNote",
@@ -1007,7 +1007,7 @@ export const WS_METHODS = {
   scheduledTasksTestWebhook: "scheduledTasks.testWebhook",
   scheduledTasksRunWithWebhookEvent: "scheduledTasks.runWithWebhookEvent",
   scheduledTasksDismissWebhookAddressChange: "scheduledTasks.dismissWebhookAddressChange",
-  // Custom themes (docs/design/custom-themes.md): this computer's theme library.
+  // Custom themes: this computer's theme library.
   themesSubscribe: "themes.subscribe",
   themesRead: "themes.read",
   themesSave: "themes.save",
@@ -1028,21 +1028,21 @@ export const WS_METHODS = {
   themeShowcaseTakeBack: "themeShowcase.takeBack",
   themeVsCodeSearch: "themeVsCode.search",
   themeVsCodeRead: "themeVsCode.read",
-  // Moving a thread to a linked computer (docs/design/fleet.md, Part 3).
+  // Moving a thread to a linked computer.
   movesPreview: "moves.preview",
   movesStart: "moves.start",
   movesCancel: "moves.cancel",
   movesQueue: "moves.queue",
   movesUnqueue: "moves.unqueue",
   movesRetry: "moves.retry",
-  // Several threads at once (docs/design/fleet.md, Part 3c).
+  // Several threads at once.
   movesPreviewMany: "moves.previewMany",
   movesQueueMany: "moves.queueMany",
   movesSetMode: "moves.setMode",
   movesBatchStatus: "moves.batchStatus",
   movesRespondMany: "moves.respondMany",
 
-  // Setting up a project on another computer (docs/design/fleet.md, Part 8)
+  // Setting up a project on another computer
   projectSetupsSource: "projectSetups.source",
   projectSetupsReadFiles: "projectSetups.readFiles",
   projectSetupsInspectDestination: "projectSetups.inspectDestination",
@@ -1051,7 +1051,7 @@ export const WS_METHODS = {
   projectSetupsDismiss: "projectSetups.dismiss",
   projectSetupsSubscribe: "projectSetups.subscribe",
 
-  // Agents outside Threadlines (docs/design/outside-agents.md); owner only.
+  // Agents outside Threadlines; owner only.
   outsideAgentsSubscribe: "outsideAgents.subscribe",
   outsideAgentsApprove: "outsideAgents.approve",
   outsideAgentsDeny: "outsideAgents.deny",
@@ -1390,7 +1390,7 @@ export const WsServerReadCommandOutputRpc = Rpc.make(WS_METHODS.serverReadComman
   success: ProviderCommandOutputResult,
 });
 
-/** Open an MCP app card (docs/mcp-apps.md). */
+/** Open an MCP app card. */
 export const WsServerLoadMcpAppRpc = Rpc.make(WS_METHODS.serverLoadMcpApp, {
   payload: McpAppLoadInput,
   success: McpAppLoadResult,
@@ -2824,7 +2824,7 @@ export const WsScheduledTasksRespondRequestRpc = Rpc.make(WS_METHODS.scheduledTa
   error: ScheduledTaskError,
 });
 
-/** Answers an agent's settings change on its card (docs/design/agent-settings-changes.md). */
+/** Answers an agent's settings change on its card. */
 export const WsSettingsChangeRespondRpc = Rpc.make(WS_METHODS.settingsChangeRespond, {
   payload: SettingsChangeRespondInput,
   success: SettingsChangeAnswer,
@@ -2837,7 +2837,7 @@ export const WsSettingsChangeReportDeviceRpc = Rpc.make(WS_METHODS.settingsChang
   error: SettingsChangeError,
 });
 
-/** Answers an agent's request for a key on its card (docs/design/secret-requests.md). */
+/** Answers an agent's request for a key on its card. */
 export const WsSecretRequestRespondRpc = Rpc.make(WS_METHODS.secretRequestRespond, {
   payload: SecretRequestRespondInput,
   success: SecretRequestAnswer,
@@ -2850,7 +2850,7 @@ export const WsSecretRequestRemoveRpc = Rpc.make(WS_METHODS.secretRequestRemove,
   error: SecretRequestError,
 });
 
-/** An event task's addresses (docs/design/event-tasks.md). */
+/** An event task's addresses. */
 export const WsScheduledTasksWebhookAddressRpc = Rpc.make(WS_METHODS.scheduledTasksWebhookAddress, {
   payload: ScheduledTaskIdInput,
   success: ScheduledTaskWebhookAddress,
@@ -3784,7 +3784,7 @@ export const WsDeviceChannelCreditRpc = Rpc.make(WS_METHODS.deviceChannelCredit,
 });
 
 /**
- * Devices (docs/design/devices.md). A group of its own, merged into
+ * Devices. A group of its own, merged into
  * WsRpcGroup, because the main group sits near TypeScript's cap on type work
  * per statement.
  */

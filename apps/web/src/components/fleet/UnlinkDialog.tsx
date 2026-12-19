@@ -33,7 +33,7 @@ function threadsWord(count: number): string {
 }
 
 /**
- * Unlink two computers (docs/design/fleet.md, R4.2): both directions go, and
+ * Unlink two computers: both directions go, and
  * the work the links started stops on both sides. It says up front which
  * threads still run, and when a computer can't be reached, that this app
  * unlinks on the one it reaches and the other finishes when it's back. Each

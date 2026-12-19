@@ -1,5 +1,5 @@
 /**
- * The theme specimen (docs/design/custom-themes.md, "Agent tools"): a small
+ * The theme specimen: a small
  * self-contained mock of the app wearing a theme, rendered by `preview_theme`
  * in the preview browser so an agent can see its theme. Visual feedback for
  * the agent, not a safety check.

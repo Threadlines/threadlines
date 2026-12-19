@@ -1,6 +1,6 @@
 /**
- * VS Code themes on the Appearance page (docs/design/custom-themes.md, "VS
- * Code themes"): color themes from extensions on the Open VSX store, under
+ * VS Code themes on the Appearance page:
+ * color themes from extensions on the Open VSX store, under
  * an open license. A tile opens its extension's themes; trying one starts a
  * trial like a Showcase theme, and several can be added to the library at
  * once. Loads only when its tab is picked.

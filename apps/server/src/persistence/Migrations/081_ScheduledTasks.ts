@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * Scheduled tasks (docs/design/fleet.md, Part 6).
+ * Scheduled tasks.
  *
  * - `scheduled_tasks`: each task's settings, its status and the next slot it
  *   runs at (`next_slot_utc`, a UTC instant; null for manual, paused,

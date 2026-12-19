@@ -1,6 +1,6 @@
 /**
  * A command in a terminal said the port it wanted is taken: which port, and
- * who holds it (docs/terminal.md, "When a port is taken"). Pure parts only;
+ * who holds it. Pure parts only;
  * portNotices.ts looks things up and keeps the notice.
  *
  * Messages are read line by line from what a tab prints. Only a line that

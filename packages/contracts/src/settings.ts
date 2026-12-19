@@ -252,7 +252,7 @@ export const ClientSettingsSchema = Schema.Struct({
   ),
   /**
    * File a thread an agent started under Wrapped once its answer has gone back
-   * to that agent (docs/design/child-threads.md).
+   * to that agent.
    */
   wrapUpChildThreadsOnFinish: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /**
@@ -369,7 +369,7 @@ export const ClientSettingsSchema = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_TIMESTAMP_FORMAT)),
   ),
   // How much of a theme's art shows through the glass on every page, 0 to
-  // 100, 50 the theme's own (docs/design/custom-themes.md). Unset until the
+  // 100, 50 the theme's own. Unset until the
   // user moves the Glass slider: read it through themeGlassLevel
   // (@threadlines/shared/themeGlassLevel). Only themes with art use it.
   // Kept on this device, like the theme choice itself.
@@ -380,8 +380,8 @@ export const ClientSettingsSchema = Schema.Struct({
   // Live: a theme's art moves (within its pause rules). Still: one frame.
   themeMotion: ThemeMotion.pipe(Schema.withDecodingDefault(Effect.succeed("live"))),
   // "Same theme on all my devices": this device shows the theme last picked on
-  // any device with it on, and its own picks become that theme
-  // (docs/design/custom-themes.md, "Storage and devices"). On by default.
+  // any device with it on, and its own picks become that theme.
+  // On by default.
   themeSameEverywhere: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   // One-time GitHub star prompt state on this client. Monotonic:
   // pending < shown < dismissed < starred.
@@ -1356,7 +1356,7 @@ export const ServerSettings = Schema.Struct({
   agentThreads: AgentThreadsMode.pipe(Schema.withDecodingDefault(Effect.succeed("ask" as const))),
   /**
    * Whether agents may write project notes, and what a note becomes
-   * (ProjectNotesMode, docs/design/project-brief-notes.md): off, a
+   * (ProjectNotesMode): off, a
    * suggestion the user keeps, or kept at once for threads within its
    * writer's access. Never chosen: `ask`. Read at every write.
    */
@@ -1364,7 +1364,7 @@ export const ServerSettings = Schema.Struct({
   /**
    * Whether a thread an agent starts or messages may work in another
    * thread's worktree instead of one of its own (thread_start and thread_send
-   * `checkout`, docs/design/child-threads.md, "Workspaces"). Read at every
+   * `checkout`). Read at every
    * call and again when the thread is set up, so turning it off applies at
    * once. Threads already working in one stay. Never chosen: off.
    */
@@ -1381,7 +1381,7 @@ export const ServerSettings = Schema.Struct({
   enableRooms: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /**
    * Agent pages: agents may show a page (chart, diagram, mockup, document)
-   * inline in their reply with `show_page` (docs/agent-pages.md). Read
+   * inline in their reply with `show_page`. Read
    * when a provider session starts and again on every call, so turning it off
    * applies at once. Pages already in threads stay. Never chosen: on.
    */
@@ -1389,14 +1389,14 @@ export const ServerSettings = Schema.Struct({
   /**
    * Claude artifacts: Claude may also publish a page to claude.ai with its
    * own Artifact tool, which uploads the page to Anthropic; the chat shows
-   * the local copy with a link to the online one (docs/agent-pages.md). Only
+   * the local copy with a link to the online one. Only
    * with agent pages on. Read when a Claude session starts; turning it off
    * also refuses a running session's next publish. Never chosen: off.
    */
   enableClaudeArtifacts: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /**
    * Devices: the Device tab shows iOS Simulators and Android Emulators on
-   * this computer (docs/design/devices.md). Turning it on installs and starts
+   * this computer. Turning it on installs and starts
    * the device hub when the tab or an agent first asks; off stops the hub.
    * Simulators keep running either way. Never chosen: off.
    */
@@ -1522,15 +1522,15 @@ export const ServerSettings = Schema.Struct({
   continueAfterRestart: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /**
    * Command requests: agents may ask the user to run a shell command with
-   * `ask_user_to_run`, shown as a card with Run, Put in terminal and Skip
-   * (docs/terminal-command-runs.md). Read when a provider session starts and
+   * `ask_user_to_run`, shown as a card with Run, Put in terminal and Skip.
+   * Read when a provider session starts and
    * on every call. Cards already in threads stay. Never chosen: on.
    */
   enableCommandRequests: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /**
    * Start agents while you type: typing in a thread whose agent has stopped
-   * starts it in the background, so the message goes to a ready agent
-   * (docs/early-agent-start.md). Only for providers that support it. Never
+   * starts it in the background, so the message goes to a ready agent.
+   * Only for providers that support it. Never
    * chosen: on.
    */
   startAgentsWhileTyping: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),

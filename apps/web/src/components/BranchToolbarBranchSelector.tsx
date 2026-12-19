@@ -179,7 +179,7 @@ export function BranchToolbarBranchSelector({
   const activeProjectCwd = activeProject?.cwd ?? null;
   // A branch can live in a worktree made outside Threadlines: a thread sent
   // there by this picker is a guest in it, as one picked up from the
-  // new-thread screen is (docs/design/worktree-pickup.md).
+  // new-thread screen is.
   const { isMadeElsewhere } = useWorktreesMadeElsewhere({
     environmentId,
     cwd: activeProject?.kind === "workspace" ? activeProjectCwd : null,

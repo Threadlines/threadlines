@@ -1,6 +1,6 @@
 /**
  * ComputerLinkReactors: starts both sides of computer links with the other
- * reactors (docs/design/fleet.md): RemoteChildReactor for children this
+ * reactors: RemoteChildReactor for children this
  * computer's agents started on linked computers, and LinkRequests for what
  * linked computers asked of this one. Started after the orchestration
  * reactor has settled the sessions the previous process left, so a turn
@@ -40,7 +40,7 @@ export const ComputerLinkReactorsLive = Layer.effect(
           yield* linkRequests.startReactor();
           yield* linkMoves.startReactor();
           yield* threadMoves.startReactor();
-          // Moves that wait for their thread (docs/design/fleet.md, Part 3b).
+          // Moves that wait for their thread.
           yield* moveQueue.startReactor();
           yield* remoteChildren.start();
         }),

@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * Computer links (docs/design/fleet.md, Parts 1 and 2).
+ * Computer links.
  *
  * - `relay_invites`: invites this server made, with the purpose it set
  *   (`device` or `computer-link`). The claim key stays in memory.

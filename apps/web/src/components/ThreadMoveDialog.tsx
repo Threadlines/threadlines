@@ -1,5 +1,5 @@
 /**
- * "Move to another computer" (docs/design/fleet.md, Part 3): one dialog for
+ * "Move to another computer": one dialog for
  * every entry point (the sidebar's thread menu, the command palette, the chat
  * header). Each asks through openThreadMoveDialog; the host mounted once at
  * the root shows it. The dialog asks the thread's computer where the thread

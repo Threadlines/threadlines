@@ -20,7 +20,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlSchema from "effect/sql/SqlSchema";
 
 /**
- * This computer's record of project setups (docs/design/fleet.md, Part 8):
+ * This computer's record of project setups:
  * one row per job, written before the job touches the disk. It keeps the
  * request without the files' bytes (to show and retry it), the ids the job
  * will use to add the project (so a restart replays the same commands), the

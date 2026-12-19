@@ -1,7 +1,7 @@
 /**
  * Picking up worktrees a repository already had, made outside Threadlines:
  * which ones are on offer, what a thread made for one is called, and what
- * this device remembers about the offer (docs/design/worktree-pickup.md).
+ * this device remembers about the offer.
  */
 import {
   DEFAULT_PROVIDER_INTERACTION_MODE,

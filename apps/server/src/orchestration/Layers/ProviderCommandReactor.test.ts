@@ -4599,7 +4599,7 @@ describe("ProviderCommandReactor", () => {
     });
   });
 
-  describe("a room moved here (docs/design/fleet.md, Part 3f, (i))", () => {
+  describe("a room moved here", () => {
     const now = "2026-01-01T00:00:00.000Z";
     const moved = ThreadId.make("thread-room-moved");
     const SOL = ThreadParticipantId.make("6f1d7c2a-1b2c-4d3e-8f90-0a1b2c3d4e5f");

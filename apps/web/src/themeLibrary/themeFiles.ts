@@ -1,6 +1,6 @@
 /**
- * Theme files in and out (docs/design/custom-themes.md, "Storage and
- * devices" › Files, and "Sharing"). Export writes a `.threadlines-theme` file
+ * Theme files in and out.
+ * Export writes a `.threadlines-theme` file
  * the export dialog made ready to share; import reads
  * one (Settings, or a file dropped on the window), checks it the way the
  * server will, and holds it for the import dialog, which starts its trial.

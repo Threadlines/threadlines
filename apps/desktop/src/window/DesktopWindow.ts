@@ -252,7 +252,7 @@ export interface DesktopWindowShape {
    */
   readonly repeatQuitConfirmation: Effect.Effect<boolean>;
   /**
-   * "Move them to <computer> and quit" (docs/design/fleet.md, Part 3c): the
+   * "Move them to <computer> and quit": the
    * page queued batch `batchId` and will answer the pending quit question
    * itself once every move is final. Until then hiding or closing the window
    * doesn't answer it with no: the window hides and the page keeps running.

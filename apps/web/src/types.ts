@@ -210,7 +210,7 @@ export interface Project {
   /** This project's threads send no phone alerts. */
   phoneAlertsMuted?: boolean | undefined;
   /**
-   * The project's lead chat (docs/design/lead-chat.md). Read it through
+   * The project's lead chat. Read it through
    * `projectLeadThreadId`, which ignores a pointer at an archived thread.
    */
   leadThreadId?: ThreadId | null | undefined;
@@ -230,7 +230,7 @@ export interface Thread {
   proposedPlans: ProposedPlan[];
   /** Agent pages (OrchestrationAgentPage), in thread order. Absent until the detail loads. */
   pages?: ReadonlyArray<OrchestrationAgentPage>;
-  /** Commands agents asked the user to run (docs/terminal-command-runs.md). Absent until the detail loads. */
+  /** Commands agents asked the user to run. Absent until the detail loads. */
   commandRequests?: ReadonlyArray<OrchestrationCommandRequest>;
   /** Runs the user started from a request card or a code block. Absent until the detail loads. */
   commandRuns?: ReadonlyArray<OrchestrationCommandRun>;
@@ -269,19 +269,19 @@ export interface Thread {
   childRequests?: OrchestrationChildRequestState;
   /**
    * See OrchestrationThread.settingsRequests: settings changes its agents
-   * asked for (docs/design/agent-settings-changes.md). Carried by the thread's
+   * asked for. Carried by the thread's
    * detail stream only, so absent until it loads.
    */
   settingsRequests?: ReadonlyArray<OrchestrationSettingsChangeRequest>;
   /**
    * See OrchestrationThread.secretRequests: keys its agents asked the user
-   * for (docs/design/secret-requests.md). Carried by the thread's detail
+   * for. Carried by the thread's detail
    * stream only, so absent until it loads. Never holds a value.
    */
   secretRequests?: ReadonlyArray<OrchestrationSecretRequest>;
   peerMessages?: PeerMessageState;
   /**
-   * Child threads (docs/design/child-threads.md): the thread whose agent
+   * Child threads: the thread whose agent
    * started this one, kept after it is separated. Absent or null: none.
    */
   parentThreadId?: ThreadId | null;
@@ -413,7 +413,7 @@ export interface ThreadShell {
   /** See OrchestrationThreadShell.mainParticipantId: added agent promoted to main. */
   mainParticipantId?: ThreadParticipantId | undefined;
   /**
-   * Child threads (docs/design/child-threads.md): the thread whose agent
+   * Child threads: the thread whose agent
    * started this one, kept after it is separated. Absent or null: none.
    */
   parentThreadId?: ThreadId | null;
@@ -431,7 +431,7 @@ export interface ThreadShell {
   /** Its worktree is another thread's (ThreadWorktreeOrigin): a guest there, not its owner. */
   worktreeOrigin?: ThreadWorktreeOrigin | null;
   /**
-   * Started by an agent outside Threadlines (docs/design/outside-agents.md):
+   * Started by an agent outside Threadlines:
    * labelled with its name. Absent or null: started in Threadlines.
    */
   outsideOrigin?: OutsideAgentRef | null;

@@ -132,7 +132,7 @@ type QuitMoveOffer =
     };
 
 /**
- * "Move them to <computer> and quit" (docs/design/fleet.md, Part 3c): offered
+ * "Move them to <computer> and quit": offered
  * while this computer's agents work, when it moves several threads at once,
  * the desktop app can wait for them, and a linked computer that takes moves
  * is connected now.

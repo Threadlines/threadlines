@@ -36,7 +36,7 @@ export function queuedUserMessagesFor(
  * agent keeps its turn in line); a child's report put back after its start
  * died (`putBack`) goes ahead of every other message an agent queued; a new
  * one goes last, except a message Threadlines wrote because the thread moved
- * or its move didn't happen (`afterMove`, docs/design/fleet.md, Part 3e),
+ * or its move didn't happen (`afterMove`),
  * which goes ahead of every message the user queued, behind any other one
  * like it. Every reader of
  * `thread.follow-up-queued` (server read models, clients) applies it, so they
