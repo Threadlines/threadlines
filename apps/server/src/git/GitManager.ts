@@ -164,9 +164,8 @@ export interface RemoteStatusReadOptions extends GitRemoteStatusOptions {
    */
   readonly skipPullRequestLookup?: boolean;
   /**
-   * A screen refreshing on its own may reuse the pull request looked up in
-   * the last minute for the same branch and pushed commit, instead of asking
-   * the host again. Automation and writes leave this off.
+   * Automatic screen refreshes can reuse an answer for the same branch
+   * and pushed commit. Automation and writes leave this off.
    */
   readonly allowRecentPullRequest?: boolean;
 }
@@ -187,12 +186,11 @@ const STATUS_RESULT_CACHE_TTL = Duration.seconds(1);
  *  invalidation on git-dir changes still forces a fresh read. */
 const STATUS_RESULT_FAILURE_CACHE_TTL = Duration.seconds(5);
 const STATUS_RESULT_CACHE_CAPACITY = 2_048;
-/**
- * How long a screen may reuse a branch's pull request answer. Shorter than
- * the status poll, so a pull request opened from a terminal, which changes
- * nothing in git, still shows at the next poll.
- */
-const RECENT_PULL_REQUEST_TTL = Duration.minutes(1);
+// Cover the first staggered two-minute poll. A new PR can appear without
+// a push, so keep even unchanged negative answers bounded.
+const RECENT_PULL_REQUEST_TTL = Duration.minutes(3);
+const SETTLED_PULL_REQUEST_TTL = Duration.minutes(5);
+const UNKNOWN_HEAD_PULL_REQUEST_TTL = Duration.minutes(1);
 const statusResultCacheTimeToLive = (exit: Exit.Exit<unknown, unknown>) =>
   Exit.isSuccess(exit) ? STATUS_RESULT_CACHE_TTL : STATUS_RESULT_FAILURE_CACHE_TTL;
 type StripProgressContext<T> = T extends any ? Omit<T, "actionId" | "cwd" | "action"> : never;
@@ -1327,17 +1325,27 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
       .pipe(
         Effect.catchIf(isNotGitRepositoryError, () => Effect.succeed(nonRepositoryStatusDetails)),
       );
-    const hosting = details.isRepo
-      ? resolveHostingContext(
-          details.configSnapshot ?? (yield* readConfigSnapshot(cwd)),
-          details.branch,
-        )
+    const config = details.isRepo
+      ? (details.configSnapshot ?? (yield* readConfigSnapshot(cwd)))
       : null;
+    const hosting = config ? resolveHostingContext(config, details.branch) : null;
+    const branch = details.branch;
+    const pullRemote = config?.get(`branch.${branch}.remote`);
+    const pushRemote =
+      config?.get(`branch.${branch}.pushRemote`) ?? config?.get("remote.pushDefault");
+    const merge = config?.get(`branch.${branch}.merge`);
+    const requiresCheckoutPrLookup =
+      branch !== null &&
+      ((details.upstreamRef !== null && details.upstreamRef !== `origin/${branch}`) ||
+        (pullRemote != null && pullRemote !== "origin") ||
+        (pushRemote != null && pushRemote !== "origin") ||
+        (merge != null && merge !== `refs/heads/${branch}`));
 
     return {
       isRepo: details.isRepo,
       ...(details.vcsKind !== undefined ? { vcsKind: details.vcsKind } : {}),
       ...(details.jj !== undefined ? { jj: details.jj } : {}),
+      ...(requiresCheckoutPrLookup ? { requiresCheckoutPrLookup: true } : {}),
       ...(hosting?.provider ? { sourceControlProvider: hosting.provider } : {}),
       remoteWebUrl: hosting?.remoteWebUrl ?? null,
       hasPrimaryRemote: details.hasOriginRemote,
@@ -1359,8 +1367,8 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
   /**
    * The pull request each checkout's branch last showed, and what it was
    * looked up for. A screen refreshing on its own reuses it within
-   * RECENT_PULL_REQUEST_TTL while the lookup inputs are unchanged; a failed
-   * lookup falls back to it for the same branch.
+   * its lifetime while the lookup inputs are unchanged. A failed lookup
+   * falls back to it for the same branch.
    */
   const lastKnownPrByCwdRef = yield* Ref.make(
     new Map<
@@ -1389,7 +1397,7 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     const pr =
       branch === null
         ? null
-        : options?.skipPullRequestLookup === true
+        : options?.skipPullRequestLookup === true && !options.forceRefresh
           ? yield* Ref.get(lastKnownPrByCwdRef).pipe(
               Effect.map((lastKnownByCwd) => {
                 const lastKnown = lastKnownByCwd.get(cwd);
@@ -1965,6 +1973,14 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
     if (options?.allowRecentPullRequest === true && !options.forceRefresh) {
       const recent = (yield* Ref.get(lastKnownPrByCwdRef)).get(cwd);
       const headSha = details.pushRef ? details.pushHeadSha : details.upstreamHeadSha;
+      const ttl = !headSha
+        ? UNKNOWN_HEAD_PULL_REQUEST_TTL
+        : recent?.pr == null || recent.pr.state === "open"
+          ? RECENT_PULL_REQUEST_TTL
+          : SETTLED_PULL_REQUEST_TTL;
+      const reusable =
+        recent?.lookupKey === lookupKey && nowMs - recent.lookedUpAtMs < Duration.toMillis(ttl);
+      let superseded = false;
       if (
         provider.kind === "github" &&
         headSha &&
@@ -1981,28 +1997,41 @@ export const makeGitManager = Effect.fn("makeGitManager")(function* () {
           remote &&
           remote.repository.toLowerCase() === headContext.headRepositoryNameWithOwner?.toLowerCase()
         ) {
-          const listed = yield* pullRequestObservations.listedPullRequest({
+          const target = {
             repositoryKey: `${remote.host}/${remote.repository.toLowerCase()}`,
             branch: headContext.headBranch,
             headSha,
-            sinceMs: Math.max(
-              nowMs - PULL_REQUEST_LOOKUP_SHARED_TTL_MS,
-              recent?.lookedUpAtMs ?? -Infinity,
+          };
+          const lastLookupMs = recent?.lookedUpAtMs ?? -Infinity;
+          const observed = yield* pullRequestObservations.branchPullRequest({
+            ...target,
+            openOnly: details.isDefaultBranch,
+            sinceMs: Math.max(nowMs - PULL_REQUEST_LOOKUP_SHARED_TTL_MS, lastLookupMs),
+            settledSinceMs: Math.max(
+              nowMs - Duration.toMillis(SETTLED_PULL_REQUEST_TTL),
+              lastLookupMs,
             ),
           });
-          if (listed) {
-            // Retain it for offline fallback only. The list owns its expiry.
-            yield* remember(listed, Number.NEGATIVE_INFINITY);
-            return listed;
+          if (observed) {
+            // Keep the observation for offline fallback without extending its lifetime.
+            yield* remember(observed, Number.NEGATIVE_INFINITY);
+            return observed;
+          }
+          if (reusable && lastLookupMs < nowMs - PULL_REQUEST_LOOKUP_SHARED_TTL_MS) {
+            // An expired open observation can still contradict an older cached
+            // answer. Ask the host again if the branch acquired a different PR.
+            const newerOpen = yield* pullRequestObservations.branchPullRequest({
+              ...target,
+              openOnly: true,
+              sinceMs: lastLookupMs,
+            });
+            superseded =
+              newerOpen !== null &&
+              (recent.pr?.state !== "open" || recent.pr.number !== newerOpen.number);
           }
         }
       }
-      if (
-        recent?.lookupKey === lookupKey &&
-        nowMs - recent.lookedUpAtMs < Duration.toMillis(RECENT_PULL_REQUEST_TTL)
-      ) {
-        return recent.pr;
-      }
+      if (reusable && !superseded) return recent.pr;
     }
 
     const latest = yield* findLatestPr(cwd, headContext, provider, {

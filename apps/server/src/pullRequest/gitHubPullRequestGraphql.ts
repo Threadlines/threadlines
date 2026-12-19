@@ -548,7 +548,7 @@ export function gitHubPullRequestLookupRequest(input: {
     );
   });
   const candidates = (alias: string, index: number, states: string) =>
-    `${alias}${index}: pullRequests(headRefName: $b${index}, states: [${states}], first: ${LOOKUP_BRANCH_CANDIDATES}, orderBy: { field: CREATED_AT, direction: DESC }) { pageInfo { hasNextPage } nodes { ...LookupFields isCrossRepository ${alias === "bo" ? "isInMergeQueue" : ""} } }`;
+    `${alias}${index}: pullRequests(headRefName: $b${index}, states: [${states}], first: ${LOOKUP_BRANCH_CANDIDATES}, orderBy: { field: CREATED_AT, direction: DESC }) { pageInfo { hasNextPage } nodes { ...LookupFields isCrossRepository headRefOid ${alias === "bo" ? "isInMergeQueue" : ""} } }`;
   input.branches.forEach((branch, index) => {
     declarations.push(`$b${index}: String!`);
     variables[`b${index}`] = branch;
@@ -613,7 +613,10 @@ function sameRepositoryCandidates(raw: unknown): {
       return [];
     }
     const row = decodeGitHubPullRequestListRow(node);
-    return row === null ? [] : [row];
+    if (row === null) return [];
+    return Option.isSome(origin) && origin.value.isCrossRepository === false
+      ? [{ ...row, isCrossRepository: false }]
+      : [row];
   });
   return { rows, more: candidates.value.pageInfo.hasNextPage };
 }

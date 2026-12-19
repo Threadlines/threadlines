@@ -321,6 +321,44 @@ describe("VcsStatusBroadcaster", () => {
     }).pipe(Effect.provide(makeTestLayer(state)));
   });
 
+  it.effect("keeps a sidebar checkout local before and after a chat watches it", () => {
+    const state = {
+      currentLocalStatus: baseLocalStatus,
+      currentRemoteStatus: baseRemoteStatus,
+      localStatusCalls: 0,
+      remoteStatusCalls: 0,
+      localInvalidationCalls: 0,
+      remoteInvalidationCalls: 0,
+    };
+    return Effect.gen(function* () {
+      const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+      const ready = yield* Deferred.make<void>();
+      const events: string[] = [];
+      yield* Stream.runForEach(
+        broadcaster.streamStatus({ cwd: "/repo", localOnly: true }),
+        (event) => {
+          events.push(event._tag);
+          return Deferred.succeed(ready, undefined);
+        },
+      ).pipe(Effect.forkScoped);
+      yield* Deferred.await(ready);
+      yield* TestClock.adjust("3 minutes");
+      assert.equal(state.remoteStatusCalls, 0);
+      const chat = yield* Scope.make();
+      const remote = yield* Deferred.make<void>();
+      yield* Stream.runForEach(broadcaster.streamStatus({ cwd: "/repo" }), (event) =>
+        event._tag === "remoteUpdated" ? Deferred.succeed(remote, undefined) : Effect.void,
+      ).pipe(Effect.forkIn(chat));
+      yield* Deferred.await(remote);
+      yield* Scope.close(chat, Exit.void);
+      state.currentLocalStatus = { ...baseLocalStatus, headSha: "abc" };
+      yield* broadcaster.refreshLocalStatus("/repo");
+      yield* TestClock.adjust("3 minutes");
+      assert.deepStrictEqual(events, ["snapshot", "localUpdated"]);
+      assert.equal(state.remoteStatusCalls, 1);
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(makeTestLayer(state), TestClock.layer())));
+  });
+
   it.effect("does not start automatic remote refreshes when disabled", () => {
     const state = {
       currentLocalStatus: baseLocalStatus,
@@ -412,16 +450,64 @@ describe("VcsStatusBroadcaster", () => {
       assert.equal(state.remoteStatusCalls, 1);
       assert.equal(state.remoteInvalidationCalls, 0);
 
-      yield* TestClock.adjust(Duration.seconds(59));
+      const delay = VcsStatusBroadcaster.monitorDelay("/repo", Duration.minutes(1));
+      yield* TestClock.adjust(Duration.millis(Duration.toMillis(delay) - 1));
       assert.equal(state.remoteStatusCalls, 1);
 
-      yield* TestClock.adjust(Duration.seconds(1));
+      yield* TestClock.adjust(Duration.millis(1));
       yield* Effect.yieldNow;
       assert.equal(state.remoteStatusCalls, 2);
       assert.equal(state.remoteInvalidationCalls, 1);
 
       yield* Scope.close(scope, Exit.void);
     }).pipe(Effect.provide(Layer.merge(makeTestLayer(state), TestClock.layer())));
+  });
+
+  it.effect("staggers simultaneous checkouts and leaves manual refresh immediate", () => {
+    const state = {
+      currentLocalStatus: baseLocalStatus,
+      currentRemoteStatus: baseRemoteStatus,
+      localStatusCalls: 0,
+      remoteStatusCalls: 0,
+      localInvalidationCalls: 0,
+      remoteInvalidationCalls: 0,
+    };
+    return Effect.gen(function* () {
+      const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+      const paths = ["/repo-a", "/repo-b", "/repo-c"];
+      const interval = Duration.minutes(2);
+      for (const cwd of paths) {
+        yield* broadcaster.getStatus({ cwd });
+        const ready = yield* Deferred.make<void>();
+        yield* Stream.runForEach(broadcaster.streamStatus({ cwd }), () =>
+          Deferred.succeed(ready, undefined),
+        ).pipe(Effect.forkScoped);
+        yield* Deferred.await(ready);
+      }
+      const times = (delay: Duration.Duration) =>
+        paths
+          .map((cwd) => Duration.toMillis(VcsStatusBroadcaster.monitorDelay(cwd, interval, delay)))
+          .sort((a, b) => a - b);
+      const slow = paths.map((cwd) =>
+        Duration.toMillis(VcsStatusBroadcaster.monitorDelay(cwd, Duration.minutes(15))),
+      );
+      assert.equal(new Set(slow).size, paths.length);
+      assert.isTrue(slow.every((ms) => ms >= 900_000 && ms <= 1_080_000));
+      const capped = times(Duration.minutes(10));
+      assert.equal(new Set(capped).size, paths.length);
+      assert.isTrue(capped.every((ms) => ms >= 480_000 && ms <= 600_000));
+      let elapsed = 0;
+      for (const [index, at] of times(interval).entries()) {
+        assert.isTrue(at >= 120_000 && at <= 144_000);
+        yield* TestClock.adjust(Duration.millis(at - elapsed - 1));
+        assert.equal(state.remoteStatusCalls, paths.length + index);
+        yield* TestClock.adjust(Duration.millis(1));
+        assert.equal(state.remoteStatusCalls, paths.length + index + 1);
+        elapsed = at;
+      }
+      yield* broadcaster.refreshStatus("/repo-a");
+      assert.equal(state.remoteStatusCalls, 7);
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(makeTestLayer(state), TestClock.layer())));
   });
 
   it("backs off remote refresh failures exponentially and honors larger configured intervals", () => {
@@ -1276,6 +1362,7 @@ describe("VcsStatusBroadcaster", () => {
         yield* Effect.scoped(
           Effect.gen(function* () {
             const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+            const chat = yield* Scope.make();
             const snapshotReady = yield* Deferred.make<void>();
             yield* Stream.runForEach(
               broadcaster.streamStatus(
@@ -1286,7 +1373,7 @@ describe("VcsStatusBroadcaster", () => {
                 event._tag === "snapshot"
                   ? Deferred.succeed(snapshotReady, undefined).pipe(Effect.ignore)
                   : Effect.void,
-            ).pipe(Effect.forkScoped);
+            ).pipe(Effect.forkIn(chat));
 
             yield* Deferred.await(snapshotReady);
             yield* Deferred.await(watchAttached);
@@ -1307,10 +1394,9 @@ describe("VcsStatusBroadcaster", () => {
             assert.equal(observedRemoteOptions.length, 2);
             assert.equal(observedRemoteOptions[1]?.skipUpstreamFetch, true);
 
-            // Advance just 1 more minute (total 5 min since initial fetch): periodic fetch
-            // must STILL fire with skipUpstreamFetch !== true because the watcher refresh
-            // did not reset fetchedAtMs.
-            yield* TestClock.adjust(Duration.minutes(1));
+            // The watcher did not reset fetchedAtMs. The original deadline still applies.
+            const due = VcsStatusBroadcaster.monitorDelay(repoDir, Duration.minutes(5));
+            yield* TestClock.adjust(Duration.millis(Duration.toMillis(due) - 240_450));
             assert.equal(observedRemoteOptions.length, 3);
             assert.notEqual(observedRemoteOptions[2]?.skipUpstreamFetch, true);
 
@@ -1326,6 +1412,34 @@ describe("VcsStatusBroadcaster", () => {
             assert.isAbove(localCalls, localBeforeHead);
             assert.equal(observedRemoteOptions.length, 4);
             assert.equal(observedRemoteOptions[3]?.skipUpstreamFetch, true);
+
+            const sidebarReady = yield* Deferred.make<void>();
+            yield* Stream.runForEach(
+              broadcaster.streamStatus({ cwd: repoDir, localOnly: true }),
+              () => Deferred.succeed(sidebarReady, undefined),
+            ).pipe(Effect.forkScoped);
+            yield* Deferred.await(sidebarReady);
+            yield* Scope.close(chat, Exit.void);
+            yield* Queue.offer(remoteRefWatchEvents, {
+              _tag: "Update",
+              path: recursiveWatch ? "origin/feature" : "feature",
+            });
+            yield* TestClock.adjust(Duration.millis(450));
+            assert.equal(observedRemoteOptions.length, 4);
+            // Reopening the chat rechecks the refs even with auto-fetch off.
+            const reopened = yield* broadcaster
+              .streamStatus(
+                { cwd: repoDir },
+                { automaticRemoteRefreshInterval: Effect.succeed(Duration.zero) },
+              )
+              .pipe(Stream.take(2), Stream.runCollect);
+            assert.deepStrictEqual(
+              reopened.map((event) => event._tag),
+              ["snapshot", "remoteUpdated"],
+            );
+            assert.include(reopened[0], { remote: null });
+            assert.equal(observedRemoteOptions.length, 5);
+            assert.equal(observedRemoteOptions[4]?.skipUpstreamFetch, true);
           }),
         ).pipe(Effect.provide(testLayer));
       }).pipe(Effect.provide(NodeServices.layer)),

@@ -681,6 +681,30 @@ describe("decodeGitHubPullRequestLookupJson", () => {
     nodes,
   });
 
+  it("keeps the head commit and explicit repository ownership of a branch answer", () => {
+    const request = { owner: "octocat", name: "example-app", numbers: [], branches: ["main"] };
+    assert.include(gitHubPullRequestLookupRequest(request).query, "headRefOid");
+    const lookup = decoded(
+      decodeGitHubPullRequestLookupJson(
+        JSON.stringify({
+          data: {
+            repository: {
+              bo0: page([{ ...node(13, "OPEN"), headRefOid: "abc" }]),
+              bs0: page([]),
+            },
+          },
+        }),
+        request,
+      ),
+      "lookup",
+    );
+    assert.include(lookup.branches.get("main"), {
+      headSha: "abc",
+      baseBranch: "release",
+      isCrossRepository: false,
+    });
+  });
+
   it("reads past history on the default branch and never calls a crowded page empty", () => {
     const lookup = decoded(
       decodeGitHubPullRequestLookupJson(

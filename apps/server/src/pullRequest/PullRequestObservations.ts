@@ -36,6 +36,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 /** Pull requests kept; the least recently changed go first. */
@@ -236,6 +237,48 @@ interface ListedHead {
   readonly isCrossRepository?: boolean;
 }
 
+interface BranchStatusInput {
+  readonly repositoryKey: string;
+  readonly branch: string;
+  readonly headSha: string;
+  readonly sinceMs: number;
+  readonly settledSinceMs?: number;
+}
+
+const isBranchHead = Schema.is(
+  Schema.Struct({
+    number: Schema.Number,
+    headBranch: Schema.String,
+    baseBranch: Schema.NonEmptyString,
+    headSha: Schema.NonEmptyString,
+    isCrossRepository: Schema.Literal(false),
+  }),
+);
+
+// The service projects lookup answers into stream records without the base
+// or commit. Read those from the original branch answer. A number lookup
+// alone cannot say which PR currently represents this branch.
+function verifiedBranchHead(result: unknown, read: PullRequestRead): ListedHead | null {
+  if (
+    read.provider !== "github" ||
+    read.isCrossRepository !== false ||
+    typeof result !== "object" ||
+    result === null ||
+    !("branches" in result) ||
+    !(result.branches instanceof Map)
+  )
+    return null;
+  const row: unknown = result.branches.get(read.headBranch);
+  if (!isBranchHead(row) || row.number !== read.number || row.headBranch !== read.headBranch)
+    return null;
+  return {
+    number: read.number,
+    headBranch: read.headBranch,
+    headSha: row.headSha,
+    baseBranch: row.baseBranch,
+  };
+}
+
 export interface PullRequestObservationsShape {
   /**
    * Runs `read`, a call that goes to the host, and records what it said about
@@ -252,12 +295,12 @@ export interface PullRequestObservationsShape {
     observedAt: string,
   ) => void;
   readonly discardOpenLists: () => void;
-  readonly listedPullRequest: (input: {
-    readonly repositoryKey: string;
-    readonly branch: string;
-    readonly headSha: string;
-    readonly sinceMs: number;
-  }) => Effect.Effect<VcsStatusRemoteResult["pr"]>;
+  readonly listedPullRequest: (
+    input: BranchStatusInput,
+  ) => Effect.Effect<VcsStatusRemoteResult["pr"]>;
+  readonly branchPullRequest: (
+    input: BranchStatusInput & { readonly openOnly: boolean },
+  ) => Effect.Effect<VcsStatusRemoteResult["pr"]>;
   /** Every record kept, oldest change first, then each change as it lands. */
   readonly stream: Stream.Stream<PullRequestObservation>;
   /**
@@ -296,7 +339,14 @@ export const make = Effect.gen(function* () {
   // Keep only the fields status needs that the observation stream lacks.
   // A newer observation of the PR takes precedence over this listing.
   const lists = new Map<string, { readAtMs: number; heads: Map<string, ListedHead | null> }>();
-  const discardOpenLists = () => lists.clear();
+  const branches = new Map<string, { readAtMs: number; head: ListedHead }>();
+  const branchKey = (repositoryKey: string, branch: string) => `${repositoryKey}\0${branch}`;
+  let revision = 0;
+  const discardOpenLists = () => {
+    revision++;
+    lists.clear();
+    branches.clear();
+  };
   const rememberOpenList: PullRequestObservationsShape["rememberOpenList"] = (
     key,
     rows,
@@ -318,19 +368,30 @@ export const make = Effect.gen(function* () {
     lists.set(key, { readAtMs, heads });
     if (lists.size > 64) lists.delete(lists.keys().next().value!);
   };
-  const listedPullRequest: PullRequestObservationsShape["listedPullRequest"] = (input) =>
+  const readHead = (input: BranchStatusInput, includeLookups: boolean, openOnly: boolean) =>
     Ref.get(state).pipe(
       Effect.map(({ records }) => {
         const list = lists.get(input.repositoryKey);
-        if (!list || list.readAtMs <= input.sinceMs) return null;
-        const head = list.heads.get(input.branch);
-        if (!head || head.headSha !== input.headSha) return null;
+        const lookup = includeLookups
+          ? branches.get(branchKey(input.repositoryKey, input.branch))
+          : undefined;
+        const listIsCurrent = list !== undefined && (!lookup || list.readAtMs >= lookup.readAtMs);
+        // An omitted branch can still have settled history. A null entry
+        // means the list found ambiguous heads and blocks any older lookup.
+        const useList = listIsCurrent && list.heads.has(input.branch);
+        const readAtMs = useList ? list.readAtMs : lookup?.readAtMs;
+        const head = useList ? list.heads.get(input.branch) : lookup?.head;
+        if (readAtMs === undefined || !head || head.headSha !== input.headSha) return null;
         const stored = records.get(`${input.repositoryKey}#${head.number}`);
-        if (!stored || stored.stateReadAtMs !== list.readAtMs || stored.isCrossRepository !== false)
+        if (!stored || stored.stateReadAtMs !== readAtMs || stored.isCrossRepository !== false)
           return null;
         const row = stored.observation;
-        if (row.provider !== "github" || row.state !== "open" || row.headBranch !== input.branch)
+        if (row.provider !== "github" || row.headBranch !== input.branch) return null;
+        if (row.state === "open") {
+          if (readAtMs <= input.sinceMs || (listIsCurrent && !useList)) return null;
+        } else if (openOnly || useList || readAtMs <= (input.settledSinceMs ?? input.sinceMs)) {
           return null;
+        }
         return {
           number: row.number,
           title: row.title,
@@ -347,6 +408,8 @@ export const make = Effect.gen(function* () {
     reads: ReadonlyArray<PullRequestRead>,
     readAtMs: number,
     expectedGeneration: number,
+    result: unknown,
+    startedRevision: number,
   ) =>
     Ref.modify(state, (current): [ReadonlyArray<PullRequestObservation>, State] => {
       if (current.generation !== expectedGeneration) {
@@ -357,6 +420,16 @@ export const make = Effect.gen(function* () {
       const changed: PullRequestObservation[] = [];
       for (const read of reads) {
         const key = pullRequestRecordKey(read);
+        const head = startedRevision === revision ? verifiedBranchHead(result, read) : null;
+        if (head) {
+          const host = canonicalSourceControlHost(read.host) ?? canonicalHostFromUrl(read.url);
+          const id = branchKey(`${host}/${read.repository.toLowerCase()}`, read.headBranch);
+          if ((branches.get(id)?.readAtMs ?? -Infinity) <= readAtMs) {
+            branches.delete(id);
+            branches.set(id, { readAtMs, head });
+            if (branches.size > MAX_RECORDS) branches.delete(branches.keys().next().value!);
+          }
+        }
         const next = recordPullRequestRead(records.get(key), read, readAtMs);
         const stored = next.changed
           ? {
@@ -385,8 +458,11 @@ export const make = Effect.gen(function* () {
     Effect.gen(function* () {
       const startGeneration = (yield* Ref.get(state)).generation;
       const startedAtMs = yield* Clock.currentTimeMillis;
+      const startedRevision = revision;
       const result = yield* read;
-      yield* Effect.suspend(() => record(toReads(result), startedAtMs, startGeneration)).pipe(
+      yield* Effect.suspend(() =>
+        record(toReads(result), startedAtMs, startGeneration, result, startedRevision),
+      ).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("pull request observation failed", { cause: String(cause) }),
         ),
@@ -524,7 +600,8 @@ export const make = Effect.gen(function* () {
     clear: clear.pipe(Effect.tap(() => Effect.sync(discardOpenLists))),
     rememberOpenList,
     discardOpenLists,
-    listedPullRequest,
+    listedPullRequest: (input) => readHead(input, false, true),
+    branchPullRequest: (input) => readHead(input, true, input.openOnly),
   } satisfies PullRequestObservationsShape;
 });
 

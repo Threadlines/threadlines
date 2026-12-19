@@ -63,6 +63,119 @@ it.effect("only shares a fresh, unambiguous open head from the same host, repo a
   }),
 );
 
+it.effect("a newer open list rules out an omitted open lookup but keeps settled history", () =>
+  Effect.gen(function* () {
+    const input = {
+      repositoryKey: "github.com/owner/repo",
+      branch: "fix-it",
+      headSha: "abc",
+      sinceMs: -1,
+      openOnly: false,
+    };
+    const head = { isCrossRepository: false, baseBranch: "main", headSha: input.headSha };
+    for (const state of ["open", "merged", "closed"] as const) {
+      const service = yield* make;
+      const answer = { ...read({ state }), ...head };
+      const branches = new Map([[input.branch, answer]]);
+      yield* service.observe(Effect.succeed({ branches }), () => [answer]);
+      yield* TestClock.adjust("20 seconds");
+      const empty = yield* service.observe(Effect.succeed([]), (rows) => rows);
+      service.rememberOpenList(input.repositoryKey, [], empty.observedAt);
+      assert.isNull(yield* service.listedPullRequest(input));
+      assert.isNull(yield* service.branchPullRequest({ ...input, openOnly: true }));
+      const observed = yield* service.branchPullRequest(input);
+      if (state === "open") assert.isNull(observed);
+      else assert.include(observed, { number: 42, state });
+
+      const next = {
+        ...read({ number: 43, url: "https://github.com/owner/repo/pull/43" }),
+        ...head,
+      };
+      const list = yield* service.observe(Effect.succeed([next]), (rows) => rows);
+      service.rememberOpenList(input.repositoryKey, [next], list.observedAt);
+      assert.include(yield* service.branchPullRequest(input), { number: 43, state: "open" });
+      // Ambiguous heads still block the older lookup.
+      service.rememberOpenList(
+        input.repositoryKey,
+        [next, { ...next, number: 44 }],
+        list.observedAt,
+      );
+      assert.isNull(yield* service.branchPullRequest(input));
+    }
+  }),
+);
+
+it.effect("shares only verified branch answers and drops them on invalidation", () =>
+  Effect.gen(function* () {
+    const service = yield* make;
+    const input = {
+      repositoryKey: "github.com/owner/repo",
+      branch: "fix-it",
+      headSha: "abc",
+      sinceMs: -1,
+      openOnly: false,
+    };
+    const row = {
+      ...read({
+        repository: "Owner/Repo",
+        host: "GitHub.COM",
+        isCrossRepository: false,
+        autoMergeEnabled: true,
+      }),
+      headSha: "abc",
+      baseBranch: "main",
+    };
+    const lookup = (answer: typeof row) =>
+      service.observe(Effect.succeed({ branches: new Map([[answer.headBranch, answer]]) }), () => [
+        answer,
+      ]);
+    const find = service.branchPullRequest;
+    yield* service.observe(
+      Effect.succeed({ numbers: new Map([[42, row]]), branches: new Map() }),
+      () => [row],
+    );
+    assert.isNull(yield* find(input));
+    for (const invalid of [
+      { ...row, isCrossRepository: true },
+      { ...row, isCrossRepository: undefined },
+      { ...row, headSha: "" },
+      { ...row, provider: "gitlab" as const },
+    ]) {
+      yield* lookup(invalid);
+      assert.isNull(yield* find(input));
+    }
+    const { observedAt } = yield* lookup(row);
+    assert.include(yield* find({ ...input, openOnly: true }), {
+      number: 42,
+      state: "open",
+      autoMergeEnabled: true,
+      baseRef: "main",
+    });
+    for (const wrong of [
+      { headSha: "def" },
+      { branch: "Fix-it" },
+      { repositoryKey: "github.com/other/repo" },
+      { repositoryKey: "github.example.com/owner/repo" },
+      { sinceMs: Date.parse(observedAt) },
+    ]) {
+      assert.isNull(yield* find({ ...input, ...wrong }));
+    }
+    yield* TestClock.adjust("1 second");
+    yield* lookup({ ...row, state: "closed" });
+    assert.equal((yield* find(input))?.state, "closed");
+    assert.isNull(yield* find({ ...input, openOnly: true }));
+    yield* TestClock.adjust("1 second");
+    yield* service.observe(Effect.succeed(row), () => [row]);
+    assert.isNull(yield* find(input));
+    yield* lookup(row);
+    service.discardOpenLists();
+    assert.isNull(yield* find(input));
+    yield* lookup(row);
+    yield* service.clear;
+    assert.isNull(yield* find(input));
+  }),
+);
+
 describe("recordPullRequestRead", () => {
   it("keeps the newer state when a read that began earlier lands later", () => {
     const merged = after(undefined, read({ state: "merged" }), 2_000).record;

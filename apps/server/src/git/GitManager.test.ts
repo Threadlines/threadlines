@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
+import * as TestClock from "effect/testing/TestClock";
 import * as Scope from "effect/Scope";
 import { ChildProcessSpawner } from "effect/process";
 import { expect } from "vite-plus/test";
@@ -1262,6 +1263,180 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
         yield* status(false);
         expect(ghCalls.filter((call) => call.startsWith("pr list "))).toHaveLength(1);
       }),
+  );
+
+  it.effect("flags renamed and triangular branches for checkout-specific badge reads", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTempDir("threadlines-git-manager-");
+      yield* initRepo(cwd);
+      yield* runGit(cwd, ["remote", "add", "origin", yield* createBareRemote()]);
+      yield* runGit(cwd, ["push", "-u", "origin", "main"]);
+      const { manager, ghCalls } = yield* makeManager();
+      const needsCheckout = () =>
+        manager.localStatus({ cwd }).pipe(Effect.map((local) => local.requiresCheckoutPrLookup));
+      expect(yield* needsCheckout()).toBeUndefined();
+      yield* runGit(cwd, ["config", "branch.main.merge", "refs/heads/other"]);
+      yield* manager.invalidateLocalStatus(cwd);
+      expect(yield* needsCheckout()).toBe(true);
+      yield* runGit(cwd, ["config", "branch.main.merge", "refs/heads/main"]);
+      yield* runGit(cwd, ["config", "branch.main.pushRemote", "fork"]);
+      yield* manager.invalidateLocalStatus(cwd);
+      expect(yield* needsCheckout()).toBe(true);
+      expect(ghCalls).toHaveLength(0);
+    }),
+  );
+
+  it.effect(
+    "shares verified GitHub branch answers until a push, account change or forced read",
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTempDir("threadlines-git-manager-");
+        yield* initRepo(cwd);
+        const githubOrigin = "https://github.com/owner/repo.git";
+        const remote = yield* createBareRemote();
+        // Keep the forced fetch local while the checkout identifies as GitHub.
+        yield* runGit(cwd, ["config", `url.${remote}.insteadOf`, githubOrigin]);
+        yield* runGit(cwd, ["remote", "add", "origin", githubOrigin]);
+        yield* runGit(cwd, ["checkout", "-b", "topic"]);
+        yield* runGit(cwd, ["push", "-u", "origin", "topic"]);
+        const { manager, ghCalls, observations } = yield* makeManager({ githubOrigin });
+        const headSha = (yield* runGit(cwd, ["rev-parse", "HEAD"])).stdout.trim();
+        const observe = (state: "open" | "merged" | "closed", branch = "topic", fork = false) => {
+          const read = {
+            provider: "github" as const,
+            repository: "owner/repo",
+            number: 42,
+            title: "Topic",
+            url: "https://github.com/owner/repo/pull/42",
+            state,
+            headBranch: branch,
+            isCrossRepository: fork,
+          };
+          const branches = new Map([[branch, { ...read, baseBranch: "stack", headSha }]]);
+          return observations.observe(Effect.succeed({ branches }), () => [read]);
+        };
+        const status = (forceRefresh = false) =>
+          manager.remoteStatus(
+            { cwd },
+            { skipUpstreamFetch: true, allowRecentPullRequest: true, forceRefresh },
+          );
+        const calls = () => ghCalls.filter((call) => call.startsWith("pr list ")).length;
+        for (const state of ["open", "closed", "merged"] as const) {
+          yield* observe(state);
+          expect((yield* status())?.pr).toMatchObject({ number: 42, state, baseRef: "stack" });
+        }
+        expect(calls()).toBe(0);
+        yield* observations.clear!;
+        expect((yield* status())?.pr).toBeNull();
+        expect(calls()).toBe(1);
+        yield* TestClock.adjust("1 second");
+        yield* observe("open");
+        expect((yield* status())?.pr?.number).toBe(42);
+        yield* status(true);
+        expect(calls()).toBe(2);
+        yield* TestClock.adjust("1 second");
+        yield* observe("merged");
+        yield* runGit(cwd, ["commit", "--allow-empty", "-m", "next"]);
+        yield* runGit(cwd, ["push"]);
+        expect((yield* status())?.pr).toBeNull();
+        expect(calls()).toBe(3);
+        yield* runGit(cwd, ["checkout", "main"]);
+        yield* runGit(cwd, ["push", "-u", "origin", "main"]);
+        yield* runGit(cwd, ["remote", "set-head", "origin", "main"]);
+        yield* TestClock.adjust("1 second");
+        yield* observe("merged", "main");
+        expect((yield* status())?.pr).toBeNull();
+        expect(calls()).toBe(4);
+        yield* TestClock.adjust("1 second");
+        yield* observe("open", "main", true);
+        expect((yield* status())?.pr).toBeNull();
+        yield* observe("open", "main");
+        expect((yield* status())?.pr?.number).toBe(42);
+        expect(calls()).toBe(4);
+      }),
+  );
+
+  it.effect("shares settled branch lookups for five minutes and open ones for thirty seconds", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTempDir("threadlines-git-manager-");
+      yield* initRepo(cwd);
+      const githubOrigin = "https://github.com/owner/repo.git";
+      yield* runGit(cwd, ["remote", "add", "origin", githubOrigin]);
+      yield* runGit(cwd, ["checkout", "-b", "topic"]);
+      yield* runGit(cwd, ["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+      yield* runGit(cwd, ["branch", "--set-upstream-to", "origin/topic"]);
+      const headSha = (yield* runGit(cwd, ["rev-parse", "HEAD"])).stdout.trim();
+      const { manager, ghCalls, observations } = yield* makeManager({ githubOrigin });
+      const status = () =>
+        manager.remoteStatus({ cwd }, { skipUpstreamFetch: true, allowRecentPullRequest: true });
+      const calls = () => ghCalls.filter((call) => call.startsWith("pr list ")).length;
+      for (const [number, state] of [
+        [42, "closed"],
+        [43, "merged"],
+        [44, "open"],
+      ] as const) {
+        yield* TestClock.adjust("1 second");
+        const row = {
+          provider: "github" as const,
+          repository: "owner/repo",
+          number,
+          title: "Topic",
+          url: `https://github.com/owner/repo/pull/${number}`,
+          state,
+          headBranch: "topic",
+          isCrossRepository: false,
+        };
+        const branches = new Map([["topic", { ...row, baseBranch: "main", headSha }]]);
+        yield* observations.observe(Effect.succeed({ branches }), () => [row]);
+        const before = calls();
+        if (state === "open") {
+          // The expired open observation still rules out the previous negative answer.
+          yield* TestClock.adjust("31 seconds");
+        } else {
+          yield* TestClock.adjust("4 minutes");
+          expect((yield* status())?.pr).toMatchObject({ number, state });
+          expect(calls()).toBe(before);
+          yield* TestClock.adjust("1 minute");
+        }
+        expect((yield* status())?.pr).toBeNull();
+        expect(calls()).toBe(before + 1);
+      }
+    }),
+  );
+
+  it.effect("ages unchanged negative and open answers from the original host read", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTempDir("threadlines-git-manager-");
+      yield* initRepo(cwd);
+      yield* runGit(cwd, ["checkout", "-b", "topic"]);
+      yield* runGit(cwd, ["remote", "add", "origin", yield* createBareRemote()]);
+      yield* runGit(cwd, ["push", "-u", "origin", "topic"]);
+      const pr = {
+        number: 42,
+        title: "Topic",
+        url: "https://github.com/owner/repo/pull/42",
+        headRefName: "topic",
+        baseRefName: "main",
+      };
+      const { manager, ghCalls } = yield* makeManager({
+        ghScenario: {
+          // @effect-diagnostics-next-line preferSchemaOverJson:off
+          prListSequence: ["[]", JSON.stringify([pr]), "[]"],
+        },
+      });
+      const status = () =>
+        manager.remoteStatus({ cwd }, { skipUpstreamFetch: true, allowRecentPullRequest: true });
+      expect((yield* status())?.pr).toBeNull();
+      yield* TestClock.adjust("2 minutes");
+      expect((yield* status())?.pr).toBeNull();
+      yield* TestClock.adjust("1 minute");
+      expect((yield* status())?.pr?.number).toBe(42);
+      yield* TestClock.adjust("145 seconds");
+      expect((yield* status())?.pr?.number).toBe(42);
+      yield* TestClock.adjust("35 seconds");
+      expect((yield* status())?.pr).toBeNull();
+      expect(ghCalls.filter((call) => call.startsWith("pr list "))).toHaveLength(3);
+    }),
   );
 
   it.effect("a screen refresh reuses the pull request answer until its inputs change", () =>
