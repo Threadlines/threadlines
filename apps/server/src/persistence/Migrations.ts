@@ -163,6 +163,7 @@ import Migration0135 from "./Migrations/135_ProjectionThreadRequesterQuestions.t
 import Migration0136 from "./Migrations/136_ProjectionThreadSessionUsageLimitIndex.ts";
 import Migration0137 from "./Migrations/137_StorageMaintenanceCompactionAndReceipts.ts";
 import Migration0138 from "./Migrations/138_ProjectionThreadVerification.ts";
+import Migration0139 from "./Migrations/139_FleetForceUpdates.ts";
 
 /**
  * Migration loader with all migrations defined inline.
@@ -313,6 +314,7 @@ export const migrationEntries = [
   [136, "ProjectionThreadSessionUsageLimitIndex", Migration0136],
   [137, "StorageMaintenanceCompactionAndReceipts", Migration0137],
   [138, "ProjectionThreadVerification", Migration0138],
+  [139, "FleetForceUpdates", Migration0139],
 ] as const;
 
 /** Highest id in the full registry, so the "n of total" count is the real total. */

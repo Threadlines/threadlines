@@ -56,6 +56,10 @@ export const FleetUpdateRequest = Schema.Struct({
   environmentId: EnvironmentId,
   reviewId: Schema.optionalKey(Id),
   keepThreads: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  /** Opt-in to bypass soft active-work blockers (active threads, terminals, approvals, scheduled work). */
+  force: Schema.optionalKey(Schema.Boolean),
+  /** Refuse a forced restart if Continue after a restart was turned off after review. */
+  expectContinueAfterRestart: Schema.optionalKey(Schema.Boolean),
   command: Schema.Union([
     FleetDesktopCommand,
     Schema.Struct({
@@ -76,7 +80,8 @@ export const FleetUpdateRequest = Schema.Struct({
     Schema.Struct({
       action: Schema.Literal("access"),
       sessionId: AuthSessionId,
-      allowed: Schema.Boolean,
+      allowed: Schema.optionalKey(Schema.Boolean),
+      forceAllowed: Schema.optionalKey(Schema.Boolean),
     }),
   ]),
 });
@@ -117,8 +122,16 @@ export const FleetUpdateStatus = Schema.Struct({
     Schema.Array(Schema.Struct({ key: Schema.String, title: Schema.String })),
   ),
   allowed: Schema.Boolean,
+  /** Whether this session may force a desktop restart while soft work is active. */
+  forceAllowed: Schema.optionalKey(Schema.Boolean),
   grants: Schema.optionalKey(Schema.Array(AuthSessionId)),
+  /** Paired client sessions allowed to force desktop restarts while busy. */
+  forceGrants: Schema.optionalKey(Schema.Array(AuthSessionId)),
   blockers: Schema.Array(Schema.String),
+  /** Subset of blockers that cannot be bypassed even when forcing (transfers, agent updates, unknown state). */
+  hardBlockers: Schema.optionalKey(Schema.Array(Schema.String)),
+  /** Whether the host currently has Continue after a restart turned on. */
+  continueAfterRestart: Schema.optionalKey(Schema.Boolean),
   lastRestart: Schema.NullOr(
     Schema.Struct({
       requestId: Id,

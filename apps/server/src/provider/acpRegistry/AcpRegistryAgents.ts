@@ -550,7 +550,7 @@ export const makeAcpRegistryAgents = Effect.fn("makeAcpRegistryAgents")(function
     list: (input) => readCatalog(input.refresh === true).pipe(Effect.map(toAcpRegistryCatalog)),
     add,
     remove,
-    updateProvider: restartAdmission.guard(updateProvider),
+    updateProvider: restartAdmission.guardCritical(updateProvider),
     requestCheck,
   } satisfies AcpRegistryAgentsShape;
 });

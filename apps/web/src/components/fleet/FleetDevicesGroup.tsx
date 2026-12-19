@@ -140,42 +140,81 @@ function AppUpdateAccess({
 }) {
   const query = useQuery(desktopQuery(id));
   const mutation = useDesktopCommand(id, label);
-  const [asking, setAsking] = useState(false);
+  const [asking, setAsking] = useState<"idle" | "force" | null>(null);
   const grants = query.data?.grants;
+  const forceGrants = query.data?.forceGrants;
   if (!grants || query.isError) return null;
   const allowed = grants.includes(session.sessionId);
+  const forceAllowed = allowed && (forceGrants?.includes(session.sessionId) ?? false);
   if (!allowed && !query.data?.desktop) return null;
-  const change = (allowed: boolean) => {
-    setAsking(false);
-    mutation.mutate({ command: { action: "access", sessionId: session.sessionId, allowed } });
+  const change = (update: { allowed?: boolean; forceAllowed?: boolean }) => {
+    setAsking(null);
+    mutation.mutate({
+      command: {
+        action: "access",
+        sessionId: session.sessionId,
+        ...(update.allowed !== undefined ? { allowed: update.allowed } : {}),
+        ...(update.forceAllowed !== undefined ? { forceAllowed: update.forceAllowed } : {}),
+      },
+    });
   };
   return (
     <>
-      <label className="flex w-fit items-center gap-2 pt-1 text-xs text-muted-foreground">
-        <Switch
-          size="sm"
-          aria-label={`Allow ${name} to update Threadlines on ${label}`}
-          checked={allowed}
-          disabled={mutation.isPending}
-          onCheckedChange={(next) => (next ? setAsking(true) : change(false))}
-        />
-        Allow app updates
-      </label>
+      <div className="flex flex-col gap-1.5 pt-1">
+        <label className="flex w-fit items-center gap-2 text-xs text-muted-foreground">
+          <Switch
+            size="sm"
+            aria-label={`Allow ${name} to update Threadlines on ${label}`}
+            checked={allowed}
+            disabled={mutation.isPending}
+            onCheckedChange={(next) => (next ? setAsking("idle") : change({ allowed: false }))}
+          />
+          Allow app updates
+        </label>
+        {allowed && forceGrants !== undefined ? (
+          <label className="flex w-fit items-center gap-2 text-xs text-muted-foreground">
+            <Switch
+              size="sm"
+              aria-label={`Allow ${name} to force restart Threadlines on ${label}`}
+              checked={forceAllowed}
+              disabled={mutation.isPending}
+              onCheckedChange={(next) =>
+                next ? setAsking("force") : change({ forceAllowed: false })
+              }
+            />
+            Allow restarting with active work
+          </label>
+        ) : null}
+      </div>
       {asking ? (
-        <AlertDialog open onOpenChange={setAsking}>
+        <AlertDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setAsking(null);
+          }}
+        >
           <AlertDialogPopup>
             <AlertDialogHeader>
               <AlertDialogTitle>
-                Allow {name} to update Threadlines on {label}?
+                {asking === "force"
+                  ? `Allow ${name} to restart ${label} while busy?`
+                  : `Allow ${name} to update Threadlines on ${label}?`}
               </AlertDialogTitle>
               <AlertDialogDescription>
-                This device can download updates and restart Threadlines when {label} is idle. You
-                can turn this off at any time.
+                {asking === "force"
+                  ? `This device can force a Threadlines restart even when threads or terminals are active on ${label}. Active transfers and agent updates still block restarts. You can turn this off at any time.`
+                  : `This device can download updates and restart Threadlines when ${label} is idle. You can turn this off at any time.`}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
               <AlertDialogClose render={<Button variant="outline" />}>Cancel</AlertDialogClose>
-              <Button onClick={() => change(true)}>Allow updates</Button>
+              <Button
+                onClick={() =>
+                  asking === "force" ? change({ forceAllowed: true }) : change({ allowed: true })
+                }
+              >
+                {asking === "force" ? "Allow force restarts" : "Allow updates"}
+              </Button>
             </AlertDialogFooter>
           </AlertDialogPopup>
         </AlertDialog>

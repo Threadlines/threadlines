@@ -681,7 +681,7 @@ const make = Effect.gen(function* () {
         yield* launchSetupScript(plan, projectId, worktreePath);
       }
       return started;
-    }).pipe(restartAdmission.admit);
+    }).pipe(restartAdmission.admitCritical);
 
   // ---------------------------------------------------------------------------
   // A client's first send

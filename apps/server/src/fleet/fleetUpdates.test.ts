@@ -10,9 +10,11 @@ import {
   type OrchestrationThreadMove,
   type ThreadPendingMove,
 } from "@threadlines/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 
 import { runMigrations } from "../persistence/Migrations.ts";
 import * as NodeSqliteClient from "../persistence/NodeSqliteClient.ts";
@@ -40,15 +42,39 @@ it.layer(NodeSqliteClient.layerMemory())("Fleet update rights and receipts", (it
       const primary = updateAccess(sql, { sessionId: owner, role: "owner" });
       const phone = updateAccess(sql, { sessionId: client, role: "client" });
       assert.isFalse((yield* phone.read).allowed);
+      assert.isFalse((yield* phone.read).forceAllowed);
       yield* Effect.flip(phone.set(next, true));
       yield* Effect.flip(primary.set(peer, true));
+      yield* Effect.flip(primary.set(client, false, true));
       yield* Effect.flip(updateAccess(sql, { sessionId: peer, role: "client" }).read);
       yield* primary.set(client, true);
-      assert.deepStrictEqual(yield* primary.read, { allowed: true, grants: [client] });
-      assert.deepStrictEqual(yield* phone.read, { allowed: true });
+      assert.deepStrictEqual(yield* primary.read, {
+        allowed: true,
+        forceAllowed: true,
+        grants: [client],
+        forceGrants: [],
+      });
+      assert.deepStrictEqual(yield* phone.read, { allowed: true, forceAllowed: false });
+      yield* primary.set(client, undefined, true);
+      assert.deepStrictEqual(yield* primary.read, {
+        allowed: true,
+        forceAllowed: true,
+        grants: [client],
+        forceGrants: [client],
+      });
+      assert.deepStrictEqual(yield* phone.read, { allowed: true, forceAllowed: true });
+      yield* primary.set(client, undefined, false);
+      assert.deepStrictEqual(yield* phone.read, { allowed: true, forceAllowed: false });
+      yield* primary.set(client, true, true);
       yield* primary.set(client, false);
-      assert.isFalse((yield* phone.read).allowed);
+      assert.deepStrictEqual(yield* phone.read, { allowed: false, forceAllowed: false });
+      // Stale force-toggle requests never re-grant revoked app updates.
+      yield* primary.set(client, undefined, false);
+      assert.deepStrictEqual(yield* phone.read, { allowed: false, forceAllowed: false });
+      yield* Effect.flip(primary.set(client, undefined, true));
+      assert.deepStrictEqual(yield* phone.read, { allowed: false, forceAllowed: false });
       yield* primary.set(client, true);
+      assert.deepStrictEqual(yield* phone.read, { allowed: true, forceAllowed: false });
       yield* sql`UPDATE auth_sessions SET revoked_at = '2026-01-01T00:00:00.000Z' WHERE session_id=${client}`;
       yield* Effect.flip(phone.read);
       yield* Effect.flip(primary.set(client, true));
@@ -160,7 +186,11 @@ it.layer(NodeSqliteClient.layerMemory())("Fleet update rights and receipts", (it
           terminals: 0,
           updating: false,
         }),
-        { blockers: ["unfinished transfers (Archived transfer)"], failedMoves: [] },
+        {
+          blockers: ["unfinished transfers (Archived transfer)"],
+          hardBlockers: ["unfinished transfers (Archived transfer)"],
+          failedMoves: [],
+        },
       );
 
       yield* sql`UPDATE projection_threads SET move_json = ${completedMove} WHERE thread_id = 't-archived-active'`;
@@ -200,6 +230,7 @@ it.layer(NodeSqliteClient.layerMemory())("Fleet update rights and receipts", (it
         }),
         {
           blockers: [],
+          hardBlockers: [],
           failedMoves: [{ key: `t-archived-denied:${after}`, title: "Denied move" }],
         },
       );
@@ -223,7 +254,11 @@ it.layer(NodeSqliteClient.layerMemory())("Fleet update rights and receipts", (it
           terminals: 0,
           updating: false,
         }),
-        { blockers: ["unfinished transfers (Queued move)"], failedMoves: [] },
+        {
+          blockers: ["unfinished transfers (Queued move)"],
+          hardBlockers: ["unfinished transfers (Queued move)"],
+          failedMoves: [],
+        },
       );
 
       yield* sql`UPDATE projection_threads SET pending_move_json = NULL WHERE thread_id = 't-archived-pending'`;
@@ -274,6 +309,79 @@ it.effect("refuses overlapping restarts and releases new work after a blocked re
   }),
 );
 
+it.effect(
+  "waits briefly for transient work in reserveWhenClear while rejecting critical work",
+  () =>
+    Effect.gen(function* () {
+      const gate = new RestartAdmission();
+      const initialCritical = gate.criticalIdleRevision();
+      const transientDone = yield* Deferred.make<void>();
+      const transient = yield* gate
+        .admit(Deferred.await(transientDone))
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      assert.isNull(gate.idleRevision());
+      assert.equal(gate.criticalIdleRevision(), initialCritical);
+      assert.equal(gate.reserve(), null);
+
+      const waiter = yield* gate
+        .reserveWhenClear(1_000)
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.succeed(transientDone, undefined);
+      yield* Fiber.join(transient);
+      const release = yield* Fiber.join(waiter);
+      assert.isFunction(release);
+      assert.isTrue(gate.restarting);
+      assert.isNull(yield* gate.reserveWhenClear(1_000));
+      release!();
+
+      // Critical work rejects immediately and bumps criticalIdleRevision.
+      const criticalDone = yield* Deferred.make<void>();
+      const critical = yield* gate
+        .admitCritical(Deferred.await(criticalDone))
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      assert.isNull(gate.criticalIdleRevision());
+      assert.isNull(yield* gate.reserveWhenClear(1_000));
+      yield* Deferred.succeed(criticalDone, undefined);
+      yield* Fiber.join(critical);
+      assert.notEqual(gate.criticalIdleRevision(), initialCritical);
+
+      // Waiting for a transient task fails immediately if critical work starts.
+      const slowDone = yield* Deferred.make<void>();
+      const slow = yield* gate
+        .admit(Deferred.await(slowDone))
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      const waiting = yield* gate
+        .reserveWhenClear(1_000)
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      const critical2Done = yield* Deferred.make<void>();
+      const critical2 = yield* gate
+        .admitCritical(Deferred.await(critical2Done))
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      assert.isNull(yield* Fiber.join(waiting));
+      yield* Deferred.succeed(critical2Done, undefined);
+      yield* Deferred.succeed(slowDone, undefined);
+      yield* Fiber.join(critical2);
+      yield* Fiber.join(slow);
+
+      // Timing out does not leave the gate held.
+      const stuckDone = yield* Deferred.make<void>();
+      const stuck = yield* gate
+        .admit(Deferred.await(stuckDone))
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      const timedOut = yield* gate
+        .reserveWhenClear(500)
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("500 millis");
+      assert.isNull(yield* Fiber.join(timedOut));
+      yield* Deferred.succeed(stuckDone, undefined);
+      yield* Fiber.join(stuck);
+      assert.isFalse(gate.restarting);
+      const after = gate.reserve();
+      assert.isFunction(after);
+      after!();
+    }),
+);
+
 it("checks all active provider sessions, scheduled work, transfers, terminals and agent updates", () => {
   const input: Parameters<typeof restartBlockers>[0] = {
     threads: [],
@@ -285,27 +393,27 @@ it("checks all active provider sessions, scheduled work, transfers, terminals an
     updating: false,
   };
   assert.deepStrictEqual(restartBlockers(input).blockers, []);
-  assert.deepStrictEqual(
-    restartBlockers({
-      ...input,
-      terminals: 1,
-      scheduled: true,
-      incoming: true,
-      updating: true,
-      sessions: [
-        { threadId: ThreadId.make("a"), status: "running" },
-        { threadId: ThreadId.make("a"), status: "ready", pendingBackgroundTaskCount: 1 },
-      ],
-    }).blockers,
-    [
-      "1 active thread",
-      "background tasks",
-      "scheduled work",
-      "unfinished transfers",
-      "1 terminal that may be busy",
-      "an agent update",
+  assert.deepStrictEqual(restartBlockers(input).hardBlockers, []);
+  const full = restartBlockers({
+    ...input,
+    terminals: 1,
+    scheduled: true,
+    incoming: true,
+    updating: true,
+    sessions: [
+      { threadId: ThreadId.make("a"), status: "running" },
+      { threadId: ThreadId.make("a"), status: "ready", pendingBackgroundTaskCount: 1 },
     ],
-  );
+  });
+  assert.deepStrictEqual(full.blockers, [
+    "1 active thread",
+    "background tasks",
+    "scheduled work",
+    "unfinished transfers",
+    "1 terminal that may be busy",
+    "an agent update",
+  ]);
+  assert.deepStrictEqual(full.hardBlockers, ["unfinished transfers", "an agent update"]);
 });
 
 it("requires approval and confirmation of a move started for a downloaded release", () => {
@@ -409,7 +517,7 @@ it("ignores completed moved-away threads while blocking in-flight and queued mov
         },
       ],
     }),
-    { blockers: [], failedMoves: [] },
+    { blockers: [], hardBlockers: [], failedMoves: [] },
   );
 
   assert.deepStrictEqual(
@@ -417,7 +525,11 @@ it("ignores completed moved-away threads while blocking in-flight and queued mov
       ...baseInput,
       threads: [{ ...baseThread, move: activeMove }],
     }),
-    { blockers: ["unfinished transfers (Build)"], failedMoves: [] },
+    {
+      blockers: ["unfinished transfers (Build)"],
+      hardBlockers: ["unfinished transfers (Build)"],
+      failedMoves: [],
+    },
   );
 
   assert.deepStrictEqual(
@@ -425,7 +537,11 @@ it("ignores completed moved-away threads while blocking in-flight and queued mov
       ...baseInput,
       threads: [{ ...baseThread, pendingMove }],
     }),
-    { blockers: ["unfinished transfers (Build)"], failedMoves: [] },
+    {
+      blockers: ["unfinished transfers (Build)"],
+      hardBlockers: ["unfinished transfers (Build)"],
+      failedMoves: [],
+    },
   );
 
   assert.deepStrictEqual(
@@ -434,6 +550,6 @@ it("ignores completed moved-away threads while blocking in-flight and queued mov
       threads: [{ ...baseThread, move: completedMove }],
       sessions: [{ threadId: baseThread.id, status: "running" }],
     }),
-    { blockers: ["1 active thread (Build)"], failedMoves: [] },
+    { blockers: ["1 active thread (Build)"], hardBlockers: [], failedMoves: [] },
   );
 });

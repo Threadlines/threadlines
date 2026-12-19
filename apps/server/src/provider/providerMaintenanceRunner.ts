@@ -1018,7 +1018,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
         run: idle
           ? Effect.gen(function* () {
               if (!(yield* idle.claim)) return { providers: yield* providerRegistry.getProviders };
-              return yield* restartAdmission.admit(runProviderUpdate());
+              return yield* restartAdmission.admitCritical(runProviderUpdate());
             })
           : runProviderUpdate(),
       })
@@ -1164,7 +1164,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
         ? updateProvider(target)
         : Effect.uninterruptibleMask((restore) =>
             updateProvider(target).pipe(
-              restartAdmission.admit,
+              restartAdmission.admitCritical,
               Effect.interruptible,
               Effect.forkIn(scope),
               Effect.flatMap((fiber) => restore(Fiber.join(fiber))),

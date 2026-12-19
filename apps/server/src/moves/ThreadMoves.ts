@@ -2208,10 +2208,10 @@ const make = Effect.gen(function* () {
     preview,
     previewMany,
     describeTargets,
-    start: restartAdmission.guard(start),
+    start: restartAdmission.guardCritical(start),
     checkQueue,
     checkCarry,
-    startQueued: restartAdmission.guard(startQueued),
+    startQueued: restartAdmission.guardCritical(startQueued),
     cancel,
     startReactor,
   });
