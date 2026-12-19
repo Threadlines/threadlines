@@ -1,4 +1,9 @@
-import { RELAY_HOOK_HOLD_MS, RELAY_HOOK_INLINE_SEALED_BYTES } from "@threadlines/contracts/relay";
+import {
+  RELAY_HOOK_HOLD_MS,
+  RELAY_HOOK_INLINE_SEALED_BYTES,
+  RelayControlEvent,
+} from "@threadlines/contracts/relay";
+import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import { CodeShardCore } from "./codeShardCore.ts";
@@ -324,6 +329,17 @@ describe("HostCore daily allowance", () => {
     // A hibernated Durable Object comes back as a new instance over the same storage.
     const woken = new HostCore(sql, DEFAULT_HOST_CORE_LIMITS, T0 + MINUTE);
     expect(woken.usage(T0 + MINUTE)).toMatchObject({ messages: 40, awakeSeconds: 30 });
+  });
+
+  it("decodes usage control events both with and without optional relayBusy", () => {
+    const core = makeHost();
+    const base = core.usage(T0);
+    const decode = Schema.decodeUnknownSync(RelayControlEvent);
+    expect(decode({ type: "usage", usage: base })).toEqual({ type: "usage", usage: base });
+    expect(decode({ type: "usage", usage: { ...base, relayBusy: true } })).toEqual({
+      type: "usage",
+      usage: { ...base, relayBusy: true },
+    });
   });
 });
 

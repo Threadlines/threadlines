@@ -580,6 +580,8 @@ export const RelayUsageToday = Schema.Struct({
   /** Event task deliveries accepted today, and the daily cap ("Events today"). Newer relays only. */
   hooks: Schema.optionalKey(Schema.Number),
   hookLimit: Schema.optionalKey(Schema.Number),
+  /** Whether the relay-wide daily message budget is spent. Newer relays only. */
+  relayBusy: Schema.optionalKey(Schema.Boolean),
 });
 export type RelayUsageToday = typeof RelayUsageToday.Type;
 

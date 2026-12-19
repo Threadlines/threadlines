@@ -74,13 +74,18 @@ Threadlines sends product and reliability events such as:
   finishes pairing (`grant`, pairing method, allowlisted device kind, and
   allowlisted OS platform), once a day how many authenticated device or
   linked-computer connections opened (by `grant`, allowlisted device kind and OS
-  platform, and `direct` vs `relay` route), when an outbound Fleet computer link
-  is created (whether its end-to-end check succeeded and its allowlisted remote
-  OS platform), once a day how many cross-computer Fleet thread starts, sends,
-  and Ask-first approval decisions were handled by outcome, and once a day how
-  many times the Fleet screen was opened by client device kind and place (never
-  route paths, device names, computer names, relay addresses, host/device ids,
-  project names, or thread titles);
+  platform, and `direct` vs `relay` route), once a day (and when the server
+  stops) relay frame counts, awake seconds, event task delivery counts, usage
+  bucket, configured limits, and whether the default relay was used, plus once
+  per UTC day when relay usage crosses 50%, 80%, or 100% of the daily frame
+  allowance or hits a daily limit (`host_daily`, `relay_busy`, or
+  `hooks_daily`), when an outbound Fleet computer link is created (whether its
+  end-to-end check succeeded and its allowlisted remote OS platform), once a day
+  how many cross-computer Fleet thread starts, sends, and Ask-first approval
+  decisions were handled by outcome, and once a day how many times the Fleet
+  screen was opened by client device kind and place (never route paths, device
+  names, computer names, relay addresses, host/device ids, project names, or
+  thread titles);
 - thread moves between linked computers when a move finishes or aborts:
   outcome, abort code if aborted, whether it was a room, family, batch, or
   queued move, whether live work was interrupted, whether a parent link or

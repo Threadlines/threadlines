@@ -33,6 +33,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
@@ -94,6 +95,7 @@ import { RelayHostLink, RelayRegisterError } from "./RelayHostLink.ts";
 import { makeRelayHooks, RelayHookRegisterError, type RelayHooksClient } from "./RelayHooksLive.ts";
 import { RelayHookStateRepositoryLive } from "./RelayHookStateRepository.ts";
 import { attachBufferedSocket, openLoopbackSocket, openRelayPipeSocket } from "./relayPipe.ts";
+import { makeRelayUsageTelemetry } from "./RelayUsageTelemetry.ts";
 import { openSecurePipe, type SecureDuplex, type SecurePipeHandle } from "./securePipe.ts";
 import { loadOrCreateStoredKeyPair } from "./storedKeys.ts";
 
@@ -263,6 +265,15 @@ const make = Effect.gen(function* () {
     relayOrigin = null;
   }
 
+  const defaultRelayOrigin = relayOriginFrom(DEFAULT_RELAY_URL);
+  const path = yield* Effect.serviceOption(Path.Path);
+  const usageTelemetry = yield* makeRelayUsageTelemetry({
+    isDefaultRelay: relayOrigin !== null && relayOrigin === defaultRelayOrigin,
+    ...(Option.isSome(path)
+      ? { watermarkPath: path.value.join(config.stateDir, "relay-usage-telemetry.json") }
+      : {}),
+  });
+
   const descriptor = yield* environment.getDescriptor;
   // Read at each use: the computer can be renamed while it runs.
   const hostLabel = environment.currentLabel;
@@ -410,6 +421,7 @@ const make = Effect.gen(function* () {
       yield* secrets.set(HOST_SECRET_NAME, new TextEncoder().encode(registered.hostSecret));
       yield* repo.saveHost({ hostId: registered.hostId, relayOrigin: origin, createdAt: nowIso() });
       credentials = { hostId: registered.hostId, hostSecret: registered.hostSecret };
+      yield* usageTelemetry.resetHost;
       return credentials;
     }),
   );
@@ -748,6 +760,7 @@ const make = Effect.gen(function* () {
             trackRequest(request);
           }
           publish();
+          yield* usageTelemetry.observe(event.usage);
           runFork(hooks.connected);
           yield* reconcile(event.devices);
           for (const request of event.requests) {
@@ -772,6 +785,7 @@ const make = Effect.gen(function* () {
         case "usage": {
           usage = event.usage;
           publish();
+          yield* usageTelemetry.observe(event.usage);
           return;
         }
         case "device.connecting": {
