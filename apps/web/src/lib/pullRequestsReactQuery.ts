@@ -37,6 +37,7 @@ import {
 import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 import {
   keepPreviousData,
+  onlineManager,
   mutationOptions,
   queryOptions,
   useIsFetching,
@@ -1144,6 +1145,7 @@ export function pullRequestListQueryOptions(input: {
     // file threads away, so paying for a `gh` run per project on every focus
     // would buy nothing.
     refetchOnWindowFocus: input.state === "open",
+    refetchOnReconnect: input.state === "open",
     // A refresh keeps the rows on screen: the list updates, it does not blink.
     placeholderData: keepPreviousData,
   });
@@ -1493,7 +1495,14 @@ export function usePullRequestLists(input: {
  */
 function saysPullRequestState(query: Query): boolean {
   const [, read, , state] = query.queryKey;
-  return read === "lookup" || read === "detail" || (read === "list" && state === "open");
+  if (read === "lookup") {
+    const data = query.state.data as PullRequestLookupData | undefined;
+    // The inbox drains overdue history in batches, even after a long sleep.
+    return (
+      query.state.isInvalidated || (data?.supported === true && data.pullRequest?.state === "open")
+    );
+  }
+  return read === "detail" || (read === "list" && state === "open");
 }
 
 /**
@@ -1503,19 +1512,28 @@ function saysPullRequestState(query: Query): boolean {
  */
 export function startPullRequestAttentionRefresh(queryClient: QueryClient): () => void {
   let attended = isPageAttended();
-  return onPageAttentionChange(() => {
+  const refresh = () => {
+    if (!isPageAttended() || !onlineManager.isOnline()) return;
+    void queryClient.refetchQueries(
+      {
+        queryKey: pullRequestQueryKeys.all,
+        type: "active",
+        stale: true,
+        predicate: saysPullRequestState,
+      },
+      { cancelRefetch: false },
+    );
+  };
+  const stopAttention = onPageAttentionChange(() => {
     const wasAttended = attended;
     attended = isPageAttended();
-    if (attended && !wasAttended) {
-      void queryClient.refetchQueries(
-        {
-          queryKey: pullRequestQueryKeys.all,
-          type: "active",
-          stale: true,
-          predicate: saysPullRequestState,
-        },
-        { cancelRefetch: false },
-      );
-    }
+    if (attended && !wasAttended) refresh();
   });
+  const stopOnline = onlineManager.subscribe((online) => {
+    if (online) refresh();
+  });
+  return () => {
+    stopAttention();
+    stopOnline();
+  };
 }

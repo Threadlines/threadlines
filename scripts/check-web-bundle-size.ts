@@ -67,7 +67,11 @@ const DEFAULT_ENTRY_GZIP_BUDGET_BYTES = 255_000;
 // chat's place-link check from @threadlines/shared/placeHref), about 13.5 KB;
 // and the `diff` library left diffStats.ts for textReplacementStats.ts, which
 // only the server loads, about 4.3 KB.
-const DEFAULT_STARTUP_GZIP_BUDGET_BYTES = 915_000;
+// Raised to 920 KB (2026-12-18, Will's OK): main sat 287 B under the budget
+// (914,713 B in CI), and PR lookup backoff, staggered history polling and
+// stable answer-map combining (#1531), which live in the startup inbox path
+// with no new startup dependencies, read 915,911 B in CI (+1,198 B gzip).
+const DEFAULT_STARTUP_GZIP_BUDGET_BYTES = 920_000;
 
 const entryBudgetBytes = Number(
   process.env.THREADLINES_WEB_ENTRY_GZIP_BUDGET_BYTES ?? DEFAULT_ENTRY_GZIP_BUDGET_BYTES,

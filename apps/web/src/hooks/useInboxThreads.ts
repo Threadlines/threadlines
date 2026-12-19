@@ -299,6 +299,7 @@ function useDerivedInboxThreads(): InboxThreads {
         }),
       [pullRequestThreads, openPullRequests.entries, projects],
     ),
+    { openEntries: openPullRequests.entries, settledEntries: settledPullRequestEntries },
   );
   // What each computer last heard about its pull requests, whoever asked: a
   // merge one read saw files its thread away without waiting for these lists.

@@ -1844,13 +1844,13 @@ describe("PullRequestService.lookup", () => {
       assert.equal(mockExecute.mock.calls.length, 1);
 
       // Later, a branch may have taken a new pull request; a merged number cannot change.
-      yield* TestClock.adjust("31 seconds");
+      yield* TestClock.adjust("14 minutes");
       yield* service.lookup({ ...lookupTarget, items });
       assert.equal(lookupRequests().length, 1);
-      yield* TestClock.adjust("90 seconds");
+      yield* TestClock.adjust("1 minute");
       yield* service.lookup({ ...lookupTarget, items });
       assert.deepStrictEqual(lookupRequests()[1], ["never-pushed"]);
-      yield* TestClock.adjust("3 minutes");
+      yield* TestClock.adjust("15 minutes");
       yield* service.lookup({ ...lookupTarget, items });
       assert.deepStrictEqual(lookupRequests()[2], ["fix/issue-542", "never-pushed"]);
     }).pipe(Effect.provide(layer)),
@@ -1917,9 +1917,12 @@ describe("PullRequestService.lookup", () => {
       yield* TestClock.adjust("30 seconds");
       yield* read();
       assert.deepStrictEqual(lookupRequests()[1], ["active"]);
-      yield* TestClock.adjust("270 seconds");
+      yield* TestClock.adjust("29 minutes");
       yield* read();
-      assert.sameMembers(lookupRequests()[2]!, ["active", "done", 2]);
+      assert.deepStrictEqual(lookupRequests()[2], ["active"]);
+      yield* TestClock.adjust("30 seconds");
+      yield* read();
+      assert.sameMembers(lookupRequests()[3]!, ["active", "done", 2]);
     }).pipe(Effect.provide(layer)),
   );
 
@@ -2053,13 +2056,21 @@ describe("PullRequestService.lookup", () => {
       );
       const service = yield* PullRequestService.PullRequestService;
 
+      const spans: Tracer.NativeSpan[] = [];
+      const tracer = Tracer.make({
+        span: (options) => {
+          const span = new Tracer.NativeSpan(options);
+          if (span.name === "PullRequestService.lookup") spans.push(span);
+          return span;
+        },
+      });
       const first = yield* service
         .lookup({ ...lookupTarget, items: [{ number: 545 }] })
-        .pipe(Effect.forkChild);
+        .pipe(Effect.withTracer(tracer), Effect.forkChild);
       yield* Effect.yieldNow;
       const second = yield* service
         .lookup({ ...lookupTarget, items: [{ number: 545 }, { number: 547 }] })
-        .pipe(Effect.forkChild);
+        .pipe(Effect.withTracer(tracer), Effect.forkChild);
       yield* Effect.yieldNow;
       // What nobody else is reading goes out at once, without queueing behind
       // the first read; what the first is reading is waited for, not read twice.
@@ -2068,6 +2079,17 @@ describe("PullRequestService.lookup", () => {
       yield* Fiber.join(first);
       const result = yield* Fiber.join(second);
 
+      yield* service
+        .lookup({ ...lookupTarget, items: [{ number: 545 }] })
+        .pipe(Effect.withTracer(tracer));
+      assert.deepStrictEqual(
+        spans.map((span) => Object.fromEntries(span.attributes)),
+        [
+          { input_count: 1, cache_hits: 0, in_flight_joins: 0, provider_count: 1, force: false },
+          { input_count: 2, cache_hits: 0, in_flight_joins: 1, provider_count: 1, force: false },
+          { input_count: 1, cache_hits: 1, in_flight_joins: 0, provider_count: 0, force: false },
+        ],
+      );
       assert.equal(mockExecute.mock.calls.length, 2);
       assert.deepStrictEqual(
         result.answers.map((entry) => entry.pullRequest?.number),

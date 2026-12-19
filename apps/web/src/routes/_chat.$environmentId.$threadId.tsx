@@ -497,6 +497,7 @@ function ChatThreadRouteView() {
           : [],
       [openPullRequests.entries, pullRequestProjects, pullRequestTabAvailable, pullRequestThread],
     ),
+    { mode: "active", settledEntries: settledPullRequestEntries },
   );
   // What the thread's computer last heard about each pull request, whoever
   // asked; every pull request below is weighed against it.
