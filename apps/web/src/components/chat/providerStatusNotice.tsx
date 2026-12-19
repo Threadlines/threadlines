@@ -47,11 +47,27 @@ function providerStatusAgeMs(status: ServerProvider, nowMs: number): number {
   return Math.max(0, nowMs - checkedAtMs);
 }
 
-export function getPendingProbeNoticeDelayMs(status: ServerProvider, nowMs: number): number {
-  if (status.status !== "warning" || status.statusReason !== "provider_probe_pending") {
+export function getPendingProbeNoticeDelayMs(
+  status: ServerProvider,
+  nowMs: number,
+  pendingObservedAtMs?: number,
+): number {
+  if (status.statusReason !== "provider_probe_pending") {
     return 0;
   }
-  return Math.max(0, PROVIDER_STATUS_SLOW_NOTICE_DELAY_MS - providerStatusAgeMs(status, nowMs));
+  const checkedAtMs = Date.parse(status.checkedAt);
+  // A hydrated cached snapshot carries its older cached `checkedAt`; count the
+  // slow-probe wait from when this session started observing the pending check.
+  const startedAtMs =
+    pendingObservedAtMs !== undefined
+      ? Number.isFinite(checkedAtMs)
+        ? Math.max(checkedAtMs, pendingObservedAtMs)
+        : pendingObservedAtMs
+      : checkedAtMs;
+  const ageMs = Number.isFinite(startedAtMs)
+    ? Math.max(0, nowMs - startedAtMs)
+    : PROVIDER_STATUS_TIMEOUT_NOTICE_DELAY_MS;
+  return Math.max(0, PROVIDER_STATUS_SLOW_NOTICE_DELAY_MS - ageMs);
 }
 
 export function getTimedOutProbeNoticeDelayMs(status: ServerProvider, nowMs: number): number {
@@ -66,17 +82,22 @@ export function shouldShowProviderStatusNotice(
   options?: {
     readonly activeTurnInProgress?: boolean;
     readonly nowMs?: number;
+    readonly pendingObservedAtMs?: number | undefined;
   },
 ): boolean {
   if (!status || status.status === "ready" || status.status === "disabled") {
     return false;
   }
+  const nowMs = options?.nowMs ?? Date.now();
   if (status.status === "error") {
     if (isRecoverableProviderProbeStatus(status)) {
       if (options?.activeTurnInProgress === true) {
         return false;
       }
-      if (getTimedOutProbeNoticeDelayMs(status, options?.nowMs ?? Date.now()) > 0) {
+      if (getPendingProbeNoticeDelayMs(status, nowMs, options?.pendingObservedAtMs) > 0) {
+        return false;
+      }
+      if (getTimedOutProbeNoticeDelayMs(status, nowMs) > 0) {
         return false;
       }
     }
@@ -87,11 +108,11 @@ export function shouldShowProviderStatusNotice(
   }
   if (
     status.statusReason === "provider_probe_pending" &&
-    getPendingProbeNoticeDelayMs(status, options?.nowMs ?? Date.now()) > 0
+    getPendingProbeNoticeDelayMs(status, nowMs, options?.pendingObservedAtMs) > 0
   ) {
     return false;
   }
-  if (getTimedOutProbeNoticeDelayMs(status, options?.nowMs ?? Date.now()) > 0) {
+  if (getTimedOutProbeNoticeDelayMs(status, nowMs) > 0) {
     return false;
   }
   return true;
@@ -179,16 +200,42 @@ export function useProviderStatusNotice(input: {
   const checkedAt = status?.checkedAt;
   const instanceId = status?.instanceId;
   const statusReason = status?.statusReason;
+  const pendingAnchorKey =
+    statusReason === "provider_probe_pending" && instanceId
+      ? `${environmentId ?? "local"}:${instanceId}:${checkedAt ?? ""}`
+      : null;
+  const [pendingAnchor, setPendingAnchor] = useState<{
+    readonly key: string;
+    readonly observedAtMs: number;
+  } | null>(() =>
+    pendingAnchorKey !== null ? { key: pendingAnchorKey, observedAtMs: nowMs } : null,
+  );
+  const pendingObservedAtMs =
+    pendingAnchorKey === null
+      ? undefined
+      : pendingAnchor?.key === pendingAnchorKey
+        ? pendingAnchor.observedAtMs
+        : nowMs;
   useEffect(() => {
-    setNowMs(Date.now());
-  }, [activeTurnInProgress, checkedAt, instanceId, statusReason]);
+    const now = Date.now();
+    setPendingAnchor((current) => {
+      if (pendingAnchorKey === null) {
+        return current === null ? current : null;
+      }
+      if (current?.key === pendingAnchorKey) {
+        return current;
+      }
+      return { key: pendingAnchorKey, observedAtMs: now };
+    });
+    setNowMs(now);
+  }, [activeTurnInProgress, checkedAt, instanceId, pendingAnchorKey, statusReason]);
 
   useEffect(() => {
     if (!status || activeTurnInProgress) {
       return;
     }
     const remainingMs = Math.max(
-      getPendingProbeNoticeDelayMs(status, nowMs),
+      getPendingProbeNoticeDelayMs(status, nowMs, pendingObservedAtMs),
       getTimedOutProbeNoticeDelayMs(status, nowMs),
     );
     if (remainingMs <= 0) {
@@ -200,10 +247,11 @@ export function useProviderStatusNotice(input: {
     return () => {
       window.clearTimeout(timeoutId);
     };
-  }, [activeTurnInProgress, nowMs, status]);
+  }, [activeTurnInProgress, nowMs, pendingObservedAtMs, status]);
 
   const visible =
-    !suppressed && shouldShowProviderStatusNotice(status, { activeTurnInProgress, nowMs });
+    !suppressed &&
+    shouldShowProviderStatusNotice(status, { activeTurnInProgress, nowMs, pendingObservedAtMs });
 
   return useMemo(() => {
     if (!status || !visible) {

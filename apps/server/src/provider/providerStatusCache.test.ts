@@ -387,4 +387,117 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
       fallbackCodex,
     );
   });
+
+  it("strips stale chat ownership proof from cached usage and respects pending Claude driver usage", () => {
+    const usageWithProof = {
+      source: "claude-oauth-usage" as const,
+      checkedAt: "2026-04-10T12:00:00.000Z",
+      matchesChatAccount: true as const,
+      limits: [],
+      tokenUsage: {
+        checkedAt: "2026-04-10T12:00:00.000Z",
+        scope: "local" as const,
+        dailyBuckets: [{ startDate: "2026-04-09", tokens: 1200 }],
+        summary: { lifetimeTokens: 1200, peakDailyTokens: 1200 },
+      },
+    };
+    const cachedCodex = makeProvider(CODEX_DRIVER, {
+      accountUsage: usageWithProof,
+    });
+    const pendingCodex = makeProvider(CODEX_DRIVER, {
+      status: "warning",
+      statusReason: "provider_probe_pending",
+      installed: false,
+      auth: { status: "unknown" },
+    });
+    const hydratedCodex = hydrateCachedProvider({
+      cachedProvider: cachedCodex,
+      fallbackProvider: pendingCodex,
+    });
+    assert.strictEqual(hydratedCodex.accountUsage?.matchesChatAccount, undefined);
+    assert.deepStrictEqual(hydratedCodex.accountUsage?.tokenUsage, usageWithProof.tokenUsage);
+
+    const cachedClaude = makeProvider(CLAUDE_AGENT_DRIVER, {
+      accountUsage: usageWithProof,
+    });
+    const pendingClaudeWithoutCalendar = makeProvider(CLAUDE_AGENT_DRIVER, {
+      status: "warning",
+      statusReason: "provider_probe_pending",
+      installed: false,
+      auth: { status: "unknown" },
+    });
+    assert.strictEqual(
+      hydrateCachedProvider({
+        cachedProvider: cachedClaude,
+        fallbackProvider: pendingClaudeWithoutCalendar,
+      }).accountUsage,
+      undefined,
+    );
+
+    const seededUsage = {
+      source: "claude-oauth-usage" as const,
+      checkedAt: "2026-04-10T12:00:00.000Z",
+      limits: [],
+    };
+    const pendingClaudeWithSeededUsage = makeProvider(CLAUDE_AGENT_DRIVER, {
+      status: "warning",
+      statusReason: "provider_probe_pending",
+      installed: false,
+      auth: { status: "unknown" },
+      accountUsage: seededUsage,
+    });
+    assert.deepStrictEqual(
+      hydrateCachedProvider({
+        cachedProvider: cachedClaude,
+        fallbackProvider: pendingClaudeWithSeededUsage,
+      }).accountUsage,
+      seededUsage,
+    );
+  });
+
+  it("drops session-bound live chat auth capabilities when hydrating cached snapshots", () => {
+    const cachedFailedClaude = makeProvider(CLAUDE_AGENT_DRIVER, {
+      status: "warning",
+      auth: {
+        status: "unauthenticated",
+        type: "max",
+        email: "user@example.com",
+        capabilities: {
+          chat: { status: "unavailable", detail: "Chat sign-in expired. Sign in again." },
+          usage: { status: "verified", detail: "Usage verified." },
+        },
+      },
+    });
+    const pendingClaude = makeProvider(CLAUDE_AGENT_DRIVER, {
+      status: "warning",
+      statusReason: "provider_probe_pending",
+      installed: false,
+      auth: { status: "unknown" },
+    });
+    const hydratedFailed = hydrateCachedProvider({
+      cachedProvider: cachedFailedClaude,
+      fallbackProvider: pendingClaude,
+    });
+    assert.strictEqual(hydratedFailed.auth.capabilities?.chat, undefined);
+    assert.deepStrictEqual(hydratedFailed.auth.capabilities?.usage, {
+      status: "verified",
+      detail: "Usage verified.",
+    });
+
+    const cachedVerifiedClaude = makeProvider(CLAUDE_AGENT_DRIVER, {
+      auth: {
+        status: "authenticated",
+        type: "max",
+        email: "user@example.com",
+        capabilities: {
+          chat: { status: "verified", detail: "Verified by a live chat." },
+        },
+      },
+    });
+    const hydratedVerified = hydrateCachedProvider({
+      cachedProvider: cachedVerifiedClaude,
+      fallbackProvider: pendingClaude,
+    });
+    assert.strictEqual(hydratedVerified.auth.capabilities, undefined);
+  });
 });
