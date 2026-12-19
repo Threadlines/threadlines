@@ -10,12 +10,14 @@ import {
 } from "@threadlines/contracts";
 import { canonicalSourceControlHost } from "@threadlines/shared/sourceControl";
 import {
+  hashKey,
   onlineManager,
   replaceEqualDeep,
   queryOptions,
   useQueryClient,
   useQueries,
   type QueryClient,
+  type Query,
   type UseQueryResult,
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef } from "react";
@@ -41,6 +43,8 @@ import {
   PULL_REQUEST_COUNT_REFETCH_INTERVAL_MS,
   PULL_REQUEST_SETTLED_REFETCH_INTERVAL_MS,
   pullRequestQueryKeys,
+  inboxLookupReset,
+  type PullRequestListSnapshot,
   supportsHostScopedPullRequests,
 } from "./pullRequestsReactQuery";
 
@@ -371,15 +375,17 @@ export function pullRequestLookupQueryOptions(
       return { ...next, unchanged: Math.min(unchanged, HISTORY_MINUTES.length - 1) };
     },
     staleTime: (query) => lookupStaleTimeMs(request.item, query.state.data, mode),
-    // A Fleet reconnect can remount the entire inbox. The minute timer
-    // picks up stale history, while a selected chat reads it immediately.
-    // An offline cold mount would otherwise create hundreds of paused reads.
-    // React Query resumes those even with refetchOnReconnect disabled.
+    // Leave unanswered history to the inbox timer. An invalidation enables
+    // the observer even before its first answer so writes can bypass the queue.
     enabled: ({ state }) =>
-      mode === "active" || state.data !== undefined || onlineManager.isOnline(),
+      mode === "active" ||
+      state.data !== undefined ||
+      state.isInvalidated ||
+      (request.pinned === true && onlineManager.isOnline()),
+    retryOnMount: mode === "active" || request.pinned === true,
     refetchOnMount: ({ state }) =>
       mode === "active" ||
-      state.isInvalidated ||
+      (state.isInvalidated && state.status !== "error") ||
       (state.data?.supported === true && state.data.pullRequest?.state === "open"),
     refetchOnReconnect: false,
     gcTime: PULL_REQUEST_LOOKUP_GC_TIME_MS,
@@ -399,6 +405,7 @@ function sameLookupRequests(
       return (
         other !== undefined &&
         request.key === other.key &&
+        request.pinned === other.pinned &&
         request.environmentId === other.environmentId &&
         request.projectId === other.projectId &&
         (request.host ?? null) === (other.host ?? null) &&
@@ -406,6 +413,101 @@ function sameLookupRequests(
       );
     })
   );
+}
+
+// The client survives a Fleet reconnect. Remember attempts even when the
+// last observer went away before the server could answer.
+const historyQueues = new WeakMap<
+  QueryClient,
+  {
+    lastBatch: number;
+    lastRepository: string;
+    attempts: WeakMap<object, number>;
+  }
+>();
+
+// Rotate through repositories and take the oldest due items in each.
+// Open PRs and active chats have independent schedules.
+export function pollPullRequestLookups(
+  client: QueryClient,
+  keptRequests: readonly PullRequestLookupRequest[],
+  queries: readonly ReturnType<typeof pullRequestLookupQueryOptions>[],
+  mode: LookupMode,
+  initial: boolean,
+  wrapCandidates?: () => ReadonlySet<string>,
+) {
+  if (!onlineManager.isOnline()) return;
+  const now = Date.now();
+  const queue = historyQueues.get(client) ?? {
+    lastBatch: -Infinity,
+    lastRepository: "",
+    attempts: new WeakMap<object, number>(),
+  };
+  const canStart = now - queue.lastBatch >= LOOKUP_POLL_TICK_MS || now < queue.lastBatch;
+  let candidates: ReadonlySet<string> | undefined;
+  const preferred = new Set<string>();
+  const cold = new Set<string>();
+  const history = new Map<
+    string,
+    { index: number; dueAt: number; query: Query<PullRequestLookupData> }[]
+  >();
+  const refresh = (index: number) => {
+    void client.fetchQuery({ ...queries[index]!, staleTime: 0 }).catch(() => undefined);
+  };
+  for (const [index, { queryKey }] of queries.entries()) {
+    const query = client.getQueryCache().get<PullRequestLookupData>(hashKey(queryKey));
+    if (!query) continue;
+    const { state } = query;
+    if (state.fetchStatus !== "idle") continue;
+    if (state.isInvalidated && state.status !== "error") {
+      if (!initial) refresh(index);
+      continue;
+    }
+    const request = keptRequests[index]!;
+    const interval = lookupRefetchIntervalMs(request.item, state.data, mode);
+    if (interval === false) continue;
+    const open = state.data?.supported && state.data.pullRequest?.state === "open";
+    const age = !open && state.data?.supported ? (state.data.cacheAgeMs ?? 0) : 0;
+    const dueAt = Math.max(state.dataUpdatedAt - age, state.errorUpdatedAt) + interval;
+    if (open || mode === "active") {
+      if (!initial && dueAt <= now + LOOKUP_POLL_TICK_MS / 2) refresh(index);
+      continue;
+    }
+    if (!canStart || ((state.data || state.status === "error") && (initial || dueAt > now)))
+      continue;
+    const repo = JSON.stringify(queryKey.slice(2, 6));
+    const batch = history.get(repo) ?? [];
+    const attempt = queue.attempts.get(query);
+    if (!state.data && attempt === undefined) {
+      cold.add(repo);
+      candidates ??= wrapCandidates?.();
+      if (candidates?.has(request.key)) preferred.add(repo);
+    }
+    batch.push({ index, query, dueAt: state.data ? dueAt : (attempt ?? -Infinity) });
+    history.set(repo, batch);
+  }
+  if (!history.size) return;
+  // Finish the first pass before a large inbox starts its second.
+  const repos = [...(preferred.size ? preferred : cold.size ? cold : history.keys())].sort();
+  const repo = repos.find((key) => key > queue.lastRepository) ?? repos[0]!;
+  const due = history.get(repo)!;
+  const batch = cold.size ? due.filter((item) => item.dueAt === -Infinity) : due;
+  const priority = (item: (typeof batch)[number]) =>
+    candidates?.has(keptRequests[item.index]!.key) ? 1 : 0;
+  batch.sort((a, b) => priority(b) - priority(a) || a.dueAt - b.dueAt);
+  queue.lastBatch = now;
+  queue.lastRepository = repo;
+  historyQueues.set(client, queue);
+  for (const { index, query } of batch.slice(0, PULL_REQUEST_LOOKUP_LIMIT)) {
+    queue.attempts.set(query, now);
+    void client.fetchQuery({ ...queries[index]!, staleTime: 0, retry: false }).catch((error) => {
+      // React Query marks failures invalidated too. Clear only this failed
+      // attempt so a later explicit invalidation can wake a cold observer.
+      if (query.state.status === "error" && query.state.error === error) {
+        query.setState({ isInvalidated: false });
+      }
+    });
+  }
 }
 
 /**
@@ -418,10 +520,14 @@ export function usePullRequestLookups(
   {
     mode = "background",
     openEntries,
+    openList,
     settledEntries,
+    wrapCandidates,
   }: {
+    wrapCandidates?: () => ReadonlySet<string>;
     mode?: LookupMode;
     openEntries?: readonly PullRequestEntry[];
+    openList?: PullRequestListSnapshot;
     settledEntries?: readonly PullRequestEntry[];
   } = {},
 ): PullRequestLookupAnswers {
@@ -436,65 +542,68 @@ export function usePullRequestLookups(
   );
   const attended = useSurfaceAttended();
   const client = useQueryClient();
-  // When the open list takes over a branch or number, don't let its old
-  // history hide a landing on return. Losing a connection alone is not news.
-  const previousRequests = useRef(keptRequests);
+  // A branch or number can disappear from the open list before its
+  // first lookup. Force a read even when no cached answer exists yet.
+  const previousOpen = useRef(openEntries);
   useEffect(() => {
-    const previous = previousRequests.current;
-    previousRequests.current = keptRequests;
-    if (!openEntries?.length || previous === keptRequests) return;
+    const previous = previousOpen.current;
+    previousOpen.current = openEntries;
+    if (!previous?.length || previous === openEntries) return;
     const covered = new Set<string>();
-    for (const entry of openEntries) {
+    for (const entry of previous) {
       if (entry.origin === "authored") continue;
+      // A failed read, auth reset or disconnected computer is not a landing.
+      if (
+        openList &&
+        (!openList.environments.some((env) => env.environmentId === entry.environmentId) ||
+          !client.getQueryData(pullRequestQueryKeys.list(entry.environmentId, "open")) ||
+          openList.environmentFailures.some(
+            (failure) => failure.environmentId === entry.environmentId,
+          ) ||
+          openList.failures.some(
+            (failure) =>
+              failure.environmentId === entry.environmentId &&
+              failure.projectId === entry.projectId,
+          ))
+      )
+        continue;
       const scope = pullRequestRepositoryScope(entry);
       covered.add(pullRequestLookupKey(scope, { branch: entry.headBranch }));
       covered.add(pullRequestLookupKey(scope, { number: entry.number }));
     }
-    for (const request of previous) {
+    for (const request of keptRequests) {
       if (!covered.has(request.key)) continue;
       const { queryKey } = pullRequestLookupQueryOptions(request);
-      const data = client.getQueryData(queryKey);
-      if (!data?.supported || lookupRefetchIntervalMs(request.item, data, mode) === false) continue;
-      void client.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
+      void client.invalidateQueries({ queryKey, exact: true });
     }
-  }, [client, keptRequests, mode, openEntries]);
+  }, [client, keptRequests, openEntries, openList]);
 
-  // Serve the oldest due repository first, one full batch per minute. Even
-  // after a night asleep we drain the backlog at the same pace. Open PRs and
-  // the selected chat never wait for this queue.
-  const poll = useEffectEvent(() => {
-    if (!onlineManager.isOnline()) return;
-    const now = Date.now();
-    const history: { index: number; dueAt: number }[] = [];
-    const refresh = (index: number) => {
-      void client.fetchQuery({ ...queries[index]!, staleTime: 0 }).catch(() => undefined);
-    };
-    for (const [index, { queryKey }] of queries.entries()) {
-      const state = client.getQueryState(queryKey);
-      if (!state || state.fetchStatus !== "idle") continue;
-      const interval = lookupRefetchIntervalMs(keptRequests[index]!.item, state.data, mode);
-      if (interval === false) continue;
-      const open = state.data?.supported && state.data.pullRequest?.state === "open";
-      const age = !open && state.data?.supported ? (state.data.cacheAgeMs ?? 0) : 0;
-      const dueAt = Math.max(state.dataUpdatedAt - age, state.errorUpdatedAt) + interval;
-      if (open || mode === "active") {
-        if (dueAt <= now + LOOKUP_POLL_TICK_MS / 2) refresh(index);
-      } else if (dueAt <= now) {
-        history.push({ index, dueAt });
-      }
-    }
-    history.sort((a, b) => a.dueAt - b.dueAt);
-    if (!history.length) return;
-    const first = queries[history[0]!.index]!.queryKey;
-    let count = 0;
-    for (const { index } of history) {
-      const key = queries[index]!.queryKey;
-      if (key[2] !== first[2] || key[3] !== first[3] || key[4] !== first[4] || key[5] !== first[5])
-        continue;
-      refresh(index);
-      if (++count === PULL_REQUEST_LOOKUP_LIMIT) break;
-    }
+  const poll = useEffectEvent((initial = false) => {
+    pollPullRequestLookups(client, keptRequests, queries, mode, initial, wrapCandidates);
   });
+  useEffect(() => {
+    if (mode !== "background" || !keptRequests.length) return;
+    // Give selected and pinned observers the first opportunity to subscribe.
+    // A discarded Strict Mode mount must not consume the minute's batch.
+    let mounted = true;
+    const start = () =>
+      queueMicrotask(() => {
+        if (mounted) poll(true);
+      });
+    inboxLookupReset.set(client, () => {
+      historyQueues.delete(client);
+      start();
+    });
+    if (attended || !historyQueues.has(client)) start();
+    const stop = onlineManager.subscribe((online) => {
+      if (online && attended) start();
+    });
+    return () => {
+      mounted = false;
+      inboxLookupReset.delete(client);
+      stop();
+    };
+  }, [attended, client, keptRequests, mode]);
   // The shared attention listener leaves history to this hook. Only the
   // selected chat should immediately recheck its own expired history.
   const refreshChat = useEffectEvent(() => {

@@ -53,9 +53,9 @@ export function startPullRequestRecordsSync(options: {
           const { kept, previous } = receivePullRequestRecord(environmentId, record);
           if (
             kept &&
-            (previous
-              ? previous.state !== record.state || previous.headBranch !== record.headBranch
-              : record.state === "open")
+            (!previous ||
+              previous.state !== record.state ||
+              previous.headBranch !== record.headBranch)
           ) {
             options.onStateChange(environmentId, record, previous);
           }

@@ -5,10 +5,14 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Hash from "effect/Hash";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Semaphore from "effect/Semaphore";
 
 import {
   ProjectId,
@@ -97,7 +101,17 @@ import {
 const PROJECT_CONCURRENCY = 4;
 const OPEN_LIST_LIMIT = 50;
 /** The page refreshes on an interval, so a short shared cache keeps the host quiet. */
-const LIST_CACHE_TTL = Duration.seconds(30);
+const SHORT_LIST_TTL = Duration.seconds(30);
+const listTtl = (state: PullRequestListState) =>
+  state === "open" ? SHORT_LIST_TTL : Duration.minutes(5);
+
+function listCacheStatus<K, A, E>(cache: Cache.Cache<K, A, E>, key: K) {
+  return Effect.gen(function* () {
+    const cacheHit = Option.isSome(yield* Cache.getSuccess(cache, key));
+    const cacheJoin = !cacheHit && (yield* Cache.has(cache, key));
+    return { cacheHit, cacheJoin };
+  });
+}
 const LIST_CACHE_CAPACITY = 32;
 /** The signed-in account changes far more rarely than the listings do. */
 const VIEWER_CACHE_TTL = Duration.minutes(10);
@@ -244,6 +258,7 @@ interface PullRequestListCacheKey {
 
 /** What one project contributed to a listing: its rows, or the reason it failed. */
 interface PullRequestProjectRead {
+  readonly missingViewer?: boolean;
   readonly project: PullRequestProject;
   readonly entries: ReadonlyArray<PullRequestListEntry>;
   readonly candidateShasByNumber: ReadonlyMap<number, ReadonlyArray<string>>;
@@ -254,6 +269,7 @@ interface PullRequestProjectRead {
 
 /** Raw provider listing rows cached per remote before project-specific enrichment. */
 interface CachedProjectListRead {
+  readonly ttl: Duration.Duration;
   readonly rows: ReadonlyArray<ProviderChangeRequest>;
   readonly observedAt: string;
   readonly fetchedAtMs: number;
@@ -1073,22 +1089,16 @@ export const make = Effect.fn("makePullRequestService")(function* () {
     (key) =>
       Effect.gen(function* () {
         const lookupInput = projectListLookupInputByKey.get(key);
-        if (lookupInput === undefined) {
+        const providerApi = lookupInput && registry.get(lookupInput.project.provider);
+        if (!lookupInput || !providerApi) {
           return {
             rows: [],
             observedAt: DateTime.formatIso(yield* DateTime.now),
             fetchedAtMs: yield* Clock.currentTimeMillis,
+            ttl: Duration.zero,
           };
         }
         const { project, state } = lookupInput;
-        const providerApi = registry.get(project.provider);
-        if (providerApi === null) {
-          return {
-            rows: [],
-            observedAt: DateTime.formatIso(yield* DateTime.now),
-            fetchedAtMs: yield* Clock.currentTimeMillis,
-          };
-        }
         const generation = listGeneration;
         const account = authGeneration;
         let login: string | undefined;
@@ -1121,14 +1131,16 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           );
         }
         const fetchedAtMs = yield* Clock.currentTimeMillis;
-        return { rows, observedAt, fetchedAtMs } satisfies CachedProjectListRead;
+        return {
+          rows,
+          observedAt,
+          fetchedAtMs,
+          ttl: listTtl(state),
+        } satisfies CachedProjectListRead;
       }),
     {
       capacity: REPOSITORY_CACHE_CAPACITY,
-      timeToLive: Exit.match({
-        onSuccess: () => LIST_CACHE_TTL,
-        onFailure: () => Duration.zero,
-      }),
+      timeToLive: (exit) => (Exit.isSuccess(exit) ? exit.value.ttl : Duration.zero),
     },
   );
 
@@ -1143,6 +1155,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
       if (providerApi === null) {
         return {
           project: input.project,
+          missingViewer: true,
           entries: [],
           candidateShasByNumber: new Map(),
           error: null,
@@ -1159,7 +1172,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
       const listing = Effect.gen(function* () {
         yield* Effect.annotateCurrentSpan({
           state: input.state,
-          cacheHit: yield* Cache.has(projectListCache, key),
+          ...(yield* listCacheStatus(projectListCache, key)),
         });
         return yield* Cache.get(projectListCache, key);
       }).pipe(
@@ -1181,6 +1194,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           : Effect.all([listing, viewer], { concurrency: 2 });
       return yield* read.pipe(
         Effect.map(([{ rows, observedAt, fetchedAtMs }, viewer]): PullRequestProjectRead => ({
+          missingViewer: viewer === null,
           project: input.project,
           entries: rows.map((row) =>
             toEntry({
@@ -1223,6 +1237,8 @@ export const make = Effect.fn("makePullRequestService")(function* () {
     });
 
   interface RawAuthoredRead {
+    readonly fetchedAtMs?: number;
+    readonly failed?: boolean;
     readonly anchor: PullRequestProject;
     readonly viewer: string | null;
     readonly rows: ReadonlyArray<ProviderAuthoredChangeRequest>;
@@ -1239,12 +1255,37 @@ export const make = Effect.fn("makePullRequestService")(function* () {
    * Exclude workspace repositories before publishing observations. A parallel
    * search only sees the rollup and would erase missing required checks.
    */
-  const fetchAuthored = (input: {
+  interface AuthoredInput {
     readonly covered: ReadonlySet<string>;
     readonly excludeRepositories: readonly string[];
     readonly anchor: PullRequestProject;
     readonly state: PullRequestListState;
-  }): Effect.Effect<RawAuthoredRead> =>
+  }
+  // The account generation changes on sign-in, switch and sign-out. Using it
+  // lets the cold search and repository query discover the viewer in parallel.
+  class AuthoredKey implements Equal.Equal {
+    readonly id: string;
+    readonly input: AuthoredInput;
+    constructor(input: AuthoredInput) {
+      this.input = input;
+      const { provider, host, workspaceRoot } = input.anchor;
+      this.id = JSON.stringify([
+        authGeneration,
+        viewerCacheKey(provider, host, workspaceRoot),
+        input.state,
+        input.excludeRepositories.map((repo) => repo.toLowerCase()).sort(),
+        [...input.covered].sort(),
+      ]);
+    }
+    [Hash.symbol]() {
+      return Hash.string(this.id);
+    }
+    [Equal.symbol](other: Equal.Equal): boolean {
+      return other instanceof AuthoredKey && other.id === this.id;
+    }
+  }
+
+  const fetchAuthored = (input: AuthoredInput): Effect.Effect<RawAuthoredRead> =>
     Effect.suspend(() => {
       const empty: RawAuthoredRead = {
         anchor: input.anchor,
@@ -1289,18 +1330,23 @@ export const make = Effect.fn("makePullRequestService")(function* () {
                 yield* Cache.set(viewerCache, viewerCacheKey(provider, host, workspaceRoot), login);
               }
               const viewer = login ?? (rows.length ? yield* readViewer(input.anchor) : null);
-              return { ...empty, viewer, rows, observedAt };
+              return {
+                ...empty,
+                viewer,
+                rows,
+                failed: rows.length > 0 && viewer === null,
+                observedAt,
+                fetchedAtMs: yield* Clock.currentTimeMillis,
+              };
             }),
           ),
-          Effect.withSpan("PullRequestService.authoredSearch", {
-            attributes: { state: input.state },
-          }),
           Effect.catch((error) =>
             // Workspace rows already report sign-in and missing CLI failures.
             error.reason === "unauthenticated" || error.reason === "missing-tool"
-              ? Effect.succeed(empty)
+              ? Effect.succeed({ ...empty, failed: true })
               : Effect.succeed<RawAuthoredRead>({
                   ...empty,
+                  failed: true,
                   error: {
                     projectId: input.anchor.projectId,
                     projectTitle: input.anchor.title,
@@ -1314,6 +1360,26 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           ),
         );
     });
+
+  const authoredCache = yield* Cache.makeWith<AuthoredKey, RawAuthoredRead>(
+    (key) => fetchAuthored(key.input),
+    {
+      capacity: LIST_CACHE_CAPACITY,
+      timeToLive: (exit, key) =>
+        Exit.isSuccess(exit) && !exit.value.failed ? listTtl(key.input.state) : Duration.zero,
+    },
+  );
+
+  const readAuthored = (input: AuthoredInput) =>
+    Effect.gen(function* () {
+      const key = new AuthoredKey(input);
+      yield* Effect.annotateCurrentSpan({
+        state: input.state,
+        ...(yield* listCacheStatus(authoredCache, key)),
+      });
+      const read = yield* Cache.get(authoredCache, key);
+      return { ...read, anchor: input.anchor };
+    }).pipe(Effect.withSpan("PullRequestService.authoredSearch"));
 
   /**
    * Where a per-pull-request call runs: the project has to be one this build can
@@ -1491,7 +1557,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
     if (first === undefined) {
       return {
         result: { viewer: null, entries: [], errors: [] } satisfies PullRequestListResult,
-        ttlMs: Duration.toMillis(LIST_CACHE_TTL),
+        ttlMs: Duration.toMillis(SHORT_LIST_TTL),
       } satisfies CachedPullRequestListEntry;
     }
 
@@ -1505,13 +1571,43 @@ export const make = Effect.fn("makePullRequestService")(function* () {
     const authoredAnchors = key.includeAuthored ? firstProjectPerHost(projects) : [];
     const listViewer = yield* Effect.cached(readViewer(first));
     yield* Effect.annotateCurrentSpan({ state: key.state, count: projects.length });
-    const [results, rawAuthored, initialReleaseStates] = yield* Effect.all(
+    // Git has its own concurrency limit. A slow remote must not occupy
+    // a repository listing slot or delay the first lookup on a faster one.
+    const scope = yield* Effect.scope;
+    const git = yield* Semaphore.make(PROJECT_CONCURRENCY);
+    let releaseFailed = false;
+    const onRefreshFailure = () => {
+      releaseFailed = true;
+    };
+    const [results, rawAuthored] = yield* Effect.all(
       [
         Effect.forEach(
           projects,
           (project, index) =>
             Effect.gen(function* () {
-              const listing = readProject({ project, state: key.state, generation });
+              const listing = Effect.gen(function* () {
+                const result = yield* readProject({ project, state: key.state, generation });
+                const release =
+                  key.state === "merged" && result.entries.length > 0
+                    ? yield* releaseTracker
+                        .resolveForProject(
+                          {
+                            projectId: project.projectId,
+                            workspaceRoot: project.workspaceRoot,
+                            remoteName: project.remoteName,
+                          },
+                          { onRefreshFailure },
+                        )
+                        .pipe(
+                          Effect.withSpan("PullRequestService.releaseLookup", {
+                            attributes: { refresh: false },
+                          }),
+                          git.withPermits(1),
+                          Effect.forkIn(scope),
+                        )
+                    : null;
+                return { ...result, release };
+              });
               // GitHub includes viewerPermission in the list. Older servers
               // and the CLI fallback still need the repository endpoint.
               const includesAccess = registry
@@ -1545,7 +1641,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
           : Effect.forEach(
               authoredAnchors,
               (anchor) =>
-                fetchAuthored({
+                readAuthored({
                   anchor,
                   state: key.state,
                   covered,
@@ -1558,27 +1654,8 @@ export const make = Effect.fn("makePullRequestService")(function* () {
                 }),
               { concurrency: PROJECT_CONCURRENCY },
             ),
-        key.state === "merged"
-          ? Effect.forEach(
-              projects,
-              (project) =>
-                releaseTracker
-                  .resolveForProject({
-                    projectId: project.projectId,
-                    workspaceRoot: project.workspaceRoot,
-                    remoteName: project.remoteName,
-                  })
-                  .pipe(
-                    Effect.withSpan("PullRequestService.releaseLookup", {
-                      attributes: { refresh: false },
-                    }),
-                    Effect.map((state) => [project.projectId, state] as const),
-                  ),
-              { concurrency: PROJECT_CONCURRENCY },
-            ).pipe(Effect.map((pairs) => new Map(pairs)))
-          : Effect.succeed(new Map<ProjectId, ResolvedProjectReleaseState | null>()),
       ],
-      { concurrency: 3 },
+      { concurrency: 2 },
     );
     // A missing workspace repository can still have a successful search on its host.
     const viewer = rawAuthored[0]?.viewer ?? (yield* listViewer);
@@ -1590,7 +1667,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
             results,
             (result) =>
               Effect.gen(function* () {
-                let releaseState = initialReleaseStates.get(result.project.projectId) ?? null;
+                let releaseState = result.release ? yield* Fiber.join(result.release) : null;
                 if (releaseState === null) {
                   return result.entries;
                 }
@@ -1645,12 +1722,13 @@ export const make = Effect.fn("makePullRequestService")(function* () {
                         workspaceRoot: result.project.workspaceRoot,
                         remoteName: result.project.remoteName,
                       },
-                      { expectedShas: missingShas },
+                      { expectedShas: missingShas, onRefreshFailure },
                     )
                     .pipe(
                       Effect.withSpan("PullRequestService.releaseLookup", {
                         attributes: { refresh: true, count: missingShas.length },
                       }),
+                      git.withPermits(1),
                     );
                   if (refreshed !== null && refreshed !== releaseState) {
                     releaseState = refreshed;
@@ -1674,11 +1752,28 @@ export const make = Effect.fn("makePullRequestService")(function* () {
     const completedAtMs = yield* Clock.currentTimeMillis;
     const oldestFetchedAtMs = results.reduce(
       (oldest, result) => Math.min(oldest, result.fetchedAtMs),
-      completedAtMs,
+      rawAuthored.reduce(
+        (oldest, read) => Math.min(oldest, read.fetchedAtMs ?? completedAtMs),
+        completedAtMs,
+      ),
     );
+    const partial =
+      releaseFailed ||
+      viewer === null ||
+      results.some(
+        (result) =>
+          result.error !== null ||
+          result.missingViewer ||
+          (WRITE_ACCESS_HOSTS.has(result.project.provider) &&
+            result.entries.some((entry) => entry.viewerWriteAccess === undefined)),
+      ) ||
+      rawAuthored.some((read) => read.failed);
     const ttlMs = Math.max(
       0,
-      oldestFetchedAtMs + Duration.toMillis(LIST_CACHE_TTL) - completedAtMs,
+      Math.min(
+        Duration.toMillis(partial ? SHORT_LIST_TTL : listTtl(key.state)),
+        oldestFetchedAtMs + Duration.toMillis(listTtl(key.state)) - completedAtMs,
+      ),
     );
 
     const entries = classifiedResults.flat();
@@ -1744,7 +1839,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
       } satisfies PullRequestListResult,
       ttlMs,
     } satisfies CachedPullRequestListEntry;
-  });
+  }, Effect.scoped);
 
   const listCache = yield* Cache.makeWith<
     string,
@@ -1760,11 +1855,17 @@ export const make = Effect.fn("makePullRequestService")(function* () {
 
   // All callers on a cache miss share one read. Replay finished projects to
   // a page that joins after another window has already started the load.
-  const readList = (key: string, onProject?: ProjectListener) =>
+  const readList = (key: string, input: PullRequestListInput, onProject?: ProjectListener) =>
     Effect.gen(function* () {
       // The cache can evict or invalidate a pending read without interrupting it.
       // A new load for the same key must publish to a separate set of readers.
-      if (activeLists.has(key) && !(yield* Cache.has(listCache, key))) activeLists.delete(key);
+      const status = yield* listCacheStatus(listCache, key);
+      yield* Effect.annotateCurrentSpan({
+        state: input.state,
+        force: input.force === true,
+        ...status,
+      });
+      if (!status.cacheHit && !status.cacheJoin) activeLists.delete(key);
       const progress = progressFor(key);
       progress.readers++;
       if (onProject) {
@@ -2258,6 +2359,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
       Effect.andThen(
         input.lists
           ? Cache.invalidateAll(projectListCache).pipe(
+              Effect.andThen(Cache.invalidateAll(authoredCache)),
               Effect.andThen(Cache.invalidateAll(listCache)),
             )
           : Effect.void,
@@ -2303,11 +2405,18 @@ export const make = Effect.fn("makePullRequestService")(function* () {
                       );
                     }
                   }
-                  yield* Cache.invalidate(listCache, key);
+                  for (const cached of Array.from(yield* Cache.keys(authoredCache))) {
+                    if (cached.input.state === input.state)
+                      yield* Cache.invalidate(authoredCache, cached);
+                  }
+                  for (const cached of Array.from(yield* Cache.keys(listCache))) {
+                    if (parseListCacheKey(cached).state === input.state)
+                      yield* Cache.invalidate(listCache, cached);
+                  }
                 })
               : Effect.void,
           ),
-          Effect.andThen(readList(key, onProject)),
+          Effect.andThen(readList(key, input, onProject)),
         );
       }),
     lookup,
@@ -2924,6 +3033,7 @@ export const make = Effect.fn("makePullRequestService")(function* () {
         inFlight: new Map(),
       }));
       yield* Ref.set(freshDetailKeys, new Set());
+      yield* Cache.invalidateAll(authoredCache);
       yield* Cache.invalidateAll(viewerCache);
       yield* Cache.invalidateAll(repositoryCache);
       yield* Cache.invalidateAll(projectListCache);

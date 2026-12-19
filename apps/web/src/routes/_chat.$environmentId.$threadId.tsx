@@ -70,7 +70,7 @@ import {
 } from "../lib/threadPullRequestCommands";
 import {
   PULL_REQUEST_COUNT_REFETCH_INTERVAL_MS,
-  PULL_REQUEST_SETTLED_REFETCH_INTERVAL_MS,
+  useCachedSettledPullRequests,
   usePullRequestLists,
 } from "../lib/pullRequestsReactQuery";
 import { usePullRequestLookups } from "../lib/pullRequestLookups";
@@ -454,22 +454,7 @@ function ChatThreadRouteView() {
     refetchIntervalMs: PULL_REQUEST_COUNT_REFETCH_INTERVAL_MS,
     enabled: pullRequestTabAvailable && (threadBranch !== null || threadHasLinkedPullRequests),
   });
-  // Where a linked pull request has landed. These are the sidebar's own keys,
-  // so the reads are shared with it rather than made twice.
-  const mergedPullRequests = usePullRequestLists({
-    state: "merged",
-    refetchIntervalMs: PULL_REQUEST_SETTLED_REFETCH_INTERVAL_MS,
-    enabled: pullRequestTabAvailable && threadHasLinkedPullRequests,
-  });
-  const closedPullRequests = usePullRequestLists({
-    state: "closed",
-    refetchIntervalMs: PULL_REQUEST_SETTLED_REFETCH_INTERVAL_MS,
-    enabled: pullRequestTabAvailable && threadHasLinkedPullRequests,
-  });
-  const settledPullRequestEntries = useMemo(
-    () => [...mergedPullRequests.entries, ...closedPullRequests.entries],
-    [closedPullRequests.entries, mergedPullRequests.entries],
-  );
+  const settledPullRequestEntries = useCachedSettledPullRequests();
   const pullRequestProjects = useMemo(
     () => (activeProject ? [activeProject] : []),
     [activeProject],

@@ -9,6 +9,7 @@ vi.mock("../environmentApi", () => ({
 }));
 
 import {
+  evictPullRequestQueriesForEnvironment,
   markPullRequestListSettled,
   orderPullRequestEnvironments,
   PULL_REQUEST_ON_SCREEN_POLL_INTERVAL_MS,
@@ -69,6 +70,29 @@ describe("pull request detail reads", () => {
 });
 
 describe("a listing after one of its pull requests settled", () => {
+  it("keeps settled observers passive through invalidations and clears their rows on sign-out", async () => {
+    const environmentId = EnvironmentId.make("passive");
+    const client = new QueryClient();
+    const list = vi.fn(async () => ({ viewer: "viewer", entries: [], errors: [] }));
+    vi.mocked(ensureEnvironmentApi).mockReturnValue({ pullRequests: { list } } as never);
+    for (const state of ["merged", "closed"] as const) {
+      const options = pullRequestListQueryOptions({ environmentId, state });
+      const passive = new QueryObserver(client, { ...options, enabled: false });
+      const stop = passive.subscribe(() => {});
+      markPullRequestListSettled(client, { environmentId, state });
+      expect(list).not.toHaveBeenCalled();
+      await client.fetchQuery(options);
+      expect(list).toHaveBeenCalledWith({ state, force: true });
+      expect(passive.getCurrentResult().data?.viewer).toBe("viewer");
+      evictPullRequestQueriesForEnvironment(client, environmentId);
+      expect(passive.getCurrentResult().data).toBeUndefined();
+      expect(list).toHaveBeenCalledTimes(1);
+      stop();
+      list.mockClear();
+    }
+    client.clear();
+  });
+
   it("reads past the server's cached listing once", async () => {
     const list = vi.fn(async () => ({ viewer: null, entries: [], errors: [] }));
     vi.mocked(ensureEnvironmentApi).mockReturnValue({ pullRequests: { list } } as never);
