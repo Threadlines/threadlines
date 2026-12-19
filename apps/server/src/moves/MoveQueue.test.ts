@@ -72,7 +72,7 @@ async function harness(options?: { readonly model?: OrchestrationReadModel }) {
     beforeQuiesce: null as null | (() => Effect.Effect<void, ThreadMoveError>),
     /** Runs right before a Cancel lands, as if the start won the race. */
     beforeUnqueue: null as null | (() => Effect.Effect<void, ThreadMoveError>),
-    /** What the target takes (docs/design/fleet.md, Part 3e): everything, unless a test says. */
+    /** What the target takes: everything, unless a test says. */
     takes: { threadState: true, generalChats: true } as ThreadMoveTakes,
     /** What the target answers before the stop, asked whether it takes what the thread carries. */
     carryAnswer: { kind: "ok" } as Effect.Success<ReturnType<ThreadMovesShape["checkCarry"]>>,

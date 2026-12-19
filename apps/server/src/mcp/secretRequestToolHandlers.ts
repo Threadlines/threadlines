@@ -1,8 +1,8 @@
 /**
  * The handler behind `secret_request` (secretRequestTools.ts): checks the
  * name, reason and use, binds an env file request to the real folders it
- * will write, and records a request on the caller's thread for its card
- * (docs/design/secret-requests.md, "The tool"). It never sees a value and
+ * will write, and records a request on the caller's thread for its card.
+ * It never sees a value and
  * returns at once: the answer reaches the agent as a message.
  */
 import {

@@ -1,6 +1,6 @@
 /**
- * The theme library across computers (docs/design/custom-themes.md, "Storage
- * and devices"). Each computer's server keeps entries; this follows every
+ * The theme library across computers.
+ * Each computer's server keeps entries; this follows every
  * connected computer whose server reports `themes`, shows their union (one
  * row per entry, the winning copy by revision order), and keeps the computers
  * in step: whenever two followed computers disagree about an entry, the

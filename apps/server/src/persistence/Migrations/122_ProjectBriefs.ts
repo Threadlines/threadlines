@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * A project's brief (docs/design/project-brief-notes.md): the user's standing
+ * A project's brief: the user's standing
  * instructions for every thread in the project, kept outside the event log.
  * One row per project, so the text and its revision change together.
  */

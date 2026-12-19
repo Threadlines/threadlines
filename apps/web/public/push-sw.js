@@ -1,5 +1,5 @@
 /*
- * Threadlines phone alerts (docs/design/push-alerts.md).
+ * Threadlines phone alerts.
  *
  * Push only, on purpose: there is no fetch handler, so this worker never
  * serves, caches or intercepts the app; every page and request still comes

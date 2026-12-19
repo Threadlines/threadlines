@@ -1,5 +1,5 @@
 /**
- * The Showcase (docs/design/custom-themes.md, "Showcase"): themes people
+ * The Showcase: themes people
  * shared, in the public Threadlines/themes repository, which the app lists,
  * lets you try, and lets you share to from your own GitHub account as a pull
  * request.

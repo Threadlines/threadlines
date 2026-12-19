@@ -1,5 +1,5 @@
 /**
- * Themes as pages (docs/design/custom-themes.md, "Agent tools"): what
+ * Themes as pages: what
  * `preview_theme` tells an agent, and how a theme row is stored. A theme an
  * agent shows is a page of kind `theme` whose version file is the theme's
  * JSON, published through the same path as every page.

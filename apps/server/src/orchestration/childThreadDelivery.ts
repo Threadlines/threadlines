@@ -1,7 +1,6 @@
 /**
  * Child threads: when a child's work is an answer for its parent or a report
- * to it, and what it says (docs/design/child-threads.md, "Delivery", and
- * docs/design/agent-autonomy-no-limits.md, "Delivery rules"). Pure: runtime
+ * to it, and what it says. Pure: runtime
  * ingestion calls it once a child's turn has ended and its words are final
  * (or its runtime exited with the turn), the reactor once a child that was
  * finishing background work goes quiet, and startup for whatever a restart
@@ -212,7 +211,7 @@ export function childDeliveryForTurnEnd(input: {
   }
   if (end.outcome === "failed") {
     // A usage limit paused it: the request waits for the continue at the
-    // reset, which answers it (docs/design/lead-chat.md, "Usage limits").
+    // reset, which answers it.
     if (isHeldByContinueAtReset(child, request)) {
       return null;
     }
@@ -434,7 +433,7 @@ export function childReportAfterRestart(
 
 /**
  * Whether a parent's request is held open by the child's wait to continue
- * after a usage limit (docs/design/lead-chat.md, "Usage limits"): the child
+ * after a usage limit: the child
  * waits to continue at the reset, and the request is `running` and answered
  * by the turn that stopped on the limit. Only such a request is held: one
  * waiting on background work (`awaiting_background`) follows its own path.

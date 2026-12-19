@@ -1,8 +1,8 @@
 import type { DevicePlatform, DeviceSummary } from "@threadlines/contracts";
 
 /**
- * The hardware outlines the Device tab draws around a live screen
- * (docs/design/devices.md, "Round 2"). All lengths are in points of the
+ * The hardware outlines the Device tab draws around a live screen.
+ * All lengths are in points of the
  * device's own screen, upright. Screen sizes and corner radii come from each
  * simulator's display description in Xcode (`capabilities.plist`), bezels and
  * button positions from its device chrome description; nothing of Apple's

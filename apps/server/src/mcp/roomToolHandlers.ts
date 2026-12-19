@@ -1,5 +1,5 @@
 /**
- * What the room tools do (docs/design/rooms-slice-2.md, Part B).
+ * What the room tools do.
  *
  * Every handler starts from the caller's credential (McpInvocationScope): the
  * thread, the calling agent, and for a side runtime its side turn and kind.
@@ -1232,7 +1232,7 @@ export function makeRoomToolHandlers(deps: RoomToolDeps) {
     });
 
   // ---------------------------------------------------------------------------
-  // Invites (docs/design/rooms-agent-invites.md)
+  // Invites
   // ---------------------------------------------------------------------------
 
   const INVITES_OFF = `Bringing in other agents is turned off (${placeMarkdownLink("threads.agentInvites")}).`;

@@ -1,5 +1,5 @@
 /**
- * A room's agents when it moves (docs/design/fleet.md, Part 3f, (i)), on the
+ * A room's agents when it moves, on the
  * computer it leaves: which of them move, the agent each would be on the
  * other computer (`suggestRoomAgent`: the same driver and model, else that
  * driver's default model), and the agent each moves as once the user picked

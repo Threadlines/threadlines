@@ -1,5 +1,5 @@
 /**
- * A project's brief on the web side (docs/design/project-brief-notes.md):
+ * A project's brief on the web side:
  * following each computer's briefs while the page that shows them is open,
  * saving one text on every computer that has the project, and the words that
  * say where it went. Each computer keeps its own briefs and counts its own

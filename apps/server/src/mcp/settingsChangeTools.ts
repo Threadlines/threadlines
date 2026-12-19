@@ -1,6 +1,6 @@
 /**
- * `settings_change`: an agent asks to change Threadlines settings for the user
- * (docs/design/agent-settings-changes.md). The call only puts a card in front
+ * `settings_change`: an agent asks to change Threadlines settings for the user.
+ * The call only puts a card in front
  * of the user; nothing changes until they accept it. Served on the room
  * endpoint wherever `app_guide` is, never to a side runtime.
  *

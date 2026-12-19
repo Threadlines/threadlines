@@ -32,7 +32,7 @@ export function buildDefaultComposerPlaceholder(
      * model button has little room for its name on a phone.
      */
     recipientName?: string | undefined;
-    /** The thread is this project's lead chat (docs/design/lead-chat.md). */
+    /** The thread is this project's lead chat. */
     leadProjectName?: string | undefined;
   },
 ): string {

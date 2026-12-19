@@ -1,5 +1,5 @@
 /**
- * VS Code themes in the app (docs/design/custom-themes.md, "VS Code themes"):
+ * VS Code themes in the app:
  * searching the Open VSX store and reading an extension's themes, through a
  * computer whose server reports `themeVsCode` (this one first); trying one,
  * and adding several to the library at once.

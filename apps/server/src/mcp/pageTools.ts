@@ -1,5 +1,5 @@
 /**
- * The page tools, `show_page` and `preview_page` (docs/agent-pages.md),
+ * The page tools, `show_page` and `preview_page`,
  * served at `/mcp/pages` by McpPagesServer.
  */
 import {
@@ -181,7 +181,7 @@ export const CLAUDE_ARTIFACT_ENVIRONMENT = {
 
 /**
  * What a Claude session with artifacts on is told: `show_page` stays the
- * default, and a publish needs no second page (docs/agent-pages.md).
+ * default, and a publish needs no second page.
  */
 export const CLAUDE_ARTIFACT_INSTRUCTIONS = `<threadlines_artifacts>
 Your ${CLAUDE_ARTIFACT_TOOL_NAME} tool is on. It uploads a page to claude.ai, so use it only when the user asks for an artifact, or for a page they can open or share on claude.ai. Threadlines then shows the file you published in the chat as a page, with its claude.ai link, so do not also show it with \`mcp__${PAGES_MCP_SERVER_NAME}__${AGENT_PAGE_SHOW_TOOL_NAME}\`. Every other page goes through \`mcp__${PAGES_MCP_SERVER_NAME}__${AGENT_PAGE_SHOW_TOOL_NAME}\`, which keeps it on this computer.

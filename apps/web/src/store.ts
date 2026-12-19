@@ -221,7 +221,7 @@ export interface EnvironmentState {
    * loads; activity events fold into it the way the server projects them.
    */
   subagentsByThreadId?: Record<ThreadId, ReadonlyArray<OrchestrationSubagent>>;
-  /** Suggested commands per thread (docs/terminal-command-runs.md); absent until a thread's detail loads. */
+  /** Suggested commands per thread; absent until a thread's detail loads. */
   commandRequestsByThreadId?: Record<ThreadId, ReadonlyArray<OrchestrationCommandRequest>>;
   commandRunsByThreadId?: Record<ThreadId, ReadonlyArray<OrchestrationCommandRun>>;
   /**
@@ -234,9 +234,9 @@ export interface EnvironmentState {
   threadDetailLoadedById?: Record<ThreadId, true>;
   /** Child threads: what each thread's agent asked of the threads it started. */
   childRequestsByThreadId: Record<ThreadId, OrchestrationChildRequestState>;
-  /** Settings changes agents asked for (docs/design/agent-settings-changes.md); absent until a thread's detail loads. */
+  /** Settings changes agents asked for; absent until a thread's detail loads. */
   settingsRequestsByThreadId?: Record<ThreadId, ReadonlyArray<OrchestrationSettingsChangeRequest>>;
-  /** Keys agents asked the user for (docs/design/secret-requests.md); absent until a thread's detail loads. Never a value. */
+  /** Keys agents asked the user for; absent until a thread's detail loads. Never a value. */
   secretRequestsByThreadId?: Record<ThreadId, ReadonlyArray<OrchestrationSecretRequest>>;
   peerMessagesByThreadId?: Record<ThreadId, PeerMessageState>;
   /** Project verification check runs and pause state; absent until a thread's detail loads. */
@@ -581,7 +581,7 @@ function secretRequestPending(thread: {
 }
 
 /**
- * The parts of a thread's family it has no thread for (docs/design/fleet.md):
+ * The parts of a thread's family it has no thread for:
  * the thread on another computer whose agent started it, and on a parent its
  * children on linked computers and the ones it started here (one being set up
  * has no thread yet). A loaded thread's open requests know them first-hand;
@@ -701,7 +701,7 @@ function remoteChildStartsEqual(
 }
 
 /**
- * A thread's move either way (docs/design/fleet.md, Part 3): leaving for a
+ * A thread's move either way: leaving for a
  * linked computer, or arrived from one. Nulls are left out, so two copies of
  * the same thread compare alike.
  */
@@ -2692,7 +2692,7 @@ function updateSecretRequests(
 }
 
 /**
- * Apply one move event (docs/design/fleet.md, Parts 3 to 3c) to a thread's
+ * Apply one move event to a thread's
  * queued move, move and last outcome by the server's own rule
  * (@threadlines/shared/threadMoveProjection), so the store reads what the
  * server projects, live. Each event names its request or transfer, so a late
@@ -3767,7 +3767,7 @@ function applyEnvironmentOrchestrationEvent(
         return pages === current ? thread : { ...thread, pages };
       });
 
-    // Suggested commands (docs/terminal-command-runs.md).
+    // Suggested commands.
     case "thread.command-requested":
       return updateThreadState(state, event.payload.threadId, (thread) => ({
         ...thread,
@@ -4184,7 +4184,7 @@ function applyEnvironmentOrchestrationEvent(
           }));
     }
 
-    // Agents' settings changes (docs/design/agent-settings-changes.md),
+    // Agents' settings changes,
     // folded through the reducer the server's projector uses.
     case "thread.settings-change-requested":
       return updateSettingsRequests(state, event.payload.threadId, (current) =>
@@ -4220,7 +4220,7 @@ function applyEnvironmentOrchestrationEvent(
         return peerMessages === thread.peerMessages ? thread : { ...thread, peerMessages };
       });
 
-    // Agents' requests for keys (docs/design/secret-requests.md), folded
+    // Agents' requests for keys, folded
     // through the reducer the server's projector uses. No event holds a value.
     case "thread.secret-request-created":
     case "thread.secret-request-claimed":
@@ -4231,7 +4231,7 @@ function applyEnvironmentOrchestrationEvent(
         applySecretRequestEvent(current, event),
       );
 
-    // Children on linked computers (docs/design/fleet.md), kept on the parent.
+    // Children on linked computers, kept on the parent.
     case "thread.remote-child-updated":
       return updateChildRequestState(state, event.payload.threadId, (current) =>
         childRequestStateOn.remoteChildUpdated(current, event.payload.child, event.payload.removed),
@@ -4247,7 +4247,7 @@ function applyEnvironmentOrchestrationEvent(
         childRequestStateOn.remoteCancelsDelivered(current, event.payload.requestIds),
       );
 
-    // Moving to a linked computer (docs/design/fleet.md, Part 3): its "Couldn't
+    // Moving to a linked computer: its "Couldn't
     // move" and "Didn't move" activities arrive on their own.
     case "thread.move-started":
     case "thread.move-queued":

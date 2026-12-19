@@ -1,5 +1,5 @@
 /**
- * Agents' settings changes (docs/design/agent-settings-changes.md): the
+ * Agents' settings changes: the
  * decider's side. A request goes on its thread's card as `waiting`; the app
  * that pressed Change claims it, and only that claim ends it (changed,
  * failed, uncertain) and reports its device changes; Not now declines a

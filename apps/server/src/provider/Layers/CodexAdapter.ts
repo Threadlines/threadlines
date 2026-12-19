@@ -1847,7 +1847,7 @@ function runtimeEventBase(
 }
 
 /**
- * A finished MCP tool call whose tool ships an app (docs/mcp-apps.md), as the
+ * A finished MCP tool call whose tool ships an app, as the
  * step's `mcpApp`. Codex names the app on the call itself. A call that failed
  * with no result gives its view the error as an error result.
  */

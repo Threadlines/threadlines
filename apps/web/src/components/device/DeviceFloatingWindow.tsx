@@ -88,8 +88,8 @@ const readViewportWidth = () => window.innerWidth;
 const readViewportHeight = () => window.innerHeight;
 
 /**
- * The floating device window (docs/design/devices.md, "Float the device over
- * the chat"). Render it inside the chat column; it measures the column for
+ * The floating device window.
+ * Render it inside the chat column; it measures the column for
  * its first spot and draws in a layer over the app, kept inside the window.
  * It streams and takes touch while the thread is on screen, whatever the
  * right panel shows. Drag it by its title strip, resize it from its sides

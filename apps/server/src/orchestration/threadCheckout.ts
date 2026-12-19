@@ -2,7 +2,7 @@
  * A thread's move to another checkout, as the events both ways in decide it:
  * the user choosing one (`thread.checkout.select`) and an agent moving a
  * thread it steers into another thread's (`thread.child.send` with a
- * `checkout`, docs/design/child-threads.md, "Workspaces").
+ * `checkout`).
  */
 import type {
   OrchestrationEvent,

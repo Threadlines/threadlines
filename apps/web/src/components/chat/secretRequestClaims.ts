@@ -1,6 +1,6 @@
 /**
- * Answering an agent's request for a key from this app
- * (docs/design/secret-requests.md, "Answering"). Save and Not now go straight
+ * Answering an agent's request for a key from this app.
+ * Save and Not now go straight
  * to the thread's own computer under this app's claim: one claim per request,
  * made on the first answer and sent again on retries, so a retry after a lost
  * answer gets the stored result instead of a second write.

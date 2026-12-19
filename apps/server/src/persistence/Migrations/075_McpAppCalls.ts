@@ -2,8 +2,8 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * `mcp_app_calls`: one row per MCP tool call whose tool ships an app
- * (docs/mcp-apps.md), so its card can show the call and reach the agent that
+ * `mcp_app_calls`: one row per MCP tool call whose tool ships an app,
+ * so its card can show the call and reach the agent that
  * made it. Written by runtime ingestion, not projected from events: the call
  * can be large, and the event log keeps only the step. A new table, nothing
  * backfilled.

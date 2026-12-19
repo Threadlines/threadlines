@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 /**
- * A Pi session carried with a moved thread (docs/design/fleet.md, Part 3d):
+ * A Pi session carried with a moved thread:
  * the session file its cursor names, from Pi's own folder
  * (`<agent dir>/sessions/<slug>/<timestamp>_<id>.jsonl`), with the cursor's
  * `sessionFile` made relative to that folder.

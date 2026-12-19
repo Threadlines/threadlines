@@ -1,5 +1,5 @@
 /**
- * The readability check (docs/design/custom-themes.md, "Readability check").
+ * The readability check.
  * THEME_CONTRAST_PAIRS lists color pairs the UI actually renders, each with
  * the component it mirrors; translucent tokens are laid over the surface they
  * sit on before measuring. The built-in light and dark themes pass the same

@@ -1,6 +1,6 @@
 /**
- * A theme an agent offered with `show_theme` (docs/design/custom-themes.md,
- * "What the user sees"): a page of kind "theme" whose stored version is the
+ * A theme an agent offered with `show_theme`:
+ * a page of kind "theme" whose stored version is the
  * theme file. The chat shows it as a row with a picture of the theme, its
  * name, what it is, and Try it, which starts the theme's trial.
  */

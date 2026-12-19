@@ -1,5 +1,5 @@
 /**
- * "Set up on another computer" (docs/design/fleet.md, Part 8): one dialog for
+ * "Set up on another computer": one dialog for
  * every entry point (the sidebar's project menu, the command palette, the
  * new thread's "Runs on" picker, Move's "Set it up there"). Each asks through
  * openProjectSetupDialog; the host mounted once at the root shows it, and

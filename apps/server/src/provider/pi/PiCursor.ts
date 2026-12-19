@@ -1,6 +1,6 @@
 /**
  * The resume cursor for a Pi thread, and where each Threadlines turn sits in
- * Pi's session tree (docs/providers/pi-plan.md, "Revert and fork").
+ * Pi's session tree.
  *
  * Before each user turn the adapter has the Threadlines extension append a
  * marker entry (`threadlines-turn`, with the turn id) to Pi's session, and

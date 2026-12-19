@@ -149,7 +149,7 @@ export interface WorkLogEntry {
   webLinks?: ReadonlyArray<WorkLogWebLink>;
   id: string;
   /** The app a finished MCP tool call's tool ships: the chat shows it as a
-   *  card under the step (docs/mcp-apps.md). */
+   *  card under the step. */
   mcpApp?: McpAppRef;
   eventSequence?: number | undefined;
   createdAt: string;
@@ -518,7 +518,7 @@ export interface MovedInEntry {
   readonly fromLabel: string;
   readonly movedAt: string;
   /**
-   * What its agent got here (docs/design/fleet.md, Part 3d): its own session
+   * What its agent got here: its own session
    * (`memory`), or a summary of the conversation. `fell_back`: the later
    * line that says a carried session couldn't be resumed here, so it got a
    * summary instead.
@@ -527,15 +527,15 @@ export interface MovedInEntry {
   /**
    * What came along besides the conversation ("its goal", "2 queued
    * messages"), and what didn't, each a full sentence with why, in the
-   * server's plain words (docs/design/fleet.md, Part 3e). Empty on the
+   * server's plain words. Empty on the
    * fell-back line, and for a move from before they were said.
    */
   readonly brought: ReadonlyArray<string>;
   readonly left: ReadonlyArray<string>;
 }
 
-/** An MCP app card: the finished tool call whose tool ships the app
- *  (docs/mcp-apps.md). */
+/** An MCP app card: the finished tool call whose tool ships the app.
+ */
 export interface McpAppEntry {
   readonly toolCallId: string;
   readonly ref: McpAppRef;
@@ -5793,7 +5793,7 @@ export function deriveTimelineEntries(
     ...(page.placementSequence !== undefined ? { eventSequence: page.placementSequence } : {}),
     page,
   }));
-  // A command card stands where its agent asked (docs/terminal-command-runs.md).
+  // A command card stands where its agent asked.
   const commandRequestRows: TimelineEntry[] = commandRequests.map((request) => ({
     id: `command-request:${request.requestId}`,
     kind: "command-request",

@@ -2267,8 +2267,7 @@ export function buildExpiredTerminalContextToastCopy(
  * New worktrees whose setup script this device asked to bring forward when it
  * starts, by scoped thread key, with when it asked. Kept outside ChatView: a
  * first send's thread arrives together with its first turn, which promotes
- * the draft and mounts a new ChatView before the script has started
- * (docs/design/thread-setup-state.md).
+ * the draft and mounts a new ChatView before the script has started.
  */
 const setupTerminalRevealsByThreadKey = new Map<string, string>();
 

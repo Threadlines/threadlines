@@ -1,7 +1,6 @@
 /**
  * Rooms: the barrier between one agent's turn being recorded and the next
- * agent writing to the same checkout (docs/design/rooms-slice-2.md, Part B,
- * "Handover checkpoint barrier").
+ * agent writing to the same checkout.
  *
  * A turn is registered as owing its final capture as soon as it is accepted
  * (and again when the checkpoint reactor sees it start), whether or not its

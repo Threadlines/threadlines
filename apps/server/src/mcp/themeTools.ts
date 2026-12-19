@@ -1,6 +1,6 @@
 /**
- * The theme tools, `preview_theme` and `show_theme`
- * (docs/design/custom-themes.md, "Agent tools"), served beside the page tools
+ * The theme tools, `preview_theme` and `show_theme`,
+ * served beside the page tools
  * at `/mcp/pages` by McpPagesServer. A theme an agent shows is a page of kind
  * `theme`: the chat draws it as a theme row with Try it.
  */

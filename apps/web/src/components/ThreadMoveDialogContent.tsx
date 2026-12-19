@@ -601,7 +601,7 @@ export function MoveWhenField({
 type ChildMoveChoice = "alone" | "family";
 
 /**
- * A child's two ways to move (docs/design/fleet.md, Part 3f, (h)): on its
+ * A child's two ways to move: on its
  * own, staying a thread of its parent, which still reaches it there; or its
  * whole family, parent first. A computer that can't keep it its parent's
  * child takes only the family, and says why.
@@ -683,7 +683,7 @@ function ChildMoveField({
 }
 
 /**
- * A parent's family (docs/design/fleet.md, Part 3f, (g)): its threads here,
+ * A parent's family: its threads here,
  * ticked to come along, each unticked or unable to come staying here as its
  * own thread; and the threads its agent started on other computers, which
  * stay there (or, on the computer it moves to, may become its threads again).

@@ -1,5 +1,5 @@
 /**
- * Setting up a project on another computer (docs/design/fleet.md, Part 8),
+ * Setting up a project on another computer,
  * as this app runs it. The app is connected to both computers: it reads what
  * to clone and the ticked ignored files from the one that has the project,
  * then starts one job on the one that gets a copy, which works on its own

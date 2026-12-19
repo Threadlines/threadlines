@@ -1,5 +1,5 @@
 /**
- * The theme store's types (docs/design/custom-themes.md, "Applying a theme").
+ * The theme store's types.
  * `themeStore.ts` re-exports them; they live apart so the store's pure core
  * and its storage helpers can share them without an import cycle.
  */

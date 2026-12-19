@@ -1,5 +1,5 @@
 /**
- * Agents outside Threadlines (docs/design/outside-agents.md), as this app
+ * Agents outside Threadlines, as this app
  * manages them: this computer's address for agents, its connections and the
  * sign-ins waiting for the user, from its own server's owner-only
  * `outsideAgents.subscribe` stream. Only this computer: an agent signs in to

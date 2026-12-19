@@ -1,6 +1,5 @@
 /**
- * The readability math the backdrop frame runs on what the art just drew
- * (docs/design/custom-themes.md, "Frosting and tint happen in the frame").
+ * The readability math the backdrop frame runs on what the art just drew.
  *
  * `backdropTintMath` is a closed factory: nothing inside it refers to
  * anything outside it, so the frame document inlines it as source

@@ -1,5 +1,5 @@
 /**
- * The Showcase's rules (docs/design/custom-themes.md, "Showcase"), shared by
+ * The Showcase's rules, shared by
  * the app that shares a theme, the server that lists them, and the CLI the
  * Threadlines/themes repository's checks run (scripts/theme-showcase.ts).
  *

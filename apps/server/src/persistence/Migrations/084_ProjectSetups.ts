@@ -2,8 +2,8 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * Setting up a project copied from another computer (docs/design/fleet.md,
- * Part 8). `project_setups` keeps each job's non-secret request (to retry
+ * Setting up a project copied from another computer.
+ * `project_setups` keeps each job's non-secret request (to retry
  * it), the ids it will use, its staging folder and how far it got, so a
  * restart either finishes a published copy or deletes an unpublished one.
  * The files' bytes are never stored.

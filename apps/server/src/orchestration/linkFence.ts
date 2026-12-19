@@ -1,5 +1,5 @@
 /**
- * The linked-computer fence (docs/design/fleet.md, "Fence"): work that came
+ * The linked-computer fence: work that came
  * from another computer gets no Threadlines tools here, so it can't reach
  * other threads, schedules or this computer's settings. Three kinds of
  * thread work behind it: one another computer's agent started here

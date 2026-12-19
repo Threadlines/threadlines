@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - a stable session name from a sha256
 /**
  * Where agent-device finds this server's daemon, and the session each thread
- * drives a device through (docs/design/devices.md). Ported from T3 Code's
+ * drives a device through. Ported from T3 Code's
  * AgentDeviceTarget, with one host per server.
  */
 import { createHash } from "node:crypto";

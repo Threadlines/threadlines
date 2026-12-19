@@ -1,7 +1,6 @@
 /**
- * Children on computers this app can't see, opened read through the link
- * (docs/design/child-threads.md, "Opening a child on a computer the app
- * can't see"). The parent's computer reads the child from the computer it
+ * Children on computers this app can't see, opened read through the link.
+ * The parent's computer reads the child from the computer it
  * runs on (`links.readThread`), so the app needs no connection of its own
  * there. LinkedThreadView draws it at `/linked/$computerId/$linkedThreadId`.
  */

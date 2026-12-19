@@ -1,6 +1,6 @@
 /**
  * ProjectBriefRepository: `project_briefs`, one row per project that has a
- * brief (docs/design/project-brief-notes.md). A save names the revision it
+ * brief. A save names the revision it
  * expects, so two devices saving at once cannot overwrite each other.
  */
 import { IsoDateTime, NonNegativeInt, ProjectId, type ProjectBrief } from "@threadlines/contracts";

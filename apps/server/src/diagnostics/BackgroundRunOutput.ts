@@ -99,7 +99,7 @@ async function readFileTail(file: string, scrubber: OutputScrubber): Promise<str
     }
     // Read further back by the longest key's length, hide keys, then keep
     // the end: a key reaching into the end starts inside the read, so it is
-    // hidden whole rather than cut (docs/design/secret-scrubbing.md).
+    // hidden whole rather than cut.
     const length = Math.min(stats.size, OUTPUT_TAIL_BYTES + scrubber.longestFormBytes());
     const buffer = Buffer.alloc(length);
     const { bytesRead } = await handle.read(buffer, 0, length, stats.size - length);

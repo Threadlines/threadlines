@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 /**
- * Phone alerts (docs/design/push-alerts.md): which paired phones want alerts
+ * Phone alerts: which paired phones want alerts
  * from this computer, what is worth one, and getting it there.
  *
  * Alerts are found by reading the orchestration event log from a saved

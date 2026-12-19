@@ -112,7 +112,7 @@ export interface WorktreeCleanupRow {
   readonly archiveUnknown: boolean;
   /**
    * Outside Threadlines' own worktrees folder: the user or another tool made
-   * it (docs/design/worktree-pickup.md). False when the computer's server
+   * it. False when the computer's server
    * cannot say, which is every worktree on one from before worktree pickup.
    */
   readonly madeElsewhere: boolean;

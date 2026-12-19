@@ -44,8 +44,8 @@ function answeringLabel(choice: RoomAgentInviteChoice, invite: PendingRoomInvite
 }
 
 /**
- * An agent asks to bring in another agent for a review
- * (docs/design/rooms-agent-invites.md). Docked above the message box like a
+ * An agent asks to bring in another agent for a review.
+ * Docked above the message box like a
  * tool approval, but the box stays usable: the user can answer, or write
  * something else first.
  */

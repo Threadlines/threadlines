@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * Agents' settings changes (docs/design/agent-settings-changes.md):
+ * Agents' settings changes:
  * `projection_threads.settings_requests` (JSON) holds a thread's requests,
  * folded by the shared reducer (`@threadlines/shared/settingsChangeState`).
  * Nullable with no default, so no row is rewritten; null reads as none.

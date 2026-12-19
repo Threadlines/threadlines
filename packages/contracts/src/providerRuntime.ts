@@ -382,7 +382,7 @@ export type SessionCwdChangedPayload = typeof SessionCwdChangedPayload.Type;
  * The provider's own publishing tool put a local page file online (Claude
  * Code's Artifact tool). `path` is the file it published, as the provider
  * names it, and `url` where the page now lives. Threadlines shows the local
- * copy in the turn, with the link (docs/agent-pages.md).
+ * copy in the turn, with the link.
  */
 const PagePublishedPayload = Schema.Struct({
   path: TrimmedNonEmptyStringSchema,

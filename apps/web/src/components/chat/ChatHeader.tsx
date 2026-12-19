@@ -121,9 +121,9 @@ interface ChatHeaderProps {
   forkContext: ForkHeaderContext | null;
   /** Set on a thread another thread's agent started; it stays after separating. */
   parentContext?: ParentThreadHeaderContext | null | undefined;
-  /** The thread is its project's lead chat (docs/design/lead-chat.md). */
+  /** The thread is its project's lead chat. */
   isLeadChat?: boolean | undefined;
-  /** Set on a thread an agent outside Threadlines started (docs/design/outside-agents.md). */
+  /** Set on a thread an agent outside Threadlines started. */
   outsideOrigin?: OutsideAgentRef | null | undefined;
   backgroundRuns: ReadonlyArray<ThreadBackgroundRunItem>;
   /** The thread the background runs belong to; where their output is read from. */

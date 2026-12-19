@@ -171,7 +171,7 @@ interface CarryRecord {
   readonly forgotten?: Array<ThreadId>;
   /** The engine fails to create the moved thread. */
   readonly failImport?: boolean;
-  /** What the agent here keeps of a moved thread (docs/design/fleet.md, Part 3e). */
+  /** What the agent here keeps of a moved thread. */
   readonly capabilities?: Partial<ProviderAdapterCapabilities>;
   /** This computer's General Chats folder, for a general chat that moves here. */
   readonly generalChatsRoot?: string;

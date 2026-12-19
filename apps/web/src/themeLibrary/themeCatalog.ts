@@ -1,7 +1,7 @@
 /**
  * Every theme a device can pick, as the pickers show them: the built-ins, the
- * starters that ship with Threadlines, and the library across computers
- * (docs/design/custom-themes.md, "Switching"). The /theme strip, Settings ›
+ * starters that ship with Threadlines, and the library across computers.
+ * The /theme strip, Settings ›
  * Appearance and the command palette all list from here and switch through
  * `switchToTheme`, so a theme behaves the same wherever it is picked.
  */

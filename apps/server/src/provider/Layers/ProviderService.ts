@@ -537,7 +537,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   const registry = yield* ProviderAdapterRegistry;
   const directory = yield* ProviderSessionDirectory;
   // Watched keys are hidden here, before anything stores, logs or sends an
-  // event (docs/design/secret-scrubbing.md, "Where it runs").
+  // event.
   const secretScrubber = yield* SecretScrubber;
   const admission = yield* ThreadSessionAdmission;
   const projectInstructions = yield* Effect.serviceOption(ProjectInstructions);
@@ -2490,8 +2490,8 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     });
 
   /**
-   * An early runtime isn't its thread's until something uses it
-   * (docs/early-agent-start.md), so nothing it says reaches any consumer:
+   * An early runtime isn't its thread's until something uses it,
+   * so nothing it says reaches any consumer:
    * the thread, its checkpoints, sleep. Its warnings are held for the thread
    * until it is used. One that starts work or asks the user something on its
    * own is stopped, and isn't started early in that checkout again. Returns

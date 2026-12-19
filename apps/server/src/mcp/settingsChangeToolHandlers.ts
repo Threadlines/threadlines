@@ -1,8 +1,8 @@
 /**
  * The handler behind `settings_change` (settingsChangeTools.ts): checks the
  * changes against the catalog's allowlist, drops computer changes already in
- * place, and records a request on the caller's thread for its card
- * (docs/design/agent-settings-changes.md). It never changes a setting.
+ * place, and records a request on the caller's thread for its card.
+ * It never changes a setting.
  */
 import {
   CommandId,

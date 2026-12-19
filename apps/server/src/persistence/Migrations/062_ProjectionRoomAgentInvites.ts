@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * Agent invites (docs/design/rooms-agent-invites.md).
+ * Agent invites.
  *
  * - `projection_thread_messages.invite` (JSON): an invite request's reason,
  *   suggestion, billing, and once decided, the choice and whether it was

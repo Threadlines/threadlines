@@ -1,6 +1,6 @@
 /**
- * Which theme this device shows, and trying one (docs/design/custom-themes.md,
- * "Applying a theme" and "What the user sees"). The committed choice is this
+ * Which theme this device shows, and trying one.
+ * The committed choice is this
  * device's own (all its windows share it); a trial lives in one window's
  * memory, applies at once, and ends by Keep, Undo, its countdown, a reload, or
  * another window committing a choice.

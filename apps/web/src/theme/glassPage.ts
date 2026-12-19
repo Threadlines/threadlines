@@ -1,6 +1,6 @@
 /**
- * The marks a page puts on its parts so a theme's art shows behind it
- * (docs/design/custom-themes.md, "Where the art shows"). Spread them on the
+ * The marks a page puts on its parts so a theme's art shows behind it.
+ * Spread them on the
  * elements; backdropZones.ts frosts what they mark and index.css clears or
  * tints them under glass.
  *

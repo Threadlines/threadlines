@@ -3,8 +3,8 @@ import type { PullRequestNeedsYouReason } from "../pull-requests/pullRequests.lo
 import { THREAD_STATUS_PRESENTATION } from "./threadStatusGroups";
 
 /**
- * The Threads panel's sorting of a project's threads by what needs the user
- * (docs/design/lead-chat.md, "Threads panel"). Pure, so the board is tested as
+ * The Threads panel's sorting of a project's threads by what needs the user.
+ * Pure, so the board is tested as
  * data and the panel only paints it.
  */
 

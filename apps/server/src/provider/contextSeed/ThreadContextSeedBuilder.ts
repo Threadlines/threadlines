@@ -696,7 +696,7 @@ export const makeThreadContextSeedBuilder = (deps: {
       const thread = threadOption.value;
 
       // A room's replies are each one agent's: named, so no agent takes
-      // another's words for its own (docs/design/fleet.md, Part 3f, (i)).
+      // another's words for its own.
       const forAgent = input.forParticipantId ?? null;
       const participants = thread.participants ?? [];
       const replyAuthor =

@@ -1,6 +1,6 @@
 /**
- * The "Threadlines command" row in Settings › Connections › Agents
- * (docs/design/outside-agents.md, "Putting it on PATH"): the desktop app puts
+ * The "Threadlines command" row in Settings › Connections › Agents:
+ * the desktop app puts
  * its `threadlines` command on PATH, for scripts and for agents that run
  * shell commands but don't speak MCP. Not installed (Install), installed here
  * (Remove), or pointing at another copy of Threadlines (Install again). A dev

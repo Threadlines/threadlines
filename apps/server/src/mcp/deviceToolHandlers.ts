@@ -1,5 +1,5 @@
 /**
- * What the device tools do (docs/design/devices.md), for McpDeviceServer.
+ * What the device tools do, for McpDeviceServer.
  * Ported from T3 Code's device toolkit handlers, with one host per server.
  */
 import {

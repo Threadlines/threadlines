@@ -1,5 +1,5 @@
 /**
- * A theme's content hash (docs/design/custom-themes.md, "What a theme is"):
+ * A theme's content hash:
  * what names a theme in a library, on every computer. Apart from the file
  * checks (manifest.ts) so an app that only hashes loads none of them.
  */

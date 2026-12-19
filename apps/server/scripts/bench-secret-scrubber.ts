@@ -1,5 +1,5 @@
 /**
- * The throughput check for hiding a printed key (docs/design/secret-scrubbing.md, "Cost").
+ * The throughput check for hiding a printed key.
  * Runs provider events through `scrubRuntimeEvent` with 0, 1, 50 and 200 watched values
  * and prints the time per event. A report for the PR, not a CI gate.
  *

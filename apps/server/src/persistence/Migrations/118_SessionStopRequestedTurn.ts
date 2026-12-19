@@ -2,8 +2,8 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * The turn the user asked to stop (`OrchestrationSession.stopRequestedTurnId`,
- * docs/design/lead-chat.md, "Rulings after the third review"): a usage limit
+ * The turn the user asked to stop (`OrchestrationSession.stopRequestedTurnId`):
+ * a usage limit
  * failure that lands after Stop never arms "Continue at reset" for it.
  *
  * A new nullable column; no row is rewritten.

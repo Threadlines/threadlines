@@ -289,7 +289,7 @@ function ScheduledOverview() {
 }
 
 /**
- * The Scheduled page (docs/design/fleet.md, Part 6): every task on every
+ * The Scheduled page: every task on every
  * connected computer that runs them, a task's detail and run history, and
  * the form for a new or edited task. Which one shows is in the search params.
  */

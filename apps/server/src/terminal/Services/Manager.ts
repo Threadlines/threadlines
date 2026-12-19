@@ -91,7 +91,7 @@ export class TerminalCommandRunError extends Schema.TaggedError<TerminalCommandR
 ) {}
 
 /**
- * A suggested command for a terminal tab (docs/terminal-command-runs.md).
+ * A suggested command for a terminal tab.
  * `run` spawns it as its own tracked process; `insert` types it at an idle
  * shell's prompt (or starts a fresh shell if none is idle) and leaves Enter to
  * the user. It reuses the first suitable tab of `reuseTerminalIds`, or opens

@@ -1,6 +1,6 @@
 /**
- * What the thread list needs to know about computers working together
- * (docs/design/fleet.md, Part 2 "Ask first" and Part 5): what to call each
+ * What the thread list needs to know about computers working together:
+ * what to call each
  * computer, and the threads other computers asked to start (or move here)
  * that wait for the user's Allow, with moves from one computer grouped
  * (Part 3c).
@@ -239,7 +239,7 @@ export function useLinkRequestAnswer(
 }
 
 // ---------------------------------------------------------------------------
-// Moves from one computer, answered together (docs/design/fleet.md, Part 3c)
+// Moves from one computer, answered together
 // ---------------------------------------------------------------------------
 
 /** Several moves one computer asked of another, waiting for the user's Allow. */

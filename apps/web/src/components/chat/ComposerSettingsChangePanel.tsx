@@ -25,8 +25,8 @@ import {
 import { answerSettingsChange } from "./settingsChangeClaims";
 
 /**
- * An agent asks to change settings (`settings_change`,
- * docs/design/agent-settings-changes.md). Docked above the message box like
+ * An agent asks to change settings (`settings_change`).
+ * Docked above the message box like
  * the child-thread and scheduled-task cards: one line per setting, its name a
  * link to its row, what it is now and what it would be, and where it lands
  * (the thread's computer, or this device). Change makes them; Not now makes

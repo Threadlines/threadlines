@@ -1,5 +1,5 @@
 /**
- * `ask_user_to_run` (docs/terminal-command-runs.md), served at
+ * `ask_user_to_run`, served at
  * `/mcp/commands` by McpCommandsServer: an agent asks the user to run a shell
  * command it can't run itself, shown as a card with Run, Put in terminal and
  * Skip. Nothing runs until the user chooses.

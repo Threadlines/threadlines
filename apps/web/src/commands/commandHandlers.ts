@@ -1,6 +1,6 @@
 /**
- * Who can do each command right now (docs/design/command-palette.md,
- * section 2). Whoever owns a behavior registers a handler for its command
+ * Who can do each command right now.
+ * Whoever owns a behavior registers a handler for its command
  * with `useCommandHandlers`; a command with no handler is not offered.
  *
  * Two halves, kept apart on purpose:

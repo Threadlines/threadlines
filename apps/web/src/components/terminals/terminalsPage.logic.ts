@@ -1,5 +1,5 @@
 /**
- * The Terminals page (docs/terminal.md, "The Terminals page"): each computer
+ * The Terminals page: each computer
  * keeps its page's tabs on its own server, under one reserved terminal thread
  * id no thread has. Here: that key, the folder each new tab was asked to
  * start in, and what a tab is named after.

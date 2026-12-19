@@ -1,6 +1,6 @@
 /**
- * Embedding a theme's fonts (docs/design/custom-themes.md, "What a theme
- * is"). An agent names a family from Google Fonts or Bunny Fonts; the server
+ * Embedding a theme's fonts.
+ * An agent names a family from Google Fonts or Bunny Fonts; the server
  * downloads its latin woff2 once, when the theme is first saved or shown, and
  * puts the bytes in the file, so a theme never fetches anything when it is
  * used. Only the fonts hosts are ever asked, on every hop.

@@ -1,7 +1,7 @@
 /**
  * Reading a child on a linked computer for this server's clients
- * (`links.readThread`, docs/design/child-threads.md, "Opening a child on a
- * computer the app can't see"). A client that isn't connected to that
+ * (`links.readThread`).
+ * A client that isn't connected to that
  * computer still opens the child from its family: this server asks the other
  * one through the link (`peer.thread.read`), which only serves threads this
  * computer's link started. Only a parent here that holds the child is read

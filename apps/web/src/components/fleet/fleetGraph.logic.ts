@@ -4,8 +4,8 @@
  * there are, the same input always lands in the same place, so the graph
  * holds still between renders.
  *
- * The dots are built for zero repaints (docs/design/fleet.md, "Traveling
- * dots"): HTML elements over the SVG that animate only `transform` and
+ * The dots are built for zero repaints:
+ * HTML elements over the SVG that animate only `transform` and
  * `opacity`, with each curve sampled into a short list of translate
  * keyframes. Nothing here animates an SVG attribute.
  */

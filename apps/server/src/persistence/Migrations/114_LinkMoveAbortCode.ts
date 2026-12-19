@@ -3,7 +3,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 /**
  * Why a move held for this computer's user was dropped, as a code the asking
- * computer reads (`PeerMoveState.abortCode`, docs/design/fleet.md, Part 3c):
+ * computer reads (`PeerMoveState.abortCode`):
  * `abort_code` on `link_moves` is `denied` (Don't allow), `expired` (nobody
  * allowed it in time), or null for any other drop and every move before.
  *

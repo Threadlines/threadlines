@@ -1,5 +1,5 @@
 /**
- * A theme as a file to share (docs/design/custom-themes.md, "Sharing"). An
+ * A theme as a file to share. An
  * exported file never says which thread made the theme, carries the prompt
  * only when its author keeps it, and keeps whatever credits it already has:
  * re-sharing someone else's theme passes their credit on. A theme without

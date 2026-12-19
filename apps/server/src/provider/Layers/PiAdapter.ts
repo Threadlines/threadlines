@@ -1,6 +1,6 @@
 /**
  * PiAdapter — `ProviderAdapterShape` for Pi over `pi --mode rpc` (JSONL over
- * stdio). Design: docs/providers/pi-plan.md.
+ * stdio).
  *
  * One Pi process per thread, with the Threadlines extension loaded. The
  * extension gates tool calls by access level and plan mode, bridges

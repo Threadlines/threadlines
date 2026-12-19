@@ -1,6 +1,6 @@
 /**
- * Settings › Connections › Agents (docs/design/outside-agents.md, "What the
- * user does"): agents running outside Threadlines that use this computer.
+ * Settings › Connections › Agents:
+ * agents running outside Threadlines that use this computer.
  * This computer's address for agents, how each client connects to it, the
  * `threadlines` command the desktop app puts on PATH (ThreadlinesCommandRow),
  * and after Deny all how long new sign-ins stay turned away, with the way

@@ -1,6 +1,6 @@
 /**
  * `secret_request`: an agent asks the user for an API key, token or password
- * on a private card instead of in chat (docs/design/secret-requests.md). The
+ * on a private card instead of in chat. The
  * call only puts a card in front of the user and returns at once; the value
  * goes from the card to its one destination and never through the agent's
  * conversation. Served on the room endpoint wherever `app_guide` is, never

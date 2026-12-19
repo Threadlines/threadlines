@@ -1,6 +1,5 @@
 /**
- * The signed and random pieces of outside agents' sign-in
- * (docs/design/outside-agents.md).
+ * The signed and random pieces of outside agents' sign-in.
  *
  * - **Client ids** (stateless DCR): the client's registration, signed. The
  *   server keeps nothing at registration; a client id that verifies is one

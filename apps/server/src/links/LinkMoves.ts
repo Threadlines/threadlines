@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 /**
- * Threads linked computers move here (docs/design/fleet.md, Part 3, "Import
- * on B"). A move is offered (`prepare`), held for this computer's user under
+ * Threads linked computers move here.
+ * A move is offered (`prepare`), held for this computer's user under
  * Ask first, received in chunks, checked, and imported in stages: fetch the
  * commits, make its own worktree, apply the changes and new files, then one
  * `thread.import` that creates the thread with its history. The thread
@@ -171,7 +171,7 @@ const MAX_OPEN_MOVES_PER_LINK = 2;
 const MAX_OPEN_MOVES = 4;
 /**
  * Moves one link may have held here for this computer's user's Allow, taking
- * their bytes before it (docs/design/fleet.md, Part 3c), and the bytes they
+ * their bytes before it, and the bytes they
  * declare together. A move past them is refused as `staging_full`, a final
  * answer.
  */
@@ -215,7 +215,7 @@ export interface LinkMovesShape {
   readonly respond: (input: LinksRespondRequestInput) => Effect.Effect<boolean, ComputerLinkError>;
   /**
    * Allow all, or Don't allow, for moves from one linked computer (the
-   * grouped card, docs/design/fleet.md, Part 3c): each answered on its own,
+   * grouped card): each answered on its own,
    * as `respond` would, so one that can't be answered doesn't stop the rest.
    */
   readonly respondMany: (
@@ -226,8 +226,8 @@ export interface LinkMovesShape {
   /** An inbound link was removed: its unfinished moves are dropped. */
   readonly dropLink: (deviceId: string) => Effect.Effect<void>;
   /**
-   * Whether a project's pull requests can be watched here (`peer.move.readiness`,
-   * docs/design/fleet.md, Part 3e, (c)): asked before a thread with switches on moves.
+   * Whether a project's pull requests can be watched here (`peer.move.readiness`):
+   * asked before a thread with switches on moves.
    */
   readonly readiness: (
     link: PeerLink,
@@ -255,8 +255,8 @@ const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 export { linkMoveKey, linkMoveThreadId } from "../moves/linkMoveIds.ts";
 
 /**
- * hash(link, family id): a family's key here (docs/design/fleet.md, Part 3f,
- * (g)). Its members' threads, turns and messages are named from it and their
+ * hash(link, family id): a family's key here.
+ * Its members' threads, turns and messages are named from it and their
  * ids there, so each can name the others before they arrive. From the link
  * the move came over, so no other computer can name a family's threads.
  */
@@ -307,13 +307,13 @@ const OWNER_DIDNT_MOVE = "The thread whose folder it works in didn't move.";
  * A folder is shared only within one project: a member and the folder's
  * owner must name the same project (its canonical key and subdirectory), or
  * a peer could have this computer approve a thread in one project and run it
- * in another's checkout (docs/design/fleet.md, Part 3f).
+ * in another's checkout.
  */
 const OTHER_PROJECTS_FOLDER = "The folder it works in belongs to another project.";
 
 /**
  * The "Moved here" words for the threads a parent's agent started on other
- * computers, which stay there (docs/design/fleet.md, Part 3f, (g)): one line
+ * computers, which stay there: one line
  * per computer. From a family's `remoteStayed` or a lone parent's
  * `startedElsewhere`. Ones this computer names as already here
  * (`alreadyHere`, by title) are left to that line: an older computer still
@@ -420,7 +420,7 @@ export function moveManifestRefusal(manifest: PeerMoveManifest): string | null {
 
 /**
  * Why a thread moving across the link its work came over can't be taken, or
- * null (docs/design/fleet.md, Part 3f, (h)): it names one parent or one
+ * null: it names one parent or one
  * home, never both, never itself, and never with a family. What it names is
  * only ever a claim: the import checks it against this computer's own link
  * and records (linkLanding).
@@ -439,8 +439,8 @@ function moveLinkLineageRefusal(manifest: PeerMoveManifest): string | null {
 }
 
 /**
- * Why a moved family member can't be taken, or null (docs/design/fleet.md,
- * Part 3f, (g)): it names neither itself as its parent nor its own folder's
+ * Why a moved family member can't be taken, or null:
+ * it names neither itself as its parent nor its own folder's
  * owner, a parent's turn only with the parent, and lists within bounds. One
  * that shares another's folder carries none of the folder's files and no
  * commits of its own; a general chat shares no folder.
@@ -474,8 +474,8 @@ function moveFamilyRefusal(manifest: PeerMoveManifest): string | null {
 }
 
 /**
- * Why a moved room can't be taken, or null (docs/design/fleet.md, Part 3f,
- * (i)): at most PEER_MOVE_ROOM_MAX_PARTICIPANTS agents, each named once, a
+ * Why a moved room can't be taken, or null:
+ * at most PEER_MOVE_ROOM_MAX_PARTICIPANTS agents, each named once, a
  * session part only for an agent the manifest says carries one (and each
  * such agent with its files), and every message, mark and part naming an
  * agent of the room.
@@ -1875,7 +1875,7 @@ const make = Effect.gen(function* () {
 
   /**
    * The branch made here tracks the branch it tracked there, when the remote
-   * has it (docs/design/fleet.md, Part 3e, (c)): the thread's own pull
+   * has it: the thread's own pull
    * request is found by it, and a merge waits for commits not pushed to it.
    * For every move, whatever its switches. Best effort: a branch left without
    * one says so at the commit (`upstreamOf`).
@@ -1976,8 +1976,8 @@ const make = Effect.gen(function* () {
     });
 
   /**
-   * A general chat's own folder in General chats here (docs/design/fleet.md,
-   * Part 3e, (d)), named from the move's thread: recorded before it is made,
+   * A general chat's own folder in General chats here,
+   * named from the move's thread: recorded before it is made,
    * then made with an exclusive mkdir, so a folder already there that holds
    * anything stops the move rather than being written into.
    */
@@ -2113,7 +2113,7 @@ const make = Effect.gen(function* () {
           clips.set(clip.name, name);
         }
       }
-      // The history's, and the queued messages' (docs/design/fleet.md, Part 3e, (e)).
+      // The history's, and the queued messages'.
       const carriers = [
         ...row.manifest.thread.messages,
         ...(row.manifest.thread.state?.queuedFollowUps ?? []),
@@ -2138,7 +2138,7 @@ const make = Effect.gen(function* () {
 
   /**
    * The moved thread's agent session, into the chosen agent's own home, and
-   * the thread's binding to it (docs/design/fleet.md, Part 3d): true when
+   * the thread's binding to it: true when
    * its first start will resume it. Only an agent of the driver that wrote
    * it takes it; anything that can't be placed leaves the thread to its
    * summary, never the move undone. Runs in the commit step, under the
@@ -2287,7 +2287,7 @@ const make = Effect.gen(function* () {
     );
 
   /**
-   * A family member as it lands here (docs/design/fleet.md, Part 3f, (g)),
+   * A family member as it lands here,
    * every id named from the family's key, which this computer derived from
    * the link it came over: requests and reports between members, the folder
    * it shares (its guest marker, from the family, never a path the other
@@ -2376,8 +2376,8 @@ const make = Effect.gen(function* () {
   };
 
   /**
-   * How a thread moving across the link its work came over lands here
-   * (docs/design/fleet.md, Part 3f, (h)), decided from this computer's own
+   * How a thread moving across the link its work came over lands here,
+   * decided from this computer's own
    * link and records alone; the manifest only says which thread it means.
    *
    * - A child that moved without its parent (`remoteParent`) stays that
@@ -2505,8 +2505,8 @@ const make = Effect.gen(function* () {
 
   /**
    * The threads its agent started on this computer while it was on the one
-   * it came from (docs/design/fleet.md, Part 3f, (g), "Also when the child's
-   * computer is the target"), as their rows read. Read from this computer's
+   * it came from,
+   * as their rows read. Read from this computer's
    * own records alone: threads started over this very link by the thread the
    * move came from, still here (not deleted or moved away; archived ones
    * too, so one the manifest names can say why it stays apart). Those the
@@ -2723,7 +2723,7 @@ const make = Effect.gen(function* () {
               capped.runtimeMode,
             )
           : false;
-      // A room's agents (docs/design/fleet.md, Part 3f, (i)): each as the
+      // A room's agents: each as the
       // agent picked here, with its own session when one came for it; one
       // with none here arrives as having left.
       const roomResolved = yield* resolveRoomAgents(row.manifest);
@@ -2962,8 +2962,8 @@ const make = Effect.gen(function* () {
     MessageId.make(derivedUuid("link-move-queued", row.transferKey, id));
 
   /**
-   * What a moved thread had going, as it lands here (docs/design/fleet.md,
-   * Part 3e), for the agent picked here: its goal as it arrives, its pull
+   * What a moved thread had going, as it lands here,
+   * for the agent picked here: its goal as it arrives, its pull
    * request switches (off, with why, when its branch had to be renamed), its
    * plans and queue with this computer's ids, and the arrival: the message
    * its agent is told, and the "Moved here" line's two lists.
@@ -3340,7 +3340,7 @@ const make = Effect.gen(function* () {
     });
 
   /**
-   * The arrival (docs/design/fleet.md, Part 3e, "One kick"): the head of the
+   * The arrival: the head of the
    * queue its import wrote is sent, with a command id from the move, then the
    * move is recorded as arrived. The import's queue events send nothing, so
    * this is the one send; a restart before it is recorded sends it then. A
@@ -3753,8 +3753,8 @@ const make = Effect.gen(function* () {
 
   /**
    * A committed move's answer says whether the thread landed as its parent's
-   * child across this link (`keptParent`, docs/design/fleet.md, Part 3f,
-   * (h)), and which threads it started here became its children (`adopted`,
+   * child across this link (`keptParent`),
+   * and which threads it started here became its children (`adopted`,
    * Part 3f, (g)): read from the threads themselves, which only this
    * computer wrote, so a retried call (after a restart too) answers the same.
    */

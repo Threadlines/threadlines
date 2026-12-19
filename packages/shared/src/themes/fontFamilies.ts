@@ -1,5 +1,5 @@
 /**
- * A theme's font family as CSS (docs/design/custom-themes.md, "Fonts"). A
+ * A theme's font family as CSS. A
  * `system` font may name several families, like a CSS stack
  * (`ui-monospace, "SF Mono", Menlo, monospace`); each name is kept to safe
  * characters and quoted, and generic families stay bare. The app and the

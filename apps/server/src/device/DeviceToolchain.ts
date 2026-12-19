@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - a synchronous check for community agents' Node.js cleanup
 /**
- * The two device tools (docs/design/devices.md): expo-device-hub streams and
+ * The two device tools: expo-device-hub streams and
  * takes input, agent-device is the command line agents drive devices with.
  *
  * Each is installed from npm at the version pinned in deviceToolVersions.json

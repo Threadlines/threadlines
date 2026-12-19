@@ -250,7 +250,7 @@ function DetailRow({
 
 /**
  * One task: what it runs, where and when, its run history, and Run now,
- * Edit, Pause or Resume, and Delete. An event task (docs/design/event-tasks.md)
+ * Edit, Pause or Resume, and Delete. An event task
  * swaps Run now for Send a test event, and adds its address and its events.
  */
 export function ScheduledTaskDetail({ located }: { readonly located: LocatedTask }) {

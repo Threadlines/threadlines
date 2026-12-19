@@ -1,6 +1,6 @@
 /**
- * Every command the app has, by name (docs/design/command-palette.md,
- * section 1). Data only: the command palette offers a command when whoever
+ * Every command the app has, by name.
+ * Data only: the command palette offers a command when whoever
  * owns its behavior registers a handler for it, and takes the words from
  * here; the Keybindings page and settings search label shortcuts from it.
  *

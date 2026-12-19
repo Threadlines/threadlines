@@ -144,7 +144,7 @@ export function resolveRestorableThreadRoute(input: {
 
 /**
  * The threads opened on this device, newest first, for the command palette's
- * Recent group (docs/design/command-palette.md, section 6). Scoped thread
+ * Recent group. Scoped thread
  * keys, written when the thread in the route changes; a thread opened again
  * moves to the front. Never sent anywhere.
  */

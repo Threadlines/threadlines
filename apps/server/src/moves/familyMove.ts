@@ -1,5 +1,5 @@
 /**
- * A family when it moves (docs/design/fleet.md, Part 3f, (g)), on the
+ * A family when it moves, on the
  * computer it leaves: which threads move in it, which of them owns a folder
  * several work in (only the owner sends its files; the others share the
  * folder that owner's move makes there), and what a member's manifest says
@@ -108,7 +108,7 @@ export const familyThreadIdsOf = (
 
 /**
  * What `thread`'s manifest says of the link its work came over, moving alone
- * to `targetEnvironmentId` (docs/design/fleet.md, Part 3f, (h)), or nothing:
+ * to `targetEnvironmentId`, or nothing:
  *
  * - a thread another computer's agent started, going back to that computer:
  *   `home`, naming the thread there that started it, and the thread there
@@ -152,8 +152,8 @@ export function linkLineageOf(
 
 /**
  * The threads `thread`'s agent started on computers other than
- * `targetEnvironmentId`, which stay there when it moves (docs/design/fleet.md,
- * Part 3f, (g)): a family's `remoteStayed`, or a lone parent's
+ * `targetEnvironmentId`, which stay there when it moves:
+ * a family's `remoteStayed`, or a lone parent's
  * `startedElsewhere`, for the "Moved here" line there.
  */
 export function startedElsewhereOf(
@@ -168,8 +168,8 @@ export function startedElsewhereOf(
 
 /**
  * The threads `thread`'s agent started on `targetEnvironmentId`, as its
- * records here hold them, for a move there (docs/design/fleet.md, Part 3f,
- * (g)): each with the user's Wrap up or Reopen given here. That computer
+ * records here hold them, for a move there:
+ * each with the user's Wrap up or Reopen given here. That computer
  * takes back as the thread's children only those its own records also name.
  */
 export function startedThereOf(

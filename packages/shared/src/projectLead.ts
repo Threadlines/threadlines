@@ -1,5 +1,5 @@
 /**
- * A project's lead chat (docs/design/lead-chat.md): one ordinary thread the
+ * A project's lead chat: one ordinary thread the
  * project points at with `leadThreadId`. The decider enforces these rules and
  * the client reads the same ones to explain a disabled menu item.
  */

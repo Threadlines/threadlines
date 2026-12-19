@@ -19,8 +19,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlSchema from "effect/sql/SqlSchema";
 
 /**
- * The child's computer's ledger of what linked computers asked of it
- * (docs/design/fleet.md, "Records on B"): one row per start or send, keyed by
+ * The child's computer's ledger of what linked computers asked of it:
+ * one row per start or send, keyed by
  * the asking link and its request id, holding the whole request as it
  * arrived and the ids reserved for it. Inserting the row is the dedupe; a
  * cancel that arrives first leaves a `cancelled` tombstone, so a late start
@@ -194,7 +194,7 @@ export interface LinkRequestRepositoryShape {
   }) => Effect.Effect<void, LinkRequestRepositoryError>;
   /**
    * A thread a link started stops being that link's (it became a child here
-   * of the thread that asked, docs/design/fleet.md, Part 3f, (g)): every
+   * of the thread that asked): every
    * report about it counts as delivered, so no watch offers one again, and
    * nothing a cancel or an unlink still owes it is left to do. Call once its
    * open requests ended; safe to call again.

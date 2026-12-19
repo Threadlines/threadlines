@@ -1,5 +1,5 @@
 /**
- * Running MCP apps (docs/mcp-apps.md): each one's frame, its bridge
+ * Running MCP apps: each one's frame, its bridge
  * (mcpAppHost) and what its card and the side panel show about it.
  *
  * Held outside React. The timeline unmounts a card that scrolls away, and an

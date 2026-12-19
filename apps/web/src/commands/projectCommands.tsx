@@ -167,7 +167,7 @@ export function useProjectCommands(): void {
     [projects],
   );
 
-  // Lead chats (docs/design/lead-chat.md): one "Go to" per project that has
+  // Lead chats: one "Go to" per project that has
   // one, and "New lead chat" for the project in scope when it has none.
   const leadChatItems: CommandListItem[] = [];
   for (const project of projects) {

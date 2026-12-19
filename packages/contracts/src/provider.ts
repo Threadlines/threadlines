@@ -88,7 +88,7 @@ export const ProviderSession = Schema.Struct({
    * The session reopened the conversation its resume cursor named (set by
    * ProviderService.startSession). Absent: it started without one, or the
    * reopen failed (`resumeFailed`). A moved thread's carried session counts
-   * as arrived only on this (docs/design/fleet.md, Part 3d).
+   * as arrived only on this.
    */
   resumed: Schema.optional(Schema.Boolean),
   /**
@@ -222,7 +222,7 @@ export const ProviderSessionStartInput = Schema.Struct({
    * approvals or questions, and nothing loaded from the user's or the
    * project's settings (no hooks, plugins, or MCP servers). The runtime stays
    * that way for its whole life. A driver that cannot guarantee this refuses
-   * to start. See docs/design/rooms-slice-2.md.
+   * to start.
    *
    * `side-review` is an independent review: also fresh (never a fork), with
    * no project instruction files and no memory loaded automatically.
@@ -231,12 +231,12 @@ export const ProviderSessionStartInput = Schema.Struct({
   /**
    * Attach the room tools endpoint (`threadlines_room`). A main runtime gets
    * every room tool; a locked-down side runtime gets only the read tools its
-   * kind allows. See docs/design/rooms-slice-2.md, Part B.
+   * kind allows.
    */
   roomTools: Schema.optional(Schema.Boolean),
   /**
    * Without `roomTools`: attach the room endpoint with `app_guide` alone, the
-   * agents' guide to Threadlines (docs/design/app-guide.md), for a thread
+   * agents' guide to Threadlines, for a thread
    * whose rooms, invites and agent-started threads are all off. The session
    * doesn't count as having the room tools, so turning one of those on still
    * restarts it with them.
@@ -244,7 +244,7 @@ export const ProviderSessionStartInput = Schema.Struct({
   guideTools: Schema.optional(Schema.Boolean),
   /**
    * With `roomTools`: the thread is a scheduled run's, so its main runtime
-   * also gets `scheduled_run_finish` (docs/design/fleet.md, Part 6).
+   * also gets `scheduled_run_finish`.
    */
   scheduledRunTools: Schema.optional(Schema.Boolean),
   /**
@@ -254,7 +254,7 @@ export const ProviderSessionStartInput = Schema.Struct({
   scheduleTools: Schema.optional(Schema.Boolean),
   /**
    * Attach the page tools endpoint (`threadlines_pages`): `show_page` and
-   * `preview_page`, docs/agent-pages.md. Never for a locked-down side
+   * `preview_page`. Never for a locked-down side
    * runtime.
    */
   agentPages: Schema.optional(Schema.Boolean),
@@ -272,13 +272,13 @@ export const ProviderSessionStartInput = Schema.Struct({
    */
   codeMode: Schema.optional(Schema.Boolean),
   /**
-   * Attach `ask_user_to_run` (`threadlines_commands`,
-   * docs/terminal-command-runs.md). Never for a locked-down side runtime.
+   * Attach `ask_user_to_run` (`threadlines_commands`).
+   * Never for a locked-down side runtime.
    */
   commandRequests: Schema.optional(Schema.Boolean),
   /**
    * Attach the device tools endpoint (`threadlines_device`): `device_list`,
-   * `device_open`, `device_screenshot`, `device_close` (docs/design/devices.md).
+   * `device_open`, `device_screenshot`, `device_close`.
    * Set when "Use devices" and "Agents can use devices" are both on. Never for
    * a locked-down side runtime.
    */
@@ -307,8 +307,8 @@ export const ProviderSessionStartInput = Schema.Struct({
   /** Interaction mode the upcoming turn expects, so adapters can boot directly in Plan mode. */
   interactionMode: Schema.optional(ProviderInteractionMode),
   /**
-   * The project's brief, as standing instructions for this session
-   * (docs/design/project-brief-notes.md). Filled by `ProviderService` at every
+   * The project's brief, as standing instructions for this session.
+   * Filled by `ProviderService` at every
    * start, recovery included, from the project as it is then; never by
    * callers. Each driver puts it where its own standing instructions go.
    * Absent: nothing to add (no brief, a fenced thread, a side runtime).

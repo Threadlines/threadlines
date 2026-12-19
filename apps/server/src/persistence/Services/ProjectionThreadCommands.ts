@@ -9,7 +9,7 @@ import type * as Effect from "effect/Effect";
 import type { ProjectionRepositoryError } from "../Errors.ts";
 
 /**
- * A thread's suggested commands as stored (docs/terminal-command-runs.md):
+ * A thread's suggested commands as stored:
  * request cards and runs, each its read model, plus the output a run left,
  * which only the server reads (to hand it to the agent).
  */

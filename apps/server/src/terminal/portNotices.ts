@@ -1,7 +1,7 @@
 /**
  * A tab's notice that a port its command wanted is taken, kept on the tab
- * while something still holds the port (docs/terminal.md, "When a port is
- * taken"). The terminal manager feeds it what tabs print (`check`) and tells
+ * while something still holds the port.
+ * The terminal manager feeds it what tabs print (`check`) and tells
  * it when a tab's shell or command changes (`recheckSoon`); this module looks
  * the port up, keeps each notice true, and stops the holder when asked.
  *

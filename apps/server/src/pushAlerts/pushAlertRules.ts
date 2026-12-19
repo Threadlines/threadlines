@@ -1,5 +1,5 @@
 /**
- * Which orchestration events are worth a phone alert (docs/design/push-alerts.md).
+ * Which orchestration events are worth a phone alert.
  * Pure: an event in, the alerts it starts, cancels or rules out. Every alert
  * has a stable id built from what it is about (a request, a turn, a side
  * answer), so reading the same event twice, or two events about the same

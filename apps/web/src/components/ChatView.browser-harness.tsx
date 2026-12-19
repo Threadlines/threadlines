@@ -1212,7 +1212,7 @@ export function withPrimaryCapabilities(
   };
 }
 
-/** This computer's server takes agents outside Threadlines (docs/design/outside-agents.md). */
+/** This computer's server takes agents outside Threadlines. */
 export function withOutsideAgentsFixture(nextFixture: TestFixture): void {
   withPrimaryCapabilities(nextFixture, { outsideAgents: true });
 }

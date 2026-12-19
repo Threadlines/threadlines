@@ -12,7 +12,7 @@ import { RuntimeMode } from "./orchestration.ts";
 import { RelayHostId, RelayInviteId } from "./relay.ts";
 
 /**
- * Computer links (docs/design/fleet.md, Part 1). A link A → B makes A's
+ * Computer links. A link A → B makes A's
  * server a paired device of B's server with the `peer` role, so agents on A
  * can start and steer threads on B under B's per-link access setting. Links
  * are directional; the client's one "Link" action makes both directions.
@@ -109,7 +109,7 @@ export const ComputerLinkPendingRequest = Schema.Struct({
   requestId: ChildRequestId,
   /**
    * `move`: the asking computer wants to move one of its threads here, with
-   * its history and code (docs/design/fleet.md, Part 3). The parent fields
+   * its history and code. The parent fields
    * then name that thread, and `prompt` is empty. Absent: a start.
    */
   kind: Schema.optional(Schema.Literals(["start", "move"])),
@@ -122,8 +122,8 @@ export const ComputerLinkPendingRequest = Schema.Struct({
       untrackedFiles: Schema.Number,
       unpushedCommits: Schema.Number,
       /**
-       * How much of it is here already, of `totalBytes` (docs/design/fleet.md,
-       * Part 3c): a newer asking computer sends it before Allow, so once every
+       * How much of it is here already, of `totalBytes`:
+       * a newer asking computer sends it before Allow, so once every
        * byte is here Allow sets it up even with that computer off. Absent: an
        * older asking computer, whose bytes come after Allow.
        */
@@ -215,8 +215,8 @@ export type LinksSetAccessInput = typeof LinksSetAccessInput.Type;
 /**
  * Removes one half of a link: the asking computer's link (outbound) or the
  * working computer's access for it (inbound). Unlinking two computers removes
- * every half the app can reach, each on the computer that holds it
- * (docs/design/fleet.md, Rev 4 "Unlink"). Removing an outbound link is always
+ * every half the app can reach, each on the computer that holds it.
+ * Removing an outbound link is always
  * an unlink: the other computer, when told, stops what this one's link started
  * there and forgets its own link back to this one.
  */

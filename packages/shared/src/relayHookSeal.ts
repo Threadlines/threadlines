@@ -1,6 +1,6 @@
 /**
  * Seals an event task's webhook delivery to its computer's hook key, so a
- * delivery waiting at the relay (docs/design/event-tasks.md) can't be read in
+ * delivery waiting at the relay can't be read in
  * relay storage. The relay seals (it holds only the public key); the server
  * opens. It is not a secret from the relay itself, which sees each request
  * while it handles it; the sender's own signature, checked on the computer,

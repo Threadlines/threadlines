@@ -1,6 +1,6 @@
 /**
  * `project_note_read` and `project_note_write`: the project notes later
- * threads in a project read (docs/design/project-brief-notes.md, "Tools").
+ * threads in a project read.
  * Served on the room endpoint wherever `app_guide` is, never to a side
  * runtime. `project_note_write` is not listed while "Notes agents write" is
  * off. Agents cannot remove a note or change the brief.

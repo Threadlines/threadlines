@@ -1,5 +1,5 @@
 /**
- * Getting a theme ready, and showing it (docs/design/custom-themes.md):
+ * Getting a theme ready, and showing it:
  * checking it and embedding its fonts, rendering the specimen in the preview
  * browser for `preview_theme`, and capturing the stills and thumbnails a
  * theme with art carries. Everything that needs the network (fonts) or the

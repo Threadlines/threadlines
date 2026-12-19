@@ -1,5 +1,5 @@
 /**
- * Where outside agents sign in (docs/design/outside-agents.md): the server
+ * Where outside agents sign in: the server
  * is its own OAuth authorization server for `/mcp/connect`. These routes are
  * for agents and the browser page an agent opens on this computer only, so
  * they never get the browser API's open CORS, and are never traced (their

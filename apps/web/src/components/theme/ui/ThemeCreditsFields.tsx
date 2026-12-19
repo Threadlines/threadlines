@@ -1,6 +1,6 @@
 /**
  * The credit a shared theme carries, as the export and Share to Showcase
- * dialogs ask for it (docs/design/custom-themes.md, "Sharing"). A theme that
+ * dialogs ask for it. A theme that
  * already has credits (someone else's, or a starter) keeps them and shows
  * them; one without takes a name, a link and a license, which this device
  * remembers for the next share.

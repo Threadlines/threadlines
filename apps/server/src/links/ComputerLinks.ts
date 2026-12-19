@@ -1,6 +1,6 @@
 /**
- * ComputerLinks: what the `links.*` client methods do (docs/design/fleet.md,
- * "Links RPC for clients"). It makes this computer's single-use link invites,
+ * ComputerLinks: what the `links.*` client methods do.
+ * It makes this computer's single-use link invites,
  * accepts another computer's invite as that computer's `peer` device, lists
  * both directions with their live state, and changes or removes them.
  *

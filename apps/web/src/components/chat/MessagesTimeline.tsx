@@ -4029,7 +4029,7 @@ function ThreadMessageTimelineRow({
 
 /**
  * A message an agent outside Threadlines sent this thread (its first prompt
- * or a follow-up, docs/design/outside-agents.md). Folded like the messages
+ * or a follow-up). Folded like the messages
  * agents send each other, under the agent's name, never read as the user's.
  * The name is the one the agent gave when it signed in.
  */
@@ -4102,8 +4102,8 @@ function MessageNotSentNote() {
 
 /**
  * What Threadlines wrote for the agent when the thread moved here, or when
- * its move didn't happen (ChatMessage.afterMove, docs/design/fleet.md, Part
- * 3e): a goal to carry on with, check-backs to set again. Folded like the
+ * its move didn't happen (ChatMessage.afterMove):
+ * a goal to carry on with, check-backs to set again. Folded like the
  * messages agents send each other, under Threadlines' name, never read as
  * the user's.
  */

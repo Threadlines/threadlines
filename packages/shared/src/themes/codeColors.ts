@@ -1,5 +1,5 @@
 /**
- * Code text on what it's drawn on (docs/design/custom-themes.md, "Code"):
+ * Code text on what it's drawn on:
  * code blocks on the code background; the diff panel and file viewer on
  * their own background and line tints (DiffPanel.styles.ts paints them from
  * DIFF_TINT). Syntax colors are fitted when a code theme is built, each to

@@ -9,7 +9,7 @@ import { Kbd } from "../ui/kbd";
 import { selectSettingsSearchActive, useSettingsSearchStore } from "./settingsSearchStore";
 
 /**
- * The settings search field (docs/design/settings-search.md), kept apart from
+ * The settings search field, kept apart from
  * the results so the settings menu stays small: the results know every
  * settings row.
  */

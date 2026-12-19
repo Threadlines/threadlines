@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 /**
- * Removes agent page files nothing shows any more (docs/agent-pages.md).
+ * Removes agent page files nothing shows any more.
  *
  * A version file is kept while a page row of a thread that is not deleted
  * names it. Everything else goes: versions a later publish in the same turn

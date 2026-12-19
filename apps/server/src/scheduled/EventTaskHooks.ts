@@ -1,7 +1,6 @@
 /**
- * Event tasks' addresses, signing secrets and GitHub webhooks
- * (docs/design/event-tasks.md: "Public address", "Directly, without the
- * relay", `webhook_secrets`, "GitHub one-click"). Made once by
+ * Event tasks' addresses, signing secrets and GitHub webhooks.
+ * Made once by
  * ScheduledTasks, which calls it when a task becomes, stays or stops being
  * an event task.
  *

@@ -1,5 +1,5 @@
 /**
- * The color editor (docs/design/custom-themes.md, "Editing colors"): a panel
+ * The color editor: a panel
  * beside the app for a theme's own colors. Every change shows at once, as a
  * held trial, so the whole app is the preview; Cancel or Esc puts back what
  * was there. Each color says where it's hard to read, and Fix for me moves

@@ -1,6 +1,6 @@
 /**
- * The Showcase on the Appearance page (docs/design/custom-themes.md,
- * "Showcase"): themes people shared, reviewed before they're listed. A tile
+ * The Showcase on the Appearance page:
+ * themes people shared, reviewed before they're listed. A tile
  * starts a trial, the same as an agent's offer, so nothing changes until the
  * person keeps it. Filters narrow it to featured, dark or light themes.
  */

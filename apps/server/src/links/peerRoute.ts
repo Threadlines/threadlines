@@ -1,6 +1,6 @@
 /**
- * `/peer`: where another computer's server, linked to this one, is served
- * (docs/design/fleet.md, "Separate endpoint"). The relay host splices a
+ * `/peer`: where another computer's server, linked to this one, is served.
+ * The relay host splices a
  * linked computer's verified end-to-end connection to this socket with a
  * short-lived WebSocket token for its `peer` session; every other role is
  * refused here, and `peer` is refused everywhere else. Only PeerRpcGroup is
@@ -183,7 +183,7 @@ export const makePeerRpcLayer = (input: {
             }
           }
           const defaultAgent = defaults?.newThreadModelSelection ?? null;
-          // What each agent keeps of a moved thread (docs/design/fleet.md, Part 3e).
+          // What each agent keeps of a moved thread.
           const agents = yield* Effect.forEach(
             listThreadAgents(all, { interactionMode: "default" }).agents,
             (agent): Effect.Effect<PeerAgent> =>

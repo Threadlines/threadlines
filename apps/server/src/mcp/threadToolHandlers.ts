@@ -1,5 +1,5 @@
 /**
- * What the thread tools do (child threads, docs/design/child-threads.md).
+ * What the thread tools do (child threads).
  *
  * Every handler starts from the caller's credential (McpInvocationScope), so
  * the thread asking is never the model's to name, and re-reads the
@@ -199,14 +199,14 @@ export interface ThreadToolDeps {
   readonly shareWorktrees: Effect.Effect<boolean>;
   readonly git: Pick<GitVcsDriverShape, "execute">;
   readonly requests: RoomRequestRegistry;
-  /** Linked computers (docs/design/fleet.md); absent on a server without links. */
+  /** Linked computers; absent on a server without links. */
   readonly links?: ThreadToolLinks;
   /**
-   * Threads whose agent's scheduled-task change waits for the user
-   * (docs/design/fleet.md, Part 6); absent on a server without scheduled tasks.
+   * Threads whose agent's scheduled-task change waits for the user;
+   * absent on a server without scheduled tasks.
    */
   readonly scheduleAnswerWaiting?: Effect.Effect<ReadonlySet<ThreadId>>;
-  /** Moving a thread to a linked computer (docs/design/fleet.md, Part 3b); absent without links. */
+  /** Moving a thread to a linked computer; absent without links. */
   readonly moves?: ThreadToolMoves;
 }
 
@@ -552,8 +552,8 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
         return { refusal: { outcome: "refused" as const, detail: GONE } };
       }
       // A thread another computer's agent started here never gets these, nor
-      // one that moved here until the user here takes it over
-      // (docs/design/fleet.md, "Fence"); its runtime has no thread tools, so
+      // one that moved here until the user here takes it over;
+      // its runtime has no thread tools, so
       // this guards a stale credential, and a runtime from before the move.
       if (isLinkFenced(thread)) {
         return {
@@ -758,8 +758,8 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
     });
 
   /**
-   * The checkout a `checkout` names (docs/design/child-threads.md,
-   * "Workspaces"), resolved to a folder now: the caller's own, or that of a
+   * The checkout a `checkout` names,
+   * resolved to a folder now: the caller's own, or that of a
    * thread it started, which must not be working. The folder and its branch
    * are read from git here and saved with the request, so an approval or a
    * restart later puts the thread in the same place. `mover` is the thread
@@ -1625,7 +1625,7 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
           : [];
       const scheduleAnswerWaiting = yield* waitingOnScheduleAnswers;
       // Which thread leads the project, and what each listed thread's pull
-      // requests are as already known here (docs/design/lead-chat.md).
+      // requests are as already known here.
       const project = yield* deps.readProject(thread.projectId);
       const repositoryKey = project?.repositoryIdentity?.canonicalKey ?? null;
       type KnownPullRequest = NonNullable<ThreadSummary["pullRequests"]>[number];
@@ -2447,7 +2447,7 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
         (request) => request.childThreadId === child.threadId,
       );
       // A check-back there doesn't show in its status here, so a quiet child
-      // with one is not reached (a known limit, docs/design/child-threads.md).
+      // with one is not reached (a known limit).
       if (
         open.length === 0 &&
         child.cachedStatus !== "working" &&
@@ -2490,7 +2490,7 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
     });
 
   // ---------------------------------------------------------------------------
-  // thread_wrap (docs/design/child-threads.md, "Wrapped up by the parent's agent")
+  // thread_wrap
   // ---------------------------------------------------------------------------
 
   type WrapEntry = NonNullable<ThreadWrapResult["threads"]>[number];
@@ -2819,7 +2819,7 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
     });
 
   // ---------------------------------------------------------------------------
-  // thread_move (docs/design/fleet.md, Part 3b)
+  // thread_move
   // ---------------------------------------------------------------------------
 
   /**

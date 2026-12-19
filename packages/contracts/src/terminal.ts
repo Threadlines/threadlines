@@ -4,8 +4,8 @@ import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 export const DEFAULT_TERMINAL_ID = "default";
 /**
- * The terminal thread id a computer's Terminals page keeps its tabs under
- * (docs/terminal.md, "The Terminals page"). No thread has it: real thread ids
+ * The terminal thread id a computer's Terminals page keeps its tabs under.
+ * No thread has it: real thread ids
  * are UUIDs, and the server refuses to create a thread with this one.
  */
 export const TERMINALS_PAGE_THREAD_ID = "terminals-page";
@@ -40,7 +40,7 @@ const TerminalIdWithDefaultSchema = TerminalIdSchema.pipe(
 /**
  * Tabs a command may go into instead of opening a new one, in the order the
  * drawer lists them: the first free one (nothing typed in it, nothing running)
- * is used (docs/terminal-command-runs.md).
+ * is used.
  */
 export const TerminalReuseIds = Schema.Array(TerminalIdSchema).check(
   Schema.isMaxLength(MAX_TERMINAL_REUSE_IDS),

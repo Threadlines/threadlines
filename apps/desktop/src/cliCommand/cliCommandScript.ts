@@ -1,6 +1,6 @@
 /**
- * The `threadlines` command the desktop app puts on PATH
- * (docs/design/outside-agents.md, "Putting it on PATH"): where it goes on
+ * The `threadlines` command the desktop app puts on PATH:
+ * where it goes on
  * each platform, the script it is, and how to tell this app's script from
  * another copy's.
  *

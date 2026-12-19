@@ -2,8 +2,8 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * A project's lead chat (`OrchestrationProject.leadThreadId`,
- * docs/design/lead-chat.md): `lead_thread_id` on `projection_projects`, null
+ * A project's lead chat (`OrchestrationProject.leadThreadId`):
+ * `lead_thread_id` on `projection_projects`, null
  * for every project before. Events rebuild it, like the project's other
  * fields.
  *

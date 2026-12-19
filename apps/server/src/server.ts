@@ -390,7 +390,7 @@ const PlatformServicesLive = ChildEnvironment.layer.pipe(
   ),
 );
 
-// Computer links (docs/design/fleet.md): this server's links to other
+// Computer links: this server's links to other
 // computers and what it does for computers linked to it. Each side's reactor
 // starts with the orchestration reactor; runtime ingestion hands turns that
 // end in a linked computer's thread to the ledger (RemoteRequestTurnEnds).
@@ -420,13 +420,13 @@ const ComputerLinksLayerLive = ComputerLinkReactorsLive.pipe(
 // shared by both layers below.
 const SystemWakeLayerLive = SystemWakeLive.pipe(Layer.provide(ProcessRunnerLive));
 
-// Scheduled tasks (docs/design/fleet.md, Part 6): this computer's tasks and
+// Scheduled tasks: this computer's tasks and
 // the scheduler that starts their runs, started with the other reactors;
 // runtime ingestion hands every turn's end to it (ScheduledRunTurnEnds), and
 // the provider command reactor reads agents' answers from it
 // (ScheduledTaskNotes).
 //
-// Event tasks (docs/design/event-tasks.md) ride on it: their storage, the
+// Event tasks ride on it: their storage, the
 // secret store for signing secrets and `gh` for "Add to GitHub". Their relay
 // hooks (RelayHooks) come from the relay layer, which RelayHostLive builds.
 const ScheduledTasksLayerLive = Layer.mergeAll(
@@ -446,11 +446,11 @@ const ScheduledTasksLayerLive = Layer.mergeAll(
   ),
 );
 
-// Setting up a project copied from another computer (docs/design/fleet.md,
-// Part 8): the reads for a copy of this computer's projects, and the jobs
+// Setting up a project copied from another computer:
+// the reads for a copy of this computer's projects, and the jobs
 // that make copies here. Jobs a restart cut short are finished or undone
 // as the layer starts.
-// A project's brief and notes (docs/design/project-brief-notes.md): the
+// A project's brief and notes: the
 // app's `projectContext.*` RPCs, the project_note_* tools, and the copy "Set
 // up on another computer" carries. An undone turn's note suggestions go.
 const ProjectContextLayerLive = ProjectNotesUndoLive.pipe(
@@ -467,7 +467,7 @@ const ProjectSetupsLayerLive = Layer.mergeAll(ProjectSetupsLive, ProjectSetupSou
 );
 
 const ReactorLayerLive = Layer.empty.pipe(
-  // Phone alerts (docs/design/push-alerts.md) read the event log, threads and
+  // Phone alerts read the event log, threads and
   // the scheduler's waiting changes from the layers below, and send through
   // the relay; started with the other reactors. The assistants' event record
   // (docs/design/assistants.md) reads the same log with the same checks, from
@@ -513,8 +513,7 @@ const ReactorLayerLive = Layer.empty.pipe(
   Layer.provideMerge(
     // Adapters ask it before the provider's own scheduling tools (step 3 of
     // docs/design/assistants.md). The pull request watcher and the move share
-    // the action gate: no act for a thread lands across its freeze
-    // (docs/design/fleet.md, Part 3e).
+    // the action gate: no act for a thread lands across its freeze.
     Layer.mergeAll(
       ThreadPullRequestLinkerLive,
       OutsideWorkLookupLive,
@@ -537,11 +536,11 @@ const ProviderSessionDirectoryLayerLive = ProviderSessionDirectoryLive.pipe(
 const ProviderLayerLive = ProviderServiceLive.pipe(
   Layer.provide(ProviderAdapterRegistryLive),
   // Watched keys, read back from their files before any provider event
-  // passes the hook in ProviderService (docs/design/secret-scrubbing.md).
+  // passes the hook in ProviderService.
   // The registry itself sits at the bottom of the runtime, for every door.
   Layer.provide(SecretScrubber.loadSavedKeys),
   Layer.provideMerge(ProviderSessionDirectoryLayerLive),
-  // The session fence reads the thread's row (docs/design/fleet.md, Part 3b).
+  // The session fence reads the thread's row.
   Layer.provide(ThreadSessionAdmissionLive.pipe(Layer.provide(ProjectionThreadRepositoryLive))),
   // Every session starts with its project's brief, read as it starts.
   Layer.provide(
@@ -730,7 +729,7 @@ const AssistantsLayerLive = AssistantsLive.pipe(
   Layer.provide(ServerSecretStoreLive),
 );
 
-// Agents outside Threadlines (docs/design/outside-agents.md): their
+// Agents outside Threadlines: their
 // connections, which `/mcp/connect` checks every call against, and their
 // sign-in, behind the OAuth routes and the owner's `outsideAgents.*` RPCs.
 // Needs the outside_agent_connections table below and the signing key.
@@ -791,7 +790,7 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
       // Answers to agents' requests for keys; it settles at startup what a
       // previous run left mid-save and sets saved files' expiry timers.
       AgentSecretRequests.layer.pipe(Layer.provide(ProcessRunnerLive)),
-      // Simulators and emulators (docs/design/devices.md): the service, the
+      // Simulators and emulators: the service, the
       // Device tab's channels to the hub, and the reactor that lets a thread
       // put away let go of its devices (and sweeps claims at startup).
       DeviceThreadReactor.layer.pipe(
@@ -805,7 +804,7 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
       // Outside agents' starts and sends by request id (`/mcp/connect`);
       // building it marks the ones a restart cut off.
       OutsideAgentRequestsLive,
-      // The theme library (docs/design/custom-themes.md), over its own tables,
+      // The theme library, over its own tables,
       // and the Showcase, which shares from it and tells it which saves came
       // from the Showcase. Sharing posts through `gh`, like Report a problem.
       ThemeLibraryLive.pipe(
@@ -882,7 +881,7 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
   // Provided once at the runtime level so every consumer sees the same
   // logger instances.
   //
-  // Under them, the watched keys (docs/design/secret-scrubbing.md): one
+  // Under them, the watched keys: one
   // registry under every place that shows, stores or logs agent text, the
   // native log included. Filled by the provider layer's `loadSavedKeys` and
   // by Save.
@@ -1024,7 +1023,7 @@ export const makeRoutesLayer = Layer.mergeAll(
   McpComputerServer.layer,
   mcpElicitationRouteLayer,
   agentGitGuardRouteLayer,
-  // Outside agents' tools (docs/design/outside-agents.md).
+  // Outside agents' tools.
   McpConnectServer.layer,
   // The same tools for assistants, over the relay (docs/design/assistants.md).
   AssistantMcpServerLive,

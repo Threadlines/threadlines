@@ -451,7 +451,7 @@ function childEventBase(
 /**
  * The user wrote: a lead chat's pass no longer blocks starting threads. A
  * turn Threadlines started for the user (`keepsPassBlock`: a continue, a
- * restart) keeps that block (docs/design/lead-chat.md, "No fan-out").
+ * restart) keeps that block.
  */
 function resetChildRequestsForUser(
   thread: OrchestrationThread,
@@ -539,7 +539,7 @@ function continuedMessageAccess(
 
 /**
  * A pass whose ceiling is under the thread's access when its turn would
- * start (docs/design/lead-chat.md, "Access"): it never runs and its message
+ * start: it never runs and its message
  * is `notSent`, one line in the thread, and a note for the lead's next turn
  * when it is still there. `from` is where it was refused: taken off the
  * queue (the unqueue marks it), or after the queue let it go, right before
@@ -674,7 +674,7 @@ function goalWithWaitMark(
 /**
  * The user paused, resumed, edited, cleared or stopped the goal: if it is
  * paused for a wait, or the thread waits now, it is the user's for this wait,
- * and nothing automatic undoes their choice (docs/design/goal-wait-pause.md).
+ * and nothing automatic undoes their choice.
  * A scheduled-task card isn't on the thread; a goal waiting only on one and
  * not yet paused is the one case this can't see.
  */
@@ -691,8 +691,8 @@ function goalTakenByUser(
 }
 
 /**
- * Marks an outside agent's message that never reached the agent `notSent`
- * (docs/design/outside-agents.md): the event every client already reads as
+ * Marks an outside agent's message that never reached the agent `notSent`:
+ * the event every client already reads as
  * "never reached the agent" (`thread.continue-at-reset-skipped`, named for
  * its first use). The failure or note beside it says why.
  */
@@ -1062,8 +1062,8 @@ function continueAtResetWaiting(
  * asked for it (typed it, moved it to another account, or it is a turn a
  * restart cut off that Threadlines continued). With the setting on, also a
  * turn answering its parent's request on this computer, whose request then
- * waits for the continue, and a report turn in a thread no parent waits on
- * (docs/design/lead-chat.md, "Usage limits"). A turn a scheduled run, a
+ * waits for the continue, and a report turn in a thread no parent waits on.
+ * A turn a scheduled run, a
  * linked computer, an outside agent or a room agent started waits for the
  * user: continuing it would not finish the run or answer the request.
  * Never for a turn the user asked to stop.
@@ -1362,8 +1362,8 @@ function decideFollowUpSubmit(
 }
 
 /**
- * An outside agent's message for a thread at work (docs/design/outside-agents.md,
- * "Queued sends"): always queued for the thread's own agent, never steered,
+ * An outside agent's message for a thread at work:
+ * always queued for the thread's own agent, never steered,
  * one per connection per thread, and only where it could send now but for
  * the running turn. It isn't the user writing, so nothing of theirs moves.
  */
@@ -1463,9 +1463,8 @@ function endCheckBacksOnStop(
 }
 
 /**
- * Clears the lead pointer of every project that names one of `threadIds`
- * (docs/design/lead-chat.md: archive and delete end a lead in the same
- * decision). Reads the raw pointer, so a stale one is cleaned up too.
+ * Clears the lead pointer of every project that names one of `threadIds`.
+ * Reads the raw pointer, so a stale one is cleaned up too.
  */
 function leadClearEvents(
   readModel: OrchestrationReadModel,
@@ -1572,8 +1571,7 @@ function verificationCancelEvents(
 /**
  * A child's wait to continue after a usage limit ends without its continue
  * (Stop, the switch turned off, the user or another message starting a turn,
- * a new failure): the request it held settles in the same decision
- * (docs/design/lead-chat.md, "Rulings after the third review", 6).
+ * a new failure): the request it held settles in the same decision.
  */
 const decideHeldRequestsEnd = Effect.fn("decideHeldRequestsEnd")(function* (input: {
   readonly readModel: OrchestrationReadModel;
@@ -3582,8 +3580,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
 
     // A first send (or a goal set on a draft) once its worktree is ready: the
     // thread, its checkout, the first work and the setup script's claim in one
-    // decision, so nothing can reach the thread before it is ready
-    // (docs/design/thread-setup-state.md). The claim comes after the work so
+    // decision, so nothing can reach the thread before it is ready.
+    // The claim comes after the work so
     // the setup rows sit with the agent's first reply, not ahead of the
     // user's message.
     case "thread.start": {
@@ -3654,7 +3652,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       });
     }
 
-    // A move that waits for the thread to be free (docs/design/fleet.md, Part 3b).
+    // A move that waits for the thread to be free.
     case "thread.move.queue": {
       // A parent with the children that move with it (Part 3f, (g)): all
       // queued in this one decision, the parent first, so no member packs
@@ -4480,7 +4478,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: requestStartRefusal,
         });
       }
-      // An outside agent's turn (docs/design/outside-agents.md): only in a
+      // An outside agent's turn: only in a
       // thread it started (any thread at Work), never above its ceiling,
       // never into a busy thread (an answer's own turn passes over its
       // question). Checked here, in order with the user's own sends and
@@ -4894,7 +4892,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             ? { scheduledTaskId: command.scheduledTaskId }
             : {}),
           // A person's own message on a thread that moved here fenced: they
-          // take it over (docs/design/fleet.md, Part 3e). Only a message
+          // take it over. Only a message
           // proven theirs does (turnLiftsMoveFence).
           ...(turnLiftsMoveFence(targetThread, command) ? { liftsMoveFence: true as const } : {}),
           createdAt: command.createdAt,
@@ -5968,8 +5966,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         threadId: command.threadId,
       });
       // An outside agent's Stop: only in a thread it started (any thread at
-      // Work), and only while the thread's access is within its ceiling
-      // (docs/design/outside-agents.md).
+      // Work), and only while the thread's access is within its ceiling.
       if (command.fromOutside !== undefined) {
         const refusal = outsideStopRefusal(thread, command.fromOutside);
         if (refusal !== null) {
@@ -7541,7 +7538,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       });
       // Resume on a moved thread whose agent hasn't been given the
       // conversation yet: no provider call, the goal waits for the message
-      // that gives it (docs/design/fleet.md, Part 3e, (a)).
+      // that gives it.
       // The user's own pause, resume or edit stands: a goal Threadlines paused
       // for a wait, or one whose thread waits now, is theirs for this wait.
       const unmarked = goalTakenByUser(goalThread, command);
@@ -7609,7 +7606,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
     }
 
     // The goal pauses while the thread waits on a card or on threads it
-    // started, and resumes when that wait ends (docs/design/goal-wait-pause.md).
+    // started, and resumes when that wait ends.
     case "thread.goal.wait.sync": {
       const thread = yield* requireThread({
         readModel,

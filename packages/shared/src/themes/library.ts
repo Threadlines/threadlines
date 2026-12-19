@@ -1,6 +1,6 @@
 /**
- * Keeping theme libraries in step across computers
- * (docs/design/custom-themes.md, "Storage and devices"). Every change to an
+ * Keeping theme libraries in step across computers.
+ * Every change to an
  * entry (save, rename, delete, restore) sets its revision to one more than the
  * highest the computer has seen; between two copies of an entry the higher
  * `(revision, revisedBy)` wins, compared the same way everywhere, so any order

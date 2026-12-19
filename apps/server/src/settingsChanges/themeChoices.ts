@@ -1,6 +1,6 @@
 /**
- * Which themes an agent may ask a settings card to switch to
- * (docs/design/custom-themes.md, "Switching"): the built-ins, the starters,
+ * Which themes an agent may ask a settings card to switch to:
+ * the built-ins, the starters,
  * and the themes in this computer's library. The app the user accepts the
  * card in looks the name up again among every library it follows, and a
  * theme new to that device starts its trial there.

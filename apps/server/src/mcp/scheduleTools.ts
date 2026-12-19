@@ -1,6 +1,5 @@
 /**
- * The schedule tools, described to a model (docs/design/fleet.md, Part 6,
- * "Agent tools").
+ * The schedule tools, described to a model.
  *
  * They live on the room endpoint beside the thread tools and follow the same
  * house rules (roomTools.ts): every decision is an `outcome`, never an

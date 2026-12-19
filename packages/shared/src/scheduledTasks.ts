@@ -1,5 +1,5 @@
 /**
- * Scheduled tasks' schedules (docs/design/fleet.md, Part 6): turning a
+ * Scheduled tasks' schedules: turning a
  * cadence into the UTC instants ("slots") it runs at, checking one can be
  * saved, and naming it for people ("Weekdays at 9:00"). The server's
  * scheduler and the client's form read the same rules from here.

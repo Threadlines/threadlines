@@ -1,5 +1,5 @@
 /**
- * The palette's filters (docs/design/command-palette.md, section 8): All,
+ * The palette's filters: All,
  * Threads, Commands, Settings, Projects. In All each kind's group shows five
  * rows and a row that switches to that kind's filter for the rest; a single
  * filter shows its group whole. Pure: the palette hands in its sections.

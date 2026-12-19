@@ -1,6 +1,5 @@
 /**
- * ComputerLinkClient: this server's connections to the computers it links to
- * (docs/design/fleet.md, "Server pieces (A side, outbound)").
+ * ComputerLinkClient: this server's connections to the computers it links to.
  *
  * Each link is a `peer` device of the other computer's server. A connection
  * is the shared end-to-end encrypted channel (direct routes first, then the

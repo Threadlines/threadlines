@@ -6,8 +6,8 @@ import { PushRegistrationId, PushVapidKeyId, RelayDeviceAlertOutcome } from "./r
 const Base64UrlText = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]+$/));
 
 /**
- * `push.register`: what a paired phone gives a computer for its alerts
- * (docs/design/push-alerts.md). Only the keys to seal alerts with: the
+ * `push.register`: what a paired phone gives a computer for its alerts.
+ * Only the keys to seal alerts with: the
  * subscription's endpoint goes to the relay, never to the computer. Phones
  * send it on every launch and connection; the same subscription again
  * changes nothing.
@@ -43,7 +43,7 @@ export type PresenceSetViewingInput = typeof PresenceSetViewingInput.Type;
 /**
  * `presence.noteActive`: this client's window was used `idleMs` ago, by the
  * client's own clock so the two clocks needn't agree. Counts only from a
- * computer, as the server knows the session (docs/design/push-alerts.md).
+ * computer, as the server knows the session.
  */
 export const PresenceNoteActiveInput = Schema.Struct({
   idleMs: Schema.Number.check(Schema.isGreaterThanOrEqualTo(0)),

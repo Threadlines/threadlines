@@ -1,6 +1,6 @@
 /**
- * The Glass level the app shows (docs/design/custom-themes.md, "Glass in the
- * app"): a Glass slider being dragged, else the saved setting. Dragging
+ * The Glass level the app shows:
+ * a Glass slider being dragged, else the saved setting. Dragging
  * moves the glass live; the setting is saved once, when the drag ends.
  */
 import { themeGlassLevel } from "@threadlines/shared/themeGlassLevel";

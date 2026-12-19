@@ -1,5 +1,5 @@
 /**
- * What the app shell needs of Scheduled (docs/design/fleet.md, Part 6) before
+ * What the app shell needs of Scheduled before
  * the page loads: which computers run scheduled tasks (lib/scheduledTasksState)
  * and the page's search params (its route). Apart from the page's own logic
  * (scheduled.logic.ts), which would bring the cadence and webhook code into

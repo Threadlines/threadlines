@@ -26,8 +26,8 @@ import {
 import { PeerAgent } from "./peerRpc.ts";
 
 /**
- * Moving a thread to a linked computer, as clients ask for it
- * (docs/design/fleet.md, Part 3). The server checks the link and the other
+ * Moving a thread to a linked computer, as clients ask for it.
+ * The server checks the link and the other
  * computer before it freezes the thread; the move then runs on its own.
  */
 
@@ -36,7 +36,7 @@ export const THREAD_MOVE_BATCH_MAX = 100;
 
 /**
  * What a move does with the thread's agent session, for one agent on the
- * other computer (docs/design/fleet.md, Part 3d): `carries`, the agent keeps
+ * other computer: `carries`, the agent keeps
  * its full memory; `summary`, it gets a summary of the conversation;
  * `too_large`, the summary, because the session is too large to send.
  */
@@ -62,8 +62,8 @@ export const ThreadMoveNote = Schema.Struct({
 export type ThreadMoveNote = typeof ThreadMoveNote.Type;
 
 /**
- * One room agent on a computer the thread could move to (docs/design/fleet.md,
- * Part 3f, (i)): the agent there to suggest (the same driver and model, else
+ * One room agent on a computer the thread could move to:
+ * the agent there to suggest (the same driver and model, else
  * that driver's default model), and what it would get of its session. Absent
  * `suggestedAgent`: none matches, and `cantCome` says so in the server's words
  * ("Sol can't come: Windows PC has no Codex agent.").
@@ -104,8 +104,8 @@ export const ThreadMoveTargetPreview = Schema.Struct({
   suggestedAgent: Schema.optional(ModelSelection),
   /**
    * Under Ask first it takes every byte before its user allows the move, so
-   * this computer can count the move as sent and quit (docs/design/fleet.md,
-   * Part 3c). Absent: it holds the bytes back until Allow.
+   * this computer can count the move as sent and quit.
+   * Absent: it holds the bytes back until Allow.
    */
   stagedApproval: Schema.optional(Schema.Boolean),
   /**
@@ -114,8 +114,8 @@ export const ThreadMoveTargetPreview = Schema.Struct({
    */
   sessionOutcomes: Schema.optional(Schema.Array(ThreadMoveAgentSessionOutcome)),
   /**
-   * What won't work there as it did here, in the server's words
-   * (docs/design/fleet.md, Part 3e): "GitHub isn't signed in on Windows PC…".
+   * What won't work there as it did here, in the server's words:
+   * "GitHub isn't signed in on Windows PC…".
    * A note with `instanceIds` holds only for those of its agents (the dialog
    * shows it while one of them is picked); without, for any.
    */
@@ -155,21 +155,21 @@ export const ThreadMovePreview = Schema.Struct({
    */
   refusal: Schema.optional(TrimmedNonEmptyString),
   /**
-   * What it is busy with now (docs/design/fleet.md, Part 3b). With no
+   * What it is busy with now. With no
    * `refusal`, the dialog offers "Move when it's done" and "Stop and move
    * now" (`moves.queue`). Absent or empty: it is free.
    */
   waitsFor: Schema.optional(Schema.Array(ThreadMoveWait)),
   changes: Schema.optional(ThreadMoveChanges),
   /**
-   * What comes along besides the conversation (docs/design/fleet.md, Part
-   * 3e), one line each in the server's words: "Its goal carries on there."
+   * What comes along besides the conversation,
+   * one line each in the server's words: "Its goal carries on there."
    */
   brings: Schema.optional(Schema.Array(ThreadMoveNote)),
   /** A General Chats thread: its folder, in place of `changes`. */
   folder: Schema.optional(Schema.Struct({ files: NonNegativeInt, bytes: NonNegativeInt })),
   /**
-   * A room (docs/design/fleet.md, Part 3f, (i)): its agents besides the
+   * A room: its agents besides the
    * thread's own, each with its name here. The dialog picks an agent for each
    * on the chosen computer (ThreadMoveTargetPreview.roomAgents), or leaves it out.
    */
@@ -181,7 +181,7 @@ export const ThreadMovePreview = Schema.Struct({
     }),
   ),
   /**
-   * A thread that started threads (docs/design/fleet.md, Part 3f, (g)): its
+   * A thread that started threads: its
    * children here that can come along, each with why it can't when it can't
    * (it then stays here as its own thread), and the threads its agent
    * started on other computers, which stay there. On a child: its parent,
@@ -219,8 +219,8 @@ export const ThreadMovePreview = Schema.Struct({
 export type ThreadMovePreview = typeof ThreadMovePreview.Type;
 
 /**
- * Which of a parent's children come along (docs/design/fleet.md, Part 3f,
- * review change 5). `explicit`: exactly the threads asked for move, and its
+ * Which of a parent's children come along.
+ * `explicit`: exactly the threads asked for move, and its
  * children not asked for stay here as their own threads. Absent (an older
  * app): a parent moves with its whole family.
  */
@@ -248,7 +248,7 @@ export type ThreadMoveCancelInput = typeof ThreadMoveCancelInput.Type;
 
 /**
  * Queue a move that starts once the thread is free (`when-done`), or once
- * its agent session is ended (`stop-now`): docs/design/fleet.md, Part 3b.
+ * its agent session is ended (`stop-now`).
  * The thread's pending move (OrchestrationThread.pendingMove) shows it.
  */
 export const ThreadMoveQueueInput = Schema.Struct({
@@ -296,7 +296,7 @@ export const ThreadMoveRetryInput = Schema.Struct({
 });
 export type ThreadMoveRetryInput = typeof ThreadMoveRetryInput.Type;
 
-// ----- several threads at once (docs/design/fleet.md, Part 3c) ---------------------------
+// ----- several threads at once ---------------------------
 
 const BatchThreadIds = Schema.Array(ThreadId).check(
   Schema.isMinLength(1),
@@ -344,7 +344,7 @@ export const ThreadMovePreviewManyThread = Schema.Struct({
   ),
   /**
    * Per computer, what the agent it would suggest for this thread gets of its
-   * agent session (docs/design/fleet.md, Part 3d). A computer not listed,
+   * agent session. A computer not listed,
    * or absent: `summary`.
    */
   sessionOutcomes: Schema.optional(

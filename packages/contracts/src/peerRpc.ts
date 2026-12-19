@@ -43,8 +43,8 @@ import {
 import { PullRequestMergeMethod } from "./pullRequest.ts";
 
 /**
- * What one linked computer's server may ask of another (docs/design/fleet.md,
- * "PeerRpcGroup"). Served only on the loopback `/peer` WebSocket, and only to
+ * What one linked computer's server may ask of another.
+ * Served only on the loopback `/peer` WebSocket, and only to
  * sessions with the `peer` role: the allowlist is this group, by
  * construction. Every mutating method is idempotent by the caller's link and
  * `requestId`.
@@ -77,7 +77,7 @@ export const AgentThreadSummary = Schema.Struct({
   you: Schema.optional(Schema.Boolean),
   /** The linked computer it runs on; absent: this one. */
   computer: Schema.optional(Schema.String),
-  /** Its project's lead chat (docs/design/lead-chat.md). */
+  /** Its project's lead chat. */
   lead: Schema.optional(Schema.Boolean),
   /** When its work last moved: its latest turn, else its last change. */
   lastActivityAt: Schema.optional(Schema.String),
@@ -188,7 +188,7 @@ export const PeerAgent = Schema.Struct({
   /** The provider kind (`codex`, `claudeAgent`, ...), to pick the caller's kind by default. */
   driver: Schema.String,
   /**
-   * It keeps a thread's goal (docs/design/fleet.md, Part 3e); with
+   * It keeps a thread's goal; with
    * `goalBudget` false, not a goal's token budget. Absent: it doesn't, or an
    * older server that doesn't say.
    */
@@ -229,20 +229,20 @@ export const PeerDescriptor = Schema.Struct({
   /** Takes threads moved here (`peer.move.*`). Absent: an older server that can't. */
   moves: Schema.optional(Schema.Boolean),
   /**
-   * Under Ask first, takes a moved thread's bytes before its user allows it
-   * (docs/design/fleet.md, Part 3c), for a caller that asks so at
+   * Under Ask first, takes a moved thread's bytes before its user allows it,
+   * for a caller that asks so at
    * `peer.move.prepare` (`stagedApproval`). Absent: an older server that
    * holds the bytes back until Allow.
    */
   moveStagedApproval: Schema.optional(Schema.Boolean),
   /**
    * Takes a moved thread's agent session (`session` parts and
-   * PeerMoveManifest.session, docs/design/fleet.md, Part 3d). Absent: an older
+   * PeerMoveManifest.session). Absent: an older
    * server, which refuses a manifest with them, so it is never sent one.
    */
   moveNativeSession: Schema.optional(Schema.Boolean),
   /**
-   * Takes what a moved thread had going (docs/design/fleet.md, Part 3e): its
+   * Takes what a moved thread had going: its
    * goal, check-backs, pull request switches, queued messages and plans
    * (PeerMoveManifest's `thread.state`), runs its arrival, and answers
    * `peer.move.readiness`. Absent: an older server, which would drop that
@@ -255,8 +255,8 @@ export const PeerDescriptor = Schema.Struct({
    */
   moveGeneralChats: Schema.optional(Schema.Boolean),
   /**
-   * Takes a thread with more than one agent (docs/design/fleet.md, Part 3f,
-   * (i)): its agents' records and sessions (PeerMoveManifest's `thread.room`,
+   * Takes a thread with more than one agent:
+   * its agents' records and sessions (PeerMoveManifest's `thread.room`,
    * `session` parts naming a `participantId`) and the room fields of its
    * messages. Absent: an older server, which would take the parts as the
    * thread's own agent's, so a room is never sent to it.
@@ -270,16 +270,16 @@ export const PeerDescriptor = Schema.Struct({
    */
   moveOutsideWork: Schema.optional(Schema.Boolean),
   /**
-   * Takes a thread that started threads, and its children with it
-   * (docs/design/fleet.md, Part 3f, (g)): PeerMoveManifest's `family`, the
+   * Takes a thread that started threads, and its children with it:
+   * PeerMoveManifest's `family`, the
    * parent landed first, children under it, members sharing one folder.
    * Absent: an older server, which would land each as its own thread, so a
    * family is never sent to it.
    */
   moveFamilies: Schema.optional(Schema.Boolean),
   /**
-   * Takes a thread across the link it was started over (docs/design/fleet.md,
-   * Part 3f, (h)): a child moving without its parent stays that parent's
+   * Takes a thread across the link it was started over:
+   * a child moving without its parent stays that parent's
    * child here (PeerMoveManifest's `linkLineage.remoteParent`), and a thread
    * this computer's agent started there comes back home as its child again
    * (`linkLineage.home`); `keptParent` on the committed answer. Absent: an
@@ -298,7 +298,7 @@ export const PeerDescriptor = Schema.Struct({
   enforcesRequestCeiling: Schema.optional(Schema.Boolean),
   /**
    * Takes back the threads a moving thread's agent started here over this
-   * link as that thread's children (docs/design/fleet.md, Part 3f, (g)):
+   * link as that thread's children:
    * PeerMoveManifest's `startedThere`, and `adopted` on the committed answer.
    * Absent: an older server, which keeps them apart, so it is never sent the
    * list.
@@ -539,7 +539,7 @@ export const PeerReportAckInput = Schema.Struct({
 });
 export type PeerReportAckInput = typeof PeerReportAckInput.Type;
 
-// ----- moving a thread here (docs/design/fleet.md, Part 3) ---------------------------------
+// ----- moving a thread here ---------------------------------
 
 /**
  * One piece of a move's payload: a slice of one byte stream, described by
@@ -598,7 +598,7 @@ export const PEER_MOVE_STATE_MAX_PULL_REQUESTS = 50;
 export const PEER_MOVE_ROOM_MAX_PARTICIPANTS = 16;
 
 /**
- * What a moved thread had going (docs/design/fleet.md, Part 3e), with the
+ * What a moved thread had going, with the
  * sending computer's ids: only to a computer that says `moveThreadState`.
  * `goal.pickUp`: it was working when the move stopped its agent, so it is
  * picked up there. Check-backs travel as what the agent is told to set again.
@@ -681,7 +681,7 @@ const PeerMoveSource = Schema.Struct({
 });
 
 /**
- * One agent of a moved room (docs/design/fleet.md, Part 3f, (i)), with the
+ * One agent of a moved room, with the
  * sending computer's id: its record (those who left and guests included, so
  * old messages keep their author), the driver and model it ran there, and
  * the receiving computer's agent it moves as. Absent `agent`: it doesn't come
@@ -739,7 +739,7 @@ const PeerMoveThread = Schema.Struct({
 export const PEER_MOVE_FAMILY_MAX_STAYED = 100;
 
 /**
- * A thread that moves with its family (docs/design/fleet.md, Part 3f, (g)),
+ * A thread that moves with its family,
  * with the sending computer's ids. Only to a computer that says
  * `moveFamilies`. The receiving computer names every id from its own link and
  * `id`, never from these alone: `parentThreadId` lands the thread under the
@@ -764,8 +764,8 @@ export const PeerMoveFamily = Schema.Struct({
 export type PeerMoveFamily = typeof PeerMoveFamily.Type;
 
 /**
- * The threads a parent moving without its family (docs/design/fleet.md, Part
- * 3f, (g)) had its agent start on computers other than the receiving one: they
+ * The threads a parent moving without its family
+ * had its agent start on computers other than the receiving one: they
  * stay there, and the "Moved here" line says so. A family move carries them
  * in `PeerMoveFamily.remoteStayed` instead. Words only; the receiving computer
  * acts on none of it. At most PEER_MOVE_FAMILY_MAX_STAYED.
@@ -780,9 +780,8 @@ export type PeerMoveStartedElsewhere = typeof PeerMoveStartedElsewhere.Type;
 export const PEER_MOVE_MAX_STARTED_THERE = 50;
 
 /**
- * A thread the moving thread's agent started on the receiving computer
- * (docs/design/fleet.md, Part 3f, (g), "Also when the child's computer is
- * the target"), by the receiving computer's own id, as the sending
+ * A thread the moving thread's agent started on the receiving computer,
+ * by the receiving computer's own id, as the sending
  * computer's records hold it (RemoteChildThread), with the user's Wrap up or
  * Reopen given on the sending computer. Only to a computer that says
  * `moveAdoptsChildren`. The receiving computer takes back only the threads
@@ -795,8 +794,8 @@ export const PeerMoveStartedThere = Schema.Struct({
 export type PeerMoveStartedThere = typeof PeerMoveStartedThere.Type;
 
 /**
- * A thread moving across the link its work came over (docs/design/fleet.md,
- * Part 3f, (h)), with the sending computer's ids. Only to a computer that
+ * A thread moving across the link its work came over,
+ * with the sending computer's ids. Only to a computer that
  * says `moveLinkLineage`, and never with `family`. Exactly one of:
  *
  * - `remoteParent`: a child moving without its parent, which stays on the
@@ -827,7 +826,7 @@ export const PeerMoveLinkLineage = Schema.Struct({
 export type PeerMoveLinkLineage = typeof PeerMoveLinkLineage.Type;
 
 /**
- * A General Chats thread moving here (docs/design/fleet.md, Part 3e, (d)):
+ * A General Chats thread moving here:
  * no project to match and no git; its folder's files are the `file` parts,
  * by their paths in the folder. Only to a computer that says
  * `moveGeneralChats`: an older one can't decode it.
@@ -892,8 +891,8 @@ export const PeerMoveGitManifest = Schema.Struct({
     unpushedCommits: NonNegativeInt,
   }),
   /**
-   * The agent's own session, carried so it resumes where it was
-   * (docs/design/fleet.md, Part 3d): its files are the `session` parts.
+   * The agent's own session, carried so it resumes where it was:
+   * its files are the `session` parts.
    * Absent: the agent gets a summary of the conversation.
    */
   session: Schema.optional(PeerMoveSession),
@@ -929,8 +928,8 @@ export const isScratchMoveManifest = (
 
 /**
  * Asked before a thread with pull request switches moves here: whether
- * GitHub is signed in for the project, so the dialog can warn
- * (docs/design/fleet.md, Part 3e, (c)). Only of a computer that says
+ * GitHub is signed in for the project, so the dialog can warn.
+ * Only of a computer that says
  * `moveThreadState`.
  */
 export const PeerMoveReadinessInput = Schema.Struct({ canonicalKey: TrimmedNonEmptyString });
@@ -942,7 +941,7 @@ export const PeerMoveReadinessResult = Schema.Struct({
 export type PeerMoveReadinessResult = typeof PeerMoveReadinessResult.Type;
 
 /**
- * `staged_awaiting_approval` (docs/design/fleet.md, Part 3c): every byte is
+ * `staged_awaiting_approval`: every byte is
  * here and the import waits for this computer's user. Only a caller that
  * asked for `stagedApproval` at prepare is ever answered with it; its bytes
  * flow (as `receiving`) while the user hasn't answered yet.
@@ -1265,7 +1264,7 @@ export const PeerMoveAbortRpc = Rpc.make(PEER_METHODS.moveAbort, {
   error: PeerRpcError,
 });
 
-/** Whether the project's pull requests can be watched here (docs/design/fleet.md, Part 3e). */
+/** Whether the project's pull requests can be watched here. */
 export const PeerMoveReadinessRpc = Rpc.make(PEER_METHODS.moveReadiness, {
   payload: PeerMoveReadinessInput,
   success: PeerMoveReadinessResult,

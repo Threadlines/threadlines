@@ -4,7 +4,7 @@ import * as NodePath from "node:path";
 
 /**
  * Files another computer sent here, written into a checkout: a moved
- * thread's new files (docs/design/fleet.md, Part 3) and a set-up project's
+ * thread's new files and a set-up project's
  * ignored files (Part 8). The sender is trusted to name only paths it
  * means, never to escape the checkout.
  */

@@ -1,5 +1,5 @@
 /**
- * Family tabs (docs/design/lead-chat.md, "Family tabs"): a thread that
+ * Family tabs: a thread that
  * started other threads, and each thread it started, show one row of tabs
  * under the chat header. Which threads are on the row is the sidebar's own
  * family rule (`liveFamilyOf`); how the row lays them out is decided here,

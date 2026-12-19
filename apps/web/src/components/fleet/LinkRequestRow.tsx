@@ -21,7 +21,7 @@ import { Button } from "../ui/button";
 
 /**
  * A thread another computer's agent asked to start, waiting for this
- * computer's user (docs/design/fleet.md, Part 2 "Ask first"): who asks and
+ * computer's user: who asks and
  * for what, the project, the asking thread and a one-line look at the
  * prompt, with Allow and Deny. A row in a group, never a card. `showWorker`
  * names the computer it would run on, where the row doesn't say it already.

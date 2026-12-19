@@ -1,6 +1,5 @@
 /**
- * Shell side of running a suggested command from the chat
- * (docs/terminal-command-runs.md).
+ * Shell side of running a suggested command from the chat.
  *
  * A `run` spawns the user's shell with a small wrapper instead of typing into
  * a prompt: the wrapper shows the command line, marks where its output starts,

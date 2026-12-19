@@ -1,6 +1,6 @@
 /**
- * Where the Glass slider stands (docs/design/custom-themes.md, "Glass in the
- * app"): the user's own level, else their choice from before the slider
+ * Where the Glass slider stands:
+ * the user's own level, else their choice from before the slider
  * ("Art in threads": None, Some, Full), else the theme's own glass.
  */
 import { THEME_GLASS_LEVEL_DEFAULT, type ThemeArtInThreads } from "@threadlines/contracts";

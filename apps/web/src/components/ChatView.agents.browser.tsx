@@ -2308,7 +2308,7 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
               : thread,
           ),
           // Its parent is wrapped: no family row stands in for the chip, so the
-          // header names it (docs/design/lead-chat.md, "Family tabs").
+          // header names it.
           {
             ...thisThread,
             id: parentThreadId,

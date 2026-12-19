@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * Outside agents (docs/design/outside-agents.md): coding agents running
+ * Outside agents: coding agents running
  * outside Threadlines that sign in to `/mcp/connect`.
  *
  * - `outside_agent_connections`: one approved sign-in.

@@ -428,7 +428,7 @@ export interface ProjectionSnapshotQueryShape {
   >;
 
   /**
-   * Every live thread's key requests (docs/design/secret-requests.md). Used
+   * Every live thread's key requests. Used
    * at startup to settle claimed ones and to set saved files' expiry timers
    * (AgentSecretRequests).
    */
@@ -443,7 +443,7 @@ export interface ProjectionSnapshotQueryShape {
   /**
    * Thread shells picked by id, by project, by the thread that started them
    * (child threads, `parentThreadId`) or by the outside agent that started
-   * them (docs/design/outside-agents.md), built from those threads' rows
+   * them, built from those threads' rows
    * alone: no other thread, no repository identities and no diff rollups
    * (`cumulativeDiffStat` reads null). For callers that must not rebuild
    * the sidebar's whole snapshot to answer one question. Newest activity

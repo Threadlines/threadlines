@@ -1,6 +1,6 @@
 /**
- * The strip `/theme` opens above the message box (docs/design/custom-themes.md,
- * "Switching"): every theme as a tile. Arrow keys and clicks preview a theme
+ * The strip `/theme` opens above the message box:
+ * every theme as a tile. Arrow keys and clicks preview a theme
  * as a trial; Keep, Enter or clicking the previewed tile again keeps it (Update
  * when it is an agent's later version of a theme kept before, which replaces
  * that copy, as in the trial bar); Esc or the ✕ puts the old one back and closes. While a theme with art shows,

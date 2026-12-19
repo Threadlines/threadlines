@@ -1,6 +1,6 @@
 /**
- * How an outside agent becomes a connection (docs/design/outside-agents.md,
- * "Sign-in" and "What the user does"). OutsideAgentConnectionsLive
+ * How an outside agent becomes a connection.
+ * OutsideAgentConnectionsLive
  * implements it, together with OutsideAgentConnections, over one store.
  *
  * - The OAuth side (`oauthHttp.ts`): registration, the authorization request

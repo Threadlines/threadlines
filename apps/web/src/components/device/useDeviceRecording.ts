@@ -30,8 +30,8 @@ interface ActiveRecording {
 }
 
 /**
- * Records a flow on one device view (docs/design/devices.md, "Record a
- * flow"). The recording belongs to the view it started in: when the view
+ * Records a flow on one device view.
+ * The recording belongs to the view it started in: when the view
  * hides or unmounts (another chip, floating, docking, closing the device or
  * hiding the tab) it stops and hands off to the thread's draft, the same as
  * Stop. Discard throws it away. Ends on its own after 3 minutes, or when the

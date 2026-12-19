@@ -1,5 +1,5 @@
 /**
- * The device channel (docs/design/devices.md, "Transport"): every byte
+ * The device channel: every byte
  * between a Device tab and the hub rides the client's WS RPC connection, so
  * the desktop app, a browser, a phone and a saved computer over the relay all
  * reach the hub the same way. Modeled on PreviewTunnel.

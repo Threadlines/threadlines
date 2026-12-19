@@ -1,6 +1,6 @@
 /**
- * The `threadlines` command's MCP client for `/mcp/connect`
- * (docs/design/outside-agents.md, "The MCP client"): plain JSON-RPC over
+ * The `threadlines` command's MCP client for `/mcp/connect`:
+ * plain JSON-RPC over
  * HTTP POST, the Streamable HTTP transport at protocol 2025-06-18, with no
  * MCP library.
  *

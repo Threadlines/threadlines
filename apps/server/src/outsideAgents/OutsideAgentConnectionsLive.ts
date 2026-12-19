@@ -1,5 +1,5 @@
 /**
- * Outside agents' connections and sign-in (docs/design/outside-agents.md),
+ * Outside agents' connections and sign-in,
  * over one store: the `outside_agent_connections` rows, and in memory the
  * sign-ins waiting for the user, their authorization codes, Deny all's quiet
  * period and the rate limits.

@@ -1,6 +1,6 @@
 /**
  * What an agent is told about a settings change it asked for, at its next
- * turn (docs/design/agent-settings-changes.md, "The note"). Worded from the
+ * turn. Worded from the
  * request as it ended: the computer's part as settled, the device part as the
  * claiming app reported it, or as unconfirmed when it never did.
  */

@@ -12,7 +12,7 @@ import type { RepositoryIdentityResolverShape } from "./Services/RepositoryIdent
  * repository's key (RepositoryIdentity.canonicalKey) and the project's
  * folder from the repository root (`/`-separated, "" at the root). Two
  * computers have "the same project" when both match, so a monorepo's apps
- * stay apart (docs/design/fleet.md, Part 8).
+ * stay apart.
  */
 export interface ProjectPlace {
   readonly canonicalKey: string;

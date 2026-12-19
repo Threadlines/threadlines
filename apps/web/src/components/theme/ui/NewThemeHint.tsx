@@ -1,6 +1,6 @@
 /**
- * What "New theme" shows above the message box (docs/design/custom-themes.md,
- * "Switching"): how making a theme works, and a few ideas that finish the
+ * What "New theme" shows above the message box:
+ * how making a theme works, and a few ideas that finish the
  * sentence it put in the message box. It closes with its ✕, when the
  * sentence is sent, or when the user clears it.
  */

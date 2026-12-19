@@ -1,6 +1,6 @@
 /**
- * Where the theme store finds a custom theme's content
- * (docs/design/custom-themes.md, "No flash"): this device's cache first,
+ * Where the theme store finds a custom theme's content:
+ * this device's cache first,
  * then the entry's computer, then any other connected computer that keeps
  * themes. themeStore.ts loads this module the first time a custom theme
  * needs content, so the app starts without it.

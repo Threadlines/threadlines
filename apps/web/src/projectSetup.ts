@@ -1,5 +1,5 @@
 /**
- * Setting up a project on another computer (docs/design/fleet.md, Part 8),
+ * Setting up a project on another computer,
  * in the app's words: what a folder would mean, how far a job got. Pure, so
  * the dialog, the toasts and the Fleet page say the same things.
  *

@@ -2,7 +2,7 @@
  * RemoteRequestGate - asked right before a turn that answers a linked
  * computer's request (its message's `fromThread.kind === "request"` with an
  * `environmentId`) goes to the provider, and before such a queued message is
- * sent (docs/design/fleet.md, "Records on B"). The turn's message id is the
+ * sent. The turn's message id is the
  * one the link ledger reserved for the request (a start's first message, or
  * a send). A request that computer took back must never run: not if its
  * queue command landed late, not if its first turn was already asked for,

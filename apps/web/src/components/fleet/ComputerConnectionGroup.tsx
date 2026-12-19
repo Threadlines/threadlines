@@ -69,7 +69,7 @@ async function runConnectionAction(
 
 /**
  * A saved computer's Connection group on its Fleet page: every piece of the
- * row Settings › Connections used to show (docs/design/fleet.md, R4.2). Its
+ * row Settings › Connections used to show. Its
  * live state, how this app reaches it (the route, the SSH target), when it
  * was last connected and the last problem in plain words; a version warning;
  * Disconnect, or Stop trying while the app waits for a computer that didn't

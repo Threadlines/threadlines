@@ -1,5 +1,5 @@
 /**
- * Thread-to-device lifecycle reactor (docs/design/devices.md):
+ * Thread-to-device lifecycle reactor:
  * - A thread put away (archived, deleted, or moved) releases its device sessions
  *   and launchers.
  * - On startup, sessions reloaded from claims.json whose thread was put away

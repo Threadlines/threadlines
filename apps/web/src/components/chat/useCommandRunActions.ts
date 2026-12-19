@@ -1,5 +1,5 @@
 /**
- * What the chat's command buttons do (docs/terminal-command-runs.md): start a
+ * What the chat's command buttons do: start a
  * run in a free terminal tab or a new one, send a run's output to its agent,
  * skip a request, and bring a run's tab forward. ChatView builds this once per
  * thread and provides it through CommandRunActionsContext.

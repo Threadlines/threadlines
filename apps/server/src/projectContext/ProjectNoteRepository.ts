@@ -1,6 +1,6 @@
 /**
- * ProjectNoteRepository: `project_notes` and `project_note_suggestions`
- * (docs/design/project-brief-notes.md, "Storage"). A suggestion is inserted
+ * ProjectNoteRepository: `project_notes` and `project_note_suggestions`.
+ * A suggestion is inserted
  * and deleted, never updated. Whoever changes more than one row at once runs
  * it inside `transaction`.
  */

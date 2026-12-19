@@ -1,5 +1,5 @@
 /**
- * Code colors (docs/design/custom-themes.md, "Code"). Every theme's code
+ * Code colors. Every theme's code
  * colors are a Shiki theme registered once with Pierre's resolver, which the
  * highlight worker and the diff renderer both resolve through; their caches
  * key on the theme name. A custom theme's is `tl-custom-<hash>`: its code

@@ -1,6 +1,6 @@
 /**
- * Short titles for a family's threads (docs/design/lead-chat.md, "Family
- * tabs"): the family tabs and the sidebar's rows under a parent show each
+ * Short titles for a family's threads:
+ * the family tabs and the sidebar's rows under a parent show each
  * started thread without the topic it shares with its siblings. Both call
  * this over the same members, so they agree on every label.
  */

@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 /**
- * A Claude session carried with a moved thread (docs/design/fleet.md, Part
- * 3d): its transcript `projects/<slug>/<sessionId>.jsonl` and its subagents'
+ * A Claude session carried with a moved thread:
+ * its transcript `projects/<slug>/<sessionId>.jsonl` and its subagents'
  * transcripts under `<sessionId>/subagents/` (and `workflows/<runId>/` in
  * there), from the instance's config folder. Not `file-history`, `todos`,
  * `plans` or `shell-snapshots`: checkpoints don't cross a move, and the rest

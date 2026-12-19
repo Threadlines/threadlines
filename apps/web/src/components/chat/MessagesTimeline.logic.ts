@@ -279,7 +279,7 @@ export type MessagesTimelineRow = TimelineRowPlacement &
       }
     | {
         /** A note an agent suggested in this thread, waiting for Keep or
-         *  Discard (docs/design/project-brief-notes.md). Read from the
+         *  Discard. Read from the
          *  computer's project context, not the thread: it is not an approval
          *  or an activity, and nothing that decides the thread needs the user
          *  sees it. Placed after its turn's content (placeNoteSuggestions). */

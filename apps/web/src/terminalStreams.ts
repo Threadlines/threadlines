@@ -1,5 +1,5 @@
 /**
- * The terminal event streams of each environment (docs/terminal.md).
+ * The terminal event streams of each environment.
  *
  * A connection subscribes once to every thread's tab lists and activity (the
  * `metadata` stream, see connectTerminalStreams). A thread's output comes on

@@ -20,7 +20,7 @@ import type * as Stream from "effect/Stream";
  */
 export const PAIRED_DEVICE_SESSION_TTL = Duration.days(90);
 
-/** `peer`: another computer's server, linked to this one (docs/design/fleet.md). */
+/** `peer`: another computer's server, linked to this one. */
 export type SessionRole = "owner" | "client" | "peer";
 /** The roles a client app's session (and so a pairing credential) can have. */
 export type ClientSessionRole = Exclude<SessionRole, "peer">;

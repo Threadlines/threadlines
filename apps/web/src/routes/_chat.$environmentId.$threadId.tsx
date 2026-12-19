@@ -780,7 +780,7 @@ function ChatThreadRouteView() {
     const pending = peekPendingAgentDeviceReveal(currentThreadKey);
     if (pending !== null) applyAgentDeviceReveal(pending);
   }, [applyAgentDeviceReveal, currentThreadKey, deviceStateLoaded, deviceTabAvailable, threadRef]);
-  // A device floating over the chat (docs/design/devices.md). "Open in right
+  // A device floating over the chat. "Open in right
   // panel" docks it on its chip in the Device tab, the way an agent opens one.
   const deviceFloat = useDeviceFloat(currentThreadKey);
   const openFloatingDeviceInPanel = useCallback(

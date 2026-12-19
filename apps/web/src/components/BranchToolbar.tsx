@@ -339,7 +339,7 @@ export const BranchToolbar = memo(function BranchToolbar({
   const envModeLocked = envLocked || (serverThread !== undefined && activeWorktreePath !== null);
 
   // The repository's worktrees made outside Threadlines, while the workspace
-  // can still be chosen (docs/design/worktree-pickup.md). A draft is pointed
+  // can still be chosen. A draft is pointed
   // at the one picked; a saved thread that has not started moves into it.
   const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
   const { candidates: pickupCandidates } = useWorktreePickup({

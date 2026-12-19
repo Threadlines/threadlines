@@ -1,5 +1,5 @@
 /**
- * Child threads in the chat (docs/design/child-threads.md): the threads a
+ * Child threads in the chat: the threads a
  * thread's agent started, the one that started it, and what the user is
  * asked before any start. The sidebar's family rules live in
  * components/Sidebar.logic.ts; the server's in @threadlines/shared/childThreads.

@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * Project notes (docs/design/project-brief-notes.md): notes agents and the
+ * Project notes: notes agents and the
  * user keep for later threads, and agents' notes waiting for the user. A
  * suggestion is never updated, only deleted, so Keep keeps exactly the text
  * the user read.

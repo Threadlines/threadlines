@@ -1,7 +1,7 @@
 /**
  * ScheduledRunTurnEnds - where runtime ingestion hands every turn that ended,
- * once its words are final, so a scheduled task's run (docs/design/fleet.md,
- * Part 6) ends with the turn its own message started. Optional: a server
+ * once its words are final, so a scheduled task's run
+ * ends with the turn its own message started. Optional: a server
  * without scheduled tasks leaves it out.
  *
  * @module ScheduledRunTurnEnds

@@ -4999,7 +4999,7 @@ validation.layer("ProviderServiceLive validation", (it) => {
 });
 
 /**
- * The session fence and the proven stop (docs/design/fleet.md, Part 3b),
+ * The session fence and the proven stop,
  * against an admission whose fenced threads the test sets.
  */
 function makeFencedProviderServiceLayer() {

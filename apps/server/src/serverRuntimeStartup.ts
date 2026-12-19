@@ -465,9 +465,9 @@ export const makeServerRuntimeStartup = Effect.gen(function* () {
   const serverConfig = yield* ServerConfig;
   const keybindings = yield* Keybindings;
   const orchestrationReactor = yield* OrchestrationReactor;
-  // Computer links, when this server has them (docs/design/fleet.md).
+  // Computer links, when this server has them.
   const computerLinkReactors = yield* Effect.serviceOption(ComputerLinkReactors);
-  // Scheduled tasks, when this server has them (docs/design/fleet.md, Part 6).
+  // Scheduled tasks, when this server has them.
   const scheduledTasks = yield* Effect.serviceOption(ScheduledTasks);
   const projectNotesUndo = yield* Effect.serviceOption(ProjectNotesUndo);
   const pushAlerts = yield* Effect.serviceOption(PushAlerts);

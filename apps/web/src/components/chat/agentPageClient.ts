@@ -23,7 +23,7 @@ import { themeFontFamily } from "../../theme/themeFonts";
 import { type ActiveTheme, readActiveTheme, useActiveTheme } from "../../theme/themeStore";
 
 /**
- * The web's side of agent pages (docs/agent-pages.md): the theme a page
+ * The web's side of agent pages: the theme a page
  * is handed, read from the app's live tokens, and the stored versions,
  * fetched once and kept in a small cache.
  */

@@ -1,6 +1,6 @@
 /**
- * How a device's theme choice is written down (docs/design/custom-themes.md,
- * "Applying a theme"). Pure, so the store, its tests and the pre-paint script
+ * How a device's theme choice is written down.
+ * Pure, so the store, its tests and the pre-paint script
  * in index.html agree on one shape.
  *
  * `threadlines:theme` keeps today's bare values for the built-ins (`system`,

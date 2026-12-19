@@ -208,7 +208,7 @@ export const CodexResumeCursorSchema = Schema.Struct({
   threadId: Schema.String,
   /**
    * The rollout's absolute path, when this home's Codex may not know it yet:
-   * a session a move carried here (docs/design/fleet.md, Part 3d). Resumed by
+   * a session a move carried here. Resumed by
    * path, as a side answer's copy is.
    */
   rolloutPath: Schema.optional(Schema.String),
@@ -441,7 +441,7 @@ export interface CodexSessionRuntimeShape {
     CodexSessionRuntimeError
   >;
   /**
-   * MCP Apps (docs/mcp-apps.md), through this thread's MCP servers with no
+   * MCP Apps, through this thread's MCP servers with no
    * model turn: a server's `ui://` resource, a tool call (no approval prompt;
    * the caller has decided it may run), and one server's tools as it
    * declares them now.
@@ -765,8 +765,8 @@ function buildThreadForkParams(input: {
 
 /**
  * What a provider thread opened for this session keeps as its developer
- * instructions: the user's own from Codex's config, then the project's brief
- * (docs/design/project-brief-notes.md). Set on the thread rather than per
+ * instructions: the user's own from Codex's config, then the project's brief.
+ * Set on the thread rather than per
  * turn, because a goal's cold start runs with no `turn/start`. Codex replaces
  * the config's value with the thread's, so the config's comes first; without
  * it (it could not be read) the brief is left out rather than the user's

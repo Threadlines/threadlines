@@ -7559,7 +7559,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     });
 
   /** A finished MCP tool call whose tool ships an app, as the step's
-   *  `mcpApp` (docs/mcp-apps.md); undefined for any other call. Its
+   *  `mcpApp`; undefined for any other call. Its
    *  structured content and `_meta` are only in `tool_use_result`. */
   const claudeMcpAppCall = (
     context: ClaudeSessionContext,
@@ -10901,7 +10901,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         );
 
       // Claude's own Artifact tool put a page on claude.ai. Report it, so the
-      // chat shows the local copy with its link (docs/agent-pages.md). A hook
+      // chat shows the local copy with its link. A hook
       // rather than the tool result in the stream: it names its tool, and it
       // sees a subagent's publish too, which the stream keeps to itself.
       const reportPublishedArtifact: HookCallback = (hookInput) => {
@@ -11865,7 +11865,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       });
 
       // The SDK says which process it started (an option its types leave
-      // out), so a stop can be proven: docs/design/fleet.md, Part 3b.
+      // out), so a stop can be proven.
       let reportedPid: number | undefined;
       const reportingOptions: ClaudeQueryOptions & {
         readonly onProcessSpawned: (pid: number) => void;

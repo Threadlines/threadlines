@@ -1,5 +1,5 @@
 /**
- * Export, made ready to share (docs/design/custom-themes.md, "Sharing"). The
+ * Export, made ready to share. The
  * file never says which thread made the theme and leaves the prompt out unless
  * its author keeps it. A theme that already carries credits (a starter, or
  * someone else's theme) keeps them; one without takes its author's own, which

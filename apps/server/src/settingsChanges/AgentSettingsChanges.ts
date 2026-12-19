@@ -1,5 +1,5 @@
 /**
- * Answers to agents' settings changes (docs/design/agent-settings-changes.md).
+ * Answers to agents' settings changes.
  * Not now ends a waiting card. Change claims it for the app that pressed it,
  * makes this computer's changes in one checked write, and settles by what the
  * write actually did; that app makes the device changes once its claim has

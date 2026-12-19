@@ -1,7 +1,6 @@
 /**
  * DesktopBackground: what keeps Threadlines working for scheduled tasks
- * while nobody looks at it (docs/design/fleet.md, Part 6 and "Background
- * running on Windows and Linux").
+ * while nobody looks at it.
  *
  * - Keep this computer awake for scheduled tasks: while this computer's
  *   server has an active task that runs on its own (a schedule, or an event

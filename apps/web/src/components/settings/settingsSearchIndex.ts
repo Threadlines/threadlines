@@ -27,8 +27,8 @@ import {
 import { SETTINGS_NAV_ITEMS } from "./settingsNavigation";
 
 /**
- * What the settings search finds and how it ranks it
- * (docs/design/settings-search.md): the settings places, plus the things
+ * What the settings search finds and how it ranks it:
+ * the settings places, plus the things
  * Settings lists that aren't places of their own (providers, keyboard
  * shortcuts, skills).
  */

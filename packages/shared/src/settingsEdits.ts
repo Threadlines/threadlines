@@ -1,5 +1,5 @@
 /**
- * Agents' settings changes (docs/design/agent-settings-changes.md): whether a
+ * Agents' settings changes: whether a
  * change is one an agent may ask for, whether its value fits the row, how
  * values read on screen, and the one patch a set of changes writes. The
  * `settings_change` tool, the computer answering a card and the app making

@@ -1,6 +1,6 @@
 /**
  * Android foldables through serve-emu's `/api/fold`: read the posture, fold
- * or unfold (docs/design/devices.md, "Round 2"). Ported from T3 Code's
+ * or unfold. Ported from T3 Code's
  * deviceFold.ts (MIT, see NOTICE), over the device channel.
  */
 import * as Option from "effect/Option";

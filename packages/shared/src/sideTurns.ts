@@ -1,6 +1,6 @@
 /**
  * A thread's live side answers: room agents answering read-only while another
- * agent holds the thread (docs/design/rooms-slice-2.md). A thread runs up to
+ * agent holds the thread. A thread runs up to
  * MAX_LIVE_SIDE_TURNS at once, one per agent, oldest first.
  *
  * The thread carries them as `sideTurns`, and as `sideTurn` (the first) for

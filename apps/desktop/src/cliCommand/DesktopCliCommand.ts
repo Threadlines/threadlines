@@ -1,6 +1,6 @@
 /**
  * DesktopCliCommand: the "Threadlines command" row in Settings › Connections
- * › Agents (docs/design/outside-agents.md, "Putting it on PATH"). Puts this
+ * › Agents. Puts this
  * copy of the app's `threadlines` command on PATH, says whether it's there,
  * and takes it away again.
  *

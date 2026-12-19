@@ -1,5 +1,5 @@
 /**
- * Share to Showcase (docs/design/custom-themes.md, "Showcase"): a theme from
+ * Share to Showcase: a theme from
  * the library goes to the public Threadlines/themes repository as a pull
  * request from the person's own GitHub account, on the computer that holds
  * it. The dialog shows what gets published (the picture, the credit, the

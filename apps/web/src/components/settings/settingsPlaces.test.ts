@@ -6,7 +6,7 @@ import { APP_PLACES, isPlaceId } from "@threadlines/shared/appPlaces";
 import { describe, expect, it } from "vite-plus/test";
 
 /**
- * The drift check for app places (docs/design/app-guide.md, "Testing"): the
+ * The drift check for app places: the
  * settings screens take their words from the catalog, so every settings row
  * and section the catalog names must be on screen as a place, and no settings
  * row or section may write its own title instead of naming its place.

@@ -1,5 +1,5 @@
 /**
- * The app guide's topics (docs/design/app-guide.md, "Topics"): short pages on
+ * The app guide's topics: short pages on
  * how Threadlines works, for agents answering a user's questions about it.
  * Places are named as `{place:<id>}` and become their path and link when the
  * guide answers; a test fails on an id the catalog doesn't know.

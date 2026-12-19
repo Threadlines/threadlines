@@ -1,5 +1,5 @@
 /**
- * Setting up a project on another computer (docs/design/fleet.md, Part 8):
+ * Setting up a project on another computer:
  * the rules the app decides by, pure so every entry point reads the same
  * ones. Which computers can take a copy, whether files may travel to one,
  * and where the copy goes by default.

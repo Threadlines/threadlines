@@ -5,8 +5,8 @@
  * The device hub (and serve-sim/serve-emu inside it) and the agent-device
  * daemon listen on loopback and accept actions there: touch input, app
  * installs, shell commands. A client must reach them only through the device
- * channel, never through the loopback tunnel (docs/design/devices.md, "The hub
- * is never reachable from a client"). That holds for every copy on this
+ * channel, never through the loopback tunnel.
+ * That holds for every copy on this
  * machine, whoever started it -- this server, another Threadlines server, an
  * older release -- so they are found by command line rather than from what
  * this server spawned. Matching by name is for refusing only; nothing here

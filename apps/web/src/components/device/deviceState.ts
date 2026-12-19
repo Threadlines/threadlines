@@ -1,5 +1,5 @@
 /**
- * The device state of each computer on the web side (docs/design/devices.md):
+ * The device state of each computer on the web side:
  * one `subscribeDeviceState` stream per computer, shared by every view that
  * follows it (the Device tab, Settings → Devices, the thread route watching
  * for an agent opening a device) and dropped when the last one leaves. The

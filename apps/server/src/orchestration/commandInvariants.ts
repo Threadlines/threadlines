@@ -33,7 +33,7 @@ export function findProjectById(
   return readModel.projects.find((project) => project.id === projectId);
 }
 
-/** Whether `thread` is its project's lead chat now (docs/design/lead-chat.md). */
+/** Whether `thread` is its project's lead chat now. */
 export function isProjectLeadThread(
   readModel: OrchestrationReadModel,
   thread: Pick<OrchestrationThread, "id" | "projectId">,

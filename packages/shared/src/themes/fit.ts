@@ -1,6 +1,6 @@
 /**
- * Making a theme readable (docs/design/custom-themes.md, "Readability
- * check"): `fitThemeColors` moves every color that fails the check, hue kept,
+ * Making a theme readable:
+ * `fitThemeColors` moves every color that fails the check, hue kept,
  * until it passes, for themes brought in from VS Code and the color editor's
  * Fix. `themeTokenSeed` says which of a theme's own colors each app color
  * comes from, for the editor's inspector.

@@ -1,6 +1,6 @@
 /**
- * Which models an agent may ask a settings card to pick
- * (docs/design/agent-settings-changes.md): ones this computer can run now,
+ * Which models an agent may ask a settings card to pick:
+ * ones this computer can run now,
  * from a provider whose sign-in we know is a plan. A card must not be able to
  * move someone's default onto per-use billing, however plain the card, so a
  * provider we can't tell about is the user's own to choose. The tool checks

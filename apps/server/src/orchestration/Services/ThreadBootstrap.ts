@@ -1,7 +1,7 @@
 /**
  * ThreadBootstrap - setting a thread up and starting its first turn.
  *
- * Two callers, one staged run (docs/design/thread-setup-state.md): cut the
+ * Two callers, one staged run: cut the
  * worktree, then make the thread with its first turn in one decision
  * (`thread.start`), then launch the setup script it claimed. No thread
  * exists before it can work where it should, and every stage checks durable
@@ -14,9 +14,9 @@
  *   from the client's command id, whose receipt is the start's; a retry of
  *   the same command joins the run in flight, finishes an interrupted one, or
  *   is answered from the receipt.
- * - `startChild` sets up a thread an agent started (child threads,
- *   docs/design/child-threads.md), a scheduled task's run, or one a linked
- *   computer asked for (docs/design/fleet.md). Its ids derive from the
+ * - `startChild` sets up a thread an agent started (child threads),
+ * a scheduled task's run, or one a linked
+ *  computer asked for. Its ids derive from the
  *   request; its owner runs it again after a restart.
  *
  * @module ThreadBootstrap
@@ -76,7 +76,7 @@ export class ChildBootstrapError extends Schema.TaggedError<ChildBootstrapError>
 /**
  * Where a child comes from: a thread on this computer (it joins that family,
  * or starts separated when it reports nothing back), a thread on a linked
- * computer (docs/design/fleet.md), recorded as its remote origin, or a
+ * computer, recorded as its remote origin, or a
  * scheduled task's run, recorded as such and in no family.
  */
 export type ChildBootstrapLineage =
@@ -106,7 +106,7 @@ export interface ChildBootstrapInput {
   readonly createdAt: IsoDateTime;
   /**
    * Asked before each stage: false stops the setup there (a request
-   * cancelled meanwhile, docs/design/fleet.md rev 3); nothing is made after
+   * cancelled meanwhile); nothing is made after
    * the last one but the thread itself. Absent: always go on.
    */
   readonly checkpoint?: (stage: ChildBootstrapStage) => Effect.Effect<boolean>;

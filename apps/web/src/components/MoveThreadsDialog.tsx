@@ -1,5 +1,5 @@
 /**
- * "Move threads" (docs/design/fleet.md, Part 3c): several of a computer's
+ * "Move threads": several of a computer's
  * open threads to one linked computer at once, for the moment that computer
  * is about to shut down. Opened from Fleet (a computer's page: "Move threads
  * here…"; this computer's page: "Move threads to another computer…") and

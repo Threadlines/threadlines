@@ -768,7 +768,7 @@ describe("ChildThreadReactor", () => {
     },
   );
 
-  describe("a child errored on a usage limit (docs/design/lead-chat.md, ruling 3)", () => {
+  describe("a child errored on a usage limit", () => {
     const erroredTurn = TurnId.make("child-turn-1");
     const asked = {
       id: CHILD_MESSAGE,

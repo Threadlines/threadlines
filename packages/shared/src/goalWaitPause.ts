@@ -1,6 +1,6 @@
 /**
  * A goal pauses while its thread waits on something that will wake the agent
- * by itself, and carries on when the wait ends (docs/design/goal-wait-pause.md).
+ * by itself, and carries on when the wait ends.
  *
  * An agent working toward a goal often asks for something through a card and
  * gets control back at once: threads to start, a scheduled task, a settings

@@ -1,6 +1,6 @@
 /**
  * The Threads tab: a project's threads on every computer in view, grouped by
- * what needs the user (docs/design/lead-chat.md, "Threads panel"). The
+ * what needs the user. The
  * grouping is projectBoard.logic's; the filing, statuses and pull requests are
  * the sidebar's own (useInboxThreads), so a thread reads the same here as in
  * its sidebar row.

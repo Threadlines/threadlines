@@ -15,8 +15,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlSchema from "effect/sql/SqlSchema";
 
 /**
- * The receiving computer's record of threads linked computers move here
- * (docs/design/fleet.md, Part 3, "Import on B"): one row per (link, transfer
+ * The receiving computer's record of threads linked computers move here:
+ * one row per (link, transfer
  * id), with the manifest as it arrived, the bytes received so far, how far
  * the import got (`stage`), and what it made that it owns until it commits or
  * is cleaned up (the branch and worktree). The thread id is fixed when the
@@ -30,7 +30,7 @@ import * as SqlSchema from "effect/sql/SqlSchema";
  * it as `receiving`, then `staged_awaiting_approval` once every byte is here.
  * `waiting_for_family`: a family member's import waits, every byte staged,
  * for another member (its parent to commit, or the folder it shares to be
- * made; docs/design/fleet.md, Part 3f, review change 2); it holds no slot in
+ * made); it holds no slot in
  * flight, and the asking computer reads it as `importing`.
  */
 export const LinkMoveStatus = Schema.Literals([
@@ -66,7 +66,7 @@ export const LinkMoveRow = Schema.Struct({
   status: LinkMoveStatus,
   /**
    * The asking computer sends the bytes before this computer's user allows
-   * the move (docs/design/fleet.md, Part 3c): under Ask first it is received
+   * the move: under Ask first it is received
    * into staging while it waits, and Allow imports it at once.
    */
   stagedApproval: Schema.Boolean,
@@ -84,7 +84,7 @@ export const LinkMoveRow = Schema.Struct({
   /** An aborted move's clean-up is done. Null on an aborted row: still owed. */
   cleanedAt: Schema.NullOr(IsoDateTime),
   /**
-   * A family member's (docs/design/fleet.md, Part 3f, (g)): the family's key
+   * A family member's: the family's key
    * here, from the link and the family's id. Null: it moves on its own.
    */
   familyKey: Schema.NullOr(Schema.String),

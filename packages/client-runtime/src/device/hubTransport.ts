@@ -1,6 +1,6 @@
 // @effect-diagnostics globalTimers:off - This browser transport runs without an Effect runtime, like the stream client it serves.
 /**
- * The Device tab's way to the device hub (docs/design/devices.md, "Transport").
+ * The Device tab's way to the device hub.
  *
  * Saved computers and the relay carry only the app's WS RPC connection, so the
  * viewer cannot fetch hub URLs or open sockets to them. This turns the device

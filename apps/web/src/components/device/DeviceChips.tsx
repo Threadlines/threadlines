@@ -15,8 +15,8 @@ export interface DeviceChip {
 }
 
 /**
- * The thread's open devices as a row of chips at the top of the Device tab
- * (docs/design/devices.md, "Several devices open at once"). A press shows
+ * The thread's open devices as a row of chips at the top of the Device tab.
+ * A press shows
  * one; double-click or the chip's menu renames it; the menu also closes it;
  * "+" shows the picker. Plain until hover, the shown chip filled.
  */

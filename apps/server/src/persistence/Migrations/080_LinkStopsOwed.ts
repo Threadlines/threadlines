@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * What an unlink still owes (docs/design/fleet.md, Rev 4 "Unlink"), so a
+ * What an unlink still owes, so a
  * failure or a restart part way is finished later.
  *
  * - `link_drains_owed`: an inbound link being unlinked (its access already

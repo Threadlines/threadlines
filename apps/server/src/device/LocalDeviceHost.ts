@@ -1,5 +1,5 @@
 /**
- * This machine as a device host (docs/design/devices.md). Ported from T3
+ * This machine as a device host. Ported from T3
  * Code's LocalDeviceHost.
  *
  * The hub runs as a supervised child on a loopback port, with

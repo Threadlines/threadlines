@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * Child threads (docs/design/child-threads.md): threads an agent starts.
+ * Child threads: threads an agent starts.
  *
  * - `projection_threads.parent_thread_id`, `parent_turn_id`: the thread and
  *   turn whose agent started this one (lineage, set once).

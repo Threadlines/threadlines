@@ -1,5 +1,5 @@
 /**
- * `app_guide`: agents' guide to Threadlines itself (docs/design/app-guide.md).
+ * `app_guide`: agents' guide to Threadlines itself.
  * Served on the room endpoint; every local thread's own agent gets it, even
  * with rooms and agent-started threads off (then it is the only room tool),
  * so "why can't you start threads?" can still be answered. Read-only.

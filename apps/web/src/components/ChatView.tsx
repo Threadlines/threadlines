@@ -1158,7 +1158,7 @@ const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerminalDra
   const worktreePath = serverThread?.worktreePath ?? draftThread?.worktreePath ?? null;
   const threadEffectiveCwd = serverThread?.effectiveCwd ?? null;
   // Where a new tab starts: the thread's folder now. A tab that exists stays
-  // in the folder its shell started in (docs/terminal.md).
+  // in the folder its shell started in.
   const cwd = useMemo(
     () =>
       project
@@ -1697,7 +1697,7 @@ export default function ChatView(props: ChatViewProps) {
   );
 
   // The project's worktrees made outside Threadlines, offered under the
-  // composer (docs/design/worktree-pickup.md): a row points this draft at
+  // composer: a row points this draft at
   // one, and the list makes threads with the composer's model and access.
   const draftProjectId = draftThread?.projectId ?? null;
   const draftWorktreePath = draftThread?.worktreePath ?? null;
@@ -3992,8 +3992,8 @@ export default function ChatView(props: ChatViewProps) {
     storeNewTerminal(activeThreadRef, terminalId);
     setTerminalFocusRequestId((value) => value + 1);
   }, [activeThreadRef, storeNewTerminal]);
-  // A tab the server picked for a suggested command or a script
-  // (docs/terminal-command-runs.md), brought forward with the keyboard in it.
+  // A tab the server picked for a suggested command or a script,
+  // brought forward with the keyboard in it.
   // A tab it just opened may not have reached the tab list yet: it is added
   // here, and kept until the server's list has it.
   const showTerminalTab = useCallback(
@@ -4501,7 +4501,7 @@ export default function ChatView(props: ChatViewProps) {
     ],
   );
   /** A message an MCP app card asked to send: it goes into the composer,
-   *  after anything already typed, for the user to send (docs/mcp-apps.md). */
+   *  after anything already typed, for the user to send. */
   const putMcpAppMessage = useCallback(
     (text: string) => {
       const nextPrompt = appendRestoredFollowUpText(promptRef.current, [text]);
@@ -4540,7 +4540,7 @@ export default function ChatView(props: ChatViewProps) {
 
   // Notes this thread's agents suggested, from its computer's project
   // context. Shown as rows only: nothing that decides the thread needs the
-  // user reads them (docs/design/project-brief-notes.md).
+  // user reads them.
   const keepsProjectNotes = useProjectBriefSupport()(environmentId);
   const noteSuggestions = useThreadNoteSuggestions(
     environmentId,
@@ -9162,7 +9162,7 @@ export default function ChatView(props: ChatViewProps) {
     ],
   );
 
-  // Moving to a linked computer (docs/design/fleet.md, Part 3). From the
+  // Moving to a linked computer. From the
   // move's start the thread is frozen here: its notice is the dock's only
   // one, and a move that can't go on offers a fork to keep working here.
   const resolveComputerLabel = useComputerLabel();
@@ -9480,7 +9480,7 @@ export default function ChatView(props: ChatViewProps) {
     };
 
     // The thread is made with its first turn in one step on the server, so a
-    // failure leaves nothing behind (docs/design/thread-setup-state.md).
+    // failure leaves nothing behind.
     await api.orchestration
       .dispatchCommand({
         type: "thread.turn.start",

@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 /**
- * Agent pages on disk (docs/agent-pages.md).
+ * Agent pages on disk.
  *
  * Each published version is one file, stored exactly as the agent wrote it
  * once its local images are inlined:
@@ -37,7 +37,7 @@ const formatMib = (bytes: number) => `${(bytes / MIB).toFixed(1)} MiB`;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const isPageFileId = (id: string) => UUID.test(id);
 
-/** A theme's version file is the theme itself (docs/design/custom-themes.md). */
+/** A theme's version file is the theme itself. */
 export const pageFileExtension = (kind: AgentPageKind) =>
   kind === "markdown" ? "md" : kind === "theme" ? "json" : "html";
 

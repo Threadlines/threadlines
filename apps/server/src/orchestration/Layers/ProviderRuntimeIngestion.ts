@@ -1007,7 +1007,7 @@ function orchestrationSessionStatusFromRuntimeState(
 const make = Effect.gen(function* () {
   const orchestrationEngine = yield* OrchestrationEngineService;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
-  // Hiding a printed key (docs/design/secret-scrubbing.md, "Streams"): the
+  // Hiding a printed key: the
   // provider hook hides whole values in each event; text ingestion appends
   // piece by piece is held here, per buffer, so a key split across pieces is
   // hidden where the pieces are joined. Whole snapshots get a whole-value check.
@@ -2991,7 +2991,7 @@ const make = Effect.gen(function* () {
 
   // ---------------------------------------------------------------------------
   // Side answers: a room agent answering read-only in its own runtime while
-  // another agent holds the thread (docs/design/rooms-slice-2.md). Its events
+  // another agent holds the thread. Its events
   // carry `sideTurnId`. They become the answer message and its steps, in the
   // side answer's own lane, and never touch the session, the latest turn,
   // checkpoints, diffs, or background task counts.
@@ -3266,8 +3266,8 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * A moved thread's carried agent session ended a turn (docs/design/fleet.md,
-   * Part 3d). One that succeeded proves the session: its conversation is no
+   * A moved thread's carried agent session ended a turn.
+   * One that succeeded proves the session: its conversation is no
    * longer owed (`resumed`). One that failed because the session's contents
    * can't be used on this account or version (isCarriedSessionRejection)
    * falls back once: the session is dropped and its cursor forgotten first,
@@ -3403,7 +3403,7 @@ const make = Effect.gen(function* () {
       child.interactionMode !== "plan" &&
       !hasTerminalVerificationForTurn(child.verification, input.turnId);
     // A thread a linked computer's agent started here answers through the
-    // link ledger (docs/design/fleet.md, "Records on B"), by the same rules.
+    // link ledger, by the same rules.
     if ((child.remoteOrigin ?? null) !== null) {
       if (Option.isSome(remoteRequestTurnEnds)) {
         const turn = yield* projectionTurnRepository
@@ -3582,7 +3582,7 @@ const make = Effect.gen(function* () {
 
   /**
    * A finished MCP call whose tool ships an app: the call is kept for its
-   * card before the step that names it is appended (docs/mcp-apps.md). A side
+   * card before the step that names it is appended. A side
    * answer's call is kept for its agent's own session, never as that
    * session's, so the card asks before any of the app's calls run.
    */
@@ -3663,7 +3663,7 @@ const make = Effect.gen(function* () {
           })
           .pipe(Effect.ignoreCause({ log: true }));
       }
-      // A move's stop ends them on purpose: it carries them (docs/design/fleet.md, Part 3e, (b)).
+      // A move's stop ends them on purpose: it carries them.
       const movingTo = (thread.pendingMove ?? thread.move ?? null)?.target.label;
       for (const [index, ended] of (event.payload.ended ?? []).entries()) {
         yield* appendCheckBackActivity({
@@ -5273,8 +5273,8 @@ const make = Effect.gen(function* () {
               pendingMessageId: endedTurn?.pendingMessageId ?? null,
             });
           }
-          // A moved thread's carried session proves itself by its first turn
-          // (docs/design/fleet.md, Part 3d), and so does each room agent's
+          // A moved thread's carried session proves itself by its first turn,
+          // and so does each room agent's
           // own (Part 3f, (i)).
           const endedAgent = event.participantId ?? null;
           const endedAgentSession =

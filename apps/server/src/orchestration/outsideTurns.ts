@@ -1,6 +1,5 @@
 /**
- * Outside agents' turns and answers (docs/design/outside-agents.md, "The live
- * ceiling"; docs/design/assistants.md, "Build plan: step 3"): when one may
+ * Outside agents' turns and answers: when one may
  * start or reach an agent. The decider applies these to every
  * `thread.turn.start` and `thread.user-input.respond` carrying `fromOutside`,
  * serialized against the user's own sends and access changes, so it is the

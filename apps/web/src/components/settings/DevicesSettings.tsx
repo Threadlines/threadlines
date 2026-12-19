@@ -62,7 +62,7 @@ const PLATFORMS: ReadonlyArray<DevicePlatform> = ["ios", "android"];
 /**
  * Settings › Devices: whether the Device tab shows this computer's iOS
  * Simulators and Android Emulators, whether agents can use them, and the
- * versions of the tools Threadlines installs for them (docs/design/devices.md).
+ * versions of the tools Threadlines installs for them.
  * Always the app's own computer.
  */
 export function DevicesSettingsPanel() {

@@ -9,7 +9,7 @@ import type {
 
 /**
  * When the composer asks the server to start a thread's stopped agent while
- * the user types (docs/early-agent-start.md). The composer fires on the
+ * the user types. The composer fires on the
  * leading edge of typing after a short settling delay that continued typing
  * does not reset, then sends what `nextAgentWarmUp` returns.
  */

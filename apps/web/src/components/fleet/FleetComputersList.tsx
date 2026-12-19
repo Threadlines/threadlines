@@ -147,7 +147,7 @@ function ComputerGlyph({ computer }: { readonly computer: FleetComputer | null }
 
 /**
  * Fleet's list beside the rail: All computers (the graph page), then every
- * computer in the fleet, this one first (docs/design/fleet.md, R4.1). Each
+ * computer in the fleet, this one first. Each
  * row opens that computer's page. A computer still being added says so with
  * its comparison number and Cancel. "+" connects another computer. Phones
  * and tablets stay in Settings › Connections and are not listed.

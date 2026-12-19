@@ -1,6 +1,6 @@
 /**
- * How the `threadlines` command ends (docs/design/outside-agents.md, "Exit
- * codes"). A command prints its own message, then fails with CommandExit;
+ * How the `threadlines` command ends.
+ * A command prints its own message, then fails with CommandExit;
  * runMain exits with its code and prints nothing more.
  */
 import * as Data from "effect/Data";

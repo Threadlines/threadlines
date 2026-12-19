@@ -72,8 +72,8 @@ export type ServerAuthSessionMethod = typeof ServerAuthSessionMethod.Type;
 
 /**
  * Who a session belongs to: the computer's `owner`, a paired `client` app,
- * or a `peer`, another computer's Threadlines server linked to this one
- * (docs/design/fleet.md). A peer session only ever reaches the `/peer`
+ * or a `peer`, another computer's Threadlines server linked to this one.
+ * A peer session only ever reaches the `/peer`
  * endpoint; `/ws` and every HTTP route refuse it.
  */
 export const AuthSessionRole = Schema.Literals(["owner", "client", "peer"]);

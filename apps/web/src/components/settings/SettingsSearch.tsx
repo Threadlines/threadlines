@@ -37,7 +37,7 @@ import { useSettingsSearchStore } from "./settingsSearchStore";
 import { settingsSearchItemTarget, useOpenSettingsResult } from "./settingsSearchNavigation";
 
 /**
- * Settings search (docs/design/settings-search.md): the field, and the
+ * Settings search: the field, and the
  * results that stand in for the page while it holds a query. Each result is
  * the setting's own row, with a line under it saying where it lives; that
  * line opens the page at the setting.

@@ -3,8 +3,8 @@ import * as Schema from "effect/Schema";
 import { NonNegativeInt } from "./baseSchemas.ts";
 
 /**
- * The messages between the backdrop frame and the art worker it runs
- * (docs/design/custom-themes.md, "The backdrop runtime"). The frame (our
+ * The messages between the backdrop frame and the art worker it runs.
+ * The frame (our
  * code) bakes the worker's generation and the theme's palette into the
  * worker's script, then pulls frames: it sends a `tick`, and the worker's
  * prelude runs the theme's `draw` once and answers with its buffers,

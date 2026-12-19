@@ -1,6 +1,6 @@
 /**
- * The composer notice for a thread moving, or moved, to a linked computer
- * (docs/design/fleet.md, Part 3), on the computer it leaves.
+ * The composer notice for a thread moving, or moved, to a linked computer,
+ * on the computer it leaves.
  *
  * From the moment a move starts the thread is frozen here, so this notice is
  * the only one the dock shows: how far the move got, with Cancel, until the
@@ -453,7 +453,7 @@ const MOVED_SWITCHES_DISMISSALS_STORAGE_KEY = "threadlines:moved-switches-dismis
 
 /**
  * The pull request switches a thread had on before it moved here, which
- * arrive off (docs/design/fleet.md, Part 3e, (c)): what was on there, with
+ * arrive off: what was on there, with
  * Turn on, which flips each one here as the user would. Gone once any switch
  * is set here (the server clears the offer), or dismissed on this device.
  */

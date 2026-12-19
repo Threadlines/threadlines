@@ -34,7 +34,7 @@ export interface ProviderCommandReactorShape {
 
   /**
    * The user is typing a message for a thread's agent: start its stopped
-   * session early, where that applies (docs/early-agent-start.md). Only
+   * session early, where that applies. Only
    * queues the work; never fails.
    */
   readonly warmUp: (input: OrchestrationWarmUpTurnInput) => Effect.Effect<void>;

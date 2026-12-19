@@ -23,7 +23,7 @@ import { getPickerModelName } from "./providerIconUtils";
 
 /**
  * A thread this thread's agent asked another computer to start, waiting for
- * that computer's user (docs/design/fleet.md, Part 2 "Ask first"). Docked
+ * that computer's user. Docked
  * above the message box in the thread that asked, where the conversation
  * says why: what would start, the agent and access it would get, the
  * instructions in full, then Deny and Allow. The answer goes to the computer

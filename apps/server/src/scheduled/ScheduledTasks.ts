@@ -1,6 +1,6 @@
 /**
  * ScheduledTasks: this computer's scheduled tasks and the scheduler that runs
- * them (docs/design/fleet.md, Part 6, with its rev 2 and rev 3 changes).
+ * them.
  *
  * - Every 30 seconds each active task whose next slot has come is claimed in
  *   one transaction (ScheduledTaskRepository.claimSlot): its next slot moves
@@ -342,7 +342,7 @@ export interface ScheduledTasksShape {
     "recorded" | "recorded_with_problems" | "not_a_run" | "not_this_turn" | "already_ended"
   >;
   readonly onTurnEnd: ScheduledRunTurnEndsShape["onTurnEnd"];
-  // Event tasks (docs/design/event-tasks.md) ---------------------------------
+  // Event tasks ---------------------------------
   /** An event task's addresses: through the relay (once it gave one), and on this computer. */
   readonly webhookAddress: (
     input: ScheduledTaskIdInput,
@@ -426,7 +426,7 @@ const isPauseOnly = (input: ScheduledTaskUpdateInput): boolean =>
     ([key, value]) => key === "id" || key === "status" || value === undefined,
   );
 
-/** Why an agent's change to an event task is refused (docs/design/event-tasks.md, "Safety defaults"). */
+/** Why an agent's change to an event task is refused. */
 export const AGENT_EVENT_CREATE = "Only a person can set up an event task.";
 export const AGENT_EVENT_CONVERT = "Only a person can make a task start on events.";
 export const AGENT_EVENT_CHANGE =
@@ -2612,7 +2612,7 @@ const make = Effect.gen(function* () {
     });
 
   // ---------------------------------------------------------------------------
-  // Event tasks (docs/design/event-tasks.md)
+  // Event tasks
   // ---------------------------------------------------------------------------
 
   // Typed outright: the pipeline launches through forkLaunchRun, and launches

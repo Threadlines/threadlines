@@ -1355,7 +1355,7 @@ export class HostCore {
 
   // ----- hooks ------------------------------------------------------------------
   //
-  // Event tasks' addresses (docs/design/event-tasks.md). The host changes its
+  // Event tasks' addresses. The host changes its
   // hooks only with a revision, and a call applies only if its revision is
   // newer than the last applied one, so a late or reordered call can't undo a
   // newer one. Deliveries are stored sealed to the host's hook key and wait

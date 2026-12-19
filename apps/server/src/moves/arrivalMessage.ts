@@ -1,7 +1,7 @@
 /**
  * The message Threadlines writes for a thread's agent when the thread moved,
- * or when its move didn't happen (docs/design/fleet.md, Part 3e, "The
- * arrival message" and "Put back"): what the move's stop took from it (a
+ * or when its move didn't happen:
+ * what the move's stop took from it (a
  * goal that was working, check-backs that ended with its session) and what
  * to do about each. It is queued ahead of the user's own messages and sent
  * like any of them, so the agent gets its conversation first (a carried

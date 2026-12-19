@@ -45,7 +45,7 @@ import {
 import { DeviceWorkspace } from "./DeviceWorkspace";
 
 /**
- * The Device tab (docs/design/devices.md): setup on first use, the device
+ * The Device tab: setup on first use, the device
  * picker, and the thread's open devices as chips above the one shown. Stays
  * mounted while its tab is in the strip; `visible` says whether it is the
  * tab on screen, and only then does the shown device stream. Hidden chips

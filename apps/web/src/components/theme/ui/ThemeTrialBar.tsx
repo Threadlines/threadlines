@@ -1,6 +1,6 @@
 /**
- * The theme layer every window carries (docs/design/custom-themes.md,
- * "Trying"): the "Keep Aurora?" bar that every trial shows, the import
+ * The theme layer every window carries:
+ * the "Keep Aurora?" bar that every trial shows, the import
  * dialog, the color editor while it's open, and dropping a theme file
  * anywhere on the window. The bar and the
  * dialog are a chunk of their own (ThemeTrialBarContent.tsx), fetched the

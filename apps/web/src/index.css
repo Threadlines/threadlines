@@ -718,7 +718,7 @@ html[data-glass][data-glass-framed][data-glass-page="art"]
   }
 }
 
-/* Glass (docs/design/custom-themes.md, "Glass in the app"): only while the
+/* Glass: only while the
    active theme has live art, set on <html> by theme/themeApply.ts. The art
    is drawn behind the page (ThemeBackdropLayer); while it runs, its frame
    frosts and tints each calm zone itself, so these surfaces turn clear and

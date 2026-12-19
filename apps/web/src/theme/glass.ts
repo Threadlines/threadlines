@@ -1,6 +1,6 @@
 /**
- * How much tint each glass surface gets (docs/design/custom-themes.md, "Glass
- * in the app" and "The backdrop runtime"). Pure.
+ * How much tint each glass surface gets.
+ * Pure.
  *
  * - The floors are the theme's `glass`, every surface moved by the user's
  *   Glass slider (0 to 100): solid at 0, the theme's own at 50, clear at 100.

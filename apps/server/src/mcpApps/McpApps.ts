@@ -1,5 +1,5 @@
 /**
- * MCP app cards (docs/mcp-apps.md): an MCP tool call whose tool ships a
+ * MCP app cards: an MCP tool call whose tool ships a
  * `ui://` view shows that view in the chat, under the step that ran it.
  *
  * Runtime ingestion records each such call (`recordCall`) with the agent and

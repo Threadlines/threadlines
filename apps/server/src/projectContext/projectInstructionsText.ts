@@ -1,6 +1,6 @@
 /**
- * The project's text an agent's session starts with, as the agent reads it
- * (docs/design/project-brief-notes.md, "What an agent is told"). The brief is
+ * The project's text an agent's session starts with, as the agent reads it.
+ * The brief is
  * the user's words, framed as their standing instructions.
  */
 export function projectInstructionsText(input: {

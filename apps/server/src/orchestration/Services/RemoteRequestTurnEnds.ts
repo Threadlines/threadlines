@@ -1,7 +1,7 @@
 /**
  * RemoteRequestTurnEnds - where runtime ingestion hands a turn that ended in
- * a thread a linked computer's agent started here (docs/design/fleet.md,
- * "Records on B"). Called at the same point a local child's answer goes back
+ * a thread a linked computer's agent started here.
+ * Called at the same point a local child's answer goes back
  * to its parent: once the turn's words are final. Optional: a server without
  * computer links leaves it out.
  *

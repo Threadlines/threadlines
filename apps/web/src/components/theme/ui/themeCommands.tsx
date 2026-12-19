@@ -1,6 +1,6 @@
 /**
- * The command palette's theme commands (docs/design/custom-themes.md,
- * "Switching"): "Change theme…" lists every theme a device can wear and
+ * The command palette's theme commands:
+ * "Change theme…" lists every theme a device can wear and
  * switches the way Settings does; "Use default theme" is the escape hatch,
  * always there, whatever the theme looks like.
  */

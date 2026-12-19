@@ -232,7 +232,7 @@ const makeTools = (options: {
   readonly moves?: ThreadToolMoves;
   /** The command queue can refuse even after the tool initially accepted the caller. */
   readonly archiveUnavailable?: boolean;
-  /** The project's lead chat (docs/design/lead-chat.md). */
+  /** The project's lead chat. */
   readonly leadThreadId?: ThreadId;
 }) =>
   Effect.gen(function* () {
@@ -1325,7 +1325,7 @@ describe("thread_list", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Linked computers (docs/design/fleet.md, Part 2)
+// Linked computers
 // ---------------------------------------------------------------------------
 
 const MAC_MINI = EnvironmentId.make("env-mac-mini");

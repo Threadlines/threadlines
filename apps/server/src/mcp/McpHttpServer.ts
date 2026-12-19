@@ -83,7 +83,7 @@ export function mcpCommandsEndpointUrl(port: number): string {
   return `http://127.0.0.1:${port}${MCP_COMMANDS_ROUTE_PATH}`;
 }
 
-/** The device tools' endpoint (McpDeviceServer, docs/design/devices.md): its
+/** The device tools' endpoint (McpDeviceServer): its
  *  own server, so a provider lists them only for sessions with `deviceTools`. */
 export const MCP_DEVICE_ROUTE_PATH = "/mcp/device";
 

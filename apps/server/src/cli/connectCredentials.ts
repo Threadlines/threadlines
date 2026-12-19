@@ -1,6 +1,6 @@
 /**
- * The `threadlines` command's sign-ins on this computer
- * (docs/design/outside-agents.md, "The token"): `cli/connections.json` in the
+ * The `threadlines` command's sign-ins on this computer:
+ * `cli/connections.json` in the
  * data folder, readable only by the user (folder 0700, file 0600), one entry
  * per resource.
  *

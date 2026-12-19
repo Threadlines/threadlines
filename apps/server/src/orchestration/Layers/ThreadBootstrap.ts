@@ -1,8 +1,7 @@
 /**
  * ThreadBootstrap - see Services/ThreadBootstrap.ts.
  *
- * Both callers build a setup plan and hand it to one staged run
- * (docs/design/thread-setup-state.md):
+ * Both callers build a setup plan and hand it to one staged run:
  *
  * 1. worktree: a worktree on the plan's branch, reusing one an interrupted
  *    run left (or its branch alone, if git stopped between making the branch

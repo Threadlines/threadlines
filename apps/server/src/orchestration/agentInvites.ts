@@ -1,5 +1,5 @@
 /**
- * Agent invites on the server (docs/design/rooms-agent-invites.md): which
+ * Agent invites on the server: which
  * providers an agent may invite, how each is paid for, and the checks the
  * user's answer passes before it reaches the decider.
  *

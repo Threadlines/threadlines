@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 /**
- * Event tasks (docs/design/event-tasks.md): scheduled tasks that start when
+ * Event tasks: scheduled tasks that start when
  * an outside service sends a webhook.
  *
  * - `scheduled_task_webhooks`: an event task's address. `hook_id` and

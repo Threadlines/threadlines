@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 /**
- * Proof that an agent's processes are gone (docs/design/fleet.md, Part 3b,
- * "Confirmed teardown"). A driver tracks each agent process it starts here,
+ * Proof that an agent's processes are gone.
+ * A driver tracks each agent process it starts here,
  * by session key; its stop path calls `beforeStop` while the process still
  * lives, which notes every process it started (in any process group, so a
  * shell an agent put in a group of its own is found too); and

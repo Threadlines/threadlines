@@ -1,7 +1,7 @@
 /**
  * Which drivers can run a room's side answer here: a locked-down,
  * read-only runtime that cannot edit, ask the user, or load the user's or
- * the project's hooks, plugins and MCP servers (docs/design/rooms-slice-2.md).
+ * the project's hooks, plugins and MCP servers.
  *
  * Independent reviews can also use a fresh isolated runtime or a captured
  * diff without tools. Each additional provider advertises that separately.

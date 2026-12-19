@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - SHA-256 of a downloaded extension, and its zip's bytes
 /**
- * VS Code themes (docs/design/custom-themes.md, "VS Code themes"): color
+ * VS Code themes: color
  * themes from extensions on the Open VSX store, turned into Threadlines
  * themes to try.
  *

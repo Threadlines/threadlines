@@ -14,7 +14,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlSchema from "effect/sql/SqlSchema";
 
 /**
- * This server's own links to other computers (docs/design/fleet.md, Part 1):
+ * This server's own links to other computers:
  * where each computer is, and how this server signs in there as a `peer`
  * device. The device's keys live in the server secret store, never here.
  */

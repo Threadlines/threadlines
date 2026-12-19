@@ -777,7 +777,7 @@ export interface InboxThreadRowProps {
    * header, which already names the project. Default on.
    */
   showProjectMark?: boolean | undefined;
-  /** Its project's lead chat (docs/design/lead-chat.md): a mark before the title. */
+  /** Its project's lead chat: a mark before the title. */
   isLead?: boolean | undefined;
   isActive: boolean;
   jumpLabel: string | null;
@@ -2052,8 +2052,8 @@ export interface InboxLinkRequestRowProps {
 }
 
 /**
- * A thread another computer's agent asked to start, waiting for the user
- * (docs/design/fleet.md, Part 2 "Ask first"). Marked as a request, not a
+ * A thread another computer's agent asked to start, waiting for the user.
+ * Marked as a request, not a
  * thread: it leads with what would start, then which thread on which
  * computer asked, with Deny and Allow. A move (Part 3) leads with the thread,
  * then which computer wants to move it where, what goes with it and where it
@@ -2206,8 +2206,8 @@ export interface InboxMoveGroupRowProps {
 }
 
 /**
- * Several moves from one computer waiting for the user (docs/design/fleet.md,
- * Part 3c): one row, "Mac wants to move 3 threads to Windows PC", the
+ * Several moves from one computer waiting for the user:
+ * one row, "Mac wants to move 3 threads to Windows PC", the
  * threads' titles with how much of each is here already, and Don't allow and
  * Allow all. Clicking it opens Fleet, where each move has its own Allow.
  */

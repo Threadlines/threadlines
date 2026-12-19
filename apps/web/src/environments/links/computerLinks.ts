@@ -1,5 +1,5 @@
 /**
- * Computer links as this app sees them (docs/design/fleet.md, Rev 4).
+ * Computer links as this app sees them.
  *
  * Every connected computer whose server reports `computerLinks` streams its
  * links snapshot (`links.subscribe`): its own links to other computers

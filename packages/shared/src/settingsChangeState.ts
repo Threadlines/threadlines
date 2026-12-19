@@ -1,5 +1,5 @@
 /**
- * Agents' settings changes on a thread (docs/design/agent-settings-changes.md),
+ * Agents' settings changes on a thread,
  * folded from its events. The projector, the projection pipeline and the web
  * store all fold with these, so a snapshot and live events agree on the card
  * and on Pending Approval. Each returns the same array when nothing changed.

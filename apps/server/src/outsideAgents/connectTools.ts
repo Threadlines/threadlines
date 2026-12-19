@@ -1,6 +1,6 @@
 /**
- * The tools an outside agent gets on `/mcp/connect`, described to its model
- * (docs/design/outside-agents.md, "The MCP server"). The `threadlines`
+ * The tools an outside agent gets on `/mcp/connect`, described to its model.
+ * The `threadlines`
  * command calls the same tools and decodes the same results.
  *
  * House rules, as for the thread tools Threadlines' own agents have

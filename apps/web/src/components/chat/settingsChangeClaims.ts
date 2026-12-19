@@ -1,6 +1,6 @@
 /**
- * Answering an agent's settings change from this app
- * (docs/design/agent-settings-changes.md, "Answering"). Change sends a claim
+ * Answering an agent's settings change from this app.
+ * Change sends a claim
  * to the thread's own computer; this app makes the device changes only once
  * that claim has won, learned from the answer or, when the answer was lost,
  * from the thread's live state settling with this app's claim. Each claim

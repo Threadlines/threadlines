@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - Brotli for reading a font's notice, and the home folder `gh` runs in
 /**
- * The Showcase (docs/design/custom-themes.md, "Showcase"): themes people
+ * The Showcase: themes people
  * shared, in the public Threadlines/themes repository.
  *
  * Reading it: the list (`index.json`) and every file it points to come from

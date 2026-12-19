@@ -12,7 +12,7 @@ import { ProjectScript } from "./orchestration.ts";
 import { PROJECT_BRIEF_MAX_CHARS } from "./projectContext.ts";
 
 /**
- * Setting up a project on another computer (docs/design/fleet.md, Part 8).
+ * Setting up a project on another computer.
  * The app reads what to clone and the ticked ignored files from the source
  * computer, then starts one job on the target computer, which clones, writes
  * the files and adds the project on its own.

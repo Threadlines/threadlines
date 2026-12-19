@@ -1,6 +1,6 @@
 /**
- * What a thread carries when it moves (docs/design/fleet.md, Part 3e,
- * "Shared pieces"): its goal, check-backs, pull request switches, General
+ * What a thread carries when it moves:
+ * its goal, check-backs, pull request switches, General
  * Chats folder, queued messages and plans, its room (Part 3f, (i)) and the
  * marks outside work left on its agents, and which of the other computer's
  * capabilities each needs. One pure description for the three that must
@@ -104,8 +104,8 @@ export const ALL_MOVE_TAKES: ThreadMoveTakes = {
 };
 
 /**
- * A message from the thread's own family (docs/design/fleet.md, Part 3f,
- * (g)): a child's answer queued in its parent, here or from another
+ * A message from the thread's own family:
+ * a child's answer queued in its parent, here or from another
  * computer, or its parent's request queued in a child. A lead chat's pass
  * isn't one: the lead never moves.
  */
@@ -123,8 +123,8 @@ export const isFamilyQueued = (
 };
 
 /**
- * Whether what acts for a thread's family stops for it (docs/design/fleet.md,
- * Part 3f, rule 5 and review change 4): from the move's stop on (`quiescing`)
+ * Whether what acts for a thread's family stops for it:
+ * from the move's stop on (`quiescing`)
  * and while it is frozen or moved away. A move still waiting (`waiting`)
  * lets the answers it waits for keep settling.
  */
@@ -223,7 +223,7 @@ export const interruptedOf = (
 ): ThreadMoveInterrupted | undefined =>
   thread.move?.interrupted ?? thread.pendingMove?.interrupted ?? undefined;
 
-/** What `thread` carries if it moves now (docs/design/fleet.md, Part 3e). */
+/** What `thread` carries if it moves now. */
 export function threadMoveCarry(
   view: ThreadMoveCarryView,
   thread: OrchestrationThread,

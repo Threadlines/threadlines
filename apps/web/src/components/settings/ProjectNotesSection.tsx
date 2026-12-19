@@ -1,5 +1,5 @@
 /**
- * Settings › Instructions › Notes (docs/design/project-brief-notes.md): the
+ * Settings › Instructions › Notes: the
  * picked project's notes on the picked computer only (notes don't sync
  * between computers) and the suggestions waiting there. The one setting for
  * what agents' notes become is on Agent abilities (ProjectNotesModeRow).

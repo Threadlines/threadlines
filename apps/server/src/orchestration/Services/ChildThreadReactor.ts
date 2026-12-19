@@ -1,6 +1,5 @@
 /**
- * ChildThreadReactor - the server's side of threads an agent starts
- * (docs/design/child-threads.md).
+ * ChildThreadReactor - the server's side of threads an agent starts.
  *
  * Sets up each child once its request is cleared to start, settles an answer
  * that was waiting on a child's background work once the child goes quiet,

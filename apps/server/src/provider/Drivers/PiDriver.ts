@@ -1,5 +1,5 @@
 /**
- * PiDriver — `ProviderDriver` for Pi (docs/providers/pi-plan.md).
+ * PiDriver — `ProviderDriver` for Pi.
  *
  * Each thread runs its own `pi --mode rpc` with the Threadlines extension
  * (see PiAdapter); status checks, titles and the sign-in terminal start

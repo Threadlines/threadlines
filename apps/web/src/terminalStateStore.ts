@@ -1,6 +1,6 @@
 /**
  * Single Zustand store for terminal UI state keyed by scoped thread identity:
- * which tabs a thread's drawer shows and how (docs/terminal.md), and what
+ * which tabs a thread's drawer shows and how, and what
  * their shells are doing. The tab list follows the server's when it keeps
  * one; how the drawer is laid out (splits, the active tab, open, height)
  * stays per device. Output never comes through here (terminalStreams.ts).

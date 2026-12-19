@@ -1,6 +1,6 @@
 /**
- * The rules outside agents' OAuth requests are read by
- * (docs/design/outside-agents.md, "Sign-in"): registration (stateless DCR),
+ * The rules outside agents' OAuth requests are read by:
+ * registration (stateless DCR),
  * the authorization request and the token request. Pure: the sign-in
  * service holds the state, `oauthHttp.ts` the HTTP.
  */

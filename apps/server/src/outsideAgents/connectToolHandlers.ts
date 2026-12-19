@@ -1,6 +1,6 @@
 /**
- * What an outside agent's tools do (docs/design/outside-agents.md, "The MCP
- * server" and "Threads an outside agent starts"). The `/mcp/connect`
+ * What an outside agent's tools do.
+ * The `/mcp/connect`
  * middleware names the connection (McpConnectInvocation); every handler
  * then:
  *

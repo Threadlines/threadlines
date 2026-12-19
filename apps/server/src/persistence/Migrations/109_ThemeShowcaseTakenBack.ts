@@ -3,7 +3,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 /**
  * Whether a share that wasn't added was taken back by the person who shared
- * it (docs/design/custom-themes.md, "Showcase"): `taken_back` on
+ * it: `taken_back` on
  * `theme_showcase_submissions`, null until the pull request's close has been
  * looked at, so shares from before this are looked at once.
  *

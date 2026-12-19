@@ -1,5 +1,5 @@
 /**
- * Event tasks' storage (docs/design/event-tasks.md, "Storage"): each task's
+ * Event tasks' storage: each task's
  * address, its relay hooks and secret generations, the events it was sent
  * (the queue and the log in one table), the duplicate check's record, and
  * which thread each issue or pull request runs in. One computer's own, beside

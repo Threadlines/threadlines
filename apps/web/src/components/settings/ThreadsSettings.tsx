@@ -667,7 +667,7 @@ export function AgentPagesRow() {
   );
 }
 
-/** `ask_user_to_run` (docs/terminal-command-runs.md): on unless turned off. */
+/** `ask_user_to_run`: on unless turned off. */
 export function CommandRequestsRow() {
   const settings = useSettings();
   const requestsOn = settings.enableCommandRequests !== false;
@@ -694,7 +694,7 @@ export function CommandRequestsRow() {
   );
 }
 
-/** Early agent starts (docs/early-agent-start.md): on unless turned off. */
+/** Early agent starts: on unless turned off. */
 export function StartAgentsWhileTypingRow() {
   const settings = useSettings();
   const startOn = settings.startAgentsWhileTyping !== false;
@@ -936,8 +936,8 @@ export function ContinueAfterRestartRow() {
 }
 
 /**
- * Whether the thread's agent may bring in another agent for a review
- * (docs/design/rooms-agent-invites.md). A setting of this computer's server:
+ * Whether the thread's agent may bring in another agent for a review.
+ * A setting of this computer's server:
  * the agents ask through it.
  */
 export function AgentInvitesRow({ nested = false }: { readonly nested?: boolean }) {
@@ -991,8 +991,8 @@ export function AgentInvitesRow({ nested = false }: { readonly nested?: boolean 
 }
 
 /**
- * Whether the thread's agent may start threads of its own
- * (docs/design/child-threads.md). A setting of this computer's server, like
+ * Whether the thread's agent may start threads of its own.
+ * A setting of this computer's server, like
  * invites, but independent of Rooms: a thread with one agent can start them.
  */
 export function AgentThreadsRow() {
@@ -1041,8 +1041,8 @@ export function AgentThreadsRow() {
 
 /**
  * Whether a thread an agent starts or messages may work in another thread's
- * checkout instead of a new worktree (docs/design/child-threads.md,
- * "Workspaces"). Off unless chosen: two threads then share one set of files.
+ * checkout instead of a new worktree.
+ * Off unless chosen: two threads then share one set of files.
  * It rides on agents starting threads, so it is off while that is.
  */
 export function AgentThreadsShareWorktreesRow({ nested = false }: { readonly nested?: boolean }) {

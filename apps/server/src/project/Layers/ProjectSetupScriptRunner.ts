@@ -72,7 +72,7 @@ const makeProjectSetupScriptRunner = Effect.gen(function* () {
 
       // Like any command Threadlines starts for the user, the script takes a
       // free tab (the thread's first tab, or its own from before, unused)
-      // before it opens a new one (docs/terminal-command-runs.md).
+      // before it opens a new one.
       const tab = {
         threadId: input.threadId,
         cwd,

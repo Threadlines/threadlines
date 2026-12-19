@@ -1,6 +1,6 @@
 /**
  * The handlers behind `project_note_read` and `project_note_write`
- * (projectNoteTools.ts, docs/design/project-brief-notes.md). Reads go through
+ * (projectNoteTools.ts). Reads go through
  * the one agent-side projection (ProjectContext.agentNotes), judged by the
  * access the calling runtime actually runs with. A write records the most
  * access its writer is known to hold: the thread's access and mode, the
