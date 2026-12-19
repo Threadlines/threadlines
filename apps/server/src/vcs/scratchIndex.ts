@@ -73,6 +73,10 @@ const completeOutput = (result: { readonly stdout: string; readonly stdoutTrunca
     ? Effect.fail(TRUNCATED_GIT_OUTPUT)
     : Effect.succeed(result.stdout);
 
+// On Windows, probing hundreds of missing files costs less than starting Git.
+export const attributeProbeMode = (folderCount: number, platform = process.platform) =>
+  folderCount <= (platform === "win32" ? 1_024 : 2_000) ? "direct" : "check_ignore";
+
 const normalizeCacheDirKey = (dir: string): string => {
   const slashes = dir.replaceAll("\\", "/");
   const trimmed =
@@ -688,6 +692,11 @@ export const makeScratchIndexes = Effect.gen(function* () {
     if (digest === null) {
       return;
     }
+    // A verified HEAD index can stage later edits directly after status.
+    if (entry.stagedTreeOid === treeId) {
+      rememberVerifiedHeadParityDigest(digest, treeId);
+      return;
+    }
     const key = `${digest}\0${treeId}`;
     if (verifiedStagedIndexEntries.has(key)) {
       verifiedStagedIndexEntries.delete(key);
@@ -726,14 +735,14 @@ export const makeScratchIndexes = Effect.gen(function* () {
     }
     verifiedHeadParityDigests.add(key);
   };
-  // Above this folder count, filter non-existent .gitattributes candidates via
-  // one in-memory `git check-ignore` call instead of opening thousands of
-  // missing files. NTFS stat on missing files is much slower than POSIX.
-  const DIRECT_GITATTRIBUTES_FOLDER_LIMIT = process.platform === "win32" ? 32 : 2_000;
-  // Single-flight background warm builds per checkout gitDir so concurrent
-  // warm-ups coalesce and an arriving turn can join an in-flight warm build.
-  const inFlightWarmByGitDir = new Map<string, Deferred.Deferred<void>>();
-  const WARM_JOIN_TIMEOUT = Duration.seconds(5);
+  interface WarmBuild {
+    readonly done: Deferred.Deferred<void>;
+    readonly cancel: Deferred.Deferred<void>;
+  }
+  const inFlightWarmByGitDir = new Map<string, WarmBuild>();
+  const foregroundStages = new Map<string, number>();
+  // Cold Windows builds can take over five seconds after a checkout.
+  const WARM_JOIN_TIMEOUT = Duration.seconds(15);
 
   const binaryCacheKey = (env: NodeJS.ProcessEnv): string =>
     `${env.PATH ?? process.env.PATH ?? ""}\0${env.GIT_EXEC_PATH ?? process.env.GIT_EXEC_PATH ?? ""}`;
@@ -1085,7 +1094,12 @@ export const makeScratchIndexes = Effect.gen(function* () {
         allFolders = foldersOf([...treeEntries.map((entry) => entry.path), ...untrackedFiles]);
       }
       let inTreeAttributes: ReadonlyArray<string>;
-      if (allFolders.length <= DIRECT_GITATTRIBUTES_FOLDER_LIMIT) {
+      const probe = attributeProbeMode(allFolders.length);
+      yield* Effect.annotateCurrentSpan({
+        "scratchIndex.attribute_probe": probe,
+        "scratchIndex.folder_count": allFolders.length,
+      });
+      if (probe === "direct") {
         inTreeAttributes = allFolders.map((folder) =>
           path.join(input.toplevel, folder, ".gitattributes"),
         );
@@ -1395,7 +1409,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
 
   const withScratchIndexInternal = <A, E, R, GitError>(
     input: ScratchIndexInput<A, E, R, GitError>,
-    options?: { readonly skipWarmWait?: boolean; readonly cacheOnly?: boolean },
+    warm?: { readonly uncacheableResult: A },
   ): Effect.Effect<A, E | GitError, R> =>
     Effect.gen(function* () {
       const baseEnv = input.env ?? {};
@@ -1410,12 +1424,6 @@ export const makeScratchIndexes = Effect.gen(function* () {
             : {}),
         });
       const gitDirKey = normalizeCacheDirKey(gitDir);
-      if (options?.skipWarmWait !== true) {
-        const inFlightWarm = inFlightWarmByGitDir.get(gitDirKey);
-        if (inFlightWarm !== undefined) {
-          yield* Deferred.await(inFlightWarm).pipe(Effect.timeoutOption(WARM_JOIN_TIMEOUT));
-        }
-      }
       // Empty at the checkout's top: there `add -A -- .` stages all of it.
       const stagesWholeCheckout = input.stageCheckout === true && showPrefix === "";
       // On Windows NTFS, hard-linked files share one memory-mapped section across
@@ -1452,7 +1460,29 @@ export const makeScratchIndexes = Effect.gen(function* () {
           .git(args, targetEnv, { maxOutputBytes: LISTING_MAX_OUTPUT_BYTES })
           .pipe(Effect.flatMap(completeOutput));
 
-      return yield* Effect.gen(function* () {
+      const run = Effect.gen(function* () {
+        yield* Effect.annotateCurrentSpan({
+          "scratchIndex.seed": "cold",
+          "scratchIndex.warm_join": "none",
+        });
+        const pending = !warm && inFlightWarmByGitDir.get(gitDirKey);
+        if (pending) {
+          const [duration, result] = yield* Deferred.await(pending.done).pipe(
+            Effect.timeoutOption(WARM_JOIN_TIMEOUT),
+            Effect.timed,
+          );
+          if (Option.isNone(result)) {
+            // Later captures must not join a cancelled build while Git is still exiting.
+            if (inFlightWarmByGitDir.get(gitDirKey) === pending) {
+              inFlightWarmByGitDir.delete(gitDirKey);
+              yield* Deferred.succeed(pending.cancel, undefined);
+            }
+          }
+          yield* Effect.annotateCurrentSpan({
+            "scratchIndex.warm_join": Option.isSome(result) ? "joined" : "timed_out",
+            "scratchIndex.warm_join_ms": Duration.toMillis(duration),
+          });
+        }
         let preloadedConfigListing:
           | { readonly stdout: string; readonly stdoutTruncated?: boolean }
           | undefined;
@@ -1590,7 +1620,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
               const cachedSystemVar = gitSystemAttrCache.get(systemAttrCacheKey(baseEnv));
               const prehashAttrPaths =
                 cachedTree !== undefined &&
-                cachedTree.folders.length <= DIRECT_GITATTRIBUTES_FOLDER_LIMIT
+                attributeProbeMode(cachedTree.folders.length) === "direct"
                   ? [
                       ...cachedTree.folders.map((folder) =>
                         path.join(toplevel, folder, ".gitattributes"),
@@ -1928,7 +1958,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
                                 ? error.message
                                 : ""
                             : "";
-                        return /\b(not a valid object name|not a tree|missing tree|bad object|invalid object)\b/iu.test(
+                        return /\b(not a valid object|not a tree|missing tree|bad object|invalid object)\b/iu.test(
                           message,
                         );
                       };
@@ -1954,6 +1984,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
                         if (hasOtherFastCaches) {
                           yield* removeOtherCaches(gitDir, expectedCacheName!);
                         }
+                        yield* Effect.annotateCurrentSpan("scratchIndex.seed", "cached_index");
                         return stagedReuseOutcome.value;
                       }
                       // If the reused tree could not be committed (for example,
@@ -2018,6 +2049,10 @@ export const makeScratchIndexes = Effect.gen(function* () {
                             )
                           : expectedCacheName === candidateName);
                       if (seedMatches) {
+                        yield* Effect.annotateCurrentSpan(
+                          "scratchIndex.seed",
+                          seededFromGitIndex || verifiedParityDigestHit ? "cached_index" : "warm",
+                        );
                         const hasOtherFastCaches = initialDirNames.some(
                           (entry) =>
                             entry.startsWith(SCRATCH_INDEX_CACHE_PREFIX) &&
@@ -2027,6 +2062,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
                         // a surviving `.lock` or Windows sharing lock on `fast.indexPath`
                         // cannot break recovery.
                         const rebuildColdAndUse = Effect.gen(function* () {
+                          yield* Effect.annotateCurrentSpan("scratchIndex.seed", "cold");
                           yield* removeIndexFiles(fast.indexPath);
                           const cold = allocateIndex();
                           yield* input.git(["read-tree", input.tree!], cold.env);
@@ -2522,15 +2558,13 @@ export const makeScratchIndexes = Effect.gen(function* () {
             return { warm: false as const, indexPath: cold.indexPath, env: cold.env };
           });
 
-        if (
-          options?.cacheOnly === true &&
-          (sources === null || rules === null || cacheName === null)
-        ) {
+        if (warm !== undefined && (sources === null || rules === null || cacheName === null)) {
           yield* consumePreloadedLinkedCache();
-          return yield* input.use(allocateIndex().env);
+          return warm.uncacheableResult;
         }
 
         const built = yield* build(yield* findCache);
+        if (built.warm) yield* Effect.annotateCurrentSpan("scratchIndex.seed", "warm");
         if (sources === null || rules === null || cacheName === null) {
           return yield* built.warm && stagesWholeCheckout
             ? input.use(built.env).pipe(
@@ -2651,11 +2685,26 @@ export const makeScratchIndexes = Effect.gen(function* () {
         }
         return useOutcome.value;
       }).pipe(Effect.ensuring(cleanupAllAllocated));
+      if (warm || !input.stageCheckout) return yield* run;
+      // Foreground captures may overlap. Only the last one releases the checkout for warming.
+      return yield* Effect.acquireUseRelease(
+        Effect.sync(() =>
+          foregroundStages.set(gitDirKey, (foregroundStages.get(gitDirKey) ?? 0) + 1),
+        ),
+        () => run,
+        () =>
+          Effect.sync(() => {
+            const remaining = foregroundStages.get(gitDirKey)! - 1;
+            if (remaining === 0) foregroundStages.delete(gitDirKey);
+            else foregroundStages.set(gitDirKey, remaining);
+          }),
+      );
     });
 
   const withScratchIndex = <A, E, R, GitError>(
     input: ScratchIndexInput<A, E, R, GitError>,
-  ): Effect.Effect<A, E | GitError, R> => withScratchIndexInternal(input);
+  ): Effect.Effect<A, E | GitError, R> =>
+    withScratchIndexInternal(input).pipe(Effect.withSpan("scratchIndex.stage"));
 
   /**
    * Single-flight background cache pre-warmer for a checkout. Skips immediately
@@ -2684,17 +2733,20 @@ export const makeScratchIndexes = Effect.gen(function* () {
       // concurrent warm-ups never race past `readDirectory` and build twice.
       yield* Effect.acquireUseRelease(
         Effect.sync(() => {
+          if (foregroundStages.has(gitDirKey)) return undefined;
           const existing = inFlightWarmByGitDir.get(gitDirKey);
           if (existing !== undefined) {
             return { owner: false as const, existing };
           }
-          const done = Deferred.makeUnsafe<void>();
-          inFlightWarmByGitDir.set(gitDirKey, done);
-          return { owner: true as const, done };
+          const build = { done: Deferred.makeUnsafe<void>(), cancel: Deferred.makeUnsafe<void>() };
+          inFlightWarmByGitDir.set(gitDirKey, build);
+          return { owner: true as const, build };
         }),
         (reservation) => {
+          if (!reservation)
+            return Effect.annotateCurrentSpan("scratchIndex.warm_join", "warm_skipped");
           if (!reservation.owner) {
-            return Deferred.await(reservation.existing);
+            return Deferred.await(reservation.existing.done);
           }
           return Effect.gen(function* () {
             const names = yield* fileSystem
@@ -2708,7 +2760,7 @@ export const makeScratchIndexes = Effect.gen(function* () {
             ) {
               return;
             }
-            yield* withScratchIndexInternal(
+            yield* withScratchIndexInternal<string | undefined, GitError, never, GitError>(
               {
                 cwd: input.cwd,
                 purpose: "checkpoint",
@@ -2716,30 +2768,32 @@ export const makeScratchIndexes = Effect.gen(function* () {
                 ...(input.treeIsHead === true
                   ? {
                       treeIsHead: true,
-                      onCleanTree: () => Effect.void,
+                      onCleanTree: (oid) => Effect.succeed(oid),
                     }
                   : {}),
                 env: baseEnv,
                 git: input.git,
                 stageCheckout: true,
                 precomputedDirs: dirs,
-                use: () => Effect.void,
+                use: (env) =>
+                  input.git(["write-tree"], env).pipe(Effect.map((r) => r.stdout.trim())),
+                extractStagedTreeOid: (oid) => oid,
               },
-              { skipWarmWait: true, cacheOnly: true },
+              { uncacheableResult: undefined },
             );
-          });
+          }).pipe(Effect.raceFirst(Deferred.await(reservation.build.cancel)));
         },
         (reservation) =>
-          reservation.owner
+          reservation?.owner
             ? Effect.suspend(() => {
-                if (inFlightWarmByGitDir.get(gitDirKey) === reservation.done) {
+                if (inFlightWarmByGitDir.get(gitDirKey) === reservation.build) {
                   inFlightWarmByGitDir.delete(gitDirKey);
                 }
-                return Deferred.succeed(reservation.done, undefined).pipe(Effect.asVoid);
+                return Deferred.succeed(reservation.build.done, undefined).pipe(Effect.asVoid);
               })
             : Effect.void,
       );
-    });
+    }).pipe(Effect.withSpan("scratchIndex.warm"));
 
   return { withScratchIndex, warmScratchIndex } as const;
 });

@@ -1,13 +1,20 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Tracer from "effect/Tracer";
 import { ChildProcessSpawner } from "effect/process";
 import { assert, it } from "@effect/vitest";
 
-import { CheckpointRef, GitCommandError, VcsProcessExitError } from "@threadlines/contracts";
+import {
+  CheckpointRef,
+  GitCommandError,
+  VcsProcessExitError,
+  VcsProcessTimeoutError,
+} from "@threadlines/contracts";
 import { ServerConfig } from "../config.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import * as VcsDriverService from "./VcsDriver.ts";
@@ -244,8 +251,151 @@ it.layer(GitContractLayer)("GitVcsDriver.checkpoints.readRevisionFile", (it) => 
   );
 });
 
+it.effect.each(["hit", "miss_dirty", "fallback_error", "scratch_failure", "timeout"] as const)(
+  "validates the speculative checkpoint before accepting it (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const real = yield* VcsProcess.VcsProcess;
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "private-checkpoint-" });
+      const git = (...args: string[]) =>
+        real
+          .run({ operation: "setup", command: "git", args, cwd })
+          .pipe(Effect.map((r) => r.stdout.trim()));
+      yield* git("init");
+      yield* git("config", "user.email", "test@test.com");
+      yield* git("config", "user.name", "Test");
+      // Force a cold build even when the user's index is eligible.
+      yield* fs.writeFileString(path.join(cwd, ".gitattributes"), "*.txt text\n");
+      yield* fs.writeFileString(path.join(cwd, "a.txt"), "before\n");
+      yield* git("add", ".");
+      yield* git("commit", "-m", "initial");
+      const head = yield* git("rev-parse", "HEAD");
+      const headTree = yield* git("rev-parse", "HEAD^{tree}");
+      const dirty = scenario === "miss_dirty";
+      if (dirty) yield* fs.writeFileString(path.join(cwd, "a.txt"), "after\n");
+
+      const checkpointRef = CheckpointRef.make("refs/threadlines/checkpoints/private/turn/1");
+      const writeStarted = yield* Deferred.make<void>();
+      const commitStarted = yield* Deferred.make<void>();
+      const trees: string[] = [];
+      let interrupted = false;
+      const spans: Tracer.Span[] = [];
+      const tracer = Tracer.make({
+        span: (options) => {
+          const span = new Tracer.NativeSpan(options);
+          spans.push(span);
+          return span;
+        },
+      });
+      const driver = yield* GitVcsDriver.makeVcsDriverShape({ speculativeCommitTree: true }).pipe(
+        Effect.provideService(VcsProcess.VcsProcess, {
+          run: (input) =>
+            Effect.gen(function* () {
+              const cmd = input.args[2];
+              const failure = () =>
+                new VcsProcessExitError({
+                  operation: input.operation,
+                  command: "git",
+                  cwd,
+                  exitCode: 128,
+                  detail: "injected failure",
+                });
+              // Neither operation can finish until the other starts.
+              if (cmd === "write-tree") {
+                yield* Deferred.succeed(writeStarted, undefined);
+                yield* Deferred.await(commitStarted);
+                if (scenario === "scratch_failure") return yield* failure();
+              }
+              if (cmd === "commit-tree") {
+                trees.push(input.args[3]!);
+                if (trees.length === 1) {
+                  yield* Deferred.await(writeStarted);
+                  yield* Deferred.succeed(commitStarted, undefined);
+                  if (dirty || scenario === "scratch_failure") {
+                    return yield* Effect.never.pipe(
+                      Effect.onInterrupt(() =>
+                        Effect.sync(() => {
+                          interrupted = true;
+                        }),
+                      ),
+                    );
+                  }
+                  if (scenario === "fallback_error") return yield* failure();
+                  if (scenario === "timeout") {
+                    return yield* new VcsProcessTimeoutError({
+                      operation: input.operation,
+                      command: "git commit-tree",
+                      cwd,
+                      timeoutMs: 30_000,
+                    });
+                  }
+                }
+              }
+              return yield* real.run(input);
+            }),
+        }),
+      );
+      const result = yield* driver.checkpoints!.stageCheckpoint!({ cwd, checkpointRef }).pipe(
+        Effect.withTracer(tracer),
+        Effect.result,
+      );
+      assert.strictEqual(trees[0], headTree);
+      assert.strictEqual(yield* git("for-each-ref", "refs/threadlines/checkpoints"), "");
+      assert.strictEqual(interrupted, dirty || scenario === "scratch_failure");
+      if (scenario === "scratch_failure") {
+        assert.strictEqual(result._tag, "Failure");
+        assert.strictEqual(trees.length, 1);
+        return;
+      }
+      assert.strictEqual(result._tag, "Success");
+      if (result._tag !== "Success") return;
+      const { commitOid, headCommit } = result.success;
+      assert.strictEqual(headCommit, head);
+      assert.strictEqual(trees.length, scenario === "hit" ? 1 : 2);
+      assert.strictEqual(yield* git("show", `${commitOid}:a.txt`), dirty ? "after" : "before");
+      assert.strictEqual(yield* git("rev-parse", `${commitOid}^{tree}`), trees.at(-1));
+      const message = yield* git("log", "-1", "--format=%B", commitOid);
+      assert.include(message, checkpointRef);
+      assert.include(message, `threadlines-head: ${head}`);
+      assert.include(message, "threadlines-checkout:");
+      const stage = spans.find((span) => span.name === "GitVcsDriver.checkpoints.stageCheckpoint");
+      assert.strictEqual(
+        stage?.attributes.get("checkpoint.speculative_commit_tree"),
+        scenario === "timeout" ? "fallback_error" : scenario,
+      );
+      const scratch = spans.find((span) => span.name === "scratchIndex.stage");
+      assert.strictEqual(scratch?.attributes.get("scratchIndex.seed"), "cold");
+      assert.strictEqual(scratch?.attributes.get("scratchIndex.attribute_probe"), "direct");
+      assert.strictEqual(scratch?.attributes.get("scratchIndex.folder_count"), 1);
+      const processes = spans.filter((span) => span.name === "VcsProcess.run");
+      for (const cmd of ["read-tree", "ls-files", "add", "write-tree", "commit-tree"]) {
+        assert.isTrue(
+          processes.some(
+            (span) =>
+              span.attributes.get("git.subcommand") === cmd &&
+              span.attributes.get("process.exit_code") === 0,
+          ),
+          cmd,
+        );
+      }
+      for (const span of [...processes, stage!, scratch!]) {
+        const values = JSON.stringify([...span.attributes]);
+        for (const secret of [
+          cwd,
+          checkpointRef,
+          headTree,
+          "threadlines@users.noreply.github.com",
+        ]) {
+          assert.notInclude(values, secret);
+        }
+      }
+    }).pipe(Effect.provide(VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
+);
+
 it.effect(
-  "GitVcsDriver.checkpoints.stageCheckpoint does not rebuild scratch index when commit-tree fails",
+  "reuses a warmed dirty tree and rebuilds only for a missing object on commit failure",
   () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -293,9 +443,37 @@ it.effect(
           }),
       });
 
-      const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(Effect.provide(wrappedProcess));
+      const driver = yield* GitVcsDriver.makeVcsDriverShape({ speculativeCommitTree: false }).pipe(
+        Effect.provide(wrappedProcess),
+      );
       const checkpointRef = CheckpointRef.make("refs/threadlines/checkpoints/t-ct/pre/turn/1");
-      // First stage warms the scratch index cache on this dirty repo.
+      const speculativeDriver = yield* GitVcsDriver.makeVcsDriverShape({
+        speculativeCommitTree: true,
+      }).pipe(Effect.provide(wrappedProcess));
+      const checkpoints = speculativeDriver.checkpoints!;
+      yield* checkpoints.warmScratchIndex!({ cwd });
+      assert.include(observedSubcommands, "write-tree");
+      assert.notInclude(observedSubcommands, "commit-tree");
+      observedSubcommands.length = 0;
+      const staged = yield* checkpoints.stageCheckpoint!({ cwd, checkpointRef });
+      assert.strictEqual(
+        (yield* runReal(["show", `${staged.commitOid}:a.txt`])).stdout.trim(),
+        "v2",
+      );
+      assert.include(observedSubcommands, "status");
+      for (const cmd of ["add", "ls-files", "write-tree"])
+        assert.notInclude(observedSubcommands, cmd);
+
+      // No ref protects the dirty tree. Git can prune it between captures.
+      yield* runReal(["prune", "--expire=now"]);
+      observedSubcommands.length = 0;
+      const rebuilt = yield* checkpoints.stageCheckpoint!({ cwd, checkpointRef });
+      assert.strictEqual(
+        (yield* runReal(["show", `${rebuilt.commitOid}:a.txt`])).stdout.trim(),
+        "v2",
+      );
+      assert.strictEqual(observedSubcommands.filter((cmd) => cmd === "add").length, 1);
+
       yield* driver.checkpoints!.stageCheckpoint!({ cwd, checkpointRef });
 
       // Second stage on the unchanged dirty repo reuses the staged tree via

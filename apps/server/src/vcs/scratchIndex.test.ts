@@ -11,11 +11,14 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import { TestClock } from "effect/testing";
+import * as Tracer from "effect/Tracer";
 import * as PlatformError from "effect/PlatformError";
 import { describe, expect } from "vite-plus/test";
 import { VcsProcessTimeoutError } from "@threadlines/contracts";
 
 import {
+  attributeProbeMode,
   makeScratchIndexes,
   SCRATCH_INDEX_CACHE_PREFIX,
   type ScratchIndexGit,
@@ -25,6 +28,50 @@ import {
 class TestFailure extends Data.TaggedError("TestFailure")<{ readonly message: string }> {}
 
 describe("makeScratchIndexes", () => {
+  it("uses direct attribute probes through each platform's folder limit", () => {
+    expect(attributeProbeMode(439, "win32")).toBe("direct");
+    expect(attributeProbeMode(1_024, "win32")).toBe("direct");
+    expect(attributeProbeMode(1_025, "win32")).toBe("check_ignore");
+    expect(attributeProbeMode(2_000, "darwin")).toBe("direct");
+    expect(attributeProbeMode(2_001, "linux")).toBe("check_ignore");
+  });
+
+  it.effect("checks ignored attribute candidates in one batch above the folder limit", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.makeTempDirectoryScoped();
+      const { withScratchIndex } = yield* makeScratchIndexes;
+      for (const count of [439, 2_001]) {
+        const files = Array.from({ length: count - 1 }, (_, i) => `dir${i}/file.txt\0`).join("");
+        const probes: string[] = [];
+        yield* withScratchIndex({
+          cwd,
+          purpose: "checkpoint",
+          tree: null,
+          stageCheckout: true,
+          precomputedDirs: {
+            toplevel: cwd,
+            gitDir: cwd,
+            gitCommonDir: cwd,
+            showPrefix: "",
+            treeId: null,
+          },
+          git: (args, _env, options) =>
+            Effect.sync(() => {
+              if (args[0] === "check-ignore") {
+                probes.push(options!.stdin!);
+                expect(args).toEqual(["check-ignore", "--no-index", "-z", "--stdin"]);
+              }
+              return { stdout: args[0] === "ls-files" ? files : "" };
+            }),
+          use: () => Effect.void,
+        });
+        expect(probes).toHaveLength(count === 439 ? 0 : 1);
+        if (count === 2_001) expect(probes[0]).toContain("dir1999/.gitattributes\0");
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("keeps using its cache when a changed file is edited again", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -385,88 +432,158 @@ describe("makeScratchIndexes", () => {
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("joins an in-flight warmScratchIndex instead of running a duplicate cold build", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const repo = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "scratch-index-join-test-",
-      });
-      const run = (args: ReadonlyArray<string>, env: NodeJS.ProcessEnv = {}) =>
-        execFileSync("git", args, { cwd: repo, env: { ...process.env, ...env }, encoding: "utf8" });
-      run(["init", "-q"]);
-      run(["config", "user.email", "test@test.com"]);
-      run(["config", "user.name", "Test"]);
-      yield* fileSystem.writeFileString(path.join(repo, "a.txt"), "hello\n");
-      run(["add", "."]);
-      run(["commit", "-qm", "initial"]);
-
-      const addStarted = yield* Deferred.make<void>();
-      const releaseAdd = yield* Deferred.make<void>();
-      let addCount = 0;
-
-      const git: ScratchIndexGit<TestFailure> = (args, env, options) =>
-        Effect.gen(function* () {
-          if (args[0] === "add") {
-            addCount += 1;
-            if (addCount === 1) {
-              yield* Deferred.succeed(addStarted, undefined);
-              yield* Deferred.await(releaseAdd);
-            }
-          }
-          return yield* Effect.try({
-            try: () => {
-              const result = spawnSync("git", args, {
-                cwd: repo,
-                env: { ...process.env, ...env },
-                encoding: "utf8",
-                ...(options?.stdin !== undefined ? { input: options.stdin } : {}),
-              });
-              if (result.status !== 0 && options?.allowNonZeroExit !== true) {
-                throw new Error(`git ${args.join(" ")} exited ${result.status}: ${result.stderr}`);
-              }
-              return {
-                stdout: result.stdout,
-                ...(result.status !== null ? { exitCode: result.status } : {}),
-              };
-            },
-            catch: (error) => new TestFailure({ message: String(error) }),
-          });
+  it.effect.each(["joined", "timed_out", "warm_skipped", "interrupted"] as const)(
+    "coordinates a slow cold warm and foreground stage (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const repo = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "scratch-index-join-test-",
         });
+        const run = (args: ReadonlyArray<string>, env: NodeJS.ProcessEnv = {}) =>
+          execFileSync("git", args, {
+            cwd: repo,
+            env: { ...process.env, ...env },
+            encoding: "utf8",
+          });
+        run(["init", "-q"]);
+        run(["config", "user.email", "test@test.com"]);
+        run(["config", "user.name", "Test"]);
+        yield* fileSystem.writeFileString(path.join(repo, "a.txt"), "hello\n");
+        run(["add", "."]);
+        run(["commit", "-qm", "initial"]);
 
-      const { withScratchIndex, warmScratchIndex } = yield* makeScratchIndexes;
-      const warmPair = yield* Effect.all(
-        [
-          warmScratchIndex({ cwd: repo, tree: "HEAD", git }),
-          warmScratchIndex({ cwd: repo, tree: "HEAD", git }),
-        ],
-        { concurrency: 2 },
-      ).pipe(Effect.forkChild);
-      yield* Deferred.await(addStarted);
+        run(["config", "core.autocrlf", "true"]);
+        const commands: Array<ReadonlyArray<string>> = [];
+        const spans: Tracer.Span[] = [];
+        const tracer = Tracer.make({
+          span: (options) => {
+            const span = new Tracer.NativeSpan(options);
+            spans.push(span);
+            return span;
+          },
+        });
+        const addStarted = yield* Deferred.make<void>();
+        const releaseAdd = yield* Deferred.make<void>();
+        let addCount = 0;
 
-      let cleanHit = false;
-      const captureFiber = yield* withScratchIndex({
-        cwd: repo,
-        purpose: "checkpoint",
-        tree: "HEAD",
-        treeIsHead: true,
-        git,
-        stageCheckout: true,
-        onCleanTree: (treeOid) =>
-          Effect.sync(() => {
-            cleanHit = true;
-            return treeOid;
-          }),
-        use: (env) => git(["write-tree"], env).pipe(Effect.map((r) => r.stdout.trim())),
-      }).pipe(Effect.forkChild);
+        const git: ScratchIndexGit<TestFailure> = (args, env, options) =>
+          Effect.gen(function* () {
+            commands.push(args);
+            if (args[0] === "add") {
+              addCount += 1;
+              if (addCount === 1) {
+                yield* Deferred.succeed(addStarted, undefined);
+                // A Windows process can take time to exit even after cancellation.
+                yield* scenario === "timed_out"
+                  ? Effect.uninterruptible(Deferred.await(releaseAdd))
+                  : Deferred.await(releaseAdd);
+              }
+            }
+            return yield* Effect.try({
+              try: () => {
+                const result = spawnSync("git", args, {
+                  cwd: repo,
+                  env: { ...process.env, ...env },
+                  encoding: "utf8",
+                  ...(options?.stdin !== undefined ? { input: options.stdin } : {}),
+                });
+                if (result.status !== 0 && options?.allowNonZeroExit !== true) {
+                  throw new Error(
+                    `git ${args.join(" ")} exited ${result.status}: ${result.stderr}`,
+                  );
+                }
+                return {
+                  stdout: result.stdout,
+                  ...(result.status !== null ? { exitCode: result.status } : {}),
+                };
+              },
+              catch: (error) => new TestFailure({ message: String(error) }),
+            });
+          });
 
-      yield* Deferred.succeed(releaseAdd, undefined);
-      yield* Fiber.join(warmPair);
-      const tree = yield* Fiber.join(captureFiber);
+        const { withScratchIndex, warmScratchIndex } = yield* makeScratchIndexes;
+        const treeId = run(["rev-parse", "HEAD^{tree}"]).trim();
+        const gitDir = path.join(repo, ".git");
+        const input = {
+          cwd: repo,
+          tree: "HEAD",
+          treeIsHead: true,
+          git,
+          precomputedDirs: { toplevel: repo, gitDir, gitCommonDir: gitDir, showPrefix: "", treeId },
+        };
+        const warm = warmScratchIndex(input).pipe(Effect.withTracer(tracer));
+        const capture = withScratchIndex({
+          ...input,
+          purpose: "checkpoint",
+          stageCheckout: true,
+          onCleanTree: (oid) => Effect.succeed(oid),
+          use: (env) => git(["write-tree"], env).pipe(Effect.map((r) => r.stdout.trim())),
+          extractStagedTreeOid: (oid) => oid,
+        }).pipe(Effect.withTracer(tracer));
 
-      expect(addCount).toBe(1);
-      expect(cleanHit).toBe(true);
-      expect(tree).toBe(run(["rev-parse", "HEAD^{tree}"]).trim());
-    }).pipe(Effect.provide(NodeServices.layer)),
+        if (scenario === "interrupted") {
+          const stage = yield* capture.pipe(Effect.forkChild);
+          yield* Deferred.await(addStarted);
+          yield* Fiber.interrupt(stage);
+          yield* warm;
+          expect(addCount).toBe(2);
+        } else if (scenario === "warm_skipped") {
+          const stage = yield* capture.pipe(Effect.forkChild);
+          yield* Deferred.await(addStarted);
+          const before = commands.length;
+          yield* warm;
+          expect(commands).toHaveLength(before);
+          yield* Deferred.succeed(releaseAdd, undefined);
+          expect(yield* Fiber.join(stage)).toBe(treeId);
+        } else {
+          const pair = yield* Effect.all([warm, warm], { concurrency: 2 }).pipe(Effect.forkChild);
+          yield* Deferred.await(addStarted);
+          commands.length = 0;
+          const stage = yield* capture.pipe(Effect.forkChild({ startImmediately: true }));
+          yield* TestClock.adjust("6 seconds");
+          expect(commands).toHaveLength(0);
+          if (scenario === "joined") {
+            yield* Deferred.succeed(releaseAdd, undefined);
+          } else {
+            yield* TestClock.adjust("10 seconds");
+          }
+          expect(yield* Fiber.join(stage)).toBe(treeId);
+          if (scenario === "timed_out") {
+            // The next capture must not need another clock advance to escape the same build.
+            expect(yield* capture).toBe(treeId);
+            yield* Deferred.succeed(releaseAdd, undefined);
+          }
+          yield* Fiber.join(pair);
+          expect(commands.filter(([cmd]) => cmd === "write-tree")).toHaveLength(1);
+          if (scenario === "joined") {
+            expect(commands.some((args) => args.includes("status"))).toBe(true);
+            expect(commands.some((args) => args.includes("-s"))).toBe(false);
+          }
+        }
+        if (scenario !== "interrupted") {
+          expect(addCount).toBe(scenario === "timed_out" ? 2 : 1);
+          expect(
+            spans.some((span) => span.attributes.get("scratchIndex.warm_join") === scenario),
+          ).toBe(true);
+        }
+        expect(
+          (yield* fileSystem.readDirectory(gitDir)).filter((name) =>
+            /^t3-(checkpoint|preview)-index-/.test(name),
+          ),
+        ).toEqual([]);
+
+        commands.length = 0;
+        expect(yield* capture).toBe(treeId);
+        expect(commands.some((args) => args.includes("status"))).toBe(true);
+        expect(commands.some(([cmd]) => ["add", "ls-files", "write-tree"].includes(cmd!))).toBe(
+          false,
+        );
+        yield* fileSystem.writeFileString(path.join(repo, "a.txt"), "edited after warm\n");
+        commands.length = 0;
+        expect(yield* capture).not.toBe(treeId);
+        expect(commands.some(([cmd]) => cmd === "read-tree" || cmd === "ls-files")).toBe(false);
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect(
@@ -668,6 +785,7 @@ describe("makeScratchIndexes", () => {
         commands.length = 0;
         yield* warmScratchIndex({ cwd: repo, tree: "HEAD", treeIsHead: true, git });
         expect(commands.some((args) => args[0] === "add" || args[0] === "read-tree")).toBe(false);
+        expect(commands.some((args) => args[0] === "write-tree")).toBe(false);
         run(["config", "--unset", "core.ignoreStat"]);
 
         // Ineligible case 6: tracked .gitattributes forces cold build so un-renormalized files match coldTree.
