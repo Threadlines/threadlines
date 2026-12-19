@@ -149,6 +149,66 @@ describe("deriveThreadActivityTriggerState", () => {
     expect(state?.summary).toContain("Wiring the Activity popover");
     expect(state?.summary).toContain("2 background runs");
   });
+
+  it("prefers a settled ready plan over a carried task list and keeps background run counts", () => {
+    const base = taskProgressFor(["inProgress", "pending"]);
+    const state = deriveThreadActivityTriggerState({
+      taskProgress: {
+        ...base,
+        live: false,
+        activeProposedPlan: {
+          id: "plan-ready-1",
+          turnId: null,
+          planMarkdown: "# Migration plan\n\n- step 1",
+          implementedAt: null,
+          implementationThreadId: null,
+          dismissedAt: null,
+          createdAt: "2026-06-24T00:00:00.000Z",
+          updatedAt: "2026-06-24T00:00:00.000Z",
+        },
+        badge: {
+          label: "Plan",
+          ariaLabel: "Plan ready",
+          tone: "ready",
+          pulse: true,
+        },
+      },
+      backgroundRuns: [terminalRun],
+    });
+
+    expect(state?.tasks).toEqual({
+      steps: null,
+      label: "Plan",
+      ariaLabel: "Plan ready",
+      tone: "ready",
+      live: false,
+    });
+    expect(state?.runCount).toBe(1);
+    expect(state?.ariaLabel).toBe("Thread activity");
+    expect(state?.tooltipText).toBe(
+      "Activity: Plan ready to implement / 1 background run. Click to view details.",
+    );
+  });
+
+  it("summarizes a stopped task list by completion count instead of present tense", () => {
+    const base = taskProgressFor(["inProgress", "pending"]);
+    const state = deriveThreadActivityTriggerState({
+      taskProgress: {
+        ...base,
+        live: false,
+        badge: {
+          label: "0/2",
+          ariaLabel: "Tasks, 0 of 2 done",
+          tone: "idle",
+          pulse: false,
+        },
+      },
+      backgroundRuns: [],
+    });
+
+    expect(state?.summary).toBe("0 of 2 complete");
+    expect(state?.tooltipText).toBe("Activity: 0 of 2 complete. Click to view details.");
+  });
 });
 
 describe("foldedDoneStepCount", () => {

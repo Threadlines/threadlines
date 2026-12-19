@@ -2694,4 +2694,142 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       await mounted.cleanup();
     }
   });
+
+  it("prioritizes a ready plan over an older task list in the header popover and dismisses it cleanly", async () => {
+    const base = createSnapshotWithPlanFollowUpPrompt();
+    const olderTurnId = "turn-older-tasks" as TurnId;
+    const planId = base.threads.find((thread) => thread.id === THREAD_ID)!.proposedPlans[0]!.id;
+    const snapshot = {
+      ...base,
+      threads: base.threads.map((thread) =>
+        thread.id !== THREAD_ID
+          ? thread
+          : {
+              ...thread,
+              activities: [
+                ...thread.activities,
+                {
+                  id: EventId.make("evt-old-task-list"),
+                  tone: "info" as const,
+                  kind: "turn.plan.updated",
+                  summary: "Updated tasks",
+                  payload: {
+                    plan: [
+                      { step: "Audit legacy task flow", status: "inProgress" },
+                      { step: "Step 2", status: "pending" },
+                      { step: "Step 3", status: "pending" },
+                      { step: "Step 4", status: "pending" },
+                      { step: "Step 5", status: "pending" },
+                      { step: "Step 6", status: "pending" },
+                      { step: "Step 7", status: "pending" },
+                    ],
+                  },
+                  turnId: olderTurnId,
+                  createdAt: isoAt(1),
+                },
+              ],
+            },
+      ),
+    };
+
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot,
+      resolveRpc: (body) => {
+        if (
+          body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+          body.type === "thread.proposed-plan.dismiss"
+        ) {
+          const nextSeq = fixture.snapshot.snapshotSequence + 1;
+          const dismissedAt = isoAt(50);
+          const dismissedPlanId = body.planId;
+          fixture.snapshot = {
+            ...fixture.snapshot,
+            snapshotSequence: nextSeq,
+            threads: fixture.snapshot.threads.map((thread) =>
+              thread.id !== THREAD_ID
+                ? thread
+                : {
+                    ...thread,
+                    proposedPlans: thread.proposedPlans.map((plan) =>
+                      plan.id === dismissedPlanId
+                        ? { ...plan, dismissedAt, updatedAt: dismissedAt }
+                        : plan,
+                    ),
+                  },
+            ),
+          };
+          const dismissedPlan = fixture.snapshot.threads
+            .find((thread) => thread.id === THREAD_ID)
+            ?.proposedPlans.find((plan) => plan.id === dismissedPlanId);
+          if (dismissedPlan) {
+            queueMicrotask(() => {
+              rpcHarness.emitStreamValue(ORCHESTRATION_WS_METHODS.subscribeThread, {
+                kind: "event",
+                event: {
+                  sequence: nextSeq,
+                  eventId: EventId.make("evt-plan-dismissed"),
+                  aggregateKind: "thread",
+                  aggregateId: THREAD_ID,
+                  occurredAt: dismissedAt,
+                  commandId: null,
+                  causationEventId: null,
+                  correlationId: null,
+                  metadata: {},
+                  type: "thread.proposed-plan-upserted",
+                  payload: {
+                    threadId: THREAD_ID,
+                    proposedPlan: dismissedPlan,
+                  },
+                },
+              });
+            });
+          }
+          return { sequence: nextSeq };
+        }
+        return undefined;
+      },
+    });
+
+    try {
+      const planTrigger = await waitForButtonByAriaLabel("Plan ready");
+      expect(planTrigger.textContent).toContain("Plan");
+      expect(planTrigger.querySelector("[data-plan-progress='trigger']")).toBeNull();
+      planTrigger.click();
+
+      const planSection = await waitForElement(
+        () => document.querySelector<HTMLElement>('section[aria-label="Plan ready"]'),
+        'Expected "Plan ready" section in activity popover.',
+      );
+      expect(planSection.textContent).not.toContain("Audit legacy task flow");
+
+      const dismissButton = await waitForButtonByTextWithin(planSection, "Dismiss");
+      dismissButton.click();
+
+      await vi.waitFor(() => {
+        expect(
+          wsRequests.find(
+            (request) =>
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              request.type === "thread.proposed-plan.dismiss",
+          ),
+        ).toMatchObject({ threadId: THREAD_ID, planId });
+      });
+
+      // After dismissal, even while the thread stays in Plan mode, the older
+      // task list resumes as idle "Tasks" rather than active or mislabeled "Plan".
+      const tasksTrigger = await waitForButtonByAriaLabel("Tasks, 0 of 7 done");
+      expect(tasksTrigger.textContent).toContain("0/7");
+      tasksTrigger.click();
+
+      const tasksSection = await waitForElement(
+        () => document.querySelector<HTMLElement>('section[aria-label="Tasks"]'),
+        'Expected fallback "Tasks" section after dismissing the ready plan.',
+      );
+      expect(tasksSection.textContent).toContain("Audit legacy task flow");
+      expect(tasksSection.textContent).not.toContain("Auditing legacy task flow");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
 });

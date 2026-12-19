@@ -19,7 +19,6 @@ import {
   type OrchestrationSession,
   type OrchestrationThreadActivity,
   type OrchestrationMessage,
-  type OrchestrationProposedPlanId,
   CheckpointRef,
   ThreadId,
   type ThreadParticipantId,
@@ -2715,88 +2714,6 @@ const make = Effect.gen(function* () {
       ).pipe(Effect.asVoid);
     });
 
-  const getSourceProposedPlanReferenceForPendingTurnStart = Effect.fn(
-    "getSourceProposedPlanReferenceForPendingTurnStart",
-  )(function* (threadId: ThreadId) {
-    const pendingTurnStart = yield* projectionTurnRepository.getPendingTurnStartByThreadId({
-      threadId,
-    });
-    if (Option.isNone(pendingTurnStart)) {
-      return null;
-    }
-
-    const sourceThreadId = pendingTurnStart.value.sourceProposedPlanThreadId;
-    const sourcePlanId = pendingTurnStart.value.sourceProposedPlanId;
-    if (sourceThreadId === null || sourcePlanId === null) {
-      return null;
-    }
-
-    return {
-      sourceThreadId,
-      sourcePlanId,
-    } as const;
-  });
-
-  const getExpectedProviderTurnIdForThread = Effect.fn("getExpectedProviderTurnIdForThread")(
-    function* (sessionKey: ThreadId) {
-      const session = providerService.getSession
-        ? yield* providerService.getSession(sessionKey)
-        : (yield* providerService.listSessions()).find((entry) => entry.threadId === sessionKey);
-      return session?.activeTurnId;
-    },
-  );
-
-  const getSourceProposedPlanReferenceForAcceptedTurnStart = Effect.fn(
-    "getSourceProposedPlanReferenceForAcceptedTurnStart",
-  )(function* (
-    threadId: ThreadId,
-    participantId: ThreadParticipantId | null,
-    eventTurnId: TurnId | undefined,
-  ) {
-    if (eventTurnId === undefined) {
-      return null;
-    }
-
-    const expectedTurnId = yield* getExpectedProviderTurnIdForThread(
-      participantSessionKey(threadId, participantId),
-    );
-    if (!sameId(expectedTurnId, eventTurnId)) {
-      return null;
-    }
-
-    return yield* getSourceProposedPlanReferenceForPendingTurnStart(threadId);
-  });
-
-  const markSourceProposedPlanImplemented = Effect.fn("markSourceProposedPlanImplemented")(
-    function* (
-      sourceThreadId: ThreadId,
-      sourcePlanId: OrchestrationProposedPlanId,
-      implementationThreadId: ThreadId,
-      implementedAt: string,
-    ) {
-      const sourceThread = yield* resolveThreadDetail(sourceThreadId);
-      const sourcePlan = sourceThread?.proposedPlans.find((entry) => entry.id === sourcePlanId);
-      if (!sourceThread || !sourcePlan || sourcePlan.implementedAt !== null) {
-        return;
-      }
-
-      yield* orchestrationEngine.dispatch({
-        type: "thread.proposed-plan.upsert",
-        commandId: CommandId.make(
-          `provider:source-proposed-plan-implemented:${implementationThreadId}:${crypto.randomUUID()}`,
-        ),
-        threadId: sourceThread.id,
-        proposedPlan: {
-          ...sourcePlan,
-          implementedAt,
-          implementationThreadId,
-          updatedAt: implementedAt,
-        },
-        createdAt: implementedAt,
-      });
-    },
-  );
-
   // ---------------------------------------------------------------------------
   // Side answers: a room agent answering read-only in its own runtime while
   // another agent holds the thread (docs/design/rooms-slice-2.md). Its events
@@ -4332,14 +4249,7 @@ const make = Effect.gen(function* () {
       // started (a check-back, a goal, background work that finished), so it
       // never names a message. The reactor, which sent the message, names it
       // with the turn's id once the provider took it, and that corrects this
-      // ("Restart and turn binding", rule B). The pending start is read only
-      // so the sweep leaves that message's report alone.
-      const pendingTurnStart =
-        event.type === "turn.started"
-          ? yield* projectionTurnRepository
-              .getPendingTurnStartByThreadId({ threadId: thread.id })
-              .pipe(Effect.orElseSucceed(() => Option.none()))
-          : Option.none();
+      // ("Restart and turn binding", rule B).
       const turnStartFields = (nextActiveTurnId: TurnId | null) =>
         event.type !== "turn.started" ||
         nextActiveTurnId === null ||
@@ -4377,18 +4287,6 @@ const make = Effect.gen(function* () {
             return true;
         }
       })();
-      const acceptedTurnStartedSourcePlan =
-        event.type === "turn.started" &&
-        shouldApplyThreadLifecycle &&
-        Option.isSome(pendingTurnStart) &&
-        pendingTurnStart.value.sourceProposedPlanThreadId !== null &&
-        pendingTurnStart.value.sourceProposedPlanId !== null
-          ? yield* getSourceProposedPlanReferenceForAcceptedTurnStart(
-              thread.id,
-              event.participantId ?? null,
-              eventTurnId,
-            )
-          : null;
 
       const completedTurnState =
         event.type === "turn.completed" ? normalizeRuntimeTurnState(event.payload.state) : null;
@@ -4555,6 +4453,10 @@ const make = Effect.gen(function* () {
             eventTurnId !== undefined &&
             (thread.parentThreadId !== null || (thread.remoteOrigin ?? null) !== null)
           ) {
+            // Read only so the sweep leaves a pending message's owed report alone.
+            const pendingTurnStart = yield* projectionTurnRepository
+              .getPendingTurnStartByThreadId({ threadId: thread.id })
+              .pipe(Effect.orElseSucceed(() => Option.none()));
             yield* sweepOwedReports({
               threadId: thread.id,
               turnId: eventTurnId,
@@ -4563,25 +4465,6 @@ const make = Effect.gen(function* () {
                 : null,
               createdAt: now,
             });
-          }
-          if (event.type === "turn.started" && acceptedTurnStartedSourcePlan !== null) {
-            yield* markSourceProposedPlanImplemented(
-              acceptedTurnStartedSourcePlan.sourceThreadId,
-              acceptedTurnStartedSourcePlan.sourcePlanId,
-              thread.id,
-              now,
-            ).pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning(
-                  "provider runtime ingestion failed to mark source proposed plan",
-                  {
-                    eventId: event.eventId,
-                    eventType: event.type,
-                    cause: Cause.pretty(cause),
-                  },
-                ),
-              ),
-            );
           }
 
           const session = {

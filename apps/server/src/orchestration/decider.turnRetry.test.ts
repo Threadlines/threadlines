@@ -1195,6 +1195,73 @@ describe("decider continue at reset", () => {
     );
   });
 
+  it("allows Retry and Resend of a same-thread plan implementation to switch off a capped account", async () => {
+    const planTurnId = TurnId.make("turn-1");
+    const planId = "plan-implementing";
+    const baseThread = makeThread();
+    const readModel = makeReadModel({
+      ...baseThread,
+      latestTurn: {
+        turnId: planTurnId,
+        state: "completed",
+        requestedAt: now,
+        startedAt: now,
+        completedAt: now,
+        assistantMessageId: MessageId.make("message-assistant-1"),
+      },
+      proposedPlans: [
+        {
+          id: planId,
+          turnId: planTurnId,
+          planMarkdown: "# Implement on alternate account",
+          implementedAt: null,
+          implementationThreadId: null,
+          dismissedAt: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+    const sourcePlan = { threadId, planId };
+    const cappedPrimary: UsageRoutingSnapshot = {
+      ...routing(20),
+      accounts: [
+        { instanceId: primary, capPercent: 30, modelCaps: { Fable: 30 } },
+        { instanceId: alternate, capPercent: 90, modelCaps: { Fable: 90 } },
+      ],
+    };
+
+    for (const type of ["thread.turn.retry", "thread.turn.resend"] as const) {
+      const command = {
+        ...retryCommand,
+        type,
+        messageId: MessageId.make("message-user-2"),
+      };
+      // Without the recovered source plan, the waiting plan blocks switching off the capped account.
+      await expect(decideWithUsage(readModel, command, cappedPrimary)).rejects.toThrow(
+        "finish any pending work",
+      );
+      // With the recovered source plan, retrying/resending its own implementation is allowed to switch.
+      const decided = await Effect.runPromise(
+        decideOrchestrationCommand({
+          command,
+          readModel,
+          retrySourceProposedPlan: sourcePlan,
+        }).pipe(Effect.provideService(UsageRouting, Effect.succeed(cappedPrimary))),
+      );
+      const events = Array.isArray(decided) ? decided : [decided];
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "thread.turn-start-requested",
+          payload: expect.objectContaining({
+            modelSelection: { ...baseThread.modelSelection, instanceId: alternate },
+            sourceProposedPlan: sourcePlan,
+          }),
+        }),
+      );
+    }
+  });
+
   it("checks caps and preserves the existing message on Retry and Resend", async () => {
     const before = makeReadModel(makeThread());
     for (const type of ["thread.turn.retry", "thread.turn.resend"] as const) {

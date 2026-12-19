@@ -7,6 +7,7 @@ import type {
   OrchestrationThread,
   ProviderInstanceId,
   ServerProvider,
+  SourceProposedPlanReference,
   OrchestrationCommand,
   UsageSwitchAccount,
 } from "@threadlines/contracts";
@@ -150,9 +151,11 @@ function busy(
   thread: OrchestrationThread,
   session: OrchestrationSession | null,
   start?: TurnStart,
+  sourceProposedPlan?: SourceProposedPlanReference,
 ): boolean {
+  const planReference = start?.sourceProposedPlan ?? sourceProposedPlan;
   const implementingPlanId =
-    start?.sourceProposedPlan?.threadId === thread.id ? start.sourceProposedPlan.planId : undefined;
+    planReference?.threadId === thread.id ? planReference.planId : undefined;
   return (
     hasBackgroundWork(session, "any") ||
     hasLiveSideTurn(thread) ||
@@ -242,6 +245,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   selection: ModelSelection,
   commandType: OrchestrationCommand["type"],
   start?: TurnStart,
+  sourceProposedPlan?: SourceProposedPlanReference,
 ) {
   const manualChoice = start?.trigger === "accountSwitch";
   const thread = "session" in subject ? subject : undefined;
@@ -365,7 +369,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
       );
     }
   }
-  if (busy(thread, session, start)) {
+  if (busy(thread, session, start, sourceProposedPlan)) {
     // If the thread is too busy to switch accounts (for example, background work
     // or an open approval), stay on the bound account when it is still eligible
     // rather than blocking the user's send.

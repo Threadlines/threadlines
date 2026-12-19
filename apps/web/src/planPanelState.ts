@@ -3,7 +3,11 @@ import type { ThreadId } from "@threadlines/contracts";
 
 import { useStore } from "./store";
 import type { Thread } from "./types";
-import type { ActivePlanState, LatestProposedPlanState } from "./session-logic";
+import {
+  hasActionableProposedPlan,
+  type ActivePlanState,
+  type LatestProposedPlanState,
+} from "./session-logic";
 
 const EMPTY_PROPOSED_PLANS: Thread["proposedPlans"] = [];
 
@@ -132,11 +136,29 @@ export function useThreadPlanCatalog(threadIds: readonly ThreadId[]): ThreadPlan
 export function derivePlanTaskBadge(input: {
   activePlan: ActivePlanState | null;
   activeProposedPlan: LatestProposedPlanState | null;
+  /** True while the turn that wrote `activePlan` is still running. */
+  live?: boolean;
 }): PlanTaskBadgeState | null {
   const { activePlan, activeProposedPlan } = input;
+  const live = input.live ?? true;
+  const hasLivePlan = live && activePlan !== null && activePlan.steps.length > 0;
+  const readyProposedPlan = hasActionableProposedPlan(activeProposedPlan)
+    ? activeProposedPlan
+    : null;
+
+  if (!hasLivePlan && readyProposedPlan !== null) {
+    return {
+      label: "Plan",
+      ariaLabel: "Plan ready",
+      tone: "ready",
+      pulse: true,
+    };
+  }
+
   if (activePlan && activePlan.steps.length > 0) {
     const total = activePlan.steps.length;
     const activeStepIndex = activePlan.steps.findIndex((step) => step.status === "inProgress");
+    const liveActiveStepIndex = live ? activeStepIndex : -1;
     const completedCount = activePlan.steps.filter((step) => step.status === "completed").length;
     // The count is finished work over total, so it matches the filled-in dots
     // in the popover; the pulse says a step is running. Before anything
@@ -146,33 +168,24 @@ export function derivePlanTaskBadge(input: {
     const tone =
       completedCount === total
         ? "complete"
-        : activeStepIndex >= 0
+        : liveActiveStepIndex >= 0
           ? "active"
-          : completedCount > 0
+          : completedCount > 0 || !live
             ? "idle"
             : "ready";
 
     return {
       label,
       ariaLabel:
-        activeStepIndex >= 0
-          ? `Tasks, ${completedCount} of ${total} done, working on step ${activeStepIndex + 1}`
+        liveActiveStepIndex >= 0
+          ? `Tasks, ${completedCount} of ${total} done, working on step ${liveActiveStepIndex + 1}`
           : completedCount === total
             ? `Tasks complete, ${completedCount} of ${total}`
-            : completedCount > 0
+            : started
               ? `Tasks, ${completedCount} of ${total} done`
               : `Tasks, ${total} steps queued`,
       tone,
-      pulse: activeStepIndex >= 0,
-    };
-  }
-
-  if (activeProposedPlan && activeProposedPlan.implementedAt === null) {
-    return {
-      label: "Plan",
-      ariaLabel: "Plan ready",
-      tone: "ready",
-      pulse: true,
+      pulse: liveActiveStepIndex >= 0,
     };
   }
 

@@ -327,4 +327,121 @@ describe("ThreadActivityPopover", () => {
       await mounted.unmount();
     }
   });
+
+  it("shows Plan ready with Dismiss and Implement ahead of an older task list, then falls back cleanly after dismissal", async () => {
+    const sevenOldSteps = [
+      step("Audit old pipeline", "inProgress", "2026-06-20T10:00:00.000Z"),
+      ...Array.from({ length: 6 }, (_, index) => step(`Old step ${index + 2}`, "pending")),
+    ];
+    const readyProposedPlan = {
+      id: "plan-newer",
+      turnId: null,
+      planMarkdown: "# Ship reliable plan consumption\n\n- bind on acceptance",
+      implementedAt: null,
+      implementationThreadId: null,
+      dismissedAt: null,
+      createdAt: "2026-06-25T12:00:00.000Z",
+      updatedAt: "2026-06-25T12:00:00.000Z",
+    };
+    const onViewProposedPlan = vi.fn();
+    const onImplementProposedPlan = vi.fn();
+    const onDismissProposedPlan = vi.fn();
+
+    const mounted = await render(
+      <main
+        style={{
+          boxSizing: "border-box",
+          display: "flex",
+          justifyContent: "flex-end",
+          minHeight: 480,
+          padding: 24,
+          width: 960,
+        }}
+      >
+        <ThreadActivityPopover
+          taskProgress={buildTaskProgress(sevenOldSteps, {
+            activeProposedPlan: readyProposedPlan,
+            badge: {
+              label: "Plan",
+              ariaLabel: "Plan ready",
+              tone: "ready",
+              pulse: true,
+            },
+            label: "Tasks",
+            live: false,
+          })}
+          backgroundRuns={[]}
+          threadRef={null}
+          onToggleBackgroundRunTerminal={vi.fn()}
+          onStopBackgroundRun={vi.fn()}
+          onViewProposedPlan={onViewProposedPlan}
+          onImplementProposedPlan={onImplementProposedPlan}
+          onDismissProposedPlan={onDismissProposedPlan}
+        />
+      </main>,
+    );
+
+    try {
+      const trigger = page.getByRole("button", { name: "Plan ready" });
+      await expect.element(trigger).toBeVisible();
+      expect(trigger.element().textContent).toContain("Plan");
+      expect(trigger.element().querySelector("[data-plan-progress='trigger']")).toBeNull();
+
+      await trigger.click();
+      await expect.element(page.getByRole("region", { name: "Plan ready" })).toBeVisible();
+      await expect.element(page.getByText("Ship reliable plan consumption")).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Implement" })).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Dismiss" })).toBeVisible();
+      expect(document.body.textContent).not.toContain("Audit old pipeline");
+
+      await page.getByRole("button", { name: "Dismiss" }).click();
+      expect(onDismissProposedPlan).toHaveBeenCalledTimes(1);
+
+      // Once dismissed, the retained task list falls back honestly without live wording.
+      await mounted.rerender(
+        <main
+          style={{
+            boxSizing: "border-box",
+            display: "flex",
+            justifyContent: "flex-end",
+            minHeight: 480,
+            padding: 24,
+            width: 960,
+          }}
+        >
+          <ThreadActivityPopover
+            taskProgress={buildTaskProgress(sevenOldSteps, {
+              activeProposedPlan: null,
+              badge: {
+                label: "0/7",
+                ariaLabel: "Tasks, 0 of 7 done",
+                tone: "idle",
+                pulse: false,
+              },
+              label: "Tasks",
+              live: false,
+            })}
+            backgroundRuns={[]}
+            threadRef={null}
+            onToggleBackgroundRunTerminal={vi.fn()}
+            onStopBackgroundRun={vi.fn()}
+          />
+        </main>,
+      );
+
+      const tasksTrigger = page.getByRole("button", { name: "Tasks, 0 of 7 done" });
+      expect(
+        tasksTrigger.element().querySelector("[data-plan-progress='trigger'] .bg-primary-graph"),
+      ).toBeNull();
+      await tasksTrigger.click();
+      await expect.element(page.getByRole("region", { name: "Tasks" })).toBeVisible();
+      expect(document.querySelector("[data-plan-progress='panel'] .bg-primary-graph")).toBeNull();
+      const firstRow = document.querySelector<HTMLElement>("[data-plan-step-status='inProgress']");
+      expect(firstRow?.textContent).toContain("In progress:");
+      expect(firstRow?.textContent).toContain("Audit old pipeline");
+      expect(firstRow?.textContent).not.toContain("Auditing old pipeline");
+    } finally {
+      await mounted.unmount();
+    }
+  });
 });

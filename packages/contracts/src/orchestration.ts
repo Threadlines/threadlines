@@ -2267,10 +2267,11 @@ export class CommandRunError extends Schema.TaggedError<CommandRunError>()("Comm
   cause: Schema.optional(Schema.Defect()),
 }) {}
 
-const SourceProposedPlanReference = Schema.Struct({
+export const SourceProposedPlanReference = Schema.Struct({
   threadId: ThreadId,
   planId: OrchestrationProposedPlanId,
 });
+export type SourceProposedPlanReference = typeof SourceProposedPlanReference.Type;
 
 export const OrchestrationSessionStatus = Schema.Literals([
   "idle",
@@ -5311,6 +5312,12 @@ const ThreadSessionSetCommand = Schema.Struct({
   keepCurrentSession: Schema.optional(Schema.Literal(true)),
   /** The provider created a turn without writing the peer prompt, or a retry delivered it. */
   peerDelivery: Schema.optional(Schema.Literals(["failed", "retried"])),
+  /**
+   * Server-internal: proposed plan the turn named by `turnStartedBy` is
+   * implementing. Marked implemented on the source plan atomically when the
+   * provider accepts the turn.
+   */
+  sourceProposedPlan: Schema.optional(SourceProposedPlanReference),
   createdAt: IsoDateTime,
 });
 

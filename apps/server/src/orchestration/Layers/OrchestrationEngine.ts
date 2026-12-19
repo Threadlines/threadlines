@@ -44,7 +44,7 @@ import {
   type OrchestrationDispatchError,
   type OrchestrationProjectorDecodeError,
 } from "../Errors.ts";
-import { decideOrchestrationCommand } from "../decider.ts";
+import { decideOrchestrationCommand, findRetryTargetMessage } from "../decider.ts";
 import { staleThreadAction } from "../threadActionDecisions.ts";
 import { checkoutOf } from "../threadMoveDecisions.ts";
 import { createEmptyReadModel, projectEvent } from "../projector.ts";
@@ -143,6 +143,7 @@ function isShellOnlyCommand(
     if (
       command.peerDelivery !== undefined ||
       command.turnStartedBy !== undefined ||
+      command.sourceProposedPlan !== undefined ||
       command.usageLimit !== undefined ||
       (command.session.lastErrorUsageLimit ?? null) !== null
     ) {
@@ -733,12 +734,57 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         // before running decider invariants.
         yield* hydrateThreadsForCommand(envelope.command);
 
+        const retrySourceProposedPlan = yield* Effect.gen(function* () {
+          const command = envelope.command;
+          if (command.type !== "thread.turn.retry" && command.type !== "thread.turn.resend") {
+            return undefined;
+          }
+          const thread = commandReadModel.threads.find((entry) => entry.id === command.threadId);
+          if (thread === undefined) {
+            return undefined;
+          }
+          const targetMessage = findRetryTargetMessage(thread, command);
+          if (
+            targetMessage?.eventSequence === undefined ||
+            targetMessage.eventSequence > commandReadModel.snapshotSequence
+          ) {
+            return undefined;
+          }
+          const events = yield* eventStore.readThreadEvents({
+            threadId: thread.id,
+            fromSequenceExclusive: targetMessage.eventSequence - 1,
+            toSequenceInclusive: commandReadModel.snapshotSequence,
+            limit: 32,
+          });
+          const messageEvent = events.find(
+            (event) =>
+              event.sequence === targetMessage.eventSequence &&
+              event.type === "thread.message-sent" &&
+              event.payload.messageId === targetMessage.id,
+          );
+          if (messageEvent === undefined) {
+            return undefined;
+          }
+          const startEvent = events.find(
+            (event) =>
+              event.type === "thread.turn-start-requested" &&
+              event.payload.threadId === thread.id &&
+              event.payload.messageId === targetMessage.id &&
+              event.causationEventId === messageEvent.eventId &&
+              event.commandId === messageEvent.commandId,
+          );
+          return startEvent?.type === "thread.turn-start-requested"
+            ? startEvent.payload.sourceProposedPlan
+            : undefined;
+        });
+
         // A limit continuation chooses and stamps the account in the same decision.
         // Use one lazy snapshot for both. Dispatch reads it again after startup.
         const routing = yield* Effect.cached(readUsageRouting);
         const eventBase = yield* decideOrchestrationCommand({
           command: envelope.command,
           readModel: commandReadModel,
+          ...(retrySourceProposedPlan !== undefined ? { retrySourceProposedPlan } : {}),
         }).pipe(Effect.provideService(UsageRouting, routing));
         if (
           envelope.command.type === "thread.action.respond" &&

@@ -89,6 +89,7 @@ interface TaskTriggerPart {
   label: string;
   ariaLabel: string;
   tone: ActivityTone;
+  live: boolean;
 }
 
 interface ActivityTriggerState {
@@ -143,24 +144,31 @@ const EMPTY_WORKFLOW_RUNS: ReadonlyArray<OrchestrationWorkflowRun> = [];
 // Progress blocks
 // ---------------------------------------------------------------------------
 
-function progressBlockClassName(status: ActivePlanStepStatus, allDone: boolean): string {
+function progressBlockClassName(
+  status: ActivePlanStepStatus,
+  allDone: boolean,
+  live: boolean,
+): string {
   if (allDone) return "bg-success";
   if (status === "completed") return "bg-foreground/55";
-  if (status === "inProgress") return "bg-primary-graph";
+  if (status === "inProgress") return live ? "bg-primary-graph" : "bg-foreground/35";
   return "bg-foreground/15";
 }
 
 /**
  * The plan's progress at a glance: one block per step, filled in as steps
- * finish, the step in hand in the accent colour, all green once everything
- * is done. A plan too long for blocks draws one bar split the same way.
+ * finish, the step in hand in the accent colour while live, all green once
+ * everything is done. A plan too long for blocks draws one bar split the same
+ * way.
  */
 function PlanProgressBlocks({
   steps,
   variant,
+  live,
 }: {
   steps: ReadonlyArray<PlanStepLike>;
   variant: "trigger" | "panel";
+  live: boolean;
 }) {
   const allDone = steps.every((step) => step.status === "completed");
   const blockLimit = variant === "trigger" ? TRIGGER_BLOCK_LIMIT : PANEL_BLOCK_LIMIT;
@@ -176,7 +184,7 @@ function PlanProgressBlocks({
             key={key}
             className={cn(
               variant === "trigger" ? "h-1 w-[5px] rounded-[1px]" : "h-[3px] flex-1 rounded-full",
-              progressBlockClassName(step.status, allDone),
+              progressBlockClassName(step.status, allDone, live),
             )}
           />
         ))}
@@ -199,7 +207,10 @@ function PlanProgressBlocks({
         className={allDone ? "bg-success" : "bg-foreground/55"}
         style={{ flex: `${doneCount} 1 0` }}
       />
-      <span className="bg-primary-graph" style={{ flex: `${currentCount} 1 0` }} />
+      <span
+        className={live ? "bg-primary-graph" : "bg-foreground/35"}
+        style={{ flex: `${currentCount} 1 0` }}
+      />
       <span style={{ flex: `${steps.length - doneCount - currentCount} 1 0` }} />
     </span>
   );
@@ -209,14 +220,23 @@ function PlanProgressBlocks({
 // Trigger
 // ---------------------------------------------------------------------------
 
-function taskSummary(activePlan: ActivePlanState | null, activeProposedPlan: boolean): string {
-  if (!activePlan) {
+function taskSummary(
+  activePlan: ActivePlanState | null,
+  activeProposedPlan: boolean,
+  live: boolean,
+): string {
+  if (!live && activeProposedPlan) {
+    return "Plan ready to implement";
+  }
+  if (!activePlan || activePlan.steps.length === 0) {
     return activeProposedPlan ? "Plan ready to implement" : "No current tasks";
   }
 
   const total = activePlan.steps.length;
   const completedCount = activePlan.steps.filter((step) => step.status === "completed").length;
-  const activeStep = activePlan.steps.find((step) => step.status === "inProgress");
+  const activeStep = live
+    ? activePlan.steps.find((step) => step.status === "inProgress")
+    : undefined;
 
   if (activeStep) {
     return presentTense(activeStep.step);
@@ -237,8 +257,14 @@ export function deriveThreadActivityTriggerState(input: {
 }): ActivityTriggerState | null {
   const { taskProgress, backgroundRuns } = input;
   const runCount = backgroundRuns.length + (input.workflowRunCount ?? 0);
+  const prefersProposedPlan =
+    taskProgress !== null && !taskProgress.live && taskProgress.activeProposedPlan !== null;
   const taskSummaryText = taskProgress
-    ? taskSummary(taskProgress.activePlan, taskProgress.activeProposedPlan !== null)
+    ? taskSummary(
+        taskProgress.activePlan,
+        taskProgress.activeProposedPlan !== null,
+        taskProgress.live,
+      )
     : null;
   const runSummaryText =
     runCount > 0 ? formatCount(runCount, "background run", "background runs") : null;
@@ -253,10 +279,11 @@ export function deriveThreadActivityTriggerState(input: {
   const badge = taskProgress?.badge ?? null;
   const tasks: TaskTriggerPart | null = badge
     ? {
-        steps: taskProgress?.activePlan?.steps ?? null,
+        steps: prefersProposedPlan ? null : (taskProgress?.activePlan?.steps ?? null),
         label: badge.label,
         ariaLabel: badge.ariaLabel,
         tone: badge.tone,
+        live: taskProgress?.live ?? false,
       }
     : null;
   const summary = summaryParts.join(" / ");
@@ -290,7 +317,7 @@ function TriggerContent({ state }: { state: ActivityTriggerState }) {
       {tasks ? (
         <span className="flex items-center gap-1" data-activity-trigger-part="tasks">
           {tasks.steps && tasks.steps.length > 0 ? (
-            <PlanProgressBlocks steps={tasks.steps} variant="trigger" />
+            <PlanProgressBlocks steps={tasks.steps} variant="trigger" live={tasks.live} />
           ) : tasks.tone === "ready" ? (
             <FileTextIcon className={cn("size-3", toneTextClassName("ready"))} aria-hidden="true" />
           ) : (
@@ -317,9 +344,9 @@ function TriggerContent({ state }: { state: ActivityTriggerState }) {
 // ---------------------------------------------------------------------------
 
 /** Spoken status for each step; the glyph carries it visually. */
-function taskStatusLabel(status: ActivePlanStepStatus): string {
+function taskStatusLabel(status: ActivePlanStepStatus, live: boolean): string {
   if (status === "completed") return "Done";
-  if (status === "inProgress") return "Now";
+  if (status === "inProgress") return live ? "Now" : "In progress";
   return "Next";
 }
 
@@ -418,7 +445,7 @@ function StepGlyph({ status, live }: { status: ActivePlanStepStatus; live: boole
     return live ? (
       <LiveNode className="size-[7px]" />
     ) : (
-      <span aria-hidden="true" className="size-[7px] rounded-full bg-primary-graph/70" />
+      <span aria-hidden="true" className="size-[7px] rounded-full bg-foreground/45" />
     );
   }
   return (
@@ -441,12 +468,13 @@ function PlanStepRow({
   currentWork: CurrentWorkLine | null;
 }) {
   const isNow = step.status === "inProgress";
+  const isLiveNow = isNow && live;
   const doneSpan = step.status === "completed" ? spanMs(step.startedAt, step.completedAt) : null;
   return (
     <div
       className={cn(
         "grid grid-cols-[16px_minmax(0,1fr)_auto] items-start gap-x-2 rounded-md p-1",
-        isNow && "bg-accent/50",
+        isLiveNow && "bg-accent/50",
       )}
       data-plan-step-status={step.status}
     >
@@ -457,14 +485,14 @@ function PlanStepRow({
         className={cn(
           "min-w-0 text-[12px] leading-4 break-words",
           step.status === "completed" && "text-muted-foreground/80",
-          isNow && "font-medium text-foreground",
-          step.status === "pending" && "text-foreground/80",
+          isLiveNow && "font-medium text-foreground",
+          (step.status === "pending" || (isNow && !live)) && "text-foreground/80",
         )}
       >
-        <span className="sr-only">{taskStatusLabel(step.status)}: </span>
-        {/* The task in hand reads as happening now. */}
-        {isNow ? presentTense(step.step) : step.step}
-        {isNow && live && currentWork ? (
+        <span className="sr-only">{taskStatusLabel(step.status, live)}: </span>
+        {/* Only a live turn's step in hand reads as happening now. */}
+        {isLiveNow ? presentTense(step.step) : step.step}
+        {isLiveNow && currentWork ? (
           <span
             className={cn(
               "mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] font-normal text-muted-foreground",
@@ -480,10 +508,10 @@ function PlanStepRow({
       <span
         className={cn(
           "font-mono text-[10.5px] leading-4 text-muted-foreground/55",
-          isNow && "text-primary-readable",
+          isLiveNow && "text-primary-readable",
         )}
       >
-        {isNow && live && step.startedAt ? (
+        {isLiveNow && step.startedAt ? (
           <LiveDuration since={step.startedAt} format="working" />
         ) : doneSpan !== null ? (
           formatSpanDurationLabel(doneSpan)
@@ -639,6 +667,27 @@ function TaskSection({
 }) {
   const { activePlan, activeProposedPlan, live, currentWork } = taskProgress;
 
+  if (!live && activeProposedPlan) {
+    return (
+      <section className="min-w-0" aria-label="Plan ready">
+        <SectionHeader
+          title="Plan ready"
+          meta={
+            <span className={cn("shrink-0 font-mono text-[10.5px]", toneTextClassName("ready"))}>
+              <RelativeTimeLabel at={activeProposedPlan.createdAt} />
+            </span>
+          }
+        />
+        <ProposedPlanSummary
+          plan={activeProposedPlan}
+          onView={onViewProposedPlan}
+          onImplement={onImplementProposedPlan}
+          onDismiss={onDismissProposedPlan}
+        />
+      </section>
+    );
+  }
+
   if (activePlan && activePlan.steps.length > 0) {
     return (
       <section className="min-w-0" aria-label={taskProgress.label}>
@@ -647,7 +696,7 @@ function TaskSection({
           meta={<PlanMeta plan={activePlan} live={live} />}
         />
         <div className="mb-1.5 px-1">
-          <PlanProgressBlocks steps={activePlan.steps} variant="panel" />
+          <PlanProgressBlocks steps={activePlan.steps} variant="panel" live={live} />
         </div>
         <PlanSteps plan={activePlan} live={live} currentWork={currentWork} />
       </section>

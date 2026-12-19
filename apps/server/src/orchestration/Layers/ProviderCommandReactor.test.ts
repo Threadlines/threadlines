@@ -17091,6 +17091,372 @@ describe("ProviderCommandReactor", () => {
     });
     expect(harness.steerTurn.mock.calls[0]?.[0]).not.toHaveProperty("typed");
   });
+
+  it("marks a source proposed plan implemented on provider acceptance without waiting for turn.started, including across room participants", async () => {
+    const harness = await createHarness();
+    const threadId = ThreadId.make("thread-1");
+    const claudeParticipantId = ThreadParticipantId.make("11111111-1111-4111-8111-111111111111");
+    const planId = "plan:thread-1:turn:turn-plan-1";
+    const now = "2026-01-01T00:00:00.000Z";
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.proposed-plan.upsert",
+        commandId: CommandId.make("cmd-plan-ready"),
+        threadId,
+        proposedPlan: {
+          id: planId,
+          turnId: asTurnId("turn-plan-1"),
+          planMarkdown: "# Fix race\n\n- step 1",
+          implementedAt: null,
+          implementationThreadId: null,
+          dismissedAt: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+        createdAt: now,
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.participant.add",
+        commandId: CommandId.make("cmd-add-claude-implementer"),
+        threadId,
+        participant: {
+          id: claudeParticipantId,
+          handle: "claude",
+          modelSelection: createModelSelection(
+            ProviderInstanceId.make("claudeAgent"),
+            "claude-sonnet-4-6",
+          ),
+        },
+        createdAt: "2026-01-01T00:00:01.000Z",
+      }),
+    );
+
+    const readActionableFlag = async () => {
+      const rows = await Effect.runPromise(
+        harness.sql<{ readonly hasActionableProposedPlan: number }>`
+          SELECT has_actionable_proposed_plan AS hasActionableProposedPlan
+          FROM projection_threads
+          WHERE thread_id = ${threadId}
+        `,
+      );
+      return rows[0]?.hasActionableProposedPlan ?? 0;
+    };
+    expect(await readActionableFlag()).toBe(1);
+
+    // Provider accepts the turn and emits no runtime turn.started event.
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-implement-in-room"),
+        threadId,
+        participantId: claudeParticipantId,
+        message: {
+          messageId: asMessageId("msg-impl-room"),
+          role: "user",
+          text: "Implement the plan",
+          attachments: [],
+        },
+        modelSelection: createModelSelection(
+          ProviderInstanceId.make("claudeAgent"),
+          "claude-sonnet-4-6",
+        ),
+        sourceProposedPlan: { threadId, planId },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: "2026-01-01T00:00:02.000Z",
+      }),
+    );
+
+    await waitFor(async () => {
+      const model = await harness.readModel();
+      const plan = model.threads
+        .find((entry) => entry.id === threadId)
+        ?.proposedPlans.find((entry) => entry.id === planId);
+      return plan?.implementedAt !== null;
+    });
+
+    const model = await harness.readModel();
+    const plan = model.threads
+      .find((entry) => entry.id === threadId)
+      ?.proposedPlans.find((entry) => entry.id === planId);
+    expect(plan).toMatchObject({
+      id: planId,
+      implementationThreadId: threadId,
+    });
+    expect(plan?.implementedAt).not.toBeNull();
+
+    expect(await readActionableFlag()).toBe(0);
+  });
+
+  it("marks the source proposed plan implemented even when the turn finishes before sendTurn acknowledges", async () => {
+    const turnId = asTurnId("turn-fast-complete");
+    const harness = await createHarness();
+    const threadId = ThreadId.make("thread-1");
+    const planId = "plan:thread-1:turn:turn-plan-fast";
+    const now = "2026-01-01T00:00:00.000Z";
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.proposed-plan.upsert",
+        commandId: CommandId.make("cmd-plan-fast"),
+        threadId,
+        proposedPlan: {
+          id: planId,
+          turnId: asTurnId("turn-plan-fast"),
+          planMarkdown: "# Fast turn plan",
+          implementedAt: null,
+          implementationThreadId: null,
+          dismissedAt: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+        createdAt: now,
+      }),
+    );
+
+    // Simulate runtime ingestion settling the turn as ready before sendTurn resolves.
+    harness.sendTurn.mockImplementationOnce((input: unknown) => {
+      const turnInput = input as { readonly threadId: ThreadId };
+      return Effect.gen(function* () {
+        yield* harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("cmd-fast-turn-started"),
+          threadId,
+          session: {
+            threadId,
+            status: "running",
+            providerName: "codex",
+            runtimeMode: "approval-required",
+            activeTurnId: turnId,
+            lastError: null,
+            updatedAt: "2026-01-01T00:00:03.000Z",
+          },
+          turnStartedBy: { provider: true },
+          createdAt: "2026-01-01T00:00:03.000Z",
+        });
+        yield* harness.engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("cmd-fast-turn-ready"),
+          threadId,
+          session: {
+            threadId,
+            status: "ready",
+            providerName: "codex",
+            runtimeMode: "approval-required",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: "2026-01-01T00:00:04.000Z",
+          },
+          createdAt: "2026-01-01T00:00:04.000Z",
+        });
+        return { threadId: turnInput.threadId, turnId };
+      }).pipe(Effect.orDie);
+    });
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-implement-fast"),
+        threadId,
+        message: {
+          messageId: asMessageId("msg-impl-fast"),
+          role: "user",
+          text: "Implement fast",
+          attachments: [],
+        },
+        sourceProposedPlan: { threadId, planId },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: "2026-01-01T00:00:02.000Z",
+      }),
+    );
+
+    await waitFor(async () => {
+      const model = await harness.readModel();
+      const plan = model.threads
+        .find((entry) => entry.id === threadId)
+        ?.proposedPlans.find((entry) => entry.id === planId);
+      return plan?.implementedAt !== null;
+    });
+
+    const model = await harness.readModel();
+    const thread = model.threads.find((entry) => entry.id === threadId);
+    expect(thread?.session?.status).toBe("ready");
+    expect(thread?.proposedPlans.find((entry) => entry.id === planId)).toMatchObject({
+      implementationThreadId: threadId,
+    });
+  });
+
+  it("leaves the source plan ready on undelivered sends and consumes a cross-thread plan after retry succeeds", async () => {
+    const harness = await createHarness();
+    const sourceThreadId = ThreadId.make("thread-1");
+    const targetThreadId = ThreadId.make("thread-impl-cross");
+    const planId = "plan:thread-1:turn:turn-plan-cross";
+    const now = "2026-01-01T00:00:00.000Z";
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.proposed-plan.upsert",
+        commandId: CommandId.make("cmd-plan-cross"),
+        threadId: sourceThreadId,
+        proposedPlan: {
+          id: planId,
+          turnId: asTurnId("turn-plan-cross"),
+          planMarkdown: "# Cross-thread plan",
+          implementedAt: null,
+          implementationThreadId: null,
+          dismissedAt: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+        createdAt: now,
+      }),
+    );
+
+    // Attempt 1: undelivered send on source thread must NOT mark plan implemented.
+    harness.sendTurn.mockImplementationOnce((input: unknown) => {
+      const turnInput = input as { readonly threadId: ThreadId };
+      return Effect.succeed({
+        threadId: turnInput.threadId,
+        turnId: asTurnId("turn-undelivered"),
+        undelivered: true as const,
+      });
+    });
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-undelivered-impl"),
+        threadId: sourceThreadId,
+        message: {
+          messageId: asMessageId("msg-undelivered-impl"),
+          role: "user",
+          text: "Implement this",
+          attachments: [],
+        },
+        sourceProposedPlan: { threadId: sourceThreadId, planId },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: "2026-01-01T00:00:01.000Z",
+      }),
+    );
+
+    await waitFor(async () => {
+      const model = await harness.readModel();
+      return (
+        model.threads.find((entry) => entry.id === sourceThreadId)?.session?.activeTurnId ===
+        asTurnId("turn-undelivered")
+      );
+    });
+    const afterUndelivered = await harness.readModel();
+    expect(
+      afterUndelivered.threads
+        .find((entry) => entry.id === sourceThreadId)
+        ?.proposedPlans.find((entry) => entry.id === planId),
+    ).toMatchObject({
+      implementedAt: null,
+      implementationThreadId: null,
+    });
+
+    // Attempt 2: Implement in a new thread, initial launch fails before acceptance.
+    harness.startSession.mockImplementationOnce(() =>
+      Effect.fail(
+        new ProviderAdapterRequestError({
+          provider: "codex",
+          method: "thread.turn.start",
+          detail: "temporary launch failure",
+        }),
+      ),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cmd-create-cross-target"),
+        threadId: targetThreadId,
+        projectId: asProjectId("project-1"),
+        title: "Cross-thread impl",
+        modelSelection: createModelSelection(ProviderInstanceId.make("codex"), "gpt-5-codex"),
+        runtimeMode: "approval-required",
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        branch: null,
+        worktreePath: null,
+        createdAt: "2026-01-01T00:00:02.000Z",
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-cross-impl-first"),
+        threadId: targetThreadId,
+        message: {
+          messageId: asMessageId("msg-cross-impl"),
+          role: "user",
+          text: "Implement cross-thread plan",
+          attachments: [],
+        },
+        sourceProposedPlan: { threadId: sourceThreadId, planId },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: "2026-01-01T00:00:03.000Z",
+      }),
+    );
+
+    await waitFor(async () => {
+      const model = await harness.readModel();
+      return (
+        model.threads
+          .find((entry) => entry.id === targetThreadId)
+          ?.session?.lastError?.includes("temporary launch failure") === true
+      );
+    });
+    const afterFailedStart = await harness.readModel();
+    expect(
+      afterFailedStart.threads
+        .find((entry) => entry.id === sourceThreadId)
+        ?.proposedPlans.find((entry) => entry.id === planId),
+    ).toMatchObject({
+      implementedAt: null,
+      implementationThreadId: null,
+    });
+
+    // Attempt 3: Retry recovers the original sourceProposedPlan from the event log
+    // and marks the source thread's plan implemented once accepted.
+    harness.sendTurn.mockImplementationOnce((input: unknown) => {
+      const turnInput = input as { readonly threadId: ThreadId };
+      return Effect.succeed({
+        threadId: turnInput.threadId,
+        turnId: asTurnId("turn-cross-retry-ok"),
+      });
+    });
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.retry",
+        commandId: CommandId.make("cmd-cross-impl-retry"),
+        threadId: targetThreadId,
+        createdAt: "2026-01-01T00:00:04.000Z",
+      }),
+    );
+
+    await waitFor(async () => {
+      const model = await harness.readModel();
+      const plan = model.threads
+        .find((entry) => entry.id === sourceThreadId)
+        ?.proposedPlans.find((entry) => entry.id === planId);
+      return plan?.implementedAt !== null;
+    });
+
+    const afterRetry = await harness.readModel();
+    expect(
+      afterRetry.threads
+        .find((entry) => entry.id === sourceThreadId)
+        ?.proposedPlans.find((entry) => entry.id === planId),
+    ).toMatchObject({
+      id: planId,
+      implementationThreadId: targetThreadId,
+    });
+  });
 });
 
 describe("resolveForkTurnBoundary", () => {
