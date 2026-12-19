@@ -7,6 +7,7 @@ import {
 } from "@threadlines/contracts";
 import { placeById } from "@threadlines/shared/appPlaces";
 import { randomUUIDv4Sync } from "@threadlines/shared/uuid";
+import { TriangleAlert } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 
 import { useMoveThreadsOffered } from "../../environments/links/threadMoves";
@@ -92,6 +93,7 @@ export function FleetDesktopRow({
   const canMove = useMoveThreadsOffered(desktop?.stage === "downloaded" ? id : null, null);
   const [offer, setOffer] = useState<{
     action: "download" | "restart";
+    force?: boolean;
     version: string;
     offerId: string;
     agents: ProviderUpdateCandidate[];
@@ -136,6 +138,12 @@ export function FleetDesktopRow({
   const failedMoves = status.failedMoves ?? [];
   const needsDecision = failedMoves.some((move) => !keepThreads.includes(move.key));
   const blocked = status.blockers.length > 0 || needsDecision;
+  const hardBlockers = status.hardBlockers;
+  const supportsForce = hardBlockers !== undefined;
+  const hardBlocked = supportsForce && hardBlockers.length > 0;
+  const canForce = supportsForce && !hardBlocked && status.forceAllowed === true;
+  const needsForcePermission = supportsForce && !hardBlocked && status.forceAllowed === false;
+  const continueAfterRestart = status.continueAfterRestart ?? config.settings.continueAfterRestart;
   const ready = desktop.stage === "downloaded";
   const waiting = !!pending && now - pending.startedAt < FLEET_RECONNECT_WAIT_MS;
   const running =
@@ -144,7 +152,7 @@ export function FleetDesktopRow({
     waiting ||
     !!desktop.checking ||
     ["downloading", "checking", "restarting"].includes(desktop.stage);
-  const review = () => {
+  const review = (force = false) => {
     if (!desktop.version || !desktop.offerId || (!ready && desktop.stage !== "available")) {
       action.mutate({ command: { action: "check" } });
       return;
@@ -152,6 +160,7 @@ export function FleetDesktopRow({
     setSelected([]);
     setOffer({
       action: ready ? "restart" : "download",
+      ...(ready && force ? { force: true } : {}),
       version: desktop.version,
       offerId: desktop.offerId,
       agents: ready
@@ -161,17 +170,28 @@ export function FleetDesktopRow({
           ),
     });
   };
+  const forcing = offer?.action === "restart" && offer.force === true && status.blockers.length > 0;
+  const restartBlocked = forcing ? needsDecision || hardBlocked || !canForce : blocked;
   const confirm = () => {
     if (!offer || offer.offerId !== desktop.offerId || running || !status.allowed) return;
     const { version, offerId } = offer;
     if (offer.action === "restart") {
-      if (blocked || !ready) return;
+      if (restartBlocked || !ready) return;
       const requestId = randomUUIDv4Sync();
       const record = { requestId, version, startedAt: Date.now() };
       rememberRestart(id, record);
       setPending(record);
       action.mutate(
-        { command: { action: "restart", version, offerId, requestId }, keepThreads },
+        {
+          command: { action: "restart", version, offerId, requestId },
+          keepThreads,
+          ...(forcing
+            ? {
+                force: true,
+                ...(continueAfterRestart ? { expectContinueAfterRestart: true } : {}),
+              }
+            : {}),
+        },
         {
           onError(error) {
             if (!isUncertainDispatchFailure(error)) setPending(null);
@@ -186,7 +206,13 @@ export function FleetDesktopRow({
   const blockers = needsDecision
     ? `These threads didn't move and are still on ${label}. ${failedMoves.map((move) => move.title).join(", ")}.`
     : status.blockers.length
-      ? `Waiting for ${status.blockers.join(", ")}. Finish work or close busy terminals on ${label} first.`
+      ? hardBlocked
+        ? `Waiting for ${status.blockers.join(", ")}. Finish that work on ${label} before restarting.`
+        : canForce
+          ? `Busy with ${status.blockers.join(", ")}.${continueAfterRestart ? " Continue after a restart is on." : " Continue after a restart is off."}`
+          : needsForcePermission
+            ? `Waiting for ${status.blockers.join(", ")}. Ask the owner of ${label} to allow restarting with active work in Fleet, or wait until idle.`
+            : `Waiting for ${status.blockers.join(", ")}. Finish work or close busy terminals on ${label} first.`
       : "";
   return (
     <SettingsRow
@@ -211,7 +237,7 @@ export function FleetDesktopRow({
       status={desktop.channel === "nightly" ? "Nightly" : "Stable"}
       control={
         !status.allowed || running ? null : (
-          <>
+          <div className="flex flex-wrap items-center gap-2 sm:justify-end">
             {config.fleetIdleUpdates &&
             !failedMoves.length &&
             desktop.version &&
@@ -238,19 +264,31 @@ export function FleetDesktopRow({
                 >
                   Keep threads here
                 </Button>
-              ) : canMove ? (
-                <Button
-                  size="xs"
-                  variant="outline"
-                  onClick={() =>
-                    openMoveThreadsDialog({ sourceEnvironmentId: id, targetEnvironmentId: null })
-                  }
-                >
-                  Move threads first
-                </Button>
-              ) : null
+              ) : (
+                <>
+                  {canMove ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() =>
+                        openMoveThreadsDialog({
+                          sourceEnvironmentId: id,
+                          targetEnvironmentId: null,
+                        })
+                      }
+                    >
+                      Move threads first
+                    </Button>
+                  ) : null}
+                  {canForce ? (
+                    <Button size="xs" variant="destructive-outline" onClick={() => review(true)}>
+                      Restart anyway
+                    </Button>
+                  ) : null}
+                </>
+              )
             ) : (
-              <Button size="xs" variant="outline" onClick={review}>
+              <Button size="xs" variant="outline" onClick={() => review()}>
                 {ready
                   ? "Restart to update"
                   : desktop.stage === "available"
@@ -258,7 +296,7 @@ export function FleetDesktopRow({
                     : "Check for updates"}
               </Button>
             )}
-          </>
+          </div>
         )
       }
     >
@@ -271,16 +309,29 @@ export function FleetDesktopRow({
         >
           <AlertDialogPopup>
             <AlertDialogHeader>
-              <AlertDialogTitle>
+              <AlertDialogTitle className={forcing ? "flex items-center gap-2" : undefined}>
+                {forcing ? (
+                  <TriangleAlert aria-hidden className="size-4 shrink-0 text-destructive" />
+                ) : null}
                 {offer.action === "restart"
-                  ? `Restart Threadlines on ${label}?`
+                  ? forcing
+                    ? `Restart Threadlines on ${label} anyway?`
+                    : `Restart Threadlines on ${label}?`
                   : `Download Threadlines ${offer.version} on ${label}?`}
               </AlertDialogTitle>
               <AlertDialogDescription>
                 {offer.action === "restart"
-                  ? blocked
-                    ? blockers
-                    : `${label} will install ${offer.version} and briefly disconnect.${failedMoves.length ? " The threads that did not move will stay here." : ""} Restarting closes its terminals. Threadlines will check for active work again first.`
+                  ? restartBlocked
+                    ? offer.force && hardBlocked
+                      ? `Waiting for ${hardBlockers.join(", ")}. ${label} cannot restart until that finishes.`
+                      : offer.force && needsForcePermission
+                        ? `Ask the owner of ${label} to allow restarting with active work in Fleet.`
+                        : blockers
+                    : forcing
+                      ? continueAfterRestart
+                        ? `${label} will install ${offer.version} and briefly disconnect while busy with ${status.blockers.join(", ")}.${failedMoves.length ? " The threads that did not move will stay here." : ""} Continue after a restart is on, so turns you started will pick back up after reconnect. Terminals, background tasks, side turns, unsent question drafts, turns waiting on approval or a question, and running scheduled tasks will stop.`
+                        : `${label} will install ${offer.version} and briefly disconnect while busy with ${status.blockers.join(", ")}.${failedMoves.length ? " The threads that did not move will stay here." : ""} Continue after a restart is off on ${label}, so active threads, terminals, background tasks, side turns, and unsent question drafts will stop.`
+                      : `${label} will install ${offer.version} and briefly disconnect.${failedMoves.length ? " The threads that did not move will stay here." : ""} Restarting closes its terminals. Threadlines will check for active work again first.`
                   : `${label} will keep running. You decide when to restart Threadlines.`}
               </AlertDialogDescription>
             </AlertDialogHeader>
@@ -304,13 +355,25 @@ export function FleetDesktopRow({
               </div>
             ) : null}
             <AlertDialogFooter>
-              <AlertDialogClose render={<Button variant="outline" />}>Cancel</AlertDialogClose>
+              <AlertDialogClose
+                render={
+                  <Button
+                    data-alert-dialog-primary-action={forcing ? "true" : undefined}
+                    variant="outline"
+                  />
+                }
+              >
+                Cancel
+              </AlertDialogClose>
               <Button
-                disabled={running || (offer.action === "restart" && blocked)}
+                variant={forcing ? "destructive" : "default"}
+                disabled={running || (offer.action === "restart" && restartBlocked)}
                 onClick={confirm}
               >
                 {offer.action === "restart"
-                  ? "Restart now"
+                  ? forcing
+                    ? "Restart anyway"
+                    : "Restart now"
                   : selected.length
                     ? "Download and update agents"
                     : "Download now"}

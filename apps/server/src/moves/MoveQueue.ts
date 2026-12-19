@@ -57,6 +57,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { ComputerLinks } from "../links/ComputerLinks.ts";
+import { restartAdmission } from "../fleet/restartAdmission.ts";
 import { derivedUuid } from "../orchestration/childRequestIds.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -1220,10 +1221,10 @@ export const makeMoveQueue = (
       });
 
     return MoveQueue.of({
-      queue,
+      queue: restartAdmission.guardCritical(queue),
       unqueue,
-      retry,
-      queueMany,
+      retry: restartAdmission.guardCritical(retry),
+      queueMany: restartAdmission.guardCritical(queueMany),
       setMode,
       batchStatus,
       startReactor,

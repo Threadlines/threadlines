@@ -25,6 +25,7 @@ import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSna
 import { AcpRegistryAgents } from "../provider/acpRegistry/AcpRegistryAgents.ts";
 import { ProviderService } from "../provider/Services/ProviderService.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import { TerminalManager } from "../terminal/Services/Manager.ts";
 import { ProviderMaintenanceRunner } from "../provider/providerMaintenanceRunner.ts";
 import type { IdleUpdates, IdleJob } from "./idleUpdates.ts";
@@ -35,6 +36,8 @@ const bootId = randomUUIDv4Sync();
 const failed = (message: string) => new FleetUpdateError({ message });
 const decline = (message: string) => new FleetUpdateError({ message, refused: true });
 const denied = () => decline("This device doesn't have permission to update Threadlines.");
+const forceDenied = () =>
+  decline("This device doesn't have permission to force restarts on this computer.");
 const changed = () => decline("The available update changed. Review it again.");
 const decodeReply = Schema.decodeUnknownSync(
   Schema.Struct({
@@ -151,6 +154,7 @@ export function restartBlockers(input: {
     if ((session.pendingBackgroundTaskCount ?? 0) > 0) background = true;
   }
   const reasons: string[] = [];
+  const hardReasons: string[] = [];
   if (running.size) {
     const titles = input.threads
       .filter((thread) => running.has(thread.id))
@@ -165,9 +169,11 @@ export function restartBlockers(input: {
   if (input.scheduled) reasons.push("scheduled work");
   if (moving) {
     const titles = movingIn.filter(Boolean).slice(0, 3);
-    reasons.push(
-      titles.length ? `unfinished transfers (${titles.join(", ")})` : "unfinished transfers",
-    );
+    const reason = titles.length
+      ? `unfinished transfers (${titles.join(", ")})`
+      : "unfinished transfers";
+    reasons.push(reason);
+    hardReasons.push(reason);
   }
   if (input.terminals)
     reasons.push(
@@ -175,8 +181,11 @@ export function restartBlockers(input: {
         ? "1 terminal that may be busy"
         : `${input.terminals} terminals that may be busy`,
     );
-  if (input.updating) reasons.push("an agent update");
-  return { blockers: reasons, failedMoves };
+  if (input.updating) {
+    reasons.push("an agent update");
+    hardReasons.push("an agent update");
+  }
+  return { blockers: reasons, hardBlockers: hardReasons, failedMoves };
 }
 
 type Session = { readonly sessionId: AuthSessionId; readonly role: "owner" | "client" };
@@ -184,26 +193,73 @@ type Session = { readonly sessionId: AuthSessionId; readonly role: "owner" | "cl
 export function updateAccess(sql: SqlClient.SqlClient, session: Session) {
   const now = DateTime.now.pipe(Effect.map(DateTime.formatIso));
   const read = Effect.gen(function* () {
-    const rows = yield* sql<{ id: AuthSessionId; role: string; allowed: number }>`
-      SELECT session_id AS id, role, allow_app_updates AS allowed FROM auth_sessions
+    const rows = yield* sql<{
+      id: AuthSessionId;
+      role: string;
+      allowed: number;
+      forceAllowed: number;
+    }>`
+      SELECT session_id AS id, role, allow_app_updates AS allowed, allow_force_app_updates AS forceAllowed
+      FROM auth_sessions
       WHERE revoked_at IS NULL AND expires_at > ${yield* now} AND role IN ('owner','client')
       AND (session_id = ${session.sessionId} OR (role = 'client' AND allow_app_updates = 1))`;
     const current = rows.find((row) => row.id === session.sessionId);
     if (!current || current.role !== session.role) return yield* denied();
     return session.role === "owner"
-      ? { allowed: true, grants: rows.filter((row) => row.role === "client").map((row) => row.id) }
-      : { allowed: current.allowed === 1 };
+      ? {
+          allowed: true,
+          forceAllowed: true,
+          grants: rows.filter((row) => row.role === "client").map((row) => row.id),
+          forceGrants: rows
+            .filter((row) => row.role === "client" && row.forceAllowed === 1)
+            .map((row) => row.id),
+        }
+      : {
+          allowed: current.allowed === 1,
+          forceAllowed: current.allowed === 1 && current.forceAllowed === 1,
+        };
   });
-  const set = (id: AuthSessionId, allowed: boolean) =>
+  const set = (id: AuthSessionId, allowed?: boolean, forceAllowed?: boolean) =>
     Effect.gen(function* () {
       if (session.role !== "owner") return yield* denied();
+      if (allowed === undefined && forceAllowed === undefined) return yield* denied();
+      if (allowed === false && forceAllowed === true) return yield* denied();
       const at = yield* now;
-      const rows = yield* sql`UPDATE auth_sessions SET allow_app_updates = ${allowed ? 1 : 0}
-      WHERE session_id = ${id} AND role = 'client' AND subject IN ('one-time-token', ${RELAY_DEVICE_SESSION_SUBJECT})
-      AND expires_at > ${at} AND revoked_at IS NULL
-      AND EXISTS (SELECT 1 FROM auth_sessions WHERE session_id = ${session.sessionId}
-        AND role = 'owner' AND revoked_at IS NULL AND expires_at > ${at})
-      RETURNING session_id`;
+      const rows =
+        allowed === false
+          ? yield* sql`UPDATE auth_sessions SET allow_app_updates = 0, allow_force_app_updates = 0
+            WHERE session_id = ${id} AND role = 'client' AND subject IN ('one-time-token', ${RELAY_DEVICE_SESSION_SUBJECT})
+            AND expires_at > ${at} AND revoked_at IS NULL
+            AND EXISTS (SELECT 1 FROM auth_sessions WHERE session_id = ${session.sessionId}
+              AND role = 'owner' AND revoked_at IS NULL AND expires_at > ${at})
+            RETURNING session_id`
+          : allowed === undefined
+            ? forceAllowed
+              ? yield* sql`UPDATE auth_sessions SET allow_force_app_updates = 1
+                WHERE session_id = ${id} AND role = 'client' AND subject IN ('one-time-token', ${RELAY_DEVICE_SESSION_SUBJECT})
+                AND allow_app_updates = 1 AND expires_at > ${at} AND revoked_at IS NULL
+                AND EXISTS (SELECT 1 FROM auth_sessions WHERE session_id = ${session.sessionId}
+                  AND role = 'owner' AND revoked_at IS NULL AND expires_at > ${at})
+                RETURNING session_id`
+              : yield* sql`UPDATE auth_sessions SET allow_force_app_updates = 0
+                WHERE session_id = ${id} AND role = 'client' AND subject IN ('one-time-token', ${RELAY_DEVICE_SESSION_SUBJECT})
+                AND expires_at > ${at} AND revoked_at IS NULL
+                AND EXISTS (SELECT 1 FROM auth_sessions WHERE session_id = ${session.sessionId}
+                  AND role = 'owner' AND revoked_at IS NULL AND expires_at > ${at})
+                RETURNING session_id`
+            : forceAllowed !== undefined
+              ? yield* sql`UPDATE auth_sessions SET allow_app_updates = 1, allow_force_app_updates = ${forceAllowed ? 1 : 0}
+                WHERE session_id = ${id} AND role = 'client' AND subject IN ('one-time-token', ${RELAY_DEVICE_SESSION_SUBJECT})
+                AND expires_at > ${at} AND revoked_at IS NULL
+                AND EXISTS (SELECT 1 FROM auth_sessions WHERE session_id = ${session.sessionId}
+                  AND role = 'owner' AND revoked_at IS NULL AND expires_at > ${at})
+                RETURNING session_id`
+              : yield* sql`UPDATE auth_sessions SET allow_app_updates = 1
+                WHERE session_id = ${id} AND role = 'client' AND subject IN ('one-time-token', ${RELAY_DEVICE_SESSION_SUBJECT})
+                AND expires_at > ${at} AND revoked_at IS NULL
+                AND EXISTS (SELECT 1 FROM auth_sessions WHERE session_id = ${session.sessionId}
+                  AND role = 'owner' AND revoked_at IS NULL AND expires_at > ${at})
+                RETURNING session_id`;
       if (!rows.length) return yield* denied();
     });
   return { read, set };
@@ -301,9 +357,14 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
     const snapshots = yield* ProjectionSnapshotQuery;
     const providers = yield* ProviderService;
     const registry = yield* ProviderRegistry;
+    const serverSettings = yield* ServerSettingsService;
     const terminals = yield* TerminalManager;
     const maintenance = yield* AcpRegistryAgents;
     const runner = yield* ProviderMaintenanceRunner;
+    const readContinueAfterRestart = serverSettings.readStored.pipe(
+      Effect.map((settings) => settings.continueAfterRestart),
+      Effect.orElseSucceed(() => false),
+    );
     // A socket can reconnect while other computers update. Keep a review
     // valid only for this server run and the same authenticated pairing.
     const reviewId = createHmac("sha256", bootId).update(session.sessionId).digest("hex");
@@ -334,7 +395,11 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
     const inspect = (desktop: FleetDesktopStatus | null) =>
       Effect.gen(function* () {
         if (!terminals.restartBlockerCount)
-          return { blockers: ["unknown terminal activity"], failedMoves: [] };
+          return {
+            blockers: ["unknown terminal activity"],
+            hardBlockers: ["unknown terminal activity"],
+            failedMoves: [],
+          };
         const shell = yield* snapshots.getShellSnapshot({ includeRepositoryIdentities: false });
         const downloadedAt = desktop?.downloadedAt ?? null;
         const active = yield* activeSqlWork(sql, downloadedAt);
@@ -355,52 +420,97 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
       }).pipe(
         Effect.timeout("4 seconds"),
         Effect.catchCause(() =>
-          Effect.succeed({ blockers: ["unconfirmed activity"], failedMoves: [] }),
+          Effect.succeed({
+            blockers: ["unconfirmed activity"],
+            hardBlockers: ["unconfirmed activity"],
+            failedMoves: [],
+          }),
         ),
       );
 
     const inspectIdle = (desktop: FleetDesktopStatus | null) =>
       Effect.gen(function* () {
         const revision = restartAdmission.idleRevision();
+        const criticalRevision = restartAdmission.criticalIdleRevision();
         const work = yield* inspect(desktop);
+        const criticalChanged =
+          criticalRevision === null || criticalRevision !== restartAdmission.criticalIdleRevision();
+        if (criticalChanged && !work.hardBlockers.length) {
+          return {
+            ...work,
+            blockers: work.blockers.length
+              ? [...work.blockers, "new work on this computer"]
+              : ["new work on this computer"],
+            hardBlockers: ["new work on this computer"],
+          };
+        }
         if (
           !work.blockers.length &&
           (revision === null || revision !== restartAdmission.idleRevision())
         ) {
-          return { ...work, blockers: ["new work on this computer"] };
+          return {
+            ...work,
+            blockers: ["new work on this computer"],
+            hardBlockers: ["new work on this computer"],
+          };
         }
         return work;
       });
 
-    const requireIdle = (desktop: FleetDesktopStatus | null) =>
+    const requireReady = (desktop: FleetDesktopStatus | null, force: boolean) =>
       Effect.gen(function* () {
         const work = yield* inspectIdle(desktop);
+        if (force) {
+          if (restartAdmission.restarting) return yield* decline("This computer is restarting.");
+          const criticalRevision = restartAdmission.criticalIdleRevision();
+          if (criticalRevision === null || work.hardBlockers.length || work.failedMoves.length)
+            return yield* decline(
+              "This computer has work that can't be interrupted. Review it before updating.",
+            );
+          return () => !idle.active && criticalRevision === restartAdmission.criticalIdleRevision();
+        }
         const revision = restartAdmission.idleRevision();
         if (revision === null || work.blockers.length || work.failedMoves.length)
           return yield* decline("This computer is busy. Review its work before updating.");
         // Check again after the permission and provider reads. Work may have
         // started while those queries were running.
-        return () => revision === restartAdmission.idleRevision();
+        return () => !idle.active && revision === restartAdmission.idleRevision();
       });
 
     const restart = (
       command: Extract<FleetDesktopCommand, { action: "restart" }>,
       desktop: FleetDesktopStatus,
       keepThreads: readonly string[],
-      job?: IdleJob,
+      options: {
+        readonly force?: boolean;
+        readonly expectContinueAfterRestart?: boolean;
+        readonly job?: IdleJob;
+      } = {},
     ) =>
       Effect.gen(function* () {
-        const release = restartAdmission.reserve();
+        const job = options.job;
+        const force = options.force === true && !job;
+        const release = force
+          ? yield* restartAdmission.reserveWhenClear(1_000)
+          : restartAdmission.reserve();
         if (!release) {
           if (job) {
             job.quiet(null);
             return desktop;
           }
-          return yield* decline("Work started on this computer. Review it again.");
+          return yield* decline(
+            restartAdmission.restarting
+              ? "This computer is already restarting."
+              : force
+                ? "Work is starting on this computer. Try again in a moment."
+                : "Work started on this computer. Review it again.",
+          );
         }
         let stopping = false;
         return yield* Effect.gen(function* () {
-          const { blockers, failedMoves } = yield* inspect(desktop).pipe(Effect.interruptible);
+          const { blockers, hardBlockers, failedMoves } = yield* inspect(desktop).pipe(
+            Effect.interruptible,
+          );
           if (job && (blockers.length || failedMoves.length)) {
             job.quiet(null);
             return desktop;
@@ -410,11 +520,23 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
               "A thread didn't move. Review the threads staying on this computer.",
             );
           }
-          if (blockers.length) return yield* decline(`Restart blocked by ${blockers.join(", ")}.`);
+          if (force) {
+            if (hardBlockers.length)
+              return yield* decline(`Restart blocked by ${hardBlockers.join(", ")}.`);
+            if (options.expectContinueAfterRestart && !(yield* readContinueAfterRestart)) {
+              return yield* decline(
+                "Continue after a restart was turned off on this computer. Review it again.",
+              );
+            }
+          } else if (blockers.length) {
+            return yield* decline(`Restart blocked by ${blockers.join(", ")}.`);
+          }
           yield* sql.withTransaction(
             Effect.gen(function* () {
               yield* history.record(command.requestId, command.version);
-              if (!(yield* access.read).allowed) return yield* denied();
+              const live = yield* access.read;
+              if (!live.allowed) return yield* denied();
+              if (force && !live.forceAllowed) return yield* forceDenied();
               if (job ? !job.claim() : idle.active)
                 return yield* decline("Review the scheduled update again.");
             }),
@@ -625,7 +747,7 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
                 { action: "restart", requestId: job.requestId, ...offer },
                 desktop,
                 [],
-                job,
+                { job },
               );
             }
           }
@@ -636,6 +758,8 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
       command,
       reviewId: expectedReview,
       keepThreads = [],
+      force = false,
+      expectContinueAfterRestart = false,
     }: FleetUpdateRequest): Effect.Effect<FleetUpdateStatus | null, FleetUpdateError> =>
       Effect.gen(function* () {
         if (environmentId !== (yield* environment.getEnvironmentId)) return yield* changed();
@@ -697,7 +821,9 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
             desktop,
             ...idle.status(session),
             allowed: permission.allowed,
+            forceAllowed: permission.forceAllowed,
             ...work,
+            continueAfterRestart: yield* readContinueAfterRestart,
             lastRestart: desktop ? yield* history.read(desktop.currentVersion) : null,
           };
         }
@@ -712,7 +838,10 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
           // This is the same permission as server.updateProvider. App grants
           // are separate. Never accept an install command from the caller.
           if (!expectedReview) return yield* changed();
-          const stillIdle = yield* requireIdle(null);
+          const desktop = supported
+            ? yield* bridge({ action: "status" }).pipe(Effect.catch(() => Effect.succeed(null)))
+            : null;
+          const stillReady = yield* requireReady(desktop, force);
           yield* access.read;
           const current = (yield* registry.getProviders).find(
             (provider) => provider.instanceId === command.instanceId,
@@ -728,7 +857,7 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
             current.community?.updateCandidate?.recipeDigest !== command.recipeDigest
           )
             return yield* changed();
-          if (!stillIdle())
+          if (!stillReady())
             return yield* decline("Work started on this computer. Review it again.");
           const result = yield* maintenance
             .updateProvider({
@@ -749,6 +878,7 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
             reviewId,
             desktop: null,
             allowed: permission.allowed,
+            forceAllowed: permission.forceAllowed,
             agentVersion: updated.version,
             blockers: [],
             lastRestart: null,
@@ -758,8 +888,8 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
         if (command.action !== "status" && !permission.allowed) return yield* denied();
         // Revoking a pairing's update permission must work even if the updater is down.
         if (command.action === "access") {
-          yield* access.set(command.sessionId, command.allowed);
-          if (!command.allowed) idle.revoke(command.sessionId);
+          yield* access.set(command.sessionId, command.allowed, command.forceAllowed);
+          if (command.allowed === false) idle.revoke(command.sessionId);
           return { desktop: null, ...(yield* access.read), blockers: [], lastRestart: null };
         }
         let desktop = yield* bridge({ action: "status" }).pipe(
@@ -782,25 +912,39 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
               desktop.stage !== (command.action === "download" ? "available" : "downloaded"))
           )
             return yield* changed();
-          const stillIdle =
-            expectedReview && command.action === "download" ? yield* requireIdle(desktop) : null;
-          if (!(yield* access.read).allowed) return yield* denied();
-          if (stillIdle && !stillIdle())
+          const stillReady =
+            expectedReview && command.action === "download"
+              ? yield* requireReady(desktop, force)
+              : null;
+          const live = yield* access.read;
+          if (!live.allowed) return yield* denied();
+          if (command.action === "restart" && force && !live.forceAllowed)
+            return yield* forceDenied();
+          if (stillReady && !stillReady())
             return yield* decline("Work started on this computer. Review it again.");
           desktop =
             command.action === "restart"
-              ? yield* restart(command, desktop, expectedReview ? [] : keepThreads)
+              ? yield* restart(command, desktop, expectedReview ? [] : keepThreads, {
+                  force,
+                  expectContinueAfterRestart,
+                })
               : yield* bridge(command);
           if (desktop?.deferredByCheck)
             return yield* decline("The desktop is checking for updates. Review it again.");
           if (!desktop) return yield* changed();
         }
         const lastRestart = yield* history.read(desktop.currentVersion);
-        const work =
-          permission.allowed && desktop.stage === "downloaded"
-            ? yield* inspectIdle(desktop)
-            : { blockers: [] };
-        return { desktop, ...permission, ...work, ...idle.status(session), lastRestart };
+        const readyForRestart = permission.allowed && desktop.stage === "downloaded";
+        const work = readyForRestart ? yield* inspectIdle(desktop) : { blockers: [] };
+        const continueAfterRestart = readyForRestart ? yield* readContinueAfterRestart : undefined;
+        return {
+          desktop,
+          ...permission,
+          ...work,
+          ...(continueAfterRestart !== undefined ? { continueAfterRestart } : {}),
+          ...idle.status(session),
+          lastRestart,
+        };
       }).pipe(
         Effect.mapError((error) =>
           isFleetUpdateError(error)

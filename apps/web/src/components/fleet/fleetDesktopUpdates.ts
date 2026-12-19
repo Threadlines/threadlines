@@ -16,7 +16,11 @@ type Command = FleetUpdateRequest["command"];
 export async function sendDesktopCommand(
   environmentId: EnvironmentId,
   command: Command,
-  keepThreads?: string[],
+  options?: {
+    readonly keepThreads?: string[];
+    readonly force?: boolean;
+    readonly expectContinueAfterRestart?: boolean;
+  },
 ) {
   const run = readEnvironmentApi(environmentId)?.fleetUpdate;
   const config = readReadyFleetConfig(environmentId);
@@ -31,7 +35,9 @@ export async function sendDesktopCommand(
   const result = await run({
     environmentId,
     command,
-    ...(keepThreads?.length ? { keepThreads } : {}),
+    ...(options?.keepThreads?.length ? { keepThreads: options.keepThreads } : {}),
+    ...(options?.force ? { force: true } : {}),
+    ...(options?.expectContinueAfterRestart ? { expectContinueAfterRestart: true } : {}),
   });
   if (command.action !== "status" && !result)
     throw new Error("The desktop updater isn't available.");
@@ -66,13 +72,21 @@ export function useDesktopCommand(id: EnvironmentId, label: string) {
     mutationFn: async ({
       command,
       keepThreads,
+      force,
+      expectContinueAfterRestart,
       agents = [],
     }: {
       command: Command;
       keepThreads?: string[];
+      force?: boolean;
+      expectContinueAfterRestart?: boolean;
       agents?: ProviderUpdateCandidate[];
     }) => {
-      const result = await sendDesktopCommand(id, command, keepThreads);
+      const result = await sendDesktopCommand(id, command, {
+        ...(keepThreads ? { keepThreads } : {}),
+        ...(force ? { force } : {}),
+        ...(expectContinueAfterRestart ? { expectContinueAfterRestart } : {}),
+      });
       await client.cancelQueries({ queryKey });
       client.setQueryData(queryKey, (previous) => {
         if (
@@ -86,7 +100,11 @@ export function useDesktopCommand(id: EnvironmentId, label: string) {
           return next;
         }
         return command.action === "access" && previous && result?.grants
-          ? { ...previous, grants: result.grants }
+          ? {
+              ...previous,
+              grants: result.grants,
+              ...(result.forceGrants !== undefined ? { forceGrants: result.forceGrants } : {}),
+            }
           : result;
       });
       if (command.action !== "download" || agents.length === 0) return;

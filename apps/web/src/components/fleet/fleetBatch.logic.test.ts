@@ -348,4 +348,93 @@ describe("Fleet batch review", () => {
     );
     expect(commands).toEqual(["other download"]);
   });
+
+  it("previews forceable busy computers separately and sends force flags only when opted in", async () => {
+    const { runner, status, send, rows } = scenario([codex]);
+    status.set(remote.id, {
+      ...ready,
+      forceAllowed: true,
+      continueAfterRestart: true,
+      blockers: ["1 active thread (Fix login)"],
+      hardBlockers: [],
+    });
+    const preview = await previewComputer(remote, runner);
+    expect(preview.activeWork).toEqual(["1 active thread (Fix login)"]);
+    expect(preview.continueAfterRestart).toBe(true);
+    expect(preview.items.map((item) => item.key)).toEqual(["app", "agent:codex"]);
+
+    // Without forceAllowed, busy desktop is omitted while agent remains selectable.
+    status.set(remote.id, {
+      ...ready,
+      forceAllowed: false,
+      blockers: ["1 active thread (Fix login)"],
+      hardBlockers: [],
+    });
+    const noForceApp = await previewComputer(remote, runner);
+    expect(noForceApp.items.map((item) => item.key)).toEqual(["agent:codex"]);
+    expect(noForceApp.notes.join(" ")).toContain("restarting with active work");
+
+    // Hard blockers always stay skipped.
+    status.set(remote.id, {
+      ...ready,
+      forceAllowed: true,
+      blockers: ["1 active thread (Fix login)", "unfinished transfers (Build)"],
+      hardBlockers: ["unfinished transfers (Build)"],
+    });
+    const hardBlocked = await previewComputer(remote, runner);
+    expect(hardBlocked.items).toEqual([]);
+    expect(hardBlocked.notes.join(" ")).toContain("unfinished transfers");
+
+    // Running a forced target sends force + expectContinueAfterRestart on restart.
+    status.set(remote.id, {
+      ...ready,
+      forceAllowed: true,
+      continueAfterRestart: true,
+      blockers: ["1 active thread (Fix login)"],
+      hardBlockers: [],
+    });
+    const seen: Array<{ action: string; options: unknown }> = [];
+    runner.request = async (id, cmd, reviewId, options) => {
+      if (cmd.action !== "inspect" && cmd.action !== "status") {
+        seen.push({ action: cmd.action, options });
+      }
+      return send(id, cmd, reviewId, options);
+    };
+    await runBatch([{ ...preview, force: true }], local.id, runner);
+    expect(seen).toEqual([
+      { action: "download", options: { force: true } },
+      { action: "agent", options: { force: true } },
+      { action: "restart", options: { force: true, expectContinueAfterRestart: true } },
+    ]);
+    expect(rows.filter((row) => row.phase === "verified")).toHaveLength(2);
+  });
+
+  it("skips a forced target if a hard blocker appears, force permission is revoked, or Continue after a restart turns off", async () => {
+    const { runner, status, commands, rows } = scenario();
+    status.set(remote.id, {
+      ...ready,
+      forceAllowed: true,
+      continueAfterRestart: true,
+      blockers: ["1 active thread (Build)"],
+      hardBlockers: [],
+    });
+    const preview = await previewComputer(remote, runner);
+    for (const overrides of [
+      { hardBlockers: ["unfinished transfers (Build)"] },
+      { forceAllowed: false },
+      { continueAfterRestart: false },
+    ]) {
+      status.set(remote.id, {
+        ...ready,
+        forceAllowed: true,
+        continueAfterRestart: true,
+        blockers: ["1 active thread (Build)"],
+        hardBlockers: [],
+        ...overrides,
+      });
+      await runBatch([{ ...preview, force: true }], local.id, runner);
+      expect(rows.at(-1)?.phase).toBe("skipped");
+    }
+    expect(commands).toEqual([]);
+  });
 });

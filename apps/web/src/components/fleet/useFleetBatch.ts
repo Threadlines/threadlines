@@ -19,7 +19,7 @@ import {
 export const batchConnection: BatchConnection = {
   primary: () => readPrimaryEnvironmentDescriptor()?.environmentId ?? null,
   config: readReadyFleetConfig,
-  async request(environmentId, command, reviewId) {
+  async request(environmentId, command, reviewId, options) {
     const rpc = readEnvironmentApi(environmentId)?.fleetUpdate;
     const config = readReadyFleetConfig(environmentId);
     if (!rpc || !config || (command.action !== "status" && !config.fleetBatchUpdates))
@@ -28,7 +28,13 @@ export const batchConnection: BatchConnection = {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const result = await Promise.race([
-        rpc({ environmentId, command, ...(reviewId ? { reviewId } : {}) }),
+        rpc({
+          environmentId,
+          command,
+          ...(reviewId ? { reviewId } : {}),
+          ...(options?.force ? { force: true } : {}),
+          ...(options?.expectContinueAfterRestart ? { expectContinueAfterRestart: true } : {}),
+        }),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error("The computer didn't respond.")), timeout);
         }),

@@ -3779,7 +3779,8 @@ const make = Effect.gen(function* () {
     });
 
   return LinkMoves.of({
-    prepare: (link, input) => prepare(link, input).pipe(withLanding(link), restartAdmission.admit),
+    prepare: (link, input) =>
+      prepare(link, input).pipe(withLanding(link), restartAdmission.admitCritical),
     chunk: (link, input) => chunk(link, input).pipe(withLanding(link)),
     finish: (link, input) => finish(link, input).pipe(withLanding(link)),
     status: (link, input) => status(link, input).pipe(withLanding(link)),
