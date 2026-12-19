@@ -340,8 +340,19 @@ struct Broker {
             } else {
                 // Settings changes share the worker FIFO so refs survive a downgrade.
                 if (r.method == L"set_interaction") interact = r.params.GetNamedBoolean(L"enabled");
-                pending.push_back({id, line, mutation(r.method) || r.method == L"launch_app", fg, input.epoch.load(),
-                                   overlay.epoch.load(), r.params.GetNamedString(L"overlayId", L""), launchMethod(r.method)});
+                Task task{id, line, mutation(r.method) || r.method == L"launch_app", fg, input.epoch.load(),
+                          overlay.epoch.load(), r.params.GetNamedString(L"overlayId", L""), launchMethod(r.method)};
+                // The worker keeps its foreground capability when the user turns off the setting.
+                if (r.method == L"type") {
+                    Object call;
+                    put(call, L"id", id);
+                    put(call, L"method", r.method);
+                    flag(r.params, L"_foregroundHint", foregroundEnabled);
+                    call.SetNamedValue(L"params", r.params);
+                    task.line = to_string(call.Stringify());
+                    if (task.line.size() > maxRequest) invalid();
+                }
+                pending.push_back(std::move(task));
                 wake.notify_one();
             }
         } catch (...) {

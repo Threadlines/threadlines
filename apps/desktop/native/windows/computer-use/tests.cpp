@@ -161,6 +161,18 @@ void policyTests() {
         fails(L"UNSUPPORTED_ACTION", [&]{ inspector.run({method, Object{}}); });
     for (auto method : {L"window_info", L"click", L"type", L"scroll"})
         fails(L"TARGET_NOT_FOUND", [&]{ enabled.run({method, Object{}}); });
+    Broker broker(GetCurrentProcessId(), true, true, true);
+    for (bool allow : {true, false}) {
+        if (!allow) broker.dispatch(R"({"id":"off","method":"set_foreground","params":{"enabled":false}})",
+                                    [](Object const& result){ require(result.GetNamedBoolean(L"ok"), "disable foreground"); });
+        broker.dispatch(R"({"id":"fill","method":"type","params":{"_foregroundHint":true}})",
+                        [](Object const&){ require(false, "type was not queued"); });
+        hstring requestId;
+        require(!broker.pending.empty() &&
+                parse(broker.pending.back().line, requestId).params.GetNamedBoolean(L"_foregroundHint") == allow,
+                "typing hint follows the broker setting");
+        broker.pending.clear();
+    }
     require(step(0, 30) == ScrollAmount_NoAmount && step(120, 20) == ScrollAmount_LargeIncrement &&
             step(-1, 40) == ScrollAmount_SmallDecrement && step(5, 100) == ScrollAmount_NoAmount,
             "bounded scroll increments");
@@ -397,6 +409,46 @@ void liveTests(DWORD style) {
         require(ghost && !listableWindow(ghost,pid),"exclude ghost and tool windows");
         DestroyWindow(ghost);
     }
+    auto toolWindow = [&](DWORD extra, DWORD styleBits, const wchar_t* title) {
+        auto dialog = CreateWindowExW(WS_EX_TOOLWINDOW | extra, L"STATIC", title,
+            WS_VISIBLE | WS_POPUP | styleBits, 0, 0, 300, 160, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        require(dialog != nullptr, "tool window creation");
+        bool listed = listableWindow(dialog, pid);
+        require(!launchWindowCandidate(dialog, pid), "never bind a tool window on launch");
+        if (listed) {
+            UpdateWindow(dialog);
+            auto bounds = boundsOf(dialog);
+            auto crop = printWindow(dialog, bounds, {10, 20, 22, 15});
+            require(crop.size() == 22 * 15 * 4 && crop.back() == 255, "opaque cropped tool dialog");
+            if (GraphicsCaptureSession::IsSupported()) {
+                auto image = screenshot(dialog, bounds, Object{});
+                require(image.GetNamedNumber(L"width") == std::round(bounds.width / bounds.scale()) &&
+                        image.GetNamedNumber(L"height") == std::round(bounds.height / bounds.scale()) &&
+                        image.GetNamedString(L"base64").size() > 100, "tool dialog screenshot");
+            }
+            if (SetWindowDisplayAffinity(dialog, WDA_MONITOR))
+                fails(L"WINDOW_NOT_CAPTURABLE", [&]{ printWindow(dialog, bounds, {0, 0, 10, 10}); });
+        }
+        DestroyWindow(dialog);
+        return listed;
+    };
+    require(toolWindow(0, WS_CAPTION, L"Update Available"), "list titled tool dialog");
+    require(!toolWindow(WS_EX_NOACTIVATE, WS_CAPTION, L"Update Available"), "exclude non-activating tool");
+    require(!toolWindow(0, WS_CAPTION, L""), "exclude untitled tool");
+    require(!toolWindow(0, 0, L"Palette"), "exclude captionless tool");
+    // Simulate a frame larger than the legacy window's backing bitmap.
+    auto previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
+    require(previous != nullptr, "switch to legacy DPI for fixture");
+    auto legacy = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"Legacy dialog",
+        WS_VISIBLE | WS_POPUP | WS_CAPTION, 0, 0, 300, 160, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    require(SetThreadDpiAwarenessContext(previous) && legacy, "restore DPI after creating legacy dialog");
+    RECT physical{};
+    require(GetWindowRect(legacy, &physical), "legacy dialog bounds");
+    fails(L"WINDOW_NOT_CAPTURABLE", [&]{
+        checkPrintScale(legacy, (physical.right - physical.left) * 3 / 2,
+                        (physical.bottom - physical.top) * 3 / 2);
+    });
+    DestroyWindow(legacy);
     EnableWindow(f.hwnd,FALSE);
     History disabled;
     auto tree = TreeReader(Object{},boundsOf(f.hwnd),pid).read(f.hwnd,77,disabled);
@@ -594,8 +646,8 @@ void actionTests() {
         std::cerr << "Missing fixture control " << control << std::endl;
         throw std::runtime_error("missing fixture ref");
     };
-    auto run = [&](const wchar_t* method, Object const& p) {
-        return performAction(f.hwnd, pid, history, {method, p}, [&]{ checkWindow(f.hwnd, pid); });
+    auto run = [&](const wchar_t* method, Object const& p, bool allowForeground = false) {
+        return performAction(f.hwnd, pid, history, {method, p}, [&]{ checkWindow(f.hwnd, pid); }, allowForeground);
     };
     auto initial = snapshot();
     auto description = to_string(initial.Stringify());
@@ -616,8 +668,9 @@ void actionTests() {
     });
     auto unsupportedScroll = params(Push);
     number(unsupportedScroll, L"deltaY", 1);
+    auto noCue = [](HWND, std::optional<POINT>) { require(false, "refused action showed a pointer"); };
+    publishTarget = noCue;
     fails(L"NEEDS_FOREGROUND", [&]{ run(L"scroll", unsupportedScroll); });
-    publishTarget = [](HWND,std::optional<POINT>) { require(false,"refused edit click showed a pointer"); };
     try {
         run(L"click", params(Edit));
         require(false, "edit click should suggest background typing");
@@ -661,7 +714,9 @@ void actionTests() {
     snapshot();
     auto locked = params(Locked);
     put(locked, L"text", L"no");
+    publishTarget = noCue;
     fails(L"TARGET_READ_ONLY", [&]{ run(L"type", locked); });
+    publishTarget = nullptr;
     std::cout << "Step scroll read-only edit" << std::endl;
     auto viewer = params(Viewer);
     auto readOnly = lookup(history, viewer);
@@ -738,7 +793,20 @@ void actionTests() {
     }
     require(GetWindowTextLengthW(f.child(Edit))==5,"click replaced a draft");
     put(overwrite, L"text", L"replacement");
-    fails(L"NEEDS_FOREGROUND", [&]{ run(L"type", overwrite); });
+    publishTarget = noCue;
+    for (bool allowForeground : {false, true}) {
+        try {
+            run(L"type", overwrite, allowForeground);
+            require(false, "typing replaced a draft without clear");
+        } catch (Failure const& e) {
+            require(e.code == L"UNSUPPORTED_ACTION" &&
+                    e.message.find(L"clear=true only if asked to replace") != Text::npos &&
+                    (e.message.find(L"mode=foreground") != Text::npos) == allowForeground,
+                    "only suggest foreground insertion when enabled");
+        }
+    }
+    publishTarget = nullptr;
+    require(GetWindowTextLengthW(f.child(Edit)) == 5, "refused typing changed the draft");
     flag(overwrite, L"clear", true);
     SetWindowTextW(f.child(Edit), L"other");
     fails(L"STALE_SNAPSHOT", [&]{ run(L"type", overwrite); });
@@ -767,7 +835,9 @@ void actionTests() {
     large = params(Edit);
     flag(large, L"clear", true);
     put(large, L"text", L"new");
+    publishTarget = noCue;
     fails(L"VALUE_TOO_LARGE", [&]{ run(L"type", large); });
+    publishTarget = nullptr;
     require(GetWindowTextLengthW(f.child(Edit)) == valueLimit + 1, "large draft changed");
     SetWindowTextW(f.child(Edit), L"");
     snapshot();
