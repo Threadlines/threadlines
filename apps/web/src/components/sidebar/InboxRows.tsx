@@ -63,6 +63,8 @@ import { useServerProviders } from "../../rpc/serverState";
 import { prStatusIndicator, terminalStatusFromRunningIds } from "../ThreadStatusIndicators";
 import {
   leadThreadPullRequest,
+  projectProviderKind,
+  projectRepositoryScope,
   pullRequestFromGitStatus,
   withPullRequestRecord,
   withListedLanding,
@@ -342,7 +344,7 @@ function RowFloatingActions(props: {
  * favicon, its monogram fallback, and the git status all depend on the right
  * one.
  */
-function useThreadProject(thread: SidebarThreadSummary): { cwd: string; name: string } | null {
+function useThreadProject(thread: SidebarThreadSummary) {
   return useStore(
     useShallow(
       useMemo(
@@ -351,7 +353,12 @@ function useThreadProject(thread: SidebarThreadSummary): { cwd: string; name: st
             state,
             scopeProjectRef(thread.environmentId, thread.projectId),
           );
-          return project ? { cwd: project.cwd, name: project.name } : null;
+          if (!project) return null;
+          const lookupProvider =
+            project.kind !== "general-chat" && projectRepositoryScope(project) !== null
+              ? projectProviderKind(project)
+              : null;
+          return { cwd: project.cwd, name: project.name, lookupProvider };
         },
         [thread.environmentId, thread.projectId],
       ),
@@ -812,9 +819,7 @@ export interface InboxThreadRowProps {
   cancelRename: () => void;
   markThreadDone: (threadKey: string) => void;
   /**
-   * The pull request the listings know about for this thread, read once for
-   * the whole inbox. Only consulted when the checkout is standing on some
-   * other branch, where its own status has nothing to say.
+   * The inbox resolves this branch from shared listings, lookups and observations.
    */
   listPullRequest: ThreadPullRequest | null;
   /** The pull requests the thread's agent opened on other branches, as the listings see them. */
@@ -912,11 +917,28 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
     worktreePath: thread.worktreePath,
     effectiveCwd: thread.effectiveCwd,
   });
-  // Only rows with a pinned branch ask: the git status feeds the change
-  // request badge alone, and that badge never renders without a pinned branch.
+  // A missing badge can mean a pending lookup. Only ask the checkout when
+  // the inbox cannot identify the branch or the user selected this chat.
+  const lookupProvider = threadProject?.lookupProvider;
+  const needsCheckout =
+    isActive ||
+    isSelected ||
+    !lookupProvider ||
+    (gitCwd !== threadProject?.cwd && gitCwd !== thread.worktreePath) ||
+    !thread.branch?.trim() ||
+    thread.branch === "HEAD" ||
+    thread.branch.startsWith("refs/") ||
+    // GitManager gives fork checkouts a local name that the host cannot resolve.
+    /^threadlines\/pr-\d+\//u.test(thread.branch);
+  const local = useGitStatus({
+    environmentId: thread.environmentId,
+    cwd: thread.branch !== null && !needsCheckout ? gitCwd : null,
+    localOnly: true,
+  });
+  const mappedBranch = local.data?.refName === thread.branch && local.data.requiresCheckoutPrLookup;
   const gitStatus = useGitStatus({
     environmentId: thread.environmentId,
-    cwd: thread.branch !== null ? gitCwd : null,
+    cwd: thread.branch !== null && (needsCheckout || mappedBranch) ? gitCwd : null,
   });
   const pullRequestRecords = usePullRequestRecords(thread.environmentId);
   // The +/- is the thread's own running total, summed by the server across the
@@ -931,9 +953,7 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
   // every thread in it, so its ref (and that ref's change request) says
   // nothing about this thread. The hover card is where the current ref gets
   // its say.
-  // The checkout's own status wins on this branch, because it is the only one
-  // that knows a merge or a close; the listing covers a thread whose checkout
-  // has moved on, and dates a landing the status cannot.
+  // Prefer live status when it covers this branch. The listing dates a landing.
   const statusPullRequest = pullRequestFromGitStatus(thread.branch, gitStatus.data);
   // Weighed against what the computer last heard from any read, so the badge
   // says what the composer's row and the chat's links say.
@@ -1390,7 +1410,10 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
                   <ThreadEnvironmentBadge thread={thread} />
                   <ThreadPullRequestBadge
                     pullRequests={pullRequests}
-                    provider={gitStatus.data?.sourceControlProvider}
+                    provider={
+                      gitStatus.data?.sourceControlProvider ??
+                      (lookupProvider ? { kind: lookupProvider, name: "", baseUrl: "" } : undefined)
+                    }
                     threadRef={threadRef}
                     openPrLink={openPrLink}
                   />

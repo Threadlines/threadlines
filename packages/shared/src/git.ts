@@ -1470,6 +1470,7 @@ function toLocalStatusPart(status: VcsStatusResult): VcsStatusLocalResult {
     ...(status.repositoryRootRelation === undefined
       ? {}
       : { repositoryRootRelation: status.repositoryRootRelation }),
+    ...(status.requiresCheckoutPrLookup ? { requiresCheckoutPrLookup: true } : {}),
     ...(status.sourceControlProvider
       ? { sourceControlProvider: status.sourceControlProvider }
       : {}),

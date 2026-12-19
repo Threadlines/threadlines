@@ -17,23 +17,27 @@ import {
 import { page, userEvent } from "vite-plus/test/browser";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-// The row asks git for the checkout's current ref, which is what decides
-// whether its own status or the workspace listing answers for the branch.
-const gitStatusRef = vi.hoisted(() => ({ current: null as string | null }));
-
-vi.mock("../../lib/gitStatusState", () => ({
-  getGitStatusSnapshot: () => ({ data: null, error: null, cause: null, isPending: false }),
-  useGitStatus: () => ({
-    data: gitStatusRef.current === null ? null : { refName: gitStatusRef.current, pr: null },
+const statusTarget = vi.hoisted(() =>
+  vi.fn((target: { cwd: string | null; localOnly?: boolean }) => ({
+    data:
+      target.localOnly && target.cwd === "/mapped"
+        ? { refName: "alias", requiresCheckoutPrLookup: true }
+        : null,
     error: null,
     cause: null,
     isPending: false,
-  }),
+  })),
+);
+
+vi.mock("../../lib/gitStatusState", () => ({
+  getGitStatusSnapshot: () => ({ data: null, error: null, cause: null, isPending: false }),
+  useGitStatus: statusTarget,
   useGitStatuses: () => new Map(),
   refreshGitStatus: () => Promise.resolve(null),
   refreshLocalGitStatus: () => Promise.resolve(null),
   resetGitStatusStateForTests: () => undefined,
 }));
+vi.mock("../ProjectFavicon", () => ({ ProjectFavicon: () => null }));
 
 import { render } from "vitest-browser-react";
 
@@ -68,6 +72,8 @@ import { clearServerConfig, setServerConfigSnapshot } from "../../rpc/serverStat
 import {
   applyOrchestrationEvents,
   selectSidebarThreadsForProjectRef,
+  selectEnvironmentState,
+  useStore,
   type AppState,
 } from "../../store";
 import { scopeProjectRef } from "@threadlines/client-runtime";
@@ -116,6 +122,7 @@ function renderRow(
   listPullRequest: ThreadPullRequest | null,
   linkedPullRequests: readonly ThreadPullRequest[] = [],
   thread: SidebarThreadSummary = THREAD,
+  isActive = false,
 ) {
   const openPrLink = vi.fn();
   render(
@@ -131,7 +138,7 @@ function renderRow(
               }).status
             }
             projectLabel={null}
-            isActive={false}
+            isActive={isActive}
             jumpLabel={null}
             canMarkDone={false}
             orderedThreadKeys={[]}
@@ -452,6 +459,89 @@ describe("InboxThreadRow outside agents", () => {
 });
 
 describe("InboxThreadRow pull request badge", () => {
+  it.each([
+    { active: false, metadata: true, watch: false, branch: THREAD.branch, badge: true },
+    { active: false, metadata: true, watch: false, branch: THREAD.branch, badge: false },
+    {
+      active: false,
+      metadata: true,
+      watch: true,
+      branch: "threadlines/pr-123/feature",
+      badge: true,
+    },
+    { active: false, metadata: true, watch: true, branch: "alias", badge: true },
+    { active: true, metadata: true, watch: true, branch: THREAD.branch, badge: true },
+    { active: false, metadata: false, watch: true, branch: THREAD.branch, badge: true },
+  ])(
+    "watches checkout=$watch for $branch with active=$active, metadata=$metadata, badge=$badge",
+    async ({ active, metadata, watch, branch, badge }) => {
+      const worktreePath = branch === "alias" ? "/mapped" : "/topic";
+      const previous = useStore.getState().environmentStateById;
+      const id = THREAD.projectId;
+      const identity = {
+        canonicalKey: "github.com/threadlines/threadlines",
+        locator: {
+          source: "git-remote" as const,
+          remoteName: "origin",
+          remoteUrl: "https://github.com/threadlines/threadlines.git",
+        },
+        provider: "github",
+        host: "github.com",
+        owner: "threadlines",
+        name: "threadlines",
+      };
+      useStore.setState({
+        environmentStateById: {
+          [ENVIRONMENT_ID]: {
+            ...selectEnvironmentState(useStore.getState(), ENVIRONMENT_ID),
+            projectIds: [id],
+            projectById: {
+              [id]: {
+                id,
+                environmentId: ENVIRONMENT_ID,
+                kind: "workspace",
+                name: "threadlines",
+                cwd: "/repo",
+                repositoryIdentity: metadata ? identity : null,
+                defaultModelSelection: null,
+                scripts: [],
+              },
+            },
+          },
+        },
+      });
+      try {
+        statusTarget.mockClear();
+        renderRow(
+          badge ? OPEN_PULL_REQUEST : null,
+          [],
+          { ...THREAD, branch, pinnedAt: THREAD.createdAt, worktreePath },
+          active,
+        );
+        const title = page.getByTestId(`thread-title-${THREAD_ID}`);
+        await expect.element(title).toBeVisible();
+        if (badge) {
+          await expect
+            .element(page.getByTestId("inbox-thread-pr-badge"))
+            .toHaveAttribute("aria-label", "#123 PR open: Add the pull requests page");
+        }
+        expect(
+          statusTarget.mock.calls.some(([target]) => target.cwd !== null && !target.localOnly),
+        ).toBe(watch);
+        if (!watch) {
+          await title.hover();
+          await expect.element(page.getByTestId("thread-hover-card")).toBeVisible();
+        }
+        expect(statusTarget).toHaveBeenCalledWith({
+          environmentId: ENVIRONMENT_ID,
+          cwd: worktreePath,
+        });
+      } finally {
+        useStore.setState({ environmentStateById: previous });
+      }
+    },
+  );
+
   it("names the pull request the open listing found for this branch", async () => {
     const { openPrLink } = renderRow(OPEN_PULL_REQUEST);
 

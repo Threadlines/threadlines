@@ -241,6 +241,22 @@ afterEach(async () => {
 });
 
 describe("gitStatusState", () => {
+  it("keeps local watchers separate from interactive checkout subscriptions", () => {
+    const local = watchGitStatus({ ...TARGET, localOnly: true }, gitClient);
+    expect(gitClient.onStatus.mock.calls.map(([input]) => input)).toEqual([
+      { cwd: "/repo", localOnly: true },
+    ]);
+    const interactive = watchGitStatus(TARGET, gitClient);
+    expect(gitClient.onStatus.mock.calls.map(([input]) => input)).toEqual([
+      { cwd: "/repo", localOnly: true },
+      { cwd: "/repo" },
+    ]);
+    interactive();
+    expect(gitStatusListeners.size).toBe(1);
+    local();
+    expect(gitStatusListeners.size).toBe(0);
+  });
+
   it("starts fresh cwd state in a pending state", () => {
     expect(getGitStatusSnapshot(FRESH_TARGET)).toEqual({
       data: null,

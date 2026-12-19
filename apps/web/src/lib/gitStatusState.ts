@@ -71,6 +71,7 @@ interface WatchedGitStatus {
 }
 
 interface GitStatusTarget {
+  readonly localOnly?: boolean | undefined;
   readonly environmentId: EnvironmentId | null;
   readonly cwd: string | null;
 }
@@ -212,7 +213,8 @@ function getGitStatusTargetKey(target: GitStatusTarget): string | null {
     return null;
   }
 
-  return `${target.environmentId}:${normalizeFilesystemPathForComparison(target.cwd)}`;
+  const key = `${target.environmentId}:${normalizeFilesystemPathForComparison(target.cwd)}`;
+  return target.localOnly ? `local\0${key}` : key;
 }
 
 function readResolvedGitStatusClient(target: GitStatusTarget): ResolvedGitStatusClient | null {
@@ -410,8 +412,13 @@ export function resetGitStatusStateForTests(): void {
 export function useGitStatus(target: GitStatusTarget): GitStatusState {
   const targetKey = getGitStatusTargetKey(target);
   useEffect(
-    () => watchGitStatus({ environmentId: target.environmentId, cwd: target.cwd }),
-    [target.environmentId, target.cwd],
+    () =>
+      watchGitStatus({
+        environmentId: target.environmentId,
+        cwd: target.cwd,
+        localOnly: target.localOnly,
+      }),
+    [target.environmentId, target.cwd, target.localOnly],
   );
 
   const atomState = useAtomValue(
@@ -597,7 +604,7 @@ function subscribeToGitStatusTarget(
 
     current.unsubscribe();
     currentClientIdentity = resolved.clientIdentity;
-    current = subscribeToGitStatus(targetKey, cwd, resolved.client);
+    current = subscribeToGitStatus(targetKey, cwd, resolved.client, target.localOnly);
   };
 
   const unsubscribeRegistry = providedClient
@@ -618,6 +625,7 @@ function subscribeToGitStatus(
   targetKey: string,
   cwd: string,
   client: GitStatusClient,
+  localOnly = false,
 ): GitStatusSubscription {
   let firstSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
   let unsubscribeStream = NOOP;
@@ -704,7 +712,7 @@ function subscribeToGitStatus(
     isAwaitingSnapshot = true;
     startFirstSnapshotWatchdog();
     unsubscribeStream = client.onStatus(
-      { cwd },
+      localOnly ? { cwd, localOnly: true } : { cwd },
       (status: VcsStatusResult) => {
         clearFirstSnapshotWatchdog();
         // A delivered value is the only recovery signal: it ends the waiting
