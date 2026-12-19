@@ -143,6 +143,11 @@ export function isPendingRelayJoin(record: SavedEnvironmentRecord): boolean {
   return relayLink(record)?.pendingRequest !== undefined;
 }
 
+type ReplacePairing = (
+  environmentId: EnvironmentId,
+  options: { readonly replacingPairing: true },
+) => Promise<void>;
+
 /**
  * Saves the joined computer as pending. `replaceExisting` runs first when this
  * computer is already saved (for example over a same-network link), so the
@@ -156,7 +161,7 @@ async function savePendingJoin(input: {
   readonly deviceNonce?: string;
   /** QR joins: the computer's key from the QR code. */
   readonly hostPublicKey?: string;
-  readonly replaceExisting: (environmentId: EnvironmentId) => Promise<void>;
+  readonly replaceExisting: ReplacePairing;
   readonly selfEnvironmentId?: EnvironmentId | null;
 }): Promise<EnvironmentId> {
   const { accepted } = input;
@@ -178,7 +183,7 @@ async function savePendingJoin(input: {
   // The QR join page doesn't load the saved list at startup; the check below needs it.
   await waitForSavedEnvironmentRegistryHydration();
   if (getSavedEnvironmentRecord(environmentId)) {
-    await input.replaceExisting(environmentId);
+    await input.replaceExisting(environmentId, { replacingPairing: true });
   }
   const relayHttpBase = `${new URL(accepted.relayOrigin).origin}/`;
   const record: SavedEnvironmentRecord = {
@@ -240,7 +245,7 @@ async function withReplay<A>(send: () => Promise<A>): Promise<A> {
 export async function startCodeJoin(input: {
   readonly code: string;
   readonly viaServer: SubmitCodeJoinViaServer | null;
-  readonly replaceExisting: (environmentId: EnvironmentId) => Promise<void>;
+  readonly replaceExisting: ReplacePairing;
   /** This client's own computer, which must not join itself. */
   readonly selfEnvironmentId?: EnvironmentId | null;
 }): Promise<EnvironmentId> {
@@ -300,7 +305,7 @@ export async function startCodeJoin(input: {
 /** QR / link join. The host approves these on its own, so the wait is short. */
 export async function startInviteClaim(input: {
   readonly invite: RelayInviteLink;
-  readonly replaceExisting: (environmentId: EnvironmentId) => Promise<void>;
+  readonly replaceExisting: ReplacePairing;
 }): Promise<EnvironmentId> {
   let claim: Awaited<ReturnType<typeof claimRelayInvite>>;
   try {

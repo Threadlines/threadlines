@@ -157,29 +157,72 @@ const make = Effect.gen(function* () {
   const decodeDeliveries = Schema.decodeUnknownEffect(Schema.Array(PushDeliveryRow));
 
   const registrationColumns = sql`
-    device_id AS "deviceId", registration_id AS "registrationId", p256dh, auth,
-    key_id AS "keyId", app_origin AS "appOrigin", quiet_at_computer AS "quietAtComputer"
+    pr.device_id AS "deviceId", pr.registration_id AS "registrationId", pr.p256dh, pr.auth,
+    pr.key_id AS "keyId", pr.app_origin AS "appOrigin", pr.quiet_at_computer AS "quietAtComputer"
   `;
 
   const saveRegistration: PushAlertRepositoryShape["saveRegistration"] = (row) => {
     const quietColumn = row.quietAtComputer === false ? 0 : 1;
-    return sql`
-      INSERT INTO push_registrations (
-        device_id, registration_id, p256dh, auth, key_id, app_origin, quiet_at_computer,
-        updated_at
-      ) VALUES (
-        ${row.deviceId}, ${row.registrationId}, ${row.p256dh}, ${row.auth}, ${row.keyId},
-        ${row.appOrigin}, ${quietColumn}, ${row.now}
+    return sql
+      .withTransaction(
+        Effect.gen(function* () {
+          // Order competing devices sharing a push subscription by monotonic
+          // pairing sequence (`relay_devices.rowid`), matching the relay's
+          // `devices.rowid` order (immune to clock rollbacks, clock skew, and
+          // equal timestamps): a delayed registration from an older pairing
+          // must never overwrite or evict a newer active pairing.
+          const [selfDevice] = yield* sql<{ readonly pairingOrder: number }>`
+            SELECT rowid AS "pairingOrder"
+            FROM relay_devices
+            WHERE device_id = ${row.deviceId}
+          `;
+          if (selfDevice !== undefined) {
+            const [newerOwner] = yield* sql<{ readonly deviceId: string }>`
+              SELECT pr.device_id AS "deviceId"
+              FROM push_registrations pr
+              JOIN relay_devices rd ON rd.device_id = pr.device_id
+              WHERE pr.device_id != ${row.deviceId}
+                AND rd.state = 'active'
+                AND rd.rowid > ${selfDevice.pairingOrder}
+                AND (
+                  pr.registration_id = ${row.registrationId}
+                  OR (pr.p256dh = ${row.p256dh} AND pr.auth = ${row.auth})
+                )
+              LIMIT 1
+            `;
+            if (newerOwner !== undefined) return;
+          }
+          // A phone that re-paired gets a new device_id while keeping its
+          // browser push subscription. Drop any stale device_id sharing those
+          // subscription keys so the phone never gets the same alert twice.
+          yield* sql`
+            DELETE FROM push_registrations
+            WHERE device_id != ${row.deviceId}
+              AND (
+                registration_id = ${row.registrationId}
+                OR (p256dh = ${row.p256dh} AND auth = ${row.auth})
+              )
+          `;
+          yield* sql`
+            INSERT INTO push_registrations (
+              device_id, registration_id, p256dh, auth, key_id, app_origin, quiet_at_computer,
+              updated_at
+            ) VALUES (
+              ${row.deviceId}, ${row.registrationId}, ${row.p256dh}, ${row.auth}, ${row.keyId},
+              ${row.appOrigin}, ${quietColumn}, ${row.now}
+            )
+            ON CONFLICT(device_id) DO UPDATE SET
+              registration_id = excluded.registration_id,
+              p256dh = excluded.p256dh,
+              auth = excluded.auth,
+              key_id = excluded.key_id,
+              app_origin = excluded.app_origin,
+              quiet_at_computer = ${row.quietAtComputer === undefined ? sql`push_registrations.quiet_at_computer` : quietColumn},
+              updated_at = excluded.updated_at
+          `;
+        }),
       )
-      ON CONFLICT(device_id) DO UPDATE SET
-        registration_id = excluded.registration_id,
-        p256dh = excluded.p256dh,
-        auth = excluded.auth,
-        key_id = excluded.key_id,
-        app_origin = excluded.app_origin,
-        quiet_at_computer = ${row.quietAtComputer === undefined ? sql`push_registrations.quiet_at_computer` : quietColumn},
-        updated_at = excluded.updated_at
-    `.pipe(Effect.asVoid, wrap("saveRegistration"));
+      .pipe(Effect.asVoid, wrap("saveRegistration"));
   };
 
   const deleteRegistration: PushAlertRepositoryShape["deleteRegistration"] = (
@@ -195,14 +238,21 @@ const make = Effect.gen(function* () {
     ).pipe(Effect.asVoid, wrap("deleteRegistration"));
 
   const getRegistration: PushAlertRepositoryShape["getRegistration"] = (deviceId) =>
-    sql`SELECT ${registrationColumns} FROM push_registrations WHERE device_id = ${deviceId}`.pipe(
+    sql`
+      SELECT ${registrationColumns}
+      FROM push_registrations pr
+      WHERE pr.device_id = ${deviceId}
+    `.pipe(
       Effect.flatMap(decodeRegistrations),
       Effect.map((rows) => Option.fromNullishOr(rows[0])),
       wrap("getRegistration"),
     );
 
   const listRegistrations: PushAlertRepositoryShape["listRegistrations"] = sql`
-    SELECT ${registrationColumns} FROM push_registrations ORDER BY device_id
+    SELECT ${registrationColumns}
+    FROM push_registrations pr
+    LEFT JOIN relay_devices rd ON rd.device_id = pr.device_id
+    ORDER BY COALESCE(rd.rowid, 0) DESC, pr.updated_at DESC, pr.device_id ASC
   `.pipe(Effect.flatMap(decodeRegistrations), wrap("listRegistrations"));
 
   const getCursor: PushAlertRepositoryShape["getCursor"] = sql<{ readonly sequence: number }>`
@@ -353,7 +403,26 @@ const make = Effect.gen(function* () {
 
   const ensureDeliveries: PushAlertRepositoryShape["ensureDeliveries"] = (input) =>
     Effect.gen(function* () {
+      // A phone that already received this alert under an older device_id must
+      // not get a fresh pending delivery (or keep a pre-existing pending row)
+      // if it re-paired while the alert stayed pending for another phone.
+      const sentRows = yield* sql<{ readonly registrationId: string }>`
+        SELECT DISTINCT registration_id AS "registrationId"
+        FROM push_alert_deliveries
+        WHERE alert_id = ${input.alertId} AND state = 'sent'
+      `;
+      const sentRegistrations = new Set(sentRows.map((row) => row.registrationId));
+      if (sentRegistrations.size > 0) {
+        yield* sql`
+          UPDATE push_alert_deliveries
+          SET state = 'dropped'
+          WHERE alert_id = ${input.alertId}
+            AND state = 'pending'
+            AND registration_id IN ${sql.in([...sentRegistrations])}
+        `;
+      }
       for (const registration of input.registrations) {
+        if (sentRegistrations.has(registration.registrationId)) continue;
         yield* sql`
           INSERT INTO push_alert_deliveries (
             alert_id, device_id, registration_id, state, attempts, next_attempt_at

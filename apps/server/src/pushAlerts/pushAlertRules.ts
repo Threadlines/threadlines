@@ -390,8 +390,11 @@ const clip = (text: string, max: number) => {
 };
 
 /**
- * The alert as the phone shows it: Declarative Web Push's shape, which iOS
- * 18.4+ shows by itself, and which the service worker shows elsewhere.
+ * The alert as the phone shows it. Sent as a standard Web Push payload (not
+ * immutable Declarative Web Push `web_push: 8030`) so iOS 18.4+ routes every
+ * alert through `push-sw.js`: that gives us per-thread tag replacement,
+ * duplicate-retry suppression, and in-app thread switching on tap without
+ * reloading the Home Screen web app.
  */
 export function alertPayload(input: {
   readonly threadTitle: string;
@@ -400,16 +403,18 @@ export function alertPayload(input: {
   readonly computerLabel: string | null;
   /** Where a tap opens the thread, on the phone's own app. */
   readonly navigate: string;
+  /** Stable opaque id for this alert so the service worker can spot retried duplicates. */
+  readonly alertId?: string;
 }): string {
   const build = (titleMax: number, detailMax: number) => {
     const where = input.computerLabel ? ` · ${clip(input.computerLabel, 40)}` : "";
     const detail = input.detail && detailMax > 0 ? `: ${clip(input.detail, detailMax)}` : "";
     return JSON.stringify({
-      web_push: 8030,
       notification: {
         title: clip(input.threadTitle || "Thread", titleMax),
         body: `${REASON_TEXT[input.reason]}${detail}${where}`,
         navigate: input.navigate,
+        ...(input.alertId !== undefined ? { alertId: input.alertId } : {}),
       },
     });
   };
@@ -431,7 +436,6 @@ export function testAlertPayload(input: {
   readonly navigate: string;
 }): string {
   return JSON.stringify({
-    web_push: 8030,
     notification: {
       title: "Threadlines",
       body: input.computerLabel
