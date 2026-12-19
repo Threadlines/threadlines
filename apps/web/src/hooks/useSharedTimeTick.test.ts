@@ -40,6 +40,19 @@ describe("sharedClock", () => {
     expect(clock.getSnapshot()).toBe(Date.now());
   });
 
+  it("follows the computer's clock when it is set back", () => {
+    const clock = sharedClock(30_004);
+    const reader = vi.fn();
+    const stop = clock.subscribe(reader);
+    vi.setSystemTime(Date.now() - 3_600_000);
+    vi.advanceTimersByTime(30_004);
+    expect(reader).toHaveBeenCalledTimes(1);
+    expect(clock.getSnapshot()).toBe(Date.now());
+    vi.setSystemTime(Date.now() - 3_600_000);
+    expect(clock.getSnapshot()).toBe(Date.now());
+    stop();
+  });
+
   it("catches up a late tick for every reader at the first read", async () => {
     const clock = sharedClock(30_003);
     const first = vi.fn();

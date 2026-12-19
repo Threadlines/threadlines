@@ -841,6 +841,42 @@ describe("ChatView (full app): new threads and drafts", () => {
     }
   });
 
+  it("pulses the first run's live node at both widths, as an HTML layer on the node", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createProjectlessSnapshot(),
+    });
+    try {
+      await mounted.router.navigate({ to: "/" });
+      for (const viewport of [
+        DEFAULT_VIEWPORT,
+        { ...DEFAULT_VIEWPORT, name: "phone", width: 390, height: 844 },
+      ]) {
+        await mounted.setViewport(viewport);
+        await vi.waitFor(() => {
+          // One per layout; the other one isn't laid out.
+          const halos = [...document.querySelectorAll("[data-empty-home] .no-thread-halo")];
+          expect(halos).toHaveLength(2);
+          const shown = halos.filter((halo) => halo.getClientRects().length > 0);
+          expect(shown).toHaveLength(1);
+          const halo = shown[0]!;
+          expect(halo).toBeInstanceOf(HTMLElement);
+          for (const animation of halo.getAnimations()) {
+            animation.pause();
+            animation.currentTime = Number(animation.effect!.getTiming().delay);
+          }
+          const node = halo.previousElementSibling!.querySelector('circle[r="3.2"]')!;
+          const [ring, dot] = [halo, node].map((element) => element.getBoundingClientRect());
+          expect(ring!.width).toBeCloseTo(10, 1);
+          expect(ring!.left + ring!.width / 2).toBeCloseTo(dot!.left + dot!.width / 2, 1);
+          expect(ring!.top + ring!.height / 2).toBeCloseTo(dot!.top + dot!.height / 2, 1);
+        });
+      }
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("does not consume chat.new when there is no project context", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,

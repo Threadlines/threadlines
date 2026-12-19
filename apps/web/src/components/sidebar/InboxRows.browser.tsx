@@ -168,7 +168,8 @@ const REMOTE_FILING = {
 
 describe("inbox relative times", () => {
   it("keeps an unchanged row's age current as minutes and hours pass", async () => {
-    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    // The row's age runs on the shared clock (useSharedTimeTick.ts), a timeout a tick.
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     try {
       vi.setSystemTime(new Date("2026-09-01T09:33:00.000Z"));
       renderRow(null);

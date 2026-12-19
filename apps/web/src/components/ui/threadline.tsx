@@ -41,6 +41,62 @@ function LiveNode({
 }
 
 /**
+ * The halo around a node drawn in an SVG graph, as its own HTML layer over
+ * the graph (or between its layers). On a Retina or scaled display, or a
+ * zoomed page, Chromium animates an SVG shape's transform on the main thread:
+ * a pulsing `<circle>` costs a style and paint pass every display frame, even
+ * while the halo rests unseen. Here the compositor moves the span, and the
+ * circle inside it never changes.
+ *
+ * `cx`, `cy` and `r` are the node's, in the graph's own units. Render it in
+ * the positioned box the graph fills: from that box's top left corner at one
+ * px a unit, or, with `viewBox`, scaled with a graph that stretches to it.
+ */
+function GraphNodeHalo({
+  animation,
+  cx,
+  cy,
+  r,
+  viewBox,
+}: {
+  animation: "thread-halo" | "no-thread-halo";
+  cx: number;
+  cy: number;
+  r: number;
+  viewBox?: { readonly width: number; readonly height: number };
+}) {
+  // Whole-px edges, the fraction kept inside: the circle lands where the graph draws it.
+  const left = viewBox ? 0 : Math.floor(cx - r);
+  const top = viewBox ? 0 : Math.floor(cy - r);
+  const width = viewBox?.width ?? Math.ceil(cx + r) - left;
+  const height = viewBox?.height ?? Math.ceil(cy + r) - top;
+  const x = cx - left;
+  const y = cy - top;
+  return (
+    <span
+      aria-hidden="true"
+      className={cn(animation, "pointer-events-none absolute block text-primary-graph")}
+      data-graph-node-halo=""
+      style={{
+        left,
+        top,
+        width: viewBox ? "100%" : width,
+        height: viewBox ? "100%" : height,
+        transformOrigin: `${(x / width) * 100}% ${(y / height) * 100}%`,
+      }}
+    >
+      <svg
+        className="block size-full overflow-visible"
+        fill="none"
+        viewBox={`0 0 ${width} ${height}`}
+      >
+        <circle cx={x} cy={y} fill="currentColor" r={r} />
+      </svg>
+    </span>
+  );
+}
+
+/**
  * Section voice: tiny uppercase tracked label prefixed by a hairline tick
  * that ends in a node — a 14px fragment of the brand threadline.
  */
@@ -261,6 +317,7 @@ function CurrentMarker({ className, ...props }: React.ComponentPropsWithoutRef<"
 
 export {
   CurrentMarker,
+  GraphNodeHalo,
   LiveNode,
   SectionLabel,
   SpineNode,

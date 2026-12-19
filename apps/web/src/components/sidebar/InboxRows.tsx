@@ -52,6 +52,7 @@ import {
 import { selectThreadTerminalState, useTerminalStateStore } from "../../terminalStateStore";
 import { useThreadSelectionStore } from "../../threadSelectionStore";
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
+import { useSharedAgeTick } from "../../hooks/useSharedTimeTick";
 import { formatCheckBackCountdownShort, nextCheckBack } from "../chat/checkBacks";
 import { formatWorkingDurationLabel } from "../../timestampFormat";
 import { RelativeTimeLabel } from "../RelativeTimeLabel";
@@ -403,10 +404,11 @@ function formatDiffCount(count: number): string {
 
 /**
  * The elapsed half of "working · 4m". Its own component so the second-by-second
- * tick re-renders one label instead of every row in the list.
+ * tick re-renders one label instead of every row in the list. Every label
+ * ticks on one shared clock, so a list of working threads updates in one pass.
  */
-function ThreadElapsedLabel({ startedAt }: { startedAt: string }) {
-  const nowMs = useRelativeTimeTick(1_000);
+export function ThreadElapsedLabel({ startedAt }: { startedAt: string }) {
+  const nowMs = useSharedAgeTick(1_000);
   return <>{formatWorkingDurationLabel(startedAt, nowMs)}</>;
 }
 

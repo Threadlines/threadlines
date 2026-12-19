@@ -43,6 +43,9 @@ interface Probe {
   staleDropped: number;
   fading: boolean;
   hasMask: boolean;
+  frostPasses: number;
+  tintMapPasses: number;
+  tintMapStale: boolean;
   state: "running" | "hold" | "paused";
 }
 
@@ -1098,6 +1101,136 @@ describe("backdrop frame", { timeout: 60_000 }, () => {
     expect(resumed.fading).toBe(false);
     expect(resumed.t).toBeGreaterThan(stillHeld.t);
     expect(resumed.t - stillHeld.t).toBeLessThan((performance.now() - resumedAt) / 1000 + 0.25);
+  });
+
+  it("draws no frost or tint map behind glass that hides the whole window, and both the moment it doesn't", async () => {
+    mounted = await mountFrame();
+    const solid = (x: number, w: number): BackdropZone => ({
+      id: `solid-${x}`,
+      edge: "hard",
+      shape: "rect",
+      rect: { x, y: -1, w, h: 502 },
+      core: { x, y: -1, w, h: 502 },
+      tint: 1,
+      tintColor: COLUMN.tintColor,
+    });
+    mounted.start("grid", GRID_ART, [solid(-1, 302), solid(300, 501)]);
+    const covered = await mounted.framesAbove(6);
+    expect(covered).toMatchObject({ frostPasses: 0, tintMapPasses: 0 });
+
+    // Held there, as the app does, dragging Glass up from Solid frosts the frame on screen.
+    mounted.post({ type: "conditions", conditions: { ...LIVE, hold: true } });
+    await waitForFrame(async () => expect((await mounted!.probe()).state).toBe("hold"));
+    const held = await mounted.probe();
+    mounted.post({ type: "zones", zones: [solid(-1, 302), { ...solid(300, 501), tint: 0.2 }] });
+    const shown = await mounted.shownNow();
+    expect(shown["solid-300"]!.high).not.toBeCloseTo(relativeLuminance(color(COLUMN.tintColor)), 3);
+    const after = await mounted.probe();
+    expect(after.ticks).toBe(held.ticks);
+    expect(after.frostPasses).toBe(1);
+    expect(after.tintMapPasses).toBe(1);
+  });
+
+  it("drops clicks made behind opaque glass, rather than answering them all when the art shows again", async () => {
+    mounted = await mountFrame();
+    const wall: BackdropZone = {
+      ...COLUMN,
+      edge: "hard",
+      rect: { x: -1, y: -1, w: 802, h: 502 },
+      core: { x: -1, y: -1, w: 802, h: 502 },
+      tint: 1,
+    };
+    // Any click turns the art white for good.
+    mounted.start(
+      "grid",
+      `let lit = 0;
+      threadlines.backdrop({ mode: "grid", cell: { width: 20, height: 20 }, glyphs: " ",
+        draw(grid, info) {
+          if (info.pointer.clicks.length > 0) lit = 255;
+          grid.glyph.fill(-1);
+          for (let i = 0; i < grid.glyph.length; i++) {
+            grid.bg[i * 4] = lit; grid.bg[i * 4 + 1] = lit; grid.bg[i * 4 + 2] = lit; grid.bg[i * 4 + 3] = 255;
+          }
+        } });`,
+      [wall],
+    );
+    await mounted.framesAbove(1);
+    mounted.post({ type: "conditions", conditions: { ...LIVE, hold: true } });
+    for (let index = 0; index < 5; index++) {
+      mounted.post({ type: "pointer", kind: "click", x: 300, y: 200 });
+    }
+    mounted.post({ type: "zones", zones: [COLUMN] });
+    mounted.post({ type: "conditions", conditions: { ...LIVE, focused: true } });
+    const shown = await mounted.probe();
+    await mounted.framesAbove(shown.drawnFrames + 3);
+    expect((await mounted.probe(true)).boxes.column?.maxR).toBe(0);
+    mounted.post({ type: "pointer", kind: "click", x: 300, y: 200 });
+    await waitForFrame(async () =>
+      expect((await mounted!.probe(true)).boxes.column?.maxR).toBeGreaterThan(0.95),
+    );
+  });
+
+  it("tints the art's first frame for itself after the graphics come back, not for the ground before it", async () => {
+    mounted = await mountFrame();
+    // White art over a dark ground, at one frame a second: the next tints are far off.
+    mounted.start(
+      "grid",
+      `threadlines.backdrop({ mode: "grid", cell: { width: 10, height: 14 }, glyphs: " #",
+        draw(grid) { grid.glyph.fill(-1); grid.bg.fill(255); } });`,
+      [COLUMN],
+    );
+    await mounted.framesAbove(1);
+    mounted.post({ type: "test:capture-shown", on: true });
+    mounted.post({ type: "test:lose-context" });
+    await waitForFrame(async () => expect((await mounted!.probe()).workerAlive).toBe(false));
+    const lost = await mounted.probe();
+    mounted.post({ type: "test:restore-context" });
+    await mounted.framesAbove(lost.drawnFrames + 2);
+    expectReadable((await mounted.probe()).worst.column);
+  });
+
+  it("still frosts an opaque zone's feather, which lets the art through", async () => {
+    mounted = await mountFrame();
+    mounted.start("grid", GRID_ART, [{ ...COLUMN, tint: 1 }]);
+    const drawn = await mounted.framesAbove(4);
+    expect(drawn.frostPasses).toBeGreaterThanOrEqual(drawn.drawnFrames);
+    expect(drawn.tintMapPasses).toBe(0);
+  });
+
+  it("works patch tints out a few times a second, at once for new zones or text, and for the frame it stops on", async () => {
+    mounted = await mountFrame();
+    mounted.start("grid", GRID_ART, [COLUMN]);
+    mounted.post({ type: "conditions", conditions: { ...LIVE, focused: true } });
+    const from = await mounted.framesAbove(5);
+    const fromAt = performance.now();
+    const to = await mounted.framesAbove(from.drawnFrames + 40);
+    const elapsed = performance.now() - fromAt;
+    const passes = to.tintMapPasses - from.tintMapPasses;
+    expect(passes).toBeGreaterThan(0);
+    // At most one each 120 ms, with room for the probes' own timing.
+    expect(passes).toBeLessThanOrEqual(Math.ceil(elapsed / 120) + 2);
+    expect(to.frostPasses - from.frostPasses).toBeGreaterThanOrEqual(40);
+
+    // Stopped on a frame: its tints are its own, then each change draws them once.
+    mounted.post({ type: "conditions", conditions: { ...LIVE, hold: true } });
+    await waitForFrame(async () => {
+      const p = await mounted!.probe();
+      expect(p.state).toBe("hold");
+      expect(p.ticks).toBe(p.drawnFrames);
+    });
+    const held = await mounted.probe();
+    expect(held.tintMapStale).toBe(false);
+    mounted.post({ type: "zones", zones: [{ ...COLUMN, tint: 0.3 }] });
+    expect((await mounted.probe()).tintMapPasses).toBe(held.tintMapPasses + 1);
+    mounted.post({
+      type: "glass",
+      textColors: texts.map((text) => text.color),
+      textRatios: texts.map(() => 3),
+      clarity: 0.5,
+    });
+    expect((await mounted.probe()).tintMapPasses).toBe(held.tintMapPasses + 2);
+    mounted.post({ type: "viewport", width: 760, height: 480, dpr: window.devicePixelRatio || 1 });
+    expect((await mounted.probe()).tintMapPasses).toBe(held.tintMapPasses + 3);
   });
 
   it("lets Motion: Still shut down its worker even when hold is set", async () => {

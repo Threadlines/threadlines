@@ -1,5 +1,9 @@
 import type * as React from "react";
 
+import { GraphNodeHalo } from "./ui/threadline";
+
+const VIEW_BOX = { width: 360, height: 120 } as const;
+
 export function riseDelay(delay: string): React.CSSProperties {
   return { "--no-thread-delay": delay } as React.CSSProperties;
 }
@@ -26,7 +30,11 @@ export function ThreadlinesFigure({
       style={riseDelay("0.05s")}
     >
       <div className="pointer-events-none absolute -inset-x-14 -inset-y-8 rounded-full bg-primary-graph/[0.05] blur-2xl dark:bg-primary-graph/[0.07]" />
-      <svg className="relative h-auto w-full" fill="none" viewBox="0 0 360 120">
+      <svg
+        className="relative h-auto w-full"
+        fill="none"
+        viewBox={`0 0 ${VIEW_BOX.width} ${VIEW_BOX.height}`}
+      >
         <defs>
           <linearGradient
             gradientUnits="userSpaceOnUse"
@@ -108,13 +116,6 @@ export function ThreadlinesFigure({
           />
         </g>
         <circle
-          className="no-thread-halo text-primary-graph"
-          cx="300"
-          cy="90"
-          fill="currentColor"
-          r="5"
-        />
-        <circle
           className="no-thread-node text-primary-graph"
           cx="300"
           cy="90"
@@ -123,6 +124,11 @@ export function ThreadlinesFigure({
           style={riseDelay("1.5s")}
         />
       </svg>
+      {/* Clipped to the drawing's box, as the drawing itself is: the halo's box is the
+          whole figure, and grown past its edge it would make a narrow page scroll. */}
+      <span aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
+        <GraphNodeHalo animation="no-thread-halo" cx={300} cy={90} r={5} viewBox={VIEW_BOX} />
+      </span>
     </div>
   );
 }
