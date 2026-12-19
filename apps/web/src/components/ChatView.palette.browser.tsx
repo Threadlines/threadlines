@@ -32,6 +32,7 @@ import {
   UUID_ROUTE_RE,
   wsRequests,
   DEFAULT_VIEWPORT,
+  PHONE_VIEWPORT,
   createSnapshotForTargetUser,
   addThreadToSnapshot,
   sendShellThreadUpsert,
@@ -1853,6 +1854,164 @@ describe("ChatView (full app): command palette and search", () => {
         "Shortcut should create a fresh draft instead of reusing the promoted thread.",
       );
       expect(freshThreadPath).not.toBe(promotedThreadPath);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("opens search on the first tap from the mobile sidebar drawer and keeps focus after the drawer closes", async () => {
+    const sheet = () => document.querySelector('[data-slot="sidebar"][data-mobile="true"]');
+    const mounted = await mountChatView({
+      // Folded iPhone Duo dimensions (uses the phone drawer sidebar).
+      viewport: { ...PHONE_VIEWPORT, width: 466, height: 678 },
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-mobile-sidebar-search" as MessageId,
+        targetText: "mobile sidebar search",
+      }),
+    });
+
+    try {
+      const sidebarTrigger = await waitForElement(
+        () => document.querySelector<HTMLButtonElement>('button[data-sidebar="trigger"]'),
+        "Unable to find mobile sidebar trigger.",
+      );
+      sidebarTrigger.click();
+      await vi.waitFor(() => expect(sheet()).not.toBeNull(), { timeout: 4_000, interval: 16 });
+
+      const searchTrigger = page.getByTestId("command-palette-trigger");
+      await expect.element(searchTrigger).toBeVisible();
+      await searchTrigger.click();
+
+      const palette = page.getByTestId("command-palette");
+      await expect.element(palette).toBeVisible();
+      // The mobile sidebar drawer puts itself away so search opens cleanly over the page.
+      await vi.waitFor(() => expect(sheet()).toBeNull(), { timeout: 4_000, interval: 16 });
+      // Wait past any microtask/frame after unmount to confirm the closing drawer
+      // does not steal focus back to the sidebar trigger.
+      await waitForLayout();
+      const input = await waitForElement(
+        () => document.querySelector<HTMLInputElement>('[data-testid="command-palette"] input'),
+        "Command palette search input did not render.",
+      );
+      expect(document.activeElement).toBe(input);
+      expect(useCommandPaletteStore.getState().open).toBe(true);
+
+      await userEvent.keyboard("{Escape}");
+      await vi.waitFor(() => expect(useCommandPaletteStore.getState().open).toBe(false), {
+        timeout: 4_000,
+        interval: 16,
+      });
+
+      // Ordinary dismissal of the mobile sidebar drawer still restores focus
+      // to the sidebar trigger with a closed keepMounted right panel and even
+      // while the non-modal right panel sheet is open beside the header.
+      sidebarTrigger.focus();
+      await userEvent.keyboard("{Enter}");
+      await vi.waitFor(() => expect(sheet()).not.toBeNull(), { timeout: 4_000, interval: 16 });
+      await userEvent.keyboard("{Escape}");
+      await vi.waitFor(() => expect(sheet()).toBeNull(), { timeout: 4_000, interval: 16 });
+      await vi.waitFor(() => expect(document.activeElement).toBe(sidebarTrigger), {
+        timeout: 4_000,
+        interval: 16,
+      });
+
+      const railToggle = await waitForElement(
+        () => document.querySelector<HTMLButtonElement>('button[aria-label="Toggle panel"]'),
+        "Unable to find the right panel toggle.",
+      );
+      railToggle.click();
+      await waitForElement(
+        () => document.querySelector("[data-right-panel-launcher='true']"),
+        "Right panel sheet never opened.",
+      );
+      sidebarTrigger.focus();
+      await userEvent.keyboard("{Enter}");
+      await vi.waitFor(() => expect(sheet()).not.toBeNull(), { timeout: 4_000, interval: 16 });
+      await userEvent.keyboard("{Escape}");
+      await vi.waitFor(() => expect(sheet()).toBeNull(), { timeout: 4_000, interval: 16 });
+      await vi.waitFor(() => expect(document.activeElement).toBe(sidebarTrigger), {
+        timeout: 4_000,
+        interval: 16,
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("opens search from the folded inbox search button inside the mobile sidebar drawer", async () => {
+    const sheet = () => document.querySelector('[data-slot="sidebar"][data-mobile="true"]');
+    const extraThreadIds = Array.from(
+      { length: 15 },
+      (_, index) => `thread-mobile-live-search-${index}` as ThreadId,
+    );
+    const snapshot = extraThreadIds.reduce(
+      (current, threadId) => addThreadToSnapshot(current, threadId),
+      createSnapshotForTargetUser({
+        targetMessageId: "msg-user-mobile-live-search" as MessageId,
+        targetText: "mobile live search",
+      }),
+    );
+    const mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      snapshot,
+    });
+
+    try {
+      const sidebarTrigger = await waitForElement(
+        () => document.querySelector<HTMLButtonElement>('button[data-sidebar="trigger"]'),
+        "Unable to find mobile sidebar trigger.",
+      );
+      sidebarTrigger.click();
+      await vi.waitFor(() => expect(sheet()).not.toBeNull(), { timeout: 4_000, interval: 16 });
+
+      const liveSearchButton = page.getByTestId("inbox-live-search");
+      await expect.element(liveSearchButton).toBeInTheDocument();
+      await liveSearchButton.click();
+
+      await expect.element(page.getByTestId("command-palette")).toBeVisible();
+      await vi.waitFor(() => expect(sheet()).toBeNull(), { timeout: 4_000, interval: 16 });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("puts a narrow floating sidebar away when opening search from it", async () => {
+    const mounted = await mountChatView({
+      // Above `md` (desktop layout), narrow enough that the list floats over the page.
+      viewport: { ...DEFAULT_VIEWPORT, name: "narrow-desktop", width: 800, height: 900 },
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-floating-sidebar-search" as MessageId,
+        targetText: "floating sidebar search",
+      }),
+    });
+
+    try {
+      const panel = await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-testid="app-panel"]'),
+        "Unable to find app panel.",
+      );
+      const list = panel.querySelector<HTMLElement>(':scope > [data-slot="sidebar"]')!;
+      await vi.waitFor(() => {
+        expect(list.hasAttribute("data-overlay")).toBe(true);
+        expect(list.dataset.state).toBe("collapsed");
+      });
+
+      const toggleButton = await waitForElement(
+        () => document.querySelector<HTMLButtonElement>('button[data-sidebar="trigger"]'),
+        "Unable to find sidebar toggle.",
+      );
+      toggleButton.click();
+      await vi.waitFor(() => expect(list.dataset.state).toBe("expanded"), {
+        timeout: 4_000,
+        interval: 16,
+      });
+
+      await page.getByTestId("command-palette-trigger").click();
+      await expect.element(page.getByTestId("command-palette")).toBeVisible();
+      await vi.waitFor(() => expect(list.dataset.state).toBe("collapsed"), {
+        timeout: 4_000,
+        interval: 16,
+      });
     } finally {
       await mounted.cleanup();
     }

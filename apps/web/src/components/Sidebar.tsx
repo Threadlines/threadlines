@@ -80,9 +80,10 @@ import {
   useCloseSidebarSheet,
   useSidebar,
 } from "./ui/sidebar";
+import { useCommandPaletteStore } from "../commandPaletteStore";
 import { useThreadSelectionStore } from "../threadSelectionStore";
 import { useCommandHandlers } from "../commands/commandHandlers";
-import { isKeyboardOwnedByDialog } from "../commands/shortcutBlock";
+import { isKeyboardOwnedByDialog, isPaletteLaunchedDialogOpen } from "../commands/shortcutBlock";
 import { openAddProject } from "./addProject/addProjectStore";
 import {
   buildInboxSections,
@@ -205,8 +206,6 @@ import {
   useSavedEnvironmentRuntimeStore,
 } from "../environments/runtime";
 import type { SidebarThreadSummary } from "../types";
-
-import { CommandDialogTrigger } from "./ui/commandDialog";
 
 const EMPTY_THREAD_JUMP_LABELS = new Map<string, string>();
 /** One empty list for every row with no linked pull requests, so it never reads as a change. */
@@ -731,6 +730,11 @@ export default function Sidebar() {
   // A pick gets the list out of the way where it covers the page: the phone's
   // sheet, or the list floating over a narrow window.
   const closeSheet = useCloseSidebarSheet();
+  const openCommandPalette = useCallback(() => {
+    if (isPaletteLaunchedDialogOpen()) return;
+    closeSheet();
+    useCommandPaletteStore.getState().setOpen(true);
+  }, [closeSheet]);
   const routeThreadRef = useParams({
     strict: false,
     select: (params) => resolveThreadRouteRef(params),
@@ -2238,14 +2242,12 @@ export default function Sidebar() {
               {/* Outside the scroll container: search and compose are chrome, and
                 chrome does not scroll away. The list clips beneath the rule. */}
               <SidebarGroup data-sidebar-chrome className="shrink-0 bg-sidebar px-3 pt-3 pb-1">
-                <CommandDialogTrigger
-                  render={
-                    <button
-                      type="button"
-                      data-testid="command-palette-trigger"
-                      className={SIDEBAR_LIST_FIELD_CLASS}
-                    />
-                  }
+                <button
+                  type="button"
+                  aria-haspopup="dialog"
+                  data-testid="command-palette-trigger"
+                  className={SIDEBAR_LIST_FIELD_CLASS}
+                  onClick={openCommandPalette}
                 >
                   <SearchIcon className="size-3.5" />
                   <span className="min-w-0 flex-1 truncate text-left text-xs">Search</span>
@@ -2255,7 +2257,7 @@ export default function Sidebar() {
                       {commandPaletteShortcutLabel}
                     </Kbd>
                   ) : null}
-                </CommandDialogTrigger>
+                </button>
               </SidebarGroup>
               {/* No rule under the search: the boundary is the opaque chrome
                 above and a short fade the rows pass into. The Wrapped shelf
@@ -2534,10 +2536,13 @@ export default function Sidebar() {
                           <TooltipTrigger
                             delay={0}
                             render={
-                              <CommandDialogTrigger
+                              <button
+                                type="button"
+                                aria-haspopup="dialog"
                                 data-testid="inbox-live-search"
                                 aria-label="Search threads"
                                 className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/50 transition-colors hover:text-foreground focus-ring"
+                                onClick={openCommandPalette}
                               />
                             }
                           >
