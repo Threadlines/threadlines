@@ -677,6 +677,335 @@ describe("push alerts", () => {
     expect(admit("alert-b", T0 + 6 * MINUTE)).toBe("send");
   });
 
+  it("drops a stale device's push row when a re-paired device registers the same endpoint", () => {
+    const { core, deviceId: oldDeviceId } = phoneWithPush();
+    const secondInvite = core.createInvite({
+      inviteId: "invite-2",
+      code: "654321",
+      claimTokenHash: "claim-hash-2",
+      now: T0 + 4 * MINUTE,
+    });
+    const secondJoin = joinInput({
+      inviteId: secondInvite.result.inviteId,
+      joinId: "join-2",
+      deviceSecretHash: "device-secret-hash-2",
+      requestSecretHash: "request-secret-hash-2",
+      fresh: { requestId: "req-2", deviceId: "dev-2" },
+    });
+    const joined2 = core.join(secondJoin);
+    core.decide({ requestId: joined2.result.requestId, decision: "approve", now: T0 + 5 * MINUTE });
+    const newDeviceId = secondJoin.fresh.deviceId;
+
+    core.setDevicePush({
+      deviceId: newDeviceId,
+      registrationId: "registration-1",
+      endpoint: "https://web.push.apple.com/QGuQyavXutnMsuIk8Z0f",
+      keyId: "key-nightly",
+      kinds,
+      revision: 1,
+      now: T0 + 6 * MINUTE,
+    });
+
+    expect(
+      core.admitAlert({
+        deviceId: oldDeviceId,
+        registrationId: "registration-1",
+        kind: "needs_you",
+        alertKey: "alert-1",
+        now: T0 + 7 * MINUTE,
+      }),
+    ).toEqual({ decision: "unavailable" });
+    expect(
+      core.admitAlert({
+        deviceId: newDeviceId,
+        registrationId: "registration-1",
+        kind: "needs_you",
+        alertKey: "alert-1",
+        now: T0 + 7 * MINUTE,
+      }).decision,
+    ).toBe("send");
+  });
+
+  it("retains endpoint deduplication history across re-pairing and ignores delayed older-device PUTs", () => {
+    const { core, deviceId: oldDeviceId } = phoneWithPush();
+    const endpoint = "https://web.push.apple.com/QGuQyavXutnMsuIk8Z0f";
+
+    // Send and record alert-1 on the old pairing BEFORE re-pairing.
+    expect(
+      core.admitAlert({
+        deviceId: oldDeviceId,
+        registrationId: "registration-1",
+        kind: "needs_you",
+        alertKey: "alert-before-repair",
+        now: T0 + 4 * MINUTE,
+      }).decision,
+    ).toBe("send");
+    core.recordAlertSent(oldDeviceId, "alert-before-repair", T0 + 4 * MINUTE, endpoint);
+
+    // Now the phone re-pairs under a newer deviceId with the same endpoint.
+    const secondInvite = core.createInvite({
+      inviteId: "invite-2",
+      code: "654321",
+      claimTokenHash: "claim-hash-2",
+      now: T0 + 5 * MINUTE,
+    });
+    const secondJoin = joinInput({
+      inviteId: secondInvite.result.inviteId,
+      joinId: "join-2",
+      deviceSecretHash: "device-secret-hash-2",
+      requestSecretHash: "request-secret-hash-2",
+      now: T0 + 5 * MINUTE,
+      fresh: { requestId: "req-2", deviceId: "dev-new" },
+    });
+    core.decide({
+      requestId: core.join(secondJoin).result.requestId,
+      decision: "approve",
+      now: T0 + 6 * MINUTE,
+    });
+    const newDeviceId = secondJoin.fresh.deviceId;
+    expect(
+      core.setDevicePush({
+        deviceId: newDeviceId,
+        registrationId: "registration-1",
+        endpoint,
+        keyId: "key-nightly",
+        kinds,
+        revision: 1,
+        now: T0 + 7 * MINUTE,
+      }),
+    ).toBe(true);
+
+    // Retrying the alert that already went out before re-pairing is deduplicated.
+    expect(
+      core.admitAlert({
+        deviceId: newDeviceId,
+        registrationId: "registration-1",
+        kind: "needs_you",
+        alertKey: "alert-before-repair",
+        now: T0 + 8 * MINUTE,
+      }),
+    ).toEqual({ decision: "duplicate" });
+
+    // A delayed higher-revision PUT from the older pairing cannot steal ownership back.
+    expect(
+      core.setDevicePush({
+        deviceId: oldDeviceId,
+        registrationId: "registration-1",
+        endpoint,
+        keyId: "key-nightly",
+        kinds,
+        revision: 99,
+        now: T0 + 9 * MINUTE,
+      }),
+    ).toBe(false);
+    expect(
+      core.admitAlert({
+        deviceId: newDeviceId,
+        registrationId: "registration-1",
+        kind: "needs_you",
+        alertKey: "alert-after-repair",
+        now: T0 + 10 * MINUTE,
+      }).decision,
+    ).toBe("send");
+  });
+
+  it.each(["transfer", "delete", "revoke"])(
+    "upgrades legacy sent history before %s even across clock rollback",
+    (operation) => {
+      const sql = makeTestSql();
+      let core = new HostCore(sql, DEFAULT_HOST_CORE_LIMITS, T0);
+      core.initialize({
+        hostId: "host-1",
+        secretHash: "host-secret-hash",
+        label: "MacBook",
+        environmentId: "env-1",
+        now: T0,
+      });
+      const endpoint = "https://web.push.apple.com/legacy-endpoint";
+
+      // Pairing 1 approved at T0 + 10m.
+      core.createInvite({
+        inviteId: "invite-1",
+        code: "111111",
+        claimTokenHash: "claim-1",
+        now: T0 + 9 * MINUTE,
+      });
+      const join1 = joinInput({
+        inviteId: "invite-1",
+        joinId: "join-1",
+        now: T0 + 9 * MINUTE,
+        fresh: { requestId: "req-1", deviceId: "dev-1" },
+      });
+      core.decide({
+        requestId: core.join(join1).result.requestId,
+        decision: "approve",
+        now: T0 + 10 * MINUTE,
+      });
+      core.setDevicePush({
+        deviceId: "dev-1",
+        registrationId: "reg-1",
+        endpoint,
+        keyId: "key-nightly",
+        kinds,
+        revision: 1,
+        now: T0 + 10 * MINUTE,
+      });
+
+      // Simulate a legacy `push_sent` record created before `push_sent_endpoints` existed.
+      sql.exec(
+        "INSERT INTO push_sent (device_id, alert_key, sent_at) VALUES (?, ?, ?)",
+        "dev-1",
+        "alert-legacy",
+        T0 + 10 * MINUTE,
+      );
+
+      sql.exec("DROP TABLE push_sent_endpoints");
+      core = new HostCore(sql, DEFAULT_HOST_CORE_LIMITS, T0 + 10 * MINUTE);
+      if (operation === "delete") core.removeDevicePush("dev-1", 2);
+      if (operation === "revoke") core.revokeDevice("dev-1", T0 + 10 * MINUTE);
+
+      // Pairing 2 approved with a rolled-back clock (T0 + 1m < T0 + 10m), so its
+      // `created_at` is earlier than dev-1's, but its `rowid` is strictly higher.
+      core.createInvite({
+        inviteId: "invite-2",
+        code: "222222",
+        claimTokenHash: "claim-2",
+        now: T0,
+      });
+      const join2 = joinInput({
+        inviteId: "invite-2",
+        joinId: "join-2",
+        deviceSecretHash: "device-secret-hash-2",
+        requestSecretHash: "request-secret-hash-2",
+        now: T0,
+        fresh: { requestId: "req-2", deviceId: "dev-2" },
+      });
+      core.decide({
+        requestId: core.join(join2).result.requestId,
+        decision: "approve",
+        now: T0 + MINUTE,
+      });
+
+      // dev-2 takes ownership.
+      expect(
+        core.setDevicePush({
+          deviceId: "dev-2",
+          registrationId: "reg-1",
+          endpoint,
+          keyId: "key-nightly",
+          kinds,
+          revision: 1,
+          now: T0 + 11 * MINUTE,
+        }),
+      ).toBe(true);
+
+      // A delayed PUT from an active older pairing cannot steal ownership back.
+      if (operation !== "revoke")
+        expect(
+          core.setDevicePush({
+            deviceId: "dev-1",
+            registrationId: "reg-1",
+            endpoint,
+            keyId: "key-nightly",
+            kinds,
+            revision: 50,
+            now: T0 + 12 * MINUTE,
+          }),
+        ).toBe(false);
+
+      // Legacy alert sent to dev-1 before ownership transfer is still deduplicated for dev-2.
+      expect(
+        core.admitAlert({
+          deviceId: "dev-2",
+          registrationId: "reg-1",
+          kind: "needs_you",
+          alertKey: "alert-legacy",
+          now: T0 + 13 * MINUTE,
+        }),
+      ).toEqual({ decision: "duplicate" });
+    },
+  );
+
+  it("deduplicates an alertKey across pre-existing duplicate device rows sharing an endpoint", () => {
+    const sql = makeTestSql();
+    const core = new HostCore(sql, DEFAULT_HOST_CORE_LIMITS, T0);
+    core.initialize({
+      hostId: "host-1",
+      secretHash: "host-secret-hash",
+      label: "MacBook",
+      environmentId: "env-1",
+      now: T0,
+    });
+    core.createInvite({
+      inviteId: "invite-1",
+      code: "111111",
+      claimTokenHash: "claim-1",
+      now: T0,
+    });
+    const join1 = joinInput({
+      inviteId: "invite-1",
+      joinId: "join-1",
+      fresh: { requestId: "req-1", deviceId: "dev-1" },
+    });
+    core.decide({
+      requestId: core.join(join1).result.requestId,
+      decision: "approve",
+      now: T0 + MINUTE,
+    });
+    core.createInvite({
+      inviteId: "invite-2",
+      code: "222222",
+      claimTokenHash: "claim-2",
+      now: T0 + 2 * MINUTE,
+    });
+    const join2 = joinInput({
+      inviteId: "invite-2",
+      joinId: "join-2",
+      deviceSecretHash: "device-secret-hash-2",
+      requestSecretHash: "request-secret-hash-2",
+      fresh: { requestId: "req-2", deviceId: "dev-2" },
+    });
+    core.decide({
+      requestId: core.join(join2).result.requestId,
+      decision: "approve",
+      now: T0 + 3 * MINUTE,
+    });
+
+    // Simulate a legacy database that already had two rows for the same endpoint.
+    const endpoint = "https://web.push.apple.com/shared-endpoint";
+    for (const deviceId of ["dev-1", "dev-2"]) {
+      sql.exec(
+        `INSERT INTO device_push (device_id, registration_id, endpoint, key_id, kinds, updated_at)
+         VALUES (?, 'reg-1', ?, 'key-nightly', ?, ?)`,
+        deviceId,
+        endpoint,
+        JSON.stringify(kinds),
+        T0 + 4 * MINUTE,
+      );
+    }
+
+    expect(
+      core.admitAlert({
+        deviceId: "dev-1",
+        registrationId: "reg-1",
+        kind: "needs_you",
+        alertKey: "alert-dup",
+        now: T0 + 5 * MINUTE,
+      }).decision,
+    ).toBe("send");
+    core.recordAlertSent("dev-1", "alert-dup", T0 + 5 * MINUTE);
+
+    expect(
+      core.admitAlert({
+        deviceId: "dev-2",
+        registrationId: "reg-1",
+        kind: "needs_you",
+        alertKey: "alert-dup",
+        now: T0 + 5 * MINUTE,
+      }),
+    ).toEqual({ decision: "duplicate" });
+  });
+
   it("lets a switch turned off before the send win over an earlier check", () => {
     const { core, deviceId } = phoneWithPush();
     const check = { deviceId, registrationId: "registration-1", kind: "needs_you" as const };

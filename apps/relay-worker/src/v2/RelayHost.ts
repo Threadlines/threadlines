@@ -228,7 +228,7 @@ export class RelayHost extends DurableObject<RelayV2Env> {
   private cachedPendingAwakeSeconds: number | null = null;
   /** Alerts this object is sending right now; more than a few waits for the next try. */
   private alertsInFlight = 0;
-  /** `deviceId alertKey` of each alert being sent now: a second copy waits for the first. */
+  /** `endpoint\nalertKey` of each alert being sent now: a second copy waits for the first. */
   private readonly alertKeysInFlight = new Set<string>();
   private readonly authorizeVapid = makeVapidAuthorizer();
 
@@ -1172,7 +1172,7 @@ export class RelayHost extends DurableObject<RelayV2Env> {
     if (!keyring.byKeyId.has(body.keyId)) {
       return json({ error: "That isn't a key this relay signs alerts with." }, 400);
     }
-    this.core.setDevicePush({
+    const registered = this.core.setDevicePush({
       deviceId,
       registrationId: body.registrationId,
       endpoint: body.endpoint.href,
@@ -1182,7 +1182,7 @@ export class RelayHost extends DurableObject<RelayV2Env> {
       now: Date.now(),
     });
     // An older change than one already taken is ignored, not an error.
-    return json({ registered: true });
+    return json({ registered });
   }
 
   /**
@@ -1200,7 +1200,12 @@ export class RelayHost extends DurableObject<RelayV2Env> {
       : null;
     if (!keyring) return alertResult("unavailable");
     if (this.alertsInFlight >= MAX_ALERTS_IN_FLIGHT) return alertResult("retry", 5);
-    const keyInFlight = body.alertKey ? `${deviceId} ${body.alertKey}` : null;
+    const check = { deviceId, registrationId: body.registrationId, kind: body.kind };
+    const initial = this.core.checkAlert(check);
+    if (initial.decision !== "ok") return alertResult(initial.decision);
+    // Guard concurrent sends by push endpoint + alertKey, not deviceId, so two
+    // legacy device rows sharing an endpoint cannot interleave past admitAlert.
+    const keyInFlight = body.alertKey ? `${initial.endpoint}\n${body.alertKey}` : null;
     if (keyInFlight !== null && this.alertKeysInFlight.has(keyInFlight)) {
       return alertResult("retry", 5);
     }
@@ -1208,7 +1213,6 @@ export class RelayHost extends DurableObject<RelayV2Env> {
     this.alertsInFlight += 1;
     if (keyInFlight !== null) this.alertKeysInFlight.add(keyInFlight);
     try {
-      const check = { deviceId, registrationId: body.registrationId, kind: body.kind };
       const admitted = this.core.admitAlert({
         ...check,
         alertKey: body.alertKey,
@@ -1229,6 +1233,9 @@ export class RelayHost extends DurableObject<RelayV2Env> {
       // since nothing has gone out yet.
       const recheck = this.core.checkAlert(check);
       if (recheck.decision !== "ok") return alertResult(recheck.decision);
+      if (recheck.endpoint !== admitted.endpoint || recheck.keyId !== admitted.keyId) {
+        return alertResult("stale");
+      }
       // A send whose answer never comes (a timeout, a dropped connection)
       // is retried, so the phone may show it twice. That beats losing it:
       // most such failures never reached the push service at all.
@@ -1242,7 +1249,7 @@ export class RelayHost extends DurableObject<RelayV2Env> {
       const outcome = classifyPushResponse(response.status);
       // Recorded first: the push service took it, whatever the clean-up does.
       if (outcome === "sent" && body.alertKey) {
-        this.core.recordAlertSent(deviceId, body.alertKey, Date.now());
+        this.core.recordAlertSent(deviceId, body.alertKey, Date.now(), admitted.endpoint);
       }
       await response.body?.cancel().catch(() => undefined);
       if (outcome === "gone") this.core.forgetDevicePush(deviceId, body.registrationId);

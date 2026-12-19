@@ -18,6 +18,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -33,7 +34,9 @@ import { makePushPresence } from "./pushPresence.ts";
 
 const THREAD = ThreadId.make("thread-1");
 const PHONE_SESSION = AuthSessionId.make("session-phone");
+const PHONE_SESSION_2 = AuthSessionId.make("session-phone-2");
 const PHONE = "device-phone";
+const PHONE_2 = "device-phone-2";
 
 /** The phone's side of RFC 8291: what an alert says once it arrives. */
 function openAlert(body: string, receiverPrivateKey: Buffer, auth: Buffer) {
@@ -65,6 +68,7 @@ function openAlert(body: string, receiverPrivateKey: Buffer, auth: Buffer) {
       readonly title: string;
       readonly body: string;
       readonly navigate: string;
+      readonly alertId?: string | undefined;
     };
   };
 }
@@ -98,6 +102,7 @@ const makeHarness = Effect.gen(function* () {
   const events: OrchestrationEvent[] = [];
   const published = yield* PubSub.unbounded<OrchestrationEvent>();
   const sent: RelayDeviceAlertInput[] = [];
+  const sentDevices: string[] = [];
   const state = {
     thread: makeThread(),
     phoneActive: true,
@@ -128,12 +133,17 @@ const makeHarness = Effect.gen(function* () {
         }),
         Layer.mock(RelayHost)({
           admitDirect: () => null,
-          activeClientDeviceForSession: (sessionId) =>
-            Effect.succeed(sessionId === PHONE_SESSION && state.phoneActive ? PHONE : null),
+          activeClientDeviceForSession: (sessionId) => {
+            if (!state.phoneActive) return Effect.succeed(null);
+            if (sessionId === PHONE_SESSION) return Effect.succeed(PHONE);
+            if (sessionId === PHONE_SESSION_2) return Effect.succeed(PHONE_2);
+            return Effect.succeed(null);
+          },
           isActiveClientDevice: () => Effect.succeed(state.phoneActive),
-          sendDeviceAlert: (_deviceId, input) =>
+          sendDeviceAlert: (deviceId, input) =>
             Effect.sync(() => {
               sent.push(input);
+              sentDevices.push(deviceId);
               return { outcome: "sent" as const };
             }),
         }),
@@ -146,10 +156,10 @@ const makeHarness = Effect.gen(function* () {
         }),
       ),
     ),
-    Layer.provide(SqlitePersistenceMemory),
+    Layer.provideMerge(SqlitePersistenceMemory),
   );
   const context = yield* Layer.build(layer);
-  return { events, published, sent, state, receiver, auth, context };
+  return { events, published, sent, sentDevices, state, receiver, auth, context };
 });
 
 let sequence = 0;
@@ -473,11 +483,13 @@ it.layer(NodeServices.layer)("PushAlerts", (it) => {
         assert.strictEqual(alert!.kind, "needs_you");
         assert.strictEqual(alert!.registrationId, "registration-1");
         assert.strictEqual(alert!.urgency, "high");
+        assert.isString(alert!.alertKey);
         assert.deepStrictEqual(
           openAlert(alert!.payload, harness.receiver.getPrivateKey(), harness.auth).notification,
           {
             title: "Fix the build",
             body: "Needs your approval · Studio Mac",
+            alertId: alert!.alertKey,
             navigate: "https://nightly.app.threadlines.dev/env-mac/thread-1",
           },
         );
@@ -519,6 +531,7 @@ it.layer(NodeServices.layer)("PushAlerts", (it) => {
             {
               title: "Fix the build",
               body: "Wants to send a message to another thread · Studio Mac",
+              alertId: alert.alertKey,
               navigate: "https://nightly.app.threadlines.dev/env-mac/thread-1",
             },
           );
@@ -984,6 +997,83 @@ it.layer(NodeServices.layer)("PushAlerts", (it) => {
             harness.auth,
           );
           assert.include(opened.notification.body, "Verification checks failed");
+        }),
+      ),
+  );
+
+  it.effect("drops a pending retry for a subscription already sent under another pairing", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { harness, askForApproval } = yield* startedWithPhone;
+        const sql = yield* SqlClient.SqlClient.pipe(Effect.provide(harness.context));
+        yield* askForApproval("retry-after-repair");
+        yield* settle();
+        assert.deepStrictEqual(harness.sentDevices, [PHONE]);
+        // Simulate a legacy delivery already pending on the current pairing while
+        // the previous pairing's delivery succeeded and the alert stayed queued.
+        yield* sql`UPDATE push_alert_deliveries SET device_id = ${PHONE_2}`;
+        yield* sql`
+          INSERT INTO push_alert_deliveries (
+            alert_id, device_id, registration_id, state, attempts, next_attempt_at
+          )
+          SELECT alert_id, ${PHONE}, registration_id, 'pending', 1, next_attempt_at
+          FROM push_alert_deliveries
+        `;
+        yield* sql`UPDATE push_alerts SET state = 'pending'`;
+        yield* settleMinutes(1);
+        assert.deepStrictEqual(harness.sentDevices, [PHONE]);
+        assert.strictEqual(
+          (yield* sql`SELECT state FROM push_alert_deliveries WHERE device_id = ${PHONE}`)[0]
+            ?.state,
+          "dropped",
+        );
+      }),
+    ),
+  );
+
+  it.effect(
+    "orders competing devices by relay_devices.rowid across clock rollback so a delayed older registration never evicts a newer pairing",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { harness, pushAlerts, askForApproval } = yield* startedWithPhone;
+          const sql = yield* SqlClient.SqlClient.pipe(Effect.provide(harness.context));
+          // Insert real relay_devices rows where PHONE_2 was paired after PHONE
+          // (higher rowid) despite having an earlier clock timestamp.
+          yield* sql`
+            INSERT INTO relay_devices (
+              device_id, request_id, relay_origin, session_id, state, label, kind,
+              device_public_key, created_at, updated_at
+            ) VALUES (
+              ${PHONE}, 'req-1', 'https://relay.example.test', ${PHONE_SESSION}, 'active',
+              'iPhone', 'phone', 'pub-1', '2026-10-23T12:10:00.000Z', '2026-10-23T12:10:00.000Z'
+            )
+          `;
+          yield* sql`
+            INSERT INTO relay_devices (
+              device_id, request_id, relay_origin, session_id, state, label, kind,
+              device_public_key, created_at, updated_at
+            ) VALUES (
+              ${PHONE_2}, 'req-2', 'https://relay.example.test', ${PHONE_SESSION_2}, 'active',
+              'iPhone', 'phone', 'pub-2', '2026-10-23T12:00:00.000Z', '2026-10-23T12:00:00.000Z'
+            )
+          `;
+          const sub = {
+            registrationId: "registration-1",
+            p256dh: harness.receiver.getPublicKey().toString("base64url"),
+            auth: harness.auth.toString("base64url"),
+            keyId: "key-nightly",
+            appOrigin: "https://nightly.app.threadlines.dev",
+          };
+          // Newer pairing takes ownership.
+          yield* pushAlerts.register(PHONE_SESSION_2, sub);
+          // Delayed registration from older pairing must not evict PHONE_2.
+          yield* pushAlerts.register(PHONE_SESSION, sub);
+
+          yield* askForApproval("request-repaired");
+          yield* settle();
+          assert.strictEqual(harness.sent.length, 1);
+          assert.deepStrictEqual(harness.sentDevices, [PHONE_2]);
         }),
       ),
   );

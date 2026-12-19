@@ -52,6 +52,11 @@ import {
 import { projectQueryKeys } from "~/lib/projectReactQuery";
 import { providerQueryKeys } from "~/lib/providerReactQuery";
 import { pullRequestQueryKeys } from "~/lib/pullRequestsReactQuery";
+import {
+  markEnvironmentRemoving,
+  unmarkEnvironmentRemoving,
+  unregisterPushForRemovedEnvironment,
+} from "~/pushAlerts/pushRelayCleanup";
 import { getPrimaryKnownEnvironment, readPrimaryEnvironmentDescriptor } from "../primary";
 import { isLoopbackHostname } from "../primary/target";
 import {
@@ -2948,20 +2953,35 @@ async function retrySavedEnvironment(environmentId: EnvironmentId): Promise<void
   }
 }
 
-export async function removeSavedEnvironment(environmentId: EnvironmentId): Promise<void> {
-  clearRelayHold(environmentId);
-  relayOfflineAttempts.delete(environmentId);
-  currentSavedEnvironmentClients.delete(environmentId);
-  await disconnectSavedEnvironment(environmentId);
-  threadDetails.disposeForEnvironment(environmentId);
-  useSavedEnvironmentRegistryStore.getState().remove(environmentId);
-  useSavedEnvironmentRuntimeStore.getState().clear(environmentId);
-  useStore.getState().removeEnvironmentState(environmentId);
-  // Its Terminals page's layout (its threads' terminals go with the cleanup).
-  useTerminalStateStore
-    .getState()
-    .removeTerminalState(scopeThreadRef(environmentId, ThreadId.make(TERMINALS_PAGE_THREAD_ID)));
-  await removeSavedEnvironmentBearerToken(environmentId);
+export async function removeSavedEnvironment(
+  environmentId: EnvironmentId,
+  options?: { readonly replacingPairing: boolean },
+): Promise<void> {
+  markEnvironmentRemoving(environmentId);
+  try {
+    await unregisterPushForRemovedEnvironment({
+      environmentId,
+      record: getSavedEnvironmentRecord(environmentId),
+      // Keep held alerts eligible during replacement. The relay stops sends
+      // immediately and the new pairing takes over the computer's registration.
+      connection: options?.replacingPairing ? null : readEnvironmentConnection(environmentId),
+    });
+    clearRelayHold(environmentId);
+    relayOfflineAttempts.delete(environmentId);
+    currentSavedEnvironmentClients.delete(environmentId);
+    await disconnectSavedEnvironment(environmentId);
+    threadDetails.disposeForEnvironment(environmentId);
+    useSavedEnvironmentRegistryStore.getState().remove(environmentId);
+    useSavedEnvironmentRuntimeStore.getState().clear(environmentId);
+    useStore.getState().removeEnvironmentState(environmentId);
+    // Its Terminals page's layout (its threads' terminals go with the cleanup).
+    useTerminalStateStore
+      .getState()
+      .removeTerminalState(scopeThreadRef(environmentId, ThreadId.make(TERMINALS_PAGE_THREAD_ID)));
+    await removeSavedEnvironmentBearerToken(environmentId);
+  } finally {
+    unmarkEnvironmentRemoving(environmentId);
+  }
 }
 
 type ResolvedRelayPairingTarget = Extract<

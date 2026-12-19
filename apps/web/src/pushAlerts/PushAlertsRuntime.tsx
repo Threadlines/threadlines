@@ -1,7 +1,6 @@
 /**
  * Mounted once at the root. Keeps this phone registered for alerts with every
- * paired computer (pushAlerts.ts), opens an alert's thread in this window when
- * the service worker asks, and tells the open thread's computer that someone
+ * paired computer (pushAlerts.ts) and tells the open thread's computer that someone
  * is looking at it, so that thread stays quiet meanwhile. Presence comes from
  * every client, the desktop app too: a thread open on the Mac shouldn't buzz
  * the phone. A computer's window also says when it's in use, for phones that
@@ -9,7 +8,7 @@
  * the ones whose threads it can show.
  */
 import type { ThreadId } from "@threadlines/contracts";
-import { useParams, useRouter } from "@tanstack/react-router";
+import { useParams } from "@tanstack/react-router";
 import { useEffect } from "react";
 
 import {
@@ -135,23 +134,7 @@ function useActivityReporting() {
 }
 
 export function PushAlertsRuntime() {
-  const router = useRouter();
   useEffect(() => startPushAlerts(), []);
-
-  useEffect(() => {
-    if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
-    const onMessage = (event: MessageEvent) => {
-      const data = event.data as { readonly type?: unknown; readonly url?: unknown } | null;
-      if (data?.type !== "threadlines:navigate" || typeof data.url !== "string") return;
-      const url = new URL(data.url, window.location.origin);
-      if (url.origin !== window.location.origin) return;
-      event.ports[0]?.postMessage(true);
-      router.history.push(`${url.pathname}${url.search}${url.hash}`);
-    };
-    navigator.serviceWorker.addEventListener("message", onMessage);
-    return () => navigator.serviceWorker.removeEventListener("message", onMessage);
-  }, [router]);
-
   usePresenceReporting();
   useActivityReporting();
   return null;

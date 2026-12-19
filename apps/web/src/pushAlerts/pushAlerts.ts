@@ -22,6 +22,12 @@ import {
 } from "../environments/runtime";
 // From its own module: the settings browser test replaces the runtime index.
 import { readRelayDeviceCredentials } from "../environments/runtime/relayCredentials";
+import {
+  isEnvironmentRemoving,
+  nextPushAlertsRevision,
+  notePushAlertsEnabledInMemory,
+  PUSH_ALERTS_STORAGE_KEY,
+} from "./pushRelayCleanup";
 
 export const DEFAULT_ALERT_KINDS: PushAlertKinds = {
   needs_you: true,
@@ -29,7 +35,7 @@ export const DEFAULT_ALERT_KINDS: PushAlertKinds = {
   failed: true,
 };
 
-const STORAGE_KEY = "threadlines:push-alerts:v1";
+const STORAGE_KEY = PUSH_ALERTS_STORAGE_KEY;
 /** Its own entry: a window on an older build rewrites the one above without it. */
 const QUIET_STORAGE_KEY = "threadlines:push-alerts:quiet-at-computer";
 const WORKER_URL = "/push-sw.js";
@@ -114,29 +120,6 @@ function writeStoredQuiet(on: boolean) {
   } catch {
     storageCurrent = false;
   }
-}
-
-const REVISION_KEY = "threadlines:push-alerts:revision";
-let lastRevision = 0;
-
-/**
- * Numbers each change sent to a relay host, rising across reloads and this
- * app's windows (they share storage), even if the clock steps back.
- */
-function nextRevision(): number {
-  let stored = 0;
-  try {
-    stored = Number(localStorage.getItem(REVISION_KEY)) || 0;
-  } catch {
-    // Read below from memory alone.
-  }
-  lastRevision = Math.max(Date.now(), stored + 1, lastRevision + 1);
-  try {
-    localStorage.setItem(REVISION_KEY, String(lastRevision));
-  } catch {
-    // Still rises within this window.
-  }
-  return lastRevision;
 }
 
 function readPermission(): PushAlertsState["permission"] {
@@ -232,12 +215,13 @@ type RelayLink = Extract<NonNullable<SavedEnvironmentRecord["relay"]>, { readonl
 /** A computer's pairing through Connect a device; null for one added another way. */
 export function relayLinkOf(record: SavedEnvironmentRecord | null | undefined): RelayLink | null {
   const relay = record?.relay;
-  return relay && "version" in relay && relay.version === 2 ? relay : null;
+  return relay && "version" in relay && relay.version === 2 && !relay.pendingRequest ? relay : null;
 }
 
 /** Relay-paired computers, the only ones that can send this phone alerts. */
 function pairedComputers() {
   return listSavedEnvironmentRecords().flatMap((record) => {
+    if (isEnvironmentRemoving(record.environmentId)) return [];
     const relay = relayLinkOf(record);
     return relay ? [{ record, relay }] : [];
   });
@@ -275,6 +259,16 @@ function setStatus(environmentId: EnvironmentId, status: ComputerAlertStatus) {
 const errorText = (error: unknown, fallback: string) =>
   error instanceof Error && error.message ? error.message : fallback;
 
+function pairingIsCurrent(environmentId: EnvironmentId, relay: RelayLink): boolean {
+  if (!stillEnabled() || isEnvironmentRemoving(environmentId)) return false;
+  const current = relayLinkOf(getSavedEnvironmentRecord(environmentId));
+  return (
+    current?.deviceId === relay.deviceId &&
+    current.hostId === relay.hostId &&
+    current.relayOrigin === relay.relayOrigin
+  );
+}
+
 /**
  * One change to this phone's row on a computer's relay host. Its revision is
  * taken when the change is made, so the relay can ignore one that arrives
@@ -282,13 +276,19 @@ const errorText = (error: unknown, fallback: string) =>
  */
 async function relayDeviceRequest(
   environmentId: EnvironmentId,
+  relay: RelayLink,
   method: "PUT" | "DELETE",
   fields?: object,
-): Promise<void> {
-  const body = { ...fields, revision: nextRevision() };
-  const relay = relayLinkOf(getSavedEnvironmentRecord(environmentId));
+): Promise<boolean> {
+  if (method === "PUT" && !pairingIsCurrent(environmentId, relay)) return false;
+  // Reserve the revision synchronously before awaiting credentials so a DELETE
+  // issued by removal while credentials are loading always gets a newer
+  // revision than this stale PUT.
+  const revision = nextPushAlertsRevision();
   const credentials = await readRelayDeviceCredentials(environmentId);
-  if (!relay || !credentials) throw new Error("This computer isn't paired.");
+  if (!credentials) throw new Error("This computer isn't paired.");
+  if (method === "PUT" && !pairingIsCurrent(environmentId, relay)) return false;
+  const body = { ...fields, revision };
   const response = await fetch(
     new URL(
       `/v2/hosts/${encodeURIComponent(relay.hostId)}/devices/${encodeURIComponent(relay.deviceId)}/push`,
@@ -310,6 +310,11 @@ async function relayDeviceRequest(
       typeof answer?.error === "string" ? answer.error : "The relay didn't take the change.",
     );
   }
+  if (method === "DELETE") return true;
+  // A newer revision or another pairing already owns this subscription.
+  // In either case this stale request must not proceed to the computer.
+  const result = (await response.json()) as { registered?: boolean };
+  return result.registered !== false && pairingIsCurrent(environmentId, relay);
 }
 
 /**
@@ -331,6 +336,7 @@ function syncFromStorage() {
       (kind) => stored.kinds[kind] !== kinds[kind],
     )
   ) {
+    notePushAlertsEnabledInMemory(stored.enabled);
     usePushAlertsStore.setState(stored);
   }
 }
@@ -360,24 +366,23 @@ const withTimeout = <A>(promise: Promise<A>, ms: number, message: string): Promi
 
 /**
  * Puts this phone's endpoint and current switches on one computer's relay
- * host. False when that relay signs with another key than this phone's.
+ * host. A superseded registration stops before the computer RPC.
  */
 async function putRelayRow(
   environmentId: EnvironmentId,
-  relayOrigin: string,
+  relay: RelayLink,
   phone: PhoneSubscription,
 ): Promise<boolean> {
-  const relayKey = await relayPushKey(relayOrigin);
-  if (relayKey.keyId !== phone.keyId) return false;
-  // Turned off meanwhile: put nothing back.
-  if (!stillEnabled()) return true;
-  await relayDeviceRequest(environmentId, "PUT", {
+  const relayKey = await relayPushKey(relay.relayOrigin);
+  if (relayKey.keyId !== phone.keyId) {
+    throw new Error("It uses a different relay than this phone's other computers.");
+  }
+  return relayDeviceRequest(environmentId, relay, "PUT", {
     registrationId: phone.registrationId,
     endpoint: phone.endpoint,
     keyId: phone.keyId,
     kinds: usePushAlertsStore.getState().kinds,
   });
-  return true;
 }
 
 /** The subscription the last pass registered, for switch changes that can't wait for the next. */
@@ -389,22 +394,18 @@ let lastPhone: PhoneSubscription | null = null;
  * switch turned off holds there at once), then the computer itself.
  */
 async function registerWith(environmentId: EnvironmentId, phone: PhoneSubscription) {
+  if (isEnvironmentRemoving(environmentId)) return;
   const relay = relayLinkOf(getSavedEnvironmentRecord(environmentId));
   if (!relay) return setStatus(environmentId, { state: "not-paired" });
   try {
-    if (!(await putRelayRow(environmentId, relay.relayOrigin, phone))) {
-      return setStatus(environmentId, {
-        state: "failed",
-        detail: "It uses a different relay than this phone's other computers.",
-      });
-    }
+    if (!(await putRelayRow(environmentId, relay, phone))) return;
+    if (!pairingIsCurrent(environmentId, relay)) return;
     const connection = readEnvironmentConnection(environmentId);
     const descriptor = readEnvironmentDescriptor(environmentId);
     if (!connection || !descriptor) return setStatus(environmentId, { state: "connecting" });
     if (descriptor.capabilities.pushAlerts !== true) {
       return setStatus(environmentId, { state: "older" });
     }
-    if (!stillEnabled()) return;
     await withTimeout(
       connection.client.push.register({
         registrationId: phone.registrationId,
@@ -417,8 +418,9 @@ async function registerWith(environmentId: EnvironmentId, phone: PhoneSubscripti
       REGISTER_TIMEOUT_MS,
       "That computer didn't answer.",
     );
-    setStatus(environmentId, { state: "on" });
+    if (pairingIsCurrent(environmentId, relay)) setStatus(environmentId, { state: "on" });
   } catch (error) {
+    if (!pairingIsCurrent(environmentId, relay)) return;
     setStatus(environmentId, {
       state: "failed",
       detail: errorText(error, "Couldn't turn alerts on there."),
@@ -472,6 +474,7 @@ export async function enablePushAlerts(): Promise<void> {
   syncFromStorage();
   const { kinds } = usePushAlertsStore.getState();
   writeStored(true, kinds);
+  notePushAlertsEnabledInMemory(true);
   usePushAlertsStore.setState({ enabled: true, busy: true, error: null });
   try {
     await reconcilePushAlerts();
@@ -485,6 +488,7 @@ export async function disablePushAlerts(): Promise<void> {
   syncFromStorage();
   const { kinds } = usePushAlertsStore.getState();
   writeStored(false, kinds);
+  notePushAlertsEnabledInMemory(false);
   usePushAlertsStore.setState({ enabled: false, busy: true, error: null });
   try {
     // A registration still in flight sees "off" at its next step and stops;
@@ -498,8 +502,8 @@ export async function disablePushAlerts(): Promise<void> {
       ]);
     }
     await Promise.all(
-      pairedComputers().map(async ({ record }) => {
-        await relayDeviceRequest(record.environmentId, "DELETE").catch(() => undefined);
+      pairedComputers().map(async ({ record, relay }) => {
+        await relayDeviceRequest(record.environmentId, relay, "DELETE").catch(() => undefined);
         const connection = readEnvironmentConnection(record.environmentId);
         if (!connection) return;
         // Bounded: a computer that never answers forgets the phone when it
@@ -533,7 +537,7 @@ export async function setPushAlertKind(kind: keyof PushAlertKinds, on: boolean):
   if (phone && stillEnabled()) {
     await Promise.all(
       pairedComputers().map(({ record, relay }) =>
-        putRelayRow(record.environmentId, relay.relayOrigin, phone).catch(() => undefined),
+        putRelayRow(record.environmentId, relay, phone).catch(() => undefined),
       ),
     );
   }

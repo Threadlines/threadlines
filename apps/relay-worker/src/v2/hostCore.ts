@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   PushAlertKinds,
   RelayAlertKind,
@@ -79,6 +80,9 @@ export const DEFAULT_HOST_CORE_LIMITS: HostCoreLimits = {
 
 /** A sent alert's key is kept this long: longer than any alert lives (an hour). */
 const ALERT_KEY_KEEP_MS = 2 * 60 * 60_000;
+
+// A removed phone's delivery history must not retain its push URL.
+const endpointId = (endpoint: string) => createHash("sha256").update(endpoint).digest("hex");
 
 /** A retired hook's row stays this long, so deliveries it accepted still find it. */
 export const RETIRED_HOOK_KEEP_MS = 25 * 60 * 60_000;
@@ -328,6 +332,14 @@ const SCHEMA = [
      sent_at INTEGER NOT NULL,
      PRIMARY KEY (device_id, alert_key)
    )`,
+  // Same dedup keyed by push endpoint, surviving device_push ownership transfer
+  // when a phone re-pairs under a new device_id.
+  `CREATE TABLE IF NOT EXISTS push_sent_endpoints (
+     endpoint_id TEXT NOT NULL,
+     alert_key TEXT NOT NULL,
+     sent_at INTEGER NOT NULL,
+     PRIMARY KEY (endpoint_id, alert_key)
+   )`,
   // Alerts sent per UTC day: per device, and the host's total under device ''.
   `CREATE TABLE IF NOT EXISTS push_usage (
      day TEXT NOT NULL,
@@ -410,8 +422,29 @@ export class HostCore {
 
   private ensureSchema(): void {
     if (this.schemaReady) return;
+    const migrateSent =
+      sqlRows(
+        this.sql,
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'push_sent_endpoints'",
+      ).length === 0;
     for (const statement of SCHEMA) {
       this.sql.exec(statement);
+    }
+    // Upgrade before any DELETE, revocation or endpoint rotation can erase
+    // the mapping. This runs once, not on every Durable Object wake.
+    if (migrateSent) {
+      for (const row of sqlRows<{ device_id: string; endpoint: string }>(
+        this.sql,
+        "SELECT device_id, endpoint FROM device_push",
+      )) {
+        this.sql.exec(
+          `INSERT INTO push_sent_endpoints (endpoint_id, alert_key, sent_at)
+           SELECT ?, alert_key, sent_at FROM push_sent WHERE device_id = ?
+           ON CONFLICT(endpoint_id, alert_key) DO UPDATE SET sent_at = MAX(sent_at, excluded.sent_at)`,
+          endpointId(row.endpoint),
+          row.device_id,
+        );
+      }
     }
     this.schemaReady = true;
   }
@@ -1104,10 +1137,40 @@ export class HostCore {
     readonly revision: number;
     readonly now: number;
   }): boolean {
-    if (this.device(input.deviceId)?.state !== "active") {
+    const device = sqlRows<{ readonly state: string; readonly rowid: number }>(
+      this.sql,
+      "SELECT state, rowid FROM devices WHERE device_id = ?",
+      input.deviceId,
+    )[0];
+    if (device?.state !== "active") {
       throw new HostCoreError("forbidden", "This device no longer has access.");
     }
     if (!this.takeRevision(input.deviceId, input.revision)) return false;
+    // One push endpoint belongs to one phone install, owned by the newest
+    // active pairing (`devices.rowid`, which matches server `relay_devices.rowid`
+    // because invites/approvals are sequential and immune to clock skew or ties).
+    // Ignore a delayed PUT from an older pairing once a newer pairing already
+    // owns this endpoint so server and relay ownership never diverge.
+    const newerOwner = sqlRows<{ readonly device_id: string }>(
+      this.sql,
+      `SELECT dp.device_id
+       FROM device_push dp
+       JOIN devices d ON d.device_id = dp.device_id
+       WHERE dp.endpoint = ?
+         AND dp.device_id != ?
+         AND d.state = 'active'
+         AND d.rowid > ?
+       LIMIT 1`,
+      input.endpoint,
+      input.deviceId,
+      device.rowid,
+    )[0];
+    if (newerOwner !== undefined) return false;
+    this.sql.exec(
+      "DELETE FROM device_push WHERE endpoint = ? AND device_id != ?",
+      input.endpoint,
+      input.deviceId,
+    );
     this.sql.exec(
       `INSERT INTO device_push (device_id, registration_id, endpoint, key_id, kinds, updated_at)
        VALUES (?, ?, ?, ?, ?, ?)
@@ -1199,12 +1262,20 @@ export class HostCore {
     if (checked.decision !== "ok") return checked;
     if (
       input.alertKey !== undefined &&
-      sqlRows(
+      (sqlRows(
         this.sql,
-        "SELECT 1 FROM push_sent WHERE device_id = ? AND alert_key = ?",
-        input.deviceId,
+        "SELECT 1 FROM push_sent_endpoints WHERE endpoint_id = ? AND alert_key = ? AND sent_at >= ?",
+        endpointId(checked.endpoint),
         input.alertKey,
-      ).length > 0
+        input.now - ALERT_KEY_KEEP_MS,
+      ).length > 0 ||
+        sqlRows(
+          this.sql,
+          "SELECT 1 FROM push_sent WHERE device_id = ? AND alert_key = ? AND sent_at >= ?",
+          input.deviceId,
+          input.alertKey,
+          input.now - ALERT_KEY_KEEP_MS,
+        ).length > 0)
     ) {
       return { decision: "duplicate" };
     }
@@ -1230,8 +1301,10 @@ export class HostCore {
   }
 
   /** The push service took the alert: a retry under the same key is answered without sending. */
-  recordAlertSent(deviceId: string, alertKey: string, now: number): void {
-    this.sql.exec("DELETE FROM push_sent WHERE sent_at < ?", now - ALERT_KEY_KEEP_MS);
+  recordAlertSent(deviceId: string, alertKey: string, now: number, endpoint?: string): void {
+    const cutoff = now - ALERT_KEY_KEEP_MS;
+    this.sql.exec("DELETE FROM push_sent WHERE sent_at < ?", cutoff);
+    this.sql.exec("DELETE FROM push_sent_endpoints WHERE sent_at < ?", cutoff);
     this.sql.exec(
       `INSERT INTO push_sent (device_id, alert_key, sent_at) VALUES (?, ?, ?)
        ON CONFLICT(device_id, alert_key) DO NOTHING`,
@@ -1239,6 +1312,22 @@ export class HostCore {
       alertKey,
       now,
     );
+    const resolvedEndpoint =
+      endpoint ??
+      sqlRows<{ readonly endpoint: string }>(
+        this.sql,
+        "SELECT endpoint FROM device_push WHERE device_id = ?",
+        deviceId,
+      )[0]?.endpoint;
+    if (resolvedEndpoint !== undefined) {
+      this.sql.exec(
+        `INSERT INTO push_sent_endpoints (endpoint_id, alert_key, sent_at) VALUES (?, ?, ?)
+         ON CONFLICT(endpoint_id, alert_key) DO NOTHING`,
+        endpointId(resolvedEndpoint),
+        alertKey,
+        now,
+      );
+    }
   }
 
   /**

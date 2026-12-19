@@ -202,13 +202,26 @@ const make = Effect.gen(function* () {
       yield* repo.deleteRegistration(deviceId).pipe(Effect.mapError(storageFailed));
     });
 
-  /** Registrations of phones that still have access; the others are forgotten on the way. */
+  /**
+   * Registrations of phones that still have access; the others are forgotten on
+   * the way. Rows are ordered newest-first, so if an older database still holds
+   * two paired devices for the same push subscription, only the newest stays.
+   */
   const activeRegistrations = Effect.gen(function* () {
     const rows = yield* repo.listRegistrations;
     const active: PushRegistrationRow[] = [];
+    const seenRegistrationIds = new Set<string>();
+    const seenKeyPairs = new Set<string>();
     for (const row of rows) {
-      if (yield* relayHost.isActiveClientDevice(row.deviceId)) active.push(row);
-      else yield* repo.deleteRegistration(row.deviceId, row.registrationId);
+      const keyPair = `${row.p256dh}\n${row.auth}`;
+      const isActive = yield* relayHost.isActiveClientDevice(row.deviceId);
+      if (!isActive || seenRegistrationIds.has(row.registrationId) || seenKeyPairs.has(keyPair)) {
+        yield* repo.deleteRegistration(row.deviceId, row.registrationId);
+        continue;
+      }
+      seenRegistrationIds.add(row.registrationId);
+      seenKeyPairs.add(keyPair);
+      active.push(row);
     }
     return active;
   });
@@ -453,14 +466,11 @@ const make = Effect.gen(function* () {
       let nextTry: number | null = null;
       let held = false;
       const computerInUse = presence.computerInUse(now);
+      const sentRegistrations = new Set(
+        deliveries.filter((row) => row.state === "sent").map((row) => row.registrationId),
+      );
       for (const delivery of deliveries) {
         if (delivery.state !== "pending") continue;
-        const dueAt = Date.parse(delivery.nextAttemptAt);
-        if (dueAt > now) {
-          nextTry = Math.min(nextTry ?? dueAt, dueAt);
-          continue;
-        }
-        const registration = registrations.find((row) => row.deviceId === delivery.deviceId);
         const settle = (state: "sent" | "dropped", attempts = delivery.attempts + 1) =>
           repo.updateDelivery({
             alertId: alert.alertId,
@@ -469,6 +479,16 @@ const make = Effect.gen(function* () {
             attempts,
             nextAttemptAt: iso(now),
           });
+        if (sentRegistrations.has(delivery.registrationId)) {
+          yield* settle("dropped", delivery.attempts);
+          continue;
+        }
+        const dueAt = Date.parse(delivery.nextAttemptAt);
+        if (dueAt > now) {
+          nextTry = Math.min(nextTry ?? dueAt, dueAt);
+          continue;
+        }
+        const registration = registrations.find((row) => row.deviceId === delivery.deviceId);
         if (!registration || registration.registrationId !== delivery.registrationId) {
           yield* settle("dropped", delivery.attempts);
           continue;
@@ -492,19 +512,21 @@ const make = Effect.gen(function* () {
           yield* settle("dropped", delivery.attempts);
           continue;
         }
+        const key = alertKey(alert.alertId);
         const text = alertPayload({
           threadTitle: verdict.thread.title,
           reason: verdict.reason,
           detail: alert.detail,
           computerLabel: label,
           navigate: `${registration.appOrigin}/${environmentId}/${alert.threadId}`,
+          alertId: key,
         });
         const outcome: RelayDeviceAlertResult = yield* sealAndSend(registration, text, {
           kind: verdict.kind,
           ttlSeconds: Math.max(0, Math.min(3600, Math.floor((expiresAt - now) / 1000))),
           urgency: verdict.kind === "needs_you" ? "high" : "normal",
           topic: alertTopic(alert.threadId),
-          alertKey: alertKey(alert.alertId),
+          alertKey: key,
         }).pipe(Effect.orElseSucceed(() => ({ outcome: "retry" as const })));
         if (outcome.outcome === "retry") {
           const attempts = delivery.attempts + 1;
@@ -522,6 +544,9 @@ const make = Effect.gen(function* () {
             nextTry = Math.min(nextTry ?? retryAt, retryAt);
           }
           continue;
+        }
+        if (outcome.outcome === "sent") {
+          sentRegistrations.add(delivery.registrationId);
         }
         yield* settle(outcome.outcome === "sent" ? "sent" : "dropped");
       }
