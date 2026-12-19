@@ -431,6 +431,8 @@ describe("ProviderRuntimeIngestion", () => {
       mcpAppCalls,
       voiceDevices,
       drain,
+      flushSideTurn: (threadId: ThreadId, sideTurnId: SideTurnId) =>
+        Effect.runPromise(ingestion.flushSideTurn!(threadId, sideTurnId)),
     };
   }
 
@@ -9084,6 +9086,375 @@ describe("ProviderRuntimeIngestion", () => {
         ? (activity.payload as Record<string, unknown>)
         : undefined;
     expect(payload?.byteCount).toBe(2050);
+  });
+
+  it("throttles rapid threshold-crossing command output bursts and delivers a trailing flush", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const chunk = "x".repeat(2048);
+
+    for (let index = 0; index < 6; index += 1) {
+      harness.emit({
+        type: "content.delta",
+        eventId: asEventId(`evt-command-burst-${index}`),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt: now,
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-command-burst"),
+        itemId: asItemId("item-command-burst"),
+        payload: {
+          streamKind: "command_output",
+          delta: chunk,
+        },
+      });
+    }
+
+    const thread = await waitForThread(harness.readModel, (entry) =>
+      entry.activities.some((candidate: ProviderRuntimeTestActivity) => {
+        const candidatePayload =
+          candidate.payload && typeof candidate.payload === "object"
+            ? (candidate.payload as Record<string, unknown>)
+            : undefined;
+        return candidate.kind === "tool.output.updated" && candidatePayload?.byteCount === 6 * 2048;
+      }),
+    );
+
+    const outputActivity = thread.activities.find(
+      (entry: ProviderRuntimeTestActivity) => entry.kind === "tool.output.updated",
+    );
+    expect((outputActivity?.payload as Record<string, unknown> | undefined)?.byteCount).toBe(
+      6 * 2048,
+    );
+
+    const domainEvents = await Effect.runPromise(Stream.runCollect(harness.engine.readEvents(0)));
+    const outputEvents = Array.from(domainEvents).filter(
+      (event) =>
+        event.type === "thread.activity-appended" &&
+        event.payload.activity.kind === "tool.output.updated",
+    );
+    // Initial chunk emits immediately; the remaining 5 chunks inside 250ms coalesce into one trailing flush.
+    expect(outputEvents).toHaveLength(2);
+  });
+
+  it("flushes deferred command output immediately on item.completed before tool.completed", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const chunk = "y".repeat(2048);
+
+    for (let index = 0; index < 5; index += 1) {
+      harness.emit({
+        type: "content.delta",
+        eventId: asEventId(`evt-command-complete-burst-${index}`),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt: now,
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-command-complete-burst"),
+        itemId: asItemId("item-command-complete-burst"),
+        payload: {
+          streamKind: "command_output",
+          delta: chunk,
+        },
+      });
+    }
+    harness.emit({
+      type: "item.completed",
+      eventId: asEventId("evt-command-complete-burst-done"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-command-complete-burst"),
+      itemId: asItemId("item-command-complete-burst"),
+      payload: {
+        itemType: "command_execution",
+        status: "completed",
+      },
+    });
+
+    await harness.drain();
+    // Wait past the 250ms flush interval to verify no duplicate trailing emit fires after item.completed.
+    await Effect.runPromise(Effect.sleep("300 millis"));
+    await harness.drain();
+
+    const domainEvents = Array.from(
+      await Effect.runPromise(Stream.runCollect(harness.engine.readEvents(0))),
+    );
+    const relevantActivityEvents = domainEvents.filter(
+      (event): event is Extract<typeof event, { type: "thread.activity-appended" }> =>
+        event.type === "thread.activity-appended" &&
+        (event.payload.activity.kind === "tool.output.updated" ||
+          event.payload.activity.kind === "tool.completed"),
+    );
+
+    expect(relevantActivityEvents.map((event) => event.payload.activity.kind)).toEqual([
+      "tool.output.updated",
+      "tool.output.updated",
+      "tool.completed",
+    ]);
+    const finalOutputPayload = relevantActivityEvents[1]?.payload.activity.payload as
+      | Record<string, unknown>
+      | undefined;
+    expect(finalOutputPayload?.byteCount).toBe(5 * 2048);
+  });
+
+  it("throttles rapid reasoning summary bursts into initial plus trailing flush", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const chunk = "Reasoning step details. ".repeat(8);
+
+    for (let index = 0; index < 5; index += 1) {
+      harness.emit({
+        type: "content.delta",
+        eventId: asEventId(`evt-reasoning-burst-${index}`),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt: now,
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-reasoning-burst"),
+        itemId: asItemId("item-reasoning-burst"),
+        payload: {
+          streamKind: "reasoning_summary_text",
+          delta: `[${index}] ${chunk}`,
+          summaryIndex: 0,
+        },
+      });
+    }
+
+    await waitForThread(harness.readModel, (entry) =>
+      entry.activities.some(
+        (candidate: ProviderRuntimeTestActivity) =>
+          candidate.kind === "thinking.progress" &&
+          JSON.stringify(candidate.payload).includes("[4]"),
+      ),
+    );
+
+    const domainEvents = Array.from(
+      await Effect.runPromise(Stream.runCollect(harness.engine.readEvents(0))),
+    );
+    const thinkingEvents = domainEvents.filter(
+      (event) =>
+        event.type === "thread.activity-appended" &&
+        event.payload.activity.kind === "thinking.progress",
+    );
+    expect(thinkingEvents).toHaveLength(2);
+  });
+
+  it("enforces the 250ms minimum independently per stream when another stream flushes", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const chunk = "z".repeat(2048);
+
+    // Stream A emits immediately and queues a trailing flush due at ~250ms.
+    harness.emit({
+      type: "content.delta",
+      eventId: asEventId("evt-stream-a-0"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-per-stream-floor"),
+      itemId: asItemId("item-stream-a"),
+      payload: { streamKind: "command_output", delta: chunk },
+    });
+    harness.emit({
+      type: "content.delta",
+      eventId: asEventId("evt-stream-a-1"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-per-stream-floor"),
+      itemId: asItemId("item-stream-a"),
+      payload: { streamKind: "command_output", delta: chunk },
+    });
+
+    // Wait 150ms, then start Stream B so its 250ms deadline is ~150ms after Stream A's.
+    await Effect.runPromise(Effect.sleep("150 millis"));
+    harness.emit({
+      type: "content.delta",
+      eventId: asEventId("evt-stream-b-0"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-per-stream-floor"),
+      itemId: asItemId("item-stream-b"),
+      payload: { streamKind: "command_output", delta: chunk },
+    });
+    harness.emit({
+      type: "content.delta",
+      eventId: asEventId("evt-stream-b-1"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-per-stream-floor"),
+      itemId: asItemId("item-stream-b"),
+      payload: { streamKind: "command_output", delta: chunk },
+    });
+
+    const byteCountFor = (
+      activities: ReadonlyArray<ProviderRuntimeTestActivity>,
+      itemId: string,
+    ): number | undefined => {
+      const activity = activities.find(
+        (candidate) => candidate.kind === "tool.output.updated" && candidate.id.includes(itemId),
+      );
+      const payload =
+        activity?.payload && typeof activity.payload === "object"
+          ? (activity.payload as Record<string, unknown>)
+          : undefined;
+      return typeof payload?.byteCount === "number" ? payload.byteCount : undefined;
+    };
+
+    // When Stream A's 250ms trailing flush lands, Stream B must still be held back.
+    const afterStreamAFlush = await waitForThread(
+      harness.readModel,
+      (entry) => byteCountFor(entry.activities, "item-stream-a") === 2 * 2048,
+    );
+    expect(byteCountFor(afterStreamAFlush.activities, "item-stream-b")).toBe(2048);
+
+    // Stream B flushes after its own 250ms interval completes.
+    const afterStreamBFlush = await waitForThread(
+      harness.readModel,
+      (entry) => byteCountFor(entry.activities, "item-stream-b") === 2 * 2048,
+    );
+    expect(byteCountFor(afterStreamBFlush.activities, "item-stream-b")).toBe(2 * 2048);
+  });
+
+  it("does not let a deferred reasoning summary part overwrite a newer summary part", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const base = {
+      type: "content.delta" as const,
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: now,
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("turn-reasoning-parts"),
+      itemId: asItemId("item-reasoning-parts"),
+    };
+
+    harness.emit({
+      ...base,
+      eventId: asEventId("evt-part-0-a"),
+      payload: {
+        streamKind: "reasoning_summary_text",
+        delta: "Part 0 initial ",
+        summaryIndex: 0,
+      },
+    });
+    harness.emit({
+      ...base,
+      eventId: asEventId("evt-part-0-b"),
+      payload: {
+        streamKind: "reasoning_summary_text",
+        delta: "older part zero text ".repeat(10),
+        summaryIndex: 0,
+      },
+    });
+    harness.emit({
+      ...base,
+      eventId: asEventId("evt-part-1-a"),
+      payload: {
+        streamKind: "reasoning_summary_text",
+        delta: "Part 1 newer heading",
+        summaryIndex: 1,
+      },
+    });
+
+    // Wait past the 250ms flush window to verify the superseded part 0 never flushes over part 1.
+    await Effect.runPromise(Effect.sleep("320 millis"));
+    await harness.drain();
+
+    const snapshot = await harness.readModel();
+    const thread = snapshot.threads.find((entry) => entry.id === "thread-1");
+    const thinking = thread?.activities.filter(
+      (entry: ProviderRuntimeTestActivity) => entry.kind === "thinking.progress",
+    );
+    expect(thinking).toHaveLength(1);
+    const serialized = JSON.stringify(thinking?.[0]?.payload);
+    expect(serialized).toContain("Part 1 newer heading");
+    expect(serialized).not.toContain("older part zero text");
+  });
+
+  it("flushes deferred side-turn output when flushSideTurn runs before forced settlement", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = asThreadId("thread-1");
+    const sideTurnId = SideTurnId.make("9b8c7d6e-5f4a-3b2c-1d0e-9f8e7d6c5b4a");
+    const astraId = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2e");
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.participant.add",
+        commandId: CommandId.make("cmd-side-flush-add-astra"),
+        threadId,
+        participant: {
+          id: astraId,
+          handle: "GPT-6 Astra",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-astra" },
+        },
+        createdAt: now,
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-side-flush-working"),
+        threadId,
+        session: {
+          threadId,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          participantId: null,
+          activeTurnId: asTurnId("turn-side-flush-main"),
+          updatedAt: now,
+          lastError: null,
+        },
+        createdAt: now,
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.side-turn.start",
+        commandId: CommandId.make("cmd-side-flush-start"),
+        threadId,
+        sideTurnId,
+        participantId: astraId,
+        message: { messageId: asMessageId("msg-side-flush-q"), role: "user", text: "status?" },
+        createdAt: now,
+      }),
+    );
+
+    const chunk = "s".repeat(2048);
+    for (let index = 0; index < 3; index += 1) {
+      harness.emit({
+        type: "content.delta",
+        eventId: asEventId(`evt-side-burst-${index}`),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt: now,
+        threadId,
+        sideTurnId,
+        participantId: astraId,
+        itemId: asItemId("item-side-cmd"),
+        payload: { streamKind: "command_output", delta: chunk },
+      });
+    }
+
+    await harness.flushSideTurn(threadId, sideTurnId);
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.side-turn.settle",
+        commandId: CommandId.make("cmd-side-flush-settle"),
+        threadId,
+        sideTurnId,
+        outcome: "interrupted",
+        createdAt: now,
+      }),
+    );
+
+    const snapshot = await harness.readModel();
+    const thread = snapshot.threads.find((entry) => entry.id === threadId);
+    const output = thread?.activities.find(
+      (entry: ProviderRuntimeTestActivity) =>
+        entry.kind === "tool.output.updated" && entry.sideTurnId === sideTurnId,
+    );
+    expect((output?.payload as Record<string, unknown> | undefined)?.byteCount).toBe(3 * 2048);
   });
 
   it("projects structured user input request and resolution as thread activities", async () => {

@@ -21,7 +21,7 @@ import {
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { deepMerge } from "./Struct.ts";
-import { normalizeAgentGitBlockedScopes } from "./agentGitGuardrails.ts";
+import { normalizeAgentGitBlockedScopes } from "./agentGitScopes.ts";
 import { fromLenientJson } from "./schemaJson.ts";
 import { createModelSelection } from "./model.ts";
 

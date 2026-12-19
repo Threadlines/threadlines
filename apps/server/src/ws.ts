@@ -128,7 +128,10 @@ import {
   writesUserMessage,
 } from "./orchestration/messageSentFrom.ts";
 import { RealtimeVoiceDevices } from "./orchestration/Services/RealtimeVoiceDevices.ts";
-import { coalesceLatestAggregateEvents } from "./orchestration/shellStreamCoalescing.ts";
+import {
+  coalesceLatestAggregateEvents,
+  isShellStreamRelevantEvent,
+} from "./orchestration/shellStreamCoalescing.ts";
 import { threadsArchivedWith } from "./orchestration/archivedWithParent.ts";
 import {
   OrchestrationEngineService,
@@ -5068,7 +5071,9 @@ export const websocketRpcRouteLayer = Layer.unwrap(
       }),
     );
     const runShellFanoutOnce = Stream.runForEach(
-      coalesceLatestAggregateEvents(orchestrationEngine.streamDomainEvents),
+      coalesceLatestAggregateEvents(
+        orchestrationEngine.streamDomainEvents.pipe(Stream.filter(isShellStreamRelevantEvent)),
+      ),
       (event) =>
         Effect.gen(function* () {
           if (shellSubscribers.size === 0) {

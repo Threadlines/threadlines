@@ -237,6 +237,7 @@ import {
   ProviderCommandReactor,
   type ProviderCommandReactorShape,
 } from "../Services/ProviderCommandReactor.ts";
+import { ProviderRuntimeIngestionService } from "../Services/ProviderRuntimeIngestion.ts";
 import {
   readUsageSwitchAccounts,
   resolveSourceControlWriterModelSelection,
@@ -731,6 +732,7 @@ function stalePendingRequestDetail(
 const make = Effect.gen(function* () {
   const handoverCaptureWait = yield* HandoverCaptureWait;
   const orchestrationEngine = yield* OrchestrationEngineService;
+  const providerRuntimeIngestion = yield* Effect.serviceOption(ProviderRuntimeIngestionService);
   const secretScrubber = yield* SecretScrubber;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
   const activityRepository = yield* ProjectionThreadActivityRepository;
@@ -9588,27 +9590,37 @@ const make = Effect.gen(function* () {
     readonly error?: string;
     readonly fromPreviousProcess?: boolean;
     readonly createdAt: string;
-  }) =>
-    orchestrationEngine
-      .dispatch({
-        type: "thread.side-turn.settle",
-        commandId: serverCommandId("side-turn-settle"),
-        threadId: input.threadId,
-        sideTurnId: input.sideTurnId,
-        outcome: input.outcome,
-        ...(input.error !== undefined ? { error: input.error.slice(0, 500) } : {}),
-        ...(input.fromPreviousProcess === true ? { fromPreviousProcess: true } : {}),
-        createdAt: input.createdAt,
-      })
-      .pipe(
-        Effect.catch((error) =>
-          Effect.logDebug("provider command reactor did not settle a side answer", {
-            threadId: input.threadId,
-            sideTurnId: input.sideTurnId,
-            detail: String(error),
-          }),
-        ),
-      );
+  }) => {
+    const flushPendingSideTurn =
+      input.fromPreviousProcess !== true &&
+      Option.isSome(providerRuntimeIngestion) &&
+      providerRuntimeIngestion.value.flushSideTurn !== undefined
+        ? providerRuntimeIngestion.value
+            .flushSideTurn(input.threadId, input.sideTurnId)
+            .pipe(Effect.timeout(Duration.seconds(2)), Effect.ignoreCause({ log: false }))
+        : Effect.void;
+    return flushPendingSideTurn.pipe(
+      Effect.andThen(
+        orchestrationEngine.dispatch({
+          type: "thread.side-turn.settle",
+          commandId: serverCommandId("side-turn-settle"),
+          threadId: input.threadId,
+          sideTurnId: input.sideTurnId,
+          outcome: input.outcome,
+          ...(input.error !== undefined ? { error: input.error.slice(0, 500) } : {}),
+          ...(input.fromPreviousProcess === true ? { fromPreviousProcess: true } : {}),
+          createdAt: input.createdAt,
+        }),
+      ),
+      Effect.catch((error) =>
+        Effect.logDebug("provider command reactor did not settle a side answer", {
+          threadId: input.threadId,
+          sideTurnId: input.sideTurnId,
+          detail: String(error),
+        }),
+      ),
+    );
+  };
 
   /** Stop a side answer's runtime. Retried once; a runtime already gone is fine. */
   const stopSideRuntime = (

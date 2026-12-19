@@ -34,6 +34,8 @@ import {
 } from "@threadlines/contracts";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -141,6 +143,7 @@ const STREAMING_ASSISTANT_DELTA_FLUSH_INTERVAL = Duration.millis(
 );
 
 const SUBAGENT_RESULT_ACTIVITY_FLUSH_INTERVAL = Duration.millis(100);
+const ACTIVITY_STREAM_MIN_EMIT_INTERVAL_MS = 250;
 type ContentDeltaStreamKind = Extract<
   ProviderRuntimeEvent,
   { type: "content.delta" }
@@ -202,6 +205,17 @@ interface EmittedActivityStreamCursor {
   readonly lineCount: number;
   readonly truncated: boolean;
   readonly emittedAtMs: number;
+  readonly emittedWallMs: number;
+}
+
+interface PendingActivityStreamFlush {
+  readonly streamKey: string;
+  readonly activityRowKey: string;
+  readonly event: Extract<ProviderRuntimeEvent, { readonly type: "content.delta" }>;
+  readonly streamKind: ActivityStreamDeltaKind;
+  readonly threadId: ThreadId;
+  readonly flushAfterWallMs: number;
+  readonly childProviderThreadId?: string | undefined;
 }
 
 type TurnStartRequestedDomainEvent = Extract<
@@ -227,6 +241,18 @@ type RuntimeIngestionInput =
   | {
       source: "subagent-result-flush";
       threadId: ThreadId;
+    }
+  | {
+      source: "activity-stream-flush";
+      threadId: ThreadId;
+      force?: boolean | undefined;
+      done?: Deferred.Deferred<void> | undefined;
+    }
+  | {
+      source: "side-turn-flush";
+      threadId: ThreadId;
+      sideTurnId: SideTurnId;
+      done: Deferred.Deferred<void>;
     };
 
 function toTurnId(value: TurnId | string | undefined): TurnId | undefined {
@@ -854,6 +880,23 @@ function activityStreamId(event: ProviderRuntimeEvent): EventId {
   return EventId.make(`activity:${activityStreamBaseKey(event)}`);
 }
 
+/**
+ * Identifies the projected activity row written by an activity stream delta.
+ * Reasoning summary parts (`summaryIndex` 0, 1, ...) all update one shared
+ * `activity:reasoning:<threadId>:<itemId>` row, so a newer summary part
+ * supersedes any deferred update from an earlier part of the same item.
+ */
+function activityStreamRowKey(
+  event: Extract<ProviderRuntimeEvent, { readonly type: "content.delta" }>,
+): string {
+  if (event.payload.streamKind === "reasoning_summary_text" && event.itemId !== undefined) {
+    const lane =
+      event.sideTurnId !== undefined ? `side:${event.sideTurnId}` : (event.turnId ?? "thread");
+    return `${event.threadId}:${lane}:${event.itemId}:reasoning_summary_text`;
+  }
+  return activityStreamBaseKey(event);
+}
+
 function appendActivityStreamText(
   previous: BufferedActivityStream | undefined,
   delta: string,
@@ -905,12 +948,14 @@ function shouldEmitActivityStreamSnapshot(input: {
 function emittedActivityStreamCursor(
   stream: BufferedActivityStream,
   emittedAtMs: number,
+  emittedWallMs: number,
 ): EmittedActivityStreamCursor {
   return {
     byteCount: stream.byteCount,
     lineCount: stream.lineCount,
     truncated: stream.truncated,
     emittedAtMs,
+    emittedWallMs,
   };
 }
 
@@ -1071,6 +1116,11 @@ const make = Effect.gen(function* () {
   );
   const subagentResultFlushQueued = yield* Ref.make(false);
   const subagentResultFlushRequests = yield* Queue.unbounded<void>();
+  const pendingActivityStreamFlushesByKey = yield* Ref.make(
+    new Map<string, PendingActivityStreamFlush>(),
+  );
+  const activityStreamFlushQueued = yield* Ref.make(false);
+  const activityStreamFlushRequests = yield* Queue.unbounded<void>();
   // Secondary per-thread key indexes so turn/session teardown and subagent
   // sealing only visit keys for that thread instead of scanning Cache.keys().
   const turnMessageKeysByThread = new Map<ThreadId, Set<string>>();
@@ -1160,6 +1210,7 @@ const make = Effect.gen(function* () {
         lineCount: 0,
         truncated: false,
         emittedAtMs: 0,
+        emittedWallMs: 0,
       }),
   });
 
@@ -2190,11 +2241,192 @@ const make = Effect.gen(function* () {
     return Cache.invalidate(bufferedProposedPlanById, planId);
   };
 
+  const queuePendingActivityStreamFlush = (key: string, input: PendingActivityStreamFlush) =>
+    Ref.update(pendingActivityStreamFlushesByKey, (pending) => {
+      const next = new Map(pending);
+      for (const [existingKey, existing] of pending) {
+        if (existingKey !== key && existing.activityRowKey === input.activityRowKey) {
+          next.delete(existingKey);
+        }
+      }
+      next.set(key, input);
+      return next;
+    });
+
+  const clearPendingActivityStreamFlush = (key: string, expected?: PendingActivityStreamFlush) =>
+    Ref.update(pendingActivityStreamFlushesByKey, (pending) => {
+      const current = pending.get(key);
+      if (current === undefined || (expected !== undefined && current !== expected)) {
+        return pending;
+      }
+      const next = new Map(pending);
+      next.delete(key);
+      return next;
+    });
+
+  const clearPendingActivityStreamsMatching = (
+    matches: (key: string, input: PendingActivityStreamFlush) => boolean,
+  ) =>
+    Ref.update(pendingActivityStreamFlushesByKey, (pending) => {
+      let changed = false;
+      const next = new Map(pending);
+      for (const [key, entry] of pending) {
+        if (matches(key, entry)) {
+          next.delete(key);
+          changed = true;
+        }
+      }
+      return changed ? next : pending;
+    });
+
+  const requestActivityStreamFlushIfNeeded = Effect.gen(function* () {
+    const pending = yield* Ref.get(pendingActivityStreamFlushesByKey);
+    if (pending.size === 0) {
+      return;
+    }
+    const shouldRequestFlush = yield* Ref.modify(activityStreamFlushQueued, (queued) =>
+      queued ? ([false, true] as const) : ([true, true] as const),
+    );
+    if (shouldRequestFlush) {
+      yield* Queue.offer(activityStreamFlushRequests, undefined);
+    }
+  });
+
+  const dispatchPendingActivityStream = (pending: PendingActivityStreamFlush) =>
+    Effect.gen(function* () {
+      const current = yield* Cache.getOption(bufferedActivityStreamByKey, pending.streamKey).pipe(
+        Effect.map(Option.getOrUndefined),
+      );
+      if (current === undefined) {
+        return;
+      }
+      const lastEmitted = yield* Cache.getOption(
+        emittedActivityStreamCursorByKey,
+        pending.streamKey,
+      ).pipe(Effect.map(Option.getOrUndefined));
+      if (
+        lastEmitted !== undefined &&
+        lastEmitted.byteCount === current.byteCount &&
+        lastEmitted.lineCount === current.lineCount &&
+        lastEmitted.truncated === current.truncated
+      ) {
+        return;
+      }
+
+      const eventTimeMs = Date.parse(pending.event.createdAt);
+      const nowMs = Number.isFinite(eventTimeMs) ? eventTimeMs : Date.now();
+      const wallNowMs = yield* Clock.currentTimeMillis;
+      yield* Cache.set(
+        emittedActivityStreamCursorByKey,
+        pending.streamKey,
+        emittedActivityStreamCursor(current, nowMs, wallNowMs),
+      );
+
+      const snapshot: ProviderActivityStreamSnapshot = {
+        activityId: activityStreamId(pending.event),
+        streamKind: pending.streamKind,
+        text: current.text,
+        byteCount: current.byteCount,
+        lineCount: current.lineCount,
+        truncated: current.truncated,
+        ...(pending.streamKind === "reasoning_text" ? { redacted: true } : {}),
+      };
+      const projected = projectRuntimeEventToActivities(pending.event, { stream: snapshot });
+      const attributed = pending.childProviderThreadId
+        ? projected.map((activity) =>
+            withSourceAgentThreadId(activity, pending.childProviderThreadId!),
+          )
+        : projected;
+      const scrubbed = attributed.map((activity) => scrubActivity(pending.event, activity));
+      yield* noticeHiddenSecrets(
+        pending.event,
+        pending.threadId,
+        scrubbed.flatMap((entry) => entry.names),
+      );
+      const activities = scrubbed.map((entry) => entry.activity);
+
+      if (pending.event.sideTurnId !== undefined) {
+        const sideTurnId = pending.event.sideTurnId;
+        yield* Effect.forEach(activities, (activity, index) =>
+          orchestrationEngine.dispatch({
+            type: "thread.activity.append",
+            commandId: providerCommandId(
+              pending.event,
+              index === 0
+                ? "side-answer-activity-stream-flush"
+                : `side-answer-activity-stream-flush-${index}`,
+            ),
+            threadId: pending.threadId,
+            activity: {
+              ...activity,
+              turnId: null,
+              sideTurnId,
+              participantId: pending.event.participantId ?? null,
+            },
+            createdAt: activity.createdAt,
+          }),
+        ).pipe(
+          Effect.asVoid,
+          // Refused once the answer has settled.
+          Effect.catch(() => Effect.void),
+        );
+        return;
+      }
+
+      yield* Effect.forEach(activities, (activity, index) =>
+        orchestrationEngine.dispatch({
+          type: "thread.activity.append",
+          commandId: providerCommandId(
+            pending.event,
+            index === 0 ? "thread-activity-stream-flush" : `thread-activity-stream-flush-${index}`,
+          ),
+          threadId: pending.threadId,
+          activity:
+            pending.event.participantId != null && activity.participantId === undefined
+              ? { ...activity, participantId: pending.event.participantId }
+              : activity,
+          createdAt: activity.createdAt,
+        }),
+      ).pipe(Effect.asVoid);
+    });
+
+  const flushPendingActivityStreams = (
+    matches: (key: string, input: PendingActivityStreamFlush) => boolean = () => true,
+  ) =>
+    Effect.gen(function* () {
+      const pending = yield* Ref.get(pendingActivityStreamFlushesByKey).pipe(
+        Effect.map((entries) => [...entries].filter(([key, input]) => matches(key, input))),
+      );
+      yield* Effect.forEach(
+        pending,
+        ([key, input]) =>
+          dispatchPendingActivityStream(input).pipe(
+            Effect.ensuring(clearPendingActivityStreamFlush(key, input)),
+          ),
+        { concurrency: 1 },
+      ).pipe(Effect.asVoid);
+    });
+
+  const flushTimedActivityStreams = (threadId: ThreadId, force = false) =>
+    force
+      ? flushPendingActivityStreams((_key, pending) => pending.threadId === threadId)
+      : Clock.currentTimeMillis.pipe(
+          Effect.flatMap((wallNowMs) =>
+            flushPendingActivityStreams(
+              (_key, pending) =>
+                pending.threadId === threadId && pending.flushAfterWallMs <= wallNowMs,
+            ),
+          ),
+        );
+
   const appendBufferedActivityStream = (
     event: ProviderRuntimeEvent,
     storedOn: ThreadId,
-    /** The item ended: what the stream held goes into its buffer, and a snapshot is taken. */
-    release = false,
+    options?: {
+      /** The item ended: what the stream held goes into its buffer, and a snapshot is taken. */
+      readonly release?: boolean | undefined;
+      readonly childProviderThreadId?: string | undefined;
+    },
   ): Effect.Effect<ProviderActivityStreamSnapshot | undefined> =>
     Effect.gen(function* () {
       if (event.type !== "content.delta") {
@@ -2204,6 +2436,7 @@ const make = Effect.gen(function* () {
       if (!isActivityStreamDeltaKind(streamKind)) {
         return undefined;
       }
+      const release = options?.release === true;
 
       const streamKey = activityStreamBaseKey(event);
       const previous = yield* Cache.getOption(bufferedActivityStreamByKey, streamKey).pipe(
@@ -2239,10 +2472,35 @@ const make = Effect.gen(function* () {
         return undefined;
       }
 
+      const wallNowMs = yield* Clock.currentTimeMillis;
+      const rowKey = activityStreamRowKey(event);
+      if (
+        !release &&
+        lastEmitted !== undefined &&
+        wallNowMs - lastEmitted.emittedWallMs < ACTIVITY_STREAM_MIN_EMIT_INTERVAL_MS
+      ) {
+        yield* queuePendingActivityStreamFlush(streamKey, {
+          streamKey,
+          activityRowKey: rowKey,
+          event,
+          streamKind,
+          threadId: storedOn,
+          flushAfterWallMs: lastEmitted.emittedWallMs + ACTIVITY_STREAM_MIN_EMIT_INTERVAL_MS,
+          ...(options?.childProviderThreadId !== undefined
+            ? { childProviderThreadId: options.childProviderThreadId }
+            : {}),
+        });
+        yield* requestActivityStreamFlushIfNeeded;
+        return undefined;
+      }
+
+      yield* clearPendingActivityStreamsMatching(
+        (key, pending) => key === streamKey || pending.activityRowKey === rowKey,
+      );
       yield* Cache.set(
         emittedActivityStreamCursorByKey,
         streamKey,
-        emittedActivityStreamCursor(next, nowMs),
+        emittedActivityStreamCursor(next, nowMs, wallNowMs),
       );
       return {
         activityId: activityStreamId(event),
@@ -2302,6 +2560,7 @@ const make = Effect.gen(function* () {
     storedOn: ThreadId,
   ) =>
     Effect.gen(function* () {
+      const childProviderThreadId = childProviderThreadIdForEvent(event, thread);
       // An item that ends takes its streams' held tails into their output first.
       const released: OrchestrationThreadActivity[] = [];
       if (event.type === "item.completed" && event.itemId !== undefined) {
@@ -2320,11 +2579,16 @@ const make = Effect.gen(function* () {
             eventId: EventId.make(`${last.eventId}:held-tail`),
             payload: { ...last.payload, delta: "" },
           };
-          const snapshot = yield* appendBufferedActivityStream(tail, storedOn, true);
+          const snapshot = yield* appendBufferedActivityStream(tail, storedOn, {
+            release: true,
+            childProviderThreadId,
+          });
           released.push(...projectRuntimeEventToActivities(tail, { stream: snapshot }));
         }
       }
-      const stream = yield* appendBufferedActivityStream(event, storedOn);
+      const stream = yield* appendBufferedActivityStream(event, storedOn, {
+        childProviderThreadId,
+      });
       const scopeKey = compactionScopeKey(storedOn, event.participantId, event.turnId);
       const priorCompaction =
         event.type === "thread.state.changed" &&
@@ -2349,6 +2613,18 @@ const make = Effect.gen(function* () {
           rememberCompactionActivity(scopeKey, activity);
         }
       }
+      if (
+        event.type === "item.updated" &&
+        event.itemId !== undefined &&
+        projected.some((activity) => activity.kind === "thinking.progress")
+      ) {
+        const lane =
+          event.sideTurnId !== undefined ? `side:${event.sideTurnId}` : (event.turnId ?? "thread");
+        const rowKey = `${event.threadId}:${lane}:${event.itemId}:reasoning_summary_text`;
+        yield* clearPendingActivityStreamsMatching(
+          (_key, pending) => pending.activityRowKey === rowKey,
+        );
+      }
       if (event.type === "turn.completed" || event.type === "turn.aborted") {
         lastCompactionByScope.delete(scopeKey);
       } else if (event.type === "session.exited") {
@@ -2359,7 +2635,6 @@ const make = Effect.gen(function* () {
           }
         }
       }
-      const childProviderThreadId = childProviderThreadIdForEvent(event, thread);
       const activities = childProviderThreadId
         ? projected.map((activity) => withSourceAgentThreadId(activity, childProviderThreadId))
         : projected;
@@ -2767,6 +3042,10 @@ const make = Effect.gen(function* () {
     // late output is dropped, never written over the answer.
     if (liveSideTurn(thread, sideTurnId) === undefined) {
       sideAnswersWithText.delete(sideTurnId);
+      yield* clearPendingActivityStreamsMatching(
+        (_key, pending) =>
+          pending.threadId === thread.id && pending.event.sideTurnId === sideTurnId,
+      );
       yield* clearAssistantMessageState(
         thread.id,
         sideAnswerMessageId(sideTurnId),
@@ -2805,11 +3084,23 @@ const make = Effect.gen(function* () {
       event.type === "item.completed" ||
       event.type === "content.delta"
     ) {
+      if (event.type === "item.completed" && event.itemId !== undefined) {
+        yield* flushPendingActivityStreams(
+          (streamKey, pending) =>
+            pending.threadId === thread.id &&
+            pending.event.itemId === event.itemId &&
+            pending.event.sideTurnId === sideTurnId &&
+            !heldActivityStreams.has(streamKey),
+        );
+      }
       const activities = yield* projectRuntimeActivities(event, thread, thread.id);
-      yield* Effect.forEach(activities, (activity) =>
+      yield* Effect.forEach(activities, (activity, index) =>
         orchestrationEngine.dispatch({
           type: "thread.activity.append",
-          commandId: providerCommandId(event, "side-answer-activity-append"),
+          commandId: providerCommandId(
+            event,
+            index === 0 ? "side-answer-activity-append" : `side-answer-activity-append-${index}`,
+          ),
           threadId: thread.id,
           activity: {
             ...activity,
@@ -2831,6 +3122,9 @@ const make = Effect.gen(function* () {
     if (settled === undefined) {
       return;
     }
+    yield* flushPendingActivityStreams(
+      (_key, pending) => pending.threadId === thread.id && pending.event.sideTurnId === sideTurnId,
+    );
     // The answer is final before the side answer settles, so anyone reading
     // the settled answer reads all of it.
     const hadText = sideAnswersWithText.has(sideTurnId);
@@ -4183,6 +4477,10 @@ const make = Effect.gen(function* () {
       // An agent that does report again re-opens its row through the normal
       // fold, since later lifecycle activities win over this one.
       if (event.type === "session.started" || event.type === "session.exited") {
+        yield* flushPendingActivityStreams(
+          (_key, pending) =>
+            pending.threadId === thread.id && pending.event.sideTurnId === undefined,
+        );
         yield* flushPendingSubagentResultActivities(
           (_key, pending) => pending.threadId === thread.id,
         );
@@ -4294,6 +4592,17 @@ const make = Effect.gen(function* () {
         event.type === "turn.aborted" ||
         completedTurnState === "interrupted" ||
         completedTurnState === "cancelled";
+      if (
+        (event.type === "turn.completed" || event.type === "turn.aborted") &&
+        shouldApplyThreadLifecycle
+      ) {
+        yield* flushPendingActivityStreams(
+          (_key, pending) =>
+            pending.threadId === thread.id &&
+            pending.event.sideTurnId === undefined &&
+            (eventTurnId === undefined || sameId(pending.event.turnId, eventTurnId)),
+        );
+      }
       if (
         (event.type === "turn.completed" || event.type === "turn.aborted") &&
         shouldApplyThreadLifecycle &&
@@ -5206,6 +5515,16 @@ const make = Effect.gen(function* () {
 
       yield* recordMcpAppCall(event, thread.id);
 
+      if (event.type === "item.completed" && event.itemId !== undefined) {
+        yield* flushPendingActivityStreams(
+          (streamKey, pending) =>
+            pending.threadId === thread.id &&
+            pending.event.itemId === event.itemId &&
+            pending.event.sideTurnId === undefined &&
+            !heldActivityStreams.has(streamKey),
+        );
+      }
+
       const activities = yield* projectRuntimeActivities(event, attributionThread, thread.id);
       // A message question needs no RPC response. Keep it out of the person's
       // inbox only when this exact turn has a reply path to the agent that asked.
@@ -5251,10 +5570,13 @@ const make = Effect.gen(function* () {
               : activity,
           )
         : activities;
-      yield* Effect.forEach(routed, (activity) =>
+      yield* Effect.forEach(routed, (activity, index) =>
         orchestrationEngine.dispatch({
           type: "thread.activity.append",
-          commandId: providerCommandId(event, "thread-activity-append"),
+          commandId: providerCommandId(
+            event,
+            index === 0 ? "thread-activity-append" : `thread-activity-append-${index}`,
+          ),
           threadId: thread.id,
           // In a room, an added agent's activity names it, so what it reports
           // (its context window, say) is told apart from the thread's own
@@ -5350,11 +5672,22 @@ const make = Effect.gen(function* () {
         return flushPendingStreamingAssistantMessages(input.threadId).pipe(Effect.asVoid);
       case "subagent-result-flush":
         return flushTimedSubagentResultActivities(input.threadId);
+      case "activity-stream-flush":
+        return flushTimedActivityStreams(input.threadId, input.force === true);
+      case "side-turn-flush":
+        return flushPendingActivityStreams(
+          (_key, pending) =>
+            pending.threadId === input.threadId && pending.event.sideTurnId === input.sideTurnId,
+        );
     }
   };
 
-  const processInputSafely = (input: RuntimeIngestionInput) =>
-    processInput(input).pipe(
+  const processInputSafely = (input: RuntimeIngestionInput) => {
+    const doneSignal =
+      input.source === "activity-stream-flush" || input.source === "side-turn-flush"
+        ? input.done
+        : undefined;
+    const effect = processInput(input).pipe(
       Effect.catchCause((cause) => {
         if (Cause.hasInterruptsOnly(cause)) {
           return Effect.interrupt;
@@ -5365,13 +5698,23 @@ const make = Effect.gen(function* () {
             ? { eventId: input.event.eventId, eventType: input.event.type }
             : {
                 eventId:
-                  input.source === "flush" ? "streaming-assistant-flush" : "subagent-result-flush",
+                  input.source === "flush"
+                    ? "streaming-assistant-flush"
+                    : input.source === "subagent-result-flush"
+                      ? "subagent-result-flush"
+                      : input.source === "side-turn-flush"
+                        ? "side-turn-flush"
+                        : "activity-stream-flush",
                 eventType: "flush",
               }),
           cause: Cause.pretty(cause),
         });
       }),
     );
+    return doneSignal !== undefined
+      ? effect.pipe(Effect.ensuring(Deferred.succeed(doneSignal, undefined)))
+      : effect;
+  };
 
   // Per-thread sequential worker: preserves strict ordering within a thread
   // while letting independent threads stream without blocking one another.
@@ -5395,6 +5738,39 @@ const make = Effect.gen(function* () {
       );
     }),
   );
+
+  const enqueuePendingActivityStreamFlushes = Ref.get(pendingActivityStreamFlushesByKey).pipe(
+    Effect.flatMap((pending) => {
+      if (pending.size === 0) {
+        return Effect.void;
+      }
+      const threadIds = new Set<ThreadId>();
+      for (const entry of pending.values()) {
+        threadIds.add(entry.threadId);
+      }
+      return Effect.forEach(
+        threadIds,
+        (threadId) =>
+          worker.enqueue(threadId, { source: "activity-stream-flush", threadId, force: true }),
+        { discard: true },
+      );
+    }),
+  );
+
+  const flushSideTurn: NonNullable<ProviderRuntimeIngestionShape["flushSideTurn"]> = (
+    threadId,
+    sideTurnId,
+  ) =>
+    Effect.gen(function* () {
+      const done = yield* Deferred.make<void>();
+      yield* worker.enqueue(threadId, {
+        source: "side-turn-flush",
+        threadId,
+        sideTurnId,
+        done,
+      });
+      yield* Deferred.await(done);
+    });
 
   const start: ProviderRuntimeIngestionShape["start"] = () =>
     Effect.gen(function* () {
@@ -5453,14 +5829,65 @@ const make = Effect.gen(function* () {
           Effect.forever,
         ),
       );
+      yield* Effect.forkScoped(
+        Queue.take(activityStreamFlushRequests).pipe(
+          Effect.andThen(
+            Effect.gen(function* () {
+              const pending = yield* Ref.get(pendingActivityStreamFlushesByKey);
+              if (pending.size === 0) {
+                yield* Ref.set(activityStreamFlushQueued, false);
+                yield* requestActivityStreamFlushIfNeeded;
+                return;
+              }
+              const wallNowMs = yield* Clock.currentTimeMillis;
+              let nextDueWallMs = Number.POSITIVE_INFINITY;
+              for (const entry of pending.values()) {
+                if (entry.flushAfterWallMs < nextDueWallMs) {
+                  nextDueWallMs = entry.flushAfterWallMs;
+                }
+              }
+              const waitMs = Math.max(0, nextDueWallMs - wallNowMs);
+              if (waitMs > 0) {
+                yield* Effect.sleep(Duration.millis(waitMs));
+              }
+              yield* Ref.set(activityStreamFlushQueued, false);
+              const afterSleepNowMs = yield* Clock.currentTimeMillis;
+              const latestPending = yield* Ref.get(pendingActivityStreamFlushesByKey);
+              const dueThreadIds = new Set<ThreadId>();
+              for (const entry of latestPending.values()) {
+                if (entry.flushAfterWallMs <= afterSleepNowMs) {
+                  dueThreadIds.add(entry.threadId);
+                }
+              }
+              if (dueThreadIds.size > 0) {
+                const doneSignals: Array<Deferred.Deferred<void>> = [];
+                for (const threadId of dueThreadIds) {
+                  const done = yield* Deferred.make<void>();
+                  doneSignals.push(done);
+                  yield* worker.enqueue(threadId, {
+                    source: "activity-stream-flush",
+                    threadId,
+                    done,
+                  });
+                }
+                yield* Effect.forEach(doneSignals, Deferred.await, { discard: true });
+              }
+              yield* requestActivityStreamFlushIfNeeded;
+            }),
+          ),
+          Effect.forever,
+        ),
+      );
     });
 
   return {
     start,
     drain: worker.drain.pipe(
       Effect.andThen(enqueuePendingSubagentResultFlushes),
+      Effect.andThen(enqueuePendingActivityStreamFlushes),
       Effect.andThen(worker.drain),
     ),
+    flushSideTurn,
   } satisfies ProviderRuntimeIngestionShape;
 });
 

@@ -107,6 +107,7 @@ import {
   OrchestrationProjectionPipeline,
   type OrchestrationProjectionPipelineShape,
 } from "../Services/ProjectionPipeline.ts";
+import { activityMayAffectThreadShellSummary } from "../shellStreamCoalescing.ts";
 import {
   threadClipReferences,
   attachmentRelativePath,
@@ -170,20 +171,6 @@ function extractActivityRequestId(payload: unknown): ApprovalRequestId | null {
   }
   const requestId = (payload as Record<string, unknown>).requestId;
   return typeof requestId === "string" ? ApprovalRequestId.make(requestId) : null;
-}
-
-function activityMayAffectThreadShellSummary(activity: { readonly kind: string }): boolean {
-  switch (activity.kind) {
-    case "approval.requested":
-    case "approval.resolved":
-    case "provider.approval.respond.failed":
-    case "user-input.requested":
-    case "user-input.resolved":
-    case "provider.user-input.respond.failed":
-      return true;
-    default:
-      return false;
-  }
 }
 
 function legacyTurnDiffEventCompletesTurn(input: {
