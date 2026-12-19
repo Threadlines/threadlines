@@ -32,6 +32,11 @@ import {
   RelayHookStateRepositoryLive,
 } from "./RelayHookStateRepository.ts";
 import { RelayHost, RelayHostLive } from "./RelayHost.ts";
+import {
+  RELAY_LIMIT_HIT_EVENT,
+  RELAY_USAGE_DAILY_EVENT,
+  RELAY_USAGE_THRESHOLD_EVENT,
+} from "./RelayUsageTelemetry.ts";
 
 const HOST_ID = "8911ad8a-f546-45e5-a2e8-7a6a8adfc65c";
 const GONE_HOST_ID = "0c4f7a2e-5f39-4a43-9a52-1f6fb5c1d0a7";
@@ -267,6 +272,7 @@ const startHost = <E = never>(
   knownHosts: ReadonlyArray<string>,
   prepare: (stored: Context.Context<never>, relayOrigin: string) => Effect.Effect<void, E> = () =>
     Effect.void,
+  options: { readonly analyticsConsentEnabled?: boolean } = {},
 ) =>
   Effect.gen(function* () {
     const fake = makeFakeRelay(knownHosts);
@@ -300,6 +306,14 @@ const startHost = <E = never>(
                 analyticsEvents.push({ event, properties });
               }),
             flush: Effect.void,
+            ...(options.analyticsConsentEnabled
+              ? {
+                  consent: {
+                    isEnabledSync: () => true,
+                    onDisabled: () => () => {},
+                  },
+                }
+              : {}),
           }),
         ),
         Layer.provide(
@@ -699,5 +713,146 @@ it.layer(NodeServices.layer)("RelayHost", (it) => {
       const minted = yield* hookClient.service.mint({ keptHeaders: [] });
       assert.equal(minted.hostId, HOST_ID);
     }),
+  );
+
+  it.effect(
+    "records relay usage thresholds, host and shared limit hits, and daily summaries on shutdown",
+    () =>
+      Effect.gen(function* () {
+        let recordedEvents: ReadonlyArray<{
+          readonly event: string;
+          readonly properties: Readonly<Record<string, unknown>> | undefined;
+        }> = [];
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const { fake, analyticsEvents, relayHost, link } = yield* startHost(
+              [HOST_ID],
+              registeredAs(HOST_ID),
+              { analyticsConsentEnabled: true },
+            );
+            recordedEvents = analyticsEvents;
+            yield* relayHost.start("http://127.0.0.1:1");
+            yield* link.keepOnline("assistants", true);
+            yield* waitFor("control socket", () => fake.write !== null);
+
+            yield* fake.write!(
+              JSON.stringify({
+                type: "usage",
+                usage: {
+                  messages: 550,
+                  awakeSeconds: 120,
+                  messageLimit: 1000,
+                  awakeSecondsLimit: 1000,
+                  limited: false,
+                  resetsAt: "2026-10-21T00:00:00.000Z",
+                  hooks: 2,
+                  hookLimit: 100,
+                  relayBusy: false,
+                },
+              }),
+            );
+            yield* waitFor("50% threshold event", () =>
+              analyticsEvents.some((entry) => entry.event === RELAY_USAGE_THRESHOLD_EVENT),
+            );
+
+            yield* fake.write!(
+              JSON.stringify({
+                type: "usage",
+                usage: {
+                  messages: 1000,
+                  awakeSeconds: 300,
+                  messageLimit: 1000,
+                  awakeSecondsLimit: 1000,
+                  limited: true,
+                  resetsAt: "2026-10-21T00:00:00.000Z",
+                  hooks: 2,
+                  hookLimit: 100,
+                  relayBusy: true,
+                },
+              }),
+            );
+            yield* waitFor("host and shared limit events", () =>
+              analyticsEvents.some(
+                (entry) =>
+                  entry.event === RELAY_LIMIT_HIT_EVENT &&
+                  entry.properties?.limitKind === "relay_busy",
+              ),
+            );
+          }),
+        );
+
+        assert.deepEqual(
+          recordedEvents.map((entry) => ({
+            event: entry.event,
+            thresholdPercent: entry.properties?.thresholdPercent,
+            limitKind: entry.properties?.limitKind,
+            limitReason: entry.properties?.limitReason,
+            messages: entry.properties?.messages,
+            usageBucket: entry.properties?.usageBucket,
+            isDefaultRelay: entry.properties?.isDefaultRelay,
+          })),
+          [
+            {
+              event: RELAY_USAGE_THRESHOLD_EVENT,
+              thresholdPercent: 50,
+              limitKind: undefined,
+              limitReason: undefined,
+              messages: 550,
+              usageBucket: undefined,
+              isDefaultRelay: false,
+            },
+            {
+              event: RELAY_USAGE_THRESHOLD_EVENT,
+              thresholdPercent: 80,
+              limitKind: undefined,
+              limitReason: undefined,
+              messages: 1000,
+              usageBucket: undefined,
+              isDefaultRelay: false,
+            },
+            {
+              event: RELAY_USAGE_THRESHOLD_EVENT,
+              thresholdPercent: 100,
+              limitKind: undefined,
+              limitReason: undefined,
+              messages: 1000,
+              usageBucket: undefined,
+              isDefaultRelay: false,
+            },
+            {
+              event: RELAY_LIMIT_HIT_EVENT,
+              thresholdPercent: undefined,
+              limitKind: "host_daily",
+              limitReason: "messages",
+              messages: 1000,
+              usageBucket: undefined,
+              isDefaultRelay: false,
+            },
+            {
+              event: RELAY_LIMIT_HIT_EVENT,
+              thresholdPercent: undefined,
+              limitKind: "relay_busy",
+              limitReason: undefined,
+              messages: 1000,
+              usageBucket: undefined,
+              isDefaultRelay: false,
+            },
+            {
+              event: RELAY_USAGE_DAILY_EVENT,
+              thresholdPercent: undefined,
+              limitKind: undefined,
+              limitReason: undefined,
+              messages: 1000,
+              usageBucket: "100_plus",
+              isDefaultRelay: false,
+            },
+          ],
+        );
+
+        const serialized = JSON.stringify(recordedEvents);
+        assert.isFalse(serialized.includes(HOST_ID));
+        assert.isFalse(serialized.includes("127.0.0.1"));
+      }),
   );
 });

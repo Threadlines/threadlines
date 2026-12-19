@@ -9,6 +9,7 @@ import type {
   RelayJoinResult,
   RelayPipeId,
   RelayDeviceId,
+  RelayUsageToday,
   RelayWatchEvent,
 } from "@threadlines/contracts/relay";
 import {
@@ -91,6 +92,7 @@ import {
   type HostEffect,
   type JoinInput,
   type PendingUsage,
+  utcDay,
 } from "./hostCore.ts";
 import { RELAY_LEDGER_NAME } from "./RelayLedger.ts";
 import { base64UrlField, hostErrorStatus, joinErrorStatus, parseJoinBody } from "./http.ts";
@@ -489,7 +491,7 @@ export class RelayHost extends DurableObject<RelayV2Env> {
       type: "snapshot",
       requests: pending.result,
       devices: this.core.devices(now),
-      usage: this.core.usage(now, this.pendingUsage()),
+      usage: this.usageSnapshot(now),
     } satisfies RelayControlEvent);
     // Every delivery the host hasn't acknowledged comes again, oldest first.
     for (const event of this.core.hookReplay(now, HOOK_REPLAY_INLINE_BYTES)) {
@@ -1536,6 +1538,7 @@ export class RelayHost extends DurableObject<RelayV2Env> {
     if (this.knownRelayBusy(now)) {
       this.commitPendingUsage(now);
       this.closePipe(pipeId, RELAY_CLOSE_CODE_RELAY_BUSY, "The relay is busy.");
+      this.notifyUsage(now);
       return;
     }
 
@@ -1967,10 +1970,24 @@ export class RelayHost extends DurableObject<RelayV2Env> {
     return true;
   }
 
+  private isCachedLedgerBusyForDay(now: number): boolean {
+    return (
+      this.ledgerBusy && this.ledgerCheckedAt > 0 && utcDay(this.ledgerCheckedAt) === utcDay(now)
+    );
+  }
+
+  private usageSnapshot(now: number): RelayUsageToday {
+    this.restoreLedgerAnswer();
+    return {
+      ...this.core.usage(now, this.pendingUsage()),
+      relayBusy: this.isCachedLedgerBusyForDay(now),
+    };
+  }
+
   private notifyUsage(now: number): void {
     const event: RelayControlEvent = {
       type: "usage",
-      usage: this.core.usage(now, this.pendingUsage()),
+      usage: this.usageSnapshot(now),
     };
     for (const socket of this.ctx.getWebSockets("control")) {
       this.send(socket, event);
@@ -1996,7 +2013,11 @@ export class RelayHost extends DurableObject<RelayV2Env> {
    */
   private knownRelayBusy(now: number): boolean {
     this.restoreLedgerAnswer();
-    if (now - this.ledgerCheckedAt >= LEDGER_BUSY_CACHE_MS && !this.ledgerRefreshing) {
+    if (
+      (now - this.ledgerCheckedAt >= LEDGER_BUSY_CACHE_MS ||
+        (this.ledgerCheckedAt > 0 && utcDay(this.ledgerCheckedAt) !== utcDay(now))) &&
+      !this.ledgerRefreshing
+    ) {
       this.ledgerRefreshing = true;
       this.ctx.waitUntil(
         this.isRelayBusy(now).finally(() => {
@@ -2004,12 +2025,18 @@ export class RelayHost extends DurableObject<RelayV2Env> {
         }),
       );
     }
-    return this.ledgerBusy;
+    return this.isCachedLedgerBusyForDay(now);
   }
 
   private async isRelayBusy(now: number): Promise<boolean> {
     this.restoreLedgerAnswer();
-    if (now - this.ledgerCheckedAt < LEDGER_BUSY_CACHE_MS) return this.ledgerBusy;
+    if (
+      now - this.ledgerCheckedAt < LEDGER_BUSY_CACHE_MS &&
+      this.ledgerCheckedAt > 0 &&
+      utcDay(this.ledgerCheckedAt) === utcDay(now)
+    ) {
+      return this.ledgerBusy;
+    }
     let busy: boolean;
     try {
       busy = await this.env.RELAY_LEDGER.getByName(RELAY_LEDGER_NAME).isBusy();
@@ -2017,7 +2044,9 @@ export class RelayHost extends DurableObject<RelayV2Env> {
       // A ledger hiccup must not take devices offline.
       busy = false;
     }
-    this.rememberLedgerAnswer(busy, now);
+    const finishedAt = Date.now();
+    if (utcDay(now) !== utcDay(finishedAt)) return false;
+    this.rememberLedgerAnswer(busy, finishedAt);
     return busy;
   }
 
@@ -2039,7 +2068,9 @@ export class RelayHost extends DurableObject<RelayV2Env> {
    * relay just turned busy, ends the data connections already open.
    */
   private rememberLedgerAnswer(busy: boolean, checkedAt: number): void {
-    const turnedBusy = busy && !this.ledgerBusy;
+    this.restoreLedgerAnswer();
+    if (checkedAt < this.ledgerCheckedAt) return;
+    const turnedBusy = busy && !this.isCachedLedgerBusyForDay(checkedAt);
     this.ledgerBusy = busy;
     this.ledgerCheckedAt = checkedAt;
     for (const socket of this.ctx.getWebSockets("control")) {
@@ -2058,13 +2089,17 @@ export class RelayHost extends DurableObject<RelayV2Env> {
           readAttachment(socket)?.role === "device" ? readAttachment(socket)?.pipeId : null;
         if (pipeId) this.closePipe(pipeId, RELAY_CLOSE_CODE_RELAY_BUSY, "The relay is busy.");
       }
+      this.notifyUsage(checkedAt);
     }
   }
 
   private async reportToLedger(messages: number): Promise<void> {
+    const startedAt = Date.now();
     try {
       const { busy } = await this.env.RELAY_LEDGER.getByName(RELAY_LEDGER_NAME).report(messages);
-      this.rememberLedgerAnswer(busy, Date.now());
+      const finishedAt = Date.now();
+      if (utcDay(startedAt) !== utcDay(finishedAt)) return;
+      this.rememberLedgerAnswer(busy, finishedAt);
     } catch (error) {
       log("warn", "relay ledger report failed", {
         error: error instanceof Error ? error.message : String(error),
