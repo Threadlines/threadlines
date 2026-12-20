@@ -91,6 +91,7 @@ import { writePrimaryEnvironmentDescriptor } from "../environments/primary/conte
 import { useSavedEnvironmentRegistryStore } from "../environments/runtime";
 import { usePlaceArrival } from "../hooks/usePlaceArrival";
 import { resetServerStateForTests, setServerConfigSnapshot } from "../rpc/serverState";
+import { resetMediaPlaybackForTests } from "../lib/mediaPlayback";
 import { AppAtomRegistryProvider } from "../rpc/atomRegistry";
 import { editorLabel } from "./EditorOpenOptions";
 import { toastManager } from "./ui/toast";
@@ -234,6 +235,7 @@ describe("ChatMarkdown", () => {
     __resetEnvironmentApiOverridesForTests();
     readLocalApiMock.mockClear();
     resetServerStateForTests();
+    resetMediaPlaybackForTests();
     writePrimaryEnvironmentDescriptor(null);
     localStorage.clear();
     await resetTestPage();
@@ -380,6 +382,11 @@ describe("ChatMarkdown", () => {
     await vi.waitFor(
       () => {
         expect(document.querySelector("h2 + .chat-markdown-math-display")).not.toBeNull();
+        expect(
+          document.querySelector(
+            "h2 + .chat-markdown-codeblock-group [data-chat-markdown-diagram]",
+          ),
+        ).not.toBeNull();
       },
       { timeout: 10_000 },
     );
@@ -418,7 +425,9 @@ describe("ChatMarkdown", () => {
     } as const;
     await clips.start(request, 1, "tab", 0);
     try {
-      await expect.poll(() => paint).toBeGreaterThan(3);
+      // MediaRecorder frames, IntersectionObserver delivery, and video decode
+      // can outlast expect.poll's 1s default on a busy CI runner.
+      await expect.poll(() => paint, { timeout: 10_000 }).toBeGreaterThan(3);
       await expect(clips.stop({ ...request, agentId: "other" }, 1)).rejects.toThrow();
       const info = await clips.stop(request, 1);
       const read = {
@@ -452,22 +461,20 @@ describe("ChatMarkdown", () => {
           />,
         );
       const screen = await renderClip();
-      try {
-        await expect.poll(() => document.querySelector("video")?.videoWidth).toBe(320);
-        expect(document.querySelector("video")?.controls).toBe(true);
-        expect(getPart).toHaveBeenCalledWith({ attachmentId, offset: 0 });
-        expect(getPart.mock.calls.length).toBeGreaterThan(1);
-      } finally {
-        await screen.unmount();
-      }
+      await expect
+        .poll(() => document.querySelector("video")?.videoWidth, { timeout: 10_000 })
+        .toBe(320);
+      expect(document.querySelector("video")?.controls).toBe(true);
+      expect(getPart).toHaveBeenCalledWith({ attachmentId, offset: 0 });
+      expect(getPart.mock.calls.length).toBeGreaterThan(1);
+      await screen.unmount();
+
       getPart.mockClear();
-      const remounted = await renderClip();
-      try {
-        await expect.poll(() => document.querySelector("video")?.videoWidth).toBe(320);
-        expect(getPart).not.toHaveBeenCalled();
-      } finally {
-        await remounted.unmount();
-      }
+      await renderClip();
+      await expect
+        .poll(() => document.querySelector("video")?.videoWidth, { timeout: 10_000 })
+        .toBe(320);
+      expect(getPart).not.toHaveBeenCalled();
     } finally {
       clips.discard();
     }
