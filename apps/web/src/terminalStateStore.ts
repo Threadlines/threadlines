@@ -1003,6 +1003,7 @@ export const useTerminalStateStore = create<TerminalStateStoreState>()(
           set((state) => {
             const key = terminalKey(threadRef, terminalId);
             const threadKey = terminalThreadKey(threadRef);
+            madeOnServerKeys.delete(key);
             const pending = state.pendingTerminalIdsByThreadKey[threadKey];
             return {
               terminalStateByThreadKey: updateTerminalStateByThreadKey(
@@ -1145,6 +1146,9 @@ export const useTerminalStateStore = create<TerminalStateStoreState>()(
           set((state) => {
             const threadKey = terminalThreadKey(threadRef);
             const prefix = `${threadKey}\u0000`;
+            for (const key of madeOnServerKeys) {
+              if (key.startsWith(prefix)) madeOnServerKeys.delete(key);
+            }
             const next = {
               terminalStateByThreadKey: updateTerminalStateByThreadKey(
                 state.terminalStateByThreadKey,
@@ -1169,6 +1173,9 @@ export const useTerminalStateStore = create<TerminalStateStoreState>()(
           set((state) => {
             const threadKey = terminalThreadKey(threadRef);
             const prefix = `${threadKey}\u0000`;
+            for (const key of madeOnServerKeys) {
+              if (key.startsWith(prefix)) madeOnServerKeys.delete(key);
+            }
             return {
               terminalStateByThreadKey: withoutKey(state.terminalStateByThreadKey, threadKey),
               terminalTabsByThreadKey: withoutKey(state.terminalTabsByThreadKey, threadKey),

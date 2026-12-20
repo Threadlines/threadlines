@@ -1,4 +1,5 @@
 import {
+  CommandRequestId,
   EventId,
   ORCHESTRATION_WS_METHODS,
   MessageId,
@@ -37,6 +38,7 @@ import {
   createDraftOnlySnapshot,
   createSnapshotWithChangedFileSummary,
   createSnapshotForRevertPreview,
+  withPrimaryCapabilities,
   withProjectScripts,
   setDraftThreadWithoutWorktree,
   waitForLayout,
@@ -2260,6 +2262,88 @@ describe("ChatView (full app): right panel and header actions", () => {
             request._tag === WS_METHODS.terminalWrite && request.data === "bun install\r",
         ),
       ).toBe(false);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("opens the terminal drawer on a phone viewport when Put in terminal is tapped", async () => {
+    const snapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-phone-put-in-terminal" as MessageId,
+      targetText: "please ask me to log in",
+    });
+    const targetThread = snapshot.threads.find((thread) => thread.id === THREAD_ID);
+    if (targetThread) {
+      const lastMessage = targetThread.messages.at(-1);
+      const afterLastMessage = new Date(
+        Date.parse(lastMessage?.createdAt ?? NOW_ISO) + 5_000,
+      ).toISOString();
+      Object.assign(targetThread, {
+        messages: targetThread.messages.slice(-2),
+        commandRequests: [
+          {
+            requestId: CommandRequestId.make("req-phone-put-in-terminal"),
+            turnId: "turn-user-1" as TurnId,
+            participantId: null,
+            command: "gh auth login --web",
+            reason: "Sign in to GitHub in your terminal.",
+            dialect: "posix",
+            dismissedAt: null,
+            createdAt: afterLastMessage,
+            updatedAt: afterLastMessage,
+          },
+        ],
+      });
+    }
+
+    const mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      snapshot,
+      configureFixture: (nextFixture) => {
+        withPrimaryCapabilities(nextFixture, {
+          commandRuns: true,
+          followsInsertedCommands: true,
+          terminalTabLists: true,
+        });
+      },
+      resolveRpc: (body) => {
+        if (body._tag === WS_METHODS.commandRunsStart) {
+          const pickedTerminalId =
+            typeof body.terminalId === "string" ? body.terminalId : "terminal-phone-insert";
+          // Simulate the server's tab list arriving before the unary RPC reply.
+          useTerminalStateStore.getState().applyTerminalTabs(THREAD_REF, [
+            {
+              terminalId: pickedTerminalId,
+              number: 1,
+              cwd: "/repo/project",
+              status: "running",
+              exitCode: null,
+              exitSignal: null,
+              createdAt: NOW_ISO,
+            },
+          ]);
+          return { terminalId: pickedTerminalId };
+        }
+        return undefined;
+      },
+    });
+
+    try {
+      const putButton = page.getByRole("button", { name: "Put in terminal" });
+      await expect.element(putButton).toBeVisible();
+      await putButton.click();
+
+      await vi.waitFor(
+        () => {
+          const drawer = document.querySelector<HTMLElement>(".thread-terminal-drawer");
+          expect(drawer).not.toBeNull();
+          expect(drawer!.getBoundingClientRect().height).toBeGreaterThan(200);
+          expect(
+            useTerminalStateStore.getState().terminalStateByThreadKey[THREAD_KEY]?.terminalOpen,
+          ).toBe(true);
+        },
+        { timeout: 8_000, interval: 16 },
+      );
     } finally {
       await mounted.cleanup();
     }

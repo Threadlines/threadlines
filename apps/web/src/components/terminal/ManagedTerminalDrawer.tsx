@@ -193,6 +193,7 @@ export const ManagedTerminalDrawer = memo(function ManagedTerminalDrawer({
     <div
       className={cn(
         !visible && "hidden",
+        visible && layout === "drawer" && "shrink-0",
         visible && layout === "page" && "flex min-h-0 flex-1 flex-col",
       )}
     >

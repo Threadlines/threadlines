@@ -3999,10 +3999,27 @@ export default function ChatView(props: ChatViewProps) {
   const showTerminalTab = useCallback(
     (terminalId: string) => {
       if (!activeThreadRef) return;
-      if (terminalState.terminalIds.includes(terminalId)) {
+      // In sheet mode the right panel covers the chat column the drawer lives
+      // in, so a terminal opened behind it would be invisible — close the
+      // panel and let the drawer take the stage.
+      if (shouldUseRightPanelSheet && rightPanelEngaged) {
+        hideRightPanel(rightPanelStateKey);
+        navigateToRightPanelTab(null);
+      }
+      const store = useTerminalStateStore.getState();
+      const currentTerminalState = selectThreadTerminalState(
+        store.terminalStateByThreadKey,
+        activeThreadRef,
+      );
+      const listed = selectTerminalTabs(store.terminalTabsByThreadKey, activeThreadRef).some(
+        (tab) => tab.terminalId === terminalId,
+      );
+      if (!listed) {
+        noteTerminalMadeOnServer(activeThreadRef, terminalId);
+      }
+      if (currentTerminalState.terminalIds.includes(terminalId)) {
         storeSetActiveTerminal(activeThreadRef, terminalId);
       } else {
-        noteTerminalMadeOnServer(activeThreadRef, terminalId);
         storeNewTerminal(activeThreadRef, terminalId);
       }
       setTerminalOpen(true);
@@ -4010,10 +4027,13 @@ export default function ChatView(props: ChatViewProps) {
     },
     [
       activeThreadRef,
+      navigateToRightPanelTab,
+      rightPanelEngaged,
+      rightPanelStateKey,
       setTerminalOpen,
+      shouldUseRightPanelSheet,
       storeNewTerminal,
       storeSetActiveTerminal,
-      terminalState.terminalIds,
     ],
   );
   // A new worktree's setup script, asked for on this device, comes forward
