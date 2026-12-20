@@ -1,19 +1,31 @@
 import { MessageId } from "@threadlines/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { cdp, page } from "vite-plus/test/browser";
+import { cdp, page, userEvent } from "vite-plus/test/browser";
 // Types `cdp()` as Playwright's session.
 import type {} from "vite-plus/test/browser-playwright";
 
 import {
   createSnapshotForTargetUser,
+  createSnapshotWithSecondaryProject,
+  createUserMessage,
   DEFAULT_VIEWPORT,
+  LOCAL_ENVIRONMENT_ID,
   mountChatView,
   registerChatViewSuiteHooks,
   setPrimarySessionRole,
+  THREAD_REF,
+  waitForComposerText,
   waitForElement,
   waitForServerConfigToApply,
 } from "./ChatView.browser-harness";
+import {
+  selectActiveTab,
+  selectThreadBrowserState,
+  useBrowserPanelStore,
+} from "../browserPanelStore";
 import { useCommandPaletteStore } from "../commandPaletteStore";
+import { useComposerDraftStore } from "../composerDraftStore";
+import { ensureLocalApi } from "../localApi";
 import { applyGlassTints } from "../theme/themeApply";
 
 // The desktop app: `isElectron` is read when modules load, so this whole file
@@ -345,6 +357,71 @@ describe("ChatView (full app): the desktop app's window", () => {
       );
     } finally {
       await mounted.cleanup();
+    }
+  });
+
+  const checklistPath = `/${LOCAL_ENVIRONMENT_ID}/thread-secondary-project`;
+  const checklistHref = `https://app.threadlines.dev${checklistPath}`;
+  function threadBrowser() {
+    return selectThreadBrowserState(
+      useBrowserPanelStore.getState().browserStateByThreadKey,
+      THREAD_REF,
+    );
+  }
+
+  it("opens a chat link in place and keeps both browsers and Copy on its menu", async () => {
+    const base = createSnapshotWithSecondaryProject();
+    const message = createUserMessage({
+      id: MessageId.make("msg-user-thread-link"),
+      text: checklistHref,
+      offsetSeconds: 1,
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: {
+        ...base,
+        threads: [{ ...base.threads[0]!, messages: [message] }, ...base.threads.slice(1)],
+      },
+    });
+    const menu = vi.spyOn(ensureLocalApi().contextMenu, "show").mockResolvedValue(null);
+    try {
+      const link = page.getByRole("link", { name: checklistHref });
+      await link.click({ button: "right" });
+      expect(menu.mock.calls.at(-1)?.[0].map((item) => item.id)).toEqual([
+        "open-browser-panel",
+        "open-external",
+        "copy-link",
+      ]);
+      await link.click();
+      await expect.element(page.getByRole("heading", { name: "Release checklist" })).toBeVisible();
+      expect(mounted.router.state.location.pathname).toBe(checklistPath);
+      expect(threadBrowser().open).toBe(false);
+    } finally {
+      menu.mockRestore();
+      await mounted.cleanup();
+    }
+  });
+
+  it("keeps a chat link in a draft opening in the browser panel", async () => {
+    const previousBrowserState = useBrowserPanelStore.getState();
+    useComposerDraftStore.getState().setPrompt(THREAD_REF, checklistHref);
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotWithSecondaryProject(),
+    });
+    try {
+      await waitForComposerText(checklistHref);
+      const token = await waitForElement(
+        () => document.querySelector<HTMLElement>(".composer-link-token"),
+        "The draft URL should become a link.",
+      );
+      await userEvent.click(token);
+      await page.getByRole("link", { name: "Open", exact: true }).click();
+      expect(selectActiveTab(threadBrowser())?.url).toBe(checklistHref);
+      await waitForComposerText(checklistHref);
+    } finally {
+      await mounted.cleanup();
+      useBrowserPanelStore.setState(previousBrowserState);
     }
   });
 

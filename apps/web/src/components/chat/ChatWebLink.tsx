@@ -1,3 +1,4 @@
+import { useRouter } from "@tanstack/react-router";
 import type { ScopedThreadRef } from "@threadlines/contracts";
 import {
   memo,
@@ -8,7 +9,10 @@ import {
 } from "react";
 
 import { isElectron } from "../../env";
+import { parseHostedThreadLink } from "../../hostedPairing";
 import { readLocalApi } from "../../localApi";
+import { selectThreadShellByRef, useStore } from "../../store";
+import { buildThreadRouteParams, resolveThreadRouteRef } from "../../threadRoutes";
 import {
   canOpenInBrowserPanel,
   isPlainPrimaryClick,
@@ -33,17 +37,39 @@ export interface ChatWebLinkProps extends Omit<
   href: string;
   /** Null when the transcript is rendered without a thread to open pages in. */
   threadRef: ScopedThreadRef | null;
+  /** The composer opens links for inspection without leaving the draft. */
+  allowThreadNavigation?: boolean;
   children?: ReactNode;
   className?: string | undefined;
   /** The markdown link title, if the author wrote one. */
   title?: string | undefined;
 }
 
+/** Read the destination at click time, without subscribing every link to the thread list. */
+function readThreadLinkTarget(href: string, from: ScopedThreadRef | null): ScopedThreadRef | null {
+  if (!from) return null;
+  const link = parseHostedThreadLink(href);
+  const target = link && resolveThreadRouteRef(link);
+  if (
+    !target ||
+    (target.environmentId === from.environmentId && target.threadId === from.threadId)
+  ) {
+    return null;
+  }
+
+  // Only a live thread on a computer known to this app can open in place.
+  const state = useStore.getState();
+  return Object.hasOwn(state.environmentStateById, target.environmentId) &&
+    selectThreadShellByRef(state, target)?.archivedAt === null
+    ? target
+    : null;
+}
+
 /**
  * A web address in a transcript.
  *
- * A link to one of the thread's pull requests opens it in the Pull request
- * tab, the same place the sidebar badge goes. Any other page follows
+ * A plain click on another known thread opens it here. A link to one of the
+ * thread's pull requests opens it in the Pull request tab. Any other page follows
  * `webLinkClickTarget`: by default the plain click stays in the thread's
  * browser, because a link an agent wrote is about the work in front of you
  * and leaving to read it costs you the place you were. Whatever goes outside
@@ -54,6 +80,7 @@ export interface ChatWebLinkProps extends Omit<
 export const ChatWebLink = memo(function ChatWebLink({
   href,
   threadRef,
+  allowThreadNavigation = true,
   children,
   className,
   title,
@@ -61,6 +88,9 @@ export const ChatWebLink = memo(function ChatWebLink({
   onContextMenu,
   ...anchorProps
 }: ChatWebLinkProps) {
+  // A transcript can also render on its own, outside the app router.
+  const router: ReturnType<typeof useRouter> | null = useRouter({ warn: false });
+  const navigationSource = allowThreadNavigation ? threadRef : null;
   const pullRequestLinks = useThreadPullRequestLinks();
   const tabPullRequest =
     pullRequestLinks?.pullRequests.find((pullRequest) =>
@@ -80,6 +110,18 @@ export const ChatWebLink = memo(function ChatWebLink({
         pullRequestLinks?.open(tabPullRequest.number);
         return;
       }
+      if (router && isPlainPrimaryClick(event)) {
+        const target = readThreadLinkTarget(href, navigationSource);
+        if (target) {
+          event.preventDefault();
+          event.stopPropagation();
+          void router.navigate({
+            to: "/$environmentId/$threadId",
+            params: buildThreadRouteParams(target),
+          });
+          return;
+        }
+      }
       if (
         !isElectron ||
         threadRef === null ||
@@ -93,7 +135,7 @@ export const ChatWebLink = memo(function ChatWebLink({
       event.preventDefault();
       event.stopPropagation();
     },
-    [href, onClick, pullRequestLinks, tabPullRequest, threadRef],
+    [href, navigationSource, onClick, pullRequestLinks, router, tabPullRequest, threadRef],
   );
 
   const handleContextMenu = useCallback(
@@ -108,7 +150,9 @@ export const ChatWebLink = memo(function ChatWebLink({
       // The browser-panel entry only appears where the plain click does not
       // go there, so every destination stays one right-click away.
       const offersBrowserPanel =
-        (opensPullRequestTab || readLinkOpenTarget() !== "browser-panel") &&
+        (opensPullRequestTab ||
+          readLinkOpenTarget() !== "browser-panel" ||
+          (router && readThreadLinkTarget(href, navigationSource) !== null)) &&
         canOpenInBrowserPanel(threadRef);
       const clicked = await api.contextMenu.show(
         [
@@ -140,7 +184,7 @@ export const ChatWebLink = memo(function ChatWebLink({
         void copyWithNotice(href, "link address");
       }
     },
-    [href, onContextMenu, opensPullRequestTab, threadRef],
+    [href, navigationSource, onContextMenu, opensPullRequestTab, router, threadRef],
   );
 
   return (

@@ -51,6 +51,7 @@ import {
   createUserMessage,
   createAssistantMessage,
   createSnapshotForTargetUser,
+  createSnapshotWithSecondaryProject,
   addThreadToSnapshot,
   serverThreadPath,
   setSidebarThreadWork,
@@ -343,6 +344,80 @@ describe("ChatView (full app): app shell", () => {
         "Threads should return to the thread that was open.",
       );
     } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  /** A reply linking from the first project to the second project's release checklist. */
+  function mountThreadLink(href: string, viewport = DEFAULT_VIEWPORT) {
+    const base = createSnapshotWithSecondaryProject();
+    const message = createAssistantMessage({
+      id: MessageId.make("msg-thread-link"),
+      text: `See [the checklist](${href}).`,
+      offsetSeconds: 1,
+    });
+    return mountChatView({
+      viewport,
+      snapshot: {
+        ...base,
+        threads: [{ ...base.threads[0]!, messages: [message] }, ...base.threads.slice(1)],
+      },
+    });
+  }
+
+  const checklistPath = `/${LOCAL_ENVIRONMENT_ID}/thread-secondary-project`;
+  it.each([
+    { viewport: DEFAULT_VIEWPORT, origin: "https://nightly.app.threadlines.dev" },
+    { viewport: PHONE_VIEWPORT, origin: "https://app.threadlines.dev" },
+  ])(
+    "opens a chat link to another project's thread in place on $viewport.name",
+    async ({ viewport, origin }) => {
+      const href = origin + checklistPath;
+      const mounted = await mountThreadLink(href, viewport);
+      // Catch an unhandled click after React so the test never opens the hosted app.
+      const preventExternal = (event: Event) => event.preventDefault();
+      window.addEventListener("click", preventExternal);
+      try {
+        const link = page.getByRole("link", { name: "the checklist" });
+        await expect.element(link).toHaveAttribute("href", href);
+        await link.click();
+        await expect
+          .element(page.getByRole("heading", { name: "Release checklist" }))
+          .toBeVisible();
+        expect(mounted.router.state.location.pathname).toBe(checklistPath);
+      } finally {
+        window.removeEventListener("click", preventExternal);
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it.each([
+    { name: "a modified click", path: checklistPath, ctrlKey: true },
+    { name: "an unknown computer", path: "/other/thread-secondary-project", ctrlKey: false },
+    { name: "a missing thread", path: `/${LOCAL_ENVIRONMENT_ID}/missing`, ctrlKey: false },
+    { name: "an archived thread", path: `${checklistPath}-archived`, ctrlKey: false },
+    { name: "the current thread", path: serverThreadPath(THREAD_ID), ctrlKey: false },
+  ])("leaves a chat link to the browser for $name", async ({ path, ctrlKey }) => {
+    const mounted = await mountThreadLink(`https://app.threadlines.dev${path}`);
+    const navigate = vi.spyOn(mounted.router, "navigate");
+    const follow = vi.fn((event: Event) => {
+      const unclaimed = !event.defaultPrevented;
+      event.preventDefault();
+      return unclaimed;
+    });
+    window.addEventListener("click", follow);
+    try {
+      const link = page.getByRole("link", { name: "the checklist" });
+      await expect.element(link).toBeVisible();
+      link
+        .element()
+        .dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey }));
+      expect(follow).toHaveReturnedWith(true);
+      expect(navigate).not.toHaveBeenCalled();
+    } finally {
+      navigate.mockRestore();
+      window.removeEventListener("click", follow);
       await mounted.cleanup();
     }
   });

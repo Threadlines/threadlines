@@ -1511,6 +1511,7 @@ function ComposerLinkPlugin(props: {
           <ChatWebLink
             href={visiblePill.href}
             threadRef={props.threadRef}
+            allowThreadNavigation={false}
             onClick={() => {
               interactingWithPillRef.current = false;
               dismissPill();
