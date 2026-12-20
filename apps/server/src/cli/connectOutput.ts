@@ -151,7 +151,7 @@ export function formatAgents(result: AgentsResult): string {
     }
   }
   for (const agent of result.unavailable) {
-    lines.push(`${agent.name} (${agent.instanceId}) isn't ready: ${agent.reason}`);
+    lines.push(`${agent.name} (${agent.instanceId}) can't take a thread: ${agent.reason}`);
   }
   return lines.length === 0 ? "No agents are ready in Threadlines." : lines.join("\n");
 }
