@@ -1,3 +1,4 @@
+import { type AppThreadLinkTarget, isAppThreadLinkId } from "@threadlines/shared/appThreadLinks";
 import { APP_VERSION } from "./branding";
 import { getPairingTokenFromUrl, setPairingTokenOnUrl } from "./pairingUrl";
 
@@ -74,6 +75,24 @@ function hostedStaticOrigins(): ReadonlySet<string> {
       .map(originFromUrl)
       .filter((origin): origin is string => origin !== null),
   );
+}
+
+/** Only a bare hosted thread address can be reproduced by the in-app thread route. */
+export function parseHostedThreadLink(href: string): AppThreadLinkTarget | null {
+  // Check the original path before a URL parser can fold away extra segments.
+  const [, origin, environmentId, threadId] =
+    /^(https:\/\/[^/]+)\/([^/]+)\/([^/]+)\/?$/i.exec(href) ?? [];
+  if (
+    !origin ||
+    !environmentId ||
+    !threadId ||
+    !isAppThreadLinkId(environmentId) ||
+    !isAppThreadLinkId(threadId) ||
+    !hostedStaticOrigins().has(origin.toLowerCase())
+  ) {
+    return null;
+  }
+  return { environmentId, threadId };
 }
 
 export function isHostedStaticApp(url: URL = new URL(window.location.href)): boolean {

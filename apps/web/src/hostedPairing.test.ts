@@ -8,12 +8,38 @@ import {
   hasHostedPairingRequest,
   hasHostedPairingRouteIntent,
   isHostedStaticApp,
+  parseHostedThreadLink,
   readHostedPairingRequest,
 } from "./hostedPairing";
 
 describe("hostedPairing", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
+  });
+
+  describe("parseHostedThreadLink", () => {
+    it.each([
+      "https://app.threadlines.dev/PC-1/Thread_2",
+      "https://NIGHTLY.app.threadlines.dev/PC-1/Thread_2/",
+      "https://preview.example.org/PC-1/Thread_2",
+    ])("reads both case-sensitive IDs from %s", (href) => {
+      vi.stubEnv("VITE_HOSTED_APP_URL", "https://preview.example.org");
+      expect(parseHostedThreadLink(href)).toEqual({ environmentId: "PC-1", threadId: "Thread_2" });
+    });
+
+    it.each([
+      "https://app.threadlines.dev.example.org/pc/thread",
+      "https://user@app.threadlines.dev/pc/thread",
+      "http://app.threadlines.dev/pc/thread",
+      "https://app.threadlines.dev/pair",
+      "https://app.threadlines.dev/pc/thread/files",
+      "https://app.threadlines.dev/pc/thread?diff=1",
+      "https://app.threadlines.dev/pc/thread#message",
+      "https://app.threadlines.dev/pc/other%2Fthread",
+      "https://app.threadlines.dev/pc/../pc/thread",
+    ])("leaves %s to the browser", (href) => {
+      expect(parseHostedThreadLink(href)).toBeNull();
+    });
   });
 
   describe("channelMatchedHostedPairingUrl", () => {
