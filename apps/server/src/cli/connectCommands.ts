@@ -447,9 +447,15 @@ const resolveAgent = (client: ConnectClient, flags: SharedFlags, raw: string) =>
     const model =
       agents.default?.instanceId === raw ? agents.default.model : agent?.models[0]?.model;
     if (agent === undefined || model === undefined) {
+      const unavailable = agents.unavailable.find((candidate) => candidate.instanceId === raw);
+      const message = unavailable
+        ? `${unavailable.name} (${raw}) can't take a thread: ${unavailable.reason}.`
+        : agent
+          ? `${agent.name} (${raw}) has no listed models.`
+          : `No agent called ${raw} can take a thread.`;
       return yield* exitWith(
         EXIT.refused,
-        `No ready agent is called ${raw}. Run threadlines agents to see them.`,
+        `${message} Run threadlines agents to see your options.`,
       );
     }
     return { instanceId: raw, model };

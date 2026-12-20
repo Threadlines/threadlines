@@ -84,7 +84,7 @@ export function describeRefusal(result: {
     case "conflict":
       return "That request id was already used for a different call.";
     case "unavailable_agent":
-      return "That agent isn't ready in Threadlines. Run threadlines agents to see the ones that are.";
+      return "That agent can't take a thread in Threadlines. Run threadlines agents to see your options.";
     case "failed":
       return "Threadlines couldn't do it.";
     default:

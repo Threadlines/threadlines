@@ -1,6 +1,6 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off - NodeHttpServer.layer takes a Node server
 import * as NodeHttp from "node:http";
-import { mkdtempSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, mkdirSync } from "node:fs";
 import { connect as connectSocket, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -42,6 +42,7 @@ import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSna
 import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
 import { ThreadBootstrap } from "../orchestration/Services/ThreadBootstrap.ts";
 import {
+  type AgentsResult,
   ConnectToolkit,
   McpConnectInvocation,
   type OutsideThreadStartResult,
@@ -71,6 +72,7 @@ const TOKEN = "tlc1.connection.1.mac";
 
 /** What the stand-in answers; each test sets what it needs. */
 interface Script {
+  agents: AgentsResult;
   start: OutsideThreadStartResult;
   /** Result returned by `thread_answer`. */
   answer: { readonly outcome: "answered"; readonly threadId: string; readonly messageId?: string };
@@ -132,6 +134,7 @@ const started: OutsideThreadStartResult = {
 };
 
 const defaultScript = (): Script => ({
+  agents: { outcome: "ok", agents: [], default: null, unavailable: [] },
   start: started,
   answer: { outcome: "answered", threadId: "thread-1" },
   waits: [done()],
@@ -200,12 +203,7 @@ const standIn = (script: Script, seen: Seen) => {
       outcome: "ok" as const,
       projects: [{ projectId: "project-web", name: "web", folder: "/repo/web" }],
     })),
-    agents: record("agents", () => ({
-      outcome: "ok" as const,
-      agents: [],
-      default: null,
-      unavailable: [],
-    })),
+    agents: record("agents", () => script.agents),
     threads_list: record("threads_list", () => ({ outcome: "ok" as const, threads: [thread()] })),
     inbox: record("inbox", () => ({
       outcome: "ok" as const,
@@ -575,6 +573,62 @@ describe("threadlines connect with a browser that keeps connections open", () =>
 });
 
 describe("threadlines thread", () => {
+  it.live.each([
+    {
+      agent: "acp_cline",
+      message:
+        "Cline (acp_cline) can't take a thread: it is ready, but Threadlines can't verify its sign-in.",
+      calls: ["agents"],
+    },
+    { agent: "missing", message: "No agent called missing can take a thread.", calls: ["agents"] },
+    { agent: "empty", message: "Example (empty) has no listed models.", calls: ["agents"] },
+    {
+      agent: "acp_cline/model",
+      message: "That agent can't take a thread in Threadlines.",
+      calls: ["thread_start"],
+    },
+  ])("explains why a start with --agent $agent was refused", ({ agent, message, calls }) => {
+    const script = defaultScript();
+    script.agents = {
+      outcome: "ok",
+      default: null,
+      agents: [{ instanceId: "empty", name: "Example", billing: "Plan", models: [] }],
+      unavailable: [
+        {
+          instanceId: "acp_cline",
+          name: "Cline",
+          reason: "it is ready, but Threadlines can't verify its sign-in",
+        },
+      ],
+    };
+    script.start = { outcome: "unavailable_agent" };
+    const seen = newSeen();
+    return withStandIn(script, seen, (port) =>
+      Effect.gen(function* () {
+        const base = dataFolder(port, TOKEN);
+        const result = yield* run([
+          "thread",
+          "start",
+          "web",
+          "Fix the login bug",
+          "--base-dir",
+          base,
+          "--agent",
+          agent,
+        ]).pipe(
+          Effect.ensuring(Effect.sync(() => rmSync(base, { recursive: true, maxRetries: 3 }))),
+        );
+
+        assert.equal(result.code, EXIT.refused);
+        assert.equal(result.stderr, `${message} Run threadlines agents to see your options.`);
+        assert.deepEqual(
+          seen.toolCalls.map((call) => call.name),
+          calls,
+        );
+      }),
+    );
+  });
+
   it.live("starts a thread, waits for it, and exits with how its newest turn ended", () => {
     const script = defaultScript();
     const seen = newSeen();
