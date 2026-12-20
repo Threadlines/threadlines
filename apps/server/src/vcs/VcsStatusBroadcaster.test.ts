@@ -1672,6 +1672,12 @@ describe("VcsStatusBroadcaster", () => {
 
         const testLayer = VcsStatusBroadcaster.layer.pipe(
           Layer.provide(Layer.succeed(FileSystem.FileSystem, fakeFs)),
+          Layer.provide(
+            Layer.succeed(VcsStatusBroadcaster.GitWatchMetadata, {
+              platform: process.platform,
+              stat: () => Effect.succeed(null),
+            }),
+          ),
           Layer.provideMerge(NodeServices.layer),
           Layer.provide(
             Layer.mock(GitWorkflowService.GitWorkflowService)({
@@ -1952,6 +1958,12 @@ describe("VcsStatusBroadcaster", () => {
 
         const testLayer = VcsStatusBroadcaster.layer.pipe(
           Layer.provide(Layer.succeed(FileSystem.FileSystem, fakeFs)),
+          Layer.provide(
+            Layer.succeed(VcsStatusBroadcaster.GitWatchMetadata, {
+              platform: process.platform,
+              stat: () => Effect.succeed(null),
+            }),
+          ),
           Layer.provideMerge(NodeServices.layer),
           Layer.provide(
             Layer.mock(GitWorkflowService.GitWorkflowService)({
