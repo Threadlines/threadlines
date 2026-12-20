@@ -1,0 +1,283 @@
+import "../../index.css";
+
+import {
+  CommandRequestId,
+  CommandRunId,
+  type CommandRunStartInput,
+  type CommandRunStartResult,
+  type EnvironmentApi,
+  EnvironmentId,
+  type ExecutionEnvironmentDescriptor,
+  type OrchestrationCommandRequest,
+  type OrchestrationCommandRun,
+  ThreadId,
+  TurnId,
+} from "@threadlines/contracts";
+import { page } from "vite-plus/test/browser";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { render } from "vitest-browser-react";
+
+import {
+  __resetEnvironmentApiOverridesForTests,
+  __setEnvironmentApiOverrideForTests,
+} from "~/environmentApi";
+import { writePrimaryEnvironmentDescriptor } from "~/environments/primary/context";
+import { resetTestPage } from "~/lib/testPage.browser-harness";
+import { TransportRequestLostError } from "~/rpc/transportError";
+import { toastManager } from "../ui/toast";
+import { CommandRequestRow, CommandRunActionsContext } from "./CommandRuns";
+import {
+  resetPendingCommandRunRevealsForTests,
+  useCommandRunActions,
+} from "./useCommandRunActions";
+
+const ENV_ID = EnvironmentId.make("env-phone");
+const THREAD_ID = ThreadId.make("thread-phone");
+const OTHER_THREAD_ID = ThreadId.make("thread-other");
+const REQUEST_ID = CommandRequestId.make("request-phone");
+
+const DESCRIPTOR: ExecutionEnvironmentDescriptor = {
+  environmentId: ENV_ID,
+  label: "Windows PC",
+  platform: { os: "windows", arch: "x64" },
+  serverVersion: "1.0.0",
+  capabilities: {
+    repositoryIdentity: true,
+    commandRuns: true,
+    followsInsertedCommands: true,
+    terminalTabLists: true,
+  },
+};
+
+const REQUEST: OrchestrationCommandRequest = {
+  requestId: REQUEST_ID,
+  turnId: TurnId.make("turn-1"),
+  participantId: null,
+  command: "gh auth login --web",
+  reason: "Sign in to GitHub in the terminal.",
+  dialect: "powershell",
+  dismissedAt: null,
+  createdAt: "2026-01-01T00:00:00.000Z",
+  updatedAt: "2026-01-01T00:00:00.000Z",
+};
+
+function makeRun(
+  runId: CommandRunId,
+  terminalId: string,
+  status: OrchestrationCommandRun["status"] = "waiting",
+): OrchestrationCommandRun {
+  return {
+    runId,
+    terminalId,
+    mode: "insert",
+    dialect: "powershell",
+    command: REQUEST.command,
+    source: { kind: "request", requestId: REQUEST_ID },
+    turnId: TurnId.make("turn-1"),
+    participantId: null,
+    cwd: "C:\\repo",
+    autoSend: true,
+    status,
+    startedAt: "2026-01-01T00:00:00.000Z",
+    finishedAt: null,
+    exitCode: null,
+    error: null,
+    hasOutput: false,
+    heldReason: null,
+    outputSentAt: null,
+    outputMessageId: null,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+}
+
+function Harness(props: {
+  readonly threadId?: ThreadId;
+  readonly runs: ReadonlyArray<OrchestrationCommandRun>;
+  readonly terminalIds?: ReadonlyArray<string>;
+  readonly focusTerminal: (terminalId: string) => void;
+}) {
+  const actions = useCommandRunActions({
+    environmentId: ENV_ID,
+    threadId: props.threadId ?? THREAD_ID,
+    runs: props.runs,
+    cwd: "C:\\repo",
+    projectCwd: "C:\\repo",
+    worktreePath: null,
+    terminalIds: props.terminalIds ?? ["default"],
+    focusTerminal: props.focusTerminal,
+    agentLabel: () => "Codex",
+  });
+  return (
+    <CommandRunActionsContext value={actions}>
+      <CommandRequestRow request={REQUEST} />
+    </CommandRunActionsContext>
+  );
+}
+
+function installApi(
+  start: (input: CommandRunStartInput) => Promise<CommandRunStartResult | undefined>,
+) {
+  writePrimaryEnvironmentDescriptor(DESCRIPTOR);
+  __setEnvironmentApiOverrideForTests(ENV_ID, {
+    commandRuns: {
+      start,
+      sendOutput: vi.fn(),
+    },
+  } as unknown as EnvironmentApi);
+}
+
+describe("useCommandRunActions", () => {
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    resetPendingCommandRunRevealsForTests();
+    __resetEnvironmentApiOverridesForTests();
+    writePrimaryEnvironmentDescriptor(null);
+    await resetTestPage();
+  });
+
+  it("opens the terminal as soon as the started run streams in, without double-focusing on RPC resolution", async () => {
+    let resolveStart!: (value: CommandRunStartResult) => void;
+    let startedRunId: CommandRunId | null = null;
+    installApi((input) => {
+      startedRunId = input.runId;
+      return new Promise<CommandRunStartResult>((resolve) => {
+        resolveStart = resolve;
+      });
+    });
+
+    const focusTerminal = vi.fn();
+    const screen = await render(<Harness runs={[]} focusTerminal={focusTerminal} />);
+    try {
+      await page.getByRole("button", { name: "Put in terminal" }).click();
+      await vi.waitFor(() => {
+        expect(startedRunId).not.toBeNull();
+      });
+
+      await screen.rerender(
+        <Harness
+          runs={[makeRun(startedRunId!, "terminal-reused", "starting")]}
+          focusTerminal={focusTerminal}
+        />,
+      );
+      await vi.waitFor(() => {
+        expect(focusTerminal).toHaveBeenCalledTimes(1);
+        expect(focusTerminal).toHaveBeenCalledWith("terminal-reused");
+      });
+
+      resolveStart({ terminalId: "terminal-reused" });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(focusTerminal).toHaveBeenCalledTimes(1);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("still opens the terminal when the RPC drops on a mobile reconnect and the run arrives over the stream", async () => {
+    let rejectStart!: (error: unknown) => void;
+    let startedRunId: CommandRunId | null = null;
+    installApi((input) => {
+      startedRunId = input.runId;
+      return new Promise<CommandRunStartResult>((_resolve, reject) => {
+        rejectStart = reject;
+      });
+    });
+    const toastSpy = vi.spyOn(toastManager, "add");
+
+    const focusTerminal = vi.fn();
+    const screen = await render(<Harness runs={[]} focusTerminal={focusTerminal} />);
+    try {
+      await page.getByRole("button", { name: "Put in terminal" }).click();
+      await vi.waitFor(() => {
+        expect(startedRunId).not.toBeNull();
+      });
+
+      rejectStart(new TransportRequestLostError());
+      await vi.waitFor(() => {
+        expect(toastSpy).toHaveBeenCalledTimes(1);
+      });
+      expect(focusTerminal).not.toHaveBeenCalled();
+
+      // Reconnected stream delivers the run that actually started on the server.
+      await screen.rerender(
+        <Harness
+          runs={[makeRun(startedRunId!, "terminal-1", "waiting")]}
+          focusTerminal={focusTerminal}
+        />,
+      );
+      await vi.waitFor(() => {
+        expect(focusTerminal).toHaveBeenCalledTimes(1);
+        expect(focusTerminal).toHaveBeenCalledWith("terminal-1");
+      });
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("suppresses the error toast if the run already arrived before a lost-socket rejection", async () => {
+    let rejectStart!: (error: unknown) => void;
+    let startedRunId: CommandRunId | null = null;
+    installApi((input) => {
+      startedRunId = input.runId;
+      return new Promise<CommandRunStartResult>((_resolve, reject) => {
+        rejectStart = reject;
+      });
+    });
+    const toastSpy = vi.spyOn(toastManager, "add");
+
+    const focusTerminal = vi.fn();
+    const screen = await render(<Harness runs={[]} focusTerminal={focusTerminal} />);
+    try {
+      await page.getByRole("button", { name: "Put in terminal" }).click();
+      await vi.waitFor(() => {
+        expect(startedRunId).not.toBeNull();
+      });
+
+      await screen.rerender(
+        <Harness
+          runs={[makeRun(startedRunId!, "terminal-1", "waiting")]}
+          focusTerminal={focusTerminal}
+        />,
+      );
+      await vi.waitFor(() => {
+        expect(focusTerminal).toHaveBeenCalledWith("terminal-1");
+      });
+
+      rejectStart(new TransportRequestLostError());
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(toastSpy).not.toHaveBeenCalled();
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("does not open the terminal on a different thread if the user navigated away before the RPC resolved", async () => {
+    let resolveStart!: (value: CommandRunStartResult) => void;
+    installApi(
+      () =>
+        new Promise<CommandRunStartResult>((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
+
+    const focusTerminal = vi.fn();
+    const screen = await render(
+      <Harness threadId={THREAD_ID} runs={[]} focusTerminal={focusTerminal} />,
+    );
+    try {
+      await page.getByRole("button", { name: "Put in terminal" }).click();
+      await screen.rerender(
+        <Harness threadId={OTHER_THREAD_ID} runs={[]} focusTerminal={focusTerminal} />,
+      );
+
+      resolveStart({ terminalId: "terminal-old-thread" });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(focusTerminal).not.toHaveBeenCalled();
+    } finally {
+      await screen.unmount();
+    }
+  });
+});

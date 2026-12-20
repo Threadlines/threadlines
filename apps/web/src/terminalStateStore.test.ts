@@ -506,6 +506,13 @@ describe("terminalStateStore actions", () => {
     noteTerminalMadeOnServer(THREAD_REF, "terminal-script");
     store.newTerminal(THREAD_REF, "terminal-script");
     expect(shouldMakeTerminal(THREAD_REF, "terminal-script")).toBe(false);
+
+    // Closing a tab clears its server-made mark so a fresh drawer can open it.
+    noteTerminalMadeOnServer(THREAD_REF, "default");
+    store.closeTerminal(THREAD_REF, "terminal-script");
+    store.closeTerminal(THREAD_REF, "default");
+    store.setTerminalOpen(THREAD_REF, true);
+    expect(shouldMakeTerminal(THREAD_REF, "default")).toBe(true);
   });
 
   it("counts a server's terminals that run something or just had a command entered", () => {
