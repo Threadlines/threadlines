@@ -9,6 +9,7 @@ import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Hash from "effect/Hash";
 import * as Layer from "effect/Layer";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -21,8 +22,12 @@ import { VcsStatusBroadcaster } from "./VcsStatusBroadcaster.ts";
 const SNAPSHOT_RETRY_DELAY = Duration.seconds(30);
 const MONITOR_RETRY_DELAY = Duration.seconds(30);
 
+const startupDelay = (root: string) => Duration.millis((Hash.string(root) >>> 0) % 45_001);
+
 export interface AutomaticGitFetchSupervisorShape {
-  readonly start: () => Effect.Effect<void, never, Scope.Scope>;
+  readonly start: (options?: {
+    readonly startupDelay?: (root: string) => Duration.Duration;
+  }) => Effect.Effect<void, never, Scope.Scope>;
 }
 
 export class AutomaticGitFetchSupervisor extends Context.Service<
@@ -77,7 +82,7 @@ const makeAutomaticGitFetchSupervisor = Effect.gen(function* () {
       ),
     );
 
-  const start: AutomaticGitFetchSupervisorShape["start"] = () =>
+  const start: AutomaticGitFetchSupervisorShape["start"] = (options) =>
     Effect.gen(function* () {
       // Subscribe before loading the snapshot so project changes made during
       // the query are buffered and applied after its sequence cursor.
@@ -108,7 +113,14 @@ const makeAutomaticGitFetchSupervisor = Effect.gen(function* () {
               if (activeMonitors.has(workspaceRoot)) {
                 continue;
               }
-              const fiber = yield* Effect.forkScoped(monitorWorkspaceRoot(workspaceRoot));
+              // Wait before subscribing so a chat opened in the meantime
+              // starts its own immediate upstream fetch.
+              const fiber = yield* Effect.forkScoped(
+                Effect.gen(function* () {
+                  yield* Effect.sleep((options?.startupDelay ?? startupDelay)(workspaceRoot));
+                  yield* monitorWorkspaceRoot(workspaceRoot);
+                }),
+              );
               activeMonitors.set(workspaceRoot, fiber);
             }
           });

@@ -444,20 +444,18 @@ function combineOutcomes(left: LookOutcome, right: LookOutcome): LookOutcome {
   return left === "watching" || right === "watching" ? "watching" : "nothing";
 }
 
-/** A thread the watcher has something to do for, and where its pull requests live. */
-interface SweepCandidate {
-  readonly thread: OrchestrationThreadShell;
+interface SweepProject {
   readonly project: OrchestrationProjectShell;
   readonly provider: "github" | "gitlab" | "bitbucket" | "azure-devops" | "gitea";
   readonly host: string;
   readonly repository: string;
 }
 
-/** The thread with where its pull requests live, or null on a host this cannot read. */
-function candidateOf(
-  thread: OrchestrationThreadShell,
-  project: OrchestrationProjectShell,
-): SweepCandidate | null {
+interface SweepCandidate extends SweepProject {
+  readonly thread: OrchestrationThreadShell;
+}
+
+function sweepProjectOf(project: OrchestrationProjectShell): SweepProject | null {
   const provider = toSupportedProvider(project.repositoryIdentity?.provider);
   if (provider === null) {
     return null;
@@ -470,7 +468,7 @@ function candidateOf(
   if (host === null) {
     return null;
   }
-  return { thread, project, provider, host, repository };
+  return { project, provider, host, repository };
 }
 
 /** Where the thread's agent works, which is where its unpushed commits are. */
@@ -1258,7 +1256,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         const snapshot = yield* attempt(
           "snapshot-read",
           threadId,
-          projectionSnapshotQuery.getShellSnapshot(),
+          projectionSnapshotQuery.getShellSnapshot({ includeRepositoryIdentities: false }),
         );
         if (snapshot === null) {
           return true;
@@ -1931,22 +1929,42 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
       return outcome;
     });
 
+    // getProjectShellById resolves the identity. Share successful reads for
+    // one sweep, including projects whose host the watcher cannot read.
+    const projectForLook = Effect.fnUntraced(function* (
+      threadId: ThreadId,
+      projectId: ProjectId,
+      projects?: Map<ProjectId, SweepProject | null>,
+    ) {
+      const cached = projects?.get(projectId);
+      if (cached !== undefined) return cached;
+      const loaded = yield* attempt(
+        "project-read",
+        threadId,
+        projectionSnapshotQuery.getProjectShellById(projectId),
+      );
+      if (loaded === null) return null;
+      const project = Option.isSome(loaded) ? sweepProjectOf(loaded.value) : null;
+      projects?.set(projectId, project);
+      return project;
+    });
+
     /**
-     * One look at a thread, starting from the read model as it stands: the
-     * thread and its project are read here, not carried in from a listing. A
-     * sweep reaches its last thread long after it listed them, and by then the
-     * thread may have started a turn, changed its switches, or had a look of
-     * its own. Answers what it found; `busy` where a turn is in progress or
-     * the thread waits on the user, which is "not yet"; `background` where the agent awaits background work,
-     * which is "not yet" for a turn of the watcher's but not for a merge, so
-     * the thread was looked at only if something is to merge; null where it is
-     * no longer watched or is on a host this cannot read. Run under the look
-     * permit.
+     * A sweep checks the listed project first so unsupported hosts cost no
+     * individual thread reads. Recheck each thread under the look permit.
+     * Its turn, switches or project may have changed since the listing.
+     * An event outside a sweep reads both the thread and its project afresh.
      */
     const lookAt = Effect.fn("PullRequestAutomationWatcher.lookAt")(function* (
       threadId: ThreadId,
-      sweepWorktrees?: Map<string, ReadonlyArray<GitWorktreeEntry>>,
+      sweep?: {
+        readonly projectId: ProjectId;
+        readonly worktrees: Map<string, ReadonlyArray<GitWorktreeEntry>>;
+        readonly projects: Map<ProjectId, SweepProject | null>;
+      },
     ) {
+      let project = sweep ? yield* projectForLook(threadId, sweep.projectId, sweep.projects) : null;
+      if (sweep && project === null) return null;
       const thread = yield* attempt(
         "thread-read",
         threadId,
@@ -1962,19 +1980,11 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
       if (background && !mergeSwitchArmed(thread.value)) {
         return "background";
       }
-      const project = yield* attempt(
-        "project-read",
-        threadId,
-        projectionSnapshotQuery.getProjectShellById(thread.value.projectId),
-      );
-      const candidate =
-        project === null || Option.isNone(project)
-          ? null
-          : candidateOf(thread.value, project.value);
-      if (candidate === null) {
-        return null;
+      if (sweep?.projectId !== thread.value.projectId) {
+        project = yield* projectForLook(threadId, thread.value.projectId, sweep?.projects);
       }
-      const outcome = yield* sweepThread(candidate, sweepWorktrees);
+      if (project === null) return null;
+      const outcome = yield* sweepThread({ ...project, thread: thread.value }, sweep?.worktrees);
       return background ? "background" : outcome;
     });
 
@@ -2001,18 +2011,20 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         }
       }
 
-      const snapshot = yield* projectionSnapshotQuery.getShellSnapshot().pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("pull-request.auto-fix.snapshot-query-failed", {
-            cause: Cause.pretty(cause),
-          }).pipe(Effect.as(null)),
-        ),
-      );
+      const snapshot = yield* projectionSnapshotQuery
+        .getShellSnapshot({ includeRepositoryIdentities: false })
+        .pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("pull-request.auto-fix.snapshot-query-failed", {
+              cause: Cause.pretty(cause),
+            }).pipe(Effect.as(null)),
+          ),
+        );
       if (snapshot === null) {
         return [];
       }
 
-      const projectsById = new Map(snapshot.projects.map((project) => [project.id, project]));
+      const projectIds = new Set(snapshot.projects.map((project) => project.id));
       // A fixing switch that is no longer on forgets its pull request's
       // baseline, that it was just turned on, and any pull request it was to
       // put back in the merge queue. Being on is the only test: a thread that
@@ -2097,7 +2109,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
         return waits;
       });
 
-      const selectedThreads: ThreadId[] = [];
+      const selectedThreads: Array<{ id: ThreadId; projectId: ProjectId }> = [];
       for (const thread of snapshot.threads) {
         if (
           !lookableThreadIds.has(thread.id) ||
@@ -2119,9 +2131,8 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
             return threads;
           });
         }
-        const project = projectsById.get(thread.projectId);
-        if (project !== undefined && candidateOf(thread, project) !== null) {
-          selectedThreads.push(thread.id);
+        if (projectIds.has(thread.projectId)) {
+          selectedThreads.push({ id: thread.id, projectId: thread.projectId });
         }
       }
       return selectedThreads;
@@ -2134,12 +2145,17 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
     const runSweep = Effect.fn("PullRequestAutomationWatcher.runSweep")(function* (
       scope: "all" | "in-motion",
     ) {
-      const threadIds = yield* lookSemaphore.withPermits(1)(listThreads(scope));
-      const sweepWorktrees = new Map<string, ReadonlyArray<GitWorktreeEntry>>();
+      const selected = yield* lookSemaphore.withPermits(1)(listThreads(scope));
+      const sweepCache = {
+        worktrees: new Map<string, ReadonlyArray<GitWorktreeEntry>>(),
+        projects: new Map<ProjectId, SweepProject | null>(),
+      };
       let startedCount = 0;
-      for (const threadId of threadIds) {
+      for (const { id, projectId } of selected) {
         yield* noLookAskedFor.await;
-        const outcome = yield* lookSemaphore.withPermits(1)(lookAt(threadId, sweepWorktrees));
+        const outcome = yield* lookSemaphore.withPermits(1)(
+          lookAt(id, { ...sweepCache, projectId }),
+        );
         if (outcome === "started") {
           startedCount += 1;
         }

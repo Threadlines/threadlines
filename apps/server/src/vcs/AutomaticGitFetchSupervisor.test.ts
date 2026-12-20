@@ -7,6 +7,10 @@ import {
   type VcsStatusStreamEvent,
 } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as Deferred from "effect/Deferred";
+import * as TestClock from "effect/testing/TestClock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -25,7 +29,8 @@ import {
   AutomaticGitFetchSupervisor,
   AutomaticGitFetchSupervisorLive,
 } from "./AutomaticGitFetchSupervisor.ts";
-import { VcsStatusBroadcaster } from "./VcsStatusBroadcaster.ts";
+import { GitWorkflowService } from "../git/GitWorkflowService.ts";
+import { VcsStatusBroadcaster, layer as broadcasterLive } from "./VcsStatusBroadcaster.ts";
 
 const NOW = "2026-07-31T00:00:00.000Z";
 
@@ -133,7 +138,7 @@ describe("AutomaticGitFetchSupervisor", () => {
         yield* Effect.scoped(
           Effect.gen(function* () {
             const supervisor = yield* AutomaticGitFetchSupervisor;
-            yield* supervisor.start();
+            yield* supervisor.start({ startupDelay: () => Duration.zero });
             expect(yield* takeTransition).toBe("started:/repo-a");
 
             yield* PubSub.publish(domainEvents, {
@@ -180,6 +185,93 @@ describe("AutomaticGitFetchSupervisor", () => {
 
         expect(yield* Ref.get(activeRoots)).toEqual(new Set());
       }),
+    );
+  });
+
+  it("staggers background subscriptions without delaying chats and cancels sleeping roots", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const events = yield* PubSub.unbounded<OrchestrationEvent>();
+        const roots = ["chat", "removed", "early", "late"].map((id) => project(id, "/" + id));
+        const reads: string[] = [];
+        const fetches: string[] = [];
+        const fetched = yield* Deferred.make<void>();
+        const broadcaster = broadcasterLive.pipe(
+          Layer.provide(FileSystem.layerNoop({ realPath: (cwd) => Effect.succeed(cwd) })),
+          Layer.provide(Path.layer),
+          Layer.provide(
+            Layer.mock(GitWorkflowService)({
+              localStatus: ({ cwd }) =>
+                Effect.sync(() => {
+                  reads.push(cwd);
+                  return {
+                    isRepo: true,
+                    hasPrimaryRemote: true,
+                    isDefaultRef: false,
+                    refName: "main",
+                    hasWorkingTreeChanges: false,
+                    workingTree: { files: [], insertions: 0, deletions: 0 },
+                  };
+                }),
+              invalidateRemoteStatus: () => Effect.void,
+              invalidateLocalStatus: () => Effect.void,
+              remoteStatus: ({ cwd }, options) =>
+                Effect.gen(function* () {
+                  if (!options?.skipUpstreamFetch) fetches.push(cwd);
+                  yield* Deferred.succeed(fetched, undefined);
+                  return null;
+                }),
+            }),
+          ),
+        );
+        const live = AutomaticGitFetchSupervisorLive.pipe(
+          Layer.provideMerge(broadcaster),
+          Layer.provide(
+            Layer.mock(OrchestrationEngineService)({
+              subscribeDomainEvents: Effect.map(PubSub.subscribe(events), Stream.fromSubscription),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProjectionSnapshotQuery)({
+              getShellSnapshot: () =>
+                Effect.succeed({
+                  snapshotSequence: 1,
+                  projects: roots,
+                  threads: [],
+                  updatedAt: NOW,
+                }),
+            }),
+          ),
+          Layer.provide(
+            ServerSettingsService.layerTest({ automaticGitFetchInterval: Duration.minutes(2) }),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const supervisor = yield* AutomaticGitFetchSupervisor;
+          const status = yield* VcsStatusBroadcaster;
+          yield* supervisor.start({
+            startupDelay: (root) =>
+              Duration.seconds(root === "/early" ? 2 : root === "/late" ? 40 : 10),
+          });
+          yield* TestClock.adjust("1 second");
+          expect(reads).toEqual([]);
+          const id = ProjectId.make("removed");
+          yield* PubSub.publish(events, {
+            ...eventBase(2, id),
+            type: "project.deleted",
+            payload: { projectId: id, deletedAt: NOW },
+          });
+          yield* Stream.runDrain(status.streamStatus({ cwd: "/chat" })).pipe(Effect.forkScoped);
+          yield* Deferred.await(fetched);
+          expect(fetches).toEqual(["/chat"]);
+          yield* TestClock.adjust("1 second");
+          expect(fetches).toEqual(["/chat", "/early"]);
+          yield* TestClock.adjust("10 seconds");
+          expect(reads).not.toContain("/removed");
+        }).pipe(Effect.scoped, Effect.provide(live));
+        yield* TestClock.adjust("1 minute");
+        expect(reads).not.toContain("/late");
+      }).pipe(Effect.provide(TestClock.layer())),
     );
   });
 });
