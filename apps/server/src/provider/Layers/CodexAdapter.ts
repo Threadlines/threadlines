@@ -96,6 +96,7 @@ import {
   CodexResumeCursorSchema,
   CodexSessionRuntimeThreadIdMissingError,
   makeCodexSessionRuntime,
+  withCodexStartupSpan,
   type CodexSessionRuntimeError,
   type CodexSessionRuntimeOptions,
   type CodexSessionRuntimeShape,
@@ -3561,6 +3562,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   const standbyRuntimes = yield* makeStandbyRegistry<{
     readonly runtime: CodexSessionRuntimeShape;
   }>();
+  // The registry reports a miss for both an empty slot and a mismatch.
+  // Keep this observation tied to the warm-up scope and never emit its contents.
+  const standbyLaunches = new Map<ThreadId, { scope: Scope.Closeable; fingerprint: string }>();
   /** Monotonic counter bumped when MCP servers or plugins change from Settings. */
   let extensionsGeneration = 0;
 
@@ -3906,6 +3910,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 computerTools: runtimeInput.computerTools === true,
               })
             : undefined;
+        const standbyLaunch = standbyLaunches.get(input.threadId);
         const rawAdoptedStandby =
           standbyFingerprint !== undefined
             ? yield* standbyRuntimes.take(
@@ -3913,6 +3918,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 standbyFingerprint,
                 undefined,
                 (scope) => {
+                  if (standbyLaunches.get(input.threadId)?.scope === scope) {
+                    standbyLaunches.delete(input.threadId);
+                  }
                   ownedScope = scope;
                 },
               )
@@ -3935,6 +3943,23 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   Effect.as(undefined),
                 )
               : undefined;
+
+        const decision = adoptedStandby
+          ? { "codex.standby_decision": "adopted" }
+          : sideAnswer !== undefined
+            ? { "codex.standby_decision": "ineligible", "codex.standby_reason": "side_answer" }
+            : rawAdoptedStandby !== undefined
+              ? {
+                  "codex.standby_decision": "miss_mismatch",
+                  "codex.standby_reason": "process_exited",
+                }
+              : standbyLaunch !== undefined && standbyLaunch.fingerprint !== standbyFingerprint
+                ? {
+                    "codex.standby_decision": "miss_mismatch",
+                    "codex.standby_reason": "launch_options",
+                  }
+                : { "codex.standby_decision": "miss_empty" };
+        yield* Effect.annotateCurrentSpan(decision);
 
         const sessionScope = adoptedStandby
           ? adoptedStandby.scope
@@ -4431,7 +4456,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
 
         return { ...started, standbyAdopted: adoptedStandby !== undefined };
       }),
-    );
+    ).pipe(withCodexStartupSpan("CodexAdapter.startSession"));
 
   const resolveAttachment = Effect.fn("resolveAttachment")(function* (
     method: "turn/start" | "turn/steer",
@@ -5672,6 +5697,15 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       const createRuntime = options?.makeRuntime ?? makeCodexSessionRuntime;
       yield* standbyRuntimes.warmUp(input.threadId, fingerprint, (standbyScope) =>
         Effect.gen(function* () {
+          standbyLaunches.set(input.threadId, { scope: standbyScope, fingerprint });
+          yield* Scope.addFinalizer(
+            standbyScope,
+            Effect.sync(() => {
+              if (standbyLaunches.get(input.threadId)?.scope === standbyScope) {
+                standbyLaunches.delete(input.threadId);
+              }
+            }),
+          );
           if (options?.launchGate) {
             yield* holdLaunchGate(
               options.launchGate,

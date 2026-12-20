@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 import * as Fiber from "effect/Fiber";
 import * as Duration from "effect/Duration";
@@ -15,6 +16,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { describe, it } from "vite-plus/test";
 import { SideTurnId, ThreadId, TurnId, type ProviderEvent } from "@threadlines/contracts";
+import { spanToTraceRecord } from "@threadlines/shared/observability";
 import { sideSessionKey } from "@threadlines/shared/threadParticipants";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import * as CodexRpc from "effect-codex-app-server/rpc";
@@ -2317,6 +2319,74 @@ process.stdin.on("end", () => process.exit(0));
           }>,
       )
       .map((item) => `${item.role}: ${item.content.map((part) => part.text).join("")}`);
+
+  it("traces only the startup steps executed, with fixed thread open modes", async () => {
+    const spans: Tracer.NativeSpan[] = [];
+    const tracer = Tracer.make({
+      span: (options) => {
+        const span = new Tracer.NativeSpan(options);
+        if (options.name.startsWith("CodexSessionRuntime.")) spans.push(span);
+        return span;
+      },
+    });
+    const input = {
+      threadId: ThreadId.make("startup-trace"),
+      serverPort: 0,
+      runtimeMode: "full-access" as const,
+    };
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* startAgainstPeer("own", {
+          ...input,
+          projectInstructions: BRIEF,
+          resumeCursor: { threadId: "thread-old" },
+        });
+        const phases = [
+          "spawn",
+          "connect",
+          "initialize",
+          "initialized",
+          "configRead",
+          "threadOpen",
+          "applyProjectBrief",
+        ].map((name) => "CodexSessionRuntime." + name);
+        assert.deepEqual(
+          spans.map((span) => span.name).filter((name) => phases.includes(name)),
+          phases,
+        );
+        spans.length = 0;
+        yield* startAgainstPeer("none", input, "missing-conversation");
+        yield* startAgainstPeer("none", {
+          ...input,
+          forkFrom: { providerThreadId: "thread-source" },
+        });
+        assert.ok(
+          !spans.some(
+            (span) =>
+              span.name === "CodexSessionRuntime.configRead" ||
+              span.name === "CodexSessionRuntime.applyProjectBrief",
+          ),
+        );
+        assert.deepEqual(
+          spans
+            .filter((span) => span.name === "CodexSessionRuntime.threadOpen")
+            .map((span) => Object.fromEntries(span.attributes)),
+          [
+            { "codex.thread_open_mode": "resume", "codex.failed": true },
+            { "codex.thread_open_mode": "start" },
+            { "codex.thread_open_mode": "fork" },
+          ],
+        );
+        spans.length = 0;
+        yield* startAgainstPeer("fail", { ...input, projectInstructions: BRIEF });
+        const failed = spans.find((span) => span.name === "CodexSessionRuntime.configRead");
+        assert.ok(failed);
+        const record = spanToTraceRecord(failed);
+        assert.deepEqual(record.attributes, { "codex.failed": true });
+        assert.ok(!JSON.stringify(record).includes("config.toml is invalid"));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer), Effect.withTracer(tracer)),
+    );
+  });
 
   it("resumes an idle thread after standby initialization without opening a new one", async () => {
     await Effect.runPromise(

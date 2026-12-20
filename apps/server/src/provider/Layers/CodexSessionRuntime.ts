@@ -1183,6 +1183,20 @@ function withCodexRequestTimeout<A, R>(
   );
 }
 
+// The trace writer serializes failed exits, and RPC errors can include user
+// configuration. Restore the original exit only after the span has ended.
+export const withCodexStartupSpan =
+  (name: string, mode?: "start" | "resume" | "fork") =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+    effect.pipe(
+      Effect.exit,
+      Effect.tap((exit) =>
+        Exit.isFailure(exit) ? Effect.annotateCurrentSpan("codex.failed", true) : Effect.void,
+      ),
+      Effect.withSpan(name, { attributes: mode ? { "codex.thread_open_mode": mode } : {} }),
+      Effect.flatten,
+    );
+
 export const openCodexThread = (input: {
   readonly client: CodexThreadOpenClient;
   readonly threadId: ThreadId;
@@ -1211,9 +1225,14 @@ export const openCodexThread = (input: {
   // Codex 0.177 can spend five minutes reading project instructions during
   // session initialization. Leave room for its own error to arrive.
   const open = (
-    operation: string,
+    mode: "start" | "resume" | "fork",
     request: Effect.Effect<CodexThreadOpenResponse, CodexErrors.CodexAppServerError>,
-  ) => withCodexRequestTimeout(operation, request, Duration.seconds(310));
+  ) =>
+    withCodexRequestTimeout(
+      `${mode} a Codex thread`,
+      request,
+      input.lockdown === undefined ? Duration.seconds(310) : CODEX_APP_SERVER_REQUEST_TIMEOUT,
+    ).pipe(withCodexStartupSpan("CodexSessionRuntime.threadOpen", mode));
   const resumeThreadId = input.resumeThreadId;
   const startParams = buildThreadStartParams({
     cwd: input.cwd,
@@ -1227,16 +1246,13 @@ export const openCodexThread = (input: {
   if (input.lockdown !== undefined) {
     const { rolloutPath, sourceProviderThreadId } = input.lockdown;
     if (rolloutPath === undefined || sourceProviderThreadId === undefined) {
-      return withCodexRequestTimeout(
-        "start a Codex thread",
-        input.client.request("thread/start", startParams),
-      );
+      return open("start", input.client.request("thread/start", startParams));
     }
     // The copy lives in this runtime's own home, so resuming it forks the
     // agent's conversation without touching the original.
     const { threadSource: _threadSource, ...resumeParams } = startParams;
-    return withCodexRequestTimeout(
-      "resume a Codex thread",
+    return open(
+      "resume",
       input.client.request("thread/resume", {
         threadId: sourceProviderThreadId,
         path: rolloutPath,
@@ -1292,16 +1308,16 @@ export const openCodexThread = (input: {
                 ),
               )
           : stableFork();
-      return open("fork a Codex thread", forkRequest);
+      return open("fork", forkRequest);
     }
-    return open("start a Codex thread", input.client.request("thread/start", startParams));
+    return open("start", input.client.request("thread/start", startParams));
   }
 
   // `threadSource` classifies newly created/forked threads. Resume does not
   // accept that field and retains the source already stored by Codex.
   const { threadSource: _threadSource, ...resumeParams } = startParams;
   const resume = open(
-    "resume a Codex thread",
+    "resume",
     input.client.request("thread/resume", {
       threadId: resumeThreadId,
       ...(input.resumePath !== undefined ? { path: input.resumePath } : {}),
@@ -1338,9 +1354,7 @@ export const openCodexThread = (input: {
           cause: error.message,
         }).pipe(
           Effect.andThen(input.onResumeFallback?.(error.message) ?? Effect.void),
-          Effect.andThen(
-            open("start a Codex thread", input.client.request("thread/start", startParams)),
-          ),
+          Effect.andThen(open("start", input.client.request("thread/start", startParams))),
         ),
     ),
   );
@@ -2365,6 +2379,7 @@ const makeCodexSessionRuntimeIn = (
       )
       .pipe(
         Effect.provideService(Scope.Scope, runtimeScope),
+        withCodexStartupSpan("CodexSessionRuntime.spawn"),
         Effect.mapError(
           (cause) =>
             new CodexErrors.CodexAppServerSpawnError({
@@ -2411,7 +2426,11 @@ const makeCodexSessionRuntimeIn = (
             message: classified.message,
           });
         }),
-    }).pipe(Layer.build, Effect.provideService(Scope.Scope, runtimeScope));
+    }).pipe(
+      Layer.build,
+      Effect.provideService(Scope.Scope, runtimeScope),
+      withCodexStartupSpan("CodexSessionRuntime.connect"),
+    );
     const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
       Effect.provide(clientContext),
     );
@@ -3133,6 +3152,7 @@ const makeCodexSessionRuntimeIn = (
     /** The user's own `developer_instructions` for this folder; none when Codex can't say. */
     const readConfiguredDeveloperInstructions = (cwd: string) =>
       withCodexRequestTimeout("read Codex's config", client.request("config/read", { cwd })).pipe(
+        withCodexStartupSpan("CodexSessionRuntime.configRead"),
         Effect.map((response) => Option.some(response.config.developer_instructions)),
         Effect.catchCause((cause) =>
           Effect.logWarning("codex config could not be read; the project brief is left out", {
@@ -3155,11 +3175,11 @@ const makeCodexSessionRuntimeIn = (
       yield* withCodexRequestTimeout(
         "initialize a Codex session",
         client.request("initialize", buildCodexInitializeParams()),
-      );
+      ).pipe(withCodexStartupSpan("CodexSessionRuntime.initialize"));
       yield* withCodexRequestTimeout(
         "confirm Codex initialization",
         client.notify("initialized", undefined),
-      );
+      ).pipe(withCodexStartupSpan("CodexSessionRuntime.initialized"));
       if (borrowedSignIn?.kind === "chatgpt") {
         yield* withCodexRequestTimeout(
           "sign in a Codex side answer",
@@ -3323,6 +3343,7 @@ const makeCodexSessionRuntimeIn = (
               ],
             }),
           ).pipe(
+            withCodexStartupSpan("CodexSessionRuntime.applyProjectBrief"),
             Effect.as(true),
             Effect.catch((cause) =>
               Effect.logWarning("codex project brief was not added", {

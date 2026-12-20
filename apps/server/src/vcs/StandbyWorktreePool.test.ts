@@ -88,6 +88,9 @@ const initRepoWithCommit = (driver: GitVcsDriver.GitVcsDriverShape, repoDir: str
 
 const makeHarness = (options?: {
   readonly poolOptions?: StandbyWorktreePoolOptions;
+  readonly observeGit?: (input: GitVcsDriver.ExecuteGitInput) => void;
+  readonly simulateLegacyGit?: boolean;
+  readonly gitEnv?: NodeJS.ProcessEnv;
   readonly activePaths?: () => ReadonlyArray<string>;
 }) =>
   Effect.gen(function* () {
@@ -125,6 +128,19 @@ const makeHarness = (options?: {
     const repository = yield* StandbyWorktreeRepository.pipe(Effect.provide(env));
     const poolScope = yield* Scope.make();
     const pool = yield* makeStandbyWorktreePool(options?.poolOptions).pipe(
+      Effect.provideService(GitVcsDriver.GitVcsDriver, {
+        ...driver,
+        execute: (input) => {
+          options?.observeGit?.(input);
+          if (
+            options?.simulateLegacyGit &&
+            input.operation === "StandbyWorktreePool.create.addLocked"
+          ) {
+            return driver.execute({ ...input, args: ["worktree", "add", "--unknown-reason"] });
+          }
+          return driver.execute({ ...input, env: { ...input.env, ...options?.gitEnv } });
+        },
+      }),
       Effect.provide(env),
       Scope.provide(poolScope),
     );
@@ -134,6 +150,79 @@ const makeHarness = (options?: {
   });
 
 describe("StandbyWorktreePool", () => {
+  it.effect("uses the existing worker setting for both standby add attempts on Windows", () =>
+    Effect.gen(function* () {
+      const adds: string[][] = [];
+      const harness = yield* makeHarness({
+        poolOptions: { checkoutHost: { platform: "win32", parallelism: 3 } },
+        simulateLegacyGit: true,
+        gitEnv: {
+          GIT_CONFIG_GLOBAL: NodePath.join(yield* makeTmpDir(), "empty.gitconfig"),
+          GIT_CONFIG_NOSYSTEM: "1",
+        },
+        observeGit: ({ args }) => {
+          if (args.includes("worktree") && args.includes("add")) adds.push([...args]);
+        },
+      });
+      for (const configured of [false, true]) {
+        const repoRoot = yield* makeTmpDir();
+        const { branch, headSha } = yield* initRepoWithCommit(harness.driver, repoRoot);
+        if (configured)
+          yield* runGit(harness.driver, repoRoot, ["config", "checkout.workers", "1"]);
+        const lease = yield* harness.pool.ensureStandby({
+          repoRoot,
+          baseBranch: branch,
+          baseCommitSha: headSha,
+        });
+        assert.isNotNull(lease);
+        assert.equal(adds.length, 2);
+        for (const args of adds) {
+          assert.deepEqual(args.slice(0, args.indexOf("worktree")), [
+            "-c",
+            "core.longpaths=true",
+            ...(configured ? [] : ["-c", "checkout.workers=3"]),
+          ]);
+        }
+        adds.length = 0;
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("skips the worktreeinclude probe for empty pools and unrelated repositories", () =>
+    Effect.gen(function* () {
+      let probes = 0;
+      const harness = yield* makeHarness({
+        observeGit: ({ args }) => {
+          if (args[0] === "cat-file" && args[1] === "-e") probes++;
+        },
+      });
+      const repoRoot = yield* makeTmpDir();
+      const { branch, headSha } = yield* initRepoWithCommit(harness.driver, repoRoot);
+      const claim = () =>
+        harness.pool.claim({
+          repoRoot,
+          baseBranch: branch,
+          expectedBaseCommitSha: headSha,
+          newBranch: "new",
+          claimantThreadId: ThreadId.make("unrelated"),
+        });
+      assert.isNull(yield* claim());
+      assert.equal(probes, 0);
+      const other = yield* makeTmpDir();
+      const base = yield* initRepoWithCommit(harness.driver, other);
+      assert.isNotNull(
+        yield* harness.pool.ensureStandby({
+          repoRoot: other,
+          baseBranch: base.branch,
+          baseCommitSha: base.headSha,
+        }),
+      );
+      assert.equal(probes, 1);
+      assert.isNull(yield* claim());
+      assert.equal(probes, 1);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("warms a detached CRLF standby from the verified checkout without staging again", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness();
@@ -317,6 +406,13 @@ describe("StandbyWorktreePool", () => {
           claimantThreadId: ThreadId.make("thread-b"),
         });
         assert.isNull(claimB);
+        // Retirement must happen even if nobody requests another standby.
+        for (let attempt = 0; attempt < 100; attempt++) {
+          if ((yield* harness.repository.listAll()).length === 0) break;
+          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 20)));
+        }
+        assert.equal((yield* harness.repository.listAll()).length, 0);
+        assert.isFalse(yield* (yield* FileSystem.FileSystem).exists(leaseA!.path));
 
         // ensureStandby for shaB creates a brand-new folder path at shaB.
         const leaseB = yield* harness.pool.ensureStandby({

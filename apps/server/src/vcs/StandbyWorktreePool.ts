@@ -47,6 +47,7 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
+import { worktreeCheckoutWorkerArgs, type WorktreeCheckoutHost } from "./GitVcsDriverCore.ts";
 import { ServerConfig } from "../config.ts";
 import { makeCheckoutProjectResolver } from "./resolveProjectForCheckout.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -83,6 +84,7 @@ export interface StandbyWorktreeLease {
 }
 
 export interface StandbyWorktreePoolOptions {
+  readonly checkoutHost?: WorktreeCheckoutHost;
   readonly maxServerStandbys?: number;
   readonly idleMs?: number;
   readonly maxTrackedFiles?: number;
@@ -597,7 +599,10 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
       return readRepoRootConfiguredVcsKindSync(configRoot) !== "git";
     };
 
-    const checkRepoEligible = (repoRoot: string, baseCommitSha: string): Effect.Effect<boolean> =>
+    const checkRepoEligible = (
+      repoRoot: string,
+      baseCommitSha: string,
+    ): Effect.Effect<false | { readonly checkoutWorkersConfigured: boolean }> =>
       Effect.gen(function* () {
         if (isJujutsuManagedRepo(repoRoot)) {
           return false;
@@ -785,8 +790,10 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
           }
         }
 
-        return true;
-      }).pipe(Effect.catch(() => Effect.succeed(false)));
+        return {
+          checkoutWorkersConfigured: configResult.stdoutTruncated || config.has("checkout.workers"),
+        };
+      }).pipe(Effect.catch(() => Effect.succeed(false as const)));
 
     const verifyStandbyOwnershipAndClean = (
       record: StandbyWorktreeRecord,
@@ -1287,8 +1294,12 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
       readonly worktreePath: string;
       readonly baseCommitSha: string;
       readonly lockReason: string;
+      readonly checkoutWorkersConfigured: boolean;
     }): Effect.Effect<boolean> =>
       Effect.gen(function* () {
+        const workerArgs = input.checkoutWorkersConfigured
+          ? []
+          : worktreeCheckoutWorkerArgs(options?.checkoutHost);
         const addWithReason = yield* git
           .execute({
             operation: "StandbyWorktreePool.create.addLocked",
@@ -1296,6 +1307,7 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
             args: [
               "-c",
               "core.longpaths=true",
+              ...workerArgs,
               "worktree",
               "add",
               "--detach",
@@ -1325,6 +1337,7 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
             args: [
               "-c",
               "core.longpaths=true",
+              ...workerArgs,
               "worktree",
               "add",
               "--detach",
@@ -1420,7 +1433,8 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
               return { kind: "none" as const };
             }
 
-            if (!(yield* checkRepoEligible(input.repoRoot, input.baseCommitSha))) {
+            const eligibility = yield* checkRepoEligible(input.repoRoot, input.baseCommitSha);
+            if (!eligibility) {
               return { kind: "none" as const };
             }
 
@@ -1482,7 +1496,7 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
               cancelled: false,
             };
             creatingBySlot.set(slotKey, inFlight);
-            return { kind: "create" as const, record, commonDir, inFlight };
+            return { kind: "create" as const, record, commonDir, inFlight, eligibility };
           }),
         );
 
@@ -1512,6 +1526,7 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
         let createdEntry: LiveStandbyEntry | null = null;
         return yield* Effect.gen(function* () {
           const created = yield* createDetachedLockedWorktree({
+            checkoutWorkersConfigured: preparation.eligibility.checkoutWorkersConfigured,
             repoRoot: record.repoRoot,
             worktreePath: record.worktreePath,
             baseCommitSha: record.baseCommitSha,
@@ -1680,14 +1695,19 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
 
     const claim: StandbyWorktreePoolShape["claim"] = (input) =>
       Effect.gen(function* () {
-        if (shuttingDown) return null;
+        if (shuttingDown || (readyBySlot.size === 0 && creatingBySlot.size === 0)) return null;
+        const repoKey = yield* Effect.promise(() => normalizePathKey(input.repoRoot));
+        if (
+          !Array.from(readyBySlot.values()).some((entry) => entry.repoKey === repoKey) &&
+          !Array.from(creatingBySlot.values()).some((entry) => entry.repoKey === repoKey)
+        )
+          return null;
         if (isJujutsuManagedRepo(input.repoRoot)) {
           return null;
         }
         if (yield* hasCustomWorktreeSetup(input.repoRoot, input.expectedBaseCommitSha)) {
           return null;
         }
-        const repoKey = yield* Effect.promise(() => normalizePathKey(input.repoRoot));
 
         // Join an in-flight creation if it is already building the exact commit we need.
         const matchingInFlight = (() => {
