@@ -1,6 +1,6 @@
 /**
  * Fast read-only filesystem reader for standard Git files-backend refs
- * (`HEAD`, `refs/threadlines/checkpoints/*`, `packed-refs`, and legacy
+ * (`HEAD`, `refs/remotes/*`, `refs/threadlines/checkpoints/*`, `packed-refs`, and legacy
  * `refs/t3/checkpoints` presence).
  *
  * Every helper is strictly conservative and returns `undefined` / `false`
@@ -58,6 +58,7 @@ interface PackedRefEntry {
 
 interface ParsedPackedRefs {
   readonly entries: ReadonlyMap<string, PackedRefEntry>;
+  readonly hasMalformedEntries: boolean;
   readonly hasLegacyT3Refs: boolean;
   readonly hasReplaceRefs: boolean;
 }
@@ -80,6 +81,7 @@ const hasGitEnvOverrides = (): boolean =>
 
 const parsePackedRefsText = (content: string): ParsedPackedRefs => {
   const entries = new Map<string, PackedRefEntry>();
+  let hasMalformedEntries = false;
   let hasLegacyT3Refs = false;
   let hasReplaceRefs = false;
   let lastEntry: PackedRefEntry | undefined;
@@ -97,12 +99,14 @@ const parsePackedRefsText = (content: string): ParsedPackedRefs => {
     }
     const space = line.indexOf(" ");
     if (space <= 0) {
+      hasMalformedEntries = true;
       lastEntry = undefined;
       continue;
     }
     const oid = line.slice(0, space);
     const refName = line.slice(space + 1).trim();
     if (!HEX_OID_PATTERN.test(oid) || refName.length === 0) {
+      hasMalformedEntries = true;
       lastEntry = undefined;
       continue;
     }
@@ -116,7 +120,7 @@ const parsePackedRefsText = (content: string): ParsedPackedRefs => {
       hasReplaceRefs = true;
     }
   }
-  return { entries, hasLegacyT3Refs, hasReplaceRefs };
+  return { entries, hasMalformedEntries, hasLegacyT3Refs, hasReplaceRefs };
 };
 
 const normalizeCacheDirKey = (dir: string): string => {
@@ -176,6 +180,36 @@ export const makeGitFastRefs = Effect.gen(function* () {
     }
     return tree;
   };
+
+  const checkFilesBackend = (gitDir: string, gitCommonDir: string) =>
+    Effect.gen(function* () {
+      // Confirm standard files-backend layout (HEAD + refs dir, no reftable,
+      // and no shared-clone alternates store that could prune remembered OIDs).
+      const [headExists, refsExists, reftableExists, alternatesExists, hasLooseReplaceRefs] =
+        yield* Effect.all(
+          [
+            fileSystem.exists(path.join(gitDir, "HEAD")).pipe(Effect.orElseSucceed(() => false)),
+            fileSystem
+              .exists(path.join(gitCommonDir, "refs"))
+              .pipe(Effect.orElseSucceed(() => false)),
+            fileSystem
+              .exists(path.join(gitCommonDir, "reftable"))
+              .pipe(Effect.orElseSucceed(() => true)),
+            fileSystem
+              .exists(path.join(gitCommonDir, "objects", "info", "alternates"))
+              .pipe(Effect.orElseSucceed(() => true)),
+            fileSystem
+              .exists(path.join(gitCommonDir, "refs", "replace"))
+              .pipe(Effect.orElseSucceed(() => true)),
+          ],
+          { concurrency: "unbounded" },
+        );
+      if (!headExists || !refsExists || reftableExists || alternatesExists) {
+        return null;
+      }
+
+      return { hasLooseReplaceRefs };
+    });
 
   const resolveGitDirsFast = (cwd: string): Effect.Effect<FastGitDirs | null> =>
     Effect.gen(function* () {
@@ -255,30 +289,8 @@ export const makeGitFastRefs = Effect.gen(function* () {
         gitCommonDir = gitDir;
       }
 
-      // Confirm standard files-backend layout (HEAD + refs dir, no reftable,
-      // and no shared-clone alternates store that could prune remembered OIDs).
-      const [headExists, refsExists, reftableExists, alternatesExists, hasLooseReplaceRefs] =
-        yield* Effect.all(
-          [
-            fileSystem.exists(path.join(gitDir, "HEAD")).pipe(Effect.orElseSucceed(() => false)),
-            fileSystem
-              .exists(path.join(gitCommonDir, "refs"))
-              .pipe(Effect.orElseSucceed(() => false)),
-            fileSystem
-              .exists(path.join(gitCommonDir, "reftable"))
-              .pipe(Effect.orElseSucceed(() => true)),
-            fileSystem
-              .exists(path.join(gitCommonDir, "objects", "info", "alternates"))
-              .pipe(Effect.orElseSucceed(() => true)),
-            fileSystem
-              .exists(path.join(gitCommonDir, "refs", "replace"))
-              .pipe(Effect.orElseSucceed(() => true)),
-          ],
-          { concurrency: "unbounded" },
-        );
-      if (!headExists || !refsExists || reftableExists || alternatesExists) {
-        return null;
-      }
+      const backend = yield* checkFilesBackend(gitDir, gitCommonDir);
+      if (!backend) return null;
 
       const place = path.relative(gitCommonDir, gitDir).replaceAll("\\", "/");
       return {
@@ -286,7 +298,7 @@ export const makeGitFastRefs = Effect.gen(function* () {
         gitDir,
         gitCommonDir,
         checkoutId: place.length === 0 ? "." : place,
-        hasLooseReplaceRefs,
+        hasLooseReplaceRefs: backend.hasLooseReplaceRefs,
       };
     });
 
@@ -306,7 +318,12 @@ export const makeGitFastRefs = Effect.gen(function* () {
       );
       if (info.kind === "missing") {
         packedRefsCache.delete(cacheKey);
-        return { entries: new Map(), hasLegacyT3Refs: false, hasReplaceRefs: false };
+        return {
+          entries: new Map(),
+          hasMalformedEntries: false,
+          hasLegacyT3Refs: false,
+          hasReplaceRefs: false,
+        };
       }
       if (info.kind === "error") {
         return null;
@@ -683,9 +700,10 @@ export const makeGitFastRefs = Effect.gen(function* () {
       return normalizedRefReal === `${normalizedCommon}/refs/heads/${targetBranch}`;
     });
 
-  const resolveRefOidsFast = (
-    dirs: FastGitDirs,
+  const readRefOids = (
+    dirs: Pick<FastGitDirs, "gitDir" | "gitCommonDir" | "hasLooseReplaceRefs">,
     revisions: ReadonlyArray<string>,
+    kind: "revision" | "tracking",
   ): Effect.Effect<ReadonlyArray<string | null | undefined>> =>
     Effect.gen(function* () {
       if (revisions.length === 0) {
@@ -695,10 +713,34 @@ export const makeGitFastRefs = Effect.gen(function* () {
         return revisions.map(() => undefined);
       }
 
+      const oidPattern =
+        kind === "tracking" ? /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu : HEX_OID_PATTERN;
       type LooseOutcome =
         | { readonly kind: "oid"; readonly oid: string }
         | { readonly kind: "need-packed"; readonly refName: string }
         | { readonly kind: "unknown" };
+
+      const readLoose = (refName: string): Effect.Effect<LooseOutcome> =>
+        Effect.gen(function* () {
+          const loose = yield* fileSystem
+            .readFileString(path.join(dirs.gitCommonDir, refName))
+            .pipe(
+              Effect.map((text) => ({ kind: "present" as const, text: text.trim() })),
+              Effect.catch((error) =>
+                Effect.succeed(
+                  error.reason._tag === "NotFound"
+                    ? ({ kind: "missing" } as const)
+                    : ({ kind: "error" } as const),
+                ),
+              ),
+            );
+          if (loose.kind === "present") {
+            return oidPattern.test(loose.text)
+              ? { kind: "oid", oid: loose.text }
+              : { kind: "unknown" };
+          }
+          return loose.kind === "missing" ? { kind: "need-packed", refName } : { kind: "unknown" };
+        });
 
       // Read loose refs BEFORE reading `packed-refs` so a concurrent
       // `git pack-refs` (which writes packed-refs before unlinking loose refs)
@@ -707,6 +749,12 @@ export const makeGitFastRefs = Effect.gen(function* () {
         revisions,
         (revision): Effect.Effect<LooseOutcome> =>
           Effect.gen(function* () {
+            if (kind === "tracking") {
+              if (!revision.startsWith("refs/remotes/") || !isSafeBranchName(revision)) {
+                return { kind: "unknown" };
+              }
+              return yield* readLoose(revision);
+            }
             if (HEX_OID_PATTERN.test(revision)) {
               return { kind: "oid", oid: revision };
             }
@@ -733,52 +781,14 @@ export const makeGitFastRefs = Effect.gen(function* () {
               ) {
                 return { kind: "unknown" };
               }
-              const loose = yield* fileSystem
-                .readFileString(path.join(dirs.gitCommonDir, refName))
-                .pipe(
-                  Effect.map((text) => ({ kind: "present" as const, text: text.trim() })),
-                  Effect.catch((error) =>
-                    Effect.succeed(
-                      error.reason._tag === "NotFound"
-                        ? ({ kind: "missing" } as const)
-                        : ({ kind: "error" } as const),
-                    ),
-                  ),
-                );
-              if (loose.kind === "present") {
-                return HEX_OID_PATTERN.test(loose.text)
-                  ? { kind: "oid", oid: loose.text }
-                  : { kind: "unknown" };
-              }
-              return loose.kind === "missing"
-                ? { kind: "need-packed", refName }
-                : { kind: "unknown" };
+              return yield* readLoose(refName);
             }
             if (SAFE_CHECKPOINT_REF_PATTERN.test(revision) && !revision.includes("..")) {
-              const loose = yield* fileSystem
-                .readFileString(path.join(dirs.gitCommonDir, revision))
-                .pipe(
-                  Effect.map((text) => ({ kind: "present" as const, text: text.trim() })),
-                  Effect.catch((error) =>
-                    Effect.succeed(
-                      error.reason._tag === "NotFound"
-                        ? ({ kind: "missing" } as const)
-                        : ({ kind: "error" } as const),
-                    ),
-                  ),
-                );
-              if (loose.kind === "present") {
-                return HEX_OID_PATTERN.test(loose.text)
-                  ? { kind: "oid", oid: loose.text }
-                  : { kind: "unknown" };
-              }
-              return loose.kind === "missing"
-                ? { kind: "need-packed", refName: revision }
-                : { kind: "unknown" };
+              return yield* readLoose(revision);
             }
             return { kind: "unknown" };
           }),
-        { concurrency: "unbounded" },
+        { concurrency: kind === "tracking" ? 16 : "unbounded" },
       );
 
       const packed = yield* readPackedRefs(dirs.gitCommonDir);
@@ -795,13 +805,33 @@ export const makeGitFastRefs = Effect.gen(function* () {
         }
         const entry = packed.entries.get(outcome.refName);
         if (entry === undefined) {
-          return null;
+          return kind === "tracking" && packed.hasMalformedEntries ? undefined : null;
         }
-        if (entry.peeled || !HEX_OID_PATTERN.test(entry.oid)) {
+        if (entry.peeled || !oidPattern.test(entry.oid)) {
           return undefined;
         }
         return entry.oid;
       });
+    });
+
+  const resolveRefOidsFast = (dirs: FastGitDirs, revisions: readonly string[]) =>
+    readRefOids(dirs, revisions, "revision");
+
+  // Status already knows Git's common directory, including for linked worktrees.
+  // Remote-tracking refs always live there, independent of the current checkout.
+  const resolveRemoteTrackingOidsFast = (
+    gitCommonDir: string,
+    refs: readonly string[],
+  ): Effect.Effect<readonly (string | null | undefined)[]> =>
+    Effect.gen(function* () {
+      if (hasGitEnvOverrides()) return refs.map(() => undefined);
+      const backend = yield* checkFilesBackend(gitCommonDir, gitCommonDir);
+      if (!backend) return refs.map(() => undefined);
+      return yield* readRefOids(
+        { gitDir: gitCommonDir, gitCommonDir, ...backend },
+        refs,
+        "tracking",
+      );
     });
 
   const resolveRefOidFast = (
@@ -815,6 +845,7 @@ export const makeGitFastRefs = Effect.gen(function* () {
     resolveHeadCommitFast,
     resolveRefOidFast,
     resolveRefOidsFast,
+    resolveRemoteTrackingOidsFast,
     hasCheckpointRefsFast,
     hasNoLegacyT3CheckpointsFast,
     rememberKnownCommit,

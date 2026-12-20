@@ -131,7 +131,8 @@ const INDEX_LOCK_RETRY_DELAYS = [
 // cache is warm; explicit refreshes surface a bounded failure to the caller.
 const STATUS_UPSTREAM_REFRESH_TIMEOUT = Duration.seconds(60);
 const STATUS_UPSTREAM_REFRESH_FAILURE_COOLDOWN = Duration.minutes(10);
-const STATUS_UPSTREAM_MISSING_REF_TTL_MS = 30 * 60 * 1_000;
+const STATUS_UPSTREAM_MISSING_OWNER_TTL_MS = 30 * 60 * 1_000;
+const STATUS_UPSTREAM_MISSING_SIBLING_TTL_MS = 4 * 60 * 60 * 1_000;
 const STATUS_UPSTREAM_RECENT_BRANCH_TTL_MS = 15 * 60 * 1_000;
 const STATUS_UPSTREAM_MAX_BATCH_BRANCHES = 24;
 const STATUS_UPSTREAM_MAX_BATCH_REFSPEC_CHARS = 8_192;
@@ -1372,7 +1373,20 @@ const collectOutput = Effect.fnUntraced(function* <E>(
   };
 });
 
-export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* () {
+export interface WorktreeCheckoutHost {
+  readonly platform: NodeJS.Platform;
+  readonly parallelism: number;
+}
+
+export function worktreeCheckoutWorkerArgs(host?: WorktreeCheckoutHost): string[] {
+  if ((host?.platform ?? process.platform) !== "win32") return [];
+  const workers = Math.min(4, Math.max(1, host?.parallelism ?? NodeOS.availableParallelism()));
+  return workers >= 2 ? ["-c", `checkout.workers=${workers}`] : [];
+}
+
+export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* (
+  checkoutHost?: WorktreeCheckoutHost,
+) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const fastRefs = yield* makeGitFastRefs;
@@ -1898,7 +1912,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const statusRemoteScopeSemaphores = new Map<string, Semaphore.Semaphore>();
   const statusRemoteBranchStates = new Map<string, Map<string, StatusRemoteBranchState>>();
   const statusRemoteFailureCooldowns = new Map<string, StatusRemoteFailureCooldown>();
-  const missingStatusRemoteBranches = new Map<string, Map<string, number>>();
+  interface MissingRemoteBranch {
+    readonly markedAtMs: number;
+    readonly trackingSha: string | null;
+  }
+  const missingStatusRemoteBranches = new Map<string, Map<string, MissingRemoteBranch>>();
   const statusRemoteBranchPushGens = new Map<string, Map<string, number>>();
   const recentStatusRemoteBranches = new Map<string, Map<string, number>>();
   let statusRemotePushGenSeq = 0;
@@ -2059,35 +2077,54 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     });
   };
 
-  const getMissingRemoteBranchExpiresAtMs = (
-    scopeKey: string,
-    branch: string,
-    nowMs: number,
-  ): number | null => {
-    const scope = missingStatusRemoteBranches.get(scopeKey);
-    const expiresAtMs = scope?.get(branch);
-    if (expiresAtMs === undefined) return null;
-    if (expiresAtMs <= nowMs) {
-      scope?.delete(branch);
-      if (scope && scope.size === 0) missingStatusRemoteBranches.delete(scopeKey);
-      return null;
+  const readTrackingShas = Effect.fnUntraced(function* (
+    gitCommonDir: string,
+    remoteName: string,
+    branches: readonly string[],
+  ) {
+    const refs = branches.map((branch) => remoteTrackingRef(remoteName, branch));
+    const resolved = yield* fastRefs.resolveRemoteTrackingOidsFast(gitCommonDir, refs);
+    const shas = new Map<string, string | null>();
+    const unresolved: string[] = [];
+    for (const [index, branch] of branches.entries()) {
+      const sha = resolved[index];
+      if (sha === undefined) unresolved.push(branch);
+      else shas.set(branch, sha);
     }
-    return expiresAtMs;
-  };
+    if (unresolved.length === 0) return shas;
 
-  const markMissingRemoteBranches = (
-    scopeKey: string,
-    branches: Iterable<string>,
+    // Send only unresolved refs on stdin to stay within the Windows command-line limit.
+    const pending = unresolved.map((branch) => remoteTrackingRef(remoteName, branch));
+    const result = yield* executeGit(
+      "GitVcsDriver.readMissingTrackingRefs",
+      gitCommonDirMetadataCwd(gitCommonDir),
+      ["--git-dir", gitCommonDir, "cat-file", "--batch-check=%(objectname)"],
+      { stdin: pending.join("\n") + "\n", env: { GIT_NO_LAZY_FETCH: "1" }, timeoutMs: 5_000 },
+    ).pipe(Effect.orElseSucceed(() => null));
+    const lines = result?.stdout.trimEnd().split(/\r?\n/u);
+    if (lines?.length !== pending.length) return shas;
+    for (const [index, branch] of unresolved.entries()) {
+      const line = lines[index]!;
+      if (line === `${pending[index]} missing`) shas.set(branch, null);
+      else if (/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(line)) shas.set(branch, line);
+    }
+    return shas;
+  });
+
+  const markMissingRemoteBranches = Effect.fnUntraced(function* (
+    gitCommonDir: string,
+    remoteName: string,
+    branches: readonly string[],
     nowMs: number,
-    pushGenSnapshot?: ReadonlyMap<string, number>,
-  ): void => {
+    pushGenSnapshot: ReadonlyMap<string, number>,
+  ) {
+    const scopeKey = statusRemoteScopeKey(gitCommonDir, remoteName);
+    const trackingShas = yield* readTrackingShas(gitCommonDir, remoteName, branches);
     let scope = missingStatusRemoteBranches.get(scopeKey);
-    const expiresAtMs = nowMs + STATUS_UPSTREAM_MISSING_REF_TTL_MS;
     for (const branch of branches) {
-      if (
-        pushGenSnapshot !== undefined &&
-        getStatusRemoteBranchPushGen(scopeKey, branch) !== (pushGenSnapshot.get(branch) ?? 0)
-      ) {
+      const trackingSha = trackingShas.get(branch);
+      if (trackingSha === undefined) continue;
+      if (getStatusRemoteBranchPushGen(scopeKey, branch) !== pushGenSnapshot.get(branch)) {
         // A push published this branch while the fetch/probe was in flight.
         continue;
       }
@@ -2100,13 +2137,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         missingStatusRemoteBranches.set(scopeKey, scope);
       }
       scope.delete(branch);
-      scope.set(branch, expiresAtMs);
+      scope.set(branch, { markedAtMs: nowMs, trackingSha });
+      statusRemoteBranchStates.get(scopeKey)?.delete(branch);
       if (scope.size > STATUS_UPSTREAM_MAX_TRACKED_BRANCHES_PER_SCOPE) {
         const oldestBranch = scope.keys().next().value;
         if (oldestBranch !== undefined) scope.delete(oldestBranch);
       }
     }
-  };
+  });
 
   const clearMissingRemoteBranches = (scopeKey: string, branches: Iterable<string>): void => {
     const scope = missingStatusRemoteBranches.get(scopeKey);
@@ -2273,20 +2311,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     return yield* getStatusRemoteScopeSemaphore(scopeKey).withPermits(1)(
       Effect.gen(function* () {
         const nowMs = yield* Clock.currentTimeMillis;
-        const ownMissingExpiresAtMs = getMissingRemoteBranchExpiresAtMs(
-          scopeKey,
-          branchName,
-          nowMs,
-        );
-
-        // Renew recent activity even on cache hits so active rotating worktrees
-        // stay in recentStatusRemoteBranches across long continuous polling.
-        if (ownMissingExpiresAtMs === null) {
-          recordRecentStatusBranch(scopeKey, branchName, nowMs);
-        }
-
         const existingState = getStatusRemoteBranchState(scopeKey, branchName);
         if (existingState !== null && nowMs - existingState.fetchedAtMs <= effectiveMaxAgeMs) {
+          recordRecentStatusBranch(scopeKey, branchName, nowMs);
           return (
             existingState.fetchNumber > reads.fetchesFinishedBefore ||
             nowMs - reads.createdAtMs > slowWaitLimitMs
@@ -2298,11 +2325,27 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           return yield* failureCooldown.error;
         }
 
-        // Single TTL for both sibling suppression and caller cooldown so expired
-        // deleted branches re-batch and re-probe together instead of failing one by one.
-        if (ownMissingExpiresAtMs !== null) {
-          return nowMs - reads.createdAtMs > slowWaitLimitMs;
+        // Re-probe an active branch sooner than we let it join a sibling's fetch.
+        // A shell push can restore either one before its timer runs out.
+        const missing = missingStatusRemoteBranches.get(scopeKey);
+        if (missing) {
+          const shas = yield* readTrackingShas(gitCommonDir, remoteName, [...missing.keys()]);
+          for (const [branch, entry] of missing) {
+            const current = shas.get(branch);
+            if (
+              nowMs - entry.markedAtMs >= STATUS_UPSTREAM_MISSING_SIBLING_TTL_MS ||
+              (current !== undefined && current !== entry.trackingSha)
+            ) {
+              missing.delete(branch);
+            }
+          }
+          if (missing.size === 0) missingStatusRemoteBranches.delete(scopeKey);
+          const owner = missing.get(branchName);
+          if (owner && nowMs - owner.markedAtMs < STATUS_UPSTREAM_MISSING_OWNER_TTL_MS) {
+            return nowMs - reads.createdAtMs > slowWaitLimitMs;
+          }
         }
+        recordRecentStatusBranch(scopeKey, branchName, nowMs);
 
         const branches = new Set<string>([branchName]);
         let batchRefspecChars = remoteBranchFetchRefspec(remoteName, branchName).length;
@@ -2325,7 +2368,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           for (const recent of getRecentStatusBranches(scopeKey, nowMs)) {
             if (branches.size >= STATUS_UPSTREAM_MAX_BATCH_BRANCHES) break;
             if (recent === branchName || !isSafeStatusBatchBranchName(recent)) continue;
-            if (getMissingRemoteBranchExpiresAtMs(scopeKey, recent, nowMs) !== null) continue;
+            if (missing?.has(recent)) continue;
             if (isStatusRemoteBranchFresh(scopeKey, recent, nowMs, effectiveMaxAgeMs)) continue;
             tryAddBatchBranch(recent);
           }
@@ -2347,7 +2390,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             if (!isSafeStatusBatchBranchName(target) || branches.has(target)) continue;
             windowSlotsUsed += 1;
             if (isStatusRemoteBranchFresh(scopeKey, target, nowMs, effectiveMaxAgeMs)) continue;
-            if (getMissingRemoteBranchExpiresAtMs(scopeKey, target, nowMs) !== null) continue;
+            if (missing?.has(target)) continue;
             tryAddBatchBranch(target);
           }
         }
@@ -2380,8 +2423,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           return yield* firstResult.failure;
         }
 
-        markMissingRemoteBranches(
-          scopeKey,
+        yield* markMissingRemoteBranches(
+          gitCommonDir,
+          remoteName,
           [firstMissing],
           yield* Clock.currentTimeMillis,
           initialPushGens,
@@ -2409,7 +2453,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             const probeNowMs = yield* Clock.currentTimeMillis;
             const missingFromProbe = probeCandidates.filter((branch) => !existing.has(branch));
             if (missingFromProbe.length > 0) {
-              markMissingRemoteBranches(scopeKey, missingFromProbe, probeNowMs, probePushGens);
+              yield* markMissingRemoteBranches(
+                gitCommonDir,
+                remoteName,
+                missingFromProbe,
+                probeNowMs,
+                probePushGens,
+              );
               for (const missingBranch of missingFromProbe) {
                 branches.delete(missingBranch);
               }
@@ -2442,8 +2492,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           return yield* secondResult.failure;
         }
 
-        markMissingRemoteBranches(
-          scopeKey,
+        yield* markMissingRemoteBranches(
+          gitCommonDir,
+          remoteName,
           [secondMissing],
           yield* Clock.currentTimeMillis,
           retryPushGens,
@@ -2465,8 +2516,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           new Set([branchName]),
         );
         if (finalMissing) {
-          markMissingRemoteBranches(
-            scopeKey,
+          yield* markMissingRemoteBranches(
+            gitCommonDir,
+            remoteName,
             [finalMissing],
             yield* Clock.currentTimeMillis,
             finalPushGens,
@@ -2665,7 +2717,21 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const refreshRemoteRefs = (
     cwd: string,
     options?: { readonly includeTags?: boolean; readonly force?: boolean },
-  ) => remoteRefs.refresh(resolveGitCommonDir(cwd), options);
+  ) =>
+    remoteRefs.refresh(
+      resolveGitCommonDir(cwd).pipe(
+        Effect.tap((gitCommonDir) =>
+          Effect.sync(() => {
+            if (!options?.force) return;
+            const prefix = statusRemoteScopeKey(gitCommonDir, "");
+            for (const key of missingStatusRemoteBranches.keys()) {
+              if (key.startsWith(prefix)) missingStatusRemoteBranches.delete(key);
+            }
+          }),
+        ),
+      ),
+      options,
+    );
 
   const refreshRemoteRefsIfStale = (cwd: string, options?: { readonly includeTags?: boolean }) =>
     refreshRemoteRefs(cwd, options);
@@ -7673,26 +7739,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     yield* fileSystem
       .makeDirectory(path.dirname(worktreePath), { recursive: true })
       .pipe(Effect.catch(() => Effect.void));
-    // `--no-track`: a thread's branch may start from a remote-tracking ref
-    // (see resolveFreshWorktreeBase) and must not inherit it as upstream, or a
-    // later push would target the base branch itself.
-    // `-c core.longpaths=true` (Windows only): worktrees sit under
-    // `.threadlines/worktrees/...`, which easily crosses Windows' legacy
-    // 260-char MAX_PATH on deep repos.
-    const longPathsArgs = process.platform === "win32" ? ["-c", "core.longpaths=true"] : [];
-    const args = input.newRefName
-      ? [
-          ...longPathsArgs,
-          "worktree",
-          "add",
-          "--no-track",
-          "-b",
-          input.newRefName,
-          worktreePath,
-          input.refName,
-        ]
-      : [...longPathsArgs, "worktree", "add", "--no-guess", worktreePath, input.refName];
-
     // Untranslated messages: the errors matched here and in
     // undoFailedWorktreeAdd, and the `initializing` lock reason git leaves on an
     // add a crash cut short, which ThreadBootstrap reads back to know the checkout
@@ -7717,16 +7763,57 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                   ),
             ),
           );
-    const [folderExisted, branchWasFree, resolvedStartCommit] = yield* Effect.all(
+    const defaultWorkerArgs = worktreeCheckoutWorkerArgs(checkoutHost);
+    const [folderExisted, branchWasFree, resolvedStartCommit, workerArgs] = yield* Effect.all(
       [
         fileSystem.exists(worktreePath).pipe(Effect.catch(() => Effect.succeed(true))),
         branchFreeCheck,
         input.newRefName !== undefined
           ? resolveCommit(input.cwd, input.refName)
           : Effect.succeed<string | null>(null),
+        defaultWorkerArgs.length === 0
+          ? Effect.succeed([])
+          : executeGit(
+              "GitVcsDriver.createWorktree.checkoutWorkers",
+              input.cwd,
+              ["config", "--get", "checkout.workers"],
+              {
+                allowNonZeroExit: true,
+                timeoutMs: 5_000,
+              },
+            ).pipe(
+              // Only exit 1 means unset. Leave Git's choice alone on read errors.
+              Effect.map((result) => (result.exitCode === 1 ? defaultWorkerArgs : [])),
+              Effect.orElseSucceed(() => []),
+            ),
       ],
       { concurrency: "unbounded" },
     );
+    // `--no-track`: a thread's branch may start from a remote-tracking ref
+    // (see resolveFreshWorktreeBase) and must not inherit it as upstream, or a
+    // later push would target the base branch itself.
+    // `-c core.longpaths=true` (Windows only): worktrees sit under
+    // `.threadlines/worktrees/...`, which easily crosses Windows' legacy
+    // 260-char MAX_PATH on deep repos.
+    const checkoutArgs = [
+      ...((checkoutHost?.platform ?? process.platform) === "win32"
+        ? ["-c", "core.longpaths=true"]
+        : []),
+      ...workerArgs,
+    ];
+    const args = input.newRefName
+      ? [
+          ...checkoutArgs,
+          "worktree",
+          "add",
+          "--no-track",
+          "-b",
+          input.newRefName,
+          worktreePath,
+          input.refName,
+        ]
+      : [...checkoutArgs, "worktree", "add", "--no-guess", worktreePath, input.refName];
+
     const madeBranchFrom = branchWasFree ? resolvedStartCommit : null;
     yield* executeGit("GitVcsDriver.createWorktree", input.cwd, args, addOptions).pipe(
       Effect.catchIf(

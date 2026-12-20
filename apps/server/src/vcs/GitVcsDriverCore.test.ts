@@ -19,13 +19,14 @@ import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
-import { ChildProcessSpawner } from "effect/process";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { GitCommandError } from "@threadlines/contracts";
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import {
+  makeGitVcsDriverCore,
   makeRemoteRefsRefresh,
   missingTagBatches,
   withPairedStatusReads,
@@ -1113,6 +1114,123 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
         }),
     );
 
+    it.effect("rechecks missing owners after 30 minutes but excludes siblings for four hours", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const remote = yield* makeTmpDir();
+        const sibling = (yield* Path.Path).join(yield* makeTmpDir(), "linked");
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* git(remote, ["init", "--bare"]);
+        yield* git(cwd, ["remote", "add", "origin", remote]);
+        yield* git(cwd, ["push", "-u", "origin", initialBranch]);
+        yield* git(cwd, ["worktree", "add", "-b", "linked", sibling]);
+        yield* git(sibling, ["push", "-u", "origin", "linked"]);
+        const deleteLinked = () => git(remote, ["update-ref", "-d", "refs/heads/linked"]);
+        yield* deleteLinked();
+
+        let fetches = 0;
+        let trackingProbes = 0;
+        const tracer = Tracer.make({
+          span: (options) => {
+            if (options.name === "GitVcsDriver.fetchRemoteForStatus") fetches++;
+            if (options.name === "GitVcsDriver.readMissingTrackingRefs") trackingProbes++;
+            return new Tracer.NativeSpan(options);
+          },
+        });
+        const read = (root: string) =>
+          driver.statusDetailsRemote(root).pipe(Effect.withTracer(tracer));
+
+        yield* read(cwd);
+        assert.equal(fetches, 2);
+        yield* git(cwd, ["pack-refs", "--all"]);
+        yield* TestClock.adjust("29 minutes");
+        yield* read(sibling);
+        assert.equal(fetches, 2);
+        yield* TestClock.adjust("2 minutes");
+        yield* read(cwd);
+        assert.equal(fetches, 3);
+        yield* read(sibling);
+        assert.equal(fetches, 4);
+
+        yield* TestClock.adjust("239 minutes");
+        yield* read(cwd);
+        assert.equal(fetches, 5);
+        yield* TestClock.adjust("3 minutes");
+        yield* read(cwd);
+        assert.equal(fetches, 7);
+
+        // A shell push updates the tracking SHA without notifying the driver.
+        yield* git(sibling, ["commit", "--allow-empty", "-m", "restore"]);
+        yield* git(sibling, ["push", "origin", "linked"]);
+        yield* read(sibling);
+        assert.equal(fetches, 8);
+        assert.equal(trackingProbes, 0);
+
+        yield* deleteLinked();
+        yield* TestClock.adjust("3 minutes");
+        yield* read(sibling);
+        const afterDelete = fetches;
+        yield* read(sibling);
+        assert.equal(fetches, afterDelete);
+        // Restore the same SHA on the server so only a manual refresh clears the miss.
+        yield* git(remote, [
+          "update-ref",
+          "refs/heads/linked",
+          yield* git(sibling, ["rev-parse", "HEAD"]),
+        ]);
+        yield* driver.statusDetailsRemote(cwd, { forceRefresh: true });
+        yield* read(sibling);
+        assert.equal(fetches, afterDelete + 1);
+      }),
+    );
+
+    it.effect("batches a missing sibling again when its first tracking ref appears", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const remote = yield* makeTmpDir();
+        const sibling = (yield* Path.Path).join(yield* makeTmpDir(), "linked");
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* git(remote, ["init", "--bare"]);
+        yield* git(cwd, ["remote", "add", "origin", remote]);
+        yield* git(cwd, ["push", "-u", "origin", initialBranch]);
+        yield* git(cwd, ["worktree", "add", "-b", "linked", sibling]);
+        yield* git(cwd, ["config", "branch.linked.remote", "origin"]);
+        yield* git(cwd, ["config", "branch.linked.merge", "refs/heads/linked"]);
+        const operations: string[] = [];
+        const tracer = Tracer.make({
+          span: (options) => {
+            operations.push(options.name);
+            return new Tracer.NativeSpan(options);
+          },
+        });
+        const read = () => driver.statusDetailsRemote(cwd).pipe(Effect.withTracer(tracer));
+        yield* read();
+        yield* TestClock.adjust("3 minutes");
+        yield* read();
+        // The first fetch retries without the absent sibling. The next poll
+        // fetches only the healthy branch and needs no Git tracking probe.
+        assert.equal(
+          operations.filter((op) => op === "GitVcsDriver.fetchRemoteForStatus").length,
+          3,
+        );
+        assert.notInclude(operations, "GitVcsDriver.readMissingTrackingRefs");
+
+        // Publish in a shell, then rewind just the local tracking ref.
+        yield* git(sibling, ["commit", "--allow-empty", "-m", "publish"]);
+        yield* git(sibling, ["push", "origin", "linked"]);
+        yield* git(cwd, ["update-ref", "refs/remotes/origin/linked", "HEAD"]);
+        yield* TestClock.adjust("3 minutes");
+        yield* read();
+        assert.notInclude(operations, "GitVcsDriver.readMissingTrackingRefs");
+        assert.equal(
+          yield* git(cwd, ["rev-parse", "refs/remotes/origin/linked"]),
+          yield* git(sibling, ["rev-parse", "HEAD"]),
+        );
+      }),
+    );
+
     it.effect(
       "bounds recovery and suppresses repeated fetches when many linked worktrees have deleted remote branches",
       () =>
@@ -1813,6 +1931,57 @@ it.layer(TestLayer)("GitVcsDriver core integration", (it) => {
   });
 
   describe("worktree operations", () => {
+    it.effect("defaults parallel checkout only on multicore Windows without a worker setting", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const pathService = yield* Path.Path;
+        const parent = yield* makeTmpDir();
+        for (const [platform, parallelism, configured, expected] of [
+          ["darwin", 8, false, []],
+          ["linux", 8, false, []],
+          ["win32", 1, false, []],
+          ["win32", 8, false, ["-c", "checkout.workers=4"]],
+          ["win32", 2, true, []],
+        ] as const) {
+          if (configured) yield* git(cwd, ["config", "checkout.workers", "1"]);
+          const commands: string[][] = [];
+          const driver = yield* makeGitVcsDriverCore({ platform, parallelism }).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, {
+              ...spawner,
+              spawn: (command) => {
+                if (command._tag === "StandardCommand") commands.push(command.args.map(String));
+                return spawner.spawn(
+                  ChildProcess.setEnv(command, {
+                    GIT_CONFIG_GLOBAL: pathService.join(parent, "empty.gitconfig"),
+                    GIT_CONFIG_NOSYSTEM: "1",
+                  }),
+                );
+              },
+            }),
+          );
+          const name = platform + parallelism;
+          yield* driver.createWorktree({
+            cwd,
+            path: pathService.join(parent, name),
+            refName: initialBranch,
+            newRefName: name,
+          });
+          const args = commands.find((args) => args.includes("worktree") && args.includes("add"));
+          assert.ok(args);
+          assert.deepEqual(args.slice(0, args.indexOf("worktree")), [
+            ...(platform === "win32" ? ["-c", "core.longpaths=true"] : []),
+            ...expected,
+          ]);
+          assert.equal(
+            commands.some((args) => args.includes("checkout.workers")),
+            platform === "win32" && parallelism >= 2,
+          );
+        }
+      }),
+    );
+
     it.effect("creates and removes a worktree for a new refName", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();

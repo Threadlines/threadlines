@@ -36,6 +36,7 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import type * as CodexClient from "effect-codex-app-server/client";
@@ -784,15 +785,19 @@ validationLayer("CodexAdapterLive validation", (it) => {
       validationRuntimeFactory.factory.mockClear();
       const adapter = yield* CodexAdapter;
 
-      yield* adapter.startSession({
-        provider: ProviderDriverKind.make("codex"),
-        threadId: asThreadId("thread-review"),
-        runtimeMode: "full-access",
-        lockdown: "side-review",
-        roomTools: true,
-        projectInstructions: "Use vp for repo scripts.",
-        forkFrom: { providerThreadId: "reviewer-own-thread" },
-      });
+      const { tracer, decisions } = traceStandbyDecisions();
+      yield* adapter
+        .startSession({
+          provider: ProviderDriverKind.make("codex"),
+          threadId: asThreadId("thread-review"),
+          runtimeMode: "full-access",
+          lockdown: "side-review",
+          roomTools: true,
+          projectInstructions: "Use vp for repo scripts.",
+          forkFrom: { providerThreadId: "reviewer-own-thread" },
+        })
+        .pipe(Effect.withTracer(tracer));
+      assert.deepEqual(decisions(), [["ineligible", "side_answer"]]);
 
       const options = validationRuntimeFactory.factory.mock.calls[0]?.[0];
       assert.equal(options?.lockdown?.kind, "review");
@@ -4462,10 +4467,30 @@ it.effect(
     }),
 );
 
+function traceStandbyDecisions() {
+  const spans: Tracer.NativeSpan[] = [];
+  const tracer = Tracer.make({
+    span: (options) => {
+      const span = new Tracer.NativeSpan(options);
+      if (options.name === "CodexAdapter.startSession") spans.push(span);
+      return span;
+    },
+  });
+  return {
+    tracer,
+    decisions: () =>
+      spans.map(({ attributes }) => [
+        attributes.get("codex.standby_decision"),
+        attributes.get("codex.standby_reason"),
+      ]),
+  };
+}
+
 it.effect(
   "warmUpStandby pre-initializes without starting a thread and startSession adopts or discards it",
   () =>
     Effect.gen(function* () {
+      const { tracer, decisions } = traceStandbyDecisions();
       const runtimeFactory = makeRuntimeFactory();
       const layer = Layer.effect(
         CodexAdapter,
@@ -4561,7 +4586,19 @@ it.effect(
           runtimeMode: "full-access",
         });
         assert.equal(runtimeFactory.factory.mock.calls.length, 4);
-      }).pipe(Effect.provide(layer));
+
+        const draft = { ...resume, threadId: asThreadId("different-options") };
+        yield* adapter.warmUpStandby!(draft);
+        yield* Effect.yieldNow;
+        const cold = yield* adapter.startSession({ ...draft, agentPages: true });
+        assert.equal(cold.standbyAdopted, false);
+        assert.deepEqual(decisions(), [
+          ["adopted", undefined],
+          ["adopted", undefined],
+          ["miss_empty", undefined],
+          ["miss_mismatch", "launch_options"],
+        ]);
+      }).pipe(Effect.provide(layer), Effect.withTracer(tracer));
     }),
 );
 

@@ -50,6 +50,12 @@ describe("makeGitFastRefs", () => {
         expect(wtDirs!.gitDir).not.toBe(mainDirs!.gitDir);
         expect(wtDirs!.checkoutId.startsWith("worktrees/")).toBe(true);
 
+        const readTracking = () =>
+          fastRefs.resolveRemoteTrackingOidsFast(mainDirs!.gitCommonDir, [
+            "refs/remotes/origin/absent",
+          ]);
+        expect(yield* readTracking()).toEqual([null]);
+
         // Subdirectory falls back to null (cwd !== toplevel).
         yield* fileSystem.makeDirectory(path.join(repo, "sub"));
         expect(yield* fastRefs.resolveGitDirsFast(path.join(repo, "sub"))).toBeNull();
@@ -105,6 +111,7 @@ describe("makeGitFastRefs", () => {
 
         // Reftable directory presence forces fallback.
         yield* fileSystem.makeDirectory(path.join(mainDirs!.gitCommonDir, "reftable"));
+        expect(yield* readTracking()).toEqual([undefined]);
         expect(yield* fastRefs.resolveGitDirsFast(repo)).toBeNull();
         yield* fileSystem.remove(path.join(mainDirs!.gitCommonDir, "reftable"), {
           recursive: true,
@@ -118,6 +125,7 @@ describe("makeGitFastRefs", () => {
           recursive: true,
         });
         const dirsWithReplace = yield* fastRefs.resolveGitDirsFast(repo);
+        expect(yield* readTracking()).toEqual([undefined]);
         expect(
           yield* fastRefs.resolveKnownCommitTreeFast(dirsWithReplace!, headCommit),
         ).toBeUndefined();
@@ -140,6 +148,7 @@ describe("makeGitFastRefs", () => {
         const prevGitDir = process.env.GIT_DIR;
         process.env.GIT_DIR = mainDirs!.gitCommonDir;
         try {
+          expect(yield* readTracking()).toEqual([undefined]);
           expect(yield* fastRefs.resolveGitDirsFast(repo)).toBeNull();
         } finally {
           if (prevGitDir === undefined) {
@@ -363,6 +372,28 @@ describe("makeGitFastRefs", () => {
           c1,
           null,
         ]);
+        const tracking = "refs/remotes/origin/feature/example";
+        const absent = "refs/remotes/origin/absent";
+        const symbolic = "refs/remotes/origin/HEAD";
+        run(repo, ["update-ref", tracking, c1]);
+        run(repo, ["symbolic-ref", symbolic, tracking]);
+        const readTracking = () =>
+          fastRefs.resolveRemoteTrackingOidsFast(wtDirs!.gitCommonDir, [
+            tracking,
+            absent,
+            symbolic,
+            "refs/remotes/../HEAD",
+          ]);
+        expect(yield* readTracking()).toEqual([c1, null, undefined, undefined]);
+        run(repo, ["pack-refs", "--all"]);
+        expect(yield* readTracking()).toEqual([c1, null, undefined, undefined]);
+        // A loose update takes precedence over the older packed ref.
+        run(repo, ["update-ref", tracking, c2]);
+        run(repo, ["update-ref", absent, c1]);
+        expect(yield* readTracking()).toEqual([c2, c1, undefined, undefined]);
+        run(repo, ["update-ref", "-d", tracking]);
+        expect(yield* readTracking()).toEqual([null, c1, undefined, undefined]);
+
         expect(yield* fastRefs.resolveRefOidFast(wtDirs!, "HEAD")).toBe(c2);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
