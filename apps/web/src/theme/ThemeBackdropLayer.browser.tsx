@@ -311,23 +311,61 @@ describe("the backdrop's layout", () => {
     }
   });
 
+  const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+  const waitForQuiet = async (
+    measured: ReturnType<typeof vi.spyOn>,
+    { minCalls = 0, quietMs = 500, timeoutMs = 5_000 } = {},
+  ) => {
+    const deadline = performance.now() + timeoutMs;
+    let lastCount = measured.mock.calls.length;
+    let quietSince = performance.now();
+    while (performance.now() < deadline) {
+      await sleep(50);
+      await nextFrame();
+      const count = measured.mock.calls.length;
+      if (count !== lastCount) {
+        lastCount = count;
+        quietSince = performance.now();
+      } else if (count >= minCalls && performance.now() - quietSince >= quietMs) {
+        return;
+      }
+    }
+    throw new Error(
+      `Backdrop layout did not settle within ${timeoutMs}ms (calls=${measured.mock.calls.length})`,
+    );
+  };
+
   it("doesn't measure for what changes inside the thread list, and does when glass can move", async () => {
     const { page, find } = mountPage();
     const inner = find('[data-slot="sidebar-inner"]');
     const measured = vi.spyOn(inner, "getBoundingClientRect");
-    const settled = () => new Promise((resolve) => setTimeout(resolve, 450));
     const screen = await render(<LayoutHarness glass="solid" />);
     const expectMeasures = async (change: () => void, expected: boolean) => {
-      await settled();
       measured.mockClear();
       change();
-      await settled();
+      if (expected) {
+        await vi.waitFor(
+          () =>
+            expect([change.toString(), measured.mock.calls.length > 0]).toEqual([
+              change.toString(),
+              true,
+            ]),
+          { timeout: 2_000 },
+        );
+        await waitForQuiet(measured);
+        return;
+      }
+      await sleep(450);
+      await nextFrame();
+      await nextFrame();
       expect([change.toString(), measured.mock.calls.length > 0]).toEqual([
         change.toString(),
-        expected,
+        false,
       ]);
     };
     try {
+      await waitForQuiet(measured, { minCalls: 2 });
       const clock = find("[data-clock]");
       await expectMeasures(() => (clock.firstChild!.nodeValue = "2s"), false);
       await expectMeasures(() => (clock.textContent = "3s"), false);
@@ -337,7 +375,7 @@ describe("the backdrop's layout", () => {
       // The list itself: its state, its size, a glass surface inside it, and its removal.
       await expectMeasures(() => inner.setAttribute("data-state", "open"), true);
       await expectMeasures(() => (inner.style.width = "260px"), true);
-      expect(layout().listWidth).toBe("262");
+      await vi.waitFor(() => expect(layout().listWidth).toBe("262"));
       const surface = document.createElement("div");
       surface.innerHTML = '<div data-glass-surface="menu"></div>';
       await expectMeasures(() => inner.append(surface), true);
@@ -357,16 +395,17 @@ describe("the backdrop's layout", () => {
       '<div data-draft-stacked style="height:100%"><p>What next?</p></div>';
     const inner = find('[data-slot="sidebar-inner"]');
     const measured = vi.spyOn(inner, "getBoundingClientRect");
-    const settled = () => new Promise((resolve) => setTimeout(resolve, 450));
     const screen = await render(<LayoutHarness glass="solid" />);
     try {
-      await settled();
+      await waitForQuiet(measured, { minCalls: 2 });
       measured.mockClear();
       find("[data-clock]").firstChild!.nodeValue = "2s";
-      await settled();
+      await sleep(450);
+      await nextFrame();
+      await nextFrame();
       expect(measured).not.toHaveBeenCalled();
       find("[data-draft-stacked] p").firstChild!.nodeValue = "What next, then?";
-      await vi.waitFor(() => expect(measured).toHaveBeenCalled());
+      await vi.waitFor(() => expect(measured).toHaveBeenCalled(), { timeout: 2_000 });
     } finally {
       await screen.unmount();
       page.remove();
