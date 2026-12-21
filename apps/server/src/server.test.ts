@@ -2900,7 +2900,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
   );
 
   it.effect(
-    "enforces separate force-restart permission, hard blockers, and continueAfterRestart checks",
+    "covers force restarts under Allow app updates while enforcing hard blockers and continueAfterRestart checks",
     () =>
       Effect.gen(function* () {
         let terminals = 0;
@@ -3012,20 +3012,12 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               Effect.gen(function* () {
                 const call = device[WS_METHODS.serverFleetUpdate];
                 const ownerCall = owner[WS_METHODS.serverFleetUpdate];
-                // Grant idle-only app update permission first.
-                yield* ownerCall({
-                  environmentId,
-                  command: { action: "access", sessionId, allowed: true },
-                });
                 state.stage = "downloaded";
-                const status = yield* call({ environmentId, command: { action: "status" } });
-                assert.isTrue(status?.allowed);
-                assert.isFalse(status?.forceAllowed);
-                assert.include(status?.blockers.join(" ") ?? "", "active thread");
-                assert.deepEqual(status?.hardBlockers, []);
-                assert.isTrue(status?.continueAfterRestart);
+                const ungranted = yield* call({ environmentId, command: { action: "status" } });
+                assert.isFalse(ungranted?.allowed);
+                assert.isFalse(ungranted?.forceAllowed);
 
-                // Paired device without force permission is refused even with force: true.
+                // Paired device without app update permission is refused even with force: true.
                 const noPerm = yield* Effect.flip(
                   call({
                     environmentId,
@@ -3034,15 +3026,23 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
                   }),
                 );
                 assert.include(noPerm, { refused: true });
-                assert.include(noPerm.message, "force restarts");
+                assert.include(noPerm.message, "permission to update");
                 assert.equal(actions.filter((a) => a === "restart").length, 0);
 
-                // Grant force permission.
+                // Granting Allow app updates immediately covers force restarts too.
                 const granted = yield* ownerCall({
                   environmentId,
-                  command: { action: "access", sessionId, allowed: true, forceAllowed: true },
+                  command: { action: "access", sessionId, allowed: true },
                 });
+                assert.deepEqual(granted?.grants, [sessionId]);
                 assert.deepEqual(granted?.forceGrants, [sessionId]);
+
+                const status = yield* call({ environmentId, command: { action: "status" } });
+                assert.isTrue(status?.allowed);
+                assert.isTrue(status?.forceAllowed);
+                assert.include(status?.blockers.join(" ") ?? "", "active thread");
+                assert.deepEqual(status?.hardBlockers, []);
+                assert.isTrue(status?.continueAfterRestart);
 
                 // Non-forced restart is still blocked by the active thread.
                 const blocked = yield* Effect.flip(

@@ -147,7 +147,7 @@ export async function previewComputer(
         notes.push("Only the owner or a permitted device can update Threadlines.");
       else if (busyForceable && status.forceAllowed !== true)
         notes.push(
-          "Ask the owner to allow restarting with active work to force-update Threadlines.",
+          "Update this computer or allow restarting with active work to force-update Threadlines.",
         );
       else if (app.checking) notes.push("Threadlines is checking for a newer version.");
       else

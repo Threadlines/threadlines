@@ -36,8 +36,6 @@ const bootId = randomUUIDv4Sync();
 const failed = (message: string) => new FleetUpdateError({ message });
 const decline = (message: string) => new FleetUpdateError({ message, refused: true });
 const denied = () => decline("This device doesn't have permission to update Threadlines.");
-const forceDenied = () =>
-  decline("This device doesn't have permission to force restarts on this computer.");
 const changed = () => decline("The available update changed. Review it again.");
 const decodeReply = Schema.decodeUnknownSync(
   Schema.Struct({
@@ -197,27 +195,27 @@ export function updateAccess(sql: SqlClient.SqlClient, session: Session) {
       id: AuthSessionId;
       role: string;
       allowed: number;
-      forceAllowed: number;
     }>`
-      SELECT session_id AS id, role, allow_app_updates AS allowed, allow_force_app_updates AS forceAllowed
+      SELECT session_id AS id, role, allow_app_updates AS allowed
       FROM auth_sessions
       WHERE revoked_at IS NULL AND expires_at > ${yield* now} AND role IN ('owner','client')
       AND (session_id = ${session.sessionId} OR (role = 'client' AND allow_app_updates = 1))`;
     const current = rows.find((row) => row.id === session.sessionId);
     if (!current || current.role !== session.role) return yield* denied();
-    return session.role === "owner"
-      ? {
-          allowed: true,
-          forceAllowed: true,
-          grants: rows.filter((row) => row.role === "client").map((row) => row.id),
-          forceGrants: rows
-            .filter((row) => row.role === "client" && row.forceAllowed === 1)
-            .map((row) => row.id),
-        }
-      : {
-          allowed: current.allowed === 1,
-          forceAllowed: current.allowed === 1 && current.forceAllowed === 1,
-        };
+    if (session.role === "owner") {
+      const grants = rows.filter((row) => row.role === "client").map((row) => row.id);
+      return {
+        allowed: true,
+        forceAllowed: true,
+        grants,
+        forceGrants: grants,
+      };
+    }
+    const allowed = current.allowed === 1;
+    return {
+      allowed,
+      forceAllowed: allowed,
+    };
   });
   const set = (id: AuthSessionId, allowed?: boolean, forceAllowed?: boolean) =>
     Effect.gen(function* () {
@@ -226,40 +224,25 @@ export function updateAccess(sql: SqlClient.SqlClient, session: Session) {
       if (allowed === false && forceAllowed === true) return yield* denied();
       const at = yield* now;
       const rows =
-        allowed === false
-          ? yield* sql`UPDATE auth_sessions SET allow_app_updates = 0, allow_force_app_updates = 0
+        allowed === undefined
+          ? // Legacy .483-.486 clients toggling only forceAllowed never change allow_app_updates.
+            forceAllowed
+            ? yield* sql`SELECT session_id FROM auth_sessions
+              WHERE session_id = ${id} AND role = 'client' AND subject IN ('one-time-token', ${RELAY_DEVICE_SESSION_SUBJECT})
+              AND allow_app_updates = 1 AND expires_at > ${at} AND revoked_at IS NULL
+              AND EXISTS (SELECT 1 FROM auth_sessions WHERE session_id = ${session.sessionId}
+                AND role = 'owner' AND revoked_at IS NULL AND expires_at > ${at})`
+            : yield* sql`SELECT session_id FROM auth_sessions
+              WHERE session_id = ${id} AND role = 'client' AND subject IN ('one-time-token', ${RELAY_DEVICE_SESSION_SUBJECT})
+              AND expires_at > ${at} AND revoked_at IS NULL
+              AND EXISTS (SELECT 1 FROM auth_sessions WHERE session_id = ${session.sessionId}
+                AND role = 'owner' AND revoked_at IS NULL AND expires_at > ${at})`
+          : yield* sql`UPDATE auth_sessions SET allow_app_updates = ${allowed ? 1 : 0}, allow_force_app_updates = ${allowed ? 1 : 0}
             WHERE session_id = ${id} AND role = 'client' AND subject IN ('one-time-token', ${RELAY_DEVICE_SESSION_SUBJECT})
             AND expires_at > ${at} AND revoked_at IS NULL
             AND EXISTS (SELECT 1 FROM auth_sessions WHERE session_id = ${session.sessionId}
               AND role = 'owner' AND revoked_at IS NULL AND expires_at > ${at})
-            RETURNING session_id`
-          : allowed === undefined
-            ? forceAllowed
-              ? yield* sql`UPDATE auth_sessions SET allow_force_app_updates = 1
-                WHERE session_id = ${id} AND role = 'client' AND subject IN ('one-time-token', ${RELAY_DEVICE_SESSION_SUBJECT})
-                AND allow_app_updates = 1 AND expires_at > ${at} AND revoked_at IS NULL
-                AND EXISTS (SELECT 1 FROM auth_sessions WHERE session_id = ${session.sessionId}
-                  AND role = 'owner' AND revoked_at IS NULL AND expires_at > ${at})
-                RETURNING session_id`
-              : yield* sql`UPDATE auth_sessions SET allow_force_app_updates = 0
-                WHERE session_id = ${id} AND role = 'client' AND subject IN ('one-time-token', ${RELAY_DEVICE_SESSION_SUBJECT})
-                AND expires_at > ${at} AND revoked_at IS NULL
-                AND EXISTS (SELECT 1 FROM auth_sessions WHERE session_id = ${session.sessionId}
-                  AND role = 'owner' AND revoked_at IS NULL AND expires_at > ${at})
-                RETURNING session_id`
-            : forceAllowed !== undefined
-              ? yield* sql`UPDATE auth_sessions SET allow_app_updates = 1, allow_force_app_updates = ${forceAllowed ? 1 : 0}
-                WHERE session_id = ${id} AND role = 'client' AND subject IN ('one-time-token', ${RELAY_DEVICE_SESSION_SUBJECT})
-                AND expires_at > ${at} AND revoked_at IS NULL
-                AND EXISTS (SELECT 1 FROM auth_sessions WHERE session_id = ${session.sessionId}
-                  AND role = 'owner' AND revoked_at IS NULL AND expires_at > ${at})
-                RETURNING session_id`
-              : yield* sql`UPDATE auth_sessions SET allow_app_updates = 1
-                WHERE session_id = ${id} AND role = 'client' AND subject IN ('one-time-token', ${RELAY_DEVICE_SESSION_SUBJECT})
-                AND expires_at > ${at} AND revoked_at IS NULL
-                AND EXISTS (SELECT 1 FROM auth_sessions WHERE session_id = ${session.sessionId}
-                  AND role = 'owner' AND revoked_at IS NULL AND expires_at > ${at})
-                RETURNING session_id`;
+            RETURNING session_id`;
       if (!rows.length) return yield* denied();
     });
   return { read, set };
@@ -536,7 +519,6 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
               yield* history.record(command.requestId, command.version);
               const live = yield* access.read;
               if (!live.allowed) return yield* denied();
-              if (force && !live.forceAllowed) return yield* forceDenied();
               if (job ? !job.claim() : idle.active)
                 return yield* decline("Review the scheduled update again.");
             }),
@@ -918,8 +900,6 @@ export const makeFleetUpdates = (session: Session, idle: IdleUpdates) =>
               : null;
           const live = yield* access.read;
           if (!live.allowed) return yield* denied();
-          if (command.action === "restart" && force && !live.forceAllowed)
-            return yield* forceDenied();
           if (stillReady && !stillReady())
             return yield* decline("Work started on this computer. Review it again.");
           desktop =

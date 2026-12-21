@@ -52,20 +52,23 @@ it.layer(NodeSqliteClient.layerMemory())("Fleet update rights and receipts", (it
         allowed: true,
         forceAllowed: true,
         grants: [client],
-        forceGrants: [],
+        forceGrants: [client],
       });
-      assert.deepStrictEqual(yield* phone.read, { allowed: true, forceAllowed: false });
-      yield* primary.set(client, undefined, true);
+      assert.deepStrictEqual(yield* phone.read, { allowed: true, forceAllowed: true });
+      // Existing grants with allow_force_app_updates = 0 also allow force restarts.
+      yield* sql`UPDATE auth_sessions SET allow_force_app_updates = 0 WHERE session_id = ${client}`;
+      assert.deepStrictEqual(yield* phone.read, { allowed: true, forceAllowed: true });
       assert.deepStrictEqual(yield* primary.read, {
         allowed: true,
         forceAllowed: true,
         grants: [client],
         forceGrants: [client],
       });
-      assert.deepStrictEqual(yield* phone.read, { allowed: true, forceAllowed: true });
+      // Legacy force-only toggle calls keep allow_app_updates intact.
       yield* primary.set(client, undefined, false);
-      assert.deepStrictEqual(yield* phone.read, { allowed: true, forceAllowed: false });
-      yield* primary.set(client, true, true);
+      assert.deepStrictEqual(yield* phone.read, { allowed: true, forceAllowed: true });
+      yield* primary.set(client, undefined, true);
+      assert.deepStrictEqual(yield* phone.read, { allowed: true, forceAllowed: true });
       yield* primary.set(client, false);
       assert.deepStrictEqual(yield* phone.read, { allowed: false, forceAllowed: false });
       // Stale force-toggle requests never re-grant revoked app updates.
@@ -74,7 +77,7 @@ it.layer(NodeSqliteClient.layerMemory())("Fleet update rights and receipts", (it
       yield* Effect.flip(primary.set(client, undefined, true));
       assert.deepStrictEqual(yield* phone.read, { allowed: false, forceAllowed: false });
       yield* primary.set(client, true);
-      assert.deepStrictEqual(yield* phone.read, { allowed: true, forceAllowed: false });
+      assert.deepStrictEqual(yield* phone.read, { allowed: true, forceAllowed: true });
       yield* sql`UPDATE auth_sessions SET revoked_at = '2026-01-01T00:00:00.000Z' WHERE session_id=${client}`;
       yield* Effect.flip(phone.read);
       yield* Effect.flip(primary.set(client, true));
