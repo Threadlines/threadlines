@@ -12,17 +12,12 @@ import {
 } from "./AcpRuntimeModel.ts";
 
 describe("AcpRuntimeModel", () => {
-  it("distinguishes a cleared title from an omitted one and preserves opaque cursors", () => {
+  it("distinguishes a cleared title from an omitted one", () => {
     const events = (update: EffectAcpSchema.SessionUpdate) =>
       parseSessionUpdateEvent({ sessionId: "s", update }).events;
     expect(events({ sessionUpdate: "session_info_update" })).toEqual([]);
     expect(events({ sessionUpdate: "session_info_update", title: null })).toEqual([
       { _tag: "SessionTitle", title: null },
-    ]);
-    const cursor = { sessionUpdate: "cursor_update", cursorId: " c ", capabilities: null } as const;
-    expect(events(cursor)).toEqual([{ _tag: "CursorUpdated", cursor }]);
-    expect(events({ sessionUpdate: "session_rewound", cursorId: " c " })).toEqual([
-      { _tag: "SessionRewound", cursorId: " c " },
     ]);
   });
   it("parses session mode state from typed ACP session setup responses", () => {

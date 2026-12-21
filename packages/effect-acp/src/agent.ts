@@ -164,11 +164,6 @@ export interface AcpAgentShape {
       request: AcpSchema.ForkSessionRequest,
     ) => Effect.Effect<AcpSchema.ForkSessionResponse, AcpError.AcpError>,
   ) => Effect.Effect<void>;
-  readonly handleRewindSession: (
-    handler: (
-      request: AcpSchema.RewindSessionRequest,
-    ) => Effect.Effect<AcpSchema.RewindSessionResponse, AcpError.AcpError>,
-  ) => Effect.Effect<void>;
   readonly handleSetSessionTitle: (
     handler: (
       request: AcpSchema.SetSessionTitleRequest,
@@ -255,9 +250,6 @@ interface AcpCoreAgentRequestHandlers {
   forkSession?: (
     request: AcpSchema.ForkSessionRequest,
   ) => Effect.Effect<AcpSchema.ForkSessionResponse, AcpError.AcpError>;
-  rewindSession?: (
-    request: AcpSchema.RewindSessionRequest,
-  ) => Effect.Effect<AcpSchema.RewindSessionResponse, AcpError.AcpError>;
   setSessionTitle?: (
     request: AcpSchema.SetSessionTitleRequest,
   ) => Effect.Effect<AcpSchema.SetSessionTitleResponse, AcpError.AcpError>;
@@ -370,8 +362,6 @@ export const make = Effect.fn("effect-acp/AcpAgent.make")(function* (
         runHandler(coreHandlers.listSessions, payload, AGENT_METHODS.session_list),
       [AGENT_METHODS.session_fork]: (payload) =>
         runHandler(coreHandlers.forkSession, payload, AGENT_METHODS.session_fork),
-      [AGENT_METHODS.session_rewind]: (payload) =>
-        runHandler(coreHandlers.rewindSession, payload, AGENT_METHODS.session_rewind),
       [AGENT_METHODS.session_set_title]: (payload) =>
         runHandler(coreHandlers.setSessionTitle, payload, AGENT_METHODS.session_set_title),
       [AGENT_METHODS.quota_status]: (payload) =>
@@ -489,11 +479,6 @@ export const make = Effect.fn("effect-acp/AcpAgent.make")(function* (
     handleForkSession: (handler) =>
       Effect.suspend(() => {
         coreHandlers.forkSession = handler;
-        return Effect.void;
-      }),
-    handleRewindSession: (handler) =>
-      Effect.suspend(() => {
-        coreHandlers.rewindSession = handler;
         return Effect.void;
       }),
     handleSetSessionTitle: (handler) =>

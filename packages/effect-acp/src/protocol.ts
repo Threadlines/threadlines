@@ -98,6 +98,13 @@ export interface AcpPatchedProtocol {
 }
 
 const decodeSessionUpdate = Schema.decodeUnknownEffect(AcpSchema.SessionNotification);
+/**
+ * `session_rewound` left ACP v1 in schema-v1.39.0. An agent built on 1.38 may
+ * still send it, and an update that fails to decode ends the connection.
+ */
+const isRetiredSessionUpdate = Schema.is(
+  Schema.Struct({ update: Schema.Struct({ sessionUpdate: Schema.Literal("session_rewound") }) }),
+);
 const decodeQuotaStatusUpdate = Schema.decodeUnknownEffect(AcpSchema.QuotaStatusUpdateNotification);
 const decodeElicitationComplete = Schema.decodeUnknownEffect(
   AcpSchema.CompleteElicitationNotification,
@@ -362,6 +369,7 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
   const handleRequestEncoded = (message: RpcMessage.RequestEncoded) => {
     if (message.id === "") {
       if (message.tag === CLIENT_METHODS.session_update) {
+        if (isRetiredSessionUpdate(message.payload)) return Effect.void;
         return decodeSessionUpdate(message.payload).pipe(
           Effect.map(
             (params) =>

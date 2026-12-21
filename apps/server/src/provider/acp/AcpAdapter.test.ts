@@ -65,7 +65,6 @@ import {
   acpDiffFileChanges,
   buildAcpSystemPromptAppend,
   makeAcpAdapter,
-  parseAcpResumeCursor,
   PROJECT_BRIEF_SUPERSEDED_NOTE,
 } from "./AcpAdapter.ts";
 import {
@@ -618,15 +617,18 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
     }),
   );
 
-  it.effect("keeps only the earlier turn after an agent rewinds to its reply", () =>
+  it.effect("reports title and quota changes, and a revert the agent keeps", () =>
     Effect.gen(function* () {
-      const threadId = ThreadId.make("agent-rewind");
-      const binaryPath = yield* Effect.promise(() =>
-        makeMockAgentWrapper({ T3_ACP_MODERN: "after" }),
-      );
+      const threadId = ThreadId.make("modern-updates");
+      const binaryPath = yield* Effect.promise(() => makeMockAgentWrapper({ T3_ACP_MODERN: "1" }));
+      const updates = yield* Queue.unbounded<number>();
       const adapter = yield* makeAcpAdapter(
         CURSOR_ACP_DESCRIPTOR,
         decodeCursorSettings({ enabled: true, binaryPath }),
+        {
+          onQuotaStatus: (snapshot) =>
+            Queue.offer(updates, snapshot.pools.length).pipe(Effect.asVoid),
+        },
       );
       yield* adapter.startSession({
         threadId,
@@ -634,82 +636,29 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
         cwd: process.cwd(),
         runtimeMode: "full-access",
       });
-      for (const input of ["one", "two"]) {
-        const done = yield* adapter.streamEvents.pipe(
-          Stream.filter((e) => e.type === "turn.completed"),
-          Stream.runHead,
-          Effect.forkChild,
-        );
-        yield* adapter.sendTurn({
-          threadId,
-          input,
-          attachments: [],
-          messageId: MessageId.make(input),
-        });
-        yield* Fiber.join(done);
-      }
-      assert.lengthOf((yield* adapter.readThread(threadId)).turns, 1);
-      const [current] = yield* adapter.listSessions();
-      assert.deepEqual(
-        parseAcpResumeCursor(current?.resumeCursor)?.history.map((entry) => entry.messageId),
-        ["one"],
+      assert.equal(yield* Queue.take(updates), 1);
+      const events = yield* adapter.streamEvents.pipe(
+        Stream.filter((e) => e.type === "thread.metadata.updated" || e.type === "turn.completed"),
+        Stream.take(2),
+        Stream.runCollect,
+        Effect.forkChild,
       );
+      const messageId = MessageId.make("local");
+      yield* adapter.sendTurn({ threadId, input: "hello", attachments: [], messageId });
+      const [title, done] = Array.from(yield* Fiber.join(events));
+      assert.deepEqual(title?.payload, { metadata: { title: "New title" } });
+      assert.equal(done?.type, "turn.completed");
+      assert.equal(yield* Queue.take(updates), 0);
+      const result = yield* adapter.rollbackThread(threadId, 1, {
+        targetUserMessageId: messageId,
+      });
+      // ACP v1 has no rewind, so the agent still remembers the reverted turn.
+      assert.isFalse(result.conversationRolledBack);
+      assert.equal(result.turns.length, 0);
       yield* adapter.stopSession(threadId);
     }),
   );
-  for (const mode of ["rewind", "revoke", "autonomous"]) {
-    it.effect("handles ACP cursor updates and title changes: " + mode, () =>
-      Effect.gen(function* () {
-        const threadId = ThreadId.make("modern-" + mode);
-        const binaryPath = yield* Effect.promise(() =>
-          makeMockAgentWrapper({ T3_ACP_MODERN: mode }),
-        );
-        const updates = yield* Queue.unbounded<number>();
-        const adapter = yield* makeAcpAdapter(
-          CURSOR_ACP_DESCRIPTOR,
-          decodeCursorSettings({ enabled: true, binaryPath }),
-          {
-            onQuotaStatus: (snapshot) =>
-              Queue.offer(updates, snapshot.pools.length).pipe(Effect.asVoid),
-          },
-        );
-        yield* adapter.startSession({
-          threadId,
-          provider: ProviderDriverKind.make("cursor"),
-          cwd: process.cwd(),
-          runtimeMode: "full-access",
-        });
-        assert.equal(yield* Queue.take(updates), 1);
-        const events = yield* adapter.streamEvents.pipe(
-          Stream.filter((e) => e.type === "thread.metadata.updated" || e.type === "turn.completed"),
-          Stream.take(2),
-          Stream.runCollect,
-          Effect.forkChild,
-        );
-        const messageId = MessageId.make("local");
-        yield* adapter.sendTurn({ threadId, input: "hello", attachments: [], messageId });
-        const [title, done] = Array.from(yield* Fiber.join(events));
-        assert.deepEqual(title?.payload, { metadata: { title: "New title" } });
-        assert.equal(done?.type, "turn.completed");
-        assert.equal(yield* Queue.take(updates), 0);
-        if (mode === "autonomous") {
-          assert.deepEqual((yield* adapter.readThread(threadId)).turns, []);
-          const [current] = yield* adapter.listSessions();
-          assert.isFalse(Object.hasOwn(current?.resumeCursor ?? {}, "history"));
-          yield* adapter.stopSession(threadId);
-          return;
-        }
-        const result = yield* adapter.rollbackThread(threadId, 1, {
-          targetUserMessageId: messageId,
-        });
-        assert.equal(result.conversationRolledBack, mode === "rewind");
-        assert.equal(result.turns.length, 0);
-        const session = (yield* adapter.listSessions()).find((s) => s.threadId === threadId);
-        assert.equal(Object.hasOwn(session?.resumeCursor ?? {}, "history"), mode === "revoke");
-        yield* adapter.stopSession(threadId);
-      }),
-    );
-  }
+
   it.effect("starts a session and maps mock ACP prompt flow to runtime events", () =>
     Effect.gen(function* () {
       const adapter = yield* CursorAdapter;
@@ -5640,7 +5589,7 @@ rl.on("line", (line) => {
 );
 
 it.live(
-  "advertises session.compaction on interactive ACP sessions, handles mid-turn/idle/rewind compactions, and suppresses load replay",
+  "advertises session.compaction on interactive ACP sessions, handles mid-turn/idle compactions, and suppresses load replay",
   () =>
     Effect.gen(function* () {
       const tempDir = yield* Effect.promise(() =>
@@ -5834,27 +5783,52 @@ it.live(
         "ready",
       );
 
-      // 4. Same-turn session_rewound settles an active compaction started after the rewound cursor.
-      const rewindTurn = yield* adapter.sendTurn({
+      // 4. A compaction the agent never finishes fails when its turn ends.
+      const unfinishedTurn = yield* adapter.sendTurn({
         threadId,
-        input: "__compaction_rewind__",
+        input: "__compaction_unfinished__",
       });
-      const rewindFailed = yield* waitForEvent(
+      const unfinished = yield* waitForEvent(
         (event) =>
           event.type === "item.completed" &&
           event.payload.itemType === "context_compaction" &&
-          event.turnId === rewindTurn.turnId,
+          event.turnId === unfinishedTurn.turnId,
       );
-      if (rewindFailed.type === "item.completed") {
-        assert.equal(rewindFailed.payload.status, "failed");
-        assert.include(rewindFailed.payload.detail ?? "", "rewound");
+      if (unfinished.type === "item.completed") {
+        assert.equal(unfinished.payload.status, "failed");
+        assert.equal(unfinished.payload.detail, "Turn ended before context compaction completed.");
       }
       yield* waitForEvent(
-        (event) => event.type === "turn.completed" && event.turnId === rewindTurn.turnId,
+        (event) => event.type === "turn.completed" && event.turnId === unfinishedTurn.turnId,
+      );
+
+      // 5. One still running between turns fails when the session stops.
+      const beforeStopTurn = yield* adapter.sendTurn({
+        threadId,
+        input: "__compaction_idle_left_open__",
+      });
+      yield* waitForEvent(
+        (event) => event.type === "turn.completed" && event.turnId === beforeStopTurn.turnId,
+      );
+      const leftOpen = yield* waitForEvent(
+        (event) =>
+          event.type === "item.started" &&
+          event.payload.itemType === "context_compaction" &&
+          event.turnId === undefined,
       );
       yield* adapter.stopSession(threadId);
+      const stopped = yield* waitForEvent(
+        (event) =>
+          event.type === "item.completed" &&
+          event.payload.itemType === "context_compaction" &&
+          event.itemId === leftOpen.itemId,
+      );
+      if (stopped.type === "item.completed") {
+        assert.equal(stopped.payload.status, "failed");
+        assert.equal(stopped.payload.detail, "Session stopped during context compaction.");
+      }
 
-      // 5. Lockdown side-review session must NOT advertise session.compaction.
+      // 6. Lockdown side-review session must NOT advertise session.compaction.
       const sideThread = ThreadId.make("acp-compaction-side");
       yield* adapter.startSession({
         provider: ProviderDriverKind.make("cursor"),
@@ -5873,12 +5847,15 @@ it.live(
       const initCalls = logLines.filter((entry) => entry.method === "initialize");
       assert.equal(initCalls.length, 2);
       const interactiveCaps = initCalls[0]?.params?.clientCapabilities as
-        | { session?: { compaction?: unknown } }
+        | { session?: { compaction?: unknown; cursors?: unknown; rewind?: unknown } }
         | undefined;
       const lockdownCaps = initCalls[1]?.params?.clientCapabilities as
         | { session?: { compaction?: unknown } }
         | undefined;
       assert.deepStrictEqual(interactiveCaps?.session?.compaction, {});
+      // ACP v1 dropped rewind in schema-v1.39.0, so an agent must not think we handle it.
+      assert.equal(interactiveCaps?.session?.rewind, undefined);
+      assert.equal(interactiveCaps?.session?.cursors, undefined);
       assert.equal(lockdownCaps?.session?.compaction, undefined);
     }).pipe(
       Effect.scoped,

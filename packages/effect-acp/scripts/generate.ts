@@ -13,7 +13,7 @@ import { Command, Flag } from "effect/cli";
 import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-const CURRENT_SCHEMA_RELEASE = "schema-v1.38.0";
+const CURRENT_SCHEMA_RELEASE = "schema-v1.39.0";
 
 interface GenerateCommandError {
   readonly _tag: "GenerateCommandError";
@@ -491,6 +491,27 @@ const generateSchemas = Effect.fn("generateSchemas")(function* (skipDownload: bo
         cacheReadTokens: nullableUint64("fx's name for cachedReadTokens."),
         cacheWriteTokens: nullableUint64("fx's name for cachedWriteTokens."),
         reasoningTokens: nullableUint64("fx's name for thoughtTokens."),
+      },
+    };
+  }
+
+  // schema-v1.39.0 moved token counts from the prompt response to `token_usage`
+  // updates. Agents released before that still answer with `usage`, so keep it:
+  // decoding would otherwise drop the turn's counts without an error.
+  const promptResponse = normalizedDefinitions.PromptResponse;
+  if (
+    isJsonObject(promptResponse) &&
+    isJsonObject(promptResponse.properties) &&
+    normalizedDefinitions.Usage !== undefined
+  ) {
+    normalizedDefinitions.PromptResponse = {
+      ...promptResponse,
+      properties: {
+        ...promptResponse.properties,
+        usage: {
+          description: "Token usage for this turn, from agents older than schema-v1.39.0.",
+          anyOf: [{ $ref: `${COMPONENT_REF_PREFIX}Usage` }, { type: "null" }],
+        },
       },
     };
   }

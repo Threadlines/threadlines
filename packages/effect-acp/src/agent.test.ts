@@ -254,7 +254,7 @@ it.effect("effect-acp agent uses distinct ids for RPC calls and extension reques
   }),
 );
 
-it.effect("round trips quota, session titles, rewind and cancellation over JSON-RPC", () =>
+it.effect("round trips quota, session titles and cancellation over JSON-RPC", () =>
   Effect.gen(function* () {
     const left = yield* makeInMemoryStdio();
     const right = yield* makeInMemoryStdio();
@@ -292,11 +292,6 @@ it.effect("round trips quota, session titles, rewind and cancellation over JSON-
         })
         .pipe(Effect.as({ title: title.trim() })),
     );
-    yield* agent.handleRewindSession(({ cursorId, sessionId }) =>
-      agent.client
-        .sessionUpdate({ sessionId, update: { sessionUpdate: "session_rewound", cursorId } })
-        .pipe(Effect.as({})),
-    );
     yield* agent.handlePrompt(() => Effect.fail(AcpRequestError.requestCancelled()));
     yield* agent.client.quotaStatusUpdate({ pools });
     assert.deepEqual(yield* client.agent.quotaStatus({}), { pools });
@@ -309,12 +304,7 @@ it.effect("round trips quota, session titles, rewind and cancellation over JSON-
     assert.deepEqual(yield* client.agent.setSessionTitle({ sessionId, title: " Demo " }), {
       title: "Demo",
     });
-    assert.deepEqual(yield* client.agent.rewindSession({ sessionId, cursorId: "c" }), {});
-    assert.deepEqual(updates, [
-      { pools },
-      { sessionUpdate: "session_info_update", title: "Demo" },
-      { sessionUpdate: "session_rewound", cursorId: "c" },
-    ]);
+    assert.deepEqual(updates, [{ pools }, { sessionUpdate: "session_info_update", title: "Demo" }]);
     const error = yield* Effect.flip(client.agent.prompt({ sessionId, prompt: [] }));
     assert.instanceOf(error, AcpRequestError);
     assert.equal(error.code, -32800);

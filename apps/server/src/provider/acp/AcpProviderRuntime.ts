@@ -75,7 +75,6 @@ export interface AcpProviderRuntimeInput<Settings extends AcpProviderSettings> e
    * push predicted follow-up prompts. Only set for interactive chat sessions.
    */
   readonly advertisePromptSuggestions?: boolean;
-  readonly advertiseRewind?: boolean;
   /**
    * Advertise `clientCapabilities.session.compaction: {}` during `initialize`
    * so ACP agents may stream ID-addressed `compaction_update` and
@@ -106,20 +105,16 @@ export const makeAcpProviderRuntime = <Settings extends AcpProviderSettings>(
       preloadedMcpServerNames,
       mcpElicitationBridge,
       advertisePromptSuggestions,
-      advertiseRewind,
       advertiseCompaction,
       ...runtimeOptions
     } = input;
     const clientCapabilities =
-      advertisePromptSuggestions === true ||
-      advertiseRewind === true ||
-      advertiseCompaction === true
+      advertisePromptSuggestions === true || advertiseCompaction === true
         ? {
             ...descriptor.clientCapabilities,
             session: {
               ...descriptor.clientCapabilities?.session,
               ...(advertisePromptSuggestions ? { promptSuggestions: {} } : {}),
-              ...(advertiseRewind ? { cursors: {}, rewind: {} } : {}),
               ...(advertiseCompaction ? { compaction: {} } : {}),
             },
           }

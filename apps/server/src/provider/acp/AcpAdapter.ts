@@ -542,11 +542,6 @@ interface AcpSessionContext {
   readonly turns: Array<{ id: TurnId; items: Array<unknown> }>;
   /** This session's turns in order, for the agent's own rewind and fork. */
   history: Array<AcpHistoryEntry>;
-  readonly cursors: Map<string, EffectAcpSchema.CursorUpdate>;
-  readonly cursorOrders: Map<string, number>;
-  readonly entityOrders: Map<string, number>;
-  eventOrder: number;
-  readonly entityTurns: Map<string, string>;
   lastPlanFingerprint: string | undefined;
   activeTurnId: TurnId | undefined;
   /** Head of the current turn's assistant text, kept for plan-gate detection. */
@@ -617,8 +612,6 @@ interface AcpSessionContext {
     {
       readonly itemId: RuntimeItemId;
       readonly turnId: TurnId | undefined;
-      readonly entityKey: string;
-      readonly startedOrder: number;
     }
   >;
   /** All seen ACP compaction identities (bounded), so post-completion patches update in place. */
@@ -627,8 +620,6 @@ interface AcpSessionContext {
     {
       readonly itemId: RuntimeItemId;
       readonly turnId: TurnId | undefined;
-      readonly entityKey: string;
-      readonly startedOrder: number;
     }
   >;
   /** The agent's session id, as its usage is recorded under. */
@@ -931,7 +922,6 @@ interface AcpHistoryEntry {
   readonly turnId: string;
   /** The user message the turn sent. */
   readonly messageId?: string;
-  acpMessageId?: string;
   /** A turn the agent started itself: it sent no prompt, so it has no position. */
   readonly agentTurn?: true;
   position?: number;
@@ -942,7 +932,6 @@ function parseHistoryEntry(raw: unknown): AcpHistoryEntry | undefined {
   return {
     turnId: raw.turnId,
     ...(typeof raw.messageId === "string" && raw.messageId ? { messageId: raw.messageId } : {}),
-    ...(typeof raw.acpMessageId === "string" ? { acpMessageId: raw.acpMessageId } : {}),
     ...(raw.agentTurn === true ? { agentTurn: true as const } : {}),
     ...(typeof raw.position === "number" && Number.isInteger(raw.position) && raw.position >= 0
       ? { position: raw.position }
@@ -1496,55 +1485,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
       });
     };
 
-    function cursorAnchorKey(
-      anchor: NonNullable<EffectAcpSchema.CursorUpdate["anchor"]>,
-    ): string | undefined {
-      const id =
-        "messageId" in anchor
-          ? anchor.messageId
-          : "toolCallId" in anchor
-            ? anchor.toolCallId
-            : "compactionId" in anchor
-              ? anchor.compactionId
-              : undefined;
-      return typeof id === "string" ? `${anchor.type}:${id}` : undefined;
-    }
-
-    function cursorIndex(ctx: AcpSessionContext, cursor: EffectAcpSchema.CursorUpdate) {
-      const anchor = cursor.anchor;
-      if (!anchor) return -1;
-      if (anchor.type === "user_message" && "messageId" in anchor)
-        return ctx.history.findIndex(
-          (entry) => (entry.acpMessageId ?? entry.messageId) === anchor.messageId,
-        );
-      const id =
-        "messageId" in anchor
-          ? anchor.messageId
-          : "toolCallId" in anchor
-            ? anchor.toolCallId
-            : "compactionId" in anchor
-              ? anchor.compactionId
-              : undefined;
-      if (typeof id !== "string") return -1;
-      const turnId = ctx.entityTurns.get(anchor.type + ":" + id);
-      return ctx.history.findIndex((entry) => entry.turnId === turnId);
-    }
-
     const trimHistory = (ctx: AcpSessionContext, index: number) => {
-      for (const [id, cursor] of ctx.cursors) {
-        const at = cursorIndex(ctx, cursor);
-        if (at < 0 || at >= index) {
-          ctx.cursors.delete(id);
-          ctx.cursorOrders.delete(id);
-        }
-      }
       const removed = new Set(ctx.history.splice(index).map((entry) => entry.turnId));
-      for (const [key, turnId] of ctx.entityTurns) {
-        if (removed.has(turnId)) {
-          ctx.entityTurns.delete(key);
-          ctx.entityOrders.delete(key);
-        }
-      }
       for (let i = ctx.turns.length - 1; i >= 0; i--) {
         if (removed.has(ctx.turns[i]!.id)) ctx.turns.splice(i, 1);
       }
@@ -2435,22 +2377,17 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           compaction: {
             readonly itemId: RuntimeItemId;
             readonly turnId: TurnId | undefined;
-            readonly entityKey: string;
-            readonly startedOrder: number;
           },
         ) => boolean;
         readonly reason: string;
-        readonly restoreIdleReady?: boolean;
       },
     ) =>
       Effect.gen(function* () {
-        let settledAny = false;
         for (const [compactionId, compaction] of Array.from(ctx.activeCompactions.entries())) {
           if (input.match !== undefined && !input.match(compactionId, compaction)) {
             continue;
           }
           ctx.activeCompactions.delete(compactionId);
-          settledAny = true;
           yield* offerRuntimeEvent({
             type: "item.completed",
             ...(yield* makeEventStamp()),
@@ -2468,26 +2405,6 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 error: input.reason,
               },
             },
-          });
-        }
-        if (
-          input.restoreIdleReady === true &&
-          settledAny &&
-          ctx.activeTurnId === undefined &&
-          ctx.activeCompactions.size === 0 &&
-          !ctx.stopped &&
-          ctx.session.status !== "closed"
-        ) {
-          ctx.session = {
-            ...ctx.session,
-            updatedAt: yield* nowIso,
-          };
-          yield* offerRuntimeEvent({
-            type: "session.state.changed",
-            ...(yield* makeEventStamp()),
-            provider: PROVIDER,
-            threadId: ctx.threadId,
-            payload: { state: "ready", reason: "status:compact_failed" },
           });
         }
       });
@@ -3321,7 +3238,6 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 mcpServers: sessionMcpServers,
                 ...(preloadedMcpServerNames.size > 0 ? { preloadedMcpServerNames } : {}),
                 ...(mcpElicitationBridge !== undefined ? { mcpElicitationBridge } : {}),
-                advertiseRewind: true,
                 ...(lockdown === undefined ? { advertiseCompaction: true } : {}),
                 ...(advertisePromptSuggestions ? { advertisePromptSuggestions: true } : {}),
                 resolveSessionSetup,
@@ -4524,11 +4440,6 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             pendingApprovals,
             pendingUserInputs,
             turns: [],
-            cursors: new Map(),
-            cursorOrders: new Map(),
-            entityOrders: new Map(),
-            eventOrder: 0,
-            entityTurns: new Map(),
             history,
             lastPlanFingerprint: undefined,
             activeTurnId: undefined,
@@ -4658,8 +4569,6 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                   ctx.suppressControlTurnOutput &&
                   event._tag !== "QuotaStatus" &&
                   event._tag !== "SessionTitle" &&
-                  event._tag !== "SessionRewound" &&
-                  event._tag !== "CursorUpdated" &&
                   event._tag !== "EventStreamBarrier" &&
                   event._tag !== "InOrder" &&
                   event._tag !== "PromptSent" &&
@@ -4708,162 +4617,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                       payload: { metadata: { title: event.title } },
                     });
                     return;
-                  case "CursorEntity":
-                    if (!ctx.entityOrders.has(event.key)) {
-                      ctx.entityOrders.set(event.key, ++ctx.eventOrder);
-                    }
-                    if (ctx.activeTurnId && !ctx.entityTurns.has(event.key))
-                      ctx.entityTurns.set(event.key, ctx.activeTurnId);
-                    return;
-                  case "UserMessage": {
-                    const userKey = `user_message:${event.messageId}`;
-                    if (!ctx.entityOrders.has(userKey)) {
-                      ctx.entityOrders.set(userKey, ++ctx.eventOrder);
-                    }
-                    if (ctx.activeTurnId && !ctx.entityTurns.has(userKey)) {
-                      ctx.entityTurns.set(userKey, ctx.activeTurnId);
-                    }
-                    const entry = ctx.history.at(-1);
-                    if (
-                      entry &&
-                      entry.turnId === ctx.activeTurnId &&
-                      entry.messageId &&
-                      entry.acpMessageId === undefined
-                    ) {
-                      entry.acpMessageId = event.messageId;
-                      recordHistory(ctx);
-                    }
-                    return;
-                  }
-                  case "CursorUpdated": {
-                    const { cursorId, anchor, capabilities } = event.cursor;
-                    const previous = ctx.cursors.get(cursorId);
-                    const fixed = previous?.anchor ?? anchor;
-                    if (fixed) {
-                      if (!ctx.cursorOrders.has(cursorId)) {
-                        const anchorKey = cursorAnchorKey(fixed);
-                        const anchorOrder =
-                          anchorKey !== undefined ? ctx.entityOrders.get(anchorKey) : undefined;
-                        ctx.cursorOrders.set(cursorId, anchorOrder ?? ++ctx.eventOrder);
-                      }
-                      ctx.cursors.set(cursorId, {
-                        cursorId,
-                        anchor: fixed,
-                        capabilities:
-                          capabilities === undefined
-                            ? (previous?.capabilities ?? null)
-                            : capabilities,
-                      });
-                    }
-                    return;
-                  }
-                  case "SessionRewound": {
-                    const cursor = ctx.cursors.get(event.cursorId);
-                    const anchorKey = cursor?.anchor ? cursorAnchorKey(cursor.anchor) : undefined;
-                    const anchorEntityOrder =
-                      anchorKey !== undefined ? ctx.entityOrders.get(anchorKey) : undefined;
-                    const rewoundOrder = anchorEntityOrder ?? ctx.cursorOrders.get(event.cursorId);
-                    ctx.cursors.delete(event.cursorId);
-                    ctx.cursorOrders.delete(event.cursorId);
-                    const index = cursor ? cursorIndex(ctx, cursor) : -1;
-                    const anchorTurnId = index >= 0 ? ctx.history[index]?.turnId : undefined;
-                    const position = cursor?.anchor?.position;
-                    const removedTurnIds = new Set<string>();
-                    const partialFallback = !(
-                      index >= 0 &&
-                      (position === "before" || position === "after")
-                    );
-                    if (!partialFallback) {
-                      const beforePrompt =
-                        cursor?.anchor?.type === "user_message" && position === "before";
-                      const trimFrom = beforePrompt ? index : index + 1;
-                      for (const removedEntry of ctx.history.slice(trimFrom)) {
-                        removedTurnIds.add(removedEntry.turnId);
-                      }
-                      trimHistory(ctx, trimFrom);
-                    } else {
-                      // A partial turn has no safe Threadlines rollback boundary.
-                      ctx.cursors.clear();
-                      ctx.cursorOrders.clear();
-                      ctx.entityOrders.clear();
-                      ctx.recentMessages.length = 0;
-                    }
-                    const rewoundCompactionId =
-                      cursor?.anchor?.type === "compaction" &&
-                      "compactionId" in cursor.anchor &&
-                      position === "before"
-                        ? cursor.anchor.compactionId
-                        : undefined;
-                    const isSameCompactionAfterAnchor = (compactionId: string) =>
-                      cursor?.anchor?.type === "compaction" &&
-                      "compactionId" in cursor.anchor &&
-                      cursor.anchor.compactionId === compactionId &&
-                      position === "after";
-                    const matchesRewoundCompaction = (
-                      compactionId: string,
-                      compaction: {
-                        readonly turnId: TurnId | undefined;
-                        readonly entityKey: string;
-                        readonly startedOrder: number;
-                      },
-                    ): boolean => {
-                      if (isSameCompactionAfterAnchor(compactionId)) {
-                        return false;
-                      }
-                      if (partialFallback || compactionId === rewoundCompactionId) {
-                        return true;
-                      }
-                      if (
-                        compaction.turnId !== undefined &&
-                        removedTurnIds.has(compaction.turnId)
-                      ) {
-                        return true;
-                      }
-                      if (
-                        compaction.turnId !== undefined &&
-                        !ctx.entityTurns.has(compaction.entityKey)
-                      ) {
-                        return true;
-                      }
-                      if (rewoundOrder !== undefined) {
-                        if (position === "before") {
-                          return compaction.startedOrder >= rewoundOrder;
-                        }
-                        if (compaction.startedOrder > rewoundOrder) {
-                          return true;
-                        }
-                      }
-                      if (
-                        cursor?.anchor?.type === "user_message" &&
-                        anchorTurnId !== undefined &&
-                        compaction.turnId === anchorTurnId
-                      ) {
-                        return true;
-                      }
-                      return compaction.turnId === undefined && index >= 0;
-                    };
-                    yield* settleActiveCompactions(ctx, {
-                      match: (compactionId, compaction) =>
-                        matchesRewoundCompaction(compactionId, compaction),
-                      reason: "Session rewound before compaction completed.",
-                      restoreIdleReady: true,
-                    });
-                    for (const [compactionId, record] of Array.from(
-                      ctx.compactionRecords.entries(),
-                    )) {
-                      if (matchesRewoundCompaction(compactionId, record)) {
-                        ctx.compactionRecords.delete(compactionId);
-                        ctx.entityOrders.delete(record.entityKey);
-                      }
-                    }
-                    ctx.continuationSuggestion = undefined;
-                    yield* dropSuggestion(ctx);
-                    return;
-                  }
                   case "CompactionUpdated": {
                     ctx.observedCompaction = true;
                     const { compaction } = event;
-                    const entityKey = `compaction:${compaction.compactionId}`;
                     const existingRecord = ctx.compactionRecords.get(compaction.compactionId);
                     const wasActive = ctx.activeCompactions.has(compaction.compactionId);
                     const isTerminal =
@@ -4885,16 +4641,9 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                     if (existingRecord === undefined) {
                       const itemId = RuntimeItemId.make(`acp-compaction:${yield* randomUUIDv4}`);
                       const turnId = ctx.activeTurnId;
-                      const startedOrder = ctx.entityOrders.get(entityKey) ?? ++ctx.eventOrder;
-                      ctx.entityOrders.set(entityKey, startedOrder);
-                      if (turnId !== undefined && !ctx.entityTurns.has(entityKey)) {
-                        ctx.entityTurns.set(entityKey, turnId);
-                      }
                       const record = {
                         itemId,
                         turnId,
-                        entityKey,
-                        startedOrder,
                       };
                       ctx.compactionRecords.set(compaction.compactionId, record);
                       if (ctx.compactionRecords.size > 200) {
@@ -7338,34 +7087,6 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         ctx.continuationSuggestion = undefined;
         yield* dropSuggestion(ctx);
         const conversationHistory = descriptor.conversationHistory;
-        const target = options?.targetUserMessageId;
-        if (target !== undefined && ctx.activeTurnId === undefined) {
-          yield* ctx.acp.flushEvents();
-          const index = ctx.history.findIndex((entry) => entry.messageId === target);
-          const cursor =
-            index < 0
-              ? undefined
-              : Array.from(ctx.cursors.values()).find(
-                  (candidate) =>
-                    candidate.capabilities?.rewind != null &&
-                    candidate.anchor?.type === "user_message" &&
-                    candidate.anchor.position === "before" &&
-                    cursorIndex(ctx, candidate) === index,
-                );
-          if (cursor && ctx.activeTurnId === undefined) {
-            const rewound = yield* ctx.acp.rewind(cursor).pipe(
-              Effect.timeout(ACP_HISTORY_POSITION_TIMEOUT),
-              Effect.as(true),
-              Effect.orElseSucceed(() => false),
-            );
-            // The agent may have committed the rewind before losing the response.
-            yield* ctx.acp.flushEvents();
-            if (rewound || ctx.history[index]?.messageId !== target) {
-              if (ctx.history[index]?.messageId === target) trimHistory(ctx, index);
-              return { threadId, turns: ctx.turns, conversationRolledBack: true };
-            }
-          }
-        }
         ctx.turns.splice(Math.max(0, ctx.turns.length - numTurns));
         if (conversationHistory === undefined && descriptor.rollbackByNewSession === true) {
           yield* withThreadLock(
@@ -7382,6 +7103,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             Effect.timeoutOption(ACP_HISTORY_POSITION_TIMEOUT),
           );
         }
+        const target = options?.targetUserMessageId;
         const sessionId = parseAcpResumeCursor(ctx.session.resumeCursor)?.sessionId;
         const index =
           target === undefined ? -1 : ctx.history.findIndex((entry) => entry.messageId === target);
@@ -7950,7 +7672,6 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 cwd: poolInfo.spawnCwd,
                 lazyAuthenticate: false,
                 clientInfo: THREADLINES_ACP_CLIENT_INFO,
-                advertiseRewind: true,
                 advertiseCompaction: true,
                 ...(advertisePromptSuggestions ? { advertisePromptSuggestions: true } : {}),
                 runtimeMode: input.runtimeMode,
@@ -8171,7 +7892,6 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               mcpServers: sessionMcpServers,
               ...(preloadedMcpServerNames.size > 0 ? { preloadedMcpServerNames } : {}),
               ...(mcpElicitationBridge !== undefined ? { mcpElicitationBridge } : {}),
-              advertiseRewind: true,
               advertiseCompaction: true,
               ...(advertisePromptSuggestions ? { advertisePromptSuggestions: true } : {}),
               resolveSessionSetup: makeResolveSessionSetup({
