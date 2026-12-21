@@ -135,6 +135,10 @@ describe("normalizeModelSlug", () => {
     expect(normalizeModelSlug("claude-opus-7.1", claude)).toBe("claude-opus-7-1");
     expect(normalizeModelSlug("claude-opus-7-1[1m]", claude)).toBe("claude-opus-7-1[1m]");
     expect(normalizeModelSlug("fable-5.3")).toBe("fable-5.3");
+    expect(normalizeModelSlug("sonnet-5.6", claude)).toBe("claude-sonnet-5-6");
+    expect(normalizeModelSlug("claude-sonnet-5-6[1m]", claude)).toBe("claude-sonnet-5-6");
+    expect(normalizeModelSlug("opus-5.6", claude)).toBe("claude-opus-5-6");
+    expect(normalizeModelSlug("claude-opus-5-6[1m]", claude)).toBe("claude-opus-5-6");
     expect(normalizeModelSlug("sonnet-5.5", claude)).toBe("claude-sonnet-5-5");
     expect(normalizeModelSlug("claude-sonnet-5-5[1m]", claude)).toBe("claude-sonnet-5-5");
     expect(normalizeModelSlug("sonnet-5", claude)).toBe("claude-sonnet-5");

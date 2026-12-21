@@ -401,17 +401,29 @@ Fable has content-based fallback for some cybersecurity, biology, chemistry, and
 requests. If a request is flagged, Claude Code may switch that session to Opus and show a transcript
 notice. This can happen from repository context alone in security-heavy or biology-heavy workspaces.
 
+## Claude Opus And Sonnet 5.6
+
+Threadlines shows Claude Opus 5.6 (`claude-opus-5-6`) and Claude Sonnet 5.6 (`claude-sonnet-5-6`)
+when the configured Claude Code binary is `2.1.354` or newer. That version also points the bare
+`opus` and `sonnet` aliases at them. Both have a native 1M context window and support `low` through
+`max` effort. They reason at Medium unless you pick another level, because that is Claude Code's own
+default for them.
+
+Fast Mode on Opus 5.6 depends on the account. Anthropic offers it on Google Cloud, but not on Claude
+subscriptions or the Claude API, so the picker shows the switch only when Claude Code reports it.
+Opus 5.5 keeps Fast Mode on subscriptions and the API.
+
 ## Claude Opus 5 And 5.5, And Live Model Discovery
 
 Threadlines shows Claude Opus 5.5 when the configured Claude Code binary is `2.1.280` or newer, and
 Claude Opus 5 from `2.1.219`. The canonical model ids are `claude-opus-5-5` and `claude-opus-5`.
-Claude Code `2.1.280` makes Opus 5.5 the model its bare `opus` alias resolves to. Threadlines gives
-a bare `opus` no meaning of its own; `opus-5` still means Claude Opus 5. Both use a native 1M context
-window, support `low` through `max` effort, and expose Claude Code fast mode.
+Claude Code `2.1.280` through `2.1.353` resolve their bare `opus` alias to Opus 5.5. Threadlines
+gives a bare `opus` no meaning of its own; `opus-5` still means Claude Opus 5. Both use a native 1M
+context window, support `low` through `max` effort, and expose Claude Code fast mode.
 
-Claude Code lists native-1M models only as `<model>[1m]` and labels its `default` row
-"Default (recommended)". Threadlines strips the suffix for known native-1M models and always names
-a live model from its id, so the picker shows the model name rather than the alias label.
+Older Claude Code versions list native-1M models only as `<model>[1m]`, and the `default` row carries a
+label such as "Default (recommended)". Threadlines strips the suffix for known native-1M models and
+always names a live model from its id, so the picker shows the model name rather than the alias label.
 
 Threadlines also reads the model catalog returned by Claude Agent SDK initialization. Models reported
 by the active Claude account appear before Threadlines' curated historical catalog, and the model
