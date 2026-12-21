@@ -258,9 +258,9 @@ describe("ChatView (full app): Fleet and computer links", () => {
       let allowed = false;
       let forceAllowed = false;
       const fleetUpdate = vi.fn(async ({ command }: FleetUpdateRequest) => {
-        if (command.action === "access") {
-          if (command.allowed !== undefined) allowed = command.allowed;
-          forceAllowed = allowed ? (command.forceAllowed ?? forceAllowed) : false;
+        if (command.action === "access" && command.allowed !== undefined) {
+          allowed = command.allowed;
+          forceAllowed = allowed ? command.forceAllowed === true : false;
         }
         return {
           ...desktopStatus(),
@@ -275,37 +275,27 @@ describe("ChatView (full app): Fleet and computer links", () => {
       });
       await expect.element(grant).not.toBeChecked();
       await grant.click();
+      await expect
+        .element(page.getByText(/including while threads or terminals are active/i))
+        .toBeVisible();
       await page.getByRole("button", { name: "Allow updates", exact: true }).click();
       await expect.element(grant).toBeChecked();
       expect(fleetUpdate).toHaveBeenCalledWith({
         environmentId: LOCAL_ENVIRONMENT_ID,
-        command: { action: "access", sessionId: session.sessionId, allowed: true },
-      });
-      const forceGrant = page.getByRole("switch", {
-        name: "Allow Kitchen phone to force restart Threadlines on Local environment",
-      });
-      await expect.element(forceGrant).not.toBeChecked();
-      await forceGrant.click();
-      await page.getByRole("button", { name: "Allow force restarts", exact: true }).click();
-      await expect.element(forceGrant).toBeChecked();
-      expect(fleetUpdate).toHaveBeenCalledWith({
-        environmentId: LOCAL_ENVIRONMENT_ID,
         command: {
           action: "access",
           sessionId: session.sessionId,
+          allowed: true,
           forceAllowed: true,
         },
       });
-      await forceGrant.click();
-      await expect.element(forceGrant).not.toBeChecked();
-      expect(fleetUpdate).toHaveBeenCalledWith({
-        environmentId: LOCAL_ENVIRONMENT_ID,
-        command: {
-          action: "access",
-          sessionId: session.sessionId,
-          forceAllowed: false,
-        },
-      });
+      await expect
+        .element(
+          page.getByRole("switch", {
+            name: "Allow Kitchen phone to force restart Threadlines on Local environment",
+          }),
+        )
+        .not.toBeInTheDocument();
       await grant.click();
       await expect.element(grant).not.toBeChecked();
       await page.getByRole("button", { name: "Remove access", exact: true }).click();

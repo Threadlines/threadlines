@@ -211,7 +211,7 @@ export function FleetDesktopRow({
         : canForce
           ? `Busy with ${status.blockers.join(", ")}.${continueAfterRestart ? " Continue after a restart is on." : " Continue after a restart is off."}`
           : needsForcePermission
-            ? `Waiting for ${status.blockers.join(", ")}. Ask the owner of ${label} to allow restarting with active work in Fleet, or wait until idle.`
+            ? `Waiting for ${status.blockers.join(", ")}. Update ${label} or allow restarting with active work on ${label} in Fleet, or wait until idle.`
             : `Waiting for ${status.blockers.join(", ")}. Finish work or close busy terminals on ${label} first.`
       : "";
   return (
@@ -325,7 +325,7 @@ export function FleetDesktopRow({
                     ? offer.force && hardBlocked
                       ? `Waiting for ${hardBlockers.join(", ")}. ${label} cannot restart until that finishes.`
                       : offer.force && needsForcePermission
-                        ? `Ask the owner of ${label} to allow restarting with active work in Fleet.`
+                        ? `Update ${label} or allow restarting with active work on ${label} in Fleet.`
                         : blockers
                     : forcing
                       ? continueAfterRestart
