@@ -136,6 +136,8 @@ const CLAUDE_MODEL_MINIMUM_VERSIONS: ReadonlyArray<readonly [slug: string, versi
   ["claude-sonnet-5-5", "2.1.284"],
   ["claude-haiku-5-5", "2.1.293"],
   ["claude-fable-5-2", "2.1.321"],
+  ["claude-opus-5-6", "2.1.354"],
+  ["claude-sonnet-5-6", "2.1.354"],
 ];
 const CLAUDE_FABLE_5_DESCRIPTION = "Most capable for the hardest and longest-running tasks.";
 const CLAUDE_ULTRACODE_DESCRIPTION =
@@ -166,6 +168,14 @@ const CLAUDE_EFFORT_OPTIONS = {
     { value: "xhigh", label: "Extra High" },
     { value: "max", label: "Max" },
   ],
+  // Claude Code runs Sonnet 5.6 at medium effort unless told otherwise.
+  sonnet56: [
+    { value: "low", label: "Low" },
+    { value: "medium", label: "Medium", isDefault: true },
+    { value: "high", label: "High" },
+    { value: "xhigh", label: "Extra High" },
+    { value: "max", label: "Max" },
+  ],
   // Claude Code runs Sonnet 5.5 at medium effort unless told otherwise.
   sonnet55: [
     { value: "low", label: "Low" },
@@ -186,6 +196,14 @@ const CLAUDE_EFFORT_OPTIONS = {
     { value: "low", label: "Low" },
     { value: "medium", label: "Medium" },
     { value: "high", label: "High", isDefault: true },
+    { value: "xhigh", label: "Extra High" },
+    { value: "max", label: "Max" },
+  ],
+  // Claude Code runs Opus 5.6 at medium effort unless told otherwise.
+  opus56: [
+    { value: "low", label: "Low" },
+    { value: "medium", label: "Medium", isDefault: true },
+    { value: "high", label: "High" },
     { value: "xhigh", label: "Extra High" },
     { value: "max", label: "Max" },
   ],
@@ -236,6 +254,12 @@ const CLAUDE_EFFORT_OPTIONS = {
     { value: "max", label: "Max" },
   ],
 } as const;
+
+const CLAUDE_FAST_MODE_OPTION = buildBooleanOptionDescriptor({
+  id: "fastMode",
+  label: "Fast Mode",
+  description: CLAUDE_FAST_MODE_DESCRIPTION,
+});
 
 // Ultracode runs on any model with Extra High effort; Claude Code reports it
 // unavailable elsewhere.
@@ -300,6 +324,21 @@ const BUILT_IN_MODEL_DEFINITIONS: ReadonlyArray<ServerProviderModel> = [
     }),
   },
   {
+    slug: "claude-sonnet-5-6",
+    name: "Claude Sonnet 5.6",
+    isCustom: false,
+    capabilities: createModelCapabilities({
+      optionDescriptors: [
+        buildSelectOptionDescriptor({
+          id: "effort",
+          label: "Reasoning",
+          options: CLAUDE_EFFORT_OPTIONS.sonnet56,
+        }),
+        CLAUDE_ULTRACODE_OPTION,
+      ],
+    }),
+  },
+  {
     slug: "claude-sonnet-5-5",
     name: "Claude Sonnet 5.5",
     isCustom: false,
@@ -324,6 +363,22 @@ const BUILT_IN_MODEL_DEFINITIONS: ReadonlyArray<ServerProviderModel> = [
           id: "effort",
           label: "Reasoning",
           options: CLAUDE_EFFORT_OPTIONS.sonnet5,
+        }),
+        CLAUDE_ULTRACODE_OPTION,
+      ],
+    }),
+  },
+  {
+    slug: "claude-opus-5-6",
+    name: "Claude Opus 5.6",
+    isCustom: false,
+    // Fast Mode depends on the account: see CLAUDE_REPORTED_FAST_MODE_SLUGS.
+    capabilities: createModelCapabilities({
+      optionDescriptors: [
+        buildSelectOptionDescriptor({
+          id: "effort",
+          label: "Reasoning",
+          options: CLAUDE_EFFORT_OPTIONS.opus56,
         }),
         CLAUDE_ULTRACODE_OPTION,
       ],
@@ -551,6 +606,34 @@ function withoutFastModeDescriptor(model: ServerProviderModel): ServerProviderMo
         (descriptor) => descriptor.id !== "fastMode",
       ),
     },
+  };
+}
+
+/**
+ * Hand-written models that run fast on some accounts only: Opus 5.6 does on
+ * Google Cloud, but not on a Claude subscription or the Claude API. They get
+ * Fast Mode when Claude Code reports it. Other entries decide for themselves,
+ * since an older Claude Code still reports it for a model that has lost it.
+ */
+const CLAUDE_REPORTED_FAST_MODE_SLUGS: ReadonlySet<string> = new Set(["claude-opus-5-6"]);
+
+/** A hand-written model's options, with Fast Mode where this account has it. */
+function curatedClaudeCapabilities(
+  curated: ServerProviderModel | undefined,
+  reported: ClaudeModelInfo,
+): ModelCapabilities | undefined {
+  const capabilities = curated?.capabilities ?? undefined;
+  if (
+    !curated ||
+    !capabilities ||
+    reported.supportsFastMode !== true ||
+    !CLAUDE_REPORTED_FAST_MODE_SLUGS.has(curated.slug)
+  ) {
+    return capabilities;
+  }
+  return {
+    ...capabilities,
+    optionDescriptors: [...(capabilities.optionDescriptors ?? []), CLAUDE_FAST_MODE_OPTION],
   };
 }
 
@@ -1187,8 +1270,10 @@ const CLAUDE_NATIVE_1M_MODEL_SLUGS: ReadonlySet<string> = new Set([
   "claude-fable-5-2",
   "claude-fable-5-1",
   "claude-fable-5",
+  "claude-opus-5-6",
   "claude-opus-5-5",
   "claude-opus-5",
+  "claude-sonnet-5-6",
   "claude-sonnet-5-5",
   "claude-sonnet-5",
   "claude-haiku-5-5",
@@ -1258,13 +1343,7 @@ function claudeDiscoveredModelCapabilities(model: ClaudeModelInfo): ModelCapabil
     optionDescriptors.push(CLAUDE_ULTRACODE_OPTION);
   }
   if (model.supportsFastMode === true) {
-    optionDescriptors.push(
-      buildBooleanOptionDescriptor({
-        id: "fastMode",
-        label: "Fast Mode",
-        description: CLAUDE_FAST_MODE_DESCRIPTION,
-      }),
-    );
+    optionDescriptors.push(CLAUDE_FAST_MODE_OPTION);
   }
 
   return createModelCapabilities({ optionDescriptors });
@@ -1311,7 +1390,7 @@ function mergeClaudeDiscoveredModels(
     ];
     const isDefault = existing?.isDefault === true || discovered.value.trim() === "default";
     const capabilities =
-      curated?.capabilities ??
+      curatedClaudeCapabilities(curated, discovered) ??
       existing?.capabilities ??
       ultracodeCapabilitiesForVersion(claudeDiscoveredModelCapabilities(discovered), version);
     const supportedRuntimeModes =

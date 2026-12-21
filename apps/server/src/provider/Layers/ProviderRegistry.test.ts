@@ -5287,12 +5287,122 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             fable52.capabilities.optionDescriptors?.map((descriptor) => descriptor.id),
             ["effort", "ultracode", "fastMode"],
           );
-          assert.strictEqual(status.message, undefined);
+          // Every model up to this version is in; only the newer 5.6 models are not.
+          assert.strictEqual(
+            status.message,
+            "Claude Code v2.1.321 is too old for Claude Opus 5.6. Upgrade to v2.1.354 or newer to access it.",
+          );
         }).pipe(
           Effect.provide(
             mockSpawnerLayer((args) => {
               const joined = args.join(" ");
               if (joined === "--version") return { stdout: "2.1.321\n", stderr: "", code: 0 };
+              if (joined === "auth status")
+                return { stdout: '{"loggedIn":true}\n', stderr: "", code: 0 };
+              throw new Error(`Unexpected args: ${joined}`);
+            }),
+          ),
+        ),
+      );
+
+      // Claude Code 2.1.354 lists both without a `[1m]` suffix and runs them at
+      // Medium unless told otherwise. It reports Fast Mode for Opus 5.6 on
+      // Google Cloud, but not on a Claude subscription or the Claude API.
+      it.effect("includes Claude Opus 5.6 and Sonnet 5.6 with the account's Fast Mode", () =>
+        Effect.gen(function* () {
+          const reported: Omit<ClaudeModelInfo, "value" | "displayName" | "description"> = {
+            supportsEffort: true,
+            supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
+            supportsAdaptiveThinking: true,
+            supportsAutoMode: true,
+          };
+          const check = (opusFastMode: { readonly supportsFastMode?: true }) =>
+            checkClaudeProviderStatus(
+              defaultClaudeSettings,
+              claudeCapabilities({
+                models: [
+                  {
+                    ...reported,
+                    ...opusFastMode,
+                    value: "default",
+                    resolvedModel: "claude-opus-5-6",
+                    displayName: "Default (recommended)",
+                    description: "Use the default model (currently Opus 5.6)",
+                  },
+                  {
+                    ...reported,
+                    ...opusFastMode,
+                    value: "opus",
+                    resolvedModel: "claude-opus-5-6",
+                    displayName: "Opus",
+                    description: "Opus 5.6 · For complex work and everyday tasks",
+                  },
+                  {
+                    ...reported,
+                    value: "sonnet",
+                    resolvedModel: "claude-sonnet-5-6",
+                    displayName: "Sonnet",
+                    description: "Sonnet 5.6 · Most efficient for simpler tasks",
+                  },
+                  // Opus 4.8 lost Fast Mode; a CLI that still reports it is not believed.
+                  {
+                    ...reported,
+                    supportsFastMode: true,
+                    value: "claude-opus-4-8",
+                    displayName: "Opus 4.8",
+                    description: "Opus 4.8 · Legacy",
+                  },
+                ],
+              }),
+            );
+          const optionIds = (status: ServerProviderDraft, slug: string) =>
+            status.models
+              .find((model) => model.slug === slug)
+              ?.capabilities?.optionDescriptors?.map((descriptor) => descriptor.id);
+
+          const status = yield* check({});
+          assert.deepStrictEqual(
+            status.models
+              .filter((model) => /-5-6/.test(model.slug))
+              .map((model) => [model.slug, model.name, model.isDefault === true]),
+            [
+              ["claude-opus-5-6", "Claude Opus 5.6", true],
+              ["claude-sonnet-5-6", "Claude Sonnet 5.6", false],
+            ],
+          );
+          for (const slug of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
+            const effortDescriptor = status.models
+              .find((model) => model.slug === slug)
+              ?.capabilities?.optionDescriptors?.find((descriptor) => descriptor.id === "effort");
+            assert.deepStrictEqual(
+              effortDescriptor?.type === "select" ? effortDescriptor.options : undefined,
+              [
+                { id: "low", label: "Low" },
+                { id: "medium", label: "Medium", isDefault: true },
+                { id: "high", label: "High" },
+                { id: "xhigh", label: "Extra High" },
+                { id: "max", label: "Max" },
+              ],
+            );
+            assert.deepStrictEqual(optionIds(status, slug), ["effort", "ultracode"]);
+          }
+          assert.strictEqual(status.message, undefined);
+
+          const onGoogleCloud = yield* check({ supportsFastMode: true });
+          assert.deepStrictEqual(optionIds(onGoogleCloud, "claude-opus-5-6"), [
+            "effort",
+            "ultracode",
+            "fastMode",
+          ]);
+          assert.strictEqual(
+            optionIds(onGoogleCloud, "claude-opus-4-8")?.includes("fastMode"),
+            false,
+          );
+        }).pipe(
+          Effect.provide(
+            mockSpawnerLayer((args) => {
+              const joined = args.join(" ");
+              if (joined === "--version") return { stdout: "2.1.354\n", stderr: "", code: 0 };
               if (joined === "auth status")
                 return { stdout: '{"loggedIn":true}\n', stderr: "", code: 0 };
               throw new Error(`Unexpected args: ${joined}`);
@@ -6133,21 +6243,27 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             claudeCapabilities({
               models: [
                 {
-                  value: "fable",
-                  resolvedModel: "claude-fable-5-2",
-                  displayName: "Fable",
-                  description: "Fable 5.2",
+                  value: "opus",
+                  resolvedModel: "claude-opus-5-6",
+                  displayName: "Opus",
+                  description: "Opus 5.6",
                   supportsEffort: true,
                   supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
                   supportsAdaptiveThinking: true,
                   supportsAutoMode: true,
                 },
+                {
+                  value: "sonnet",
+                  resolvedModel: "claude-sonnet-5-6",
+                  displayName: "Sonnet",
+                  description: "Sonnet 5.6",
+                },
               ],
             }),
           );
-          const fable52 = status.models.find((model) => model.slug === "claude-fable-5-2");
-          assert.strictEqual(fable52?.name, "Claude Fable 5.2");
-          const effortDescriptor = fable52?.capabilities?.optionDescriptors?.find(
+          const opus56 = status.models.find((model) => model.slug === "claude-opus-5-6");
+          assert.strictEqual(opus56?.name, "Claude Opus 5.6");
+          const effortDescriptor = opus56?.capabilities?.optionDescriptors?.find(
             (descriptor) => descriptor.id === "effort",
           );
           assert.deepStrictEqual(
@@ -6162,7 +6278,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             ],
           );
           assert.strictEqual(
-            fable52?.capabilities?.optionDescriptors?.some(
+            opus56?.capabilities?.optionDescriptors?.some(
               (descriptor) => descriptor.id === "fastMode",
             ),
             false,
@@ -6173,7 +6289,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
           Effect.provide(
             mockSpawnerLayer((args) => {
               const joined = args.join(" ");
-              if (joined === "--version") return { stdout: "2.1.319\n", stderr: "", code: 0 };
+              if (joined === "--version") return { stdout: "2.1.353\n", stderr: "", code: 0 };
               if (joined === "auth status")
                 return { stdout: '{"loggedIn":true}\n', stderr: "", code: 0 };
               throw new Error(`Unexpected args: ${joined}`);
@@ -6344,6 +6460,37 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             mockSpawnerLayer((args) => {
               const joined = args.join(" ");
               if (joined === "--version") return { stdout: "2.1.319\n", stderr: "", code: 0 };
+              if (joined === "auth status")
+                return { stdout: '{"loggedIn":true}\n', stderr: "", code: 0 };
+              throw new Error(`Unexpected args: ${joined}`);
+            }),
+          ),
+        ),
+      );
+
+      it.effect("hides Claude Opus 5.6 and Sonnet 5.6 before the version that exposes them", () =>
+        Effect.gen(function* () {
+          const status = yield* checkClaudeProviderStatus(
+            defaultClaudeSettings,
+            claudeCapabilities(),
+          );
+          assert.deepStrictEqual(
+            status.models.filter((model) => /-5-6/.test(model.slug)),
+            [],
+          );
+          assert.strictEqual(
+            status.models.some((model) => model.slug === "claude-opus-5-5"),
+            true,
+          );
+          assert.strictEqual(
+            status.message,
+            "Claude Code v2.1.353 is too old for Claude Opus 5.6. Upgrade to v2.1.354 or newer to access it.",
+          );
+        }).pipe(
+          Effect.provide(
+            mockSpawnerLayer((args) => {
+              const joined = args.join(" ");
+              if (joined === "--version") return { stdout: "2.1.353\n", stderr: "", code: 0 };
               if (joined === "auth status")
                 return { stdout: '{"loggedIn":true}\n', stderr: "", code: 0 };
               throw new Error(`Unexpected args: ${joined}`);
