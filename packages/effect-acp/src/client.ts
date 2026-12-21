@@ -101,13 +101,6 @@ export interface AcpClientShape {
       payload: AcpSchema.ForkSessionRequest,
     ) => Effect.Effect<AcpSchema.ForkSessionResponse, AcpError.AcpError>;
     /**
-     * Rewinds a session to an advertised cursor.
-     * @see https://agentclientprotocol.com/protocol/schema#session/rewind
-     */
-    readonly rewindSession: (
-      payload: AcpSchema.RewindSessionRequest,
-    ) => Effect.Effect<AcpSchema.RewindSessionResponse, AcpError.AcpError>;
-    /**
      * Sets a session title.
      * @see https://agentclientprotocol.com/protocol/schema#session/set_title
      */
@@ -527,7 +520,6 @@ export const make = Effect.fn("effect-acp/AcpClient.make")(function* (
       loadSession: (payload) => callRpc(rpc[AGENT_METHODS.session_load](payload)),
       listSessions: (payload) => callRpc(rpc[AGENT_METHODS.session_list](payload)),
       forkSession: (payload) => callRpc(rpc[AGENT_METHODS.session_fork](payload)),
-      rewindSession: (payload) => callRpc(rpc[AGENT_METHODS.session_rewind](payload)),
       setSessionTitle: (payload) => callRpc(rpc[AGENT_METHODS.session_set_title](payload)),
       quotaStatus: (payload) => callRpc(rpc[AGENT_METHODS.quota_status](payload)),
       resumeSession: (payload) => callRpc(rpc[AGENT_METHODS.session_resume](payload)),

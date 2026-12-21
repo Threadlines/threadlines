@@ -426,9 +426,6 @@ export interface AcpSessionRuntimeShape {
   readonly setTitle: (
     title: string,
   ) => Effect.Effect<EffectAcpSchema.SetSessionTitleResponse, EffectAcpErrors.AcpError>;
-  readonly rewind: (
-    cursor: EffectAcpSchema.CursorUpdate,
-  ) => Effect.Effect<EffectAcpSchema.RewindSessionResponse, EffectAcpErrors.AcpError>;
   readonly quotaStatus: Effect.Effect<
     EffectAcpSchema.QuotaStatusResponse | undefined,
     EffectAcpErrors.AcpError
@@ -507,7 +504,6 @@ export interface AcpSessionInOrderWork {
 export type AcpSessionRuntimeEvent =
   | AcpParsedSessionEvent
   | { readonly _tag: "QuotaStatus"; readonly snapshot: EffectAcpSchema.QuotaStatusResponse }
-  | { readonly _tag: "CursorEntity"; readonly key: string }
   | AcpSessionEventStreamBarrier
   | AcpSessionInOrderWork
   | AcpSessionToolCallTracked
@@ -787,7 +783,6 @@ const makeAcpSessionRuntime = (
     // its items would collide with the ones persisted by the previous run.
     let currentItemIdScope = options.resumeSessionId ? `:r${Date.now().toString(36)}` : "";
     let quotaHandlerRegistered = false;
-    let lastEntity: string | undefined;
     yield* acp.handleSessionUpdate((received) =>
       Effect.gen(function* () {
         const notification = options.normalizeSessionUpdate?.(received) ?? received;
@@ -796,19 +791,6 @@ const makeAcpSessionRuntime = (
           const handler = yield* Ref.get(foreignUpdateHandlerRef);
           if (handler) yield* handler(notification);
           return;
-        }
-        // A cursor may arrive long after the entity it names. Associate the
-        // first chunk with its live turn, without replaying loaded history.
-        if (
-          options.clientCapabilities?.session?.cursors &&
-          ((yield* Ref.get(promptsInFlightRef)) === 1 ||
-            ((yield* Ref.get(liveOutsidePromptRef)) && !(yield* Ref.get(replayingHistoryRef))))
-        ) {
-          const key = cursorEntityKey(notification.update);
-          if (key !== undefined && key !== lastEntity) {
-            lastEntity = key;
-            yield* Queue.offer(eventQueue, { _tag: "CursorEntity", key });
-          }
         }
         const contextUsage = options.contextUsage;
         const usedTokens = contextUsage?.usedTokens(notification);
@@ -1639,23 +1621,6 @@ const makeAcpSessionRuntime = (
             acp.agent.setSessionTitle(payload),
           );
         }),
-      rewind: (cursor) =>
-        Effect.gen(function* () {
-          const { sessionId } = yield* getStartedState;
-          if (
-            initializeClientCapabilities.session?.rewind == null ||
-            cursor.capabilities?.rewind == null
-          )
-            return yield* EffectAcpErrors.AcpRequestError.invalidParams(
-              "Cursor does not support rewind",
-            );
-          const payload = { sessionId, cursorId: cursor.cursorId };
-          return yield* runLoggedRequest(
-            "session/rewind",
-            payload,
-            acp.agent.rewindSession(payload),
-          );
-        }),
       getModeState: Ref.get(modeStateRef),
       getConfigOptions: readConfigOptions,
       prompt: (payload) =>
@@ -1868,25 +1833,6 @@ function configOptionCurrentValueMatches(
   return currentValue.trim() === String(value).trim();
 }
 
-function cursorEntityKey(update: EffectAcpSchema.SessionUpdate) {
-  switch (update.sessionUpdate) {
-    case "agent_message_chunk":
-    case "agent_thought_chunk":
-    case "session_message_chunk":
-    case "session_message":
-      return update.messageId != null
-        ? update.sessionUpdate.replace(/_chunk$/, "") + ":" + update.messageId
-        : undefined;
-    case "tool_call":
-      return "tool_call:" + update.toolCallId;
-    case "compaction_update":
-    case "compaction_summary_chunk":
-      return "compaction:" + update.compactionId;
-    default:
-      return undefined;
-  }
-}
-
 const isPromptContentEvent = (event: AcpParsedSessionEvent): boolean =>
   event._tag === "ContentDelta" ||
   event._tag === "ReasoningDelta" ||
@@ -1952,7 +1898,6 @@ const handleSessionUpdate = ({
     }
     const live = (yield* Ref.get(promptsInFlightRef)) > 0 || (yield* Ref.get(liveOutsidePromptRef));
     for (const event of parsed.events) {
-      if (event._tag === "UserMessage" && (yield* Ref.get(promptsInFlightRef)) !== 1) continue;
       if (!live && isPromptContentEvent(event)) {
         // History replay after session/load (or stray output between
         // turns): the transcript already holds it, so it must not be

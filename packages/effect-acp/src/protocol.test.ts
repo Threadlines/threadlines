@@ -669,6 +669,38 @@ it.layer(NodeServices.layer)("effect-acp protocol", (it) => {
       assert.equal(buffered._tag, "None");
     }),
   );
+
+  it.effect("skips the retired session_rewound update without ending the connection", () =>
+    Effect.gen(function* () {
+      const { stdio, input } = yield* makeInMemoryStdio();
+      const handled = yield* Deferred.make<AcpProtocol.AcpIncomingNotification>();
+      const ended = yield* Deferred.make<AcpError.AcpError>();
+      yield* AcpProtocol.makeAcpPatchedProtocol({
+        stdio,
+        serverRequestMethods: new Set(),
+        bufferNotifications: false,
+        onNotification: (notification) =>
+          Deferred.succeed(handled, notification).pipe(Effect.asVoid),
+        onTermination: (error) => Deferred.succeed(ended, error).pipe(Effect.asVoid),
+      });
+      for (const update of [
+        { sessionUpdate: "session_rewound", cursorId: "point" },
+        { sessionUpdate: "plan", entries: [] },
+      ]) {
+        yield* Queue.offer(
+          input,
+          new TextEncoder().encode(
+            `${JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s", update } })}\n`,
+          ),
+        );
+      }
+      const seen = yield* Effect.raceFirst(Deferred.await(handled), Deferred.await(ended));
+      assert.equal(seen._tag, "SessionUpdate");
+      if (seen._tag === "SessionUpdate") {
+        assert.equal(seen.params.update.sessionUpdate, "plan");
+      }
+    }),
+  );
 });
 
 it("decodes prompt responses with an agent's own stop reasons and partial usage", () => {

@@ -258,69 +258,69 @@ const asset = (
   };
 };
 
-const BUILD_1_5_31 = "1.5.31-6688508300099584";
+const BUILD_1_6_1 = "1.6.1-5833254750781440";
 
 /**
- * Google's 1.5.31 builds, from the update feed on 2026-12-15. Archive and
+ * Google's 1.6.1 builds, from the update feed on 2026-12-21. Archive and
  * unpacked executable sizes were verified directly against Google's downloads.
  */
 export const ANTIGRAVITY_RELEASE: AntigravityRelease = {
-  version: "1.5.31",
+  version: "1.6.1",
   assets: {
     "darwin-arm64": asset(
       "darwin-arm64",
-      BUILD_1_5_31,
-      "2020075cd98915b64e9dbeb2344ad774e6b1119b568473b492e94c7943f2524d80d2f9b31f685b1c1a84e55d89c8648d9ef8dc6b25221bd3e3968b7b01fce76b",
-      102_184_103,
-      285_299_280,
+      BUILD_1_6_1,
+      "d520f3b82986213f36b05220ce6fd4b249b4d41a5ac6b18de3db81631d79bbb6cf996550ebe74e7c46c638e11e9e01a3af05a9d95c375df4be956aac4c961e78",
+      106_988_835,
+      300_404_064,
     ),
     "darwin-x64": asset(
       "darwin-x64",
-      BUILD_1_5_31,
-      "02c0d1ba73a8f0b8f5971463d8188aad4f9a21cf29d159b90ec0f3f2166e4ecbb8943734b3dbd4c29255f7882eb524ddde77fabd82be305334e7b7093ed5dcf4",
-      109_273_394,
-      299_104_256,
+      BUILD_1_6_1,
+      "9c1679e9c8bee175a1bfea011b31df1621e3078a9f60e5d4b83a065f64af80f08617b9d40d98d50574a8d09345b6c1cb2ccf62a5f292ca009386ca8d7cb7215e",
+      114_707_942,
+      315_486_432,
     ),
     "linux-arm64": asset(
       "linux-arm64",
-      BUILD_1_5_31,
-      "1d9356f01104f43ad851009ad0afd28edf909fe8e3d217469714841a44e38f788617468fa46990b95a53d3e56b7fe3602b76dc8781364215ddd6d498cd1527b9",
-      115_205_542,
-      331_633_640,
+      BUILD_1_6_1,
+      "285b61051acd1d6ff45caf837e7ec8c967fd19ebaae3f9f497f1e1518d90c7eed0cff59a5d210d59f52488655868e405f4fef4cd3d9c9908cd7288edf75cd474",
+      120_072_918,
+      347_755_496,
     ),
     "linux-x64": asset(
       "linux-x64",
-      BUILD_1_5_31,
-      "b9ac5518d117a83a2e785a9d8e82f923a3b90fc2babf412fce90d374d82627a1b40e3b54896420e70b2cb2ecbdd92ba83f14b1400ca543d377da1ade3437bb9b",
-      125_675_469,
-      352_691_176,
+      BUILD_1_6_1,
+      "30b9f46b8d3574f6b264ea4599d98ef026e32b46e0bcb1605221d8e2796968adf7ab5e5fafefde73719bca5fc3cc481fdc2716061d0463c76961533e3ebcf2c0",
+      130_971_707,
+      369_959_912,
     ),
     "linux-arm64-musl": asset(
       "linux-arm64-musl",
-      BUILD_1_5_31,
-      "7be88be634e9bfa30189c5660c71ef2f0e5b24392c4468ae96b83dbb331880b79b68c7afee190c74f891a7486d52b22da5cea8d9dd71246f30f6ec0269cdb00e",
-      110_232_030,
-      301_082_112,
+      BUILD_1_6_1,
+      "cb52ad3c4b7a4886b4b31c06b884843680d044aa182d27f45dc93a83e318f89adba92eb95f97747e4ec5e5b1f346fd96dd196a062ad6e297e5fc0ac9b6775134",
+      114_915_072,
+      316_011_520,
     ),
     "linux-x64-musl": asset(
       "linux-x64-musl",
-      BUILD_1_5_31,
-      "11a0ce133eaa77ecfe392b569a25eea1fda26f2a468d975f466dddb16b943c5699d522681913106d2b36f375af59cc3c2878196385224a9208e1dd60e1b5a0f6",
-      117_681_290,
-      317_887_192,
+      BUILD_1_6_1,
+      "3083fa3981831e7d5e232e789fbf10fe8fe890448f223b8a2910991846904cc463760535d1f854649ea95e12996116b435c086dc9cff0b0af5241516ed03cd3a",
+      122_875_495,
+      334_031_960,
     ),
     "win32-arm64": asset(
       "win32-arm64",
-      BUILD_1_5_31,
-      "e9f3d0af2140893a09ce23d8d636b40ce84602fdd8dae3a678f3322a5639ab7d9add53beb5d0e9b864cd78b1ef77135635992ec8f380d022053d8899363db2b6",
-      289_599_216,
+      BUILD_1_6_1,
+      "18eead16d6bb0a533528c36ac4f124551247a20ab1893fb993c63cd1c985f99912a349ffc662b8ed8922f8aeb857cd298a4d4ca98fd293113eb477be984d87c3",
+      305_056_088,
       undefined,
     ),
     "win32-x64": asset(
       "win32-x64",
-      BUILD_1_5_31,
-      "3908c615d207cade5a119d94c91dfd00de7e23013fffa5fc7892911991de0fe9a24bd4b0a68a191fdf0cc510d44eb03dfd1ddd801973ee62bc5218986782a65f",
-      308_200_680,
+      BUILD_1_6_1,
+      "1bc7d46da13a31c3520b108b31409274403a8dcb54266cd72e83e7415d5803d2542364e1880f0ddb51aa8de537a6e989bc4f0265a854c127e3ef2d5cfa31c410",
+      325_098_784,
       undefined,
     ),
   },
