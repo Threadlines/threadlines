@@ -235,6 +235,7 @@ import {
   liveCheckBacks,
   nextCheckBack,
 } from "./checkBacks";
+import { useLocalDayStartMs } from "../../hooks/useLocalDayStartMs";
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
 import {
   deriveDisplayedUserMessageState,
@@ -252,7 +253,7 @@ import {
 import { cn, pluralize } from "~/lib/utils";
 import { useUiStateStore } from "~/uiStateStore";
 import { type TimestampFormat } from "@threadlines/contracts/settings";
-import { formatDateAndTime, formatTimestamp } from "../../timestampFormat";
+import { formatDateAndTime, formatTimestamp, uses12HourClock } from "../../timestampFormat";
 import { useSettings } from "../../hooks/useSettings";
 import { useStreamingHeightFloor } from "../../hooks/useStreamingHeightFloor";
 import {
@@ -348,6 +349,7 @@ export type OpenThread = (
 ) => void;
 
 interface TimelineRowSharedState {
+  formatTimestamp: (iso: string) => string;
   timestampFormat: TimestampFormat;
   /** Room agents by `roomAgentKey`; null outside rooms. */
   roomAgents: ReadonlyMap<string, RoomAgentLabel> | null;
@@ -2521,8 +2523,10 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     verificationActions,
   ]);
 
+  const todayStartMs = useLocalDayStartMs();
   const sharedState = useMemo<TimelineRowSharedState>(
     () => ({
+      formatTimestamp: (iso) => formatTimestamp(iso, timestampFormat, todayStartMs),
       timestampFormat,
       roomAgents,
       roomAgentNames,
@@ -2574,6 +2578,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       verificationActions,
     }),
     [
+      todayStartMs,
       timestampFormat,
       roomAgents,
       roomAgentNames,
@@ -3032,7 +3037,7 @@ function ForkContextTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "fo
             <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
               <p className="font-medium text-foreground/90">Fork context</p>
               <p className="text-xs text-muted-foreground/60">
-                {formatTimestamp(payload.createdAt, ctx.timestampFormat)}
+                {ctx.formatTimestamp(payload.createdAt)}
               </p>
             </div>
             <p className="mt-1 text-xs text-muted-foreground/75">
@@ -3290,7 +3295,7 @@ function CommandOutputTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "
               />
             )}
             footer={
-              <div className="flex items-center justify-end gap-1.5">
+              <div className="flex flex-wrap items-center justify-end gap-x-1.5">
                 <div className={USER_MESSAGE_ACTIONS_CLASS}>
                   <MessageCopyButton
                     text={row.message.text}
@@ -3300,7 +3305,7 @@ function CommandOutputTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "
                 </div>
                 {canRetryFailedTurn && <RetryUserMessageButton />}
                 <p className={USER_MESSAGE_TIME_CLASS}>
-                  {formatTimestamp(row.message.createdAt, ctx.timestampFormat)}
+                  <MessageTimestamp createdAt={row.message.createdAt} />
                 </p>
               </div>
             }
@@ -3373,7 +3378,34 @@ const ANSWER_COPY_CLASS = `flex items-center ${ANSWER_ACTION_REVEAL_CLASS}`;
  * than the button), and a tap on the time or the device glyph stays there.
  */
 const USER_MESSAGE_TIME_CLASS =
-  "relative flex items-center gap-1 text-right text-xs tracking-tight tabular-nums text-muted-foreground";
+  "relative flex flex-wrap items-center justify-end gap-x-1 text-right text-xs tracking-tight tabular-nums text-muted-foreground";
+
+function MessageTimestamp({ createdAt }: { createdAt: string }) {
+  const ctx = use(TimelineRowCtx);
+  return (
+    <Popover>
+      <PopoverTrigger
+        openOnHover
+        delay={CHAT_TOOLTIP_DELAY_MS}
+        className="cursor-pointer text-balance [text-align:inherit] hover:text-foreground focus-ring"
+      >
+        <time dateTime={createdAt}>{ctx.formatTimestamp(createdAt)}</time>
+      </PopoverTrigger>
+      <PopoverPopup side="top" tooltipStyle>
+        <FullMessageTimestamp createdAt={createdAt} />
+      </PopoverPopup>
+    </Popover>
+  );
+}
+
+function FullMessageTimestamp({ createdAt }: { createdAt: string }) {
+  const { timestampFormat } = use(TimelineRowCtx);
+  return new Date(createdAt).toLocaleString(undefined, {
+    dateStyle: "full",
+    timeStyle: "medium",
+    hour12: uses12HourClock(timestampFormat),
+  });
+}
 
 /**
  * Beside the time on a message the user sent from a phone or a tablet, the
@@ -3553,7 +3585,7 @@ function UserMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "me
                 <p className={USER_MESSAGE_TIME_CLASS}>
                   <MessageTriggerLabel message={row.message} />
                   <MessageSentFromGlyph sentFrom={row.message.sentFrom} />
-                  {formatTimestamp(row.message.createdAt, ctx.timestampFormat)}
+                  <MessageTimestamp createdAt={row.message.createdAt} />
                 </p>
               </>
             }
@@ -3733,7 +3765,7 @@ function AgentMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "m
       <div
         className="min-w-0 px-1"
         data-room-agent-message="reply-echo"
-        title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
+        title={ctx.formatTimestamp(message.createdAt)}
       >
         <p className="flex min-w-0 items-center gap-1 text-xs leading-5 text-muted-foreground">
           <ReplyIcon aria-hidden className="size-3 shrink-0" />
@@ -3765,7 +3797,7 @@ function AgentMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "m
       <div
         className="group min-w-0 px-1 py-0.5"
         data-room-agent-message={message.requestKind ?? "message"}
-        title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
+        title={ctx.formatTimestamp(message.createdAt)}
       >
         <AgentAuthorLine
           agent={agentLine.agent}
@@ -3795,7 +3827,7 @@ function AgentMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "m
     <div
       className="group min-w-0 px-1 py-0.5"
       data-room-agent-message={message.requestKind ?? "message"}
-      title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
+      title={ctx.formatTimestamp(message.createdAt)}
     >
       <ChatCaption>
         <span className="min-w-0 truncate">
@@ -3896,7 +3928,7 @@ function SideQuestionStep({
       className="group flex min-w-0 items-start gap-1 px-1 py-0.5 text-muted-foreground"
       data-room-agent-message="ask"
       data-side-question=""
-      title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
+      title={ctx.formatTimestamp(message.createdAt)}
     >
       {opens ? (
         <button
@@ -3958,7 +3990,7 @@ function ThreadMessageTimelineRow({
     <div
       className="group min-w-0 px-1 py-0.5"
       data-thread-message={origin.kind}
-      title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
+      title={ctx.formatTimestamp(message.createdAt)}
     >
       <ChatCaption>
         {ctx.onOpenThread && (source.openable || source.linked) ? (
@@ -4048,7 +4080,7 @@ function OutsideAgentMessageTimelineRow({
     <div
       className="group min-w-0 px-1 py-0.5"
       data-outside-agent-message={origin.connectionId}
-      title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
+      title={ctx.formatTimestamp(message.createdAt)}
     >
       <ChatCaption>
         <CaptionName className="min-w-0 truncate" data-outside-agent-message-author="">
@@ -4116,7 +4148,7 @@ function AfterMoveMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind
     <div
       className="group min-w-0 px-1 py-0.5"
       data-after-move-message={message.id}
-      title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
+      title={ctx.formatTimestamp(message.createdAt)}
     >
       <ChatCaption>
         <CaptionName className="min-w-0 truncate">Threadlines</CaptionName>
@@ -4169,7 +4201,7 @@ function InviteMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "
     <div
       className="min-w-0 px-1 py-0.5"
       data-room-agent-message="invite"
-      title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
+      title={ctx.formatTimestamp(message.createdAt)}
     >
       <ChatCaption>
         <span className="min-w-0 truncate">
@@ -4246,7 +4278,7 @@ function SideAnswerReplyTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
       className={cn("min-w-0 truncate px-1", CHAT_CAPTION_TEXT_CLASS)}
       data-room-agent-message="side-answer-reply"
       data-chat-caption=""
-      title={formatTimestamp(message.createdAt, ctx.timestampFormat)}
+      title={ctx.formatTimestamp(message.createdAt)}
     >
       {message.requestOutcome === "cancelled" || message.notSent ? (
         <>
@@ -4556,9 +4588,7 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
           )}
           data-assistant-message-section="true"
           data-settled-note={row.settledNote ? "true" : undefined}
-          title={
-            showFooter ? undefined : formatTimestamp(row.message.createdAt, ctx.timestampFormat)
-          }
+          title={showFooter ? undefined : ctx.formatTimestamp(row.message.createdAt)}
         >
           {ctx.authorLineMessageIds.has(row.message.id) ? (
             <AgentAuthorLine
@@ -4635,20 +4665,21 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
  * nothing above it.
  */
 function AssistantTurnFooter({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
-  const { timestampFormat } = use(TimelineRowCtx);
   return (
     <div
-      className="mt-1.5 flex min-w-0 items-center gap-1.5 text-xs leading-5 text-muted-foreground tabular-nums"
+      className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs leading-5 text-muted-foreground tabular-nums"
       data-turn-footer="true"
     >
       {row.turnSummary && <TurnSummaryDetails summary={row.turnSummary} />}
-      <span className="shrink-0">{formatTimestamp(row.message.createdAt, timestampFormat)}</span>
-      <span className="ml-1 flex shrink-0 items-center gap-2">
-        {row.message.text.trim().length > 0 ? (
-          <ContinueInNewThreadButton messageId={row.message.id} className={ANSWER_BRANCH_CLASS} />
-        ) : null}
-        <AssistantCopyButton row={row} />
-      </span>
+      <div className="flex items-center gap-1.5">
+        <MessageTimestamp createdAt={row.message.createdAt} />
+        <span className="ml-1 flex shrink-0 items-center gap-2">
+          {row.message.text.trim().length > 0 ? (
+            <ContinueInNewThreadButton messageId={row.message.id} className={ANSWER_BRANCH_CLASS} />
+          ) : null}
+          <AssistantCopyButton row={row} />
+        </span>
+      </div>
     </div>
   );
 }
@@ -4699,12 +4730,12 @@ function TurnSummaryDetails({ summary }: { summary: TurnSummary }) {
     });
   }
   return parts.map((part) => (
-    <Fragment key={part.key}>
+    <span key={part.key} className="inline-flex items-center gap-1.5">
       {part.node}
       <span aria-hidden="true" className="shrink-0 text-muted-foreground/35">
         ·
       </span>
-    </Fragment>
+    </span>
   ));
 }
 
@@ -4825,19 +4856,19 @@ function SubagentReceiptTimelineRow({
         threadDriverKind={spawner?.driverKind}
       />
       <span className="flex min-w-0 flex-1 flex-col">
-        <span className="flex min-w-0 items-baseline gap-3">
-          <span className="min-w-0 flex-1 truncate text-[13px] leading-[18px] font-medium text-foreground">
+        <span className="flex min-w-0 flex-wrap items-baseline gap-x-3">
+          <span className="min-w-0 grow basis-28 truncate text-[13px] leading-[18px] font-medium text-foreground">
             {displayName}
           </span>
           {/* Shorter than the name's line, so sitting on its baseline never
               makes the line taller. */}
-          <span className="flex shrink-0 items-baseline gap-1.5 font-mono text-[10.5px] leading-[14px] text-muted-foreground tabular-nums">
+          <span className="flex max-w-full items-baseline gap-1.5 font-mono text-[10.5px] leading-[14px] text-muted-foreground tabular-nums">
             {/* The face already says whose agent it was; a narrow row keeps
                 the time and gives the model's room to the name. */}
             {row.result.model ? (
               <span className="@max-md/subagent-receipt:hidden">{row.result.model} ·</span>
             ) : null}
-            <span>{formatTimestamp(row.createdAt, ctx.timestampFormat)}</span>
+            <span>{ctx.formatTimestamp(row.createdAt)}</span>
           </span>
         </span>
         <span className="truncate text-[12px] leading-4 text-muted-foreground">
@@ -4856,9 +4887,7 @@ function SubagentReceiptTimelineRow({
     </>
   );
 
-  // A quiet filled block, the way the conversation sets a page or a turn's
-  // changed files apart from prose. 46px tall: the two lines (18px and 16px)
-  // in 6px of padding, the face centered beside them.
+  // On narrow screens a long date wraps below the name.
   const rowClassName =
     "flex w-full min-w-0 items-center gap-2.5 surface-group px-2.5 py-1.5 text-left";
 
@@ -6647,7 +6676,7 @@ const CollapsibleUserMessageBody = memo(function CollapsibleUserMessageBody(prop
       {canCollapse || onFold || props.footer ? (
         <div
           className={cn(
-            "mt-1.5 flex items-center gap-2",
+            "mt-1.5 flex flex-wrap items-center gap-x-2",
             (canCollapse || onFold) && props.footer ? "justify-between" : "justify-end",
           )}
           data-user-message-footer="true"
