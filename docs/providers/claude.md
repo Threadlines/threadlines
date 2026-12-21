@@ -105,6 +105,8 @@ is off unless you turn it on, and applies to every Claude account.
   use Code Mode usually switches to ordinary tools for good, and Threadlines clears Code Mode from
   that chat's resume state once it opens. On older Claude Code versions (or when Claude Code refuses
   a resume over a temporary error), the chat keeps Code Mode until the cause is fixed.
+- **Starting a chat.** Claude Code refuses Code Mode in a process started ahead of time, so with
+  Code Mode on, a new chat starts Claude when you send the first message instead of while you type.
 - **Auto mode.** Claude Code's safety check reads each program once before it runs, not each tool
   call the program makes, so it can't see values the program works out as it runs.
 - **Rooms.** On Claude Code 2.1.339 and later with a direct Anthropic connection, a quick side

@@ -1152,6 +1152,26 @@ describe("ClaudeAdapterLive", () => {
     }).pipe(Effect.provide(harness.layer));
   });
 
+  it.effect("starts a new Code Mode conversation cold, since a Claude spare refuses it", () => {
+    const harness = standbyHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const codeMode = { ...fresh, codeMode: true };
+      yield* adapter.warmUpStandby!(codeMode);
+      yield* TestClock.adjust("1 second");
+      const session = yield* adapter.startSession(codeMode);
+      assert.deepEqual(harness.calls, []);
+      assert.isFalse(session.standbyAdopted);
+      const settings = harness.getLastCreateQueryInput()?.options.settings;
+      assert.isObject(settings);
+      assert.equal(
+        (settings as { env?: Record<string, string> }).env?.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE,
+        "1",
+      );
+      assert.equal((session.resumeCursor as { codeMode?: unknown }).codeMode, true);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
   it.effect("closes idle Claude spares and revokes only the parked credential", () =>
     Effect.gen(function* () {
       const changes = yield* Queue.unbounded<void>();
