@@ -3320,7 +3320,10 @@ function RiseList({
 }
 
 describe("side arrivals on the real list", () => {
+  const stopWatchers = new Set<() => void>();
   afterEach(async () => {
+    for (const stop of stopWatchers) stop();
+    stopWatchers.clear();
     vi.restoreAllMocks();
     useChatFindStore.setState({ available: false, open: false, query: "" });
     queryClient.clear();
@@ -3344,6 +3347,13 @@ describe("side arrivals on the real list", () => {
   const arrival = '[data-timeline-row-kind="review-arrival"]';
   const box = () => document.querySelector<HTMLElement>("[data-side-box]");
   const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const waitForRiseToFinish = async () => {
+    await vi.waitFor(() => {
+      expect(document.querySelector("[data-side-flight],[data-side-shell]")).toBeNull();
+      expect(document.getAnimations().filter((a) => a.id === "side-rise")).toHaveLength(0);
+    }, FIND_JUMP_WAIT);
+    await nextFrames(2);
+  };
   it("shows a reviewer's reasoning level by its name", async () => {
     const test = await start();
     try {
@@ -3506,8 +3516,10 @@ describe("side arrivals on the real list", () => {
     };
     sample();
     const end = readAfterEachPaint(sample);
+    stopWatchers.add(end);
     return () => {
       end();
+      stopWatchers.delete(end);
       expect(points.length).toBeGreaterThan(10);
       expect([...failures]).toEqual([]);
       expect(moves).toBeGreaterThan(0);
@@ -3528,10 +3540,14 @@ describe("side arrivals on the real list", () => {
         for (const count of [1, 2]) {
           const finish = watchLanding(test.list);
           await test.finish(count);
-          await wait(1240);
+          await vi.waitFor(() => {
+            expect(document.querySelectorAll(arrival)).toHaveLength(count);
+            expect(document.querySelectorAll("[data-side-branch]")).toHaveLength(count);
+            expect(document.querySelector("[data-side-flight],[data-side-shell]")).toBeNull();
+            expect(document.getAnimations().filter((a) => a.id === "side-rise")).toHaveLength(0);
+          }, FIND_JUMP_WAIT);
+          await nextFrames(2);
           const { points, times } = finish();
-          expect(document.querySelectorAll(arrival)).toHaveLength(count);
-          expect(document.querySelectorAll("[data-side-branch]")).toHaveLength(count);
           if (count === 1 && !capped)
             expect(Math.max(...points) - Math.min(...points), points.join(",")).toBeLessThanOrEqual(
               1,
@@ -3555,7 +3571,7 @@ describe("side arrivals on the real list", () => {
       expect(document.querySelector(arrival)).toBeNull();
       await vi.waitFor(
         () => expect(document.querySelectorAll("[data-side-flight]")).toHaveLength(2),
-        { timeout: 2000, interval: 20 },
+        { ...FIND_JUMP_WAIT, interval: 20 },
       );
       expect(box()).toBeNull();
       const rows = [...document.querySelectorAll(arrival)];
@@ -3564,10 +3580,11 @@ describe("side arrivals on the real list", () => {
         "review-arrival:test-2",
       ]);
       expect(getComputedStyle(rows[0]!.querySelector("[data-side-summary]")!).opacity).toBe("0");
-      await wait(550);
+      // The second flight runs 110ms stagger + 340ms rise after its first painted
+      // frame, and playRise cleans up at 690ms. A busy runner can outlast a fixed wait.
+      await waitForRiseToFinish();
       const { points, times } = finish();
       expectEased(points, times);
-      expect(document.querySelector("[data-side-flight]")).toBeNull();
     } finally {
       await test.close();
     }
@@ -3967,6 +3984,9 @@ describe("side arrivals on the real list", () => {
         </div>,
       );
       try {
+        await waitForListToSettle(
+          document.querySelector<HTMLElement>("[data-chat-messages-list]")!,
+        );
         const note = await vi.waitFor(() => {
           const element = document.querySelector<HTMLElement>(
             '[data-side-answer-status="stopped"]',
@@ -3988,12 +4008,11 @@ describe("side arrivals on the real list", () => {
         await test.finish(1);
         await vi.waitFor(
           () => expect(document.querySelectorAll("[data-side-flight]")).toHaveLength(1),
-          { timeout: 2000, interval: 20 },
+          { ...FIND_JUMP_WAIT, interval: 20 },
         );
-        await wait(1240);
+        await waitForRiseToFinish();
         const { points, times } = finish();
         if (Math.max(...points) - Math.min(...points) > 1) expectEased(points, times);
-        expect(document.querySelector("[data-side-flight]")).toBeNull();
         expect(document.querySelectorAll(arrival)).toHaveLength(1);
         expect(toggle("test-1")?.getAttribute("aria-expanded")).toBe("true");
         expect(toggle("test-1")?.textContent).toContain("Answered you");
@@ -4023,7 +4042,7 @@ describe("side arrivals on the real list", () => {
         expect(document.querySelector(arrival)).toBeNull();
         await vi.waitFor(
           () => expect(document.querySelectorAll("[data-side-flight]")).toHaveLength(2),
-          { timeout: 2000, interval: 20 },
+          { ...FIND_JUMP_WAIT, interval: 20 },
         );
         expect(box()).toBeNull();
         expect(
@@ -4032,10 +4051,7 @@ describe("side arrivals on the real list", () => {
           ),
         ).toEqual(["review-arrival:test-1", "review-arrival:test-2"]);
         // The flights end about 460ms on, as reviews' do. A busy runner can take longer.
-        await vi.waitFor(
-          () => expect(document.querySelector("[data-side-flight]")).toBeNull(),
-          FIND_JUMP_WAIT,
-        );
+        await waitForRiseToFinish();
         finish();
         expect(toggle("test-2")?.getAttribute("aria-expanded")).toBe("true");
       } finally {
