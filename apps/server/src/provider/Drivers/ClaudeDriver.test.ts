@@ -27,6 +27,7 @@ import {
   claudeChatAndUsageAccountsDiffer,
   claudeChatUsesStoredSignIn,
   claudeReportedModelsFromCache,
+  probeClaudeCapabilities,
   readClaudeNormalSignInUsage,
   seedClaudeProviderUsage,
 } from "../Layers/ClaudeProvider.ts";
@@ -287,6 +288,52 @@ function expectNoFable(check: ClaudeUsageCheck) {
   expect(check).toMatchObject({ _tag: "Fresh", usage: { checkedAt: later } });
   expect(check).not.toHaveProperty("usage.limits.0.scoped");
 }
+
+describe("Claude capabilities probe", () => {
+  it.effect("reads each model's default before it asks for the plan's usage", () =>
+    Effect.gen(function* () {
+      const asked: string[] = [];
+      let model = "";
+      query.mockReturnValueOnce({
+        initializationResult: async () => ({
+          account: { email: first, subscriptionType: "max", tokenSource: "oauth" },
+          models: [
+            {
+              value: "opus",
+              resolvedModel: "claude-opus-6",
+              displayName: "Opus",
+              description: "Opus 6",
+            },
+          ],
+        }),
+        applyFlagSettings: async (settings: { model: string }) => {
+          model = settings.model;
+          asked.push(model);
+        },
+        getSettings: async () => ({ applied: { model, effort: "medium" } }),
+        usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => {
+          asked.push("usage");
+          return { rate_limits_available: true, rate_limits: null };
+        },
+      });
+      const probe = yield* probeClaudeCapabilities(
+        { ...ClaudeDriver.defaultConfig(), binaryPath: "./mock-claude" },
+        {},
+      );
+      expect(asked).toEqual(["claude-opus-6", "usage"]);
+      expect(probe?.email).toBe(first);
+      expect(probe?.models).toEqual([
+        {
+          value: "opus",
+          resolvedModel: "claude-opus-6",
+          displayName: "Opus",
+          description: "Opus 6",
+          defaultEffort: "medium",
+        },
+      ]);
+    }).pipe(Effect.provide(Path.layer)),
+  );
+});
 
 describe("Claude per-model usage", () => {
   const known = reading(checkedAt, [fable]);

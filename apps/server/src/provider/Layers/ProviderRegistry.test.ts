@@ -1,6 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, it, assert } from "@effect/vitest";
-import type { ModelInfo as ClaudeModelInfo } from "@anthropic-ai/claude-agent-sdk";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -46,6 +45,7 @@ import {
   type CodexSecurityNoticeMemory,
   type CodexWorkspaceMemory,
 } from "./CodexProvider.ts";
+import type { ClaudeReportedModel } from "./ClaudeModelDefaults.ts";
 import {
   carryClaudeUsageAcrossChecks,
   checkClaudeProviderStatus,
@@ -145,7 +145,7 @@ type TestClaudeCapabilities = {
   readonly email: string | undefined;
   readonly subscriptionType: string | undefined;
   readonly tokenSource: string | undefined;
-  readonly models: ReadonlyArray<ClaudeModelInfo>;
+  readonly models: ReadonlyArray<ClaudeReportedModel>;
   readonly slashCommands: ReadonlyArray<ServerProviderSlashCommand>;
 };
 
@@ -5287,11 +5287,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             fable52.capabilities.optionDescriptors?.map((descriptor) => descriptor.id),
             ["effort", "ultracode", "fastMode"],
           );
-          // Every model up to this version is in; only the newer 5.6 models are not.
-          assert.strictEqual(
-            status.message,
-            "Claude Code v2.1.321 is too old for Claude Opus 5.6. Upgrade to v2.1.354 or newer to access it.",
-          );
+          assert.strictEqual(status.message, undefined);
         }).pipe(
           Effect.provide(
             mockSpawnerLayer((args) => {
@@ -5305,14 +5301,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
         ),
       );
 
-      // Claude Code 2.1.354 lists both without a `[1m]` suffix and runs them at
-      // Medium unless told otherwise. It reports Fast Mode for Opus 5.6 on
-      // Google Cloud, but not on a Claude subscription or the Claude API.
-      it.effect("includes Claude Opus 5.6 and Sonnet 5.6 with the account's Fast Mode", () =>
+      // This build has no entry for either 5.6 model: all of it comes from
+      // Claude Code 2.1.354. It reports Fast Mode for Opus 5.6 on Google Cloud,
+      // but not on a Claude subscription or the Claude API.
+      it.effect("lists new models with the options and default Claude Code gives them", () =>
         Effect.gen(function* () {
-          const reported: Omit<ClaudeModelInfo, "value" | "displayName" | "description"> = {
+          const reported: Omit<ClaudeReportedModel, "value" | "displayName" | "description"> = {
             supportsEffort: true,
             supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
+            defaultEffort: "medium",
             supportsAdaptiveThinking: true,
             supportsAutoMode: true,
           };
@@ -5374,16 +5371,19 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             const effortDescriptor = status.models
               .find((model) => model.slug === slug)
               ?.capabilities?.optionDescriptors?.find((descriptor) => descriptor.id === "effort");
-            assert.deepStrictEqual(
-              effortDescriptor?.type === "select" ? effortDescriptor.options : undefined,
-              [
+            assert.deepStrictEqual(effortDescriptor, {
+              id: "effort",
+              label: "Reasoning",
+              type: "select",
+              currentValue: "medium",
+              options: [
                 { id: "low", label: "Low" },
                 { id: "medium", label: "Medium", isDefault: true },
                 { id: "high", label: "High" },
                 { id: "xhigh", label: "Extra High" },
                 { id: "max", label: "Max" },
               ],
-            );
+            });
             assert.deepStrictEqual(optionIds(status, slug), ["effort", "ultracode"]);
           }
           assert.strictEqual(status.message, undefined);
@@ -5403,6 +5403,95 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             mockSpawnerLayer((args) => {
               const joined = args.join(" ");
               if (joined === "--version") return { stdout: "2.1.354\n", stderr: "", code: 0 };
+              if (joined === "auth status")
+                return { stdout: '{"loggedIn":true}\n', stderr: "", code: 0 };
+              throw new Error(`Unexpected args: ${joined}`);
+            }),
+          ),
+        ),
+      );
+
+      // An older list had `claude-opus-7[1m]`; Claude Code has since said the
+      // model has no other window.
+      it.effect("resolves a pick saved with the id a model was listed under before", () =>
+        Effect.gen(function* () {
+          const status = yield* checkClaudeProviderStatus(
+            defaultClaudeSettings,
+            claudeCapabilities({
+              models: [
+                {
+                  value: "opus[1m]",
+                  resolvedModel: "claude-opus-7",
+                  listedModel: "claude-opus-7[1m]",
+                  displayName: "Opus (1M context)",
+                  description: "Opus 7",
+                },
+              ],
+            }),
+          );
+          const opus7 = status.models.find((model) => model.slug === "claude-opus-7");
+          assert.strictEqual(opus7?.name, "Claude Opus 7");
+          assert.deepStrictEqual(opus7?.aliases, ["opus[1m]", "claude-opus-7[1m]"]);
+        }).pipe(
+          Effect.provide(
+            mockSpawnerLayer((args) => {
+              const joined = args.join(" ");
+              if (joined === "--version") return { stdout: "2.1.321\n", stderr: "", code: 0 };
+              if (joined === "auth status")
+                return { stdout: '{"loggedIn":true}\n', stderr: "", code: 0 };
+              throw new Error(`Unexpected args: ${joined}`);
+            }),
+          ),
+        ),
+      );
+
+      it.effect("marks the default Claude Code gives over the one in this build's entry", () =>
+        Effect.gen(function* () {
+          const levelsWith = (reported: Pick<ClaudeReportedModel, "defaultEffort">) =>
+            checkClaudeProviderStatus(
+              defaultClaudeSettings,
+              claudeCapabilities({
+                models: [
+                  {
+                    value: "opus",
+                    resolvedModel: "claude-opus-5-5",
+                    displayName: "Opus",
+                    description: "Opus 5.5",
+                    ...reported,
+                  },
+                ],
+              }),
+            ).pipe(
+              Effect.map((status) => {
+                const effort = status.models
+                  .find((model) => model.slug === "claude-opus-5-5")
+                  ?.capabilities?.optionDescriptors?.find((option) => option.id === "effort");
+                return effort?.type === "select"
+                  ? {
+                      current: effort.currentValue,
+                      marked: effort.options
+                        .filter((option) => option.isDefault)
+                        .map((option) => option.id),
+                    }
+                  : undefined;
+              }),
+            );
+          assert.deepStrictEqual(yield* levelsWith({ defaultEffort: "low" }), {
+            current: "low",
+            marked: ["low"],
+          });
+          // No answer, or a level the model does not offer, leaves the entry's own.
+          for (const reported of [{}, { defaultEffort: "extreme" }]) {
+            assert.deepStrictEqual(yield* levelsWith(reported), {
+              current: "medium",
+              marked: ["medium"],
+            });
+          }
+        }).pipe(
+          Effect.provide(
+            mockSpawnerLayer((args) => {
+              const joined = args.join(" ");
+              if (joined === "--version") return { stdout: "2.1.321\n", stderr: "", code: 0 };
               if (joined === "auth status")
                 return { stdout: '{"loggedIn":true}\n', stderr: "", code: 0 };
               throw new Error(`Unexpected args: ${joined}`);
@@ -5477,8 +5566,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             effortDescriptor?.type === "select" ? effortDescriptor.options : undefined,
             [
               { id: "low", label: "Low" },
-              { id: "medium", label: "Medium" },
-              { id: "high", label: "High", isDefault: true },
+              { id: "medium", label: "Medium", isDefault: true },
+              { id: "high", label: "High" },
               { id: "xhigh", label: "Extra High" },
               { id: "max", label: "Max" },
               { id: "ultracode", label: "Ultracode" },
@@ -5576,7 +5665,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
       // its `default` row carries the alias label rather than the model name.
       it.effect("names the live default model from its slug, not the CLI's default label", () =>
         Effect.gen(function* () {
-          const liveModel: Omit<ClaudeModelInfo, "value" | "displayName"> = {
+          const liveModel: Omit<ClaudeReportedModel, "value" | "displayName"> = {
             resolvedModel: "claude-opus-7[1m]",
             description: "Opus 7 with 1M context",
             supportsEffort: true,
@@ -5743,8 +5832,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
               id: "effort",
               label: "Reasoning",
               type: "select",
-              // Claude Code names the levels, not which one the model
-              // defaults to, so the list starts on Default.
+              // Claude Code did not say which level it runs the model at, so
+              // the list starts on Default.
               currentValue: "default",
               options: [
                 { id: "default", label: "Default", isDefault: true },
@@ -6243,27 +6332,21 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             claudeCapabilities({
               models: [
                 {
-                  value: "opus",
-                  resolvedModel: "claude-opus-5-6",
-                  displayName: "Opus",
-                  description: "Opus 5.6",
+                  value: "fable",
+                  resolvedModel: "claude-fable-5-2",
+                  displayName: "Fable",
+                  description: "Fable 5.2",
                   supportsEffort: true,
                   supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
                   supportsAdaptiveThinking: true,
                   supportsAutoMode: true,
                 },
-                {
-                  value: "sonnet",
-                  resolvedModel: "claude-sonnet-5-6",
-                  displayName: "Sonnet",
-                  description: "Sonnet 5.6",
-                },
               ],
             }),
           );
-          const opus56 = status.models.find((model) => model.slug === "claude-opus-5-6");
-          assert.strictEqual(opus56?.name, "Claude Opus 5.6");
-          const effortDescriptor = opus56?.capabilities?.optionDescriptors?.find(
+          const fable52 = status.models.find((model) => model.slug === "claude-fable-5-2");
+          assert.strictEqual(fable52?.name, "Claude Fable 5.2");
+          const effortDescriptor = fable52?.capabilities?.optionDescriptors?.find(
             (descriptor) => descriptor.id === "effort",
           );
           assert.deepStrictEqual(
@@ -6278,7 +6361,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             ],
           );
           assert.strictEqual(
-            opus56?.capabilities?.optionDescriptors?.some(
+            fable52?.capabilities?.optionDescriptors?.some(
               (descriptor) => descriptor.id === "fastMode",
             ),
             false,
@@ -6289,7 +6372,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
           Effect.provide(
             mockSpawnerLayer((args) => {
               const joined = args.join(" ");
-              if (joined === "--version") return { stdout: "2.1.353\n", stderr: "", code: 0 };
+              if (joined === "--version") return { stdout: "2.1.319\n", stderr: "", code: 0 };
               if (joined === "auth status")
                 return { stdout: '{"loggedIn":true}\n', stderr: "", code: 0 };
               throw new Error(`Unexpected args: ${joined}`);
@@ -6460,37 +6543,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
             mockSpawnerLayer((args) => {
               const joined = args.join(" ");
               if (joined === "--version") return { stdout: "2.1.319\n", stderr: "", code: 0 };
-              if (joined === "auth status")
-                return { stdout: '{"loggedIn":true}\n', stderr: "", code: 0 };
-              throw new Error(`Unexpected args: ${joined}`);
-            }),
-          ),
-        ),
-      );
-
-      it.effect("hides Claude Opus 5.6 and Sonnet 5.6 before the version that exposes them", () =>
-        Effect.gen(function* () {
-          const status = yield* checkClaudeProviderStatus(
-            defaultClaudeSettings,
-            claudeCapabilities(),
-          );
-          assert.deepStrictEqual(
-            status.models.filter((model) => /-5-6/.test(model.slug)),
-            [],
-          );
-          assert.strictEqual(
-            status.models.some((model) => model.slug === "claude-opus-5-5"),
-            true,
-          );
-          assert.strictEqual(
-            status.message,
-            "Claude Code v2.1.353 is too old for Claude Opus 5.6. Upgrade to v2.1.354 or newer to access it.",
-          );
-        }).pipe(
-          Effect.provide(
-            mockSpawnerLayer((args) => {
-              const joined = args.join(" ");
-              if (joined === "--version") return { stdout: "2.1.353\n", stderr: "", code: 0 };
               if (joined === "auth status")
                 return { stdout: '{"loggedIn":true}\n', stderr: "", code: 0 };
               throw new Error(`Unexpected args: ${joined}`);
