@@ -36,7 +36,6 @@ import {
 } from "@threadlines/shared/model";
 import { compareSemverVersions } from "@threadlines/shared/semver";
 import {
-  type ModelInfo as ClaudeModelInfo,
   type Query as ClaudeQuery,
   query as claudeQuery,
   type SettingSource as ClaudeSettingSource,
@@ -65,6 +64,7 @@ import {
   resolveClaudeHomePath,
 } from "../Drivers/ClaudeHome.ts";
 import { supportsClaudeGoals } from "../Drivers/ClaudeGoals.ts";
+import { type ClaudeReportedModel, withClaudeModelDefaults } from "./ClaudeModelDefaults.ts";
 import {
   carryClaudeAccountUsageForward,
   CLAUDE_CODE_OAUTH_TOKEN_ENV,
@@ -136,8 +136,6 @@ const CLAUDE_MODEL_MINIMUM_VERSIONS: ReadonlyArray<readonly [slug: string, versi
   ["claude-sonnet-5-5", "2.1.284"],
   ["claude-haiku-5-5", "2.1.293"],
   ["claude-fable-5-2", "2.1.321"],
-  ["claude-opus-5-6", "2.1.354"],
-  ["claude-sonnet-5-6", "2.1.354"],
 ];
 const CLAUDE_FABLE_5_DESCRIPTION = "Most capable for the hardest and longest-running tasks.";
 const CLAUDE_ULTRACODE_DESCRIPTION =
@@ -168,14 +166,6 @@ const CLAUDE_EFFORT_OPTIONS = {
     { value: "xhigh", label: "Extra High" },
     { value: "max", label: "Max" },
   ],
-  // Claude Code runs Sonnet 5.6 at medium effort unless told otherwise.
-  sonnet56: [
-    { value: "low", label: "Low" },
-    { value: "medium", label: "Medium", isDefault: true },
-    { value: "high", label: "High" },
-    { value: "xhigh", label: "Extra High" },
-    { value: "max", label: "Max" },
-  ],
   // Claude Code runs Sonnet 5.5 at medium effort unless told otherwise.
   sonnet55: [
     { value: "low", label: "Low" },
@@ -199,18 +189,11 @@ const CLAUDE_EFFORT_OPTIONS = {
     { value: "xhigh", label: "Extra High" },
     { value: "max", label: "Max" },
   ],
-  // Claude Code runs Opus 5.6 at medium effort unless told otherwise.
-  opus56: [
+  // Claude Code runs Opus 5.5 at medium effort unless told otherwise.
+  opus55: [
     { value: "low", label: "Low" },
     { value: "medium", label: "Medium", isDefault: true },
     { value: "high", label: "High" },
-    { value: "xhigh", label: "Extra High" },
-    { value: "max", label: "Max" },
-  ],
-  opus55: [
-    { value: "low", label: "Low" },
-    { value: "medium", label: "Medium" },
-    { value: "high", label: "High", isDefault: true },
     { value: "xhigh", label: "Extra High" },
     { value: "max", label: "Max" },
   ],
@@ -324,21 +307,6 @@ const BUILT_IN_MODEL_DEFINITIONS: ReadonlyArray<ServerProviderModel> = [
     }),
   },
   {
-    slug: "claude-sonnet-5-6",
-    name: "Claude Sonnet 5.6",
-    isCustom: false,
-    capabilities: createModelCapabilities({
-      optionDescriptors: [
-        buildSelectOptionDescriptor({
-          id: "effort",
-          label: "Reasoning",
-          options: CLAUDE_EFFORT_OPTIONS.sonnet56,
-        }),
-        CLAUDE_ULTRACODE_OPTION,
-      ],
-    }),
-  },
-  {
     slug: "claude-sonnet-5-5",
     name: "Claude Sonnet 5.5",
     isCustom: false,
@@ -363,22 +331,6 @@ const BUILT_IN_MODEL_DEFINITIONS: ReadonlyArray<ServerProviderModel> = [
           id: "effort",
           label: "Reasoning",
           options: CLAUDE_EFFORT_OPTIONS.sonnet5,
-        }),
-        CLAUDE_ULTRACODE_OPTION,
-      ],
-    }),
-  },
-  {
-    slug: "claude-opus-5-6",
-    name: "Claude Opus 5.6",
-    isCustom: false,
-    // Fast Mode depends on the account: see CLAUDE_REPORTED_FAST_MODE_SLUGS.
-    capabilities: createModelCapabilities({
-      optionDescriptors: [
-        buildSelectOptionDescriptor({
-          id: "effort",
-          label: "Reasoning",
-          options: CLAUDE_EFFORT_OPTIONS.opus56,
         }),
         CLAUDE_ULTRACODE_OPTION,
       ],
@@ -609,34 +561,6 @@ function withoutFastModeDescriptor(model: ServerProviderModel): ServerProviderMo
   };
 }
 
-/**
- * Hand-written models that run fast on some accounts only: Opus 5.6 does on
- * Google Cloud, but not on a Claude subscription or the Claude API. They get
- * Fast Mode when Claude Code reports it. Other entries decide for themselves,
- * since an older Claude Code still reports it for a model that has lost it.
- */
-const CLAUDE_REPORTED_FAST_MODE_SLUGS: ReadonlySet<string> = new Set(["claude-opus-5-6"]);
-
-/** A hand-written model's options, with Fast Mode where this account has it. */
-function curatedClaudeCapabilities(
-  curated: ServerProviderModel | undefined,
-  reported: ClaudeModelInfo,
-): ModelCapabilities | undefined {
-  const capabilities = curated?.capabilities ?? undefined;
-  if (
-    !curated ||
-    !capabilities ||
-    reported.supportsFastMode !== true ||
-    !CLAUDE_REPORTED_FAST_MODE_SLUGS.has(curated.slug)
-  ) {
-    return capabilities;
-  }
-  return {
-    ...capabilities,
-    optionDescriptors: [...(capabilities.optionDescriptors ?? []), CLAUDE_FAST_MODE_OPTION],
-  };
-}
-
 function supportsClaudeUltracodeSwitch(version: string | null | undefined): boolean {
   return version
     ? compareSemverVersions(version, MINIMUM_CLAUDE_ULTRACODE_SWITCH_VERSION) >= 0
@@ -746,9 +670,9 @@ export function getClaudeModelCapabilities(model: string | null | undefined): Mo
 
 /**
  * The reasoning choice that names no level. Nothing is sent for it, so Claude
- * Code runs the model at the level it picks itself (Medium for Fable 5.2 on
- * Claude Code 2.1.321, for one). Models with no hand-written default start on
- * it, since Claude Code does not report a model's default level.
+ * Code runs the model at the level it picks itself. A model starts on it when
+ * its default is unknown: this build has no entry for it, and Claude Code did
+ * not say which level it runs it at.
  */
 export const CLAUDE_DEFAULT_EFFORT = "default";
 
@@ -1255,7 +1179,7 @@ type ClaudeCapabilitiesProbe = {
   readonly subscriptionType: string | undefined;
   readonly tokenSource: string | undefined;
   readonly apiKeySource?: string | undefined;
-  readonly models: ReadonlyArray<ClaudeModelInfo>;
+  readonly models: ReadonlyArray<ClaudeReportedModel>;
   readonly slashCommands: ReadonlyArray<ServerProviderSlashCommand>;
   /**
    * The plan usage Claude Code reported in the same session. Absent when the
@@ -1264,22 +1188,21 @@ type ClaudeCapabilitiesProbe = {
   readonly usage?: ClaudeUsageCheck;
 };
 
-// Models whose 1M window is their only window. The CLI lists them as
-// `<slug>[1m]` and nothing else, so the suffix is dropped from the slug.
+// Models whose 1M window is their only window. Older CLIs list them as
+// `<slug>[1m]` and nothing else, so the suffix is dropped from the slug. New
+// models need no entry: Claude Code writes their id without it when asked.
 const CLAUDE_NATIVE_1M_MODEL_SLUGS: ReadonlySet<string> = new Set([
   "claude-fable-5-2",
   "claude-fable-5-1",
   "claude-fable-5",
-  "claude-opus-5-6",
   "claude-opus-5-5",
   "claude-opus-5",
-  "claude-sonnet-5-6",
   "claude-sonnet-5-5",
   "claude-sonnet-5",
   "claude-haiku-5-5",
 ]);
 
-function canonicalClaudeDiscoveredModelSlug(model: ClaudeModelInfo): string | undefined {
+function canonicalClaudeDiscoveredModelSlug(model: ClaudeReportedModel): string | undefined {
   const resolvedModel = model.resolvedModel ? nonEmptyProbeString(model.resolvedModel) : undefined;
   const value = nonEmptyProbeString(model.value);
   const candidate = resolvedModel ?? (value !== "default" ? value : undefined);
@@ -1301,7 +1224,7 @@ function canonicalClaudeDiscoveredModelSlug(model: ClaudeModelInfo): string | un
  * slugs, and never for the `default` alias row: its label ("Default
  * (recommended)") describes the alias, not the model behind it.
  */
-function claudeDiscoveredModelName(slug: string, model: ClaudeModelInfo): string {
+function claudeDiscoveredModelName(slug: string, model: ClaudeReportedModel): string {
   const has1mSuffix = /\[1m\]$/i.test(slug);
   const baseSlug = slug.replace(/\[1m\]$/i, "");
   const canonicalMatch = baseSlug.match(CANONICAL_CLAUDE_MODEL_SLUG);
@@ -1316,11 +1239,10 @@ function claudeDiscoveredModelName(slug: string, model: ClaudeModelInfo): string
 }
 
 /**
- * What a model offers, from Claude Code's own row for it. The row names the
- * levels but not which one the model defaults to, so the list starts on
- * Default and leaves that to Claude Code.
+ * What a model offers, from Claude Code's own row for it. The levels start on
+ * Default until `withReportedDefaultEffort` marks the one the model runs at.
  */
-function claudeDiscoveredModelCapabilities(model: ClaudeModelInfo): ModelCapabilities {
+function claudeDiscoveredModelCapabilities(model: ClaudeReportedModel): ModelCapabilities {
   const optionDescriptors: Array<ProviderOptionDescriptor> = [];
   const effortLevels = model.supportsEffort ? (model.supportedEffortLevels ?? []) : [];
 
@@ -1350,16 +1272,50 @@ function claudeDiscoveredModelCapabilities(model: ClaudeModelInfo): ModelCapabil
 }
 
 /**
+ * `capabilities` with the level Claude Code says it runs the model at marked
+ * as the default, in place of the Default choice or a hand-written mark.
+ * Unchanged when it did not say, or named a level the model does not offer.
+ */
+function withReportedDefaultEffort(
+  capabilities: ModelCapabilities,
+  defaultEffort: string | undefined,
+): ModelCapabilities {
+  const descriptors = capabilities.optionDescriptors;
+  if (!defaultEffort || !descriptors) {
+    return capabilities;
+  }
+  return {
+    ...capabilities,
+    optionDescriptors: descriptors.map((descriptor) =>
+      descriptor.type === "select" &&
+      descriptor.id === "effort" &&
+      descriptor.options.some((option) => option.id === defaultEffort)
+        ? {
+            ...descriptor,
+            currentValue: defaultEffort,
+            options: descriptor.options
+              .filter((option) => option.id !== CLAUDE_DEFAULT_EFFORT)
+              .map(({ isDefault: _isDefault, ...option }) =>
+                option.id === defaultEffort ? { ...option, isDefault: true } : option,
+              ),
+          }
+        : descriptor,
+    ),
+  };
+}
+
+/**
  * The model list for a Claude Code that reported its own: its rows first,
  * then the hand-written models it did not report (older ones, mostly).
  *
  * A reported model is always listed. One with a hand-written entry for this
  * Claude Code version takes that entry's options; any other (a model newer
  * than this build, or one whose entry asks for a newer Claude Code) takes the
- * options Claude Code reported for it.
+ * options Claude Code reported for it. Either way the default reasoning level
+ * is the one Claude Code says it runs the model at.
  */
 function mergeClaudeDiscoveredModels(
-  discoveredModels: ReadonlyArray<ClaudeModelInfo>,
+  discoveredModels: ReadonlyArray<ClaudeReportedModel>,
   curatedModels: ReadonlyArray<ServerProviderModel>,
   version: string | null,
 ): {
@@ -1380,19 +1336,24 @@ function mergeClaudeDiscoveredModels(
     const curated = curatedBySlug.get(slug);
     const liveDescription = nonEmptyProbeString(discovered.description);
     // Claude Code's own name for the row (`opus`), which it may point at
-    // another model tomorrow. A pick written with it resolves here today.
-    const alias = nonEmptyProbeString(discovered.value);
+    // another model tomorrow. A pick written with it resolves here today, as
+    // does one saved with the `[1m]` id an earlier list had for the model.
     const aliases = [
       ...new Set([
         ...(existing?.aliases ?? []),
-        ...(alias && alias !== "default" && alias !== slug ? [alias] : []),
+        ...[discovered.value, discovered.listedModel ?? ""].flatMap((name) => {
+          const alias = nonEmptyProbeString(name);
+          return alias && alias !== "default" && alias !== slug ? [alias] : [];
+        }),
       ]),
     ];
     const isDefault = existing?.isDefault === true || discovered.value.trim() === "default";
-    const capabilities =
-      curatedClaudeCapabilities(curated, discovered) ??
-      existing?.capabilities ??
-      ultracodeCapabilitiesForVersion(claudeDiscoveredModelCapabilities(discovered), version);
+    const capabilities = withReportedDefaultEffort(
+      curated?.capabilities ??
+        existing?.capabilities ??
+        ultracodeCapabilitiesForVersion(claudeDiscoveredModelCapabilities(discovered), version),
+      discovered.defaultEffort,
+    );
     const supportedRuntimeModes =
       curated?.supportedRuntimeModes ??
       existing?.supportedRuntimeModes ??
@@ -1668,8 +1629,29 @@ const withQuietClaudeSession = <A>(
 // Claude Code fetches the plan usage over the network, renewing its sign-in
 // first when that is due.
 const PLAN_USAGE_REQUEST_TIMEOUT_MS = 15_000;
-// Left between the usage answer's deadline and the session's.
-const PLAN_USAGE_SESSION_MARGIN_MS = 1_000;
+// Left between the deadline of an answer the session can do without and the
+// session's own.
+const OPTIONAL_ANSWER_SESSION_MARGIN_MS = 1_000;
+
+// The CLI answers these from memory in a few milliseconds a model. They get
+// at most half of what is left of the session, so a CLI that never answers
+// still leaves time for the plan usage.
+const MODEL_DEFAULTS_TIMEOUT_MS = 5_000;
+
+/**
+ * How long an answer the session can do without may take: at most `limitMs`,
+ * within what is left of the session's own time limit, so a slow start never
+ * costs the answers the session already has. Zero or less when none is left.
+ */
+function optionalAnswerTimeoutMs(
+  session: { readonly startedAtMs: number; readonly timeoutMs: number },
+  limitMs: number,
+): number {
+  return Math.min(
+    limitMs,
+    session.timeoutMs - (Date.now() - session.startedAtMs) - OPTIONAL_ANSWER_SESSION_MARGIN_MS,
+  );
+}
 
 /**
  * Claude Code's own answer about the plan's usage, read with its own sign-in.
@@ -1684,12 +1666,7 @@ async function askClaudePlanUsage(
   if (typeof q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET !== "function") {
     return undefined;
   }
-  // Within what is left of the session's own time limit, so a slow start
-  // never costs the answers the session already has.
-  const timeoutMs = Math.min(
-    PLAN_USAGE_REQUEST_TIMEOUT_MS,
-    session.timeoutMs - (Date.now() - session.startedAtMs) - PLAN_USAGE_SESSION_MARGIN_MS,
-  );
+  const timeoutMs = optionalAnswerTimeoutMs(session, PLAN_USAGE_REQUEST_TIMEOUT_MS);
   if (timeoutMs <= 0) return undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<undefined>((resolve) => {
@@ -1737,9 +1714,10 @@ function usesClaudeTokenAuth(environment: NodeJS.ProcessEnv): boolean {
  * result. Init data doesn't depend on MCP (slash commands and skills come
  * from settings and plugins).
  *
- * On its own sign-in, the same session also asks Claude Code for the plan's
- * usage, so the usage bars need no extra process. A slow or missing usage
- * answer never costs the account information.
+ * The same session says which reasoning level each model runs at. On its own
+ * sign-in it also asks Claude Code for the plan's usage, so the usage bars
+ * need no extra process. A slow or missing answer to either never costs the
+ * account information.
  */
 const probeClaudeCapabilities = (
   claudeSettings: ClaudeSettings,
@@ -1759,8 +1737,14 @@ const probeClaudeCapabilities = (
       timeoutMs: CAPABILITIES_PROBE_TIMEOUT_MS,
     },
     async (q) => {
-      const startedAtMs = Date.now();
+      const session = { startedAtMs: Date.now(), timeoutMs: CAPABILITIES_PROBE_TIMEOUT_MS };
       const init = await q.initializationResult();
+      // Before the usage request, whose answer can take seconds to arrive.
+      const models = await withClaudeModelDefaults(
+        q,
+        init.models ?? [],
+        Math.min(MODEL_DEFAULTS_TIMEOUT_MS, optionalAnswerTimeoutMs(session, Infinity) / 2),
+      );
       const account = init.account as
         | {
             readonly email?: string;
@@ -1774,16 +1758,9 @@ const probeClaudeCapabilities = (
         subscriptionType: account?.subscriptionType,
         tokenSource: account?.tokenSource,
         apiKeySource: account?.apiKeySource,
-        models: init.models ?? [],
+        models,
         slashCommands: parseClaudeInitializationCommands(init.commands),
-        planUsage: readsPlanUsage
-          ? {
-              answer: await askClaudePlanUsage(q, {
-                startedAtMs,
-                timeoutMs: CAPABILITIES_PROBE_TIMEOUT_MS,
-              }),
-            }
-          : undefined,
+        planUsage: readsPlanUsage ? { answer: await askClaudePlanUsage(q, session) } : undefined,
       };
     },
   ).pipe(
