@@ -7,6 +7,7 @@ import {
   formatRelativeTimeShortLabel,
   formatRelativeTimeUntilLabel,
   formatTimeWithDay,
+  formatTimestamp,
   getTimestampFormatOptions,
 } from "./timestampFormat";
 
@@ -36,6 +37,39 @@ describe("getTimestampFormatOptions", () => {
       minute: "2-digit",
       hour12: false,
     });
+  });
+});
+
+describe("formatTimestamp", () => {
+  const today = new Date(2026, 3, 7).getTime();
+
+  it("keeps the time alone starting at local midnight", () => {
+    const sent = new Date(today);
+    expect(formatTimestamp(sent.toISOString(), "locale", today)).toBe(
+      sent.toLocaleTimeString(undefined, getTimestampFormatOptions("locale", true)),
+    );
+  });
+
+  it("dates the last second of yesterday without changing the clock format", () => {
+    const sent = new Date(today - 1000);
+    const day = sent.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    for (const format of ["12-hour", "24-hour"] as const) {
+      const time = sent.toLocaleTimeString(undefined, getTimestampFormatOptions(format, true));
+      expect(formatTimestamp(sent.toISOString(), format, today)).toBe(`${day}\u00a0· ${time}`);
+    }
+  });
+
+  it("includes the year across New Year's Eve", () => {
+    const sent = new Date(2025, 11, 31, 23, 59, 59);
+    const day = sent.toLocaleDateString(undefined, {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+    });
+    const time = sent.toLocaleTimeString(undefined, getTimestampFormatOptions("24-hour", true));
+    expect(formatTimestamp(sent.toISOString(), "24-hour", new Date(2026, 0, 1).getTime())).toBe(
+      `${day}\u00a0· ${time}`,
+    );
   });
 });
 

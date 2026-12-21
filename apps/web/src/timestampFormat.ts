@@ -40,8 +40,24 @@ function getTimestampFormatter(
   return formatter;
 }
 
-export function formatTimestamp(isoDate: string, timestampFormat: TimestampFormat): string {
-  return getTimestampFormatter(timestampFormat, true).format(new Date(isoDate));
+const messageDay = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+const messageDayWithYear = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+});
+
+export function formatTimestamp(
+  isoDate: string,
+  timestampFormat: TimestampFormat,
+  todayStartMs: number,
+): string {
+  const sent = new Date(isoDate);
+  const time = getTimestampFormatter(timestampFormat, true).format(sent);
+  if (sent.getTime() >= todayStartMs) return time;
+  const day =
+    sent.getFullYear() === new Date(todayStartMs).getFullYear() ? messageDay : messageDayWithYear;
+  return `${day.format(sent)}\u00a0· ${time}`;
 }
 
 export function formatShortTimestamp(isoDate: string, timestampFormat: TimestampFormat): string {

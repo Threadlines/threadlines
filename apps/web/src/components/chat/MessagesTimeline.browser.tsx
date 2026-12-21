@@ -349,6 +349,65 @@ function buildTurnSubagent(
 }
 
 describe("MessagesTimeline", () => {
+  it("dates both messages after waking on a new day", async () => {
+    const sent = new Date(MESSAGE_CREATED_AT);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(sent.getTime() + 60_000);
+    onTestFinished(() => {
+      clock.mockRestore();
+    });
+    const screen = await renderTimeline(
+      <div style={{ width: 320 }}>
+        <MessagesTimeline
+          {...buildProps()}
+          onContinueInNewThread={vi.fn()}
+          timestampFormat="12-hour"
+          timelineEntries={[
+            buildUserTimelineEntry("Can we search archived chats?"),
+            buildSubagentResultTimelineEntry("Check the archive"),
+            buildAssistantTimelineEntry("Search only checks active chats right now."),
+          ]}
+        />
+      </div>,
+    );
+    try {
+      await waitForProductionStyles();
+      const stamps = () =>
+        Array.from(
+          document.querySelectorAll("[data-user-message-footer] time, [data-turn-footer] time"),
+          (el) => el.textContent,
+        );
+      const time = sent.toLocaleTimeString(undefined, { hour12: true });
+      expect(stamps()).toEqual([time, time]);
+      const host = page.getByTestId("legend-list").element();
+      clock.mockReturnValue(new Date(sent.getFullYear() + 1, 0, 1).getTime());
+      window.dispatchEvent(new Event("focus"));
+      const day = sent.toLocaleDateString(undefined, {
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+      });
+      const dated = `${day}\u00a0· ${time}`;
+      await vi.waitFor(() => expect(stamps()).toEqual([dated, dated]));
+      expect(host.scrollWidth).toBeLessThanOrEqual(host.clientWidth);
+      const name = page.getByText("Check the archive", { exact: true }).element();
+      expect(name.scrollWidth).toBeLessThanOrEqual(name.clientWidth);
+      await page.getByText(dated).first().click();
+      await expect
+        .element(
+          page.getByText(
+            sent.toLocaleString(undefined, {
+              dateStyle: "full",
+              timeStyle: "medium",
+              hour12: true,
+            }),
+          ),
+        )
+        .toBeVisible();
+    } finally {
+      await screen.unmount();
+    }
+  });
+
   it("shows a follow-up below the original conversation after a clock correction", async () => {
     const entries = deriveTimelineEntries(
       [
@@ -1090,8 +1149,9 @@ describe("MessagesTimeline", () => {
           }
           await vi.waitFor(() => expect(answerFooter()).toBeTruthy());
           const footer = answerFooter()!;
-          expect(footer.textContent).toMatch(/^\d{2}:\d{2}:05$/);
-          const [branch, copy] = footer.querySelectorAll("button");
+          expect(footer.querySelector("time")?.dateTime).toBe(at(5));
+          expect(footer.textContent).toMatch(/\d{2}:\d{2}:05$/);
+          const [branch, copy] = footer.querySelectorAll("button[aria-label]");
           expect(branch?.getAttribute("aria-label")).toBe("Branch from here");
           expect(copy?.getAttribute("aria-label")).toBe("Copy link");
           await page.getByText("The early return skips it, though.").hover();
@@ -1138,7 +1198,10 @@ describe("MessagesTimeline", () => {
         );
         expect(answerFooter()?.querySelector('[aria-label="Branch from here"]')).toBeNull();
         await screen.rerender(render("stopped", false));
-        await vi.waitFor(() => expect(answerFooter()?.querySelectorAll("button")).toHaveLength(2));
+        await vi.waitFor(() => {
+          expect(answerFooter()?.querySelector('[aria-label="Branch from here"]')).toBeTruthy();
+          expect(answerFooter()?.querySelector('[aria-label="Copy link"]')).toBeTruthy();
+        });
       } finally {
         await screen.unmount();
       }
