@@ -4673,6 +4673,18 @@ const ThreadFollowUpUnqueueCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+/**
+ * Send a queued user message immediately: steers it into the running turn of
+ * the agent it is for, or starts its turn right away when nothing is running.
+ */
+const ThreadFollowUpSendNowCommand = Schema.Struct({
+  type: Schema.Literal("thread.follow-up.send-now"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  messageId: MessageId,
+  createdAt: IsoDateTime,
+});
+
 const ClientThreadTurnStartCommand = Schema.Struct({
   type: Schema.Literal("thread.turn.start"),
   commandId: CommandId,
@@ -5188,6 +5200,7 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ThreadTurnStartCommand,
   ThreadFollowUpSubmitCommand,
   ThreadFollowUpUnqueueCommand,
+  ThreadFollowUpSendNowCommand,
   ThreadTurnInterruptCommand,
   ThreadSideTurnStartCommand,
   RoomReviewStartCommand,
@@ -5248,6 +5261,7 @@ export const ClientOrchestrationCommand = Schema.Union([
   ClientThreadTurnStartCommand,
   ClientThreadFollowUpSubmitCommand,
   ThreadFollowUpUnqueueCommand,
+  ThreadFollowUpSendNowCommand,
   ClientThreadTurnInterruptCommand,
   ClientThreadSideTurnStartCommand,
   ClientRoomReviewStartCommand,
@@ -5872,6 +5886,12 @@ const ThreadFollowUpSendQueuedCommand = Schema.Struct({
    * Stop has raised it since, so a send prepared before Stop never runs after.
    */
   ifChainEpoch: Schema.optional(NonNegativeInt),
+  /**
+   * Refused if another turn is already starting or running when this drain
+   * reaches the decider (for example, a concurrent `thread.follow-up.send-now`
+   * started another queued message first).
+   */
+  ifIdle: Schema.optional(Schema.Literal(true)),
   /**
    * An outside agent's queued message: its connection's grant as the server
    * read it just now. Without it, or for another connection, the message is
@@ -7772,6 +7792,16 @@ export const ThreadFollowUpSubmittedPayload = Schema.Struct({
    * it back in the queue rather than lose it.
    */
   overtakes: Schema.optional(MessageId),
+  /**
+   * Promoted from `queuedFollowUps` by `thread.follow-up.send-now`: if
+   * steering fails or misses its turn, the reactor puts the message back in
+   * the queue with its saved settings so attachments, skills, and modes are
+   * never lost.
+   */
+  fromQueue: Schema.optional(Schema.Literal(true)),
+  modelSelection: Schema.optional(ModelSelection),
+  runtimeMode: Schema.optional(RuntimeMode),
+  interactionMode: Schema.optional(ProviderInteractionMode),
   createdAt: IsoDateTime,
 });
 

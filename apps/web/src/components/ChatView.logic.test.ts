@@ -3,12 +3,15 @@ import {
   EnvironmentId,
   EventId,
   MessageId,
+  OutsideAgentConnectionId,
   type OrchestrationThreadActivity,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ScheduledTaskId,
   type ServerProvider,
   ThreadId,
+  ThreadParticipantId,
   TurnId,
   RuntimeTaskId,
 } from "@threadlines/contracts";
@@ -45,6 +48,7 @@ import {
   mergeLocalDraftThreadWithServerThread,
   threadHasPromotableServerActivity,
   reconcileSteeringHandoffStatuses,
+  resolveQueuedFollowUpSendNowMode,
   reconcileMountedTerminalThreadIds,
   resolveSendEnvMode,
   shouldConfirmTerminalKill,
@@ -62,7 +66,10 @@ import {
   settleSetupTerminalReveal,
 } from "./ChatView.logic";
 import { deriveWorkLogEntries } from "../session-logic";
+import { commandOutputMessageId } from "@threadlines/shared/commandRuns";
 import { buildTemporaryWorktreeBranchName } from "@threadlines/shared/git";
+import { questionAnswerMessageId } from "@threadlines/shared/queuedFollowUps";
+import { secretAnswerMessageId } from "@threadlines/shared/secretRequests";
 
 const localEnvironmentId = EnvironmentId.make("environment-local");
 
@@ -3148,6 +3155,169 @@ describe("reconcileSteeringHandoffStatuses", () => {
     });
 
     expect(next[queuedMessage.id]).toBeUndefined();
+  });
+
+  it("keeps a promoted queued steer until its pre-send queued entry leaves or is replaced", () => {
+    const originalQueuedEntry = { messageId: queuedMessage.id, text: queuedMessage.text };
+    const promoted = { ...queuedMessage, queuedEntryBeforeSend: originalQueuedEntry };
+
+    // Still waiting for thread.follow-up-unqueued: keep showing Steering.
+    const pendingUnqueue = reconcileSteeringHandoffStatuses({
+      messagesById: { [promoted.id]: promoted },
+      activeThreadKey: promoted.threadKey,
+      latestTurn: { requestedAt: "2026-03-29T00:00:00.000Z" },
+      serverMessageIds: new Set(),
+      failedMessageIds: new Set(),
+      queuedMessageIds: new Set([promoted.id]),
+      queuedEntriesById: new Map([[promoted.id, originalQueuedEntry]]),
+    });
+    expect(pendingUnqueue[promoted.id]?.status).toBe("queued");
+
+    // Server unqueued it: clear the pre-send reference and stay Steering.
+    const afterUnqueue = reconcileSteeringHandoffStatuses({
+      messagesById: pendingUnqueue,
+      activeThreadKey: promoted.threadKey,
+      latestTurn: { requestedAt: "2026-03-29T00:00:00.000Z" },
+      serverMessageIds: new Set(),
+      failedMessageIds: new Set(),
+      queuedMessageIds: new Set(),
+      queuedEntriesById: new Map(),
+    });
+    expect(afterUnqueue[promoted.id]?.status).toBe("queued");
+    expect(afterUnqueue[promoted.id]?.queuedEntryBeforeSend).toBeUndefined();
+
+    // Server requeued it in the same batch (fresh object): drop Steering immediately.
+    const requeuedEntry = { messageId: queuedMessage.id, text: queuedMessage.text };
+    const afterRequeue = reconcileSteeringHandoffStatuses({
+      messagesById: { [promoted.id]: promoted },
+      activeThreadKey: promoted.threadKey,
+      latestTurn: { requestedAt: "2026-03-29T00:00:00.000Z" },
+      serverMessageIds: new Set(),
+      failedMessageIds: new Set(),
+      queuedMessageIds: new Set([promoted.id]),
+      queuedEntriesById: new Map([[promoted.id, requeuedEntry]]),
+    });
+    expect(afterRequeue[promoted.id]).toBeUndefined();
+  });
+});
+
+describe("resolveQueuedFollowUpSendNowMode", () => {
+  const reviewerId = ThreadParticipantId.make("agent-reviewer");
+  const baseInput = {
+    followUp: { messageId: MessageId.make("msg-queued-user") },
+    supported: true,
+    blocked: false,
+    sessionStatus: "running" as const,
+    activeTurnId: TurnId.make("turn-1"),
+    sessionParticipantId: null,
+    isWorking: true,
+    waitingOnBackgroundTasks: false,
+    voiceActive: false,
+    sideAnswerBlocksFollowUpAgent: false,
+  };
+
+  it("returns steer when the queued message is for the running agent", () => {
+    expect(resolveQueuedFollowUpSendNowMode(baseInput)).toBe("steer");
+    expect(
+      resolveQueuedFollowUpSendNowMode({
+        ...baseInput,
+        followUp: { ...baseInput.followUp, participantId: reviewerId },
+        sessionParticipantId: reviewerId,
+      }),
+    ).toBe("steer");
+  });
+
+  it("returns null while another room agent runs, while starting, or when unsupported/blocked", () => {
+    expect(
+      resolveQueuedFollowUpSendNowMode({
+        ...baseInput,
+        followUp: { ...baseInput.followUp, participantId: reviewerId },
+      }),
+    ).toBeNull();
+    expect(
+      resolveQueuedFollowUpSendNowMode({
+        ...baseInput,
+        sessionStatus: "starting",
+        activeTurnId: null,
+      }),
+    ).toBeNull();
+    expect(resolveQueuedFollowUpSendNowMode({ ...baseInput, supported: false })).toBeNull();
+    expect(resolveQueuedFollowUpSendNowMode({ ...baseInput, blocked: true })).toBeNull();
+  });
+
+  it("returns null for non-user, afterMove, scheduled, and system-generated queued messages", () => {
+    expect(
+      resolveQueuedFollowUpSendNowMode({
+        ...baseInput,
+        followUp: {
+          ...baseInput.followUp,
+          fromOutside: {
+            connectionId: OutsideAgentConnectionId.make("conn-1"),
+            name: "Grok Bot",
+          },
+        },
+      }),
+    ).toBeNull();
+    expect(
+      resolveQueuedFollowUpSendNowMode({
+        ...baseInput,
+        followUp: { ...baseInput.followUp, afterMove: true },
+      }),
+    ).toBeNull();
+    expect(
+      resolveQueuedFollowUpSendNowMode({
+        ...baseInput,
+        followUp: { ...baseInput.followUp, scheduledTaskId: ScheduledTaskId.make("task-1") },
+      }),
+    ).toBeNull();
+    for (const systemMessageId of [
+      commandOutputMessageId("run-1"),
+      secretAnswerMessageId("secret-1"),
+      questionAnswerMessageId("question-1"),
+    ]) {
+      expect(
+        resolveQueuedFollowUpSendNowMode({
+          ...baseInput,
+          followUp: { messageId: systemMessageId },
+        }),
+      ).toBeNull();
+    }
+  });
+
+  it("returns send when paused/idle unless blocked by side answer, background tasks, or voice", () => {
+    const idleInput = {
+      ...baseInput,
+      sessionStatus: "ready" as const,
+      activeTurnId: null,
+      isWorking: false,
+    };
+    expect(resolveQueuedFollowUpSendNowMode(idleInput)).toBe("send");
+    expect(
+      resolveQueuedFollowUpSendNowMode({
+        ...idleInput,
+        waitingOnBackgroundTasks: true,
+      }),
+    ).toBe("send");
+    expect(
+      resolveQueuedFollowUpSendNowMode({
+        ...idleInput,
+        waitingOnBackgroundTasks: true,
+        followUp: { ...baseInput.followUp, participantId: reviewerId },
+      }),
+    ).toBeNull();
+    expect(
+      resolveQueuedFollowUpSendNowMode({
+        ...idleInput,
+        voiceActive: true,
+        followUp: { ...baseInput.followUp, participantId: reviewerId },
+      }),
+    ).toBeNull();
+    expect(
+      resolveQueuedFollowUpSendNowMode({
+        ...idleInput,
+        sideAnswerBlocksFollowUpAgent: true,
+      }),
+    ).toBeNull();
   });
 });
 

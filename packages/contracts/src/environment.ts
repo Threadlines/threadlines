@@ -453,6 +453,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    * and iOS simulator unified log). Older servers with `devices` omit it.
    */
   deviceLogs: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The server accepts `thread.follow-up.send-now` to steer a queued user
+   * message into the running turn or start its turn right away when idle.
+   * Older servers omit it; clients hide the Steer now / Send now control for them.
+   */
+  sendQueuedFollowUpNow: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

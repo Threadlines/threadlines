@@ -391,6 +391,25 @@ it.effect("decodes thread.fork client command defaults", () =>
   }),
 );
 
+it.effect("decodes thread.follow-up.send-now client command", () =>
+  Effect.gen(function* () {
+    const parsed = yield* decodeClientOrchestrationCommand({
+      type: "thread.follow-up.send-now",
+      commandId: "cmd-send-now-1",
+      threadId: "thread-1",
+      messageId: "msg-queued-1",
+      createdAt: "2026-01-01T00:00:00.000Z",
+    });
+
+    assert.strictEqual(parsed.type, "thread.follow-up.send-now");
+    if (parsed.type !== "thread.follow-up.send-now") {
+      return;
+    }
+    assert.strictEqual(parsed.threadId, "thread-1");
+    assert.strictEqual(parsed.messageId, "msg-queued-1");
+  }),
+);
+
 it.effect(
   "decodes thread.turn-start-requested defaults for provider, runtime mode, and interaction mode",
   () =>

@@ -6327,40 +6327,72 @@ const make = Effect.gen(function* () {
 
     // A steer that can no longer reach its turn becomes the next turn instead:
     // the turn ended first, another one started, or the provider cannot steer.
-    const requeue = orchestrationEngine
-      .dispatch({
-        type: "thread.follow-up.submit",
-        commandId: serverCommandId("follow-up-requeue"),
-        threadId: event.payload.threadId,
-        turnId: event.payload.turnId,
-        message: {
-          messageId: event.payload.messageId,
-          role: "user",
-          text: event.payload.text,
-          attachments: event.payload.attachments ?? [],
-          ...(event.payload.skills !== undefined ? { skills: event.payload.skills } : {}),
-        },
-        delivery: "queue",
-        // Still for the agent it was sent to, even if another holds the slot now.
-        participantId: event.payload.participantId ?? null,
-        // Still the words the user wrote: the next turn sends them as typed.
-        ...(event.payload.composer !== undefined ? { composer: event.payload.composer } : {}),
-        ...(event.payload.sentFrom !== undefined ? { sentFrom: event.payload.sentFrom } : {}),
-        requeued: true,
-        createdAt: event.payload.createdAt,
-      })
-      .pipe(Effect.asVoid);
+    const requeue = (options?: { readonly reportFailure?: boolean }) =>
+      orchestrationEngine
+        .dispatch({
+          type: "thread.follow-up.submit",
+          commandId: serverCommandId("follow-up-requeue"),
+          threadId: event.payload.threadId,
+          turnId: event.payload.turnId,
+          message: {
+            messageId: event.payload.messageId,
+            role: "user",
+            text: event.payload.text,
+            attachments: event.payload.attachments ?? [],
+            ...(event.payload.skills !== undefined ? { skills: event.payload.skills } : {}),
+          },
+          delivery: "queue",
+          // Still for the agent it was sent to, even if another holds the slot now.
+          participantId: event.payload.participantId ?? null,
+          ...(event.payload.modelSelection !== undefined
+            ? { modelSelection: event.payload.modelSelection }
+            : {}),
+          ...(event.payload.runtimeMode !== undefined
+            ? { runtimeMode: event.payload.runtimeMode }
+            : {}),
+          ...(event.payload.interactionMode !== undefined
+            ? { interactionMode: event.payload.interactionMode }
+            : {}),
+          // Still the words the user wrote: the next turn sends them as typed.
+          ...(event.payload.composer !== undefined ? { composer: event.payload.composer } : {}),
+          ...(event.payload.sentFrom !== undefined ? { sentFrom: event.payload.sentFrom } : {}),
+          requeued: true,
+          createdAt: event.payload.createdAt,
+        })
+        .pipe(
+          Effect.asVoid,
+          Effect.catch((error) =>
+            options?.reportFailure === false
+              ? Effect.logWarning("provider command reactor could not requeue a failed follow-up", {
+                  threadId: event.payload.threadId,
+                  messageId: event.payload.messageId,
+                  detail: String(error),
+                })
+              : appendProviderFailureActivity({
+                  threadId: event.payload.threadId,
+                  kind: "provider.follow-up.failed",
+                  summary: "Follow-up send failed",
+                  detail:
+                    error instanceof Error && error.message.trim().length > 0
+                      ? error.message
+                      : "Couldn't return the follow-up message to the queue.",
+                  turnId: event.payload.turnId,
+                  createdAt: event.payload.createdAt,
+                  requestId: event.payload.messageId,
+                }),
+          ),
+        );
 
     const session = thread.session;
     if (session?.status !== "running" || session.activeTurnId !== event.payload.turnId) {
-      return yield* requeue;
+      return yield* requeue();
     }
     // The steer itself reports an unknown instance; let it.
     const steeringSupported = yield* supportsSteering(thread).pipe(
       Effect.orElseSucceed(() => true),
     );
     if (!steeringSupported) {
-      return yield* requeue;
+      return yield* requeue();
     }
     const rawTypedInput = toNonEmptyProviderInput(event.payload.text);
     const attachments = event.payload.attachments ?? [];
@@ -6415,7 +6447,7 @@ const make = Effect.gen(function* () {
       // The message that overtook a continue was the user's turn: it never
       // goes missing, so a steer that failed puts it back to go after the turn.
       if (rejection === undefined && event.payload.overtakes !== undefined) {
-        return yield* requeue;
+        return yield* requeue();
       }
       if (rejection === undefined) {
         yield* appendProviderFailureActivity({
@@ -6427,12 +6459,18 @@ const make = Effect.gen(function* () {
           createdAt: event.payload.createdAt,
           requestId: event.payload.messageId,
         });
+        // A message promoted from the queue keeps its attachments, skills, and
+        // saved turn settings safely in the queue instead of dropping them.
+        if (event.payload.fromQueue === true) {
+          yield* requeue({ reportFailure: false });
+          return;
+        }
         yield* takeBackCommandOutput;
         return;
       }
       // The turn is still closing: the message waits in the queue until it has.
       if (rejection === "turn-finishing") {
-        return yield* requeue;
+        return yield* requeue();
       }
 
       // A provider's explicit "no active turn" rejection is authoritative: the
@@ -6457,7 +6495,7 @@ const make = Effect.gen(function* () {
           createdAt: event.payload.createdAt,
         });
       }
-      yield* requeue;
+      yield* requeue();
     });
 
     // The agent that was working when the follow-up was submitted.
@@ -8958,6 +8996,7 @@ const make = Effect.gen(function* () {
           threadId: thread.id,
           messageId: queued.messageId,
           ifChainEpoch: chainEpoch,
+          ifIdle: true,
           outsideOrigin: origin,
           createdAt,
         })
@@ -9056,6 +9095,7 @@ const make = Effect.gen(function* () {
             threadId,
             messageId: current,
             ...(chainEpoch !== undefined ? { ifChainEpoch: chainEpoch } : {}),
+            ...(entry?.overtakes === undefined ? { ifIdle: true as const } : {}),
             createdAt,
           })
           .pipe(
@@ -9377,9 +9417,17 @@ const make = Effect.gen(function* () {
       return;
     }
     const thread = yield* resolveThread(threadId);
+    if (
+      !thread ||
+      thread.session?.status === "running" ||
+      thread.session?.status === "starting" ||
+      (thread.session?.activeTurnId ?? null) !== null
+    ) {
+      return;
+    }
     // A turn that ended while a move waits is what the move waited for; only
     // a room agent's hand-off or reply, or the family's traffic, still goes (moveDrainHead).
-    const waitsForMove = thread !== undefined && queueWaitsForMove(thread);
+    const waitsForMove = queueWaitsForMove(thread);
     if (waitsForMove && moveDrainHead(thread) === undefined) {
       return;
     }

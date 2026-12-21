@@ -179,6 +179,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       vcsJujutsu: true,
       roomReviews: true,
       roomQueueOnRemoval: true,
+      sendQueuedFollowUpNow: true,
       ...(driverAnswersOnTheSide("grok") ? { grokAnswersOnTheSide: true } : {}),
     },
   } satisfies Omit<ExecutionEnvironmentDescriptor, "label" | "systemLabel">;
