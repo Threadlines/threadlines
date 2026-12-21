@@ -64,7 +64,7 @@
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.10.0",
     "@effect/vitest": "catalog:",
-    "@modelcontextprotocol/sdk": "1.32.2",
+    "@modelcontextprotocol/sdk": "1.32.3",
     "@threadlines/contracts": "workspace:*",
     "@threadlines/shared": "workspace:*",
     "@threadlines/tailscale": "workspace:*",
