@@ -11932,7 +11932,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               options: {
                 ...host,
                 abortController,
-                ...(codeMode ? { settings: { env: { [CLAUDE_CODE_MODE_ENV]: "1" } } } : {}),
                 systemPrompt: { type: "preset", preset: "claude_code" },
                 onProcessSpawned: (pid) => {
                   reportedPid = pid;
@@ -13394,6 +13393,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         !input.cwd?.trim() ||
         input.poolOnly ||
         input.lockdown ||
+        // Claude Code refuses Code Mode in a prewarmed process, and the new
+        // conversation then stays on ordinary tools for good. Start it cold.
+        input.codeMode === true ||
         input.resumeCursor !== undefined ||
         input.forkFrom ||
         sessions.has(input.threadId) ||
