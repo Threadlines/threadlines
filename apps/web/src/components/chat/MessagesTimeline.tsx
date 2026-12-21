@@ -601,15 +601,15 @@ function readTimelineListMetrics(list: LegendListRef | null) {
   };
 }
 
-function isTimelineListAtEnd(list: LegendListRef | null): boolean {
+function isTimelineListAtEnd(
+  list: LegendListRef | null,
+  tolerancePx = DEFAULT_SCROLL_END_TOLERANCE_PX,
+): boolean {
   const metrics = readTimelineListMetrics(list);
   if (metrics === null) {
     return Boolean(list?.getState?.().isAtEnd);
   }
-  return isScrollMetricsAtEnd({
-    ...metrics,
-    tolerancePx: DEFAULT_SCROLL_END_TOLERANCE_PX,
-  });
+  return isScrollMetricsAtEnd({ ...metrics, tolerancePx });
 }
 
 function readTimelineScrollAdjust(list: LegendListRef | null): number {
@@ -2324,10 +2324,25 @@ export const MessagesTimeline = memo(function MessagesTimeline({
               lastHeight = nextHeight;
               return;
             }
-            if (Math.abs(nextHeight - lastHeight) < 1) {
+            const lostHeight = lastHeight - nextHeight;
+            if (Math.abs(lostHeight) < 1) {
               return;
             }
             lastHeight = nextHeight;
+            // A reader who just scrolled back down follows again once the
+            // scroll lock runs out. Typing before then grows the composer and
+            // moves the end away first, so count them as still there.
+            if (
+              lostHeight > 0 &&
+              !autoStickToBottomRef.current &&
+              userScrollLockTimerRef.current !== null &&
+              touchStartYRef.current === null &&
+              !listHeldRef.current &&
+              !findHoldsPositionRef.current &&
+              isTimelineListAtEnd(listRef.current, DEFAULT_SCROLL_END_TOLERANCE_PX + lostHeight)
+            ) {
+              followEndAgain();
+            }
             restickIfArmed();
           });
     resizeObserver?.observe(container);
@@ -2348,7 +2363,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       resizeObserver?.disconnect();
       viewport?.removeEventListener("resize", handleVisualViewportResize);
     };
-  }, [legendListReady, scheduleStickFrames]);
+  }, [followEndAgain, legendListReady, listRef, scheduleStickFrames]);
 
   // A sideways swipe with a little vertical drift can interrupt LegendList
   // while the reader is still within our bottom tolerance. Resume on the

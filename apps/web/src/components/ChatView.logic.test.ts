@@ -3697,6 +3697,15 @@ describe("createUpwardScrollDetector", () => {
     expect(detector.observe(at(3_900, 4_700))).toBe(false);
   });
 
+  it("ignores the list getting taller as a sent message lands, then hears the reader again", () => {
+    const detector = createUpwardScrollDetector();
+    detector.observe({ scrollOffset: 4_400, viewportLength: 600, contentLength: 5_000 });
+    // The emptied message box gives the list 200px, and the new message adds 300px.
+    expect(detector.observe(at(4_200, 5_300))).toBe(false);
+    expect(detector.observe(at(4_500, 5_300))).toBe(false);
+    expect(detector.observe(at(4_400, 5_300))).toBe(true);
+  });
+
   it("ignores a small move that stays at the end", () => {
     const detector = createUpwardScrollDetector();
     detector.observe(at(4_200));

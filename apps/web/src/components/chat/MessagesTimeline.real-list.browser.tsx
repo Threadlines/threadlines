@@ -1613,6 +1613,52 @@ describe("MessagesTimeline with the real virtual list", () => {
     }
   });
 
+  it("follows the end when the composer grows right after the reader scrolls back down", async () => {
+    const entries = messageEntries(
+      Array.from({ length: 40 }, (_, i) =>
+        chatMessage(`grow-${i}`, i % 2 === 0 ? "user" : "assistant", `${i}. ${FILLER}`, i),
+      ),
+    );
+    const screen = await renderTimeline(
+      <div data-testid="timeline-room" style={{ height: 500, width: 600 }}>
+        <MessagesTimeline
+          {...buildProps()}
+          isWorking={false}
+          activeTurnInProgress={false}
+          timelineEntries={entries}
+        />
+      </div>,
+    );
+    try {
+      const list = document.querySelector<HTMLElement>("[data-chat-messages-list]")!;
+      const room = document.querySelector<HTMLElement>('[data-testid="timeline-room"]')!;
+      const distanceFromEnd = () => list.scrollHeight - list.scrollTop - list.clientHeight;
+      await waitForListToSettle(list);
+      wheelScroll(list, -120);
+      await nextFrames(2);
+      expect(distanceFromEnd()).toBeGreaterThan(100);
+      wheelScroll(list, 200);
+      await nextFrames(2);
+      expect(distanceFromEnd()).toBeLessThanOrEqual(1);
+
+      room.style.height = "370px";
+      await vi.waitFor(() => {
+        expect(list.clientHeight).toBeLessThan(400);
+        expect(distanceFromEnd()).toBeLessThanOrEqual(1);
+      });
+
+      // Scrolling up and staying there still leaves the reader alone.
+      wheelScroll(list, -200);
+      await nextFrames(2);
+      const top = list.scrollTop;
+      room.style.height = "300px";
+      await waitForListToSettle(list);
+      expect(Math.abs(list.scrollTop - top)).toBeLessThanOrEqual(1);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
   it("keeps messages folded when they replace expanded messages after a scroll", async () => {
     const longText = Array.from({ length: 30 }, (_, i) => `Line ${i} of a long message.`).join(
       "\n",
