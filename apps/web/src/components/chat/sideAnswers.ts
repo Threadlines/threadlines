@@ -6,6 +6,7 @@ import {
   type SideTurnId,
   type ThreadParticipantId,
 } from "@threadlines/contracts";
+import { reviewToolFailure } from "@threadlines/shared/sideTurns";
 
 import type { RoomAgentNames } from "../../rooms";
 import { deriveWorkLogEntries, type WorkLogEntry } from "../../session-logic";
@@ -96,10 +97,11 @@ export function deriveSideAnswers(input: {
             : "stopped";
     // The question message keeps what the live side turn says, so both last
     // past the settle and a reload.
+    const isReview = question.requestKind === "review" || current?.kind === "review";
     views.push({
       sideTurnId,
       participantId: question.participantId ?? null,
-      kind: question.requestKind === "review" || current?.kind === "review" ? "review" : "ask",
+      kind: isReview ? "review" : "ask",
       askedBy: question.fromAgent ?? current?.askedBy ?? null,
       question,
       answer,
@@ -114,6 +116,10 @@ export function deriveSideAnswers(input: {
       error:
         question.requestError ??
         activity?.error ??
+        // Older servers recorded a successful provider exit even after a denial.
+        (isReview && !answer && activity?.outcome === "completed"
+          ? reviewToolFailure(own, sideTurnId)
+          : undefined) ??
         (state === "failed" ? "it ended without a reply." : null),
     });
   }

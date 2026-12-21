@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, sep } from "node:path";
+import { dirname, isAbsolute, join, normalize, sep } from "node:path";
 import * as Effect from "effect/Effect";
 import type { ToolCallUpdate } from "effect-acp/schema";
 import { ROOM_MCP_SERVER_NAME } from "../../mcp/roomToolAccess.ts";
@@ -62,8 +62,37 @@ export function reviewSandboxArgs(input: { agent: string; checkout: string; temp
   ];
 }
 
-// The checkout is outside the CLI's temporary workspace. Antigravity can
-// end the entire review when a single permission request is declined.
+const isMissingPath = (error: unknown) =>
+  error instanceof Error &&
+  "code" in error &&
+  (error.code === "ENOENT" || error.code === "ENOTDIR");
+
+// Antigravity can end the review on a denial. Let read_file report a missing
+// path itself, but only after checking the existing prefix for symlinks.
+async function resolveReviewPath(file: string): Promise<string | undefined> {
+  if (normalize(file) !== file) return undefined;
+  try {
+    return await fs.realpath(file);
+  } catch (error) {
+    if (!isMissingPath(error)) return undefined;
+  }
+  // A checkout can itself be reached through a link. Resolve the closest
+  // existing entry, stopping even at a dangling link so realpath rejects it.
+  let prefix = file;
+  while (true) {
+    try {
+      await fs.lstat(prefix);
+      break;
+    } catch (error) {
+      const parent = dirname(prefix);
+      if (!isMissingPath(error) || parent === prefix) return undefined;
+      prefix = parent;
+    }
+  }
+  const resolved = await fs.realpath(prefix);
+  return resolved + file.slice(prefix.length);
+}
+
 function allowReviewRead(checkout: string, call: ToolCallUpdate): Effect.Effect<boolean> {
   if (call.name === "mcp_threadlines_room_room_diff" || call.name === "call_mcp_tool") {
     const mcp =
@@ -82,13 +111,19 @@ function allowReviewRead(checkout: string, call: ToolCallUpdate): Effect.Effect<
     typeof input.Path !== "string" ||
     !isAbsolute(input.Path) ||
     Object.keys(input).some((key) => !["Path", "StartLine", "EndLine"].includes(key)) ||
-    call.locations?.some(({ path }) => path !== input.Path) ||
     call.content?.some((part) => part.type === "diff" || part.type === "terminal")
   )
     return Effect.succeed(false);
   const file = input.Path;
-  return Effect.tryPromise(() => fs.realpath(file)).pipe(
-    Effect.map((resolved) => resolved.startsWith(checkout + sep)),
+  return Effect.tryPromise(() => resolveReviewPath(file)).pipe(
+    // Antigravity can resolve a checkout link in locations but keep the
+    // original spelling in Path. Both must name this same checkout file.
+    Effect.map(
+      (resolved) =>
+        resolved !== undefined &&
+        resolved.startsWith(checkout + sep) &&
+        !call.locations?.some(({ path }) => path !== file && path !== resolved),
+    ),
     Effect.catch(() => Effect.succeed(false)),
   );
 }
