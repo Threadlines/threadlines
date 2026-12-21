@@ -55,8 +55,8 @@
     "@xterm/headless": "^6.0.0",
     "effect": "catalog:",
     "node-pty": "^1.1.0",
-    "parse5": "^7.3.0",
-    "tar": "^8.1.9",
+    "parse5": "^8.1.1",
+    "tar": "^8.1.12",
     "unbzip2-stream": "^1.4.3",
     "yauzl": "^3.4.0",
     "zod": "^4.6.7"
@@ -64,7 +64,7 @@
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.10.0",
     "@effect/vitest": "catalog:",
-    "@modelcontextprotocol/sdk": "1.32.2",
+    "@modelcontextprotocol/sdk": "1.32.3",
     "@threadlines/contracts": "workspace:*",
     "@threadlines/shared": "workspace:*",
     "@threadlines/tailscale": "workspace:*",
