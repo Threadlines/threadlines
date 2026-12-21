@@ -29,6 +29,7 @@ import {
 import { applySettingsUpdated } from "../rpc/serverState";
 import { useRoomRecipientStore } from "../rooms";
 import { useTerminalStateStore } from "../terminalStateStore";
+import { nextFrames } from "../lib/frameProbe.browser-harness";
 
 import {
   THREAD_ID,
@@ -3075,6 +3076,55 @@ describe("ChatView (full app): first sends and worktree setup", () => {
 
       await pressComposerKey("[");
       await waitForComposerText("([selected])");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("follows a sent message while the message box empties and the phone keyboard closes", async () => {
+    const keyboardHeight = 300;
+    const withKeyboard = (open: number) => ({
+      ...PHONE_VIEWPORT,
+      height: PHONE_VIEWPORT.height - keyboardHeight * open,
+    });
+    const mounted = await mountChatView({
+      viewport: PHONE_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-send-follows" as MessageId,
+        targetText: "initial",
+      }),
+    });
+
+    try {
+      const list = await waitForElement(
+        () => document.querySelector<HTMLElement>('[data-chat-messages-list="true"]'),
+        "Unable to find messages list.",
+      );
+      const distanceFromEnd = () => list.scrollHeight - list.scrollTop - list.clientHeight;
+      await mounted.setContainerSize(withKeyboard(1));
+      const emptyBoxListHeight = list.clientHeight;
+      useComposerDraftStore
+        .getState()
+        .setPrompt(THREAD_REF, Array.from({ length: 10 }, (_, i) => `draft line ${i}`).join("\n"));
+      await vi.waitFor(() => {
+        expect(list.clientHeight).toBeLessThan(emptyBoxListHeight - 100);
+        expect(distanceFromEnd()).toBeLessThanOrEqual(1);
+      });
+
+      // The keyboard closes over the same frames that empty the box and add
+      // the message, so the list gets taller while its content grows.
+      (await waitForSendButton()).click();
+      const steps = 12;
+      for (let step = 1; step <= steps; step += 1) {
+        void mounted.setContainerSize(withKeyboard(1 - step / steps));
+        await nextFrames(1);
+      }
+      await vi.waitFor(() => expect(list.textContent).toContain("draft line 0"));
+      // The button waits 150ms before it shows.
+      await new Promise((resolve) => window.setTimeout(resolve, 250));
+
+      expect(distanceFromEnd()).toBeLessThanOrEqual(1);
+      expect(document.querySelector('button[aria-label="Scroll to bottom"]')).toBeNull();
     } finally {
       await mounted.cleanup();
     }

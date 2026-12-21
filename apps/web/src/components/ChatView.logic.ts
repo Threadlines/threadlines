@@ -134,11 +134,16 @@ export function isScrollMetricsAtEnd(input: {
  * scrolls the list without any of the list's own input listeners hearing it,
  * so following would otherwise pull the list back down on the next layout
  * change. Following only ever moves toward the end and streaming never lowers
- * the offset, so neither trips this; content that got shorter (a fold closing)
- * can only clamp the offset up, so it is ignored.
+ * the offset, so neither trips this. The browser lowers the offset itself when
+ * the content gets shorter (a fold closing) or the list gets taller (a send
+ * emptying the message box, a phone keyboard closing), so those are ignored.
  */
 export function createUpwardScrollDetector() {
-  let last: { readonly scrollOffset: number; readonly contentLength: number } | null = null;
+  let last: {
+    readonly scrollOffset: number;
+    readonly viewportLength: number;
+    readonly contentLength: number;
+  } | null = null;
   let climbed = 0;
   return {
     /** True when this report is the reader leaving the end. */
@@ -148,8 +153,16 @@ export function createUpwardScrollDetector() {
       readonly contentLength: number;
     }): boolean {
       const previous = last;
-      last = { scrollOffset: metrics.scrollOffset, contentLength: metrics.contentLength };
-      if (previous === null || metrics.contentLength < previous.contentLength) {
+      last = {
+        scrollOffset: metrics.scrollOffset,
+        viewportLength: metrics.viewportLength,
+        contentLength: metrics.contentLength,
+      };
+      if (
+        previous === null ||
+        metrics.contentLength < previous.contentLength ||
+        metrics.viewportLength > previous.viewportLength
+      ) {
         climbed = 0;
         return false;
       }
