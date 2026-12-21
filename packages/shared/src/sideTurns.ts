@@ -13,10 +13,50 @@ import {
   MAX_LIVE_SIDE_TURNS,
   type ServerProvider,
   type OrchestrationSideTurn,
+  type OrchestrationThreadActivity,
   type RoomAgentRequestId,
   type SideTurnId,
   type ThreadParticipantId,
 } from "@threadlines/contracts";
+
+// Antigravity can report end_turn after a denial and mark the rest of the
+// batch failed without output. Only describe the failure that has evidence.
+export function reviewToolFailure(
+  activities: ReadonlyArray<OrchestrationThreadActivity>,
+  sideTurnId: SideTurnId,
+): string | undefined {
+  for (let i = activities.length - 1; i >= 0; i--) {
+    const activity = activities[i]!;
+    if (activity.sideTurnId !== sideTurnId || activity.kind !== "tool.completed") continue;
+    const payload = activity.payload as {
+      status?: unknown;
+      detail?: unknown;
+      data?: { kind?: unknown; rawOutput?: unknown; rawInput?: { Path?: unknown } };
+    } | null;
+    if (payload?.status !== "failed") break;
+    const output = payload.data?.rawOutput;
+    if (typeof output !== "string" || !output.trim()) continue;
+    const denied = /^permission check failed for /i.test(output);
+    if (payload.data?.kind !== "read") {
+      if (denied) return "The review blocked a tool that requires permission.";
+      continue;
+    }
+    // Keep tool output and absolute paths out of the room and the caller's prompt.
+    const path = payload.data.rawInput?.Path ?? payload.detail;
+    const file =
+      typeof path === "string" && !path.endsWith("...")
+        ? path.split(/[\\/]/).slice(-2).join("/")
+        : "";
+    const name =
+      /^[\w.@()+ -]+(?:\/[\w.@()+ -]+)?$/.test(file) && file.length <= 100 ? file : "the file";
+    if (denied) return `The reviewer was denied access to ${name}.`;
+    if (/file does not exist|no such file or directory|file not found|\bENOENT\b/i.test(output)) {
+      return `The reviewer couldn't find ${name}.`;
+    }
+    return `The reviewer couldn't read ${name}.`;
+  }
+  return undefined;
+}
 
 /** What a configured reviewer can read. Only the built-in side-answer
  * drivers can review without an explicit capability from this computer. */

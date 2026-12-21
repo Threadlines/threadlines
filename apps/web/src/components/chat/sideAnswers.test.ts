@@ -103,6 +103,36 @@ describe("deriveSideAnswers", () => {
     ]);
   });
 
+  it("explains an older empty review using the denied read, skipping cancelled batch siblings", () => {
+    const id = SideTurnId.make("side-review");
+    const read = (file: string, rawOutput?: string): OrchestrationThreadActivity => ({
+      ...outcome(id, {
+        status: "failed",
+        detail: "/private/checkout/DuplicateWarning/" + file,
+        data: { kind: "read", rawOutput },
+      }),
+      id: EventId.make(file),
+      kind: "tool.completed",
+    });
+    const request = {
+      ...question(id, "2026-01-01T00:00:01Z"),
+      requestKind: "review" as const,
+      requestOutcome: "failed" as const,
+    };
+    const activities = [
+      read("index.tsx", "permission check failed for read_file: user denied permission"),
+      read("DuplicateWarning.tsx"),
+      outcome(id, { outcome: "completed" }),
+    ];
+    const view = (messages: ChatMessage[]) =>
+      deriveSideAnswers({ messages, activities, sideTurns: [] })[0];
+    expect(view([request])?.error).toBe(
+      "The reviewer was denied access to DuplicateWarning/index.tsx.",
+    );
+    expect(view([{ ...request, requestError: "Disconnected" }])?.error).toBe("Disconnected");
+    expect(view([{ ...request, requestKind: "ask" }])?.error).toBe("it ended without a reply.");
+  });
+
   it("keeps an agent's review tagged after it settles, read from its request message", () => {
     const sideTurnId = SideTurnId.make("side-review");
     const request: ChatMessage = {

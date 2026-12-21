@@ -2,7 +2,7 @@
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { it, expect } from "vite-plus/test";
 import * as Effect from "effect/Effect";
 import { antigravityTokenPath } from "./AntigravityProfile.ts";
@@ -118,6 +118,9 @@ it("permits only checkout reads and the room diff in an isolated review", async 
     await fs.writeFile(file, "source");
     await fs.writeFile(executable, "cli", { mode: 0o700 });
     await fs.symlink(outside, join(checkout, "link"), "junction");
+    const alias = join(root, "checkout-alias");
+    await fs.symlink(checkout, alias, "junction");
+    await fs.symlink(join(outside, "missing"), join(checkout, "dangling"), "junction");
     const token = antigravityTokenPath(root);
     await fs.mkdir(dirname(token), { recursive: true });
     await fs.writeFile(token, "dummy-sign-in");
@@ -150,6 +153,23 @@ it("permits only checkout reads and the room diff in an isolated review", async 
             rawInput: { view: "status", toolSummary: "Git status check" },
           } as const;
           expect(yield* approvals(read)).toBe(true);
+          for (const suffix of ["source.ts", join("DuplicateWarning", "index.tsx")]) {
+            const rawInput = { Path: join(alias, suffix) };
+            expect(
+              yield* approvals({
+                ...read,
+                rawInput,
+                locations: [{ path: join(checkout, suffix) }],
+              }),
+            ).toBe(true);
+            expect(
+              yield* approvals({
+                ...read,
+                rawInput,
+                locations: [{ path: join(checkout, "other") }],
+              }),
+            ).toBe(false);
+          }
           expect(
             yield* approvals({ ...read, rawInput: { Path: file, StartLine: 2, EndLine: 4 } }),
           ).toBe(true);
@@ -180,11 +200,27 @@ it("permits only checkout reads and the room diff in an isolated review", async 
             }),
           ).toBe(false);
 
+          // A guessed component directory can be missing along with the file.
+          for (const path of [
+            join(checkout, "missing"),
+            join(checkout, "DuplicateWarning", "index.tsx"),
+            join(alias, "DuplicateWarning", "index.tsx"),
+            join(file, "index.tsx"),
+          ]) {
+            expect(
+              yield* approvals({ ...read, locations: [{ path }], rawInput: { Path: path } }),
+            ).toBe(true);
+          }
           for (const path of [
             executable,
             join(checkout, "link", "managed-cli"),
+            join(checkout, "link", "missing"),
+            join(alias, "link", "missing"),
+            join(checkout, "dangling"),
+            join(checkout, "dangling", "missing"),
+            join(outside, "missing"),
+            [checkout, "missing", "..", "..", "project-private", "managed-cli"].join(sep),
             "source.ts",
-            join(checkout, "missing"),
           ]) {
             expect(
               yield* approvals({ ...read, locations: [{ path }], rawInput: { Path: path } }),

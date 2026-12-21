@@ -40,6 +40,7 @@ import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import {
   isAnsweringOnTheSide,
   liveSideTurn,
+  reviewToolFailure,
   sideAnswerBlocksTurn,
   sideTurnStartRefusal,
 } from "@threadlines/shared/sideTurns";
@@ -3258,8 +3259,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               },
             ]
           : [];
+      const reviewFailure =
+        sideTurn.kind === "review" && answer === undefined && command.outcome === "completed"
+          ? reviewToolFailure(thread.activities, command.sideTurnId)
+          : undefined;
+      const outcome = reviewFailure ? "failed" : command.outcome;
+      const error = command.error ?? reviewFailure;
       const recordOutcome: PlannedOrchestrationEvent[] =
-        command.outcome !== "completed" || answer === undefined
+        outcome !== "completed" || answer === undefined
           ? [
               {
                 ...eventBase(),
@@ -3268,17 +3275,17 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                   threadId: command.threadId,
                   activity: {
                     id: EventId.make(`side-answer-outcome:${command.sideTurnId}`),
-                    tone: command.outcome === "failed" ? "error" : "info",
+                    tone: outcome === "failed" ? "error" : "info",
                     kind: SIDE_ANSWER_OUTCOME_ACTIVITY_KIND,
                     summary:
-                      command.outcome === "failed"
+                      outcome === "failed"
                         ? "Side answer failed"
-                        : command.outcome === "interrupted"
+                        : outcome === "interrupted"
                           ? "Side answer stopped"
                           : "Side answer ended without a reply",
                     payload: {
-                      outcome: command.outcome,
-                      ...(command.error !== undefined ? { error: command.error } : {}),
+                      outcome,
+                      ...(error !== undefined ? { error } : {}),
                     },
                     turnId: null,
                     sideTurnId: command.sideTurnId,
@@ -3293,11 +3300,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       const settleRequest = settleAgentRequestForSideTurn(
         thread,
         sideTurn,
-        command.outcome,
+        outcome,
         answer,
         eventBase,
         command.createdAt,
-        command.error,
+        error,
         command.fromPreviousProcess === true,
       );
       // An invite the user accepted while this answer ran starts its review now.
@@ -3320,9 +3327,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             sideTurnId: command.sideTurnId,
             participantId: sideTurn.participantId,
             messageId: sideTurn.messageId,
-            outcome: command.outcome,
+            outcome,
             ...(answer !== undefined ? { answerMessageId: answer.id } : {}),
-            ...(command.error !== undefined ? { error: command.error } : {}),
+            ...(error !== undefined ? { error } : {}),
             settledAt: command.createdAt,
           },
         },

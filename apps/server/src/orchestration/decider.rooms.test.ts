@@ -1977,6 +1977,59 @@ describe("decider rooms", () => {
       );
     };
 
+    it("gives the caller the failed read when a review ends without text", async () => {
+      let model = readModel({ session: working() });
+      const review = request("review", { replyAsMessage: true });
+      model = await apply(model, await decideEvents(review, model));
+      const thread = threadOf(model);
+      const id = thread.sideTurn!.sideTurnId;
+      model = readModel({
+        ...thread,
+        activities: [
+          {
+            id: EventId.make("failed-read"),
+            kind: "tool.completed",
+            summary: "Read file",
+            tone: "error",
+            sideTurnId: id,
+            turnId: null,
+            createdAt: now,
+            payload: {
+              status: "failed",
+              detail: "/checkout/DuplicateWarning/inde...",
+              data: {
+                kind: "read",
+                rawInput: { Path: "/checkout/DuplicateWarning/index.tsx" },
+                rawOutput: "file does not exist",
+              },
+            },
+          },
+        ],
+      });
+      const events = await decideEvents(
+        {
+          type: "thread.side-turn.settle",
+          commandId: CommandId.make("cmd-empty-review"),
+          threadId,
+          sideTurnId: id,
+          outcome: "completed",
+          createdAt: now,
+        },
+        model,
+      );
+      const error = "The reviewer couldn't find DuplicateWarning/index.tsx.";
+      expect(events.at(-1)).toMatchObject({
+        type: "thread.side-turn-settled",
+        payload: { outcome: "failed", error },
+      });
+      const settled = threadOf(await apply(model, events));
+      expect(settled.queuedFollowUps).toMatchObject([{ text: `(No answer came: ${error})` }]);
+      expect(settled.messages.find((message) => message.sideTurnId === id)).toMatchObject({
+        requestOutcome: "failed",
+        requestError: error,
+      });
+    });
+
     it("sends an answer that outran its call back as a message, and says when none came", async () => {
       let model = readModel({ session: working() });
       const ask = request("ask");
