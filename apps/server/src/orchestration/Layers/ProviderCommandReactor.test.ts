@@ -9399,6 +9399,265 @@ describe("ProviderCommandReactor", () => {
     });
   });
 
+  it("steers a queued follow-up immediately on thread.follow-up.send-now and leaves others queued", async () => {
+    const harness = await createHarness();
+    const turnId = asTurnId("turn-send-now");
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-send-now-session"),
+        threadId: ThreadId.make("thread-1"),
+        session: {
+          threadId: ThreadId.make("thread-1"),
+          status: "running",
+          providerName: "codex",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          runtimeMode: "approval-required",
+          activeTurnId: turnId,
+          lastError: null,
+          updatedAt: "2026-01-01T00:00:01.000Z",
+        },
+        createdAt: "2026-01-01T00:00:01.000Z",
+      }),
+    );
+
+    for (const [id, text, at] of [
+      ["queued-first", "first queued note", "2026-01-01T00:00:02.000Z"],
+      ["queued-second", "urgent correction", "2026-01-01T00:00:03.000Z"],
+    ] as const) {
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.follow-up.submit",
+          commandId: CommandId.make(`cmd-queue-${id}`),
+          threadId: ThreadId.make("thread-1"),
+          turnId,
+          message: {
+            messageId: asMessageId(id),
+            role: "user",
+            text,
+            attachments: [],
+          },
+          delivery: "queue",
+          composer: "typed",
+          createdAt: at,
+        }),
+      );
+    }
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.follow-up.send-now",
+        commandId: CommandId.make("cmd-send-now-second"),
+        threadId: ThreadId.make("thread-1"),
+        messageId: asMessageId("queued-second"),
+        createdAt: "2026-01-01T00:00:04.000Z",
+      }),
+    );
+
+    await waitFor(() => harness.steerTurn.mock.calls.length === 1);
+    expect(harness.steerTurn.mock.calls[0]?.[0]).toMatchObject({
+      threadId: ThreadId.make("thread-1"),
+      expectedTurnId: turnId,
+      messageId: asMessageId("queued-second"),
+      input: "urgent correction",
+    });
+
+    await waitFor(async () => {
+      const readModel = await harness.readModel();
+      const thread = readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
+      return thread?.messages.some((entry) => entry.id === asMessageId("queued-second")) ?? false;
+    });
+    const readModel = await harness.readModel();
+    const thread = readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
+    expect((thread?.queuedFollowUps ?? []).map((entry) => entry.messageId)).toEqual([
+      asMessageId("queued-first"),
+    ]);
+  });
+
+  it("starts a paused queued follow-up immediately on thread.follow-up.send-now", async () => {
+    const harness = await createHarness();
+    const turnId = asTurnId("turn-paused");
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-paused-running"),
+        threadId: ThreadId.make("thread-1"),
+        session: {
+          threadId: ThreadId.make("thread-1"),
+          status: "running",
+          providerName: "codex",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          runtimeMode: "approval-required",
+          activeTurnId: turnId,
+          lastError: null,
+          updatedAt: "2026-01-01T00:00:01.000Z",
+        },
+        createdAt: "2026-01-01T00:00:01.000Z",
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.follow-up.submit",
+        commandId: CommandId.make("cmd-paused-queue"),
+        threadId: ThreadId.make("thread-1"),
+        turnId,
+        message: {
+          messageId: asMessageId("queued-paused"),
+          role: "user",
+          text: "send this while paused",
+          attachments: [],
+        },
+        delivery: "queue",
+        composer: "typed",
+        createdAt: "2026-01-01T00:00:02.000Z",
+      }),
+    );
+    await harness.drain();
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-paused-error"),
+        threadId: ThreadId.make("thread-1"),
+        session: {
+          threadId: ThreadId.make("thread-1"),
+          status: "error",
+          providerName: "codex",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          runtimeMode: "approval-required",
+          activeTurnId: null,
+          lastError: "Provider turn failed",
+          updatedAt: "2026-01-01T00:00:03.000Z",
+        },
+        createdAt: "2026-01-01T00:00:03.000Z",
+      }),
+    );
+    await harness.drain();
+    // Failed turn holds the queue paused rather than auto-sending.
+    expect(harness.sendTurn).not.toHaveBeenCalled();
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.follow-up.send-now",
+        commandId: CommandId.make("cmd-paused-send-now"),
+        threadId: ThreadId.make("thread-1"),
+        messageId: asMessageId("queued-paused"),
+        createdAt: "2026-01-01T00:00:04.000Z",
+      }),
+    );
+
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+      threadId: ThreadId.make("thread-1"),
+      input: "send this while paused",
+    });
+    const readModel = await harness.readModel();
+    const thread = readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
+    expect(thread?.queuedFollowUps ?? []).toHaveLength(0);
+  });
+
+  it("requeues a promoted follow-up with its settings intact when thread.follow-up.send-now steer fails or steering is unsupported", async () => {
+    const harness = await createHarness();
+    const turnId = asTurnId("turn-steer-fail");
+    const customModel = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-6-astra",
+    };
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-steer-fail-running"),
+        threadId: ThreadId.make("thread-1"),
+        session: {
+          threadId: ThreadId.make("thread-1"),
+          status: "running",
+          providerName: "codex",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          runtimeMode: "approval-required",
+          activeTurnId: turnId,
+          lastError: null,
+          updatedAt: "2026-01-01T00:00:01.000Z",
+        },
+        createdAt: "2026-01-01T00:00:01.000Z",
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.follow-up.submit",
+        commandId: CommandId.make("cmd-steer-fail-queue"),
+        threadId: ThreadId.make("thread-1"),
+        turnId,
+        message: {
+          messageId: asMessageId("queued-with-settings"),
+          role: "user",
+          text: "",
+          attachments: [
+            {
+              type: "image",
+              id: "att-1",
+              name: "diagram.png",
+              mimeType: "image/png",
+              sizeBytes: 128,
+            },
+          ],
+          skills: [{ name: "test-skill", path: "/skills/test-skill/SKILL.md" }],
+        },
+        delivery: "queue",
+        modelSelection: customModel,
+        runtimeMode: "full-access",
+        interactionMode: "plan",
+        composer: "typed",
+        createdAt: "2026-01-01T00:00:02.000Z",
+      }),
+    );
+    await harness.drain();
+
+    harness.steerTurn.mockImplementationOnce(() =>
+      Effect.fail(
+        new ProviderAdapterRequestError({
+          provider: "codex",
+          method: "turn/steer",
+          detail: "temporary transport error",
+        }),
+      ),
+    );
+
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.follow-up.send-now",
+        commandId: CommandId.make("cmd-steer-fail-send-now"),
+        threadId: ThreadId.make("thread-1"),
+        messageId: asMessageId("queued-with-settings"),
+        createdAt: "2026-01-01T00:00:03.000Z",
+      }),
+    );
+
+    await waitFor(async () => {
+      const readModel = await harness.readModel();
+      const thread = readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
+      return (
+        (thread?.activities.some((entry) => entry.kind === "provider.follow-up.failed") ?? false) &&
+        (thread?.queuedFollowUps?.some(
+          (entry) => entry.messageId === asMessageId("queued-with-settings"),
+        ) ??
+          false)
+      );
+    });
+
+    const readModel = await harness.readModel();
+    const thread = readModel.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
+    expect(thread?.queuedFollowUps?.[0]).toMatchObject({
+      messageId: asMessageId("queued-with-settings"),
+      attachments: [{ id: "att-1", name: "diagram.png" }],
+      skills: [{ name: "test-skill", path: "/skills/test-skill/SKILL.md" }],
+      modelSelection: customModel,
+      runtimeMode: "full-access",
+      interactionMode: "plan",
+    });
+  });
+
   it("marks an outside agent's message a restart cut off before the provider took it", async () => {
     const now = "2026-01-01T00:00:00.000Z";
     const threadId = ThreadId.make("thread-outside-restart");

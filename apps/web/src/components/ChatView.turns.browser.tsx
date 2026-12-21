@@ -1998,6 +1998,170 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     }
   });
 
+  it("steers a queued message immediately when Steer now is clicked, and hides it on older servers", async () => {
+    const reviewerId = ThreadParticipantId.make("7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
+    const baseSnapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-steer-now-test" as MessageId,
+      targetText: "steer now target",
+      sessionStatus: "running",
+      sessionActiveTurnId: "turn-steer-now-test" as TurnId,
+    });
+    const snapshot = {
+      ...baseSnapshot,
+      threads: baseSnapshot.threads.map((thread) =>
+        thread.id === THREAD_ID
+          ? {
+              ...thread,
+              participants: [
+                {
+                  id: reviewerId,
+                  handle: "Reviewer",
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make("codex"),
+                    model: "gpt-6-astra",
+                  },
+                  role: "Reviewer",
+                  joinedAt: NOW_ISO,
+                  leftAt: null,
+                },
+              ],
+              queuedFollowUps: [
+                {
+                  messageId: "msg-queued-own" as MessageId,
+                  text: "actually use SQLite instead",
+                  attachments: [],
+                  runtimeMode: "full-access" as const,
+                  interactionMode: "default" as const,
+                  createdAt: NOW_ISO,
+                },
+                {
+                  messageId: "msg-queued-reviewer" as MessageId,
+                  text: "review the migration later",
+                  participantId: reviewerId,
+                  attachments: [],
+                  runtimeMode: "full-access" as const,
+                  interactionMode: "default" as const,
+                  createdAt: NOW_ISO,
+                },
+                {
+                  messageId: "msg-queued-outside-2" as MessageId,
+                  text: "outside note",
+                  attachments: [],
+                  fromOutside: {
+                    connectionId: OutsideAgentConnectionId.make("connection-grok"),
+                    name: "Grok Bot",
+                  },
+                  runtimeMode: "full-access" as const,
+                  interactionMode: "default" as const,
+                  createdAt: NOW_ISO,
+                },
+              ],
+            }
+          : thread,
+      ),
+    };
+
+    // Older server without sendQueuedFollowUpNow hides Steer now.
+    const olderMounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot,
+    });
+    try {
+      await expect
+        .element(page.getByText("actually use SQLite instead"), { timeout: 5_000 })
+        .toBeVisible();
+      expect(page.getByRole("button", { name: "Steer now" }).elements()).toHaveLength(0);
+    } finally {
+      await olderMounted.cleanup();
+    }
+
+    // Capable server shows Steer now only for the running agent's own queued message.
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot,
+      configureFixture: (next) => withPrimaryCapabilities(next, { sendQueuedFollowUpNow: true }),
+    });
+    try {
+      await expect
+        .element(page.getByText("actually use SQLite instead"), { timeout: 5_000 })
+        .toBeVisible();
+      const steerButtons = page.getByRole("button", { name: "Steer now" }).elements();
+      expect(steerButtons).toHaveLength(1);
+      await page.getByRole("button", { name: "Steer now" }).click({ timeout: 5_000 });
+      await vi.waitFor(() => {
+        expect(
+          wsRequests.find(
+            (request) =>
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              request.type === "thread.follow-up.send-now",
+          ),
+        ).toMatchObject({
+          threadId: THREAD_ID,
+          messageId: "msg-queued-own",
+        });
+      });
+      // Optimistically transitions the row into Steering while leaving the rest queued.
+      await expect.element(page.getByText("Steering", { exact: true })).toBeVisible();
+      await expect.element(page.getByText("review the migration later")).toBeVisible();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("sends a paused queued message immediately when Send now is clicked", async () => {
+    const baseSnapshot = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-paused-send-now" as MessageId,
+      targetText: "paused target",
+      sessionStatus: "ready",
+      sessionActiveTurnId: null,
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      configureFixture: (next) => withPrimaryCapabilities(next, { sendQueuedFollowUpNow: true }),
+      snapshot: {
+        ...baseSnapshot,
+        threads: baseSnapshot.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                queuedFollowUps: [
+                  {
+                    messageId: "msg-queued-paused" as MessageId,
+                    text: "continue with the refactor",
+                    attachments: [],
+                    runtimeMode: "full-access" as const,
+                    interactionMode: "default" as const,
+                    createdAt: NOW_ISO,
+                  },
+                ],
+              }
+            : thread,
+        ),
+      },
+    });
+    try {
+      await expect
+        .element(page.getByText("continue with the refactor"), { timeout: 5_000 })
+        .toBeVisible();
+      await expect.element(page.getByText("Paused", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Send now" }).click({ timeout: 5_000 });
+      await vi.waitFor(() => {
+        expect(
+          wsRequests.find(
+            (request) =>
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              request.type === "thread.follow-up.send-now",
+          ),
+        ).toMatchObject({
+          threadId: THREAD_ID,
+          messageId: "msg-queued-paused",
+        });
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("sends one message the other way on Ctrl+Enter, and leaves the menu's choice alone", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,

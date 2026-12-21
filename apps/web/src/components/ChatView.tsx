@@ -492,6 +492,8 @@ import {
   appendRestoredFollowUpText,
   readComposerAttachment,
   reconcileSteeringHandoffStatuses,
+  resolveQueuedFollowUpSendNowMode,
+  type QueuedFollowUpSendNowMode,
   reconcileMountedTerminalThreadIds,
   resolveSendEnvMode,
   revokeUserMessagePreviewUrls,
@@ -827,8 +829,12 @@ type SteeringMessageHandoff = {
   readonly threadKey: string;
   readonly text: string;
   readonly attachments: ReadonlyArray<Pick<ChatAttachment, "type" | "name">>;
+  readonly includesDrawingImages?: boolean | undefined;
   readonly createdAt: string;
   readonly status: "queued" | "read";
+  readonly fromQueue?: boolean | undefined;
+  readonly sendCommandId?: string | undefined;
+  readonly queuedEntryBeforeSend?: OrchestrationQueuedFollowUp | undefined;
 };
 
 function formatOutgoingPrompt(text: string): string {
@@ -1373,6 +1379,10 @@ export default function ChatView(props: ChatViewProps) {
   const [steeringMessagesById, setSteeringMessagesById] = useState<
     Record<string, SteeringMessageHandoff>
   >({});
+  const [sendingQueuedFollowUpIds, setSendingQueuedFollowUpIds] = useState<ReadonlySet<MessageId>>(
+    () => new Set(),
+  );
+  const sendingQueuedFollowUpIdsRef = useRef(new Set<MessageId>());
   const [localDraftErrorsByDraftId, setLocalDraftErrorsByDraftId] = useState<
     Record<string, string | null>
   >({});
@@ -2735,6 +2745,26 @@ export default function ChatView(props: ChatViewProps) {
     () => new Set<string>(queuedFollowUps.map((followUp) => followUp.messageId)),
     [queuedFollowUps],
   );
+  const queuedFollowUpsById = useMemo(
+    () =>
+      new Map<string, OrchestrationQueuedFollowUp>(
+        queuedFollowUps.map((followUp) => [followUp.messageId, followUp]),
+      ),
+    [queuedFollowUps],
+  );
+  const visibleQueuedFollowUps = useMemo(
+    () =>
+      queuedFollowUps.filter((followUp) => {
+        const handoff = steeringMessagesById[followUp.messageId];
+        return !(
+          handoff &&
+          handoff.threadKey === activeThreadKey &&
+          handoff.status === "queued" &&
+          handoff.queuedEntryBeforeSend === followUp
+        );
+      }),
+    [activeThreadKey, queuedFollowUps, steeringMessagesById],
+  );
   // Runs as each steer is queued too: one the server already has (a Retry of
   // a steer that did arrive) is read at once, with no later change to wait for.
   useEffect(() => {
@@ -2751,6 +2781,7 @@ export default function ChatView(props: ChatViewProps) {
         serverMessageIds,
         failedMessageIds: failedSteeringMessageIds,
         queuedMessageIds: queuedFollowUpIds,
+        queuedEntriesById: queuedFollowUpsById,
       });
     });
   }, [
@@ -2758,6 +2789,7 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadKey,
     failedSteeringMessageIds,
     queuedFollowUpIds,
+    queuedFollowUpsById,
     queuedSteeringMessageIds,
     serverMessages,
   ]);
@@ -2768,6 +2800,7 @@ export default function ChatView(props: ChatViewProps) {
     for (const message of activeThreadSteeringMessages) {
       if (
         message.status !== "queued" ||
+        message.fromQueue === true ||
         !failedSteeringMessageIds.has(message.id) ||
         restoredFailedSteerIdsRef.current.has(message.id)
       ) {
@@ -7365,6 +7398,127 @@ export default function ChatView(props: ChatViewProps) {
       .catch(() => undefined);
   };
 
+  const canSendQueuedFollowUpNow = useConnectedComputerCapability(
+    environmentId,
+    "sendQueuedFollowUpNow",
+  );
+  const hasBlockingPendingUserInput = pendingUserInputs.some(isBlockingUserInput);
+  const queuedSendNowBlocked =
+    !activeThread ||
+    !isServerThread ||
+    activeEnvironmentUnavailable ||
+    isConnecting ||
+    isRetiredGrokThreadLocked ||
+    isRevertingCheckpoint ||
+    activeThread.move != null ||
+    activeThread.pendingMove != null ||
+    pendingApprovals.length > 0 ||
+    hasBlockingPendingUserInput;
+
+  const getQueuedFollowUpSendNowMode = useCallback(
+    (followUp: OrchestrationQueuedFollowUp): QueuedFollowUpSendNowMode | null =>
+      resolveQueuedFollowUpSendNowMode({
+        followUp,
+        supported: canSendQueuedFollowUpNow,
+        blocked: queuedSendNowBlocked,
+        sessionStatus: activeThread?.session?.orchestrationStatus,
+        activeTurnId: activeThread?.session?.activeTurnId,
+        sessionParticipantId: activeThread?.session?.participantId,
+        isWorking,
+        waitingOnBackgroundTasks,
+        voiceActive: activeThread?.voiceActive === true,
+        sideAnswerBlocksFollowUpAgent:
+          activeThread !== undefined &&
+          sideAnswerBlocksTurn(activeThread, followUp.participantId ?? null),
+      }),
+    [
+      activeThread,
+      canSendQueuedFollowUpNow,
+      isWorking,
+      queuedSendNowBlocked,
+      waitingOnBackgroundTasks,
+    ],
+  );
+
+  const sendQueuedFollowUpNow = async (
+    followUp: OrchestrationQueuedFollowUp,
+    mode: QueuedFollowUpSendNowMode,
+  ) => {
+    const api = readEnvironmentApi(environmentId);
+    if (
+      !api ||
+      !activeThread ||
+      !activeThreadKey ||
+      !canSendQueuedFollowUpNow ||
+      queuedSendNowBlocked ||
+      sendingQueuedFollowUpIdsRef.current.has(followUp.messageId) ||
+      (mode === "send" && sendingQueuedFollowUpIdsRef.current.size > 0)
+    ) {
+      return;
+    }
+    const threadId = activeThread.id;
+    const threadKeyAtStart = activeThreadKey;
+    const commandId = newCommandId();
+    const createdAt = new Date().toISOString();
+    sendingQueuedFollowUpIdsRef.current.add(followUp.messageId);
+    setSendingQueuedFollowUpIds(new Set(sendingQueuedFollowUpIdsRef.current));
+    if (activeThreadKeyRef.current === threadKeyAtStart) {
+      void requestTimelineStickToBottom(false);
+    }
+    if (mode === "steer") {
+      setSteeringMessagesById((existing) => ({
+        ...existing,
+        [followUp.messageId]: {
+          id: followUp.messageId,
+          threadKey: threadKeyAtStart,
+          text: followUp.text,
+          attachments: followUp.attachments,
+          includesDrawingImages: true,
+          createdAt,
+          status: "queued",
+          fromQueue: true,
+          sendCommandId: commandId,
+          queuedEntryBeforeSend: followUp,
+        },
+      }));
+    }
+    try {
+      await api.orchestration.dispatchCommand({
+        type: "thread.follow-up.send-now",
+        commandId,
+        threadId,
+        messageId: followUp.messageId,
+        createdAt,
+      });
+    } catch (error) {
+      if (mode === "steer") {
+        setSteeringMessagesById((existing) => {
+          const current = existing[followUp.messageId];
+          if (!current || current.sendCommandId !== commandId) {
+            return existing;
+          }
+          const next = { ...existing };
+          delete next[followUp.messageId];
+          return next;
+        });
+      }
+      const detail = error instanceof Error ? error.message : String(error);
+      // Losing a race with the server sending it first is fine: it is already sent.
+      if (!detail.includes("is not queued on thread")) {
+        toastManager.add(
+          failureNotice({
+            title:
+              mode === "steer" ? "Couldn't steer queued message" : "Couldn't send queued message",
+            error,
+          }),
+        );
+      }
+    } finally {
+      sendingQueuedFollowUpIdsRef.current.delete(followUp.messageId);
+      setSendingQueuedFollowUpIds(new Set(sendingQueuedFollowUpIdsRef.current));
+    }
+  };
+
   /** Stop a side answer; one that already ended is left alone, quietly. */
   const stopSideAnswer = useCallback(
     (sideTurnId: SideTurnId) => {
@@ -10279,6 +10433,10 @@ export default function ChatView(props: ChatViewProps) {
     onChangeActivePendingUserInputCustomAnswer,
     onProviderModelSelect,
     onCompactContext: contextCompactControlVisible ? onCompactContext : undefined,
+    onSendQueuedFollowUpNow: (
+      followUp: OrchestrationQueuedFollowUp,
+      mode: QueuedFollowUpSendNowMode,
+    ) => void sendQueuedFollowUpNow(followUp, mode),
     onEditQueuedFollowUp: (followUp: OrchestrationQueuedFollowUp) =>
       void returnQueuedFollowUpsToComposer([followUp]),
     onRemoveQueuedFollowUp: removeQueuedFollowUp,
@@ -10287,11 +10445,14 @@ export default function ChatView(props: ChatViewProps) {
     () => (
       <ComposerFollowUpQueue
         steering={queuedSteeringMessages}
-        queued={queuedFollowUps}
+        queued={visibleQueuedFollowUps}
         modelLabeler={agentModelLabeler}
         paused={!isWorking && !waitingOnBackgroundTasks}
         roomAgents={roomAgentLabels}
         environmentId={environmentId}
+        sendNowMode={getQueuedFollowUpSendNowMode}
+        sendingMessageIds={sendingQueuedFollowUpIds}
+        onSendNow={composerHandlers.onSendQueuedFollowUpNow}
         onEdit={composerHandlers.onEditQueuedFollowUp}
         onRemove={composerHandlers.onRemoveQueuedFollowUp}
       />
@@ -10299,9 +10460,11 @@ export default function ChatView(props: ChatViewProps) {
     [
       composerHandlers,
       environmentId,
+      getQueuedFollowUpSendNowMode,
       isWorking,
-      queuedFollowUps,
+      visibleQueuedFollowUps,
       queuedSteeringMessages,
+      sendingQueuedFollowUpIds,
       agentModelLabeler,
       roomAgentLabels,
       waitingOnBackgroundTasks,

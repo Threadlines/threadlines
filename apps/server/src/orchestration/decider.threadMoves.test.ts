@@ -581,6 +581,22 @@ describe("a move that waits for the thread to be free", () => {
       createdAt: now,
     } as OrchestrationCommand;
     expect(threadMoveGuardRefusal(model, sendWhenDone)).toContain("waiting to move");
+    expect(
+      threadMoveGuardRefusal(model, {
+        type: "thread.follow-up.send-now",
+        commandId: nextCommandId(),
+        threadId: THREAD,
+        messageId: MessageId.make("m-queued"),
+        createdAt: now,
+      }),
+    ).toContain("waiting to move");
+    // A missed steer put back by the reactor still lands in the queue so it moves with the thread.
+    expect(
+      threadMoveGuardRefusal(model, {
+        ...sendWhenDone,
+        requeued: true,
+      } as OrchestrationCommand),
+    ).toBeNull();
     // What the running turn needs still goes through.
     for (const command of [
       {

@@ -13,20 +13,30 @@ export const questionAnswerMessageId = (requestId: string) =>
 export const isQuestionAnswerMessageId = (messageId: string) =>
   messageId.startsWith(QUESTION_ANSWER_MESSAGE_PREFIX);
 
+/** Whether a queued follow-up is a message the user wrote (not agent, system, scheduled, or card output). */
+export function isUserQueuedFollowUp(
+  item: Pick<
+    OrchestrationQueuedFollowUp,
+    "messageId" | "fromAgent" | "fromThread" | "fromOutside" | "scheduledTaskId" | "afterMove"
+  >,
+): boolean {
+  return (
+    !isAgentOrigin(item) &&
+    !isQuestionAnswerMessageId(item.messageId) &&
+    commandRunIdOfOutputMessage(item.messageId) === null &&
+    secretRequestIdOfAnswerMessage(item.messageId) === null &&
+    item.scheduledTaskId === undefined &&
+    item.afterMove !== true
+  );
+}
+
 /** The user's own messages that need a decision when an agent leaves. */
 export function queuedUserMessagesFor(
   queue: ReadonlyArray<OrchestrationQueuedFollowUp> | undefined,
   participantId: string,
 ) {
   return (queue ?? []).filter(
-    (item) =>
-      item.participantId === participantId &&
-      !isAgentOrigin(item) &&
-      !isQuestionAnswerMessageId(item.messageId) &&
-      commandRunIdOfOutputMessage(item.messageId) === null &&
-      secretRequestIdOfAnswerMessage(item.messageId) === null &&
-      item.scheduledTaskId === undefined &&
-      item.afterMove !== true,
+    (item) => item.participantId === participantId && isUserQueuedFollowUp(item),
   );
 }
 

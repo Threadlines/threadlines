@@ -2372,7 +2372,10 @@ const makeCoreRpcLayer = (
           const normalizedCommand = writesUserMessage(dispatched)
             ? withMessageSentFrom(dispatched, yield* currentSentFrom)
             : dispatched;
-          if (writesUserMessage(normalizedCommand)) {
+          if (
+            writesUserMessage(normalizedCommand) ||
+            normalizedCommand.type === "thread.follow-up.send-now"
+          ) {
             yield* previewAutomationBroker.noteUserMessage(normalizedCommand.threadId, viewerId);
           }
           const archiving =

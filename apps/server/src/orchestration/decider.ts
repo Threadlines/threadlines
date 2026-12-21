@@ -22,7 +22,12 @@ import {
   type ThreadParticipantId,
 } from "@threadlines/contracts";
 import { saferRuntimeMode } from "@threadlines/shared/runtimeMode";
-import { queuedUserMessagesFor } from "@threadlines/shared/queuedFollowUps";
+import { isUserQueuedFollowUp, queuedUserMessagesFor } from "@threadlines/shared/queuedFollowUps";
+import {
+  APPROVAL_ACTIVITY_KINDS,
+  collectOpenPendingRequests,
+  countPendingUserInputs,
+} from "@threadlines/shared/pendingRequests";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import {
   canonicalHostFromUrl,
@@ -5418,6 +5423,123 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       return [unqueuedEvent, ...parentSettles, ...peerNotes];
     }
 
+    case "thread.follow-up.send-now": {
+      const targetThread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const queued = (targetThread.queuedFollowUps ?? []).find(
+        (entry) => entry.messageId === command.messageId,
+      );
+      if (!queued) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: `Message '${command.messageId}' is not queued on thread '${command.threadId}'; it may already have been sent.`,
+        });
+      }
+      if (!isUserQueuedFollowUp(queued)) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Only your own queued messages can be sent now.",
+        });
+      }
+      if (collectOpenPendingRequests(targetThread.activities, APPROVAL_ACTIVITY_KINDS).length > 0) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Respond to the pending approval before sending a queued message.",
+        });
+      }
+      if (countPendingUserInputs(targetThread.activities).blockingUserInputCount > 0) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Answer the pending question before sending a queued message.",
+        });
+      }
+      const session = targetThread.session;
+      const addressedAgentId = queued.participantId ?? null;
+      if (session?.status === "running") {
+        const activeTurnId = session.activeTurnId;
+        if (activeTurnId === null || activeTurnId === undefined) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: "Wait for the current turn to start before steering it.",
+          });
+        }
+        if (addressedAgentId !== sessionSlotParticipantId(session)) {
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail:
+              "Wait for the current agent to finish before sending a message to another agent.",
+          });
+        }
+        const sendBase = () =>
+          withEventBase({
+            aggregateKind: "thread",
+            aggregateId: command.threadId,
+            occurredAt: command.createdAt,
+            commandId: command.commandId,
+          });
+        return [
+          {
+            ...sendBase(),
+            type: "thread.follow-up-unqueued",
+            payload: {
+              threadId: command.threadId,
+              messageId: command.messageId,
+              reason: "sent",
+              createdAt: command.createdAt,
+            },
+          },
+          {
+            ...sendBase(),
+            type: "thread.follow-up-submitted",
+            payload: {
+              threadId: command.threadId,
+              turnId: activeTurnId,
+              messageId: queued.messageId,
+              role: "user",
+              text: queued.text,
+              attachments: queued.attachments,
+              ...(queued.skills !== undefined ? { skills: queued.skills } : {}),
+              ...(queued.participantId !== undefined && queued.participantId !== null
+                ? { participantId: queued.participantId }
+                : {}),
+              ...(queued.composer !== undefined ? { composer: queued.composer } : {}),
+              ...(queued.sentFrom !== undefined ? { sentFrom: queued.sentFrom } : {}),
+              ...(queued.overtakes !== undefined ? { overtakes: queued.overtakes } : {}),
+              fromQueue: true as const,
+              ...(queued.modelSelection !== undefined
+                ? { modelSelection: queued.modelSelection }
+                : {}),
+              runtimeMode: queued.runtimeMode,
+              interactionMode: queued.interactionMode,
+              createdAt: command.createdAt,
+            },
+          },
+        ];
+      }
+      if (session?.status === "starting") {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Wait for the current turn to start before steering it.",
+        });
+      }
+      return yield* decideCommandSequence({
+        readModel,
+        commands: [
+          {
+            type: "thread.follow-up.send-queued",
+            commandId: command.commandId,
+            threadId: command.threadId,
+            messageId: command.messageId,
+            ifIdle: true,
+            createdAt: command.createdAt,
+          },
+        ],
+      });
+    }
+
     case "thread.follow-up.send-queued": {
       const targetThread = yield* requireThread({
         readModel,
@@ -5440,6 +5562,15 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
           detail: "Stopped before it was sent.",
+        });
+      }
+      if (
+        command.ifIdle === true &&
+        (targetThread.session?.status === "running" || targetThread.session?.status === "starting")
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "A turn is already running on this thread.",
         });
       }
       const sendBase = () =>

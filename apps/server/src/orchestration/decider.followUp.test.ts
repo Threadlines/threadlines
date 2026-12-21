@@ -6,6 +6,7 @@ import {
   OutsideAgentConnectionId,
   ProjectId,
   ProviderInstanceId,
+  ScheduledTaskId,
   ThreadId,
   ThreadParticipantId,
   TurnId,
@@ -16,6 +17,9 @@ import {
   EMPTY_CHILD_REQUEST_STATE,
 } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
+import { commandOutputMessageId } from "@threadlines/shared/commandRuns";
+import { questionAnswerMessageId } from "@threadlines/shared/queuedFollowUps";
+import { secretAnswerMessageId } from "@threadlines/shared/secretRequests";
 import { describe, expect, it } from "vite-plus/test";
 
 import { decideOrchestrationCommand } from "./decider.ts";
@@ -221,6 +225,264 @@ describe("decider follow-up flows", () => {
         }),
       ),
     ).rejects.toThrow(/not queued/);
+  });
+
+  describe("thread.follow-up.send-now", () => {
+    const [base] = readModelAfterProviderDelivery.threads;
+    const withThread = (patch: Partial<NonNullable<typeof base>>): OrchestrationReadModel => ({
+      ...readModelAfterProviderDelivery,
+      threads: [{ ...base!, ...patch }],
+    });
+    const userQueued = {
+      messageId: MessageId.make("message-queued-user"),
+      text: "switch to SQLite instead",
+      attachments: [],
+      composer: "typed" as const,
+      runtimeMode: "approval-required" as const,
+      interactionMode: "plan" as const,
+      createdAt: "2026-01-01T00:00:02.500Z",
+    };
+
+    it("steers a queued user message into the running turn of its agent atomically", async () => {
+      const turnId = TurnId.make("turn-running");
+      const readModel = withThread({
+        session: { ...base!.session!, status: "running", activeTurnId: turnId },
+        queuedFollowUps: [userQueued],
+      });
+
+      const decided = await Effect.runPromise(
+        decideOrchestrationCommand({
+          command: {
+            type: "thread.follow-up.send-now",
+            commandId: CommandId.make("cmd-send-now-steer"),
+            threadId: ThreadId.make("thread-follow-up"),
+            messageId: userQueued.messageId,
+            createdAt: "2026-01-01T00:00:05.000Z",
+          },
+          readModel,
+        }),
+      );
+      const events = Array.isArray(decided) ? decided : [decided];
+
+      expect(events.map((event) => event.type)).toEqual([
+        "thread.follow-up-unqueued",
+        "thread.follow-up-submitted",
+      ]);
+      expect(events[0]).toMatchObject({
+        type: "thread.follow-up-unqueued",
+        payload: { messageId: userQueued.messageId, reason: "sent" },
+      });
+      expect(events[1]).toMatchObject({
+        type: "thread.follow-up-submitted",
+        payload: {
+          turnId,
+          messageId: userQueued.messageId,
+          text: userQueued.text,
+          composer: "typed",
+          fromQueue: true,
+          runtimeMode: "approval-required",
+          interactionMode: "plan",
+          createdAt: "2026-01-01T00:00:05.000Z",
+        },
+      });
+    });
+
+    it("starts a paused queued user message as a new turn when nothing is running", async () => {
+      const readModel = withThread({
+        queuedFollowUps: [userQueued],
+      });
+
+      const decided = await Effect.runPromise(
+        decideOrchestrationCommand({
+          command: {
+            type: "thread.follow-up.send-now",
+            commandId: CommandId.make("cmd-send-now-idle"),
+            threadId: ThreadId.make("thread-follow-up"),
+            messageId: userQueued.messageId,
+            createdAt: "2026-01-01T00:00:05.000Z",
+          },
+          readModel,
+        }),
+      );
+      const events = Array.isArray(decided) ? decided : [decided];
+
+      expect(events.map((event) => event.type)).toEqual([
+        "thread.follow-up-unqueued",
+        "thread.interaction-mode-set",
+        "thread.message-sent",
+        "thread.session-set",
+        "thread.turn-start-requested",
+      ]);
+      expect(events[4]).toMatchObject({ payload: { interactionMode: "plan" } });
+    });
+
+    it("refuses steering while starting, for another room agent, for non-user entries, or when missing", async () => {
+      const reviewerId = ThreadParticipantId.make("agent-reviewer");
+      const runSendNow = (readModel: OrchestrationReadModel, messageId: MessageId) =>
+        Effect.runPromise(
+          decideOrchestrationCommand({
+            command: {
+              type: "thread.follow-up.send-now",
+              commandId: CommandId.make(`cmd-send-now-${messageId}`),
+              threadId: ThreadId.make("thread-follow-up"),
+              messageId,
+              createdAt: "2026-01-01T00:00:05.000Z",
+            },
+            readModel,
+          }),
+        );
+
+      await expect(
+        runSendNow(
+          withThread({
+            session: { ...base!.session!, status: "starting", activeTurnId: null },
+            queuedFollowUps: [userQueued],
+          }),
+          userQueued.messageId,
+        ),
+      ).rejects.toThrow(/Wait for the current turn to start/);
+
+      await expect(
+        runSendNow(
+          withThread({
+            session: {
+              ...base!.session!,
+              status: "running",
+              activeTurnId: TurnId.make("turn-running"),
+            },
+            queuedFollowUps: [{ ...userQueued, participantId: reviewerId }],
+          }),
+          userQueued.messageId,
+        ),
+      ).rejects.toThrow(/another agent/);
+
+      await expect(
+        runSendNow(
+          withThread({
+            queuedFollowUps: [
+              {
+                ...userQueued,
+                messageId: MessageId.make("msg-outside"),
+                fromOutside: {
+                  connectionId: OutsideAgentConnectionId.make("conn-1"),
+                  name: "Grok Bot",
+                },
+              },
+            ],
+          }),
+          MessageId.make("msg-outside"),
+        ),
+      ).rejects.toThrow(/Only your own queued messages/);
+
+      await expect(
+        runSendNow(
+          withThread({
+            queuedFollowUps: [
+              {
+                ...userQueued,
+                messageId: MessageId.make("msg-scheduled"),
+                scheduledTaskId: ScheduledTaskId.make("task-1"),
+              },
+            ],
+          }),
+          MessageId.make("msg-scheduled"),
+        ),
+      ).rejects.toThrow(/Only your own queued messages/);
+
+      await expect(
+        runSendNow(
+          withThread({
+            queuedFollowUps: [
+              { ...userQueued, messageId: MessageId.make("msg-after-move"), afterMove: true },
+            ],
+          }),
+          MessageId.make("msg-after-move"),
+        ),
+      ).rejects.toThrow(/Only your own queued messages/);
+
+      for (const systemMessageId of [
+        commandOutputMessageId("run-1"),
+        secretAnswerMessageId("secret-1"),
+        questionAnswerMessageId("question-1"),
+      ]) {
+        await expect(
+          runSendNow(
+            withThread({
+              queuedFollowUps: [{ ...userQueued, messageId: systemMessageId }],
+            }),
+            systemMessageId,
+          ),
+        ).rejects.toThrow(/Only your own queued messages/);
+      }
+
+      await expect(
+        runSendNow(
+          withThread({
+            queuedFollowUps: [userQueued],
+            activities: [
+              {
+                id: EventId.make("approval-open"),
+                eventSequence: 1,
+                tone: "approval",
+                kind: "approval.requested",
+                summary: "Approval requested",
+                payload: { requestId: "req-approval-1" },
+                turnId: TurnId.make("turn-follow-up"),
+                createdAt: now,
+              },
+            ],
+          }),
+          userQueued.messageId,
+        ),
+      ).rejects.toThrow(/pending approval/);
+
+      await expect(
+        runSendNow(
+          withThread({
+            queuedFollowUps: [userQueued],
+            activities: [
+              {
+                id: EventId.make("question-blocking"),
+                eventSequence: 1,
+                tone: "info",
+                kind: "user-input.requested",
+                summary: "Question requested",
+                payload: { requestId: "req-question-1", isBlocking: true },
+                turnId: TurnId.make("turn-follow-up"),
+                createdAt: now,
+              },
+            ],
+          }),
+          userQueued.messageId,
+        ),
+      ).rejects.toThrow(/pending question/);
+
+      await expect(
+        runSendNow(withThread({ queuedFollowUps: [] }), userQueued.messageId),
+      ).rejects.toThrow(/not queued/);
+    });
+
+    it("refuses guarded send-queued while another turn is already starting or running", async () => {
+      const startingModel = withThread({
+        session: { ...base!.session!, status: "starting", activeTurnId: null },
+        queuedFollowUps: [userQueued],
+      });
+      await expect(
+        Effect.runPromise(
+          decideOrchestrationCommand({
+            command: {
+              type: "thread.follow-up.send-queued",
+              commandId: CommandId.make("cmd-double-drain"),
+              threadId: ThreadId.make("thread-follow-up"),
+              messageId: userQueued.messageId,
+              ifIdle: true,
+              createdAt: "2026-01-01T00:00:05.000Z",
+            },
+            readModel: startingModel,
+          }),
+        ),
+      ).rejects.toThrow(/already running/);
+    });
   });
 
   describe("an outside agent's message for a thread at work", () => {

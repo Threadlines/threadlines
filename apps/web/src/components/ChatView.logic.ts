@@ -9,6 +9,7 @@ import {
   type ModelSelection,
   type OrchestrationAgentPage,
   type OrchestrationCommandRequest,
+  type OrchestrationQueuedFollowUp,
   type OrchestrationWorkflowRun,
   type OrchestrationThreadActivity,
   type ProviderDriverKind,
@@ -33,6 +34,7 @@ import {
   isTemporaryWorktreeBranch,
 } from "@threadlines/shared/git";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
+import { isUserQueuedFollowUp } from "@threadlines/shared/queuedFollowUps";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 import { isFilesystemPathWithin } from "@threadlines/shared/path";
 import { normalizeTerminalActivityCommand } from "@threadlines/shared/terminalCommandTracker";
@@ -2509,6 +2511,62 @@ export interface SteeringHandoffState {
   readonly threadKey: string;
   readonly createdAt: string;
   readonly status: SteeringHandoffStatus;
+  /**
+   * When a queued message was sent now as a steer, this holds the exact queued
+   * object from before unqueueing so reconciliation waits for that entry to
+   * leave (or be replaced by a requeue) before treating a queued entry as a
+   * server requeue.
+   */
+  readonly queuedEntryBeforeSend?: unknown;
+}
+
+export type QueuedFollowUpSendNowMode = "steer" | "send";
+
+/**
+ * How a queued message can be sent immediately, or null when it must wait:
+ * - `"steer"` when the agent it is for is running a turn with an active turn id
+ * - `"send"` when nothing is running and nothing blocks starting its turn
+ */
+export function resolveQueuedFollowUpSendNowMode(input: {
+  readonly followUp: Pick<
+    OrchestrationQueuedFollowUp,
+    | "messageId"
+    | "fromAgent"
+    | "fromThread"
+    | "fromOutside"
+    | "afterMove"
+    | "scheduledTaskId"
+    | "participantId"
+  >;
+  readonly supported: boolean;
+  readonly blocked: boolean;
+  readonly sessionStatus: ThreadSession["orchestrationStatus"] | null | undefined;
+  readonly activeTurnId: TurnId | null | undefined;
+  readonly sessionParticipantId: ThreadParticipantId | null | undefined;
+  readonly isWorking: boolean;
+  readonly waitingOnBackgroundTasks: boolean;
+  readonly voiceActive: boolean;
+  readonly sideAnswerBlocksFollowUpAgent: boolean;
+}): QueuedFollowUpSendNowMode | null {
+  if (!input.supported || input.blocked) return null;
+  if (!isUserQueuedFollowUp(input.followUp)) {
+    return null;
+  }
+  const followUpAgentId = input.followUp.participantId ?? null;
+  const holderAgentId = input.sessionParticipantId ?? null;
+  if (input.sessionStatus === "running" && input.activeTurnId != null) {
+    return followUpAgentId === holderAgentId ? "steer" : null;
+  }
+  if (input.isWorking || input.sessionStatus === "running" || input.sessionStatus === "starting") {
+    return null;
+  }
+  if (input.sideAnswerBlocksFollowUpAgent) {
+    return null;
+  }
+  if ((input.waitingOnBackgroundTasks || input.voiceActive) && followUpAgentId !== holderAgentId) {
+    return null;
+  }
+  return "send";
 }
 
 export const THREAD_DETAIL_STALL_PROBE_INTERVAL_MS = 5_000;
@@ -2535,6 +2593,8 @@ export function reconcileSteeringHandoffStatuses<T extends SteeringHandoffState>
   readonly failedMessageIds: ReadonlySet<string>;
   /** Steers the server queued instead: the queue list shows them from here. */
   readonly queuedMessageIds: ReadonlySet<string>;
+  /** Current queued objects by messageId, to distinguish an unqueued-pending steer from a requeue. */
+  readonly queuedEntriesById?: ReadonlyMap<string, unknown> | undefined;
 }): Record<string, T> {
   const { activeThreadKey } = input;
   if (!activeThreadKey) {
@@ -2547,18 +2607,32 @@ export function reconcileSteeringHandoffStatuses<T extends SteeringHandoffState>
     if (message.threadKey !== activeThreadKey || message.status !== "queued") {
       continue;
     }
-    if (input.failedMessageIds.has(message.id) || input.queuedMessageIds.has(message.id)) {
+    if (input.failedMessageIds.has(message.id)) {
+      delete next[id];
+      changed = true;
+      continue;
+    }
+    const isQueued = input.queuedMessageIds.has(message.id);
+    const waitingForInitialUnqueue =
+      isQueued &&
+      message.queuedEntryBeforeSend !== undefined &&
+      input.queuedEntriesById?.get(message.id) === message.queuedEntryBeforeSend;
+    if (isQueued && !waitingForInitialUnqueue) {
       delete next[id];
       changed = true;
       continue;
     }
     const hasAcceptedTurn = input.latestTurn?.requestedAt === message.createdAt;
     const hasVisibleServerMessage = input.serverMessageIds.has(message.id);
-    if (!hasAcceptedTurn && !hasVisibleServerMessage) {
+    if (hasAcceptedTurn || hasVisibleServerMessage) {
+      next[id] = { ...message, status: "read", queuedEntryBeforeSend: undefined };
+      changed = true;
       continue;
     }
-    next[id] = { ...message, status: "read" };
-    changed = true;
+    if (!isQueued && message.queuedEntryBeforeSend !== undefined) {
+      next[id] = { ...message, queuedEntryBeforeSend: undefined };
+      changed = true;
+    }
   }
 
   return changed ? next : input.messagesById;

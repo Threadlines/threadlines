@@ -5,8 +5,10 @@ import type {
   OrchestrationQueuedFollowUp,
 } from "@threadlines/contracts";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
-import { CornerDownRightIcon, ListEndIcon, PencilIcon, XIcon } from "lucide-react";
+import { ArrowUpIcon, CornerDownRightIcon, ListEndIcon, PencilIcon, XIcon } from "lucide-react";
 import { memo } from "react";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import type { QueuedFollowUpSendNowMode } from "../ChatView.logic";
 
 import { visiblePluginMentions } from "~/composerMentionPath";
 import { unnamedThreadOrigin, useThreadTitle } from "~/childThreads";
@@ -113,12 +115,16 @@ export function describeQueuedFollowUp(followUp: {
 }
 
 const ACTION_CLASS =
-  "flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground/70 hover:text-foreground focus-visible:text-foreground focus-visible:outline-none";
+  "flex size-5 shrink-0 cursor-pointer select-none items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground active:bg-muted focus-visible:bg-muted/70 focus-visible:text-foreground focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40";
+
+const SEND_NOW_ACTION_CLASS =
+  "inline-flex h-5 shrink-0 cursor-pointer select-none items-center gap-1 rounded px-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground active:bg-muted focus-visible:bg-muted/70 focus-visible:text-foreground focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40";
 
 /**
  * Messages sent while a turn runs, listed just above the composer: steers
  * still on their way into the running turn, then messages waiting for it to
- * finish. A waiting message can go back into the box to edit, or be removed.
+ * finish. A waiting message can be sent or steered immediately, moved back
+ * into the box to edit, or removed.
  * One an agent queued (a hand-off, or the reply to one) names that agent and
  * stays as it is: Stop is the way to cancel it.
  * `paused` means nothing is running to wait on (no turn, no background work
@@ -132,6 +138,9 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
   roomAgents = null,
   modelLabeler,
   environmentId = null,
+  sendNowMode,
+  sendingMessageIds,
+  onSendNow,
   onEdit,
   onRemove,
 }: {
@@ -143,20 +152,31 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
   readonly modelLabeler?: AgentModelLabeler;
   /** The thread's environment, to name another thread that queued a message. */
   readonly environmentId?: EnvironmentId | null;
+  readonly sendNowMode?:
+    | ((followUp: OrchestrationQueuedFollowUp) => QueuedFollowUpSendNowMode | null)
+    | undefined;
+  readonly sendingMessageIds?: ReadonlySet<string> | undefined;
+  readonly onSendNow?:
+    | ((followUp: OrchestrationQueuedFollowUp, mode: QueuedFollowUpSendNowMode) => void)
+    | undefined;
   readonly onEdit: (followUp: OrchestrationQueuedFollowUp) => void;
   readonly onRemove: (followUp: OrchestrationQueuedFollowUp) => void;
 }) {
   if (steering.length === 0 && queued.length === 0) {
     return null;
   }
+  const anySending = (sendingMessageIds?.size ?? 0) > 0;
   return (
     <ul className="mx-auto mb-1.5 flex max-w-4xl flex-col px-3" data-chat-follow-up-queue="true">
       {steering.map((message) => (
         <li key={message.id} className="flex min-w-0 items-center gap-2 py-0.5 text-xs">
           <CornerDownRightIcon className="size-3 shrink-0 text-muted-foreground/70" />
-          <span className="shrink-0 text-muted-foreground">Steering</span>
+          <span className="shrink-0 select-none text-muted-foreground">Steering</span>
           <span className="min-w-0 truncate text-foreground/80">
-            {describeQueuedFollowUp({ ...message, includesDrawingImages: false })}
+            {describeQueuedFollowUp({
+              ...message,
+              includesDrawingImages: message.includesDrawingImages ?? false,
+            })}
           </span>
         </li>
       ))}
@@ -168,6 +188,10 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
           roomAgents={roomAgents}
           modelLabeler={modelLabeler}
           environmentId={environmentId}
+          immediateMode={onSendNow ? (sendNowMode?.(followUp) ?? null) : null}
+          isSending={sendingMessageIds?.has(followUp.messageId) === true}
+          anySending={anySending}
+          onSendNow={onSendNow}
           onEdit={onEdit}
           onRemove={onRemove}
         />
@@ -177,7 +201,8 @@ export const ComposerFollowUpQueue = memo(function ComposerFollowUpQueue({
 });
 
 /**
- * One queued message. The user's own can go back to the box or be removed.
+ * One queued message. The user's own can be sent or steered right away, moved
+ * back to the box, or removed.
  * One an agent queued (a room hand-off, a reply, or another thread's request
  * or answer) names who queued it and stays as it is: Stop cancels it. An
  * outside agent's names it too and can be removed, but not edited: the words
@@ -190,6 +215,10 @@ function QueuedFollowUpLine({
   roomAgents,
   modelLabeler,
   environmentId,
+  immediateMode,
+  isSending,
+  anySending,
+  onSendNow,
   onEdit,
   onRemove,
 }: {
@@ -198,6 +227,12 @@ function QueuedFollowUpLine({
   readonly roomAgents: ReadonlyMap<string, RoomAgentLabel> | null;
   readonly modelLabeler: AgentModelLabeler | undefined;
   readonly environmentId: EnvironmentId | null;
+  readonly immediateMode: QueuedFollowUpSendNowMode | null;
+  readonly isSending: boolean;
+  readonly anySending: boolean;
+  readonly onSendNow:
+    | ((followUp: OrchestrationQueuedFollowUp, mode: QueuedFollowUpSendNowMode) => void)
+    | undefined;
   readonly onEdit: (followUp: OrchestrationQueuedFollowUp) => void;
   readonly onRemove: (followUp: OrchestrationQueuedFollowUp) => void;
 }) {
@@ -253,7 +288,7 @@ function QueuedFollowUpLine({
       <ListEndIcon className="size-3 shrink-0 text-muted-foreground/70" />
       <span
         className={cn(
-          "min-w-0 max-w-[50%] shrink-0 text-muted-foreground",
+          "min-w-0 max-w-[50%] shrink-0 select-none text-muted-foreground",
           !notUsers && roomAgents ? "wrap-anywhere" : "truncate",
         )}
         title={
@@ -282,28 +317,73 @@ function QueuedFollowUpLine({
         {renderPeerDestinations(describeQueuedFollowUp(followUp), environmentId, (text) => text)}
       </span>
       {byAgent && !fromOutside ? null : (
-        <>
+        <div className="flex shrink-0 items-center gap-0.5">
+          {immediateMode !== null && onSendNow ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <button
+                    type="button"
+                    className={SEND_NOW_ACTION_CLASS}
+                    aria-label={immediateMode === "steer" ? "Steer now" : "Send now"}
+                    data-chat-follow-up-send-now={immediateMode}
+                    disabled={isSending || (immediateMode === "send" && anySending)}
+                    onClick={() => onSendNow(followUp, immediateMode)}
+                  >
+                    {immediateMode === "steer" ? (
+                      <CornerDownRightIcon className="size-3 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <ArrowUpIcon className="size-3 shrink-0" aria-hidden="true" />
+                    )}
+                    <span>
+                      {immediateMode === "steer" ? "Steer" : "Send"}
+                      <span className="hidden sm:inline"> now</span>
+                    </span>
+                  </button>
+                }
+              />
+              <TooltipPopup side="top">
+                {immediateMode === "steer"
+                  ? "Add to the reply in progress"
+                  : "Send this message now"}
+              </TooltipPopup>
+            </Tooltip>
+          ) : null}
           {notUsers ? null : (
-            <button
-              type="button"
-              className={ACTION_CLASS}
-              aria-label="Edit queued message"
-              title="Move back to the message box"
-              onClick={() => onEdit(followUp)}
-            >
-              <PencilIcon className="size-3" />
-            </button>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <button
+                    type="button"
+                    className={ACTION_CLASS}
+                    aria-label="Edit queued message"
+                    disabled={isSending}
+                    onClick={() => onEdit(followUp)}
+                  >
+                    <PencilIcon className="size-3" aria-hidden="true" />
+                  </button>
+                }
+              />
+              <TooltipPopup side="top">Move back to the message box</TooltipPopup>
+            </Tooltip>
           )}
-          <button
-            type="button"
-            className={ACTION_CLASS}
-            aria-label="Remove queued message"
-            title="Remove"
-            onClick={() => onRemove(followUp)}
-          >
-            <XIcon className="size-3" />
-          </button>
-        </>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <button
+                  type="button"
+                  className={ACTION_CLASS}
+                  aria-label="Remove queued message"
+                  disabled={isSending}
+                  onClick={() => onRemove(followUp)}
+                >
+                  <XIcon className="size-3" aria-hidden="true" />
+                </button>
+              }
+            />
+            <TooltipPopup side="top">Remove</TooltipPopup>
+          </Tooltip>
+        </div>
       )}
     </li>
   );

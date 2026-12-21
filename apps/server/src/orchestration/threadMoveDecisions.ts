@@ -829,6 +829,7 @@ const WORK_START_COMMANDS: ReadonlySet<OrchestrationCommand["type"]> = new Set([
   // Both steer and queue: "Send when done", outside assistants' queued
   // messages and scheduled runs into an existing thread all come this way.
   "thread.follow-up.submit",
+  "thread.follow-up.send-now",
   "thread.side-turn.start",
   "thread.review.start",
   "thread.realtime.start",
@@ -871,6 +872,10 @@ function startsWork(command: OrchestrationCommand, thread: OrchestrationThread):
       );
     case "thread.continue-at-reset.set":
       return command.enabled;
+    // Putting a missed steer back into the queue preserves an already-submitted
+    // user message so it travels with the move instead of being lost.
+    case "thread.follow-up.submit":
+      return command.requeued !== true;
     case "thread.follow-up.send-queued": {
       if (command.steeredTurnId !== undefined || command.steerIntoTurnId !== undefined) {
         return false;
