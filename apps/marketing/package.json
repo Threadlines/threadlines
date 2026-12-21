@@ -14,7 +14,7 @@
     "@threadlines/contracts": "workspace:*",
     "@threadlines/shared": "workspace:*",
     "@vercel/analytics": "^2.0.1",
-    "astro": "^7.5.0",
+    "astro": "^7.5.2",
     "sharp": "^0.35.6"
   },
   "devDependencies": {
