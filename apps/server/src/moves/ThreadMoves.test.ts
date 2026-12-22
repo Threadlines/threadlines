@@ -10,6 +10,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
+  type ThreadMessageOrigin,
   ThreadMoveFamilyId,
   type ThreadMovePreview,
   TurnId,
@@ -772,6 +773,59 @@ describe("exportThreadHistory", () => {
       ["Fix it.", false],
       ["Run the migration.", true],
     ]);
+  });
+
+  it("names the thread that wrote a message, whether or not it moves along", () => {
+    const author = (threadId: string, kind: "request" | "report") => ({
+      threadId: ThreadId.make(threadId),
+      requestId: ChildRequestId.make(`request-${threadId}`),
+      kind,
+    });
+    const member = author("member", "report");
+    const parent = author("parent", "request");
+    const elsewhere = { ...author("linked-child", "report"), environmentId: MAC_MINI };
+    const lead = author("lead", "request");
+    const message = (id: string, fromThread?: ThreadMessageOrigin) => ({
+      id: MessageId.make(id),
+      role: "user" as const,
+      text: id,
+      ...(fromThread !== undefined ? { fromThread } : {}),
+      turnId: null,
+      streaming: false,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const thread = {
+      messages: [
+        message("mine"),
+        message("from-member", { ...member, deliveryEpoch: 1, attachmentEpoch: 2 }),
+        message("from-parent", parent),
+        // Cancelled before it was read: no reply the agent ever saw.
+        { ...message("from-linked-child", elsewhere), requestOutcome: "cancelled" },
+        message("passed-on", {
+          ...lead,
+          ceiling: { runtimeMode: "auto", interactionMode: "default" },
+        }),
+      ],
+      activities: [],
+    } as unknown as OrchestrationThread;
+    const authors = (familyThreadIds?: ReadonlySet<string>) =>
+      exportThreadHistory(thread, { familyThreadIds }).messages.map(
+        ({ fromThread, threadAuthor, requestOutcome }) => ({
+          fromThread,
+          threadAuthor,
+          requestOutcome,
+        }),
+      );
+    const apart = [
+      { threadAuthor: parent },
+      { threadAuthor: elsewhere, requestOutcome: "cancelled" },
+      { threadAuthor: lead },
+    ];
+    // Only a family member's stays a live link; a lead's access and a
+    // report's delivery stamps never travel.
+    expect(authors(new Set(["member"]))).toEqual([{}, { fromThread: member }, ...apart]);
+    expect(authors()).toEqual([{}, { threadAuthor: member }, ...apart]);
   });
 
   it("drops ephemeral tool streaming rows and trims oversized payloads without wiping metadata", () => {

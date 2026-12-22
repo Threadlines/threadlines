@@ -1940,7 +1940,8 @@ export function decideThreadImport(
       ...(message.requestKind !== undefined ? { requestKind: message.requestKind } : {}),
       ...(message.requestOutcome !== undefined ? { requestOutcome: message.requestOutcome } : {}),
       ...(message.requestError !== undefined ? { requestError: message.requestError } : {}),
-      // Peer authors stay on their original computer. Only family ids have been remapped here.
+      // Peer authors stay on their original computer. `fromThread` was remapped where it arrived:
+      // a family's to its ids here, any other thread's to the computer it lives on.
       ...(message.peerAuthor !== undefined
         ? {
             fromThread: {

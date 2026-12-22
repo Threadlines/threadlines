@@ -12729,7 +12729,7 @@ describe("ProviderCommandReactor", () => {
         messageId,
         agentTexts: [
           {
-            from: `Request from thread ${origin.threadId}`,
+            from: `Request from thread ${origin.threadId} on computer ${origin.environmentId}`,
             text: "Add the security fixes too.",
           },
         ],

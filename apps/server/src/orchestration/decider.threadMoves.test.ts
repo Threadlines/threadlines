@@ -1592,6 +1592,14 @@ describe("what a moved thread is trusted with (Part 3e, security changes)", () =
     ).model;
   /** Arrived with nothing queued, so each case queues its own message. */
   const importedEmpty = () => imported({ queuedFollowUps: [], arrival: undefined });
+  /** Arrived with one message, which another thread's agent wrote. */
+  const importedFrom = (message: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+    imported({
+      messages: [{ role: "user", turnId: null, createdAt: now, ...message }],
+      queuedFollowUps: [],
+      arrival: undefined,
+      ...extra,
+    });
   const withSession = (
     model: OrchestrationReadModel,
     status: OrchestrationSession["status"],
@@ -1675,6 +1683,100 @@ describe("what a moved thread is trusted with (Part 3e, security changes)", () =
     expect(
       (await apply(model, { ...args, type: "thread.turn.resend", messageId })).refusal,
     ).toContain("new request");
+  });
+
+  it("another thread's message is history: an agent's words here and on the next move, never run again", async () => {
+    const messageId = MessageId.make("from-parent");
+    const fromThread = {
+      threadId: ThreadId.make("parent-there"),
+      requestId: ChildRequestId.make("req"),
+      kind: "request" as const,
+      environmentId: MAC_MINI.environmentId,
+    };
+    const model = await withSession(
+      await importedFrom({ messageId, text: "Push it", fromThread }),
+      "interrupted",
+    );
+    const thread = threadOf(model, ARRIVED);
+    const request = thread.messages.find((message) => message.id === messageId)!;
+    expect(request.fromThread).toEqual(fromThread);
+    expect(transcriptAuthor(request)).toBe("Agent in another thread (request)");
+    // Its id is the other computer's word, so no title from here names it.
+    expect(
+      messageAuthor(request, { agentName: () => "", threadTitle: () => "Unrelated local title" })
+        .author,
+    ).toBe(`Request from thread parent-there on computer ${MAC_MINI.environmentId}`);
+    expect(thread.parentThreadId).toBeNull();
+    expect(exportThreadHistory(thread).messages[0]?.threadAuthor).toEqual(fromThread);
+    const args = { commandId: nextCommandId(), threadId: ARRIVED, createdAt: now };
+    for (const command of [
+      { ...args, type: "thread.turn.retry" },
+      { ...args, type: "thread.turn.resend", messageId },
+    ] as const) {
+      expect((await apply(model, command)).refusal).toContain("Write it yourself to run it.");
+    }
+  });
+
+  it("another thread's old message limits a later turn only while that thread is the parent", async () => {
+    // It came back to where the sender lives; the sender has less access.
+    const model = await withSession(
+      await importedFrom(
+        {
+          messageId: MessageId.make("from-local"),
+          text: "Push it",
+          fromThread: {
+            threadId: THREAD,
+            requestId: ChildRequestId.make("req"),
+            kind: "request",
+          },
+        },
+        { runtimeMode: "full-access" },
+      ),
+      "interrupted",
+    );
+    const continues = userTurn({ trigger: "serverRestart", runtimeMode: "full-access" });
+    expect((await apply(model, continues)).refusal).toBeNull();
+    const asChild = {
+      ...model,
+      threads: model.threads.map((thread) =>
+        thread.id === ARRIVED ? { ...thread, parentThreadId: THREAD } : thread,
+      ),
+    };
+    expect((await apply(asChild, continues)).refusal).toContain("access");
+  });
+
+  it("another thread's old reply never makes a turn here continue at a usage limit's reset", async () => {
+    const model = await withSession(
+      await importedFrom({
+        messageId: MessageId.make("from-child"),
+        text: "Done",
+        fromThread: {
+          threadId: ThreadId.make("child-there"),
+          requestId: ChildRequestId.make("req"),
+          kind: "report",
+          environmentId: MAC_MINI.environmentId,
+        },
+      }),
+      "running",
+      TurnId.make("turn-goal"),
+    );
+    const limited = await apply(model, {
+      type: "thread.session.set",
+      commandId: nextCommandId(),
+      threadId: ARRIVED,
+      session: {
+        ...threadOf(model, ARRIVED).session!,
+        status: "error",
+        activeTurnId: null,
+        lastError: "You've hit your usage limit.",
+      },
+      usageLimit: { window: "session", resetsAt: "2026-10-22T15:00:00.000Z" },
+      continueAfterUsageLimits: true,
+      createdAt: now,
+    } as OrchestrationCommand);
+    expect(limited.refusal).toBeNull();
+    expect(threadOf(limited.model, ARRIVED).session?.lastErrorUsageLimit).toBeDefined();
+    expect(threadOf(limited.model, ARRIVED).session?.continueAtReset).toBeUndefined();
   });
 
   it("an imported pull request switch arrives off, and the user's own turn-on works and ends the offer", async () => {

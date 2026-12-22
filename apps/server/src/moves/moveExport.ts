@@ -300,7 +300,8 @@ export function exportThreadHistory(
     readonly room?: boolean;
     /**
      * A family's members (Part 3f, (g)): a request or report between them
-     * keeps where it came from; one naming any other thread goes plain.
+     * keeps where it came from; one naming any other thread keeps only who
+     * wrote it (ThreadImportMessage.threadAuthor).
      */
     readonly familyThreadIds?: ReadonlySet<string> | undefined;
   } = {},
@@ -475,35 +476,32 @@ function extractTrimmedToolOutput(
 }
 
 /**
- * A peer wake keeps its original author as history. Family requests and reports
- * keep their local relationship only when both threads move together.
+ * Who wrote a message another thread's agent sent. Family requests and reports
+ * keep their local relationship only when both threads move together; a peer
+ * wake, and one from a thread that doesn't move along, keep their author as
+ * history, and whether it was cancelled before it was read. A lead chat's
+ * ceiling and a report's delivery stamps stay here.
  */
 function threadAuthorOf(
   message: OrchestrationThread["messages"][number],
   familyThreadIds: ReadonlySet<string> | undefined,
-) {
+): Pick<ThreadImportMessage, "fromThread" | "peerAuthor" | "threadAuthor" | "requestOutcome"> {
   const origin = message.fromThread;
-  if (origin?.peer === true) {
-    return {
-      peerAuthor: {
-        threadId: origin.threadId,
-        requestId: origin.requestId,
-        ...(origin.environmentId !== undefined ? { environmentId: origin.environmentId } : {}),
-      },
-    };
+  if (origin === undefined) return {};
+  const outcome =
+    message.requestOutcome !== undefined ? { requestOutcome: message.requestOutcome } : {};
+  const { threadId, requestId, kind } = origin;
+  const livesOn = origin.environmentId !== undefined ? { environmentId: origin.environmentId } : {};
+  if (origin.peer === true) {
+    return { ...outcome, peerAuthor: { threadId, requestId, ...livesOn } };
   }
-  if (
-    familyThreadIds === undefined ||
-    origin === undefined ||
-    origin.environmentId !== undefined ||
-    origin.ceiling !== undefined ||
-    !familyThreadIds.has(origin.threadId)
-  ) {
-    return {};
-  }
-  return {
-    fromThread: { threadId: origin.threadId, requestId: origin.requestId, kind: origin.kind },
-  };
+  const movesAlong =
+    origin.environmentId === undefined &&
+    origin.ceiling === undefined &&
+    familyThreadIds?.has(threadId) === true;
+  return movesAlong
+    ? { ...outcome, fromThread: { threadId, requestId, kind } }
+    : { ...outcome, threadAuthor: { threadId, requestId, kind, ...livesOn } };
 }
 
 /** A room message's own fields, as the move carries them. */

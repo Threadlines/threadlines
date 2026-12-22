@@ -2686,6 +2686,41 @@ const make = Effect.gen(function* () {
         text.replace(/\/attachments\/([a-zA-Z0-9_-]+\.(?:mp4|webm))\b/g, (full, name: string) =>
           clips.has(name) ? "/attachments/" + clips.get(name) : full,
         );
+      // The computer this link was made for, when its invite pinned it; else
+      // only what the move says (Part 3f, (h)).
+      const leftEnvironmentId =
+        authority.pinnedEnvironmentId !== null
+          ? EnvironmentId.make(authority.pinnedEnvironmentId)
+          : row.manifest.source.environmentId;
+      // The threads outside its family that wrote into it and live here (it
+      // came back). The other computer names them, so one counts as local only
+      // when it is a thread of the project this one lands in.
+      const here = yield* environment.getEnvironmentId;
+      const writersHere = new Set<string>();
+      for (const { threadAuthor } of row.manifest.thread.messages) {
+        if (threadAuthor === undefined || writersHere.has(threadAuthor.threadId)) continue;
+        if ((threadAuthor.environmentId ?? leftEnvironmentId) !== here) continue;
+        const found = yield* threadRows
+          .getById({ threadId: threadAuthor.threadId })
+          .pipe(
+            Effect.mapError(
+              () => new ImportStop({ reason: `${ownLabel()} couldn't read its threads.` }),
+            ),
+          );
+        if (
+          Option.isSome(found) &&
+          found.value.deletedAt === null &&
+          found.value.projectId === land.project.id
+        ) {
+          writersHere.add(threadAuthor.threadId);
+        }
+      }
+      const authorHere = (author: NonNullable<ThreadImportMessage["threadAuthor"]>) => {
+        const { environmentId = leftEnvironmentId, ...thread } = author;
+        return environmentId === here && writersHere.has(author.threadId)
+          ? thread
+          : { ...thread, environmentId };
+      };
       const messages = row.manifest.thread.messages.map((message): ThreadImportMessage => ({
         messageId: linkMoveMessageId(row, message.messageId),
         role: message.role,
@@ -2724,10 +2759,13 @@ const make = Effect.gen(function* () {
         ...(message.requestKind !== undefined ? { requestKind: message.requestKind } : {}),
         ...(message.requestOutcome !== undefined ? { requestOutcome: message.requestOutcome } : {}),
         ...(message.requestError !== undefined ? { requestError: message.requestError } : {}),
-        // Between members of its family only, named as they are here.
+        // Between members of its family, named as they are here; from any
+        // other thread, named where it lives.
         ...(message.fromThread !== undefined && family !== null
           ? { fromThread: family.fromThread(message.fromThread) }
-          : {}),
+          : message.threadAuthor !== undefined
+            ? { fromThread: authorHere(message.threadAuthor) }
+            : {}),
         ...(message.peerAuthor !== undefined ? { peerAuthor: message.peerAuthor } : {}),
         createdAt: message.createdAt,
       }));
@@ -2861,7 +2899,7 @@ const make = Effect.gen(function* () {
       const { adoptable, apart } = yield* adoptionCandidates(listed, {
         linkDeviceId: row.linkDeviceId,
         sourceThreadId: row.manifest.source.threadId,
-        fromEnvironmentId: authority.pinnedEnvironmentId ?? row.manifest.source.environmentId,
+        fromEnvironmentId: leftEnvironmentId,
         fromPinned: authority.pinnedEnvironmentId !== null,
         projectId: land.project.id,
         runtimeMode: capped.runtimeMode,
@@ -2912,14 +2950,8 @@ const make = Effect.gen(function* () {
           branch: scratch ? null : row.branch,
           worktreePath: scratch ? null : row.worktreePath,
           movedFrom: {
-            // The computer this link was made for, when its invite pinned
-            // it; else only what the move says (Part 3f, (h)).
-            ...(authority.pinnedEnvironmentId !== null
-              ? {
-                  environmentId: EnvironmentId.make(authority.pinnedEnvironmentId),
-                  environmentPinned: true as const,
-                }
-              : { environmentId: row.manifest.source.environmentId }),
+            environmentId: leftEnvironmentId,
+            ...(authority.pinnedEnvironmentId !== null ? { environmentPinned: true as const } : {}),
             label: fromLabel,
             threadId: row.manifest.source.threadId,
             movedAt: now,

@@ -4137,7 +4137,11 @@ function ThreadMessageTimelineRow({
   const source = useThreadMessageSource(ctx.activeThreadEnvironmentId, ctx.activeThreadId, origin);
   const computerLabel = useComputerLabel();
   const isReport = origin.kind === "report";
-  const threadTitle = source.title ?? capitalize(unnamedThreadOrigin(origin));
+  // A linked parent is named by this thread's own record. A request from a
+  // computer without one can be a lead chat's, on a thread that moved here.
+  const unnamed =
+    source.computer !== null && !isReport ? "another thread" : unnamedThreadOrigin(origin);
+  const threadTitle = source.title ?? capitalize(unnamed);
   const author = origin.crossProject
     ? `${origin.crossProject.senderProjectTitle} / ${threadTitle}`
     : threadTitle;
