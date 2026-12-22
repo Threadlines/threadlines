@@ -85,7 +85,7 @@ function itemSize(item: StorageItem, selection: StorageSelection): string {
 }
 
 /** What stands where the size was: progress, then what came free. */
-function RowOutcome({ row, size }: { readonly row: Row; readonly size: string }) {
+function RowOutcome({ row, size }: { readonly row: Row; readonly size: string | null }) {
   const { item, state } = row;
   if (state.status === "running") {
     return (
@@ -105,7 +105,7 @@ function RowOutcome({ row, size }: { readonly row: Row; readonly size: string })
       </span>
     );
   }
-  return <SizeText size={size} className="text-foreground" />;
+  return size === null ? null : <SizeText size={size} className="text-foreground" />;
 }
 
 function RowWords({
@@ -290,6 +290,8 @@ function CheckRow({
   const { item, state } = row;
   const detailId = useId();
   const empty = nothingChosen(item, selection);
+  // Docker while it is stopped: the row says to start it, not that a read failed.
+  const waitsForStart = item.bytes === null && item.action?.destructive === false;
   return (
     <div
       className={cn(SETTINGS_GROUP_ROW_CLASS, "px-3.5 py-2.5")}
@@ -300,7 +302,9 @@ function CheckRow({
         <div className="flex flex-col items-end gap-2 sm:flex-row sm:items-center sm:gap-3">
           <RowOutcome
             row={row}
-            size={itemSize(item, empty ? EMPTY_STORAGE_SELECTION : selection)}
+            size={
+              waitsForStart ? null : itemSize(item, empty ? EMPTY_STORAGE_SELECTION : selection)
+            }
           />
           {actionable && item.action !== undefined && state.status === "idle" ? (
             <WaitingButton

@@ -320,8 +320,9 @@ describe("Storage in Fleet", () => {
     const other = page.getByTestId("storage-category-other");
     await other.getByRole("button").click();
     await expect.element(other.getByText("Not measured")).toBeVisible();
-    // Docker's size could not be read either.
-    await expect.element(item("docker")).toMatchTextContent("Could not read");
+    // Docker is stopped: its row says to start it, with no size and no failure.
+    await expect.element(item("docker")).toMatchTextContent("Start it to see");
+    await expect.element(item("docker")).not.toMatchTextContent(/Could not read|\d+ [KMG]?B/);
   });
 
   it("keeps the last report up during a scan, with clearing off and Stop on", async () => {
