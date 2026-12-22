@@ -203,9 +203,8 @@ export async function runRestoreStashEntry(ctx: RestoreStashEntryContext): Promi
         nextPrompt,
         collapseExpandedComposerCursor(nextPrompt, nextPrompt.length),
       );
-    } else {
-      draftStore.setPrompt(restoreTarget, nextPrompt);
     }
+    draftStore.setPrompt(restoreTarget, nextPrompt, liveEntry.pastedTexts);
   }
 
   const restoredAttachments = accepted.map((item) => item.restored);
@@ -487,6 +486,7 @@ export async function runStashCurrentPrompt(ctx: StashCurrentPromptContext): Pro
     id: entryId,
     createdAt: new Date().toISOString(),
     prompt: stashedPrompt,
+    ...(freshDraft?.pastedTexts !== undefined ? { pastedTexts: freshDraft.pastedTexts } : {}),
     attachments: persistedAttachments,
     droppedAttachmentNames: [],
     unreadableAttachmentNames: unreadableNames,

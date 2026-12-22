@@ -2475,12 +2475,14 @@ describe("ChatView (full app): composer", () => {
     arrayBufferSpy.mockRestore();
   });
 
-  it("edits a user prompt from a stopped stale turn while preserving attachments and skills", async () => {
+  it("edits a user prompt from a stopped stale turn while preserving attachments, skills and marks", async () => {
+    const comment = "> Please also delete the old table.";
+    const originalText = `Original prompt for branching.\n${comment}`;
     const sourceMessageId = "msg-user-edit-and-branch" as MessageId;
     const staleTurnId = "turn-stale-edit-and-branch" as TurnId;
     const baseSnapshot = createSnapshotForTargetUser({
       targetMessageId: sourceMessageId,
-      targetText: "Original prompt for branching.",
+      targetText: originalText,
       targetAttachmentCount: 1,
     });
     const sourceMessage = baseSnapshot.threads[0]?.messages.find(
@@ -2506,6 +2508,9 @@ describe("ChatView (full app): composer", () => {
               messages: [
                 {
                   ...sourceMessage,
+                  pastedRanges: [
+                    { start: originalText.indexOf(comment), end: originalText.length },
+                  ],
                   skills: [
                     {
                       name: "review",
@@ -2570,7 +2575,7 @@ describe("ChatView (full app): composer", () => {
         () => document.querySelector<HTMLTextAreaElement>('[role="alertdialog"] textarea'),
         "Edit-and-branch prompt textarea did not render.",
       );
-      await page.elementLocator(editTextarea).fill("Edited prompt for the branch.");
+      await page.elementLocator(editTextarea).fill(`Edited prompt for the branch.\n${comment}`);
       await page.getByRole("button", { name: "Start branch" }).click();
 
       let forkRequest: NormalizedWsRpcRequestBody | undefined;
@@ -2592,7 +2597,7 @@ describe("ChatView (full app): composer", () => {
         sourceMessageId,
         message: {
           role: "user",
-          text: "Edited prompt for the branch.",
+          text: `Edited prompt for the branch.\n${comment}`,
           attachments: [
             {
               id: "attachment-1",
@@ -2608,6 +2613,10 @@ describe("ChatView (full app): composer", () => {
           ],
         },
       });
+
+      expect(forkRequest?.pastedRanges).toEqual([
+        { start: "Edited prompt for the branch.\n".length, end: expect.any(Number) },
+      ]);
 
       const nextThreadId = forkRequest?.threadId as ThreadId;
       await waitForURL(

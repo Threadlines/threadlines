@@ -17,6 +17,8 @@ import type {
   WorkflowRunStatus,
 } from "@threadlines/contracts";
 
+import { findPastedRanges, opensWithPastedCommand } from "./pastedText.ts";
+
 /** Phase titles Claude substitutes when a workflow hides its script. */
 const HIDDEN_PHASE_TITLE = /^phase (\d{1,4})$/u;
 
@@ -42,17 +44,28 @@ const WORKFLOW_KEYWORD = /\bultracode\b/iu;
  * is only in what came along with their words (a terminal's output, a quoted
  * transcript) and never in what they wrote. A send with no words of theirs
  * (an attachment with an empty box goes out with a stand-in prompt, a fork
- * with a generated instruction) is plain: Claude's auto mode reads a typed
- * message as the person's own answer, and none of that text is.
+ * with a generated instruction, a word or two an app put in the box) is plain:
+ * Claude's auto mode reads a typed message as the person's own answer, and none
+ * of that text is. So is one that opens with a command they were handed.
  */
 export function composerForTypedMessage(input: {
   /** What the user wrote. */
   readonly typedText: string;
   /** What goes out: their words plus anything attached to them. */
   readonly sentText: string;
+  /** Parts of `typedText` that were put in the box rather than written there. */
+  readonly pastes: ReadonlyArray<string>;
   readonly plain: boolean;
 }): MessageComposer {
-  if (input.typedText.trim().length === 0) return "plain";
+  const typed = input.typedText.trim();
+  if (typed.length === 0 || opensWithPastedCommand(typed, input.pastes)) return "plain";
+  // Too short to be marked as brought in when it goes out (findPastedRanges).
+  if (
+    input.pastes.some((paste) => paste.trim() === typed) &&
+    findPastedRanges(typed, input.pastes).length === 0
+  ) {
+    return "plain";
+  }
   if (containsWorkflowKeyword(input.typedText)) return input.plain ? "plain" : "typed";
   return containsWorkflowKeyword(input.sentText) ? "plain" : "typed";
 }

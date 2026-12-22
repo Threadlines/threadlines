@@ -228,6 +228,25 @@ export type UserInputUnansweredReason = typeof UserInputUnansweredReason.Type;
 export const UserInputUnanswered = Schema.Record(Schema.String, UserInputUnansweredReason);
 export type UserInputUnanswered = typeof UserInputUnanswered.Type;
 
+/** A stretch of a message's `text`, counted as JavaScript strings are; `end` is past its last character. */
+export const MessageTextRange = Schema.Struct({ start: NonNegativeInt, end: NonNegativeInt });
+export type MessageTextRange = typeof MessageTextRange.Type;
+
+/** As many as Claude Code reads on one message. */
+export const MESSAGE_PASTED_RANGES_MAX = 100;
+
+/**
+ * The parts of a user message's `text` its sender brought in rather than
+ * wrote, in order: attached terminal output, a file selection, a quoted review
+ * comment, a check's output. A driver that can say so to its provider does
+ * (ProviderSendTurnInput.pastes), so a line in there is never taken for the
+ * user's own request or approval. Absent: nothing in it is known to be.
+ */
+export const MessagePastedRanges = Schema.Array(MessageTextRange).check(
+  Schema.isMaxLength(MESSAGE_PASTED_RANGES_MAX),
+);
+export type MessagePastedRanges = typeof MessagePastedRanges.Type;
+
 /**
  * The longest chat reply that answers questions. Claude takes up to 32,768
  * characters per answer; this leaves room for the words around the reply.
@@ -236,6 +255,8 @@ export const USER_INPUT_CHAT_REPLY_MAX_CHARS = 30_000;
 /** What the user wrote in the chat instead of answering the questions. Text only. */
 export const UserInputChatReply = Schema.Struct({
   text: TrimmedNonEmptyString.check(Schema.isMaxLength(USER_INPUT_CHAT_REPLY_MAX_CHARS)),
+  /** See MessagePastedRanges. */
+  pastedRanges: Schema.optional(MessagePastedRanges),
 });
 export type UserInputChatReply = typeof UserInputChatReply.Type;
 
@@ -1547,6 +1568,8 @@ export const OrchestrationMessage = Schema.Struct({
   fromOutside: Schema.optional(OutsideAgentRef),
   /** See MessageComposer. Absent on every message an agent or automation wrote. */
   composer: Schema.optional(MessageComposer),
+  /** See MessagePastedRanges. */
+  pastedRanges: Schema.optional(MessagePastedRanges),
   /** See MessageSentFrom. Written with the message and kept. */
   sentFrom: Schema.optional(MessageSentFrom),
   /** See MessageTrigger. Written with the message and kept. */
@@ -2933,6 +2956,8 @@ export const OrchestrationQueuedFollowUp = Schema.Struct({
   ...MessageAccessFields,
   /** See MessageComposer: kept so the message is written with it when sent. */
   composer: Schema.optional(MessageComposer),
+  /** See MessagePastedRanges. */
+  pastedRanges: Schema.optional(MessagePastedRanges),
   /** See MessageSentFrom: kept so the message is written with it when sent. */
   sentFrom: Schema.optional(MessageSentFrom),
   /**
@@ -4331,6 +4356,8 @@ const ClientThreadForkCommand = Schema.Struct({
   }),
   /** Whether the user wrote the fork's instruction. See MessageComposer. */
   composer: Schema.optional(MessageComposer),
+  /** See MessagePastedRanges. */
+  pastedRanges: Schema.optional(MessagePastedRanges),
   modelSelection: ModelSelection,
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode.pipe(
@@ -4362,6 +4389,8 @@ const ThreadForkCommand = Schema.Struct({
   workspaceMode: ThreadForkWorkspaceMode,
   includeAttachments: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   composer: Schema.optional(MessageComposer),
+  /** See MessagePastedRanges. */
+  pastedRanges: Schema.optional(MessagePastedRanges),
   /** See MessageSentFrom (server only: set from the connection's sign-in). */
   sentFrom: Schema.optional(MessageSentFrom),
   createdAt: IsoDateTime,
@@ -4744,6 +4773,8 @@ export const ThreadTurnStartCommand = Schema.Struct({
   fromOutsideQueue: Schema.optional(Schema.Literal(true)),
   /** See MessageComposer (server only: set from the client route). */
   composer: Schema.optional(MessageComposer),
+  /** See MessagePastedRanges. */
+  pastedRanges: Schema.optional(MessagePastedRanges),
   /** See MessageSentFrom (server only: set from the connection's sign-in). */
   sentFrom: Schema.optional(MessageSentFrom),
   /** See MessageTrigger. A client can only name `accountSwitch`. */
@@ -4783,6 +4814,8 @@ export const ThreadFollowUpSubmitCommand = Schema.Struct({
   interactionMode: Schema.optional(ProviderInteractionMode),
   /** See MessageComposer (server only: set from the client route). */
   composer: Schema.optional(MessageComposer),
+  /** See MessagePastedRanges. */
+  pastedRanges: Schema.optional(MessagePastedRanges),
   /** See MessageSentFrom (server only: set from the connection's sign-in). */
   sentFrom: Schema.optional(MessageSentFrom),
   /** Server only: a scheduled task's run (see OrchestrationQueuedFollowUp). */
@@ -4843,6 +4876,8 @@ const ClientThreadTurnStartCommand = Schema.Struct({
   sourceProposedPlan: Schema.optional(SourceProposedPlanReference),
   /** Whether the user wrote these words. See MessageComposer. */
   composer: Schema.optional(MessageComposer),
+  /** See MessagePastedRanges. */
+  pastedRanges: Schema.optional(MessagePastedRanges),
   /** Sent from the usage limit notice's account button. See MessageTrigger. */
   trigger: Schema.optional(Schema.Literal("accountSwitch")),
   createdAt: IsoDateTime,
@@ -4871,6 +4906,8 @@ const ClientThreadFollowUpSubmitCommand = Schema.Struct({
   interactionMode: Schema.optional(ProviderInteractionMode),
   /** Whether the user wrote these words. See MessageComposer. */
   composer: Schema.optional(MessageComposer),
+  /** See MessagePastedRanges. */
+  pastedRanges: Schema.optional(MessagePastedRanges),
   createdAt: IsoDateTime,
 });
 
@@ -4910,6 +4947,8 @@ const ClientThreadSideTurnStartCommand = Schema.Struct({
   }),
   /** Reasoning or other options picked for this agent and not sent yet. */
   modelSelection: Schema.optional(ModelSelection),
+  /** See MessagePastedRanges. */
+  pastedRanges: Schema.optional(MessagePastedRanges),
   createdAt: IsoDateTime,
 });
 
@@ -5858,6 +5897,8 @@ const ThreadCommandRunDeliverOutputCommand = Schema.Struct({
     messageId: MessageId,
     text: TrimmedNonEmptyString,
   }),
+  /** See MessagePastedRanges. */
+  pastedRanges: Schema.optional(MessagePastedRanges),
   createdAt: IsoDateTime,
 });
 
@@ -5977,6 +6018,8 @@ const ThreadFollowUpAcceptCommand = Schema.Struct({
   }),
   /** See MessageComposer. */
   composer: Schema.optional(MessageComposer),
+  /** See MessagePastedRanges. */
+  pastedRanges: Schema.optional(MessagePastedRanges),
   /** See MessageSentFrom. */
   sentFrom: Schema.optional(MessageSentFrom),
   /** An outside agent's answer steered into the turn (server only). */
@@ -6677,6 +6720,8 @@ export const ThreadImportMessage = Schema.Struct({
    * Kept for who wrote it only: the connection is that computer's, not this one's.
    */
   fromOutside: Schema.optional(OutsideAgentRef),
+  /** The parts of `text` its sender brought in (OrchestrationMessage.pastedRanges). */
+  pastedRanges: Schema.optional(MessagePastedRanges),
   /** The device it was sent from, as stamped where it was written (OrchestrationMessage.sentFrom). */
   sentFrom: Schema.optional(MessageSentFrom),
   /** Why Threadlines wrote it there (OrchestrationMessage.trigger). */
@@ -7845,6 +7890,8 @@ export const ThreadMessageSentPayload = Schema.Struct({
   fromOutside: Schema.optional(OutsideAgentRef),
   /** See OrchestrationMessage.composer. */
   composer: Schema.optional(MessageComposer),
+  /** See MessagePastedRanges. */
+  pastedRanges: Schema.optional(MessagePastedRanges),
   /** See OrchestrationMessage.sentFrom. */
   sentFrom: Schema.optional(MessageSentFrom),
   /** See OrchestrationMessage.trigger. */
@@ -7957,6 +8004,8 @@ export const ThreadFollowUpSubmittedPayload = Schema.Struct({
   agentModels: Schema.optional(Schema.Record(Schema.String, MessageAgentModel)),
   /** See OrchestrationMessage.composer. */
   composer: Schema.optional(MessageComposer),
+  /** See MessagePastedRanges. */
+  pastedRanges: Schema.optional(MessagePastedRanges),
   /** See OrchestrationMessage.sentFrom. */
   sentFrom: Schema.optional(MessageSentFrom),
   /** See OrchestrationMessage.fromOutside: an outside agent's answer steered into the turn. */

@@ -27,6 +27,7 @@ import {
   type VerificationCode,
   VerificationRunId,
 } from "@threadlines/contracts";
+import { pastedTextsIn } from "@threadlines/shared/pastedText";
 import { participantSessionKey, sideSessionKey } from "@threadlines/shared/threadParticipants";
 import {
   applyVerificationEvent,
@@ -588,6 +589,9 @@ describe("VerificationReactor", () => {
           >;
           expect(retryStart.trigger).toBe("verificationRetry");
           expect(retryStart.message.messageId).toBe(finish.retryMessageId);
+          expect(pastedTextsIn(retryStart.message.text, retryStart.pastedRanges)).toEqual([
+            "Verification output:\n```\nFAIL src/app.test.ts\n```",
+          ]);
 
           // Now simulate a retry turn at attempt === maxRetries (2/2) failing again: must exhaust.
           const retryMsgId = MessageId.make("retry-msg-2");

@@ -462,6 +462,8 @@ export const ProviderSendTurnInput = Schema.Struct({
   skills: Schema.optional(ChatSkillReferenceList),
   /** See ProviderTypedInput. */
   typed: Schema.optional(ProviderTypedInput),
+  /** The parts of `input` the sender brought in, word for word (see MessagePastedRanges). */
+  pastes: Schema.optional(Schema.Array(Schema.String)),
   /**
    * A line for the agent about the device the user sent this from (see
    * MessageSentFrom), kept out of `input` and `typed`. A driver with a way to
@@ -522,6 +524,8 @@ export const ProviderSteerTurnInput = Schema.Struct({
   skills: Schema.optional(ChatSkillReferenceList),
   /** See ProviderTypedInput. */
   typed: Schema.optional(ProviderTypedInput),
+  /** The parts of `input` the sender brought in, word for word (see MessagePastedRanges). */
+  pastes: Schema.optional(Schema.Array(Schema.String)),
   /** See ProviderSendTurnInput.deviceNote. */
   deviceNote: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(1_000))),
   /** See ProviderTurnClient. */
@@ -945,6 +949,8 @@ export const ProviderRespondToUserInputInput = Schema.Struct({
   answers: ProviderUserInputAnswers,
   /** Which questions went unanswered, and how, for a provider that records it. */
   unanswered: Schema.optional(UserInputUnanswered),
+  /** The parts of a chat reply among `answers` the user brought in, word for word (see MessagePastedRanges). */
+  pastes: Schema.optional(Schema.Array(Schema.String)),
 });
 export type ProviderRespondToUserInputInput = typeof ProviderRespondToUserInputInput.Type;
 

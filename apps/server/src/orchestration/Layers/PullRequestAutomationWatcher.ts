@@ -31,7 +31,10 @@ import {
   type PullRequestAutoFixCheck,
   type PullRequestAutoFixCheckout,
   type PullRequestAutoFixComment,
+  type PullRequestAutoFixPromptInput,
+  pullRequestAutoFixPastes,
 } from "@threadlines/shared/pullRequestAutoFix";
+import { findPastedRanges } from "@threadlines/shared/pastedText";
 import {
   PULL_REQUEST_AUTO_MERGE_ACTIVITY_KIND_PREFIX,
   resolvePullRequestAutoMergeStep,
@@ -730,11 +733,14 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
       readonly thread: OrchestrationThreadShell;
       readonly number: number;
       readonly text: string;
+      /** The parts of `text` other people wrote. */
+      readonly pastes: ReadonlyArray<string>;
       /** What the message is about, for the log: `merge-queue-and-checks` and so on. */
       readonly trigger: string;
     }) =>
       Effect.gen(function* () {
         const createdAt = yield* nowIso;
+        const pastedRanges = findPastedRanges(input.text, input.pastes);
         const started = yield* orchestrationEngine
           .dispatch({
             type: "thread.turn.start",
@@ -746,6 +752,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
               text: input.text,
               attachments: [],
             },
+            ...(pastedRanges.length > 0 ? { pastedRanges } : {}),
             modelSelection: input.thread.modelSelection,
             runtimeMode: input.thread.runtimeMode,
             interactionMode: input.thread.interactionMode,
@@ -1458,7 +1465,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
             : checkout.kind === "unknown"
               ? { kind: "unknown", branch: detail.headBranch }
               : null;
-        const text = buildPullRequestAutoFixPrompt({
+        const promptInput: PullRequestAutoFixPromptInput = {
           provider: detail.provider,
           number,
           repository,
@@ -1475,7 +1482,8 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
                   })),
                 },
           checkout: promptCheckout,
-        });
+        };
+        const text = buildPullRequestAutoFixPrompt(promptInput);
         if (text === null) {
           // Nothing new. Keep the checks that are still failing, and remember
           // every remark, the viewer's own included, so none of them fires later.
@@ -1521,6 +1529,7 @@ const makePullRequestAutomationWatcher = (options?: PullRequestAutomationWatcher
                 thread: latest.value,
                 number,
                 text,
+                pastes: pullRequestAutoFixPastes(promptInput),
                 trigger: [
                   newQueueRemoval === null ? null : "merge-queue",
                   newlyFailing.length === 0 ? null : "checks",

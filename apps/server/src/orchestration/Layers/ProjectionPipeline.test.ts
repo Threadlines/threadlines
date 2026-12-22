@@ -4482,7 +4482,7 @@ engineLayer("OrchestrationProjectionPipeline via engine dispatch", (it) => {
   );
 
   it.effect(
-    "remembers which user messages the user typed, how they sent them, and from where",
+    "remembers which words of a user message the user typed, how they sent it, and from where",
     () =>
       Effect.gen(function* () {
         const engine = yield* OrchestrationEngineService;
@@ -4490,10 +4490,11 @@ engineLayer("OrchestrationProjectionPipeline via engine dispatch", (it) => {
         const threadId = yield* createClaudeThread(engine, "composer");
         const phone = { kind: "phone", name: "iPhone", os: "iOS" } as const;
 
-        for (const [key, composer, sentFrom] of [
-          ["typed", "typed", phone],
-          ["plain", "plain", undefined],
-          ["automation", undefined, undefined],
+        const brought = [{ start: 0, end: 4 }];
+        for (const [key, composer, sentFrom, pastedRanges] of [
+          ["typed", "typed", phone, brought],
+          ["plain", "plain", undefined, undefined],
+          ["automation", undefined, undefined, undefined],
         ] as const) {
           yield* engine.dispatch({
             type: "thread.turn.start",
@@ -4509,6 +4510,7 @@ engineLayer("OrchestrationProjectionPipeline via engine dispatch", (it) => {
             interactionMode: "default",
             ...(composer !== undefined ? { composer } : {}),
             ...(sentFrom !== undefined ? { sentFrom } : {}),
+            ...(pastedRanges !== undefined ? { pastedRanges } : {}),
             createdAt: "2026-05-01T00:00:01.000Z",
           });
         }
@@ -4517,13 +4519,13 @@ engineLayer("OrchestrationProjectionPipeline via engine dispatch", (it) => {
           Object.fromEntries(
             (threads.find((thread) => thread.id === threadId)?.messages ?? []).map((message) => [
               message.id,
-              [message.composer ?? null, message.sentFrom ?? null],
+              [message.composer ?? null, message.sentFrom ?? null, message.pastedRanges ?? null],
             ]),
           );
         const expected: ReturnType<typeof composersOf> = {
-          "message-composer-typed": ["typed", phone],
-          "message-composer-plain": ["plain", null],
-          "message-composer-automation": [null, null],
+          "message-composer-typed": ["typed", phone, brought],
+          "message-composer-plain": ["plain", null, null],
+          "message-composer-automation": [null, null, null],
         };
         assert.deepEqual(
           composersOf(Option.toArray(yield* query.getThreadDetailById(threadId))),

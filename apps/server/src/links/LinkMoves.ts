@@ -107,6 +107,7 @@ import {
   movedPullRequestSwitchesWords,
   pullRequestSwitchesWords,
 } from "@threadlines/shared/threadMoveProjection";
+import { findPastedRanges, pastedTextsIn } from "@threadlines/shared/pastedText";
 import {
   isValidParticipantId,
   participantSessionKey,
@@ -2681,13 +2682,23 @@ const make = Effect.gen(function* () {
       // and its own thread there (linkMoveMessageId), so its relatives'
       // records here name its turns alike and no two members share an id.
       const family = familyOf(row);
+      const withClipsHere = (text: string) =>
+        text.replace(/\/attachments\/([a-zA-Z0-9_-]+\.(?:mp4|webm))\b/g, (full, name: string) =>
+          clips.has(name) ? "/attachments/" + clips.get(name) : full,
+        );
       const messages = row.manifest.thread.messages.map((message): ThreadImportMessage => ({
         messageId: linkMoveMessageId(row, message.messageId),
         role: message.role,
-        text: message.text.replace(
-          /\/attachments\/([a-zA-Z0-9_-]+\.(?:mp4|webm))\b/g,
-          (full, name: string) => (clips.has(name) ? "/attachments/" + clips.get(name) : full),
-        ),
+        text: withClipsHere(message.text),
+        ...(message.pastedRanges !== undefined
+          ? {
+              // Found again: a clip's name here can be longer or shorter.
+              pastedRanges: findPastedRanges(
+                withClipsHere(message.text),
+                pastedTextsIn(message.text, message.pastedRanges).map(withClipsHere),
+              ),
+            }
+          : {}),
         ...(message.attachments !== undefined
           ? {
               attachments: message.attachments.map(
@@ -3195,6 +3206,7 @@ const make = Effect.gen(function* () {
               (attachment) => input.attachments.get(attachment.id) ?? attachment,
             ),
             ...(entry.composer !== undefined ? { composer: entry.composer } : {}),
+            ...(entry.pastedRanges !== undefined ? { pastedRanges: entry.pastedRanges } : {}),
             // Not `sentFrom`: only this server stamps it (decideThreadImport drops one too).
             ...(participantId !== null ? { participantId } : {}),
             runtimeMode: input.runtimeMode,
@@ -3220,6 +3232,7 @@ const make = Effect.gen(function* () {
                 }
               : {}),
             turnId: null,
+            ...(entry.pastedRanges !== undefined ? { pastedRanges: entry.pastedRanges } : {}),
             // Not `sentFrom`: only this server stamps it (decideThreadImport drops one too).
             ...(participantId !== null ? { participantId } : {}),
             notSent: true as const,

@@ -75,6 +75,9 @@ const decide = (command: OrchestrationCommand, readModel: OrchestrationReadModel
     Array.isArray(decided) ? decided : [decided],
   );
 
+/** Where the command's own output stands in the message below. */
+const OUTPUT_AT = [{ start: 6, end: 18 }];
+
 const deliver = (automatic: boolean): OrchestrationCommand => ({
   type: "thread.command-run.deliver-output",
   commandId: CommandId.make("command-output:run-1"),
@@ -82,6 +85,7 @@ const deliver = (automatic: boolean): OrchestrationCommand => ({
   runId: RUN,
   automatic,
   message: { messageId: MessageId.make("command-output:run-1"), text: "I ran this command" },
+  pastedRanges: OUTPUT_AT,
   createdAt: now,
 });
 
@@ -134,6 +138,7 @@ describe("decider suggested commands", () => {
       "thread.follow-up-submitted",
       "thread.command-run-updated",
     ]);
+    expect(events[0]?.payload).toMatchObject({ pastedRanges: OUTPUT_AT });
     expect(events[1]?.payload).toMatchObject({
       progress: { runId: RUN, outputMessageId: "command-output:run-1" },
     });
@@ -145,6 +150,7 @@ describe("decider suggested commands", () => {
       "thread.follow-up-queued",
       "thread.command-run-updated",
     ]);
+    expect(events[0]?.payload).toMatchObject({ followUp: { pastedRanges: OUTPUT_AT } });
   });
 
   it("holds automatic output once Stop was pressed, but still sends it by hand", async () => {

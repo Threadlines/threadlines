@@ -72,6 +72,16 @@ function quote(text: string): string {
     .join("\n");
 }
 
+/**
+ * The host's words in a hand-off: each run of quoted lines, with the heading
+ * right above it. The user sends them, but nobody may read them as the user's.
+ */
+export function handoffPastes(handoff: string): string[] {
+  // Lines end at "\n" alone, as `quote` splits them: "." and "^" would also
+  // stop at a lone "\r" or a Unicode line separator inside a quoted line.
+  return handoff.match(/(?<=^|\n)(?:[^\n]+\n)?(?:>[^\n]*(?:\n|$))+/gu) ?? [];
+}
+
 /** The heading naming a finding, then the finding's own words underneath it. */
 function describeFinding(finding: PullRequestFinding): string {
   if (finding.kind === "thread") {

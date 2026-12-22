@@ -78,6 +78,9 @@ function useNewThreadState() {
          *  ever written into a draft with nothing of the user's in it. A
          *  trailing space is kept, for a sentence the user finishes. */
         initialPrompt?: string;
+        /** The parts of `initialPrompt` somebody else wrote: an issue's text,
+         *  a review comment. See `ComposerThreadDraftState.pastedTexts`. */
+        initialPromptPastes?: ReadonlyArray<string>;
         /** The thread the draft must become, for a caller that already named it
          *  to the server (the checkout dialog starts the worktree's setup script
          *  under it). Always mints a fresh draft, since a reused one has its own. */
@@ -99,7 +102,7 @@ function useNewThreadState() {
       const initialPrompt = options?.initialPrompt?.trimStart() ?? "";
       const writeInitialPrompt = (draftId: DraftId) => {
         if (initialPrompt.trim().length > 0) {
-          setPrompt(draftId, initialPrompt);
+          setPrompt(draftId, initialPrompt, options?.initialPromptPastes);
         }
       };
       const focusComposer = (draftId: DraftId) => {

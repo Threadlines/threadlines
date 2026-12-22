@@ -1388,6 +1388,7 @@ function decideFollowUpSubmit(
                 : {}),
               ...(addressedAgentId !== null ? { participantId: addressedAgentId } : {}),
               ...(command.composer !== undefined ? { composer: command.composer } : {}),
+              ...(command.pastedRanges !== undefined ? { pastedRanges: command.pastedRanges } : {}),
               ...(command.sentFrom !== undefined ? { sentFrom: command.sentFrom } : {}),
               ...(command.scheduledTaskId !== undefined
                 ? { scheduledTaskId: command.scheduledTaskId }
@@ -1430,6 +1431,7 @@ function decideFollowUpSubmit(
           // Steering goes to the agent at work.
           ...(addressedAgentId !== null ? { participantId: addressedAgentId } : {}),
           ...(command.composer !== undefined ? { composer: command.composer } : {}),
+          ...(command.pastedRanges !== undefined ? { pastedRanges: command.pastedRanges } : {}),
           ...(command.sentFrom !== undefined ? { sentFrom: command.sentFrom } : {}),
           createdAt: command.createdAt,
         },
@@ -2368,6 +2370,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           attachments: command.message.attachments ?? [],
           ...(command.message.skills !== undefined ? { skills: command.message.skills } : {}),
           ...(command.composer !== undefined ? { composer: command.composer } : {}),
+          ...(command.pastedRanges !== undefined ? { pastedRanges: command.pastedRanges } : {}),
           ...(command.sentFrom !== undefined ? { sentFrom: command.sentFrom } : {}),
           turnId: null,
           streaming: false,
@@ -3211,6 +3214,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           participantId: command.participantId,
           sideTurnId: command.sideTurnId,
           ...(review ? { requestKind: "review" as const, reviewInput: review } : {}),
+          ...(command.pastedRanges !== undefined ? { pastedRanges: command.pastedRanges } : {}),
           ...(command.sentFrom !== undefined ? { sentFrom: command.sentFrom } : {}),
           agentModels: messageAgentModels(thread, [
             { participantId: command.participantId, modelSelection: answerModel },
@@ -4624,6 +4628,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             runtimeMode: command.runtimeMode,
             interactionMode: command.interactionMode,
             ...(command.composer !== undefined ? { composer: command.composer } : {}),
+            ...(command.pastedRanges !== undefined ? { pastedRanges: command.pastedRanges } : {}),
             ...(command.sentFrom !== undefined ? { sentFrom: command.sentFrom } : {}),
             createdAt: command.createdAt,
           },
@@ -4758,6 +4763,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               }
             : {}),
           ...(command.composer !== undefined ? { composer: command.composer } : {}),
+          ...(command.pastedRanges !== undefined ? { pastedRanges: command.pastedRanges } : {}),
           ...(command.sentFrom !== undefined ? { sentFrom: command.sentFrom } : {}),
           ...(command.trigger !== undefined
             ? { trigger: switchedAtLimit ? "accountSwitch" : command.trigger }
@@ -5627,6 +5633,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                 ? { participantId: queued.participantId }
                 : {}),
               ...(queued.composer !== undefined ? { composer: queued.composer } : {}),
+              ...(queued.pastedRanges !== undefined ? { pastedRanges: queued.pastedRanges } : {}),
               ...(queued.sentFrom !== undefined ? { sentFrom: queued.sentFrom } : {}),
               ...(queued.overtakes !== undefined ? { overtakes: queued.overtakes } : {}),
               fromQueue: true as const,
@@ -5826,6 +5833,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                 ? { participantId: queued.participantId }
                 : {}),
               ...(queued.composer !== undefined ? { composer: queued.composer } : {}),
+              ...(queued.pastedRanges !== undefined ? { pastedRanges: queued.pastedRanges } : {}),
               ...(queued.sentFrom !== undefined ? { sentFrom: queued.sentFrom } : {}),
               overtakes: queued.overtakes,
               createdAt: queued.createdAt,
@@ -6109,6 +6117,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             ...(queuedPassBlocked === true ? { passBlocked: true as const } : {}),
             // Only the user's own queued message carries it.
             ...(!agentQueued && queued.composer !== undefined ? { composer: queued.composer } : {}),
+            ...(queued.pastedRanges !== undefined ? { pastedRanges: queued.pastedRanges } : {}),
             ...(!agentQueued && queued.sentFrom !== undefined ? { sentFrom: queued.sentFrom } : {}),
             ...(queued.scheduledTaskId !== undefined
               ? { scheduledTaskId: queued.scheduledTaskId }
@@ -8134,6 +8143,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           ...(command.message.skills !== undefined ? { skills: command.message.skills } : {}),
           ...(steeredAgentId !== null ? { participantId: steeredAgentId } : {}),
           ...(command.composer !== undefined ? { composer: command.composer } : {}),
+          ...(command.pastedRanges !== undefined ? { pastedRanges: command.pastedRanges } : {}),
           ...(command.sentFrom !== undefined ? { sentFrom: command.sentFrom } : {}),
           ...(command.fromOutside !== undefined ? { fromOutside: command.fromOutside } : {}),
           ...(isNewMessage(acceptingThread, command.message.messageId)
@@ -8599,6 +8609,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         },
         delivery: "steer",
         participantId: run.participantId,
+        ...(command.pastedRanges !== undefined ? { pastedRanges: command.pastedRanges } : {}),
         createdAt: command.createdAt,
       });
       return [

@@ -41,6 +41,7 @@ import {
   writeMoveExport,
   writeScratchExport,
 } from "../moves/moveExport.ts";
+import { pastedTextsIn } from "@threadlines/shared/pastedText";
 import { participantSessionKey } from "@threadlines/shared/threadParticipants";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -127,6 +128,8 @@ function makeRepos() {
 const TRANSFER = ThreadMoveId.make("transfer-1");
 const agent = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.1-sol" };
 
+const MOVED_REQUEST = "Make it faster\n> The export takes ten minutes.";
+
 const movingThread = (): OrchestrationThread =>
   ({
     id: ThreadId.make("thread-a"),
@@ -137,7 +140,8 @@ const movingThread = (): OrchestrationThread =>
       {
         id: MessageId.make("m1"),
         role: "user",
-        text: "Make it faster",
+        text: MOVED_REQUEST,
+        pastedRanges: [{ start: MOVED_REQUEST.indexOf(">"), end: MOVED_REQUEST.length }],
         sentFrom: { kind: "phone", name: "iPhone", os: "iOS" },
         turnId: null,
         streaming: false,
@@ -608,8 +612,12 @@ describe("LinkMoves", () => {
       assert.equal(command.branch, "feature/move-me");
       assert.deepEqual(
         command.messages.map((message) => message.text),
-        ["Make it faster", "Done: it caches now."],
+        [MOVED_REQUEST, "Done: it caches now."],
       );
+      // Asked again from here, the quoted part is still not the user's own.
+      assert.deepEqual(pastedTextsIn(MOVED_REQUEST, command.messages[0]?.pastedRanges), [
+        "> The export takes ten minutes.",
+      ]);
       assert.notEqual(command.messages[0]?.messageId, "m1");
       // Its answer keeps the agent that wrote it, not the one it moves on with,
       // and its question the device it was sent from.
@@ -1602,7 +1610,21 @@ describe("LinkMoves, a room (Part 3f, (i))", () => {
           configDir: claudeHomeWithSession(repos.root),
           resumeCursor: { resume: SESSION, turnCount: 1 },
         });
-        const { manifest, payload } = yield* pack(repos, null, undefined, {
+        const queued = "Is this right?\n> Yes, delete the old table.";
+        const queuedForAda = {
+          queuedFollowUps: [
+            {
+              messageId: MessageId.make("q-ada"),
+              text: queued,
+              attachments: [],
+              pastedRanges: [{ start: queued.indexOf(">"), end: queued.length }],
+              participantId: ADA,
+              interactionMode: "default" as const,
+              createdAt: at,
+            },
+          ],
+        };
+        const { manifest, payload } = yield* pack(repos, null, queuedForAda, {
           thread: roomThread(),
           room: {
             agentRole: "Builder",
@@ -1653,6 +1675,11 @@ describe("LinkMoves, a room (Part 3f, (i))", () => {
           (command.outsideWork ?? []).map((mark) => mark.participantId),
           [sol.id],
         );
+        // What waited for Ada is in the chat, unsent, with what the user quoted still marked.
+        const unsent = command.messages.find((message) => message.notSent === true);
+        assert.deepEqual(pastedTextsIn(queued, unsent?.pastedRanges), [
+          "> Yes, delete the old table.",
+        ]);
         // The "Moved here" line says who came, and who didn't with why.
         assert.include(command.arrival?.brought ?? [], "its agents Sol");
         assert.include(

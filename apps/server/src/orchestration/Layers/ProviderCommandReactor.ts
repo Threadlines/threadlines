@@ -62,6 +62,7 @@ import {
   type ThreadGoalStatus,
   type TurnId,
   type TurnStartedBy,
+  type UserInputChatReply,
 } from "@threadlines/contracts";
 import { markCheckBacksDormant } from "@threadlines/shared/checkBacks";
 import { renderThreadContextSeed, withContextSeedPreamble } from "@threadlines/shared/contextSeed";
@@ -124,6 +125,7 @@ import {
 } from "@threadlines/shared/threadParticipants";
 import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import { isWorkspacePathAtOrInside } from "@threadlines/shared/worktreeUsage";
+import { findPastedRanges, pastedTextsIn } from "@threadlines/shared/pastedText";
 import { buildWorkBranchName, isTemporaryWorktreeBranch } from "@threadlines/shared/git";
 import {
   APPROVAL_ACTIVITY_KINDS,
@@ -4268,6 +4270,7 @@ const make = Effect.gen(function* () {
     // text; never for an agent's, another thread's or automation's.
     const typedText =
       sentMessage?.composer === "typed" ? toNonEmptyProviderInput(input.messageText) : undefined;
+    const pastes = pastedTextsIn(sentMessage?.text ?? "", sentMessage?.pastedRanges);
     const participant =
       input.participantId === null
         ? undefined
@@ -4367,6 +4370,7 @@ const make = Effect.gen(function* () {
               },
             }
           : {}),
+        ...(pastes.length > 0 ? { pastes } : {}),
         ...(deviceNote !== undefined ? { deviceNote } : {}),
         ...(modelForTurn !== undefined ? { modelSelection: modelForTurn } : {}),
         ...(input.interactionMode !== undefined ? { interactionMode: input.interactionMode } : {}),
@@ -6546,6 +6550,9 @@ const make = Effect.gen(function* () {
             : {}),
           // Still the words the user wrote: the next turn sends them as typed.
           ...(event.payload.composer !== undefined ? { composer: event.payload.composer } : {}),
+          ...(event.payload.pastedRanges !== undefined
+            ? { pastedRanges: event.payload.pastedRanges }
+            : {}),
           ...(event.payload.sentFrom !== undefined ? { sentFrom: event.payload.sentFrom } : {}),
           requeued: true,
           createdAt: event.payload.createdAt,
@@ -6704,6 +6711,7 @@ const make = Effect.gen(function* () {
       steer: true,
     });
     const steerClientDevice = providerTurnClientFromSentFrom(event.payload.sentFrom);
+    const pastes = pastedTextsIn(event.payload.text, event.payload.pastedRanges);
     const followUpMessage = thread.messages.find(
       (entry) => entry.id === event.payload.messageId,
     ) ?? {
@@ -6743,6 +6751,7 @@ const make = Effect.gen(function* () {
         ...(event.payload.composer === "typed" && rawTypedInput
           ? { typed: { text: rawTypedInput } }
           : {}),
+        ...(pastes.length > 0 ? { pastes } : {}),
         ...(deviceNote !== undefined ? { deviceNote } : {}),
         ...(steerClientDevice !== undefined ? { clientDevice: steerClientDevice } : {}),
         ...(steerSuggestsNextMessage
@@ -6798,6 +6807,9 @@ const make = Effect.gen(function* () {
         ...(event.payload.skills !== undefined ? { skills: event.payload.skills } : {}),
       },
       ...(event.payload.composer !== undefined ? { composer: event.payload.composer } : {}),
+      ...(event.payload.pastedRanges !== undefined
+        ? { pastedRanges: event.payload.pastedRanges }
+        : {}),
       ...(event.payload.sentFrom !== undefined ? { sentFrom: event.payload.sentFrom } : {}),
       createdAt: event.payload.createdAt,
     });
@@ -7899,7 +7911,7 @@ const make = Effect.gen(function* () {
   const recordChatReply = Effect.fn("recordChatReply")(function* (input: {
     readonly thread: Pick<OrchestrationThread, "id" | "messages">;
     readonly requestId: ApprovalRequestId;
-    readonly text: string;
+    readonly reply: UserInputChatReply;
     readonly turnId: TurnId | null;
     readonly participantId: ThreadParticipantId | null;
     readonly sentFrom: MessageSentFrom | undefined;
@@ -7921,7 +7933,10 @@ const make = Effect.gen(function* () {
         threadId: input.thread.id,
         turnId: input.turnId,
         participantId: input.participantId,
-        message: { messageId, role: "user", text: input.text, attachments: [] },
+        message: { messageId, role: "user", text: input.reply.text, attachments: [] },
+        ...(input.reply.pastedRanges !== undefined
+          ? { pastedRanges: input.reply.pastedRanges }
+          : {}),
         ...(input.sentFrom !== undefined ? { sentFrom: input.sentFrom } : {}),
         ...(input.fromOutside !== undefined
           ? {
@@ -8012,6 +8027,10 @@ const make = Effect.gen(function* () {
         });
       }
       const answers = composed.answers;
+      const pastes = pastedTextsIn(
+        event.payload.reply?.text ?? "",
+        event.payload.reply?.pastedRanges,
+      );
       if (Option.isSome(requested) && requested.value.responseMode === "message") {
         // The agent that asked owns the reply even if another now holds the slot.
         const answeringAgentId = openQuestion?.activity.participantId ?? null;
@@ -8054,6 +8073,8 @@ const make = Effect.gen(function* () {
             requestId: event.payload.requestId,
           });
         if (!input) return yield* fail("Answer each question before submitting.");
+        const pastedRanges = findPastedRanges(input, pastes);
+        const pastedFields = pastedRanges.length > 0 ? { pastedRanges } : {};
 
         // A stable message id lets a replay finish projection without sending
         // the same answer twice after it has reached the transcript or queue.
@@ -8092,6 +8113,7 @@ const make = Effect.gen(function* () {
                     fromOutside === undefined
                       ? input
                       : `${outsideAnswerContext(fromOutside.name)}\n\n${input}`,
+                  ...(pastes.length > 0 ? { pastes } : {}),
                   ...(deviceNote !== undefined ? { deviceNote } : {}),
                   ...(answerClientDevice !== undefined ? { clientDevice: answerClientDevice } : {}),
                 })
@@ -8114,6 +8136,7 @@ const make = Effect.gen(function* () {
                   turnId: activeTurnId,
                   participantId: answeringAgentId,
                   message: { messageId, role: "user", text: input, attachments: [] },
+                  ...pastedFields,
                   ...(event.payload.sentFrom !== undefined
                     ? { sentFrom: event.payload.sentFrom }
                     : {}),
@@ -8169,6 +8192,7 @@ const make = Effect.gen(function* () {
                 threadId: thread.id,
                 turnId: activeTurnId,
                 message: { messageId, role: "user", text: input, attachments: [] },
+                ...pastedFields,
                 delivery: "queue",
                 participantId: answeringAgentId,
                 ...(event.payload.sentFrom !== undefined
@@ -8186,6 +8210,7 @@ const make = Effect.gen(function* () {
                 commandId: CommandId.make(`question-answer-start:${event.payload.requestId}`),
                 threadId: thread.id,
                 message: { messageId, role: "user", text: input, attachments: [] },
+                ...pastedFields,
                 runtimeMode: thread.runtimeMode,
                 interactionMode: thread.interactionMode,
                 answering: event.payload.requestId,
@@ -8258,6 +8283,7 @@ const make = Effect.gen(function* () {
           ...(Object.keys(composed.unanswered).length > 0
             ? { unanswered: composed.unanswered }
             : {}),
+          ...(pastes.length > 0 ? { pastes } : {}),
         })
         .pipe(
           Effect.andThen(
@@ -8280,7 +8306,7 @@ const make = Effect.gen(function* () {
               : recordChatReply({
                   thread,
                   requestId: event.payload.requestId,
-                  text: reply.text,
+                  reply,
                   turnId:
                     openQuestion?.activity.turnId ??
                     thread.session?.activeTurnId ??
@@ -10230,10 +10256,12 @@ const make = Effect.gen(function* () {
         : question.text;
     const providerInput = toNonEmptyProviderInput(text);
     const sideClientDevice = providerTurnClientFromSentFrom(question.sentFrom);
+    const pastes = pastedTextsIn(question.text, question.pastedRanges);
     yield* providerService.sendTurn({
       threadId: key,
       messageId: sideTurn.messageId,
       ...(providerInput !== undefined ? { input: providerInput } : {}),
+      ...(pastes.length > 0 ? { pastes } : {}),
       ...(deviceNote !== undefined ? { deviceNote } : {}),
       modelSelection,
       interactionMode: "default",

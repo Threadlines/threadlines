@@ -331,6 +331,7 @@ export function exportThreadHistory(
       ...(message.agentModels !== undefined ? { agentModels: message.agentModels } : {}),
       // Who wrote it only; the thread's own outsideOrigin stays here.
       ...(message.fromOutside !== undefined ? { fromOutside: message.fromOutside } : {}),
+      ...(message.pastedRanges !== undefined ? { pastedRanges: message.pastedRanges } : {}),
       ...(message.sentFrom !== undefined ? { sentFrom: message.sentFrom } : {}),
       ...(message.trigger !== undefined ? { trigger: message.trigger } : {}),
       ...(message.notSent === true || queuedIds.has(message.id) ? { notSent: true as const } : {}),
@@ -1514,6 +1515,7 @@ export function moveThreadStateOf(
             attachments: entry.attachments,
             ...(entry.skills !== undefined ? { skills: entry.skills } : {}),
             ...(entry.composer !== undefined ? { composer: entry.composer } : {}),
+            ...(entry.pastedRanges !== undefined ? { pastedRanges: entry.pastedRanges } : {}),
             ...(entry.sentFrom !== undefined ? { sentFrom: entry.sentFrom } : {}),
             interactionMode: entry.interactionMode,
             createdAt: entry.createdAt,

@@ -1,3 +1,5 @@
+import { pastesCarriedInto } from "@threadlines/shared/pastedText";
+
 import { deriveDisplayedUserMessageState } from "../../lib/terminalContext";
 import type { ChatMessage } from "../../types";
 
@@ -13,25 +15,36 @@ const RECALL_LIMIT = 50;
 export function recallablePrompts(messages: ReadonlyArray<ChatMessage>): string[] {
   const prompts: string[] = [];
   for (let index = messages.length - 1; index >= 0 && prompts.length < RECALL_LIMIT; index -= 1) {
-    const message = messages[index]!;
-    if (
-      message.role !== "user" ||
-      message.fromAgent !== undefined ||
-      message.fromThread !== undefined ||
-      message.fromOutside !== undefined ||
-      message.afterMove === true ||
-      message.sideTurnId !== undefined ||
-      message.requestKind !== undefined
-    ) {
-      continue;
-    }
-    const text = deriveDisplayedUserMessageState(message.text, {
-      hasAttachments: (message.attachments?.length ?? 0) > 0,
-    }).visibleText.trim();
+    const text = recalledText(messages[index]!);
     if (text.length === 0 || prompts.at(-1) === text) continue;
     prompts.push(text);
   }
   return prompts;
+}
+
+/** What Up brings back of a message; empty for one the user did not write. */
+function recalledText(message: ChatMessage): string {
+  if (
+    message.role !== "user" ||
+    message.fromAgent !== undefined ||
+    message.fromThread !== undefined ||
+    message.fromOutside !== undefined ||
+    message.afterMove === true ||
+    message.sideTurnId !== undefined ||
+    message.requestKind !== undefined
+  ) {
+    return "";
+  }
+  return deriveDisplayedUserMessageState(message.text, {
+    hasAttachments: (message.attachments?.length ?? 0) > 0,
+  }).visibleText.trim();
+}
+
+/** The parts of a recalled prompt that its sender brought in, not wrote. */
+export function recalledPromptPastes(messages: ReadonlyArray<ChatMessage>, text: string): string[] {
+  return messages
+    .filter((message) => message.pastedRanges !== undefined && recalledText(message) === text)
+    .flatMap((message) => pastesCarriedInto(text, message));
 }
 
 /** Where the Up and Down arrows are in a thread's earlier prompts. */

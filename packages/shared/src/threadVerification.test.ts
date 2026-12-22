@@ -24,6 +24,7 @@ import {
   buildCheckTrialFixPrompt,
   buildManualVerificationFixPrompt,
   buildVerificationRetryPrompt,
+  checkTrialFixPastes,
   clipVerificationOutputTail,
   everyCheckPassed,
   existingTestEdits,
@@ -282,6 +283,14 @@ describe("threadVerification", () => {
     expect(several).toContain("still running after 600s");
     expect(several).toContain("Output of `pnpm test`:\n```\n42 of 90\n```");
     expect(several).not.toContain("Output of `pnpm e2e`");
+    // Each output, title and all, is what gets marked as not the user's words.
+    const pastes = checkTrialFixPastes([
+      trial("pnpm lint", { outputTail: "x".repeat(9_000) }),
+      trial("pnpm test", { outputTail: "42 of 90" }),
+    ]);
+    expect(pastes).toHaveLength(2);
+    expect(pastes[1]).toBe("Output of `pnpm test`:\n```\n42 of 90\n```");
+    for (const paste of pastes) expect(several).toContain(paste);
     expect(several).toContain("Don't discard them.");
     expect(several.length).toBeLessThan(7_000);
   });

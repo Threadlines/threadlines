@@ -98,6 +98,8 @@ const StashEntrySchema = Schema.Struct({
   id: Schema.String,
   createdAt: Schema.String,
   prompt: Schema.String,
+  /** See `ComposerThreadDraftState.pastedTexts`. */
+  pastedTexts: Schema.optionalKey(Schema.Array(Schema.String)),
   attachments: Schema.Array(PersistedComposerAttachment),
   /** Names of attachments that exceeded the entry budget and were not saved. */
   droppedAttachmentNames: Schema.Array(Schema.String),

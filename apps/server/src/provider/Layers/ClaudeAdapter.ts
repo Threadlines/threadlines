@@ -148,6 +148,8 @@ import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 import { areFilesystemPathsEqual, isFilesystemPathWithin } from "@threadlines/shared/path";
 import { randomUUIDv4 } from "@threadlines/shared/uuid";
+import { findPastedRanges, withoutPastedRanges } from "@threadlines/shared/pastedText";
+import { containsWorkflowKeyword } from "@threadlines/shared/workflowRuns";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -528,6 +530,8 @@ interface PendingApproval {
 interface ClaudeUserInputResponse {
   readonly answers: ProviderUserInputAnswers;
   readonly unanswered?: UserInputUnanswered | undefined;
+  /** See ProviderRespondToUserInputInput.pastes. */
+  readonly pastes?: ReadonlyArray<string> | undefined;
 }
 
 interface PendingUserInput {
@@ -3905,6 +3909,8 @@ function buildUserMessage(input: {
   readonly typedByUser?: boolean;
   /** Recorded without starting a turn; the CLI joins it to the next message. */
   readonly appendOnly?: boolean;
+  /** Parts of the text the sender brought in: see ProviderSendTurnInput.pastes. */
+  readonly pastes?: ReadonlyArray<string>;
 }): SDKUserMessage {
   const uuid = input.userMessageId && isUuid(input.userMessageId) ? input.userMessageId : undefined;
   return {
@@ -3914,6 +3920,12 @@ function buildUserMessage(input: {
     ...(uuid ? { uuid } : {}),
     ...(input.typedByUser ? { origin: { kind: "human" } } : {}),
     ...(input.appendOnly ? { shouldQuery: false } : {}),
+    // The CLI puts these between tags that say they are not the sender's
+    // words, and its auto mode takes no approval from what is inside. A CLI
+    // that does not know the field sends the text as it stands.
+    ...(input.pastes !== undefined && input.pastes.length > 0
+      ? { inline_pastes: [...input.pastes] }
+      : {}),
     message: {
       role: "user",
       content: input.sdkContent as unknown as SDKUserMessage["message"]["content"],
@@ -3980,10 +3992,11 @@ function deliverAsWritten(message: SDKUserMessage, cliVersion: string | undefine
   if (message.origin?.kind === "human") {
     return message;
   }
+  // The CLI reads a command from the last block, which holds the text.
   const content = message.message.content;
-  const firstBlock = Array.isArray(content) ? content[0] : undefined;
+  const lastBlock = Array.isArray(content) ? content.at(-1) : undefined;
   const text =
-    typeof content === "string" ? content : firstBlock?.type === "text" ? firstBlock.text : "";
+    typeof content === "string" ? content : lastBlock?.type === "text" ? lastBlock.text : "";
   if (!/^\s*\/\S/.test(text)) {
     return message;
   }
@@ -3999,7 +4012,7 @@ function deliverAsWritten(message: SDKUserMessage, cliVersion: string | undefine
     message: {
       ...message.message,
       content: Array.isArray(content)
-        ? [{ ...firstBlock, text: guarded }, ...content.slice(1)]
+        ? [...content.slice(0, -1), { ...lastBlock, text: guarded }]
         : guarded,
     },
   } as SDKUserMessage;
@@ -4011,7 +4024,7 @@ function isAppendOnlyUserMessage(message: SDKUserMessage): boolean {
 
 type ClaudeUserMessagesInput = Pick<
   ProviderSendTurnInput | ProviderSteerTurnInput,
-  "messageId" | "input" | "attachments" | "typed"
+  "messageId" | "input" | "attachments" | "typed" | "pastes"
 > &
   Pick<ProviderSendTurnInput, "deviceNote">;
 
@@ -4026,6 +4039,32 @@ interface ClaudeUserMessagesDependencies {
   /** The CLI's version as far as anything knows it (its own report, else the
    *  installed one). Only the device note waits for it to be known. */
   readonly knownCliVersion?: string | undefined;
+}
+
+/**
+ * Whether a typed message can carry the user's mark (a human origin): not when
+ * they brought in all of it, nor when only what they brought in says
+ * "ultracode", which the CLI would act on inside a marked paste too.
+ */
+function hasOwnWords(text: string, pastes: ReadonlyArray<string>): boolean {
+  const own = withoutPastedRanges(text, findPastedRanges(text, pastes));
+  return own.trim().length > 0 && (containsWorkflowKeyword(own) || !containsWorkflowKeyword(text));
+}
+
+/**
+ * `answer` with the parts the user brought in between the CLI's own paste
+ * tags. An answer to a question has no field for them, and auto mode reads
+ * every answer as the user's words.
+ */
+function withPastesTagged(answer: string, pastes: ReadonlyArray<string>, id: string): string {
+  const tag = `pasted_content id="${id}"`;
+  let tagged = "";
+  let from = 0;
+  for (const range of findPastedRanges(answer, pastes)) {
+    tagged += `${answer.slice(from, range.start)}\n<${tag}>\n${answer.slice(range.start, range.end)}\n</${tag}>\n`;
+    from = range.end;
+  }
+  return tagged + answer.slice(from);
 }
 
 /**
@@ -4054,7 +4093,10 @@ const composeUserMessagesEffect = Effect.fn("composeUserMessagesEffect")(functio
   input: ClaudeUserMessagesInput,
   dependencies: ClaudeUserMessagesDependencies,
 ) {
-  const typed = input.typed;
+  const typed =
+    input.typed !== undefined && hasOwnWords(input.typed.text, input.pastes ?? [])
+      ? input.typed
+      : undefined;
   const leadingContext =
     (dependencies.seedPreamble?.trim().length ?? 0) > 0 || (typed?.context?.trim().length ?? 0) > 0;
   const appendOnlySupported = supportsClaudeAppendOnly(dependencies.cliVersion);
@@ -4107,7 +4149,7 @@ const composeUserMessagesEffect = Effect.fn("composeUserMessagesEffect")(functio
 const buildUserMessageEffect = Effect.fn("buildUserMessageEffect")(function* (
   input: Pick<
     ProviderSendTurnInput | ProviderSteerTurnInput,
-    "messageId" | "input" | "attachments"
+    "messageId" | "input" | "attachments" | "pastes"
   >,
   dependencies: {
     readonly fileSystem: FileSystem.FileSystem;
@@ -4123,11 +4165,6 @@ const buildUserMessageEffect = Effect.fn("buildUserMessageEffect")(function* (
   const text = dependencies.seedPreamble
     ? withContextSeedPreamble(dependencies.seedPreamble, promptText)
     : promptText;
-  const sdkContent: Array<Record<string, unknown>> = [];
-
-  if (text.length > 0) {
-    sdkContent.push({ type: "text", text });
-  }
 
   const attachmentBlocks = yield* Effect.forEach(
     input.attachments ?? [],
@@ -4192,10 +4229,12 @@ const buildUserMessageEffect = Effect.fn("buildUserMessageEffect")(function* (
     },
     { concurrency: 4 },
   );
-  sdkContent.push(...attachmentBlocks);
 
   return buildUserMessage({
-    sdkContent,
+    // The text goes last: with anything after it, the CLI neither runs a
+    // slash command nor marks the parts the sender brought in.
+    sdkContent: [...attachmentBlocks, ...(text.length > 0 ? [{ type: "text", text }] : [])],
+    ...(input.pastes !== undefined ? { pastes: input.pastes } : {}),
     ...(input.messageId !== undefined ? { userMessageId: input.messageId } : {}),
     ...(dependencies.typedByUser ? { typedByUser: true } : {}),
   });
@@ -11168,7 +11207,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       ) {
         const noAnswer = {} as ProviderUserInputAnswers;
         if (request.signal.aborted) {
-          return { answers: noAnswer, unanswered: undefined, aborted: true };
+          return { answers: noAnswer, unanswered: undefined, pastes: undefined, aborted: true };
         }
         const requestId = ApprovalRequestId.make(yield* randomUUIDv4);
         const answers = yield* Deferred.make<ClaudeUserInputResponse>();
@@ -11196,7 +11235,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         if (request.signal.aborted) {
           // Given up on while this was being set up.
           onAbort();
-          return { answers: noAnswer, unanswered: undefined, aborted: true };
+          return { answers: noAnswer, unanswered: undefined, pastes: undefined, aborted: true };
         }
 
         const requestedStamp = yield* makeEventStamp();
@@ -11249,6 +11288,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         return {
           answers: answered,
           unanswered: response.unanswered,
+          pastes: response.pastes,
           aborted: aborted || context.stopped,
         };
       });
@@ -11342,7 +11382,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
         // Claude reads any text as an answer, so a question can be skipped,
         // closed, or answered in the chat instead.
-        const { answers, unanswered, aborted } = yield* askUser(context, {
+        const { answers, unanswered, pastes, aborted } = yield* askUser(context, {
           payload: { questions, canLeaveUnanswered: true },
           signal: callbackOptions.signal,
           providerItemId: callbackOptions.toolUseID,
@@ -11368,6 +11408,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             answer.every((item) => typeof item === "string")
           ) {
             sdkAnswers[id] = answer.join(", ");
+          } else if (
+            typeof answer === "string" &&
+            pastes !== undefined &&
+            unanswered?.[id] === "replied_in_chat"
+          ) {
+            // A new id each time, so nothing in there can close the tag.
+            const tagId = (yield* randomUUIDv4).slice(0, 8);
+            sdkAnswers[id] = withPastesTagged(answer, pastes, tagId);
           }
         }
         const annotations = claudeUnansweredAnnotations({
@@ -13481,7 +13529,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
   const respondToUserInput: ClaudeAdapterShape["respondToUserInput"] = Effect.fn(
     "respondToUserInput",
-  )(function* (threadId, requestId, answers, unanswered) {
+  )(function* (threadId, requestId, answers, unanswered, pastes) {
     const context = yield* requireSession(threadId);
     const pending = context.pendingUserInputs.get(requestId);
     if (!pending) {
@@ -13510,6 +13558,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     yield* Deferred.succeed(pending.answers, {
       answers,
       ...(unanswered !== undefined ? { unanswered } : {}),
+      ...(pastes !== undefined ? { pastes } : {}),
     });
   });
 

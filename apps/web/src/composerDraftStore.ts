@@ -32,6 +32,7 @@ import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import { DeepMutable } from "effect/Types";
 import { createModelSelection, normalizeModelSlug } from "@threadlines/shared/model";
+import { pastesStillIn } from "@threadlines/shared/pastedText";
 import { useMemo } from "react";
 import { getLocalStorageItem } from "./hooks/useLocalStorage";
 import { resolveAppModelSelection, resolveAppModelSelectionForInstance } from "./modelSelection";
@@ -422,6 +423,7 @@ type PersistedFileSelectionContextDraft = typeof PersistedFileSelectionContextDr
 
 const PersistedComposerThreadDraftState = Schema.Struct({
   prompt: Schema.String,
+  pastedTexts: Schema.optionalKey(Schema.Array(Schema.String)),
   attachments: Schema.Array(PersistedComposerAttachment),
   terminalContexts: Schema.optionalKey(Schema.Array(PersistedTerminalContextDraft)),
   transcriptHighlightContexts: Schema.optionalKey(
@@ -571,6 +573,12 @@ export interface StashableComposerSnapshot {
 }
 export interface ComposerThreadDraftState {
   prompt: string;
+  /**
+   * What went into `prompt` that the user did not write: an issue's text, a
+   * review comment, an app card's message. Entries stay when the user edits
+   * or deletes them; a send marks what still stands (findPastedRanges).
+   */
+  pastedTexts?: string[];
   attachments: ComposerAttachment[];
   nonPersistedAttachmentIds: string[];
   persistedAttachments: PersistedComposerAttachment[];
@@ -856,13 +864,25 @@ interface ComposerDraftStoreState {
   finalizePromotedDraftThread: (threadRef: ComposerThreadTarget) => void;
   clearDraftThread: (threadRef: ComposerThreadTarget) => void;
   setStickyModelSelection: (modelSelection: ModelSelection | null | undefined) => void;
-  setPrompt: (threadRef: ComposerThreadTarget, prompt: string) => void;
+  /**
+   * `pastes` are the parts of `prompt` somebody else wrote: see `pastedTexts`.
+   * Left out for the user's own edits.
+   */
+  setPrompt: (
+    threadRef: ComposerThreadTarget,
+    prompt: string,
+    pastes?: ReadonlyArray<string>,
+  ) => void;
   /**
    * Sets the prompt only when the current draft prompt is empty. Used to
    * restore a reverted-away message for editing without clobbering text the
    * user has already typed.
    */
-  prefillEmptyPrompt: (threadRef: ComposerThreadTarget, prompt: string) => void;
+  prefillEmptyPrompt: (
+    threadRef: ComposerThreadTarget,
+    prompt: string,
+    pastes?: ReadonlyArray<string>,
+  ) => void;
   setTerminalContexts: (threadRef: ComposerThreadTarget, contexts: TerminalContextDraft[]) => void;
   setPickedElementContexts: (
     threadRef: ComposerThreadTarget,
@@ -1329,7 +1349,9 @@ function shouldRemoveDraft(draft: ComposerThreadDraftState): boolean {
     Object.keys(draft.modelSelectionByProvider).length === 0 &&
     draft.activeProvider === null &&
     draft.runtimeMode === null &&
-    draft.interactionMode === null
+    draft.interactionMode === null &&
+    // An undo can bring back the text these are in.
+    (draft.pastedTexts ?? []).length === 0
   );
 }
 
@@ -2456,6 +2478,9 @@ function normalizePersistedDraftsByThreadId(
     }
     const draftCandidate = draftValue as PersistedComposerThreadDraftState;
     const promptCandidate = typeof draftCandidate.prompt === "string" ? draftCandidate.prompt : "";
+    const pastedTexts = Array.isArray(draftCandidate.pastedTexts)
+      ? draftCandidate.pastedTexts.filter((entry) => typeof entry === "string")
+      : [];
     const attachments = Array.isArray(draftCandidate.attachments)
       ? draftCandidate.attachments.flatMap((entry) => {
           const normalized = normalizePersistedAttachment(entry);
@@ -2576,6 +2601,7 @@ function normalizePersistedDraftsByThreadId(
             })();
     nextDraftsByThreadKey[normalizedThreadKey] = {
       prompt,
+      ...(pastedTexts.length > 0 ? { pastedTexts } : {}),
       attachments,
       ...(terminalContexts.length > 0 ? { terminalContexts } : {}),
       ...(transcriptHighlightContexts.length > 0 ? { transcriptHighlightContexts } : {}),
@@ -2700,6 +2726,9 @@ function partializeComposerDraftStoreState(
     }
     const persistedDraft: DeepMutable<PersistedComposerThreadDraftState> = {
       prompt: draft.prompt,
+      ...(draft.prompt.length > 0 && draft.pastedTexts !== undefined
+        ? { pastedTexts: [...draft.pastedTexts] }
+        : {}),
       attachments: draft.persistedAttachments,
       ...(draft.terminalContexts.length > 0
         ? {
@@ -3155,6 +3184,9 @@ function toHydratedThreadDraft(
 
   return {
     prompt: persistedDraft.prompt,
+    ...(persistedDraft.pastedTexts !== undefined
+      ? { pastedTexts: [...persistedDraft.pastedTexts] }
+      : {}),
     attachments: hydrateAttachmentsFromPersisted(legacyAttachments),
     // Populated asynchronously from IndexedDB (`drawing:<id>`) by `runHydrateDraftAttachments`.
     drawingContexts: [],
@@ -3275,9 +3307,12 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             const drop = new Set(dropIds);
             return items.filter((item) => !drop.has(item.id));
           };
+          const { pastedTexts, ...rest } = current;
+          const promptStays = snapshot !== undefined && current.prompt !== snapshot.prompt;
           const nextDraft: ComposerThreadDraftState = {
-            ...current,
-            prompt: snapshot && current.prompt !== snapshot.prompt ? current.prompt : "",
+            ...rest,
+            prompt: promptStays ? current.prompt : "",
+            ...(promptStays && pastedTexts !== undefined ? { pastedTexts } : {}),
             attachments: removedAttIds
               ? current.attachments.filter((a) => !removedAttIds.has(a.id))
               : [],
@@ -3930,16 +3965,29 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             };
           });
         },
-        setPrompt: (threadRef, prompt) => {
+        setPrompt: (threadRef, prompt, pastes) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
           if (threadKey.length === 0) {
             return;
           }
           set((state) => {
-            const existing = state.draftsByThreadKey[threadKey] ?? createEmptyThreadDraft();
+            const { pastedTexts: earlier = [], ...existing } =
+              state.draftsByThreadKey[threadKey] ?? createEmptyThreadDraft();
+            // An edit keeps them all: the next one may undo it. Text put in the
+            // box, or typed into an empty one, keeps those it still holds.
+            const edited =
+              pastes === undefined &&
+              (existing.prompt.trim().length > 0 || prompt.trim().length === 0);
+            const pastedTexts = [
+              ...new Set([
+                ...(edited ? earlier : pastesStillIn(prompt, earlier)),
+                ...(pastes ?? []),
+              ]),
+            ];
             const nextDraft: ComposerThreadDraftState = {
               ...existing,
               prompt,
+              ...(pastedTexts.length > 0 ? { pastedTexts } : {}),
             };
             const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
             if (shouldRemoveDraft(nextDraft)) {
@@ -3950,7 +3998,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             return { draftsByThreadKey: nextDraftsByThreadKey };
           });
         },
-        prefillEmptyPrompt: (threadRef, prompt) => {
+        prefillEmptyPrompt: (threadRef, prompt, pastes) => {
           if (prompt.trim().length === 0) {
             return;
           }
@@ -3959,7 +4007,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
           if (existingPrompt.trim().length > 0) {
             return;
           }
-          state.setPrompt(threadRef, prompt);
+          state.setPrompt(threadRef, prompt, pastes);
         },
         setTerminalContexts: (threadRef, contexts) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef);

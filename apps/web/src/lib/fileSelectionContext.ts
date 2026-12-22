@@ -114,6 +114,15 @@ export function appendFileSelectionContextsToPrompt(
   return next;
 }
 
+/** What the selections above bring into the message that its sender did not write. */
+export function fileSelectionContextPastes(
+  contexts: ReadonlyArray<FileSelectionContext>,
+): string[] {
+  return contexts
+    .filter((context) => !context.wholeFile)
+    .map((context) => formatFileSelectionContextBlock(context));
+}
+
 export function formatFileSelectionLineRange(context: {
   startLine: number;
   endLine: number;

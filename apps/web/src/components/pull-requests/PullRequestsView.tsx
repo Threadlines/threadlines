@@ -121,6 +121,7 @@ import {
   resolveActivePullRequestReleaseTrack,
   resolvePullRequestReleaseSummaryScope,
 } from "./pullRequestsReleases.logic";
+import { handoffPastes } from "./pullRequestHandoffs.logic";
 import { RelativeTimeLabel } from "../RelativeTimeLabel";
 
 const STATE_TABS = [
@@ -1024,7 +1025,10 @@ export function PullRequestsView({
                 // The id the dialog gave the server, which the setup script runs under.
                 threadId: dialogTarget.threadId,
                 ...(dialogTarget.initialPrompt
-                  ? { initialPrompt: dialogTarget.initialPrompt }
+                  ? {
+                      initialPrompt: dialogTarget.initialPrompt,
+                      initialPromptPastes: handoffPastes(dialogTarget.initialPrompt),
+                    }
                   : {}),
               },
             );

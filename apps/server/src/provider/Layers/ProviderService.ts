@@ -4350,6 +4350,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             input.requestId,
             answers,
             secretScrubber.restoreAnswer(routed.threadId, input.requestId, input.unanswered),
+            ...(input.pastes !== undefined
+              ? [secretScrubber.restoreAnswer(routed.threadId, input.requestId, input.pastes)]
+              : []),
           );
     }).pipe(
       withMetrics({

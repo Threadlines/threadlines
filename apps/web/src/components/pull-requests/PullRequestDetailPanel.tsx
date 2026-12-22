@@ -82,6 +82,7 @@ import {
   buildExplainPullRequestHandoff,
   buildFixAllFindingsHandoff,
   buildFixFindingHandoff,
+  handoffPastes,
   buildResolveConflictsHandoff,
   collectPullRequestFindings,
   failingCheckFinding,
@@ -138,7 +139,11 @@ function writeHandoffToComposer(target: ScopedThreadRef, handoff: string): void 
   const key = scopedThreadKey(target);
   const drafts = useComposerDraftStore.getState();
   const existing = drafts.getComposerDraft(target)?.prompt ?? "";
-  drafts.setPrompt(target, appendHandoffToDraft(existing, handoff, lastHandoffByComposer.get(key)));
+  drafts.setPrompt(
+    target,
+    appendHandoffToDraft(existing, handoff, lastHandoffByComposer.get(key)),
+    handoffPastes(handoff),
+  );
   lastHandoffByComposer.set(key, handoff);
 }
 

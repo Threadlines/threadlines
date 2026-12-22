@@ -20,6 +20,7 @@ import {
   MessageAccessFields,
   MessageAgentModel,
   MessageComposer,
+  MessagePastedRanges,
   MessageSentFrom,
   MessageTrigger,
   RoomAgentMessageKind,
@@ -76,6 +77,8 @@ export const ProjectionThreadMessage = Schema.Struct({
   agentModels: Schema.optional(Schema.Record(Schema.String, MessageAgentModel)),
   /** See OrchestrationMessage.composer. Written with the message and kept. */
   composer: Schema.optional(MessageComposer),
+  /** See OrchestrationMessage.pastedRanges. Written with the message and kept. */
+  pastedRanges: Schema.optional(MessagePastedRanges),
   /** See OrchestrationMessage.sentFrom. Written with the message and kept. */
   sentFrom: Schema.optional(MessageSentFrom),
   /** See OrchestrationMessage.trigger. Written with the message and kept. */

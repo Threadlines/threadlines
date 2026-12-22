@@ -450,13 +450,15 @@ export interface ProviderAdapterShape<TError> {
    * Respond to a structured user-input request. `answers` covers every
    * question, the unanswered ones in words the agent reads; `unanswered` says
    * which those were and how (skipped, closed, answered in chat), for a
-   * provider that records it alongside the answer.
+   * provider that records it alongside the answer. `pastes` are the parts of
+   * a chat reply the user brought in (ProviderRespondToUserInputInput.pastes).
    */
   readonly respondToUserInput: (
     threadId: ThreadId,
     requestId: ApprovalRequestId,
     answers: ProviderUserInputAnswers,
     unanswered?: UserInputUnanswered,
+    pastes?: ReadonlyArray<string>,
   ) => Effect.Effect<void, TError>;
 
   /**

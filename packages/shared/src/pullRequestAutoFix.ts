@@ -91,6 +91,44 @@ export function quotePullRequestBody(body: string): string {
     .join("\n");
 }
 
+function remark(comment: PullRequestAutoFixPromptInput["comments"][number]): string {
+  return `${comment.author?.trim() || "Someone"} wrote:\n${quotePullRequestBody(comment.body)}`;
+}
+
+/** The parts of the message below that hold the host's own words, each with its heading. */
+function hostSections(
+  input: Pick<PullRequestAutoFixPromptInput, "failingChecks" | "comments" | "mergeQueueFailure">,
+): Record<"queue" | "checks" | "comments", string | null> {
+  const queueFailure = input.mergeQueueFailure ?? null;
+  const merged = queueFailure === null ? "" : `merged with the latest ${queueFailure.baseBranch}`;
+  return {
+    queue:
+      queueFailure === null
+        ? null
+        : [
+            queueFailure.failedChecks.length === 0
+              ? `The merge queue took it out because a check failed when it was ${merged}.`
+              : `The merge queue took it out because these checks failed when it was ${merged}:`,
+            ...checkLines(queueFailure.failedChecks),
+          ].join("\n"),
+    checks:
+      input.failingChecks.length === 0
+        ? null
+        : ["These checks failed:", ...checkLines(input.failingChecks)].join("\n"),
+    comments:
+      input.comments.length === 0
+        ? null
+        : `New review comments:\n${input.comments.map(remark).join("\n\n")}`,
+  };
+}
+
+/** What the message below quotes from the host, word for word: never the user's request. */
+export function pullRequestAutoFixPastes(
+  input: Pick<PullRequestAutoFixPromptInput, "failingChecks" | "comments" | "mergeQueueFailure">,
+): string[] {
+  return Object.values(hostSections(input)).filter((section) => section !== null);
+}
+
 /**
  * The whole message for one sweep: the merge queue giving the pull request
  * back, every check that has just started failing, and every remark that has
@@ -111,30 +149,18 @@ export function buildPullRequestAutoFixPrompt(input: PullRequestAutoFixPromptInp
       : `Pull request #${input.number} on ${input.repository} needs attention.`,
   ];
 
-  if (queueFailure !== null) {
-    const merged = `merged with the latest ${queueFailure.baseBranch}`;
+  const host = hostSections(input);
+  if (queueFailure !== null && host.queue !== null) {
     sections.push(
       [
-        queueFailure.failedChecks.length === 0
-          ? `The merge queue took it out because a check failed when it was ${merged}.`
-          : `The merge queue took it out because these checks failed when it was ${merged}:`,
-        ...checkLines(queueFailure.failedChecks),
+        host.queue,
         `A failure there can come from newer changes on ${queueFailure.baseBranch} or from a flaky test. If nothing needs changing, say so and leave the branch alone. It goes back in the queue on its own once its checks pass.`,
       ].join("\n"),
     );
   }
 
-  if (input.failingChecks.length > 0) {
-    sections.push(["These checks failed:", ...checkLines(input.failingChecks)].join("\n"));
-  }
-
-  if (input.comments.length > 0) {
-    const blocks = input.comments.map((comment) => {
-      const author = comment.author?.trim() || "Someone";
-      return `${author} wrote:\n${quotePullRequestBody(comment.body)}`;
-    });
-    sections.push(`New review comments:\n${blocks.join("\n\n")}`);
-  }
+  if (host.checks !== null) sections.push(host.checks);
+  if (host.comments !== null) sections.push(host.comments);
 
   sections.push(workLine(input.checkout ?? null, noun));
 

@@ -1074,9 +1074,16 @@ describe("PullRequestDetailPanel", () => {
 
     await vi.waitFor(() => {
       expect(useComposerDraftStore.getState().getComposerDraft(composerTarget)?.prompt).toBe(
-        "Address this review comment on pull request #42 by grace:\n\n> Looks good to me.",
+        "Address this review comment on pull request #42.\n\nReview comment by grace:\n> Looks good to me.",
       );
     });
+    // The comment is grace's, not the user's.
+    expect(
+      useComposerDraftStore
+        .getState()
+        .getComposerDraft(composerTarget)
+        ?.pastedTexts?.map((paste) => paste.trim()),
+    ).toEqual(["Review comment by grace:\n> Looks good to me."]);
 
     useComposerDraftStore.getState().setPrompt(composerTarget, "");
     await rendered.cleanup();

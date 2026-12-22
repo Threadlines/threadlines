@@ -1885,6 +1885,9 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
               ? { agentModels: event.payload.agentModels }
               : {}),
             ...(event.payload.composer !== undefined ? { composer: event.payload.composer } : {}),
+            ...(event.payload.pastedRanges !== undefined
+              ? { pastedRanges: event.payload.pastedRanges }
+              : {}),
             ...(event.payload.sentFrom !== undefined ? { sentFrom: event.payload.sentFrom } : {}),
             ...(event.payload.trigger !== undefined ? { trigger: event.payload.trigger } : {}),
             ...(event.payload.notSent === true ? { notSent: true as const } : {}),
@@ -1934,6 +1937,9 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
               ? { agentModels: event.payload.agentModels }
               : {}),
             ...(event.payload.composer !== undefined ? { composer: event.payload.composer } : {}),
+            ...(event.payload.pastedRanges !== undefined
+              ? { pastedRanges: event.payload.pastedRanges }
+              : {}),
             ...(event.payload.sentFrom !== undefined ? { sentFrom: event.payload.sentFrom } : {}),
             ...(event.payload.fromOutside !== undefined
               ? { fromOutside: event.payload.fromOutside }

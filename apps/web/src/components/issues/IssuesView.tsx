@@ -68,7 +68,7 @@ import { LazyIssueDetailPanel } from "./LazyIssueDetailPanel";
 import {
   ISSUE_PROVIDER_LABELS,
   ISSUE_SCOPE_LABELS,
-  buildIssueThreadHandoff,
+  issueThreadStart,
   formatIssueSelection,
   issueBadgeTone,
   issueCanonicalKey,
@@ -428,8 +428,9 @@ export function IssuesView({
         matchedProjects.length === 1 &&
         matchedProjects[0]?.projectId
       ) {
-        void handleNewThread(scopeProjectRef(environmentId, matchedProjects[0].projectId), {
-          initialPrompt: buildIssueThreadHandoff({
+        void handleNewThread(
+          scopeProjectRef(environmentId, matchedProjects[0].projectId),
+          issueThreadStart({
             provider: issue.provider,
             container: issue.container,
             number: issue.number,
@@ -440,7 +441,7 @@ export function IssuesView({
             labels: issue.labels,
             comments: issue.comments ?? [],
           }),
-        });
+        );
         return;
       }
       setThreadStartTarget({ environmentId, issue });

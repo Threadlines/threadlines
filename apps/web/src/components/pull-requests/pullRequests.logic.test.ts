@@ -1904,7 +1904,7 @@ describe("handing a review comment to a thread", () => {
     });
 
     expect(handoff).toBe(
-      "Address this review comment on pull request #42 by grace:\n\n" +
+      "Address this review comment on pull request #42.\n\nReview comment by grace:\n" +
         "> Rename this.\n>\n> It shadows the outer one.",
     );
     expect(appendHandoffToDraft("", handoff)).toBe(handoff);
