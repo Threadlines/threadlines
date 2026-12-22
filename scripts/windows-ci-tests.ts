@@ -1,14 +1,22 @@
 // @effect-diagnostics globalConsole:off nodeBuiltinImport:off
 /**
- * Runs the Windows CI guardrail test suite:
- *   1. All non-server, non-web workspace package unit tests (contracts, shared,
- *      desktop, scripts, client-runtime, effect-acp, effect-codex-app-server,
- *      ssh, tailscale, oxlint-plugin-threadlines, relay-worker).
- *   2. Curated Windows-critical `@threadlines/server` test files covering every
- *      OS-sensitive subsystem (CLI spawning, Git/JJ launch & batch reads, NTFS
- *      watching & workspace scanning, process trees & diagnostics, SQLite,
- *      logging, secrets, device host, media paths, ACP/Antigravity/OpenCode,
- *      worktree cleanup, storage estimator, and PTY).
+ * Runs the Windows CI guardrail tests. CI gives each suite its own runner:
+ *   - `desktop`: the native inspection helper, live Chrome and Edge control, and
+ *     the desktop app's unit tests.
+ *   - `packages`: every other workspace package's unit tests (contracts, shared,
+ *     scripts, client-runtime, effect-acp, effect-codex-app-server, ssh,
+ *     tailscale, oxlint-plugin-threadlines, relay-worker), then the curated
+ *     server files outside `src/vcs`.
+ *   - `git`: the curated server files in `src/vcs`. They start real Git
+ *     processes, which is slow on Windows.
+ * The curated `@threadlines/server` files cover every OS-sensitive subsystem
+ * (CLI spawning, Git/JJ launch & batch reads, NTFS watching & workspace
+ * scanning, process trees & diagnostics, SQLite, logging, secrets, device host,
+ * media paths, ACP/Antigravity/OpenCode, worktree cleanup, storage estimator,
+ * and PTY).
+ *
+ * `node scripts/windows-ci-tests.ts [suite ...]` runs the named suites, or all
+ * of them when none is named.
  */
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -17,10 +25,16 @@ import { fileURLToPath } from "node:url";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const serverRoot = resolve(repoRoot, "apps/server");
+const desktopRoot = resolve(repoRoot, "apps/desktop");
+
+// Keep in step with the `windows_test` matrix in .github/workflows/ci.yml.
+export const WINDOWS_CI_SUITES = ["desktop", "packages", "git"] as const;
+type WindowsCiSuite = (typeof WINDOWS_CI_SUITES)[number];
 
 export const WINDOWS_UNIT_TEST_EXCLUDED_PACKAGES = [
   "@threadlines/server",
   "@threadlines/web",
+  "@threadlines/desktop",
   "@threadlines/monorepo",
 ] as const;
 
@@ -108,10 +122,14 @@ function runStep(label: string, args: ReadonlyArray<string>, cwd: string, env = 
   console.log(`==> [windows-ci] ${label} passed in ${elapsedSeconds}s`);
 }
 
-function main(): void {
-  const startedAt = performance.now();
+function runServerTests(label: string, files: ReadonlyArray<string>): void {
+  runStep(`${label} (${files.length} files)`, ["exec", "vp", "test", "run", ...files], serverRoot);
+}
+
+const isGitTest = (file: string): boolean => file.startsWith("src/vcs/");
+
+function runDesktopSuite(): void {
   const runLiveBrowser = process.platform === "win32" && process.env.GITHUB_ACTIONS === "true";
-  const desktopRoot = resolve(repoRoot, "apps/desktop");
   if (process.platform === "win32" && process.arch === "x64") {
     runStep(
       "Windows app inspection helper",
@@ -145,33 +163,51 @@ function main(): void {
     }
   }
 
-  const filterArgs = [
-    ...WINDOWS_UNIT_TEST_EXCLUDED_PACKAGES,
-    ...(runLiveBrowser ? ["@threadlines/desktop"] : []),
-  ].flatMap((pkg) => ["--filter", `!${pkg}`]);
+  runStep(
+    "Desktop unit tests",
+    ["exec", "vp", "test", "run", ...(runLiveBrowser ? ["--exclude", liveTest] : [])],
+    desktopRoot,
+  );
+}
 
+function runPackagesSuite(): void {
+  const filterArgs = WINDOWS_UNIT_TEST_EXCLUDED_PACKAGES.flatMap((pkg) => ["--filter", `!${pkg}`]);
   runStep(
     "Workspace package unit tests",
     ["exec", "vp", "run", "--parallel", "--concurrency-limit", "4", ...filterArgs, "test"],
     repoRoot,
   );
+  runServerTests(
+    "Windows server regression suite",
+    WINDOWS_SERVER_TEST_FILES.filter((file) => !isGitTest(file)),
+  );
+}
 
-  if (runLiveBrowser) {
-    runStep(
-      "Desktop unit tests",
-      ["exec", "vp", "test", "run", "--exclude", liveTest],
-      desktopRoot,
+function runGitSuite(): void {
+  runServerTests("Windows server Git suite", WINDOWS_SERVER_TEST_FILES.filter(isGitTest));
+}
+
+const RUN_SUITE: Record<WindowsCiSuite, () => void> = {
+  desktop: runDesktopSuite,
+  packages: runPackagesSuite,
+  git: runGitSuite,
+};
+
+function main(): void {
+  const startedAt = performance.now();
+  const named = process.argv.slice(2);
+  const suites = WINDOWS_CI_SUITES.filter((suite) => named.length === 0 || named.includes(suite));
+  // A misspelled suite must fail, not pass without running anything.
+  const unknown = named.filter((name) => !suites.some((suite) => suite === name));
+  if (unknown.length > 0) {
+    throw new Error(
+      `Unknown Windows CI suite: ${unknown.join(", ")}. Use ${WINDOWS_CI_SUITES.join(", ")}.`,
     );
   }
-
-  runStep(
-    `Windows server regression suite (${WINDOWS_SERVER_TEST_FILES.length} files)`,
-    ["exec", "vp", "test", "run", ...WINDOWS_SERVER_TEST_FILES],
-    serverRoot,
-  );
+  for (const suite of suites) RUN_SUITE[suite]();
 
   const totalSeconds = ((performance.now() - startedAt) / 1000).toFixed(1);
-  console.log(`\n==> [windows-ci] All Windows guardrail suites passed in ${totalSeconds}s`);
+  console.log(`\n==> [windows-ci] Passed ${suites.join(", ")} in ${totalSeconds}s`);
 }
 
 if (import.meta.main) {

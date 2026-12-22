@@ -7,13 +7,17 @@ import { fileURLToPath } from "node:url";
 export const REQUIRED_CI_CHECKS = [
   "Checks and Build",
   "Unit Test",
-  "Server Test (1/4)",
-  "Server Test (2/4)",
-  "Server Test (3/4)",
-  "Server Test (4/4)",
-  "Windows Test",
-  "Browser Test (1/2)",
-  "Browser Test (2/2)",
+  "Server Test (1/5)",
+  "Server Test (2/5)",
+  "Server Test (3/5)",
+  "Server Test (4/5)",
+  "Server Test (5/5)",
+  "Windows Test (desktop)",
+  "Windows Test (packages)",
+  "Windows Test (git)",
+  "Browser Test (1/3)",
+  "Browser Test (2/3)",
+  "Browser Test (3/3)",
   "Release Smoke",
 ];
 
@@ -340,40 +344,18 @@ async function evaluateMergeGroup({
     );
   }
 
-  // 2. Require exact git tree match between the queued merge commit and the PR head commit.
-  //    Batched multi-PR queue entries or PRs where main changed any file have a different tree.
-  const [queuedCommit, prHeadCommit] = await Promise.all([
-    api.get(`repos/${repository}/git/commits/${encodeURIComponent(githubSha)}`),
-    api.get(`repos/${repository}/git/commits/${encodeURIComponent(prHeadSha)}`),
-  ]);
-  const queuedTree = queuedCommit?.tree?.sha;
-  const prHeadTree = prHeadCommit?.tree?.sha;
-  if (
-    typeof queuedTree !== "string" ||
-    !HEX_SHA_RE.test(queuedTree) ||
-    typeof prHeadTree !== "string" ||
-    !HEX_SHA_RE.test(prHeadTree) ||
-    queuedTree !== prHeadTree
-  ) {
-    return failOpen(
-      `Queued commit tree (${queuedTree ?? "missing"}) differs from PR #${prNumber} head tree (${prHeadTree ?? "missing"}); running full CI.`,
-    );
-  }
-
-  // 3. Require mergeGroupBaseSha to be an ancestor of prHeadSha (`behind_by === 0`).
-  const comparison = await api.get(
-    `repos/${repository}/compare/${encodeURIComponent(mergeGroupBaseSha)}...${encodeURIComponent(prHeadSha)}`,
+  // 2. Read the queued commit's tree. Step 7 requires the PR run to have tested
+  //    exactly this tree. The PR branch itself may be behind main: pull_request
+  //    CI tests the branch merged into main, not the branch alone.
+  const queuedCommit = await api.get(
+    `repos/${repository}/git/commits/${encodeURIComponent(githubSha)}`,
   );
-  if (
-    comparison?.behind_by !== 0 ||
-    (comparison?.status !== "ahead" && comparison?.status !== "identical")
-  ) {
-    return failOpen(
-      `PR #${prNumber} head ${prHeadSha} is not cleanly descended from queue base ${mergeGroupBaseSha} (status=${comparison?.status}, behind_by=${comparison?.behind_by}); running full CI.`,
-    );
+  const queuedTree = queuedCommit?.tree?.sha;
+  if (typeof queuedTree !== "string" || !HEX_SHA_RE.test(queuedTree)) {
+    return failOpen(`Queued commit ${githubSha} has no readable tree; running full CI.`);
   }
 
-  // 4. Require prHeadSha to be associated with only this main-targeting PR so a
+  // 3. Require prHeadSha to be associated with only this main-targeting PR so a
   //    concurrent PR against another base branch cannot introduce ambiguity.
   const pullsForHead = await api.paginate(
     `repos/${repository}/commits/${encodeURIComponent(prHeadSha)}/pulls?per_page=100`,
@@ -389,7 +371,7 @@ async function evaluateMergeGroup({
     );
   }
 
-  // 5. Find the newest non-cancelled pull_request CI run for this PR head SHA,
+  // 4. Find the newest non-cancelled pull_request CI run for this PR head SHA,
   //    ordered strictly by original created_at (never run_started_at).
   const runsPayload = await api.get(
     `repos/${repository}/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${encodeURIComponent(prHeadSha)}&per_page=20`,
@@ -407,7 +389,7 @@ async function evaluateMergeGroup({
     );
   }
 
-  // 6. Require the reused PR run's original creation time to be within 24 hours
+  // 5. Require the reused PR run's original creation time to be within 24 hours
   //    and not earlier than PR creation.
   const runCreatedMs = Date.parse(newestRun.created_at ?? "");
   if (
@@ -421,7 +403,7 @@ async function evaluateMergeGroup({
     );
   }
 
-  // 7. Reject if the PR's base branch was retargeted at or after original run creation.
+  // 6. Reject if the PR's base branch was retargeted at or after original run creation.
   const events = await api.paginate(
     `repos/${repository}/issues/${prNumber}/events?per_page=100`,
     (page) => (Array.isArray(page) ? page : []),
@@ -437,7 +419,7 @@ async function evaluateMergeGroup({
     );
   }
 
-  // 8. Verify GitHub-authenticated provenance of the PR run's merge commit:
+  // 7. Verify GitHub-authenticated provenance of the PR run's merge commit:
   //    referenced_workflows binds the run to refs/pull/<N>/merge at an exact
   //    commit SHA, and GitHub's commit API proves its parents are
   //    (mergeGroupBaseSha, prHeadSha) and its git tree equals queuedTree.
@@ -463,7 +445,7 @@ async function evaluateMergeGroup({
     );
   }
 
-  // 9. Verify every required check job completed with conclusion=success in the latest attempt.
+  // 8. Verify every required check job completed with conclusion=success in the latest attempt.
   const jobs = await api.paginate(
     `repos/${repository}/actions/runs/${newestRun.id}/jobs?filter=latest&per_page=100`,
     (page) => page.jobs ?? [],
