@@ -108,10 +108,7 @@ describe("Storage in the app", () => {
       await expect.element(page.getByRole("heading", { name: "Storage", level: 1 })).toBeVisible();
       await expect.element(row).toHaveAttribute("aria-current", "page");
 
-      await page
-        .getByRole("navigation", { name: "Breadcrumb" })
-        .getByRole("button", { name: "Studio PC" })
-        .click();
+      await page.getByRole("button", { name: "Back to Studio PC" }).click();
       await waitForURL(
         mounted.router,
         (path) => path === `/fleet/${STUDIO}`,
@@ -133,7 +130,7 @@ describe("Storage in the app", () => {
     try {
       const view = page.getByTestId("fleet-storage-view");
       await expect.element(page.getByTestId("storage-clear")).toBeVisible();
-      await page.getByRole("button", { name: "What's in Other download caches" }).click();
+      await page.getByRole("button", { name: "Details for Other download caches" }).click();
       await page.getByRole("button", { name: /^3 Android emulators/ }).click();
       await expect.element(page.getByText("Test tablet")).toBeVisible();
       for (const element of view.element().querySelectorAll("button, p, li")) {

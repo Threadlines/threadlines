@@ -233,7 +233,7 @@ To carry on a thread on a linked computer, for example before shutting this one 
 
 The Storage page shows what fills the disk: worktrees, Docker, emulators and virtual machines, package caches, the Recycle Bin on Windows, agents and Threadlines, and apps and your files. Opening it scans when the last scan is over a day old, except on battery. Scan again scans at any time, and Stop ends a scan. A scan reads sizes and deletes nothing.
 
-"Safe to clear" lists what tools download or build again, such as package caches and the packages and build files of idle worktrees. Each row has a checkbox, and one button clears the ticked ones. Each "Check first" row says what is lost, and opens to what is inside and its button. Depending on the computer, that covers idle worktrees, Docker images and build cache, the Recycle Bin on Windows, emulators, simulators, test browsers and Rust build files in projects. Anything in use is skipped, and its row says why.
+"Safe to clear" lists what tools download or build again, such as package caches and the packages and build files of idle worktrees. Each row has a checkbox, and one button clears the ticked ones. "Check first" rows are cleared one at a time. Each says what is lost, and opens to its button and, when there is one, a list to pick from. A stopped Docker shows Start on the row itself. Depending on the computer, that covers idle worktrees, Docker images and build cache, the Recycle Bin on Windows, emulators, simulators, test browsers and Rust build files in projects. Anything in use is skipped, and its row says why.
 
 It never offers to delete games, apps, documents, photos, messages, other accounts' files, agent chat history or Docker volumes. Uncommitted work and branches stay.
 

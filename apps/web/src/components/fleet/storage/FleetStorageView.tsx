@@ -128,8 +128,8 @@ function AutomaticCleanup({
           </p>
           <p id={descriptionId} className="text-[12.5px] leading-[18px] text-muted-foreground">
             {nothingRuns
-              ? `This does nothing on ${label} until Thread worktrees or Clean up unused worktrees is on. `
-              : "In worktrees idle for 7 days. Merged worktrees can be removed too. Uncommitted work and files like .env are kept. "}
+              ? `Nothing runs automatically on ${label} while Thread worktrees is Manual and Clean up unused worktrees is Off. `
+              : "In worktrees idle for 7 days with no uncommitted work. Automatic cleanup can also remove merged ones, unless they hold files like .env. "}
             <button
               type="button"
               className={SUBTLE_LINK_CLASS}
@@ -275,18 +275,15 @@ function ComputerStorageContent({
   return (
     <>
       <header className="space-y-1 px-1">
-        <nav aria-label="Breadcrumb">
-          <button
-            type="button"
-            className="-ms-1 flex max-w-full cursor-pointer items-center gap-0.5 rounded-sm text-[12.5px] leading-[18px] text-muted-foreground transition-colors hover:text-foreground focus-ring"
-            onClick={() =>
-              void navigate({ to: "/fleet/$environmentId", params: { environmentId } })
-            }
-          >
-            <ChevronLeftIcon aria-hidden="true" className="size-3.5 shrink-0" />
-            <span className="truncate">{label}</span>
-          </button>
-        </nav>
+        <button
+          type="button"
+          aria-label={`Back to ${label}`}
+          className="-ms-1 flex max-w-full cursor-pointer items-center gap-0.5 rounded-sm text-[12.5px] leading-[18px] text-muted-foreground transition-colors hover:text-foreground focus-ring"
+          onClick={() => void navigate({ to: "/fleet/$environmentId", params: { environmentId } })}
+        >
+          <ChevronLeftIcon aria-hidden="true" className="size-3.5 shrink-0" />
+          <span className="truncate">{label}</span>
+        </button>
         <div className="flex items-end justify-between gap-3">
           <div className="min-w-0 space-y-0.5">
             <h1 className="hidden text-[22px] leading-7 font-semibold tracking-[-0.015em] text-foreground desktop:block">

@@ -258,7 +258,7 @@ function SafeRow({
             type="button"
             aria-expanded={open}
             aria-controls={listId}
-            aria-label={`What's in ${item.title}`}
+            aria-label={`Details for ${item.title}`}
             className="group/fold flex shrink-0 cursor-pointer items-center rounded-md ps-2.5 pe-3.5 focus-ring"
             onClick={() => setOpen(!open)}
           >
@@ -587,7 +587,10 @@ export function StorageItems({
 
       {check.length > 0 ? (
         <section className="flex flex-col gap-2" data-testid="storage-check">
-          <SectionHeader title="Check first" description="Open a row to choose what goes." />
+          <SectionHeader
+            title="Check first"
+            description={`Open a row to see what's inside${actionable ? " or clear it" : ""}.`}
+          />
           {actions?.notice?.group === "check" ? (
             <RequestNotice notice={actions.notice} actions={actions} />
           ) : null}

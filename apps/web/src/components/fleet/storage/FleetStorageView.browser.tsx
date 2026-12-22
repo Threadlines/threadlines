@@ -605,9 +605,9 @@ describe("Storage in Fleet", () => {
     });
     await open(storagePath(STUDIO));
     const cleanup = page.getByTestId("storage-automatic");
-    await expect.element(cleanup).toMatchTextContent("This does nothing on Studio PC until");
+    await expect.element(cleanup).toMatchTextContent("Nothing runs automatically on Studio PC");
     await expect.element(cleanup.getByRole("switch")).toBeVisible();
-    await page.getByRole("button", { name: "Studio PC", exact: true }).click();
+    await page.getByRole("button", { name: "Back to Studio PC" }).click();
     await expect.element(page.getByTestId("current-href")).toHaveTextContent(`/fleet/${STUDIO}`);
     await closePage();
 
@@ -617,6 +617,6 @@ describe("Storage in Fleet", () => {
     });
     await open(storagePath(STUDIO));
     await expect.element(cleanup.getByRole("switch")).toBeVisible();
-    await expect.element(cleanup).not.toMatchTextContent("does nothing");
+    await expect.element(cleanup).not.toMatchTextContent("Nothing runs");
   });
 });
