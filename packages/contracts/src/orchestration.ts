@@ -7347,6 +7347,8 @@ export const ThreadSideTurnSettledPayload = Schema.Struct({
   outcome: OrchestrationSideTurnOutcome,
   answerMessageId: Schema.optional(MessageId),
   error: Schema.optional(TrimmedNonEmptyString),
+  /** The agent that asked, when an agent did. Absent: the user. */
+  askedBy: Schema.optional(RoomAgentRef),
   settledAt: IsoDateTime,
 });
 

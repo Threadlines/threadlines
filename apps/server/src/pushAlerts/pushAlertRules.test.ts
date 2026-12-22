@@ -264,6 +264,29 @@ describe("pushAlertActionsForEvent", () => {
     ]);
   });
 
+  it("alerts for a side answer the user asked for, not for one an agent asked for", () => {
+    const settled = (outcome: "completed" | "failed", askedBy?: { participantId: null }) =>
+      pushAlertActionsForEvent(
+        event("thread.side-turn-settled", {
+          threadId: THREAD,
+          sideTurnId: "side-1",
+          participantId: "participant-1",
+          messageId: "message-1",
+          outcome,
+          ...(askedBy !== undefined ? { askedBy } : {}),
+          settledAt: "2026-10-23T12:00:00.000Z",
+        }),
+      );
+    expect(settled("completed")).toMatchObject([
+      { type: "add", intent: { alertId: "side:side-1", kind: "finished" } },
+    ]);
+    // The agent that asked carries on with the answer: its turn alerts.
+    expect(settled("completed", { participantId: null })).toEqual([]);
+    expect(settled("failed", { participantId: null })).toMatchObject([
+      { type: "add", intent: { alertId: "side:side-1", kind: "failed", reason: "side-failed" } },
+    ]);
+  });
+
   it("lets a parent take its child's result, and quiets a thread the user opened, wrapped or moved", () => {
     const CHILD = ThreadId.make("thread-child");
     expect(
