@@ -3375,13 +3375,17 @@ describe("side arrivals on the real list", () => {
     queryClient.clear();
     await resetTestPage();
   });
+  /** Moves the pointer off the box, onto the composer. The chat is no place for
+   *  it: Playwright scrolls the list when its first try at a row is blocked,
+   *  which reads as the reader leaving the end, and no row slides after that. */
+  const leaveBox = () => userEvent.hover(document.querySelector("[data-test-composer]")!);
   async function start(count = 0, kind: "review" | "ask" = "review") {
     await waitForProductionStyles();
     const stop = vi.fn();
     const renderList = (n: number) => <RiseList count={n} stop={stop} kind={kind} />;
     const screen = await renderTimeline(renderList(count));
     const list = document.querySelector<HTMLElement>("[data-chat-messages-list]")!;
-    await userEvent.hover(page.getByText("Check the timeout for races.").first());
+    await leaveBox();
     await waitForListToSettle(list);
     return {
       stop,
@@ -3396,7 +3400,7 @@ describe("side arrivals on the real list", () => {
   /** Opens the one line into a row for each, then moves the pointer off it. */
   const openLine = async () => {
     await userEvent.click(line()!);
-    await userEvent.hover(page.getByText("Check the timeout for races.").first());
+    await leaveBox();
     expect(line()?.getAttribute("aria-expanded")).toBe("true");
   };
   const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -3967,7 +3971,7 @@ describe("side arrivals on the real list", () => {
       // The fade lasts 180ms, and a pointer move can take longer than that on
       // a busy runner. Hold the hand-off clock so the return lands inside it.
       const clock = vi.spyOn(performance, "now").mockReturnValue(performance.now());
-      await userEvent.hover(page.getByText("Check the timeout for races.").first());
+      await leaveBox();
       await vi.waitFor(
         () => expect(seat.getAnimations().some((a) => a.id === "side-close")).toBe(true),
         { interval: 10 },
@@ -4379,7 +4383,7 @@ describe("side arrivals on the real list", () => {
         );
         expect(document.querySelector("[data-side-flight]")).toBeNull();
         expect(box()?.querySelector('[data-side-seat="test-1"]')).toBeTruthy();
-        await userEvent.hover(page.getByText("Check the timeout for races.").first());
+        await leaveBox();
         await vi.waitFor(() => expect(box()?.querySelectorAll("[data-side-seat]")).toHaveLength(1));
         expect(box()?.querySelector('[data-side-seat="test-2"]')).toBeTruthy();
       } finally {
