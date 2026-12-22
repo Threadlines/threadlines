@@ -44,7 +44,8 @@ import {
   OPEN_TAIL_LINES,
   threadlinesRoomToolOf,
 } from "./activitySteps";
-import { standingCheckResults, type CheckResult } from "./checkScope";
+import type { AgentCheck } from "./agentChecks.logic";
+import { standingCheckResults, unfinishedCheckRuns, type CheckResult } from "./checkScope";
 import {
   breaksWithin,
   isSideRow,
@@ -55,6 +56,7 @@ import {
   type SideAnswerView,
   type SideExchangePlan,
 } from "./sideAnswers";
+import { checkKindsOfKey } from "./shellCommands";
 import { NO_LIVE_AGENT_TRACKER_KEYS, type LiveAgentTrackerKeys } from "./agentsPanel.logic";
 import type { LiveCommandOutput } from "./backgroundRunOutput";
 import {
@@ -70,6 +72,8 @@ export interface TurnSummary {
   readonly editedFileCount: number;
   /** Latest result of each check the turn ran; a rerun replaces a failure. */
   readonly checks: { readonly passed: number; readonly failed: number } | null;
+  /** The same checks one by one, without those another agent ran on the side. */
+  readonly agentChecks: ReadonlyArray<AgentCheck>;
   /** The turn's agents. The working row carried them while the turn ran, and
    *  the footer takes its place, so they stay at the tail. */
   readonly trackerTurnIds: ReadonlyArray<TurnId>;
@@ -1870,6 +1874,7 @@ function settleFinishedTurns(
         // turn's own edits are the count.
         editedFileCount: row.assistantTurnDiffSummary?.files.length ?? work.editedFileCount,
         checks: work.checks,
+        agentChecks: work.agentChecks,
         trackerTurnIds: work.trackerTurnIds,
         trackerAgentSpawnIds: work.trackerAgentSpawnIds,
       },
@@ -1993,10 +1998,20 @@ function summarizeTurnWork(
   rows: ReadonlyArray<MessagesTimelineRow>,
 ): Omit<TurnSummary, "workedMs"> {
   const editedFiles = new Set<string>();
-  const checkRuns: { readonly result: CheckResult }[] = [];
+  const checkRuns: {
+    readonly result: CheckResult;
+    readonly command: string;
+    readonly entry: WorkLogEntry;
+    readonly onTheSide: boolean;
+  }[] = [];
   const trackerTurnIds = new Set<TurnId>();
   const trackerAgentSpawnIds = new Set<string>();
+  let handedOffAt = 0;
   for (const row of rows) {
+    if (row.kind === "message" && row.message.fromAgent && row.message.sideTurnId === undefined) {
+      // An agent handed the turn on. What it ran is not the next one's.
+      handedOffAt = checkRuns.length;
+    }
     if (row.kind !== "work") {
       continue;
     }
@@ -2015,24 +2030,47 @@ function summarizeTurnWork(
               command: entry.command,
               cwd: entry.commandCwd,
               failed: entry.executionState === "failed",
+              exitCode: entry.exitCode,
               unfinished: entry.unfinished !== undefined,
               output: entry.outputPreview,
             })
           : null;
-      if (result) checkRuns.push({ result });
+      if (result && entry.command && !result.onlyRewrites) {
+        const onTheSide = row.sideTurnId !== undefined;
+        checkRuns.push({ result, command: entry.command, entry, onTheSide });
+      }
     }
   }
   const results = standingCheckResults(checkRuns);
-  const failedCount = results.filter(({ result }) => result.failed.length > 0).length;
+  const unfinished = unfinishedCheckRuns(checkRuns);
+  const ownRuns = checkRuns.slice(handedOffAt).filter(({ onTheSide }) => !onTheSide);
+  const allOwn = ownRuns.length === checkRuns.length;
+  // A check that was started twice without a result is still one check.
+  const ownUnfinished = new Map(
+    (allOwn ? unfinished : unfinishedCheckRuns(ownRuns)).map((run) => [run.result.key, run]),
+  );
+  const ownResults = [
+    ...(allOwn ? results : standingCheckResults(ownRuns)),
+    ...ownUnfinished.values(),
+  ];
+  const failed = results.filter(({ result }) => result.verdict === "failed").length;
+  const passed = results.filter(({ result }) => result.verdict === "passed").length;
   return {
     editedFileCount: editedFiles.size,
     checks:
-      results.length > 0
-        ? {
-            passed: results.length - failedCount,
-            failed: failedCount,
-          }
+      // "Checks passed" speaks for all of them, so each one has to be known.
+      failed > 0 || (passed > 0 && passed === results.length + unfinished.length)
+        ? { passed, failed }
         : null,
+    agentChecks: ownResults.map(({ result, command, entry }) => ({
+      id: entry.id,
+      kinds: checkKindsOfKey(result.key),
+      command,
+      cwd: entry.commandCwd,
+      output: entry.outputPreview,
+      verdict: result.verdict,
+      unfinished: entry.unfinished,
+    })),
     trackerTurnIds: [...trackerTurnIds],
     trackerAgentSpawnIds: [...trackerAgentSpawnIds],
   };
@@ -2812,6 +2850,7 @@ function isTurnSummaryUnchanged(a: TurnSummary | null, b: TurnSummary | null): b
     a.editedFileCount === b.editedFileCount &&
     a.checks?.passed === b.checks?.passed &&
     a.checks?.failed === b.checks?.failed &&
+    samePlainValue(a.agentChecks, b.agentChecks) &&
     sameIds(a.trackerTurnIds, b.trackerTurnIds) &&
     sameIds(a.trackerAgentSpawnIds, b.trackerAgentSpawnIds)
   );

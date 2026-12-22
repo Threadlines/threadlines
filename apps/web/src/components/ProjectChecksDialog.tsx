@@ -42,6 +42,8 @@ export interface ProjectChecksDialogProps {
   readonly scripts: ReadonlyArray<ProjectScript>;
   readonly onSave: (setup: ProjectChecksSetup) => Promise<void>;
   readonly onAskAgent: () => void;
+  /** A command to start with, filled in and ready to try. */
+  readonly startWith?: ProjectCheckSuggestion | undefined;
 }
 
 export function ProjectChecksDialog({
@@ -107,6 +109,7 @@ function ProjectChecksDialogContent({
   scripts,
   onSave,
   onAskAgent,
+  startWith,
   onClose,
 }: ProjectChecksDialogProps & { readonly onClose: () => void }) {
   const { environmentId, projectId } = projectRef;
@@ -115,7 +118,7 @@ function ProjectChecksDialogContent({
   const [checks] = useState(() => verifyProjectScripts(scripts).map((script) => script.command));
   const [found, setFound] = useState<Found>({ status: "loading" });
   const [choice, setChoice] = useState(OWN_COMMAND);
-  const [ownCommand, setOwnCommand] = useState("");
+  const [ownCommand, setOwnCommand] = useState(startWith?.command ?? "");
   const [install, setInstall] = useState(false);
   const [trial, setTrial] = useState<Trial>(IDLE);
   const [saving, setSaving] = useState(false);
@@ -133,7 +136,10 @@ function ProjectChecksDialogContent({
         if (!current) return;
         const suggestions = result.suggestions.filter(({ command }) => !checks.includes(command));
         setFound({ status: "ready", ...result, suggestions });
-        setChoice(suggestions[0]?.command ?? OWN_COMMAND);
+        const first = startWith ?? suggestions[0];
+        setChoice(
+          suggestions.find(({ command }) => command === first?.command)?.command ?? OWN_COMMAND,
+        );
       })
       .catch(() => {
         if (current) setFound({ status: "error" });
@@ -141,7 +147,7 @@ function ProjectChecksDialogContent({
     return () => {
       current = false;
     };
-  }, [checks, environmentId, projectId]);
+  }, [checks, environmentId, projectId, startWith]);
 
   // Closing the dialog stops the command.
   useEffect(() => () => stopTrialRef.current?.(), []);
@@ -150,9 +156,14 @@ function ProjectChecksDialogContent({
   const offeredInstall =
     found.status === "ready" && setupProjectScript(scripts) === null ? found.installCommand : null;
   const suggestion = suggestions.find((entry) => entry.command === choice);
+  const typed = ownCommand.trim();
   const picked: ProjectCheckSuggestion | null =
     suggestion ??
-    (ownCommand.trim() ? { name: "Check", command: ownCommand.trim(), icon: "test" } : null);
+    (typed === ""
+      ? null
+      : typed === startWith?.command
+        ? startWith
+        : { name: "Check", command: typed, icon: "test" });
   const running = trial.status === "running";
   const result = trial.status === "done" ? trial.result : null;
 

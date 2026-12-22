@@ -3298,8 +3298,10 @@ function toDerivedWorkLogEntry(
   if (mcpCall) {
     entry.mcpCall = mcpCall;
   }
-  // Codex reports the exit code on the finished item, not in the output.
-  const itemExitCode = asRecord(asRecord(payload?.data)?.item)?.exitCode;
+  // Codex reports the exit code on the finished item, not in the output, and
+  // Cursor next to it.
+  const toolData = asRecord(payload?.data);
+  const itemExitCode = asRecord(toolData?.item)?.exitCode ?? toolData?.exitCode;
   if (typeof itemExitCode === "number" && Number.isInteger(itemExitCode)) {
     entry.exitCode = itemExitCode;
   }

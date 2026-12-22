@@ -24,6 +24,8 @@ import {
 } from "@threadlines/contracts";
 import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import { WorkflowRunCard, type WorkflowRunActions } from "./WorkflowRunCard";
+import type { AgentCheck } from "./agentChecks.logic";
+import { AgentChecksCard } from "./AgentChecks";
 import {
   VerificationCheckCard,
   VerificationPausedNotice,
@@ -438,6 +440,8 @@ interface TimelineRowSharedState {
   >;
   /** Id of the newest visible verification run on the thread. */
   latestVisibleVerificationRunId: string | null;
+  /** The newest answer, until it is known whether its turn gets a receipt. */
+  awaitingReceiptMessageId: MessageId | null;
   /** Handlers and state for verification check cards. */
   verificationActions: VerificationActions | null;
   formatCheckTime: (iso: string) => string;
@@ -916,6 +920,7 @@ const SCROLL_KEYS: ReadonlySet<string> = new Set([
 ]);
 const EMPTY_QUEUED_IDS: ReadonlySet<string> = new Set();
 const EMPTY_AGENT_REQUESTS: ReadonlyArray<OrchestrationAgentRequest> = [];
+const NO_AGENT_CHECKS: ReadonlyArray<AgentCheck> = [];
 /** Rows past either edge of the screen whose turns count as in view, so an
  *  older turn's steps are on their way before the reader reaches it. */
 const VISIBLE_TURN_MARGIN_ROWS = 8;
@@ -2521,6 +2526,21 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       latestVisibleVerificationRunId: visibleRuns.at(-1)?.runId ?? null,
     };
   }, [rows, verification?.runs]);
+  const checksRunAfterTurns =
+    verificationActions?.hasVerifyScript === true && !verificationActions.paused;
+  const verificationRuns = verification?.runs;
+  const awaitingReceiptMessageId = useMemo(() => {
+    if (!checksRunAfterTurns) return null;
+    const answer = rows.findLast(
+      (row) => row.kind === "message" && row.message.sideTurnId === undefined,
+    );
+    return answer?.kind === "message" &&
+      // Every turn gets a run, if only to say that its checks were skipped. Until
+      // then nobody knows whether a receipt is coming.
+      !verificationRuns?.some((run) => run.turnId === answer.message.turnId)
+      ? answer.message.id
+      : null;
+  }, [checksRunAfterTurns, rows, verificationRuns]);
 
   const todayStartMs = useLocalDayStartMs();
   const formatCheckTime = useCallback(
@@ -2547,6 +2567,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
               isLatestRun={run.runId === latestVisibleVerificationRunId}
               actions={verificationActions}
               formatTime={formatCheckTime}
+              agentChecks={NO_AGENT_CHECKS}
+              agentName={null}
             />
           ))}
           {showPausedVerificationNotice && verificationActions ? (
@@ -2614,6 +2636,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       anchorOwnsLiveAgents,
       verificationRunsByAssistantMessageId,
       latestVisibleVerificationRunId,
+      awaitingReceiptMessageId,
       verificationActions,
       formatCheckTime,
     }),
@@ -2667,6 +2690,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       anchorOwnsLiveAgents,
       verificationRunsByAssistantMessageId,
       latestVisibleVerificationRunId,
+      awaitingReceiptMessageId,
       verificationActions,
       formatCheckTime,
     ],
@@ -4685,19 +4709,52 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
             resolvedTheme={ctx.resolvedTheme}
             onOpenTurnDiff={ctx.onOpenTurnDiff}
           />
-          {ctx.verificationRunsByAssistantMessageId.get(row.message.id)?.map((run) => (
-            <VerificationCheckCard
-              key={run.runId}
-              run={run}
-              isLatestRun={run.runId === ctx.latestVisibleVerificationRunId}
-              actions={ctx.verificationActions}
-              formatTime={ctx.formatCheckTime}
-            />
-          ))}
+          <TurnChecks row={row} />
         </div>
       </div>
     </>
   );
+}
+
+/**
+ * The checks of a turn, under its answer: a receipt for those Threadlines ran,
+ * which ends in what the agent ran itself. Without a receipt, that part gets a
+ * card of its own in projects that have checks.
+ */
+function TurnChecks({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
+  const ctx = use(TimelineRowCtx);
+  const agent = use(TimelineAgentLabelCtx)(
+    row.message.participantId ?? null,
+    row.agentLine?.turnId ?? row.message.turnId ?? null,
+    row.agentLine?.asWritten ??
+      row.message.agentModels?.[roomAgentKey(row.message.participantId)] ??
+      null,
+  );
+  const actions = ctx.verificationActions;
+  const agentName = agent?.name ?? actions?.agentName ?? null;
+  const agentChecks =
+    row.message.sideTurnId === undefined
+      ? (row.turnSummary?.agentChecks ?? NO_AGENT_CHECKS)
+      : NO_AGENT_CHECKS;
+  const runs = ctx.verificationRunsByAssistantMessageId.get(row.message.id);
+  if (runs === undefined) {
+    // The receipt is about to take the card's place.
+    const awaitsReceipt = ctx.awaitingReceiptMessageId === row.message.id;
+    return agentChecks.length > 0 && actions?.hasVerifyScript && !awaitsReceipt ? (
+      <AgentChecksCard checks={agentChecks} agentName={agentName} save={actions.saveCheck} />
+    ) : null;
+  }
+  return runs.map((run) => (
+    <VerificationCheckCard
+      key={run.runId}
+      run={run}
+      isLatestRun={run.runId === ctx.latestVisibleVerificationRunId}
+      actions={actions}
+      formatTime={ctx.formatCheckTime}
+      agentChecks={agentChecks}
+      agentName={agentName}
+    />
+  ));
 }
 
 /**
