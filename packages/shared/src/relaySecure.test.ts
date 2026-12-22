@@ -576,7 +576,10 @@ describe("SecureStream", () => {
     sender2.sendRecord(SECURE_RECORD_APP_BATCH, encodeAppBatch([utf8("one"), utf8("two")]));
     await sender2.flush();
     receiver2.receiveFrame(frames2[0]!);
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    // A batch is delivered in one go: once "one" is here, "two" would be as well.
+    for (let waited = 0; delivered.length === 0 && waited < 5_000; waited += 10) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     expect(delivered).toEqual(["one"]);
   });
 
