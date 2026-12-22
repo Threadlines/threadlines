@@ -22,6 +22,7 @@ import {
   applyNewThreadDefaultsToDraft,
   buildNewThreadParticipants,
   fallbackNewThreadModelSelection,
+  moveEmptyDraftsOutOfWorktree,
   placeDraftFromSettings,
   readComputerConfig,
   resolveNewThreadDefaults,
@@ -289,6 +290,37 @@ describe("new thread defaults on a draft", () => {
 
     expect(session(draftId)?.envMode).toBe("worktree");
     expect(session(pickedId)).toMatchObject({ branch: "release", envMode: "local" });
+  });
+
+  it("moves only empty drafts out of a deleted worktree", () => {
+    const store = useComposerDraftStore.getState();
+    const worktreePath = "/repo/.threadlines/worktrees/gone";
+    const place = { branch: "feature/gone", worktreePath, envMode: "worktree" as const };
+    const typedId = DraftId.make("draft-typed");
+    const elsewhereId = DraftId.make("draft-elsewhere");
+    // Separate projects: an empty draft makes way for its project's next one.
+    for (const [draft, computer, project] of [
+      [draftId, desktop, projectId],
+      [typedId, desktop, ProjectId.make("project-typed")],
+      [elsewhereId, studio, projectId],
+    ] as const) {
+      store.setProjectDraftThreadId(scopeProjectRef(computer, project), draft, {
+        threadId: ThreadId.make(`thread-${draft}`),
+        ...place,
+      });
+    }
+    store.setPrompt(typedId, "finish what this branch started");
+    useSavedEnvironmentRuntimeStore.getState().patch(desktop, {
+      serverConfig: computerConfig(desktop, { defaultThreadEnvMode: "local" }),
+    });
+
+    moveEmptyDraftsOutOfWorktree(desktop, worktreePath);
+
+    const session = (draft: DraftId) => useComposerDraftStore.getState().getDraftSession(draft);
+    expect(session(draftId)).toMatchObject({ branch: null, worktreePath: null, envMode: "local" });
+    expect(session(typedId)).toMatchObject(place);
+    // The same path on another computer is another folder.
+    expect(session(elsewhereId)).toMatchObject(place);
   });
 
   it("gives a moved draft the new computer's model and Start in, unless the user picked a model", async () => {

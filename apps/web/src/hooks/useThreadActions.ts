@@ -21,6 +21,7 @@ import { refreshArchivedThreadsForEnvironment } from "../lib/archivedThreadsStat
 import { stopThreadSession } from "../lib/threadSessionCommands";
 import { newCommandId } from "../lib/utils";
 import { readLocalApi } from "../localApi";
+import { moveEmptyDraftsOutOfWorktree } from "../newThreadDefaults";
 import {
   selectProjectByRef,
   selectThreadByRef,
@@ -83,6 +84,7 @@ async function removeOrphanedWorktree(
         ...(input.skipCleanupScript === true ? { skipCleanupScript: true } : {}),
       },
     );
+    moveEmptyDraftsOutOfWorktree(input.environmentId, input.worktreePath);
     await invalidateGitQueries(queryClient, { environmentId: input.environmentId });
   } catch (error) {
     console.error("Failed to remove orphaned worktree after thread deletion", {
@@ -441,7 +443,12 @@ export function useThreadActions() {
                 : `“${thread.title}” was deleted. You are in ${threadProject.name}, its project.`,
             target: { kind: "project", projectKey: scopedProjectKey(projectRef) },
           });
-          await handleNewThreadRef.current(projectRef, { replace: true, focusComposer: false });
+          await handleNewThreadRef.current(projectRef, {
+            replace: true,
+            focusComposer: false,
+            // The worktree is deleted next, so the new thread can't start in it.
+            continueActiveCheckout: !shouldDeleteWorktree,
+          });
         } else {
           await router.navigate({ to: "/", replace: true });
         }
