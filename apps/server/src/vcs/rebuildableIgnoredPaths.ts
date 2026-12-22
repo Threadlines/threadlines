@@ -120,6 +120,16 @@ export async function canRebuildIgnoredPaths(
   return true;
 }
 
+/** A symlink, or a junction on Windows. */
+async function isLink(target: string): Promise<boolean> {
+  try {
+    return (await NodeFs.lstat(target)).isSymbolicLink();
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw cause;
+  }
+}
+
 function folderName(ignored: string): string {
   return ignored.split("/").at(-2) ?? "";
 }
@@ -148,17 +158,22 @@ async function holdsPersonalFile(folder: string): Promise<boolean> {
  * Deletes ignored packages and build output ahead of git. Git for Windows can
  * follow a junction while deleting and empty the folder it points to, such as
  * a package linked from another project. Node removes the junction itself.
+ *
+ * Git also lists files through a junction, so a path can lead out of the
+ * worktree. Only the link on the way there goes.
  */
 export async function removeIgnoredPaths(
   worktreePath: string,
   ignored: ReadonlyArray<string>,
 ): Promise<void> {
   for (const entry of ignored) {
-    // With its trailing slash, Node would follow a link too.
-    await NodeFs.rm(NodePath.join(worktreePath, entry.replace(/\/$/u, "")), {
-      recursive: true,
-      force: true,
-      maxRetries: 3,
-    });
+    let target = worktreePath;
+    // Joined part by part, without the trailing slash that would make Node
+    // follow a link.
+    for (const part of entry.split("/").filter((name) => name.length > 0)) {
+      target = NodePath.join(target, part);
+      if (await isLink(target)) break;
+    }
+    await NodeFs.rm(target, { recursive: true, force: true, maxRetries: 3 });
   }
 }

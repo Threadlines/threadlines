@@ -17,6 +17,7 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
@@ -9066,6 +9067,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     if (listing === null || listing.exitCode !== 0) {
       return {
         resolvedPath: resolvedFromCwd,
+        listed: false,
         registration: "registered" as const,
         isMainCheckout: false,
         branch: null as string | null,
@@ -9104,6 +9106,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     if (matched === undefined) {
       return {
         resolvedPath: resolvedFromCwd,
+        listed: false,
         registration: "absent" as const,
         isMainCheckout: false,
         branch: null as string | null,
@@ -9114,6 +9117,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       matched.bare || (mainPath !== null && areFilesystemPathsEqual(matched.path, mainPath));
     return {
       resolvedPath: matched.path,
+      /** Git itself named this path. Without that, only git may judge what it is. */
+      listed: true,
       registration: matched.prunable ? ("prunable" as const) : ("registered" as const),
       isMainCheckout,
       branch: matched.branch,
@@ -9272,6 +9277,124 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
   });
 
+  const removesLikeWindows = (checkoutHost?.platform ?? process.platform) === "win32";
+
+  /**
+   * What git doesn't track in a checkout, its submodules included, as paths
+   * inside it. Null when git can't say.
+   */
+  const listUntracked = (
+    checkout: string,
+    untracked: boolean,
+  ): Effect.Effect<ReadonlyArray<string> | null> =>
+    Effect.gen(function* () {
+      const options = {
+        timeoutMs: WORKTREE_REMOVE_TIMEOUT_MS,
+        maxOutputBytes: 16 * 1024 * 1024,
+        env: { LC_ALL: "C" },
+      };
+      const [status, index] = yield* Effect.all([
+        executeGit(
+          "GitVcsDriver.removeWorktree.listUntracked",
+          checkout,
+          [
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+            "--ignored=matching",
+          ],
+          options,
+        ),
+        executeGit(
+          "GitVcsDriver.removeWorktree.listSubmodules",
+          checkout,
+          ["ls-files", "--stage", "-z"],
+          options,
+        ),
+      ]);
+      if (status.stdoutTruncated || index.stdoutTruncated) return null;
+      const entries = status.stdout
+        .split("\0")
+        .flatMap((entry) =>
+          entry.startsWith("!! ") || (untracked && entry.startsWith("?? ")) ? [entry.slice(3)] : [],
+        );
+      for (const line of index.stdout.split("\0")) {
+        if (!line.startsWith("160000 ")) continue;
+        const submodule = line.slice(line.indexOf("\t") + 1);
+        // One that was never fetched is an empty folder.
+        if (!(yield* fileSystem.exists(path.join(checkout, submodule, ".git")))) continue;
+        const inside = yield* listUntracked(path.join(checkout, submodule), untracked);
+        if (inside === null) return null;
+        entries.push(...inside.map((entry) => `${submodule}/${entry}`));
+      }
+      return entries;
+    }).pipe(Effect.catch(() => Effect.succeed(null)));
+
+  /**
+   * What to delete ahead of a forced removal on Windows. Installed packages
+   * are full of junctions, and git handles those badly there: before 2.54 it
+   * follows one and empties the folder it points to, and since then it leaves
+   * the junction behind and still exits 0. Node removes the junction itself.
+   *
+   * Git refuses to remove a main checkout, a locked worktree or a folder that
+   * took a worktree's place, but only after this would have emptied it. So
+   * those come back null, for git to judge, and so does a checkout git can't
+   * read. `untracked: false` leaves out files git has never seen, for a
+   * removal that counts on git refusing when one turns up.
+   */
+  const listToDeleteBeforeGit = Effect.fn("GitVcsDriver.removeWorktree.listToDelete")(
+    function* (input: {
+      readonly cwd: string;
+      readonly path: string;
+      readonly unlock: boolean | undefined;
+      readonly untracked: boolean;
+    }) {
+      const target = yield* resolveWorktreePathForRemoval(input.cwd, input.path);
+      if (!target.listed && target.registration === "registered") {
+        return yield* worktreesUnreadable(input.cwd);
+      }
+      if (
+        target.registration !== "registered" ||
+        target.isMainCheckout ||
+        (target.lockReason !== null && !input.unlock) ||
+        // Without its own link, git would read whatever repository is around it.
+        !(yield* fileSystem
+          .exists(path.join(input.path, ".git"))
+          .pipe(Effect.catch(() => Effect.succeed(false))))
+      ) {
+        return null;
+      }
+      return yield* listUntracked(input.path, input.untracked);
+    },
+  );
+
+  const worktreesUnreadable = (cwd: string) =>
+    createGitCommandError(
+      "GitVcsDriver.removeWorktree",
+      cwd,
+      ["worktree", "list", "--porcelain"],
+      "Could not read this repository's worktrees. Nothing was deleted. Try again.",
+    );
+
+  const deleteBeforeGit = (cwd: string, worktreePath: string, entries: ReadonlyArray<string>) =>
+    Effect.tryPromise(() => removeIgnoredPaths(worktreePath, entries)).pipe(
+      // As long as deleting a leftover folder waits, for the same holders.
+      Effect.retry({
+        times: LEFTOVER_WORKTREE_REMOVE_ATTEMPTS - 1,
+        schedule: Schedule.spaced(LEFTOVER_WORKTREE_REMOVE_DELAY),
+      }),
+      Effect.mapError(() =>
+        createGitCommandError(
+          "GitVcsDriver.removeWorktree",
+          cwd,
+          ["worktree", "remove", worktreePath],
+          `failed to delete '${worktreePath}': some files could not be removed`,
+        ),
+      ),
+    );
+
   const removeWorktreeUnlocked = Effect.fn("removeWorktreeUnlocked")(function* (input: {
     readonly cwd: string;
     readonly path: string;
@@ -9308,27 +9431,51 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // registration, and remove leftovers on disk only when the folder is known
     // to be Threadlines-managed or remembered from our own interrupted delete
     // (never erasing an unrelated replacement directory).
-    const deleteLeftoverFolder = Effect.fn("GitVcsDriver.removeWorktree.deleteLeftover")(
-      function* () {
-        for (let attempt = 0; attempt < LEFTOVER_WORKTREE_REMOVE_ATTEMPTS; attempt += 1) {
-          if (attempt > 0) {
-            yield* Effect.sleep(LEFTOVER_WORKTREE_REMOVE_DELAY);
-          }
+    const deleteLeftoverFolder = Effect.fn("GitVcsDriver.removeWorktree.deleteLeftover")(function* (
+      identity: string | null,
+    ) {
+      for (let attempt = 0; attempt < LEFTOVER_WORKTREE_REMOVE_ATTEMPTS; attempt += 1) {
+        if (attempt > 0) {
+          yield* Effect.sleep(LEFTOVER_WORKTREE_REMOVE_DELAY);
+        }
+        // Something else can move in at the path between two attempts.
+        const current = yield* readFolderIdentity(input.path);
+        if (current !== null) {
+          if (current !== identity) return true;
           yield* fileSystem
             .remove(input.path, { recursive: true, force: true })
             .pipe(Effect.catch(() => Effect.void));
-          const stillThere = yield* fileSystem
-            .exists(input.path)
-            .pipe(Effect.catch(() => Effect.succeed(false)));
-          if (!stillThere) {
-            return true;
-          }
         }
-        return false;
-      },
-    );
+        // A folder that can't be looked at is still there: Windows answers
+        // that way while the last program lets go of it.
+        const stillThere = yield* fileSystem
+          .exists(input.path)
+          .pipe(Effect.catch(() => Effect.succeed(true)));
+        if (!stillThere) {
+          return true;
+        }
+      }
+      return false;
+    });
 
     const removalKey = path.resolve(input.path);
+    const failedToDelete = () =>
+      createGitCommandError(
+        "GitVcsDriver.removeWorktree",
+        input.cwd,
+        args,
+        `failed to delete '${input.path}': some files could not be removed`,
+      );
+    // Git for Windows skips junctions, leaves the folders around them, and
+    // still exits 0. Its word is not enough: look, and finish the same folder.
+    const folderBefore = yield* readFolderIdentity(input.path);
+    const finishRemoval = Effect.gen(function* () {
+      if (folderBefore !== null && !(yield* deleteLeftoverFolder(folderBefore))) {
+        unfinishedWorktreeRemovals.set(removalKey, folderBefore);
+        return yield* failedToDelete();
+      }
+      unfinishedWorktreeRemovals.delete(removalKey);
+    });
     const recoverFailedRemoval = (cause: GitCommandError) =>
       Effect.gen(function* () {
         const registration = yield* readWorktreeRegistration(input.cwd, input.path);
@@ -9375,8 +9522,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           return yield* Effect.fail(cause);
         }
         // Read before deleting: what is left afterwards is the same folder.
-        const identity = yield* readFolderIdentity(input.path);
-        if (yield* deleteLeftoverFolder()) {
+        const identity = folderBefore ?? (yield* readFolderIdentity(input.path));
+        if (yield* deleteLeftoverFolder(identity)) {
           unfinishedWorktreeRemovals.delete(removalKey);
           return;
         }
@@ -9387,14 +9534,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           unfinishedWorktreeRemovals.set(removalKey, identity);
         }
         return yield* Effect.fail(
-          /failed to delete/iu.test(cause.detail)
-            ? cause
-            : createGitCommandError(
-                "GitVcsDriver.removeWorktree",
-                input.cwd,
-                args,
-                `failed to delete '${input.path}': some files could not be removed`,
-              ),
+          /failed to delete/iu.test(cause.detail) ? cause : failedToDelete(),
         );
       });
 
@@ -9402,8 +9542,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       timeoutMs: WORKTREE_REMOVE_TIMEOUT_MS,
       fallbackErrorMessage: "git worktree remove failed",
     }).pipe(
-      Effect.tap(() => Effect.sync(() => unfinishedWorktreeRemovals.delete(removalKey))),
-      Effect.catch(recoverFailedRemoval),
+      Effect.matchEffect({
+        onSuccess: () => finishRemoval,
+        onFailure: recoverFailedRemoval,
+      }),
       // Keep git's own words as the detail: clients turn it into a sentence,
       // and wrapping it again only buries it under command lines and paths.
       Effect.mapError((error) =>
@@ -9436,10 +9578,26 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           );
         }
 
+        const deletesFirst =
+          removesLikeWindows &&
+          input.force === true &&
+          target.registration === "registered" &&
+          !target.isMainCheckout;
+        if (deletesFirst && !target.listed) {
+          return yield* worktreesUnreadable(input.cwd);
+        }
+        const listFirst = (untracked: boolean) =>
+          listToDeleteBeforeGit({
+            cwd: input.cwd,
+            path: target.resolvedPath,
+            unlock: input.unlock,
+            untracked,
+          });
+
         const mustKeep = ({ left }: WorktreeLeftovers) =>
           left === "other" || (left === "rebuildable" && !input.allowRebuildable);
         const removeIgnoredBeforeGit = ({ ignored }: WorktreeLeftovers) =>
-          globalThis.process.platform === "win32" && ignored.length > 0
+          removesLikeWindows && ignored.length > 0
             ? Effect.tryPromise({
                 try: () => removeIgnoredPaths(target.resolvedPath, ignored),
                 catch: (cause) =>
@@ -9674,7 +9832,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               const namedBranch =
                 branchResult.exitCode === 0 ? branchResult.stdout.trim() || null : null;
               const hasHead = headResult.exitCode === 0 && headResult.stdout.trim().length > 0;
-              if (namedBranch !== null && hasHead && cleanIndexFlags) {
+              const ignored = deletesFirst ? yield* listFirst(false) : [];
+              if (namedBranch !== null && hasHead && cleanIndexFlags && ignored !== null) {
+                yield* deleteBeforeGit(input.cwd, target.resolvedPath, ignored);
                 const fastResult = yield* removeWorktreeUnlocked({
                   cwd: input.cwd,
                   path: target.resolvedPath,
@@ -9748,6 +9908,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             }
 
             if (!removed) {
+              // Listed before the snapshot, so it names nothing the snapshot hasn't seen.
+              const deleteFirst = deletesFirst ? yield* listFirst(true) : null;
               const captured = yield* captureCheckoutState(
                 "GitVcsDriver.removeWorktree.snapshot",
                 worktreeRoot,
@@ -9796,11 +9958,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                   "Worktree files changed while saving a recovery snapshot. Retry removal once edits finish.",
                 );
               }
-              const removalResult = yield* removeWorktreeUnlocked({
-                cwd: input.cwd,
-                path: target.resolvedPath,
-                force: input.force,
-                unlock: input.unlock,
+              const removalResult = yield* Effect.gen(function* () {
+                if (deleteFirst !== null) {
+                  yield* deleteBeforeGit(input.cwd, target.resolvedPath, deleteFirst);
+                }
+                yield* removeWorktreeUnlocked({
+                  cwd: input.cwd,
+                  path: target.resolvedPath,
+                  force: input.force,
+                  unlock: input.unlock,
+                });
               }).pipe(Effect.result);
               if (removalResult._tag === "Failure") {
                 if (createdSnapshot !== null) {
@@ -9841,6 +10008,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         }
 
         if (!removed) {
+          const deleteFirst = deletesFirst ? yield* listFirst(true) : null;
+          if (deleteFirst !== null) {
+            yield* deleteBeforeGit(input.cwd, target.resolvedPath, deleteFirst);
+          }
           yield* removeWorktreeUnlocked({
             cwd: input.cwd,
             path: target.resolvedPath,
