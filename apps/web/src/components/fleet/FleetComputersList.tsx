@@ -21,11 +21,12 @@ import { describeComputerLocation, type FleetComputer } from "./fleet.logic";
 import { FLEET_CONNECTION_DOT_CLASS, FLEET_GLYPH_ICONS } from "./FleetGraph";
 import {
   FLEET_DEVICE_ENTRY_STATUS,
-  FLEET_DEVICE_KEY_PREFIX,
   fleetEntryRoute,
+  fleetPathEntryKey,
   isFleetDeviceEntry,
 } from "./fleetLinks.logic";
 import { useFleetPageStore } from "./fleetPageStore";
+import { ComputerFreeSpace } from "./storage/ComputerFreeSpace";
 import { useFleetComputerMenu } from "./useFleetComputerMenu";
 
 /** Where a menu opens: the pointer, in the window. */
@@ -37,6 +38,7 @@ function ComputerRow({
   icon,
   title,
   meta,
+  storage,
   needsYou,
   working,
   onSelect,
@@ -48,6 +50,8 @@ function ComputerRow({
   readonly icon: ReactNode;
   readonly title: string;
   readonly meta: string | null;
+  /** Its free space, on computers this app connects to. */
+  readonly storage?: ReactNode;
   readonly needsYou: number;
   readonly working: number;
   readonly onSelect: () => void;
@@ -113,6 +117,7 @@ function ComputerRow({
               {meta}
             </span>
           ) : null}
+          {storage}
         </span>
       </button>
       {action ? (
@@ -176,12 +181,7 @@ export function FleetComputersList() {
   const moveBatches = useLatestMoveBatches();
   const computers = data ? [data.model.center, ...data.model.others] : [];
   const computerById = new Map(computers.map((computer) => [computer.id, computer] as const));
-  const selectedKey = (() => {
-    const match = /^\/fleet\/(?:device\/)?([^/]+)\/?$/u.exec(pathname);
-    if (match === null) return null;
-    const value = decodeURIComponent(match[1]!);
-    return pathname.startsWith("/fleet/device/") ? `${FLEET_DEVICE_KEY_PREFIX}${value}` : value;
-  })();
+  const selectedKey = fleetPathEntryKey(pathname);
 
   return (
     <>
@@ -237,6 +237,12 @@ export function FleetComputersList() {
                 icon={<ComputerGlyph computer={computer} />}
                 title={entry.label}
                 meta={meta}
+                storage={
+                  (entry.kind === "this" || entry.kind === "saved") &&
+                  entry.environmentId !== null ? (
+                    <ComputerFreeSpace environmentId={entry.environmentId} />
+                  ) : null
+                }
                 needsYou={computer?.needsYou ?? 0}
                 working={computer?.working ?? 0}
                 onSelect={() => go(() => void navigate(fleetEntryRoute(entry)))}

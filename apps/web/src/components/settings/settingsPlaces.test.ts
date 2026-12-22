@@ -32,6 +32,12 @@ const UNPLACED: ReadonlyArray<readonly [file: string, title: string, why: string
     "Software unavailable",
     "computer has no live version",
   ],
+  ["components/fleet/storage/FleetStorageGroup.tsx", "*", "Fleet status rows"],
+  [
+    "components/fleet/storage/FleetStorageView.tsx",
+    "Automatic cleanup",
+    "holds a row placed under Worktrees",
+  ],
   [
     "components/outsideAgents/AssistantsSection.tsx",
     "This code expired.",

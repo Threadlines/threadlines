@@ -14,6 +14,7 @@ import {
   buildFleetGraphEdges,
   canOfferLink,
   collectFleetCrossWork,
+  fleetPathEntryKey,
   type FleetLinkReach,
   type FleetLinksByEnvironment,
   planFleetUnlink,
@@ -24,6 +25,18 @@ import {
   trustedOriginEnvironment,
   unreachableNote,
 } from "./fleetLinks.logic";
+
+describe("fleetPathEntryKey", () => {
+  it("marks a computer on its own page and on the pages under it", () => {
+    expect(fleetPathEntryKey("/fleet")).toBeNull();
+    expect(fleetPathEntryKey("/fleet/")).toBeNull();
+    expect(fleetPathEntryKey("/fleet/env-mac")).toBe("env-mac");
+    expect(fleetPathEntryKey("/fleet/env-mac/storage")).toBe("env-mac");
+    expect(fleetPathEntryKey("/fleet/env%20mac/storage/")).toBe("env mac");
+    expect(fleetPathEntryKey("/fleet/device/abc")).toBe("device:abc");
+    expect(fleetPathEntryKey("/fleet/env-mac/other")).toBeNull();
+  });
+});
 
 const MAC = EnvironmentId.make("env-mac");
 const WINDOWS = EnvironmentId.make("env-windows");

@@ -54,6 +54,7 @@ import { useFleetData } from "./FleetLayout";
 import { FleetThreadList } from "./FleetThreadList";
 import { FleetWorkActions } from "./FleetWorkActions";
 import { FleetSourceControlGroup } from "./FleetSourceControlGroup";
+import { FleetStorageGroup } from "./storage/FleetStorageGroup";
 import { FleetDevicesGroup } from "./FleetDevicesGroup";
 import { FleetSoftwareGroup } from "./FleetSoftwareGroup";
 import { LinkRequestRows } from "./LinkRequestRow";
@@ -608,6 +609,14 @@ export function FleetComputerView({ entryKey }: { readonly entryKey: string }) {
           {(entry.kind === "this" || entry.kind === "saved") && entry.environmentId !== null ? (
             <FleetSoftwareGroup
               key={entry.environmentId}
+              environmentId={entry.environmentId}
+              label={entry.displayLabel}
+            />
+          ) : null}
+
+          {(entry.kind === "this" || entry.kind === "saved") && entry.environmentId !== null ? (
+            <FleetStorageGroup
+              key={`storage:${entry.environmentId}`}
               environmentId={entry.environmentId}
               label={entry.displayLabel}
             />
