@@ -176,6 +176,8 @@ describe("groupSubagentTranscriptSteps", () => {
     // The output of calls made together does not say which one it is from.
     expect(labels(`${notice}\n/repo`, "npm test", "pwd")[0]).toBe("Started tests");
     expect(labels("Tests  3 passed (3)", "npm test")).toEqual(["3 tests passed"]);
+    const openCodeNotice = "Command moved to the background (shell ID: sh_1).\nPID: 7";
+    expect(labels(openCodeNotice, "npm test")).toEqual(["Started tests"]);
   });
 
   it("words a shell call with the agent's own label and marks a failed check", () => {

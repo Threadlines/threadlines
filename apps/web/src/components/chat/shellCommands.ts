@@ -2200,10 +2200,10 @@ function checkLiveLabel(checks: ReadonlyArray<CheckKind>): string {
 // Check results
 // ---------------------------------------------------------------------------
 
-/** Claude's reply for a shell command it sent to the background: from the start,
- *  by hand, or after its timeout ran out. */
+/** Claude's and OpenCode's reply for a shell command they sent to the
+ *  background: from the start, by hand, or after its timeout ran out. */
 const BACKGROUNDED_REPLY =
-  /^[ \t]*Command\b.{0,200}?(?:\b(?:running in background|backgrounded by user) with ID: \S|\bmoved to the background \(ID: \S)/imu;
+  /^[ \t]*Command\b.{0,200}?(?:\b(?:running in background|backgrounded by user) with ID: \S|\bmoved to the background \((?:shell )?ID: \S)/imu;
 
 /** Whether a command's output says that it went on in the background, so that
  *  nobody knows yet how it ends. */
