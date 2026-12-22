@@ -576,6 +576,7 @@ describe("BitbucketPullRequestProvider.runAction merge extensions", () => {
 describe("BitbucketPullRequestProvider.getChangeRequestActivity", () => {
   it.effect("paginates comments and keeps inline replies out of top-level activity comments", () =>
     Effect.gen(function* () {
+      let morePages = false;
       mockRequest.mockImplementation((input) => {
         if (input.path === "/user") {
           return answer(JSON.stringify({ nickname: "octocat" }));
@@ -636,6 +637,11 @@ describe("BitbucketPullRequestProvider.getChangeRequestActivity", () => {
                   created_on: "2026-08-31T10:03:00+00:00",
                 },
               ],
+              ...(morePages
+                ? {
+                    next: "https://api.bitbucket.org/2.0/repositories/acme/tools/pullrequests/7/comments?page=2",
+                  }
+                : {}),
             }),
           );
         }
@@ -644,6 +650,11 @@ describe("BitbucketPullRequestProvider.getChangeRequestActivity", () => {
       const provider = yield* BitbucketPullRequestProvider.make();
 
       const activity = yield* provider.getChangeRequestActivity({ ...repository, number: 7 });
+      assert.isUndefined(activity.truncated);
+      // Says so when there are more comments than it reads.
+      morePages = true;
+      const cutShort = yield* provider.getChangeRequestActivity({ ...repository, number: 7 });
+      assert.isTrue(cutShort.truncated);
 
       assert.deepStrictEqual(
         activity.comments.map((comment) => [comment.id, comment.body, comment.viewerIsAuthor]),

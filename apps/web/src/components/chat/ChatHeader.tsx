@@ -140,6 +140,8 @@ interface ChatHeaderProps {
   onUpdateProjectScript: (scriptId: string, input: NewProjectScriptInput) => Promise<void>;
   onDeleteProjectScript: (scriptId: string) => Promise<void>;
   checksSetup?: Omit<ProjectChecksDialogProps, "scripts"> | undefined;
+  /** Turns on exactly these scripts as checks. Absent where a project can have only one. */
+  onSetProjectChecks?: ((scriptIds: ReadonlySet<string>) => Promise<void>) | undefined;
   verificationPaused?: boolean | undefined;
   verificationRunning?: boolean | undefined;
   onRunVerification?: (() => void) | undefined;
@@ -437,6 +439,7 @@ export const ChatHeader = memo(function ChatHeader({
   onUpdateProjectScript,
   onDeleteProjectScript,
   checksSetup,
+  onSetProjectChecks,
   verificationPaused,
   verificationRunning,
   onRunVerification,
@@ -576,6 +579,7 @@ export const ChatHeader = memo(function ChatHeader({
             onUpdateScript={onUpdateProjectScript}
             onDeleteScript={onDeleteProjectScript}
             checksSetup={checksSetup}
+            onSetChecks={onSetProjectChecks}
           />
         )}
         {onContinueInProject ? (

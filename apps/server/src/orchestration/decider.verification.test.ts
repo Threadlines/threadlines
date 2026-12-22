@@ -13,6 +13,7 @@ import {
   type OrchestrationEvent,
   type OrchestrationReadModel,
   type OrchestrationVerificationRun,
+  type ProjectScript,
 } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
 import { describe, expect, it } from "vite-plus/test";
@@ -138,39 +139,47 @@ function makeRun(
   };
 }
 
-describe("decider verification", () => {
-  it("rejects project.meta.update with more than one verifyOnTurnEnd script", async () => {
-    const readModel = await seedProjectAndThread({ withVerifyScript: false });
-    const exit = await Effect.runPromiseExit(
-      decideOrchestrationCommand({
-        command: {
-          type: "project.meta.update",
-          commandId: CommandId.make("cmd-two-verify"),
-          projectId: PROJECT,
-          scripts: [
-            {
-              id: "test",
-              name: "Test",
-              command: "pnpm test",
-              icon: "test",
-              runOnWorktreeCreate: false,
-              verifyOnTurnEnd: true,
-            },
-            {
-              id: "lint",
-              name: "Lint",
-              command: "pnpm lint",
-              icon: "lint",
-              runOnWorktreeCreate: false,
-              verifyOnTurnEnd: true,
-            },
-          ],
-        },
-        readModel,
-      }),
-    );
+const decide = (
+  readModel: OrchestrationReadModel,
+  command: Parameters<typeof decideOrchestrationCommand>[0]["command"],
+) => Effect.runPromise(decideOrchestrationCommand({ command, readModel }));
 
-    expect(exit._tag).toBe("Failure");
+describe("decider verification", () => {
+  it("keeps several checks, also when an older app that knows one saves the project", async () => {
+    const check = (id: string, verifyOnTurnEnd: boolean | undefined): ProjectScript => ({
+      id,
+      name: id,
+      command: `pnpm ${id}`,
+      icon: "test",
+      runOnWorktreeCreate: false,
+      ...(verifyOnTurnEnd !== undefined ? { verifyOnTurnEnd } : {}),
+      verifyMaxRetries: 2,
+      verifyTimeoutSeconds: 120,
+    });
+    const save = (scripts: ReadonlyArray<ProjectScript>) => ({
+      type: "project.meta.update" as const,
+      commandId: CommandId.make("cmd-save"),
+      projectId: PROJECT,
+      scripts,
+    });
+    const seeded = await seedProjectAndThread({ withVerifyScript: false });
+    const both = [check("test", true), check("lint", true)];
+    const saved = await decide(seeded, save(both));
+    expect(saved).toMatchObject({ payload: { scripts: both } });
+
+    const model = await applyEvents(seeded, saved as OrchestrationEvent);
+    // The older app turns the others off when it saves one.
+    const older = [check("test", undefined), check("lint", true)];
+    expect(await decide(model, save(older))).toMatchObject({ payload: { scripts: both } });
+
+    // All checks run, so the request names none of them.
+    const request = await decide(model, {
+      type: "thread.verification.run",
+      commandId: CommandId.make("cmd-run"),
+      threadId: THREAD,
+      createdAt: NOW,
+    });
+    expect((request as OrchestrationEvent).payload).not.toHaveProperty("scriptId");
   });
 
   it("cancels an active verification run on user stop, new turn, pause, and archive", async () => {
@@ -254,10 +263,6 @@ describe("decider verification", () => {
 
   it("lets the user keep or undo test edits once, and never restarts a stopped wait", async () => {
     const seeded = await seedProjectAndThread();
-    const decide = (
-      readModel: OrchestrationReadModel,
-      command: Parameters<typeof decideOrchestrationCommand>[0]["command"],
-    ) => Effect.runPromise(decideOrchestrationCommand({ command, readModel }));
     const keep = {
       type: "thread.verification.tests.keep",
       commandId: CommandId.make("cmd-keep"),
@@ -297,10 +302,13 @@ describe("decider verification", () => {
         undoTestsOfRunId: RUN_1,
         createdAt: NOW,
       } as const;
-      expect(await decide(undecided, undo)).toMatchObject({
+      const undone = await decide(undecided, undo);
+      expect(undone).toMatchObject({
         type: "thread.verification-requested",
-        payload: { scriptId: "verify", undoTestsOfRunId: RUN_1 },
+        payload: { undoTestsOfRunId: RUN_1 },
       });
+      // Every check runs again, not only the one of that run.
+      expect((undone as OrchestrationEvent).payload).not.toHaveProperty("scriptId");
       // An undo elsewhere already started a newer check: this card is out of date.
       const superseded = await applyEvents(
         undecided,

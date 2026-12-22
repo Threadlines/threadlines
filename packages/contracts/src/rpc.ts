@@ -1,3 +1,9 @@
+import {
+  CheckReceipt,
+  CheckReceiptAddInput,
+  CheckReceiptError,
+  CheckReceiptInput,
+} from "./checkReceipts.ts";
 import { SetupTelemetryEvent } from "./setupTelemetry.ts";
 import { FleetUpdateRequest, FleetUpdateStatus, FleetUpdateError } from "./fleetUpdates.ts";
 import * as Schema from "effect/Schema";
@@ -974,6 +980,11 @@ export const WS_METHODS = {
   presenceSuggestionRetry: "presence.suggestionRetry",
   /** Every client: this window is in use, so phones that asked to can stay quiet. */
   presenceNoteActive: "presence.noteActive",
+
+  // A thread's check results against its code and pull request. Owner and client sessions alike.
+  checkReceiptsSubscribe: "checkReceipts.subscribe",
+  checkReceiptsRefresh: "checkReceipts.refresh",
+  checkReceiptsAddToPullRequest: "checkReceipts.addToPullRequest",
 
   // Computer links. Owner and client sessions alike.
   linksList: "links.list",
@@ -3678,13 +3689,6 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsScheduledTasksTestWebhookRpc,
   WsScheduledTasksRunWithWebhookEventRpc,
   WsScheduledTasksDismissWebhookAddressChangeRpc,
-  WsProjectSetupsSourceRpc,
-  WsProjectSetupsReadFilesRpc,
-  WsProjectSetupsInspectDestinationRpc,
-  WsProjectSetupsStartRpc,
-  WsProjectSetupsCancelRpc,
-  WsProjectSetupsDismissRpc,
-  WsProjectSetupsSubscribeRpc,
   WsOrchestrationDispatchCommandRpc,
   WsOrchestrationWarmUpTurnRpc,
   WsSubscribeChoiceDraftRpc,
@@ -3998,14 +4002,54 @@ export const WsIssuesRpcGroup = RpcGroup.make(
   WsIssuesJiraClearCredentialsRpc,
 );
 
+/** Where a thread's check results stand now, and again after each change. */
+export const WsCheckReceiptsSubscribeRpc = Rpc.make(WS_METHODS.checkReceiptsSubscribe, {
+  payload: CheckReceiptInput,
+  success: CheckReceipt,
+  stream: true,
+});
+
+/** Looks at the files again, for a window that came back into view. */
+export const WsCheckReceiptsRefreshRpc = Rpc.make(WS_METHODS.checkReceiptsRefresh, {
+  payload: CheckReceiptInput,
+});
+
+/** Comments the results on the pull request, and keeps that comment current from then on. */
+export const WsCheckReceiptsAddToPullRequestRpc = Rpc.make(
+  WS_METHODS.checkReceiptsAddToPullRequest,
+  { payload: CheckReceiptAddInput, error: CheckReceiptError },
+);
+
+export const WsCheckReceiptsRpcGroup = RpcGroup.make(
+  WsCheckReceiptsSubscribeRpc,
+  WsCheckReceiptsRefreshRpc,
+  WsCheckReceiptsAddToPullRequestRpc,
+);
+
 export const WsPresenceRpcGroup = RpcGroup.make(
   WsPresenceSetViewingRpc,
   WsPresenceSuggestionRetryRpc,
   WsPresenceNoteActiveRpc,
 );
 
+/**
+ * Setting up a project on another computer. A group of its own, merged into
+ * WsRpcGroup, so WsCoreRpcGroup stays below TypeScript's cap on type work per
+ * statement.
+ */
+export const WsProjectSetupsRpcGroup = RpcGroup.make(
+  WsProjectSetupsSourceRpc,
+  WsProjectSetupsReadFilesRpc,
+  WsProjectSetupsInspectDestinationRpc,
+  WsProjectSetupsStartRpc,
+  WsProjectSetupsCancelRpc,
+  WsProjectSetupsDismissRpc,
+  WsProjectSetupsSubscribeRpc,
+);
+
 export const WsRpcGroup = WsCoreRpcGroup.merge(
   WsPresenceRpcGroup,
+  WsCheckReceiptsRpcGroup,
   WsProviderExtensionsRpcGroup,
   WsOutsideAgentsRpcGroup,
   WsThemesRpcGroup,
@@ -4016,6 +4060,7 @@ export const WsRpcGroup = WsCoreRpcGroup.merge(
   WsComputerRpcGroup,
   WsLinkedThreadsRpcGroup,
   WsSwarmRpcGroup,
+  WsProjectSetupsRpcGroup,
   WsPullRequestsRpcGroup,
   WsIssuesRpcGroup,
   WsProjectChecksRpcGroup,

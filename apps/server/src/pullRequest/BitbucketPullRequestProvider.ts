@@ -253,7 +253,10 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
 
   const pullRequestPath = (path: string, number: number) => `${path}/pullrequests/${number}`;
 
-  const readPages = <A>(input: {
+  const readPages = <A>(input: Parameters<typeof readPagesUpToLimit<A>>[0]) =>
+    readPagesUpToLimit(input).pipe(Effect.map(({ items }) => items));
+
+  const readPagesUpToLimit = <A>(input: {
     readonly operation: string;
     readonly subject: string;
     readonly path: string;
@@ -284,7 +287,7 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
           detail: `Bitbucket ${input.subject} exceeded the ${input.maxPages}-page pagination limit.`,
         });
       }
-      return items;
+      return { items, truncated: nextPath !== null };
     });
 
   const readViewer = (operation: string) =>
@@ -678,7 +681,7 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
                 path: target,
                 decode: (raw) => decodeBitbucketPullRequestJson(raw, viewer),
               }),
-              readPages<BitbucketRawComment>({
+              readPagesUpToLimit<BitbucketRawComment>({
                 operation: "activity",
                 subject: "comments",
                 path: `${target}/comments?pagelen=${MAX_PAGE_SIZE}`,
@@ -695,7 +698,7 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
             { concurrency: 3 },
           ).pipe(
             Effect.map(([row, rawComments, commits]): PullRequestActivity => {
-              const partitioned = partitionBitbucketComments(rawComments, viewer);
+              const partitioned = partitionBitbucketComments(rawComments.items, viewer);
               return {
                 comments: [...partitioned.comments, ...row.reviews].toSorted((left, right) =>
                   left.createdAt.localeCompare(right.createdAt),
@@ -703,6 +706,7 @@ export const make = Effect.fn("makeBitbucketPullRequestProvider")(function* () {
                 commits: commits.items,
                 reviewThreads: partitioned.reviewThreads,
                 reactions: [],
+                ...(rawComments.truncated ? { truncated: true } : {}),
                 viewerKnown: viewer !== null,
               };
             }),

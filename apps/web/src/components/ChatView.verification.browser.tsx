@@ -4,6 +4,7 @@ import {
   TurnId,
   VerificationRunId,
   WS_METHODS,
+  type CheckReceipt,
   type OrchestrationReadModel,
 } from "@threadlines/contracts";
 import { page } from "vite-plus/test/browser";
@@ -16,6 +17,7 @@ import {
   mountChatView,
   registerChatViewSuiteHooks,
   rpcHarness,
+  THREAD_ID,
   waitForServerConfigToApply,
   withPrimaryCapabilities,
   wsRequests,
@@ -59,6 +61,13 @@ function withVerifyProjectAndTurn(
                 verifyOnTurnEnd: true,
                 verifyMaxRetries: 2,
                 verifyTimeoutSeconds: 120,
+              },
+              {
+                id: "lint",
+                name: "Lint",
+                command: "pnpm lint",
+                icon: "lint",
+                runOnWorktreeCreate: false,
               },
             ],
           }
@@ -119,7 +128,7 @@ describe("ChatView (full app): project verification checks", () => {
 
       await page.getByLabelText("Name").fill("Verify");
       await page.getByLabelText("Command").fill("pnpm test");
-      await page.getByText("Verify after edits").click();
+      await page.getByText("Check after edits").click();
 
       await page.getByRole("button", { name: "3", exact: true }).click();
       await page.getByLabelText("Timeout (seconds)").fill("180");
@@ -216,7 +225,7 @@ describe("ChatView (full app): project verification checks", () => {
     }
   });
 
-  it("renders an exhausted verification failure card and dispatches Ask agent to fix, Re-run, and Pause", async () => {
+  it("renders an exhausted verification failure card and dispatches Ask to fix, Run again, and Pause", async () => {
     const base = createSnapshotForTargetUser({
       targetMessageId: MessageId.make("msg-user-verify-fail"),
       targetText: "Fix parser",
@@ -255,17 +264,17 @@ describe("ChatView (full app): project verification checks", () => {
     try {
       await waitForServerConfigToApply();
       await expect
-        .element(page.getByText("Checks failed after 2 retries", { exact: true }))
+        .element(page.getByText("Check failed after 2 retries", { exact: true }))
         .toBeInTheDocument();
       await expect
-        .element(page.getByText("Exited with code 1.", { exact: true }))
+        .element(page.getByText("Exit code 1. Threadlines ran this itself.", { exact: true }))
         .toBeInTheDocument();
 
       const outputEl = document.querySelector<HTMLElement>('[data-verification-output="true"]');
       expect(outputEl?.textContent).toContain("AssertionError: expected 2 to be 3");
 
       wsRequests.length = 0;
-      await page.getByRole("button", { name: "Re-run" }).click();
+      await page.getByRole("button", { name: "Run again" }).click();
       await vi.waitFor(() => {
         expect(dispatchedCommands().some((cmd) => cmd.type === "thread.verification.run")).toBe(
           true,
@@ -282,7 +291,7 @@ describe("ChatView (full app): project verification checks", () => {
       });
 
       wsRequests.length = 0;
-      await page.getByRole("button", { name: "Ask agent to fix" }).click();
+      await page.getByRole("button", { name: "Ask Codex to fix" }).click();
       await vi.waitFor(() => {
         const turnCmd = dispatchedCommands().find((cmd) => cmd.type === "thread.turn.start");
         expect(turnCmd).toBeDefined();
@@ -342,9 +351,9 @@ describe("ChatView (full app): project verification checks", () => {
       const cards = document.querySelectorAll('[data-verification-card="true"]');
       expect(cards).toHaveLength(1);
       expect(cards[0]?.textContent).toContain("parser.test.ts");
-      // The header that folds the card, then the two choices.
+      // The header that folds the card, the check's own row, then the two choices.
       expect(
-        Array.from(cards[0]!.querySelectorAll("button"), (button) => button.textContent).slice(1),
+        Array.from(cards[0]!.querySelectorAll("button"), (button) => button.textContent).slice(2),
       ).toEqual(["Undo test changes", "Keep them"]);
 
       wsRequests.length = 0;
@@ -400,9 +409,7 @@ describe("ChatView (full app): project verification checks", () => {
 
     try {
       await waitForServerConfigToApply();
-      await expect
-        .element(page.getByText("Verifying", { exact: true }).first())
-        .toBeInTheDocument();
+      await expect.element(page.getByText("Running", { exact: true }).first()).toBeInTheDocument();
 
       wsRequests.length = 0;
       await page.getByRole("button", { name: "Stop", exact: true }).click();
@@ -435,7 +442,7 @@ describe("ChatView (full app): project verification checks", () => {
     try {
       await waitForServerConfigToApply();
       await expect
-        .element(page.getByText("Automatic verification checks are paused for this thread."))
+        .element(page.getByText("Automatic checks are paused for this thread."))
         .toBeInTheDocument();
 
       wsRequests.length = 0;
@@ -446,6 +453,242 @@ describe("ChatView (full app): project verification checks", () => {
         );
         expect(resumeCmd).toMatchObject({ paused: false });
       });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  const CHECKED_RUN = {
+    runId: VerificationRunId.make("vrun-several"),
+    turnId: VERIFY_TURN_ID,
+    rootTurnId: VERIFY_TURN_ID,
+    scriptId: "types",
+    scriptName: "Type check, Unit tests",
+    command: "pnpm typecheck && pnpm test",
+    trigger: "auto" as const,
+    status: "passed" as const,
+    attempt: 0,
+    maxRetries: 2,
+    startedAt: VERIFY_STARTED_AT,
+    finishedAt: VERIFY_FINISHED_AT,
+    durationMs: 17_200,
+    exitCode: 0,
+    timedOut: false,
+    code: { tree: "tree-1", headCommit: "a41f9c2d00000000000000000000000000000000" },
+    checks: [
+      {
+        scriptId: "types",
+        scriptName: "Type check",
+        command: "pnpm typecheck",
+        status: "passed" as const,
+        durationMs: 11_000,
+        exitCode: 0,
+        outputTail: "Found 0 errors in 212 files.",
+      },
+      {
+        scriptId: "tests",
+        scriptName: "Unit tests",
+        command: "pnpm test",
+        status: "passed" as const,
+        durationMs: 6_200,
+        exitCode: 0,
+        outputTail: "48 passed (48)",
+      },
+    ],
+  };
+  const receipt = (overrides: Partial<CheckReceipt> = {}): CheckReceipt => ({
+    threadId: THREAD_ID,
+    runId: CHECKED_RUN.runId,
+    code: "same",
+    changed: null,
+    commit: CHECKED_RUN.code.headCommit,
+    pullRequest: {
+      number: 214,
+      url: "https://github.com/acme/shop/pull/214",
+      match: "exact",
+      differing: null,
+      comment: null,
+      writing: false,
+      problem: null,
+    },
+    ...overrides,
+  });
+
+  it("adds a run's results to the pull request, and says so once the code changed", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      configureFixture: (fixture) => withPrimaryCapabilities(fixture, { checkReceipts: true }),
+      snapshot: withVerifyProjectAndTurn(
+        createSnapshotForTargetUser({
+          targetMessageId: MessageId.make("msg-user-verify-receipt"),
+          targetText: "Fix the cart",
+        }),
+        { paused: false, runs: [CHECKED_RUN] },
+      ),
+    });
+    const send = (value: CheckReceipt) =>
+      rpcHarness.emitStreamValue(WS_METHODS.checkReceiptsSubscribe, value);
+
+    try {
+      await waitForServerConfigToApply();
+      const card = page.getByRole("region", { name: "Receipt" });
+      await expect.element(card.getByText("2 checks passed", { exact: true })).toBeInTheDocument();
+      await vi.waitFor(() =>
+        expect(wsRequests).toContainEqual(
+          expect.objectContaining({
+            _tag: WS_METHODS.checkReceiptsSubscribe,
+            threadId: THREAD_ID,
+          }),
+        ),
+      );
+      expect(document.querySelectorAll("[data-verification-output]")).toHaveLength(0);
+      await card.getByRole("button", { name: /Unit tests/ }).click();
+      await expect.element(card.getByText("48 passed (48)")).toBeInTheDocument();
+
+      send(receipt());
+      await expect.element(card.getByText("a41f9c2", { exact: true })).toBeInTheDocument();
+      await card.getByRole("button", { name: "Add to PR #214" }).click();
+      await vi.waitFor(() =>
+        expect(wsRequests).toContainEqual(
+          expect.objectContaining({
+            _tag: WS_METHODS.checkReceiptsAddToPullRequest,
+            threadId: THREAD_ID,
+            runId: "vrun-several",
+            pullRequestUrl: "https://github.com/acme/shop/pull/214",
+          }),
+        ),
+      );
+
+      const commentUrl = "https://github.com/acme/shop/pull/214#issuecomment-1";
+      send(
+        receipt({
+          code: "changed",
+          changed: { paths: ["cart/totals.ts", "cart/cart.tsx"], count: 2 },
+          pullRequest: {
+            ...receipt().pullRequest!,
+            comment: { url: commentUrl, runId: CHECKED_RUN.runId, outdated: false },
+          },
+        }),
+      );
+      await expect
+        .element(card.getByText("Code changed since", { exact: true }))
+        .toBeInTheDocument();
+      expect(document.querySelector('[data-receipt-note="code"]')?.textContent).toBe(
+        "2 files changed after this ran: cart/totals.ts, cart/cart.tsx.",
+      );
+      await expect
+        .element(card.getByRole("link", { name: "View on PR #214" }))
+        .toHaveAttribute("href", commentUrl);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("turns several actions on as checks, keeping every quick switch", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      configureFixture: (fixture) => withPrimaryCapabilities(fixture, { checkReceipts: true }),
+      snapshot: withVerifyProjectAndTurn(
+        createSnapshotForTargetUser({
+          targetMessageId: MessageId.make("msg-user-verify-list"),
+          targetText: "Set up checks",
+        }),
+        { paused: false, runs: [] },
+      ),
+      resolveRpc: (body) =>
+        // The project's own update never comes back, so only the dialog knows.
+        body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand ? { sequence: 1 } : undefined,
+    });
+    const lastChecks = () =>
+      (
+        dispatchedCommands().findLast((command) => command.type === "project.meta.update")
+          ?.scripts as Array<Record<string, unknown>> | undefined
+      )?.map(({ id, verifyOnTurnEnd, verifyMaxRetries }) => ({
+        id,
+        verifyOnTurnEnd,
+        verifyMaxRetries,
+      }));
+
+    try {
+      await waitForServerConfigToApply();
+      await page.getByRole("button", { name: "Script actions" }).click();
+      await page.getByRole("menuitem", { name: "Checks after edits" }).click();
+      await page.getByRole("switch", { name: "Lint" }).click();
+      await page.getByRole("switch", { name: "Test" }).click();
+      await vi.waitFor(() =>
+        expect(lastChecks()).toEqual([
+          // Off, with its settings kept for the next time.
+          { id: "verify", verifyOnTurnEnd: false, verifyMaxRetries: 2 },
+          { id: "lint", verifyOnTurnEnd: true, verifyMaxRetries: 2 },
+        ]),
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("adds a found command as one more check, leaving the others on", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      configureFixture: (fixture) =>
+        withPrimaryCapabilities(fixture, { checkReceipts: true, projectChecks: true }),
+      snapshot: withVerifyProjectAndTurn(
+        createSnapshotForTargetUser({
+          targetMessageId: MessageId.make("msg-user-verify-add"),
+          targetText: "Add a check",
+        }),
+        { paused: false, runs: [] },
+      ),
+      resolveRpc: (body) =>
+        body._tag === WS_METHODS.projectChecksInspect
+          ? {
+              suggestions: [
+                { name: "Typecheck", command: "npm run typecheck", icon: "build" },
+                { name: "Test", command: "pnpm test", icon: "test" },
+              ],
+              installCommand: null,
+            }
+          : undefined,
+    });
+
+    try {
+      await waitForServerConfigToApply();
+      await page.getByRole("button", { name: "Script actions" }).click();
+      await expect
+        .element(page.getByRole("menuitem", { name: "Checks after edits" }))
+        .toBeInTheDocument();
+      expect(page.getByRole("menuitem", { name: "Set up checks" }).query()).toBeNull();
+      await page.getByRole("menuitem", { name: "Checks after edits" }).click();
+      await page.getByRole("button", { name: "Add a check" }).click();
+
+      const dialog = page.getByRole("dialog", { name: "Add a check" });
+      await expect.element(dialog.getByText("npm run typecheck")).toBeInTheDocument();
+      // It is a check already.
+      expect(dialog.getByText("pnpm test", { exact: true }).query()).toBeNull();
+      await dialog.getByRole("button", { name: "Try it" }).click();
+      await vi.waitFor(() =>
+        expect(
+          [...rpcHarness.activeStreams].filter((body) => body._tag === WS_METHODS.projectChecksTry),
+        ).toHaveLength(1),
+      );
+      rpcHarness.emitStreamValue(WS_METHODS.projectChecksTry, {
+        outcome: "passed",
+        durationMs: 9_000,
+        outputTail: null,
+        uncommittedChanges: false,
+      });
+      await dialog.getByRole("button", { name: "Save", exact: true }).click();
+      await vi.waitFor(() =>
+        expect(
+          dispatchedCommands().findLast((command) => command.type === "project.meta.update"),
+        ).toMatchObject({
+          scripts: [
+            { id: "verify", verifyOnTurnEnd: true },
+            { id: "lint" },
+            { command: "npm run typecheck", verifyOnTurnEnd: true, verifyMaxRetries: 2 },
+          ],
+        }),
+      );
     } finally {
       await mounted.cleanup();
     }

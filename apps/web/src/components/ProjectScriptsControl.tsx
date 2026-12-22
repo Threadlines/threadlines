@@ -10,7 +10,7 @@ import {
 } from "@threadlines/contracts";
 import {
   verifyMaxRetriesOf,
-  verifyProjectScript,
+  verifyProjectScripts,
   verifyTimeoutSecondsOf,
 } from "@threadlines/shared/projectScripts";
 import {
@@ -23,6 +23,7 @@ import {
   PauseIcon,
   PlayIcon,
   PlusIcon,
+  ReceiptTextIcon,
   SettingsIcon,
   WrenchIcon,
 } from "lucide-react";
@@ -50,6 +51,7 @@ import {
   AlertDialogPopup,
   AlertDialogTitle,
 } from "./ui/alert-dialog";
+import { ProjectCheckSwitchesDialog, type SetProjectChecks } from "./ProjectCheckSwitchesDialog";
 import { Button } from "./ui/button";
 import {
   Dialog,
@@ -110,7 +112,7 @@ const VERIFY_RETRY_OPTIONS = Array.from(
 function formatScriptMenuLabel(script: ProjectScript): string {
   const tags: string[] = [];
   if (script.runOnWorktreeCreate) tags.push("setup");
-  if (script.verifyOnTurnEnd) tags.push("verify");
+  if (script.verifyOnTurnEnd) tags.push("check");
   return tags.length > 0 ? `${script.name} (${tags.join(", ")})` : script.name;
 }
 
@@ -128,6 +130,8 @@ interface ProjectScriptsControlProps {
   onDeleteScript: (scriptId: string) => Promise<void> | void;
   /** Absent where the project's computer can't look for its commands. */
   checksSetup?: Omit<ProjectChecksDialogProps, "scripts"> | undefined;
+  /** Turns on exactly these scripts as checks. Absent where a project can have only one. */
+  onSetChecks?: SetProjectChecks | undefined;
 }
 
 export default function ProjectScriptsControl({
@@ -143,6 +147,7 @@ export default function ProjectScriptsControl({
   onUpdateScript,
   onDeleteScript,
   checksSetup,
+  onSetChecks,
 }: ProjectScriptsControlProps) {
   const addScriptFormId = React.useId();
   const [editingScriptId, setEditingScriptId] = useState<string | null>(null);
@@ -160,9 +165,9 @@ export default function ProjectScriptsControl({
   const [keybinding, setKeybinding] = useState("");
   const [validationError, setValidationError] = useState<string | null>(null);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
-  const [checksDialogOpen, setChecksDialogOpen] = useState(false);
-
-  const verifyScript = useMemo(() => verifyProjectScript(scripts), [scripts]);
+  const [checksSetupOpen, setChecksSetupOpen] = useState(false);
+  const [checksOpen, setChecksOpen] = useState(false);
+  const checkCount = useMemo(() => verifyProjectScripts(scripts).length, [scripts]);
 
   const primaryScript = useMemo(() => {
     if (preferredScriptId) {
@@ -291,10 +296,15 @@ export default function ProjectScriptsControl({
 
   const addMenuItems = (
     <>
-      {checksSetup && verifyScript === null ? (
-        <MenuItem className={dropdownItemClassName} onClick={() => setChecksDialogOpen(true)}>
+      {checksSetup && checkCount === 0 ? (
+        <MenuItem className={dropdownItemClassName} onClick={() => setChecksSetupOpen(true)}>
           <CheckCircle2Icon className="size-4" />
           Set up checks
+        </MenuItem>
+      ) : onSetChecks && scripts.length > 0 ? (
+        <MenuItem className={dropdownItemClassName} onClick={() => setChecksOpen(true)}>
+          <ReceiptTextIcon className="size-4" />
+          Checks after edits
         </MenuItem>
       ) : null}
       <MenuItem className={dropdownItemClassName} onClick={openAddDialog}>
@@ -379,9 +389,9 @@ export default function ProjectScriptsControl({
                   </MenuItem>
                 );
               })}
-              {verifyScript !== null && (onRunVerification || onToggleVerificationPaused) ? (
+              <MenuSeparator />
+              {checkCount > 0 && (onRunVerification || onToggleVerificationPaused) ? (
                 <>
-                  <MenuSeparator />
                   {onRunVerification ? (
                     <MenuItem
                       className={dropdownItemClassName}
@@ -389,7 +399,7 @@ export default function ProjectScriptsControl({
                       onClick={onRunVerification}
                     >
                       <CheckCircle2Icon className="size-4" />
-                      Run verify check
+                      {checkCount === 1 ? "Run check" : `Run ${checkCount} checks`}
                     </MenuItem>
                   ) : null}
                   {onToggleVerificationPaused ? (
@@ -452,6 +462,23 @@ export default function ProjectScriptsControl({
           </span>
         </Button>
       )}
+
+      {onSetChecks ? (
+        <ProjectCheckSwitchesDialog
+          open={checksOpen}
+          onOpenChange={setChecksOpen}
+          scripts={scripts}
+          onSetChecks={onSetChecks}
+          onAddCheck={
+            checksSetup
+              ? () => {
+                  setChecksOpen(false);
+                  setChecksSetupOpen(true);
+                }
+              : undefined
+          }
+        />
+      ) : null}
 
       <Dialog
         onOpenChange={(open) => {
@@ -567,9 +594,9 @@ export default function ProjectScriptsControl({
               <div className="space-y-3 rounded-md border border-border/70 px-3 py-2.5">
                 <label className="flex items-center justify-between gap-3 text-sm">
                   <div className="space-y-0.5">
-                    <div>Verify after edits</div>
+                    <div>Check after edits</div>
                     <p className="text-xs text-muted-foreground">
-                      Runs in the background after edits and asks the agent to fix failures.
+                      Runs after an agent edits files. If it fails, the agent tries to fix it.
                     </p>
                   </div>
                   <Switch
@@ -655,8 +682,8 @@ export default function ProjectScriptsControl({
         <ProjectChecksDialog
           {...checksSetup}
           scripts={scripts}
-          open={checksDialogOpen}
-          onOpenChange={setChecksDialogOpen}
+          open={checksSetupOpen}
+          onOpenChange={setChecksSetupOpen}
         />
       ) : null}
 

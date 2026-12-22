@@ -37,6 +37,7 @@ const STREAM_METHODS = new Set<string>([
   WS_METHODS.subscribeAuthAccess,
   WS_METHODS.subscribeServerLifecycle,
   WS_METHODS.presenceSuggestionRetry,
+  WS_METHODS.checkReceiptsSubscribe,
   WS_METHODS.providerAuthSubscribe,
   WS_METHODS.dictationSubscribeStatus,
   WS_METHODS.scheduledTasksSubscribe,

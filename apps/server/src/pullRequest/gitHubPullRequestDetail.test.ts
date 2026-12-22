@@ -279,6 +279,7 @@ describe("decodeGitHubPullRequestActivityJson", () => {
           body: "Second",
           createdAt: "2026-08-30T12:00:00Z",
           url: "https://github.com/octocat/example-app/pull/12#issuecomment-2",
+          viewerDidAuthor: true,
         },
       ],
       reviews: [
@@ -315,11 +316,16 @@ describe("decodeGitHubPullRequestActivityJson", () => {
     });
 
     assert.deepStrictEqual(
-      activity.comments.map((comment) => [comment.id, comment.kind, comment.reviewState]),
+      activity.comments.map((comment) => [
+        comment.id,
+        comment.kind,
+        comment.reviewState,
+        comment.viewerIsAuthor,
+      ]),
       [
-        ["PRR_3", "review", "commented"],
-        ["IC_2", "issue-comment", null],
-        ["PRR_1", "review", "approved"],
+        ["PRR_3", "review", "commented", false],
+        ["IC_2", "issue-comment", null, true],
+        ["PRR_1", "review", "approved", false],
       ],
     );
     assert.deepStrictEqual(activity.commits, [
