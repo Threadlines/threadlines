@@ -310,6 +310,9 @@ describe("shell commands", () => {
     });
     expect(summary("npm test 2>&1 | tail -5")).toEqual([["Ran tests", "neutral"]]);
     expect(summary("npm run build | tail")).toEqual([["Ran the build", "neutral"]]);
+    expect(summary("(npm test; npm run build) | tail")).toEqual([
+      ["Ran tests and the build", "neutral"],
+    ]);
     expect(summary("npx prettier --write . | tail")).toEqual([["Ran the formatter", "neutral"]]);
     const failed = { outputPreview: "      Tests  1 failed | 11 passed (12)" };
     expect(command("npm test 2>&1 | tail -5", failed)).toMatchObject({

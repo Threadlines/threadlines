@@ -57,6 +57,7 @@ import { checkVerdict, endsInEmptySearch } from "./checkVerdict";
 import {
   analyzeShellCommand,
   checkKindsOfKey,
+  checksAsRun,
   checkResultLabel,
   checkWords,
   failedChecksInOutput,
@@ -364,14 +365,10 @@ export function commandCheckResult(
 
 /** "Ran tests": what a command checked, when it hid how that ended. */
 function unconfirmedCheckLabel(analysis: ReturnType<typeof analyzeShellCommand>): string {
-  switch (analysis.checks.join()) {
-    case "format":
-      return analysis.formatWrites ? "Ran the formatter" : "Ran a formatting check";
-    case "build":
-      return "Ran the build";
-    default:
-      return analysis.phrase.past;
+  if (analysis.checks.join() === "format") {
+    return analysis.formatWrites ? "Ran the formatter" : "Ran a formatting check";
   }
+  return `Ran ${checksAsRun(analysis.checks)}`;
 }
 
 /** A shell command step: classified by what it did, worded by the agent's own
@@ -2609,7 +2606,7 @@ export function summarizeStretch(
     const kinds = [...new Set(unconfirmed.flatMap((step) => checkKindsOfKey(step.checkKey!)))];
     parts.push({
       id: "ran",
-      text: others.length === 0 ? label! : `ran ${checkWords(kinds)}`,
+      text: others.length === 0 ? label! : `ran ${checksAsRun(kinds)}`,
       tone: "neutral",
     });
   }

@@ -2473,12 +2473,18 @@ export function checkWords(
   );
 }
 
+/** Checks as something that was run: "tests and the build". */
+export function checksAsRun(checks: ReadonlyArray<CheckKind>): string {
+  return joinWords(
+    checks.map((check) =>
+      check === "build" ? "the build" : check === "format" ? "formatting" : CHECK_WORDS[check],
+    ),
+  );
+}
+
 /** The label of checks without a result: "Started tests and the build". */
 export function unfinishedCheckLabel(checks: ReadonlyArray<CheckKind>, stopped: boolean): string {
-  const words = checks.map((check) =>
-    check === "build" ? "the build" : check === "format" ? "formatting" : CHECK_WORDS[check],
-  );
-  return `${stopped ? "Stopped" : "Started"} ${joinWords(words)}`;
+  return `${stopped ? "Stopped" : "Started"} ${checksAsRun(checks)}`;
 }
 
 /** The checks a check key names (the key leads with them: "test+lint:…"). */
