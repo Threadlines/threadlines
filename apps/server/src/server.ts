@@ -82,6 +82,7 @@ import { StandbyWorktreeRepositoryLive } from "./persistence/Layers/StandbyWorkt
 import { StandbyWorktreePoolLive } from "./vcs/StandbyWorktreePool.ts";
 import { WorktreeAutoCleanupSweeperLive } from "./vcs/WorktreeAutoCleanupSweeper.ts";
 import { StorageInsightsLive } from "./storage/StorageInsightsLive.ts";
+import { StorageMeasureLive } from "./storage/StorageMeasureLive.ts";
 import { CheckpointDiffQueryLive } from "./checkpointing/Layers/CheckpointDiffQuery.ts";
 import { ProjectMediaLive } from "./media/ProjectMedia.ts";
 import { CheckpointRevertLive } from "./checkpointing/Layers/CheckpointRevert.ts";
@@ -489,6 +490,8 @@ const ReactorLayerLive = Layer.empty.pipe(
   ),
   Layer.provideMerge(ProviderCommandReactorLive),
   Layer.provideMerge(ProviderRuntimeIngestionLive),
+  // Asks the worktree sweeper below what is idle.
+  Layer.provideMerge(StorageInsightsLive.pipe(Layer.provide(StorageMeasureLive))),
   // Both reactors above take the remote request layers (optionally), so they
   // come after them. The goal wait reactor (started by the orchestration
   // reactor) and auto-archive sweeper read the scheduler's waiting cards, so
@@ -497,7 +500,6 @@ const ReactorLayerLive = Layer.empty.pipe(
     Layer.mergeAll(
       GoalWaitReactorLive,
       ThreadAutoArchiveSweeperLive,
-      StorageInsightsLive,
       WorktreeAutoCleanupSweeperLive.pipe(Layer.provide(SystemWakeLayerLive)),
       RemoteRequestTurnEndsLive,
       RemoteRequestGateLive,

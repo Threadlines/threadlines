@@ -29,6 +29,7 @@ import { sharedServerCommandFlags } from "./cli/config.ts";
 import { assertSingleEffectRuntime } from "./cli/effectRuntimeCheck.ts";
 import { projectCommand } from "./cli/project.ts";
 import { runServerCommand, serveCommand, startCommand } from "./cli/server.ts";
+import { storageScanWorkerCommand } from "./cli/storageScanWorker.ts";
 import { isForeignDatabaseCause } from "./persistence/MigrationHistory.ts";
 import * as ChildEnvironment from "./process/childEnvironment.ts";
 
@@ -53,6 +54,7 @@ export const cli = Command.make("threadlines", { ...sharedServerCommandFlags }).
     threadCommand,
     dictationWorkerCommand,
     storageRemoveWorkerCommand,
+    storageScanWorkerCommand,
     compactDbCommand,
   ]),
 );

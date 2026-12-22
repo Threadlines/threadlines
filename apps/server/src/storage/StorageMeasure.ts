@@ -35,6 +35,7 @@ export interface MeasuredFolder {
   readonly path: string;
   /** Null when the folder itself could not be read. */
   readonly bytes: number | null;
+  /** Everything inside that is neither a folder nor a link. */
   readonly files: number;
   /** Folders inside that could not be read, so `bytes` is a minimum. */
   readonly unreadable: number;
@@ -44,7 +45,7 @@ export interface MeasuredFolder {
 
 export interface Measured extends MeasuredFolder {
   readonly key: string;
-  /** Nothing is there. */
+  /** Nothing is there, so `bytes` is 0. A link in its place is not followed: `bytes` is null. */
   readonly missing: boolean;
   readonly children: ReadonlyArray<MeasuredFolder>;
   readonly folders: ReadonlyArray<MeasuredFolder>;

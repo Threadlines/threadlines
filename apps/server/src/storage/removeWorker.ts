@@ -22,6 +22,8 @@ export type RemoveFolder = (request: RemoveRequest) => Effect.Effect<RemoveResul
 
 /** The other end: one answer for each request. */
 export function runStorageRemoveWorker(): void {
+  // Electron shows an .asar file as a folder of what is packed in it.
+  if (process.versions.electron) Object.assign(process, { noAsar: true });
   process.on("message", (request: RemoveRequest) => {
     void removeTree(request.target, request.identity, { onlyLinks: request.onlyLinks })
       .catch(() => ({ left: 1 }))

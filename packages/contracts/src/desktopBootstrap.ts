@@ -38,6 +38,8 @@ export const DesktopBackendBootstrap = Schema.Struct({
   windowsAppLaunch: Schema.optionalKey(Schema.Boolean),
   windowsForegroundControl: Schema.optionalKey(Schema.Boolean),
   desktopControlToken: Schema.optional(TrimmedNonEmptyString),
+  /** The Mac app's own program for reading folder sizes, which can tell shared APFS space apart. */
+  storageMeasureHelperPath: Schema.optional(TrimmedNonEmptyString),
 });
 
 export type DesktopBackendBootstrap = typeof DesktopBackendBootstrap.Type;
