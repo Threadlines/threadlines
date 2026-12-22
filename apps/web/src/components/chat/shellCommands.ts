@@ -35,7 +35,13 @@ type ShellIntent =
   | { readonly kind: "env" }
   | { readonly kind: "fetch"; readonly host: string | null }
   | { readonly kind: "check"; readonly check: CheckKind; readonly writes: boolean }
-  | { readonly kind: "change"; readonly phrase: Phrase; readonly weight: number };
+  | {
+      readonly kind: "change";
+      readonly phrase: Phrase;
+      readonly weight: number;
+      /** Set when the phrase names what several rounds of a loop did. */
+      readonly joined?: boolean;
+    };
 
 export interface ShellCommandAnalysis {
   /** True when every statement only looks at the machine. */
@@ -229,7 +235,16 @@ function withoutGroupEnds(statement: string): string {
 
 /** The command a bracketed condition runs: `if (npm test)`, not `if ($x -eq 1)`. */
 function commandsInCondition(condition: string): string[] {
-  let rest = condition.trim().replace(/^\$\w+\s+in\s+/u, "");
+  const each = /^\s*\$(\w+)\s+in\s+(.*)$/su.exec(condition);
+  if (each) {
+    // PowerShell's `$f in 'a', 'b'` is bash's `for f in 'a' 'b'`.
+    const list = each[2]!.trim().replace(/^@\((.*)\)$/su, "$1");
+    const words = /^(?:(?:"[^",]*"|'[^',]*'|\d+)(?:\s*,\s*|$))+$/u.test(list);
+    return words
+      ? [`for ${each[1]} in ${list.replaceAll(",", " ")}`]
+      : [`for ${each[1]}`, ...commandsInCondition(list)];
+  }
+  let rest = condition.trim();
   for (let inner = ""; inner !== rest;) {
     inner = rest;
     rest = rest.replace(/^(?:!|\(|-not\b)\s*/iu, "");
@@ -238,12 +253,16 @@ function commandsInCondition(condition: string): string[] {
   return /^[A-Za-z"'&./~\\]/u.test(rest) && !comparesText ? commandsIn(rest) : [];
 }
 
+/** `for f in a.ts b.ts`, with the variable and its values. */
+const LOOP_HEADER = /^(?:for|select)\s+(\w+)(?:\s+in(?:\s+(.*))?)?$/su;
+
 /** How many brackets and control words can wrap one command. */
 const MAX_CONTROL_DEPTH = 24;
 
 /**
  * The commands in a statement, without the loop, condition, function or group
- * around them: `do npm test` is `npm test`, and `for f in *.ts` is nothing.
+ * around them: `do npm test` is `do`, then `npm test`. Only what `readStatements`
+ * needs of the loop itself stays: its `for f in *.ts`, `do` and `done`.
  * A closing word keeps its redirect: `done > log.txt` is `: > log.txt`.
  */
 function commandsIn(statement: string): string[] {
@@ -253,6 +272,7 @@ function commandsIn(statement: string): string[] {
     const closed = /^(?:done|esac|fi|[)}])(?=$|[\s<>|&)}])\s*/u.exec(rest);
     if (closed) {
       rest = rest.slice(closed[0].length);
+      if (closed[0].startsWith("done")) conditions.push("done");
       if (rest === "" || /^(?:\d?[<>]|[|&])/u.test(rest)) {
         return [...conditions, `: ${rest}`.trim()];
       }
@@ -268,14 +288,20 @@ function commandsIn(statement: string): string[] {
       const body = rest.slice(bracketEnd + 1).trim();
       const counts = /^for\b/iu.test(bracket[0]);
       if (counts || body === "" || body.startsWith("{")) {
-        if (!counts && !isArithmeticAt(rest, bracket[0].length)) {
+        const looped = /^for\s+(\w+)/iu.exec(bracket[0])?.[1];
+        if (looped) {
+          conditions.push(`for ${looped} in ${condition}`);
+        } else if (counts) {
+          conditions.push(`((${condition}))`);
+        } else if (!isArithmeticAt(rest, bracket[0].length)) {
           conditions.push(...commandsInCondition(condition));
         }
         rest = body;
         continue;
       }
     }
-    if (/^(?:case\s|(?:for|select)\s+\w+(?:\s+in(?:\s|$)|$))/u.test(rest)) return conditions;
+    if (LOOP_HEADER.test(rest)) return [...conditions, rest];
+    if (/^case\s/u.test(rest)) return conditions;
     const opened =
       // `do`, `if !`, and `try {`
       /^(?:(?:do|elif|else|if|then|until|while|!)(?=$|[\s{])|(?:catch|finally|try)(?=\s*\{))\s*/iu.exec(
@@ -289,6 +315,7 @@ function commandsIn(statement: string): string[] {
     if (opened[0] === "(" && /^[.[]/u.test(rest.slice((parenEndAt(rest, 0) ?? rest.length) + 1))) {
       return [...conditions, rest];
     }
+    if (/^do\b/u.test(opened[0])) conditions.push("do");
     rest = rest.slice(opened[0].length);
   }
   return [...conditions, withoutGroupEnds(rest)];
@@ -299,7 +326,7 @@ const CAPTURE = /(?:^|\s)[A-Za-z_]\w*\+?="$/u;
 
 /**
  * A statement and the ones it runs inside `$(...)`, which come first:
- * `n=$(wc -l < notes.txt)` is `wc -l < notes.txt`, then `n=""`.
+ * `n=$(wc -l < notes.txt)` is `wc -l < notes.txt`, then `n=…`.
  */
 function withSubstitutedStatements(statement: string): string[] {
   const inner: string[] = [];
@@ -319,7 +346,7 @@ function withSubstitutedStatements(statement: string): string[] {
         inner.push(...splitShellStatements(body).flatMap(withSubstitutedStatements));
       }
       const wholeWord = /(?:^|\s)$/u.test(outer) && /^(?:\s|$)/u.test(statement.slice(end + 1));
-      outer += wholeWord ? '""' : quote === null ? "…" : "";
+      outer += wholeWord ? '""' : "…";
       index = end;
       continue;
     }
@@ -336,6 +363,241 @@ function withSubstitutedStatements(statement: string): string[] {
     }
   }
   return [...inner, ...commandsIn(outer)];
+}
+
+// ---------------------------------------------------------------------------
+// Variables: a label names the file, never `$f`
+// ---------------------------------------------------------------------------
+
+/** Stands for a value the command's text does not say, such as `$1`. */
+const UNKNOWN = "\uE000";
+
+/** `text`, or null when it holds a value nobody can read off the command. */
+function known(text: string | null | undefined): string | null {
+  return text && !text.includes(UNKNOWN) ? text : null;
+}
+
+/** The names a search is for, without the ones that cannot be read. */
+function knownQuery(query: string | undefined): string | null {
+  return known(query) ?? known(query?.split("|").filter(known).join("|"));
+}
+
+const VARIABLE =
+  /\$(?:\{([A-Za-z_]\w*)\}|\{[^}]*\}|(?:env|global|local|private|script):\w+|([A-Za-z_]\w*)|[\d@*#$?!])/iuy;
+
+/** How much text variables can add to a statement, so that ones made of each
+ *  other do not grow without end. */
+const MAX_ADDED_LENGTH = 10_000;
+
+/** What a variable holds, or undefined when the command does not say. */
+type ValueOf = (name: string) => string | undefined;
+
+/**
+ * Puts values in place of the variables a shell would replace, and `UNKNOWN`
+ * where `valueOf` has none. Text in single quotes stays: `'_chat.$id.tsx'` is
+ * a file name.
+ */
+function withVariables(text: string, valueOf: ValueOf, powershell = false): string {
+  if (!text.includes("$")) return text;
+  let result = "";
+  let quote: '"' | "'" | null = null;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index]!;
+    // PowerShell's backslash only parts folders: `"C:\logs\$f"`.
+    if (char === "\\" && quote !== "'" && !powershell) {
+      result += char + (text[index + 1] ?? "");
+      index += 1;
+      continue;
+    }
+    if (quote ? char === quote : char === '"' || char === "'") {
+      quote = quote ? null : (char as '"' | "'");
+    } else if (char === "$" && quote !== "'") {
+      // `$'a b'` is `'a b'`.
+      if (quote === null && /^["']/u.test(text[index + 1] ?? "")) continue;
+      if (text[index + 1] === "(") {
+        const end = substitutionEndAt(text, index);
+        result += UNKNOWN;
+        if (end === null) break;
+        index = end;
+        continue;
+      }
+      VARIABLE.lastIndex = index;
+      const variable = VARIABLE.exec(text);
+      const name = variable?.[1] ?? variable?.[2];
+      const value = name && valueOf(name);
+      // `2>$null` and `$true` are PowerShell's own, and `echo $? > status` is
+      // told apart by what it prints.
+      const keeps =
+        !value &&
+        (/^(?:null|true|false)$/iu.test(name ?? "") ||
+          /^echo\s.*\$[?!]$/su.test(text.slice(0, index + 2)));
+      if (variable && !keeps) {
+        // Outside quotes, these would read as a pipe or a redirect.
+        const fits =
+          value &&
+          (quote !== null || !/[|<>]/u.test(value)) &&
+          result.length + value.length < text.length + MAX_ADDED_LENGTH;
+        result += fits ? value : UNKNOWN;
+        index += variable[0].length - 1;
+        continue;
+      }
+    }
+    result += char;
+  }
+  return result;
+}
+
+/** A word's value without its quotes. One that is empty, that a command fills
+ *  in, or that could not go back into a command as plain text is unknown. */
+function plainValue(word: string, valueOf: ValueOf): string {
+  const value = withVariables(word, valueOf)
+    .replace(/"((?:[^"\\]|\\.)*)"|'([^']*)'/gsu, "$1$2")
+    .replaceAll("…", UNKNOWN);
+  return value === "" || /["'`\r\n]|\\$/u.test(value) ? UNKNOWN : value;
+}
+
+const ASSIGNED_WORD = /([A-Za-z_]\w*)(\+?=)((?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'])*)(?:\s+|$)/uy;
+
+/** The `NAME=value` words at `start`, and where they end. */
+function assignedWords(statement: string, start = 0) {
+  const words: { readonly name: string; readonly value: string; readonly adds: boolean }[] = [];
+  let end = start;
+  while (end < statement.length) {
+    ASSIGNED_WORD.lastIndex = end;
+    const word = ASSIGNED_WORD.exec(statement);
+    if (!word) break;
+    words.push({ name: word[1]!, value: word[3]!, adds: word[2] === "+=" });
+    end += word[0].length;
+  }
+  return { words, end };
+}
+
+/** A PowerShell statement: `$run = ...`, or a cmdlet such as `Remove-Item`. */
+const POWERSHELL = /^(?:\$[\w:.]+\s*[-+]?=|[A-Z][a-z]+-[A-Z][A-Za-z]+(?:\s|$))/u;
+
+/**
+ * What each variable holds after `T=/tmp/run`, or PowerShell's `$t = 'run'`,
+ * and which ones each statement sets. One that changes on the way is unknown
+ * all along, since a branch or a loop can decide which value it has.
+ */
+function readVariables(statements: ReadonlyArray<string>): {
+  readonly values: ReadonlyMap<string, string>;
+  readonly setBy: ReadonlyArray<ReadonlyArray<string>>;
+} {
+  const values = new Map<string, string>();
+  const valueOf: ValueOf = (name) => values.get(name);
+  const set = (name: string, value: string) => {
+    values.set(name, (values.get(name) ?? value) === value ? value : UNKNOWN);
+    return name;
+  };
+  const setBy = statements.map((statement) => {
+    const powershell = /^\$(\w+)\s*=\s*(.+)$/su.exec(statement);
+    if (powershell) {
+      const value = powershell[2]!.trim();
+      const isText = /^(?:"[^"]*"|'[^']*')$/u.test(value);
+      return [set(powershell[1]!, isText ? plainValue(value, valueOf) : UNKNOWN)];
+    }
+    // `((i++))`, `$i += 1`, `read -r f`, and `printf -v f b.log`
+    const changed = /^(?:\(\(|let\s|\$)/u.test(statement)
+      ? /([A-Za-z_]\w*)\s*(?:\+\+|--|[-+*/%]?=(?!=))/gu
+      : /^(?:getopts|mapfile|read|readarray|unset)\s|^printf\s+-v\s/u.test(statement)
+        ? /\b([A-Za-z_]\w*)/gu
+        : null;
+    if (changed) return [...statement.matchAll(changed)].map((match) => set(match[1]!, UNKNOWN));
+    const declares = /^(?:declare|export|local|readonly|typeset)\s+(?:-\S+\s+)*/u.exec(statement);
+    const { words, end } = assignedWords(statement, declares?.[0].length);
+    // `CI=1 npm test` sets it for that command only.
+    if (end < statement.length) return [];
+    return words.map(({ name, value, adds }) =>
+      set(name, adds ? UNKNOWN : plainValue(value, valueOf)),
+    );
+  });
+  return { values, setBy };
+}
+
+/** How many values a loop can go through and still be read one by one. */
+const MAX_READINGS = 60;
+
+function loopValues(list: string, valueOf: ValueOf): string[] {
+  const words = withVariables(list, valueOf).match(/(?:"[^"]*"|'[^']*'|[^\s"'])+/gu) ?? [];
+  const values = words.map((word) => plainValue(word, () => undefined));
+  const readable = values.every((value) => known(pathBasename(value)) && !/[{}]/u.test(value));
+  return values.length > 0 && values.length <= MAX_READINGS && readable ? values : [UNKNOWN];
+}
+
+/** A statement with its variables filled in, once for each value a loop gives. */
+interface ReadStatement {
+  readonly statement: string;
+  readonly readings: ReadonlyArray<string>;
+  /** Whether a loop's names hold spaces, so words do not part them. */
+  readonly spaced: boolean;
+}
+
+function readStatements(statements: ReadonlyArray<string>): ReadStatement[] {
+  const { values, setBy } = readVariables(statements);
+  const powershell = statements.some((statement) => POWERSHELL.test(statement));
+  const held = new Set<string>();
+  const loops = new Map<string, string[]>();
+  const valueOf: ValueOf = (name) => (held.has(name) ? values.get(name) : undefined);
+  // The loops the text is inside, by their variable.
+  const open: (string | null)[] = [];
+  let next: string | null = null;
+
+  return statements.flatMap((statement, index) => {
+    const header = LOOP_HEADER.exec(statement);
+    if (header) {
+      next = header[1]!;
+      loops.set(next, values.has(next) ? [UNKNOWN] : loopValues(header[2] ?? "", valueOf));
+      return [];
+    }
+    if (statement === "do") {
+      open.push(next);
+      next = null;
+      return [];
+    }
+    if (statement === "done") {
+      // A `break` can leave any of the values behind.
+      const ended = open.pop();
+      if (ended) loops.set(ended, [UNKNOWN]);
+      return [];
+    }
+    for (const name of setBy[index]!) held.add(name);
+
+    // `$run = gh run view $id` runs a command, and `$copy = $name` does not.
+    const assigned = /^\$[\w:.]+\s*=\s*/u.exec(statement)?.[0] ?? "";
+    if (assigned && !/^[A-Za-z]/u.test(statement.slice(assigned.length))) return [];
+    // PowerShell prints a `$name` that comes first, where bash runs it.
+    const printed = powershell && !assigned ? (/^\$\w+/u.exec(statement)?.[0] ?? "") : "";
+    const body = statement.slice(assigned.length + printed.length);
+    const looped = new Set<string>();
+    withVariables(
+      body,
+      (name) => {
+        if (loops.has(name)) looped.add(name);
+        return undefined;
+      },
+      powershell,
+    );
+    let choices: ReadonlyMap<string, string>[] = [new Map()];
+    for (const name of looped) {
+      const each = loops.get(name)!;
+      choices =
+        choices.length * each.length > MAX_READINGS
+          ? choices.map((choice) => new Map([...choice, [name, UNKNOWN]]))
+          : choices.flatMap((choice) => each.map((value) => new Map([...choice, [name, value]])));
+    }
+    const start = assigned + (printed && UNKNOWN);
+    return [
+      {
+        statement,
+        readings: choices.map(
+          (choice) =>
+            start + withVariables(body, (name) => choice.get(name) ?? valueOf(name), powershell),
+        ),
+        spaced: choices.some((choice) => [...choice.values()].some((value) => value.includes(" "))),
+      },
+    ];
+  });
 }
 
 function firstPipelineStage(statement: string): string {
@@ -359,14 +621,8 @@ function firstPipelineStage(statement: string): string {
 }
 
 function tokenizeShell(stage: string): string[] {
-  const tokens: string[] = [];
-  for (const match of stage.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'|(\S+)/gu)) {
-    const token = match[1] ?? match[2] ?? match[3];
-    if (token !== undefined) {
-      tokens.push(token);
-    }
-  }
-  return tokens;
+  const words = stage.match(/(?:"(?:[^"\\]|\\.)*"|'[^']*'|\\\S|[^\s"'])+|["']\S*/gu) ?? [];
+  return words.map((word) => word.replace(/"((?:[^"\\]|\\.)*)"|'([^']*)'/gsu, "$1$2"));
 }
 
 /** The file `> file` or `>> file` writes, but not the harmless `2>&1`,
@@ -632,13 +888,14 @@ function firstPathArg(args: ReadonlyArray<string>): string | null {
 function namedTarget(args: ReadonlyArray<string>): string | null {
   const plain = args.filter((arg) => !arg.startsWith("-") && !/^\d+$/u.test(arg));
   const target = firstPathArg(args) ?? plain.at(-1) ?? null;
-  // In a loop the name is often only a variable, which tells the reader nothing.
-  return target && /^\$(?:\w+|\{\w+\})$/u.test(target) ? null : target;
+  return target && known(pathBasename(target)) ? target : null;
 }
 
 function targetName(args: ReadonlyArray<string>, fallback: string): string {
-  const path = firstPathArg(args) ?? args.find((arg) => !arg.startsWith("-")) ?? null;
-  return path ? truncate(pathBasename(path), 48) : fallback;
+  const first = args.find((arg) => !arg.startsWith("-"));
+  // `cp $from notes.md` copies the first one, whatever it is called.
+  const path = first?.includes(UNKNOWN) ? first : (firstPathArg(args) ?? first);
+  return truncate(known(path && pathBasename(path)) ?? fallback, 48);
 }
 
 const CHECK_WORDS: Readonly<Record<CheckKind, string>> = {
@@ -779,7 +1036,7 @@ function packageManagerIntent(name: string, args: ReadonlyArray<string>): ShellI
       weight: 2,
     };
   }
-  const packages = positionalArgs(name, args).slice(1);
+  const packages = positionalArgs(name, args).slice(1).filter(known);
   const named = packages.length > 0 ? joinWords(packages.slice(0, 2)) : "packages";
   if (["add", "install"].includes(lower)) {
     return { kind: "change", phrase: phrase(`Added ${named}`, `Adding ${named}`), weight: 2 };
@@ -804,7 +1061,7 @@ function packageManagerIntent(name: string, args: ReadonlyArray<string>): ShellI
   if (["-v", "--version", "why", "list", "ls", "outdated", "view", "info"].includes(lower)) {
     return { kind: "env" };
   }
-  const shown = truncate(script, 40);
+  const shown = truncate(known(script) ?? "a script", 40);
   return { kind: "change", phrase: phrase(`Ran ${shown}`, `Running ${shown}`), weight: 1 };
 }
 
@@ -819,7 +1076,7 @@ function vpIntent(args: ReadonlyArray<string>): ShellIntent | null {
   if (check) {
     return { kind: "check", check, writes: check === "format" && !hasFlag(args, "--check") };
   }
-  const shown = truncate(script || "vp", 40);
+  const shown = truncate(known(script) ?? "vp", 40);
   return { kind: "change", phrase: phrase(`Ran ${shown}`, `Running ${shown}`), weight: 1 };
 }
 
@@ -828,13 +1085,12 @@ function commitMessage(args: ReadonlyArray<string>): string | null {
     const arg = args[index]!;
     if (arg === "-m" || arg === "--message" || /^-[a-z]*m$/u.test(arg)) {
       const message = args[index + 1];
-      if (message && !message.startsWith("$(")) {
-        return truncate(message.split(/\r?\n/u)[0] ?? message, 60);
-      }
-      return null;
+      const subject = known(message?.split(/\r?\n/u)[0]);
+      return subject && truncate(subject, 60);
     }
     if (arg.startsWith("--message=")) {
-      return truncate(arg.slice("--message=".length), 60);
+      const subject = known(arg.slice("--message=".length));
+      return subject && truncate(subject, 60);
     }
   }
   return null;
@@ -845,7 +1101,9 @@ function gitIntent(args: ReadonlyArray<string>): ShellIntent {
   const sub = positional[0]?.toLowerCase() ?? "";
   const rest = positional.slice(1);
   const subArgs = args.slice(args.indexOf(positional[0] ?? "") + 1);
-  const target = rest[0] ? truncate(rest[0], 40) : null;
+  const target = known(rest[0]) && truncate(rest[0]!, 40);
+  // A path can end in a known name under a folder nobody can read.
+  const file = known(rest[0] && pathBasename(rest[0]));
   const look = (past: string, live: string): ShellIntent => ({
     kind: "git",
     phrase: phrase(past, live),
@@ -870,11 +1128,11 @@ function gitIntent(args: ReadonlyArray<string>): ShellIntent {
       return look("Looked at a commit", "Looking at a commit");
     case "blame":
       return look(
-        `Checked who changed ${target ? pathBasename(target) : "a file"}`,
-        `Checking who changed ${target ? pathBasename(target) : "a file"}`,
+        `Checked who changed ${file ?? "a file"}`,
+        `Checking who changed ${file ?? "a file"}`,
       );
     case "grep":
-      return { kind: "search", query: rest[0] ?? null };
+      return { kind: "search", query: knownQuery(rest[0]) };
     case "rev-parse":
     case "ls-files":
     case "ls-tree":
@@ -889,13 +1147,21 @@ function gitIntent(args: ReadonlyArray<string>): ShellIntent {
       return look("Checked git", "Checking git");
     case "branch":
       if (hasFlag(subArgs, "-d", "-D", "--delete")) {
-        return change(`Deleted branch ${target ?? ""}`.trim(), "Deleting a branch", 3);
+        return change(
+          `Deleted ${target ? `branch ${target}` : "a branch"}`,
+          "Deleting a branch",
+          3,
+        );
       }
       if (hasFlag(subArgs, "-m", "-M", "--move")) {
         return change("Renamed a branch", "Renaming a branch", 2);
       }
       return rest.length > 0 && !hasFlag(subArgs, "--list", "-l", "--contains", "--merged")
-        ? change(`Created branch ${target}`, `Creating branch ${target}`, 2)
+        ? change(
+            `Created ${target ? `branch ${target}` : "a branch"}`,
+            `Creating ${target ? `branch ${target}` : "a branch"}`,
+            2,
+          )
         : look("Checked branches", "Checking branches");
     case "remote":
       return rest.length === 0 || rest[0] === "get-url" || rest[0] === "show"
@@ -917,7 +1183,7 @@ function gitIntent(args: ReadonlyArray<string>): ShellIntent {
     case "tag":
       return rest.length === 0 || hasFlag(subArgs, "-l", "--list")
         ? look("Checked tags", "Checking tags")
-        : change(`Tagged ${target}`, `Tagging ${target}`, 2);
+        : change(`Tagged ${target ?? "a commit"}`, `Tagging ${target ?? "a commit"}`, 2);
     case "worktree":
       return rest[0] === "list"
         ? look("Checked worktrees", "Checking worktrees")
@@ -939,7 +1205,7 @@ function gitIntent(args: ReadonlyArray<string>): ShellIntent {
         : change("Committed changes", "Committing", 3);
     }
     case "push": {
-      const branch = rest[1] && rest[1] !== "HEAD" ? truncate(rest[1], 40) : null;
+      const branch = rest[1] === "HEAD" ? null : known(rest[1]) && truncate(rest[1]!, 40);
       return change(branch ? `Pushed ${branch}` : "Pushed changes", "Pushing", 4);
     }
     case "pull":
@@ -951,20 +1217,18 @@ function gitIntent(args: ReadonlyArray<string>): ShellIntent {
     case "switch": {
       const created = flagValue(subArgs, "-b", "-B", "-c", "-C");
       if (created) {
-        return change(`Created branch ${truncate(created, 40)}`, "Creating a branch", 2);
+        const branch = known(created) ? `branch ${truncate(created, 40)}` : "a branch";
+        return change(`Created ${branch}`, "Creating a branch", 2);
       }
-      if (subArgs.includes("--") || (target && /\.[A-Za-z0-9]{1,8}$/u.test(target))) {
-        const file = subArgs[subArgs.indexOf("--") + 1] ?? target ?? "files";
-        return change(`Restored ${pathBasename(file)}`, `Restoring ${pathBasename(file)}`, 2);
+      if (subArgs.includes("--") || (file && /\.[A-Za-z0-9]{1,8}$/u.test(file))) {
+        const path = subArgs.includes("--") ? subArgs[subArgs.indexOf("--") + 1] : rest[0];
+        const restored = known(path && pathBasename(path)) ?? "files";
+        return change(`Restored ${restored}`, `Restoring ${restored}`, 2);
       }
       return change(`Switched to ${target ?? "a branch"}`, "Switching branches", 2);
     }
     case "restore":
-      return change(
-        `Restored ${target ? pathBasename(target) : "files"}`,
-        `Restoring ${target ? pathBasename(target) : "files"}`,
-        2,
-      );
+      return change(`Restored ${file ?? "files"}`, `Restoring ${file ?? "files"}`, 2);
     case "merge":
       return hasFlag(subArgs, "--abort")
         ? change("Stopped the merge", "Stopping the merge", 2)
@@ -977,39 +1241,29 @@ function gitIntent(args: ReadonlyArray<string>): ShellIntent {
           : change(`Rebased onto ${target ?? "a branch"}`, "Rebasing", 3);
     case "reset":
       return hasFlag(subArgs, "--hard")
-        ? change(`Reset to ${target ?? "HEAD"}`, "Resetting", 4)
+        ? change(`Reset to ${target ?? (rest[0] ? "a commit" : "HEAD")}`, "Resetting", 4)
         : change("Unstaged changes", "Unstaging changes", 1);
     case "cherry-pick":
       return change(`Cherry-picked ${target ?? "a commit"}`, "Cherry-picking", 3);
     case "revert":
       return change(`Reverted ${target ?? "a commit"}`, "Reverting", 3);
     case "rm":
-      return change(
-        `Removed ${target ? pathBasename(target) : "files"} from git`,
-        "Removing files from git",
-        2,
-      );
+      return change(`Removed ${file ?? "files"} from git`, "Removing files from git", 2);
     case "mv":
       return change("Moved files in git", "Moving files in git", 2);
     case "clean":
       return change("Removed untracked files", "Removing untracked files", 3);
     case "clone":
-      return change(
-        `Cloned ${target ? pathBasename(target).replace(/\.git$/u, "") : "a repo"}`,
-        "Cloning",
-        2,
-      );
+      return change(`Cloned ${file?.replace(/\.git$/u, "") ?? "a repo"}`, "Cloning", 2);
     case "init":
       return change("Created a git repo", "Creating a git repo", 2);
     case "apply":
     case "am":
       return change("Applied a patch", "Applying a patch", 2);
-    default:
-      return change(
-        `Ran git ${truncate(sub || "command", 24)}`,
-        `Running git ${truncate(sub || "command", 24)}`,
-        1,
-      );
+    default: {
+      const shown = truncate(known(sub) ?? "command", 24);
+      return change(`Ran git ${shown}`, `Running git ${shown}`, 1);
+    }
   }
 }
 
@@ -1081,7 +1335,7 @@ function githubIntent(args: ReadonlyArray<string>): ShellIntent {
     }
   }
   if (group === "run") {
-    const run = positional[2] ? `CI run ${truncate(positional[2], 16)}` : "a CI run";
+    const run = known(positional[2]) ? `CI run ${truncate(positional[2]!, 16)}` : "a CI run";
     switch (action) {
       case "view":
         return look(`Checked ${run}`, `Checking ${run}`);
@@ -1134,13 +1388,13 @@ function githubIntent(args: ReadonlyArray<string>): ShellIntent {
   if (group === "release" && action === "create") {
     return change("Published a release", "Publishing a release", 4);
   }
-  const shown = truncate([group, action].filter(Boolean).join(" ") || "command", 30);
+  const shown = truncate([group, action].filter(known).join(" ") || "command", 30);
   return change(`Ran gh ${shown}`, `Running gh ${shown}`, 2);
 }
 
 function requestIntent(name: string, args: ReadonlyArray<string>): ShellIntent {
   const url = args.find((arg) => /^https?:\/\//iu.test(arg)) ?? flagValue(args, "-Uri");
-  const host = url ? urlLabel(url) : null;
+  const host = url ? urlLabel(url.split(UNKNOWN)[0]!) : null;
   const method =
     flagValue(args, "-X", "--request", "-Method")?.toUpperCase() ??
     (hasFlag(args, "-d", "--data", "--data-raw", "--data-binary", "-F", "--form", "-T", "-Body")
@@ -1169,11 +1423,8 @@ function scriptIntent(name: string, args: ReadonlyArray<string>): ShellIntent | 
       if (check) {
         return { kind: "check", check, writes: false };
       }
-      return {
-        kind: "change",
-        phrase: phrase(`Ran ${truncate(module, 30)}`, `Running ${truncate(module, 30)}`),
-        weight: 1,
-      };
+      const shown = truncate(known(module) ?? "a Python module", 30);
+      return { kind: "change", phrase: phrase(`Ran ${shown}`, `Running ${shown}`), weight: 1 };
     }
   }
   if (
@@ -1189,8 +1440,9 @@ function scriptIntent(name: string, args: ReadonlyArray<string>): ShellIntent | 
     return packageManagerIntent("bun", args);
   }
   const script = args.find((arg) => !arg.startsWith("-") && SCRIPT_FILE_PATTERN.test(arg));
-  if (script) {
-    const file = truncate(pathBasename(script), 40);
+  const scriptName = known(script && pathBasename(script));
+  if (scriptName) {
+    const file = truncate(scriptName, 40);
     return { kind: "change", phrase: phrase(`Ran ${file}`, `Running ${file}`), weight: 1 };
   }
   const inline = SCRIPT_RUNNERS[name] ?? "a script";
@@ -1199,11 +1451,18 @@ function scriptIntent(name: string, args: ReadonlyArray<string>): ShellIntent | 
 
 function fileOpIntent(name: string, args: ReadonlyArray<string>): ShellIntent | null {
   const target = targetName(args, "files");
+  const oneTarget = targetName(args, "a file");
+  const appName = targetName(args, "an app");
   const change = (past: string, live: string, weight = 2): ShellIntent => ({
     kind: "change",
     phrase: phrase(past, live),
     weight,
   });
+  const createdFolder = () => {
+    const folder = targetName(args, "");
+    const shown = folder ? `folder ${folder}` : "a folder";
+    return change(`Created ${shown}`, `Creating ${shown}`, 1);
+  };
   switch (name) {
     case "rm":
     case "del":
@@ -1215,14 +1474,14 @@ function fileOpIntent(name: string, args: ReadonlyArray<string>): ShellIntent | 
       return change(`Deleted ${target}`, `Deleting ${target}`);
     case "mkdir":
     case "md":
-      return change(`Created folder ${target}`, `Creating folder ${target}`, 1);
+      return createdFolder();
     case "new-item":
     case "ni":
       return /^directory$/iu.test(flagValue(args, "-ItemType", "-Type") ?? "")
-        ? change(`Created folder ${target}`, `Creating folder ${target}`, 1)
-        : change(`Created ${target}`, `Creating ${target}`);
+        ? createdFolder()
+        : change(`Created ${oneTarget}`, `Creating ${oneTarget}`);
     case "touch":
-      return change(`Created ${target}`, `Creating ${target}`);
+      return change(`Created ${oneTarget}`, `Creating ${oneTarget}`);
     case "cp":
     case "copy":
     case "copy-item":
@@ -1244,7 +1503,7 @@ function fileOpIntent(name: string, args: ReadonlyArray<string>): ShellIntent | 
     case "add-content":
     case "ac":
     case "tee":
-      return change(`Wrote ${target}`, `Writing ${target}`);
+      return change(`Wrote ${oneTarget}`, `Writing ${oneTarget}`);
     case "chmod":
     case "chown":
     case "icacls":
@@ -1266,7 +1525,7 @@ function fileOpIntent(name: string, args: ReadonlyArray<string>): ShellIntent | 
       return change("Stopped a process", "Stopping a process");
     case "start-process":
     case "start":
-      return change(`Started ${target}`, `Starting ${target}`);
+      return change(`Started ${appName}`, `Starting ${appName}`);
     default:
       return null;
   }
@@ -1317,14 +1576,19 @@ function classifyTokens(name: string, args: ReadonlyArray<string>): ShellIntent 
   if (name === "sed" && args.some((arg) => /^-[a-z]*i/u.test(arg) || arg === "--in-place")) {
     // The script comes first and the file last: `sed -i 's/a/b/' src/app.ts`.
     const last = args.findLast((arg) => !arg.startsWith("-"));
-    const file = last ? truncate(pathBasename(last), 48) : "a file";
+    const file = truncate(known(last && pathBasename(last)) ?? "a file", 48);
     return { kind: "change", phrase: phrase(`Edited ${file}`, `Editing ${file}`), weight: 2 };
   }
   if (READ_COMMANDS.has(name)) {
-    return { kind: "read", target: namedTarget(args) };
+    // The first word of these says what to print: `sed -n '/^a/,$p' notes.md`.
+    const script = ["awk", "jq", "sed"].includes(name)
+      ? args.findIndex((arg) => !arg.startsWith("-"))
+      : -1;
+    return { kind: "read", target: namedTarget(args.filter((_, index) => index !== script)) };
   }
   if (name === "rg" && hasFlag(args, "--files")) {
-    return { kind: "list", target: firstPathArg(args) };
+    const folder = firstPathArg(args);
+    return { kind: "list", target: folder && known(pathBasename(folder)) ? folder : null };
   }
   if (SEARCH_COMMANDS.has(name)) {
     const explicit = flagValue(args, "-e", "--regexp", "-Pattern");
@@ -1332,7 +1596,7 @@ function classifyTokens(name: string, args: ReadonlyArray<string>): ShellIntent 
       name === "findstr"
         ? args.filter((arg) => !arg.startsWith("/") && !arg.startsWith("-"))
         : positionalArgs(name === "grep" ? "grep" : "rg", args);
-    return { kind: "search", query: explicit ?? positional[0] ?? null };
+    return { kind: "search", query: knownQuery(explicit ?? positional[0]) };
   }
   if (LIST_COMMANDS.has(name)) {
     if (name === "find" && hasFlag(args, "-delete", "-exec", "-execdir")) {
@@ -1375,10 +1639,10 @@ function classifyTokens(name: string, args: ReadonlyArray<string>): ShellIntent 
     }
   }
   const first = args.find((arg) => !arg.startsWith("-"));
-  const shownArg = first
-    ? ` ${truncate(looksLikePath(first) ? pathBasename(first) : first, 32)}`
-    : "";
-  const shown = `${truncate(name, 32)}${shownArg}`;
+  const firstName = known(first && looksLikePath(first) ? pathBasename(first) : first);
+  const shown = known(name)
+    ? `${truncate(name, 32)}${firstName ? ` ${truncate(firstName, 32)}` : ""}`
+    : "a command";
   return { kind: "change", phrase: phrase(`Ran ${shown}`, `Running ${shown}`), weight: 1 };
 }
 
@@ -1396,10 +1660,7 @@ function classifyStatement(statement: string): ShellIntent | null {
       ? classifyStatement(value)
       : null;
   }
-  const tokens = tokenizeShell(stage);
-  while (tokens.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/u.test(tokens[0]!)) {
-    tokens.shift();
-  }
+  const tokens = tokenizeShell(stage.slice(assignedWords(stage).end));
   if (tokens[0] === "&" || tokens[0] === ".") {
     tokens.shift();
   }
@@ -1463,21 +1724,109 @@ function intentPhrase(intent: ShellIntent): Phrase {
   }
 }
 
+/** "Deleted a.log and b.log", then "Deleted a.log and 2 more". */
+function joinTexts(texts: ReadonlyArray<string>, spaced: boolean): string {
+  const [first, second, ...others] = [...new Set(texts)] as [string, ...string[]];
+  if (second === undefined) return first;
+  const counted = / and (\d+) more$/u;
+  if (!spaced && others.length === 0 && !counted.test(first) && !counted.test(second)) {
+    const words = first.split(" ");
+    const rest = second.split(" ");
+    const apart = rest.findIndex((word, index) => word !== words[index]);
+    if (apart > 0) return `${first} and ${rest.slice(apart).join(" ")}`;
+  }
+  const more = others.length + 1 + Number(counted.exec(first)?.[1] ?? 0);
+  return `${first.replace(counted, "")} and ${more} more`;
+}
+
+/** What a loop did with each of its values. Different actions stay apart. */
+function joinPhrases(phrases: ReadonlyArray<Phrase>, spaced: boolean): Phrase[] {
+  const byVerb = new Map<string, Phrase[]>();
+  for (const item of phrases) {
+    const verb = item.past.split(" ")[0]!;
+    byVerb.set(verb, [...(byVerb.get(verb) ?? []), item]);
+  }
+  return [...byVerb.values()].map((same) =>
+    phrase(
+      joinTexts(
+        same.map((item) => item.past),
+        spaced,
+      ),
+      joinTexts(
+        same.map((item) => item.live),
+        spaced,
+      ),
+    ),
+  );
+}
+
+type CheckIntent = Extract<ShellIntent, { kind: "check" }>;
+type ChangeIntent = Extract<ShellIntent, { kind: "change" }>;
+
+/** What one statement does, over every value its loop gives it. */
+interface ClassifiedStatement {
+  /** Names a check, for recognizing reruns: filled in where that is possible. */
+  readonly statement: string;
+  readonly checks: ReadonlyArray<CheckIntent>;
+  readonly changes: ReadonlyArray<ChangeIntent>;
+  readonly looks: ReadonlyArray<ShellIntent>;
+  readonly lookPhrases: ReadonlyArray<Phrase>;
+}
+
+function classifyStatements(statements: ReadonlyArray<string>): ClassifiedStatement[] {
+  return readStatements(statements.flatMap(withSubstitutedStatements)).flatMap(
+    ({ statement, readings, spaced }) => {
+      const byPhrase = new Map<string, ShellIntent>();
+      for (const reading of readings) {
+        const intent = classifyStatement(reading);
+        if (intent) byPhrase.set(intentPhrase(intent).past, intent);
+      }
+      if (byPhrase.size === 0) return [];
+      let intents = [...byPhrase.values()];
+      // `for s in test lint; do npm run $s; done` ends with the last one's exit
+      // code, so it cannot say that they all passed.
+      if (intents.filter((intent) => intent.kind === "check").length > 1) {
+        intents = intents.map((intent) =>
+          intent.kind === "check"
+            ? { kind: "change", phrase: intentPhrase(intent), weight: 1 }
+            : intent,
+        );
+      }
+      const changes = intents.filter((intent) => intent.kind === "change");
+      const looks = intents.filter((intent) => intent.kind !== "check" && intent.kind !== "change");
+      const phrases = joinPhrases(
+        changes.map((change) => change.phrase),
+        spaced,
+      );
+      const weight = Math.max(...changes.map((change) => change.weight));
+      return [
+        {
+          statement: known(readings.join("; ")) ?? statement,
+          checks: intents.filter((intent) => intent.kind === "check"),
+          changes: phrases.map((joined) => ({
+            kind: "change" as const,
+            phrase: joined,
+            weight,
+            joined: phrases.length < changes.length,
+          })),
+          looks,
+          lookPhrases: joinPhrases(looks.map(intentPhrase), spaced),
+        },
+      ];
+    },
+  );
+}
+
 /** One intent standing for several statements (a nested `-Command` body). */
 function summarizeStatements(statements: ReadonlyArray<string>): ShellIntent | null {
-  const intents = statements
-    .flatMap(withSubstitutedStatements)
-    .map(classifyStatement)
-    .filter((intent): intent is ShellIntent => intent !== null);
-  const check = intents.find((intent) => intent.kind === "check");
+  const classified = classifyStatements(statements);
+  const check = classified.find((item) => item.checks.length > 0)?.checks[0];
   if (check) return check;
-  const changes = intents.filter(
-    (intent): intent is Extract<ShellIntent, { kind: "change" }> => intent.kind === "change",
-  );
+  const changes = classified.flatMap((item) => item.changes);
   if (changes.length > 0) {
     return changes.reduce((best, next) => (next.weight >= best.weight ? next : best));
   }
-  return intents[0] ?? null;
+  return classified[0]?.looks[0] ?? null;
 }
 
 function tallyForIntent(intent: ShellIntent): ActivityTallyMark | null {
@@ -1521,28 +1870,24 @@ function withoutHereDocumentBodies(command: string): string {
 
 /** What a shell command does, statement by statement. */
 export function analyzeShellCommand(command: string): ShellCommandAnalysis {
-  const statements = splitShellStatements(withoutHereDocumentBodies(command)).flatMap(
-    withSubstitutedStatements,
-  );
-  const classified = statements
-    .map((statement) => ({ statement, intent: classifyStatement(statement) }))
-    .filter((item): item is { statement: string; intent: ShellIntent } => item.intent !== null);
-  const intents = classified.map((item) => item.intent);
+  const classified = classifyStatements(splitShellStatements(withoutHereDocumentBodies(command)));
   const checks: CheckKind[] = [];
   let formatWrites = false;
   let checkStatement: string | null = null;
-  for (const { statement, intent } of classified) {
-    if (intent.kind !== "check") continue;
-    if (!checks.includes(intent.check)) checks.push(intent.check);
-    formatWrites ||= intent.writes;
-    checkStatement ??= statement;
+  for (const item of classified) {
+    for (const intent of item.checks) {
+      if (!checks.includes(intent.check)) checks.push(intent.check);
+      formatWrites ||= intent.writes;
+      checkStatement ??= item.statement;
+    }
   }
-  const changes = intents.filter(
-    (intent): intent is Extract<ShellIntent, { kind: "change" }> => intent.kind === "change",
-  );
+  const changes = classified.flatMap((item) => item.changes);
   const routine = checks.length === 0 && changes.length === 0;
   const tallies = routine
-    ? intents.map(tallyForIntent).filter((mark): mark is ActivityTallyMark => mark !== null)
+    ? classified
+        .flatMap((item) => item.looks)
+        .map(tallyForIntent)
+        .filter((mark): mark is ActivityTallyMark => mark !== null)
     : [];
 
   let commandPhrase: Phrase;
@@ -1552,14 +1897,16 @@ export function analyzeShellCommand(command: string): ShellCommandAnalysis {
   } else if (changes.length > 0) {
     const main = changes.reduce((best, next) => (next.weight >= best.weight ? next : best));
     const others = changes.length - 1;
+    // "Deleted a.log and b.log, and 1 more step"
+    const and = main.joined ? ", and" : " and";
     commandPhrase =
       others > 0
-        ? phrase(`${main.phrase.past} and ${countWord(others, "more step")}`, main.phrase.live)
+        ? phrase(`${main.phrase.past}${and} ${countWord(others, "more step")}`, main.phrase.live)
         : main.phrase;
-  } else if (intents.length === 0) {
+  } else if (classified.length === 0) {
     commandPhrase = phrase("Checked the environment", "Checking the environment");
   } else {
-    const phrases = intents.map(intentPhrase);
+    const phrases = classified.flatMap((item) => item.lookPhrases);
     const shown = phrases.slice(0, 2);
     const hidden = phrases.length - shown.length;
     const past = joinWords([
