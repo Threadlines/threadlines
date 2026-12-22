@@ -42,7 +42,7 @@ export interface CheckResult {
   /** What the command set up first: its folders and exported variables. */
   readonly setup: string;
   readonly failed: ReadonlyArray<CheckKind>;
-  /** False while it runs, and when nobody saw it end. */
+  /** False while it runs, when nobody saw it end, and when it was stopped. */
   readonly ended: boolean;
 }
 
@@ -276,36 +276,67 @@ function isRerun(before: CheckResult, after: CheckResult): boolean {
   return agree(before.cwd, after.cwd) && agree(before.setup, after.setup);
 }
 
+/** Whether anybody can say how the checks went. One that did not end can still
+ *  have printed a failure. */
+function hasResult({ ended, failed }: CheckResult): boolean {
+  return ended || failed.length > 0;
+}
+
+/** The runs without a result, unless a later rerun has one. */
+export function unfinishedCheckRuns<T extends { readonly result: CheckResult }>(
+  runs: ReadonlyArray<T>,
+): T[] {
+  const withResult = new Map<string, number[]>();
+  runs.forEach(({ result }, index) => {
+    if (hasResult(result)) {
+      withResult.set(result.key, [...(withResult.get(result.key) ?? []), index]);
+    }
+  });
+  return runs.filter(
+    ({ result }, index) =>
+      !hasResult(result) &&
+      !withResult
+        .get(result.key)
+        ?.some((other) => other > index && isRerun(result, runs[other]!.result)),
+  );
+}
+
 /**
  * The results that still stand: the last one of each check, without the
- * failures that later runs settled. In the order the checks first ran.
+ * failures that later runs settled. In the order the checks first ran. A run
+ * without a result is no reason to drop an earlier one.
  */
 export function standingCheckResults<T extends { readonly result: CheckResult }>(
   runs: ReadonlyArray<T>,
 ): T[] {
-  const latest: number[] = [];
+  const latest: { readonly run: T; readonly index: number; readonly result: CheckResult }[] = [];
   const slotsByKey = new Map<string, number[]>();
-  runs.forEach(({ result }, index) => {
+  runs.forEach((run, index) => {
+    const { result } = run;
+    if (!hasResult(result)) return;
     const slots = slotsByKey.get(result.key) ?? [];
-    const slot = slots.find((candidate) => isRerun(runs[latest[candidate]!]!.result, result));
+    const slot = slots.find((candidate) => isRerun(latest[candidate]!.result, result));
     if (slot === undefined) {
       slotsByKey.set(result.key, [...slots, latest.length]);
-      latest.push(index);
-    } else {
-      latest[slot] = index;
+      latest.push({ run, index, result });
+      return;
     }
+    // One that did not end may not have come to what failed before.
+    const failed = result.ended
+      ? result.failed
+      : [...new Set([...latest[slot]!.result.failed, ...result.failed])];
+    latest[slot] = { run, index, result: { ...result, failed } };
   });
-  const passing = latest.filter((index) => {
-    const { ended, failed, scopes } = runs[index]!.result;
-    return ended && scopes.some((scope) => scope !== null && !failed.includes(scope.check));
-  });
+  const passing = latest.filter(
+    ({ result: { ended, failed, scopes } }) =>
+      ended && scopes.some((scope) => scope !== null && !failed.includes(scope.check)),
+  );
   return latest
-    .filter((index) => {
-      const { result } = runs[index]!;
-      const later = passing.filter((other) => other > index).map((other) => runs[other]!.result);
+    .filter(({ index, result }) => {
+      const later = passing.filter((other) => other.index > index).map((other) => other.result);
       return result.failed.length === 0 || !isSettled(result, later);
     })
-    .map((index) => runs[index]!);
+    .map(({ run }) => run);
 }
 
 /** The folders a command goes to and the variables it exports, in order. */

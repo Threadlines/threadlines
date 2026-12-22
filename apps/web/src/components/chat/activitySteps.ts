@@ -46,7 +46,13 @@ import {
   urlLabel,
   type Phrase,
 } from "./activityWording";
-import { checkScope, setupOf, standingCheckResults, type CheckResult } from "./checkScope";
+import {
+  checkScope,
+  setupOf,
+  standingCheckResults,
+  unfinishedCheckRuns,
+  type CheckResult,
+} from "./checkScope";
 import {
   analyzeShellCommand,
   checkKindsOfKey,
@@ -54,6 +60,7 @@ import {
   checkWords,
   failedChecksInOutput,
   firstFailureLine,
+  unfinishedCheckLabel,
   type CheckKind,
 } from "./shellCommands";
 
@@ -314,7 +321,7 @@ export function commandCheckResult(input: {
   readonly cwd: string | undefined;
   readonly failed: boolean;
   readonly running?: boolean | undefined;
-  readonly endUnseen?: boolean | undefined;
+  readonly unfinished?: boolean | undefined;
   readonly output: string | undefined;
 }): CheckResult | null {
   const check = commandCheck(input.command);
@@ -324,7 +331,7 @@ export function commandCheckResult(input: {
       scopes: check.scopes,
       cwd: input.cwd ?? "",
       setup: check.setup,
-      ended: !input.running && !input.endUnseen,
+      ended: !input.running && !input.unfinished,
       failed: input.failed
         ? check.checks
         : input.running
@@ -344,7 +351,7 @@ export function commandStepDraft(input: {
   readonly exitCode: number | undefined;
   readonly cwd?: string | undefined;
   readonly running?: boolean;
-  readonly endUnseen?: boolean | undefined;
+  readonly unfinished?: WorkLogEntry["unfinished"];
 }): StepDraft {
   const analysis = analyzeShellCommand(input.command);
   const described = input.description ? describeAgentLabel(input.description) : null;
@@ -358,9 +365,20 @@ export function commandStepDraft(input: {
     cwd: input.cwd,
     failed: input.failed,
     running: input.running,
-    endUnseen: input.endUnseen,
+    unfinished: input.unfinished !== undefined,
     output: input.output,
   });
+  if (result && !result.ended && result.failed.length === 0) {
+    return {
+      routine: false,
+      // Once the chat moved on, a tick would say that it passed.
+      icon: input.running ? "check" : "command",
+      label: unfinishedCheckLabel(analysis.checks, input.unfinished === "stopped"),
+      liveLabel: described?.live ?? analysis.phrase.live,
+      detail,
+      checkResult: result,
+    };
+  }
   if (result) {
     const failed = result.failed.length > 0;
     const hidden = input.failed ? [] : result.failed;
@@ -1795,7 +1813,7 @@ export function activityStepFromWorkLogEntry(
     step.icon === "command" &&
     command &&
     !entry.blocked &&
-    (failed || entry.executionState === "completed") &&
+    (failed || (entry.executionState === "completed" && !entry.unfinished)) &&
     !command.endsWith("...") &&
     !command.endsWith("…")
   ) {
@@ -1898,7 +1916,7 @@ function entryDraft(entry: WorkLogEntry, options: ActivityStepOptions, failed: b
       output: entry.outputPreview,
       exitCode: entry.exitCode,
       cwd: entry.commandCwd,
-      endUnseen: entry.endUnseen,
+      unfinished: entry.unfinished,
       running: entry.executionState === "running",
     });
   }
@@ -2132,6 +2150,8 @@ export interface TranscriptToolCall {
   readonly output?: string | undefined;
   readonly failed?: boolean | undefined;
   readonly running?: boolean | undefined;
+  /** It, or a call made along with it, went on in the background. */
+  readonly wentToBackground?: boolean | undefined;
 }
 
 export function activityStepFromTranscriptTool(
@@ -2160,6 +2180,7 @@ export function activityStepFromTranscriptTool(
         output: call.output,
         exitCode: undefined,
         running: timing.running,
+        unfinished: call.wentToBackground ? "running" : undefined,
       }),
       timing,
     );
@@ -2541,9 +2562,10 @@ export function summarizeStretch(
       });
     }
   }
-  const checks = standingCheckResults(
-    notable.flatMap((step) => (step.checkResult ? [{ step, result: step.checkResult }] : [])),
-  ).map(({ step }) => step);
+  const checkRuns = notable.flatMap((step) =>
+    step.checkResult ? [{ step, result: step.checkResult }] : [],
+  );
+  const checks = standingCheckResults(checkRuns).map(({ step }) => step);
   const passed = checks.filter((step) => step.tone !== "fail");
   if (passed.length === 1) {
     parts.push({ id: "passed", text: passed[0]!.label, tone: "neutral" });
@@ -2554,6 +2576,10 @@ export function summarizeStretch(
   for (const step of checks) {
     if (step.tone === "fail")
       parts.push({ id: `check:${step.checkKey}`, text: step.label, tone: "fail" });
+  }
+  // "Started tests", once however many of them there are.
+  for (const text of new Set(unfinishedCheckRuns(checkRuns).map(({ step }) => step.label))) {
+    parts.push({ id: `unfinished:${text}`, text, tone: "neutral" });
   }
   // Keep every attempt in the expanded list. Only an identical, completed
   // command in this stretch can replace a failed attempt in the summary.
