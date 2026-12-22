@@ -5466,6 +5466,138 @@ describe("ClaudeAdapterLive", () => {
     );
   });
 
+  // Claude's longer notes to the user between tool calls arrive as a second
+  // thinking block, right after the reasoning one and before the tool call.
+  type ReplyBlock = "tool" | "text" | "unfinished" | { readonly thinking: string };
+  const INTERRUPTED = "This part of the response was interrupted before it finished.";
+  const progressNoteCases: ReadonlyArray<{
+    readonly name: string;
+    readonly replies: ReadonlyArray<ReadonlyArray<ReplyBlock>>;
+    readonly reasoning: ReadonlyArray<string>;
+    readonly messages: ReadonlyArray<string>;
+  }> = [
+    {
+      name: "a note before a tool call becomes a message",
+      replies: [
+        [{ thinking: "Weighing the options." }, { thinking: "Two callers left." }, "tool"],
+        // The next reply starts over: its first thinking block is reasoning.
+        [{ thinking: "Checking the result." }, "tool"],
+      ],
+      reasoning: ["Weighing the options.", "Checking the result."],
+      messages: ["Two callers left."],
+    },
+    {
+      name: "an empty note and one cut short show nothing",
+      replies: [
+        [{ thinking: "One." }, { thinking: "" }, "tool"],
+        [{ thinking: "Two." }, { thinking: INTERRUPTED }, "tool"],
+      ],
+      reasoning: ["One.", "Two."],
+      messages: [],
+    },
+    {
+      name: "a second block with no tool call after it stays reasoning",
+      replies: [
+        [{ thinking: "One." }, { thinking: "Two." }, { thinking: "Three." }, "text"],
+        [{ thinking: "Four." }, { thinking: "Five." }],
+        [{ thinking: "Six." }, { thinking: "Seven." }],
+      ],
+      reasoning: ["One.", "Two.", "Three.", "Four.", "Five.", "Six.", "Seven."],
+      messages: ["Done."],
+    },
+    {
+      name: "a note from a reply Claude gave up on never shows",
+      replies: [[{ thinking: "One." }, "unfinished"], ["text"]],
+      reasoning: ["One."],
+      messages: ["Done."],
+    },
+  ];
+  for (const { name, replies, reasoning, messages } of progressNoteCases) {
+    it.effect(`keeps reasoning and progress notes apart: ${name}`, () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        const runtimeEventsFiber = yield* adapter.streamEvents.pipe(
+          Stream.takeUntil((event) => event.type === "turn.completed"),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        const session = yield* adapter.startSession({
+          threadId: THREAD_ID,
+          provider: ProviderDriverKind.make("claudeAgent"),
+          runtimeMode: "full-access",
+        });
+        yield* adapter.sendTurn({ threadId: session.threadId, input: "hello", attachments: [] });
+
+        let sent = 0;
+        const emit = (event: unknown) =>
+          harness.query.emit({
+            type: "stream_event",
+            session_id: "sdk-session-notes",
+            uuid: `stream-${sent++}`,
+            parent_tool_use_id: null,
+            event,
+          } as unknown as SDKMessage);
+        const emitBlock = (index: number, block: ReplyBlock) => {
+          const start = (content_block: unknown) =>
+            emit({ type: "content_block_start", index, content_block });
+          const delta = (value: unknown) =>
+            emit({ type: "content_block_delta", index, delta: value });
+          if (block === "tool") {
+            const id = `tool-${sent}`;
+            start({ type: "tool_use", id, name: "Grep", input: { pattern: "foo" } });
+          } else if (block === "text") {
+            start({ type: "text", text: "" });
+            delta({ type: "text_delta", text: "Done." });
+          } else {
+            start({ type: "thinking", thinking: "", signature: "" });
+            const thinking = block === "unfinished" ? "Half a note" : block.thinking;
+            if (thinking.length > 0) delta({ type: "thinking_delta", thinking: `${thinking}  ` });
+          }
+          if (block !== "unfinished") emit({ type: "content_block_stop", index });
+        };
+        for (const blocks of replies) {
+          emit({ type: "message_start", message: {} });
+          for (const [index, block] of blocks.entries()) emitBlock(index, block);
+        }
+        harness.query.emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          errors: [],
+          session_id: "sdk-session-notes",
+          uuid: "result-notes",
+        } as unknown as SDKMessage);
+
+        const events = Array.from(yield* Fiber.join(runtimeEventsFiber));
+        const itemsOf = (type: "item.started" | "item.completed", itemType: string) =>
+          events.flatMap((event) =>
+            event.type === type && event.payload.itemType === itemType ? [event] : [],
+          );
+        assert.deepEqual(
+          itemsOf("item.completed", "reasoning").map((event) => event.payload.data),
+          reasoning.map((summary) => ({ summary })),
+        );
+        assert.deepEqual(
+          itemsOf("item.started", "reasoning").map((event) => event.itemId),
+          itemsOf("item.completed", "reasoning").map((event) => event.itemId),
+        );
+        assert.deepEqual(
+          events.flatMap((event) =>
+            event.type === "content.delta" && event.payload.streamKind === "assistant_text"
+              ? [event.payload.delta]
+              : [],
+          ),
+          [...messages],
+        );
+        assert.equal(itemsOf("item.completed", "assistant_message").length, messages.length);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+  }
+
   it.effect("streams estimated file-change stats while an Edit input is still streaming", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {

@@ -472,6 +472,10 @@ interface ClaudeTurnState {
   readonly assistantTextBlockOrder: Array<AssistantTextBlockState>;
   /** Thinking blocks still streaming, by content block index. */
   readonly thinkingBlocks: Map<number, ThinkingBlockState>;
+  /** Index of the reply's newest content block, while that is a readable thinking block. */
+  newestThinkingBlockIndex?: number | undefined;
+  /** A finished block that is a progress note if a tool call comes next (see `isPossibleNote`). */
+  heldNote?: { readonly itemId: string; readonly blockIndex: number; readonly text: string };
   readonly capturedProposedPlanKeys: Set<string>;
   nextSyntheticAssistantBlockIndex: number;
   thinkingTokensEstimate?: number;
@@ -495,8 +499,13 @@ interface ClaudeTurnState {
  *  its start and stop alone say Claude is thinking. */
 interface ThinkingBlockState {
   readonly itemId: string;
+  /** Maybe a note to the user, not reasoning (see `isPossibleNote`). */
+  readonly possibleNote: boolean;
   summary: string;
 }
+
+/** What the API writes in a progress note's place when the reply was cut short. */
+const INTERRUPTED_PROGRESS_NOTE = "This part of the response was interrupted before it finished.";
 
 interface AssistantTextBlockState {
   readonly itemId: string;
@@ -5670,9 +5679,75 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     });
   });
 
+  /**
+   * Whether the thinking block starting at `blockIndex` may be a progress note.
+   * Since Opus 5.5 and Fable 5.1, Claude's longer notes to the user between
+   * tool calls arrive as a thinking block of their own, right after the
+   * reasoning block and before the tool call. Nothing on the block says so,
+   * only its place does. Half of that place is known when it starts, so it is
+   * held until the next block settles it (`settleHeldNote`).
+   */
+  const isPossibleNote = (turnState: ClaudeTurnState, blockIndex: number) =>
+    turnState.newestThinkingBlockIndex === blockIndex - 1;
+
+  const startReasoningItem = Effect.fnUntraced(function* (
+    context: ClaudeSessionContext,
+    turnState: ClaudeTurnState,
+    itemId: string,
+    raw: { readonly method: string; readonly payload: unknown },
+  ) {
+    const stamp = yield* makeEventStamp();
+    yield* offerRuntimeEvent({
+      type: "item.started",
+      eventId: stamp.eventId,
+      provider: PROVIDER,
+      createdAt: stamp.createdAt,
+      threadId: context.session.threadId,
+      turnId: turnState.turnId,
+      itemId: asRuntimeItemId(itemId),
+      payload: {
+        itemType: "reasoning",
+        status: "inProgress",
+        title: "Thinking",
+      },
+      providerRefs: nativeProviderRefs(context),
+      raw: { source: "claude.sdk.message", ...raw },
+    });
+  });
+
+  /** The whole summary rides on the completion, including the tail the
+   *  throttled activity stream has not shown yet. */
+  const completeReasoningItem = Effect.fnUntraced(function* (
+    context: ClaudeSessionContext,
+    turnState: ClaudeTurnState,
+    itemId: string,
+    summary: string,
+    raw: { readonly method: string; readonly payload: unknown },
+  ) {
+    const stamp = yield* makeEventStamp();
+    yield* offerRuntimeEvent({
+      type: "item.completed",
+      eventId: stamp.eventId,
+      provider: PROVIDER,
+      createdAt: stamp.createdAt,
+      threadId: context.session.threadId,
+      turnId: turnState.turnId,
+      itemId: asRuntimeItemId(itemId),
+      payload: {
+        itemType: "reasoning",
+        status: "completed",
+        title: "Thinking",
+        ...(summary.length > 0 ? { data: { summary } } : {}),
+      },
+      providerRefs: nativeProviderRefs(context),
+      raw: { source: "claude.sdk.message", ...raw },
+    });
+  });
+
   /** Opens a thinking block's reasoning item, once per block. From here until
    *  the block stops, the working row says "Thinking", whether or not any
-   *  summary text ever arrives. */
+   *  summary text ever arrives. A possible note opens no item: it arrives
+   *  whole and is held when it stops. */
   const ensureThinkingBlock = Effect.fnUntraced(function* (
     context: ClaudeSessionContext,
     blockIndex: number,
@@ -5686,35 +5761,22 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (existing) {
       return existing;
     }
-    const block: ThinkingBlockState = { itemId: yield* randomUUIDv4, summary: "" };
+    const block: ThinkingBlockState = {
+      itemId: yield* randomUUIDv4,
+      possibleNote: isPossibleNote(turnState, blockIndex),
+      summary: "",
+    };
     turnState.thinkingBlocks.set(blockIndex, block);
-    const stamp = yield* makeEventStamp();
-    yield* offerRuntimeEvent({
-      type: "item.started",
-      eventId: stamp.eventId,
-      provider: PROVIDER,
-      createdAt: stamp.createdAt,
-      threadId: context.session.threadId,
-      turnId: turnState.turnId,
-      itemId: asRuntimeItemId(block.itemId),
-      payload: {
-        itemType: "reasoning",
-        status: "inProgress",
-        title: "Thinking",
-      },
-      providerRefs: nativeProviderRefs(context),
-      raw: {
-        source: "claude.sdk.message",
+    if (!block.possibleNote) {
+      yield* startReasoningItem(context, turnState, block.itemId, {
         method: "claude/stream_event/content_block_start",
         payload: rawPayload,
-      },
-    });
+      });
+    }
     return block;
   });
 
-  /** Closes a thinking block's reasoning item. The whole summary rides on the
-   *  completion, including the tail the throttled activity stream has not
-   *  shown yet. */
+  /** Closes a thinking block's reasoning item, or holds what may be a note. */
   const completeThinkingBlock = Effect.fn("completeThinkingBlock")(function* (
     context: ClaudeSessionContext,
     blockIndex: number,
@@ -5727,24 +5789,48 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     }
     turnState.thinkingBlocks.delete(blockIndex);
     const summary = block.summary.trim();
-    const stamp = yield* makeEventStamp();
-    yield* offerRuntimeEvent({
-      type: "item.completed",
-      eventId: stamp.eventId,
-      provider: PROVIDER,
-      createdAt: stamp.createdAt,
-      threadId: context.session.threadId,
-      turnId: turnState.turnId,
-      itemId: asRuntimeItemId(block.itemId),
-      payload: {
-        itemType: "reasoning",
-        status: "completed",
-        title: "Thinking",
-        ...(summary.length > 0 ? { data: { summary } } : {}),
+    if (!block.possibleNote) {
+      yield* completeReasoningItem(context, turnState, block.itemId, summary, raw);
+    } else if (summary.length > 0 && summary !== INTERRUPTED_PROGRESS_NOTE) {
+      turnState.heldNote = { itemId: block.itemId, blockIndex, text: summary };
+    }
+  });
+
+  /**
+   * Shows a held block for what it turned out to be: before a tool call, a
+   * message, as Claude's shorter notes, which arrive as text, already are;
+   * before anything else, thinking like any other.
+   */
+  const settleHeldNote = Effect.fnUntraced(function* (
+    context: ClaudeSessionContext,
+    toolCallFollows: boolean,
+    raw: { readonly method: string; readonly payload: unknown },
+  ) {
+    const turnState = context.turnState;
+    const held = turnState?.heldNote;
+    if (!turnState || !held) {
+      return;
+    }
+    delete turnState.heldNote;
+    if (!toolCallFollows) {
+      yield* startReasoningItem(context, turnState, held.itemId, raw);
+      yield* completeReasoningItem(context, turnState, held.itemId, held.text, raw);
+      return;
+    }
+    // Kept out of the turn's text blocks: those are matched by position to
+    // the text in Claude's finished message, where a note is not text.
+    yield* completeAssistantTextBlock(
+      context,
+      {
+        itemId: held.itemId,
+        blockIndex: held.blockIndex,
+        emittedTextDelta: false,
+        fallbackText: held.text,
+        streamClosed: true,
+        completionEmitted: false,
       },
-      providerRefs: nativeProviderRefs(context),
-      raw: { source: "claude.sdk.message", ...raw },
-    });
+      { rawMethod: raw.method, rawPayload: raw.payload },
+    );
   });
 
   const backfillAssistantTextBlocksFromSnapshot = Effect.fn(
@@ -6219,6 +6305,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         payload: result ?? { status },
       });
     }
+    yield* settleHeldNote(context, false, {
+      method: "claude/result",
+      payload: result ?? { status },
+    });
 
     for (const block of turnState.assistantTextBlockOrder) {
       yield* completeAssistantTextBlock(context, block, {
@@ -6475,6 +6565,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     ) {
       context.turnState.apiErrorText = undefined;
       context.turnState.apiErrorKind = undefined;
+      context.turnState.newestThinkingBlockIndex = undefined;
+      // A note still open belongs to a reply Claude gave up on.
+      for (const [index, block] of context.turnState.thinkingBlocks) {
+        if (block.possibleNote) context.turnState.thinkingBlocks.delete(index);
+      }
+      yield* settleHeldNote(context, false, {
+        method: "claude/stream_event/message_start",
+        payload: message,
+      });
     }
 
     if (event.type === "content_block_delta") {
@@ -6486,6 +6585,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           return;
         }
         block.summary += summary;
+        if (block.possibleNote) {
+          return;
+        }
         const stamp = yield* makeEventStamp();
         yield* offerRuntimeEvent({
           type: "content.delta",
@@ -6699,6 +6801,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
     if (event.type === "content_block_start") {
       const { index, content_block: block } = event;
+      const isToolCall =
+        block.type === "tool_use" ||
+        block.type === "server_tool_use" ||
+        block.type === "mcp_tool_use";
+      yield* settleHeldNote(context, isToolCall, {
+        method: "claude/stream_event/content_block_start",
+        payload: message,
+      });
       if (block.type === "thinking" || block.type === "redacted_thinking") {
         // A block still open at this index belongs to a message the SDK
         // abandoned: a retried request starts over at index 0.
@@ -6707,7 +6817,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           payload: message,
         });
         yield* ensureThinkingBlock(context, index, message);
+        if (context.turnState) {
+          context.turnState.newestThinkingBlockIndex =
+            block.type === "thinking" ? index : undefined;
+        }
         return;
+      }
+      if (context.turnState) {
+        context.turnState.newestThinkingBlockIndex = undefined;
       }
       if (block.type === "text") {
         yield* ensureAssistantTextBlock(context, index, {
@@ -6715,11 +6832,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         });
         return;
       }
-      if (
-        block.type !== "tool_use" &&
-        block.type !== "server_tool_use" &&
-        block.type !== "mcp_tool_use"
-      ) {
+      if (!isToolCall) {
         return;
       }
 
