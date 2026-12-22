@@ -71,6 +71,7 @@ export const FLEET_CONNECTION_DOT_CLASS = {
   reconnecting: "bg-warning",
   offline: "bg-muted-foreground",
   "needs-code": "bg-destructive",
+  disconnected: "bg-muted-foreground",
 } as const;
 
 /** Where a menu opens: the pointer, in the window. */
@@ -190,7 +191,7 @@ function ComputerNode({
 }) {
   const Glyph = FLEET_GLYPH_ICONS[computer.glyph];
   // Not reachable: quiet text, but the node stays opaque so lines never show through it.
-  const quiet = computer.connection === "offline" || computer.connection === "needs-code";
+  const quiet = computer.connection !== "connected" && computer.connection !== "reconnecting";
   const location = describeComputerLocation(computer, nowMs);
   // A node near a side keeps its name and status inside the graph: they wrap
   // (two lines at most) and slide toward the middle by what would stick out,

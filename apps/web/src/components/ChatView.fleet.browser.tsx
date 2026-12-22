@@ -2,6 +2,7 @@ import { setServerConfigSnapshot } from "../rpc/serverState";
 import { scopeThreadRef } from "@threadlines/client-runtime";
 import {
   AuthSessionId,
+  EMPTY_CHILD_REQUEST_STATE,
   EnvironmentId,
   FleetUpdateError,
   type FleetUpdateRequest,
@@ -196,6 +197,182 @@ describe("ChatView (full app): Fleet and computer links", () => {
           authState: "requires-auth",
         });
       });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("takes a computer's threads out of the app when the user disconnects it, until it's connected", async () => {
+    const environmentId = FLEET_REMOTE_ENVIRONMENT_ID;
+    const workingId = "thread-windows-working" as ThreadId;
+    const quietId = "thread-windows-quiet" as ThreadId;
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-disconnect" as MessageId,
+        targetText: "disconnect",
+      }),
+    });
+    const record = () => useSavedEnvironmentRegistryStore.getState().byId[environmentId];
+
+    try {
+      await waitForServerConfigToApply();
+      await saveFleetComputers([
+        { environmentId, label: "Windows PC", os: "windows", state: "connected" },
+      ]);
+      injectRemoteEnvironmentThreads(environmentId, [
+        { id: workingId, title: "Sign the installer" },
+        { id: quietId, title: "Tidy the notes" },
+      ]);
+      setSidebarThreadWork(environmentId, workingId, "working");
+      updateSettings({ sidebarGrouping: "computer" });
+      const header = page.getByTestId(`inbox-group-computer:${environmentId}`);
+      await expect.element(header).toMatchTextContent("1 working");
+
+      // Its line's own menu, from the button beside the fold chevron. This
+      // device has nothing to disconnect, so its line has no button.
+      expect(
+        document.querySelector(`[data-testid="inbox-menu-computer:${LOCAL_ENVIRONMENT_ID}"]`),
+      ).toBeNull();
+      await page.getByTestId(`inbox-menu-computer:${environmentId}`).click();
+      await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+      await expect.element(header).not.toBeInTheDocument();
+      await expect.element(page.getByTestId(`thread-row-${workingId}`)).not.toBeInTheDocument();
+      await expect.element(page.getByTestId(`thread-row-${quietId}`)).not.toBeInTheDocument();
+      // This device keeps its line: the list isn't regrouped.
+      await expect
+        .element(page.getByTestId(`inbox-group-computer:${LOCAL_ENVIRONMENT_ID}`))
+        .toBeVisible();
+      expect(record()?.disconnectedByUser).toBe(true);
+      await expect
+        .element(page.getByText("Disconnected from Windows PC", { exact: true }))
+        .toBeVisible();
+      await expect
+        .element(page.getByText("1 thread keeps working there.", { exact: true }))
+        .toBeVisible();
+
+      // Fleet says so and offers it back.
+      await mounted.router.navigate({ to: "/fleet" });
+      const fleetRow = page.getByTestId(`fleet-list-computer-${environmentId}`);
+      await expect.element(fleetRow).toMatchTextContent("Disconnected");
+      await expect.element(page.getByTestId(`fleet-list-connect-${environmentId}`)).toBeVisible();
+
+      // So does one of its threads, opened from a link.
+      await mounted.router.navigate({
+        to: "/$environmentId/$threadId",
+        params: { environmentId, threadId: quietId },
+      });
+      const pane = page.getByRole("main");
+      await expect.element(pane).toMatchTextContent("Disconnected from Windows PC");
+      await expect.element(pane.getByRole("button", { name: "Connect" })).toBeVisible();
+
+      // And the list's view options. This fixture has no saved credential, so
+      // connecting asks for a new code, but the user's Disconnect is over.
+      await page.getByTestId("inbox-view-trigger").click();
+      await page.getByTestId(`inbox-connect-${environmentId}`).click();
+      await vi.waitFor(() => expect(record()?.disconnectedByUser).toBeUndefined());
+      await expect.element(pane).toMatchTextContent("Not connected to Windows PC");
+      await expect
+        .element(page.getByText("Disconnected from Windows PC", { exact: true }))
+        .not.toBeInTheDocument();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("keeps a disconnected computer's threads out from under the ones that started them", async () => {
+    const environmentId = FLEET_REMOTE_ENVIRONMENT_ID;
+    const childId = "thread-windows-child" as ThreadId;
+    const base = createSnapshotForTargetUser({
+      targetMessageId: "msg-user-child" as MessageId,
+      targetText: "child",
+    });
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: {
+        ...base,
+        threads: base.threads.map((thread) =>
+          thread.id === THREAD_ID
+            ? {
+                ...thread,
+                childRequests: {
+                  ...EMPTY_CHILD_REQUEST_STATE,
+                  remoteChildren: [
+                    {
+                      environmentId,
+                      label: "Windows PC",
+                      threadId: childId,
+                      handle: "Codex",
+                      title: "Check the Windows build",
+                      attachmentEpoch: 0,
+                      cachedStatus: "working",
+                      updatedAt: NOW_ISO,
+                    },
+                  ],
+                },
+              }
+            : thread,
+        ),
+      },
+    });
+
+    try {
+      await waitForServerConfigToApply();
+      await saveFleetComputers([
+        { environmentId, label: "Windows PC", os: "windows", state: "connecting" },
+      ]);
+      updateSettings({ sidebarGrouping: "computer" });
+      const header = page.getByTestId(`inbox-group-computer:${LOCAL_ENVIRONMENT_ID}`);
+      // Its threads haven't loaded yet, so the parent speaks for its child.
+      await expect.element(header).toMatchTextContent("1 working");
+
+      useSavedEnvironmentRegistryStore.getState().setDisconnectedByUser(environmentId, true);
+      await expect.element(header).toBeVisible();
+      await expect.element(header).not.toMatchTextContent("working");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("keeps a computer that dropped off, dimmed and out of the working counts", async () => {
+    const environmentId = FLEET_REMOTE_ENVIRONMENT_ID;
+    const threadId = "thread-windows-lost" as ThreadId;
+    const mounted = await mountChatView({
+      viewport: WIDE_FOOTER_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-dropped" as MessageId,
+        targetText: "dropped",
+      }),
+    });
+
+    try {
+      await waitForServerConfigToApply();
+      await saveFleetComputers([
+        { environmentId, label: "Windows PC", os: "windows", state: "connected" },
+      ]);
+      injectRemoteEnvironmentThreads(environmentId, [
+        { id: threadId, title: "Sign the installer" },
+      ]);
+      setSidebarThreadWork(environmentId, threadId, "working");
+      updateSettings({ sidebarGrouping: "computer" });
+      const header = page.getByTestId(`inbox-group-computer:${environmentId}`);
+      await expect.element(header).toMatchTextContent("1 working");
+
+      const runtime = useSavedEnvironmentRuntimeStore.getState();
+      runtime.patch(environmentId, { connectionState: "disconnected" });
+      const row = page.getByTestId(`thread-row-${threadId}`);
+      // After a moment's grace, so a blip doesn't flicker the list.
+      await vi.waitFor(() => expect(row.element().closest("[data-out-of-reach]")).not.toBeNull(), {
+        timeout: 9_000,
+        interval: 50,
+      });
+      await expect.element(header).toMatchTextContent("Offline");
+      await expect.element(header).not.toMatchTextContent("working");
+      await expect.element(row).toBeVisible();
+
+      runtime.patch(environmentId, { connectionState: "connected" });
+      await expect.element(header).toMatchTextContent("1 working");
+      expect(row.element().closest("[data-out-of-reach]")).toBeNull();
     } finally {
       await mounted.cleanup();
     }
@@ -1550,7 +1727,8 @@ describe("ChatView (full app): Fleet and computer links", () => {
       await page.getByTestId(`fleet-node-${environmentId}`).click();
       const group = page.getByTestId("fleet-connection-group");
       await expect.element(group).toMatchTextContent(/Relay retry in \d+s/);
-      await expect.element(group).toMatchTextContent("Stop trying");
+      await expect.element(group).toMatchTextContent("Reconnect");
+      await expect.element(group).toMatchTextContent("Disconnect");
 
       runtime.patch(environmentId, {
         retriesPaused: true,
@@ -1561,7 +1739,6 @@ describe("ChatView (full app): Fleet and computer links", () => {
       });
       await expect.element(group).toMatchTextContent("Automatic retries paused");
       await expect.element(group).toMatchTextContent("Reconnect");
-      await expect.element(group).not.toMatchTextContent("Stop trying");
 
       runtime.patch(environmentId, {
         retriesPaused: false,

@@ -37,6 +37,7 @@ const BrowserSavedEnvironmentRecordSchema = Schema.Struct({
     }),
   ),
   relay: Schema.optionalKey(Schema.Union([PersistedRelayLinkV2Schema, PersistedRelayLinkV1Schema])),
+  disconnectedByUser: Schema.optionalKey(Schema.Boolean),
   bearerToken: Schema.optionalKey(Schema.String),
 });
 type BrowserSavedEnvironmentRecord = typeof BrowserSavedEnvironmentRecordSchema.Type;
@@ -67,6 +68,7 @@ function toPersistedSavedEnvironmentRecord(
     ...nextRecord,
     ...(record.desktopSsh ? { desktopSsh: record.desktopSsh } : {}),
     ...(record.relay ? { relay: record.relay } : {}),
+    ...(record.disconnectedByUser ? { disconnectedByUser: true } : {}),
   };
 }
 
@@ -277,19 +279,8 @@ export function writeBrowserSavedEnvironmentRegistry(
   writeBrowserSavedEnvironmentRecords(
     records.map((record) => {
       const bearerToken = existing.get(record.environmentId)?.bearerToken;
-      return bearerToken
-        ? {
-            environmentId: record.environmentId,
-            label: record.label,
-            httpBaseUrl: record.httpBaseUrl,
-            wsBaseUrl: record.wsBaseUrl,
-            createdAt: record.createdAt,
-            lastConnectedAt: record.lastConnectedAt,
-            ...(record.desktopSsh ? { desktopSsh: record.desktopSsh } : {}),
-            ...(record.relay ? { relay: record.relay } : {}),
-            bearerToken,
-          }
-        : toPersistedSavedEnvironmentRecord(record);
+      const persisted = toPersistedSavedEnvironmentRecord(record);
+      return bearerToken ? { ...persisted, bearerToken } : persisted;
     }),
   );
 }
@@ -318,22 +309,7 @@ export function writeBrowserSavedEnvironmentSecret(
         return record;
       }
       found = true;
-      const nextRecord = {
-        environmentId: record.environmentId,
-        label: record.label,
-        httpBaseUrl: record.httpBaseUrl,
-        wsBaseUrl: record.wsBaseUrl,
-        createdAt: record.createdAt,
-        lastConnectedAt: record.lastConnectedAt,
-        bearerToken: secret,
-      };
-      if (record.desktopSsh) {
-        Object.assign(nextRecord, { desktopSsh: record.desktopSsh });
-      }
-      if (record.relay) {
-        Object.assign(nextRecord, { relay: record.relay });
-      }
-      return nextRecord;
+      return { ...toPersistedSavedEnvironmentRecord(record), bearerToken: secret };
     }),
   });
   return found;

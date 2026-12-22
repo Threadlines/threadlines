@@ -538,7 +538,6 @@ const savedComputersHarness = vi.hoisted(() => {
         disconnectedAt: null,
         route: null,
         waitingToReconnect: false,
-        disconnectedByUser: false,
         replacedByAnotherWindow: false,
       };
       harness.runtimeById = {
@@ -779,6 +778,10 @@ vi.mock("../../environments/runtime", () => {
         getState: () => ({
           byId: savedComputersHarness.registryById,
         }),
+        subscribe: (listener: (state: { byId: Record<string, unknown> }) => void) =>
+          savedComputersHarness.subscribe(() =>
+            listener({ byId: savedComputersHarness.registryById }),
+          ),
       },
     ),
     useSavedEnvironmentRuntimeStore: Object.assign(
@@ -2522,7 +2525,6 @@ describe("GeneralSettingsPanel observability", () => {
       disconnectedAt: null,
       route: null,
       waitingToReconnect: false,
-      disconnectedByUser: false,
       replacedByAnotherWindow: false,
     };
     setServerConfigSnapshot(createBaseServerConfig());
@@ -2544,7 +2546,8 @@ describe("GeneralSettingsPanel observability", () => {
       );
     };
 
-    // Waiting for a computer that didn't answer: the last problem, and Stop trying.
+    // Waiting for a computer that didn't answer: the last problem, a retry now,
+    // and Disconnect to stop waiting for it.
     await showGroup(
       {},
       {
@@ -2556,7 +2559,8 @@ describe("GeneralSettingsPanel observability", () => {
     await expect
       .element(page.getByText("Threadlines will connect when it's back.", { exact: false }))
       .toBeInTheDocument();
-    await page.getByRole("button", { name: "Stop trying", exact: true }).click();
+    await expect.element(page.getByTestId("fleet-connect")).toMatchTextContent("Reconnect");
+    await page.getByRole("button", { name: "Disconnect", exact: true }).click();
     await vi.waitFor(() => {
       expect(savedComputersHarness.disconnectByUser).toHaveBeenCalledWith(environmentId);
     });
@@ -2597,7 +2601,20 @@ describe("GeneralSettingsPanel observability", () => {
     // Offline: when it was last connected, and Reconnect.
     await showGroup({}, {});
     await expect.element(page.getByText("Last connected", { exact: false })).toBeInTheDocument();
-    await page.getByRole("button", { name: "Reconnect", exact: true }).click();
+    await page.getByTestId("fleet-connect").click();
+    await vi.waitFor(() => {
+      expect(savedComputersHarness.reconnect).toHaveBeenCalledWith(environmentId);
+    });
+
+    // Disconnected by the user: it says so instead of its last problem, and
+    // Connect is all there is to do.
+    savedComputersHarness.reconnect.mockClear();
+    await showGroup({ disconnectedByUser: true }, { lastError: "Can't reach it." });
+    await expect.element(page.getByText("Disconnected", { exact: true })).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain("Can't reach it.");
+    expect(document.querySelector("[data-testid='fleet-disconnect']")).toBeNull();
+    await expect.element(page.getByTestId("fleet-connect")).toMatchTextContent("Connect");
+    await page.getByTestId("fleet-connect").click();
     await vi.waitFor(() => {
       expect(savedComputersHarness.reconnect).toHaveBeenCalledWith(environmentId);
     });
@@ -2754,7 +2771,6 @@ describe("GeneralSettingsPanel observability", () => {
       disconnectedAt: null,
       route: "relay",
       waitingToReconnect: false,
-      disconnectedByUser: false,
       replacedByAnotherWindow: false,
     });
     const savedRecord = (environmentId: EnvironmentId, label: string) => ({

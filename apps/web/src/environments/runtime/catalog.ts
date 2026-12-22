@@ -28,6 +28,11 @@ export interface SavedEnvironmentRecord {
   readonly lastConnectedAt: string | null;
   readonly desktopSsh?: PersistedSavedEnvironmentRecord["desktopSsh"];
   readonly relay?: PersistedSavedEnvironmentRecord["relay"];
+  /**
+   * The user disconnected it. Its threads leave this app and nothing
+   * reconnects it, across launches too, until they connect or pair it again.
+   */
+  readonly disconnectedByUser?: boolean;
 }
 
 interface SavedEnvironmentRegistryState {
@@ -39,6 +44,10 @@ interface SavedEnvironmentRegistryStore extends SavedEnvironmentRegistryState {
   readonly remove: (environmentId: EnvironmentId) => void;
   readonly markConnected: (environmentId: EnvironmentId, connectedAt: string) => void;
   readonly rename: (environmentId: EnvironmentId, label: string) => void;
+  readonly setDisconnectedByUser: (
+    environmentId: EnvironmentId,
+    disconnectedByUser: boolean,
+  ) => void;
   readonly reset: () => void;
 }
 
@@ -60,7 +69,30 @@ export function toPersistedSavedEnvironmentRecord(
     lastConnectedAt: record.lastConnectedAt,
     ...(record.desktopSsh ? { desktopSsh: record.desktopSsh } : {}),
     ...(record.relay ? { relay: record.relay } : {}),
+    ...(record.disconnectedByUser ? { disconnectedByUser: true } : {}),
   };
+}
+
+type UserDisconnect = Pick<SavedEnvironmentRecord, "disconnectedByUser">;
+
+function withDisconnectedByUser<T extends UserDisconnect>(
+  record: T,
+  disconnectedByUser: boolean,
+): T {
+  const { disconnectedByUser: _previous, ...rest } = record;
+  return (disconnectedByUser ? { ...rest, disconnectedByUser: true } : rest) as T;
+}
+
+/**
+ * `record` with whether the user has it disconnected taken from `current`, the
+ * copy saved now. For writes that refresh an address or a route: one that
+ * began before a Disconnect must not undo it when it lands.
+ */
+export function keepUserDisconnect<T extends UserDisconnect>(
+  record: T,
+  current: UserDisconnect | null | undefined,
+): T {
+  return current ? withDisconnectedByUser(record, current.disconnectedByUser === true) : record;
 }
 
 function valuesOfSavedEnvironmentRegistry(
@@ -107,6 +139,7 @@ function sameSavedEnvironmentRecord(
     left.wsBaseUrl === right.wsBaseUrl &&
     left.createdAt === right.createdAt &&
     left.lastConnectedAt === right.lastConnectedAt &&
+    (left.disconnectedByUser ?? false) === (right.disconnectedByUser ?? false) &&
     JSON.stringify(left.desktopSsh ?? null) === JSON.stringify(right.desktopSsh ?? null) &&
     JSON.stringify(left.relay ?? null) === JSON.stringify(right.relay ?? null)
   );
@@ -294,6 +327,27 @@ export const useSavedEnvironmentRegistryStore = create<SavedEnvironmentRegistryS
       );
       return { byId };
     }),
+  setDisconnectedByUser: (environmentId, disconnectedByUser) =>
+    set((state) => {
+      const existing = state.byId[environmentId];
+      if (!existing || (existing.disconnectedByUser === true) === disconnectedByUser) {
+        return state;
+      }
+      const byId = {
+        ...state.byId,
+        [environmentId]: withDisconnectedByUser(existing, disconnectedByUser),
+      };
+      persistBrowserRegistryMutation(
+        (current) =>
+          current.map((entry) =>
+            entry.environmentId === environmentId
+              ? withDisconnectedByUser(entry, disconnectedByUser)
+              : entry,
+          ),
+        byId,
+      );
+      return { byId };
+    }),
   reset: () => {
     persistBrowserRegistryMutation(() => [], {});
     set({
@@ -318,6 +372,15 @@ export function listSavedEnvironmentRecords(): ReadonlyArray<SavedEnvironmentRec
   return Object.values(useSavedEnvironmentRegistryStore.getState().byId).toSorted((left, right) =>
     left.label.localeCompare(right.label),
   );
+}
+
+/**
+ * The saved computer the phone app opens to: the first one the user hasn't
+ * disconnected, or the first of all when they have disconnected every one.
+ */
+export function getPreferredSavedEnvironmentRecord(): SavedEnvironmentRecord | null {
+  const records = listSavedEnvironmentRecords();
+  return records.find((record) => record.disconnectedByUser !== true) ?? records[0] ?? null;
 }
 
 export function getSavedEnvironmentRecord(
@@ -382,7 +445,8 @@ export function resetSavedEnvironmentRegistryStoreForTests() {
 /**
  * Saves one record with the rest of the list. Waits for the saved list to
  * load first: pages that skip loading it at startup (like the QR join page)
- * would otherwise write a list holding only this record.
+ * would otherwise write a list holding only this record. A computer the user
+ * disconnected stays so here, until `upsert` puts the new record to use.
  */
 export async function persistSavedEnvironmentRecord(record: SavedEnvironmentRecord): Promise<void> {
   await waitForSavedEnvironmentRegistryHydration();
@@ -394,9 +458,10 @@ export async function persistSavedEnvironmentRecord(record: SavedEnvironmentReco
     try {
       records = await mutateBrowserSavedEnvironmentRegistry((current) => {
         const existing = current.find((entry) => entry.environmentId === record.environmentId);
+        const kept = keepUserDisconnect(persisted, existing);
         const nextEntry = existing?.bearerToken
-          ? { ...persisted, bearerToken: existing.bearerToken }
-          : persisted;
+          ? { ...kept, bearerToken: existing.bearerToken }
+          : kept;
         const without = current.filter((entry) => entry.environmentId !== record.environmentId);
         return [...without, nextEntry];
       });
@@ -410,9 +475,10 @@ export async function persistSavedEnvironmentRecord(record: SavedEnvironmentReco
     }
     return;
   }
+  const currentById = useSavedEnvironmentRegistryStore.getState().byId;
   const byId = {
-    ...useSavedEnvironmentRegistryStore.getState().byId,
-    [record.environmentId]: record,
+    ...currentById,
+    [record.environmentId]: keepUserDisconnect(record, currentById[record.environmentId]),
   };
 
   await ensureLocalApi().persistence.setSavedEnvironmentRegistry(
@@ -488,7 +554,9 @@ export async function persistSavedEnvironmentDirectRoutes(
   await ensureLocalApi().persistence.setSavedEnvironmentRegistry(
     valuesOfSavedEnvironmentRegistry(byId).map((entry) => toPersistedSavedEnvironmentRecord(entry)),
   );
-  useSavedEnvironmentRegistryStore.getState().upsert(next);
+  useSavedEnvironmentRegistryStore
+    .getState()
+    .upsert(keepUserDisconnect(next, getSavedEnvironmentRecord(environmentId)));
   return true;
 }
 
@@ -560,12 +628,6 @@ export interface SavedEnvironmentRuntimeState {
     | "replaced"
     | "access-removed"
     | null;
-  /**
-   * The user disconnected it (Disconnect or Stop trying) in this run of the
-   * app. Nothing reconnects it until they connect it again; the next launch
-   * connects it as usual.
-   */
-  readonly disconnectedByUser: boolean;
   /** Another browser tab or window took over this device's relay connection (`4001`). */
   readonly replacedByAnotherWindow: boolean;
 }
@@ -599,7 +661,6 @@ const DEFAULT_SAVED_ENVIRONMENT_RUNTIME_STATE: SavedEnvironmentRuntimeState = Ob
   retryStartedAtMs: null,
   retriesPaused: false,
   relayIssue: null,
-  disconnectedByUser: false,
   replacedByAnotherWindow: false,
 });
 

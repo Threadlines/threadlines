@@ -81,6 +81,8 @@ export function FleetUpdatesSummary() {
     const config = configFor(entry.environmentId);
     if (!config) {
       const computer = reach.get(entry.environmentId);
+      // The user disconnected it, so nothing here is waiting for it.
+      if (computer?.disconnected) return [];
       const reason = computer?.needsNewCode
         ? "sign-in ended"
         : computer?.reachable
@@ -207,6 +209,9 @@ export function FleetSoftwareGroup({ environmentId, label }: ComputerProps) {
     usePrimaryEnvironmentId() === environmentId && isPrimaryEnvironmentOnThisComputer();
   const connected = useEnvironmentApiAvailable(environmentId);
   const ssh = useSavedEnvironmentRegistryStore((state) => !!state.byId[environmentId]?.desktopSsh);
+  const disconnected = useSavedEnvironmentRegistryStore(
+    (state) => state.byId[environmentId]?.disconnectedByUser === true,
+  );
   const now = useRelativeTimeTick(30_000);
   const idleEnabled = !!config?.fleetIdleUpdates && connected;
   const query = useQuery({ ...desktopQuery(environmentId, idleEnabled), subscribed: idleEnabled });
@@ -258,7 +263,11 @@ export function FleetSoftwareGroup({ environmentId, label }: ComputerProps) {
           ) : (
             <SettingsRow
               title="Software unavailable"
-              description={`Waiting for ${label} to report its installed versions.`}
+              description={
+                disconnected
+                  ? `Connect to ${label} to see its installed versions.`
+                  : `Waiting for ${label} to report its installed versions.`
+              }
             />
           )
         }

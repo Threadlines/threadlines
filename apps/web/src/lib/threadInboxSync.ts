@@ -35,6 +35,7 @@ import {
   useUiStateStore,
   type UiState,
 } from "../uiStateStore";
+import { useUnreachableComputers } from "./unreachableComputers";
 import { newCommandId } from "./utils";
 
 /** This device's answer for a thread's inbox filing: overlay over server. */
@@ -48,13 +49,16 @@ export function selectThreadDoneOverride(
 
 /**
  * What a list outside the inbox reads to tell a new result from a seen one
- * (`resolveSeenThreadStatus`). Stable until either map changes.
+ * (`resolveSeenThreadStatus`), and which computers it can't hear from. Stable
+ * until one of them changes.
  */
 export function useThreadSeenSources(): ThreadSeenSources {
+  const unreachableComputers = useUnreachableComputers();
   return useUiStateStore(
     useShallow((state) => ({
       seenThreadOverlays: state.seenThreadOverlays,
       threadSeedVisitedAtById: state.threadSeedVisitedAtById,
+      unreachableComputers,
     })),
   );
 }

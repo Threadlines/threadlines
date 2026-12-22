@@ -244,6 +244,8 @@ export interface FleetLinkReach {
   readonly known: boolean;
   /** This app's sign-in to it ended, so it may be on and just not taking this app's calls. */
   readonly needsNewCode?: boolean;
+  /** The user disconnected this app from it. */
+  readonly disconnected?: boolean;
   /** Its server takes link calls; null until the app has heard from it. */
   readonly supportsLinks: boolean | null;
   readonly links: FleetLinksEntry | null;
@@ -306,7 +308,7 @@ export function unreachableNote(computer: FleetLinkReach): string {
   if (computer.needsNewCode) {
     return `Connect to ${computer.label} again with a new code to change this.`;
   }
-  return computer.known
+  return computer.known && !computer.disconnected
     ? `${computer.label} is offline.`
     : `Connect to ${computer.label} to change this.`;
 }

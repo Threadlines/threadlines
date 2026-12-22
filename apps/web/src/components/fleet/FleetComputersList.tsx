@@ -10,6 +10,7 @@ import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
 import { useLatestMoveBatches } from "../../moveBatchProgress";
 import { useTouchHoldMenu } from "../../hooks/useTouchHoldMenu";
 import { cn } from "../../lib/utils";
+import { connectComputer } from "../disconnectComputer";
 import { openConnectComputerDialog } from "../settings/connections/JoinComputerDialog";
 import { AttentionCounts } from "../sidebar/AttentionCounts";
 import { ChromeIconButton, ChromeTooltip } from "../sidebar/ChromeIconButton";
@@ -55,7 +56,11 @@ function ComputerRow({
    * on hover, and always on a touch screen, where it keeps its own room).
    */
   readonly onMenu?: ((position: MenuPosition) => void) | undefined;
-  /** A row's own action (Cancel a pairing), beside it rather than inside it. */
+  /**
+   * A row's own action (Cancel a pairing, Connect), beside it rather than
+   * inside it. It takes the ⋯ button's place; the menu still opens on
+   * right-click and a held finger.
+   */
   readonly action?: ReactNode;
 }) {
   const handleContextMenu = useCallback(
@@ -96,6 +101,7 @@ function ComputerRow({
             <span
               className={cn(
                 onMenu &&
+                  !action &&
                   "pointer-fine:group-focus-within/computer-row:invisible pointer-fine:group-hover/computer-row:invisible",
               )}
             >
@@ -149,7 +155,8 @@ function ComputerGlyph({ computer }: { readonly computer: FleetComputer | null }
  * Fleet's list beside the rail: All computers (the graph page), then every
  * computer in the fleet, this one first. Each
  * row opens that computer's page. A computer still being added says so with
- * its comparison number and Cancel. "+" connects another computer. Phones
+ * its comparison number and Cancel, and one the user disconnected offers
+ * Connect. "+" connects another computer. Phones
  * and tablets stay in Settings › Connections and are not listed.
  */
 export function FleetComputersList() {
@@ -251,6 +258,16 @@ export function FleetComputersList() {
                       }}
                     >
                       Cancel
+                    </Button>
+                  ) : record?.disconnectedByUser ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      aria-label={`Connect ${entry.label}`}
+                      data-testid={`fleet-list-connect-${entry.key}`}
+                      onClick={() => connectComputer(record.environmentId)}
+                    >
+                      Connect
                     </Button>
                   ) : undefined
                 }

@@ -30,12 +30,20 @@ import {
 import { formatElapsedDurationLabel } from "../../timestampFormat";
 import type { ThreadAttention, ThreadStatusPill } from "../Sidebar.logic";
 
-/** How this app reaches a computer right now. */
 /**
+ * How this app reaches a computer right now.
+ *
  * `needs-code`: the computer may well be on, but it no longer accepts this
  * app's sign-in, so only a new code from it connects this app again.
+ * `disconnected`: the user disconnected it, and connecting it again is theirs
+ * to do. `offline` is a computer that dropped off by itself.
  */
-export type FleetConnection = "connected" | "reconnecting" | "offline" | "needs-code";
+export type FleetConnection =
+  | "connected"
+  | "reconnecting"
+  | "offline"
+  | "needs-code"
+  | "disconnected";
 
 /** What a computer, a provider or a line has going: the strongest wins. */
 export type FleetWork = "needs-you" | "working" | "idle";
@@ -174,6 +182,7 @@ export const savedComputerStatusLabels: Record<FleetConnection, string | null> =
   offline: "Offline",
   reconnecting: "Reconnecting",
   "needs-code": "Needs code",
+  disconnected: "Disconnected",
 };
 
 export function savedComputerConnection(
@@ -181,6 +190,7 @@ export function savedComputerConnection(
   runtime: SavedEnvironmentRuntimeState | undefined,
 ): FleetConnection {
   const connectionState = runtime?.connectionState ?? "disconnected";
+  if (record.disconnectedByUser && connectionState !== "connected") return "disconnected";
   // A relay computer parked in an offline hold still offers Stop trying via
   // waitingToReconnect, but reads offline on the graph until an active retry runs.
   const waitingDirect = !record.relay && runtime?.waitingToReconnect === true;
@@ -203,6 +213,8 @@ export function savedComputerProblem(
   record: SavedEnvironmentRecord,
   runtime: SavedEnvironmentRuntimeState | null | undefined,
 ): FleetConnectionProblem | null {
+  // Not a problem: the list, the map and its page say "Disconnected".
+  if (record.disconnectedByUser) return null;
   if (
     !runtime ||
     runtime.connectionState === "connected" ||
@@ -211,7 +223,6 @@ export function savedComputerProblem(
     return null;
   }
   const label = record.label.trim() || runtime.descriptor?.label || "This computer";
-  if (runtime.disconnectedByUser) return { reason: `You disconnected from ${label}.` };
   if (runtime.replacedByAnotherWindow) {
     return { reason: `Another window took over the connection to ${label}.` };
   }
@@ -470,6 +481,8 @@ function describeComputerPlace(computer: FleetComputerInput, nowMs: number): str
         : `Offline · ${lastSeenPhrase(computer.lastSeenAt, nowMs)}`;
     case "needs-code":
       return "Needs a new code";
+    case "disconnected":
+      return "Disconnected";
     case "connected":
       switch (computer.route) {
         case "network":
@@ -577,7 +590,9 @@ export function lineWork(counts: {
  * work.
  */
 export function resolveConnectionLineState(computer: FleetComputer): FleetLineState {
-  if (computer.connection === "needs-code") return "offline";
+  if (computer.connection === "needs-code" || computer.connection === "disconnected") {
+    return "offline";
+  }
   if (computer.connection !== "connected") return computer.connection;
   return lineWork(computer);
 }

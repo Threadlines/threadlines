@@ -9,6 +9,7 @@ import {
 import React, { memo, useCallback, useMemo, useState } from "react";
 import type {
   ContextMenuItem,
+  EnvironmentId,
   InboxSort,
   SidebarGrouping,
   SidebarProjectGroupingMode,
@@ -181,6 +182,8 @@ export interface ProjectScopeMenuProps {
   onToggleScopeProject: (projectKey: string) => void;
   /** The View button's settings; see {@link InboxViewMenu}. */
   environmentOptions: readonly EnvironmentScopeOption[];
+  disconnectedComputers: readonly EnvironmentScopeOption[];
+  onConnectComputer: (environmentId: EnvironmentId) => void;
   scopedEnvironmentId: string | null;
   onEnvironmentScopeChange: (environmentId: string | null) => void;
   roomsOnly: boolean | null;
@@ -219,6 +222,8 @@ export const ProjectScopeMenu = memo(function ProjectScopeMenu(props: ProjectSco
     onScopeChange,
     onToggleScopeProject,
     environmentOptions,
+    disconnectedComputers,
+    onConnectComputer,
     scopedEnvironmentId,
     onEnvironmentScopeChange,
     roomsOnly,
@@ -880,6 +885,8 @@ export const ProjectScopeMenu = memo(function ProjectScopeMenu(props: ProjectSco
           )}
           <InboxViewMenu
             environmentOptions={environmentOptions}
+            disconnectedComputers={disconnectedComputers}
+            onConnectComputer={onConnectComputer}
             scopedEnvironmentId={scopedEnvironmentId}
             onEnvironmentScopeChange={onEnvironmentScopeChange}
             roomsOnly={roomsOnly}

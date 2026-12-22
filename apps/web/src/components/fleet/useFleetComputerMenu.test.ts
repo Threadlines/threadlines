@@ -25,15 +25,18 @@ describe("describeFleetComputerMenu", () => {
         describeFleetComputerMenu({
           target: { kind: "computer", entry: entry("saved") },
           canRename: true,
+          connection: "disconnect",
         }),
       ),
-    ).toEqual(["Open", "Rename…"]);
-    // Offline, or a version too old for names: still there, so it can be found.
+    ).toEqual(["Open", "Rename…", "Disconnect"]);
+    // This computer is never disconnected. Offline, or a version too old for
+    // names: Rename is still there, so it can be found.
     expect(
       labels(
         describeFleetComputerMenu({
           target: { kind: "computer", entry: entry("this") },
           canRename: false,
+          connection: "disconnect",
         }),
       ),
     ).toEqual(["Open", "Rename… (off)"]);
@@ -43,16 +46,45 @@ describe("describeFleetComputerMenu", () => {
         describeFleetComputerMenu({
           target: { kind: "computer", entry: entry("linked") },
           canRename: true,
+          connection: "disconnect",
         }),
       ),
     ).toEqual(["Open"]);
+  });
+
+  it("offers Connect in place of Disconnect once the user disconnected it", () => {
+    expect(
+      labels(
+        describeFleetComputerMenu({
+          target: { kind: "computer", entry: entry("saved") },
+          canRename: false,
+          connection: "connect",
+        }),
+      ),
+    ).toEqual(["Open", "Rename… (off)", "Connect"]);
+  });
+
+  it("offers neither while a pairing waits to be allowed", () => {
+    expect(
+      labels(
+        describeFleetComputerMenu({
+          target: { kind: "computer", entry: entry("saved") },
+          canRename: false,
+          connection: null,
+        }),
+      ),
+    ).toEqual(["Open", "Rename… (off)"]);
   });
 
   it("renames a phone on the map, or opens its Connections settings", () => {
     const phone = { id: "device:session-1", kind: "device", label: "iPhone" } as FleetComputer;
     expect(
       labels(
-        describeFleetComputerMenu({ target: { kind: "device", computer: phone }, canRename: true }),
+        describeFleetComputerMenu({
+          target: { kind: "device", computer: phone },
+          canRename: true,
+          connection: "disconnect",
+        }),
       ),
     ).toEqual(["Rename…", "Connections settings"]);
   });

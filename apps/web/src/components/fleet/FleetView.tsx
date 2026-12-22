@@ -209,7 +209,11 @@ export function FleetView() {
                 </div>
               ) : (
                 <FleetGraphLegend
-                  hint={isMobile ? null : "Click a computer to open it, right-click to rename it."}
+                  hint={
+                    isMobile
+                      ? null
+                      : "Click a computer to open it. Right-click to rename or disconnect."
+                  }
                 />
               )}
             </div>

@@ -1,6 +1,7 @@
 export {
   environmentRequiresRpcAssetTransport,
   getEnvironmentHttpBaseUrl,
+  getPreferredSavedEnvironmentRecord,
   getSavedEnvironmentRecord,
   getSavedEnvironmentRuntimeState,
   hasSavedEnvironmentRegistryHydrated,

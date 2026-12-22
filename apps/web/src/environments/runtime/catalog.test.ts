@@ -7,6 +7,9 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
+  getPreferredSavedEnvironmentRecord,
+  getSavedEnvironmentRecord,
+  keepUserDisconnect,
   persistSavedEnvironmentDirectRoutes,
   persistSavedEnvironmentRecord,
   resetSavedEnvironmentRegistryStoreForTests,
@@ -190,6 +193,83 @@ describe("environment runtime catalog stores", () => {
         ?.map((record) => record.environmentId)
         .toSorted(),
     ).toEqual(["environment-new", "environment-saved"]);
+  });
+
+  it("keeps a computer the user disconnected that way until it is connected or paired again", async () => {
+    const environmentId = EnvironmentId.make("environment-windows");
+    const record: PersistedSavedEnvironmentRecord = {
+      environmentId,
+      label: "Windows PC",
+      httpBaseUrl: "https://windows.example.com/",
+      wsBaseUrl: "wss://windows.example.com/",
+      createdAt: "2026-04-09T00:00:00.000Z",
+      lastConnectedAt: null,
+    };
+    let saved: ReadonlyArray<PersistedSavedEnvironmentRecord> = [record];
+    vi.stubGlobal("window", {
+      nativeApi: {
+        persistence: {
+          getClientSettings: async () => null,
+          updateClientSettings: async (patch) => ({ ...DEFAULT_CLIENT_SETTINGS, ...patch }),
+          subscribeClientSettings: () => () => undefined,
+          getSavedEnvironmentRegistry: async () => saved,
+          setSavedEnvironmentRegistry: async (records) => {
+            saved = records;
+          },
+          getSavedEnvironmentSecret: async () => null,
+          setSavedEnvironmentSecret: async () => true,
+          removeSavedEnvironmentSecret: async () => undefined,
+        },
+      } satisfies Pick<LocalApi, "persistence">,
+    });
+    const { __resetLocalApiForTests } = await import("../../localApi");
+    await __resetLocalApiForTests();
+    const isDisconnected = () =>
+      useSavedEnvironmentRegistryStore.getState().byId[environmentId]?.disconnectedByUser === true;
+
+    await waitForSavedEnvironmentRegistryHydration();
+    useSavedEnvironmentRegistryStore.getState().setDisconnectedByUser(environmentId, true);
+    await vi.waitFor(() => expect(saved[0]?.disconnectedByUser).toBe(true));
+
+    // The next launch reads it back.
+    resetSavedEnvironmentRegistryStoreForTests();
+    await waitForSavedEnvironmentRegistryHydration();
+    expect(isDisconnected()).toBe(true);
+
+    // A refresh that began before the Disconnect lands with an older record.
+    await persistSavedEnvironmentRecord({ ...record, label: "Office PC" });
+    expect(saved[0]).toMatchObject({ label: "Office PC", disconnectedByUser: true });
+    useSavedEnvironmentRegistryStore
+      .getState()
+      .upsert(keepUserDisconnect(record, getSavedEnvironmentRecord(environmentId)));
+    expect(isDisconnected()).toBe(true);
+
+    // Connecting it lifts it, and so does pairing it again.
+    useSavedEnvironmentRegistryStore.getState().setDisconnectedByUser(environmentId, false);
+    await vi.waitFor(() => expect(saved[0]?.disconnectedByUser).toBeUndefined());
+    useSavedEnvironmentRegistryStore.getState().setDisconnectedByUser(environmentId, true);
+    useSavedEnvironmentRegistryStore.getState().upsert(record);
+    expect(isDisconnected()).toBe(false);
+  });
+
+  it("opens the phone app to a computer the user hasn't disconnected", () => {
+    const add = (id: string, label: string) =>
+      useSavedEnvironmentRegistryStore.getState().upsert({
+        environmentId: EnvironmentId.make(id),
+        label,
+        httpBaseUrl: `https://${id}.example.com/`,
+        wsBaseUrl: `wss://${id}.example.com/`,
+        createdAt: "2026-04-09T00:00:00.000Z",
+        lastConnectedAt: null,
+      });
+    expect(getPreferredSavedEnvironmentRecord()).toBeNull();
+    add("mac", "A Mac");
+    add("windows", "B Windows PC");
+    const { setDisconnectedByUser } = useSavedEnvironmentRegistryStore.getState();
+    setDisconnectedByUser(EnvironmentId.make("mac"), true);
+    expect(getPreferredSavedEnvironmentRecord()?.label).toBe("B Windows PC");
+    setDisconnectedByUser(EnvironmentId.make("windows"), true);
+    expect(getPreferredSavedEnvironmentRecord()?.label).toBe("A Mac");
   });
 
   it("updates directRoutes only when the pairing deviceId still matches", async () => {

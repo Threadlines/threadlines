@@ -577,14 +577,31 @@ export function inboxStatusWord(status: ThreadStatusPill | null): string | null 
 export interface ThreadSeenSources {
   readonly seenThreadOverlays: Readonly<Record<string, { readonly at: string }>>;
   readonly threadSeedVisitedAtById: Readonly<Record<string, string>>;
+  /** Computers this app has lost (`useUnreachableComputers`). */
+  readonly unreachableComputers?: ReadonlySet<string> | undefined;
+}
+
+type SeenThreadInput = ThreadStatusInput & {
+  readonly environmentId?: string | undefined;
+  readonly lastSeenAt?: string | null | undefined;
+};
+
+/** Whether what this app last heard from the thread is old: its computer is out of reach. */
+function isOutOfReach(thread: SeenThreadInput, sources: ThreadSeenSources): boolean {
+  return (
+    thread.environmentId !== undefined &&
+    sources.unreachableComputers?.has(thread.environmentId) === true
+  );
 }
 
 /**
  * A thread's activity and when the user last saw it. A finished turn reads
- * as new until it has been seen on this device or another.
+ * as new until it has been seen on this device or another. On a computer this
+ * app has lost, work it last saw going is not known to be: it reads as
+ * nothing, or as the question it had open.
  */
 export function resolveSeenThreadStatus(
-  thread: ThreadStatusInput & { readonly lastSeenAt?: string | null | undefined },
+  thread: SeenThreadInput,
   threadKey: string,
   sources: ThreadSeenSources,
 ): { readonly lastVisitedAt: string | undefined; readonly status: ThreadStatusPill | null } {
@@ -594,12 +611,15 @@ export function resolveSeenThreadStatus(
     seedAt: sources.threadSeedVisitedAtById[threadKey],
   });
   const status = resolveThreadStatusPill({ thread, lastVisitedAt });
+  if (status !== null && IN_FLIGHT.has(status.label) && isOutOfReach(thread, sources)) {
+    return { lastVisitedAt, status: thread.hasPendingUserInput ? AWAITING_INPUT_PILL : null };
+  }
   return { lastVisitedAt, status };
 }
 
 /** Flag an open question without replacing the activity, its clock or the room agent. */
 export function resolveInboxThreadStatus(
-  thread: ThreadStatusInput & { readonly lastSeenAt?: string | null | undefined },
+  thread: SeenThreadInput,
   threadKey: string,
   sources: ThreadSeenSources,
 ) {
@@ -616,6 +636,8 @@ interface SeenInboxThread {
   readonly threadKey: string;
   readonly status: ThreadStatusPill | null;
   readonly lastVisitedAt: string | undefined;
+  /** See `InboxFamilyStatus.outOfReach`. */
+  readonly outOfReach: boolean;
 }
 
 const seenThreads = new WeakMap<
@@ -636,10 +658,17 @@ export function seenInboxThread(
   const threadKey = inboxThreadKey(thread);
   const visit = sources.seenThreadOverlays[threadKey]?.at;
   const seed = sources.threadSeedVisitedAtById[threadKey];
+  const outOfReach = isOutOfReach(thread, sources);
   const cached = seenThreads.get(thread);
-  if (cached && cached.visit === visit && cached.seed === seed) return cached.entry;
+  if (
+    cached &&
+    cached.visit === visit &&
+    cached.seed === seed &&
+    cached.entry.outOfReach === outOfReach
+  )
+    return cached.entry;
   const { lastVisitedAt, status } = resolveInboxThreadStatus(thread, threadKey, sources);
-  const entry = { thread, threadKey, lastVisitedAt, status };
+  const entry = { thread, threadKey, lastVisitedAt, status, outOfReach };
   seenThreads.set(thread, { visit, seed, entry });
   return entry;
 }
@@ -1160,6 +1189,8 @@ export interface FiledInboxThread {
    */
   readonly seenAt: string | undefined;
   readonly status: ThreadStatusPill | null;
+  /** See {@link InboxFamilyStatus.outOfReach}. */
+  readonly outOfReach: boolean;
   readonly override: ThreadDoneOverride | null;
   readonly isDone: boolean;
 }
@@ -1235,7 +1266,7 @@ export function fileInboxThreads(input: {
     )
       return cached.filed;
 
-    const { lastVisitedAt, status } = seen;
+    const { lastVisitedAt, status, outOfReach } = seen;
     const seenAt = resolveThreadSeenAt(
       input.seenSources.seenThreadOverlays[threadKey]?.at,
       thread.lastSeenAt,
@@ -1249,7 +1280,16 @@ export function fileInboxThreads(input: {
       pullRequestSettledAt: settled,
       childWrapUp: parentDone === null ? null : { parentDone },
     });
-    const filed = { thread, threadKey, lastVisitedAt, seenAt, status, override, isDone };
+    const filed = {
+      thread,
+      threadKey,
+      lastVisitedAt,
+      seenAt,
+      status,
+      outOfReach,
+      override,
+      isDone,
+    };
     filedThreads.set(thread, { filed, seen, overlay, settled, lead, idle, now, parentDone });
     return filed;
   };
@@ -1704,6 +1744,8 @@ export function familyParentKeyOf(
 export interface InboxFamilyStatus {
   readonly status: ThreadStatusPill | null;
   readonly isDone: boolean;
+  /** Its computer is one this app has lost, so no status doesn't mean finished. */
+  readonly outOfReach?: boolean | undefined;
 }
 
 /** What decides when a wrapped child leaves its live parent's family ({@link hasLeftLiveFamily}). */
@@ -2543,7 +2585,9 @@ export interface ChildThreadsSummary {
   /** Each shown child's status dot class; null draws it grey (finished or wrapped). */
   readonly dots: ReadonlyArray<string | null>;
   readonly hiddenDotCount: number;
-  /** The one count the line names after "N threads"; null when all are finished. */
+  /** Without a highlight: every child finished, rather than being out of reach. */
+  readonly finished: boolean;
+  /** The one count the line names after "N threads"; null when there is none. */
   readonly highlight: {
     readonly kind: "needs-you" | "failed" | "working";
     readonly count: number;
@@ -2564,6 +2608,7 @@ export function summarizeChildThreads<T extends InboxFamilyStatus>(
     count: children.length,
     dots: children.slice(0, CHILD_THREAD_SUMMARY_DOT_LIMIT).map(dotOf),
     hiddenDotCount: Math.max(0, children.length - CHILD_THREAD_SUMMARY_DOT_LIMIT),
+    finished: !children.some((child) => !child.isDone && child.outOfReach === true),
     highlight:
       needsYou > 0
         ? { kind: "needs-you", count: needsYou }
@@ -2594,12 +2639,14 @@ export function formatChildThreadsHighlight(
   }
 }
 
-/** The summary line as text: "3 threads · 1 needs you", or "3 threads finished". */
+/**
+ * The summary line as text: "3 threads · 1 needs you", "3 threads finished", or
+ * "3 threads" when their computer is out of reach.
+ */
 export function childThreadsSummaryText(summary: ChildThreadsSummary): string {
   const count = formatChildThreadCount(summary.count);
-  return summary.highlight === null
-    ? `${count} finished`
-    : `${count} · ${formatChildThreadsHighlight(summary.highlight)}`;
+  if (summary.highlight === null) return summary.finished ? `${count} finished` : count;
+  return `${count} · ${formatChildThreadsHighlight(summary.highlight)}`;
 }
 
 /** A parent's hover card line: "Threads: 3 · 1 needs you", or "Threads: 3". */
@@ -3012,13 +3059,15 @@ export function moveInInboxGroupOrder(input: {
 }
 
 /**
- * What a group header's menu offers: moving it, and giving the current grouping
- * its automatic order back once it has a saved one.
+ * What a group header's menu offers: moving it, giving the current grouping
+ * its automatic order back once it has a saved one, and for a linked computer
+ * its Fleet page and Disconnect.
  */
 export function describeInboxGroupMenu(input: {
   readonly canMoveUp: boolean;
   readonly canMoveDown: boolean;
   readonly hasSavedOrder: boolean;
+  readonly isLinkedComputer: boolean;
 }): ContextMenuItem<InboxGroupMenuAction>[] {
   return [
     { id: "move-up", label: "Move up", disabled: !input.canMoveUp },
@@ -3026,10 +3075,21 @@ export function describeInboxGroupMenu(input: {
     ...(input.hasSavedOrder
       ? [{ id: "reset" as const, label: "Use automatic order", separatorBefore: true }]
       : []),
+    ...(input.isLinkedComputer
+      ? [
+          { id: "open-in-fleet" as const, label: "Open in Fleet", separatorBefore: true },
+          { id: "disconnect" as const, label: "Disconnect" },
+        ]
+      : []),
   ];
 }
 
-export type InboxGroupMenuAction = "move-up" | "move-down" | "reset";
+export type InboxGroupMenuAction =
+  | "move-up"
+  | "move-down"
+  | "reset"
+  | "open-in-fleet"
+  | "disconnect";
 
 /**
  * What a group's header counts: live threads blocked on the user, and live

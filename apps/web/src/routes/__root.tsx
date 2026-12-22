@@ -90,6 +90,7 @@ import { isElectron } from "../env";
 import { readLocalApi } from "../localApi";
 import { refreshSourceControlDiscoveryAfterReconnect } from "../lib/sourceControlDiscoveryState";
 import { InboxThreadsProvider, useInboxThreads } from "../hooks/useInboxThreads";
+import { useUnreachableComputers } from "../lib/unreachableComputers";
 import { useSettings } from "../hooks/useSettings";
 import { isUnreadFinishedWork } from "../components/Sidebar.logic";
 import { toSortableTimestamp } from "../lib/threadSort";
@@ -132,7 +133,7 @@ import { ThemeTrialBar } from "../components/theme/ui/ThemeTrialBar";
 import {
   ensureEnvironmentConnectionBootstrapped,
   getPrimaryEnvironmentConnection,
-  listSavedEnvironmentRecords,
+  getPreferredSavedEnvironmentRecord,
   waitForSavedEnvironmentRegistryHydration,
   startEnvironmentConnectionService,
   bindThreadRowIntentPrewarm,
@@ -377,8 +378,15 @@ function taskbarThreadKey(
   return `${thread.environmentId}:${thread.threadId}`;
 }
 
-function selectRunningTaskbarThreads(state: AppState): DesktopTaskbarThreadSummary[] {
-  return selectRunningSidebarThreadsAcrossEnvironments(state).map((thread) => {
+/** The threads at work, leaving out what a computer out of reach was last doing. */
+function selectRunningTaskbarThreads(
+  state: AppState,
+  unreachableComputers: ReadonlySet<string>,
+): DesktopTaskbarThreadSummary[] {
+  const running = selectRunningSidebarThreadsAcrossEnvironments(state).filter(
+    (thread) => !unreachableComputers.has(thread.environmentId),
+  );
+  return running.map((thread) => {
     const summary = {
       threadId: thread.id,
       environmentId: thread.environmentId,
@@ -412,8 +420,9 @@ function DesktopTaskbarStatusSync() {
   // Subscribe to a compact signature so re-renders happen only when the
   // running set or what a running thread shows changes: its title, whether it
   // works or waits, and what it waits on.
+  const unreachableComputers = useUnreachableComputers();
   const runningThreadsSignature = useStore((state) =>
-    selectRunningTaskbarThreads(state)
+    selectRunningTaskbarThreads(state, unreachableComputers)
       .map(
         (thread) =>
           `${taskbarThreadKey(thread)}:${thread.state}:${thread.waitingOn ?? ""}:${thread.title}`,
@@ -488,7 +497,7 @@ function DesktopTaskbarStatusSync() {
   });
 
   const syncTaskbarStatus = useEffectEvent(() => {
-    const runningThreads = selectRunningTaskbarThreads(useStore.getState());
+    const runningThreads = selectRunningTaskbarThreads(useStore.getState(), unreachableComputers);
     const runningKeys = new Set(runningThreads.map(taskbarThreadKey));
     const unread = unreadThreads.filter((thread) => !runningKeys.has(taskbarThreadKey(thread)));
 
@@ -555,7 +564,7 @@ function DesktopTaskbarStatusSync() {
 
   /** Nothing has run for the settle time: say the work is done. */
   const settleTaskbarStatus = useEffectEvent(() => {
-    if (selectRunningTaskbarThreads(useStore.getState()).length === 0) {
+    if (selectRunningTaskbarThreads(useStore.getState(), unreachableComputers).length === 0) {
       hadRunningThreadRef.current = false;
     }
     syncTaskbarStatus();
@@ -586,28 +595,29 @@ function DesktopTaskbarStatusSync() {
   return null;
 }
 
+/**
+ * The hosted app's active computer: the first saved one, and another when the
+ * user disconnects the one it is on.
+ */
 function HostedStaticEnvironmentBootstrap() {
-  const savedEnvironmentCount = useSavedEnvironmentRegistryStore(
-    (state) => Object.keys(state.byId).length,
+  const activeEnvironmentId = useStore((state) => state.activeEnvironmentId);
+  const activeDisconnected = useSavedEnvironmentRegistryStore(
+    (state) =>
+      activeEnvironmentId !== null && state.byId[activeEnvironmentId]?.disconnectedByUser === true,
+  );
+  const preferredEnvironmentId = useSavedEnvironmentRegistryStore(
+    () => getPreferredSavedEnvironmentRecord()?.environmentId ?? null,
   );
 
   useEffect(() => {
-    if (getPrimaryKnownEnvironment()) {
+    if (getPrimaryKnownEnvironment() || preferredEnvironmentId === null) {
       return;
     }
-
-    const currentActiveEnvironmentId = useStore.getState().activeEnvironmentId;
-    if (currentActiveEnvironmentId) {
+    if (activeEnvironmentId !== null && !activeDisconnected) {
       return;
     }
-
-    const firstSavedEnvironment = listSavedEnvironmentRecords()[0];
-    if (!firstSavedEnvironment) {
-      return;
-    }
-
-    useStore.getState().setActiveEnvironmentId(firstSavedEnvironment.environmentId);
-  }, [savedEnvironmentCount]);
+    useStore.getState().setActiveEnvironmentId(preferredEnvironmentId);
+  }, [activeDisconnected, activeEnvironmentId, preferredEnvironmentId]);
 
   return null;
 }
@@ -816,7 +826,7 @@ function resolveLaunchForegroundThreadRef(
   const environmentId =
     getPrimaryKnownEnvironment()?.environmentId ??
     useStore.getState().activeEnvironmentId ??
-    listSavedEnvironmentRecords()[0]?.environmentId ??
+    getPreferredSavedEnvironmentRecord()?.environmentId ??
     null;
   const entry = readLastVisitedThreadRoute(environmentId);
   return environmentId && entry?.kind === "server"

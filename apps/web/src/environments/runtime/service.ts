@@ -71,6 +71,7 @@ import { resolveRemotePairingTarget } from "../remote/target";
 import {
   getSavedEnvironmentRecord,
   hasSavedEnvironmentRegistryHydrated,
+  keepUserDisconnect,
   listSavedEnvironmentRecords,
   persistSavedEnvironmentDirectRoutes,
   persistSavedEnvironmentRecord,
@@ -373,6 +374,9 @@ function createSavedEnvironmentSyncScheduler() {
   };
 
   return () => {
+    // Ahead of the queue: a sync under way can be waiting on the very
+    // connection attempt this stops.
+    leaveComputersDisconnectedElsewhere();
     if (activeSync) {
       queued = true;
       return activeSync;
@@ -568,21 +572,22 @@ function snapshotSavedEnvironmentRegistry(
 async function persistSavedEnvironmentRegistryRollback(
   snapshot: SavedEnvironmentRegistrySnapshot,
 ): Promise<void> {
-  const byId = buildSavedEnvironmentRegistryById(listSavedEnvironmentRecords());
-  for (const [environmentId, record] of snapshot) {
-    if (record) {
-      byId[environmentId] = record;
-      continue;
+  const rolledBack = () => {
+    const byId = buildSavedEnvironmentRegistryById(listSavedEnvironmentRecords());
+    for (const [environmentId, record] of snapshot) {
+      if (record) {
+        byId[environmentId] = keepUserDisconnect(record, byId[environmentId]);
+        continue;
+      }
+      delete byId[environmentId];
     }
-    delete byId[environmentId];
-  }
-  const records = Object.values(byId);
+    return byId;
+  };
   await ensureLocalApi().persistence.setSavedEnvironmentRegistry(
-    records.map((entry) => toPersistedSavedEnvironmentRecord(entry)),
+    Object.values(rolledBack()).map((entry) => toPersistedSavedEnvironmentRecord(entry)),
   );
-  useSavedEnvironmentRegistryStore.setState({
-    byId,
-  });
+  // Read again: the user may have disconnected a computer during the save.
+  useSavedEnvironmentRegistryStore.setState({ byId: rolledBack() });
 }
 
 async function resolveDesktopSshEnvironmentBootstrap(
@@ -646,7 +651,22 @@ async function prepareSavedEnvironmentRecordForConnection(
     };
   }
 
-  const bootstrap = await resolveDesktopSshEnvironmentBootstrap(record.desktopSsh, options);
+  // This starts Threadlines on the computer, which Disconnect has just stopped.
+  if (isDisconnectedByUser(record.environmentId)) {
+    throw new SavedEnvironmentConnectionCancelledError(record.environmentId);
+  }
+  const started = await resolveDesktopSshEnvironmentBootstrap(record.desktopSsh, options).then(
+    (bootstrap) => ({ bootstrap }),
+    (error: unknown) => ({ error }),
+  );
+  if (isDisconnectedByUser(record.environmentId)) {
+    // Disconnected partway: this may have started it again, even if what came
+    // after failed, so stop it again.
+    await window.desktopBridge?.disconnectSshEnvironment(record.desktopSsh).catch(() => undefined);
+    throw new SavedEnvironmentConnectionCancelledError(record.environmentId);
+  }
+  if ("error" in started) throw started.error;
+  const { bootstrap } = started;
   const nextRecord: SavedEnvironmentRecord = {
     ...record,
     httpBaseUrl: bootstrap.httpBaseUrl,
@@ -660,7 +680,9 @@ async function prepareSavedEnvironmentRecordForConnection(
     !isDesktopSshTargetEqual(nextRecord.desktopSsh, record.desktopSsh)
   ) {
     await persistSavedEnvironmentRecord(nextRecord);
-    useSavedEnvironmentRegistryStore.getState().upsert(nextRecord);
+    useSavedEnvironmentRegistryStore
+      .getState()
+      .upsert(keepUserDisconnect(nextRecord, getSavedEnvironmentRecord(record.environmentId)));
   }
 
   return {
@@ -941,7 +963,7 @@ function pauseSavedRetries(environmentId: EnvironmentId): boolean {
   clearRetryDeadline(environmentId);
   if (
     !getSavedEnvironmentRecord(environmentId) ||
-    runtime.disconnectedByUser ||
+    isDisconnectedByUser(environmentId) ||
     runtime.authState === "requires-auth" ||
     runtime.replacedByAnotherWindow ||
     runtime.connectionState === "connected"
@@ -1087,17 +1109,13 @@ interface UnreachableSavedEnvironment {
  */
 const unreachableSavedEnvironments = new Map<EnvironmentId, UnreachableSavedEnvironment>();
 
-/** See `SavedEnvironmentRuntimeState.disconnectedByUser`. */
+/** See `SavedEnvironmentRecord.disconnectedByUser`. */
 function isDisconnectedByUser(environmentId: EnvironmentId): boolean {
-  return (
-    useSavedEnvironmentRuntimeStore.getState().byId[environmentId]?.disconnectedByUser === true
-  );
+  return getSavedEnvironmentRecord(environmentId)?.disconnectedByUser === true;
 }
 
 function liftUserDisconnect(environmentId: EnvironmentId): void {
-  if (isDisconnectedByUser(environmentId)) {
-    useSavedEnvironmentRuntimeStore.getState().patch(environmentId, { disconnectedByUser: false });
-  }
+  useSavedEnvironmentRegistryStore.getState().setDisconnectedByUser(environmentId, false);
 }
 
 /** The computer did not answer, which can clear up on its own. */
@@ -1368,7 +1386,7 @@ export function wakeSavedEnvironment(environmentId: EnvironmentId): void {
   const runtime = useSavedEnvironmentRuntimeStore.getState().byId[environmentId];
   if (
     !runtime ||
-    runtime.disconnectedByUser ||
+    isDisconnectedByUser(environmentId) ||
     runtime.replacedByAnotherWindow ||
     runtime.authState === "requires-auth" ||
     runtime.connectionState === "connected" ||
@@ -2234,7 +2252,6 @@ function registerConnection(connection: EnvironmentConnection): EnvironmentConne
   environmentConnections.set(connection.environmentId, connection);
   if (connection.kind === "saved") {
     stopWaitingForUnreachableSavedEnvironment(connection.environmentId);
-    liftUserDisconnect(connection.environmentId);
   }
   threadDetails.attachForEnvironment(connection.environmentId);
   emitEnvironmentConnectionRegistryChange();
@@ -2304,6 +2321,11 @@ async function ensureSavedEnvironmentConnection(
     throw new Error("This computer is still waiting to be allowed.");
   }
 
+  const throwIfCancelled = () => {
+    if (pendingEntry.cancelled || isDisconnectedByUser(record.environmentId)) {
+      throw new SavedEnvironmentConnectionCancelledError(record.environmentId);
+    }
+  };
   const pendingEntry: PendingSavedEnvironmentConnection = {
     cancelled: false,
     disposeInFlight: null,
@@ -2312,6 +2334,7 @@ async function ensureSavedEnvironmentConnection(
       let roleHint = options?.role ?? null;
       let bearerToken =
         options?.bearerToken ?? (await readSavedEnvironmentBearerToken(record.environmentId));
+      throwIfCancelled();
       if (!bearerToken) {
         if (record.relay) {
           useSavedEnvironmentRuntimeStore.getState().patch(record.environmentId, {
@@ -2343,6 +2366,7 @@ async function ensureSavedEnvironmentConnection(
         const prepared = await prepareSavedEnvironmentRecordForConnection(record);
         activeRecord = prepared.record;
       }
+      throwIfCancelled();
 
       const activeBearerToken = bearerToken;
       const client =
@@ -2442,10 +2466,6 @@ async function ensureSavedEnvironmentConnection(
       pendingEntry.disposeInFlight = () => {
         void disposeConnectionOnce();
       };
-      if (pendingEntry.cancelled) {
-        await disposeConnectionOnce();
-        throw new SavedEnvironmentConnectionCancelledError(activeRecord.environmentId);
-      }
 
       try {
         try {
@@ -2469,6 +2489,7 @@ async function ensureSavedEnvironmentConnection(
           if (!isAuthError) {
             throw error;
           }
+          throwIfCancelled();
           if (!activeRecord.desktopSsh) {
             await removeSavedEnvironmentBearerToken(activeRecord.environmentId);
             useSavedEnvironmentRuntimeStore.getState().patch(activeRecord.environmentId, {
@@ -2483,6 +2504,7 @@ async function ensureSavedEnvironmentConnection(
           bearerToken = issued.bearerToken;
           roleHint = issued.role;
           await disposeConnectionOnce();
+          throwIfCancelled();
           pendingSavedEnvironmentConnections.delete(activeRecord.environmentId);
           return await ensureSavedEnvironmentConnection(activeRecord, {
             bearerToken,
@@ -2490,11 +2512,8 @@ async function ensureSavedEnvironmentConnection(
             serverConfig: options?.serverConfig ?? null,
           });
         }
-        if (
-          pendingEntry.cancelled ||
-          pendingSavedEnvironmentConnections.get(activeRecord.environmentId) !== pendingEntry
-        ) {
-          await disposeConnectionOnce();
+        throwIfCancelled();
+        if (pendingSavedEnvironmentConnections.get(activeRecord.environmentId) !== pendingEntry) {
           throw new SavedEnvironmentConnectionCancelledError(activeRecord.environmentId);
         }
         pendingEntry.disposeInFlight = null;
@@ -2506,6 +2525,7 @@ async function ensureSavedEnvironmentConnection(
         return connection;
       } catch (error) {
         if (error instanceof SavedEnvironmentConnectionCancelledError) {
+          await disposeConnectionOnce();
           throw error;
         }
         if (!pendingEntry.cancelled) {
@@ -2546,7 +2566,6 @@ function resetForNewPairing(environmentId: EnvironmentId): void {
   stopWaitingForUnreachableSavedEnvironment(environmentId);
   useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
     authState: "unknown",
-    disconnectedByUser: false,
     retriesPaused: false,
     replacedByAnotherWindow: false,
     waitingToReconnect: false,
@@ -2554,6 +2573,15 @@ function resetForNewPairing(environmentId: EnvironmentId): void {
     lastError: null,
     lastErrorAt: null,
   });
+}
+
+/** Another tab disconnected these, so this one lets go of them too. */
+function leaveComputersDisconnectedElsewhere(): void {
+  for (const { environmentId, disconnectedByUser } of listSavedEnvironmentRecords()) {
+    if (disconnectedByUser && isSavedEnvironmentInUse(environmentId)) {
+      void disconnectSavedEnvironmentByUser(environmentId).catch(() => undefined);
+    }
+  }
 }
 
 async function syncSavedEnvironmentConnections(
@@ -2866,19 +2894,55 @@ async function detachSavedEnvironment(
   }
 }
 
+/** Whether this app is connected, connecting or waiting to connect, or shows its threads. */
+function isSavedEnvironmentInUse(environmentId: EnvironmentId): boolean {
+  return (
+    environmentConnections.has(environmentId) ||
+    pendingSavedEnvironmentConnections.has(environmentId) ||
+    unreachableSavedEnvironments.has(environmentId) ||
+    relayHolds.has(environmentId) ||
+    useStore.getState().environmentStateById[environmentId] !== undefined
+  );
+}
+
+/** Disconnects still finishing: an SSH one takes a while to stop the server there. */
+const userDisconnectsInFlight = new Map<EnvironmentId, Promise<void>>();
+
 /**
- * Disconnect, or Stop trying, from Settings: disconnect and stay disconnected
- * until the user connects it again, instead of being picked up by the next
- * sync or check.
+ * Disconnect: the computer's threads leave this app at once, and it stays
+ * disconnected until the user connects it again, across launches too. The
+ * threads themselves keep going on that computer.
  */
-export async function disconnectSavedEnvironmentByUser(
-  environmentId: EnvironmentId,
-): Promise<void> {
-  useSavedEnvironmentRuntimeStore
-    .getState()
-    .patch(environmentId, { disconnectedByUser: true, retriesPaused: false });
+export function disconnectSavedEnvironmentByUser(environmentId: EnvironmentId): Promise<void> {
+  const inFlight = userDisconnectsInFlight.get(environmentId);
+  if (inFlight) return inFlight;
+  const disconnected = leaveSavedEnvironment(environmentId).finally(() => {
+    userDisconnectsInFlight.delete(environmentId);
+  });
+  userDisconnectsInFlight.set(environmentId, disconnected);
+  // Last: saving it starts a sync, which must find this disconnect under way.
+  useSavedEnvironmentRegistryStore.getState().setDisconnectedByUser(environmentId, true);
+  return disconnected;
+}
+
+/**
+ * Takes a computer's threads and projects out of the app, along with the mark
+ * of how recent they were: with it, an unchanged list would look already
+ * loaded on the next connection and stay out.
+ */
+function forgetEnvironmentState(environmentId: EnvironmentId): void {
+  lastAppliedProjectionVersionByEnvironment.delete(environmentId);
+  useStore.getState().removeEnvironmentState(environmentId);
+}
+
+async function leaveSavedEnvironment(environmentId: EnvironmentId): Promise<void> {
   const wasRelayHeld = clearRelayHold(environmentId);
-  await disconnectSavedEnvironment(environmentId);
+  useSavedEnvironmentRuntimeStore.getState().patch(environmentId, { retriesPaused: false });
+  // Its streams end before this returns, so nothing brings the threads back.
+  const disconnected = disconnectSavedEnvironment(environmentId);
+  threadDetails.disposeForEnvironment(environmentId);
+  forgetEnvironmentState(environmentId);
+  await disconnected;
   if (wasRelayHeld) {
     useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
       lastError: null,
@@ -2889,6 +2953,13 @@ export async function disconnectSavedEnvironmentByUser(
 
 /** Explicit Reconnect starts fresh. Automatic attempts share the original deadline. */
 export function reconnectSavedEnvironment(environmentId: EnvironmentId): Promise<void> {
+  const disconnecting = userDisconnectsInFlight.get(environmentId);
+  if (disconnecting) {
+    // What it still has to clear away would take the new connection with it.
+    return disconnecting
+      .catch(() => undefined)
+      .then(() => reconnectSavedEnvironment(environmentId));
+  }
   clearRetryWindow(environmentId);
   relayOfflineAttempts.delete(environmentId);
   liftUserDisconnect(environmentId);
@@ -2911,7 +2982,12 @@ async function retrySavedEnvironment(environmentId: EnvironmentId): Promise<void
       await ensureSavedEnvironmentConnection(record);
       return;
     } catch (error) {
-      if (isSavedEnvironmentConnectionCancelledError(error)) {
+      // Disconnect can fail the attempt it overtakes, which says nothing
+      // about the computer.
+      if (
+        isSavedEnvironmentConnectionCancelledError(error) ||
+        isDisconnectedByUser(environmentId)
+      ) {
         return;
       }
       setRuntimeError(environmentId, error);
@@ -2934,6 +3010,8 @@ async function retrySavedEnvironment(environmentId: EnvironmentId): Promise<void
         const issued = await issueDesktopSshBearerSession(
           getSavedEnvironmentRecord(environmentId) ?? record,
         );
+        // Disconnected and connected again meanwhile: the new one stays.
+        if (environmentConnections.get(environmentId) !== connection) return;
         await removeConnection(environmentId).catch(() => false);
         await ensureSavedEnvironmentConnection(issued.record, {
           bearerToken: issued.bearerToken,
@@ -2941,7 +3019,10 @@ async function retrySavedEnvironment(environmentId: EnvironmentId): Promise<void
         });
         return;
       } catch (recoveryError) {
-        if (isSavedEnvironmentConnectionCancelledError(recoveryError)) {
+        if (
+          isSavedEnvironmentConnectionCancelledError(recoveryError) ||
+          isDisconnectedByUser(environmentId)
+        ) {
           return;
         }
         setRuntimeError(environmentId, recoveryError);
@@ -2973,7 +3054,7 @@ export async function removeSavedEnvironment(
     threadDetails.disposeForEnvironment(environmentId);
     useSavedEnvironmentRegistryStore.getState().remove(environmentId);
     useSavedEnvironmentRuntimeStore.getState().clear(environmentId);
-    useStore.getState().removeEnvironmentState(environmentId);
+    forgetEnvironmentState(environmentId);
     // Its Terminals page's layout (its threads' terminals go with the cleanup).
     useTerminalStateStore
       .getState()
@@ -3280,6 +3361,7 @@ export async function resetEnvironmentServiceForTests(): Promise<void> {
   relayDirectUpgradeInFlight.clear();
   relayDirectUpgradePending.clear();
   relayDirectUpgradeSuppressed.clear();
+  userDisconnectsInFlight.clear();
   knownRelayDeviceIds.clear();
   lastBrowserHiddenAt = null;
   lastBrowserResumeReconnectAt = Number.NEGATIVE_INFINITY;

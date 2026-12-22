@@ -6,10 +6,13 @@ import type { EnvironmentState } from "../store";
 interface HostedStaticSavedEnvironment {
   readonly environmentId: EnvironmentId;
   readonly label: string;
+  readonly disconnectedByUser?: boolean;
 }
 
 export type HostedStaticIndexState =
   | { readonly kind: "unpaired" }
+  /** The user disconnected every computer: each is offered back. */
+  | { readonly kind: "disconnected"; readonly environmentIds: readonly EnvironmentId[] }
   | { readonly kind: "loading"; readonly label: string | null }
   | {
       readonly kind: "connection-error";
@@ -56,12 +59,22 @@ export function deriveHostedStaticIndexState(input: {
   if (input.savedEnvironments.length === 0) {
     return { kind: "unpaired" };
   }
+  // One the user disconnected has nothing to load, so it holds nothing up.
+  const savedEnvironments = input.savedEnvironments.filter(
+    (environment) => environment.disconnectedByUser !== true,
+  );
+  if (savedEnvironments.length === 0) {
+    return {
+      kind: "disconnected",
+      environmentIds: input.savedEnvironments.map((environment) => environment.environmentId),
+    };
+  }
 
   if (input.projectCount > 0) {
     return { kind: "ready" };
   }
 
-  const firstError = input.savedEnvironments.find((environment) => {
+  const firstError = savedEnvironments.find((environment) => {
     const runtime = input.savedEnvironmentRuntimeById[environment.environmentId];
     return runtime?.connectionState === "error" || Boolean(runtime?.lastError);
   });
@@ -75,7 +88,7 @@ export function deriveHostedStaticIndexState(input: {
     };
   }
 
-  const hasPendingBootstrap = input.savedEnvironments.some((environment) => {
+  const hasPendingBootstrap = savedEnvironments.some((environment) => {
     const environmentState = input.environmentStateById[environment.environmentId];
     return environmentState?.bootstrapComplete !== true;
   });
@@ -83,7 +96,7 @@ export function deriveHostedStaticIndexState(input: {
   if (hasPendingBootstrap) {
     return {
       kind: "loading",
-      label: input.savedEnvironments[0]?.label || null,
+      label: savedEnvironments[0]?.label || null,
     };
   }
 

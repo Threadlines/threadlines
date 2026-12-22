@@ -5,6 +5,10 @@ import { useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { Suspense, lazy, useCallback, useEffect, useMemo } from "react";
 import ChatView from "../components/ChatView";
+import {
+  ComputerDisconnectedState,
+  useComputerDisconnected,
+} from "../components/ConnectionStatusStates";
 import { ChatRightPanelInlineSidebar } from "../components/ChatRightPanelInlineSidebar";
 import { useComposerDraftStore, DraftId } from "../composerDraftStore";
 import { parseDiffRouteSearch } from "../diffRouteSearch";
@@ -93,6 +97,10 @@ function DraftChatThreadRouteView() {
     : null;
   const draftProject = useStore(
     useMemo(() => createProjectSelectorByRef(draftProjectRef), [draftProjectRef]),
+  );
+  const computerDisconnected = useComputerDisconnected(
+    draftSession?.environmentId ?? null,
+    draftProject !== undefined,
   );
   const draftThreadRef = serverThreadRef;
   // General Chat drafts never expose source control, even via deep links.
@@ -305,6 +313,10 @@ function DraftChatThreadRouteView() {
     }
     void navigate({ to: "/", replace: true });
   }, [canonicalThreadRef, draftSession, navigate]);
+
+  if (draftSession && computerDisconnected) {
+    return <ComputerDisconnectedState environmentId={draftSession.environmentId} />;
+  }
 
   if (canonicalThreadRef) {
     return (

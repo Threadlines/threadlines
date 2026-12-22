@@ -16,8 +16,10 @@ import { useShallow } from "zustand/react/shallow";
 import ChatView from "../components/ChatView";
 import { ChatRightPanelInlineSidebar } from "../components/ChatRightPanelInlineSidebar";
 import {
+  ComputerDisconnectedState,
   HostedStaticLinkNotPairedState,
   HostedStaticLoadingState,
+  useComputerDisconnected,
 } from "../components/ConnectionStatusStates";
 import {
   DiffPanelLoadingState,
@@ -260,6 +262,10 @@ function ChatThreadRouteView() {
   const shouldUseDiffSheet = useMediaQuery(RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY);
   const bootstrapComplete = useStore(
     (store) => selectEnvironmentState(store, threadRef?.environmentId ?? null).bootstrapComplete,
+  );
+  const computerDisconnected = useComputerDisconnected(
+    threadRef?.environmentId ?? null,
+    bootstrapComplete,
   );
   const serverThread = useStore(
     useMemo(() => createThreadRouteSelectorByRef(threadRef), [threadRef]),
@@ -1225,6 +1231,10 @@ function ChatThreadRouteView() {
     }
     finalizePromotedDraftThreadByRef(threadRef);
   }, [draftThread?.promotedTo, serverThreadHasPromotableActivity, threadRef]);
+
+  if (threadRef && computerDisconnected) {
+    return <ComputerDisconnectedState environmentId={threadRef.environmentId} />;
+  }
 
   if (!threadRef || !bootstrapComplete || !routeThreadExists) {
     // On hosted (phone) sessions the only content source is the relay

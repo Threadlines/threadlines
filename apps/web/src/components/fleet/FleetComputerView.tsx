@@ -442,7 +442,7 @@ export function FleetComputerView({ entryKey }: { readonly entryKey: string }) {
   } else if (computer && computer.connection !== "connected" && entry.kind === "saved") {
     workingNow = (
       <p className="px-1 text-[12.5px] text-muted-foreground">
-        {computer.connection === "needs-code"
+        {computer.connection === "needs-code" || computer.connection === "disconnected"
           ? `Connect to ${entry.displayLabel} again to see its work here.`
           : `${entry.displayLabel} is offline. Its work shows here when it's back.`}
       </p>

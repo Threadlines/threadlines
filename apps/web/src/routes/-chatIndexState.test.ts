@@ -32,7 +32,6 @@ function runtime(input: Partial<SavedEnvironmentRuntimeState> = {}): SavedEnviro
     disconnectedAt: null,
     route: null,
     waitingToReconnect: false,
-    disconnectedByUser: false,
     replacedByAnotherWindow: false,
     ...input,
   };
@@ -118,6 +117,39 @@ describe("deriveHostedStaticIndexState", () => {
         projectCount: 0,
       }),
     ).toEqual({ kind: "ready" });
+  });
+
+  it("leaves out a computer the user disconnected, and offers each back once all are", () => {
+    const windows = EnvironmentId.make("environment-windows");
+    const disconnectedWindows = {
+      environmentId: windows,
+      label: "Windows PC",
+      disconnectedByUser: true,
+    };
+    const input = {
+      savedEnvironmentRuntimeById: {
+        [windows]: runtime({ lastError: "Can't reach Windows PC." }),
+        [environmentId]: runtime({ connectionState: "connected" }),
+      },
+      environmentStateById: { [environmentId]: environmentState(true) },
+      projectCount: 0,
+    };
+    // Neither its old error nor its missing threads hold the other one up.
+    expect(
+      deriveHostedStaticIndexState({
+        ...input,
+        savedEnvironments: [disconnectedWindows, savedEnvironment()],
+      }),
+    ).toEqual({ kind: "ready" });
+    expect(
+      deriveHostedStaticIndexState({
+        ...input,
+        savedEnvironments: [
+          disconnectedWindows,
+          { ...savedEnvironment(), disconnectedByUser: true },
+        ],
+      }),
+    ).toEqual({ kind: "disconnected", environmentIds: [windows, environmentId] });
   });
 
   it("uses the normal app once any projects are available", () => {

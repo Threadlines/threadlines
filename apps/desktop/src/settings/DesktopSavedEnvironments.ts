@@ -17,6 +17,7 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Ref from "effect/Ref";
+import * as Semaphore from "effect/Semaphore";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { writeFileStringAtomically } from "../app/desktopAtomicWrite.ts";
@@ -60,6 +61,7 @@ const PersistedSavedEnvironmentStorageRecordSchema = Schema.Struct({
   lastConnectedAt: Schema.NullOr(Schema.String),
   desktopSsh: Schema.optionalKey(DesktopSshTargetSchema),
   relay: Schema.optionalKey(Schema.Union([PersistedRelayLinkV2Schema, PersistedRelayLinkV1Schema])),
+  disconnectedByUser: Schema.optionalKey(Schema.Boolean),
   encryptedBearerToken: Schema.optionalKey(Schema.String),
 });
 
@@ -142,6 +144,7 @@ function toPersistedSavedEnvironmentRecord(
     lastConnectedAt: record.lastConnectedAt,
     ...(record.desktopSsh ? { desktopSsh: record.desktopSsh } : {}),
     ...(record.relay ? { relay: record.relay } : {}),
+    ...(record.disconnectedByUser ? { disconnectedByUser: true } : {}),
   };
 }
 
@@ -158,6 +161,7 @@ function toSavedEnvironmentStorageRecord(
     lastConnectedAt: record.lastConnectedAt,
     ...(record.desktopSsh ? { desktopSsh: record.desktopSsh } : {}),
     ...(record.relay ? { relay: record.relay } : {}),
+    ...(record.disconnectedByUser ? { disconnectedByUser: true } : {}),
     ...Option.match(encryptedBearerToken, {
       onNone: () => ({}),
       onSome: (value) => ({ encryptedBearerToken: value }),
@@ -246,6 +250,9 @@ export const layer = Layer.effect(
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const safeStorage = yield* ElectronSafeStorage.ElectronSafeStorage;
+    // Each change rewrites the whole file from what it read, so they take
+    // turns: two at once would lose the first one's change.
+    const changes = yield* Semaphore.make(1);
 
     const writeDocument = (document: SavedEnvironmentRegistryDocument) =>
       writeRegistryDocument({
@@ -268,7 +275,7 @@ export const layer = Layer.effect(
           environment.savedEnvironmentRegistryPath,
         );
         yield* writeDocument(preserveExistingSecrets(currentDocument, records));
-      }),
+      }, changes.withPermits(1)),
       getSecret: Effect.fn("desktop.savedEnvironments.getSecret")(function* (environmentId) {
         yield* Effect.annotateCurrentSpan({ environmentId });
         const document = yield* readRegistryDocument(
@@ -316,7 +323,7 @@ export const layer = Layer.effect(
           yield* writeDocument(nextDocument);
         }
         return found;
-      }),
+      }, changes.withPermits(1)),
       removeSecret: Effect.fn("desktop.savedEnvironments.removeSecret")(function* (environmentId) {
         yield* Effect.annotateCurrentSpan({ environmentId });
         const document = yield* readRegistryDocument(
@@ -341,7 +348,7 @@ export const layer = Layer.effect(
             return toPersistedSavedEnvironmentRecord(record);
           }),
         });
-      }),
+      }, changes.withPermits(1)),
     });
   }),
 );
