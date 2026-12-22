@@ -27,7 +27,12 @@ import {
 export type CheckKind = "test" | "typecheck" | "lint" | "format" | "build" | "check";
 
 type ShellIntent =
-  | { readonly kind: "read"; readonly target: string | null }
+  | {
+      readonly kind: "read";
+      readonly target: string | null;
+      /** Set when it can read more than one file, none of them named. */
+      readonly several?: boolean;
+    }
   | { readonly kind: "search"; readonly query: string | null }
   | { readonly kind: "list"; readonly target: string | null }
   | { readonly kind: "git"; readonly phrase: Phrase }
@@ -600,7 +605,10 @@ function readStatements(statements: ReadonlyArray<string>): ReadStatement[] {
   });
 }
 
-function firstPipelineStage(statement: string): string {
+/** The commands a statement pipes into each other. */
+function pipelineStages(statement: string): string[] {
+  const stages: string[] = [];
+  let start = 0;
   let quote: '"' | "'" | null = null;
   for (let index = 0; index < statement.length; index += 1) {
     const char = statement[index]!;
@@ -613,11 +621,17 @@ function firstPipelineStage(statement: string): string {
       quote = char;
       continue;
     }
+    // `echo a \| b` prints the bar.
+    if (char === "\\") {
+      index += 1;
+      continue;
+    }
     if (char === "|") {
-      return statement.slice(0, index).trim();
+      stages.push(statement.slice(start, index).trim());
+      start = index + (statement[index + 1] === "&" ? 2 : 1);
     }
   }
-  return statement.trim();
+  return [...stages, statement.slice(start).trim()];
 }
 
 function tokenizeShell(stage: string): string[] {
@@ -696,6 +710,7 @@ const NEUTRAL_COMMANDS: ReadonlySet<string> = new Set([
 const WRAPPER_COMMANDS: ReadonlySet<string> = new Set([
   "command",
   "env",
+  "exec",
   "nice",
   "nohup",
   "sudo",
@@ -739,6 +754,18 @@ const LIST_COMMANDS: ReadonlySet<string> = new Set([
   "get-childitem",
   "ls",
   "tree",
+]);
+
+/** These only say something about the files they are given. */
+const DETAIL_COMMANDS: ReadonlySet<string> = new Set([
+  "cksum",
+  "file",
+  "md5",
+  "md5sum",
+  "sha1sum",
+  "sha256sum",
+  "shasum",
+  "stat",
 ]);
 
 const ENV_COMMANDS: ReadonlySet<string> = new Set([
@@ -834,9 +861,28 @@ const FLAGS_WITH_VALUES: Readonly<Record<string, ReadonlySet<string>>> = {
   git: new Set(["-C", "-c", "--git-dir", "--work-tree"]),
   gh: new Set(["-R", "--repo", "--json", "-q", "--jq", "-t", "--template", "-L", "--limit"]),
   env: new Set(["-u", "--unset", "-C", "--chdir"]),
+  exec: new Set(["-a"]),
   nice: new Set(["-n", "--adjustment"]),
   sudo: new Set(["-u", "--user", "-g", "--group", "-D", "--chdir", "-p", "--prompt"]),
   timeout: new Set(["-k", "--kill-after", "-s", "--signal"]),
+  xargs: new Set([
+    "-a",
+    "--arg-file",
+    "-d",
+    "--delimiter",
+    "-E",
+    "-I",
+    "-J",
+    "-L",
+    "-n",
+    "--max-args",
+    "-P",
+    "--max-procs",
+    "-R",
+    "-S",
+    "-s",
+    "--max-chars",
+  ]),
 };
 
 function positionalArgs(tool: string, args: ReadonlyArray<string>): string[] {
@@ -859,11 +905,50 @@ function positionalArgs(tool: string, args: ReadonlyArray<string>): string[] {
  *  `npm test` in `env -u HOME CI=1 npm test`. */
 function wrappedCommand(wrapper: string, args: ReadonlyArray<string>): ReadonlyArray<string> {
   const withValues = FLAGS_WITH_VALUES[wrapper];
+  // The next word is the value in `-n 1` and `-0n 1`, but not in `-n1`.
+  const takesNext = (flag: string) => {
+    if (withValues?.has(flag)) return true;
+    const letters = /^-(\w+)$/u.exec(flag)?.[1] ?? "";
+    const valued = [...letters].findIndex((letter) => withValues?.has(`-${letter}`));
+    return valued > 0 && valued === letters.length - 1;
+  };
   let start = 0;
   while (start < args.length && /^(?:-|[A-Za-z_]\w*=)/u.test(args[start]!)) {
-    start += withValues?.has(args[start]!) ? 2 : 1;
+    start += takesNext(args[start]!) ? 2 : 1;
   }
   return args.slice(start);
+}
+
+/** The words of a command, without `< list.txt` and `2>/dev/null`. */
+function withoutRedirects(args: ReadonlyArray<string>): string[] {
+  const kept: string[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    // Quotes are gone by now, so `<Button` can be what a search is for.
+    const redirect = /^(?:\d?|&)(?:>{1,2}|<)(&\d|[\w.~/-]*[./][\w.~/-]*)?$/u.exec(args[index]!);
+    if (!redirect) {
+      kept.push(args[index]!);
+    } else if (!redirect[1]) {
+      index += 1;
+      // `< <(find src -name a.ts)` goes on for several words.
+      if (/^[<>]\(/u.test(args[index] ?? "")) break;
+    }
+  }
+  return kept;
+}
+
+/** What `xargs` runs, with `UNKNOWN` for the words it reads from its input. */
+function xargsCommand(words: ReadonlyArray<string>): ReadonlyArray<string> {
+  const args = withoutRedirects(words);
+  const command = wrappedCommand("xargs", args);
+  if (command.length === 0) return [];
+  // `-I{}`, `-I %` and `-i` say which words to replace. Without one, they go last.
+  let slot: string | undefined;
+  const flags = args.slice(0, args.length - command.length);
+  for (const [index, flag] of flags.entries()) {
+    const replaces = /^(?:-\w*?([IJi])|--replace=?)(.*)$/su.exec(flag);
+    if (replaces) slot = replaces[2] || (/[IJ]/u.test(replaces[1] ?? "") ? flags[index + 1] : "{}");
+  }
+  return slot ? command.map((arg) => arg.replaceAll(slot, UNKNOWN)) : [...command, UNKNOWN];
 }
 
 function flagValue(args: ReadonlyArray<string>, ...names: string[]): string | null {
@@ -1554,7 +1639,22 @@ function classifyTokens(name: string, args: ReadonlyArray<string>): ShellIntent 
     // `command -v node` only asks whether there is one.
     if (name === "command" && /^-[vV]$/u.test(args[0] ?? "")) return { kind: "env" };
     const [inner, ...rest] = wrappedCommand(name, args);
-    return inner ? classifyTokens(commandName(inner), rest) : null;
+    if (!inner) return null;
+    // `exec > run.log 2>&1` only says where later output goes, and `env > .env`
+    // prints what is set.
+    if (/^(?:\{\w+\}|\d+|&)?[<>]/u.test(inner)) return name === "exec" ? null : { kind: "env" };
+    return classifyTokens(commandName(inner), rest);
+  }
+  if (name === "xargs") {
+    const [inner, ...rest] = xargsCommand(args);
+    if (!inner) return null;
+    if (DETAIL_COMMANDS.has(commandName(inner))) return { kind: "env" };
+    const intent = classifyTokens(commandName(inner), rest);
+    if (intent?.kind === "read") return { ...intent, several: true };
+    if (intent?.kind !== "change") return intent;
+    const { past, live } = intent.phrase;
+    const several = (text: string) => text.replace(/ a file$/u, " files");
+    return { ...intent, phrase: phrase(several(past), several(live)) };
   }
   if (name === "trap") {
     // What it runs when the script ends is a step, but never the main one.
@@ -1590,7 +1690,10 @@ function classifyTokens(name: string, args: ReadonlyArray<string>): ShellIntent 
       writes: check === "format" && !hasFlag(args, "--check", "-l", "--list-different"),
     };
   }
-  if (name === "sed" && args.some((arg) => /^-[a-z]*i/u.test(arg) || arg === "--in-place")) {
+  if (
+    name === "sed" &&
+    args.some((arg) => /^-[a-z]*i/u.test(arg) || arg.startsWith("--in-place"))
+  ) {
     // The script comes first and the file last: `sed -i 's/a/b/' src/app.ts`.
     const last = args.findLast((arg) => !arg.startsWith("-"));
     const file = truncate(known(last && pathBasename(last)) ?? "a file", 48);
@@ -1666,8 +1769,37 @@ function classifyTokens(name: string, args: ReadonlyArray<string>): ShellIntent 
 const LATER_WRITE =
   /\|\s*(?:tee|tee-object|out-file|set-content|add-content)\s+(?:-\S+\s+)*(?!\/dev\/)([^\s|&;>-][^\s|&;>]*)/iu;
 
+/** What a pipe is for, given what it starts with and what an `xargs` in it
+ *  runs: `lsof -ti :3000 | xargs kill` stops a process. */
+function pipelineIntent(first: ShellIntent | null, piped: ShellIntent | null): ShellIntent | null {
+  if (!first || !piped) return first ?? piped;
+  if (first.kind === "check") return first;
+  if (piped.kind === "check") return piped;
+  if (piped.kind === "change") {
+    return first.kind === "change" && first.weight > piped.weight ? first : piped;
+  }
+  if (first.kind === "change") return first;
+  // `find src | xargs grep useState` searches, and `find src | xargs cat` reads.
+  const says =
+    piped.kind === "search"
+      ? piped.query !== null
+      : piped.kind === "read"
+        ? first.kind === "list"
+        : piped.kind !== "env" && piped.kind !== "list" && piped.kind !== first.kind;
+  return says ? piped : first;
+}
+
+function xargsIntent(stage: string): ShellIntent | null {
+  if (!/\bxargs\b/u.test(stage)) return null;
+  const [head, ...args] = tokenizeShell(stage.slice(assignedWords(stage).end));
+  const name = commandName(head ?? "");
+  // Also `sudo xargs rm` and `timeout 60 xargs npm test`.
+  const runs = name === "xargs" || WRAPPER_COMMANDS.has(name) || name === "timeout";
+  return runs ? classifyTokens(name, args) : null;
+}
+
 function classifyStatement(statement: string): ShellIntent | null {
-  const stage = firstPipelineStage(statement);
+  const [stage = "", ...laterStages] = pipelineStages(statement);
   // PowerShell assigns command output to variables (`$r = gh run view ...`);
   // what runs is the right-hand side. Assigning a literal is setup.
   const assignment = /^\$[\w:.]+\s*=\s*(.*)$/su.exec(stage);
@@ -1686,12 +1818,13 @@ function classifyStatement(statement: string): ShellIntent | null {
     return null;
   }
   const name = commandName(head);
-  const intent = classifyTokens(name, args);
+  const piped = laterStages.map(xargsIntent).reduce(pipelineIntent, null);
+  const intent = pipelineIntent(classifyTokens(name, args), piped);
   // The rest of the pipeline can write too: `cat a | sort > b`, `cat a | tee b`.
   const later = statement.slice(statement.indexOf(stage) + stage.length);
   const written =
     redirectTarget(stage) ?? redirectTarget(later) ?? LATER_WRITE.exec(later)?.[1] ?? null;
-  if (NEUTRAL_COMMANDS.has(name)) {
+  if (NEUTRAL_COMMANDS.has(name) && !piped) {
     // `echo $? > status` and `echo $! > pid` only keep track of another command.
     if (written === null || /^echo\s+"?\$[?!]"?\s*>/u.test(stage)) {
       return null;
@@ -1716,7 +1849,9 @@ function intentPhrase(intent: ShellIntent): Phrase {
       const file = intent.target ? truncate(pathBasename(intent.target), 48) : null;
       return file
         ? phrase(`Read ${file}`, `Reading ${file}`)
-        : phrase("Read a file", "Reading a file");
+        : intent.several
+          ? phrase("Read files", "Reading files")
+          : phrase("Read a file", "Reading a file");
     }
     case "search":
       return searchPhrase(intent.query);
@@ -1895,7 +2030,8 @@ export function analyzeShellCommand(command: string): ShellCommandAnalysis {
     for (const intent of item.checks) {
       if (!checks.includes(intent.check)) checks.push(intent.check);
       formatWrites ||= intent.writes;
-      checkStatement ??= item.statement;
+      // `done | xargs npm test` needs its loop to be told from another one.
+      checkStatement ??= item.statement.startsWith(":") ? command : item.statement;
     }
   }
   const changes = classified.flatMap((item) => item.changes);
