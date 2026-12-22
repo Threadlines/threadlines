@@ -454,6 +454,98 @@ describe("shell commands", () => {
     }
   });
 
+  it("labels a loop, condition, group or function by what runs inside it", () => {
+    const poll = `for i in $(seq 1 80); do
+  r=$(gh pr checks 12 | grep pending)
+  if [ -z "$r" ]; then echo "done"; exit 0; fi
+  case "$r" in
+    *fail*|*cancel*) echo failed; exit 1 ;;
+    *) sleep 30 ;;
+  esac
+done
+exit 2`;
+    for (const [command, past, routine] of [
+      [poll, "Checked CI for PR #12", true],
+      ["for f in *.log; do tail -5 build.log; done", "Read build.log", true],
+      ["for ((i = 0; i < 3; i++)); do cat notes.md; done", "Read notes.md", true],
+      ['for f in a.ts b.ts; do nl -ba "$f"; done', "Read a file", true],
+      ["while read -r f; do rm notes.md; done < list.txt", "Deleted notes.md", false],
+      ["until curl -s http://localhost:3000; do sleep 1; done", "Fetched localhost:3000", true],
+      ["while kill -0 4242; do sleep 5; done; tail -5 build.log", null, true],
+      [
+        "for f in \\\n  scripts/a.ts \\\n  scripts/b.ts; do cat notes.md; done",
+        "Read notes.md",
+        true,
+      ],
+      ["if ! grep -q ready app.log; then cat notes.md; fi", null, true],
+      ['src() { git show "main:$1"; }', "Looked at a commit", true],
+      ["(cd app && ls src) | head", "Listed src", true],
+      ["(cat notes.md; ls src) & (cat todo.md) & wait", null, true],
+      ["trap 'rm -f tmp.txt' EXIT; cat notes.md", "Deleted tmp.txt", false],
+      ['f() { local n="$(rm -f tmp.txt)"; }', "Deleted tmp.txt", false],
+      // What a loop or group prints can still go into a file.
+      ["for f in a b; do cat notes.md; done > all.txt", "Wrote all.txt", false],
+      ["{ cat notes.md; cat todo.md; } >> all.txt", "Wrote all.txt", false],
+      ["for f in a b; do cat notes.md | tee all.txt; done", "Wrote output to a file", false],
+      ["seq 10 > numbers.txt", "Wrote numbers.txt", false],
+      ["cat notes.md &rm todo.md", "Deleted todo.md", false],
+      ["cat notes.md; echo \\\\\nrm todo.md", "Deleted todo.md", false],
+      // PowerShell
+      ["foreach ($f in $files) { Get-Content notes.md }", "Read notes.md", true],
+      ["if ($LASTEXITCODE -ne 0) { Get-Content notes.md }", "Read notes.md", true],
+      ["if (New-Item -Path flag.txt) { Get-Content notes.md }", "Created flag.txt", false],
+      [
+        "if (Test-Path notes.md) { Remove-Item notes.md } else { exit 1 }",
+        "Deleted notes.md",
+        false,
+      ],
+    ] as const) {
+      const analysis = analyzeShellCommand(command);
+      expect(analysis.routine, command).toBe(routine);
+      if (past) expect(analysis.phrase.past, command).toBe(past);
+      expect(analysis.phrase.past, command).not.toMatch(
+        /Ran|Stopped|[(){}]|\b(?:do|done|fi|esac|then|else|exit|wait)\b/u,
+      );
+    }
+  });
+
+  it("finds the checks inside a loop or a group", () => {
+    for (const [command, checks] of [
+      ["for i in 1 2 3; do vp test run; done", ["test"]],
+      ["(cd apps/web && vp run typecheck) > types.log 2>&1", ["typecheck"]],
+      ["((cd a && vp run typecheck) && (cd b && vp lint)) 2>&1 | tail", ["typecheck", "lint"]],
+      [
+        "(vp lint > lint.log 2>&1; echo $? >> sum) & (vp test run > test.log) & wait",
+        ["lint", "test"],
+      ],
+      ["test -d node_modules || npm run ci", ["check"]],
+      ["(cd app && pytest)", ["test"]],
+      ["(pytest) & (tsc) & wait", ["test", "typecheck"]],
+      ["if (npm test) { Get-Content log.txt }", ["test"]],
+      ["cd C:\\\nnpm test", ["test"]],
+      ["echo foo \\& npm test", []],
+      ["echo foo ^& npm test", []],
+      ["yarn ci", ["check"]],
+      [
+        'case "$1" in lint) vp lint ;; a | b) (cd app && pytest) ;; esac; tsc',
+        ["lint", "test", "typecheck"],
+      ],
+    ] as const) {
+      expect(analyzeShellCommand(command).checks, command).toEqual(checks);
+    }
+    // The brackets are not part of the check, so a rerun without them matches.
+    expect(analyzeShellCommand("(vp lint)").checkStatement).toBe("vp lint");
+    expect(analyzeShellCommand("npm --silent ci").phrase.past).toBe("Installed dependencies");
+  });
+
+  it("stays quick on long commands that never close what they open", () => {
+    const start = performance.now();
+    for (const text of ["(", "(( ", 'a="$(x)" ', "function f    ", "case x in ", "a & "]) {
+      analyzeShellCommand(text.repeat(2_000));
+    }
+    expect(performance.now() - start).toBeLessThan(2_000);
+  });
+
   it("tells a GitHub GraphQL read from a change", () => {
     const read = `{repository(owner:"o",name:"r"){pullRequest(number:12){state}}}`;
     for (const [command, past, routine] of [
