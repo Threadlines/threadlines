@@ -157,6 +157,10 @@ describe("pushAlertActionsForEvent", () => {
     expect(finished({ failureCause: "packages_missing", exitCode: 1 })).toMatchObject([
       { intent: { kind: "failed", detail: "Packages aren't installed" } },
     ]);
+    const checks = [{ status: "failed" }, { status: "passed" }, { status: "failed" }];
+    expect(finished({ exitCode: 1, checks })).toMatchObject([
+      { intent: { kind: "failed", detail: "2 of 3" } },
+    ]);
     expect(finished({ testsDecision: "kept", exitCode: 1 })).toEqual([]);
     expect(finished({ testsUndoFailed: "This file changed since that turn: a.test.ts" })).toEqual(
       [],
@@ -260,6 +264,29 @@ describe("pushAlertActionsForEvent", () => {
         }),
       ),
     ).toMatchObject([
+      { type: "add", intent: { alertId: "side:side-1", kind: "failed", reason: "side-failed" } },
+    ]);
+  });
+
+  it("alerts for a side answer the user asked for, not for one an agent asked for", () => {
+    const settled = (outcome: "completed" | "failed", askedBy?: { participantId: null }) =>
+      pushAlertActionsForEvent(
+        event("thread.side-turn-settled", {
+          threadId: THREAD,
+          sideTurnId: "side-1",
+          participantId: "participant-1",
+          messageId: "message-1",
+          outcome,
+          ...(askedBy !== undefined ? { askedBy } : {}),
+          settledAt: "2026-10-23T12:00:00.000Z",
+        }),
+      );
+    expect(settled("completed")).toMatchObject([
+      { type: "add", intent: { alertId: "side:side-1", kind: "finished" } },
+    ]);
+    // The agent that asked carries on with the answer: its turn alerts.
+    expect(settled("completed", { participantId: null })).toEqual([]);
+    expect(settled("failed", { participantId: null })).toMatchObject([
       { type: "add", intent: { alertId: "side:side-1", kind: "failed", reason: "side-failed" } },
     ]);
   });

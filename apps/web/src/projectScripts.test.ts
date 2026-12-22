@@ -67,7 +67,7 @@ describe("projectScripts helpers", () => {
     };
 
     expect(withProjectChecks(scripts, { ...setup, durationMs: 90_000 })).toEqual([
-      { ...scripts[0], verifyOnTurnEnd: true, verifyTimeoutSeconds: 270 },
+      { ...scripts[0], verifyOnTurnEnd: true, verifyMaxRetries: 2, verifyTimeoutSeconds: 270 },
     ]);
     expect(
       withProjectChecks(scripts, {

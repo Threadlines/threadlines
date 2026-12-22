@@ -431,8 +431,8 @@ export const ProjectScript = Schema.Struct({
   icon: ProjectScriptIcon,
   runOnWorktreeCreate: Schema.Boolean,
   /**
-   * Run this script automatically after an agent turn edits files.
-   * At most one script per project has this enabled (enforced in decider.ts).
+   * Run this script automatically after an agent turn edits files. The scripts
+   * with this on run one after another, in list order.
    * Absent on older rows means false.
    */
   verifyOnTurnEnd: Schema.optional(Schema.Boolean),
@@ -2236,6 +2236,11 @@ export const CommandRunStartInput = Schema.Struct({
   env: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   cols: Schema.optional(PositiveInt),
   rows: Schema.optional(PositiveInt),
+  /**
+   * The open tabs this device shows `cols` wide: one an `insert` goes into
+   * takes that width first. For any other, `cols` and `rows` only size a new shell.
+   */
+  colsFitTerminalIds: Schema.optional(TerminalReuseIds),
 });
 export type CommandRunStartInput = typeof CommandRunStartInput.Type;
 
@@ -2632,6 +2637,43 @@ export const VerificationTestEdit = Schema.Struct({
 });
 export type VerificationTestEdit = typeof VerificationTestEdit.Type;
 
+export const VerificationCheckStatus = Schema.Literals(["waiting", "running", "passed", "failed"]);
+export type VerificationCheckStatus = typeof VerificationCheckStatus.Type;
+
+/** One of the project's checks inside a run, with its own result. */
+export const OrchestrationVerificationCheck = Schema.Struct({
+  scriptId: TrimmedNonEmptyString,
+  scriptName: TrimmedNonEmptyString,
+  command: TrimmedNonEmptyString,
+  status: VerificationCheckStatus,
+  startedAt: Schema.optional(IsoDateTime),
+  durationMs: Schema.optional(Schema.NullOr(NonNegativeInt)),
+  exitCode: Schema.optional(Schema.NullOr(Schema.Int)),
+  timedOut: Schema.optional(Schema.Boolean),
+  /** Secret-scrubbed. The checks of a run share one 16 KB budget. */
+  outputTail: Schema.optional(Schema.NullOr(Schema.String)),
+  /** Why this check's failure isn't one for the agent to fix. */
+  failureCause: Schema.optional(Schema.NullOr(VerificationFailureCause)),
+});
+export type OrchestrationVerificationCheck = typeof OrchestrationVerificationCheck.Type;
+
+/** The files a run checked, taken when its first command started. */
+export const VerificationCode = Schema.Struct({
+  /** Git's id for the whole repository's files: tracked ones and new ones not ignored. */
+  tree: TrimmedNonEmptyString,
+  /** The commit the checkout was on, or null before its first. */
+  headCommit: Schema.NullOr(TrimmedNonEmptyString),
+  /** Why the result can't be held to `tree`: files changed while the checks ran, or another
+   *  thread was working in the folder. */
+  disturbedBy: Schema.optional(Schema.Literals(["changes", "other_thread"])),
+});
+export type VerificationCode = typeof VerificationCode.Type;
+
+/**
+ * The script fields and result fields here describe the run's only check. A run
+ * of several keeps each one in `checks`, and these sum them up for apps that
+ * don't know it: read runs through `verificationChecksOf`.
+ */
 export const OrchestrationVerificationRun = Schema.Struct({
   runId: VerificationRunId,
   /** The turn this run checked, or null for a manual run on an empty thread. */
@@ -2674,6 +2716,10 @@ export const OrchestrationVerificationRun = Schema.Struct({
   testsDecision: Schema.optional(VerificationTestsDecision),
   /** Why the last try at undoing `changedTests` left them as they were. */
   testsUndoFailed: Schema.optional(TrimmedNonEmptyString),
+  /** Every check of a run of several, in the order they run. Absent on a run of one. */
+  checks: Schema.optional(Schema.Array(OrchestrationVerificationCheck)),
+  /** Absent outside Git, on older runs, and where the files couldn't be recorded. */
+  code: Schema.optional(VerificationCode),
 });
 export type OrchestrationVerificationRun = typeof OrchestrationVerificationRun.Type;
 
@@ -2693,7 +2739,9 @@ export const OrchestrationThreadVerificationState = Schema.Struct({
   paused: Schema.Boolean,
   /** Recent verification runs (capped at last 20), oldest first. */
   runs: Schema.Array(OrchestrationVerificationRun),
-  /** Kept apart from `runs`, which drop off after 20. */
+  /** One per command and folder. Kept apart from `runs`, which drop off after 20. */
+  standings: Schema.optional(Schema.Array(OrchestrationVerificationStanding)),
+  /** What 0.15.2 kept instead of `standings`. Read, never written. */
   standing: Schema.optional(OrchestrationVerificationStanding),
 });
 export type OrchestrationThreadVerificationState = typeof OrchestrationThreadVerificationState.Type;
@@ -5204,6 +5252,7 @@ const ThreadVerificationRunCommand = Schema.Struct({
   type: Schema.Literal("thread.verification.run"),
   commandId: CommandId,
   threadId: ThreadId,
+  /** Run only this script. Absent runs every check of the project. */
   scriptId: Schema.optional(TrimmedNonEmptyString),
   /** First put back this run's `changedTests`, then check again. */
   undoTestsOfRunId: Schema.optional(VerificationRunId),
@@ -6883,6 +6932,10 @@ const ThreadVerificationFinishCommand = Schema.Struct({
   retryMessageId: Schema.optional(Schema.NullOr(MessageId)),
   exhaustedReason: Schema.optional(Schema.NullOr(VerificationExhaustedReason)),
   failureCause: Schema.optional(Schema.NullOr(VerificationFailureCause)),
+  /** The limit of the checks that failed, where it isn't the one the run started with. */
+  maxRetries: Schema.optional(NonNegativeInt),
+  checks: Schema.optional(Schema.Array(OrchestrationVerificationCheck)),
+  code: Schema.optional(VerificationCode),
   createdAt: IsoDateTime,
 });
 
@@ -7347,6 +7400,8 @@ export const ThreadSideTurnSettledPayload = Schema.Struct({
   outcome: OrchestrationSideTurnOutcome,
   answerMessageId: Schema.optional(MessageId),
   error: Schema.optional(TrimmedNonEmptyString),
+  /** The agent that asked, when an agent did. Absent: the user. */
+  askedBy: Schema.optional(RoomAgentRef),
   settledAt: IsoDateTime,
 });
 
@@ -8268,6 +8323,9 @@ export const ThreadVerificationFinishedPayload = Schema.Struct({
   retryMessageId: Schema.optional(Schema.NullOr(MessageId)),
   exhaustedReason: Schema.optional(Schema.NullOr(VerificationExhaustedReason)),
   failureCause: Schema.optional(Schema.NullOr(VerificationFailureCause)),
+  maxRetries: Schema.optional(NonNegativeInt),
+  checks: Schema.optional(Schema.Array(OrchestrationVerificationCheck)),
+  code: Schema.optional(VerificationCode),
   /** Set when the same run is recorded again because the user kept its test edits. */
   testsDecision: Schema.optional(VerificationTestsDecision),
   /** Set when the same run is recorded again because undoing its test edits failed. */

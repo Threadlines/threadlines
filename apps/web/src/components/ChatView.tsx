@@ -69,7 +69,12 @@ import {
 import { isAcpRegistryInstanceId } from "@threadlines/shared/acpRegistry";
 import { createModelSelection, normalizeModelSlug } from "@threadlines/shared/model";
 import { normalizeTerminalActivityCommand } from "@threadlines/shared/terminalCommandTracker";
-import { projectScriptRuntimeEnv, verifyProjectScript } from "@threadlines/shared/projectScripts";
+import {
+  projectScriptRuntimeEnv,
+  verifyMaxRetriesOf,
+  verifyProjectScripts,
+  verifyTimeoutSecondsOf,
+} from "@threadlines/shared/projectScripts";
 import {
   buildManualVerificationFixPrompt,
   isVerificationRunning,
@@ -102,6 +107,7 @@ import { fetchNewWorktreeBaseBranch } from "../hooks/useNewWorktreeBaseBranch";
 import { buildCheckoutMissingNotice } from "./chat/checkoutMissingNotice";
 import { openAddProject } from "./addProject/addProjectStore";
 import { usePrimaryEnvironmentDescriptor, usePrimaryEnvironmentId } from "../environments/primary";
+import { isLoopbackHostname } from "../environments/primary/target";
 import { readEnvironmentApi, useEnvironmentApiAvailable } from "../environmentApi";
 import { cancelCheckBack } from "./chat/cancelCheckBack";
 import { getPickerModelName } from "./chat/providerIconUtils";
@@ -309,6 +315,7 @@ import {
 } from "../logicalProject";
 import {
   environmentRequiresRpcAssetTransport,
+  readEnvironmentConnection,
   readEnvironmentDescriptor,
   useSavedEnvironmentRegistryStore,
   useSavedEnvironmentRuntimeStore,
@@ -383,7 +390,10 @@ import {
   type TimelineProposedPlanState,
   type TimelineTurnAgentsState,
 } from "./chat/MessagesTimeline";
+import { capitalize } from "./chat/activityWording";
+import { useCheckReceipt } from "./chat/useCheckReceipt";
 import type { VerificationActions } from "./chat/VerificationCheckCard";
+import { thisComputerLabel } from "./settings/agentStatus";
 import { DraftEmptyState, type DraftWorktreePickup } from "./chat/DraftEmptyState";
 import { useHomeDraftSurface } from "./chat/draftSurface";
 import { addWorktreeThreads } from "../worktreePickup";
@@ -4092,6 +4102,20 @@ export default function ChatView(props: ChatViewProps) {
       roomAgentLabels?.get(roomAgentKey(participantId))?.name ?? activeProviderLabel,
     [activeProviderLabel, roomAgentLabels],
   );
+  const chatViewRef = useRef<HTMLDivElement>(null);
+  const { terminalFontSize, terminalScreenReaderMode } = settings;
+  // The drawer spans this view, open or not. Loaded on demand with the rest
+  // of the terminal code.
+  const measureDrawerCols = useCallback(async () => {
+    const { measureTerminalCols } = await import("./terminal/measureTerminalCols");
+    const view = chatViewRef.current;
+    return view === null
+      ? null
+      : measureTerminalCols(view, {
+          fontSize: terminalFontSize,
+          screenReaderMode: terminalScreenReaderMode,
+        });
+  }, [terminalFontSize, terminalScreenReaderMode]);
   const commandRunActions = useCommandRunActions({
     environmentId: activeThread?.environmentId ?? null,
     threadId: activeThread?.id ?? null,
@@ -4100,6 +4124,8 @@ export default function ChatView(props: ChatViewProps) {
     projectCwd: isGeneralChatThread ? gitCwd : (activeProject?.cwd ?? null),
     worktreePath: activeThread?.worktreePath ?? null,
     terminalIds: terminalState.terminalIds,
+    terminalGroups: terminalState.terminalGroups,
+    measureTerminalCols: measureDrawerCols,
     focusTerminal: showTerminalTab,
     agentLabel: commandRunAgentLabel,
   });
@@ -5098,6 +5124,8 @@ export default function ChatView(props: ChatViewProps) {
     ],
   );
 
+  // Up to 0.15.2 a computer takes one check per project.
+  const severalChecks = activeEnvironmentDescriptor?.capabilities.checkReceipts === true;
   const persistProjectScripts = useCallback(
     async (input: {
       projectId: ProjectId;
@@ -5164,7 +5192,7 @@ export default function ChatView(props: ChatViewProps) {
           if (input.runOnWorktreeCreate && next.runOnWorktreeCreate) {
             next = { ...next, runOnWorktreeCreate: false };
           }
-          if (enableVerify && next.verifyOnTurnEnd) {
+          if (enableVerify && !severalChecks && next.verifyOnTurnEnd) {
             const { verifyOnTurnEnd: _cleared, ...rest } = next;
             next = rest;
           }
@@ -5182,12 +5210,13 @@ export default function ChatView(props: ChatViewProps) {
         keybindingCommand: commandForProjectScript(nextId),
       });
     },
-    [activeProject, persistProjectScripts],
+    [activeProject, persistProjectScripts, severalChecks],
   );
   const saveProjectChecks = useCallback(
     async (setup: ProjectChecksSetup) => {
       if (!activeProject) return;
-      if (verifyProjectScript(activeProject.scripts) !== null) {
+      const isFirst = verifyProjectScripts(activeProject.scripts).length === 0;
+      if (!isFirst && !severalChecks) {
         throw new Error("This project already has a check.");
       }
       const nextScripts = withProjectChecks(activeProject.scripts, setup);
@@ -5197,15 +5226,15 @@ export default function ChatView(props: ChatViewProps) {
         previousScripts: activeProject.scripts,
         nextScripts,
         keybinding: null,
-        keybindingCommand: commandForProjectScript(verifyProjectScript(nextScripts)!.id),
+        keybindingCommand: commandForProjectScript(verifyProjectScripts(nextScripts)[0]!.id),
       });
       toastManager.add({
         type: "success",
-        title: "Checks are on",
+        title: isFirst ? "Checks are on" : "Check added",
         description: `${setup.command} runs after every turn with edits.`,
       });
     },
-    [activeProject, persistProjectScripts],
+    [activeProject, persistProjectScripts, severalChecks],
   );
   const askAgentForChecks = useCallback(() => {
     if (!activeProject) return;
@@ -5254,7 +5283,7 @@ export default function ChatView(props: ChatViewProps) {
         if (input.runOnWorktreeCreate && next.runOnWorktreeCreate) {
           next = { ...next, runOnWorktreeCreate: false };
         }
-        if (enableVerify && next.verifyOnTurnEnd) {
+        if (enableVerify && !severalChecks && next.verifyOnTurnEnd) {
           const { verifyOnTurnEnd: _cleared, ...rest } = next;
           next = rest;
         }
@@ -5270,7 +5299,33 @@ export default function ChatView(props: ChatViewProps) {
         keybindingCommand: commandForProjectScript(scriptId),
       });
     },
-    [activeProject, persistProjectScripts],
+    [activeProject, persistProjectScripts, severalChecks],
+  );
+  const setProjectChecks = useCallback(
+    async (scriptIds: ReadonlySet<string>) => {
+      const api = readEnvironmentApi(environmentId);
+      if (!activeProject || !api) return;
+      await api.orchestration.dispatchCommand({
+        type: "project.meta.update",
+        commandId: newCommandId(),
+        projectId: activeProject.id,
+        // One that is turned off keeps its retries and timeout for the next time.
+        // One that is on spells them out: restoreClearedChecks goes by them.
+        scripts: activeProject.scripts.map((script) =>
+          scriptIds.has(script.id)
+            ? {
+                ...script,
+                verifyOnTurnEnd: true,
+                verifyMaxRetries: verifyMaxRetriesOf(script),
+                verifyTimeoutSeconds: verifyTimeoutSecondsOf(script),
+              }
+            : script.verifyOnTurnEnd === true
+              ? { ...script, verifyOnTurnEnd: false }
+              : script,
+        ),
+      });
+    },
+    [activeProject, environmentId],
   );
   const deleteProjectScript = useCallback(
     async (scriptId: string) => {
@@ -10219,9 +10274,11 @@ export default function ChatView(props: ChatViewProps) {
     ],
   );
 
-  const activeVerifyScript = useMemo(
+  const hasProjectChecks = useMemo(
     () =>
-      activeProject && !isGeneralChatThread ? verifyProjectScript(activeProject.scripts) : null,
+      activeProject !== undefined &&
+      !isGeneralChatThread &&
+      verifyProjectScripts(activeProject.scripts).length > 0,
     [activeProject, isGeneralChatThread],
   );
   const verificationRunning =
@@ -10236,7 +10293,7 @@ export default function ChatView(props: ChatViewProps) {
         !activeThread ||
         !isServerThread ||
         activeThread.archivedAt !== null ||
-        !activeVerifyScript
+        !hasProjectChecks
       ) {
         return;
       }
@@ -10256,13 +10313,13 @@ export default function ChatView(props: ChatViewProps) {
               title:
                 undoTestsOf !== undefined
                   ? "Couldn't undo the test changes"
-                  : "Couldn't run verification",
+                  : "Couldn't run checks",
               error,
             }),
           );
         });
     },
-    [activeThread, activeVerifyScript, environmentId, isServerThread],
+    [activeThread, environmentId, hasProjectChecks, isServerThread],
   );
   const runThreadVerification = useCallback(
     () => requestThreadVerification(),
@@ -10309,7 +10366,7 @@ export default function ChatView(props: ChatViewProps) {
       .catch((error) => {
         toastManager.add(
           failureNotice({
-            title: "Couldn't stop verification",
+            title: "Couldn't stop checks",
             error,
           }),
         );
@@ -10332,7 +10389,7 @@ export default function ChatView(props: ChatViewProps) {
         .catch((error) => {
           toastManager.add(
             failureNotice({
-              title: paused ? "Couldn't pause verification" : "Couldn't resume verification",
+              title: paused ? "Couldn't pause checks" : "Couldn't resume checks",
               error,
             }),
           );
@@ -10380,27 +10437,73 @@ export default function ChatView(props: ChatViewProps) {
 
   const canControlVerification =
     isServerThread && activeThread !== undefined && activeThread.archivedAt === null;
+  const checkReceipt = useCheckReceipt(
+    environmentId,
+    canControlVerification &&
+      activeThread.verification?.runs.some(
+        (run) => run.status === "passed" || run.status === "failed",
+      )
+      ? activeThread.id
+      : null,
+  );
+  const addCheckResultsToPullRequest = useCallback<VerificationActions["onAddToPullRequest"]>(
+    (run, pullRequest) => {
+      if (!activeThreadId) return;
+      readEnvironmentConnection(environmentId)
+        ?.client.checkReceipts.addToPullRequest({
+          threadId: activeThreadId,
+          runId: run.runId,
+          pullRequestUrl: pullRequest.url,
+        })
+        .catch((error) => {
+          toastManager.add(
+            failureNotice({
+              title: `Couldn't add results to PR #${pullRequest.number}`,
+              error,
+            }),
+          );
+        });
+    },
+    [activeThreadId, environmentId],
+  );
+  const fixingAgentName =
+    roomAgentLabels?.get(roomAgentKey(null))?.name ?? activeProviderLabel ?? null;
+  // "This Mac" where the agent runs on the computer in front of the user;
+  // from a phone or another computer, that computer's name.
+  const checksComputerLabel =
+    environmentId === primaryEnvironmentId &&
+    (window.desktopBridge !== undefined || isLoopbackHostname(window.location.hostname))
+      ? capitalize(thisComputerLabel(activeEnvironmentDescriptor?.platform.os))
+      : activeThreadComputerLabel;
   const verificationActions = useMemo<VerificationActions | null>(
     () =>
       canControlVerification
         ? {
-            hasVerifyScript: activeVerifyScript !== null,
+            hasVerifyScript: hasProjectChecks,
             paused: verificationPaused,
             isRunning: verificationRunning,
             isWorking,
+            receipt: checkReceipt,
+            agentName: fixingAgentName,
+            computerLabel: checksComputerLabel,
             onRun: runThreadVerification,
             onCancel: cancelThreadVerification,
             onTogglePaused: toggleThreadVerificationPaused,
             onAskAgentToFix: askAgentToFixVerification,
             onUndoTests: requestThreadVerification,
             onKeepTests: keepVerificationTests,
+            onAddToPullRequest: addCheckResultsToPullRequest,
           }
         : null,
     [
-      activeVerifyScript,
+      addCheckResultsToPullRequest,
       askAgentToFixVerification,
       canControlVerification,
       cancelThreadVerification,
+      checkReceipt,
+      checksComputerLabel,
+      fixingAgentName,
+      hasProjectChecks,
       isWorking,
       keepVerificationTests,
       requestThreadVerification,
@@ -10426,12 +10529,11 @@ export default function ChatView(props: ChatViewProps) {
     onDeleteProjectScript: deleteProjectScript,
     onSaveChecks: saveProjectChecks,
     onAskAgentForChecks: askAgentForChecks,
+    onSetProjectChecks: severalChecks ? setProjectChecks : undefined,
     onRunVerification:
-      canControlVerification && activeVerifyScript !== null ? runThreadVerification : undefined,
+      canControlVerification && hasProjectChecks ? runThreadVerification : undefined,
     onToggleVerificationPaused:
-      canControlVerification && activeVerifyScript !== null
-        ? toggleThreadVerificationPaused
-        : undefined,
+      canControlVerification && hasProjectChecks ? toggleThreadVerificationPaused : undefined,
     onToggleBackgroundRunTerminal: toggleBackgroundRunTerminal,
     onStopBackgroundRun: stopBackgroundRun,
     onOpenWorkflowRun: openWorkflowRun,
@@ -10535,6 +10637,7 @@ export default function ChatView(props: ChatViewProps) {
       onUpdateProjectScript={headerHandlers.onUpdateProjectScript}
       onDeleteProjectScript={headerHandlers.onDeleteProjectScript}
       checksSetup={checksSetup}
+      onSetProjectChecks={headerHandlers.onSetProjectChecks}
       verificationPaused={verificationPaused}
       verificationRunning={verificationRunning || isWorking}
       onRunVerification={headerHandlers.onRunVerification}
@@ -10693,6 +10796,7 @@ export default function ChatView(props: ChatViewProps) {
 
   return (
     <div
+      ref={chatViewRef}
       data-chat-view=""
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden bg-background"
     >

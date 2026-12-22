@@ -230,10 +230,18 @@ export function pushAlertActionsForEvent(
       }
       const cause = event.payload.failureCause ?? null;
       const testsChanged = cause === "tests_changed";
+      const checks = event.payload.checks ?? [];
+      const failedCount = checks.filter((check) => check.status === "failed").length;
       const detail = testsChanged
         ? null
         : ((cause && VERIFICATION_CAUSE_DETAIL[cause]) ??
-          (timedOut ? "Check timed out" : exitCode !== null ? `Exit code ${exitCode}` : null));
+          (checks.length > 1
+            ? `${failedCount} of ${checks.length}`
+            : timedOut
+              ? "Timed out"
+              : exitCode !== null
+                ? `Exit code ${exitCode}`
+                : null));
       return [
         ...(turnId !== null
           ? [{ type: "suppress" as const, alertId: turnAlertId(turnId), threadId }]
@@ -263,14 +271,17 @@ export function pushAlertActionsForEvent(
           kind: "failed",
           reason: "verification-failed",
           subjectId: runId,
-          detail: detail ?? "Retry turn could not start",
+          detail: detail ?? "Retry didn't finish",
           holdMs: FAILED_HOLD_MS,
         }),
       ];
     }
     case "thread.side-turn-settled": {
-      const { threadId, sideTurnId, outcome, error } = event.payload;
+      const { threadId, sideTurnId, outcome, error, askedBy } = event.payload;
       if (outcome === "interrupted") return [];
+      // An answer an agent asked for (a review, say) goes to that agent, which
+      // carries on with it: its own turn's alert is the one that counts.
+      if (outcome === "completed" && askedBy !== undefined) return [];
       return [
         add({
           occurredAt: event.occurredAt,
@@ -388,7 +399,7 @@ const REASON_TEXT: Record<PushAlertReason, string> = {
   restart: "Stopped when Threadlines restarted",
   "start-failed": "Couldn't start",
   "side-failed": "Couldn't finish a side answer",
-  "verification-failed": "Verification checks failed",
+  "verification-failed": "Checks failed",
   "verification-tests": "Changed tests while fixing a check",
 };
 

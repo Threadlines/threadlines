@@ -75,6 +75,7 @@ import {
   WS_METHODS,
   WsCoreRpcGroup,
   WsPresenceRpcGroup,
+  WsCheckReceiptsRpcGroup,
   WsIssuesRpcGroup,
   WsProjectChecksRpcGroup,
   WsPullRequestsRpcGroup,
@@ -85,6 +86,7 @@ import {
   WsMovesRpcGroup,
   WsLinkedThreadsRpcGroup,
   WsSwarmRpcGroup,
+  WsProjectSetupsRpcGroup,
   WsThemeShowcaseRpcGroup,
   WsThemeVsCodeRpcGroup,
   WsDeviceRpcGroup,
@@ -229,6 +231,7 @@ import { DictationService } from "./dictation/DictationService.ts";
 import { WorkspaceEntries } from "./workspace/Services/WorkspaceEntries.ts";
 import { WorkspaceFileSystem } from "./workspace/Services/WorkspaceFileSystem.ts";
 import { WorkspacePathOutsideRootError } from "./workspace/Services/WorkspacePaths.ts";
+import { CheckReceipts } from "./verification/CheckReceipts.ts";
 import { VcsStatusBroadcaster } from "./vcs/VcsStatusBroadcaster.ts";
 import { makeProjectChecks } from "./verification/projectChecks.ts";
 import { StorageInsights } from "./storage/StorageInsights.ts";
@@ -1007,6 +1010,52 @@ const SwarmRpcLayer = WsSwarmRpcGroup.toLayer(
           ),
           { "rpc.aggregate": "server" },
         ),
+    });
+  }),
+);
+
+/**
+ * Setting up a project on another computer: the app reads from the computer
+ * that has it and starts the job on the one that gets the copy. Served by its
+ * own RPC group and layer (WsProjectSetupsRpcGroup), merged in makeWsRpcLayer.
+ */
+const ProjectSetupsRpcLayer = WsProjectSetupsRpcGroup.toLayer(
+  Effect.gen(function* () {
+    const projectSetups = yield* ProjectSetups;
+    const projectSetupSource = yield* ProjectSetupSource;
+    return WsProjectSetupsRpcGroup.of({
+      [WS_METHODS.projectSetupsSource]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.projectSetupsSource,
+          projectSetupSource.source(input.projectId),
+          { "rpc.aggregate": "projectSetups" },
+        ),
+      [WS_METHODS.projectSetupsReadFiles]: (input) =>
+        observeRpcEffect(WS_METHODS.projectSetupsReadFiles, projectSetupSource.readFiles(input), {
+          "rpc.aggregate": "projectSetups",
+        }),
+      [WS_METHODS.projectSetupsInspectDestination]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.projectSetupsInspectDestination,
+          projectSetups.inspectDestination(input),
+          { "rpc.aggregate": "projectSetups" },
+        ),
+      [WS_METHODS.projectSetupsStart]: (input) =>
+        observeRpcEffect(WS_METHODS.projectSetupsStart, projectSetups.start(input), {
+          "rpc.aggregate": "projectSetups",
+        }),
+      [WS_METHODS.projectSetupsCancel]: (input) =>
+        observeRpcEffect(WS_METHODS.projectSetupsCancel, projectSetups.cancel(input.setupId), {
+          "rpc.aggregate": "projectSetups",
+        }),
+      [WS_METHODS.projectSetupsDismiss]: (input) =>
+        observeRpcEffect(WS_METHODS.projectSetupsDismiss, projectSetups.dismiss(input.setupId), {
+          "rpc.aggregate": "projectSetups",
+        }),
+      [WS_METHODS.projectSetupsSubscribe]: (_input) =>
+        observeRpcStream(WS_METHODS.projectSetupsSubscribe, projectSetups.changes, {
+          "rpc.aggregate": "projectSetups",
+        }),
     });
   }),
 );
@@ -1797,14 +1846,41 @@ const makeWsRpcLayer = (
     ThemeVsCodeRpcLayer,
     makeDeviceRpcLayer(viewerId),
     makePresenceRpcLayer(viewerId, sessionIsComputer(currentSession)),
+    CheckReceiptsRpcLayer,
     makeComputerRpcLayer(currentSession),
     LinkedThreadsRpcLayer,
     SwarmRpcLayer,
+    ProjectSetupsRpcLayer,
     PullRequestsRpcLayer,
     IssuesRpcLayer,
     ProjectChecksRpcLayer,
     StorageRpcLayer,
   );
+
+/** A thread's check results against its code and pull request. Open to every paired device. */
+const CheckReceiptsRpcLayer = WsCheckReceiptsRpcGroup.toLayer(
+  Effect.gen(function* () {
+    const checkReceipts = yield* CheckReceipts;
+    return WsCheckReceiptsRpcGroup.of({
+      [WS_METHODS.checkReceiptsSubscribe]: (input) =>
+        observeRpcStream(
+          WS_METHODS.checkReceiptsSubscribe,
+          checkReceipts.subscribe(input.threadId),
+          { "rpc.aggregate": "checkReceipts" },
+        ),
+      [WS_METHODS.checkReceiptsRefresh]: (input) =>
+        observeRpcEffect(WS_METHODS.checkReceiptsRefresh, checkReceipts.refresh(input.threadId), {
+          "rpc.aggregate": "checkReceipts",
+        }),
+      [WS_METHODS.checkReceiptsAddToPullRequest]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.checkReceiptsAddToPullRequest,
+          checkReceipts.addToPullRequest(input),
+          { "rpc.aggregate": "checkReceipts" },
+        ),
+    });
+  }),
+);
 
 const makePresenceRpcLayer = (viewerId: string, computer: boolean) =>
   WsPresenceRpcGroup.toLayer(
@@ -1854,8 +1930,6 @@ const makeCoreRpcLayer = (
       const computerLinks = yield* ComputerLinks;
       const scheduledTasks = yield* ScheduledTasks;
       const projectContext = yield* ProjectContext;
-      const projectSetups = yield* ProjectSetups;
-      const projectSetupSource = yield* ProjectSetupSource;
       const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
       const secretScrubber = yield* SecretScrubber;
       const agentPages = yield* AgentPages;
@@ -3827,7 +3901,7 @@ const makeCoreRpcLayer = (
             { "rpc.aggregate": "pages" },
           ),
         [WS_METHODS.commandRunsStart]: (input) =>
-          observeRpcEffect(WS_METHODS.commandRunsStart, commandRuns.start(input), {
+          observeRpcEffect(WS_METHODS.commandRunsStart, commandRuns.start(input, viewerId), {
             "rpc.aggregate": "commandRuns",
           }),
         [WS_METHODS.commandRunsSendOutput]: (input) =>
@@ -5032,42 +5106,6 @@ const makeCoreRpcLayer = (
             scheduledTasks.runWithWebhookEvent(input),
             { "rpc.aggregate": "scheduledTasks" },
           ),
-
-        // Setting up a project on another computer:
-        // the app reads from the computer that has it and starts
-        // the job on the one that gets the copy.
-        [WS_METHODS.projectSetupsSource]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.projectSetupsSource,
-            projectSetupSource.source(input.projectId),
-            { "rpc.aggregate": "projectSetups" },
-          ),
-        [WS_METHODS.projectSetupsReadFiles]: (input) =>
-          observeRpcEffect(WS_METHODS.projectSetupsReadFiles, projectSetupSource.readFiles(input), {
-            "rpc.aggregate": "projectSetups",
-          }),
-        [WS_METHODS.projectSetupsInspectDestination]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.projectSetupsInspectDestination,
-            projectSetups.inspectDestination(input),
-            { "rpc.aggregate": "projectSetups" },
-          ),
-        [WS_METHODS.projectSetupsStart]: (input) =>
-          observeRpcEffect(WS_METHODS.projectSetupsStart, projectSetups.start(input), {
-            "rpc.aggregate": "projectSetups",
-          }),
-        [WS_METHODS.projectSetupsCancel]: (input) =>
-          observeRpcEffect(WS_METHODS.projectSetupsCancel, projectSetups.cancel(input.setupId), {
-            "rpc.aggregate": "projectSetups",
-          }),
-        [WS_METHODS.projectSetupsDismiss]: (input) =>
-          observeRpcEffect(WS_METHODS.projectSetupsDismiss, projectSetups.dismiss(input.setupId), {
-            "rpc.aggregate": "projectSetups",
-          }),
-        [WS_METHODS.projectSetupsSubscribe]: (_input) =>
-          observeRpcStream(WS_METHODS.projectSetupsSubscribe, projectSetups.changes, {
-            "rpc.aggregate": "projectSetups",
-          }),
         [WS_METHODS.subscribeAuthAccess]: (_input) =>
           observeRpcStreamEffect(
             WS_METHODS.subscribeAuthAccess,

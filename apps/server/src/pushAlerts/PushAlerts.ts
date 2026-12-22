@@ -556,6 +556,14 @@ const make = Effect.gen(function* () {
         yield* repo.deferAlert(alert.alertId, iso(nextTry), stillWaiting);
       } else {
         yield* repo.finishAlert(alert.alertId, "delivered");
+        // It told the phone the thread is done: another "finished" still
+        // waiting (a turn's, held while a side answer ran) has nothing to add.
+        if (verdict.kind === "finished" && sentRegistrations.size > 0) {
+          yield* repo.applyActions({
+            actions: [{ type: "cancel-thread", threadId: alert.threadId, kinds: ["finished"] }],
+            now,
+          });
+        }
       }
     });
 

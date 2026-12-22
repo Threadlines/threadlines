@@ -85,9 +85,10 @@ import {
   stopReachOf,
 } from "@threadlines/shared/childThreads";
 import { leadSetRefusal } from "@threadlines/shared/projectLead";
-import { verifyProjectScript } from "@threadlines/shared/projectScripts";
+import { restoreClearedChecks, verifyProjectScripts } from "@threadlines/shared/projectScripts";
 import {
   activeVerificationRun,
+  everyCheckPassed,
   isVerificationLive,
   pendingVerificationRetryRun,
   undecidedTestsRun,
@@ -1923,20 +1924,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
     }
 
     case "project.meta.update": {
-      yield* requireWorkspaceProject({
+      const project = yield* requireWorkspaceProject({
         readModel,
         command,
         projectId: command.projectId,
       });
-      if (
-        command.scripts !== undefined &&
-        command.scripts.filter((script) => script.verifyOnTurnEnd === true).length > 1
-      ) {
-        return yield* new OrchestrationCommandInvariantError({
-          commandType: command.type,
-          detail: "At most one project script may be set to verify after edits.",
-        });
-      }
       const occurredAt = yield* nowIso;
       return {
         ...withEventBase({
@@ -1953,7 +1945,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           ...(command.defaultModelSelection !== undefined
             ? { defaultModelSelection: command.defaultModelSelection }
             : {}),
-          ...(command.scripts !== undefined ? { scripts: command.scripts } : {}),
+          ...(command.scripts !== undefined
+            ? { scripts: restoreClearedChecks(project.scripts, command.scripts) }
+            : {}),
           ...(command.phoneAlertsMuted !== undefined
             ? { phoneAlertsMuted: command.phoneAlertsMuted }
             : {}),
@@ -3414,6 +3408,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             outcome,
             ...(answer !== undefined ? { answerMessageId: answer.id } : {}),
             ...(error !== undefined ? { error } : {}),
+            ...(sideTurn.askedBy !== undefined ? { askedBy: sideTurn.askedBy } : {}),
             settledAt: command.createdAt,
           },
         },
@@ -8914,12 +8909,18 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command.undoTestsOfRunId !== undefined
           ? yield* requireUndecidedTestEdits({ thread, command, runId: command.undoTestsOfRunId })
           : undefined;
-      const scriptId = command.scriptId ?? undoRun?.scriptId;
-      const script =
+      const checks = verifyProjectScripts(project.scripts);
+      // A run of one script that isn't a check (any more) is repeated as it was.
+      const scriptId =
+        command.scriptId ??
+        (undoRun?.checks === undefined && !checks.some((check) => check.id === undoRun?.scriptId)
+          ? undoRun?.scriptId
+          : undefined);
+      if (
         scriptId !== undefined
-          ? project.scripts.find((entry) => entry.id === scriptId)
-          : verifyProjectScript(project.scripts);
-      if (!script) {
+          ? !project.scripts.some((entry) => entry.id === scriptId)
+          : checks.length === 0
+      ) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
           detail: "No verification script is configured for this project.",
@@ -8946,7 +8947,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         type: "thread.verification-requested",
         payload: {
           threadId: command.threadId,
-          scriptId: script.id,
+          ...(scriptId !== undefined ? { scriptId } : {}),
           ...(command.undoTestsOfRunId !== undefined
             ? { undoTestsOfRunId: command.undoTestsOfRunId }
             : {}),
@@ -8964,7 +8965,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       });
       const run = yield* requireUndecidedTestEdits({ thread, command, runId: command.runId });
       const kept = command.type === "thread.verification.tests.keep";
-      const passed = run.exitCode === 0 && run.timedOut !== true;
+      const passed = everyCheckPassed(run);
       // The run again, with what became of its test edits. Kept ones make its
       // own result count.
       return {
@@ -9059,10 +9060,10 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
-      // A run starts twice when it first waits for the worktree's setup. One
-      // stopped while it waited must not come back.
-      const waiting = thread.verification?.runs.find((run) => run.runId === command.run.runId);
-      if (waiting !== undefined && waiting.status !== "running") {
+      // A run is recorded again as it moves on: from waiting for the worktree's
+      // setup, and from one check to the next. A stopped one must not come back.
+      const recorded = thread.verification?.runs.find((run) => run.runId === command.run.runId);
+      if (recorded !== undefined && recorded.status !== "running") {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
           detail: "Verification run is no longer running.",
@@ -9122,6 +9123,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             ? { exhaustedReason: command.exhaustedReason }
             : {}),
           ...(command.failureCause !== undefined ? { failureCause: command.failureCause } : {}),
+          ...(command.maxRetries !== undefined ? { maxRetries: command.maxRetries } : {}),
+          ...(command.checks !== undefined ? { checks: command.checks } : {}),
+          ...(command.code !== undefined ? { code: command.code } : {}),
         },
       };
     }

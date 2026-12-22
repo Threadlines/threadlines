@@ -60,7 +60,7 @@ import {
 } from "@threadlines/contracts";
 import { hasLiveCheckBack } from "@threadlines/shared/checkBacks";
 import { requestCeilingRefusal, sameRemoteThreadFiling } from "@threadlines/shared/childThreads";
-import { verifyProjectScript } from "@threadlines/shared/projectScripts";
+import { verifyProjectScripts } from "@threadlines/shared/projectScripts";
 import { remoteThreadFilingOf } from "@threadlines/shared/threadFiling";
 import {
   hasTerminalVerificationForTurn,
@@ -2044,7 +2044,7 @@ const make = Effect.gen(function* () {
           Effect.map(Option.getOrUndefined),
           Effect.orElseSucceed(() => undefined),
         );
-        if (project?.kind === "workspace" && verifyProjectScript(project.scripts) !== null) {
+        if (project?.kind === "workspace" && verifyProjectScripts(project.scripts).length > 0) {
           yield* verificationReactorOption.value.ensureTurnVerified(
             thread.id,
             request.candidateTurnId,

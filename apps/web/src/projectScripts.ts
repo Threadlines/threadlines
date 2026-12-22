@@ -7,6 +7,7 @@ import {
   type ProjectCheckSuggestion,
   type ProjectScript,
 } from "@threadlines/contracts";
+import { verifyMaxRetriesOf } from "@threadlines/shared/projectScripts";
 import * as Schema from "effect/Schema";
 const isScriptRunCommand = Schema.is(SCRIPT_RUN_COMMAND_PATTERN);
 
@@ -107,7 +108,14 @@ export function withProjectChecks(
   };
   upsert(
     { name: setup.name, command: setup.command, icon: setup.icon },
-    { verifyOnTurnEnd: true, verifyTimeoutSeconds: checkTimeoutSeconds(setup.durationMs) },
+    {
+      verifyOnTurnEnd: true,
+      // Spelled out: restoreClearedChecks goes by these two.
+      verifyMaxRetries: verifyMaxRetriesOf(
+        scripts.find((script) => script.command === setup.command) ?? {},
+      ),
+      verifyTimeoutSeconds: checkTimeoutSeconds(setup.durationMs),
+    },
   );
   if (setup.installCommand !== null) {
     upsert(

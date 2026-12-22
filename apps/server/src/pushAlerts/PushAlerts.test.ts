@@ -641,6 +641,67 @@ it.layer(NodeServices.layer)("PushAlerts", (it) => {
     ),
   );
 
+  it.effect("says a thread finished once when a side answer and its turn end together", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { harness } = yield* startedWithPhone;
+        const now = Effect.map(Clock.currentTimeMillis, (ms) => new Date(ms).toISOString());
+        const answered = (sideTurnId: string) =>
+          Effect.gen(function* () {
+            yield* appended(harness, "thread.side-turn-settled", {
+              threadId: THREAD,
+              sideTurnId,
+              participantId: "participant-1",
+              messageId: `question-${sideTurnId}`,
+              outcome: "completed",
+              settledAt: yield* now,
+            });
+          });
+        const turnEnded = (turnId: string) =>
+          Effect.gen(function* () {
+            const completedAt = yield* now;
+            harness.state.thread = makeThread({
+              latestTurn: { turnId, state: "completed", completedAt } as never,
+              sideTurn: harness.state.thread.sideTurn ?? null,
+            });
+            yield* appended(harness, "thread.turn-completed", {
+              threadId: THREAD,
+              turnId,
+              state: "completed",
+              completedAt,
+            });
+          });
+
+        // Answered while the turn ran: the turn, ending later, alerts for both.
+        harness.state.thread = makeThread({
+          latestTurn: { turnId: "turn-1", state: "running", completedAt: null } as never,
+        });
+        yield* answered("side-1");
+        yield* settle(5_000);
+        yield* turnEnded("turn-1");
+        yield* settle(30_000);
+        assert.strictEqual(harness.sent.length, 1);
+
+        // Answered after the turn ended, whose alert waited for it: still one.
+        harness.state.thread = makeThread({
+          sideTurn: { sideTurnId: "side-2", participantId: "participant-1" } as never,
+        });
+        yield* turnEnded("turn-2");
+        yield* settle(12_000);
+        assert.strictEqual(harness.sent.length, 1);
+        harness.state.thread = makeThread({ latestTurn: harness.state.thread.latestTurn });
+        yield* answered("side-2");
+        yield* settle(30_000);
+        assert.strictEqual(harness.sent.length, 2);
+
+        // A question asked with no turn around it alerts on its own.
+        yield* answered("side-3");
+        yield* settle(30_000);
+        assert.strictEqual(harness.sent.length, 3);
+      }),
+    ),
+  );
+
   it.effect("tries again when the thread can't be read, instead of losing the alert", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -996,7 +1057,7 @@ it.layer(NodeServices.layer)("PushAlerts", (it) => {
             harness.receiver.getPrivateKey(),
             harness.auth,
           );
-          assert.include(opened.notification.body, "Verification checks failed");
+          assert.include(opened.notification.body, "Checks failed");
         }),
       ),
   );

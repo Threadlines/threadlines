@@ -435,6 +435,26 @@ describe("GitLabPullRequestProvider Phase 4C automation primitives", () => {
           ["20", false],
         ],
       );
+      assert.isUndefined(activity.truncated);
+
+      // Says so when there are more notes than it reads.
+      const fullPage = Array.from({ length: 100 }, (_, index) => ({
+        id: index + 1,
+        body: "Note",
+        created_at: "2026-08-31T12:00:00Z",
+        author: { username: "bob" },
+      }));
+      mockExecute.mockImplementation((input) => {
+        const path = input.args[1] ?? "";
+        if (path === "user") {
+          return Effect.succeed(processOutput(JSON.stringify({ username: "alice" })));
+        }
+        return Effect.succeed(
+          processOutput(path.includes("/notes?") ? JSON.stringify(fullPage) : "[]"),
+        );
+      });
+      const cutShort = yield* provider.getChangeRequestActivity({ ...repository, number: 7 });
+      assert.isTrue(cutShort.truncated);
 
       // Viewer lookup failure must propagate instead of silently marking own comments as external.
       mockExecute.mockReset();

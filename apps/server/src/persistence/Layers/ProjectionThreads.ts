@@ -564,12 +564,17 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
     }),
     execute: ({ command, cwd }) =>
       sql`
-        SELECT json_extract(verification_json, '$.standing') AS "standing"
-        FROM projection_threads
+        SELECT entry.value AS "standing"
+        FROM projection_threads, json_each(
+          COALESCE(
+            json_extract(verification_json, '$.standings'),
+            json_array(json_extract(verification_json, '$.standing'))
+          )
+        ) AS entry
         WHERE verification_json IS NOT NULL
-          AND json_extract(verification_json, '$.standing.command') = ${command}
-          AND json_extract(verification_json, '$.standing.cwd') = ${cwd}
-        ORDER BY json_extract(verification_json, '$.standing.at') DESC
+          AND json_extract(entry.value, '$.command') = ${command}
+          AND json_extract(entry.value, '$.cwd') = ${cwd}
+        ORDER BY json_extract(entry.value, '$.at') DESC
         LIMIT 1
       `,
   });

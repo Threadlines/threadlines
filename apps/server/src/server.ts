@@ -105,6 +105,9 @@ import { ProviderCommandReactorLive } from "./orchestration/Layers/ProviderComma
 import { ChildThreadReactorLive } from "./orchestration/Layers/ChildThreadReactor.ts";
 import { GoalWaitReactorLive } from "./orchestration/Layers/GoalWaitReactor.ts";
 import { VerificationReactorLive } from "./orchestration/Layers/VerificationReactor.ts";
+import { CheckReceiptsLive } from "./verification/CheckReceipts.ts";
+import { CodeSnapshotsLive } from "./verification/CodeSnapshots.ts";
+import { PullRequestReceiptRepositoryLive } from "./verification/PullRequestReceiptRepository.ts";
 import { VerificationRunnerLive } from "./verification/VerificationRunner.ts";
 import { ThreadContextSeedBuilderLive } from "./provider/contextSeed/ThreadContextSeedBuilder.ts";
 import { CheckpointReactorLive } from "./orchestration/Layers/CheckpointReactor.ts";
@@ -478,6 +481,12 @@ const ReactorLayerLive = Layer.empty.pipe(
   // on exists.
   Layer.provideMerge(Layer.mergeAll(PushAlertsLive, AssistantEventsLive)),
   Layer.provideMerge(OrchestrationReactorLive),
+  Layer.provideMerge(
+    CheckReceiptsLive.pipe(
+      Layer.provide(CodeSnapshotsLive),
+      Layer.provide(PullRequestReceiptRepositoryLive),
+    ),
+  ),
   Layer.provideMerge(ProviderCommandReactorLive),
   Layer.provideMerge(ProviderRuntimeIngestionLive),
   // Both reactors above take the remote request layers (optionally), so they
@@ -504,7 +513,10 @@ const ReactorLayerLive = Layer.empty.pipe(
     Layer.mergeAll(
       CheckpointReactorLive,
       ThreadStorageEstimatorLive,
-      VerificationReactorLive.pipe(Layer.provide(VerificationRunnerLive)),
+      VerificationReactorLive.pipe(
+        Layer.provide(VerificationRunnerLive),
+        Layer.provide(CodeSnapshotsLive),
+      ),
     ).pipe(Layer.provideMerge(ThreadDeletionReactorLive)),
   ),
   Layer.provideMerge(ThreadDiffStatBaselineReactorLive),

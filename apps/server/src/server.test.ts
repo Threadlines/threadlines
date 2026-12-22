@@ -215,6 +215,7 @@ import * as GitAuthRemediationService from "./git/GitAuthRemediationService.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import { IssueService } from "./issue/IssueService.ts";
 import { StorageInsights } from "./storage/StorageInsights.ts";
+import { CheckReceipts } from "./verification/CheckReceipts.ts";
 import {
   PullRequestService,
   type PullRequestServiceShape,
@@ -1147,6 +1148,7 @@ const buildAppUnderTest = (options?: {
             ...options?.layers?.sourceControlRepositoryService,
           }),
           Layer.mock(PullRequestService)({ ...options?.layers?.pullRequests }),
+          Layer.mock(CheckReceipts)({}),
           Layer.mock(IssueService)({}),
           Layer.mock(StorageInsights)({}),
           PullRequestObservations.layer,

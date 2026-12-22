@@ -2950,6 +2950,64 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("TerminalManager", (
       }),
   );
 
+  it.effect("gives an open tab the asking device's width before a command goes in", () =>
+    Effect.gen(function* () {
+      const foregroundPids = new Set<number>();
+      const { manager, ptyAdapter } = yield* createManager(50, {
+        platform: "darwin",
+        shellResolver: () => "/bin/zsh",
+        subprocessChecker: () => Effect.succeed(false),
+        subprocessPollIntervalMs: 5_000,
+        processTree: { ...noopProcessTree, listTerminalProcesses: () => [] },
+        freshProcessRowsReader: () =>
+          Effect.sync(() =>
+            [...foregroundPids].map((pid) => ({
+              ...processRow(pid, 1, "/bin/zsh"),
+              status: "Ss+",
+            })),
+          ),
+      });
+      const insertInto = (terminalId: string, overrides: Partial<TerminalCommandRunInput>) =>
+        Effect.gen(function* () {
+          const target = openInput({ terminalId, cols: 120, rows: 30 });
+          yield* manager.open(target);
+          const shell = ptyAdapter.processes.at(-1)!;
+          foregroundPids.add(shell.pid);
+          yield* showPrompt(manager, shell, target);
+          const resizesBeforeWrite: Array<FakePtyProcess["resizeCalls"]> = [];
+          shell.onWrite = () => resizesBeforeWrite.push([...shell.resizeCalls]);
+          const chosen = yield* manager.startCommandRun(
+            commandRunInput({
+              runId: `run-${terminalId}`,
+              mode: "insert",
+              command: "git status",
+              terminalId: `new-${terminalId}`,
+              reuseTerminalIds: [terminalId],
+              cols: 63,
+              rows: 24,
+              ...overrides,
+            }),
+          );
+          expect(chosen).toBe(terminalId);
+          return resizesBeforeWrite;
+        });
+
+      // Only the width: the height is the drawer's own.
+      expect(
+        yield* insertInto("fits", { colsFitTerminalIds: ["fits"], viewerId: "phone" }),
+      ).toEqual([[{ cols: 63, rows: 30 }]]);
+      // The phone has the tab now: a desktop still showing it can't size it back.
+      const shell = ptyAdapter.processes.at(-1)!;
+      yield* manager.resize(
+        { threadId: "thread-1", terminalId: "fits", cols: 180, rows: 30 },
+        "desktop",
+      );
+      expect(shell.resizeCalls).toEqual([{ cols: 63, rows: 30 }]);
+      // Older clients send the size a new shell would get.
+      expect(yield* insertInto("unsaid", {})).toEqual([[]]);
+    }),
+  );
+
   it.effect(
     "skips busy, REPL, draft, wrong-folder, and waiting tabs for Put in terminal and picks the first idle one",
     () =>

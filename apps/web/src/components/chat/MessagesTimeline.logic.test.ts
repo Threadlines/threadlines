@@ -2029,6 +2029,63 @@ describe("finished turns and the live step", () => {
       checks: { passed: 1, failed: 0 },
     });
   });
+
+  it("does not say checks passed when a piped one printed a failure", () => {
+    const checksAfter = (...outputs: ReadonlyArray<string>) => {
+      const rows = derive([
+        userEntry("user-1", "2026-01-01T00:00:00Z"),
+        ...outputs.map((outputPreview, index) =>
+          workEntry(`tests-${index}`, `2026-01-01T00:00:1${index}Z`, {
+            label: "Ran command",
+            itemType: "command_execution",
+            command: `npx vitest run | tail -${index + 3}`,
+            executionState: "completed",
+            outputPreview,
+          }),
+        ),
+        assistantEntry("answer", "2026-01-01T00:01:00Z"),
+      ]);
+      return messageRow(rows, "answer")?.turnSummary?.checks;
+    };
+    const failed = "Tests  1 failed | 2 passed (3)";
+    const passed = "Tests  3 passed (3)";
+
+    expect(checksAfter(failed)).toEqual({ passed: 0, failed: 1 });
+    expect(checksAfter(failed, passed)).toEqual({ passed: 1, failed: 0 });
+  });
+
+  it("drops a failed check once a wider one passes", () => {
+    const checksAfter = (
+      ...runs: ReadonlyArray<readonly [string, "completed" | "failed" | "running"]>
+    ) => {
+      const rows = derive([
+        userEntry("user-1", "2026-01-01T00:00:00Z"),
+        ...runs.map(([command, executionState], index) =>
+          workEntry(`tests-${index}`, `2026-01-01T00:00:1${index}Z`, {
+            label: "Ran command",
+            itemType: "command_execution",
+            command,
+            executionState,
+          }),
+        ),
+        assistantEntry("answer", "2026-01-01T00:01:00Z"),
+      ]);
+      return messageRow(rows, "answer")?.turnSummary?.checks;
+    };
+
+    expect(checksAfter(["npx vitest run a.test.ts", "failed"], ["npm test", "completed"])).toEqual({
+      passed: 1,
+      failed: 0,
+    });
+    // The answer came before it ended, so nobody saw how it did.
+    expect(
+      checksAfter(["npx vitest run a.test.ts", "failed"], ["npm test", "running"])?.failed,
+    ).toBe(1);
+    expect(checksAfter(["npm test", "failed"], ["npx vitest run a.test.ts", "completed"])).toEqual({
+      passed: 1,
+      failed: 1,
+    });
+  });
 });
 
 describe("computeStableMessagesTimelineRows", () => {

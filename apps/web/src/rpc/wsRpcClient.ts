@@ -517,6 +517,12 @@ export interface WsRpcClient {
     readonly setViewing: RpcUnaryMethod<typeof WS_METHODS.presenceSetViewing>;
     readonly noteActive: RpcUnaryMethod<typeof WS_METHODS.presenceNoteActive>;
   };
+  /** Where a thread's check results stand, on servers reporting `checkReceipts`. */
+  readonly checkReceipts: {
+    readonly subscribe: RpcInputStreamMethod<typeof WS_METHODS.checkReceiptsSubscribe>;
+    readonly refresh: RpcUnaryMethod<typeof WS_METHODS.checkReceiptsRefresh>;
+    readonly addToPullRequest: RpcUnaryMethod<typeof WS_METHODS.checkReceiptsAddToPullRequest>;
+  };
   /** This computer's theme library, on servers reporting `themes`. */
   readonly themes: {
     readonly subscribe: RpcStreamMethod<typeof WS_METHODS.themesSubscribe>;
@@ -1606,6 +1612,18 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.presenceSetViewing](input)),
       noteActive: (input) =>
         transport.request((client) => client[WS_METHODS.presenceNoteActive](input)),
+    },
+    checkReceipts: {
+      subscribe: (input, listener, options) =>
+        transport.subscribe(
+          (client) => client[WS_METHODS.checkReceiptsSubscribe](input),
+          listener,
+          { ...options, tag: WS_METHODS.checkReceiptsSubscribe },
+        ),
+      refresh: (input) =>
+        transport.request((client) => client[WS_METHODS.checkReceiptsRefresh](input)),
+      addToPullRequest: (input) =>
+        transport.request((client) => client[WS_METHODS.checkReceiptsAddToPullRequest](input)),
     },
     themes: {
       subscribe: (listener, options) =>

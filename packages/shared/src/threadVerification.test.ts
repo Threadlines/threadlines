@@ -5,24 +5,34 @@ import {
   ThreadId,
   TurnId,
   VerificationRunId,
+  type OrchestrationVerificationCheck,
   type OrchestrationVerificationRun,
+  type ProjectScript,
 } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
+import { restoreClearedChecks, verifyProjectScripts } from "./projectScripts.ts";
 import {
   MAX_VERIFICATION_RUNS_PER_THREAD,
+  VERIFICATION_UI_OUTPUT_MAX_CHARS,
   applyVerificationEvent,
   buildManualVerificationFixPrompt,
   buildVerificationRetryPrompt,
   clipVerificationOutputTail,
+  everyCheckPassed,
   existingTestEdits,
+  fitCheckOutputs,
   formatVerificationChildReportSuffix,
   hasTerminalVerificationForTurn,
   isVerificationLive,
+  provenCode,
   pruneVerificationRunsForRevert,
   sidebarVerificationStatusOf,
+  summarizeChecks,
   type VerificationEvent,
+  verificationChecksOf,
   verificationFailureCause,
+  verificationStandingFor,
 } from "./threadVerification.ts";
 
 const THREAD = ThreadId.make("thread-1");
@@ -175,15 +185,19 @@ describe("threadVerification", () => {
     expect(clipVerificationOutputTail("abcdef", 4)).toBe("... (2 characters truncated)\ncdef");
 
     const retryPrompt = buildVerificationRetryPrompt({
-      scriptName: "Test",
-      command: "pnpm test",
-      exitCode: 1,
-      timedOut: false,
-      timeoutSeconds: 120,
+      checks: [
+        {
+          scriptName: "Test",
+          command: "pnpm test",
+          exitCode: 1,
+          timedOut: false,
+          timeoutSeconds: 120,
+          outputTail: "AssertionError: expected 1 to be 2",
+          passedHereBefore: false,
+        },
+      ],
       nextAttempt: 1,
       maxRetries: 2,
-      outputTail: "AssertionError: expected 1 to be 2",
-      passedHereBefore: false,
     });
     expect(retryPrompt).toContain("may be older than your changes");
     expect(retryPrompt).toContain("auto-retry 1 of 2");
@@ -222,7 +236,7 @@ describe("threadVerification", () => {
       "passed, but the agent changed existing tests while fixing it: src/a.test.ts",
     );
     expect(
-      buildManualVerificationFixPrompt({ ...changedTests, testsDecision: "undone" }),
+      buildManualVerificationFixPrompt({ ...changedTests, exitCode: 1, testsDecision: "undone" }),
     ).toContain("I undid your edits to src/a.test.ts.");
   });
 
@@ -334,25 +348,204 @@ describe("threadVerification", () => {
       });
     const started = { paused: false, runs: [makeRun({ cwd: "/repo" })] };
 
-    expect(finish(started, { failureCause: "unresolved" }).standing?.outcome).toBe("unresolved");
+    const standing = (state: Parameters<typeof applyVerificationEvent>[0] | undefined) =>
+      verificationStandingFor(state, { command: "pnpm test", cwd: "/repo" });
+
+    const unresolved = { exitCode: 1, failureCause: "unresolved" } as const;
+    expect(standing(finish(started, unresolved))?.outcome).toBe("unresolved");
     const undecided = finish(started, { failureCause: "tests_changed" });
-    expect(undecided.standing).toBeUndefined();
+    expect(undecided.standings).toBeUndefined();
     const kept = finish(undecided, { status: "passed", failureCause: null, testsDecision: "kept" });
-    expect(kept.standing).toMatchObject({ outcome: "passed", command: "pnpm test", cwd: "/repo" });
+    expect(standing(kept)?.outcome).toBe("passed");
+    expect(
+      verificationStandingFor(kept, { command: "pnpm test", cwd: "/elsewhere" }),
+    ).toBeUndefined();
 
     const paused = applyVerificationEvent(kept, {
       ...makeEventMeta(2),
       type: "thread.verification-pause-set",
       payload: { threadId: THREAD, paused: true, updatedAt: NOW },
     });
-    expect(paused.standing?.outcome).toBe("passed");
-    expect(pruneVerificationRunsForRevert(paused, new Set([TURN_1]))?.standing).toBeDefined();
-    expect(pruneVerificationRunsForRevert(paused, new Set([TURN_2]))?.standing).toBeUndefined();
+    expect(standing(paused)?.outcome).toBe("passed");
+    expect(standing(pruneVerificationRunsForRevert(paused, new Set([TURN_1])))).toBeDefined();
+    expect(standing(pruneVerificationRunsForRevert(paused, new Set([TURN_2])))).toBeUndefined();
     // The newest pass is gone, an older one still counts.
-    const newer = { ...paused, standing: { ...paused.standing!, turnId: TURN_2 } };
-    expect(pruneVerificationRunsForRevert(newer, new Set([TURN_1]))?.standing).toMatchObject({
+    const newer = { ...paused, standings: [{ ...standing(paused)!, turnId: TURN_2 }] };
+    expect(standing(pruneVerificationRunsForRevert(newer, new Set([TURN_1])))).toMatchObject({
       outcome: "passed",
       turnId: TURN_1,
     });
+
+    // 0.15.2 kept a single standing.
+    const legacy = { paused: false, runs: [], standing: standing(paused)! };
+    expect(standing(legacy)?.outcome).toBe("passed");
+    const rerun = finish({ ...legacy, ...started }, unresolved);
+    expect(rerun.standing).toBeUndefined();
+    expect(rerun.standings).toMatchObject([{ outcome: "unresolved" }]);
+  });
+});
+
+describe("a run of several checks", () => {
+  const check = (
+    scriptName: string,
+    overrides: Partial<OrchestrationVerificationCheck> = {},
+  ): OrchestrationVerificationCheck => ({
+    scriptId: scriptName.toLowerCase(),
+    scriptName,
+    command: `pnpm ${scriptName.toLowerCase()}`,
+    status: "passed",
+    durationMs: 1_000,
+    exitCode: 0,
+    timedOut: false,
+    outputTail: "ok",
+    ...overrides,
+  });
+  const failing = (scriptName: string, overrides: Partial<OrchestrationVerificationCheck> = {}) =>
+    check(scriptName, { status: "failed", exitCode: 1, outputTail: "boom", ...overrides });
+
+  it("reads a run without checks as one check", () => {
+    const only = (overrides: Partial<OrchestrationVerificationRun>) =>
+      verificationChecksOf(makeRun(overrides))[0];
+    expect(only({ status: "failed", exitCode: 1 })).toMatchObject({
+      scriptName: "Test",
+      command: "pnpm test",
+      status: "failed",
+    });
+    expect(only({ status: "running", waitingForSetup: true })?.status).toBe("waiting");
+    // The command passed; the run waits on the edited tests.
+    const undecided = { status: "failed", exitCode: 0, failureCause: "tests_changed" } as const;
+    expect(only(undecided)).toMatchObject({ status: "passed", failureCause: null });
+    expect(everyCheckPassed(makeRun(undecided))).toBe(true);
+    expect(everyCheckPassed(makeRun({ checks: [check("Lint"), failing("Test")] }))).toBe(false);
+  });
+
+  it("keeps what failed in one run's output budget and sums it up for older apps", () => {
+    const long = (letter: string) => letter.repeat(20_000);
+    const checks = fitCheckOutputs([
+      check("Lint", { outputTail: long("l") }),
+      failing("Types", { outputTail: "short" }),
+      failing("Test", { exitCode: 2, outputTail: `${long("t")}LAST` }),
+    ]);
+    const summary = summarizeChecks(checks);
+    const size = checks.reduce((total, entry) => total + (entry.outputTail?.length ?? 0), 0);
+    expect(size + (summary.outputTail?.length ?? 0)).toBeLessThan(
+      VERIFICATION_UI_OUTPUT_MAX_CHARS + 200,
+    );
+    expect(checks[1]?.outputTail).toBe("short");
+    expect(checks[2]?.outputTail?.length).toBeGreaterThan(10_000);
+    expect(checks[2]?.outputTail).toMatch(/LAST$/);
+    expect(summary).toMatchObject({ exitCode: 1, timedOut: false, durationMs: 3_000 });
+    expect(summary.outputTail).toContain("Lint: passed\nTypes: failed\nTest: failed\n\nshort");
+    expect(summarizeChecks([check("Lint"), check("Test")]).exitCode).toBe(0);
+  });
+
+  it("remembers each check on its own", () => {
+    const run = makeRun({
+      cwd: "/repo",
+      status: "failed",
+      finishedAt: NOW,
+      checks: [check("Lint"), failing("Types", { failureCause: "unresolved" }), failing("Test")],
+    });
+    const state = pruneVerificationRunsForRevert({ paused: false, runs: [run] }, new Set([TURN_1]));
+    const outcome = (command: string) =>
+      verificationStandingFor(state, { command, cwd: "/repo" })?.outcome;
+    expect(outcome("pnpm lint")).toBe("passed");
+    expect(outcome("pnpm types")).toBe("unresolved");
+    expect(outcome("pnpm test")).toBeUndefined();
+  });
+
+  it("tells the agent and the parent thread about everything that failed", () => {
+    const failed = (scriptName: string, passedHereBefore: boolean) => ({
+      scriptName,
+      command: `pnpm ${scriptName.toLowerCase()}`,
+      exitCode: 1,
+      timedOut: false,
+      timeoutSeconds: 120,
+      outputTail: `${scriptName} output`,
+      passedHereBefore,
+    });
+    const prompt = buildVerificationRetryPrompt({
+      checks: [failed("Types", true), failed("Test", false)],
+      nextAttempt: 1,
+      maxRetries: 2,
+    });
+    expect(prompt).toContain("2 project verification scripts failed (auto-retry 1 of 2):");
+    expect(prompt).toContain('- "Types" (`pnpm types`) failed with exit code 1');
+    expect(prompt).toContain('Threadlines has not seen "Test" pass in this checkout yet');
+    expect(prompt).toContain('Output of "Types":\n```\nTypes output');
+    expect(prompt).toContain('Output of "Test":\n```\nTest output');
+
+    const run = makeRun({ status: "failed", checks: [check("Lint"), failing("Types")] });
+    expect(buildManualVerificationFixPrompt(run)).toContain(
+      'The project verification script "Types" (`pnpm types`) failed with exit code 1.',
+    );
+    expect(formatVerificationChildReportSuffix(run)).toBe(
+      '\n\nVerification "Types" failed with exit code 1:\n\n```\nboom\n```\n\nPassed: "Lint".',
+    );
+    expect(
+      formatVerificationChildReportSuffix({
+        ...run,
+        checks: [failing("Types"), failing("Test", { exitCode: null, timedOut: true })],
+      }),
+    ).toContain('Verification "Types" failed with exit code 1; "Test" timed out.');
+  });
+});
+
+describe("restoreClearedChecks", () => {
+  const script = (id: string, overrides: Partial<ProjectScript> = {}): ProjectScript => ({
+    id,
+    name: id,
+    command: `pnpm ${id}`,
+    icon: "test",
+    runOnWorktreeCreate: false,
+    verifyOnTurnEnd: true,
+    verifyMaxRetries: 2,
+    verifyTimeoutSeconds: 120,
+    ...overrides,
+  });
+
+  it("undoes what an older app cleared and keeps what someone turned off", () => {
+    const before = [script("lint"), script("test"), script("dev", { verifyOnTurnEnd: undefined })];
+    const { verifyOnTurnEnd: _cleared, ...clearedByOlderApp } = script("lint");
+    const checks = (after: ReadonlyArray<ProjectScript>) =>
+      verifyProjectScripts(restoreClearedChecks(before, after)).map((entry) => entry.id);
+
+    expect(checks([clearedByOlderApp, script("test", { command: "vitest" }), before[2]!])).toEqual([
+      "lint",
+      "test",
+    ]);
+    const {
+      verifyMaxRetries: _retries,
+      verifyTimeoutSeconds: _timeout,
+      ...off
+    } = clearedByOlderApp;
+    expect(checks([off, script("test"), before[2]!])).toEqual(["test"]);
+  });
+});
+
+describe("provenCode", () => {
+  const code = { tree: "tree-1", headCommit: "abcdef1" };
+  const finished = (overrides: Partial<OrchestrationVerificationRun> = {}) =>
+    makeRun({ status: "passed", exitCode: 0, timedOut: false, code, ...overrides });
+
+  it("vouches for code only when every check judged it undisturbed", () => {
+    expect(provenCode(finished())).toEqual(code);
+    // It failed before the agent came along too, which still says something about the code.
+    expect(
+      provenCode(finished({ status: "failed", exitCode: 1, failureCause: "unresolved" })),
+    ).not.toBeNull();
+    expect(
+      provenCode(finished({ failureCause: "tests_changed", testsDecision: "kept" })),
+    ).not.toBeNull();
+    for (const run of [
+      finished({ code: undefined }),
+      finished({ code: { ...code, disturbedBy: "changes" } }),
+      finished({ status: "running" }),
+      finished({ status: "cancelled" }),
+      finished({ status: "failed", exitCode: null, failureCause: "could_not_start" }),
+      finished({ status: "failed", failureCause: "tests_changed" }),
+    ]) {
+      expect(provenCode(run)).toBeNull();
+    }
   });
 });

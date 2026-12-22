@@ -68,10 +68,12 @@ export interface CommandRunsShape {
   ) => Effect.Effect<CommandRequestOutcome>;
   /**
    * A chat button: record the run and start it in a free terminal tab or a
-   * new one. Says which tab when the start named tabs to reuse.
+   * new one. Says which tab when the start named tabs to reuse. `viewerId` is
+   * the device's connection.
    */
   readonly start: (
     input: CommandRunStartInput,
+    viewerId?: string,
   ) => Effect.Effect<CommandRunStartResult | undefined, CommandRunError>;
   /** "Send output": the run's output, as the user's message to its agent. */
   readonly sendOutput: (
@@ -382,7 +384,7 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  const start: CommandRunsShape["start"] = (input) =>
+  const start: CommandRunsShape["start"] = (input, viewerId) =>
     Effect.gen(function* () {
       const thread = yield* readThread(input.threadId);
       if (thread === undefined || thread.deletedAt !== null) {
@@ -445,6 +447,10 @@ const make = Effect.gen(function* () {
             ...(input.env !== undefined ? { env: input.env } : {}),
             ...(input.cols !== undefined ? { cols: input.cols } : {}),
             ...(input.rows !== undefined ? { rows: input.rows } : {}),
+            ...(input.colsFitTerminalIds !== undefined
+              ? { colsFitTerminalIds: input.colsFitTerminalIds }
+              : {}),
+            ...(viewerId !== undefined ? { viewerId } : {}),
           },
           (terminalId) =>
             Effect.gen(function* () {

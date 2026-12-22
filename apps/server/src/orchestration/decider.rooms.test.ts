@@ -2020,7 +2020,7 @@ describe("decider rooms", () => {
       const error = "The reviewer couldn't find DuplicateWarning/index.tsx.";
       expect(events.at(-1)).toMatchObject({
         type: "thread.side-turn-settled",
-        payload: { outcome: "failed", error },
+        payload: { outcome: "failed", error, askedBy: { participantId: null } },
       });
       const settled = threadOf(await apply(model, events));
       expect(settled.queuedFollowUps).toMatchObject([{ text: `(No answer came: ${error})` }]);

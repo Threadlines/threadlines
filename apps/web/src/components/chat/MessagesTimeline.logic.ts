@@ -37,13 +37,14 @@ import { shallow } from "zustand/vanilla/shallow";
 import { deriveDisplayedUserMessageState } from "../../lib/terminalContext";
 import {
   activityStepFromWorkLogEntry,
-  commandCheckKey,
+  commandCheckResult,
   isSilentWorkLogEntry,
   liveActivityLabel,
   liveThoughtText,
   OPEN_TAIL_LINES,
   threadlinesRoomToolOf,
 } from "./activitySteps";
+import { standingCheckResults, type CheckResult } from "./checkScope";
 import {
   breaksWithin,
   isSideRow,
@@ -448,7 +449,7 @@ function settleSupersededRunningCommandEntry(
   if (!supersededRunningCommandEntryIds.has(entry.id)) {
     return entry;
   }
-  return { ...entry, executionState: "completed" };
+  return { ...entry, executionState: "completed", endUnseen: true };
 }
 
 function deriveTerminalAssistantMessageIds(timelineEntries: ReadonlyArray<TimelineEntry>) {
@@ -1992,7 +1993,7 @@ function summarizeTurnWork(
   rows: ReadonlyArray<MessagesTimelineRow>,
 ): Omit<TurnSummary, "workedMs"> {
   const editedFiles = new Set<string>();
-  const checkResults = new Map<string, boolean>();
+  const checkRuns: { readonly result: CheckResult }[] = [];
   const trackerTurnIds = new Set<TurnId>();
   const trackerAgentSpawnIds = new Set<string>();
   for (const row of rows) {
@@ -2007,25 +2008,29 @@ function summarizeTurnWork(
           editedFiles.add(path.replaceAll("\\", "/").toLowerCase());
         }
       }
-      // A rerun of the same check replaces the earlier result. A check that
-      // was blocked never ran, so it has no result.
-      const checkKey =
+      // A check that was blocked never ran, so it has no result.
+      const result =
         entry.command && entry.executionState !== "running" && !entry.blocked
-          ? commandCheckKey(entry.command)
+          ? commandCheckResult({
+              command: entry.command,
+              cwd: entry.commandCwd,
+              failed: entry.executionState === "failed",
+              endUnseen: entry.endUnseen,
+              output: entry.outputPreview,
+            })
           : null;
-      if (checkKey) {
-        checkResults.set(checkKey, entry.executionState !== "failed");
-      }
+      if (result) checkRuns.push({ result });
     }
   }
-  const results = [...checkResults.values()];
+  const results = standingCheckResults(checkRuns);
+  const failedCount = results.filter(({ result }) => result.failed.length > 0).length;
   return {
     editedFileCount: editedFiles.size,
     checks:
       results.length > 0
         ? {
-            passed: results.filter((passed) => passed).length,
-            failed: results.filter((passed) => !passed).length,
+            passed: results.length - failedCount,
+            failed: failedCount,
           }
         : null,
     trackerTurnIds: [...trackerTurnIds],

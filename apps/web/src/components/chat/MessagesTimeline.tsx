@@ -254,7 +254,12 @@ import {
 import { cn, pluralize } from "~/lib/utils";
 import { useUiStateStore } from "~/uiStateStore";
 import { type TimestampFormat } from "@threadlines/contracts/settings";
-import { formatDateAndTime, formatTimestamp, uses12HourClock } from "../../timestampFormat";
+import {
+  formatDateAndTime,
+  formatShortTimestamp,
+  formatTimestamp,
+  uses12HourClock,
+} from "../../timestampFormat";
 import { useSettings } from "../../hooks/useSettings";
 import { useStreamingHeightFloor } from "../../hooks/useStreamingHeightFloor";
 import {
@@ -435,6 +440,7 @@ interface TimelineRowSharedState {
   latestVisibleVerificationRunId: string | null;
   /** Handlers and state for verification check cards. */
   verificationActions: VerificationActions | null;
+  formatCheckTime: (iso: string) => string;
 }
 
 /** The turn's spawned agents, summarized on the turn's activity row. */
@@ -2516,6 +2522,14 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     };
   }, [rows, verification?.runs]);
 
+  const todayStartMs = useLocalDayStartMs();
+  const formatCheckTime = useCallback(
+    (iso: string) =>
+      Date.parse(iso) >= todayStartMs
+        ? formatShortTimestamp(iso, timestampFormat)
+        : formatDateAndTime(iso, timestampFormat),
+    [timestampFormat, todayStartMs],
+  );
   const showPausedVerificationNotice = Boolean(
     verificationActions?.hasVerifyScript && verificationActions.paused,
   );
@@ -2532,6 +2546,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
               run={run}
               isLatestRun={run.runId === latestVisibleVerificationRunId}
               actions={verificationActions}
+              formatTime={formatCheckTime}
             />
           ))}
           {showPausedVerificationNotice && verificationActions ? (
@@ -2541,13 +2556,13 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       </div>
     );
   }, [
+    formatCheckTime,
     latestVisibleVerificationRunId,
     showPausedVerificationNotice,
     standaloneVerificationRuns,
     verificationActions,
   ]);
 
-  const todayStartMs = useLocalDayStartMs();
   const sharedState = useMemo<TimelineRowSharedState>(
     () => ({
       formatTimestamp: (iso) => formatTimestamp(iso, timestampFormat, todayStartMs),
@@ -2600,6 +2615,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       verificationRunsByAssistantMessageId,
       latestVisibleVerificationRunId,
       verificationActions,
+      formatCheckTime,
     }),
     [
       todayStartMs,
@@ -2652,6 +2668,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       verificationRunsByAssistantMessageId,
       latestVisibleVerificationRunId,
       verificationActions,
+      formatCheckTime,
     ],
   );
   const activityState = useMemo<TimelineRowActivityState>(
@@ -4674,6 +4691,7 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
               run={run}
               isLatestRun={run.runId === ctx.latestVisibleVerificationRunId}
               actions={ctx.verificationActions}
+              formatTime={ctx.formatCheckTime}
             />
           ))}
         </div>
