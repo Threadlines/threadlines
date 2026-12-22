@@ -106,24 +106,29 @@ export function dockerSource(deps: {
   readonly ask: AskPowerShell;
 }): StorageSource {
   const { host, run, ask } = deps;
-  const app =
+  /** Docker Desktop, installed for everyone or, on Windows, for this user alone. */
+  const installs =
     host.platform === "darwin"
-      ? "/Applications/Docker.app"
+      ? [
+          {
+            app: "/Applications/Docker.app",
+            program: "/Applications/Docker.app/Contents/Resources/bin/docker",
+          },
+        ]
       : host.platform === "win32"
-        ? NodePath.win32.join(
-            host.env.ProgramFiles ?? "C:\\Program Files",
-            "Docker",
-            "Docker",
-            "Docker Desktop.exe",
-          )
-        : null;
-  const programs = ["docker"];
-  if (host.platform === "darwin") programs.push(`${app}/Contents/Resources/bin/docker`);
-  if (host.platform === "win32") {
-    programs.push(
-      NodePath.win32.join(NodePath.win32.dirname(app!), "resources", "bin", "docker.exe"),
-    );
-  }
+        ? [
+            NodePath.win32.join(host.env.ProgramFiles ?? "C:\\Program Files", "Docker", "Docker"),
+            NodePath.join(localAppData(host), "Programs", "DockerDesktop"),
+          ].map((folder) => ({
+            app: NodePath.join(folder, "Docker Desktop.exe"),
+            program: NodePath.join(folder, "resources", "bin", "docker.exe"),
+          }))
+        : [];
+  const programs = ["docker", ...installs.map((install) => install.program)];
+  const findApp = Effect.promise(async () => {
+    for (const { app } of installs) if (await exists(app)) return app;
+    return null;
+  });
 
   /** The program, if it talks to this computer. A remote one's images are not on this disk. */
   const locate = Effect.gen(function* () {
@@ -161,12 +166,14 @@ export function dockerSource(deps: {
       Effect.map((output) => (output?.ok ? parseDockerUsage(output.stdout) : null)),
     );
 
-  const start = (program: string) =>
+  const start = (program: string, app: string | null) =>
     Effect.gen(function* () {
       const started =
-        host.platform === "darwin"
-          ? yield* run("open", ["-g", "-a", app!])
-          : yield* run("cmd.exe", ["/d", "/s", "/c", "start", "", app!]);
+        app === null
+          ? null
+          : host.platform === "darwin"
+            ? yield* run("open", ["-g", "-a", app])
+            : yield* run("cmd.exe", ["/d", "/s", "/c", "start", "", app]);
       if (!started?.ok)
         return failedOutcome("Could not start Docker. Open it yourself, then scan again.");
       for (let attempt = 0; attempt < 60; attempt += 1) {
@@ -236,7 +243,8 @@ export function dockerSource(deps: {
     collect: Effect.gen(function* () {
       const program = yield* locate;
       const diskFolder = yield* findDisk;
-      const canStart = app !== null && (yield* Effect.promise(() => exists(app)));
+      const app = yield* findApp;
+      const canStart = app !== null;
       if (program === null && diskFolder === null) return NOTHING;
       const now = program === null ? null : yield* usage(program);
       if (now === null && diskFolder === null && !canStart) return NOTHING;
@@ -323,7 +331,7 @@ export function dockerSource(deps: {
           if (program === null) return null;
           if (itemId === START) {
             return now === null
-              ? start(program)
+              ? start(program, app)
               : Effect.succeed({ status: "done", freedBytes: 0, refresh: true });
           }
           if (itemId !== CLEAR) return null;

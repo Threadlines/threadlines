@@ -12,6 +12,7 @@ import type {
   WorktreeBuildFilesSurvey,
 } from "../../vcs/WorktreeBuildFiles.ts";
 import type { FolderCleared } from "../folderClearing.ts";
+import { afterClearing, composeReport, shrinkItems } from "../report.ts";
 import {
   clearSource,
   describeSource,
@@ -151,7 +152,83 @@ describe("worktrees", () => {
           { itemId: "worktree-idle", partId: partIdOf(a), bytes: 3 * GB },
           { itemId: "worktree-idle", partId: partIdOf(b), bytes: 3 * GB },
         ],
+        titles: { "worktree-build-files": "Packages in 2 idle worktrees" },
       });
+    }),
+  );
+
+  it.effect("keep the row for the ones that were left alone", () =>
+    Effect.gen(function* () {
+      const { source, sizes } = yield* setUp((home) => {
+        const kept = NodePath.join(home, "worktrees", "app", "b");
+        return {
+          buildFiles: {
+            survey: Effect.succeed(
+              ["a", "b"].map((name) => {
+                const path = NodePath.join(home, "worktrees", "app", name);
+                return {
+                  path,
+                  projectTitle: "App",
+                  branch: name,
+                  lastUsedMs: 0,
+                  folders: [
+                    { path: NodePath.join(path, "node_modules"), kind: "packages" as const },
+                    { path: NodePath.join(path, "target"), kind: "build" as const },
+                  ],
+                  blocked: null,
+                };
+              }),
+            ),
+            surveyProjects: Effect.succeed([]),
+            clear: ({ path }) =>
+              Effect.succeed(
+                path === kept
+                  ? { status: "skipped", path, reason: "In use by a running program." }
+                  : {
+                      status: "cleared",
+                      path,
+                      folders: ["node_modules", "target"].map((name) => NodePath.join(path, name)),
+                    },
+              ),
+            clearProject: ({ path }) => Effect.succeed({ status: "skipped", path, reason: "no" }),
+          },
+        };
+      });
+      const { items } = yield* describeSource(source, sizes);
+      const before = composeReport({
+        scanId: "scan",
+        scannedAt: "2026-12-22T10:00:00.000Z",
+        drive: { id: "/", name: "Disk", totalBytes: 900 * GB, freeBytes: 100 * GB, main: true },
+        platform: "win32",
+        described: [{ lines: [], items }],
+        elsewhere: new Set(),
+      });
+      const outcome = (yield* clearSource(source, "worktree-build-files", sizes, [
+        "packages",
+        "build",
+      ]))!;
+      const after = shrinkItems(
+        afterClearing(before, {
+          itemId: "worktree-build-files",
+          freedBytes: outcome.freedBytes,
+          clearedPartIds: new Set(outcome.clearedPartIds),
+          lineIds: [],
+        }),
+        outcome.alsoShrinks ?? [],
+        outcome.titles,
+      );
+      const row = after.items.find(({ id }) => id === "worktree-build-files");
+      assert.strictEqual(outcome.message, "1 skipped: In use by a running program.");
+      assert.isUndefined(row?.cleared);
+      assert.strictEqual(row?.title, "Packages and build files in 1 idle worktree");
+      assert.strictEqual(row?.bytes, 8 * GB);
+      assert.deepStrictEqual(
+        row?.parts.map(({ id, bytes }) => [id, (bytes ?? 0) / GB]),
+        [
+          ["packages", 5],
+          ["build", 3],
+        ],
+      );
     }),
   );
 
@@ -221,6 +298,9 @@ describe("worktrees", () => {
       assert.deepStrictEqual(stored, [b]);
       assert.strictEqual(outcome?.freedBytes, 10 * GB);
       assert.deepStrictEqual(outcome?.clearedPartIds, [partIdOf(b)]);
+      assert.deepStrictEqual(outcome?.titles, {
+        "worktree-build-files": "Packages and build files in 1 idle worktree",
+      });
       assert.deepStrictEqual(
         outcome?.alsoShrinks?.map(({ partId, bytes }) => [partId, bytes / GB]),
         [

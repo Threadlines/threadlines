@@ -376,7 +376,14 @@ export function androidSource(deps: {
             if (outcome.status === "done") clearedPartIds.push(target.id);
             outcomes.push(outcome);
           }
-          return { ...combine(outcomes), clearedPartIds };
+          const left = emulators.length - clearedPartIds.length;
+          return {
+            ...combine(outcomes),
+            clearedPartIds,
+            ...(itemId === EMULATORS && left > 0
+              ? { titles: { [EMULATORS]: plural(left, "Android emulator") } }
+              : {}),
+          };
         });
       },
     } satisfies Collected;

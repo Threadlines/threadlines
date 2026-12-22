@@ -149,24 +149,29 @@ export function composeReport(input: {
   };
 }
 
-/** Rows that counted files another row just cleared. */
+/** Rows that counted files a clear just took, and what they say they hold now. */
 export function shrinkItems(
   report: StorageReport,
   shrinks: NonNullable<ClearOutcome["alsoShrinks"]>,
+  titles: NonNullable<ClearOutcome["titles"]> = {},
 ): StorageReport {
-  if (shrinks.length === 0) return report;
   return {
     ...report,
-    items: report.items.map((item) => {
+    items: report.items.map((before) => {
+      if (before.cleared) return before;
+      const item = { ...before, title: titles[before.id] ?? before.title };
       const own = shrinks.filter((shrink) => shrink.itemId === item.id);
-      if (own.length === 0 || item.cleared || item.bytes === null) return item;
+      if (own.length === 0 || item.bytes === null) return item;
       const gone = (partId?: string) =>
         own
           .filter((shrink) => partId === undefined || shrink.partId === partId)
           .reduce((sum, shrink) => sum + shrink.bytes, 0);
+      const bytes = Math.max(0, item.bytes - gone());
+      // Nothing left of it, so there is nothing to press either.
+      if (bytes === 0) return { ...item, cleared: { freedBytes: 0 } };
       return {
         ...item,
-        bytes: Math.max(0, item.bytes - gone()),
+        bytes,
         parts: item.parts.map((part) =>
           part.bytes === null ? part : { ...part, bytes: Math.max(0, part.bytes - gone(part.id)) },
         ),

@@ -67,6 +67,8 @@ export interface ClearOutcome {
     readonly partId: string;
     readonly bytes: number;
   }>;
+  /** New titles, by row, for the rows that say how many they hold. */
+  readonly titles?: Readonly<Record<string, string>>;
   /** Describe the source again instead of marking the row cleared: Docker was started. */
   readonly refresh?: boolean;
 }

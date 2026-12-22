@@ -389,7 +389,7 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
               });
               yield* keepReport({
                 ...before,
-                report: yield* settle(shrinkItems(next, outcome.alsoShrinks ?? [])),
+                report: yield* settle(shrinkItems(next, outcome.alsoShrinks ?? [], outcome.titles)),
               });
             }
           }).pipe(

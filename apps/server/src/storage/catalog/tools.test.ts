@@ -8,7 +8,16 @@ import * as Effect from "effect/Effect";
 import { dockerSource, parseDockerSize, parseDockerUsage, parseReclaimed } from "./docker.ts";
 import { pnpmStoreSource } from "./pnpmStore.ts";
 import { type AskPowerShell, recycleBinSource } from "./recycleBin.ts";
-import { clearSource, describeSource, fakeRun, GB, hostAt, makeHome, size } from "./testKit.ts";
+import {
+  clearSource,
+  describeSource,
+  fakeRun,
+  GB,
+  hostAt,
+  makeHome,
+  put,
+  size,
+} from "./testKit.ts";
 
 const USAGE = [
   '{"Active":"2","Reclaimable":"12.5GB (80%)","Size":"15GB","TotalCount":"9","Type":"Images"}',
@@ -79,6 +88,31 @@ describe("Docker", () => {
       );
       assert.deepStrictEqual(outcome, { status: "done", freedBytes: 0, refresh: true });
       assert.isFalse(lines.some((line) => line.includes("prune")));
+    }),
+  );
+
+  it.effect("starts Docker that Windows installed for one user only", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome;
+      const local = NodePath.join(home, "local");
+      const app = put(NodePath.join(local, "Programs", "DockerDesktop", "Docker Desktop.exe"));
+      const program = NodePath.join(NodePath.dirname(app), "resources", "bin", "docker.exe");
+      // Installed, not on the PATH, and not running.
+      const { lines, run } = fakeRun({
+        [`${program} context inspect`]: "npipe:////./pipe/dockerDesktopLinuxEngine",
+      });
+      const source = dockerSource({
+        host: hostAt(home, "win32", { LOCALAPPDATA: local }),
+        run,
+        ask: noAnswer,
+      });
+      const { items } = yield* describeSource(source);
+      assert.deepStrictEqual(
+        items.map(({ item }) => [item.id, item.action?.label]),
+        [["docker:start", "Start"]],
+      );
+      yield* clearSource(source, "docker:start");
+      assert.include(lines, `cmd.exe /d /s /c start  ${app}`);
     }),
   );
 
