@@ -3802,7 +3802,7 @@ const makeCoreRpcLayer = (
             { "rpc.aggregate": "pages" },
           ),
         [WS_METHODS.commandRunsStart]: (input) =>
-          observeRpcEffect(WS_METHODS.commandRunsStart, commandRuns.start(input), {
+          observeRpcEffect(WS_METHODS.commandRunsStart, commandRuns.start(input, viewerId), {
             "rpc.aggregate": "commandRuns",
           }),
         [WS_METHODS.commandRunsSendOutput]: (input) =>

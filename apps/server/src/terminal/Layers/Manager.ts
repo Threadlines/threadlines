@@ -5070,6 +5070,18 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
               });
             }
             const pid = session.pid;
+            // The width of the device about to show the tab, before the command
+            // goes in: resized after it, a shell redraws a wrapped line from the
+            // wrong row and leaves part of the old copy above the new one. That
+            // device also takes the tab over, so another one can't size it back.
+            if (input.cols !== undefined && input.colsFitTerminalIds?.includes(terminalId)) {
+              if (input.viewerId !== undefined) session.controllerId = input.viewerId;
+              if (input.cols !== session.cols) {
+                session.cols = input.cols;
+                session.updatedAt = laterThan(session.updatedAt, startedAt);
+                session.process?.resize(input.cols, session.rows);
+              }
+            }
             // If an earlier fast command already returned to the prompt before
             // idle polling finished, settle that stale pending state now so
             // delayed idle polls cannot clear the inserted draft.

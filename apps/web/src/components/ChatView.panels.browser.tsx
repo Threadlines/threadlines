@@ -2296,6 +2296,8 @@ describe("ChatView (full app): right panel and header actions", () => {
       });
     }
 
+    let insertCols: unknown;
+    let drawerCols: unknown;
     const mounted = await mountChatView({
       viewport: PHONE_VIEWPORT,
       snapshot,
@@ -2307,7 +2309,9 @@ describe("ChatView (full app): right panel and header actions", () => {
         });
       },
       resolveRpc: (body) => {
+        if (body._tag === WS_METHODS.terminalOpen) drawerCols = body.cols;
         if (body._tag === WS_METHODS.commandRunsStart) {
+          insertCols = body.cols;
           const pickedTerminalId =
             typeof body.terminalId === "string" ? body.terminalId : "terminal-phone-insert";
           // Simulate the server's tab list arriving before the unary RPC reply.
@@ -2341,9 +2345,14 @@ describe("ChatView (full app): right panel and header actions", () => {
           expect(
             useTerminalStateStore.getState().terminalStateByThreadKey[THREAD_KEY]?.terminalOpen,
           ).toBe(true);
+          expect(drawerCols).toBeTypeOf("number");
         },
         { timeout: 8_000, interval: 16 },
       );
+      // The command was typed at the width the drawer shows it at. At any other
+      // width, the shell draws a wrapped command twice once the drawer opens.
+      expect(insertCols).toBe(drawerCols);
+      expect(insertCols).toBeLessThan(120);
     } finally {
       await mounted.cleanup();
     }

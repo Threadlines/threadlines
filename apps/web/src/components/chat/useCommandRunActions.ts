@@ -23,12 +23,18 @@ import { useSavedEnvironmentRuntimeStore } from "~/environments/runtime/catalog"
 import { newCommandId, randomUUID } from "~/lib/utils";
 import { isRetryableRequestFailure } from "~/rpc/transportError";
 import { failureNotice, toastManager } from "../ui/toast";
+import type { ThreadTerminalGroup } from "../../types";
 import type { CommandRunActions } from "./CommandRuns";
 
-/** A new run's terminal starts at this size; the drawer fits it once it shows. */
+/**
+ * A new run's terminal starts at this size; the drawer fits it once it shows.
+ * An insert starts at the drawer's own width instead (see `measureTerminalCols`).
+ */
 const RUN_TERMINAL_COLS = 120;
 const RUN_TERMINAL_ROWS = 30;
 const EMPTY_RUNS: ReadonlyArray<OrchestrationCommandRun> = [];
+/** How long an insert waits for the drawer's width (the first one loads the terminal code). */
+const MEASURE_TIMEOUT_MS = 3_000;
 /** How long a locally started run waits to reveal its terminal across reconnects. */
 const PENDING_COMMAND_RUN_REVEAL_TTL_MS = 60_000;
 
@@ -126,6 +132,21 @@ function errorText(error: unknown, fallback: string): string {
   return error instanceof Error && error.message.trim().length > 0 ? error.message : fallback;
 }
 
+/** The drawer's width, or null when it can't be told in time: the command goes in anyway. */
+async function measuredCols(measure: () => Promise<number | null>): Promise<number | null> {
+  let timer: number | undefined;
+  const timedOut = new Promise<null>((resolve) => {
+    timer = window.setTimeout(() => resolve(null), MEASURE_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([measure(), timedOut]);
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export function useCommandRunActions(input: {
   readonly environmentId: EnvironmentId | null;
   readonly threadId: ThreadId | null;
@@ -136,6 +157,10 @@ export function useCommandRunActions(input: {
   readonly worktreePath: string | null;
   /** Open terminal tabs, in the drawer's order. */
   readonly terminalIds: ReadonlyArray<string>;
+  /** Which tabs share the drawer side by side: those don't have its full width. */
+  readonly terminalGroups: ReadonlyArray<ThreadTerminalGroup>;
+  /** How many columns a tab filling the drawer has on this device. */
+  readonly measureTerminalCols: () => Promise<number | null>;
   /** Opens the drawer on a tab and puts the keyboard in it. */
   readonly focusTerminal: (terminalId: string) => void;
   readonly agentLabel: (participantId: ThreadParticipantId | null) => string;
@@ -147,6 +172,8 @@ export function useCommandRunActions(input: {
     projectCwd,
     worktreePath,
     terminalIds,
+    terminalGroups,
+    measureTerminalCols,
     focusTerminal,
     agentLabel,
   } = input;
@@ -184,21 +211,25 @@ export function useCommandRunActions(input: {
     }
   }, [environmentId, focusTerminal, runs, threadId]);
 
-  const startRun = useCallback<CommandRunActions["startRun"]>(
-    ({ command, mode, source }) => {
+  const beginRun = useCallback(
+    async (
+      { command, mode, source }: Parameters<CommandRunActions["startRun"]>[0],
+      drawerCols: number | null,
+    ): Promise<void> => {
       const api = environmentId === null ? undefined : readEnvironmentApi(environmentId);
       if (!api?.commandRuns || environmentId === null || threadId === null || cwd === null) return;
       const runId = CommandRunId.make(randomUUID());
       const terminalId = `terminal-${randomUUID()}`;
       const startThreadKey = commandRunThreadKey(environmentId, threadId);
+      const reuseTerminalIds = terminalIds.slice(0, MAX_TERMINAL_REUSE_IDS);
       requestCommandRunTerminalReveal(environmentId, threadId, runId);
-      void api.commandRuns
+      return api.commandRuns
         .start({
           threadId,
           runId,
           // The server takes the first free tab of these, or opens this new one.
           terminalId,
-          reuseTerminalIds: terminalIds.slice(0, MAX_TERMINAL_REUSE_IDS),
+          reuseTerminalIds,
           mode,
           dialect,
           command,
@@ -210,8 +241,18 @@ export function useCommandRunActions(input: {
           ...(projectCwd !== null
             ? { env: projectScriptRuntimeEnv({ project: { cwd: projectCwd }, worktreePath }) }
             : {}),
-          cols: RUN_TERMINAL_COLS,
+          cols: drawerCols ?? RUN_TERMINAL_COLS,
           rows: RUN_TERMINAL_ROWS,
+          ...(drawerCols !== null
+            ? {
+                colsFitTerminalIds: reuseTerminalIds.filter(
+                  (id) =>
+                    !terminalGroups.some(
+                      (group) => group.terminalIds.length > 1 && group.terminalIds.includes(id),
+                    ),
+                ),
+              }
+            : {}),
         })
         .then(
           (started) => {
@@ -251,7 +292,28 @@ export function useCommandRunActions(input: {
           },
         );
     },
-    [cwd, dialect, environmentId, projectCwd, terminalIds, threadId, worktreePath],
+    [cwd, dialect, environmentId, projectCwd, terminalGroups, terminalIds, threadId, worktreePath],
+  );
+
+  const insertingRef = useRef(new Set<string>());
+  const startRun = useCallback<CommandRunActions["startRun"]>(
+    (run) => {
+      if (run.mode === "run") {
+        void beginRun(run, null);
+        return;
+      }
+      // A second tap before the server has answered is the same request.
+      const key = JSON.stringify([run.source, run.command]);
+      const inserting = insertingRef.current;
+      if (inserting.has(key)) return;
+      inserting.add(key);
+      // The shell has to know its width before the command is typed into it:
+      // told after, it draws a wrapped line a second time below the first.
+      void measuredCols(measureTerminalCols)
+        .then((cols) => beginRun(run, cols))
+        .finally(() => inserting.delete(key));
+    },
+    [beginRun, measureTerminalCols],
   );
 
   const sendOutput = useCallback<CommandRunActions["sendOutput"]>(
