@@ -9,13 +9,20 @@ import {
   type OrchestrationEvent,
   type OrchestrationProjectShell,
   type OrchestrationThread,
+  type OrchestrationThreadActivity,
+  type OrchestrationVerificationRun,
   type OrchestrationVerificationStanding,
   ProjectId,
+  type ProviderSession,
+  SideTurnId,
   ProviderInstanceId,
   ThreadId,
+  ThreadParticipantId,
   TurnId,
+  type VerificationCode,
   VerificationRunId,
 } from "@threadlines/contracts";
+import { participantSessionKey, sideSessionKey } from "@threadlines/shared/threadParticipants";
 import {
   applyVerificationEvent,
   verificationFixMessageId,
@@ -31,8 +38,10 @@ import * as Stream from "effect/Stream";
 import { CheckpointRevert, type TurnPaths } from "../../checkpointing/Services/CheckpointRevert.ts";
 import { ProjectionThreadRepository } from "../../persistence/Services/ProjectionThreads.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
+import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import { setupProcessId } from "../../project/setupStatus.ts";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
+import { CodeSnapshots, type CodeSnapshot } from "../../verification/CodeSnapshots.ts";
 import {
   VerificationRunner,
   type VerificationExecInput,
@@ -45,7 +54,9 @@ import { makeVerificationReactor } from "./VerificationReactor.ts";
 
 const NOW = "2026-12-18T10:00:00.000Z";
 const PROJECT = ProjectId.make("project-1");
-const THREAD = ThreadId.make("thread-1");
+const THREAD = ThreadId.make("11111111-1111-4111-8111-111111111111");
+const AGENT = ThreadParticipantId.make("22222222-2222-4222-8222-222222222222");
+const OTHER_THREAD = ThreadId.make("thread-2");
 const TURN_1 = TurnId.make("turn-1");
 const TURN_2 = TurnId.make("turn-2");
 const MODEL = {
@@ -148,6 +159,33 @@ function makeThread(overrides: Partial<OrchestrationThread> = {}): Orchestration
   };
 }
 
+/** A project with three checks: format never asks for a fix, types allows one round, tests two. */
+function makeProjectWithChecks(): OrchestrationProjectShell {
+  const [tests] = makeProject().scripts;
+  return makeProject({
+    scripts: [
+      { ...tests!, id: "format", name: "Format", command: "pnpm fmt", verifyMaxRetries: 0 },
+      { ...tests!, id: "docs", name: "Docs", command: "pnpm docs", verifyOnTurnEnd: false },
+      { ...tests!, id: "types", name: "Types", command: "pnpm tsc", verifyMaxRetries: 1 },
+      tests!,
+    ],
+  });
+}
+
+const failing =
+  (...commands: ReadonlyArray<string>) =>
+  ({ command }: VerificationExecInput): VerificationExecResult => ({
+    exitCode: commands.includes(command) ? 1 : 0,
+    timedOut: false,
+    cancelled: false,
+    durationMs: 10,
+    outputTail: `output of ${command}`,
+  });
+
+type FinishCommand = Extract<OrchestrationCommand, { type: "thread.verification.finish" }>;
+type StartCommand = Extract<OrchestrationCommand, { type: "thread.verification.start" }>;
+type TurnCommand = Extract<OrchestrationCommand, { type: "thread.turn.start" }>;
+
 interface HarnessOptions {
   readonly project?: OrchestrationProjectShell;
   readonly thread?: OrchestrationThread;
@@ -165,7 +203,20 @@ interface HarnessOptions {
   readonly newestStanding?: OrchestrationVerificationStanding | undefined;
   /** Why the test edits can't be undone. */
   readonly undoFailure?: string;
+  /** What each snapshot of the files finds, in order. The last one repeats. */
+  readonly snapshots?: ReadonlyArray<CodeSnapshot | null>;
+  /** Folders other threads' agents worked in meanwhile. */
+  readonly otherThreadsIn?: ReadonlyArray<string>;
+  /** Agents' sessions now. */
+  readonly sessions?: ReadonlyArray<Pick<ProviderSession, "threadId" | "status" | "cwd">>;
+  /** The worktree the agent moved to. */
+  readonly movedTo?: string;
+  /** What differs between the files of any two snapshots, and which of it the first commit has. */
+  readonly changedPaths?: ReadonlyArray<string>;
+  readonly committedPaths?: ReadonlyArray<string>;
 }
+
+const CODE: CodeSnapshot = { tree: "tree-1", headCommit: "commit-1" };
 
 const makeHarness = (options: HarnessOptions = {}) =>
   Effect.gen(function* () {
@@ -179,6 +230,7 @@ const makeHarness = (options: HarnessOptions = {}) =>
       turnRows: options.turnRows ?? [],
     };
     let seq = 1;
+    const codeSnapshots = [...(options.snapshots ?? [CODE])];
 
     const layer = Layer.mergeAll(
       Layer.mock(OrchestrationEngineService)({
@@ -217,10 +269,38 @@ const makeHarness = (options: HarnessOptions = {}) =>
           Effect.sync(() =>
             threadId === state.thread.id ? Option.some(state.thread) : Option.none(),
           ),
+        getThreadShellById: () => Effect.succeed(Option.none()),
         getProjectShellById: (projectId: ProjectId) =>
           Effect.sync(() =>
             projectId === state.project.id ? Option.some(state.project) : Option.none(),
           ),
+        listThreadTurnOverlapsSince: () =>
+          Effect.succeed(
+            (options.otherThreadsIn ?? []).map(
+              (workspaceRoot) =>
+                ({ workspaceRoot, worktreePath: null, effectiveCwd: null }) as never,
+            ),
+          ),
+      }),
+      Layer.mock(CodeSnapshots)({
+        resolveFolder: ({ projectCwd, worktreePath }) =>
+          Effect.succeed(
+            options.movedTo !== undefined
+              ? { cwd: options.movedTo, worktreePath: options.movedTo }
+              : { cwd: worktreePath ?? projectCwd, worktreePath },
+          ),
+        capture: () =>
+          Effect.sync(
+            () => (codeSnapshots.length > 1 ? codeSnapshots.shift() : codeSnapshots[0]) ?? null,
+          ),
+        compareCommit: () =>
+          Effect.succeed({ kind: "different" as const, paths: options.changedPaths ?? [] }),
+        pathsInCommit: ({ paths }) =>
+          Effect.succeed(paths.filter((path) => options.committedPaths?.includes(path))),
+        sameCheckout: (left, right) => Effect.succeed(left === right),
+      }),
+      Layer.mock(ProviderService)({
+        listSessions: () => Effect.succeed((options.sessions ?? []) as ReadonlyArray<never>),
       }),
       Layer.mock(ProjectionThreadRepository)({
         listThreadIdsWithVerification: () => Effect.sync(() => options.startupThreadIds ?? []),
@@ -562,6 +642,386 @@ describe("VerificationReactor", () => {
           expect(finalFinish.exhaustedReason).toBe("max_retries");
         }),
       ),
+  );
+
+  it.effect(
+    "runs every check in order, reports each as it goes, and asks for one fix of them all",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const h = yield* makeHarness({
+            project: makeProjectWithChecks(),
+            onRun: failing("pnpm fmt", "pnpm tsc"),
+          });
+          yield* h.reactor.ensureTurnVerified(THREAD, TURN_1);
+          yield* h.reactor.drain;
+
+          // A failure doesn't stop the checks after it.
+          expect(h.runnerCalls.map((call) => call.command)).toEqual([
+            "pnpm fmt",
+            "pnpm tsc",
+            "pnpm test",
+          ]);
+          const starts = h.dispatched.filter(
+            (command): command is StartCommand => command.type === "thread.verification.start",
+          );
+          expect(starts.map(({ run }) => run.checks?.map((check) => check.status))).toEqual([
+            ["running", "waiting", "waiting"],
+            ["failed", "running", "waiting"],
+            ["failed", "failed", "running"],
+          ]);
+          expect(new Set(starts.map(({ run }) => run.runId)).size).toBe(1);
+
+          const finish = h.dispatched.find(
+            (command): command is FinishCommand => command.type === "thread.verification.finish",
+          );
+          expect(finish).toMatchObject({
+            status: "failed",
+            willRetry: true,
+            // Types allows one round. Format allows none, tests passed.
+            maxRetries: 1,
+            code: { tree: "tree-1", headCommit: "commit-1" },
+            checks: [
+              { status: "failed" },
+              { status: "failed" },
+              { status: "passed", durationMs: 10 },
+            ],
+          });
+          const fix = h.dispatched.find(
+            (command): command is TurnCommand => command.type === "thread.turn.start",
+          );
+          expect(fix?.message.text).toContain("output of pnpm tsc");
+          // A check set to no retries is reported, never sent to the agent.
+          expect(fix?.message.text).not.toContain("output of pnpm fmt");
+          expect(fix?.message.text).not.toContain("output of pnpm test");
+        }),
+      ),
+  );
+
+  it.effect("asks for no fix when only checks without retries failed", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const h = yield* makeHarness({
+          project: makeProjectWithChecks(),
+          onRun: failing("pnpm fmt"),
+        });
+        yield* h.reactor.ensureTurnVerified(THREAD, TURN_1);
+        yield* h.reactor.drain;
+
+        expect(h.dispatched.at(-1)).toMatchObject({
+          type: "thread.verification.finish",
+          status: "failed",
+          willRetry: false,
+          maxRetries: 0,
+        });
+      }),
+    ),
+  );
+
+  it.effect("starts no further check once the run was stopped", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const h = yield* makeHarness({
+          project: makeProjectWithChecks(),
+          onRun: (input) => ({
+            ...failing()(input),
+            cancelled: input.command === "pnpm tsc",
+          }),
+        });
+        yield* h.reactor.ensureTurnVerified(THREAD, TURN_1);
+        yield* h.reactor.drain;
+
+        expect(h.runnerCalls.map((call) => call.command)).toEqual(["pnpm fmt", "pnpm tsc"]);
+        expect(h.dispatched.some((c) => c.type === "thread.verification.finish")).toBe(false);
+      }),
+    ),
+  );
+
+  it.effect("ends the run when something unexpected breaks in the middle of it", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const h = yield* makeHarness({
+          project: makeProjectWithChecks(),
+          onRun: (input) => {
+            if (input.command === "pnpm tsc") throw new Error("boom");
+            return failing()(input);
+          },
+        });
+        yield* h.reactor.ensureTurnVerified(THREAD, TURN_1);
+        yield* h.reactor.drain;
+
+        expect(h.dispatched.at(-1)).toMatchObject({
+          type: "thread.verification.finish",
+          status: "failed",
+          willRetry: false,
+          failureCause: "could_not_start",
+          checks: [
+            { status: "passed" },
+            { status: "failed", failureCause: "could_not_start" },
+            { status: "waiting" },
+          ],
+        });
+      }),
+    ),
+  );
+
+  it.effect.each([
+    { name: "nothing else touched the files", options: {}, code: CODE },
+    {
+      name: "the files changed meanwhile",
+      options: { snapshots: [CODE, { ...CODE, tree: "tree-2" }] },
+      code: { ...CODE, disturbedBy: "changes" },
+    },
+    {
+      name: "another thread worked in the same folder",
+      options: { otherThreadsIn: ["/tmp/elsewhere", "/tmp/verify-repo"] },
+      code: { ...CODE, disturbedBy: "other_thread" },
+    },
+    {
+      name: "other threads worked elsewhere",
+      options: { otherThreadsIn: ["/tmp/elsewhere"] },
+      code: CODE,
+    },
+    {
+      name: "another thread, started long before, is still at work in the same folder",
+      options: {
+        sessions: [{ threadId: OTHER_THREAD, status: "running", cwd: "/tmp/verify-repo" }],
+      },
+      code: { ...CODE, disturbedBy: "other_thread" },
+    },
+    {
+      name: "only the same room's agents are at work there",
+      options: {
+        sessions: [
+          {
+            threadId: participantSessionKey(THREAD, AGENT),
+            status: "running",
+            cwd: "/tmp/verify-repo",
+          },
+          {
+            threadId: sideSessionKey(THREAD, SideTurnId.make(AGENT), AGENT),
+            status: "running",
+            cwd: "/tmp/verify-repo",
+          },
+          { threadId: OTHER_THREAD, status: "ready", cwd: "/tmp/verify-repo" },
+          { threadId: OTHER_THREAD, status: "running", cwd: "/tmp/elsewhere" },
+        ],
+      },
+      code: CODE,
+    },
+    { name: "there is no first snapshot", options: { snapshots: [null] }, code: undefined },
+    { name: "there is no second snapshot", options: { snapshots: [CODE, null] }, code: undefined },
+  ] satisfies ReadonlyArray<{
+    name: string;
+    options: HarnessOptions;
+    code: VerificationCode | undefined;
+  }>)("records which code was checked when $name", ({ options, code }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const h = yield* makeHarness(options);
+        yield* h.reactor.ensureTurnVerified(THREAD, TURN_1);
+        yield* h.reactor.drain;
+
+        const finish = h.dispatched.at(-1) as FinishCommand;
+        expect(finish).toMatchObject({ type: "thread.verification.finish", status: "passed" });
+        expect(finish.code).toEqual(code);
+        // One check reads as it always did, to older apps too.
+        expect(finish.checks).toBeUndefined();
+      }),
+    ),
+  );
+
+  const activity = (payload: object): OrchestrationThreadActivity => ({
+    id: EventId.make("activity-1"),
+    tone: "tool",
+    kind: "tool.completed",
+    summary: "Done",
+    payload,
+    turnId: TURN_1,
+    createdAt: NOW,
+  });
+  /** A run in the worktree the agent moved to, on the files of `tree`. */
+  const movedRun = (
+    tree: string,
+    overrides: Partial<OrchestrationVerificationRun> = {},
+  ): OrchestrationVerificationRun => ({
+    runId: VerificationRunId.make("moved-run"),
+    turnId: TurnId.make("turn-0"),
+    rootTurnId: TurnId.make("turn-0"),
+    scriptId: "verify",
+    scriptName: "Test",
+    command: "pnpm test",
+    trigger: "auto",
+    status: "passed",
+    attempt: 0,
+    maxRetries: 2,
+    startedAt: NOW,
+    finishedAt: NOW,
+    cwd: "/tmp/moved",
+    code: { tree, headCommit: "commit-1" },
+    ...overrides,
+  });
+
+  it.effect.each([
+    { name: "an edit", payload: { itemType: "file_change" }, runs: [], checked: true },
+    {
+      name: "a command that may have edited files",
+      payload: { itemType: "command_execution", command: "sed -i s/a/b/ app.ts" },
+      runs: [],
+      checked: true,
+    },
+    {
+      name: "a command after which the files are others than at the last check",
+      payload: { itemType: "command_execution", command: "pnpm fmt" },
+      runs: [movedRun("tree-0")],
+      checked: true,
+    },
+    {
+      name: "a command that left the files as last checked",
+      payload: { itemType: "command_execution", command: "pnpm install" },
+      runs: [movedRun("tree-1")],
+      checked: false,
+    },
+    {
+      name: "a command that deleted files, though it looks like one that only reads",
+      payload: { itemType: "command_execution", command: "find . -name old.ts -delete" },
+      runs: [movedRun("tree-0")],
+      checked: true,
+    },
+    {
+      name: "a command that only reads",
+      payload: { itemType: "command_execution", command: "git status" },
+      runs: [],
+      checked: false,
+    },
+  ])("in a worktree the agent moved to, $name is checked: $checked", (input) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const [checkpoint] = makeThread().checkpoints;
+        const h = yield* makeHarness({
+          movedTo: "/tmp/moved",
+          thread: makeThread({
+            effectiveCwd: "/tmp/moved/src",
+            // The thread's own checkout, which shows no edits.
+            checkpoints: [{ ...checkpoint!, files: [] }],
+            activities: [activity(input.payload)],
+            verification: { paused: false, runs: input.runs },
+          }),
+        });
+        yield* h.reactor.ensureTurnVerified(THREAD, TURN_1);
+        yield* h.reactor.drain;
+
+        expect(h.runnerCalls.map((call) => call.cwd)).toEqual(input.checked ? ["/tmp/moved"] : []);
+        expect(h.dispatched[0]).toMatchObject(
+          input.checked
+            ? { type: "thread.verification.start", run: { cwd: "/tmp/moved" } }
+            : { type: "thread.verification.skip", skipReason: "no_edits" },
+        );
+      }),
+    ),
+  );
+
+  it.effect("holds a fix that edited tests in a worktree the agent moved to, and undoes none", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const messageId = MessageId.make(verificationFixMessageId("moved-run", "key"));
+        const [checkpoint] = makeThread().checkpoints;
+        const h = yield* makeHarness({
+          movedTo: "/tmp/moved",
+          changedPaths: ["src/app.ts", "src/app.test.ts", "src/added.test.ts"],
+          committedPaths: ["src/app.ts", "src/app.test.ts"],
+          thread: makeThread({
+            effectiveCwd: "/tmp/moved",
+            messages: [
+              {
+                id: messageId,
+                role: "user",
+                text: "Fix it",
+                turnId: TURN_1,
+                streaming: false,
+                createdAt: NOW,
+                updatedAt: NOW,
+              },
+            ],
+            checkpoints: [{ ...checkpoint!, files: [] }],
+            activities: [activity({ itemType: "file_change" })],
+            verification: { paused: false, runs: [movedRun("tree-0", { status: "failed" })] },
+          }),
+          turnRows: [{ turnId: TURN_1, pendingMessageId: messageId, state: "completed" }],
+        });
+        yield* h.reactor.ensureTurnVerified(THREAD, TURN_1);
+        yield* h.reactor.drain;
+        const run = h.state.thread.verification?.runs.at(-1);
+        expect(run).toMatchObject({ status: "failed", failureCause: "tests_changed" });
+        // Its own new test is its to fix.
+        expect(run?.changedTests).toEqual([{ path: "src/app.test.ts", turnId: TURN_1 }]);
+
+        yield* h.emit({
+          aggregateKind: "thread",
+          aggregateId: THREAD,
+          type: "thread.verification-requested",
+          payload: { threadId: THREAD, undoTestsOfRunId: run!.runId, requestedAt: NOW },
+        });
+        yield* h.reactor.drain;
+        expect(h.undone).toEqual([]);
+        expect(h.dispatched.at(-1)).toMatchObject({
+          type: "thread.verification.tests.undo.fail",
+          detail: expect.stringContaining("another worktree"),
+        });
+
+        // Checks somewhere else don't carry the question along, where Undo would hit other files.
+        h.state.thread = { ...h.state.thread, worktreePath: "/tmp/moved", effectiveCwd: null };
+        h.state.thread = {
+          ...h.state.thread,
+          verification: {
+            paused: false,
+            runs: h.state.thread.verification!.runs.map((entry) => ({
+              ...entry,
+              cwd: "/tmp/another",
+            })),
+          },
+        };
+        yield* h.emit({
+          aggregateKind: "thread",
+          aggregateId: THREAD,
+          type: "thread.verification-requested",
+          payload: { threadId: THREAD, requestedAt: NOW },
+        });
+        yield* h.reactor.drain;
+        const next = h.state.thread.verification?.runs.at(-1);
+        expect(next).toMatchObject({ cwd: "/tmp/moved", status: "passed" });
+        expect(next?.changedTests).toBeUndefined();
+      }),
+    ),
+  );
+
+  it.effect("judges a worktree the agent moved to without the setup of the thread's own", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const h = yield* makeHarness({
+          movedTo: "/tmp/moved",
+          thread: makeThread({
+            worktreePath: "/tmp/own",
+            effectiveCwd: "/tmp/moved",
+            activities: [
+              activity({ itemType: "file_change" }),
+              {
+                ...activity({ worktreePath: "/tmp/own", exitCode: 1 }),
+                kind: "setup-script.failed",
+              },
+            ],
+          }),
+          onRun: failing("pnpm test"),
+        });
+        yield* h.reactor.ensureTurnVerified(THREAD, TURN_1);
+        yield* h.reactor.drain;
+        const finish = h.dispatched.find(
+          (command): command is FinishCommand => command.type === "thread.verification.finish",
+        );
+        expect(finish).toMatchObject({ status: "failed" });
+        expect(finish?.failureCause).not.toBe("setup_incomplete");
+      }),
+    ),
   );
 
   it.effect.each([

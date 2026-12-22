@@ -996,7 +996,7 @@ it.layer(NodeServices.layer)("PushAlerts", (it) => {
             harness.receiver.getPrivateKey(),
             harness.auth,
           );
-          assert.include(opened.notification.body, "Verification checks failed");
+          assert.include(opened.notification.body, "Checks failed");
         }),
       ),
   );

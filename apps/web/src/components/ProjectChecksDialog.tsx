@@ -10,13 +10,14 @@ import type {
   ProjectScript,
   ScopedProjectRef,
 } from "@threadlines/contracts";
-import { setupProjectScript } from "@threadlines/shared/projectScripts";
+import { setupProjectScript, verifyProjectScripts } from "@threadlines/shared/projectScripts";
 import { useEffect, useId, useRef, useState } from "react";
 
 import { readEnvironmentConnection } from "~/environments/runtime";
 import { cn } from "~/lib/utils";
 import type { ProjectChecksSetup } from "~/projectScripts";
-import { formatDurationMs, formatElapsedSince } from "./chat/VerificationCheckCard";
+import { formatDuration } from "~/session-logic";
+import { formatElapsedSince } from "./chat/VerificationCheckCard";
 import { Button } from "./ui/button";
 import { Checkbox } from "./ui/checkbox";
 import {
@@ -82,7 +83,7 @@ function errorMessage(error: unknown, fallback: string): string {
 }
 
 function trialSummary({ outcome, durationMs, uncommittedChanges }: ProjectChecksTryResult): string {
-  const time = formatDurationMs(durationMs);
+  const time = formatDuration(durationMs);
   switch (outcome) {
     case "passed":
       return durationMs > SLOW_CHECK_MS
@@ -110,6 +111,8 @@ function ProjectChecksDialogContent({
 }: ProjectChecksDialogProps & { readonly onClose: () => void }) {
   const { environmentId, projectId } = projectRef;
   const installId = useId();
+  // The checks the project had when this opened. Saving adds one while it closes.
+  const [checks] = useState(() => verifyProjectScripts(scripts).map((script) => script.command));
   const [found, setFound] = useState<Found>({ status: "loading" });
   const [choice, setChoice] = useState(OWN_COMMAND);
   const [ownCommand, setOwnCommand] = useState("");
@@ -128,8 +131,9 @@ function ProjectChecksDialogContent({
     )
       .then((result) => {
         if (!current) return;
-        setFound({ status: "ready", ...result });
-        setChoice(result.suggestions[0]?.command ?? OWN_COMMAND);
+        const suggestions = result.suggestions.filter(({ command }) => !checks.includes(command));
+        setFound({ status: "ready", ...result, suggestions });
+        setChoice(suggestions[0]?.command ?? OWN_COMMAND);
       })
       .catch(() => {
         if (current) setFound({ status: "error" });
@@ -137,7 +141,7 @@ function ProjectChecksDialogContent({
     return () => {
       current = false;
     };
-  }, [environmentId, projectId]);
+  }, [checks, environmentId, projectId]);
 
   // Closing the dialog stops the command.
   useEffect(() => () => stopTrialRef.current?.(), []);
@@ -229,7 +233,7 @@ function ProjectChecksDialogContent({
   return (
     <>
       <DialogHeader>
-        <DialogTitle>Set up checks</DialogTitle>
+        <DialogTitle>{checks.length > 0 ? "Add a check" : "Set up checks"}</DialogTitle>
         <DialogDescription>
           Pick a command to run after an agent edits files. If it fails, the agent tries to fix it.
         </DialogDescription>
@@ -242,7 +246,9 @@ function ProjectChecksDialogContent({
             <p className="text-sm text-muted-foreground">
               {found.status === "error"
                 ? "Couldn't read this project's files. You can still type a command."
-                : "No check commands found. Type one below."}
+                : checks.length > 0
+                  ? "No other check commands found. Type one below."
+                  : "No check commands found. Type one below."}
             </p>
             {ownCommandInput}
           </div>

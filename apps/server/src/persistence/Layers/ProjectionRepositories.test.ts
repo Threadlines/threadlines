@@ -186,12 +186,12 @@ projectionRepositoriesLayer("Projection repositories", (it) => {
         at: `2026-12-0${day}T00:00:00.000Z`,
         ...over,
       });
-      const add = (id: string, entry?: ReturnType<typeof standing>) =>
+      const add = (id: string, ...entries: ReadonlyArray<ReturnType<typeof standing>>) =>
         Effect.gen(function* () {
           const state = yield* encode({
             paused: false,
             runs: [],
-            ...(entry ? { standing: entry } : {}),
+            ...(entries.length > 0 ? { standings: entries } : {}),
           });
           yield* sql`
             INSERT INTO projection_threads (
@@ -204,13 +204,31 @@ projectionRepositoriesLayer("Projection repositories", (it) => {
 
       yield* add("never-finished");
       assert.isTrue(Option.isNone(yield* threads.newestVerificationStanding(check)));
-      yield* add("newer", standing(3, "passed"));
+      yield* add(
+        "newer",
+        standing(4, "unresolved", { command: "npm run types" }),
+        standing(3, "passed"),
+      );
       yield* add("older", standing(2, "unresolved"));
       yield* add("other-folder", standing(4, "unresolved", { cwd: "/tmp/shop-2" }));
       yield* add("other-command", standing(4, "unresolved", { command: "npm run lint" }));
       assert.deepStrictEqual(
         Option.getOrNull(yield* threads.newestVerificationStanding(check)),
         standing(3, "passed"),
+      );
+
+      // As 0.15.2 saved it.
+      const old = yield* encode({
+        paused: false,
+        runs: [],
+        standing: standing(5, "unresolved"),
+      });
+      yield* sql`
+        UPDATE projection_threads SET verification_json = ${old} WHERE thread_id = 'older'
+      `;
+      assert.deepStrictEqual(
+        Option.getOrNull(yield* threads.newestVerificationStanding(check)),
+        standing(5, "unresolved"),
       );
     }),
   );

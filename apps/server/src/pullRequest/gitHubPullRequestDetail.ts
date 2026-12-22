@@ -130,6 +130,7 @@ const GitHubIssueCommentSchema = Schema.Struct({
   body: Schema.optional(Schema.NullOr(Schema.String)),
   createdAt: Schema.optional(Schema.NullOr(Schema.String)),
   url: Schema.optional(Schema.NullOr(Schema.String)),
+  viewerDidAuthor: Schema.optional(Schema.NullOr(Schema.Boolean)),
 });
 
 const GitHubCommitSchema = Schema.Struct({
@@ -343,6 +344,7 @@ function toComment(input: {
   readonly createdAt: string;
   readonly url: string | null;
   readonly reviewState: PullRequestReviewState | null;
+  readonly viewerIsAuthor: boolean;
 }): PullRequestComment {
   return {
     // `gh` always sends node ids, but a comment is still worth rendering
@@ -354,10 +356,10 @@ function toComment(input: {
     createdAt: input.createdAt,
     url: input.url,
     reviewState: input.reviewState,
-    // `gh pr view --json` reports neither; the activity read's own GraphQL
-    // document fills both in by node id.
+    // `gh pr view --json` reports none, and no author for reviews. The activity
+    // read's own GraphQL document fills both in by node id.
     reactions: [],
-    viewerIsAuthor: false,
+    viewerIsAuthor: input.viewerIsAuthor,
   };
 }
 
@@ -380,6 +382,7 @@ function normalizeComments(
         createdAt,
         url: nonEmptyText(comment.url),
         reviewState: null,
+        viewerIsAuthor: comment.viewerDidAuthor === true,
       }),
     );
   }
@@ -406,6 +409,7 @@ function normalizeComments(
         createdAt,
         url: nonEmptyText(review.url),
         reviewState,
+        viewerIsAuthor: false,
       }),
     );
   }

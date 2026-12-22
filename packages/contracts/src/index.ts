@@ -37,6 +37,7 @@ export * from "./issue.ts";
 export * from "./workflow.ts";
 export * from "./swarm.ts";
 export * from "./orchestration.ts";
+export * from "./checkReceipts.ts";
 export * from "./editor.ts";
 export * from "./project.ts";
 export * from "./dictation.ts";

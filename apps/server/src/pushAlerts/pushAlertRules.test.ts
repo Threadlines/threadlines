@@ -157,6 +157,10 @@ describe("pushAlertActionsForEvent", () => {
     expect(finished({ failureCause: "packages_missing", exitCode: 1 })).toMatchObject([
       { intent: { kind: "failed", detail: "Packages aren't installed" } },
     ]);
+    const checks = [{ status: "failed" }, { status: "passed" }, { status: "failed" }];
+    expect(finished({ exitCode: 1, checks })).toMatchObject([
+      { intent: { kind: "failed", detail: "2 of 3" } },
+    ]);
     expect(finished({ testsDecision: "kept", exitCode: 1 })).toEqual([]);
     expect(finished({ testsUndoFailed: "This file changed since that turn: a.test.ts" })).toEqual(
       [],

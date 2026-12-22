@@ -104,7 +104,7 @@ import {
   lastAnswerOfTurn,
   staleOwedReports,
 } from "../childThreadDelivery.ts";
-import { verifyProjectScript } from "@threadlines/shared/projectScripts";
+import { verifyProjectScripts } from "@threadlines/shared/projectScripts";
 import { hasTerminalVerificationForTurn } from "@threadlines/shared/threadVerification";
 import { RemoteRequestTurnEnds } from "../Services/RemoteRequestTurnEnds.ts";
 import { ScheduledRunTurnEnds } from "../Services/ScheduledRunTurnEnds.ts";
@@ -3419,7 +3419,7 @@ const make = Effect.gen(function* () {
     const holdForVerification =
       input.outcome === "completed" &&
       childProject?.kind === "workspace" &&
-      verifyProjectScript(childProject.scripts) !== null &&
+      verifyProjectScripts(childProject.scripts).length > 0 &&
       child.verification?.paused !== true &&
       child.interactionMode !== "plan" &&
       !hasTerminalVerificationForTurn(child.verification, input.turnId);

@@ -650,6 +650,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
           [
             Effect.gen(function* () {
               const byId = new Map<string, PullRequestComment>();
+              let truncated = true;
               // Read newest first so long-running MRs with hundreds of older
               // system notes still surface recent reviewer comments within the
               // page cap, then sort ascending chronologically for display.
@@ -673,13 +674,15 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
                   }
                 }
                 if (notesPage.rawCount < MAX_PAGE_SIZE) {
+                  truncated = false;
                   break;
                 }
               }
-              return [...byId.values()].toSorted((left, right) => {
+              const items = [...byId.values()].toSorted((left, right) => {
                 const byTime = left.createdAt.localeCompare(right.createdAt);
                 return byTime !== 0 ? byTime : Number(left.id) - Number(right.id);
               });
+              return { items, truncated };
             }),
             Effect.gen(function* () {
               const byId = new Map<string, PullRequestReviewThread>();
@@ -746,7 +749,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
         );
 
         return {
-          comments: comments.map((comment): PullRequestComment => ({
+          comments: comments.items.map((comment): PullRequestComment => ({
             ...comment,
             reactions: awards.reactionsByNoteId.get(comment.id) ?? [],
           })),
@@ -759,6 +762,7 @@ export const make = Effect.fn("makeGitLabPullRequestProvider")(function* () {
             })),
           })),
           reactions: awards.reactions,
+          ...(comments.truncated ? { truncated: true } : {}),
         } satisfies PullRequestActivity;
       }),
 

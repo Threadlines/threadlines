@@ -3,10 +3,12 @@ import type {
   OrchestrationCheckpointFile,
   OrchestrationEvent,
   OrchestrationThreadVerificationState,
+  OrchestrationVerificationCheck,
   OrchestrationVerificationRun,
   OrchestrationVerificationStanding,
   SidebarVerificationStatus,
   TurnId,
+  VerificationCode,
   VerificationFailureCause,
   VerificationRunId,
   VerificationTestEdit,
@@ -29,6 +31,9 @@ export type VerificationEvent = Extract<
 export const MAX_VERIFICATION_RUNS_PER_THREAD = 20;
 export const VERIFICATION_UI_OUTPUT_MAX_CHARS = 16_000;
 export const VERIFICATION_PROMPT_OUTPUT_MAX_CHARS = 6_000;
+/** Of a run's output budget: what its passing checks may keep, and its summary for older apps. */
+const PASSING_OUTPUT_MAX_CHARS = 3_000;
+const SUMMARY_OUTPUT_MAX_CHARS = 2_000;
 
 export const EMPTY_THREAD_VERIFICATION_STATE: OrchestrationThreadVerificationState = {
   paused: false,
@@ -159,6 +164,128 @@ export function updateVerificationRun(
 }
 
 // ---------------------------------------------------------------------------
+// The checks of one run.
+
+/** The checks of a run, in order. A run of one keeps its check on the run itself. */
+export function verificationChecksOf(
+  run: OrchestrationVerificationRun,
+): ReadonlyArray<OrchestrationVerificationCheck> {
+  if (run.checks !== undefined && run.checks.length > 0) return run.checks;
+  const { scriptId, scriptName, command, exitCode, timedOut, durationMs, outputTail } = run;
+  const status =
+    run.status === "running"
+      ? run.waitingForSetup === true
+        ? "waiting"
+        : "running"
+      : run.status === "passed"
+        ? "passed"
+        : run.status !== "failed"
+          ? "waiting"
+          : exitCode === 0 && timedOut !== true
+            ? "passed"
+            : "failed";
+  return [
+    {
+      scriptId,
+      scriptName,
+      command,
+      status,
+      startedAt: run.startedAt,
+      durationMs,
+      exitCode,
+      timedOut,
+      outputTail,
+      failureCause: run.failureCause === "tests_changed" ? null : run.failureCause,
+    },
+  ];
+}
+
+/** Whether every check of a finished run passed, whatever the run as a whole counts as. */
+export function everyCheckPassed(run: OrchestrationVerificationRun): boolean {
+  return verificationChecksOf(run).every((check) => check.status === "passed");
+}
+
+/** Names several scripts as one, for a run's own script fields. */
+export function describeVerificationScripts(
+  scripts: ReadonlyArray<{ readonly id: string; readonly name: string; readonly command: string }>,
+): Pick<OrchestrationVerificationRun, "scriptId" | "scriptName" | "command"> {
+  return {
+    scriptId: scripts[0]?.id ?? "verify",
+    scriptName: scripts.map((script) => script.name).join(", "),
+    command: scripts.map((script) => script.command).join(" && "),
+  };
+}
+
+/**
+ * Cuts texts to `maxChars` between them. Short ones stay whole and the long
+ * ones split what that leaves.
+ */
+function shareOutput(
+  texts: ReadonlyArray<string | null>,
+  maxChars: number,
+): ReadonlyArray<string | null> {
+  const lengths = texts.map((text) => text?.length ?? 0).toSorted((left, right) => left - right);
+  let left = maxChars;
+  let share = 0;
+  for (const [index, length] of lengths.entries()) {
+    share = Math.floor(left / (lengths.length - index));
+    if (length > share) break;
+    left -= length;
+  }
+  return texts.map((text) =>
+    text !== null && text.length > share ? clipVerificationOutputTail(text, share) : text,
+  );
+}
+
+/** Fits the output of a run's checks in the space one run has, most of it to those that failed. */
+export function fitCheckOutputs(
+  checks: ReadonlyArray<OrchestrationVerificationCheck>,
+): ReadonlyArray<OrchestrationVerificationCheck> {
+  const fit = (passed: boolean, maxChars: number) => {
+    const group = checks.filter((check) => (check.status === "passed") === passed);
+    const tails = shareOutput(
+      group.map((check) => check.outputTail ?? null),
+      maxChars,
+    );
+    return group.map((check, index) => [check, tails[index] ?? null] as const);
+  };
+  const tails = new Map([
+    ...fit(true, PASSING_OUTPUT_MAX_CHARS),
+    ...fit(
+      false,
+      VERIFICATION_UI_OUTPUT_MAX_CHARS - PASSING_OUTPUT_MAX_CHARS - SUMMARY_OUTPUT_MAX_CHARS,
+    ),
+  ]);
+  return checks.map((check) =>
+    check.outputTail == null ? check : { ...check, outputTail: tails.get(check) ?? null },
+  );
+}
+
+/** The result of several checks as one, for a run's own result fields. */
+export function summarizeChecks(checks: ReadonlyArray<OrchestrationVerificationCheck>): {
+  readonly exitCode: number | null;
+  readonly timedOut: boolean;
+  readonly durationMs: number;
+  readonly outputTail: string | null;
+} {
+  const failed = checks.filter((check) => check.status !== "passed");
+  const first = failed[0];
+  const lines = checks.map((check) => `${check.scriptName}: ${check.status}`);
+  const output = clipVerificationOutputTail(
+    first?.outputTail,
+    SUMMARY_OUTPUT_MAX_CHARS - Math.min(500, lines.join("\n").length) - 100,
+  );
+  return {
+    exitCode: first === undefined ? 0 : (first.exitCode ?? null),
+    timedOut: failed.length > 0 && failed.every((check) => check.timedOut === true),
+    durationMs: checks.reduce((total, check) => total + (check.durationMs ?? 0), 0),
+    outputTail: [clipVerificationOutputTail(lines.join("\n"), 500), output]
+      .filter((part) => part !== null)
+      .join("\n\n"),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Edits to existing tests while fixing a check.
 
 const TEST_DIRECTORY =
@@ -246,6 +373,24 @@ export function undecidedTestsRun(
   return run?.runId === runId && awaitsTestsDecision(run) ? run : undefined;
 }
 
+/**
+ * The code a run speaks for, or null where it can't vouch for any: it hasn't
+ * finished, files changed under it, a check never got to look at the code, or
+ * the user has yet to decide about edited tests.
+ */
+export function provenCode(run: OrchestrationVerificationRun): VerificationCode | null {
+  if (run.status !== "passed" && run.status !== "failed") return null;
+  if (run.code === undefined || run.code.disturbedBy !== undefined) return null;
+  if (awaitsTestsDecision(run)) return null;
+  return verificationChecksOf(run).every(
+    (check) =>
+      (check.status === "passed" || check.status === "failed") &&
+      (check.failureCause == null || check.failureCause === "unresolved"),
+  )
+    ? run.code
+    : null;
+}
+
 const VERIFICATION_FIX_MESSAGE_PREFIX = "verification-fix:";
 
 /** The id of a message that asks the agent to fix a failed run. */
@@ -260,13 +405,20 @@ export function isVerificationFixMessage(messageId: string): boolean {
 // ---------------------------------------------------------------------------
 // Why a check failed.
 
+function standingsOf(
+  state: OrchestrationThreadVerificationState | null | undefined,
+): ReadonlyArray<OrchestrationVerificationStanding> {
+  return state?.standings ?? (state?.standing !== undefined ? [state.standing] : []);
+}
+
 /** The thread's standing for this command in this folder, if it has one. */
 export function verificationStandingFor(
   state: OrchestrationThreadVerificationState | null | undefined,
   input: { readonly command: string; readonly cwd: string },
 ): OrchestrationVerificationStanding | undefined {
-  const standing = state?.standing;
-  return standing?.command === input.command && standing.cwd === input.cwd ? standing : undefined;
+  return standingsOf(state).find(
+    (standing) => standing.command === input.command && standing.cwd === input.cwd,
+  );
 }
 
 /** Exit codes shells use for a command that isn't there or can't run. */
@@ -322,7 +474,7 @@ export function clipVerificationOutputTail(
 ): string | null {
   if (!output) return null;
   const trimmed = output.trim();
-  if (trimmed.length === 0) return null;
+  if (trimmed.length === 0 || maxChars <= 0) return null;
   if (trimmed.length <= maxChars) return trimmed;
   const omitted = trimmed.length - maxChars;
   return `... (${omitted} characters truncated)\n${trimmed.slice(-maxChars)}`;
@@ -331,47 +483,83 @@ export function clipVerificationOutputTail(
 const LEAVE_TESTS_ALONE =
   "Leave every test, snapshot, and test setting that you did not add in this thread as it is. If you think one is wrong, say which one and why instead of editing it.";
 
-export function buildVerificationRetryPrompt(input: {
+/** One failed check, as the prompts that ask an agent to fix it describe it. */
+export interface FailedCheck {
   readonly scriptName: string;
   readonly command: string;
   readonly exitCode: number | null;
   readonly timedOut: boolean;
   readonly timeoutSeconds: number;
-  readonly nextAttempt: number;
-  readonly maxRetries: number;
   readonly outputTail: string | null;
   /** False when the check has never passed in this checkout. */
   readonly passedHereBefore: boolean;
+}
+
+const FIND_THE_CAUSE_FIRST =
+  "Work out the cause first. If your changes did not cause it, make no edits and say what you found. Do not stash, reset, or check out other code to find out.";
+
+function quotedNames(checks: ReadonlyArray<{ readonly scriptName: string }>): string {
+  const names = checks.map((check) => `"${check.scriptName}"`);
+  return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+}
+
+function fencedOutput(title: string, output: string | null): ReadonlyArray<string> {
+  return output === null ? [] : ["", title, "```", output, "```"];
+}
+
+export function buildVerificationRetryPrompt(input: {
+  readonly checks: ReadonlyArray<FailedCheck>;
+  readonly nextAttempt: number;
+  readonly maxRetries: number;
 }): string {
-  const outcomeLine = input.timedOut
-    ? `timed out after ${input.timeoutSeconds}s`
-    : input.exitCode === null
-      ? "stopped unexpectedly"
-      : `failed with exit code ${input.exitCode}`;
-  const clipped = clipVerificationOutputTail(
-    input.outputTail,
+  const retry = `(auto-retry ${input.nextAttempt} of ${input.maxRetries})`;
+  const outcomeOf = (check: FailedCheck) =>
+    check.timedOut
+      ? `timed out after ${check.timeoutSeconds}s`
+      : check.exitCode === null
+        ? "stopped unexpectedly"
+        : `failed with exit code ${check.exitCode}`;
+  const outputs = shareOutput(
+    input.checks.map((check) => check.outputTail?.trim() || null),
     VERIFICATION_PROMPT_OUTPUT_MAX_CHARS,
   );
-  const lines = [
-    `The project verification script "${input.scriptName}" (\`${input.command}\`) ${outcomeLine} (auto-retry ${input.nextAttempt} of ${input.maxRetries}).`,
-    "Fix the underlying cause so this verification check passes. Do not disable, skip, or weaken existing tests to make the check pass.",
+  const neverPassed = input.checks.filter((check) => !check.passedHereBefore);
+  const [only, ...others] = input.checks;
+  if (only !== undefined && others.length === 0) {
+    return [
+      `The project verification script "${only.scriptName}" (\`${only.command}\`) ${outcomeOf(only)} ${retry}.`,
+      "Fix the underlying cause so this verification check passes. Do not disable, skip, or weaken existing tests to make the check pass.",
+      LEAVE_TESTS_ALONE,
+      ...(neverPassed.length > 0
+        ? [
+            `Threadlines has not seen this check pass in this checkout yet, so the failure may be older than your changes. ${FIND_THE_CAUSE_FIRST}`,
+          ]
+        : []),
+      ...fencedOutput("Verification output:", outputs[0] ?? null),
+    ].join("\n");
+  }
+  return [
+    `${input.checks.length} project verification scripts failed ${retry}:`,
+    ...input.checks.map(
+      (check) => `- "${check.scriptName}" (\`${check.command}\`) ${outcomeOf(check)}`,
+    ),
+    "Fix the underlying causes so all of them pass. Do not disable, skip, or weaken existing tests to make a check pass.",
     LEAVE_TESTS_ALONE,
-  ];
-  if (!input.passedHereBefore) {
-    lines.push(
-      "Threadlines has not seen this check pass in this checkout yet, so the failure may be older than your changes. Work out the cause first. If your changes did not cause it, make no edits and say what you found. Do not stash, reset, or check out other code to find out.",
-    );
-  }
-  if (clipped !== null) {
-    lines.push("", "Verification output:", "```", clipped, "```");
-  }
-  return lines.join("\n");
+    ...(neverPassed.length > 0
+      ? [
+          `Threadlines has not seen ${quotedNames(neverPassed)} pass in this checkout yet, so that failure may be older than your changes. ${FIND_THE_CAUSE_FIRST}`,
+        ]
+      : []),
+    ...input.checks.flatMap((check, index) =>
+      fencedOutput(`Output of "${check.scriptName}":`, outputs[index] ?? null),
+    ),
+  ].join("\n");
 }
 
 function failureOutcomeText(
-  run: Pick<OrchestrationVerificationRun, "exitCode" | "timedOut" | "failureCause">,
+  check: Pick<OrchestrationVerificationCheck, "exitCode" | "timedOut" | "failureCause">,
 ): string {
-  switch (run.failureCause) {
+  switch (check.failureCause) {
     case "could_not_start":
       return "could not start";
     case "packages_missing":
@@ -379,8 +567,8 @@ function failureOutcomeText(
     case "setup_incomplete":
       return "failed, and the setup script of this worktree did not finish";
   }
-  if (run.timedOut) return "timed out";
-  return run.exitCode == null ? "failed" : `failed with exit code ${run.exitCode}`;
+  if (check.timedOut) return "timed out";
+  return check.exitCode == null ? "failed" : `failed with exit code ${check.exitCode}`;
 }
 
 function changedTestNames(run: Pick<OrchestrationVerificationRun, "changedTests">): string {
@@ -389,31 +577,34 @@ function changedTestNames(run: Pick<OrchestrationVerificationRun, "changedTests"
   return paths.length > 5 ? `${shown} and ${paths.length - 5} more` : shown;
 }
 
-export function buildManualVerificationFixPrompt(
-  run: Pick<
-    OrchestrationVerificationRun,
-    | "scriptName"
-    | "command"
-    | "exitCode"
-    | "timedOut"
-    | "outputTail"
-    | "failureCause"
-    | "changedTests"
-    | "testsDecision"
-  >,
-): string {
-  const clipped = clipVerificationOutputTail(run.outputTail, VERIFICATION_PROMPT_OUTPUT_MAX_CHARS);
-  const lines = [
-    `The project verification script "${run.scriptName}" (\`${run.command}\`) ${failureOutcomeText(run)}. Please fix the failure without weakening the check.`,
+export function buildManualVerificationFixPrompt(run: OrchestrationVerificationRun): string {
+  const failed = verificationChecksOf(run).filter((check) => check.status === "failed");
+  const outputs = shareOutput(
+    failed.map((check) => check.outputTail?.trim() || null),
+    VERIFICATION_PROMPT_OUTPUT_MAX_CHARS,
+  );
+  const describe = (check: OrchestrationVerificationCheck) =>
+    `"${check.scriptName}" (\`${check.command}\`) ${failureOutcomeText(check)}`;
+  const [only, ...others] = failed;
+  return [
+    ...(only !== undefined && others.length === 0
+      ? [
+          `The project verification script ${describe(only)}. Please fix the failure without weakening the check.`,
+        ]
+      : [
+          `${failed.length} project verification scripts failed:`,
+          ...failed.map((check) => `- ${describe(check)}`),
+          "Please fix the failures without weakening the checks.",
+        ]),
     LEAVE_TESTS_ALONE,
-  ];
-  if (run.testsDecision === "undone") {
-    lines.push(`I undid your edits to ${changedTestNames(run)}.`);
-  }
-  if (clipped !== null) {
-    lines.push("", "Verification output:", "```", clipped, "```");
-  }
-  return lines.join("\n");
+    ...(run.testsDecision === "undone" ? [`I undid your edits to ${changedTestNames(run)}.`] : []),
+    ...failed.flatMap((check, index) =>
+      fencedOutput(
+        others.length === 0 ? "Verification output:" : `Output of "${check.scriptName}":`,
+        outputs[index] ?? null,
+      ),
+    ),
+  ].join("\n");
 }
 
 export function formatVerificationChildReportSuffix(
@@ -422,40 +613,80 @@ export function formatVerificationChildReportSuffix(
   if (!run || run.status === "skipped" || run.status === "running") {
     return "";
   }
+  const checks = verificationChecksOf(run);
+  const names = quotedNames(checks);
   if (run.status === "passed") {
-    return `\n\nVerification passed ("${run.scriptName}").`;
+    return `\n\nVerification passed (${names}).`;
   }
   if (run.status === "cancelled") {
     const why =
       run.exhaustedReason === "server_restart"
         ? "interrupted by a Threadlines restart"
         : "cancelled";
-    return `\n\nVerification "${run.scriptName}" was ${why}.`;
+    return `\n\nVerification ${names} was ${why}.`;
   }
+  const failed = checks.filter((check) => check.status === "failed");
+  const outcomes =
+    failed.length === 0
+      ? `${names} passed`
+      : failed.map((check) => `"${check.scriptName}" ${failureOutcomeText(check)}`).join("; ");
   if (awaitsTestsDecision(run)) {
-    const outcome = run.exitCode === 0 ? "passed" : failureOutcomeText(run);
-    return `\n\nVerification "${run.scriptName}" ${outcome}, but the agent changed existing tests while fixing it: ${changedTestNames(run)}. The user has not accepted those changes yet.`;
+    return `\n\nVerification ${outcomes}, but the agent changed existing tests while fixing it: ${changedTestNames(run)}. The user has not accepted those changes yet.`;
   }
-  const detail = failureOutcomeText(run);
-  const clipped = clipVerificationOutputTail(run.outputTail, 2_000);
-  if (clipped === null) {
-    return `\n\nVerification "${run.scriptName}" ${detail}.`;
+  const passed = checks.filter((check) => check.status === "passed");
+  const rest = passed.length > 0 ? ` Passed: ${quotedNames(passed)}.` : "";
+  const outputs = shareOutput(
+    failed.map((check) => check.outputTail?.trim() || null),
+    2_000,
+  );
+  const [output, ...moreOutputs] = outputs;
+  if (moreOutputs.length === 0) {
+    return output == null
+      ? `\n\nVerification ${outcomes}.${rest}`
+      : `\n\nVerification ${outcomes}:\n\n\`\`\`\n${output}\n\`\`\`${rest && `\n\n${rest.trim()}`}`;
   }
-  return `\n\nVerification "${run.scriptName}" ${detail}:\n\n\`\`\`\n${clipped}\n\`\`\``;
+  return [
+    `\n\nVerification ${outcomes}.${rest}`,
+    ...failed.flatMap((check, index) =>
+      fencedOutput(`Output of "${check.scriptName}":`, outputs[index] ?? null),
+    ),
+  ].join("\n");
 }
 
-function standingAfter(
-  run: OrchestrationVerificationRun | undefined,
-): OrchestrationVerificationStanding | undefined {
-  const outcome =
-    run?.status === "passed"
-      ? ("passed" as const)
-      : run?.failureCause === "unresolved"
-        ? ("unresolved" as const)
-        : null;
-  if (run?.cwd === undefined || outcome === null) return undefined;
-  const { command, cwd, turnId } = run;
-  return { outcome, command, cwd, turnId, at: run.finishedAt ?? run.startedAt };
+/** More commands and folders than a thread's checks plausibly have. */
+const MAX_STANDINGS = 50;
+
+/** What a run says about each of its checks. A run that waits for the user on its tests says nothing. */
+function standingsAfter(
+  run: OrchestrationVerificationRun,
+): ReadonlyArray<OrchestrationVerificationStanding> {
+  const { cwd, turnId } = run;
+  if (cwd === undefined || run.failureCause === "tests_changed") return [];
+  if (run.status !== "passed" && run.status !== "failed") return [];
+  return verificationChecksOf(run).flatMap(({ command, status, failureCause }) => {
+    const outcome =
+      status === "passed"
+        ? ("passed" as const)
+        : failureCause === "unresolved"
+          ? ("unresolved" as const)
+          : null;
+    return outcome === null
+      ? []
+      : [{ outcome, command, cwd, turnId, at: run.finishedAt ?? run.startedAt }];
+  });
+}
+
+function withStandings(
+  state: OrchestrationThreadVerificationState,
+  before: ReadonlyArray<OrchestrationVerificationStanding>,
+  added: ReadonlyArray<OrchestrationVerificationStanding>,
+): OrchestrationThreadVerificationState {
+  const { standings: _standings, standing: _standing, ...rest } = state;
+  const kept = before.filter(
+    (entry) => !added.some((next) => next.command === entry.command && next.cwd === entry.cwd),
+  );
+  const standings = [...kept, ...added].slice(-MAX_STANDINGS);
+  return standings.length > 0 ? { ...rest, standings } : rest;
 }
 
 export function applyVerificationEvent(
@@ -497,6 +728,9 @@ export function applyVerificationEvent(
         retryMessageId,
         exhaustedReason,
         failureCause,
+        maxRetries,
+        checks,
+        code,
         testsDecision,
         testsUndoFailed,
       } = event.payload;
@@ -512,11 +746,15 @@ export function applyVerificationEvent(
         ...(retryMessageId !== undefined ? { retryMessageId } : {}),
         ...(exhaustedReason !== undefined ? { exhaustedReason } : {}),
         ...(failureCause !== undefined ? { failureCause } : {}),
+        ...(maxRetries !== undefined ? { maxRetries } : {}),
+        ...(checks !== undefined ? { checks } : {}),
+        ...(code !== undefined ? { code } : {}),
         ...(testsDecision !== undefined ? { testsDecision } : {}),
         ...(testsUndoFailed !== undefined ? { testsUndoFailed } : {}),
       }));
-      const standing = standingAfter(next.runs.find((entry) => entry.runId === runId));
-      return standing === undefined ? next : { ...next, standing };
+      const run = next.runs.find((entry) => entry.runId === runId);
+      const standings = run === undefined ? [] : standingsAfter(run);
+      return standings.length === 0 ? next : withStandings(next, standingsOf(base), standings);
     }
     case "thread.verification-skipped": {
       const cleanedRuns = base.runs.map((entry) =>
@@ -574,10 +812,13 @@ export function pruneVerificationRunsForRevert(
   const runs = state.runs.filter((run) => run.turnId !== null && keptTurnIds.has(run.turnId));
   // What a check did on a turn that is gone says nothing about the files now:
   // the newest result on a kept turn does.
-  const { standing: before, ...rest } = state;
-  const standing =
-    before?.turnId != null && keptTurnIds.has(before.turnId)
-      ? before
-      : standingAfter(runs.findLast((run) => standingAfter(run) !== undefined));
-  return { ...rest, runs, ...(standing !== undefined ? { standing } : {}) };
+  const fromRuns = runs.reduce<OrchestrationThreadVerificationState>(
+    (current, run) => withStandings(current, standingsOf(current), standingsAfter(run)),
+    withStandings({ ...state, runs }, [], []),
+  );
+  return withStandings(
+    fromRuns,
+    standingsOf(fromRuns),
+    standingsOf(state).filter((entry) => entry.turnId !== null && keptTurnIds.has(entry.turnId)),
+  );
 }
