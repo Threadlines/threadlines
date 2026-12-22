@@ -64,7 +64,7 @@ export function StorageBar({
     <div
       role="img"
       aria-label={`Space on ${drive.name}, ${label}`}
-      className="flex h-4 gap-0.5 overflow-hidden rounded-[5px]"
+      className="flex h-2 gap-0.5 overflow-hidden rounded-full"
       data-testid="storage-bar"
     >
       {segments.map((segment) => (
@@ -83,7 +83,7 @@ export function StorageBar({
   );
 }
 
-/** "204.0 GB free", and how full the drive is. */
+/** "204 GB free of 1.00 TB on C:". The bar under it shows how full that is. */
 export function DriveHeadline({
   drive,
   large = false,
@@ -92,7 +92,7 @@ export function DriveHeadline({
   readonly large?: boolean;
 }) {
   return (
-    <p className="flex flex-wrap items-baseline justify-between gap-x-2.5 gap-y-0.5">
+    <p className="flex flex-wrap items-baseline gap-x-1.5">
       <span
         className={cn(
           "font-semibold text-foreground",
@@ -100,10 +100,9 @@ export function DriveHeadline({
         )}
       >
         {formatFreeSpace(drive.freeBytes)} free
-      </span>
+      </span>{" "}
       <span className="text-[12.5px] leading-[18px] text-muted-foreground">
-        {drive.name} is {drivePercentFull(drive)}% full
-        {large ? `, ${formatStorageSize(drive.totalBytes)} total` : null}
+        of {formatStorageSize(drive.totalBytes)} on {drive.name}
       </span>
     </p>
   );

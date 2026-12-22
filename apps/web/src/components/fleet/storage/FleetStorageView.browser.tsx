@@ -255,6 +255,8 @@ async function closePage() {
 const storagePath = (id: EnvironmentId) => `/fleet/${id}/storage`;
 const item = (id: string) => page.getByTestId(`storage-item-${id}`);
 const clearButton = () => page.getByTestId("storage-clear");
+/** A "Check first" row opens from anywhere on it, to what is inside and its button. */
+const openRow = (id: string) => item(id).getByRole("button", { expanded: false }).click();
 const scanning = (filesSeen: number) => ({ startedAt: new Date().toISOString(), filesSeen });
 const finished = () => new Date().toISOString();
 
@@ -333,6 +335,7 @@ describe("Storage in Fleet", () => {
       .toMatchTextContent(/Scanning, 1,204,331 files so far\. These sizes are from/);
     await expect.element(item("npm")).toMatchTextContent("9.4 GB");
     await expect.element(clearButton()).toHaveAttribute("aria-disabled", "true");
+    await openRow("bin");
     await expect
       .element(item("bin").getByRole("button", { name: "Empty Recycle Bin" }))
       .toHaveAttribute("aria-disabled", "true");
@@ -433,6 +436,12 @@ describe("Storage in Fleet", () => {
     const studio = connect(STUDIO, { snapshot: testSnapshot() });
     await open(storagePath(STUDIO));
     const row = item("emulators");
+    // What is lost shows from the start. The list and its button wait inside.
+    await expect.element(row).toMatchTextContent("erases the apps and data inside it");
+    await expect
+      .element(row.getByRole("button", { name: "Delete 3 Android emulators" }))
+      .not.toBeInTheDocument();
+    await openRow("emulators");
     await row.getByRole("checkbox", { name: "Test tablet" }).click();
     await expect.element(row).toMatchTextContent("9.5 GB");
     await row.getByRole("button", { name: "Delete 3 Android emulators" }).click();
@@ -519,8 +528,11 @@ describe("Storage in Fleet", () => {
     await expect.element(item("npm")).toMatchTextContent("9.4 GB");
     await expect.element(item("bin")).toMatchTextContent("12.3 GB");
     await expect.element(clearButton()).not.toBeInTheDocument();
+    await openRow("emulators");
+    await expect.element(item("emulators").getByText("Test phone")).toBeVisible();
+    await expect.element(item("bin").getByRole("button")).not.toBeInTheDocument();
     expect(page.getByRole("checkbox").elements()).toHaveLength(0);
-    for (const name of ["Scan again", "Empty Recycle Bin", "Start Docker"]) {
+    for (const name of ["Scan again", "Delete 3 Android emulators", "Start Docker"]) {
       await expect.element(page.getByRole("button", { name })).not.toBeInTheDocument();
     }
     await expect.element(page.getByTestId("storage-automatic")).not.toBeInTheDocument();

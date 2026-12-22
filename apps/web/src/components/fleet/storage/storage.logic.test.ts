@@ -154,6 +154,13 @@ describe("selection", () => {
     expect(itemTick(emulators, toggleItem(none, emulators))).toBe("on");
   });
 
+  it("can still take the last part of a row to check, left out while the others went", () => {
+    const some = togglePart(EMPTY_STORAGE_SELECTION, emulators, "tablet");
+    const last = { ...emulators, parts: emulators.parts.filter((part) => part.id === "tablet") };
+    expect(nothingChosen(last, some)).toBe(false);
+    expect(runItemFor(last, some)).toEqual({ itemId: "emulators" });
+  });
+
   it("takes one part alone from a row that was off", () => {
     const off = toggleItem(EMPTY_STORAGE_SELECTION, emulators);
     expect(itemTick(emulators, off)).toBe("off");

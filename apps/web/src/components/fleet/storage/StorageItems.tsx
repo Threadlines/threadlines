@@ -26,7 +26,6 @@ import {
   jobItemsOnReport,
   nothingChosen,
   runItemFor,
-  selectableParts,
   type StorageRowState,
   type StorageSelection,
   storageRowState,
@@ -34,7 +33,7 @@ import {
   toggleItem,
   togglePart,
 } from "./storage.logic";
-import { STORAGE_SIZE_CLASS, StorageSizeLine } from "./StorageBreakdown";
+import { RowChevron, STORAGE_SIZE_CLASS, StorageSizeLine } from "./StorageBreakdown";
 import type { StorageActions, StorageNotice } from "./useComputerStorage";
 
 interface Row {
@@ -110,20 +109,21 @@ function RowOutcome({ row, size }: { readonly row: Row; readonly size: string | 
 
 function RowWords({
   row,
+  titleId,
   detailId,
-  dimmed,
 }: {
   readonly row: Row;
+  readonly titleId?: string;
   readonly detailId: string;
-  readonly dimmed: boolean;
 }) {
   const { item, state } = row;
   return (
     <span className="block min-w-0 space-y-0.5">
       <span
+        id={titleId}
         className={cn(
           "block text-[13.5px] leading-[19px] font-medium wrap-anywhere",
-          dimmed ? "text-muted-foreground" : "text-foreground",
+          state.status === "cleared" ? "text-muted-foreground" : "text-foreground",
         )}
       >
         {item.title}
@@ -148,10 +148,7 @@ function RowWords({
   );
 }
 
-/** More than this pushes the rows below out of sight. */
-const PARTS_SHOWN = 6;
-
-/** What is inside a row. A few that can be left out show from the start, as they have a checkbox. */
+/** What is inside a row: a checkbox on each part when there is a choice to make. */
 function RowParts({
   item,
   selection,
@@ -163,103 +160,118 @@ function RowParts({
   readonly onToggle: ((partId: string) => void) | null;
   readonly locked: boolean;
 }) {
-  const [open, setOpen] = useState(() => {
-    const count = selectableParts(item).length;
-    return count > 0 && count <= PARTS_SHOWN;
-  });
-  const listId = useId();
   if (item.parts.length === 0) return null;
+  // The row above already has the size of its only part, and its checkbox.
+  if (item.parts.length === 1) {
+    return (
+      <p className="min-w-0 text-[12.5px] leading-[18px] wrap-anywhere text-muted-foreground">
+        {item.parts[0]!.title}
+      </p>
+    );
+  }
   const rowOff = selection.unticked.has(item.id);
   return (
-    <div className="mt-0.5">
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-controls={listId}
-        aria-label={`${open ? "Hide list" : "Show list"}: ${item.title}`}
-        className="cursor-pointer rounded-sm text-[12.5px] leading-[18px] text-muted-foreground underline decoration-dotted underline-offset-[3px] transition-colors hover:text-foreground focus-ring"
-        onClick={() => setOpen(!open)}
-      >
-        {open ? "Hide list" : "Show list"}
-      </button>
-      <ul id={listId} hidden={!open} className="mt-1.5 space-y-1.5">
-        {item.parts.map((part) => (
-          <li key={part.id}>
-            {part.selectable === true && onToggle !== null ? (
-              <label className={cn("flex items-start gap-2", !locked && "cursor-pointer")}>
-                <Checkbox
-                  aria-label={part.title}
-                  checked={!rowOff && isPartChosen(item, part, selection)}
-                  disabled={locked}
-                  onCheckedChange={() => onToggle(part.id)}
-                />
-                <StorageSizeLine title={part.title} bytes={part.bytes} />
-              </label>
-            ) : (
-              <span className="flex">
-                <StorageSizeLine title={part.title} bytes={part.bytes} />
-              </span>
-            )}
-          </li>
-        ))}
-      </ul>
-    </div>
+    <ul className="min-w-0 pe-6">
+      {item.parts.map((part) => (
+        <li key={part.id}>
+          {part.selectable === true && onToggle !== null ? (
+            <label className={cn("flex items-start gap-2.5 py-1", !locked && "cursor-pointer")}>
+              <Checkbox
+                aria-label={part.title}
+                checked={!rowOff && isPartChosen(item, part, selection)}
+                disabled={locked}
+                onCheckedChange={() => onToggle(part.id)}
+              />
+              <StorageSizeLine title={part.title} bytes={part.bytes} />
+            </label>
+          ) : (
+            <span className="flex py-1">
+              <StorageSizeLine title={part.title} bytes={part.bytes} />
+            </span>
+          )}
+        </li>
+      ))}
+    </ul>
   );
 }
 
+/** Tapping the row ticks it, and its chevron opens the list. */
 function SafeRow({
   row,
   selection,
   onSelect,
   actionable,
   waiting,
+  chevrons,
 }: {
   readonly row: Row;
   readonly selection: StorageSelection;
   readonly onSelect: (next: StorageSelection) => void;
   readonly actionable: boolean;
   readonly waiting: boolean;
+  /** A row in this group opens, so the others leave room to keep the sizes in line. */
+  readonly chevrons: boolean;
 }) {
   const { item, state } = row;
+  const [open, setOpen] = useState(false);
   const detailId = useId();
+  const listId = useId();
   const clearable = isClearable(item, state);
   const tick = clearable ? itemTick(item, selection) : "off";
   const hasCheckbox = actionable && state.status === "idle";
   const locked = !clearable || waiting;
+  const opens = item.parts.length > 0 && state.status !== "cleared";
   return (
-    <div
-      className={cn(SETTINGS_GROUP_ROW_CLASS, "px-3.5 py-2.5")}
-      data-testid={`storage-item-${item.id}`}
-    >
-      <label
-        className={cn(
-          "grid items-center gap-x-2.5",
-          actionable
-            ? "grid-cols-[1.125rem_minmax(0,1fr)_auto] sm:grid-cols-[1rem_minmax(0,1fr)_auto]"
-            : "grid-cols-[minmax(0,1fr)_auto]",
-          hasCheckbox && !locked && "cursor-pointer",
-        )}
-      >
-        {hasCheckbox ? (
-          <Checkbox
-            aria-label={item.title}
-            aria-describedby={detailId}
-            checked={tick === "on"}
-            indeterminate={tick === "some"}
-            disabled={locked}
-            onCheckedChange={() => onSelect(toggleItem(selection, item))}
+    <div className={SETTINGS_GROUP_ROW_CLASS} data-testid={`storage-item-${item.id}`}>
+      <div className="flex">
+        <label
+          className={cn(
+            "grid min-w-0 flex-1 items-center gap-x-2.5 py-2.5 ps-3.5",
+            actionable
+              ? "grid-cols-[1.125rem_minmax(0,1fr)_auto] sm:grid-cols-[1rem_minmax(0,1fr)_auto]"
+              : "grid-cols-[minmax(0,1fr)_auto]",
+            // Up to the edge, under where the other rows have a chevron.
+            !opens && (chevrons ? "pe-9.5" : "pe-3.5"),
+            hasCheckbox && !locked && "cursor-pointer",
+          )}
+        >
+          {hasCheckbox ? (
+            <Checkbox
+              aria-label={item.title}
+              aria-describedby={detailId}
+              checked={tick === "on"}
+              indeterminate={tick === "some"}
+              disabled={locked}
+              onCheckedChange={() => onSelect(toggleItem(selection, item))}
+            />
+          ) : actionable ? (
+            <span />
+          ) : null}
+          <RowWords row={row} detailId={detailId} />
+          <RowOutcome
+            row={row}
+            size={itemSize(item, tick === "off" ? EMPTY_STORAGE_SELECTION : selection)}
           />
-        ) : actionable ? (
-          <span />
+        </label>
+        {opens ? (
+          <button
+            type="button"
+            aria-expanded={open}
+            aria-controls={listId}
+            aria-label={`What's in ${item.title}`}
+            className="group/fold flex shrink-0 cursor-pointer items-center rounded-md ps-2.5 pe-3.5 focus-ring"
+            onClick={() => setOpen(!open)}
+          >
+            <RowChevron open={open} />
+          </button>
         ) : null}
-        <RowWords row={row} detailId={detailId} dimmed={state.status === "cleared"} />
-        <RowOutcome
-          row={row}
-          size={itemSize(item, tick === "off" ? EMPTY_STORAGE_SELECTION : selection)}
-        />
-      </label>
-      {state.status === "cleared" ? null : (
-        <div className={actionable ? "ps-7 sm:ps-[26px]" : undefined}>
+      </div>
+      {opens ? (
+        <div
+          id={listId}
+          hidden={!open}
+          className={cn("pe-3.5 pb-2.5", actionable ? "ps-10.5 sm:ps-10" : "ps-3.5")}
+        >
           <RowParts
             item={item}
             selection={selection}
@@ -267,11 +279,15 @@ function SafeRow({
             locked={locked || state.status !== "idle"}
           />
         </div>
-      )}
+      ) : null}
     </div>
   );
 }
 
+/**
+ * The row says what is lost, and opens to what is inside and its button. One
+ * that loses nothing, like starting Docker, has its button in plain sight.
+ */
 function CheckRow({
   row,
   selection,
@@ -279,6 +295,7 @@ function CheckRow({
   onAct,
   actionable,
   waiting,
+  chevrons,
 }: {
   readonly row: Row;
   readonly selection: StorageSelection;
@@ -286,51 +303,102 @@ function CheckRow({
   readonly onAct: () => void;
   readonly actionable: boolean;
   readonly waiting: boolean;
+  readonly chevrons: boolean;
 }) {
   const { item, state } = row;
+  const [open, setOpen] = useState(false);
+  const titleId = useId();
   const detailId = useId();
+  const sizeId = useId();
+  const bodyId = useId();
   const empty = nothingChosen(item, selection);
+  const action = actionable && state.status === "idle" ? item.action : undefined;
+  const opens = checkRowOpens(row, actionable);
+  const button =
+    action === undefined ? null : (
+      <WaitingButton
+        size="xs"
+        variant={action.destructive ? "destructive-outline" : "outline"}
+        className="min-w-16 shrink-0"
+        aria-label={`${action.label} ${item.title}`}
+        aria-describedby={detailId}
+        disabled={item.blocked !== undefined || empty}
+        waiting={waiting}
+        onClick={onAct}
+      >
+        {action.label}
+      </WaitingButton>
+    );
   // Docker while it is stopped: the row says to start it, not that a read failed.
   const waitsForStart = item.bytes === null && item.action?.destructive === false;
+  const outcome = (
+    <span id={sizeId} className="flex shrink-0">
+      <RowOutcome
+        row={row}
+        size={waitsForStart ? null : itemSize(item, empty ? EMPTY_STORAGE_SELECTION : selection)}
+      />
+    </span>
+  );
+  const rowClass = "flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left";
+  const words = (
+    <span className="min-w-0 flex-1">
+      <RowWords row={row} titleId={titleId} detailId={detailId} />
+    </span>
+  );
   return (
-    <div
-      className={cn(SETTINGS_GROUP_ROW_CLASS, "px-3.5 py-2.5")}
-      data-testid={`storage-item-${item.id}`}
-    >
-      <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3.5 sm:items-center">
-        <RowWords row={row} detailId={detailId} dimmed={state.status === "cleared"} />
-        <div className="flex flex-col items-end gap-2 sm:flex-row sm:items-center sm:gap-3">
-          <RowOutcome
-            row={row}
-            size={
-              waitsForStart ? null : itemSize(item, empty ? EMPTY_STORAGE_SELECTION : selection)
-            }
-          />
-          {actionable && item.action !== undefined && state.status === "idle" ? (
-            <WaitingButton
-              size="xs"
-              variant={item.action.destructive ? "destructive-outline" : "outline"}
-              className="min-w-16"
-              aria-label={`${item.action.label} ${item.title}`}
-              aria-describedby={detailId}
-              disabled={item.blocked !== undefined || empty}
-              waiting={waiting}
-              onClick={onAct}
-            >
-              {item.action.label}
-            </WaitingButton>
-          ) : null}
+    <div className={SETTINGS_GROUP_ROW_CLASS} data-testid={`storage-item-${item.id}`}>
+      {opens ? (
+        <>
+          <button
+            type="button"
+            aria-expanded={open}
+            aria-controls={bodyId}
+            aria-labelledby={`${titleId} ${sizeId}`}
+            aria-describedby={detailId}
+            className={cn(rowClass, "group/fold cursor-pointer rounded-md focus-ring")}
+            onClick={() => setOpen(!open)}
+          >
+            {words}
+            {outcome}
+            <RowChevron open={open} />
+          </button>
+          <div
+            id={bodyId}
+            hidden={!open}
+            className={cn(
+              "gap-x-3 gap-y-1.5 px-3.5 pb-3",
+              open && "flex",
+              item.parts.length > 1 ? "flex-col" : "items-center justify-between",
+            )}
+          >
+            <RowParts
+              item={item}
+              selection={selection}
+              onToggle={
+                actionable ? (partId) => onSelect(togglePart(selection, item, partId)) : null
+              }
+              locked={waiting || item.blocked !== undefined}
+            />
+            {button === null ? null : <span className="ms-auto flex">{button}</span>}
+          </div>
+        </>
+      ) : (
+        <div className={rowClass}>
+          {words}
+          {outcome}
+          {button ?? (chevrons ? <span className="w-3.5 shrink-0" /> : null)}
         </div>
-      </div>
-      {state.status === "cleared" ? null : (
-        <RowParts
-          item={item}
-          selection={selection}
-          onToggle={actionable ? (partId) => onSelect(togglePart(selection, item, partId)) : null}
-          locked={waiting || item.blocked !== undefined}
-        />
       )}
     </div>
+  );
+}
+
+/** Whether a "Check first" row has something to open: parts, or a button that can be pressed. */
+function checkRowOpens({ item, state }: Row, actionable: boolean): boolean {
+  return (
+    state.status !== "cleared" &&
+    (item.parts.length > 0 ||
+      (actionable && state.status === "idle" && item.action?.destructive === true))
   );
 }
 
@@ -373,7 +441,7 @@ function SectionHeader({
   readonly action?: ReactNode;
 }) {
   return (
-    <div className="flex flex-col gap-2.5 px-1 sm:flex-row sm:items-end sm:justify-between sm:gap-3">
+    <div className="flex items-center justify-between gap-3 px-1">
       <div className="min-w-0 space-y-0.5">
         <h2 className="text-[15px] leading-5 font-semibold text-foreground">{title}</h2>
         <p className="text-[12.5px] leading-[18px] text-muted-foreground">{description}</p>
@@ -478,7 +546,7 @@ export function StorageItems({
             actionable && safe.length > 0 ? (
               <WaitingButton
                 size="sm"
-                className="max-sm:w-full"
+                className="shrink-0"
                 data-testid="storage-clear"
                 disabled={!waiting && chosen.length === 0}
                 waiting={waiting}
@@ -506,6 +574,7 @@ export function StorageItems({
                 onSelect={setSelection}
                 actionable={actionable}
                 waiting={waiting}
+                chevrons={safe.some((other) => other.item.parts.length > 0)}
               />
             ))
           ) : (
@@ -518,7 +587,7 @@ export function StorageItems({
 
       {check.length > 0 ? (
         <section className="flex flex-col gap-2" data-testid="storage-check">
-          <SectionHeader title="Check first" description="Each row says what you lose." />
+          <SectionHeader title="Check first" description="Open a row to choose what goes." />
           {actions?.notice?.group === "check" ? (
             <RequestNotice notice={actions.notice} actions={actions} />
           ) : null}
@@ -532,6 +601,7 @@ export function StorageItems({
                 onAct={() => act(row.item)}
                 actionable={actionable}
                 waiting={waiting}
+                chevrons={check.some((other) => checkRowOpens(other, actionable))}
               />
             ))}
           </SettingsGroup>

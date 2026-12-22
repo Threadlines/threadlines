@@ -128,6 +128,9 @@ export function isPartChosen(
   part: StoragePart,
   selection: StorageSelection,
 ): boolean {
+  // A "Check first" row with one part left has nothing to choose: its button
+  // and its dialog name that part.
+  if (item.group === "check" && item.parts.length === 1) return true;
   return selection.leftOut[item.id]?.has(part.id) !== true;
 }
 

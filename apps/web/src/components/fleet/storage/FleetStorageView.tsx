@@ -1,6 +1,7 @@
 import type { EnvironmentId, StorageDriveOffer } from "@threadlines/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { type ReactNode, useState } from "react";
+import { ChevronLeftIcon } from "lucide-react";
+import { type ReactNode, useId, useState } from "react";
 
 import { useComputerServerSettings } from "../../../hooks/useComputerServerSettings";
 import { useRelativeTimeTick } from "../../../hooks/useRelativeTimeTick";
@@ -8,12 +9,7 @@ import { useSettings } from "../../../hooks/useSettings";
 import { cn } from "../../../lib/utils";
 import { glassPage } from "../../../theme/glassPage";
 import { PageTitlebar } from "../../PageTitlebar";
-import {
-  SETTINGS_GROUP_ROW_CLASS,
-  SettingsGroup,
-  SettingsRow,
-  SettingsSection,
-} from "../../settings/settingsLayout";
+import { SETTINGS_GROUP_ROW_CLASS, SettingsGroup } from "../../settings/settingsLayout";
 import { Button } from "../../ui/button";
 import { Switch } from "../../ui/switch";
 import { useFleetData } from "../FleetLayout";
@@ -118,20 +114,22 @@ function AutomaticCleanup({
   readonly label: string;
 }) {
   const navigate = useNavigate();
+  const descriptionId = useId();
   const { settings, isConfigReady, updateSettings } = useComputerServerSettings(environmentId);
   if (!isConfigReady) return null;
   const nothingRuns =
     settings.worktreeStorageMode === "manual" && settings.autoCleanupUnusedWorktreesDays === 0;
   return (
-    <SettingsSection title="Automatic cleanup" data-testid="storage-automatic">
-      <SettingsRow
-        place="sourceControl.rebuildDependencies"
-        includePlaceAnchor={false}
-        status={
-          <span className="text-[12.5px] leading-[18px]">
+    <SettingsGroup data-testid="storage-automatic">
+      <div className="flex items-center justify-between gap-4 px-3.5 py-2.5">
+        <div className="min-w-0 space-y-0.5">
+          <p className="text-[13.5px] leading-[19px] font-medium text-foreground">
+            Clear packages and build files automatically
+          </p>
+          <p id={descriptionId} className="text-[12.5px] leading-[18px] text-muted-foreground">
             {nothingRuns
               ? `This does nothing on ${label} until Thread worktrees or Clean up unused worktrees is on. `
-              : null}
+              : "In worktrees idle for 7 days. Merged worktrees can be removed too. Uncommitted work and files like .env are kept. "}
             <button
               type="button"
               className={SUBTLE_LINK_CLASS}
@@ -142,19 +140,18 @@ function AutomaticCleanup({
                 })
               }
             >
-              Open Worktrees settings
+              Worktrees settings
             </button>
-          </span>
-        }
-        control={
-          <Switch
-            checked={settings.worktreeRebuildDependencies}
-            onCheckedChange={(checked) => updateSettings({ worktreeRebuildDependencies: checked })}
-            aria-label="Clear packages and build files"
-          />
-        }
-      />
-    </SettingsSection>
+          </p>
+        </div>
+        <Switch
+          checked={settings.worktreeRebuildDependencies}
+          onCheckedChange={(checked) => updateSettings({ worktreeRebuildDependencies: checked })}
+          aria-label="Clear packages and build files automatically"
+          aria-describedby={descriptionId}
+        />
+      </div>
+    </SettingsGroup>
   );
 }
 
@@ -279,23 +276,16 @@ function ComputerStorageContent({
     <>
       <header className="space-y-1 px-1">
         <nav aria-label="Breadcrumb">
-          <ol className="flex min-w-0 items-center gap-1.5 text-[12.5px] leading-[18px] text-muted-foreground">
-            <li className="min-w-0">
-              <button
-                type="button"
-                className="block max-w-full cursor-pointer truncate rounded-sm underline-offset-[3px] transition-colors hover:text-foreground hover:underline focus-ring"
-                onClick={() =>
-                  void navigate({ to: "/fleet/$environmentId", params: { environmentId } })
-                }
-              >
-                {label}
-              </button>
-            </li>
-            <li aria-hidden="true">/</li>
-            <li aria-current="page" className="shrink-0">
-              Storage
-            </li>
-          </ol>
+          <button
+            type="button"
+            className="-ms-1 flex max-w-full cursor-pointer items-center gap-0.5 rounded-sm text-[12.5px] leading-[18px] text-muted-foreground transition-colors hover:text-foreground focus-ring"
+            onClick={() =>
+              void navigate({ to: "/fleet/$environmentId", params: { environmentId } })
+            }
+          >
+            <ChevronLeftIcon aria-hidden="true" className="size-3.5 shrink-0" />
+            <span className="truncate">{label}</span>
+          </button>
         </nav>
         <div className="flex items-end justify-between gap-3">
           <div className="min-w-0 space-y-0.5">
@@ -316,7 +306,7 @@ function ComputerStorageContent({
               size="xs"
               variant="ghost"
               className={cn(
-                "text-muted-foreground hover:text-foreground",
+                "-my-[3px] -me-2 shrink-0 text-muted-foreground hover:text-foreground",
                 actions.clearing && "pointer-events-none opacity-64",
               )}
               aria-disabled={actions.clearing || undefined}

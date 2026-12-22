@@ -133,6 +133,9 @@ describe("Storage in the app", () => {
     try {
       const view = page.getByTestId("fleet-storage-view");
       await expect.element(page.getByTestId("storage-clear")).toBeVisible();
+      await page.getByRole("button", { name: "What's in Other download caches" }).click();
+      await page.getByRole("button", { name: /^3 Android emulators/ }).click();
+      await expect.element(page.getByText("Test tablet")).toBeVisible();
       for (const element of view.element().querySelectorAll("button, p, li")) {
         const { left, right } = element.getBoundingClientRect();
         expect(left, element.textContent ?? "").toBeGreaterThanOrEqual(0);

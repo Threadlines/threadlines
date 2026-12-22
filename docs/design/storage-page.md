@@ -28,6 +28,7 @@ This is one build. The steps below are an order of work, not separate releases.
 - **Caches need proof.** uv's folder must hold its `CACHEDIR.TAG`, and each Playwright browser its `INSTALLATION_COMPLETE`. Anything else stays.
 - **The drive offer.** It tries each roomier drive in order and checks the chosen one again when the user accepts.
 - **A project someone works in.** While a program, agent or terminal is open in a project folder, its build files are not listed under "Build files in your project folders".
+- **A quieter page.** What fills the disk is a plain list under the bar, without a box. Lists inside rows start closed. A "Check first" row says what is lost and opens to its list and its button, so no Delete button shows at rest. Automatic cleanup is one row without a heading.
 - **Server speed during a scan.** Reading 18.3 million files on the Mac took 347 seconds, and the server was never held up for more than 3 ms.
 
 ## What existed before

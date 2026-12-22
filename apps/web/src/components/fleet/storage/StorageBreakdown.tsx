@@ -3,7 +3,6 @@ import { ChevronRightIcon } from "lucide-react";
 import { useId, useState } from "react";
 
 import { cn } from "../../../lib/utils";
-import { SETTINGS_GROUP_ROW_CLASS, SettingsGroup } from "../../settings/settingsLayout";
 import { formatStorageSize, storageCategoryColor } from "./storage.logic";
 import { DriveHeadline, DriveMeter, StorageBar } from "./StorageBar";
 
@@ -35,6 +34,19 @@ export function StorageSizeLine({
   );
 }
 
+/** Points right on a closed row and down on an open one. */
+export function RowChevron({ open }: { readonly open: boolean }) {
+  return (
+    <ChevronRightIcon
+      aria-hidden="true"
+      className={cn(
+        "size-3.5 shrink-0 text-muted-foreground transition-[rotate,color] duration-150 group-hover/fold:text-foreground motion-reduce:transition-none",
+        open && "rotate-90",
+      )}
+    />
+  );
+}
+
 function CategoryRow({
   category,
   onHighlight,
@@ -49,29 +61,21 @@ function CategoryRow({
     <>
       <span
         aria-hidden="true"
-        className="size-2.5 shrink-0 rounded-[3px]"
+        className="size-2 shrink-0 rounded-full"
         style={{ backgroundColor: storageCategoryColor(category.id) }}
       />
       <span className="min-w-0 flex-1 text-[13.5px] leading-[19px] text-foreground">
         {category.title}
       </span>
-      <span className={cn(STORAGE_SIZE_CLASS, "text-foreground")}>
+      <span className={cn(STORAGE_SIZE_CLASS, "text-muted-foreground")}>
         {formatStorageSize(category.bytes)}
       </span>
-      <ChevronRightIcon
-        aria-hidden="true"
-        className={cn(
-          "size-3.5 shrink-0 text-muted-foreground transition-transform motion-reduce:transition-none",
-          open && "rotate-90",
-          !hasDetail && "invisible",
-        )}
-      />
+      {hasDetail ? <RowChevron open={open} /> : <span className="w-3.5 shrink-0" />}
     </>
   );
-  const rowClass = "flex w-full items-center gap-2.5 px-3.5 py-2 text-left select-none";
+  const rowClass = "flex w-full items-center gap-2.5 px-1 py-1.5 text-left select-none";
   return (
     <div
-      className={SETTINGS_GROUP_ROW_CLASS}
       data-testid={`storage-category-${category.id}`}
       onPointerEnter={(event) => {
         if (event.pointerType === "mouse") onHighlight(category.id);
@@ -83,10 +87,7 @@ function CategoryRow({
           type="button"
           aria-expanded={open}
           aria-controls={detailId}
-          className={cn(
-            rowClass,
-            "cursor-pointer rounded-[inherit] transition-colors hover:bg-foreground/4 focus-ring",
-          )}
+          className={cn(rowClass, "group/fold cursor-pointer rounded-md focus-ring")}
           onClick={() => setOpen(!open)}
         >
           {summary}
@@ -94,11 +95,7 @@ function CategoryRow({
       ) : (
         <div className={rowClass}>{summary}</div>
       )}
-      <div
-        id={detailId}
-        hidden={!open}
-        className="space-y-1 ps-[34px] pe-[38px] pb-2.5 max-sm:pe-3.5"
-      >
+      <div id={detailId} hidden={!open} className="space-y-1 ps-5.5 pe-7 pt-0.5 pb-2">
         {category.lines.length > 0 ? (
           <ul className="space-y-1">
             {category.lines.map((line) => (
@@ -134,11 +131,11 @@ export function StorageBreakdown({
         <StorageBar drive={drive} categories={categories} highlighted={highlighted} />
       </div>
       {categories.length > 0 ? (
-        <SettingsGroup data-testid="storage-categories">
+        <div data-testid="storage-categories">
           {categories.map((category) => (
             <CategoryRow key={category.id} category={category} onHighlight={setHighlighted} />
           ))}
-        </SettingsGroup>
+        </div>
       ) : null}
       {otherDrives.length > 0 ? (
         <ul
