@@ -24,6 +24,7 @@ import {
 } from "./cli/connectCommands.ts";
 import { CommandExit } from "./cli/connectExit.ts";
 import { dictationWorkerCommand } from "./cli/dictationWorker.ts";
+import { storageRemoveWorkerCommand } from "./cli/storageRemoveWorker.ts";
 import { sharedServerCommandFlags } from "./cli/config.ts";
 import { assertSingleEffectRuntime } from "./cli/effectRuntimeCheck.ts";
 import { projectCommand } from "./cli/project.ts";
@@ -51,6 +52,7 @@ export const cli = Command.make("threadlines", { ...sharedServerCommandFlags }).
     agentsCommand,
     threadCommand,
     dictationWorkerCommand,
+    storageRemoveWorkerCommand,
     compactDbCommand,
   ]),
 );

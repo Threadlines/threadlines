@@ -1,0 +1,480 @@
+// @effect-diagnostics nodeBuiltinImport:off
+/**
+ * Download caches, by their usual places. Only child folders a tool is known to
+ * write are cleared, never the cache folder itself: a wrong setting must not
+ * turn "clear the cache" into "delete this folder".
+ */
+import * as NodeFs from "node:fs/promises";
+import * as NodePath from "node:path";
+
+import type { StorageItem, StoragePart } from "@threadlines/contracts";
+import * as Effect from "effect/Effect";
+
+import type { ProcessRow } from "../../diagnostics/ProcessDiagnostics.ts";
+import type { FolderCleared, FolderClearing } from "../folderClearing.ts";
+import {
+  busyTool,
+  ELECTRON_BUILDER,
+  GRADLE,
+  HOMEBREW,
+  NODE_GYP,
+  NODE_INSTALLERS,
+  NPM,
+  PIP,
+  PLAYWRIGHT,
+  PNPM,
+  runsFromFolder,
+  SWIFT,
+  type ToolMatch,
+  UV,
+  XCODE,
+} from "../toolProcesses.ts";
+import {
+  type ClearOutcome,
+  failedOutcome,
+  localAppData,
+  type MeasuredSize,
+  skipped,
+  type SourceItem,
+  type SourceLine,
+  type StorageHost,
+  type StorageSource,
+  sumBytes,
+  userCaches,
+} from "./source.ts";
+
+export interface CacheFolder {
+  readonly id: string;
+  readonly title: string;
+  /** The row's words when it gets a row of its own. */
+  readonly detail: string;
+  /** Where it may be, best first. The first one that exists counts. */
+  readonly roots: (host: StorageHost) => ReadonlyArray<string>;
+  /** Folders inside that the tool writes. Everything else stays. */
+  readonly child: RegExp;
+  /** What the tool writes at the top of such a folder. A folder with anything else stays. */
+  readonly entry?: RegExp;
+  readonly tools: ReadonlyArray<ToolMatch>;
+}
+
+/** What the system itself drops into any folder. */
+const SYSTEM_FILE = /^(?:\.DS_Store|desktop\.ini|Thumbs\.db|\.localized)$/iu;
+
+const inCaches =
+  (...names: string[]) =>
+  (host: StorageHost) => [NodePath.join(userCaches(host), ...names)];
+
+export const DOWNLOAD_CACHES: ReadonlyArray<CacheFolder> = [
+  {
+    id: "npm",
+    title: "npm",
+    detail: "npm downloads packages again when a project needs them.",
+    roots: (host) => [
+      ...(host.env.npm_config_cache ? [host.env.npm_config_cache] : []),
+      host.platform === "win32"
+        ? NodePath.join(localAppData(host), "npm-cache")
+        : NodePath.join(host.home, ".npm"),
+    ],
+    child: /^_cacache$/u,
+    entry: /^(?:content-v\d+|index-v\d+|tmp|_lastverified)$/u,
+    tools: [NPM],
+  },
+  {
+    id: "pnpm-metadata",
+    title: "pnpm downloads",
+    detail: "pnpm looks these up again when a project needs them.",
+    roots: (host) => [
+      host.platform === "win32"
+        ? NodePath.join(localAppData(host), "pnpm-cache")
+        : NodePath.join(userCaches(host), "pnpm"),
+    ],
+    child: /^(?:metadata(?:-[\w.-]+)?|v\d+|dlx)$/u,
+    tools: [PNPM],
+  },
+  {
+    id: "electron",
+    title: "Electron",
+    detail: "Electron downloads itself again for the next install or build.",
+    roots: (host) => [
+      ...(host.env.electron_config_cache ? [host.env.electron_config_cache] : []),
+      host.platform === "win32"
+        ? NodePath.join(localAppData(host), "electron", "Cache")
+        : NodePath.join(userCaches(host), "electron"),
+    ],
+    child: /^[0-9a-f]{64}$/u,
+    entry: /^(?:electron|chromedriver|ffmpeg|mksnapshot|hunspell|libcxx|node|SHASUMS)/iu,
+    tools: [...NODE_INSTALLERS, ELECTRON_BUILDER],
+  },
+  {
+    id: "pip",
+    title: "pip",
+    detail: "pip downloads packages again when a project needs them.",
+    roots: (host) => [
+      ...(host.env.PIP_CACHE_DIR ? [host.env.PIP_CACHE_DIR] : []),
+      host.platform === "win32"
+        ? NodePath.join(localAppData(host), "pip", "Cache")
+        : NodePath.join(userCaches(host), "pip"),
+    ],
+    child: /^(?:http|http-v2|wheels|selfcheck)$/u,
+    entry: /^[0-9a-f]+(?:\.json)?$/u,
+    tools: [PIP],
+  },
+  {
+    id: "uv",
+    title: "uv",
+    detail: "uv downloads packages again when a project needs them.",
+    // uv keeps to ~/.cache on the Mac too.
+    roots: (host) => [
+      ...(host.env.UV_CACHE_DIR ? [host.env.UV_CACHE_DIR] : []),
+      host.platform === "win32"
+        ? NodePath.join(localAppData(host), "uv", "cache")
+        : NodePath.join(host.env.XDG_CACHE_HOME || NodePath.join(host.home, ".cache"), "uv"),
+    ],
+    child:
+      /^(?:archive|binaries|builds|built-wheels|environments|files|flat-index|git|interpreter|python|sdists|simple|wheels)-v\d+$/u,
+    tools: [UV],
+  },
+  {
+    id: "node-gyp",
+    title: "node-gyp",
+    detail: "node-gyp downloads Node's headers again for the next native build.",
+    roots: (host) => [
+      host.platform === "win32"
+        ? NodePath.join(localAppData(host), "node-gyp", "Cache")
+        : NodePath.join(userCaches(host), "node-gyp"),
+    ],
+    child: /^\d+\.\d+\.\d+(?:-[\w.]+)?$/u,
+    entry: /^(?:include|installVersion|x64|ia32|arm64|win-x64|win-x86|win-arm64)$/u,
+    tools: [NODE_GYP, ...NODE_INSTALLERS],
+  },
+  {
+    id: "swiftpm",
+    title: "Swift packages",
+    detail: "Xcode and Swift download packages again for the next build.",
+    roots: (host) => (host.platform === "darwin" ? inCaches("org.swift.swiftpm")(host) : []),
+    child: /^(?:repositories|manifests|artifacts)$/u,
+    tools: [SWIFT, XCODE],
+  },
+  {
+    id: "homebrew",
+    title: "Homebrew",
+    detail: "Homebrew downloads these again when it needs them.",
+    roots: (host) => [
+      ...(host.env.HOMEBREW_CACHE ? [host.env.HOMEBREW_CACHE] : []),
+      ...(host.platform === "win32" ? [] : inCaches("Homebrew")(host)),
+    ],
+    child: /^downloads$/u,
+    entry: /^[0-9a-f]{64}--/u,
+    tools: [HOMEBREW],
+  },
+  {
+    id: "gradle",
+    title: "Gradle",
+    detail: "Gradle downloads and builds these again for the next Android or Java build.",
+    // Beside `caches` are gradle.properties and init scripts, which can hold passwords.
+    roots: (host) => [
+      ...(host.env.GRADLE_USER_HOME ? [host.env.GRADLE_USER_HOME] : []),
+      NodePath.join(host.home, ".gradle"),
+    ],
+    child: /^caches$/u,
+    entry:
+      /^(?:\d+(?:\.\d+)+(?:-[\w.-]+)?|(?:modules|jars|build-cache|transforms|journal|files|artifacts)-\d+|keyrings|CACHEDIR\.TAG|user-id\.txt(?:\.lock)?|.+\.lock)$/u,
+    tools: [GRADLE],
+  },
+];
+
+/** Its own row: Xcode copies these from a connected iPhone, so they are not downloads. */
+export const XCODE_DEVICE_FILES: ReadonlyArray<CacheFolder> = [
+  ["iOS", "xcode-ios"],
+  ["watchOS", "xcode-watchos"],
+  ["tvOS", "xcode-tvos"],
+  ["visionOS", "xcode-visionos"],
+].map(([system, id]) => ({
+  id: id!,
+  title: `${system} device files`,
+  detail: "",
+  roots: (host) =>
+    host.platform === "darwin"
+      ? [NodePath.join(host.home, "Library", "Developer", "Xcode", `${system} DeviceSupport`)]
+      : [],
+  // "iPhone17,1 26.1 (23B85)", or "17.0 (21A329) arm64e" from older versions.
+  child: /\d+\.\d+.*\(\w+\)(?: \w+)?$/u,
+  tools: [XCODE],
+}));
+
+export const TEST_BROWSERS: ReadonlyArray<CacheFolder> = [
+  {
+    id: "playwright",
+    title: "Playwright browsers",
+    detail: "",
+    roots: (host) => [
+      ...(host.env.PLAYWRIGHT_BROWSERS_PATH && host.env.PLAYWRIGHT_BROWSERS_PATH !== "0"
+        ? [host.env.PLAYWRIGHT_BROWSERS_PATH]
+        : []),
+      ...inCaches("ms-playwright")(host),
+    ],
+    // Not the profiles beside them: those can hold sign-ins.
+    child:
+      /^(?:chromium|chromium_headless_shell|chromium-tip-of-tree|chromium_headless_shell-tip-of-tree|chrome|msedge|firefox|firefox-beta|webkit|ffmpeg|winldd|android)-\d+$/u,
+    tools: [PLAYWRIGHT],
+  },
+  {
+    id: "puppeteer",
+    title: "Puppeteer browsers",
+    detail: "",
+    roots: (host) => [
+      ...(host.env.PUPPETEER_CACHE_DIR ? [host.env.PUPPETEER_CACHE_DIR] : []),
+      NodePath.join(host.home, ".cache", "puppeteer"),
+    ],
+    child: /^(?:chrome|chrome-headless-shell|chromium|chromedriver|firefox)$/u,
+    entry: /^(?:mac|mac_arm|win32|win64|linux|linux_arm)-[\w.@-]+$/u,
+    tools: NODE_INSTALLERS,
+  },
+];
+
+export interface CacheRowWords {
+  readonly itemId: string;
+  readonly group: "safe" | "check";
+  readonly category: SourceLine["category"];
+  readonly title: string;
+  readonly detail: string;
+  readonly action?: StorageItem["action"];
+  /** A cache this large gets a row of its own instead of a place in the shared one. */
+  readonly ownRowBytes?: number;
+}
+
+interface FoundFolder {
+  readonly folder: CacheFolder;
+  readonly root: string;
+}
+
+const isFolder = (target: string) =>
+  NodeFs.stat(target).then(
+    (stat) => stat.isDirectory(),
+    () => false,
+  );
+
+/** Below this a cache is not worth a line. */
+const WORTH_A_LINE = 10_000_000;
+
+const key = (id: string) => `cache:${id}`;
+
+export interface CacheDeps {
+  readonly host: StorageHost;
+  readonly clearing: FolderClearing;
+  /** Null when the process list can't be read. */
+  readonly processes: Effect.Effect<ReadonlyArray<
+    Pick<ProcessRow, "pid" | "ppid" | "command">
+  > | null>;
+}
+
+export function cacheFolderSource(
+  deps: CacheDeps,
+  folders: ReadonlyArray<CacheFolder>,
+  words: CacheRowWords,
+): StorageSource {
+  const find = Effect.promise(async () => {
+    const found: FoundFolder[] = [];
+    for (const folder of folders) {
+      for (const root of folder.roots(deps.host)) {
+        if (!NodePath.isAbsolute(root) || !(await isFolder(root))) continue;
+        found.push({ folder, root });
+        break;
+      }
+    }
+    return found;
+  });
+
+  /** The children to clear, with what each holds. */
+  const sizes = (entry: FoundFolder, size: MeasuredSize | undefined) => {
+    const children = (size?.children ?? []).filter((child) =>
+      entry.folder.child.test(NodePath.basename(child.path)),
+    );
+    return { children, bytes: sumBytes(children.map((child) => child.bytes)) };
+  };
+
+  const clearOne = (entry: FoundFolder, size: MeasuredSize | undefined) =>
+    Effect.gen(function* () {
+      const { folder, root } = entry;
+      const rows = yield* deps.processes;
+      if (rows === null) {
+        return skipped(`Could not check whether ${folder.tools[0]!.name} is running.`);
+      }
+      const busy = busyTool(rows, folder.tools);
+      if (busy) return skipped(`${busy.name} is running.`);
+      const real = yield* Effect.promise(() => NodeFs.realpath(root).catch(() => root));
+      if (
+        runsFromFolder(rows, root, deps.host.platform) ||
+        runsFromFolder(rows, real, deps.host.platform)
+      ) {
+        return skipped(`Something is running from the ${folder.title} folder.`);
+      }
+      const names = yield* Effect.promise(() =>
+        NodeFs.readdir(root, { withFileTypes: true })
+          .then((entries) =>
+            entries
+              .filter((child) => child.isDirectory() && folder.child.test(child.name))
+              .map((child) => child.name),
+          )
+          .catch(() => null),
+      );
+      if (names === null) return failedOutcome(`Could not read the ${folder.title} folder.`);
+      const bytesOf = new Map(
+        sizes(entry, size).children.map((child) => [NodePath.basename(child.path), child.bytes]),
+      );
+      let freed: number | null = names.length === 0 ? 0 : null;
+      const troubles = new Set<FolderCleared | "foreign">();
+      for (const name of names) {
+        if (
+          folder.entry &&
+          !(yield* Effect.promise(() => onlyKnown(NodePath.join(root, name), folder.entry!)))
+        ) {
+          troubles.add("foreign");
+          continue;
+        }
+        const result = yield* deps.clearing.clear({ root, name });
+        if (result === "cleared" || result === "partly") {
+          freed = (freed ?? 0) + (bytesOf.get(name) ?? 0);
+        }
+        if (result !== "cleared" && result !== "missing") troubles.add(result);
+      }
+      const message = troubles.has("foreign")
+        ? `Some of the ${folder.title} folder was left alone, because it holds files the tool did not write.`
+        : troubles.has("in-use")
+          ? `Some ${folder.title} files are in use.`
+          : troubles.has("not-safe")
+            ? `Some of the ${folder.title} folder was left alone, because it leads somewhere else.`
+            : troubles.has("partly")
+              ? `Some ${folder.title} files could not be deleted. Threadlines tries again when it restarts.`
+              : undefined;
+      if (freed === null) return skipped(message ?? "There was nothing to clear.");
+      return {
+        status: "done",
+        freedBytes: freed,
+        ...(message ? { message } : {}),
+      } satisfies ClearOutcome;
+    });
+
+  return {
+    id: words.itemId,
+    collect: find.pipe(
+      Effect.map((found) => {
+        const isOwnRow = (bytes: number | null) =>
+          words.ownRowBytes !== undefined && bytes !== null && bytes >= words.ownRowBytes;
+        return {
+          requests: found.map(({ folder, root }) => ({
+            key: key(folder.id),
+            path: root,
+            count: "allocated" as const,
+            children: true,
+          })),
+          describe: (all) => {
+            const lines: SourceLine[] = [];
+            const items: SourceItem[] = [];
+            const shared: Array<{ part: StoragePart; lineId: string }> = [];
+            for (const entry of found) {
+              const { folder, root } = entry;
+              const size = all.get(key(folder.id));
+              if (!size || size.missing) continue;
+              const { bytes } = sizes(entry, size);
+              if (bytes !== null && bytes < WORTH_A_LINE) continue;
+              const lineId = key(folder.id);
+              // The whole folder is the line. What can be cleared may be less.
+              lines.push({
+                id: lineId,
+                category: words.category,
+                title: folder.title,
+                bytes: size.bytes,
+                path: root,
+                ...(size.bytes === null ? { note: "Could not read" } : {}),
+              });
+              if (bytes === null) continue;
+              if (isOwnRow(bytes)) {
+                items.push({
+                  item: {
+                    id: lineId,
+                    group: words.group,
+                    title: `${folder.title} cache`,
+                    detail: folder.detail,
+                    bytes,
+                    parts: [],
+                  },
+                  lineIds: [lineId],
+                });
+              } else {
+                shared.push({
+                  part: { id: folder.id, title: folder.title, bytes, selectable: true },
+                  lineId,
+                });
+              }
+            }
+            shared.sort((left, right) => (right.part.bytes ?? 0) - (left.part.bytes ?? 0));
+            if (shared.length > 0) {
+              items.push({
+                item: {
+                  id: words.itemId,
+                  group: words.group,
+                  title: items.length > 0 ? `Other ${words.title.toLowerCase()}` : words.title,
+                  detail: words.detail,
+                  bytes: sumBytes(shared.map(({ part }) => part.bytes)),
+                  parts: shared.map(({ part }) => part),
+                  ...(words.action ? { action: words.action } : {}),
+                },
+                lineIds: shared.map(({ lineId }) => lineId),
+              });
+            }
+            return { lines, items };
+          },
+          clear: ({ itemId, partIds, sizes: all, progress }) => {
+            const own = found.filter(({ folder }) => key(folder.id) === itemId);
+            if (own.length === 0 && itemId !== words.itemId) return null;
+            const picked =
+              own.length > 0
+                ? own
+                : found.filter(({ folder }) => {
+                    const { bytes } = sizes({ folder, root: "" }, all.get(key(folder.id)));
+                    if (bytes === null || bytes < WORTH_A_LINE || isOwnRow(bytes)) return false;
+                    return partIds === null || partIds.has(folder.id);
+                  });
+            return Effect.gen(function* () {
+              const outcomes: ClearOutcome[] = [];
+              const clearedPartIds: string[] = [];
+              for (const entry of picked) {
+                yield* progress(`Clearing ${entry.folder.title}`);
+                const outcome = yield* clearOne(entry, all.get(key(entry.folder.id)));
+                if (outcome.status === "done") clearedPartIds.push(entry.folder.id);
+                outcomes.push(outcome);
+              }
+              return { ...combine(outcomes), clearedPartIds };
+            });
+          },
+        };
+      }),
+    ),
+  };
+}
+
+async function onlyKnown(folder: string, entry: RegExp): Promise<boolean> {
+  const names = await NodeFs.readdir(folder).catch(() => null);
+  return names !== null && names.every((name) => entry.test(name) || SYSTEM_FILE.test(name));
+}
+
+/** One answer for a row that cleared several things. */
+export function combine(outcomes: ReadonlyArray<ClearOutcome>): ClearOutcome {
+  if (outcomes.length === 0) return skipped("There was nothing to clear.");
+  const messages = [...new Set(outcomes.flatMap((outcome) => outcome.message ?? []))];
+  const message = messages.length > 0 ? { message: messages.join(" ") } : {};
+  const done = outcomes.filter((outcome) => outcome.status === "done");
+  if (done.length > 0) {
+    return {
+      status: "done",
+      freedBytes: sumBytes(done.map((outcome) => outcome.freedBytes)),
+      ...message,
+    };
+  }
+  return {
+    status: outcomes.some((outcome) => outcome.status === "failed") ? "failed" : "skipped",
+    freedBytes: null,
+    ...message,
+  };
+}

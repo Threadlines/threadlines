@@ -1,0 +1,478 @@
+/**
+ * The one scan and the one clearing job of this server. Knows no folder and no
+ * tool: the sources do (catalog/source.ts).
+ */
+import {
+  StorageError,
+  type StorageDrive,
+  type StorageDriveOffer,
+  type StorageJob,
+  type StorageJobItem,
+  type StorageReport,
+  type StorageSnapshot,
+  type StorageSpace,
+} from "@threadlines/contracts";
+import { randomUUIDv4 } from "@threadlines/shared/uuid";
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as FiberHandle from "effect/FiberHandle";
+import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
+
+import type { Collected, MeasuredSize, StorageSource } from "./catalog/source.ts";
+import { failedOutcome, skipped } from "./catalog/source.ts";
+import {
+  afterClearing,
+  composeReport,
+  fillRest,
+  replaceSource,
+  shrinkItems,
+  withoutOverlaps,
+} from "./report.ts";
+import type { makeSavedState, SavedReport } from "./savedState.ts";
+import type { StorageInsightsShape } from "./StorageInsights.ts";
+import type { StorageMeasureShape } from "./StorageMeasure.ts";
+
+const STALE_AFTER_MS = 24 * 60 * 60 * 1_000;
+const PROGRESS_EVERY_MS = 1_500;
+
+export interface StorageJobsDeps {
+  readonly platform: NodeJS.Platform;
+  readonly measure: StorageMeasureShape;
+  readonly sources: ReadonlyArray<StorageSource>;
+  readonly saved: ReturnType<typeof makeSavedState>;
+  readonly onBattery: Effect.Effect<boolean>;
+  /** Whether a folder is on the drive the report describes. */
+  readonly onMainDrive: (path: string) => Effect.Effect<boolean>;
+  readonly offerDrive: (
+    drives: ReadonlyArray<StorageDrive>,
+  ) => Effect.Effect<StorageDriveOffer | null>;
+  readonly useDrive: (offer: StorageDriveOffer) => Effect.Effect<void, StorageError>;
+  /** Finishes folders an earlier run left half deleted. */
+  readonly recover: Effect.Effect<void>;
+}
+
+interface State extends Omit<StorageSnapshot, "space"> {
+  readonly space: StorageSpace | null;
+}
+
+const failed = (message: string) => new StorageError({ code: "failed", message });
+const busy = (message: string) => new StorageError({ code: "busy", message });
+const stale = () =>
+  new StorageError({
+    code: "stale",
+    message: "This list is out of date. Scan again to see what can be cleared now.",
+  });
+
+const now = Clock.currentTimeMillis.pipe(Effect.map((ms) => new Date(ms).toISOString()));
+
+export const makeStorageJobs = (deps: StorageJobsDeps) =>
+  Effect.gen(function* () {
+    const scope = yield* Scope.Scope;
+    const lock = yield* Semaphore.make(1);
+    const scanFiber = yield* FiberHandle.make<void, never>();
+    const state = yield* SubscriptionRef.make<State>({
+      space: null,
+      report: null,
+      scan: null,
+      scanError: null,
+      job: null,
+      driveOffer: null,
+    });
+    const change = (update: (current: State) => State) => SubscriptionRef.update(state, update);
+    const current = SubscriptionRef.get(state);
+
+    let saved: SavedReport | null = null;
+    let jobs: ReadonlyArray<StorageJob> = [];
+
+    const keepReport = (next: SavedReport) =>
+      Effect.sync(() => {
+        saved = next;
+      }).pipe(
+        Effect.andThen(deps.saved.writeReport(next)),
+        Effect.catchCause((cause) => Effect.logWarning("storage.report-not-saved", { cause })),
+        Effect.andThen(change((before) => ({ ...before, report: next.report }))),
+      );
+
+    const readSpace = Effect.gen(function* () {
+      const drives = yield* deps.measure.drives.pipe(
+        Effect.mapError(() => failed("Could not read this computer's free space.")),
+      );
+      return { drives, readAt: yield* now } satisfies StorageSpace;
+    });
+    const refreshSpace = readSpace.pipe(
+      Effect.tap((space) => change((before) => ({ ...before, space }))),
+    );
+
+    // ----- at the start -----------------------------------------------------------
+
+    /** A job a restart cut short is reported, never run again by itself. */
+    const cutShort = (job: StorageJob, finishedAt: string): StorageJob => ({
+      ...job,
+      finishedAt,
+      interrupted: true,
+      items: job.items.map((item): StorageJobItem =>
+        item.status === "running"
+          ? {
+              ...item,
+              status: "failed",
+              message:
+                "Threadlines restarted while it cleared this. Scan again to see what is left.",
+            }
+          : item.status === "waiting"
+            ? { ...item, status: "skipped", message: "Threadlines restarted before it got here." }
+            : item,
+      ),
+    });
+
+    const load = yield* Effect.cached(
+      Effect.gen(function* () {
+        saved = yield* deps.saved.readReport;
+        jobs = yield* deps.saved.readJobs;
+        const last = jobs[0];
+        if (last && last.finishedAt === null) {
+          jobs = [cutShort(last, yield* now), ...jobs.slice(1)];
+          yield* deps.saved.writeJobs(jobs).pipe(Effect.ignore);
+        }
+        yield* change((before) => ({
+          ...before,
+          report: saved?.report ?? null,
+          job: jobs[0] ?? null,
+        }));
+      }),
+    );
+    yield* load.pipe(Effect.andThen(deps.recover), Effect.forkIn(scope));
+
+    // ----- scanning ---------------------------------------------------------------
+
+    const scanning = Effect.gen(function* () {
+      let progressAt = 0;
+      const collected = yield* Effect.forEach(
+        deps.sources,
+        (source) => source.collect.pipe(Effect.map((found) => ({ source, found }))),
+        { concurrency: 3 },
+      );
+      const sizes: ReadonlyMap<string, MeasuredSize> = yield* deps.measure.measure(
+        withoutOverlaps(collected.flatMap(({ found }) => found.requests)),
+        (filesSeen) =>
+          Effect.gen(function* () {
+            // Every change goes to every client with the whole report.
+            const at = yield* Clock.currentTimeMillis;
+            if (at - progressAt < PROGRESS_EVERY_MS) return;
+            progressAt = at;
+            yield* change((before) =>
+              before.scan === null ? before : { ...before, scan: { ...before.scan, filesSeen } },
+            );
+          }),
+      );
+      const described = collected.map(({ source, found }) => ({
+        source,
+        result: found.describe(sizes),
+      }));
+      const elsewhere = new Set<string>();
+      for (const line of described.flatMap(({ result }) => result.lines)) {
+        if (line.path !== undefined && !(yield* deps.onMainDrive(line.path))) {
+          elsewhere.add(line.id);
+        }
+      }
+      const space = yield* refreshSpace;
+      const drive = space.drives.find((candidate) => candidate.main) ?? space.drives[0];
+      if (!drive) return yield* failed("Could not read this computer's free space.");
+      const report = composeReport({
+        scanId: yield* randomUUIDv4,
+        scannedAt: yield* now,
+        drive,
+        platform: deps.platform,
+        described: described.map(({ result }) => result),
+        elsewhere,
+      });
+      const items = described.flatMap(({ source, result }) =>
+        result.items.map(({ item, lineIds }) => ({ id: item.id, lineIds, source: source.id })),
+      );
+      yield* keepReport({
+        version: 1,
+        report,
+        sizes: Object.fromEntries([...sizes].map(([key, size]) => [key, withoutKey(size)])),
+        itemLines: Object.fromEntries(items.map(({ id, lineIds }) => [id, lineIds])),
+        itemSources: Object.fromEntries(items.map(({ id, source }) => [id, source])),
+      });
+      const driveOffer = yield* deps.offerDrive(space.drives);
+      yield* change((before) => ({ ...before, driveOffer }));
+    });
+
+    const runScan = scanning.pipe(
+      Effect.exit,
+      Effect.flatMap((exit) =>
+        Exit.isSuccess(exit) || Cause.hasInterruptsOnly(exit.cause)
+          ? Effect.void
+          : Effect.logWarning("storage.scan-failed", { cause: exit.cause }).pipe(
+              Effect.andThen(
+                change((before) => ({
+                  ...before,
+                  scanError: "The scan did not finish. Try again.",
+                })),
+              ),
+            ),
+      ),
+      Effect.ensuring(change((before) => ({ ...before, scan: null }))),
+    );
+
+    const jobRuns = (before: State) => before.job !== null && before.job.finishedAt === null;
+
+    const scan = lock.withPermits(1)(
+      Effect.gen(function* () {
+        yield* load;
+        const before = yield* current;
+        if (before.scan !== null) return;
+        if (jobRuns(before)) {
+          return yield* busy("Threadlines is clearing files. Scan again when it is done.");
+        }
+        const startedAt = yield* now;
+        yield* change((state) => ({
+          ...state,
+          scan: { startedAt, filesSeen: 0 },
+          scanError: null,
+        }));
+        yield* FiberHandle.run(scanFiber, runScan);
+      }),
+    );
+
+    const scanIfStale = Effect.gen(function* () {
+      const before = yield* current;
+      if (before.scan !== null || jobRuns(before)) return;
+      const age = before.report
+        ? (yield* Clock.currentTimeMillis) - Date.parse(before.report.scannedAt)
+        : Number.POSITIVE_INFINITY;
+      if (age < STALE_AFTER_MS || (yield* deps.onBattery)) return;
+      yield* scan;
+    }).pipe(Effect.ignore);
+
+    // ----- clearing ---------------------------------------------------------------
+
+    const keepJob = (job: StorageJob) =>
+      Effect.sync(() => {
+        jobs = [job, ...jobs.filter((other) => other.requestId !== job.requestId)];
+      }).pipe(
+        Effect.andThen(change((before) => ({ ...before, job }))),
+        Effect.andThen(Effect.suspend(() => deps.saved.writeJobs(jobs))),
+      );
+
+    /** Free space and the last line of the bar, after something changed. */
+    const settle = (report: StorageReport) =>
+      refreshSpace.pipe(
+        Effect.map((space) => {
+          const drive = space.drives.find((candidate) => candidate.id === report.drive.id);
+          return drive
+            ? { ...report, drive, categories: fillRest(report.categories, drive, deps.platform) }
+            : report;
+        }),
+        Effect.orElseSucceed(() => report),
+      );
+
+    const clearing = (first: StorageJob, picks: ReadonlyMap<string, ReadonlySet<string> | null>) =>
+      Effect.gen(function* () {
+        let job = first;
+        const update = (itemId: string, patch: Partial<StorageJobItem>) =>
+          Effect.suspend(() => {
+            job = {
+              ...job,
+              items: job.items.map((item) =>
+                item.itemId === itemId ? { ...item, ...patch } : item,
+              ),
+            };
+            return keepJob(job).pipe(
+              Effect.catchCause((cause) => Effect.logWarning("storage.job-not-saved", { cause })),
+            );
+          });
+        const looked = new Map<string, Collected>();
+        for (const { itemId } of first.items) {
+          const before = saved;
+          if (before === null) break;
+          yield* update(itemId, { status: "running" });
+          const source = deps.sources.find((entry) => entry.id === before.itemSources[itemId]);
+          const outcome = yield* Effect.gen(function* () {
+            if (!source) return skipped("Threadlines no longer knows this one. Scan again.");
+            const found = looked.get(source.id) ?? (yield* source.collect);
+            looked.set(source.id, found);
+            const clear = found.clear({
+              itemId,
+              partIds: picks.get(itemId) ?? null,
+              sizes: new Map(Object.entries(before.sizes)),
+              // Only for people watching, so it is not worth a write to disk.
+              progress: (message) =>
+                change((state) =>
+                  state.job === null
+                    ? state
+                    : {
+                        ...state,
+                        job: {
+                          ...state.job,
+                          items: state.job.items.map((item) =>
+                            item.itemId === itemId ? { ...item, message } : item,
+                          ),
+                        },
+                      },
+                ),
+            });
+            return yield* clear ?? Effect.succeed(skipped("There is nothing to clear any more."));
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.failCause(cause)
+                : Effect.logWarning("storage.clear-failed", { itemId, cause }).pipe(
+                    Effect.as(failedOutcome("Something went wrong while clearing this.")),
+                  ),
+            ),
+          );
+
+          const changed =
+            outcome.status === "done" ||
+            (outcome.freedBytes ?? 0) > 0 ||
+            (outcome.clearedPartIds?.length ?? 0) > 0;
+          if (outcome.refresh && source) {
+            const again = yield* source.collect;
+            looked.set(source.id, again);
+            const described = again.describe(new Map(Object.entries(before.sizes)));
+            const old = new Set(
+              Object.keys(before.itemSources).filter((id) => before.itemSources[id] === source.id),
+            );
+            yield* keepReport({
+              ...before,
+              report: yield* settle(replaceSource(before.report, old, described)),
+              itemLines: {
+                ...before.itemLines,
+                ...Object.fromEntries(
+                  described.items.map(({ item, lineIds }) => [item.id, lineIds]),
+                ),
+              },
+              itemSources: {
+                ...before.itemSources,
+                ...Object.fromEntries(described.items.map(({ item }) => [item.id, source.id])),
+              },
+            });
+          } else if (changed) {
+            const next = afterClearing(before.report, {
+              itemId,
+              freedBytes: outcome.freedBytes,
+              clearedPartIds: outcome.clearedPartIds ? new Set(outcome.clearedPartIds) : null,
+              lineIds: before.itemLines[itemId] ?? [],
+            });
+            yield* keepReport({
+              ...before,
+              report: yield* settle(shrinkItems(next, outcome.alsoShrinks ?? [])),
+            });
+          }
+          yield* update(itemId, {
+            status: outcome.status,
+            freedBytes: outcome.freedBytes,
+            ...(outcome.message ? { message: outcome.message } : {}),
+          });
+        }
+        job = { ...job, finishedAt: yield* now };
+        yield* keepJob(job).pipe(
+          Effect.catchCause((cause) => Effect.logWarning("storage.job-not-saved", { cause })),
+        );
+      });
+
+    const run: StorageInsightsShape["run"] = (input) =>
+      lock.withPermits(1)(
+        Effect.gen(function* () {
+          yield* load;
+          const again = jobs.find((job) => job.requestId === input.requestId);
+          if (again) return again;
+          const before = yield* current;
+          if (jobRuns(before)) {
+            return yield* busy("Threadlines is already clearing files on this computer.");
+          }
+          if (before.scan !== null) {
+            return yield* busy("Wait for the scan to finish, or stop it first.");
+          }
+          const report = before.report;
+          if (report === null || report.scanId !== input.scanId) return yield* stale();
+          const picks = new Map<string, ReadonlySet<string> | null>();
+          const items: StorageJobItem[] = [];
+          for (const { itemId, partIds } of input.items) {
+            const item = report.items.find((candidate) => candidate.id === itemId);
+            if (!item || item.cleared || picks.has(itemId)) return yield* stale();
+            const offered = item.parts.filter((part) => part.selectable).map((part) => part.id);
+            const picked = partIds ? offered.filter((id) => partIds.includes(id)) : offered;
+            if (offered.length > 0 && picked.length === 0) return yield* stale();
+            picks.set(itemId, offered.length > 0 ? new Set(picked) : null);
+            items.push({ itemId, title: item.title, status: "waiting", freedBytes: null });
+          }
+          const job: StorageJob = {
+            requestId: input.requestId,
+            startedAt: yield* now,
+            finishedAt: null,
+            items,
+          };
+          const earlier = jobs;
+          yield* keepJob(job).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("storage.job-not-saved", { cause }).pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    jobs = earlier;
+                  }),
+                ),
+                Effect.andThen(change((state) => ({ ...state, job: before.job }))),
+                Effect.andThen(
+                  failed("Threadlines could not write to its own folder, so nothing was cleared."),
+                ),
+              ),
+            ),
+          );
+          yield* clearing(job, picks).pipe(Effect.forkIn(scope));
+          return job;
+        }),
+      );
+
+    const useDrive: StorageInsightsShape["useDrive"] = ({ driveId }) =>
+      Effect.gen(function* () {
+        const { driveOffer } = yield* current;
+        if (driveOffer === null || driveOffer.driveId !== driveId) return yield* stale();
+        yield* deps.useDrive(driveOffer);
+        yield* change((before) => ({ ...before, driveOffer: null }));
+      });
+
+    const subscribe: StorageInsightsShape["subscribe"] = (input) =>
+      Stream.unwrap(
+        Effect.gen(function* () {
+          yield* load;
+          const space = yield* refreshSpace;
+          if ((yield* current).driveOffer === null) {
+            const driveOffer = yield* deps.offerDrive(space.drives);
+            yield* change((before) => ({ ...before, driveOffer }));
+          }
+          if (input.scanIfStale) yield* scanIfStale;
+          return SubscriptionRef.changes(state).pipe(
+            Stream.map((value) => ({ ...value, space: value.space ?? space })),
+          );
+        }),
+      );
+
+    return {
+      readSpace,
+      subscribe,
+      scan,
+      cancelScan: FiberHandle.clear(scanFiber),
+      run,
+      useDrive,
+    } satisfies StorageInsightsShape;
+  });
+
+/** Saved under its key already. */
+const withoutKey = (size: MeasuredSize): MeasuredSize => ({
+  path: size.path,
+  bytes: size.bytes,
+  files: size.files,
+  unreadable: size.unreadable,
+  exact: size.exact,
+  missing: size.missing,
+  children: size.children,
+  folders: size.folders,
+});

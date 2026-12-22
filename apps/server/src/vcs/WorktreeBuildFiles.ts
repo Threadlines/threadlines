@@ -45,6 +45,10 @@ export interface WorktreeBuildFilesShape {
   readonly survey: Effect.Effect<ReadonlyArray<WorktreeBuildFilesSurvey>, GitCommandError>;
   /** Checks everything again first. Returns once the folders are gone from the disk. */
   readonly clear: (input: ClearWorktreeInput) => Effect.Effect<ClearWorktreeResult>;
+  /** The main checkouts of the open projects, with only their Rust `target` folders in `folders`. */
+  readonly surveyProjects: Effect.Effect<ReadonlyArray<WorktreeBuildFilesSurvey>, GitCommandError>;
+  /** The user confirmed it. `path` is a project's main checkout. */
+  readonly clearProject: (input: { readonly path: string }) => Effect.Effect<ClearWorktreeResult>;
 }
 
 export class WorktreeBuildFiles extends Context.Service<
