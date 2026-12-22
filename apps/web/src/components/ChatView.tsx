@@ -529,6 +529,7 @@ import {
   buildThreadStartBootstrap,
   existingWorktreeCreateFields,
   firstWorkNeedsWorktree,
+  goalSavesModelPick,
 } from "./ChatView.logic";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { selectThreadBrowserState, useBrowserPanelStore } from "../browserPanelStore";
@@ -7863,10 +7864,21 @@ export default function ChatView(props: ChatViewProps) {
                   : null,
             })
           : undefined;
-        // Only save the composer picker's model onto the thread when creating
-        // a new goal for the thread's own agent; mutating an existing goal must
-        // stay on the provider that owns it rather than handing over mid-goal.
-        if (isServerThread && currentGoal === null && targetParticipantId === null) {
+        // The thread's own agent takes the composer's pick when it is saved; an
+        // added agent's was saved as it was picked.
+        if (
+          isServerThread &&
+          targetParticipantId === null &&
+          goalSavesModelPick({
+            hasGoal: currentGoal !== null,
+            status: input.status,
+            pickedInstanceId: goalModelSelection.instanceId,
+            goalInstanceId:
+              ownSessionInstanceId ??
+              currentGoal?.providerInstanceId ??
+              activeThread.modelSelection.instanceId,
+          })
+        ) {
           await persistThreadSettingsForNextTurn({
             threadId,
             createdAt: new Date().toISOString(),
@@ -7910,6 +7922,7 @@ export default function ChatView(props: ChatViewProps) {
       environmentId,
       isSendBusy,
       isServerThread,
+      ownSessionInstanceId,
       persistThreadSettingsForNextTurn,
       queryClient,
       roomsEnabled,

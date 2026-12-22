@@ -294,6 +294,82 @@ describe("ChatView (full app): first sends and worktree setup", () => {
     }
   });
 
+  it.each([
+    { picked: "another model", instanceId: "codex", saved: true },
+    // Taking it would hand the thread over and end the goal.
+    { picked: "a model on another account", instanceId: "codex_work", saved: false },
+  ])("resumes a paused goal with $picked picked", async ({ instanceId, saved }) => {
+    const codex = ProviderInstanceId.make("codex");
+    const base = createSnapshotForTargetUser({
+      targetMessageId: MessageId.make("paused-goal"),
+      targetText: "Earlier message",
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      configureFixture: (nextFixture) => {
+        withCodexModels(nextFixture);
+        const [provider] = nextFixture.serverConfig.providers;
+        nextFixture.serverConfig = {
+          ...nextFixture.serverConfig,
+          providers: [
+            provider!,
+            { ...provider!, instanceId: ProviderInstanceId.make("codex_work") },
+          ],
+        };
+      },
+      snapshot: {
+        ...base,
+        threads: base.threads.map((thread) => ({
+          ...thread,
+          modelSelection: createModelSelection(codex, "gpt-5.6-sol"),
+          session: { ...thread.session!, providerInstanceId: codex },
+          goal: {
+            threadId: THREAD_ID,
+            objective: "Get the flaky test green",
+            status: "paused" as const,
+            tokenBudget: null,
+            tokensUsed: 0,
+            timeUsedSeconds: 0,
+            createdAt: NOW_ISO,
+            updatedAt: NOW_ISO,
+            participantId: null,
+            provider: ProviderDriverKind.make("codex"),
+            providerInstanceId: codex,
+          },
+        })),
+      },
+      resolveRpc: (body) =>
+        body._tag === ORCHESTRATION_WS_METHODS.dispatchCommand
+          ? { sequence: fixture.snapshot.snapshotSequence + 1 }
+          : undefined,
+    });
+    try {
+      await waitForComposerEditor();
+      const pick = createModelSelection(ProviderInstanceId.make(instanceId), "gpt-6-astra");
+      useComposerDraftStore.getState().setModelSelection(THREAD_REF, pick);
+      await nextFrames(2);
+      await page.getByRole("button", { name: "Resume goal" }).click();
+
+      const sent = () =>
+        wsRequests.filter(
+          (request) =>
+            request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+            (request.type === "thread.meta.update" || request.type === "thread.goal.set"),
+        );
+      await vi.waitFor(
+        () => expect(sent().at(-1)).toMatchObject({ type: "thread.goal.set", status: "active" }),
+        { timeout: 8_000, interval: 16 },
+      );
+      // Saved first, so the resume runs on it.
+      expect(sent().slice(0, -1)).toMatchObject(
+        saved ? [{ type: "thread.meta.update", modelSelection: pick }] : [],
+      );
+      expect(sent()).toHaveLength(saved ? 2 : 1);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("starts a new thread as a room from the model picker when the computer has Rooms on", async () => {
     setDraftThreadWithoutWorktree();
     const mounted = await mountChatView({

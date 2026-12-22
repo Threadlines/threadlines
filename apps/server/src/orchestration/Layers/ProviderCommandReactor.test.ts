@@ -3330,6 +3330,19 @@ describe("ProviderCommandReactor", () => {
       expect(harness.runtimeSessions[0]?.providerInstanceId).toBe(source.instanceId);
     });
 
+    it("resumes a room agent's goal on the model just picked for it", async () => {
+      const { harness, existingGoal, setGoal, pickAccount, source } = await limitedRoom();
+      await existingGoal();
+      const starts = harness.startSession.mock.calls.length;
+      const picked = { ...source, model: "gpt-6-astra" };
+      await pickAccount(picked);
+
+      await setGoal({ status: "active" });
+
+      expect(harness.setThreadGoal.mock.calls[0]?.[0]).toMatchObject({ modelSelection: picked });
+      expect(harness.startSession).toHaveBeenCalledTimes(starts);
+    });
+
     it("sets a new goal on the account just picked for a room agent", async () => {
       const { harness, setGoal, pickAccount, backup } = await limitedRoom();
       await pickAccount(backup);
@@ -9564,6 +9577,78 @@ describe("ProviderCommandReactor", () => {
       | ProviderSessionStartInput
       | undefined;
     expect(restart?.providerInstanceId).toBe(ProviderInstanceId.make("codex"));
+  });
+
+  it("resumes a goal on the model saved since the last message", async () => {
+    const harness = await createHarness();
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-1");
+    const used = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.6-sol" };
+    const picked = { ...used, model: "gpt-6-astra" };
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-turn-start-goal-resume"),
+        threadId,
+        message: {
+          messageId: asMessageId("user-message-goal-resume"),
+          role: "user",
+          text: "first",
+          attachments: [],
+        },
+        modelSelection: used,
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: now,
+      }),
+    );
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.goal.state.set",
+        commandId: CommandId.make("cmd-goal-resume-paused"),
+        threadId,
+        goal: {
+          threadId,
+          objective: "Keep the test suite green",
+          status: "paused",
+          tokenBudget: null,
+          tokensUsed: 10,
+          timeUsedSeconds: 5,
+          createdAt: now,
+          updatedAt: now,
+          participantId: null,
+          providerInstanceId: used.instanceId,
+        },
+        createdAt: now,
+      }),
+    );
+
+    // The client saves the pick on the thread, then resumes.
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.meta.update",
+        commandId: CommandId.make("cmd-goal-resume-model"),
+        threadId,
+        modelSelection: picked,
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.goal.set",
+        commandId: CommandId.make("cmd-goal-resume"),
+        threadId,
+        status: "active",
+        createdAt: now,
+      }),
+    );
+
+    await waitFor(() => harness.setThreadGoal.mock.calls.length === 1);
+    expect(harness.setThreadGoal.mock.calls[0]?.[0]).toMatchObject({
+      status: "active",
+      modelSelection: picked,
+    });
+    expect(harness.startSession).toHaveBeenCalledTimes(1);
   });
 
   it("pauses an active goal when interrupting a turn so it cannot start another turn", async () => {
