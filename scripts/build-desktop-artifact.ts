@@ -953,14 +953,36 @@ const checkWindowsHelper = Effect.fn("checkWindowsHelper")(function* (
 });
 export const MAC_COMPUTER_USE_HELPER_BINARY_NAME = "threadlines-computer-use";
 export const MAC_COMPUTER_USE_HELPER_RESOURCE_PATH = `bin/${MAC_COMPUTER_USE_HELPER_BINARY_NAME}`;
+export const MAC_STORAGE_MEASURE_HELPER_RESOURCE_PATH = "bin/threadlines-storage-measure";
+
+interface MacHelper {
+  readonly label: string;
+  readonly resourcePath: string;
+  readonly buildScript: string;
+}
+
+/** Every one is built, staged, shipped and checked. notarize-after-sign.cjs keeps the same list. */
+export const MAC_HELPERS: ReadonlyArray<MacHelper> = [
+  {
+    label: "computer-use",
+    resourcePath: MAC_COMPUTER_USE_HELPER_RESOURCE_PATH,
+    buildScript: "apps/desktop/scripts/build-macos-computer-use.mjs",
+  },
+  {
+    label: "folder size",
+    resourcePath: MAC_STORAGE_MEASURE_HELPER_RESOURCE_PATH,
+    buildScript: "apps/desktop/scripts/build-macos-storage-measure.mjs",
+  },
+];
 
 /**
- * Checks `lipo -archs` output for the bundled macOS computer-use helper against
+ * Checks `lipo -archs` output for a bundled macOS helper against
  * the desktop build target arch. Returns null when valid, or an error message.
  */
 export function checkMacHelperArchitectures(
   lipoArchsOutput: string,
   targetArch: typeof BuildArch.Type,
+  label = "computer-use",
 ): string | null {
   const present = new Set(
     lipoArchsOutput
@@ -977,7 +999,7 @@ export function checkMacHelperArchitectures(
   const missing = required.filter((arch) => !present.has(arch));
   if (missing.length === 0) return null;
   const found = [...present].join(", ") || "none";
-  return `Bundled macOS computer-use helper is missing required architecture(s) [${missing.join(", ")}] for target '${targetArch}' (found: ${found}).`;
+  return `Bundled macOS ${label} helper is missing required architecture(s) [${missing.join(", ")}] for target '${targetArch}' (found: ${found}).`;
 }
 
 export function resolveMockUpdateServerUrl(mockUpdateServerPort: number | undefined): string {
@@ -1066,18 +1088,13 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       });
       macExtendInfo.CFBundleIconName = MAC_ADAPTIVE_ICON_NAME;
     }
-    // Ship the native Swift computer-use helper outside app.asar at
-    // Contents/Resources/bin/threadlines-computer-use so Electron can spawn it
-    // directly and @electron/osx-sign signs it with Hardened Runtime.
-    const stagedMacHelperPath = stageResourcePath(MAC_COMPUTER_USE_HELPER_RESOURCE_PATH);
-    const hasStagedMacHelper = yield* fs
-      .exists(stagedMacHelperPath)
-      .pipe(Effect.orElseSucceed(() => false));
-    if (hasStagedMacHelper) {
-      macExtraResources.push({
-        from: stagedMacHelperPath,
-        to: MAC_COMPUTER_USE_HELPER_RESOURCE_PATH,
-      });
+    // Ship the native helpers outside app.asar, in Contents/Resources/bin, so
+    // they can be spawned directly and @electron/osx-sign signs them with
+    // Hardened Runtime.
+    for (const helper of MAC_HELPERS) {
+      const stagedPath = stageResourcePath(helper.resourcePath);
+      const isStaged = yield* fs.exists(stagedPath).pipe(Effect.orElseSucceed(() => false));
+      if (isStaged) macExtraResources.push({ from: stagedPath, to: helper.resourcePath });
     }
     if (macExtraResources.length > 0) {
       macConfig.extraResources = macExtraResources;
@@ -1424,12 +1441,14 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
   // electron-builder is filtering out stageResourcesDir directory in the AppImage for production
   yield* fs.copy(stageResourcesDir, path.join(stageAppDir, "apps/desktop/prod-resources"));
 
-  // Build and stage the universal macOS computer-use Swift helper AFTER copying
-  // prod-resources so the binary ships once via extraResources (Contents/Resources/bin/)
+  // Build and stage the universal macOS helpers AFTER copying
+  // prod-resources so each binary ships once via extraResources (Contents/Resources/bin/)
   // and is never duplicated inside app.asar. Runs even under --skip-build because
   // release CI compiles shared JS bundles on Linux before packaging on macOS.
   if (options.platform === "mac") {
-    yield* stageMacComputerUseHelper(repoRoot, stageResourcesDir, options.arch, options.verbose);
+    for (const helper of MAC_HELPERS) {
+      yield* stageMacHelper(helper, repoRoot, stageResourcesDir, options.arch, options.verbose);
+    }
   } else if (options.platform === "win" && options.arch === "x64") {
     if (process.platform !== "win32" || process.arch !== "x64")
       return yield* new BuildScriptError({
@@ -1631,7 +1650,9 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
 
   if (options.platform === "mac") {
     yield* applyMacMinimumSystemVersion(stageDistDir, stageEntries);
-    yield* verifyPackagedMacComputerUseHelper(stageDistDir, stageEntries, options.arch);
+    for (const helper of MAC_HELPERS) {
+      yield* verifyPackagedMacHelper(helper, stageDistDir, stageEntries, options.arch);
+    }
   }
   if (options.platform === "linux") {
     yield* checkLinuxLibraryFloor(stageDistDir, stageEntries);
@@ -1661,10 +1682,11 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
 });
 
 /**
- * Builds the universal macOS computer-use Swift helper (`arm64` + `x86_64`) and
- * stages it into `<stageResourcesDir>/bin/threadlines-computer-use`.
+ * Builds one universal macOS helper (`arm64` + `x86_64`) and stages it into
+ * `<stageResourcesDir>/bin`.
  */
-const stageMacComputerUseHelper = Effect.fn("stageMacComputerUseHelper")(function* (
+const stageMacHelper = Effect.fn("stageMacHelper")(function* (
+  helper: MacHelper,
   repoRoot: string,
   stageResourcesDir: string,
   targetArch: typeof BuildArch.Type,
@@ -1672,14 +1694,14 @@ const stageMacComputerUseHelper = Effect.fn("stageMacComputerUseHelper")(functio
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const buildScriptPath = path.join(repoRoot, "apps/desktop/scripts/build-macos-computer-use.mjs");
+  const buildScriptPath = path.join(repoRoot, helper.buildScript);
   const builtBinaryPath = path.join(
     repoRoot,
     "apps/desktop/dist-native",
-    MAC_COMPUTER_USE_HELPER_BINARY_NAME,
+    path.basename(helper.resourcePath),
   );
 
-  yield* Effect.log("[desktop-artifact] Building universal macOS computer-use helper...");
+  yield* Effect.log(`[desktop-artifact] Building universal macOS ${helper.label} helper...`);
   yield* runCommand(
     ChildProcess.make(process.execPath, [buildScriptPath, "--universal"], {
       cwd: repoRoot,
@@ -1689,7 +1711,7 @@ const stageMacComputerUseHelper = Effect.fn("stageMacComputerUseHelper")(functio
 
   if (!(yield* fs.exists(builtBinaryPath))) {
     return yield* new BuildScriptError({
-      message: `Missing built macOS computer-use helper at ${builtBinaryPath}.`,
+      message: `Missing built macOS ${helper.label} helper at ${builtBinaryPath}.`,
     });
   }
 
@@ -1699,17 +1721,17 @@ const stageMacComputerUseHelper = Effect.fn("stageMacComputerUseHelper")(functio
       stderr: "pipe",
     }),
   );
-  const archProblem = checkMacHelperArchitectures(archs, targetArch);
+  const archProblem = checkMacHelperArchitectures(archs, targetArch, helper.label);
   if (archProblem !== null) {
     return yield* new BuildScriptError({ message: archProblem });
   }
 
-  const stagedHelperPath = path.join(stageResourcesDir, MAC_COMPUTER_USE_HELPER_RESOURCE_PATH);
+  const stagedHelperPath = path.join(stageResourcesDir, helper.resourcePath);
   yield* fs.makeDirectory(path.dirname(stagedHelperPath), { recursive: true });
   yield* fs.copyFile(builtBinaryPath, stagedHelperPath);
   yield* fs.chmod(stagedHelperPath, 0o755);
   yield* Effect.log(
-    `[desktop-artifact] Staged universal macOS computer-use helper (${archs.trim()}) at ${MAC_COMPUTER_USE_HELPER_RESOURCE_PATH}.`,
+    `[desktop-artifact] Staged universal macOS ${helper.label} helper (${archs.trim()}) at ${helper.resourcePath}.`,
   );
 });
 
@@ -1738,64 +1760,63 @@ const runCommandCaptureStdout = Effect.fn("runCommandCaptureStdout")(function* (
 });
 
 /**
- * Verifies that every packaged macOS `.app` bundle carries an executable
- * `Contents/Resources/bin/threadlines-computer-use` covering the target arch.
+ * Verifies that every packaged macOS `.app` bundle carries the helper,
+ * executable and covering the target arch.
  */
-const verifyPackagedMacComputerUseHelper = Effect.fn("verifyPackagedMacComputerUseHelper")(
-  function* (
-    stageDistDir: string,
-    stageEntries: ReadonlyArray<string>,
-    targetArch: typeof BuildArch.Type,
-  ) {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    let checkedApps = 0;
-    for (const entry of stageEntries.filter((name) => name.startsWith("mac"))) {
-      const appNames = yield* fs
-        .readDirectory(path.join(stageDistDir, entry))
-        .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
-      for (const appName of appNames.filter((name) => name.endsWith(".app"))) {
-        checkedApps += 1;
-        const helperPath = path.join(
-          stageDistDir,
-          entry,
-          appName,
-          "Contents",
-          "Resources",
-          MAC_COMPUTER_USE_HELPER_RESOURCE_PATH,
-        );
-        if (!(yield* fs.exists(helperPath))) {
-          return yield* new BuildScriptError({
-            message: `Packaged macOS app ${appName} is missing ${MAC_COMPUTER_USE_HELPER_RESOURCE_PATH}.`,
-          });
-        }
-        yield* Effect.try({
-          try: () => nodeFsAccessSync(helperPath, nodeFsConstants.X_OK),
-          catch: (cause) =>
-            new BuildScriptError({
-              message: `Packaged macOS helper at ${helperPath} is not executable.`,
-              cause,
-            }),
+const verifyPackagedMacHelper = Effect.fn("verifyPackagedMacHelper")(function* (
+  helper: MacHelper,
+  stageDistDir: string,
+  stageEntries: ReadonlyArray<string>,
+  targetArch: typeof BuildArch.Type,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  let checkedApps = 0;
+  for (const entry of stageEntries.filter((name) => name.startsWith("mac"))) {
+    const appNames = yield* fs
+      .readDirectory(path.join(stageDistDir, entry))
+      .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+    for (const appName of appNames.filter((name) => name.endsWith(".app"))) {
+      checkedApps += 1;
+      const helperPath = path.join(
+        stageDistDir,
+        entry,
+        appName,
+        "Contents",
+        "Resources",
+        helper.resourcePath,
+      );
+      if (!(yield* fs.exists(helperPath))) {
+        return yield* new BuildScriptError({
+          message: `Packaged macOS app ${appName} is missing ${helper.resourcePath}.`,
         });
-        const archs = yield* runCommandCaptureStdout(
-          ChildProcess.make("lipo", ["-archs", helperPath], {
-            stdout: "pipe",
-            stderr: "pipe",
+      }
+      yield* Effect.try({
+        try: () => nodeFsAccessSync(helperPath, nodeFsConstants.X_OK),
+        catch: (cause) =>
+          new BuildScriptError({
+            message: `Packaged macOS helper at ${helperPath} is not executable.`,
+            cause,
           }),
-        );
-        const archProblem = checkMacHelperArchitectures(archs, targetArch);
-        if (archProblem !== null) {
-          return yield* new BuildScriptError({ message: archProblem });
-        }
+      });
+      const archs = yield* runCommandCaptureStdout(
+        ChildProcess.make("lipo", ["-archs", helperPath], {
+          stdout: "pipe",
+          stderr: "pipe",
+        }),
+      );
+      const archProblem = checkMacHelperArchitectures(archs, targetArch, helper.label);
+      if (archProblem !== null) {
+        return yield* new BuildScriptError({ message: archProblem });
       }
     }
-    if (checkedApps === 0) {
-      return yield* new BuildScriptError({
-        message: `Found no packaged macOS .app bundle in ${stageDistDir} to verify ${MAC_COMPUTER_USE_HELPER_RESOURCE_PATH}.`,
-      });
-    }
-  },
-);
+  }
+  if (checkedApps === 0) {
+    return yield* new BuildScriptError({
+      message: `Found no packaged macOS .app bundle in ${stageDistDir} to verify ${helper.resourcePath}.`,
+    });
+  }
+});
 
 /**
  * Names the oldest macOS in the update manifests, failing the build when the
