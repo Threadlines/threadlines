@@ -21,6 +21,30 @@ export function stripTerminalControlSequences(text: string): string {
   return text.replace(TERMINAL_CONTROL_SEQUENCE_PATTERN, "");
 }
 
+/** How a command's last line reads when it has stopped to ask for something:
+ *  a yes/no choice, a credential, a key press, a "Continue?" question, or a
+ *  question drawn by a prompt library ("? Project name"). */
+const INPUT_PROMPT_PATTERNS: ReadonlyArray<RegExp> = [
+  /[[(](?:y|y(?:es)?\s*\/\s*no?(?:[\s/].*)?)[\])]\s*[:?>]?\s*$/iu,
+  /\b(?:password|passphrase|passcode|username|otp|one-time code|verification code)(?:\s+(?:for|to|again)\b.*|\s*\(.*\))?\s*:\s*$/iu,
+  /^[^\p{L}\p{N}]*press (?:enter|return|any key)\b/iu,
+  /\b(?:continue|proceed|overwrite|override|remove|delete|replace|are you sure)\b[^?]*\?\s*$/iu,
+  // Capitalized words, so a line of code like `? Effect.void` is not one.
+  /^\?\s\p{Lu}\p{Ll}*\s[^(){}=;]*$/u,
+];
+
+/** A test runner's or a finished step's mark. Whatever its line says is a result. */
+const RESULT_MARK_PATTERN = /^\s*[✓✔√✗✘×✖]/u;
+
+/** Whether a command's newest printed line asks the person running it for something. */
+export function looksLikeInputPrompt(line: string | null): boolean {
+  return (
+    line !== null &&
+    !RESULT_MARK_PATTERN.test(line) &&
+    INPUT_PROMPT_PATTERNS.some((pattern) => pattern.test(line))
+  );
+}
+
 const MAX_LINE_CHARS = 240;
 
 /**

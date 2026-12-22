@@ -5084,10 +5084,6 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
     row.commands,
     { active: isWorking && !waitingOnUser },
   );
-  const stalledHadOutput =
-    stalledCommand !== null &&
-    (Boolean(stalledCommand.command.streamedOutput?.trim()) ||
-      stalledCommand.silentSinceMs > Date.parse(stalledCommand.command.startedAt));
   const stalledNamed =
     stalledCommand !== null &&
     (stalledCommand.hasSiblings || row.label !== stalledCommand.command.label);
@@ -5168,27 +5164,35 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
             {commandOutputLine}
           </p>
         ) : null}
+        {/* A long silence is normal (a CI wait, output sent to a file), so it
+            reads as a plain fact. Amber is kept for a command whose last line
+            asks for something, since the agent can't answer it. */}
         {stalledCommand ? (
           <p
             ref={detailEntranceRef}
-            className="flex min-w-0 items-center gap-1.5 pl-[19px] text-[11px] leading-4 text-warning-foreground"
-            data-turn-working-stall="true"
+            className={cn(
+              "flex min-w-0 items-center gap-1.5 pl-[19px] text-[11px] leading-4",
+              stalledCommand.awaitingInput ? "text-warning-foreground" : "text-muted-foreground",
+            )}
+            data-turn-working-stall={stalledCommand.awaitingInput ? "input" : "quiet"}
           >
             {stalledNamed ? (
-              <>
-                <span className="min-w-0 truncate" title={stalledCommand.command.label}>
-                  {stalledCommand.command.label}
-                </span>
-                <span className="shrink-0 text-muted-foreground/35 select-none">·</span>
-              </>
+              <span className="min-w-0 truncate" title={stalledCommand.command.label}>
+                {stalledCommand.command.label}
+              </span>
+            ) : stalledCommand.awaitingInput ? null : (
+              <span className="min-w-0 truncate">Still running</span>
+            )}
+            {stalledNamed || !stalledCommand.awaitingInput ? (
+              <span className="shrink-0 text-muted-foreground/35 select-none">·</span>
             ) : null}
-            <span className="shrink-0">
-              {stalledNamed ? "no" : "No"}
-              {stalledHadOutput ? " new" : ""} output for{" "}
-              <span className="tabular-nums">{stalledCommand.silentMinutes}m</span>
-            </span>
-            <span className="shrink-0 text-muted-foreground/35 select-none">·</span>
-            <span className="min-w-0 truncate">may be waiting for input</span>
+            {stalledCommand.awaitingInput ? (
+              <span className="shrink-0">{stalledNamed ? "may" : "May"} be waiting for input</span>
+            ) : (
+              <span className="shrink-0">
+                no output for <span className="tabular-nums">{stalledCommand.silentMinutes}m</span>
+              </span>
+            )}
             {onInterrupt ? (
               <>
                 <span className="shrink-0 text-muted-foreground/35 select-none">·</span>
