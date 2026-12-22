@@ -5,8 +5,6 @@ import type {
 } from "@threadlines/contracts";
 import { awaitsTestsDecision, verificationChecksOf } from "@threadlines/shared/threadVerification";
 import {
-  CheckIcon,
-  ChevronRightIcon,
   CircleDashedIcon,
   GitPullRequestIcon,
   LoaderIcon,
@@ -15,7 +13,6 @@ import {
   ReceiptTextIcon,
   TriangleAlertIcon,
   Undo2Icon,
-  XIcon,
 } from "lucide-react";
 import { memo, useId, useState } from "react";
 
@@ -23,9 +20,19 @@ import { cn } from "~/lib/utils";
 import { formatDuration } from "../../session-logic";
 import { Button } from "../ui/button";
 import { TickingText } from "../ui/TickingText";
+import type { AgentCheck } from "./agentChecks.logic";
+import { AgentChecks, type SaveCheckActions } from "./AgentChecks";
+import {
+  FailedGlyph,
+  PassedGlyph,
+  ReceiptRow,
+  ROW_BUTTON_CLASS,
+  RowChevron,
+  RowOutput,
+  TONE_CLASS,
+} from "./ReceiptRow";
 import {
   type ReceiptNote,
-  type ReceiptTone,
   checkRowWords,
   codeChangedSince,
   isFinalFailure,
@@ -46,6 +53,8 @@ export interface VerificationActions {
   readonly agentName: string | null;
   /** The computer the checks ran on. */
   readonly computerLabel: string;
+  /** Null where the project can't get another check. */
+  readonly saveCheck: SaveCheckActions | null;
   readonly onRun: () => void;
   readonly onCancel: () => void;
   readonly onTogglePaused: (paused: boolean) => void;
@@ -58,13 +67,6 @@ export interface VerificationActions {
   ) => void;
 }
 
-const TONE_CLASS: Record<ReceiptTone, string> = {
-  success: "text-success-foreground",
-  warning: "text-warning-foreground",
-  error: "text-destructive-foreground",
-  muted: "text-muted-foreground",
-};
-
 export function formatElapsedSince(startedAt: string, nowMs: number): string {
   const startedMs = Date.parse(startedAt);
   const totalSeconds = Number.isNaN(startedMs)
@@ -75,12 +77,8 @@ export function formatElapsedSince(startedAt: string, nowMs: number): string {
 }
 
 function CheckGlyph({ run, check }: CheckRowProps) {
-  if (check.status === "passed") {
-    return <CheckIcon aria-hidden="true" className="size-3.5 text-success-foreground" />;
-  }
-  if (check.status === "failed") {
-    return <XIcon aria-hidden="true" className="size-3.5 text-destructive-foreground" />;
-  }
+  if (check.status === "passed") return <PassedGlyph />;
+  if (check.status === "failed") return <FailedGlyph />;
   return check.status === "running" && run.status === "running" ? (
     <LoaderIcon
       aria-hidden="true"
@@ -96,91 +94,34 @@ interface CheckRowProps {
   readonly check: OrchestrationVerificationCheck;
 }
 
-/** On a narrow card the command moves under the name. */
-const ROW_CLASS =
-  "grid w-full grid-cols-[14px_minmax(0,1fr)_auto_14px] items-center gap-x-2 px-3 py-2 text-left @lg:py-1.5";
-
 function CheckRow({ run, check, stale }: CheckRowProps & { readonly stale: boolean }) {
-  const detailId = useId();
-  const [toggled, setToggled] = useState<boolean | null>(null);
   const words = checkRowWords(run, check);
-  const output = check.outputTail?.trim() ?? "";
-  const canOpen = check.status === "passed" || check.status === "failed";
-  const open = canOpen && (toggled ?? check.status === "failed");
-  const row = (
-    <>
-      <CheckGlyph run={run} check={check} />
-      <span className={cn("min-w-0 @lg:flex @lg:items-baseline @lg:gap-2", stale && "opacity-70")}>
-        <span className="block truncate text-foreground @lg:shrink-0">{check.scriptName}</span>
-        {check.command !== check.scriptName ? (
-          <span className="block truncate font-mono text-[11px] text-muted-foreground">
-            {check.command}
-          </span>
-        ) : null}
-      </span>
-      <span className={cn("flex items-baseline gap-2 whitespace-nowrap", stale && "opacity-70")}>
-        <span className={TONE_CLASS[words.tone]}>{words.text}</span>
-        <span className="font-mono text-[11px] text-muted-foreground tabular-nums min-w-10 text-right">
-          {canOpen && check.durationMs != null ? (
-            formatDuration(check.durationMs)
-          ) : check.status === "running" && run.status === "running" ? (
-            <TickingText
-              active
-              compute={() => formatElapsedSince(check.startedAt ?? run.startedAt, Date.now())}
-            />
-          ) : null}
-        </span>
-      </span>
-      {canOpen ? (
-        <ChevronRightIcon
-          aria-hidden="true"
-          className={cn(
-            "size-3.5 text-muted-foreground transition-transform motion-reduce:transition-none",
-            open && "rotate-90",
-          )}
-        />
-      ) : null}
-    </>
-  );
+  const ended = check.status === "passed" || check.status === "failed";
   return (
-    <div
+    <ReceiptRow
       data-verification-check={check.scriptId}
       data-verification-check-status={check.status}
-      className="relative not-first:before:pointer-events-none not-first:before:absolute not-first:before:top-0 not-first:before:right-0 not-first:before:left-8.5 not-first:before:h-px not-first:before:bg-group-divider"
-    >
-      {canOpen ? (
-        <button
-          type="button"
-          aria-expanded={open}
-          aria-controls={detailId}
-          data-scroll-anchor-ignore
-          onClick={() => setToggled(!open)}
-          className={cn(
-            ROW_CLASS,
-            "cursor-pointer transition-colors select-none hover:bg-muted/40 focus-ring",
-          )}
-        >
-          {row}
-        </button>
-      ) : (
-        <div className={ROW_CLASS}>{row}</div>
-      )}
-      {open ? (
-        <div id={detailId} className="px-3 pt-0.5 pb-3 @lg:pl-8.5">
-          {output.length > 0 ? (
-            <pre
-              data-verification-output="true"
-              className="mb-1.5 max-h-56 overflow-auto rounded-md bg-muted/50 px-2.5 py-2 font-mono text-[11px] leading-relaxed break-words whitespace-pre-wrap text-foreground"
-            >
-              {output}
-            </pre>
-          ) : null}
-          <p className="text-xs text-pretty text-muted-foreground">
-            {output.length > 0 ? words.detail : `No output. ${words.detail ?? ""}`}
-          </p>
-        </div>
-      ) : null}
-    </div>
+      glyph={<CheckGlyph run={run} check={check} />}
+      name={check.scriptName}
+      command={check.command === check.scriptName ? null : check.command}
+      result={words.text}
+      tone={words.tone}
+      time={
+        ended && check.durationMs != null ? (
+          formatDuration(check.durationMs)
+        ) : check.status === "running" && run.status === "running" ? (
+          <TickingText
+            active
+            compute={() => formatElapsedSince(check.startedAt ?? run.startedAt, Date.now())}
+          />
+        ) : null
+      }
+      faded={stale}
+      startsOpen={check.status === "failed"}
+      detail={
+        ended ? <RowOutput output={check.outputTail?.trim() ?? ""} text={words.detail} /> : null
+      }
+    />
   );
 }
 
@@ -344,11 +285,16 @@ export const VerificationCheckCard = memo(function VerificationCheckCard({
   isLatestRun,
   actions,
   formatTime,
+  agentChecks,
+  agentName,
 }: {
   readonly run: OrchestrationVerificationRun;
   readonly isLatestRun: boolean;
   readonly actions: VerificationActions | null;
   readonly formatTime: (iso: string) => string;
+  /** What the turn's agent ran itself, and who that is. */
+  readonly agentChecks: ReadonlyArray<AgentCheck>;
+  readonly agentName: string | null;
 }) {
   const bodyId = useId();
   const [toggled, setToggled] = useState<boolean | null>(null);
@@ -373,7 +319,10 @@ export const VerificationCheckCard = memo(function VerificationCheckCard({
         aria-controls={bodyId}
         data-scroll-anchor-ignore
         onClick={() => setToggled(!open)}
-        className="flex w-full min-w-0 cursor-pointer items-center gap-2 px-3 py-2 text-left transition-colors select-none hover:bg-muted/40 focus-ring"
+        className={cn(
+          "flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left",
+          ROW_BUTTON_CLASS,
+        )}
       >
         <ReceiptTextIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
         <span className="shrink-0 font-semibold text-foreground">Receipt</span>
@@ -393,13 +342,7 @@ export const VerificationCheckCard = memo(function VerificationCheckCard({
             {commit.slice(0, 7)}
           </span>
         )}
-        <ChevronRightIcon
-          aria-hidden="true"
-          className={cn(
-            "size-3.5 shrink-0 text-muted-foreground transition-transform motion-reduce:transition-none",
-            open && "rotate-90",
-          )}
-        />
+        <RowChevron open={open} />
       </button>
       {open ? (
         <div id={bodyId}>
@@ -411,6 +354,14 @@ export const VerificationCheckCard = memo(function VerificationCheckCard({
               <CheckRow key={check.scriptId} run={run} check={check} stale={stale} />
             ))}
           </div>
+          {agentChecks.length > 0 ? (
+            <AgentChecks
+              checks={agentChecks}
+              agentName={agentName}
+              save={actions?.saveCheck ?? null}
+              besideReceipt
+            />
+          ) : null}
           {isLatestRun && actions !== null ? (
             <ReceiptFooter run={run} actions={actions} formatTime={formatTime} />
           ) : null}
