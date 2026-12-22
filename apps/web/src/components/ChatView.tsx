@@ -73,6 +73,7 @@ import { projectScriptRuntimeEnv, verifyProjectScript } from "@threadlines/share
 import {
   buildManualVerificationFixPrompt,
   isVerificationRunning,
+  verificationFixMessageId,
 } from "@threadlines/shared/threadVerification";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import { formatForkSourceExcerpt, truncate } from "@threadlines/shared/String";
@@ -10197,33 +10198,69 @@ export default function ChatView(props: ChatViewProps) {
   const verificationPaused =
     activeThread?.verification?.paused ?? activeThread?.verificationPaused ?? false;
 
-  const runThreadVerification = useCallback(() => {
-    if (
-      !activeThread ||
-      !isServerThread ||
-      activeThread.archivedAt !== null ||
-      !activeVerifyScript
-    ) {
-      return;
-    }
-    const api = readEnvironmentApi(environmentId);
-    if (!api) return;
-    void api.orchestration
-      .dispatchCommand({
-        type: "thread.verification.run",
-        commandId: newCommandId(),
-        threadId: activeThread.id,
-        createdAt: new Date().toISOString(),
-      })
-      .catch((error) => {
-        toastManager.add(
-          failureNotice({
-            title: "Couldn't run verification",
-            error,
-          }),
-        );
-      });
-  }, [activeThread, activeVerifyScript, environmentId, isServerThread]);
+  const requestThreadVerification = useCallback(
+    (undoTestsOf?: OrchestrationVerificationRun) => {
+      if (
+        !activeThread ||
+        !isServerThread ||
+        activeThread.archivedAt !== null ||
+        !activeVerifyScript
+      ) {
+        return;
+      }
+      const api = readEnvironmentApi(environmentId);
+      if (!api) return;
+      void api.orchestration
+        .dispatchCommand({
+          type: "thread.verification.run",
+          commandId: newCommandId(),
+          threadId: activeThread.id,
+          ...(undoTestsOf !== undefined ? { undoTestsOfRunId: undoTestsOf.runId } : {}),
+          createdAt: new Date().toISOString(),
+        })
+        .catch((error) => {
+          toastManager.add(
+            failureNotice({
+              title:
+                undoTestsOf !== undefined
+                  ? "Couldn't undo the test changes"
+                  : "Couldn't run verification",
+              error,
+            }),
+          );
+        });
+    },
+    [activeThread, activeVerifyScript, environmentId, isServerThread],
+  );
+  const runThreadVerification = useCallback(
+    () => requestThreadVerification(),
+    [requestThreadVerification],
+  );
+
+  const keepVerificationTests = useCallback(
+    (run: OrchestrationVerificationRun) => {
+      if (!activeThread || !isServerThread || activeThread.archivedAt !== null) return;
+      const api = readEnvironmentApi(environmentId);
+      if (!api) return;
+      void api.orchestration
+        .dispatchCommand({
+          type: "thread.verification.tests.keep",
+          commandId: newCommandId(),
+          threadId: activeThread.id,
+          runId: run.runId,
+          createdAt: new Date().toISOString(),
+        })
+        .catch((error) => {
+          toastManager.add(
+            failureNotice({
+              title: "Couldn't keep the test changes",
+              error,
+            }),
+          );
+        });
+    },
+    [activeThread, environmentId, isServerThread],
+  );
 
   const cancelThreadVerification = useCallback(() => {
     if (!activeThread || !isServerThread) return;
@@ -10286,7 +10323,7 @@ export default function ChatView(props: ChatViewProps) {
           commandId: newCommandId(),
           threadId: activeThread.id,
           message: {
-            messageId: newMessageId(),
+            messageId: verificationFixMessageId(run.runId, newMessageId()),
             role: "user",
             text: buildManualVerificationFixPrompt(run),
             attachments: [],
@@ -10323,6 +10360,8 @@ export default function ChatView(props: ChatViewProps) {
             onCancel: cancelThreadVerification,
             onTogglePaused: toggleThreadVerificationPaused,
             onAskAgentToFix: askAgentToFixVerification,
+            onUndoTests: requestThreadVerification,
+            onKeepTests: keepVerificationTests,
           }
         : null,
     [
@@ -10331,6 +10370,8 @@ export default function ChatView(props: ChatViewProps) {
       canControlVerification,
       cancelThreadVerification,
       isWorking,
+      keepVerificationTests,
+      requestThreadVerification,
       runThreadVerification,
       toggleThreadVerificationPaused,
       verificationPaused,

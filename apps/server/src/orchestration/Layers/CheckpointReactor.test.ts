@@ -553,6 +553,14 @@ describe("CheckpointReactor", () => {
             ? Promise.reject(new Error("Harness runtime is unavailable."))
             : runtime.runPromise(checkpointStore.captureCheckpoint(input)),
       },
+      undoTurnPaths: (threadId: ThreadId, turnId: TurnId, paths: string[]) =>
+        runtime === null
+          ? Promise.reject(new Error("Harness runtime is unavailable."))
+          : runtime.runPromise(
+              Effect.flatMap(Effect.service(CheckpointRevert), (revert) =>
+                revert.undoTurnPaths({ threadId, edits: [{ turnId, paths }] }),
+              ),
+            ),
       getRevertPlan: (input: { threadId: ThreadId; turnCount: number }) =>
         runtime === null
           ? Promise.reject(new Error("Harness runtime is unavailable."))
@@ -2544,6 +2552,94 @@ describe("CheckpointReactor", () => {
       conflictPathCount: 0,
       unattributedPathCount: 1,
     });
+  });
+
+  it("undoes a turn's edits to chosen paths, all or none, back to how the user left them", async () => {
+    const harness = await createHarness({ seedFilesystemCheckpoints: false });
+    const threadId = ThreadId.make("thread-1");
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const write = (name: string, text: string) =>
+      fs.writeFileSync(path.join(harness.cwd, name), text, "utf8");
+    const read = (name: string) =>
+      fs.readFileSync(path.join(harness.cwd, name), "utf8").replaceAll("\r\n", "\n");
+
+    write("a.test.ts", "from the turn before\n");
+    write("old.test.ts", "one\ntwo\nthree\n");
+    write("gone.test.ts", "still needed\n");
+    await harness.checkpointStore.captureCheckpoint({
+      cwd: harness.cwd,
+      checkpointRef: checkpointRefForThreadTurn(threadId, 0),
+    });
+    // The user's own edit, made between the two turns.
+    write("a.test.ts", "strict\n");
+    await harness.checkpointStore.captureCheckpoint({
+      cwd: harness.cwd,
+      checkpointRef: checkpointPreTurnRefForThreadTurn(threadId, asTurnId("turn-1")),
+    });
+    write("README.md", "v2\n");
+    write("a.test.ts", "loose\n");
+    fs.renameSync(path.join(harness.cwd, "old.test.ts"), path.join(harness.cwd, "old.ts"));
+    fs.rmSync(path.join(harness.cwd, "gone.test.ts"));
+    await harness.checkpointStore.captureCheckpoint({
+      cwd: harness.cwd,
+      checkpointRef: checkpointRefForThreadTurn(threadId, 1),
+    });
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.diff.complete",
+        commandId: CommandId.make("cmd-undo-paths-diff"),
+        threadId,
+        turnId: asTurnId("turn-1"),
+        completedAt: createdAt,
+        checkpointRef: checkpointRefForThreadTurn(threadId, 1),
+        status: "ready",
+        files: [
+          { path: "README.md", kind: "modified", additions: 1, deletions: 1 },
+          { path: "a.test.ts", kind: "modified", additions: 1, deletions: 1 },
+          { path: "gone.test.ts", kind: "delete", additions: 0, deletions: 1 },
+          {
+            path: "old.ts",
+            previousPath: "old.test.ts",
+            kind: "modified",
+            additions: 0,
+            deletions: 0,
+          },
+        ],
+        checkpointTurnCount: 1,
+        completesTurn: true,
+        createdAt,
+      }),
+    );
+
+    const undo = () =>
+      harness.undoTurnPaths(threadId, asTurnId("turn-1"), [
+        "a.test.ts",
+        "gone.test.ts",
+        "old.ts",
+        "old.test.ts",
+      ]);
+
+    write("a.test.ts", "loose\nand worked on since\n");
+    expect(await undo()).toBe("This file changed since that turn: a.test.ts");
+    expect(fs.existsSync(path.join(harness.cwd, "gone.test.ts"))).toBe(false);
+
+    write("a.test.ts", "loose\n");
+    expect(await undo()).toBeNull();
+    expect(read("a.test.ts")).toBe("strict\n");
+    expect(read("gone.test.ts")).toBe("still needed\n");
+    expect(read("old.test.ts")).toBe("one\ntwo\nthree\n");
+    expect(fs.existsSync(path.join(harness.cwd, "old.ts"))).toBe(false);
+    expect(read("README.md")).toBe("v2\n");
+
+    // Falling back to the turn before would lose the user's own edit.
+    runGit(harness.cwd, [
+      "update-ref",
+      "-d",
+      checkpointPreTurnRefForThreadTurn(threadId, asTurnId("turn-1")),
+    ]);
+    write("a.test.ts", "loose\n");
+    expect(await undo()).toBe("The snapshot from before that turn is missing.");
+    expect(read("a.test.ts")).toBe("loose\n");
   });
 
   it("keeps overlapping foreign edits as conflicts instead of overwriting them", async () => {

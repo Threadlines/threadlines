@@ -2463,7 +2463,15 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     standaloneVerificationRuns,
     latestVisibleVerificationRunId,
   } = useMemo(() => {
-    const visibleRuns = (verification?.runs ?? []).filter((run) => run.status !== "skipped");
+    // One card per turn: a check that ran again takes the older run's place.
+    const visibleRuns = (verification?.runs ?? []).filter(
+      (run, index, runs) =>
+        run.status !== "skipped" &&
+        !runs.some(
+          (later, laterIndex) =>
+            laterIndex > index && later.status !== "skipped" && later.turnId === run.turnId,
+        ),
+    );
     if (visibleRuns.length === 0) {
       return {
         verificationRunsByAssistantMessageId: new Map<

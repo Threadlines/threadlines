@@ -6,7 +6,12 @@
  * thing, can never alert twice. Whether an alert still holds is checked
  * again right before it goes out (PushAlerts), from the thread as it is then.
  */
-import type { OrchestrationEvent, PushAlertKind, ThreadId } from "@threadlines/contracts";
+import type {
+  OrchestrationEvent,
+  PushAlertKind,
+  ThreadId,
+  VerificationFailureCause,
+} from "@threadlines/contracts";
 import {
   APPROVAL_ACTIVITY_KINDS,
   extractPendingRequestId,
@@ -28,7 +33,8 @@ export type PushAlertReason =
   | "restart"
   | "start-failed"
   | "side-failed"
-  | "verification-failed";
+  | "verification-failed"
+  | "verification-tests";
 
 export interface PushAlertIntent {
   readonly alertId: string;
@@ -215,11 +221,19 @@ export function pushAlertActionsForEvent(
     case "thread.verification-finished": {
       const { threadId, runId, turnId, status, willRetry, exitCode, timedOut } = event.payload;
       if (status !== "failed" || willRetry) return [];
-      const detail = timedOut
-        ? "Check timed out"
-        : exitCode !== null
-          ? `Exit code ${exitCode}`
-          : null;
+      // The same run again, after the user already looked at it.
+      if (
+        event.payload.testsDecision !== undefined ||
+        event.payload.testsUndoFailed !== undefined
+      ) {
+        return [];
+      }
+      const cause = event.payload.failureCause ?? null;
+      const testsChanged = cause === "tests_changed";
+      const detail = testsChanged
+        ? null
+        : ((cause && VERIFICATION_CAUSE_DETAIL[cause]) ??
+          (timedOut ? "Check timed out" : exitCode !== null ? `Exit code ${exitCode}` : null));
       return [
         ...(turnId !== null
           ? [{ type: "suppress" as const, alertId: turnAlertId(turnId), threadId }]
@@ -228,8 +242,8 @@ export function pushAlertActionsForEvent(
           occurredAt: event.occurredAt,
           alertId: `verification:${runId}`,
           threadId,
-          kind: "failed",
-          reason: "verification-failed",
+          kind: testsChanged ? "needs_you" : "failed",
+          reason: testsChanged ? "verification-tests" : "verification-failed",
           subjectId: runId,
           detail,
           holdMs: FAILED_HOLD_MS,
@@ -375,6 +389,14 @@ const REASON_TEXT: Record<PushAlertReason, string> = {
   "start-failed": "Couldn't start",
   "side-failed": "Couldn't finish a side answer",
   "verification-failed": "Verification checks failed",
+  "verification-tests": "Changed tests while fixing a check",
+};
+
+/** Why a check failed, when it wasn't the code it checked. */
+const VERIFICATION_CAUSE_DETAIL: Partial<Record<VerificationFailureCause, string>> = {
+  could_not_start: "Command couldn't start",
+  packages_missing: "Packages aren't installed",
+  setup_incomplete: "Worktree setup didn't finish",
 };
 
 /** An alert's reason in the words a phone shows it; a reason these rules don't know reads as itself. */

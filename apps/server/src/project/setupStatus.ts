@@ -27,6 +27,20 @@ export function setupStatus(thread: Pick<OrchestrationThread, "activities" | "wo
   return { status: activity.kind === "setup-script.requested" ? "starting" : "running" };
 }
 
+/** Whether the worktree's setup script is about to run or running. */
+export function isSettingUp(thread: Pick<OrchestrationThread, "activities" | "worktreePath">) {
+  const status = setupStatus(thread)?.status;
+  return status === "starting" || status === "running";
+}
+
+/** Since when the worktree has gone without a finished setup, or null when it hasn't. */
+export function setupIncompleteSince(
+  thread: Pick<OrchestrationThread, "activities" | "worktreePath">,
+): string | null {
+  if (!isSettingUp(thread) && setupStatus(thread)?.status !== "failed") return null;
+  return thread.activities.findLast((a) => a.kind.startsWith("setup-script."))?.createdAt ?? null;
+}
+
 /** Cleanup removed the agent's packages while it was away, and no setup script put them back. */
 function needsInstallAfterRestore(thread: OrchestrationThread) {
   const last = thread.activities.findLast((a) => a.kind.startsWith("setup-script."));

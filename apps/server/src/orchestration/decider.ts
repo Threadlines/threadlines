@@ -20,6 +20,7 @@ import {
   TurnId,
   type ThreadId,
   type ThreadParticipantId,
+  type VerificationRunId,
 } from "@threadlines/contracts";
 import { saferRuntimeMode } from "@threadlines/shared/runtimeMode";
 import { isUserQueuedFollowUp, queuedUserMessagesFor } from "@threadlines/shared/queuedFollowUps";
@@ -89,6 +90,7 @@ import {
   activeVerificationRun,
   isVerificationLive,
   pendingVerificationRetryRun,
+  undecidedTestsRun,
   verificationRunForRetryMessage,
 } from "@threadlines/shared/threadVerification";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
@@ -1612,6 +1614,24 @@ function verificationHeldRequestsOf(
   );
   return held.length === 0 ? null : { parent, held, failedTurnId };
 }
+
+/** The run whose test edits the user still has to keep or undo. */
+const requireUndecidedTestEdits = (input: {
+  readonly thread: OrchestrationThread;
+  readonly command: OrchestrationCommand;
+  readonly runId: VerificationRunId;
+}) => {
+  const run = undecidedTestsRun(input.thread.verification, input.runId);
+  return run !== undefined
+    ? Effect.succeed(run)
+    : Effect.fail(
+        new OrchestrationCommandInvariantError({
+          commandType: input.command.type,
+          detail:
+            "You already kept or undid these test changes, or a newer check replaced this one.",
+        }),
+      );
+};
 
 function verificationCancelEvents(
   thread: OrchestrationThread,
@@ -8890,9 +8910,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         projectId: thread.projectId,
       });
+      const undoRun =
+        command.undoTestsOfRunId !== undefined
+          ? yield* requireUndecidedTestEdits({ thread, command, runId: command.undoTestsOfRunId })
+          : undefined;
+      const scriptId = command.scriptId ?? undoRun?.scriptId;
       const script =
-        command.scriptId !== undefined
-          ? project.scripts.find((entry) => entry.id === command.scriptId)
+        scriptId !== undefined
+          ? project.scripts.find((entry) => entry.id === scriptId)
           : verifyProjectScript(project.scripts);
       if (!script) {
         return yield* new OrchestrationCommandInvariantError({
@@ -8922,7 +8947,52 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         payload: {
           threadId: command.threadId,
           scriptId: script.id,
+          ...(command.undoTestsOfRunId !== undefined
+            ? { undoTestsOfRunId: command.undoTestsOfRunId }
+            : {}),
           requestedAt: command.createdAt,
+        },
+      };
+    }
+
+    case "thread.verification.tests.keep":
+    case "thread.verification.tests.undo.fail": {
+      const thread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const run = yield* requireUndecidedTestEdits({ thread, command, runId: command.runId });
+      const kept = command.type === "thread.verification.tests.keep";
+      const passed = run.exitCode === 0 && run.timedOut !== true;
+      // The run again, with what became of its test edits. Kept ones make its
+      // own result count.
+      return {
+        ...withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        }),
+        type: "thread.verification-finished",
+        payload: {
+          threadId: command.threadId,
+          runId: run.runId,
+          turnId: run.turnId,
+          status: kept && passed ? "passed" : "failed",
+          finishedAt: run.finishedAt ?? command.createdAt,
+          durationMs: run.durationMs ?? 0,
+          exitCode: run.exitCode ?? null,
+          timedOut: run.timedOut ?? false,
+          outputTail: run.outputTail ?? null,
+          willRetry: false,
+          ...(kept
+            ? {
+                testsDecision: "kept" as const,
+                failureCause: null,
+                ...(passed ? {} : { exhaustedReason: "manual" as const }),
+              }
+            : { testsUndoFailed: command.detail }),
         },
       };
     }
@@ -8984,11 +9054,20 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
     }
 
     case "thread.verification.start": {
-      yield* requireThread({
+      const thread = yield* requireThread({
         readModel,
         command,
         threadId: command.threadId,
       });
+      // A run starts twice when it first waits for the worktree's setup. One
+      // stopped while it waited must not come back.
+      const waiting = thread.verification?.runs.find((run) => run.runId === command.run.runId);
+      if (waiting !== undefined && waiting.status !== "running") {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Verification run is no longer running.",
+        });
+      }
       return {
         ...withEventBase({
           aggregateKind: "thread",
@@ -9042,6 +9121,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           ...(command.exhaustedReason !== undefined
             ? { exhaustedReason: command.exhaustedReason }
             : {}),
+          ...(command.failureCause !== undefined ? { failureCause: command.failureCause } : {}),
         },
       };
     }

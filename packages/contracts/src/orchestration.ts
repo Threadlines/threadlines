@@ -2603,6 +2603,35 @@ export type VerificationExhaustedReason = typeof VerificationExhaustedReason.Typ
 export const SidebarVerificationStatus = Schema.Literals(["running", "passed", "failed"]);
 export type SidebarVerificationStatus = typeof SidebarVerificationStatus.Type;
 
+/** What stands between a failed check and an automatic retry, when it isn't just failing code. */
+export const VerificationFailureCause = Schema.Literals([
+  /** The command isn't there or can't run. */
+  "could_not_start",
+  /** The checkout's packages aren't installed. */
+  "packages_missing",
+  /** The worktree's setup script failed or never finished. */
+  "setup_incomplete",
+  /** It has never passed in this checkout, and a retry found nothing of its own to fix. */
+  "unresolved",
+  /** The agent edited existing tests while fixing the check: the user decides what counts. */
+  "tests_changed",
+]);
+export type VerificationFailureCause = typeof VerificationFailureCause.Type;
+
+/** What the user did with test edits an agent made while fixing a check. */
+export const VerificationTestsDecision = Schema.Literals(["kept", "undone"]);
+export type VerificationTestsDecision = typeof VerificationTestsDecision.Type;
+
+/** An existing test an agent edited while fixing a check. */
+export const VerificationTestEdit = Schema.Struct({
+  path: TrimmedNonEmptyString,
+  /** A rename's old name. */
+  previousPath: Schema.optional(TrimmedNonEmptyString),
+  /** The turn that edited it. */
+  turnId: TurnId,
+});
+export type VerificationTestEdit = typeof VerificationTestEdit.Type;
+
 export const OrchestrationVerificationRun = Schema.Struct({
   runId: VerificationRunId,
   /** The turn this run checked, or null for a manual run on an empty thread. */
@@ -2634,14 +2663,38 @@ export const OrchestrationVerificationRun = Schema.Struct({
   exhaustedReason: Schema.optional(Schema.NullOr(VerificationExhaustedReason)),
   /** Why a turn-end check was skipped (e.g. "no_edits", "paused", "plan_mode"). */
   skipReason: Schema.optional(Schema.NullOr(Schema.String)),
+  /** The folder the command ran in. */
+  cwd: Schema.optional(TrimmedNonEmptyString),
+  /** True while the command waits for the worktree's setup script. */
+  waitingForSetup: Schema.optional(Schema.Boolean),
+  failureCause: Schema.optional(Schema.NullOr(VerificationFailureCause)),
+  /** Test edits this result rests on. They stay with later runs until the user decides. */
+  changedTests: Schema.optional(Schema.Array(VerificationTestEdit)),
+  /** Absent until the user decides about `changedTests`. */
+  testsDecision: Schema.optional(VerificationTestsDecision),
+  /** Why the last try at undoing `changedTests` left them as they were. */
+  testsUndoFailed: Schema.optional(TrimmedNonEmptyString),
 });
 export type OrchestrationVerificationRun = typeof OrchestrationVerificationRun.Type;
+
+/** What a check's history in one folder says about its next failure there. */
+export const OrchestrationVerificationStanding = Schema.Struct({
+  /** `passed` at least once, or `unresolved`: see VerificationFailureCause. */
+  outcome: Schema.Literals(["passed", "unresolved"]),
+  command: TrimmedNonEmptyString,
+  cwd: TrimmedNonEmptyString,
+  turnId: Schema.NullOr(TurnId),
+  at: IsoDateTime,
+});
+export type OrchestrationVerificationStanding = typeof OrchestrationVerificationStanding.Type;
 
 export const OrchestrationThreadVerificationState = Schema.Struct({
   /** When true, automatic turn-end verification is skipped on this thread. */
   paused: Schema.Boolean,
   /** Recent verification runs (capped at last 20), oldest first. */
   runs: Schema.Array(OrchestrationVerificationRun),
+  /** Kept apart from `runs`, which drop off after 20. */
+  standing: Schema.optional(OrchestrationVerificationStanding),
 });
 export type OrchestrationThreadVerificationState = typeof OrchestrationThreadVerificationState.Type;
 
@@ -5152,6 +5205,17 @@ const ThreadVerificationRunCommand = Schema.Struct({
   commandId: CommandId,
   threadId: ThreadId,
   scriptId: Schema.optional(TrimmedNonEmptyString),
+  /** First put back this run's `changedTests`, then check again. */
+  undoTestsOfRunId: Schema.optional(VerificationRunId),
+  createdAt: IsoDateTime,
+});
+
+/** The user accepts the test edits of a run, so its own result counts. */
+const ThreadVerificationTestsKeepCommand = Schema.Struct({
+  type: Schema.Literal("thread.verification.tests.keep"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  runId: VerificationRunId,
   createdAt: IsoDateTime,
 });
 
@@ -5231,6 +5295,7 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ThreadVerificationRunCommand,
   ThreadVerificationCancelCommand,
   ThreadVerificationPauseSetCommand,
+  ThreadVerificationTestsKeepCommand,
 ]);
 export type DispatchableClientOrchestrationCommand =
   typeof DispatchableClientOrchestrationCommand.Type;
@@ -5292,6 +5357,7 @@ export const ClientOrchestrationCommand = Schema.Union([
   ThreadVerificationRunCommand,
   ThreadVerificationCancelCommand,
   ThreadVerificationPauseSetCommand,
+  ThreadVerificationTestsKeepCommand,
 ]);
 export type ClientOrchestrationCommand = typeof ClientOrchestrationCommand.Type;
 
@@ -6816,6 +6882,17 @@ const ThreadVerificationFinishCommand = Schema.Struct({
   willRetry: Schema.Boolean,
   retryMessageId: Schema.optional(Schema.NullOr(MessageId)),
   exhaustedReason: Schema.optional(Schema.NullOr(VerificationExhaustedReason)),
+  failureCause: Schema.optional(Schema.NullOr(VerificationFailureCause)),
+  createdAt: IsoDateTime,
+});
+
+/** Server only: the test edits of a run couldn't be undone and are still there. */
+const ThreadVerificationTestsUndoFailCommand = Schema.Struct({
+  type: Schema.Literal("thread.verification.tests.undo.fail"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  runId: VerificationRunId,
+  detail: TrimmedNonEmptyString,
   createdAt: IsoDateTime,
 });
 
@@ -6933,6 +7010,7 @@ const InternalOrchestrationCommand = Schema.Union([
   ThreadVerificationFinishCommand,
   ThreadVerificationSkipCommand,
   ThreadVerificationRetryFailCommand,
+  ThreadVerificationTestsUndoFailCommand,
 ]);
 export type InternalOrchestrationCommand = typeof InternalOrchestrationCommand.Type;
 
@@ -8167,6 +8245,7 @@ export const ThreadDiffStatRebasedPayload = Schema.Struct({
 export const ThreadVerificationRequestedPayload = Schema.Struct({
   threadId: ThreadId,
   scriptId: Schema.optional(TrimmedNonEmptyString),
+  undoTestsOfRunId: Schema.optional(VerificationRunId),
   requestedAt: IsoDateTime,
 });
 
@@ -8188,6 +8267,11 @@ export const ThreadVerificationFinishedPayload = Schema.Struct({
   willRetry: Schema.Boolean,
   retryMessageId: Schema.optional(Schema.NullOr(MessageId)),
   exhaustedReason: Schema.optional(Schema.NullOr(VerificationExhaustedReason)),
+  failureCause: Schema.optional(Schema.NullOr(VerificationFailureCause)),
+  /** Set when the same run is recorded again because the user kept its test edits. */
+  testsDecision: Schema.optional(VerificationTestsDecision),
+  /** Set when the same run is recorded again because undoing its test edits failed. */
+  testsUndoFailed: Schema.optional(TrimmedNonEmptyString),
 });
 
 export const ThreadVerificationSkippedPayload = Schema.Struct({

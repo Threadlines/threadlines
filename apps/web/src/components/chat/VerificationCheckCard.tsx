@@ -1,4 +1,5 @@
 import type { OrchestrationVerificationRun } from "@threadlines/contracts";
+import { awaitsTestsDecision } from "@threadlines/shared/threadVerification";
 import {
   CheckCircle2Icon,
   ChevronRightIcon,
@@ -7,6 +8,8 @@ import {
   PlayIcon,
   RotateCwIcon,
   SquareIcon,
+  TriangleAlertIcon,
+  Undo2Icon,
   WrenchIcon,
   XCircleIcon,
 } from "lucide-react";
@@ -25,6 +28,8 @@ export interface VerificationActions {
   readonly onCancel: () => void;
   readonly onTogglePaused: (paused: boolean) => void;
   readonly onAskAgentToFix: (run: OrchestrationVerificationRun) => void;
+  readonly onUndoTests: (run: OrchestrationVerificationRun) => void;
+  readonly onKeepTests: (run: OrchestrationVerificationRun) => void;
 }
 
 function formatDurationMs(durationMs: number | null): string {
@@ -59,6 +64,7 @@ function retryCountText(count: number): string {
 
 export function verificationRunHeadline(run: OrchestrationVerificationRun): string {
   if (run.status === "running") {
+    if (run.waitingForSetup) return "Waiting for worktree setup";
     if (run.trigger === "manual") return "Running verify check";
     if (run.attempt > 0) return `Re-verifying (retry ${run.attempt}/${run.maxRetries})`;
     return "Verifying";
@@ -70,7 +76,17 @@ export function verificationRunHeadline(run: OrchestrationVerificationRun): stri
     if (run.exhaustedReason === "server_restart") return "Verification stopped (server restarted)";
     return "Verification stopped";
   }
+  if (awaitsTestsDecision(run)) {
+    const count = run.changedTests?.length ?? 0;
+    const tests = count === 1 ? "a test" : `${count} tests`;
+    return run.exitCode === 0
+      ? `Passed (agent changed ${tests})`
+      : `Failed (agent changed ${tests})`;
+  }
   if (run.status === "failed") {
+    if (run.failureCause === "could_not_start") return "Check couldn't run";
+    if (run.failureCause === "packages_missing") return "Packages aren't installed";
+    if (run.failureCause === "setup_incomplete") return "Worktree setup didn't finish";
     if (
       run.trigger !== "manual" &&
       (run.exhaustedReason === undefined || run.exhaustedReason === null) &&
@@ -99,6 +115,24 @@ export function verificationRunHeadline(run: OrchestrationVerificationRun): stri
 
 function verificationFailureDetail(run: OrchestrationVerificationRun): string | null {
   if (run.status !== "failed") return null;
+  if (awaitsTestsDecision(run)) {
+    if (run.testsUndoFailed !== undefined) return `Couldn't undo. ${run.testsUndoFailed}`;
+    const names = (run.changedTests ?? []).map((file) => file.path.split("/").at(-1));
+    const more = names.length - 3;
+    return `Changed: ${names.slice(0, 3).join(", ")}${more > 0 ? `, and ${more} more` : ""}`;
+  }
+  if (run.failureCause === "could_not_start") {
+    return "Couldn't find or start the command in this checkout.";
+  }
+  if (run.failureCause === "packages_missing") {
+    return "Install them in this checkout, then run the check again.";
+  }
+  if (run.failureCause === "setup_incomplete") {
+    return "Finish setup, then run the check again.";
+  }
+  if (run.failureCause === "unresolved") {
+    return "The check hasn't passed in this checkout yet, so the failure may be older than this thread. Automatic retries are off until it passes.";
+  }
   if (run.timedOut) return "Timed out before finishing.";
   if (run.exitCode !== undefined && run.exitCode !== null) {
     return `Exited with code ${run.exitCode}.`;
@@ -106,10 +140,11 @@ function verificationFailureDetail(run: OrchestrationVerificationRun): string | 
   return null;
 }
 
-function shouldDefaultExpand(run: OrchestrationVerificationRun): boolean {
-  if (run.status !== "failed") return false;
+/** A failure no automatic retry follows. */
+function isFinalFailure(run: OrchestrationVerificationRun): boolean {
   return (
-    (run.exhaustedReason !== undefined && run.exhaustedReason !== null) || run.trigger === "manual"
+    run.status === "failed" &&
+    (run.exhaustedReason != null || run.failureCause != null || run.trigger === "manual")
   );
 }
 
@@ -122,7 +157,8 @@ export const VerificationCheckCard = memo(function VerificationCheckCard({
   readonly isLatestRun: boolean;
   readonly actions: VerificationActions | null;
 }) {
-  const defaultOpen = shouldDefaultExpand(run);
+  const finalFailure = isFinalFailure(run);
+  const defaultOpen = finalFailure;
   const [userToggled, setUserToggled] = useState<boolean | null>(null);
 
   useEffect(() => {
@@ -137,26 +173,35 @@ export const VerificationCheckCard = memo(function VerificationCheckCard({
   const headline = verificationRunHeadline(run);
   const failureDetail = verificationFailureDetail(run);
   const outputTail = run.outputTail ?? "";
-  const isFinalFailure =
-    run.status === "failed" &&
-    ((run.exhaustedReason !== undefined && run.exhaustedReason !== null) ||
-      run.trigger === "manual");
+  const testsUndecided = awaitsTestsDecision(run);
+  const passedWithChangedTests = testsUndecided && run.exitCode === 0;
+  const waitingForSetup = run.status === "running" && run.waitingForSetup === true;
+  const detailIsError = run.failureCause == null || run.testsUndoFailed !== undefined;
 
   const statusToneClass =
     run.status === "passed"
       ? "text-success-foreground"
-      : run.status === "failed"
-        ? "text-destructive-foreground"
-        : run.status === "running"
-          ? "text-info-foreground"
-          : "text-muted-foreground";
+      : passedWithChangedTests
+        ? "text-warning-foreground"
+        : run.status === "failed"
+          ? "text-destructive-foreground"
+          : run.status === "running"
+            ? "text-info-foreground"
+            : "text-muted-foreground";
 
   const showStop = run.status === "running" && actions !== null;
-  const showAskToFix = isFinalFailure && isLatestRun && actions !== null;
+  // Keep and undo take the place of the usual buttons until one is picked.
+  const showTestsDecision = testsUndecided && isLatestRun && actions !== null;
+  const showAskToFix = finalFailure && !testsUndecided && isLatestRun && actions !== null;
   const showRerun =
-    run.status !== "running" && isLatestRun && actions !== null && actions.hasVerifyScript;
-  const showPauseToggle = isLatestRun && actions !== null && actions.hasVerifyScript;
-  const hasFooterActions = showAskToFix || showRerun || showPauseToggle;
+    run.status !== "running" &&
+    !testsUndecided &&
+    isLatestRun &&
+    actions !== null &&
+    actions.hasVerifyScript;
+  const showPauseToggle =
+    !testsUndecided && isLatestRun && actions !== null && actions.hasVerifyScript;
+  const hasFooterActions = showTestsDecision || showAskToFix || showRerun || showPauseToggle;
 
   return (
     <div
@@ -183,6 +228,11 @@ export const VerificationCheckCard = memo(function VerificationCheckCard({
               aria-hidden="true"
               className="size-3.5 shrink-0 text-success-foreground"
             />
+          ) : passedWithChangedTests ? (
+            <TriangleAlertIcon
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-warning-foreground"
+            />
           ) : run.status === "failed" ? (
             <XCircleIcon
               aria-hidden="true"
@@ -204,7 +254,7 @@ export const VerificationCheckCard = memo(function VerificationCheckCard({
             </div>
           </div>
           <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
-            {run.status === "running" ? (
+            {waitingForSetup ? null : run.status === "running" ? (
               <TickingText
                 active
                 compute={() => formatElapsedSince(run.startedAt, Date.now())}
@@ -241,9 +291,17 @@ export const VerificationCheckCard = memo(function VerificationCheckCard({
       {expanded ? (
         <div className="border-t border-border/60 px-2.5 py-2">
           {failureDetail ? (
-            <p className="mb-1.5 text-xs text-destructive-foreground">{failureDetail}</p>
+            <p
+              className={cn(
+                "text-xs break-words",
+                !passedWithChangedTests && "mb-1.5",
+                detailIsError ? "text-destructive-foreground" : "text-foreground",
+              )}
+            >
+              {failureDetail}
+            </p>
           ) : null}
-          {outputTail.trim().length > 0 ? (
+          {passedWithChangedTests ? null : outputTail.trim().length > 0 ? (
             <pre
               data-verification-output="true"
               className="max-h-56 overflow-auto rounded-md bg-muted/50 px-2.5 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-foreground"
@@ -252,11 +310,40 @@ export const VerificationCheckCard = memo(function VerificationCheckCard({
             </pre>
           ) : (
             <p className="text-xs text-muted-foreground">
-              {run.status === "running" ? "Running check in background..." : "No output captured."}
+              {waitingForSetup
+                ? "The check starts when setup finishes."
+                : run.status === "running"
+                  ? "Running check in background..."
+                  : "No output captured."}
             </p>
           )}
           {hasFooterActions ? (
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              {showTestsDecision ? (
+                <>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="default"
+                    disabled={actions.isWorking || actions.isRunning}
+                    data-scroll-anchor-ignore
+                    onClick={() => actions.onUndoTests(run)}
+                  >
+                    <Undo2Icon className="size-3" />
+                    Undo test changes
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={actions.isWorking || actions.isRunning}
+                    data-scroll-anchor-ignore
+                    onClick={() => actions.onKeepTests(run)}
+                  >
+                    Keep them
+                  </Button>
+                </>
+              ) : null}
               {showAskToFix ? (
                 <Button
                   type="button"

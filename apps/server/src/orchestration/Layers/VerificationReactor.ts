@@ -13,6 +13,7 @@ import {
   type ThreadParticipantId,
   type TurnId,
   VerificationRunId,
+  type VerificationTestEdit,
 } from "@threadlines/contracts";
 import { makeDrainableWorker } from "@threadlines/shared/DrainableWorker";
 import {
@@ -32,14 +33,22 @@ import { hasPendingSettingsChange } from "@threadlines/shared/settingsChangeStat
 import { hasLiveSideTurn } from "@threadlines/shared/sideTurns";
 import {
   buildVerificationRetryPrompt,
+  existingTestEdits,
   hasTerminalVerificationForTurn,
+  isVerificationFixMessage,
   isVerificationLive,
+  openTestEdits,
   pendingVerificationRetryRun,
+  touchesTestEdit,
+  undecidedTestsRun,
+  verificationFailureCause,
   verificationRunForRetryMessage,
+  verificationStandingFor,
 } from "@threadlines/shared/threadVerification";
 import { waitsForUsage } from "@threadlines/shared/usageLimits";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -47,11 +56,16 @@ import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
+import { CheckpointRevert } from "../../checkpointing/Services/CheckpointRevert.ts";
+import { resolveThreadWorkspaceCwd } from "../../checkpointing/Utils.ts";
 import { ProjectionThreadRepositoryLive } from "../../persistence/Layers/ProjectionThreads.ts";
 import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/ProjectionTurns.ts";
 import { ProjectionThreadRepository } from "../../persistence/Services/ProjectionThreads.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
+import { isSettingUp, setupIncompleteSince } from "../../project/setupStatus.ts";
+import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import { VerificationRunner } from "../../verification/VerificationRunner.ts";
+import { WorkspaceEntries } from "../../workspace/Services/WorkspaceEntries.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import {
@@ -61,6 +75,15 @@ import {
 import { checkoutEndsTurnsWithCheckpoints } from "../turnEnd.ts";
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
+
+/** How long a check waits for the worktree's setup script before it runs anyway. */
+const SETUP_WAIT = "10 minutes";
+
+const SETUP_SETTLED_ACTIVITY_KINDS: ReadonlySet<string> = new Set([
+  "setup-script.finished",
+  "setup-script.failed",
+  "setup-script.skipped",
+]);
 
 interface ActiveVerificationFiber {
   readonly runId: VerificationRunId;
@@ -74,6 +97,7 @@ type ReactorWorkItem =
       readonly kind: "manual-run";
       readonly threadId: ThreadId;
       readonly scriptId?: string | undefined;
+      readonly undoTestsOfRunId?: VerificationRunId | undefined;
     }
   | {
       readonly kind: "turn-non-completed";
@@ -152,8 +176,12 @@ export const makeVerificationReactor = Effect.gen(function* () {
   const projectionThreads = yield* ProjectionThreadRepository;
   const projectionTurns = yield* ProjectionTurnRepository;
   const runner = yield* VerificationRunner;
+  const checkpointRevert = yield* CheckpointRevert;
+  const workspaceEntries = yield* WorkspaceEntries;
+  const vcsStatus = yield* VcsStatusBroadcaster;
 
   const activeRuns = new Map<ThreadId, ActiveVerificationFiber>();
+  const setupWaits = new Map<ThreadId, Deferred.Deferred<void>>();
   let reactorScope: Scope.Scope | null = null;
 
   const readThread = (threadId: ThreadId) =>
@@ -215,52 +243,71 @@ export const makeVerificationReactor = Effect.gen(function* () {
     readonly isRetryTurn: boolean;
     readonly isGit: boolean;
     readonly editedFiles: boolean;
+    /** The agent reported edits, even if the turn's snapshot couldn't say which. */
+    readonly reportedEdits: boolean;
+    /** Test edits the user has yet to decide about, or has just undone. */
+    readonly changedTests: ReadonlyArray<VerificationTestEdit>;
+    readonly testsUndone: boolean;
   }) =>
     Effect.gen(function* () {
       const { thread, project, script } = input;
       yield* interruptActiveRun(thread.id);
 
       const runId = VerificationRunId.make(randomUUID());
-      const startedAt = yield* nowIso;
       const timeoutSeconds = verifyTimeoutSecondsOf(script);
-
-      const started = yield* engine
-        .dispatch({
-          type: "thread.verification.start",
-          commandId: CommandId.make(`server:verification:start:${runId}`),
-          threadId: thread.id,
-          run: {
-            runId,
-            turnId: input.turnId,
-            rootTurnId: input.rootTurnId,
-            scriptId: script.id,
-            scriptName: script.name,
-            command: script.command,
-            trigger: input.trigger,
-            status: "running",
-            attempt: input.attempt,
-            maxRetries: input.maxRetries,
-            ...(input.participantId !== null ? { participantId: input.participantId } : {}),
-            startedAt,
-          },
-          createdAt: startedAt,
-        })
-        .pipe(
-          Effect.as(true),
-          Effect.catch(() => Effect.succeed(false)),
-        );
-      if (!started) return;
-
       const cwd = projectScriptCwd({
         project: { cwd: project.workspaceRoot },
         worktreePath: thread.worktreePath,
       });
+
+      const recordStart = (waitingForSetup: boolean) =>
+        Effect.gen(function* () {
+          const startedAt = yield* nowIso;
+          return yield* engine
+            .dispatch({
+              type: "thread.verification.start",
+              commandId: CommandId.make(
+                `server:verification:${waitingForSetup ? "wait" : "start"}:${runId}`,
+              ),
+              threadId: thread.id,
+              run: {
+                runId,
+                turnId: input.turnId,
+                rootTurnId: input.rootTurnId,
+                scriptId: script.id,
+                scriptName: script.name,
+                command: script.command,
+                trigger: input.trigger,
+                status: "running",
+                attempt: input.attempt,
+                maxRetries: input.maxRetries,
+                ...(input.participantId !== null ? { participantId: input.participantId } : {}),
+                startedAt,
+                cwd,
+                ...(waitingForSetup ? { waitingForSetup } : {}),
+                ...(input.changedTests.length > 0 ? { changedTests: input.changedTests } : {}),
+                ...(input.testsUndone ? { testsDecision: "undone" as const } : {}),
+              },
+              createdAt: startedAt,
+            })
+            .pipe(
+              Effect.as(true),
+              Effect.catch(() => Effect.succeed(false)),
+            );
+        });
+      const waitsForSetup = isSettingUp(thread);
+      if (!(yield* recordStart(waitsForSetup))) return;
+
       const env = projectScriptRuntimeEnv({
         project: { cwd: project.workspaceRoot },
         worktreePath: thread.worktreePath,
       });
 
       const execution = Effect.gen(function* () {
+        if (waitsForSetup) {
+          yield* waitForSetup(thread.id);
+          if (!(yield* recordStart(false))) return;
+        }
         const result = yield* runner.run({
           command: script.command,
           cwd,
@@ -280,8 +327,48 @@ export const makeVerificationReactor = Effect.gen(function* () {
           return;
         }
 
-        const finishedAt = yield* nowIso;
         const passed = result.exitCode === 0 && !result.timedOut;
+        const testsUndecided = input.changedTests.length > 0 && !input.testsUndone;
+        const standing = verificationStandingFor(freshThread.verification, {
+          command: script.command,
+          cwd,
+        });
+        const stuckNoChanges = input.isRetryTurn && input.isGit && !input.editedFiles;
+        const failureCause = testsUndecided
+          ? ("tests_changed" as const)
+          : passed
+            ? null
+            : verificationFailureCause({
+                failedToStart: result.failedToStart === true,
+                exitCode: result.exitCode,
+                outputTail: result.outputTail,
+                packagesMissing: yield* runner.packagesMissing({ command: script.command, cwd }),
+                setupIncompleteSince: setupIncompleteSince(freshThread),
+                standing,
+                retryMadeNoEdits: stuckNoChanges && !input.reportedEdits,
+              });
+        const finishedAt = yield* nowIso;
+
+        if (failureCause !== null) {
+          yield* engine
+            .dispatch({
+              type: "thread.verification.finish",
+              commandId: CommandId.make(`server:verification:finish:${runId}`),
+              threadId: thread.id,
+              runId,
+              status: "failed",
+              finishedAt,
+              durationMs: result.durationMs,
+              exitCode: result.exitCode,
+              timedOut: result.timedOut,
+              outputTail: result.outputTail,
+              willRetry: false,
+              failureCause,
+              createdAt: finishedAt,
+            })
+            .pipe(Effect.ignoreCause({ log: true }));
+          return;
+        }
 
         if (passed) {
           yield* engine
@@ -303,7 +390,6 @@ export const makeVerificationReactor = Effect.gen(function* () {
           return;
         }
 
-        const stuckNoChanges = input.isRetryTurn && input.isGit && !input.editedFiles;
         const canRetry =
           input.trigger === "auto" &&
           input.attempt < input.maxRetries &&
@@ -345,6 +431,7 @@ export const makeVerificationReactor = Effect.gen(function* () {
             nextAttempt: input.attempt + 1,
             maxRetries: input.maxRetries,
             outputTail: result.outputTail,
+            passedHereBefore: standing?.outcome === "passed",
           });
           const retryCreatedAt = yield* nowIso;
           const retryDispatched = yield* engine
@@ -439,6 +526,67 @@ export const makeVerificationReactor = Effect.gen(function* () {
         ? yield* Effect.forkIn(execution, reactorScope)
         : yield* Effect.forkDetach(execution);
       activeRuns.set(thread.id, { runId, turnId: input.turnId, fiber });
+    });
+
+  /** Returns once the worktree's setup script has ended, or SETUP_WAIT has passed. */
+  const waitForSetup = (threadId: ThreadId) =>
+    Effect.gen(function* () {
+      const settled = yield* Deferred.make<void>();
+      // Registered before the read, so setup can't end unseen in between.
+      setupWaits.set(threadId, settled);
+      const thread = yield* readThread(threadId);
+      if (thread && isSettingUp(thread)) {
+        yield* Deferred.await(settled).pipe(Effect.timeoutOption(SETUP_WAIT));
+      }
+    }).pipe(Effect.ensuring(Effect.sync(() => setupWaits.delete(threadId))));
+
+  /**
+   * Existing tests an agent edited while it was asked to fix a check, which
+   * the user has yet to keep or undo: those its last check already showed,
+   * then those of every turn since. A turn that changed such a file again
+   * settles it, since that was asked for.
+   */
+  const undecidedTestEdits = (thread: OrchestrationThread) =>
+    Effect.gen(function* () {
+      const turns = thread.checkpoints
+        .filter((entry) => entry.status === "ready")
+        .toSorted((left, right) => left.checkpointTurnCount - right.checkpointTurnCount);
+      const runs = thread.verification?.runs ?? [];
+      const lastChecked = turns.findLastIndex((turn) =>
+        runs.some((run) => run.turnId === turn.turnId && run.status !== "skipped"),
+      );
+      // Only recent runs are kept. What was decided before them is no longer known.
+      const firstKnown = turns.findIndex((turn) => runs.some((run) => run.turnId === turn.turnId));
+      const fixMessageIds = new Set(
+        thread.messages
+          .filter(
+            (message) =>
+              message.trigger === "verificationRetry" || isVerificationFixMessage(message.id),
+          )
+          .map((message) => message.id),
+      );
+      if (fixMessageIds.size === 0) return [];
+      const rows = yield* projectionTurns
+        .listByThreadId({ threadId: thread.id })
+        .pipe(Effect.orElseSucceed(() => []));
+      const fixTurnIds = new Set(
+        rows
+          .filter((row) => row.pendingMessageId !== null && fixMessageIds.has(row.pendingMessageId))
+          .map((row) => row.turnId),
+      );
+
+      let edits = openTestEdits(thread.verification);
+      for (const [index, turn] of turns.entries()) {
+        if (index <= lastChecked || index < firstKnown) continue;
+        edits = edits.filter((entry) => !touchesTestEdit(turn.files, entry));
+        if (!fixTurnIds.has(turn.turnId)) continue;
+        const earlierTurns = turns.slice(0, index).map((entry) => entry.files);
+        edits = [
+          ...edits,
+          ...existingTestEdits({ turnId: turn.turnId, files: turn.files, earlierTurns }),
+        ];
+      }
+      return edits;
     });
 
   const handleTurnNonCompleted = (
@@ -657,10 +805,38 @@ export const makeVerificationReactor = Effect.gen(function* () {
         isRetryTurn,
         isGit,
         editedFiles,
+        reportedEdits: activityHasFileChange,
+        changedTests: yield* undecidedTestEdits(thread),
+        testsUndone: false,
       });
     });
 
-  const handleManualRun = (threadId: ThreadId, scriptId?: string) =>
+  /** Puts the test edits back as they were. Resolves to why it couldn't, or null. */
+  const undoTestEdits = (threadId: ThreadId, edits: ReadonlyArray<VerificationTestEdit>) =>
+    checkpointRevert
+      .undoTurnPaths({
+        threadId,
+        edits: [...new Set(edits.map((edit) => edit.turnId))].map((turnId) => ({
+          turnId,
+          paths: edits
+            .filter((edit) => edit.turnId === turnId)
+            .flatMap(({ path, previousPath }) => (previousPath ? [path, previousPath] : [path])),
+        })),
+      })
+      .pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("VerificationReactor could not undo test edits", {
+            threadId,
+            cause: Cause.pretty(cause),
+          }).pipe(Effect.as("An unexpected error stopped the restore.")),
+        ),
+      );
+
+  const handleManualRun = (
+    threadId: ThreadId,
+    scriptId?: string,
+    undoTestsOfRunId?: VerificationRunId,
+  ) =>
     Effect.gen(function* () {
       const thread = yield* readThread(threadId);
       if (!thread || thread.deletedAt !== null || thread.archivedAt !== null) return;
@@ -677,6 +853,33 @@ export const makeVerificationReactor = Effect.gen(function* () {
         workspaceRoot: project.workspaceRoot,
       });
       const turnId = thread.latestTurn?.state === "completed" ? thread.latestTurn.turnId : null;
+      const undoRun =
+        undoTestsOfRunId !== undefined
+          ? undecidedTestsRun(thread.verification, undoTestsOfRunId)
+          : undefined;
+      if (undoTestsOfRunId !== undefined) {
+        if (undoRun === undefined) return;
+        const failure = yield* undoTestEdits(threadId, undoRun.changedTests ?? []);
+        if (failure !== null) {
+          const createdAt = yield* nowIso;
+          yield* engine
+            .dispatch({
+              type: "thread.verification.tests.undo.fail",
+              commandId: CommandId.make(`server:verification:undo-fail:${randomUUID()}`),
+              threadId,
+              runId: undoTestsOfRunId,
+              detail: failure,
+              createdAt,
+            })
+            .pipe(Effect.ignoreCause({ log: true }));
+          return;
+        }
+        const cwd = resolveThreadWorkspaceCwd({ thread, projects: [project] });
+        if (cwd !== undefined) {
+          yield* workspaceEntries.invalidate(cwd);
+          yield* vcsStatus.refreshLocalStatus(cwd).pipe(Effect.ignoreCause({ log: true }));
+        }
+      }
       yield* launchVerificationRun({
         thread,
         project,
@@ -690,6 +893,9 @@ export const makeVerificationReactor = Effect.gen(function* () {
         isRetryTurn: false,
         isGit,
         editedFiles: true,
+        reportedEdits: true,
+        changedTests: undoRun?.changedTests ?? (yield* undecidedTestEdits(thread)),
+        testsUndone: undoRun !== undefined,
       });
     });
 
@@ -698,7 +904,7 @@ export const makeVerificationReactor = Effect.gen(function* () {
       case "evaluate-turn":
         return evaluateAutoTurn(item.threadId, item.turnId);
       case "manual-run":
-        return handleManualRun(item.threadId, item.scriptId);
+        return handleManualRun(item.threadId, item.scriptId, item.undoTestsOfRunId);
       case "turn-non-completed":
         return handleTurnNonCompleted(item.threadId, item.turnId, item.state);
       case "session-reconcile":
@@ -781,7 +987,14 @@ export const makeVerificationReactor = Effect.gen(function* () {
           kind: "manual-run",
           threadId: event.payload.threadId,
           scriptId: event.payload.scriptId,
+          undoTestsOfRunId: event.payload.undoTestsOfRunId,
         });
+      case "thread.activity-appended": {
+        const settled = SETUP_SETTLED_ACTIVITY_KINDS.has(event.payload.activity.kind)
+          ? setupWaits.get(event.payload.threadId)
+          : undefined;
+        return settled ? Effect.asVoid(Deferred.succeed(settled, undefined)) : Effect.void;
+      }
       case "thread.verification-cancelled":
         return worker.enqueue({
           kind: "cancel",

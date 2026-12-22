@@ -137,6 +137,32 @@ describe("pushAlertActionsForEvent", () => {
     ).toEqual([]);
   });
 
+  it("asks once about test edits made while fixing a check, and not again once the user looked", () => {
+    const finished = (payload: object) =>
+      pushAlertActionsForEvent(
+        event("thread.verification-finished", {
+          threadId: THREAD,
+          runId: "run-1",
+          turnId: null,
+          status: "failed",
+          willRetry: false,
+          exitCode: 0,
+          timedOut: false,
+          ...payload,
+        }),
+      );
+    expect(finished({ failureCause: "tests_changed" })).toMatchObject([
+      { intent: { kind: "needs_you", reason: "verification-tests", detail: null } },
+    ]);
+    expect(finished({ failureCause: "packages_missing", exitCode: 1 })).toMatchObject([
+      { intent: { kind: "failed", detail: "Packages aren't installed" } },
+    ]);
+    expect(finished({ testsDecision: "kept", exitCode: 1 })).toEqual([]);
+    expect(finished({ testsUndoFailed: "This file changed since that turn: a.test.ts" })).toEqual(
+      [],
+    );
+  });
+
   it("holds a finished turn, sends a failed one sooner, and never alerts a turn the user stopped", () => {
     const completed = (turnId: string, state: string) =>
       pushAlertActionsForEvent(

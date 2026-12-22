@@ -220,6 +220,81 @@ describe("ChatView (full app): project verification checks", () => {
     }
   });
 
+  it("offers only Undo and Keep, on one card, while a changed test waits for the user", async () => {
+    const run = {
+      turnId: VERIFY_TURN_ID,
+      rootTurnId: VERIFY_TURN_ID,
+      scriptId: "verify",
+      scriptName: "Test",
+      command: "pnpm test",
+      trigger: "auto" as const,
+      status: "failed" as const,
+      maxRetries: 2,
+      startedAt: VERIFY_STARTED_AT,
+      finishedAt: VERIFY_FINISHED_AT,
+      durationMs: 4200,
+      willRetry: false,
+    };
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: withVerifyProjectAndTurn(
+        createSnapshotForTargetUser({
+          targetMessageId: MessageId.make("msg-user-verify-tests"),
+          targetText: "Fix parser",
+        }),
+        {
+          paused: false,
+          runs: [
+            { ...run, runId: VerificationRunId.make("vrun-older"), attempt: 0, exitCode: 1 },
+            {
+              ...run,
+              runId: VerificationRunId.make("vrun-tests"),
+              attempt: 1,
+              exitCode: 0,
+              outputTail: "All tests passed",
+              failureCause: "tests_changed",
+              changedTests: [{ path: "src/parser.test.ts", turnId: VERIFY_TURN_ID }],
+            },
+          ],
+        },
+      ),
+    });
+
+    try {
+      await waitForServerConfigToApply();
+      await expect
+        .element(page.getByText("Passed (agent changed a test)", { exact: true }))
+        .toBeInTheDocument();
+      const cards = document.querySelectorAll('[data-verification-card="true"]');
+      expect(cards).toHaveLength(1);
+      expect(cards[0]?.textContent).toContain("parser.test.ts");
+      // The header that folds the card, then the two choices.
+      expect(
+        Array.from(cards[0]!.querySelectorAll("button"), (button) => button.textContent).slice(1),
+      ).toEqual(["Undo test changes", "Keep them"]);
+
+      wsRequests.length = 0;
+      await page.getByRole("button", { name: "Undo test changes" }).click();
+      await page.getByRole("button", { name: "Keep them" }).click();
+      await vi.waitFor(() => {
+        expect(dispatchedCommands()).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              type: "thread.verification.run",
+              undoTestsOfRunId: "vrun-tests",
+            }),
+            expect.objectContaining({
+              type: "thread.verification.tests.keep",
+              runId: "vrun-tests",
+            }),
+          ]),
+        );
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("renders a running verification card with Stop button and paused notice when paused", async () => {
     const base = createSnapshotForTargetUser({
       targetMessageId: MessageId.make("msg-user-verify-running"),
