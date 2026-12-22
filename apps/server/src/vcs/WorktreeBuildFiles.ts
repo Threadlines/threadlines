@@ -55,3 +55,6 @@ export class WorktreeBuildFiles extends Context.Service<
   WorktreeBuildFiles,
   WorktreeBuildFilesShape
 >()("threadlines/vcs/WorktreeBuildFiles") {}
+
+/** Anything that lists worktree folders skips these. */
+export { HOLDING_PREFIX as CLEARING_FOLDER_PREFIX } from "../storage/removeFolder.ts";

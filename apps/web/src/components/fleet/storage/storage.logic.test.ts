@@ -193,7 +193,7 @@ describe("a job on the rows", () => {
   });
 
   it("lets what is left of a row be cleared too", () => {
-    const [row] = TEST_CHECK_ITEMS.filter(({ id }) => id === "emulators");
+    const row = TEST_CHECK_ITEMS.find(({ id }) => id === "emulators");
     expect(
       stateOf(
         { itemId: "emulators", status: "done", freedBytes: GB, message: "Old phone is running." },

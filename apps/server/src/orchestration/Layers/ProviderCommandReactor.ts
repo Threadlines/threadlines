@@ -122,6 +122,7 @@ import {
   sideSessionKey,
 } from "@threadlines/shared/threadParticipants";
 import { areFilesystemPathsEqual } from "@threadlines/shared/path";
+import { isWorkspacePathAtOrInside } from "@threadlines/shared/worktreeUsage";
 import { buildWorkBranchName, isTemporaryWorktreeBranch } from "@threadlines/shared/git";
 import {
   APPROVAL_ACTIVITY_KINDS,
@@ -216,6 +217,7 @@ import {
   steerRejectionOf,
 } from "../../provider/Errors.ts";
 import type { ProviderServiceError, SteerRejection } from "../../provider/Errors.ts";
+import { makeClearedPackages } from "../../project/clearedPackages.ts";
 import { setupContext } from "../../project/setupStatus.ts";
 import { TextGeneration } from "../../textGeneration/TextGeneration.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
@@ -247,6 +249,7 @@ import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import { checkoutPresence } from "../../vcs/CheckoutPresence.ts";
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
 import { StandbyWorktreePool } from "../../vcs/StandbyWorktreePool.ts";
+import { holdWorktree, worktreeGateKey } from "../../vcs/worktreeGate.ts";
 import {
   checkpointHandover,
   classifyCheckpointFailureCause,
@@ -764,6 +767,7 @@ const make = Effect.gen(function* () {
   const checkpointStore = yield* CheckpointStore;
   const gitWorkflow = yield* GitWorkflowService;
   const setupRunner = yield* Effect.serviceOption(ProjectSetupScriptRunner);
+  const clearedPackages = yield* makeClearedPackages;
   const standbyWorktreePool = yield* Effect.serviceOption(StandbyWorktreePool);
   const vcsStatusBroadcaster = yield* VcsStatusBroadcaster;
   const textGeneration = yield* TextGeneration;
@@ -1840,8 +1844,26 @@ const make = Effect.gen(function* () {
     event.type === "thread.activity-appended" &&
     event.payload.activity.kind === ThreadNativeSessionFellBackActivityKind;
 
+  /** What the agent should know about the worktree's setup before it works there. */
+  const readSetupContext = (thread: OrchestrationThread) =>
+    Effect.gen(function* () {
+      if ((yield* clearedPackages.missing(thread.worktreePath)) === null) {
+        return setupContext(thread);
+      }
+      // Setup can have started for them since the thread was read.
+      return setupContext((yield* resolveThread(thread.id)) ?? thread, true);
+    });
+
   // Return whether the caller needs to refresh the thread's setup status.
   const restoreForTurn = (thread: OrchestrationThread) =>
+    holdWorktree(
+      thread.worktreePath,
+      Effect.gen(function* () {
+        return (yield* restoreStoredForTurn(thread)) || (yield* clearedPackages.startSetup(thread));
+      }),
+    );
+
+  const restoreStoredForTurn = (thread: OrchestrationThread) =>
     Effect.gen(function* () {
       const target = thread.worktreePath;
       if (
@@ -1879,6 +1901,7 @@ const make = Effect.gen(function* () {
               .pipe(Effect.orElseSucceed(() => null))
           : null;
       const started = launched?.status === "started";
+      if (started) yield* clearedPackages.claimSetup(target);
       // A tracked setup can already have finished by the time the runner
       // returns. A second start would hide its result.
       if (started && "recorded" in launched && launched.recorded) return true;
@@ -2384,12 +2407,17 @@ const make = Effect.gen(function* () {
     // is sure; a stat that fails for any other reason lets the start proceed.
     if (effectiveCwd !== undefined && project?.kind !== "general-chat") {
       // A goal or session restart can start a provider without a normal turn.
-      if (
-        fullThread !== undefined &&
-        thread.worktreePath === effectiveCwd &&
-        !options?.preloadedThread
-      ) {
-        yield* restoreForTurn(fullThread);
+      // The thread may work in a folder inside its worktree.
+      if (thread.worktreePath && !options?.preloadedThread) {
+        if (
+          isWorkspacePathAtOrInside(
+            worktreeGateKey(effectiveCwd),
+            worktreeGateKey(thread.worktreePath),
+          )
+        ) {
+          if (fullThread !== undefined) yield* restoreForTurn(fullThread);
+          else yield* clearedPackages.startSetup(thread);
+        }
       }
       const presence = yield* checkoutPresenceFor(effectiveCwd);
       if (presence === "missing") {
@@ -4100,7 +4128,7 @@ const make = Effect.gen(function* () {
       trimmedCarriedAttachmentCount > 0
         ? `(${trimmedCarriedAttachmentCount} earlier attachment${trimmedCarriedAttachmentCount === 1 ? "" : "s"} could not be attached because this message reached the ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS}-attachment limit.)`
         : undefined;
-    const setup = setupContext(thread);
+    const setup = yield* readSetupContext(thread);
     const oneTimeProviderContextParts = [
       setup,
       resumeContextText,
@@ -7168,7 +7196,7 @@ const make = Effect.gen(function* () {
         })
       : undefined;
     const contextParts = [
-      setupContext(thread),
+      yield* readSetupContext(thread),
       resumeContextText,
       roomCatchUp?.note,
       leadContext,
@@ -7357,7 +7385,9 @@ const make = Effect.gen(function* () {
             ? Effect.all({
                 setup: thread.worktreePath
                   ? resolveThread(event.payload.threadId).pipe(
-                      Effect.map((latest) => latest && setupContext(latest)),
+                      Effect.flatMap((latest) =>
+                        latest ? readSetupContext(latest) : Effect.succeed(undefined),
+                      ),
                     )
                   : Effect.succeed(undefined),
                 leadContext: providerService

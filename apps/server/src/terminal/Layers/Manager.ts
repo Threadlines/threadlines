@@ -57,6 +57,7 @@ import {
   terminalSessionsTotal,
 } from "../../observability/Metrics.ts";
 import { readProcessCwds } from "../../preview/processCwd.ts";
+import { holdWorktree } from "../../vcs/worktreeGate.ts";
 import {
   TerminalCommandRunError,
   TerminalCwdError,
@@ -2685,7 +2686,8 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
       );
 
     const assertValidCwd = Effect.fn("terminal.assertValidCwd")(function* (cwd: string) {
-      const stats = yield* fileSystem.stat(cwd).pipe(
+      // On Windows a clear moves the folder aside for a moment.
+      const stats = yield* holdWorktree(cwd, fileSystem.stat(cwd)).pipe(
         Effect.mapError(
           (cause) =>
             new TerminalCwdError({
@@ -3604,7 +3606,11 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
       return yield* trySpawn(shellCandidates, spawnEnv, session, index + 1, spawnError);
     });
 
-    const startSession = Effect.fn("terminal.startSession")(function* (
+    /** Holds the worktree until the shell runs in it (vcs/worktreeGate.ts). */
+    const startSession = (...args: Parameters<typeof spawnSession>) =>
+      holdWorktree(args[1].cwd, spawnSession(...args));
+
+    const spawnSession = Effect.fn("terminal.startSession")(function* (
       session: TerminalSessionState,
       input: TerminalStartInput,
       eventType: "started" | "restarted",

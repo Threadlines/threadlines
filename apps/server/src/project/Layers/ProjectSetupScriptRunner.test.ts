@@ -1,3 +1,8 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFs from "node:fs";
+import * as NodeOs from "node:os";
+import * as NodePath from "node:path";
+
 import { ProjectId, type OrchestrationProject } from "@threadlines/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -5,6 +10,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import { ServerConfig } from "../../config.ts";
 import { ProjectionSnapshotQuery } from "../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { OrchestrationEngineService } from "../../orchestration/Services/OrchestrationEngine.ts";
 import { SecretScrubber, makeSecretScrubber } from "../../secrets/SecretScrubber.ts";
@@ -13,6 +19,7 @@ import {
   TerminalCommandRunError,
   TerminalManager,
 } from "../../terminal/Services/Manager.ts";
+import { makeClearedWorktrees } from "../../vcs/clearedWorktrees.ts";
 import { ProjectSetupScriptRunner } from "../Services/ProjectSetupScriptRunner.ts";
 import { ProjectSetupScriptRunnerLive } from "./ProjectSetupScriptRunner.ts";
 
@@ -142,6 +149,94 @@ describe("ProjectSetupScriptRunner", () => {
     else expect(activities[1]?.payload.detail).toBeUndefined();
     expect(cleanup).toHaveBeenCalledTimes(1);
   });
+  it.each([0, 23])(
+    "counts cleared packages as back only when setup exits 0, not %i",
+    async (exitCode) => {
+      const base = NodeFs.realpathSync.native(
+        NodeFs.mkdtempSync(NodePath.join(NodeOs.tmpdir(), "tl-setup-back-")),
+      );
+      try {
+        const worktreePath = NodePath.join(base, "worktree");
+        const stateDir = NodePath.join(base, "state");
+        NodeFs.mkdirSync(worktreePath);
+        const store = makeClearedWorktrees(stateDir);
+        await store.markMissing({
+          path: worktreePath,
+          roots: [{ path: "node_modules", markers: [".modules.yaml"] }],
+          setupHash: null,
+          sinceMs: 1,
+        });
+        const project = makeProject([
+          {
+            id: "setup",
+            name: "Setup",
+            command: "vp install",
+            icon: "configure",
+            runOnWorktreeCreate: true,
+          },
+        ]);
+        let missingWhenRecorded: unknown;
+        await Effect.runPromise(
+          Effect.gen(function* () {
+            const recorded = yield* Deferred.make<void>();
+            let listener: (event: TerminalCommandRunUpdate) => Effect.Effect<void>;
+            const layer = ProjectSetupScriptRunnerLive.pipe(
+              Layer.provide(makeProjectionSnapshotQueryLayer(project)),
+              Layer.provide(Layer.succeed(SecretScrubber, makeSecretScrubber())),
+              Layer.provide(Layer.succeed(ServerConfig, { stateDir } as never)),
+              Layer.provide(
+                Layer.succeed(OrchestrationEngineService, {
+                  dispatch: ({ activity }: { activity: { kind: string } }) =>
+                    Effect.gen(function* () {
+                      if (activity.kind !== "setup-script.started") {
+                        missingWhenRecorded = yield* Effect.promise(() =>
+                          store.missingPackages(worktreePath),
+                        );
+                        yield* Deferred.succeed(recorded, undefined);
+                      }
+                      return { sequence: 1 };
+                    }),
+                } as never),
+              ),
+              Layer.provide(
+                Layer.succeed(TerminalManager, {
+                  subscribeCommandRuns: (cb: typeof listener) =>
+                    Effect.sync(() => {
+                      listener = cb;
+                      return () => undefined;
+                    }),
+                  startCommandRun: ({ runId }: { runId: string }) =>
+                    Effect.suspend(() =>
+                      listener({
+                        type: "finished",
+                        runId,
+                        exitCode,
+                        at: "2026-01-01T00:00:00Z",
+                        startedAt: null,
+                        output: "",
+                      } as never),
+                    ).pipe(Effect.as("default")),
+                } as never),
+              ),
+            );
+            yield* Effect.gen(function* () {
+              const runner = yield* ProjectSetupScriptRunner;
+              yield* runner.runForThread({
+                threadId: "thread-1",
+                projectId: project.id,
+                worktreePath,
+              });
+              yield* Deferred.await(recorded);
+            }).pipe(Effect.provide(layer));
+          }).pipe(Effect.timeout("5 seconds")),
+        );
+        if (exitCode === 0) expect(missingWhenRecorded).toBeNull();
+        else expect(missingWhenRecorded).not.toBeNull();
+      } finally {
+        NodeFs.rmSync(base, { recursive: true, force: true });
+      }
+    },
+  );
   it("returns no-script when no setup script exists", async () => {
     const open = vi.fn();
     const write = vi.fn();

@@ -40,6 +40,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { ServerConfig } from "../config.ts";
+import { PlainFs } from "../plainFs.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { parseGitConfigList, type GitConfigSnapshot } from "./gitConfigSnapshot.ts";
 import type {
@@ -3605,13 +3606,11 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     forgetRecordedJjWorkspaceSync(layout.realJjRepoDir, targetWorkspaceName);
     writeJjWorkspaceActiveBookmarkSync(layout.realJjRepoDir, targetWorkspaceName, null);
 
-    yield* fileSystem
-      .remove(targetLayout.realWorkspaceRoot, { recursive: true, force: true })
-      .pipe(
-        Effect.mapError((error) =>
-          mapVcsErrorToGitCommandError(operation, "rm", targetLayout.realWorkspaceRoot, error),
-        ),
-      );
+    yield* Effect.tryPromise({
+      try: () => PlainFs.rm(targetLayout.realWorkspaceRoot, { recursive: true, force: true }),
+      catch: (error) =>
+        mapVcsErrorToGitCommandError(operation, "rm", targetLayout.realWorkspaceRoot, error),
+    });
 
     // Honor `deleteBranchName` only when target was on that exact non-default
     // bookmark, no other workspace holds it, and it has no unmerged work.

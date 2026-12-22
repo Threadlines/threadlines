@@ -16,6 +16,8 @@ import * as Option from "effect/Option";
 
 import { OrchestrationEngineService } from "../../orchestration/Services/OrchestrationEngine.ts";
 import { SecretScrubber } from "../../secrets/SecretScrubber.ts";
+import { ServerConfig } from "../../config.ts";
+import { makeClearedWorktrees } from "../../vcs/clearedWorktrees.ts";
 import { setupProcessId } from "../setupStatus.ts";
 import { ProjectionSnapshotQuery } from "../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { TerminalManager } from "../../terminal/Services/Manager.ts";
@@ -32,6 +34,8 @@ const makeProjectSetupScriptRunner = Effect.gen(function* () {
   const engine = yield* OrchestrationEngineService;
   const scrubber = yield* SecretScrubber;
   const scope = yield* Effect.scope;
+  const config = yield* Effect.serviceOption(ServerConfig);
+  const cleared = Option.isSome(config) ? makeClearedWorktrees(config.value.stateDir) : null;
 
   const runForThread: ProjectSetupScriptRunnerShape["runForThread"] = (input) =>
     Effect.gen(function* () {
@@ -164,6 +168,14 @@ const makeProjectSetupScriptRunner = Effect.gen(function* () {
         if (tracked !== null) {
           yield* record(tracked).pipe(Effect.onInterrupt(() => cleanup));
           yield* Deferred.await(done).pipe(
+            // Before it is recorded, which is what a waiting check goes by.
+            Effect.tap((result) =>
+              result.exitCode === 0 && cleared !== null
+                ? Effect.tryPromise(() => cleared.packagesBack(cwd)).pipe(
+                    Effect.ignoreCause({ log: true }),
+                  )
+                : Effect.void,
+            ),
             Effect.flatMap((result) => record(tracked, result)),
             Effect.ensuring(cleanup),
             Effect.forkIn(scope),

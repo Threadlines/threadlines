@@ -2484,7 +2484,7 @@ const ROWS = [
     parent: "worktrees.cleanup",
     title: "Clear packages and build files",
     about:
-      "Also clean up worktrees that still hold installed packages, build output or tool caches. Worktrees with any other ignored file, such as .env, are kept. Kept worktrees nobody used for 7 days have only their packages and build files cleared.",
+      "Also clean up worktrees that still hold installed packages, build output or tool caches. Worktrees with any other ignored file, such as .env, are kept. Worktrees that stay have only those folders cleared after 7 idle days.",
     keywords: ["dependencies", "node_modules", "dist", "rebuild", "cache", "worktree", "storage"],
     value: { kind: "switch", read: (settings) => settings.worktreeRebuildDependencies },
     widensAgents: true,

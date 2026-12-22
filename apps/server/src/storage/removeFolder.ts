@@ -7,7 +7,10 @@ import { randomUUID } from "node:crypto";
 import * as NodeFs from "node:fs/promises";
 import * as NodePath from "node:path";
 
-/** Set aside under this name before it is deleted. A leftover one is safe to delete. */
+/**
+ * Starts the name of every folder a clear set aside, on its way out: beside the
+ * cache it was in, or beside its worktree.
+ */
 export const HOLDING_PREFIX = ".threadlines-clearing-";
 
 export interface FolderIdentity {

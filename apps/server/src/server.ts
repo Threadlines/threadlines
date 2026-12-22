@@ -81,6 +81,7 @@ import { ThreadBootstrapLive } from "./orchestration/Layers/ThreadBootstrap.ts";
 import { StandbyWorktreeRepositoryLive } from "./persistence/Layers/StandbyWorktrees.ts";
 import { StandbyWorktreePoolLive } from "./vcs/StandbyWorktreePool.ts";
 import { WorktreeAutoCleanupSweeperLive } from "./vcs/WorktreeAutoCleanupSweeper.ts";
+import { WorktreeBuildFilesLive } from "./vcs/WorktreeBuildFilesLive.ts";
 import { StorageInsightsLive } from "./storage/StorageInsightsLive.ts";
 import { StorageMeasureLive } from "./storage/StorageMeasureLive.ts";
 import { CheckpointDiffQueryLive } from "./checkpointing/Layers/CheckpointDiffQuery.ts";
@@ -474,9 +475,12 @@ const ProjectSetupsLayerLive = Layer.mergeAll(ProjectSetupsLive, ProjectSetupSou
 );
 
 // The Storage page asks the sweeper what is idle, and has it put those away.
+// Both clear build files, which first asks the scheduler, links and sessions
+// who uses a worktree.
 const WorktreeStorageLayerLive = StorageInsightsLive.pipe(
   Layer.provide(StorageMeasureLive),
   Layer.provideMerge(WorktreeAutoCleanupSweeperLive),
+  Layer.provideMerge(WorktreeBuildFilesLive),
   Layer.provide(SystemWakeLayerLive),
 );
 

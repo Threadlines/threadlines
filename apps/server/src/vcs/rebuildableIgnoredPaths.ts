@@ -2,6 +2,8 @@
 import * as NodeFs from "node:fs/promises";
 import * as NodePath from "node:path";
 
+import { PlainFs } from "../plainFs.ts";
+
 // Ignored folders that an install, build or test run writes again. They leave
 // out names that people mostly use for their own files, such as `out` and `tmp`.
 
@@ -28,7 +30,7 @@ const PLAIN_OUTPUT_FOLDERS: ReadonlySet<string> = new Set([
 ]);
 
 /** Folders only a tool writes to. */
-const TOOL_FOLDERS: ReadonlySet<string> = new Set([
+export const TOOL_FOLDERS: ReadonlySet<string> = new Set([
   // Build output
   "cdk.out",
   "storybook-static",
@@ -123,7 +125,7 @@ export async function canRebuildIgnoredPaths(
 /** A symlink, or a junction on Windows. */
 async function isLink(target: string): Promise<boolean> {
   try {
-    return (await NodeFs.lstat(target)).isSymbolicLink();
+    return (await PlainFs.lstat(target)).isSymbolicLink();
   } catch (cause) {
     if ((cause as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw cause;
@@ -135,7 +137,10 @@ function folderName(ignored: string): string {
 }
 
 /** True as well when the folder can't be read. */
-async function holdsPersonalFile(folder: string): Promise<boolean> {
+export async function holdsPersonalFile(
+  folder: string,
+  alsoPersonal: (name: string) => boolean = () => false,
+): Promise<boolean> {
   let entries;
   try {
     entries = await NodeFs.readdir(folder, { withFileTypes: true });
@@ -144,12 +149,12 @@ async function holdsPersonalFile(folder: string): Promise<boolean> {
   }
   for (const entry of entries) {
     if (!entry.isDirectory()) {
-      if (PERSONAL_FILE.test(entry.name)) return true;
+      if (PERSONAL_FILE.test(entry.name) || alsoPersonal(entry.name)) return true;
       continue;
     }
     // Packages, and Xcode's own build database.
     if (entry.name === "node_modules" || entry.name === "XCBuildData") continue;
-    if (await holdsPersonalFile(NodePath.join(folder, entry.name))) return true;
+    if (await holdsPersonalFile(NodePath.join(folder, entry.name), alsoPersonal)) return true;
   }
   return false;
 }
@@ -174,6 +179,6 @@ export async function removeIgnoredPaths(
       target = NodePath.join(target, part);
       if (await isLink(target)) break;
     }
-    await NodeFs.rm(target, { recursive: true, force: true, maxRetries: 3 });
+    await PlainFs.rm(target, { recursive: true, force: true, maxRetries: 3 });
   }
 }
