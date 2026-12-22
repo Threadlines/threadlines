@@ -2909,6 +2909,408 @@ describe("ProviderCommandReactor", () => {
         ...(beforeThreadRead ? { beforeThreadRead } : {}),
       });
 
+    /** The registry can still show shared history after the runtime configuration changes. */
+    async function limitedRoom(target = alternate.instanceId, pool: typeof accounts = []) {
+      const source = createModelSelection(primary, alternate.model);
+      const backup = { ...source, instanceId: target };
+      const providers = [reading(primary), reading(target)];
+      const harness = await createHarness({
+        serverSettings: { usageSwitchAccounts: pool },
+        getProviders: () => providers,
+      });
+      const threadId = ThreadId.make("thread-1");
+      const participantId = ThreadParticipantId.make("8b1c2d3e-4f5a-4b6c-9d7e-8f9a0b1c2d3e");
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      const dispatch = (command: Parameters<typeof harness.engine.dispatch>[0]) =>
+        Effect.runPromise(harness.engine.dispatch(command));
+      await dispatch({
+        type: "thread.participant.add",
+        commandId: CommandId.make("add"),
+        threadId,
+        participant: { id: participantId, handle: "Codex 2", modelSelection: source },
+        createdAt,
+      });
+      const turn = {
+        type: "thread.turn.start",
+        threadId,
+        participantId,
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt,
+      } as const;
+      await dispatch({
+        ...turn,
+        commandId: CommandId.make("first"),
+        message: { messageId: asMessageId("first"), role: "user", text: "Go", attachments: [] },
+      });
+      await waitFor(async () => (await projectedSession(harness))?.status === "running");
+      const current = (await projectedSession(harness))!;
+      await dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("limit"),
+        threadId,
+        session: { ...current, status: "error", activeTurnId: null, lastError: "Weekly limit" },
+        usageLimit: { window: "weekly", resetsAt: null },
+        createdAt,
+      });
+      const choose = () =>
+        dispatch({
+          ...turn,
+          commandId: CommandId.make("switch"),
+          trigger: "accountSwitch",
+          modelSelection: backup,
+          message: {
+            messageId: asMessageId("switch"),
+            role: "user",
+            text: "Continue where you left off.",
+            attachments: [],
+          },
+        }).then(() => harness.drain());
+      const agent = async () =>
+        (await harness.readModel()).threads.find((entry) => entry.id === threadId)?.participants[0];
+      return { harness, dispatch, choose, agent, providers, source, backup, turn };
+    }
+
+    it.each([
+      { kind: "manual", pool: [] },
+      { kind: "enrolled", pool: accounts },
+    ])("resumes the same agent on a room limit switch ($kind)", async ({ pool }) => {
+      const { harness, choose, agent, backup, turn } = await limitedRoom(
+        alternate.instanceId,
+        pool,
+      );
+
+      await choose();
+      await waitFor(async () => (await projectedSession(harness))?.status === "running");
+
+      expect(harness.sendTurn).toHaveBeenCalledTimes(2);
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        threadId: participantSessionKey(turn.threadId, turn.participantId),
+        modelSelection: backup,
+      });
+      expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+        providerInstanceId: backup.instanceId,
+        resumeCursor: { opaque: "resume-1" },
+      });
+      expect(harness.seedBuildInputs).toHaveLength(0);
+      expect((await agent())?.modelSelection).toEqual(backup);
+      expect((await agent())?.pendingUsageSwitch).toBeUndefined();
+    });
+
+    it("keeps the saved account when a room limit switch is undelivered", async () => {
+      const { harness, choose, agent, source, turn } = await limitedRoom();
+      const turnId = asTurnId("undelivered");
+      harness.sendTurn.mockImplementationOnce(() =>
+        Effect.succeed({ threadId: turn.threadId, turnId, undelivered: true as const }),
+      );
+
+      await choose();
+      await waitFor(async () => (await projectedSession(harness))?.activeTurnId === turnId);
+
+      expect((await agent())?.modelSelection).toEqual(source);
+    });
+
+    it.each([
+      { live: { pendingBackgroundTaskCount: 1 }, reason: "background work" },
+      { live: { activeTurnId: asTurnId("live-agent-turn") }, reason: "current turn" },
+      { live: { status: "running" as const }, reason: "current turn" },
+    ])(
+      "refuses a room limit switch when the live agent is busy ($live)",
+      async ({ live, reason }) => {
+        const { harness, choose, agent, source } = await limitedRoom();
+        harness.runtimeSessions[0] = { ...harness.runtimeSessions[0]!, ...live };
+
+        await choose();
+        await waitFor(
+          async () => (await projectedSession(harness))?.lastError?.includes(reason) === true,
+        );
+
+        expect(harness.startSession).toHaveBeenCalledTimes(1);
+        expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+        expect((await agent())?.modelSelection).toEqual(source);
+      },
+    );
+
+    it("leaves ordinary room retries on the live runtime without a room limit switch", async () => {
+      const { harness, dispatch, turn, backup } = await limitedRoom();
+      harness.runtimeSessions[0] = {
+        ...harness.runtimeSessions[0]!,
+        pendingBackgroundTaskCount: 1,
+      };
+      await dispatch({
+        type: "thread.participant.update",
+        commandId: CommandId.make("change-backup"),
+        threadId: turn.threadId,
+        participantId: turn.participantId,
+        modelSelection: backup,
+        createdAt: turn.createdAt,
+      });
+
+      await dispatch({
+        type: "thread.turn.retry",
+        commandId: CommandId.make("retry-busy"),
+        threadId: turn.threadId,
+        createdAt: turn.createdAt,
+      });
+      await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+
+      expect(harness.startSession).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([false, true])(
+      "saves a fast room limit switch for its agent on a late acknowledgement (handed over: %s)",
+      async (handedOver) => {
+        const { harness, choose, agent, backup, turn } = await limitedRoom();
+        const { threadId, participantId, createdAt, runtimeMode } = turn;
+        const turnId = asTurnId("fast");
+        const session = {
+          threadId,
+          participantId,
+          providerName: "codex",
+          providerInstanceId: backup.instanceId,
+          runtimeMode,
+          lastError: null,
+          updatedAt: createdAt,
+        };
+        harness.sendTurn.mockImplementationOnce(() =>
+          Effect.gen(function* () {
+            yield* harness.engine.dispatch({
+              type: "thread.session.set",
+              commandId: CommandId.make("fast-start"),
+              threadId,
+              session: { ...session, status: "running", activeTurnId: turnId },
+              turnStartedBy: { provider: true },
+              createdAt,
+            });
+            yield* harness.engine.dispatch({
+              type: "thread.session.set",
+              commandId: CommandId.make("fast-ready"),
+              threadId,
+              session: { ...session, status: "ready", activeTurnId: null },
+              createdAt,
+            });
+            yield* harness.engine.dispatch({
+              type: "thread.turn.complete",
+              commandId: CommandId.make("fast-end"),
+              threadId,
+              turnId,
+              state: "completed",
+              completedAt: createdAt,
+              createdAt,
+            });
+            if (handedOver) {
+              yield* harness.engine.dispatch({
+                type: "thread.turn.start",
+                commandId: CommandId.make("original"),
+                threadId,
+                runtimeMode,
+                interactionMode: turn.interactionMode,
+                message: {
+                  messageId: asMessageId("original"),
+                  role: "user",
+                  text: "Next",
+                  attachments: [],
+                },
+                createdAt,
+              });
+            }
+            return { threadId, turnId };
+          }).pipe(Effect.orDie),
+        );
+
+        await choose();
+        await waitFor(async () =>
+          (await harness.listTurns(threadId)).some(
+            (entry) => entry.turnId === turnId && entry.pendingMessageId === asMessageId("switch"),
+          ),
+        );
+
+        expect((await agent())?.modelSelection).toEqual(backup);
+        expect((await agent())?.pendingUsageSwitch).toBeUndefined();
+        if (handedOver) {
+          const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+          expect(thread?.session?.participantId ?? null).toBeNull();
+          expect(thread?.modelSelection.instanceId).not.toBe(backup.instanceId);
+        } else {
+          expect((await projectedSession(harness))?.status).toBe("ready");
+        }
+      },
+    );
+
+    it.each([
+      { action: "retry", busy: false },
+      { action: "new message", busy: false },
+      { action: "retry", busy: true },
+      { action: "typed message", busy: true },
+    ])(
+      "protects the saved account for a $action after a room limit switch reaches its cap during startup (busy: $busy)",
+      async ({ action, busy }) => {
+        const { harness, providers, choose, agent, dispatch, source, turn, backup } =
+          await limitedRoom(alternate.instanceId, accounts);
+        const release = holdNextStart(harness);
+        const switching = choose();
+        try {
+          await waitFor(() => harness.startSession.mock.calls.length === 2);
+          providers[1] = reading(backup.instanceId, 90);
+        } finally {
+          release();
+        }
+        await switching;
+        await waitFor(
+          async () =>
+            (await projectedSession(harness))?.lastError?.includes("Check Usage") === true,
+        );
+        expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+        expect((await agent())?.modelSelection).toEqual(source);
+        expect((await agent())?.pendingUsageSwitch).toBe(backup.instanceId);
+
+        if (busy) {
+          harness.runtimeSessions[0] = {
+            ...harness.runtimeSessions[0]!,
+            pendingBackgroundTaskCount: 1,
+          };
+        }
+        if (action === "retry") {
+          await dispatch({
+            type: "thread.turn.retry",
+            commandId: CommandId.make("retry-old"),
+            threadId: turn.threadId,
+            createdAt: turn.createdAt,
+          });
+        } else {
+          await dispatch({
+            ...turn,
+            commandId: CommandId.make("next"),
+            ...(action === "typed message" ? { modelSelection: source } : {}),
+            message: {
+              messageId: asMessageId("next"),
+              role: "user",
+              text: "Next",
+              attachments: [],
+            },
+          });
+          const thread = (await harness.readModel()).threads.find(
+            (entry) => entry.id === turn.threadId,
+          );
+          expect(
+            thread?.messages.at(-1)?.agentModels?.[turn.participantId]?.modelSelection,
+          ).toEqual(source);
+        }
+        if (busy) {
+          await waitFor(
+            async () =>
+              (await projectedSession(harness))?.lastError?.includes("background work") === true,
+          );
+          expect(harness.startSession).toHaveBeenCalledTimes(2);
+          expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+          return;
+        }
+        await waitFor(async () => (await projectedSession(harness))?.status === "running");
+
+        expect((await agent())?.pendingUsageSwitch).toBeUndefined();
+        expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({ modelSelection: source });
+        expect(harness.startSession.mock.calls.at(-1)?.[1]).toMatchObject({
+          providerInstanceId: source.instanceId,
+        });
+        expect((await projectedSession(harness))?.providerInstanceId).toBe(source.instanceId);
+      },
+    );
+
+    it("checks history on a room limit switch even when no account is enrolled", async () => {
+      const { providers, choose, agent, source } = await limitedRoom();
+      providers[1] = { ...providers[1]!, continuation: { groupKey: "separate" } };
+
+      await expect(choose()).rejects.toThrow("no longer share");
+
+      expect((await agent())?.modelSelection).toEqual(source);
+    });
+
+    it("keeps the original account when a room limit switch loses shared history at startup", async () => {
+      const { harness, choose, agent, source } = await limitedRoom(
+        ProviderInstanceId.make("claudeAgent_work"),
+      );
+
+      await choose();
+
+      await waitFor(
+        async () =>
+          (await projectedSession(harness))?.lastError?.includes("no longer share") === true,
+      );
+      expect(harness.startSession).toHaveBeenCalledTimes(1);
+      expect(harness.seedBuildInputs).toHaveLength(0);
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+      expect((await agent())?.modelSelection).toEqual(source);
+    });
+
+    it("keeps the live model label on the same account after a refused room limit switch", async () => {
+      const { harness, choose, dispatch, turn, source } = await limitedRoom(
+        ProviderInstanceId.make("claudeAgent_work"),
+      );
+      await choose();
+      await waitFor(
+        async () =>
+          (await projectedSession(harness))?.lastError?.includes("no longer share") === true,
+      );
+
+      await dispatch({
+        type: "thread.participant.update",
+        commandId: CommandId.make("change-model"),
+        threadId: turn.threadId,
+        participantId: turn.participantId,
+        modelSelection: { ...source, model: "gpt-5" },
+        createdAt: turn.createdAt,
+      });
+      await dispatch({
+        ...turn,
+        commandId: CommandId.make("next"),
+        message: { messageId: asMessageId("next"), role: "user", text: "Next", attachments: [] },
+      });
+      await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+
+      const thread = (await harness.readModel()).threads.find(
+        (entry) => entry.id === turn.threadId,
+      );
+      expect(harness.seedBuildInputs).toHaveLength(0);
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({ modelSelection: source });
+      expect(thread?.messages.at(-1)?.agentModels?.[turn.participantId]?.modelSelection).toEqual(
+        source,
+      );
+    });
+
+    it("allows an explicit handoff before retrying a failed room limit switch", async () => {
+      const { harness, choose, dispatch, turn } = await limitedRoom(
+        ProviderInstanceId.make("claudeAgent_work"),
+      );
+      await choose();
+      await waitFor(
+        async () =>
+          (await projectedSession(harness))?.lastError?.includes("no longer share") === true,
+      );
+      const modelSelection = createModelSelection(
+        ProviderInstanceId.make("claudeAgent"),
+        "claude-opus-4-6",
+      );
+      await dispatch({
+        type: "thread.participant.update",
+        commandId: CommandId.make("manual"),
+        threadId: turn.threadId,
+        participantId: turn.participantId,
+        modelSelection,
+        createdAt: turn.createdAt,
+      });
+
+      await dispatch({
+        type: "thread.turn.retry",
+        commandId: CommandId.make("retry"),
+        threadId: turn.threadId,
+        createdAt: turn.createdAt,
+      });
+      await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+
+      expect(harness.seedBuildInputs[0]?.forParticipantId).toBe(turn.participantId);
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({ modelSelection });
+    });
+
     const restartDuringProbe = async (
       pending: "source" | "peer",
       beforeThreadRead?: () => Effect.Effect<void>,

@@ -54,7 +54,11 @@ import {
   readProviderUsageBlock,
   usageContinuation,
 } from "@threadlines/shared/usageLimits";
-import { selectUsageAccount } from "@threadlines/shared/usageAccountSelection";
+import {
+  compatibleUsageModel,
+  selectUsageAccount,
+  sharesUsageHistory,
+} from "@threadlines/shared/usageAccountSelection";
 import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import {
   parseScopedThreadKey,
@@ -8364,9 +8368,16 @@ export default function ChatView(props: ChatViewProps) {
       onContinueAtResetChange,
     ],
   );
-  // Only accounts that keep this conversation's history: they continue it as
-  // it is. One with its own history is a recap handoff, picked from the model
-  // picker with its confirmation. A room agent stays on its own account.
+  // Use the stopped agent's current settings, even if the composer now
+  // addresses someone else. A departed agent must never fall back to the original.
+  const usageLimitModel =
+    activeSessionUsageLimit === null
+      ? undefined
+      : activeSessionParticipantId === null
+        ? activeThread?.modelSelection
+        : activeThread?.participants?.find(
+            (agent) => agent.id === activeSessionParticipantId && agent.leftAt === null,
+          )?.modelSelection;
   const usageSwitchAccounts = serverConfig?.settings.usageSwitchAccounts;
   const [usageClock, setUsageClock] = useState(() => Date.now());
   useEffect(() => {
@@ -8385,25 +8396,38 @@ export default function ChatView(props: ChatViewProps) {
     return () => window.clearInterval(timer);
   }, [activeSessionUsageLimit, switchingOnLimit, usageSwitchAccounts, providerStatuses]);
   const usageLimitAccounts = useMemo(() => {
-    if (!activeThread || activeSessionUsageLimit === null || switchingOnLimit) return [];
-    if (activeThread.session?.participantId) return [];
-    const boundInstanceId =
-      ownAgentSession(activeThread)?.providerInstanceId ?? activeThread.modelSelection.instanceId;
+    if (!activeThread || !usageLimitModel || switchingOnLimit) return [];
+    const boundInstanceId = activeThread.session?.providerInstanceId ?? usageLimitModel.instanceId;
+    // The agent may have moved accounts or started other work since the failure.
+    if (
+      activeSessionParticipantId !== null &&
+      (!roomsEnabled ||
+        sanitizeThreadErrorMessage(activeThread.session?.lastError) !== activeThread.error ||
+        usageLimitModel.instanceId !== boundInstanceId ||
+        activeTurnInProgress ||
+        // Replacing the runtime would stop even a service the agent left running.
+        (activeThread.session?.pendingBackgroundTaskCount ?? 0) > 0 ||
+        (activeThread.session?.awaitedBackgroundTaskCount ?? 0) > 0 ||
+        sideAnswerBlocksTurn(activeThread, activeSessionParticipantId))
+    ) {
+      return [];
+    }
+    // A separate history needs a handoff through the model picker.
     const bound = providerStatuses.find((snapshot) => snapshot.instanceId === boundInstanceId);
-    const groupKey = bound?.continuation?.groupKey ?? null;
-    if (bound === undefined || groupKey === null) return [];
     return providerStatuses.flatMap((candidate) => {
       if (
         candidate.instanceId === boundInstanceId ||
-        candidate.driver !== bound.driver ||
-        candidate.continuation?.groupKey !== groupKey ||
+        !sharesUsageHistory(bound, candidate) ||
         providerNotReady(candidate) !== null ||
+        // Backups outside the automatic pool also need to support this agent's settings.
+        (activeSessionParticipantId !== null &&
+          !compatibleUsageModel(candidate, usageLimitModel, activeThread.runtimeMode)) ||
         // Hide enrolled options that the server would refuse at their cap.
         (usageSwitchAccounts?.length &&
           selectUsageAccount({
             accounts: usageSwitchAccounts,
             providers: providerStatuses,
-            selection: { ...activeThread.modelSelection, instanceId: candidate.instanceId },
+            selection: { ...usageLimitModel, instanceId: candidate.instanceId },
             runtimeMode: activeThread.runtimeMode,
             nowMs: usageClock,
             onlyCurrent: true,
@@ -8422,10 +8446,13 @@ export default function ChatView(props: ChatViewProps) {
       return [{ instanceId: String(candidate.instanceId), label }];
     });
   }, [
-    activeSessionUsageLimit,
+    activeSessionParticipantId,
     activeThread,
+    activeTurnInProgress,
     providerInstanceEntries,
     providerStatuses,
+    roomsEnabled,
+    usageLimitModel,
     usageSwitchAccounts,
     switchingOnLimit,
     usageClock,
@@ -8435,7 +8462,7 @@ export default function ChatView(props: ChatViewProps) {
   );
   const onUsageLimitAccountSwitch = useCallback(
     async (instanceId: string) => {
-      if (!activeThread) return;
+      if (!activeThread || !usageLimitModel) return;
       const api = readEnvironmentApi(environmentId);
       if (!api) {
         addComputerNotConnectedNotice({ environmentId, failure: "Couldn't switch accounts" });
@@ -8443,7 +8470,7 @@ export default function ChatView(props: ChatViewProps) {
       }
       const threadId = activeThread.id;
       const modelSelection: ModelSelection = {
-        ...activeThread.modelSelection,
+        ...usageLimitModel,
         instanceId: ProviderInstanceId.make(instanceId),
       };
       setUsageLimitSwitchingThreadId(threadId);
@@ -8459,23 +8486,35 @@ export default function ChatView(props: ChatViewProps) {
             attachments: [],
           },
           modelSelection,
+          ...(activeSessionParticipantId !== null
+            ? { participantId: activeSessionParticipantId }
+            : {}),
           runtimeMode: activeThread.runtimeMode,
           interactionMode: activeThread.interactionMode,
           trigger: "accountSwitch",
           createdAt: new Date().toISOString(),
         });
-        // The composer stays on the new account, so the next message doesn't move back.
-        setComposerDraftModelSelection(
-          scopeThreadRef(activeThread.environmentId, threadId),
-          modelSelection,
-        );
+        // A room turn saves the participant's selection itself. The draft
+        // belongs to the thread's original agent.
+        if (activeSessionParticipantId === null) {
+          setComposerDraftModelSelection(
+            scopeThreadRef(activeThread.environmentId, threadId),
+            modelSelection,
+          );
+        }
       } catch (err) {
         toastManager.add(failureNotice({ title: "Couldn't switch accounts", error: err }));
       } finally {
         setUsageLimitSwitchingThreadId((current) => (current === threadId ? null : current));
       }
     },
-    [activeThread, environmentId, setComposerDraftModelSelection],
+    [
+      activeSessionParticipantId,
+      activeThread,
+      environmentId,
+      setComposerDraftModelSelection,
+      usageLimitModel,
+    ],
   );
   useEffect(() => {
     if (!activeThread || activeThread.session?.participantId) return;
@@ -8534,7 +8573,10 @@ export default function ChatView(props: ChatViewProps) {
         usageResetLink: threadErrorUsageResetLink,
         retry: threadErrorRetryAction,
         providerLabel: activeProviderLabel,
-        agentLabel: formatProviderDriverKindLabel(activeProviderDriver),
+        agentLabel:
+          (activeSessionParticipantId !== null
+            ? roomAgentLabels?.get(roomAgentKey(activeSessionParticipantId))?.name
+            : undefined) ?? formatProviderDriverKindLabel(activeProviderDriver),
         usageLimit: threadUsageLimitNotice,
         accountSwitch: usageLimitAccountSwitch,
         planUpgradeUrl: activeProviderStatus?.planUpgradeUrl ?? null,
@@ -8546,11 +8588,13 @@ export default function ChatView(props: ChatViewProps) {
       activeProviderDriver,
       activeProviderLabel,
       activeProviderStatus?.planUpgradeUrl,
+      activeSessionParticipantId,
       activeThread?.error,
       checkoutRecovery,
       composerSignInView,
       onDismissThreadError,
       providerAuthReconnectPrompt,
+      roomAgentLabels,
       routeThreadRef,
       threadErrorNoticeVisible,
       threadErrorRetryAction,

@@ -115,11 +115,29 @@ function availableModel(
     auth.modelProviderUnknown === true ||
     hasPerUseBilling(provider) ||
     (chat && chat.status !== "verified" && chat.status !== "configured") ||
-    (options?.requireUsageVerified !== false && usage && usage.status !== "verified") ||
-    !(provider.supportedRuntimeModes ?? LEGACY_RUNTIME_MODES).includes(mode)
+    (options?.requireUsageVerified !== false && usage && usage.status !== "verified")
   ) {
     return undefined;
   }
+  return compatibleUsageModel(provider, selection, mode);
+}
+
+/** An account offered in the limit notice must be able to reopen the same history. */
+export function sharesUsageHistory(
+  source: ServerProvider | undefined,
+  target: ServerProvider | undefined,
+): boolean {
+  const group = source?.continuation?.groupKey;
+  return !!group && source?.driver === target?.driver && target?.continuation?.groupKey === group;
+}
+
+/** Check the exact model, options and access mode independently of automatic switching. */
+export function compatibleUsageModel(
+  provider: ServerProvider,
+  selection: ModelSelection,
+  mode: RuntimeMode,
+): ServerProviderModel | undefined {
+  if (!(provider.supportedRuntimeModes ?? LEGACY_RUNTIME_MODES).includes(mode)) return undefined;
   const model = listedModel(provider, selection.model);
   if (
     !model ||

@@ -94,7 +94,12 @@ import {
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 
 import { OrchestrationCommandInvariantError } from "./Errors.ts";
-import { nextUsageAccount, routeUsageSelection, routeUsageSend } from "./usageRouting.ts";
+import {
+  isRoomAccountSwitch,
+  nextUsageAccount,
+  routeUsageSelection,
+  routeUsageSend,
+} from "./usageRouting.ts";
 import {
   type AgentRequestDecision,
   cancelAgentRequestsForLeaving,
@@ -212,6 +217,7 @@ import {
 } from "@threadlines/shared/goalWaitPause";
 import {
   isAutomaticContinue,
+  latestTurnStartFor,
   RESTART_CONTINUE_MESSAGE,
   restartContinueVerdict,
   turnStartingMessage,
@@ -828,6 +834,64 @@ function refuseSkippedSetup(
           detail: "Setting up a new thread needs the app's connection; this route can't do it.",
         }),
       );
+}
+
+/** Clear a prepared backup on recovery. Only the original click can save it. */
+function settleRoomSwitch(
+  thread: OrchestrationThread,
+  command: Extract<OrchestrationCommand, { type: "thread.session.set" }>,
+  movedOn: boolean,
+): PlannedOrchestrationEvent[] {
+  const { roomSwitchFrom, turnStartedBy: start } = command;
+  const session = thread.session;
+  if (!session || !start || !("messageId" in start) || !start.turnId) return [];
+  if (!thread.participants.some((entry) => entry.pendingUsageSwitch)) return [];
+  const message = thread.messages.find((entry) => entry.id === start.messageId);
+  const id = message?.participantId;
+  if (id == null) return [];
+  const agent = activeParticipants(thread).find((entry) => entry.id === id);
+  if (!agent?.pendingUsageSwitch) return [];
+  const handedOver = session.participantId !== id;
+  if (handedOver) {
+    // Another agent can take the slot after a fast finish. Its binding
+    // says nothing about this delivery. Only confirm the original agent's latest request.
+    if (!movedOn || latestTurnStartFor(thread, id)?.id !== start.messageId) return [];
+  } else if (
+    movedOn &&
+    (thread.latestTurn?.turnId !== start.turnId ||
+      session.activeTurnId != null ||
+      session.status === "starting")
+  ) {
+    return [];
+  }
+  const returned = !handedOver && session.providerInstanceId === agent.modelSelection.instanceId;
+  if (!returned) {
+    const backup = message?.agentModels?.[id]?.modelSelection;
+    if (
+      !backup ||
+      message?.trigger !== "accountSwitch" ||
+      agent.modelSelection.instanceId !== roomSwitchFrom ||
+      agent.modelSelection.model !== backup.model ||
+      backup.instanceId !== agent.pendingUsageSwitch ||
+      (!handedOver && session.providerInstanceId !== backup.instanceId)
+    )
+      return [];
+  }
+  return [
+    {
+      ...childEventBase(command, command.createdAt)(thread.id),
+      type: "thread.participant-updated",
+      payload: {
+        threadId: thread.id,
+        participantId: id,
+        pendingUsageSwitch: null,
+        ...(!returned
+          ? { modelSelection: { ...agent.modelSelection, instanceId: agent.pendingUsageSwitch } }
+          : {}),
+        updatedAt: command.createdAt,
+      },
+    },
+  ];
 }
 
 /**
@@ -4633,6 +4697,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           : undefined;
       const switchedAtLimit = command.trigger === "usageLimitReset" && !!automaticSwitchFrom;
       const wait = switchedAtLimit ? usageContinuation(targetThread.session) : null;
+      // A refused switch can leave the last attempted model on the backup.
+      // Ordinary picker changes still use the previously sent model.
+      const lastModel = sentAgentModel(targetThread, participantId);
+      const messageModel =
+        command.modelSelection ??
+        (participant?.pendingUsageSwitch === lastModel.instanceId
+          ? participant.modelSelection
+          : lastModel);
       const userMessageEvent: Omit<OrchestrationEvent, "sequence"> = {
         ...withEventBase({
           aggregateKind: "thread",
@@ -4674,8 +4746,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                 agentModels: messageAgentModels(targetThread, [
                   {
                     participantId,
-                    modelSelection:
-                      command.modelSelection ?? sentAgentModel(targetThread, participantId),
+                    modelSelection: messageModel,
                     ...(automaticSwitchFrom ? { automaticSwitchFrom } : {}),
                     ...(wait && wait.accountSwitch !== "only"
                       ? { resetAfterSwitch: wait.resetsAt }
@@ -4879,7 +4950,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             (command.trigger === "usageLimitReset" || command.trigger === "serverRestart"))
             ? { requireSharedHistory: true as const }
             : {}),
-          ...(command.modelSelection !== undefined
+          // The message carries a room backup until the provider accepts the turn.
+          // Saving it here would switch the next send even if startup refuses it.
+          ...(command.modelSelection !== undefined && !isRoomAccountSwitch(command)
             ? { modelSelection: command.modelSelection }
             : {}),
           ...(participantId !== null ? { participantId } : {}),
@@ -5013,6 +5086,20 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             )
           : []),
         ...(startingSessionEvent ? [startingSessionEvent] : []),
+        ...(isRoomAccountSwitch(command) && command.modelSelection && participantId !== null
+          ? [
+              {
+                ...turnBase(),
+                type: "thread.participant-updated" as const,
+                payload: {
+                  threadId: targetThread.id,
+                  participantId,
+                  pendingUsageSwitch: command.modelSelection.instanceId,
+                  updatedAt: command.createdAt,
+                },
+              },
+            ]
+          : []),
         turnStartRequestedEvent,
         ...requestRunningEvents,
         ...passStartedEvents,
@@ -6710,9 +6797,15 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             thread.session.activeTurnId !== command.turnStartedBy.turnId) ||
           (thread.latestTurn?.turnId === command.turnStartedBy.turnId &&
             thread.latestTurn.state !== "running"));
-      if (command.keepCurrentSession === true || turnAlreadyMovedOn) {
+      const keepSession = command.keepCurrentSession === true || turnAlreadyMovedOn;
+      const acceptedEvents = [
+        ...peerEvents,
+        ...sourcePlanImplementedEvents,
+        ...settleRoomSwitch(thread, command, keepSession),
+      ];
+      if (keepSession) {
         if (thread.session === null) {
-          return [...peerEvents, ...sourcePlanImplementedEvents];
+          return acceptedEvents;
         }
         const binding = {
           ...withEventBase({
@@ -6731,9 +6824,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             session: thread.session,
           },
         } as const;
-        return peerEvents.length > 0 || sourcePlanImplementedEvents.length > 0
-          ? [...peerEvents, ...sourcePlanImplementedEvents, binding]
-          : binding;
+        return withLeadingEvents(acceptedEvents, binding);
       }
       const project = yield* requireProject({
         readModel,
@@ -6879,8 +6970,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           : []),
         ...providerEntryCorrected,
         ...answeredRequests,
-        ...peerEvents,
-        ...sourcePlanImplementedEvents,
+        ...acceptedEvents,
       ];
       const switchAvailable =
         command.usageLimit !== undefined &&
