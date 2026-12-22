@@ -13,7 +13,7 @@ import * as Option from "effect/Option";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { makeSecretScrubber, SecretScrubber } from "../secrets/SecretScrubber.ts";
 import { VcsStatusBroadcaster } from "../vcs/VcsStatusBroadcaster.ts";
-import { findProjectChecks, makeProjectChecks } from "./projectChecks.ts";
+import { findProjectChecks, makeProjectChecks, passedTrialOf } from "./projectChecks.ts";
 import { VerificationRunner, VerificationRunnerLive } from "./VerificationRunner.ts";
 
 const runnerLayer = VerificationRunnerLive.pipe(
@@ -340,14 +340,21 @@ describe("projectChecks", () => {
         ).pipe(Effect.provide(services)),
       );
     try {
-      expect(await attempt(`node -e "require('fs').accessSync('here.txt')"`)).toMatchObject({
+      const command = `node -e "require('fs').accessSync('here.txt')"`;
+      expect(await attempt(command)).toMatchObject({
         outcome: "passed",
         uncommittedChanges: false,
       });
+      expect(passedTrialOf({ command, cwd: root })).toMatchObject({ outcome: "passed" });
+      expect(passedTrialOf({ command: "exit 3", cwd: root })).toBeUndefined();
       expect(await attempt("exit 3")).toMatchObject({
         outcome: "failed",
         uncommittedChanges: true,
       });
+      expect(passedTrialOf({ command, cwd: root })).toMatchObject({ outcome: "passed" });
+      fs.rmSync(path.join(root, "here.txt"));
+      expect(await attempt(command)).toMatchObject({ outcome: "failed" });
+      expect(passedTrialOf({ command, cwd: root })).toBeUndefined();
       expect(await attempt("no-such-command-here")).toMatchObject({ outcome: "could_not_start" });
       await expect(attempt("exit 0", ProjectId.make("gone"))).rejects.toThrow("folder");
       fs.rmSync(root, { recursive: true });

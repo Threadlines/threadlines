@@ -26,6 +26,7 @@ import {
   OrchestrationCheckBack,
   OrchestrationThreadGoal,
   OrchestrationThreadVerificationState,
+  OrchestrationVerificationStanding,
   OrchestrationQueuedFollowUp,
   OrchestrationThreadLinkedPullRequest,
   OrchestrationThreadParticipant,
@@ -556,6 +557,23 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
       `,
   });
 
+  const newestVerificationStandingRow = SqlSchema.findOneOption({
+    Request: OrchestrationVerificationStanding.mapFields(Struct.pick(["command", "cwd"])),
+    Result: Schema.Struct({
+      standing: Schema.fromJsonString(OrchestrationVerificationStanding),
+    }),
+    execute: ({ command, cwd }) =>
+      sql`
+        SELECT json_extract(verification_json, '$.standing') AS "standing"
+        FROM projection_threads
+        WHERE verification_json IS NOT NULL
+          AND json_extract(verification_json, '$.standing.command') = ${command}
+          AND json_extract(verification_json, '$.standing.cwd') = ${cwd}
+        ORDER BY json_extract(verification_json, '$.standing.at') DESC
+        LIMIT 1
+      `,
+  });
+
   const touchProjectionThreadUpdatedAtRow = SqlSchema.findOneOption({
     Request: TouchProjectionThreadUpdatedAtInput,
     Result: Schema.Struct({ threadId: ThreadId }),
@@ -640,6 +658,15 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
         ),
       );
 
+  const newestVerificationStanding: ProjectionThreadRepositoryShape["newestVerificationStanding"] =
+    (input) =>
+      newestVerificationStandingRow(input).pipe(
+        Effect.map(Option.map((row) => row.standing)),
+        Effect.mapError(
+          toPersistenceSqlError("ProjectionThreadRepository.newestVerificationStanding:query"),
+        ),
+      );
+
   const deleteById: ProjectionThreadRepositoryShape["deleteById"] = (input) =>
     deleteProjectionThreadRow(input).pipe(
       Effect.mapError(toPersistenceSqlError("ProjectionThreadRepository.deleteById:query")),
@@ -655,6 +682,7 @@ const makeProjectionThreadRepository = Effect.gen(function* () {
     listAttachedChildIds,
     listChildIdsWithOwedReports,
     listThreadIdsWithVerification,
+    newestVerificationStanding,
     deleteById,
   } satisfies ProjectionThreadRepositoryShape;
 });

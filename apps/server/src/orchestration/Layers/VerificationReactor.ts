@@ -64,6 +64,7 @@ import { ProjectionThreadRepository } from "../../persistence/Services/Projectio
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
 import { isSettingUp, setupIncompleteSince } from "../../project/setupStatus.ts";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
+import { passedTrialOf } from "../../verification/projectChecks.ts";
 import { VerificationRunner } from "../../verification/VerificationRunner.ts";
 import { WorkspaceEntries } from "../../workspace/Services/WorkspaceEntries.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
@@ -194,6 +195,23 @@ export const makeVerificationReactor = Effect.gen(function* () {
     snapshots.getProjectShellById(projectId).pipe(
       Effect.map(Option.getOrUndefined),
       Effect.orElseSucceed(() => undefined),
+    );
+
+  /** The thread's standing, unless the check has since passed here in another thread or a trial. */
+  const standingHere = (
+    thread: OrchestrationThread,
+    check: { readonly command: string; readonly cwd: string },
+  ) =>
+    projectionThreads.newestVerificationStanding(check).pipe(
+      Effect.map(Option.getOrUndefined),
+      Effect.orElseSucceed(() => verificationStandingFor(thread.verification, check)),
+      Effect.map((recorded) => {
+        const trial = passedTrialOf(check);
+        const newest = trial && (!recorded || trial.at > recorded.at) ? trial : recorded;
+        return newest?.outcome === "passed"
+          ? newest
+          : verificationStandingFor(thread.verification, check);
+      }),
     );
 
   const interruptActiveRun = (threadId: ThreadId, runId?: VerificationRunId | null) =>
@@ -329,10 +347,9 @@ export const makeVerificationReactor = Effect.gen(function* () {
 
         const passed = result.exitCode === 0 && !result.timedOut;
         const testsUndecided = input.changedTests.length > 0 && !input.testsUndone;
-        const standing = verificationStandingFor(freshThread.verification, {
-          command: script.command,
-          cwd,
-        });
+        const standing = passed
+          ? undefined
+          : yield* standingHere(freshThread, { command: script.command, cwd });
         const stuckNoChanges = input.isRetryTurn && input.isGit && !input.editedFiles;
         const failureCause = testsUndecided
           ? ("tests_changed" as const)

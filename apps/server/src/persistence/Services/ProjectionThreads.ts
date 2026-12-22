@@ -14,6 +14,7 @@ import {
   OrchestrationCheckBack,
   OrchestrationThreadGoal,
   OrchestrationThreadVerificationState,
+  type OrchestrationVerificationStanding,
   OrchestrationQueuedFollowUp,
   OrchestrationThreadLinkedPullRequest,
   OrchestrationThreadParticipant,
@@ -363,6 +364,11 @@ export interface ProjectionThreadRepositoryShape {
     ReadonlyArray<ThreadId>,
     ProjectionRepositoryError
   >;
+
+  /** What a check last showed in a folder, whichever thread it ran in. */
+  readonly newestVerificationStanding: (
+    input: Pick<OrchestrationVerificationStanding, "command" | "cwd">,
+  ) => Effect.Effect<Option.Option<OrchestrationVerificationStanding>, ProjectionRepositoryError>;
 
   /**
    * Soft-delete a projected thread row by id.
