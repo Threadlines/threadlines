@@ -367,7 +367,8 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
             continue;
           }
           cleared += 1;
-          if (result.folders.length < project.folders.length) {
+          const gone = new Set(result.folders.map(same));
+          if (project.folders.some((folder) => !gone.has(same(folder.path)))) {
             left.push({ status: "failed", reason: "Some build files could not be deleted." });
           } else {
             clearedPartIds.push(partIdOf(project.path));

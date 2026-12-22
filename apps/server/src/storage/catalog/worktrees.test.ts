@@ -424,7 +424,9 @@ describe("project folders", () => {
           clearProject: ({ path }) =>
             Effect.sync((): ClearWorktreeResult => {
               asked.push(path);
-              return { status: "cleared", path, folders: [NodePath.join(path, "target")] };
+              // The second is new since the scan.
+              const folders = ["target", "new/target"].map((name) => NodePath.join(path, name));
+              return { status: "cleared", path, folders };
             }),
         },
         previewIdle: Effect.succeed([]),
