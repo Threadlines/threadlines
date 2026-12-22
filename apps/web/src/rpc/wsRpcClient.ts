@@ -708,6 +708,16 @@ export interface WsRpcClient {
     /** Unsubscribing stops the command. It never runs again by itself. */
     readonly tryCommand: RpcInputStreamMethod<typeof WS_METHODS.projectChecksTry>;
   };
+  /** What fills the computer's disk, on servers reporting `storageReport`. */
+  readonly storage: {
+    readonly readSpace: RpcUnaryMethod<typeof WS_METHODS.storageReadSpace>;
+    readonly subscribe: RpcInputStreamMethod<typeof WS_METHODS.storageSubscribe>;
+    readonly scan: RpcUnaryMethod<typeof WS_METHODS.storageScan>;
+    readonly cancelScan: RpcUnaryMethod<typeof WS_METHODS.storageCancelScan>;
+    /** Safe to send again with the same `requestId`. */
+    readonly run: RpcUnaryMethod<typeof WS_METHODS.storageRun>;
+    readonly useDrive: RpcUnaryMethod<typeof WS_METHODS.storageUseDrive>;
+  };
   /**
    * Setting up a project on another computer,
    * on servers whose descriptor reports `projectSetup`: `source` and
@@ -1853,6 +1863,35 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
           tag: WS_METHODS.projectChecksTry,
           resubscribe: false,
           ...(options?.onComplete ? { onComplete: options.onComplete } : {}),
+        }),
+    },
+    storage: {
+      readSpace: (input) =>
+        transport.requestWithReconnectRetry(
+          (client) => client[WS_METHODS.storageReadSpace](input),
+          { label: WS_METHODS.storageReadSpace },
+        ),
+      subscribe: (input, listener, options) =>
+        transport.subscribe((client) => client[WS_METHODS.storageSubscribe](input), listener, {
+          ...options,
+          tag: WS_METHODS.storageSubscribe,
+        }),
+      scan: (input) =>
+        transport.requestWithReconnectRetry((client) => client[WS_METHODS.storageScan](input), {
+          label: WS_METHODS.storageScan,
+        }),
+      cancelScan: (input) =>
+        transport.requestWithReconnectRetry(
+          (client) => client[WS_METHODS.storageCancelScan](input),
+          { label: WS_METHODS.storageCancelScan },
+        ),
+      run: (input) =>
+        transport.requestWithReconnectRetry((client) => client[WS_METHODS.storageRun](input), {
+          label: WS_METHODS.storageRun,
+        }),
+      useDrive: (input) =>
+        transport.requestWithReconnectRetry((client) => client[WS_METHODS.storageUseDrive](input), {
+          label: WS_METHODS.storageUseDrive,
         }),
     },
     // Every call here is safe to send again: the reads are pure, a start is

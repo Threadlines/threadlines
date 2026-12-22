@@ -81,6 +81,7 @@ import { ThreadBootstrapLive } from "./orchestration/Layers/ThreadBootstrap.ts";
 import { StandbyWorktreeRepositoryLive } from "./persistence/Layers/StandbyWorktrees.ts";
 import { StandbyWorktreePoolLive } from "./vcs/StandbyWorktreePool.ts";
 import { WorktreeAutoCleanupSweeperLive } from "./vcs/WorktreeAutoCleanupSweeper.ts";
+import { StorageInsightsLive } from "./storage/StorageInsightsLive.ts";
 import { CheckpointDiffQueryLive } from "./checkpointing/Layers/CheckpointDiffQuery.ts";
 import { ProjectMediaLive } from "./media/ProjectMedia.ts";
 import { CheckpointRevertLive } from "./checkpointing/Layers/CheckpointRevert.ts";
@@ -487,6 +488,7 @@ const ReactorLayerLive = Layer.empty.pipe(
     Layer.mergeAll(
       GoalWaitReactorLive,
       ThreadAutoArchiveSweeperLive,
+      StorageInsightsLive,
       WorktreeAutoCleanupSweeperLive.pipe(Layer.provide(SystemWakeLayerLive)),
       RemoteRequestTurnEndsLive,
       RemoteRequestGateLive,

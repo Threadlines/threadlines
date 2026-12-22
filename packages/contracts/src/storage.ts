@@ -1,0 +1,179 @@
+/**
+ * What fills a computer's disk, and clearing it (docs/design/storage-page.md).
+ *
+ * The server owns the catalog. It sends ready-made words for every row, so a
+ * newer server can add a row that older clients still show. Clients send back
+ * ids from a scan, never paths or commands.
+ */
+import * as Schema from "effect/Schema";
+
+import { IsoDateTime, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+
+export const StorageDrive = Schema.Struct({
+  /** Its mount point, such as `/` or `C:\\`. */
+  id: TrimmedNonEmptyString,
+  /** "Macintosh HD", "C:". */
+  name: TrimmedNonEmptyString,
+  totalBytes: NonNegativeInt,
+  freeBytes: NonNegativeInt,
+  /** The drive the report describes: the one the user's home folder is on. */
+  main: Schema.Boolean,
+});
+export type StorageDrive = typeof StorageDrive.Type;
+
+/** Free space only: cheap enough to ask of every computer in a list. */
+export const StorageSpace = Schema.Struct({
+  drives: Schema.Array(StorageDrive),
+  readAt: IsoDateTime,
+});
+export type StorageSpace = typeof StorageSpace.Type;
+
+export const StorageLine = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  title: TrimmedNonEmptyString,
+  /** Null when it could not be read, or was left alone on purpose (`note` says which). */
+  bytes: Schema.NullOr(NonNegativeInt),
+  note: Schema.optionalKey(Schema.String),
+});
+export type StorageLine = typeof StorageLine.Type;
+
+/** One color in the bar and one row under it. Together they add up to the used space. */
+export const StorageCategory = Schema.Struct({
+  /** "worktrees", "virtual", "caches", "trash", "agents", "other", or one a newer server adds. */
+  id: TrimmedNonEmptyString,
+  title: TrimmedNonEmptyString,
+  bytes: NonNegativeInt,
+  lines: Schema.Array(StorageLine),
+  note: Schema.optionalKey(Schema.String),
+});
+export type StorageCategory = typeof StorageCategory.Type;
+
+export const StoragePart = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  title: TrimmedNonEmptyString,
+  bytes: Schema.NullOr(NonNegativeInt),
+  /** The user can leave this one out (`StorageRunItem.partIds`). */
+  selectable: Schema.optionalKey(Schema.Boolean),
+});
+export type StoragePart = typeof StoragePart.Type;
+
+export const StorageItem = Schema.Struct({
+  /** Good for the scan it came with. */
+  id: TrimmedNonEmptyString,
+  /** `safe`: tools make it again, cleared together. `check`: one button per row. */
+  group: Schema.Literals(["safe", "check"]),
+  title: TrimmedNonEmptyString,
+  /** What it is, or for `check` what the user loses. */
+  detail: Schema.String,
+  bytes: Schema.NullOr(NonNegativeInt),
+  /** Files here share space in a way the server can't measure: less may come free. */
+  upTo: Schema.optionalKey(Schema.Boolean),
+  parts: Schema.Array(StoragePart),
+  /** The button on a `check` row, and the dialog it opens. No dialog: it runs at once. */
+  action: Schema.optionalKey(
+    Schema.Struct({
+      label: TrimmedNonEmptyString,
+      destructive: Schema.Boolean,
+      confirm: Schema.optionalKey(
+        Schema.Struct({ title: TrimmedNonEmptyString, text: Schema.String }),
+      ),
+    }),
+  ),
+  /** Why it can't run right now, such as "Gradle is running." */
+  blocked: Schema.optionalKey(Schema.String),
+});
+export type StorageItem = typeof StorageItem.Type;
+
+export const StorageReport = Schema.Struct({
+  scanId: TrimmedNonEmptyString,
+  scannedAt: IsoDateTime,
+  drive: StorageDrive,
+  categories: Schema.Array(StorageCategory),
+  items: Schema.Array(StorageItem),
+});
+export type StorageReport = typeof StorageReport.Type;
+
+export const StorageScan = Schema.Struct({
+  startedAt: IsoDateTime,
+  filesSeen: NonNegativeInt,
+});
+export type StorageScan = typeof StorageScan.Type;
+
+export const StorageJobItem = Schema.Struct({
+  itemId: TrimmedNonEmptyString,
+  title: TrimmedNonEmptyString,
+  status: Schema.Literals(["waiting", "running", "done", "skipped", "failed"]),
+  /** What it freed, once done. Null when that can't be known. */
+  freedBytes: Schema.NullOr(NonNegativeInt),
+  /** Why it was skipped or failed, or what is left ("2 worktrees were in use."). */
+  message: Schema.optionalKey(Schema.String),
+});
+export type StorageJobItem = typeof StorageJobItem.Type;
+
+export const StorageRequestId = TrimmedNonEmptyString.check(Schema.isMaxLength(64));
+export type StorageRequestId = typeof StorageRequestId.Type;
+
+export const StorageJob = Schema.Struct({
+  requestId: StorageRequestId,
+  startedAt: IsoDateTime,
+  finishedAt: Schema.NullOr(IsoDateTime),
+  /** The server restarted partway. `items` says how far it got. */
+  interrupted: Schema.optionalKey(Schema.Boolean),
+  items: Schema.Array(StorageJobItem),
+});
+export type StorageJob = typeof StorageJob.Type;
+
+/** Another drive with much more room, offered for new worktrees. */
+export const StorageDriveOffer = Schema.Struct({
+  driveId: TrimmedNonEmptyString,
+  driveName: TrimmedNonEmptyString,
+  freeBytes: NonNegativeInt,
+  directory: TrimmedNonEmptyString,
+});
+export type StorageDriveOffer = typeof StorageDriveOffer.Type;
+
+export const StorageSnapshot = Schema.Struct({
+  space: StorageSpace,
+  report: Schema.NullOr(StorageReport),
+  /** A scan under way. The last report stays up meanwhile. */
+  scan: Schema.NullOr(StorageScan),
+  scanError: Schema.NullOr(Schema.String),
+  /** The one running, or the last one. */
+  job: Schema.NullOr(StorageJob),
+  driveOffer: Schema.NullOr(StorageDriveOffer),
+});
+export type StorageSnapshot = typeof StorageSnapshot.Type;
+
+export const StorageReadSpaceInput = Schema.Struct({});
+export const StorageSubscribeInput = Schema.Struct({
+  /** Scan if the last report is over a day old. Never on battery. */
+  scanIfStale: Schema.optionalKey(Schema.Boolean),
+});
+export type StorageSubscribeInput = typeof StorageSubscribeInput.Type;
+export const StorageScanInput = Schema.Struct({});
+export const StorageCancelScanInput = Schema.Struct({});
+
+export const StorageRunInput = Schema.Struct({
+  /** The report the ids came from. An older one is refused. */
+  scanId: TrimmedNonEmptyString,
+  /** Made by the client. Sent again after a lost connection, it runs once. */
+  requestId: StorageRequestId,
+  items: Schema.Array(
+    Schema.Struct({
+      itemId: TrimmedNonEmptyString,
+      /** Of the selectable parts, the ones to clear. Absent: all of them. */
+      partIds: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+    }),
+  ).check(Schema.isMinLength(1), Schema.isMaxLength(100)),
+});
+export type StorageRunInput = typeof StorageRunInput.Type;
+
+/** Puts new worktrees on the drive `StorageSnapshot.driveOffer` named. */
+export const StorageUseDriveInput = Schema.Struct({ driveId: TrimmedNonEmptyString });
+export type StorageUseDriveInput = typeof StorageUseDriveInput.Type;
+
+export class StorageError extends Schema.TaggedError<StorageError>()("StorageError", {
+  /** `stale`: scan again. `busy`: something is being cleared already. */
+  code: Schema.Literals(["stale", "busy", "failed"]),
+  message: Schema.String,
+}) {}

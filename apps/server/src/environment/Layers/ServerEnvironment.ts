@@ -130,6 +130,7 @@ export const makeServerEnvironment = Effect.fn("makeServerEnvironment")(function
       threadMoveState: true,
       projectSetup: true,
       projectChecks: true,
+      storageReport: true,
       stallReports: true,
       pullRequestObservations: true,
       pullRequestListStream: true,
