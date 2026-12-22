@@ -34,32 +34,54 @@ export function supportsAntigravityReview(
   );
 }
 
-// The CLI starts outside the project. Deny child commands even if the agent
-// would run them without an ACP permission request. Only its own temporary
-// profile is writable. Paths are parameters, never sandbox source.
-const policy = `(version 1)
+const isWithin = (folder: string, path: string) =>
+  path === folder || path.startsWith(folder.endsWith(sep) ? folder : folder + sep);
+
+/**
+ * Where the user's files can be. The sandbox blocks reads here, apart from the
+ * folders a review may read. The folder reviews keep their homes in is one:
+ * each home holds a copy of the sign-in.
+ */
+const sealedFolders = (root: string) => [
+  homedir(),
+  "/Users",
+  dirname(root),
+  "/private/tmp",
+  "/private/var/folders",
+  "/private/var/tmp",
+  "/Volumes",
+];
+
+/**
+ * The CLI starts outside the project. Deny child commands even if the agent
+ * would run them without an ACP permission request. Only its own temporary
+ * profile is writable. Paths are parameters, never sandbox source.
+ */
+export function reviewSandboxArgs(input: {
+  readonly agent: string;
+  /** The review's own folder. Its `home` is the only place it can write. */
+  readonly root: string;
+  readonly readable: ReadonlyArray<string>;
+}) {
+  const params: string[] = [];
+  const param = (name: string, path: string) => {
+    params.push("-D", `${name}=${path}`);
+    return `(param "${name}")`;
+  };
+  const subpaths = (name: string, paths: ReadonlyArray<string>) =>
+    paths.map((path, index) => `(subpath ${param(`${name}_${index}`, path)})`).join(" ");
+  const agent = param("AGENT", input.agent);
+  // The CLI has to see the folder it runs from, not only its own file. Without
+  // that macOS fails its TLS checks and every model ID comes back unknown.
+  const policy = `(version 1)
 (allow default)
 (deny file-write* process-exec appleevent-send)
-(deny file-read* (subpath (param "USER")))
-(allow file-read* (subpath (param "CHECKOUT")) (literal (param "AGENT")))
-(allow file-read* file-write* (subpath (param "TEMP")))
+(deny file-read* ${subpaths("SEALED", sealedFolders(input.root))})
+(allow file-read* ${subpaths("READABLE", input.readable)} (literal ${agent}) (subpath ${param("ROOT", input.root)}))
+(allow file-write* (subpath ${param("TEMP", join(input.root, "home"))}))
 (allow file-write* (literal "/dev/null"))
-(allow process-exec (literal (param "AGENT")))`;
-
-export function reviewSandboxArgs(input: { agent: string; checkout: string; temp: string }) {
-  return [
-    "-D",
-    "AGENT=" + input.agent,
-    "-D",
-    "CHECKOUT=" + input.checkout,
-    "-D",
-    "USER=" + homedir(),
-    "-D",
-    "TEMP=" + input.temp,
-    "-p",
-    policy,
-    input.agent,
-  ];
+(allow process-exec (literal ${agent}))`;
+  return [...params, "-p", policy, input.agent];
 }
 
 const isMissingPath = (error: unknown) =>
@@ -67,8 +89,8 @@ const isMissingPath = (error: unknown) =>
   "code" in error &&
   (error.code === "ENOENT" || error.code === "ENOTDIR");
 
-// Antigravity can end the review on a denial. Let read_file report a missing
-// path itself, but only after checking the existing prefix for symlinks.
+// Let read_file report a missing path itself (see `allowReviewRead`), but only
+// after checking the existing prefix for symlinks.
 async function resolveReviewPath(file: string): Promise<string | undefined> {
   if (normalize(file) !== file) return undefined;
   try {
@@ -93,7 +115,17 @@ async function resolveReviewPath(file: string): Promise<string | undefined> {
   return resolved + file.slice(prefix.length);
 }
 
-function allowReviewRead(checkout: string, call: ToolCallUpdate): Effect.Effect<boolean> {
+/**
+ * Antigravity ends the whole review on one refusal, with no answer. So a read
+ * the sandbox governs is let through: outside `readable` it comes back as an
+ * ordinary file error, and the review carries on. Refused here is only what
+ * the sandbox would let happen, above all a read of the review's own folder,
+ * which holds a copy of the sign-in.
+ */
+function allowReviewRead(
+  review: { readonly root: string; readonly readable: ReadonlyArray<string> },
+  call: ToolCallUpdate,
+): Effect.Effect<boolean> {
   if (call.name === "mcp_threadlines_room_room_diff" || call.name === "call_mcp_tool") {
     const mcp =
       call.name === "call_mcp_tool"
@@ -110,18 +142,23 @@ function allowReviewRead(checkout: string, call: ToolCallUpdate): Effect.Effect<
     !("Path" in input) ||
     typeof input.Path !== "string" ||
     !isAbsolute(input.Path) ||
-    Object.keys(input).some((key) => !["Path", "StartLine", "EndLine"].includes(key)) ||
+    // The rest only picks a part of the file: StartLine, EndLine, and the
+    // ByteOffset a file over 46 KB is paged with.
+    Object.entries(input).some(([key, value]) => key !== "Path" && typeof value !== "number") ||
     call.content?.some((part) => part.type === "diff" || part.type === "terminal")
   )
     return Effect.succeed(false);
   const file = input.Path;
   return Effect.tryPromise(() => resolveReviewPath(file)).pipe(
     // Antigravity can resolve a checkout link in locations but keep the
-    // original spelling in Path. Both must name this same checkout file.
+    // original spelling in Path. Both must name this same file.
     Effect.map(
       (resolved) =>
         resolved !== undefined &&
-        resolved.startsWith(checkout + sep) &&
+        !isWithin(review.root, resolved) &&
+        [...review.readable, ...sealedFolders(review.root)].some((folder) =>
+          isWithin(folder, resolved),
+        ) &&
         !call.locations?.some(({ path }) => path !== file && path !== resolved),
     ),
     Effect.catch(() => Effect.succeed(false)),
@@ -131,6 +168,8 @@ function allowReviewRead(checkout: string, call: ToolCallUpdate): Effect.Effect<
 export const makeAntigravityReview = (input: {
   executable: string;
   checkout: string;
+  /** Other folders the review may read. One that is missing or too wide is left out. */
+  readRoots: ReadonlyArray<string>;
   profileDir: string;
   signIn: AntigravitySignInConfig;
   usage: AntigravityUsageReader | undefined;
@@ -143,15 +182,34 @@ export const makeAntigravityReview = (input: {
     const cwd = join(temp, "review");
     const profileDir = join(temp, ".gemini");
     const checkout = yield* Effect.tryPromise(() => fs.realpath(input.checkout));
-    if (checkout === sep || checkout === homedir() || root.startsWith(checkout + sep)) {
+    if (isWithin(checkout, homedir()) || isWithin(checkout, root)) {
       return yield* Effect.fail(
         new SideRuntimeHomeError(
           "Choose a project folder separate from the review's temporary home.",
         ),
       );
     }
-    // On macOS the CLI can fail TLS verification when it runs from the
-    // sandboxed user home. Clone it outside the review's writable directory.
+    const others = yield* Effect.promise(() =>
+      Promise.all(
+        input.readRoots.map(async (folder) => {
+          try {
+            // One swapped for a link would open wherever that points.
+            return (await fs.lstat(folder)).isDirectory() ? await fs.realpath(folder) : undefined;
+          } catch {
+            return undefined;
+          }
+        }),
+      ),
+    );
+    const readRoots = [...new Set(others)].filter(
+      (folder): folder is string =>
+        folder !== undefined &&
+        !isWithin(checkout, folder) &&
+        !isWithin(folder, homedir()) &&
+        !isWithin(folder, root),
+    );
+    const readable = [checkout, ...readRoots];
+    // Clone the CLI outside the review's writable directory.
     const agent = join(root, "antigravity");
     yield* Effect.tryPromise(async () => {
       await fs.mkdir(cwd, { recursive: true, mode: 0o700 });
@@ -177,7 +235,7 @@ export const makeAntigravityReview = (input: {
     const spawn = {
       command: launcher,
       args: [
-        ...reviewSandboxArgs({ temp, checkout, agent }),
+        ...reviewSandboxArgs({ agent, root, readable }),
         ...antigravityLaunchArgs(profileDir),
         "--include-default-customizations=false",
       ],
@@ -192,5 +250,9 @@ export const makeAntigravityReview = (input: {
       inheritEnv: false,
       shell: false,
     } as const;
-    return { spawn, approvals: (call: ToolCallUpdate) => allowReviewRead(checkout, call) };
+    return {
+      spawn,
+      readRoots,
+      approvals: (call: ToolCallUpdate) => allowReviewRead({ root, readable }, call),
+    };
   });

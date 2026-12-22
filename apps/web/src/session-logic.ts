@@ -3270,8 +3270,14 @@ function toDerivedWorkLogEntry(
     itemType === "command_execution"
   ) {
     // A moved thread keeps the finished call, but not its output.
-    const reply = asRecord(asRecord(payload?.data)?.result)?.content;
-    if (typeof reply === "string" && endsInBackground(reply)) entry.unfinished = "running";
+    const data = asRecord(payload?.data);
+    const reply = asRecord(data?.result)?.content;
+    if (
+      asRecord(data?.item)?.backgrounded === true ||
+      (typeof reply === "string" && endsInBackground(reply))
+    ) {
+      entry.unfinished = "running";
+    }
     const itemAggregatedOutput = asTrimmedString(
       asRecord(asRecord(payload?.data)?.item)?.aggregatedOutput,
     );
@@ -3298,8 +3304,10 @@ function toDerivedWorkLogEntry(
   if (mcpCall) {
     entry.mcpCall = mcpCall;
   }
-  // Codex reports the exit code on the finished item, not in the output.
-  const itemExitCode = asRecord(asRecord(payload?.data)?.item)?.exitCode;
+  // Codex reports the exit code on the finished item, not in the output, and
+  // Cursor next to it.
+  const toolData = asRecord(payload?.data);
+  const itemExitCode = asRecord(toolData?.item)?.exitCode ?? toolData?.exitCode;
   if (typeof itemExitCode === "number" && Number.isInteger(itemExitCode)) {
     entry.exitCode = itemExitCode;
   }
@@ -3441,22 +3449,24 @@ function deriveTransientWarningCollapseKey(
   return ["warning", warningKind, activity.turnId ?? "thread"].join("\u001f");
 }
 
-/** Whether a command's output ends with the notice that it went on in the
- *  background. Only the end is read, since every activity asks this of every
- *  command, and what the command printed before can be long. */
+/** Whether a command's output has the notice that it went on in the background:
+ *  at its end from Claude, and at its start from OpenCode, with advice to the
+ *  agent after it. The rest is not read, since every activity asks this of
+ *  every command, and what the command printed can be long. */
 function endsInBackground(output: string): boolean {
-  return saysBackgrounded(output.slice(-1_000));
+  return saysBackgrounded(output.slice(0, 200)) || saysBackgrounded(output.slice(-1_000));
 }
 
 /**
- * Claude reports a long or backgrounded shell command twice: as the tool call,
- * and as a task that completes when the command really finishes. The task
- * carries the command's tool call id, so it folds into that command instead of
- * narrating the same step a second time. Only a command that went to the
- * background settles when its task does (a failed task fails it, a stopped one
- * leaves it unfinished): its own reply came back at once. A command that ran in
- * the foreground already reported how it ended, and its task can disagree (a
- * final `grep -c` that counts nothing fails the task, not the command).
+ * Claude and OpenCode report a backgrounded shell command twice (Claude a long
+ * one too): as the tool call, and as a task that completes when the command
+ * really finishes. The task carries the command's tool call id, so it folds
+ * into that command instead of narrating the same step a second time. Only a
+ * command that went to the background settles when its task does (a failed
+ * task fails it, a stopped one leaves it unfinished): its own reply came back
+ * at once. A command that ran in the foreground already reported how it ended,
+ * and its task can disagree (a final `grep -c` that counts nothing fails the
+ * task, not the command).
  */
 function foldCommandTaskCompletions(
   entries: ReadonlyArray<DerivedWorkLogEntry>,

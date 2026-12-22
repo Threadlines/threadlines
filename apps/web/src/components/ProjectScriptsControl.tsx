@@ -17,6 +17,7 @@ import {
   BugIcon,
   CheckCircle2Icon,
   ChevronDownIcon,
+  EthernetPortIcon,
   FlaskConicalIcon,
   HammerIcon,
   ListChecksIcon,
@@ -42,6 +43,7 @@ import {
 import { shortcutLabelForCommand } from "~/keybindings";
 import { useWindowDragMenu, useWindowDragPress } from "~/hooks/useWindowDragPress";
 import { ProjectChecksDialog, type ProjectChecksDialogProps } from "./ProjectChecksDialog";
+import { WorktreePortsDialog, type WorktreePortsDialogProps } from "./WorktreePortsDialog";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -98,6 +100,7 @@ export interface NewProjectScriptInput {
   command: string;
   icon: ProjectScriptIcon;
   runOnWorktreeCreate: boolean;
+  runOnWorktreeDelete?: boolean;
   verifyOnTurnEnd?: boolean;
   verifyMaxRetries?: number;
   verifyTimeoutSeconds?: number;
@@ -112,6 +115,7 @@ const VERIFY_RETRY_OPTIONS = Array.from(
 function formatScriptMenuLabel(script: ProjectScript): string {
   const tags: string[] = [];
   if (script.runOnWorktreeCreate) tags.push("setup");
+  if (script.runOnWorktreeDelete) tags.push("cleanup");
   if (script.verifyOnTurnEnd) tags.push("check");
   return tags.length > 0 ? `${script.name} (${tags.join(", ")})` : script.name;
 }
@@ -132,6 +136,8 @@ interface ProjectScriptsControlProps {
   checksSetup?: Omit<ProjectChecksDialogProps, "scripts"> | undefined;
   /** Turns on exactly these scripts as checks. Absent where a project can have only one. */
   onSetChecks?: SetProjectChecks | undefined;
+  /** Absent where the project has no worktrees or its computer gives them no ports. */
+  worktreePorts?: WorktreePortsDialogProps | undefined;
 }
 
 export default function ProjectScriptsControl({
@@ -148,6 +154,7 @@ export default function ProjectScriptsControl({
   onDeleteScript,
   checksSetup,
   onSetChecks,
+  worktreePorts,
 }: ProjectScriptsControlProps) {
   const addScriptFormId = React.useId();
   const [editingScriptId, setEditingScriptId] = useState<string | null>(null);
@@ -157,6 +164,7 @@ export default function ProjectScriptsControl({
   const [icon, setIcon] = useState<ProjectScriptIcon>("play");
   const [iconPickerOpen, setIconPickerOpen] = useState(false);
   const [runOnWorktreeCreate, setRunOnWorktreeCreate] = useState(false);
+  const [runOnWorktreeDelete, setRunOnWorktreeDelete] = useState(false);
   const [verifyOnTurnEnd, setVerifyOnTurnEnd] = useState(false);
   const [verifyMaxRetries, setVerifyMaxRetries] = useState(DEFAULT_VERIFY_MAX_RETRIES);
   const [verifyTimeoutSeconds, setVerifyTimeoutSeconds] = useState(
@@ -167,21 +175,20 @@ export default function ProjectScriptsControl({
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [checksSetupOpen, setChecksSetupOpen] = useState(false);
   const [checksOpen, setChecksOpen] = useState(false);
+  const [portsOpen, setPortsOpen] = useState(false);
   const checkCount = useMemo(() => verifyProjectScripts(scripts).length, [scripts]);
 
-  const primaryScript = useMemo(() => {
-    if (preferredScriptId) {
-      const preferred = scripts.find((script) => script.id === preferredScriptId);
-      if (preferred) return preferred;
-    }
-    return primaryProjectScript(scripts);
-  }, [preferredScriptId, scripts]);
+  const primaryScript = useMemo(
+    () => primaryProjectScript(scripts, preferredScriptId),
+    [preferredScriptId, scripts],
+  );
   const hasPrimaryScript = primaryScript !== null;
   const runDragPress = useWindowDragPress({ enabled: hasPrimaryScript });
-  const addDragPress = useWindowDragPress({ enabled: !hasPrimaryScript && !checksSetup });
-  const addDragMenu = useWindowDragMenu({
-    enabled: !hasPrimaryScript && checksSetup !== undefined,
-  });
+  // Without a script to run, one button holds what's left: adding one, and
+  // whatever else the project's computer can set up.
+  const hasAddMenu = checksSetup !== undefined || worktreePorts !== undefined || scripts.length > 0;
+  const addDragPress = useWindowDragPress({ enabled: !hasPrimaryScript && !hasAddMenu });
+  const addDragMenu = useWindowDragMenu({ enabled: !hasPrimaryScript && hasAddMenu });
   const isEditing = editingScriptId !== null;
   const dropdownItemClassName =
     "data-highlighted:bg-transparent data-highlighted:text-foreground hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground data-highlighted:hover:bg-accent data-highlighted:hover:text-accent-foreground data-highlighted:focus-visible:bg-accent data-highlighted:focus-visible:text-accent-foreground";
@@ -240,6 +247,7 @@ export default function ProjectScriptsControl({
         command: trimmedCommand,
         icon,
         runOnWorktreeCreate,
+        runOnWorktreeDelete,
         verifyOnTurnEnd,
         verifyMaxRetries,
         verifyTimeoutSeconds: verifyOnTurnEnd ? parsedTimeout : DEFAULT_VERIFY_TIMEOUT_SECONDS,
@@ -264,6 +272,7 @@ export default function ProjectScriptsControl({
     setIcon("play");
     setIconPickerOpen(false);
     setRunOnWorktreeCreate(false);
+    setRunOnWorktreeDelete(false);
     setVerifyOnTurnEnd(false);
     setVerifyMaxRetries(DEFAULT_VERIFY_MAX_RETRIES);
     setVerifyTimeoutSeconds(String(DEFAULT_VERIFY_TIMEOUT_SECONDS));
@@ -279,6 +288,7 @@ export default function ProjectScriptsControl({
     setIcon(script.icon);
     setIconPickerOpen(false);
     setRunOnWorktreeCreate(script.runOnWorktreeCreate);
+    setRunOnWorktreeDelete(script.runOnWorktreeDelete === true);
     setVerifyOnTurnEnd(script.verifyOnTurnEnd === true);
     setVerifyMaxRetries(verifyMaxRetriesOf(script));
     setVerifyTimeoutSeconds(String(verifyTimeoutSecondsOf(script)));
@@ -294,6 +304,45 @@ export default function ProjectScriptsControl({
     void onDeleteScript(editingScriptId);
   }, [editingScriptId, onDeleteScript]);
 
+  const scriptItems = scripts.map((script) => {
+    const shortcutLabel = shortcutLabelForCommand(keybindings, commandForProjectScript(script.id));
+    return (
+      <MenuItem
+        key={script.id}
+        className={`group ${dropdownItemClassName}`}
+        onClick={() => onRunScript(script)}
+      >
+        <ScriptIcon icon={script.icon} className="size-4" />
+        <span className="truncate">{formatScriptMenuLabel(script)}</span>
+        <span className="relative ms-auto flex h-6 min-w-6 items-center justify-end">
+          {shortcutLabel && (
+            <MenuShortcut className="ms-0 transition-opacity group-hover:opacity-0 group-focus-visible:opacity-0">
+              {shortcutLabel}
+            </MenuShortcut>
+          )}
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            className="absolute right-0 top-1/2 size-6 -translate-y-1/2 opacity-0 pointer-events-none transition-opacity group-hover:opacity-100 group-hover:pointer-events-auto group-focus-visible:opacity-100 group-focus-visible:pointer-events-auto"
+            aria-label={`Edit ${script.name}`}
+            onPointerDown={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+            }}
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              openEditDialog(script);
+            }}
+          >
+            <SettingsIcon className="size-3.5" />
+          </Button>
+        </span>
+      </MenuItem>
+    );
+  });
+
   const addMenuItems = (
     <>
       {checksSetup && checkCount === 0 ? (
@@ -305,6 +354,12 @@ export default function ProjectScriptsControl({
         <MenuItem className={dropdownItemClassName} onClick={() => setChecksOpen(true)}>
           <ReceiptTextIcon className="size-4" />
           Checks after edits
+        </MenuItem>
+      ) : null}
+      {worktreePorts ? (
+        <MenuItem className={dropdownItemClassName} onClick={() => setPortsOpen(true)}>
+          <EthernetPortIcon className="size-4" />
+          Worktree ports
         </MenuItem>
       ) : null}
       <MenuItem className={dropdownItemClassName} onClick={openAddDialog}>
@@ -348,47 +403,7 @@ export default function ProjectScriptsControl({
               <ChevronDownIcon className="size-3.5" />
             </MenuTrigger>
             <MenuPopup align="end">
-              {scripts.map((script) => {
-                const shortcutLabel = shortcutLabelForCommand(
-                  keybindings,
-                  commandForProjectScript(script.id),
-                );
-                return (
-                  <MenuItem
-                    key={script.id}
-                    className={`group ${dropdownItemClassName}`}
-                    onClick={() => onRunScript(script)}
-                  >
-                    <ScriptIcon icon={script.icon} className="size-4" />
-                    <span className="truncate">{formatScriptMenuLabel(script)}</span>
-                    <span className="relative ms-auto flex h-6 min-w-6 items-center justify-end">
-                      {shortcutLabel && (
-                        <MenuShortcut className="ms-0 transition-opacity group-hover:opacity-0 group-focus-visible:opacity-0">
-                          {shortcutLabel}
-                        </MenuShortcut>
-                      )}
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        className="absolute right-0 top-1/2 size-6 -translate-y-1/2 opacity-0 pointer-events-none transition-opacity group-hover:opacity-100 group-hover:pointer-events-auto group-focus-visible:opacity-100 group-focus-visible:pointer-events-auto"
-                        aria-label={`Edit ${script.name}`}
-                        onPointerDown={(event) => {
-                          event.preventDefault();
-                          event.stopPropagation();
-                        }}
-                        onClick={(event) => {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          openEditDialog(script);
-                        }}
-                      >
-                        <SettingsIcon className="size-3.5" />
-                      </Button>
-                    </span>
-                  </MenuItem>
-                );
-              })}
+              {scriptItems}
               <MenuSeparator />
               {checkCount > 0 && (onRunVerification || onToggleVerificationPaused) ? (
                 <>
@@ -423,7 +438,7 @@ export default function ProjectScriptsControl({
             </MenuPopup>
           </Menu>
         </div>
-      ) : checksSetup ? (
+      ) : hasAddMenu ? (
         <Menu
           highlightItemOnHover={false}
           open={addDragMenu.open}
@@ -436,16 +451,28 @@ export default function ProjectScriptsControl({
                 size="xs"
                 variant="ghost"
                 className="text-muted-foreground hover:text-foreground"
-                tooltip="Add action"
+                tooltip={scripts.length > 0 ? "Actions" : "Add action"}
               />
             }
           >
-            <PlusIcon className="size-3.5" />
+            {scripts.length > 0 ? (
+              <WrenchIcon className="size-3.5" />
+            ) : (
+              <PlusIcon className="size-3.5" />
+            )}
             <span className="sr-only @3xl/header-actions:not-sr-only @3xl/header-actions:ml-0.5">
-              Add action
+              {scripts.length > 0 ? "Actions" : "Add action"}
             </span>
           </MenuTrigger>
-          <MenuPopup align="end">{addMenuItems}</MenuPopup>
+          <MenuPopup align="end">
+            {scripts.length > 0 ? (
+              <>
+                {scriptItems}
+                <MenuSeparator />
+              </>
+            ) : null}
+            {addMenuItems}
+          </MenuPopup>
         </Menu>
       ) : (
         <Button
@@ -494,6 +521,7 @@ export default function ProjectScriptsControl({
           setCommand("");
           setIcon("play");
           setRunOnWorktreeCreate(false);
+          setRunOnWorktreeDelete(false);
           setVerifyOnTurnEnd(false);
           setVerifyMaxRetries(DEFAULT_VERIFY_MAX_RETRIES);
           setVerifyTimeoutSeconds(String(DEFAULT_VERIFY_TIMEOUT_SECONDS));
@@ -591,6 +619,21 @@ export default function ProjectScriptsControl({
                   onCheckedChange={(checked) => setRunOnWorktreeCreate(Boolean(checked))}
                 />
               </label>
+              {worktreePorts || runOnWorktreeDelete ? (
+                <label className="flex items-center justify-between gap-3 rounded-md border border-border/70 px-3 py-2 text-sm">
+                  <div className="space-y-0.5">
+                    <div>Run before deleting a worktree</div>
+                    <p className="text-xs text-muted-foreground">
+                      For cleanup, such as stopping a database. If it fails or takes over 2 minutes,
+                      the worktree stays.
+                    </p>
+                  </div>
+                  <Switch
+                    checked={runOnWorktreeDelete}
+                    onCheckedChange={(checked) => setRunOnWorktreeDelete(Boolean(checked))}
+                  />
+                </label>
+              ) : null}
               <div className="space-y-3 rounded-md border border-border/70 px-3 py-2.5">
                 <label className="flex items-center justify-between gap-3 text-sm">
                   <div className="space-y-0.5">
@@ -677,6 +720,10 @@ export default function ProjectScriptsControl({
           </DialogFooter>
         </DialogPopup>
       </Dialog>
+
+      {worktreePorts ? (
+        <WorktreePortsDialog {...worktreePorts} open={portsOpen} onOpenChange={setPortsOpen} />
+      ) : null}
 
       {checksSetup ? (
         <ProjectChecksDialog

@@ -265,7 +265,8 @@ export const RoomReviewTool = loadedOnDemand(
           }),
         ),
         request: Schema.String.annotate({
-          description: "Goal, requirements, and what to check (omit conclusions).",
+          description:
+            "Goal, requirements, and what to check (omit conclusions). Write the brief here, not in a file.",
         }),
         wait: Schema.optionalKey(Schema.Boolean),
         basis: Schema.optionalKey(RoomReviewBasisParameter),
@@ -344,7 +345,8 @@ export const RoomInviteTool = loadedOnDemand(
           description: "Model key or unambiguous name from room_available_agents.",
         }),
         request: Schema.String.annotate({
-          description: "Goal, requirements, and what to check (omit conclusions).",
+          description:
+            "Goal, requirements, and what to check (omit conclusions). Write the brief here, not in a file.",
         }),
         reason: Schema.String.annotate({
           description: "One short sentence shown to the user.",

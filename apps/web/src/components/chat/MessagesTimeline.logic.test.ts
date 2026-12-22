@@ -2048,10 +2048,155 @@ describe("finished turns and the live step", () => {
       return messageRow(rows, "answer")?.turnSummary?.checks;
     };
     const failed = "Tests  1 failed | 2 passed (3)";
-    const passed = "Tests  3 passed (3)";
+    const passed =
+      "Test Files  1 passed (1)\nTests  3 passed (3)\nStart at  03:47:12\nDuration  3.48s";
 
     expect(checksAfter(failed)).toEqual({ passed: 0, failed: 1 });
     expect(checksAfter(failed, passed)).toEqual({ passed: 1, failed: 0 });
+    // The rerun shows no failure, but not that everything passed either.
+    expect(checksAfter(failed, "Tests  3 passed (3)")).toBeNull();
+  });
+
+  it("says a turn's checks passed only when every result is known", () => {
+    const checks = (...commands: ReadonlyArray<readonly [string, number?]>) =>
+      messageRow(
+        derive([
+          userEntry("user-1", "2026-01-01T00:00:00Z"),
+          ...commands.map(([command, exitCode], index) =>
+            workEntry(`check-${index}`, `2026-01-01T00:00:1${index}Z`, {
+              label: "Ran command",
+              itemType: "command_execution",
+              command,
+              executionState: "completed",
+              ...(exitCode === undefined ? {} : { exitCode }),
+            }),
+          ),
+          assistantEntry("answer", "2026-01-01T00:01:00Z"),
+        ]),
+        "answer",
+      )?.turnSummary?.checks;
+
+    expect(checks(["npm test"], ["npm run lint"])).toEqual({ passed: 2, failed: 0 });
+    expect(checks(["npm test | tail"], ["npm run lint"])).toBeNull();
+    expect(checks(["npm test > test.log && touch ok &"])).toBeNull();
+    expect(checks(["npm test; rc=$?; npm run lint; rc=$?; exit $rc"])).toBeNull();
+    expect(checks(["npm test | tail"], ["npm run lint", 1])).toEqual({ passed: 0, failed: 1 });
+  });
+
+  it("lists the checks of the turn's own agent, each by its last run", () => {
+    const check = (id: string, command: string, overrides: Partial<WorkLogEntry> = {}) =>
+      workEntry(id, `2026-01-01T00:00:1${id}Z`, {
+        label: "Ran command",
+        itemType: "command_execution",
+        command,
+        executionState: "completed",
+        ...overrides,
+      });
+    const summary = () =>
+      messageRow(
+        derive([
+          userEntry("user-1", "2026-01-01T00:00:00Z"),
+          check("0", "npm test", { executionState: "failed" }),
+          check("1", "git status"),
+          check("2", "npm test", { commandCwd: "/repo", outputPreview: "ok" }),
+          check("3", "npm run lint | tail -2"),
+          // Rewrites files and checks nothing.
+          check("4", "npx prettier --write ."),
+          // Started twice, and still going when the answer came.
+          check("5", "npm run build", { unfinished: "running" }),
+          check("6", "npm run build", { unfinished: "running" }),
+          assistantEntry("answer", "2026-01-01T00:01:00Z"),
+        ]),
+        "answer",
+      )?.turnSummary?.agentChecks;
+
+    expect(summary()).toEqual([
+      {
+        id: "2",
+        kinds: ["test"],
+        command: "npm test",
+        cwd: "/repo",
+        output: "ok",
+        verdict: "passed",
+      },
+      {
+        id: "3",
+        kinds: ["lint"],
+        command: "npm run lint | tail -2",
+        cwd: undefined,
+        output: undefined,
+        verdict: "unconfirmed",
+      },
+      {
+        id: "6",
+        kinds: ["build"],
+        command: "npm run build",
+        verdict: "unconfirmed",
+        unfinished: "running",
+      },
+    ]);
+  });
+
+  it("does not credit an agent with the checks of the one that handed over", () => {
+    const check = (id: string, command: string) =>
+      workEntry(id, `2026-01-01T00:00:1${id}Z`, {
+        label: "Ran command",
+        itemType: "command_execution",
+        command,
+        executionState: "completed",
+      });
+    const handOff = userEntry("hand-off", "2026-01-01T00:00:15Z");
+    const checksOf = (between: typeof handOff) =>
+      messageRow(
+        derive([
+          userEntry("user-1", "2026-01-01T00:00:00Z"),
+          check("0", "npm test"),
+          between,
+          check("6", "npm run lint"),
+          assistantEntry("answer", "2026-01-01T00:01:00Z"),
+        ]),
+        "answer",
+      )?.turnSummary?.agentChecks.map(({ command }) => command);
+
+    expect(
+      checksOf({
+        ...handOff,
+        message: { ...handOff.message, fromAgent: { participantId: null } } as never,
+      }),
+    ).toEqual(["npm run lint"]);
+  });
+
+  it("does not call a formatter that only rewrites files a passed check", () => {
+    const rows = derive([
+      userEntry("user-1", "2026-01-01T00:00:00Z"),
+      workEntry("format", "2026-01-01T00:00:10Z", {
+        label: "Ran command",
+        itemType: "command_execution",
+        command: "npx prettier --write .",
+        executionState: "completed",
+      }),
+      assistantEntry("answer", "2026-01-01T00:01:00Z"),
+    ]);
+    expect(messageRow(rows, "answer")?.turnSummary).toMatchObject({
+      checks: null,
+      agentChecks: [],
+    });
+  });
+
+  it("keeps a failure when the rerun does not say how its checks ended", () => {
+    const rows = derive([
+      userEntry("user-1", "2026-01-01T00:00:00Z"),
+      ...["npx vitest run a.test.ts", "npx vitest run && git push"].map((command, index) =>
+        workEntry(`check-${index}`, `2026-01-01T00:00:1${index}Z`, {
+          label: "Ran command",
+          itemType: "command_execution",
+          command,
+          executionState: "failed",
+        }),
+      ),
+      assistantEntry("answer", "2026-01-01T00:01:00Z"),
+    ]);
+    expect(messageRow(rows, "answer")?.turnSummary?.checks).toEqual({ passed: 0, failed: 1 });
   });
 
   it("drops a failed check once a wider one passes", () => {
@@ -2087,6 +2232,8 @@ describe("finished turns and the live step", () => {
       failed: 1,
     });
     expect(checksAfter(["npm test", "running"])).toBeNull();
+    // The one that still runs could fail.
+    expect(checksAfter(["npm run lint", "completed"], ["npm test", "running"])).toBeNull();
     expect(checksAfter(["npm test", "failed"], ["npx vitest run a.test.ts", "completed"])).toEqual({
       passed: 1,
       failed: 1,

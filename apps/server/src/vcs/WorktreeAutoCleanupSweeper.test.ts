@@ -11,6 +11,7 @@ import {
   type OrchestrationProjectShell,
   type OrchestrationThreadShell,
   ProjectId,
+  type ProjectScript,
   ProviderInstanceId,
   ThreadId,
   type ServerSettings,
@@ -35,19 +36,26 @@ import {
   ProjectionSnapshotQuery,
   type ProjectionSnapshotQueryShape,
 } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { ProjectionProjectRepositoryLive } from "../persistence/Layers/ProjectionProjects.ts";
+import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import { ProjectionProjectRepository } from "../persistence/Services/ProjectionProjects.ts";
 import type { StrictProcessCwdsResult } from "../preview/processCwd.ts";
 import {
   ProviderService,
   type ProviderServiceShape,
 } from "../provider/Services/ProviderService.ts";
+import { makeSecretScrubber, SecretScrubber } from "../secrets/SecretScrubber.ts";
 import { ServerSettingsService, type ServerSettingsShape } from "../serverSettings.ts";
 import { TerminalManager, type TerminalManagerShape } from "../terminal/Services/Manager.ts";
+import { VerificationRunnerLive } from "../verification/VerificationRunner.ts";
+import { WorktreePorts } from "../worktreePorts/WorktreePorts.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { StandbyWorktreePool, type StandbyWorktreePoolShape } from "./StandbyWorktreePool.ts";
 import {
   WorktreeAutoCleanupSweeper,
   makeWorktreeAutoCleanupSweeperLive,
 } from "./WorktreeAutoCleanupSweeper.ts";
+import { WorktreeCleanupScriptsLive } from "./WorktreeCleanupScripts.ts";
 import {
   readWorktreeFolderIdentity,
   resolveLinkedWorktreeAdminDir,
@@ -147,6 +155,47 @@ function makeProject(
     ...overrides,
   };
 }
+
+const cleanupScript = (command: string): ProjectScript => ({
+  id: "stop",
+  name: "Stop",
+  command,
+  icon: "play",
+  runOnWorktreeCreate: false,
+  runOnWorktreeDelete: true,
+});
+
+/** Cleanup scripts as the server runs them, for the harness's projects. */
+const cleanupScriptsLayer = (projects: ReadonlyArray<OrchestrationProjectShell>) =>
+  Layer.effectDiscard(
+    Effect.flatMap(ProjectionProjectRepository, (repository) =>
+      Effect.forEach(projects, (project) =>
+        repository.upsert({
+          projectId: project.id,
+          kind: project.kind,
+          title: project.title,
+          workspaceRoot: project.workspaceRoot,
+          defaultModelSelection: project.defaultModelSelection,
+          scripts: project.scripts,
+          createdAt: project.createdAt,
+          updatedAt: project.updatedAt,
+          deletedAt: null,
+        }),
+      ),
+    ),
+  ).pipe(
+    Layer.provideMerge(WorktreeCleanupScriptsLive),
+    Layer.provide(
+      Layer.mock(WorktreePorts)({
+        environmentFor: () => Effect.succeed({}),
+        release: () => Effect.void,
+      }),
+    ),
+    Layer.provide(VerificationRunnerLive),
+    Layer.provide(Layer.sync(SecretScrubber, () => makeSecretScrubber())),
+    Layer.provide(ProjectionProjectRepositoryLive),
+    Layer.provide(SqlitePersistenceMemory),
+  );
 
 function makeThread(
   id: string,
@@ -343,6 +392,7 @@ function makeHarness(input: {
         listWaitingRequests: Effect.succeed([]),
       } as unknown as ScheduledTaskRepositoryShape),
     ),
+    Layer.provideMerge(cleanupScriptsLayer(input.projects)),
   );
 
   return ManagedRuntime.make(sweeperLayer);
@@ -364,6 +414,16 @@ describe("WorktreeAutoCleanupSweeper", () => {
     ).toBe(false);
     expect(
       canStoreThread({ ...thread, hasPendingApprovals: true }, project, new Set(), Date.now()),
+    ).toBe(false);
+    // Bringing the worktree back wouldn't undo what its cleanup script did.
+    expect(canStoreThread(thread, project, new Set(), Date.now())).toBe(true);
+    expect(
+      canStoreThread(
+        thread,
+        { ...project, scripts: [cleanupScript("true")] },
+        new Set(),
+        Date.now(),
+      ),
     ).toBe(false);
   });
 
@@ -832,6 +892,41 @@ describe("WorktreeAutoCleanupSweeper", () => {
       expect(runResult.failed).toEqual([]);
       expect(branchExistsAfter).toBe(false);
       await expect(NodeFs.stat(wtPath)).rejects.toThrow();
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("runs the cleanup script before it removes a worktree, and only when it would", async () => {
+    const { baseDir, repoRoot } = await createRepoFixture();
+    const log = NodePath.join(baseDir, "log.txt").replaceAll("\\", "/");
+    // Touches the worktree's own folder too, which must not count as someone using it.
+    const command = `node -e "const fs=require('fs');fs.appendFileSync('${log}',require('path').basename(process.cwd())+'\\n');fs.writeFileSync('made','');fs.rmSync('made')"`;
+    const runtime = makeHarness({
+      baseDir,
+      projects: [makeProject(repoRoot, { scripts: [cleanupScript(command)] })],
+    });
+    try {
+      const workflow = await runtime.runPromise(Effect.service(GitWorkflowService));
+      const sweeper = await runtime.runPromise(Effect.service(WorktreeAutoCleanupSweeper));
+      const add = async (name: string) => {
+        const { worktree } = await runtime.runPromise(
+          workflow.createWorktree({ cwd: repoRoot, refName: "main", newRefName: name, path: null }),
+        );
+        await ageWorktree(worktree.path, OLD_ISO, OLD_DATE);
+        return worktree.path;
+      };
+      const unused = await add("unused");
+      const dirty = await add("dirty");
+      await NodeFs.writeFile(NodePath.join(dirty, "draft.txt"), "unsaved");
+      await ageWorktree(dirty, OLD_ISO, OLD_DATE);
+
+      const result = await runtime.runPromise(sweeper.sweepNow());
+
+      expect(result).toMatchObject({ removedCount: 1, failed: [] });
+      await expect(NodeFs.stat(unused)).rejects.toThrow();
+      await expect(NodeFs.stat(dirty)).resolves.toBeDefined();
+      expect(await NodeFs.readFile(log, "utf8")).toBe(`${NodePath.basename(unused)}\n`);
     } finally {
       await runtime.dispose();
     }

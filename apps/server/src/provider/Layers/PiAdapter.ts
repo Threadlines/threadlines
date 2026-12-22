@@ -337,6 +337,7 @@ interface SessionContext {
   readonly mcpToken: string;
   readonly launchArgs: ReadonlyArray<string>;
   readonly instructionsPath: string;
+  readonly worktreeEnvironment: Readonly<Record<string, string>> | undefined;
   sessionFile: string;
   proc: ProcessState | undefined;
   nextGeneration: number;
@@ -1687,6 +1688,9 @@ export function makePiAdapter(options: PiAdapterOptions) {
             environment: piProcessEnvironment({
               instanceEnvironment: options.instanceEnvironment,
               ...(options.baseEnvironment ? { baseEnv: options.baseEnvironment } : {}),
+              ...(ctx.worktreeEnvironment !== undefined
+                ? { worktreeEnvironment: ctx.worktreeEnvironment }
+                : {}),
               extension: {
                 access,
                 plan: ctx.planMode,
@@ -2167,6 +2171,7 @@ export function makePiAdapter(options: PiAdapterOptions) {
             mcpToken: credential.token,
             launchArgs: launchArgs.args,
             instructionsPath,
+            worktreeEnvironment: input.worktreeEnvironment,
             sessionFile: "",
             proc: undefined,
             nextGeneration: 1,

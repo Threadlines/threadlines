@@ -40,6 +40,28 @@ export function setupProjectScript(scripts: readonly ProjectScript[]): ProjectSc
   return scripts.find((script) => script.runOnWorktreeCreate) ?? null;
 }
 
+/** The script that runs in a worktree right before Threadlines deletes it. */
+export function cleanupProjectScript(scripts: readonly ProjectScript[]): ProjectScript | null {
+  return scripts.find((script) => script.runOnWorktreeDelete === true) ?? null;
+}
+
+/**
+ * Keeps the cleanup script when an app from before it saves the scripts: such
+ * an app leaves `runOnWorktreeDelete` out, where a newer one says yes or no.
+ */
+export function keepCleanupScript(
+  before: readonly ProjectScript[],
+  after: readonly ProjectScript[],
+): ReadonlyArray<ProjectScript> {
+  const cleanupId = cleanupProjectScript(before)?.id;
+  if (cleanupId === undefined || after.some((script) => script.runOnWorktreeDelete !== undefined)) {
+    return after;
+  }
+  return after.map((script) =>
+    script.id === cleanupId ? { ...script, runOnWorktreeDelete: true } : script,
+  );
+}
+
 /** The project's checks: the scripts that run after edits, in the order they run. */
 export function verifyProjectScripts(
   scripts: readonly ProjectScript[],

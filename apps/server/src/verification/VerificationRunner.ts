@@ -59,11 +59,18 @@ export class VerificationRunner extends Context.Service<
 function resolveShellLaunch(
   command: string,
   platform: NodeJS.Platform = process.platform,
-): { readonly executable: string; readonly args: ReadonlyArray<string> } {
+): {
+  readonly executable: string;
+  readonly args: ReadonlyArray<string>;
+  readonly windowsVerbatimArguments?: boolean;
+} {
   if (platform === "win32") {
+    // As Node's own `shell` option does. Otherwise Node writes the command's
+    // quotes as `\"`, which cmd.exe passes on as part of the words.
     return {
       executable: resolveWindowsSystemExecutable("cmd.exe"),
-      args: ["/d", "/s", "/c", command],
+      args: ["/d", "/s", "/c", `"${command}"`],
+      windowsVerbatimArguments: true,
     };
   }
   return {
@@ -209,7 +216,7 @@ export const makeVerificationRunner = Effect.gen(function* () {
   const runCommand: VerificationRunnerShape["run"] = (input) =>
     Effect.callback<VerificationExecResult>((resume) => {
       const startedAtMs = Date.now();
-      const { executable, args } = resolveShellLaunch(input.command);
+      const { executable, args, windowsVerbatimArguments } = resolveShellLaunch(input.command);
       const env = withUsualCommandLookup({
         ...process.env,
         ...input.env,
@@ -229,6 +236,7 @@ export const makeVerificationRunner = Effect.gen(function* () {
           stdio: ["ignore", "pipe", "pipe"],
           detached: process.platform !== "win32",
           windowsHide: true,
+          windowsVerbatimArguments,
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);

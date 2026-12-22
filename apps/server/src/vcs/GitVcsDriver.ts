@@ -205,6 +205,12 @@ export interface GitRemoveWorktreeInput extends VcsRemoveWorktreeInput {
    */
   readonly beforeRemove?: () => Effect.Effect<void, GitCommandError>;
   /**
+   * Server-internal: runs when a worktree with its folder in place is about to
+   * be deleted and nothing is left to check that would refuse it. Failing here
+   * leaves the worktree as it was.
+   */
+  readonly beforeDelete?: () => Effect.Effect<void, GitCommandError>;
+  /**
    * When true, refuse removal unless a strict re-check inside the repository
    * mutation permit confirms a clean working tree (including untracked,
    * submodule, and gitignored files), clean index flags, and a shipped branch.

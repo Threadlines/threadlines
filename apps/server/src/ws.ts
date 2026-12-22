@@ -237,12 +237,14 @@ import { VcsStatusBroadcaster } from "./vcs/VcsStatusBroadcaster.ts";
 import { makeProjectChecks } from "./verification/projectChecks.ts";
 import { StorageInsights } from "./storage/StorageInsights.ts";
 import { VerificationRunnerLive } from "./verification/VerificationRunner.ts";
+import { makeInspectWorktreePorts } from "./worktreePorts/inspectWorktreePorts.ts";
 import { ensureCheckoutHandoffSafe, ensureWorktreeRemovable } from "./vcs/WorktreeRemovalGuard.ts";
 import { VcsProvisioningService } from "./vcs/VcsProvisioningService.ts";
 import { GitAuthRemediationService } from "./git/GitAuthRemediationService.ts";
 import { GitWorkflowService } from "./git/GitWorkflowService.ts";
 import { StandbyWorktreePool } from "./vcs/StandbyWorktreePool.ts";
 import { WorktreeAutoCleanupSweeper } from "./vcs/WorktreeAutoCleanupSweeper.ts";
+import { WorktreeCleanupScripts } from "./vcs/WorktreeCleanupScripts.ts";
 import { RepositoryIdentityResolver } from "./project/Services/RepositoryIdentityResolver.ts";
 import { PushAlerts } from "./pushAlerts/PushAlerts.ts";
 import { AssistantAlerts } from "./assistants/AssistantAlerts.ts";
@@ -1703,6 +1705,7 @@ const PullRequestsRpcLayer = WsPullRequestsRpcGroup.toLayer(
 const ProjectChecksRpcLayer = WsProjectChecksRpcGroup.toLayer(
   Effect.gen(function* () {
     const checks = yield* makeProjectChecks;
+    const inspectWorktreePorts = yield* makeInspectWorktreePorts;
     const aggregate = { "rpc.aggregate": "projectChecks" } as const;
     return WsProjectChecksRpcGroup.of({
       [WS_METHODS.projectChecksInspect]: (input) =>
@@ -1713,6 +1716,10 @@ const ProjectChecksRpcLayer = WsProjectChecksRpcGroup.toLayer(
           Stream.fromEffect(checks.tryCommand(input)),
           aggregate,
         ),
+      [WS_METHODS.worktreePortsInspect]: (input) =>
+        observeRpcEffect(WS_METHODS.worktreePortsInspect, inspectWorktreePorts(input), {
+          "rpc.aggregate": "worktreePorts",
+        }),
     });
   }),
 ).pipe(Layer.provide(VerificationRunnerLive));
@@ -2032,6 +2039,7 @@ const makeCoreRpcLayer = (
       const gitWorkflow = yield* GitWorkflowService;
       const standbyWorktreePool = yield* Effect.serviceOption(StandbyWorktreePool);
       const worktreeAutoCleanupSweeper = yield* Effect.serviceOption(WorktreeAutoCleanupSweeper);
+      const worktreeCleanupScripts = yield* WorktreeCleanupScripts;
       const gitAuthRemediation = yield* GitAuthRemediationService;
       const pullRequests = yield* PullRequestService;
       const vcsProvisioning = yield* VcsProvisioningService;
@@ -4489,65 +4497,76 @@ const makeCoreRpcLayer = (
         [WS_METHODS.vcsRemoveWorktree]: (input) =>
           observeRpcEffect(
             WS_METHODS.vcsRemoveWorktree,
-            // Guarded before the git call, not after: once the directory is
-            // gone the thread that lived in it has no way back.
-            ensureWorktreeRemovable({
-              worktreePath: input.path,
-              failClosed: input.onlyIfUnreferenced === true,
-              readThreads:
-                input.onlyIfUnreferenced === true
-                  ? Effect.all([
-                      projectionSnapshotQuery.getShellSnapshot(),
-                      projectionSnapshotQuery.getArchivedShellSnapshot(),
-                    ]).pipe(
-                      Effect.map(([live, archived]) => {
-                        const projectById = new Map<
-                          string,
-                          { readonly title: string; readonly workspaceRoot: string }
-                        >();
-                        for (const project of [...live.projects, ...archived.projects]) {
-                          projectById.set(project.id, {
-                            title: project.title,
-                            workspaceRoot: project.workspaceRoot,
-                          });
-                        }
-                        const survivingThreads = [...live.threads, ...archived.threads].map(
-                          (thread) => ({
-                            ...thread,
-                            worktreePath:
-                              thread.worktreePath ??
-                              projectById.get(thread.projectId)?.workspaceRoot ??
-                              null,
-                          }),
-                        );
-                        const projectRootGuards = [...projectById.entries()].map(
-                          ([projectId, project]) => ({
-                            id: `project:${projectId}`,
-                            title: project.title,
-                            worktreePath: project.workspaceRoot,
-                          }),
-                        );
-                        return [...survivingThreads, ...projectRootGuards];
+            worktreeCleanupScripts
+              .remove({
+                worktreePath: input.path,
+                projectRoot: input.cwd,
+                skipScript: input.skipCleanupScript === true,
+                removeWorktree: ({ beforeDelete }) =>
+                  // Guarded before the git call, not after: once the directory is
+                  // gone the thread that lived in it has no way back.
+                  ensureWorktreeRemovable({
+                    worktreePath: input.path,
+                    failClosed: input.onlyIfUnreferenced === true,
+                    readThreads:
+                      input.onlyIfUnreferenced === true
+                        ? Effect.all([
+                            projectionSnapshotQuery.getShellSnapshot(),
+                            projectionSnapshotQuery.getArchivedShellSnapshot(),
+                          ]).pipe(
+                            Effect.map(([live, archived]) => {
+                              const projectById = new Map<
+                                string,
+                                { readonly title: string; readonly workspaceRoot: string }
+                              >();
+                              for (const project of [...live.projects, ...archived.projects]) {
+                                projectById.set(project.id, {
+                                  title: project.title,
+                                  workspaceRoot: project.workspaceRoot,
+                                });
+                              }
+                              const survivingThreads = [...live.threads, ...archived.threads].map(
+                                (thread) => ({
+                                  ...thread,
+                                  worktreePath:
+                                    thread.worktreePath ??
+                                    projectById.get(thread.projectId)?.workspaceRoot ??
+                                    null,
+                                }),
+                              );
+                              const projectRootGuards = [...projectById.entries()].map(
+                                ([projectId, project]) => ({
+                                  id: `project:${projectId}`,
+                                  title: project.title,
+                                  worktreePath: project.workspaceRoot,
+                                }),
+                              );
+                              return [...survivingThreads, ...projectRootGuards];
+                            }),
+                          )
+                        : projectionSnapshotQuery
+                            .getShellSnapshot()
+                            .pipe(Effect.map((snapshot) => snapshot.threads)),
+                  }).pipe(
+                    Effect.andThen(
+                      gitWorkflow.removeWorktree({
+                        ...input,
+                        ...(beforeDelete !== undefined ? { beforeDelete } : {}),
                       }),
-                    )
-                  : projectionSnapshotQuery
-                      .getShellSnapshot()
-                      .pipe(Effect.map((snapshot) => snapshot.threads)),
-            }).pipe(
-              Effect.andThen(
-                gitWorkflow
-                  .removeWorktree(input)
-                  .pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
+                    ),
+                  ),
+              })
+              .pipe(
+                Effect.tap(() => refreshGitStatus(input.cwd)),
+                // The client shows a one-line summary; the log keeps the rest.
+                Effect.tapError((error) =>
+                  Effect.logWarning("worktree removal failed", {
+                    cwd: input.cwd,
+                    worktreePath: input.path,
+                    detail: error.message,
+                  }),
+                ),
               ),
-              // The client shows a one-line summary; the log keeps the rest.
-              Effect.tapError((error) =>
-                Effect.logWarning("worktree removal failed", {
-                  cwd: input.cwd,
-                  worktreePath: input.path,
-                  detail: error.message,
-                }),
-              ),
-            ),
             { "rpc.aggregate": "vcs" },
           ),
         [WS_METHODS.vcsPreviewWorktreeCleanup]: (input) =>

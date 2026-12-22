@@ -112,6 +112,7 @@ import {
   startBrowserMediaRecorder,
   useActiveBrowserRecordingStore,
 } from "./browserRecorder";
+import { closeBrowserTab } from "./closeBrowserTab";
 import { useAgentRecordingStore } from "./agentRecordingStore";
 import { formatBrowserRecordingDuration } from "./browserRecording.logic";
 import {
@@ -124,11 +125,7 @@ import { distillPageErrors, type PageErrorItem } from "./pageErrors";
 import { isElectron } from "../../env";
 import { usePrimaryEnvironmentDescriptor } from "../../environments/primary";
 import { useSavedEnvironmentRuntimeStore } from "../../environments/runtime/catalog";
-import {
-  forgetEphemeralBrowserProfile,
-  useBrowserProfile,
-  useEphemeralBrowserProfile,
-} from "../../lib/browserProfiles";
+import { useBrowserProfile, useEphemeralBrowserProfile } from "../../lib/browserProfiles";
 import { ensureLocalApi } from "../../localApi";
 import { useTheme } from "../../hooks/useTheme";
 import { cn, isMacPlatform } from "../../lib/utils";
@@ -260,7 +257,6 @@ function DesktopBrowserPanel({
   const setTabUrl = useBrowserPanelStore((store) => store.setTabUrl);
   const setTabViewport = useBrowserPanelStore((store) => store.setTabViewport);
   const openTab = useBrowserPanelStore((store) => store.openTab);
-  const closeTab = useBrowserPanelStore((store) => store.closeTab);
   const selectTab = useBrowserPanelStore((store) => store.selectTab);
   const markBrowserUserControlled = useBrowserPanelStore(
     (store) => store.markBrowserUserControlled,
@@ -956,36 +952,13 @@ function DesktopBrowserPanel({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [openFindBar]);
 
-  /**
-   * Closing the last tab closes the panel rather than leaving a blank one:
-   * clicking close and being handed a fresh tab reads as nothing having
-   * happened. The tab is still closed in the store -- which replaces a last
-   * tab with a blank one -- because tab state persists per thread, and a page
-   * that was closed must not come back the next time the panel opens.
-   */
-  const closeBrowserTab = useCallback(
+  const closeTab = useCallback(
     (tabId: string) => {
-      discardBrowserRecordingForThread(threadKey, tabId);
-      const closing = browserState.tabs.find((tab) => tab.id === tabId);
-      if (closing?.ephemeral === true) {
-        const sessionId = closing.ephemeralSessionId ?? closing.id;
-        const remainingInSession = browserState.tabs.some(
-          (tab) =>
-            tab.id !== tabId &&
-            tab.ephemeral === true &&
-            (tab.ephemeralSessionId ?? tab.id) === sessionId,
-        );
-        if (!remainingInSession) {
-          forgetEphemeralBrowserProfile(threadRef.environmentId, projectId, sessionId);
-        }
-      }
-      useBrowserVisualDiffStore.getState().clearBefore(visualDiffTabKey(threadKey, tabId));
-      closeTab(threadRef, tabId);
-      if (browserState.tabs.length <= 1) {
+      if (closeBrowserTab(threadRef, projectId, tabId)) {
         onClose();
       }
     },
-    [browserState.tabs, closeTab, onClose, projectId, threadKey, threadRef],
+    [onClose, projectId, threadRef],
   );
 
   // Browser gestures the renderer cannot see itself, forwarded by the
@@ -1063,7 +1036,7 @@ function DesktopBrowserPanel({
       }
       if (command === "close-tab") {
         if (activeTabId !== "") {
-          closeBrowserTab(activeTabId);
+          closeTab(activeTabId);
         }
         return;
       }
@@ -1090,7 +1063,7 @@ function DesktopBrowserPanel({
   }, [
     activeTab,
     activeTabId,
-    closeBrowserTab,
+    closeTab,
     openFindBar,
     reloadActiveTab,
     setTabZoom,
@@ -1663,7 +1636,7 @@ function DesktopBrowserPanel({
                     agentState={!hasAgent ? "none" : agentRunning ? "working" : "pinned"}
                     agentLabel={namedAgent}
                     onSelect={() => selectTab(threadRef, tab.id)}
-                    onClose={() => closeBrowserTab(tab.id)}
+                    onClose={() => closeTab(tab.id)}
                   />
                 );
               })}

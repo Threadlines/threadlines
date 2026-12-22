@@ -216,6 +216,8 @@ import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import { IssueService } from "./issue/IssueService.ts";
 import { StorageInsights } from "./storage/StorageInsights.ts";
 import { CheckReceipts } from "./verification/CheckReceipts.ts";
+import { WorktreeCleanupScripts } from "./vcs/WorktreeCleanupScripts.ts";
+import { WorktreePorts } from "./worktreePorts/WorktreePorts.ts";
 import {
   PullRequestService,
   type PullRequestServiceShape,
@@ -1149,6 +1151,10 @@ const buildAppUnderTest = (options?: {
           }),
           Layer.mock(PullRequestService)({ ...options?.layers?.pullRequests }),
           Layer.mock(CheckReceipts)({}),
+          Layer.mock(WorktreePorts)({}),
+          Layer.mock(WorktreeCleanupScripts)({
+            remove: ({ removeWorktree }) => removeWorktree({}),
+          }),
           Layer.mock(IssueService)({}),
           Layer.mock(StorageInsights)({}),
           PullRequestObservations.layer,

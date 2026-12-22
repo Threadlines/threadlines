@@ -37,11 +37,20 @@ const OWN_COMMAND = "own-command";
 /** A check this slow holds up every turn that edits files. */
 const SLOW_CHECK_MS = 60_000;
 
+/** A command that was tried and didn't pass. */
+export interface FailedCheckTrial {
+  readonly command: string;
+  readonly result: ProjectChecksTryResult;
+}
+
 export interface ProjectChecksDialogProps {
   readonly projectRef: ScopedProjectRef;
   readonly scripts: ReadonlyArray<ProjectScript>;
   readonly onSave: (setup: ProjectChecksSetup) => Promise<void>;
-  readonly onAskAgent: () => void;
+  /** Asks an agent to fix a failed command, or to write tests when there is none. */
+  readonly onAskAgent: (failed: FailedCheckTrial | null) => void;
+  /** A command to start with, filled in and ready to try. */
+  readonly startWith?: ProjectCheckSuggestion | undefined;
 }
 
 export function ProjectChecksDialog({
@@ -107,6 +116,7 @@ function ProjectChecksDialogContent({
   scripts,
   onSave,
   onAskAgent,
+  startWith,
   onClose,
 }: ProjectChecksDialogProps & { readonly onClose: () => void }) {
   const { environmentId, projectId } = projectRef;
@@ -115,7 +125,7 @@ function ProjectChecksDialogContent({
   const [checks] = useState(() => verifyProjectScripts(scripts).map((script) => script.command));
   const [found, setFound] = useState<Found>({ status: "loading" });
   const [choice, setChoice] = useState(OWN_COMMAND);
-  const [ownCommand, setOwnCommand] = useState("");
+  const [ownCommand, setOwnCommand] = useState(startWith?.command ?? "");
   const [install, setInstall] = useState(false);
   const [trial, setTrial] = useState<Trial>(IDLE);
   const [saving, setSaving] = useState(false);
@@ -133,7 +143,10 @@ function ProjectChecksDialogContent({
         if (!current) return;
         const suggestions = result.suggestions.filter(({ command }) => !checks.includes(command));
         setFound({ status: "ready", ...result, suggestions });
-        setChoice(suggestions[0]?.command ?? OWN_COMMAND);
+        const first = startWith ?? suggestions[0];
+        setChoice(
+          suggestions.find(({ command }) => command === first?.command)?.command ?? OWN_COMMAND,
+        );
       })
       .catch(() => {
         if (current) setFound({ status: "error" });
@@ -141,7 +154,7 @@ function ProjectChecksDialogContent({
     return () => {
       current = false;
     };
-  }, [checks, environmentId, projectId]);
+  }, [checks, environmentId, projectId, startWith]);
 
   // Closing the dialog stops the command.
   useEffect(() => () => stopTrialRef.current?.(), []);
@@ -150,11 +163,20 @@ function ProjectChecksDialogContent({
   const offeredInstall =
     found.status === "ready" && setupProjectScript(scripts) === null ? found.installCommand : null;
   const suggestion = suggestions.find((entry) => entry.command === choice);
+  const typed = ownCommand.trim();
   const picked: ProjectCheckSuggestion | null =
     suggestion ??
-    (ownCommand.trim() ? { name: "Check", command: ownCommand.trim(), icon: "test" } : null);
+    (typed === ""
+      ? null
+      : typed === startWith?.command
+        ? startWith
+        : { name: "Check", command: typed, icon: "test" });
   const running = trial.status === "running";
   const result = trial.status === "done" ? trial.result : null;
+  const failed: FailedCheckTrial | null =
+    picked !== null && result !== null && result.outcome !== "passed"
+      ? { command: picked.command, result }
+      : null;
 
   const pick = (value: string) => {
     setChoice(value);
@@ -339,10 +361,10 @@ function ProjectChecksDialogContent({
           className="sm:mr-auto"
           onClick={() => {
             onClose();
-            onAskAgent();
+            onAskAgent(failed);
           }}
         >
-          Ask an agent instead
+          {failed === null ? "Ask an agent instead" : "Ask an agent to fix it"}
         </Button>
         {running ? (
           <Button type="button" variant="outline" onClick={stopTrial}>

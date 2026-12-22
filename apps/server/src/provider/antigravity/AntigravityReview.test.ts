@@ -1,8 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { it, expect } from "vite-plus/test";
 import * as Effect from "effect/Effect";
 import { antigravityTokenPath } from "./AntigravityProfile.ts";
@@ -22,31 +23,43 @@ it("refuses unisolated launches, custom binaries and ambient cloud credentials",
 });
 
 it.skipIf(process.platform !== "darwin")(
-  "allows a review to read the checkout but denies edits and external commands",
+  "allows a review to read its folders but blocks other files, edits and external commands",
   async () => {
     const root = await fs.realpath(await fs.mkdtemp(join(tmpdir(), "review-test-")));
     try {
       const checkout = join(root, "project");
-      const temp = join(root, "home");
-      await fs.mkdir(checkout);
-      await fs.mkdir(temp);
+      const named = join(root, "named");
+      const review = join(root, "review");
+      const temp = join(review, "home");
+      for (const folder of [checkout, named, temp]) await fs.mkdir(folder, { recursive: true });
       const file = join(checkout, "test");
       await fs.writeFile(file, "check\n");
+      await fs.writeFile(join(named, "brief"), "check\n");
+      // Next to the review's own folder, as another review's sign-in is.
+      const secret = join(root, "secret");
+      await fs.writeFile(secret, "secret\n");
       const agent = await fs.realpath("/bin/bash");
       const result = spawnSync(
         "/usr/bin/sandbox-exec",
         [
-          ...reviewSandboxArgs({ agent, checkout, temp }),
+          ...reviewSandboxArgs({ agent, root: review, readable: [checkout, named] }),
           "-c",
           `read value < "$1" && test "$value" = check || exit 1
           echo ok > "$2/out" || exit 2
           (echo no > "$1") && exit 3
           /usr/bin/true && exit 4
           (echo no > "$2/../sibling") && exit 5
+          read value < "$3/brief" && test "$value" = check || exit 6
+          (echo no > "$3/brief") && exit 7
+          (read value < "$4") && exit 8
+          (read value < "$5") && exit 9
           exit 0`,
           "test",
           file,
           temp,
+          named,
+          secret,
+          fileURLToPath(import.meta.url),
         ],
         { cwd: temp, encoding: "utf8", env: { HOME: temp } },
       );
@@ -74,6 +87,7 @@ it("isolates the reviewer from profile hooks, settings and the working directory
           const { spawn } = yield* makeAntigravityReview({
             executable,
             checkout: root,
+            readRoots: [],
             profileDir: root,
             signIn: { method: "oauth-personal", project: "", location: "", key: "" },
             usage: undefined,
@@ -106,7 +120,43 @@ it("isolates the reviewer from profile hooks, settings and the working directory
   }
 });
 
-it("permits only checkout reads and the room diff in an isolated review", async () => {
+it("opens the folders a review is given, but none that holds the user's home", async () => {
+  const root = await fs.realpath(await fs.mkdtemp(join(tmpdir(), "review-roots-")));
+  try {
+    const [checkout, other] = [join(root, "project"), join(root, "other")];
+    await fs.mkdir(checkout);
+    await fs.mkdir(other);
+    const executable = join(root, "managed-cli");
+    await fs.writeFile(executable, "cli", { mode: 0o700 });
+    const token = antigravityTokenPath(root);
+    await fs.mkdir(dirname(token), { recursive: true });
+    await fs.writeFile(token, "dummy-sign-in");
+    const opened = (folder: string, readRoots: ReadonlyArray<string>) =>
+      Effect.runPromise(
+        Effect.scoped(
+          makeAntigravityReview({
+            executable,
+            checkout: folder,
+            readRoots,
+            profileDir: root,
+            signIn: { method: "oauth-personal", project: "", location: "", key: "" },
+            usage: undefined,
+          }).pipe(Effect.map((review) => review.readRoots)),
+        ),
+      );
+    const swapped = join(root, "swapped");
+    await fs.symlink(dirname(token), swapped, "junction");
+    const tooWide = [homedir(), dirname(homedir()), tmpdir()];
+    expect(
+      await opened(checkout, [other, checkout, join(root, "gone"), swapped, ...tooWide]),
+    ).toEqual([other]);
+    for (const folder of tooWide) await expect(opened(folder, [])).rejects.toThrow();
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+it("refuses only what the sandbox would let a review do", async () => {
   const root = await fs.realpath(await fs.mkdtemp(join(tmpdir(), "review-permissions-")));
   try {
     const checkout = join(root, "project");
@@ -128,9 +178,10 @@ it("permits only checkout reads and the room diff in an isolated review", async 
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          const { approvals } = yield* makeAntigravityReview({
+          const { approvals, spawn } = yield* makeAntigravityReview({
             executable,
             checkout,
+            readRoots: [],
             profileDir: root,
             signIn: { method: "oauth-personal", project: "", location: "", key: "" },
             usage: undefined,
@@ -171,7 +222,10 @@ it("permits only checkout reads and the room diff in an isolated review", async 
             ).toBe(false);
           }
           expect(
-            yield* approvals({ ...read, rawInput: { Path: file, StartLine: 2, EndLine: 4 } }),
+            yield* approvals({
+              ...read,
+              rawInput: { Path: file, StartLine: 2, EndLine: 4, ByteOffset: 46080 },
+            }),
           ).toBe(true);
           expect(yield* approvals(diff)).toBe(true);
           const wrapped = {
@@ -200,8 +254,17 @@ it("permits only checkout reads and the room diff in an isolated review", async 
             }),
           ).toBe(false);
 
-          // A guessed component directory can be missing along with the file.
+          // A guessed component directory can be missing along with the file. A
+          // file outside the checkout is the sandbox's to block: a refusal here
+          // would end the review.
           for (const path of [
+            executable,
+            join(checkout, "link", "managed-cli"),
+            join(checkout, "link", "missing"),
+            join(alias, "link", "missing"),
+            join(outside, "missing"),
+            join(homedir(), "notes.md"),
+            ...(process.platform === "darwin" ? ["/Users/Shared/notes.md"] : []),
             join(checkout, "missing"),
             join(checkout, "DuplicateWarning", "index.tsx"),
             join(alias, "DuplicateWarning", "index.tsx"),
@@ -211,14 +274,16 @@ it("permits only checkout reads and the room diff in an isolated review", async 
               yield* approvals({ ...read, locations: [{ path }], rawInput: { Path: path } }),
             ).toBe(true);
           }
+          // The review's own folder is open to the CLI and holds its sign-in.
+          yield* Effect.promise(() =>
+            fs.symlink(spawn.env.HOME!, join(checkout, "home"), "junction"),
+          );
           for (const path of [
-            executable,
-            join(checkout, "link", "managed-cli"),
-            join(checkout, "link", "missing"),
-            join(alias, "link", "missing"),
+            antigravityTokenPath(spawn.env.GEMINI_HOME!),
+            join(checkout, "home", "review"),
+            join(dirname(spawn.env.HOME!), "antigravity"),
             join(checkout, "dangling"),
             join(checkout, "dangling", "missing"),
-            join(outside, "missing"),
             [checkout, "missing", "..", "..", "project-private", "managed-cli"].join(sep),
             "source.ts",
           ]) {

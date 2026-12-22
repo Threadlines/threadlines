@@ -3,6 +3,7 @@ import { setupProjectScript } from "@threadlines/shared/projectScripts";
 import { setupHash } from "../../vcs/storedWorktrees.ts";
 import { ProjectSetupScriptRunner } from "../../project/Services/ProjectSetupScriptRunner.ts";
 import { sideAnswerBlocksTurn, liveSideTurn, liveSideTurns } from "@threadlines/shared/sideTurns";
+import * as os from "node:os";
 import * as path from "node:path";
 import { resolveThreadWorkingCwd } from "@threadlines/shared/threadCwd";
 import { verificationRunForRetryMessage } from "@threadlines/shared/threadVerification";
@@ -166,6 +167,8 @@ import type { CheckpointStoreError } from "../../checkpointing/Errors.ts";
 import { ensureGeneralChatThreadScratchCwd } from "../generalChats.ts";
 import { makeSessionLaunchGenerations, withoutLaunchMark } from "../sessionLaunches.ts";
 import { buildIndependentReviewPrompt, type ReviewCallerWait } from "../roomReviewPrompt.ts";
+import { assetsThreadsNamedIn, checkoutsNamedIn } from "../reviewReadRoots.ts";
+import { PAGE_ASSETS_DIR_NAME, pageAssetsDir } from "../../pages/PageStore.ts";
 import { ROOM_REQUEST_DEADLINE } from "../../mcp/roomToolTimeouts.ts";
 import { messageSentFromNote, previousMessageSentFrom } from "../messageSentFrom.ts";
 import { sameProviderOptionSelections } from "@threadlines/shared/model";
@@ -10040,6 +10043,28 @@ const make = Effect.gen(function* () {
     });
   });
 
+  /** The project's folders outside `cwd` that a review's request names (reviewReadRoots.ts). */
+  const foldersNamedInReview = Effect.fnUntraced(function* (
+    projectId: ProjectId,
+    cwd: string,
+    request: string,
+  ) {
+    const checkouts = yield* gitWorkflow.listWorktrees({ cwd }).pipe(
+      // One git calls prunable is no longer its checkout: the folder may be anything now.
+      Effect.map((entries) => entries.filter((entry) => !entry.prunable).map(({ path }) => path)),
+      // The review still runs without them, on the checkout alone.
+      Effect.catchCause(() => Effect.succeed<ReadonlyArray<string>>([])),
+    );
+    const assets: string[] = [];
+    const assetsRoot = path.join(os.tmpdir(), PAGE_ASSETS_DIR_NAME);
+    for (const id of assetsThreadsNamedIn(request, assetsRoot)) {
+      const owner = yield* resolveThreadShell(ThreadId.make(id));
+      const folder = owner?.projectId === projectId ? pageAssetsDir(id) : null;
+      if (folder !== null) assets.push(folder);
+    }
+    return [...checkoutsNamedIn(request, cwd, checkouts), ...assets];
+  });
+
   const runSideTurn = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;
     readonly sideTurnId: SideTurnId;
@@ -10089,6 +10114,10 @@ const make = Effect.gen(function* () {
       conversation !== null && conversation.providerInstanceId === modelSelection.instanceId
         ? { providerThreadId: conversation.providerThreadId }
         : undefined;
+    const reviewReadRoots =
+      isReview && cwd !== undefined
+        ? yield* foldersNamedInReview(thread.projectId, cwd, question.text)
+        : [];
     const startInput = (withFork: boolean) => ({
       threadId: key,
       providerInstanceId: modelSelection.instanceId,
@@ -10096,6 +10125,7 @@ const make = Effect.gen(function* () {
       modelSelection,
       runtimeMode: thread.runtimeMode,
       lockdown: isReview ? ("side-review" as const) : ("side-answer" as const),
+      ...(reviewReadRoots.length > 0 ? { reviewReadRoots } : {}),
       // Its read tools: room_history and room_diff, or for a review room_diff.
       roomTools: true,
       ...(withFork && forkFrom !== undefined ? { forkFrom } : {}),

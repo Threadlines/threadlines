@@ -3,6 +3,7 @@
  * `npm test` passing settles `npx vitest run a.test.ts`, but not the other way
  * round. Anything unclear counts as not settled, so a failure is never hidden.
  */
+import type { CheckVerdict } from "./checkVerdict";
 import {
   assignedWords,
   commandName,
@@ -41,7 +42,16 @@ export interface CheckResult {
   readonly cwd: string;
   /** What the command set up first: its folders and exported variables. */
   readonly setup: string;
+  /** The ones that failed, or all of them when nothing says which. */
   readonly failed: ReadonlyArray<CheckKind>;
+  /** Whether the output names the ones that failed. */
+  readonly saysWhich: boolean;
+  /** It rewrites files, as `prettier --write` does, and checks nothing. */
+  readonly onlyRewrites: boolean;
+  /** "Failed" when any of its checks is known to have failed. */
+  readonly verdict: CheckVerdict;
+  /** The command failed, but not because a check is known to have. */
+  readonly failedElsewhere: boolean;
   /** False while it runs, when nobody saw it end, and when it was stopped. */
   readonly ended: boolean;
 }
@@ -328,8 +338,11 @@ export function standingCheckResults<T extends { readonly result: CheckResult }>
     latest[slot] = { run, index, result: { ...result, failed } };
   });
   const passing = latest.filter(
-    ({ result: { ended, failed, scopes } }) =>
-      ended && scopes.some((scope) => scope !== null && !failed.includes(scope.check)),
+    ({ result: { ended, failed, failedElsewhere, scopes, verdict } }) =>
+      ended &&
+      // It may have failed before it came to its checks.
+      !(failedElsewhere && verdict === "unconfirmed") &&
+      scopes.some((scope) => scope !== null && !failed.includes(scope.check)),
   );
   return latest
     .filter(({ index, result }) => {

@@ -8,7 +8,7 @@ import {
   ProjectSetupId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
-import { ProjectScript } from "./orchestration.ts";
+import { ProjectScript, WorktreeVariables } from "./orchestration.ts";
 import { PROJECT_BRIEF_MAX_CHARS } from "./projectContext.ts";
 
 /**
@@ -58,6 +58,8 @@ export const ProjectSetupSource = Schema.Struct({
   /** The remote this computer's identity comes from: cloned as `origin` there. */
   primaryRemoteName: TrimmedNonEmptyString,
   scripts: Schema.Array(ProjectScript),
+  /** Absent when it has none or the server is older. */
+  worktreeVariables: Schema.optional(WorktreeVariables),
   /** The repository root from this computer's home folder (`code/app`); null outside it. */
   homeRelativePath: Schema.NullOr(Schema.String),
   /** The repository root's folder name, for a default folder there. */
@@ -121,6 +123,7 @@ export const ProjectSetupStartInput = Schema.Struct({
   /** How to reach the primary remote; its own protocol unless the user switched. */
   protocol: ProjectSetupProtocol,
   scripts: Schema.Array(ProjectScript),
+  worktreeVariables: Schema.optional(WorktreeVariables),
   /** A folder on the target computer; `~` is its own home. */
   destinationPath: TrimmedNonEmptyString,
   files: Schema.Array(ProjectSetupFile),

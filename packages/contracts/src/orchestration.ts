@@ -431,6 +431,12 @@ export const ProjectScript = Schema.Struct({
   icon: ProjectScriptIcon,
   runOnWorktreeCreate: Schema.Boolean,
   /**
+   * Run this script in a worktree right before Threadlines deletes it. One
+   * script per project. Absent: no. An older app leaves it out when it saves
+   * the scripts, so clients that know it always send it.
+   */
+  runOnWorktreeDelete: Schema.optional(Schema.Boolean),
+  /**
    * Run this script automatically after an agent turn edits files. The scripts
    * with this on run one after another, in list order.
    * Absent on older rows means false.
@@ -458,6 +464,28 @@ export const ProjectScript = Schema.Struct({
 });
 export type ProjectScript = typeof ProjectScript.Type;
 
+export const MAX_WORKTREE_VARIABLES = 40;
+export const MAX_WORKTREE_VARIABLE_NAME_LENGTH = 128;
+export const MAX_WORKTREE_VARIABLE_VALUE_LENGTH = 2_000;
+
+/**
+ * An environment variable every command in this project's worktrees gets. The
+ * value can hold `{port}` and `{port+1}` to `{port+9}`: that worktree's own
+ * ports (`@threadlines/shared/worktreeVariables`).
+ */
+export const WorktreeVariable = Schema.Struct({
+  name: Schema.String.check(
+    Schema.isPattern(/^[A-Za-z_][A-Za-z0-9_]*$/),
+    Schema.isMaxLength(MAX_WORKTREE_VARIABLE_NAME_LENGTH),
+  ),
+  value: Schema.String.check(Schema.isMaxLength(MAX_WORKTREE_VARIABLE_VALUE_LENGTH)),
+});
+export type WorktreeVariable = typeof WorktreeVariable.Type;
+
+export const WorktreeVariables = Schema.Array(WorktreeVariable).check(
+  Schema.isMaxLength(MAX_WORKTREE_VARIABLES),
+);
+
 /**
  * Project capability kind.
  *
@@ -482,6 +510,8 @@ export const OrchestrationProject = Schema.Struct({
   scripts: Schema.Array(ProjectScript),
   /** This project's threads send no phone alerts. Absent means they do. */
   phoneAlertsMuted: Schema.optional(Schema.Boolean),
+  /** Absent or empty: worktrees get only their first port, `THREADLINES_WORKTREE_PORT`. */
+  worktreeVariables: Schema.optional(WorktreeVariables),
   /**
    * The project's lead chat. Absent or null: none.
    * Read it through `projectLeadThreadId` (@threadlines/shared/projectLead),
@@ -3810,6 +3840,8 @@ export const OrchestrationProjectShell = Schema.Struct({
   scripts: Schema.Array(ProjectScript),
   /** This project's threads send no phone alerts. Absent means they do. */
   phoneAlertsMuted: Schema.optional(Schema.Boolean),
+  /** Absent or empty: worktrees get only their first port, `THREADLINES_WORKTREE_PORT`. */
+  worktreeVariables: Schema.optional(WorktreeVariables),
   /**
    * The project's lead chat. Absent or null: none.
    * Read it through `projectLeadThreadId` (@threadlines/shared/projectLead),
@@ -4189,6 +4221,8 @@ const ProjectMetaUpdateCommand = Schema.Struct({
   defaultModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
   scripts: Schema.optional(Schema.Array(ProjectScript)),
   phoneAlertsMuted: Schema.optional(Schema.Boolean),
+  /** Absent or empty: worktrees get only their first port, `THREADLINES_WORKTREE_PORT`. */
+  worktreeVariables: Schema.optional(WorktreeVariables),
 });
 
 /**
@@ -7219,6 +7253,8 @@ export const ProjectMetaUpdatedPayload = Schema.Struct({
   defaultModelSelection: Schema.optional(Schema.NullOr(ModelSelection)),
   scripts: Schema.optional(Schema.Array(ProjectScript)),
   phoneAlertsMuted: Schema.optional(Schema.Boolean),
+  /** Absent or empty: worktrees get only their first port, `THREADLINES_WORKTREE_PORT`. */
+  worktreeVariables: Schema.optional(WorktreeVariables),
   /** Set by `project.lead.set` and by the cascades that end a lead. */
   leadThreadId: Schema.optional(Schema.NullOr(ThreadId)),
   updatedAt: IsoDateTime,

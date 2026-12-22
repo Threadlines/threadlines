@@ -9303,6 +9303,29 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       return true;
     });
 
+  /** Git removes a worktree that has or had submodules checked out only when forced. */
+  const hasCheckedOutSubmodules = Effect.fn("hasCheckedOutSubmodules")(function* (root: string) {
+    const modules = yield* runGitStdout("GitVcsDriver.removeWorktree.modules", root, [
+      "rev-parse",
+      "--git-path",
+      "modules",
+    ]);
+    const isThere = (relativePath: string) =>
+      fileSystem.exists(path.resolve(root, relativePath)).pipe(Effect.orElseSucceed(() => false));
+    if (yield* isThere(modules.trim())) return true;
+    const index = yield* executeGit(
+      "GitVcsDriver.removeWorktree.listSubmodules",
+      root,
+      ["ls-files", "--stage", "-z"],
+      { timeoutMs: 15_000, maxOutputBytes: 32 * 1024 * 1024 },
+    );
+    for (const line of index.stdout.split("\0")) {
+      if (!line.startsWith("160000 ")) continue;
+      if (yield* isThere(path.join(line.slice(line.indexOf("\t") + 1), ".git"))) return true;
+    }
+    return false;
+  });
+
   const rollbackWorktreeSnapshotRef = Effect.fn("rollbackWorktreeSnapshotRef")(function* (
     repoCwd: string,
     snapshot: { readonly refName: string; readonly commitSha: string },
@@ -9654,6 +9677,77 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                   ),
               })
             : Effect.void;
+        /** What a recovery snapshot can't hold must not go. Answers with Git's status. */
+        const refuseUnsavableSubmodules = (worktreeRoot: string) =>
+          Effect.gen(function* () {
+            const status = yield* assertNoDirtySubmodules(
+              "GitVcsDriver.removeWorktree.submodules",
+              worktreeRoot,
+              "A submodule in this worktree contains local changes that cannot be saved in a recovery snapshot. Commit, stash, or discard the submodule changes first.",
+            );
+            if (!(yield* hasCleanSubmoduleIndexFlags(worktreeRoot))) {
+              return yield* createGitCommandError(
+                "GitVcsDriver.removeWorktree.submodules",
+                worktreeRoot,
+                ["ls-files", "-v"],
+                "A submodule in this worktree contains local changes or index flags that cannot be saved in a recovery snapshot. Commit, stash, or discard the submodule changes first.",
+              );
+            }
+            return status;
+          });
+        /** Makes the checks below ahead of time, then says the worktree is about to go. */
+        const announceDelete = Effect.gen(function* () {
+          if (
+            input.beforeDelete === undefined ||
+            target.registration !== "registered" ||
+            target.isMainCheckout ||
+            !(yield* fileSystem
+              .exists(path.join(target.resolvedPath, ".git"))
+              .pipe(Effect.orElseSucceed(() => false)))
+          ) {
+            return;
+          }
+          const worktreeRoot = yield* resolveCheckoutTopLevel(
+            "GitVcsDriver.removeWorktree.topLevel",
+            target.resolvedPath,
+          );
+          if (input.saveSnapshot !== false) {
+            const changes = yield* refuseUnsavableSubmodules(worktreeRoot);
+            // Such as an unresolved merge, which no snapshot can hold.
+            if (changes.trim().length > 0) {
+              yield* captureCheckoutState(
+                "GitVcsDriver.removeWorktree.canSave",
+                worktreeRoot,
+                "worktree-snapshot",
+              );
+            }
+          }
+          if (!input.force) {
+            const status = yield* executeGit(
+              "GitVcsDriver.removeWorktree.status",
+              worktreeRoot,
+              ["status", "--porcelain", "--ignore-submodules=none"],
+              { timeoutMs: 15_000, maxOutputBytes: 16 * 1024 * 1024 },
+            );
+            if (status.stdout.trim().length > 0) {
+              return yield* createGitCommandError(
+                "GitVcsDriver.removeWorktree",
+                input.cwd,
+                ["worktree", "remove", target.resolvedPath],
+                `fatal: '${target.resolvedPath}' contains modified or untracked files, use --force to delete it`,
+              );
+            }
+            if (yield* hasCheckedOutSubmodules(worktreeRoot)) {
+              return yield* createGitCommandError(
+                "GitVcsDriver.removeWorktree",
+                input.cwd,
+                ["worktree", "remove", target.resolvedPath],
+                "fatal: working trees containing submodules cannot be moved or removed",
+              );
+            }
+          }
+          yield* input.beforeDelete();
+        });
         let packages: { present: boolean; roots: ReadonlyArray<PackageRoot> } = {
           present: false,
           roots: [],
@@ -9735,7 +9829,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               "Worktree changed during verification.",
             );
           }
+          yield* announceDelete;
           yield* removeIgnoredBeforeGit(leftovers);
+        } else {
+          yield* announceDelete;
         }
 
         if (input.storeForThread) {
@@ -9858,20 +9955,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               "GitVcsDriver.removeWorktree.topLevel",
               target.resolvedPath,
             );
-            const statusPorcelain = yield* assertNoDirtySubmodules(
-              "GitVcsDriver.removeWorktree.submodules",
-              worktreeRoot,
-              "A submodule in this worktree contains local changes that cannot be saved in a recovery snapshot. Commit, stash, or discard the submodule changes first.",
-            );
-            const submodulesCleanFlags = yield* hasCleanSubmoduleIndexFlags(worktreeRoot);
-            if (!submodulesCleanFlags) {
-              return yield* createGitCommandError(
-                "GitVcsDriver.removeWorktree.submodules",
-                worktreeRoot,
-                ["ls-files", "-v"],
-                "A submodule in this worktree contains local changes or index flags that cannot be saved in a recovery snapshot. Commit, stash, or discard the submodule changes first.",
-              );
-            }
+            const statusPorcelain = yield* refuseUnsavableSubmodules(worktreeRoot);
 
             // Fast path for clean, unlocked, named-branch worktrees with no
             // `--assume-unchanged` / `--skip-worktree` flags: avoid two full

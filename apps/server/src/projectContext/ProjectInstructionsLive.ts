@@ -1,4 +1,4 @@
-import { GENERAL_CHATS_PROJECT_ID } from "@threadlines/contracts";
+import { GENERAL_CHATS_PROJECT_ID, type ProjectId } from "@threadlines/contracts";
 import { parseSessionKey } from "@threadlines/shared/threadParticipants";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -17,6 +17,7 @@ import { ProjectBriefRepository } from "./ProjectBriefRepository.ts";
 import { projectInstructionsText } from "./projectInstructionsText.ts";
 import { ProjectNoteRepository } from "./ProjectNoteRepository.ts";
 import { projectNotesText, visibleNotes } from "./projectNotesAccess.ts";
+import { WorktreePorts } from "../worktreePorts/WorktreePorts.ts";
 
 /**
  * Reads the thread, its project, the project's brief and its notes from the
@@ -29,6 +30,7 @@ export const makeProjectInstructions = Effect.gen(function* () {
   const briefs = yield* ProjectBriefRepository;
   const notes = yield* ProjectNoteRepository;
   const settings = yield* Effect.serviceOption(ServerSettingsService);
+  const worktreePorts = yield* WorktreePorts;
   /** "Notes agents write"; off when it can't be read, so no agent is told to write. */
   const notesMode = Option.isSome(settings)
     ? settings.value.readStored.pipe(
@@ -90,16 +92,18 @@ export const makeProjectInstructions = Effect.gen(function* () {
       ),
     );
 
+  const isGeneralChatProject = (projectId: ProjectId) =>
+    projectId === GENERAL_CHATS_PROJECT_ID
+      ? Effect.succeed(true)
+      : projects
+          .getById({ projectId })
+          .pipe(Effect.map((row) => Option.getOrUndefined(row)?.kind === "general-chat"));
+
   const isGeneralChat: NonNullable<ProjectInstructionsShape["isGeneralChat"]> = (sessionKey) =>
     Effect.gen(function* () {
       const target = parseSessionKey(sessionKey);
       const thread = Option.getOrUndefined(yield* threads.getById({ threadId: target.threadId }));
-      if (thread === undefined) return false;
-      if (thread.projectId === GENERAL_CHATS_PROJECT_ID) return true;
-      const project = Option.getOrUndefined(
-        yield* projects.getById({ projectId: thread.projectId }),
-      );
-      return project?.kind === "general-chat";
+      return thread !== undefined && (yield* isGeneralChatProject(thread.projectId));
     }).pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning("general-chat check failed; withholding device tools", {
@@ -109,7 +113,32 @@ export const makeProjectInstructions = Effect.gen(function* () {
       ),
     );
 
-  return { forSession, isGeneralChat } satisfies ProjectInstructionsShape;
+  const worktreeSetup: NonNullable<ProjectInstructionsShape["worktreeSetup"]> = ({
+    sessionKey,
+    cwd,
+  }) =>
+    Effect.gen(function* () {
+      const target = parseSessionKey(sessionKey);
+      if (target.kind === "side") return null;
+      const thread = Option.getOrUndefined(yield* threads.getById({ threadId: target.threadId }));
+      if (thread !== undefined && (yield* isGeneralChatProject(thread.projectId))) return null;
+      return yield* worktreePorts.agentSetupFor({
+        cwd,
+        ...(thread !== undefined ? { projectId: thread.projectId } : {}),
+        // As with the brief: the user's own values stay with the user's agents.
+        portsOnly:
+          thread !== undefined && (isLinkFenced(thread) || (thread.outsideOrigin ?? null) !== null),
+      });
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("a session starts without its worktree's ports", {
+          sessionKey,
+          cause: Cause.pretty(cause),
+        }).pipe(Effect.as(null)),
+      ),
+    );
+
+  return { forSession, isGeneralChat, worktreeSetup } satisfies ProjectInstructionsShape;
 });
 
 export const ProjectInstructionsLive = Layer.effect(ProjectInstructions, makeProjectInstructions);

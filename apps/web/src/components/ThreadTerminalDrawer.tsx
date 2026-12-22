@@ -1392,6 +1392,7 @@ export function TerminalViewport({
             <TerminalPortNotice
               threadRef={threadRef}
               terminalId={terminalId}
+              cwd={cwd}
               portInUse={portInUse}
               onStopFailed={reportPortStopFailure}
             />

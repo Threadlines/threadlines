@@ -331,12 +331,14 @@ export function openCodeToolData(input: {
   };
   switch (input.identity.kind) {
     case "shell": {
-      const exit = isRecord(input.metadata) ? input.metadata.exit : undefined;
+      const metadata = isRecord(input.metadata) ? input.metadata : {};
       return {
         ...base,
         item: {
           command: stringField(input.toolInput, "command"),
-          ...(typeof exit === "number" ? { exitCode: exit } : {}),
+          ...(typeof metadata.exit === "number" ? { exitCode: metadata.exit } : {}),
+          // It went on in the background: the call is done, the command is not.
+          ...(metadata.status === "running" ? { backgrounded: true } : {}),
           ...(input.failed ? { status: "failed" } : {}),
         },
       };
@@ -365,6 +367,19 @@ export function openCodeToolData(input: {
       return output ? { ...base, result: truncate(output, OUTPUT_MAX_CHARS) } : base;
     }
   }
+}
+
+/**
+ * How a shell that is no longer running ended. OpenCode gives no exit code when
+ * it ended the shell itself, by hand or at its time limit, or when a signal did.
+ */
+export function openCodeShellEnd(shell: {
+  readonly status?: string | null | undefined;
+  readonly exit?: number | null | undefined;
+}): "completed" | "failed" | "stopped" {
+  if (shell.status === "killed" || shell.status === "timeout") return "stopped";
+  if (typeof shell.exit === "number") return shell.exit === 0 ? "completed" : "failed";
+  return shell.status === "exited" ? "failed" : "completed";
 }
 
 /** Shell output for the command row, capped so a huge log never floods the event log. */

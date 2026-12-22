@@ -12,6 +12,7 @@ import {
   type OrchestrationMeasureDeletedThreadRecoveryResult,
   type VcsRemoveWorktreeInput,
 } from "@threadlines/contracts";
+import { scopeProjectRef } from "@threadlines/client-runtime";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { page } from "vite-plus/test/browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -25,6 +26,7 @@ import {
   createRouter,
 } from "@tanstack/react-router";
 
+import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import {
   __resetEnvironmentApiOverridesForTests,
   __setEnvironmentApiOverrideForTests,
@@ -273,6 +275,15 @@ describe("ArchivedThreadsPanel bulk delete storage savings", () => {
     const checkbox = page.getByTestId("archived-bulk-delete-worktrees-checkbox");
     expect(checkbox.element().getAttribute("aria-checked")).toBe("false");
 
+    // A new-thread box was left open in one of the worktrees.
+    const draftId = DraftId.make("draft-in-old-worktree");
+    useComposerDraftStore
+      .getState()
+      .setProjectDraftThreadId(scopeProjectRef(environmentId, projectId), draftId, {
+        threadId: ThreadId.make("thread-in-old-worktree"),
+        worktreePath: wt1,
+      });
+
     // 3. Check the upfront worktrees box and confirm.
     await checkbox.click();
     expect(checkbox.element().getAttribute("aria-checked")).toBe("true");
@@ -305,6 +316,9 @@ describe("ArchivedThreadsPanel bulk delete storage savings", () => {
         onlyIfUnreferenced: true,
       }),
     );
+
+    expect(useComposerDraftStore.getState().getDraftSession(draftId)?.worktreePath).toBeNull();
+    useComposerDraftStore.getState().clearDraftThread(draftId);
 
     // Recovery measured with the upgraded worktree-sizing token and both removed paths.
     expect(measureRecoverySpy).toHaveBeenCalledWith({

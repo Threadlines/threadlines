@@ -268,6 +268,9 @@ export const makeProjectSetupSource = Effect.gen(function* () {
         remotes,
         primaryRemoteName: primary.remoteName,
         scripts: project.scripts,
+        ...(project.worktreeVariables !== undefined && project.worktreeVariables.length > 0
+          ? { worktreeVariables: project.worktreeVariables }
+          : {}),
         ...(brief.length > 0 ? { brief } : {}),
         homeRelativePath:
           fromHome.length > 0 && !fromHome.startsWith("..") && !NodePath.isAbsolute(fromHome)

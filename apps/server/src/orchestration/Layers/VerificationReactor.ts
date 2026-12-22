@@ -78,6 +78,7 @@ import {
   VerificationRunner,
   type VerificationExecResult,
 } from "../../verification/VerificationRunner.ts";
+import { WorktreePorts } from "../../worktreePorts/WorktreePorts.ts";
 import { WorkspaceEntries } from "../../workspace/Services/WorkspaceEntries.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
@@ -197,6 +198,7 @@ export const makeVerificationReactor = Effect.gen(function* () {
   const projectionThreads = yield* ProjectionThreadRepository;
   const projectionTurns = yield* ProjectionTurnRepository;
   const runner = yield* VerificationRunner;
+  const worktreePorts = yield* WorktreePorts;
   const codeSnapshots = yield* CodeSnapshots;
   const checkpointRevert = yield* CheckpointRevert;
   const workspaceEntries = yield* WorkspaceEntries;
@@ -402,6 +404,7 @@ export const makeVerificationReactor = Effect.gen(function* () {
       const env = projectScriptRuntimeEnv({
         project: { cwd: project.workspaceRoot },
         worktreePath: folder.worktreePath,
+        extraEnv: yield* worktreePorts.environmentFor({ cwd, projectId: project.id }),
       });
 
       const execution = Effect.gen(function* () {

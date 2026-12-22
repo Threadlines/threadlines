@@ -5,7 +5,7 @@ import {
   scopeThreadRef,
 } from "@threadlines/client-runtime";
 import { type ScopedThreadRef, ThreadId } from "@threadlines/contracts";
-import { useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { useCallback, useRef } from "react";
 
@@ -21,6 +21,7 @@ import { refreshArchivedThreadsForEnvironment } from "../lib/archivedThreadsStat
 import { stopThreadSession } from "../lib/threadSessionCommands";
 import { newCommandId } from "../lib/utils";
 import { readLocalApi } from "../localApi";
+import { moveEmptyDraftsOutOfWorktree } from "../newThreadDefaults";
 import {
   selectProjectByRef,
   selectThreadByRef,
@@ -33,6 +34,7 @@ import {
   describeWorktreeRemovalError,
   formatWorktreePathForDisplay,
   getOrphanedWorktreePathForThread,
+  worktreeCleanupScriptFailure,
 } from "../worktreeCleanup";
 import { failureNotice, toastManager } from "../components/ui/toast";
 import { confirmThreadDeleteWithChildren } from "../components/ThreadDeleteDialog";
@@ -57,6 +59,65 @@ async function confirmOrphanedWorktreeDeletion(worktreePath: string): Promise<bo
       "Delete the worktree too?",
     ].join("\n"),
   );
+}
+
+/** Deletes a deleted thread's worktree, and says so when that didn't work. */
+async function removeOrphanedWorktree(
+  queryClient: QueryClient,
+  input: {
+    readonly environmentId: ScopedThreadRef["environmentId"];
+    readonly threadId: ThreadId;
+    readonly projectCwd: string;
+    readonly worktreePath: string;
+    readonly skipCleanupScript?: boolean;
+  },
+): Promise<void> {
+  try {
+    // As a mutation, so a pull still running in that worktree's header waits.
+    await runGitMutation(
+      queryClient,
+      gitRemoveWorktreeMutationOptions({ environmentId: input.environmentId }),
+      {
+        cwd: input.projectCwd,
+        path: input.worktreePath,
+        force: true,
+        ...(input.skipCleanupScript === true ? { skipCleanupScript: true } : {}),
+      },
+    );
+    moveEmptyDraftsOutOfWorktree(input.environmentId, input.worktreePath);
+    await invalidateGitQueries(queryClient, { environmentId: input.environmentId });
+  } catch (error) {
+    console.error("Failed to remove orphaned worktree after thread deletion", {
+      threadId: input.threadId,
+      projectCwd: input.projectCwd,
+      worktreePath: input.worktreePath,
+      error,
+    });
+    const reason = describeWorktreeRemovalError(error);
+    if (worktreeCleanupScriptFailure(error) === null) {
+      toastManager.add(
+        failureNotice({
+          title: "Couldn't remove the worktree",
+          reason: `The thread was deleted. Couldn't remove ${formatWorktreePathForDisplay(input.worktreePath)}. ${reason}`,
+        }),
+      );
+      return;
+    }
+    const toastId = toastManager.add(
+      failureNotice({
+        title: `Couldn't delete ${formatWorktreePathForDisplay(input.worktreePath)}`,
+        reason,
+        actionProps: {
+          children: "Delete anyway",
+          onClick: () => {
+            toastManager.close(toastId);
+            void removeOrphanedWorktree(queryClient, { ...input, skipCleanupScript: true });
+          },
+        },
+        actionVariant: "outline",
+      }),
+    );
+  }
 }
 
 /**
@@ -206,39 +267,6 @@ export function useThreadActions() {
     });
   }, []);
 
-  const removeOrphanedWorktree = useCallback(
-    async (input: {
-      readonly environmentId: ScopedThreadRef["environmentId"];
-      readonly threadId: ThreadId;
-      readonly projectCwd: string;
-      readonly worktreePath: string;
-    }) => {
-      try {
-        // As a mutation, so a pull still running in that worktree's header waits.
-        await runGitMutation(
-          queryClient,
-          gitRemoveWorktreeMutationOptions({ environmentId: input.environmentId }),
-          { cwd: input.projectCwd, path: input.worktreePath, force: true },
-        );
-        await invalidateGitQueries(queryClient, { environmentId: input.environmentId });
-      } catch (error) {
-        console.error("Failed to remove orphaned worktree after thread deletion", {
-          threadId: input.threadId,
-          projectCwd: input.projectCwd,
-          worktreePath: input.worktreePath,
-          error,
-        });
-        toastManager.add(
-          failureNotice({
-            title: "Couldn't remove the worktree",
-            reason: `The thread was deleted. Couldn't remove ${formatWorktreePathForDisplay(input.worktreePath)}. ${describeWorktreeRemovalError(error)}`,
-          }),
-        );
-      }
-    },
-    [queryClient],
-  );
-
   /** Drops what this device keeps for the deleted thread the user named: drafts and terminal state. */
   const forgetDeletedThread = useCallback(
     (environmentId: ScopedThreadRef["environmentId"], thread: Pick<Thread, "id" | "projectId">) => {
@@ -330,7 +358,7 @@ export function useThreadActions() {
         }
 
         if (shouldDeleteWorktree && orphanedWorktreePath && projectCwd) {
-          await removeOrphanedWorktree({
+          await removeOrphanedWorktree(queryClient, {
             environmentId: target.environmentId,
             threadId: target.threadId,
             projectCwd,
@@ -415,7 +443,12 @@ export function useThreadActions() {
                 : `“${thread.title}” was deleted. You are in ${threadProject.name}, its project.`,
             target: { kind: "project", projectKey: scopedProjectKey(projectRef) },
           });
-          await handleNewThreadRef.current(projectRef, { replace: true, focusComposer: false });
+          await handleNewThreadRef.current(projectRef, {
+            replace: true,
+            focusComposer: false,
+            // The worktree is deleted next, so the new thread can't start in it.
+            continueActiveCheckout: !shouldDeleteWorktree,
+          });
         } else {
           await router.navigate({ to: "/", replace: true });
         }
@@ -425,20 +458,14 @@ export function useThreadActions() {
         return;
       }
 
-      await removeOrphanedWorktree({
+      await removeOrphanedWorktree(queryClient, {
         environmentId: threadRef.environmentId,
         threadId: threadRef.threadId,
         projectCwd: threadProject.cwd,
         worktreePath: orphanedWorktreePath,
       });
     },
-    [
-      forgetDeletedThread,
-      getCurrentRouteThreadRef,
-      removeOrphanedWorktree,
-      router,
-      resolveThreadTarget,
-    ],
+    [forgetDeletedThread, getCurrentRouteThreadRef, queryClient, router, resolveThreadTarget],
   );
 
   const confirmAndDeleteThread = useCallback(

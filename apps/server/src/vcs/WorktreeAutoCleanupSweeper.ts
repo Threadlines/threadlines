@@ -54,6 +54,12 @@ import {
   type ReleasedWorktreeOwner,
   type WorktreeStoragePolicy,
 } from "./worktreeStoragePolicy.ts";
+import {
+  type CleanupScriptRun,
+  isFromCleanupScript,
+  WorktreeCleanupScripts,
+  type WorktreeRemovalAttempt,
+} from "./WorktreeCleanupScripts.ts";
 
 const DEFAULT_INITIAL_DELAY_MS = 5 * 60 * 1_000;
 const DEFAULT_SWEEP_INTERVAL_MS = 60 * 60 * 1_000;
@@ -118,8 +124,10 @@ interface ResolvedCandidate {
   readonly candidate: VcsWorktreeCleanupCandidate;
 }
 
-function classifySkipReasonFromError(error: GitCommandError): string | null {
-  const detail = error.detail;
+function classifySkipReason(detail: string): string | null {
+  if (/cleanup script/iu.test(detail)) {
+    return null;
+  }
   if (/submodules/iu.test(detail)) {
     return "Contains initialized submodules; remove manually if no longer needed.";
   }
@@ -158,6 +166,7 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
     const buildFiles = yield* Effect.serviceOption(WorktreeBuildFiles);
     const providerService = yield* Effect.serviceOption(ProviderService);
     const vcsStatusBroadcaster = yield* Effect.serviceOption(VcsStatusBroadcaster);
+    const cleanupScripts = yield* Effect.serviceOption(WorktreeCleanupScripts);
     const storageChecksPerSweep =
       options?.storageChecksPerSweep ?? DEFAULT_STORAGE_CHECKS_PER_SWEEP;
     // Checked since every candidate last had a turn, so ones that keep failing
@@ -637,7 +646,9 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
           const readSettings = serverSettings.getSettings.pipe(
             Effect.mapError((e) => makeWorktreeCleanupError(input.operation, ".", String(e))),
           );
-          const beforeRemove = (): Effect.Effect<void, GitCommandError> =>
+          const beforeRemove = (
+            scriptRun: CleanupScriptRun | undefined,
+          ): Effect.Effect<void, GitCommandError> =>
             Effect.gen(function* () {
               const latestOwnership = yield* readBlockingOwnership(
                 `${input.operation}.beforeRemove`,
@@ -683,7 +694,12 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
                 blockingOwnerRealPaths: latestOwnership.ownerRealPaths,
                 defaultBranchName: entry.candidate.baseBranchName,
                 cleanIncludingIgnored: true,
-                activityTimestamps: latestActivityTimestamps,
+                activityTimestamps:
+                  latestActivityTimestamps === null || scriptRun === undefined
+                    ? latestActivityTimestamps
+                    : latestActivityTimestamps.filter(
+                        (stamp) => !isFromCleanupScript(stamp, scriptRun),
+                      ),
                 olderThanDays: input.olderThanDays,
                 deleteBranch: input.deleteBranch,
                 nowMs: latestNowMs,
@@ -743,43 +759,58 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
               }
             });
 
-          const removal = gitWorkflow.removeWorktree({
-            cwd: entry.project.workspaceRoot,
-            path: entry.candidate.path,
-            force: false,
-            unlock: false,
-            saveSnapshot: true,
-            requireCleanIncludingIgnored: true,
-            allowRebuildable: input.allowRebuildable,
-            beforeRemove,
-            ...(entry.storeForThread
-              ? {
-                  storeForThread: entry.setupChanged
-                    ? { ...entry.storeForThread, setupHash: SETUP_CHANGED }
-                    : entry.storeForThread,
-                }
-              : {}),
-            ...(deleteBranchName !== undefined ? { deleteBranchName } : {}),
-          });
-          // Before the gate closes: warming one up holds the worktree too.
-          if (
-            Option.isSome(providerService) &&
-            providerService.value.discardStandbysForCwd !== undefined
-          ) {
-            yield* providerService.value
-              .discardStandbysForCwd(entry.candidate.path)
-              .pipe(Effect.ignore);
-          }
-          const removalResult = yield* closeWorktree(
-            entry.candidate.path,
-            removal,
-            Effect.fail(
-              makeWorktreeCleanupError(
-                input.operation,
+          const removeWorktree = ({ beforeDelete, scriptRun }: WorktreeRemovalAttempt) =>
+            Effect.gen(function* () {
+              // Before the gate closes: warming one up holds the worktree too.
+              if (
+                Option.isSome(providerService) &&
+                providerService.value.discardStandbysForCwd !== undefined
+              ) {
+                yield* providerService.value
+                  .discardStandbysForCwd(entry.candidate.path)
+                  .pipe(Effect.ignore);
+              }
+              // Around each attempt: a cleanup script in between holds the worktree itself.
+              return yield* closeWorktree(
                 entry.candidate.path,
-                "Worktree is still in use by something starting in it.",
-              ),
-            ),
+                gitWorkflow.removeWorktree({
+                  cwd: entry.project.workspaceRoot,
+                  path: entry.candidate.path,
+                  force: false,
+                  unlock: false,
+                  saveSnapshot: true,
+                  requireCleanIncludingIgnored: true,
+                  allowRebuildable: input.allowRebuildable,
+                  beforeRemove: () => beforeRemove(scriptRun),
+                  ...(beforeDelete !== undefined ? { beforeDelete } : {}),
+                  ...(entry.storeForThread
+                    ? {
+                        storeForThread: entry.setupChanged
+                          ? { ...entry.storeForThread, setupHash: SETUP_CHANGED }
+                          : entry.storeForThread,
+                      }
+                    : {}),
+                  ...(deleteBranchName !== undefined ? { deleteBranchName } : {}),
+                }),
+                Effect.fail(
+                  makeWorktreeCleanupError(
+                    input.operation,
+                    entry.candidate.path,
+                    "Worktree is still in use by something starting in it.",
+                  ),
+                ),
+              );
+            });
+          // A stored worktree comes back, so it keeps its ports.
+          const removalResult = yield* (
+            Option.isSome(cleanupScripts) && !entry.storeForThread
+              ? cleanupScripts.value.remove({
+                  worktreePath: entry.candidate.path,
+                  unusedSinceMs: Date.parse(entry.candidate.lastActivityAt),
+                  retryFailedScript: input.paths !== undefined,
+                  removeWorktree,
+                })
+              : removeWorktree({})
           ).pipe(Effect.result);
 
           if (removalResult._tag === "Success") {
@@ -798,7 +829,9 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
               }
             }
           } else {
-            const skipReason = classifySkipReasonFromError(removalResult.failure);
+            const { failure } = removalResult;
+            const detail = "detail" in failure ? failure.detail : failure.message;
+            const skipReason = classifySkipReason(detail);
             if (skipReason !== null) {
               skipped.push({
                 projectTitle: entry.candidate.projectTitle,
@@ -809,7 +842,7 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
               failed.push({
                 projectTitle: entry.candidate.projectTitle,
                 path: entry.candidate.path,
-                reason: removalResult.failure.detail || removalResult.failure.message,
+                reason: detail || failure.message,
               });
             }
           }

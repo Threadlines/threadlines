@@ -157,6 +157,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   projectChecks: Schema.optionalKey(Schema.Boolean),
   /** The server reports what fills its disk and clears it (`storage.*`). */
   storageReport: Schema.optionalKey(Schema.Boolean),
+  /**
+   * Worktrees have their own ports (`worktreeVariables`, `worktreePorts.inspect`),
+   * and a project can have a script that runs before one is deleted
+   * (`runOnWorktreeDelete`, `skipCleanupScript` on `vcs.removeWorktree`).
+   */
+  worktreePorts: Schema.optionalKey(Schema.Boolean),
   /** The server reports when it froze (`subscribeServerStalls`). */
   stallReports: Schema.optionalKey(Schema.Boolean),
   /**

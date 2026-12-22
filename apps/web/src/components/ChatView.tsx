@@ -40,6 +40,7 @@ import {
   type OrchestrationQueuedFollowUp,
   type OrchestrationThreadGoal,
   type OrchestrationVerificationRun,
+  type ProjectCheckSuggestion,
   OrchestrationThreadActivity,
   ProviderInteractionMode,
   ProviderDriverKind,
@@ -76,6 +77,7 @@ import {
   verifyTimeoutSecondsOf,
 } from "@threadlines/shared/projectScripts";
 import {
+  buildCheckTrialFixPrompt,
   buildManualVerificationFixPrompt,
   isVerificationRunning,
   verificationFixMessageId,
@@ -475,6 +477,7 @@ import {
   useThreadMoveNotice,
 } from "./chat/threadMoveNotice";
 import { useOutsideWorkNotice } from "./chat/outsideWorkNotice";
+import { ProjectChecksDialog, type FailedCheckTrial } from "./ProjectChecksDialog";
 import { openProjectSetupDialog } from "./ProjectSetupDialog";
 import { useProjectSetupTargets } from "../environments/projectSetups/projectSetupTargets";
 import { useComputerLabel } from "./sidebar/linkedComputers";
@@ -1295,6 +1298,9 @@ export default function ChatView(props: ChatViewProps) {
   const [crossProviderDontAskAgain, setCrossProviderDontAskAgain] = useState(false);
   const [forkDialogState, setForkDialogState] = useState<ForkThreadDialogState | null>(null);
   const [revertDialogState, setRevertDialogState] = useState<RevertThreadDialogState | null>(null);
+  // A command an agent ran, in "Add a check". It stays while the dialog closes.
+  const [checkToAdd, setCheckToAdd] = useState<ProjectCheckSuggestion | null>(null);
+  const [addCheckOpen, setAddCheckOpen] = useState(false);
   const setStickyComposerModelSelection = useComposerDraftStore(
     (store) => store.setStickyModelSelection,
   );
@@ -5174,6 +5180,8 @@ export default function ChatView(props: ChatViewProps) {
         command: input.command,
         icon: input.icon,
         runOnWorktreeCreate: input.runOnWorktreeCreate,
+        // Said either way: a server keeps the cleanup script when an app leaves it out.
+        runOnWorktreeDelete: input.runOnWorktreeDelete === true,
         ...(enableVerify
           ? {
               verifyOnTurnEnd: true,
@@ -5191,6 +5199,9 @@ export default function ChatView(props: ChatViewProps) {
           let next = script;
           if (input.runOnWorktreeCreate && next.runOnWorktreeCreate) {
             next = { ...next, runOnWorktreeCreate: false };
+          }
+          if (input.runOnWorktreeDelete && next.runOnWorktreeDelete) {
+            next = { ...next, runOnWorktreeDelete: false };
           }
           if (enableVerify && !severalChecks && next.verifyOnTurnEnd) {
             const { verifyOnTurnEnd: _cleared, ...rest } = next;
@@ -5236,12 +5247,22 @@ export default function ChatView(props: ChatViewProps) {
     },
     [activeProject, persistProjectScripts, severalChecks],
   );
-  const askAgentForChecks = useCallback(() => {
-    if (!activeProject) return;
-    void handleNewThread(scopeProjectRef(activeProject.environmentId, activeProject.id), {
-      initialPrompt: WRITE_CHECKS_PROMPT,
-    });
-  }, [activeProject, handleNewThread]);
+  const askAgentForChecks = useCallback(
+    (failed: FailedCheckTrial | null) => {
+      if (!activeProject) return;
+      const outcome = failed?.result.outcome;
+      void handleNewThread(scopeProjectRef(activeProject.environmentId, activeProject.id), {
+        initialPrompt: failed
+          ? buildCheckTrialFixPrompt({ ...failed, folder: activeProject.cwd })
+          : WRITE_CHECKS_PROMPT,
+        // What these two need is in the project folder. A new worktree can't fix it.
+        ...(outcome === "could_not_start" || outcome === "packages_missing"
+          ? { branch: null, worktreePath: null, envMode: "local" as const }
+          : {}),
+      });
+    },
+    [activeProject, handleNewThread],
+  );
   const updateProjectScript = useCallback(
     async (scriptId: string, input: NewProjectScriptInput) => {
       if (!activeProject) return;
@@ -5263,6 +5284,8 @@ export default function ChatView(props: ChatViewProps) {
         command: input.command,
         icon: input.icon,
         runOnWorktreeCreate: input.runOnWorktreeCreate,
+        // Said either way: a server keeps the cleanup script when an app leaves it out.
+        runOnWorktreeDelete: input.runOnWorktreeDelete === true,
         ...(enableVerify
           ? {
               verifyOnTurnEnd: true,
@@ -5282,6 +5305,9 @@ export default function ChatView(props: ChatViewProps) {
         let next = script;
         if (input.runOnWorktreeCreate && next.runOnWorktreeCreate) {
           next = { ...next, runOnWorktreeCreate: false };
+        }
+        if (input.runOnWorktreeDelete && next.runOnWorktreeDelete) {
+          next = { ...next, runOnWorktreeDelete: false };
         }
         if (enableVerify && !severalChecks && next.verifyOnTurnEnd) {
           const { verifyOnTurnEnd: _cleared, ...rest } = next;
@@ -10475,6 +10501,22 @@ export default function ChatView(props: ChatViewProps) {
     (window.desktopBridge !== undefined || isLoopbackHostname(window.location.hostname))
       ? capitalize(thisComputerLabel(activeEnvironmentDescriptor?.platform.os))
       : activeThreadComputerLabel;
+  const findsProjectChecks = useConnectedComputerCapability(environmentId, "projectChecks");
+  const checksProjectId = findsProjectChecks ? (activeProject?.id ?? null) : null;
+  const saveCheck = useMemo<VerificationActions["saveCheck"]>(
+    () =>
+      checksProjectId === null || projectScripts === undefined || !severalChecks
+        ? null
+        : {
+            saved: verifyProjectScripts(projectScripts).map((script) => script.command),
+            root: activeWorkspaceRoot,
+            onSave: (check) => {
+              setCheckToAdd(check);
+              setAddCheckOpen(true);
+            },
+          },
+    [activeWorkspaceRoot, checksProjectId, projectScripts, severalChecks],
+  );
   const verificationActions = useMemo<VerificationActions | null>(
     () =>
       canControlVerification
@@ -10486,6 +10528,7 @@ export default function ChatView(props: ChatViewProps) {
             receipt: checkReceipt,
             agentName: fixingAgentName,
             computerLabel: checksComputerLabel,
+            saveCheck,
             onRun: runThreadVerification,
             onCancel: cancelThreadVerification,
             onTogglePaused: toggleThreadVerificationPaused,
@@ -10508,6 +10551,7 @@ export default function ChatView(props: ChatViewProps) {
       keepVerificationTests,
       requestThreadVerification,
       runThreadVerification,
+      saveCheck,
       toggleThreadVerificationPaused,
       verificationPaused,
       verificationRunning,
@@ -10554,8 +10598,6 @@ export default function ChatView(props: ChatViewProps) {
         : undefined,
   });
   const headerBackgroundRuns = useKept(backgroundRuns, sameBackgroundRuns);
-  const findsProjectChecks = useConnectedComputerCapability(environmentId, "projectChecks");
-  const checksProjectId = findsProjectChecks ? (activeProject?.id ?? null) : null;
   const checksSetup = useMemo(
     () =>
       checksProjectId === null
@@ -10566,6 +10608,20 @@ export default function ChatView(props: ChatViewProps) {
             onAskAgent: headerHandlers.onAskAgentForChecks,
           },
     [checksProjectId, environmentId, headerHandlers],
+  );
+  const givesWorktreePorts = useConnectedComputerCapability(environmentId, "worktreePorts");
+  const portsProjectId = givesWorktreePorts && isGitRepo ? (activeProject?.id ?? null) : null;
+  const worktreeVariables = activeProject?.worktreeVariables;
+  const worktreePorts = useMemo(
+    () =>
+      portsProjectId === null
+        ? undefined
+        : {
+            projectRef: scopeProjectRef(environmentId, portsProjectId),
+            variables: worktreeVariables ?? [],
+            cwd: gitCwd,
+          },
+    [environmentId, gitCwd, portsProjectId, worktreeVariables],
   );
 
   const chatHeader = activeThread ? (
@@ -10638,6 +10694,7 @@ export default function ChatView(props: ChatViewProps) {
       onDeleteProjectScript={headerHandlers.onDeleteProjectScript}
       checksSetup={checksSetup}
       onSetProjectChecks={headerHandlers.onSetProjectChecks}
+      worktreePorts={worktreePorts}
       verificationPaused={verificationPaused}
       verificationRunning={verificationRunning || isWorking}
       onRunVerification={headerHandlers.onRunVerification}
@@ -10860,6 +10917,15 @@ export default function ChatView(props: ChatViewProps) {
           void confirmRevertThread();
         }}
       />
+      {checksSetup && checkToAdd && activeProject ? (
+        <ProjectChecksDialog
+          {...checksSetup}
+          scripts={activeProject.scripts}
+          startWith={checkToAdd}
+          open={addCheckOpen}
+          onOpenChange={setAddCheckOpen}
+        />
+      ) : null}
       {/* Main content area. The browser splits the centre beside the chat; the
           bottom edge belongs to the terminal. Expanding hides the chat. */}
       <div className="flex min-h-0 min-w-0 flex-1">

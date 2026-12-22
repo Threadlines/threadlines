@@ -43,6 +43,7 @@ import { ChildProcessSpawner } from "effect/process";
 import { writeFileStringAtomically } from "../../atomicWrite.ts";
 import { ServerConfig } from "../../config.ts";
 import { SecretScrubber } from "../../secrets/SecretScrubber.ts";
+import { WorktreePorts } from "../../worktreePorts/WorktreePorts.ts";
 import {
   ProcessSnapshot,
   readListeningPortRows,
@@ -1669,6 +1670,11 @@ interface TerminalManagerOptions {
   ) => Effect.Effect<ReadonlyArray<ProcessRow>, Error>;
   /** Current OS working directories by PID (see readProcessCwds); injectable for tests. */
   processCwdsReader?: (pids: ReadonlyArray<number>) => Effect.Effect<ReadonlyMap<number, string>>;
+  /** The variables a shell in this folder gets because the folder is a worktree. */
+  worktreeEnvironment?: (
+    cwd: string,
+    projectRoot: string | undefined,
+  ) => Effect.Effect<Record<string, string>>;
   /** This server's pid: a port it holds is named as Threadlines. */
   serverPid?: number;
   subprocessPollIntervalMs?: number;
@@ -1802,8 +1808,10 @@ const makeTerminalManager = Effect.fn("makeTerminalManager")(function* () {
   const ptyAdapter = yield* PtyAdapter;
   const processSnapshot = yield* ProcessSnapshot;
   const secretScrubber = yield* SecretScrubber;
+  const worktreePorts = yield* WorktreePorts;
   return yield* makeTerminalManagerWithOptions({
     logsDir: terminalLogsDir,
+    worktreeEnvironment: (cwd, projectRoot) => worktreePorts.environmentFor({ cwd, projectRoot }),
     scrubText: (text, options) => secretScrubber.scrubText(text, options).text,
     ptyAdapter,
     processRowsReader: () => processSnapshot.readTree,
@@ -4431,7 +4439,18 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
       return null;
     });
 
-    /** `open` for one tab, with the thread's lock held. */
+    /** The environment asked for, plus what a shell in this folder gets for being in a worktree. */
+    const shellEnvironment = (
+      env: Record<string, string> | undefined,
+      cwd: string,
+    ): Effect.Effect<Record<string, string>> =>
+      options.worktreeEnvironment === undefined
+        ? Effect.succeed(env ?? {})
+        : Effect.map(
+            options.worktreeEnvironment(cwd, env?.THREADLINES_PROJECT_ROOT),
+            (worktreeEnv) => ({ ...worktreeEnv, ...env }),
+          );
+
     /** Whether a folder is there to start a shell in. */
     const isUsableCwd = (cwd: string) =>
       assertValidCwd(cwd).pipe(
@@ -4509,7 +4528,7 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
           createdAt,
           cols,
           rows,
-          env: input.env,
+          env: yield* shellEnvironment(input.env, cwd),
           subprocessPoll: freshSubprocessPollSchedule(),
         });
 
@@ -4545,7 +4564,9 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
         if (attach) return snapshot(liveSession);
         // Older clients reopen an ended tab: a new shell, below the old output.
         yield* assertValidCwd(input.cwd);
-        liveSession.runtimeEnv = normalizedRuntimeEnv(input.env);
+        liveSession.runtimeEnv = normalizedRuntimeEnv(
+          yield* shellEnvironment(input.env, input.cwd),
+        );
         liveSession.worktreePath = input.worktreePath ?? null;
         if (liveSession.history.length > 0 && !liveSession.history.endsWith("\n")) {
           appendHistory(liveSession, "\r\n");
@@ -4594,7 +4615,7 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
           }
           // A script is about to be typed in: only a shell already in its
           // folder and environment can take it as is.
-          const runtimeEnv = normalizedRuntimeEnv(input.env);
+          const runtimeEnv = normalizedRuntimeEnv(yield* shellEnvironment(input.env, input.cwd));
           const chosen = yield* chooseFreeTab(input.threadId, input.reuseTerminalIds, {
             fits: (session) =>
               session.cwd === input.cwd && Equal.equals(session.runtimeEnv, runtimeEnv),
@@ -4882,6 +4903,7 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
           yield* increment(terminalRestartsTotal, { scope: "thread" });
           const terminalId = input.terminalId ?? DEFAULT_TERMINAL_ID;
           yield* assertValidCwd(input.cwd);
+          const env = yield* shellEnvironment(input.env, input.cwd);
 
           const sessionKey = toSessionKey(input.threadId, terminalId);
           const existingSession = yield* getSession(input.threadId, terminalId);
@@ -4902,7 +4924,7 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
               createdAt,
               cols,
               rows,
-              env: input.env,
+              env,
               subprocessPoll: freshSubprocessPollSchedule(),
             });
             const createdSession = session;
@@ -4918,7 +4940,7 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
             yield* stopProcess(session);
             session.cwd = input.cwd;
             session.worktreePath = input.worktreePath ?? null;
-            session.runtimeEnv = normalizedRuntimeEnv(input.env);
+            session.runtimeEnv = normalizedRuntimeEnv(env);
           }
 
           const cols = input.cols ?? session.cols;
@@ -5014,7 +5036,8 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
       withThreadLock(
         input.threadId,
         Effect.gen(function* () {
-          const runtimeEnv = normalizedRuntimeEnv(input.env);
+          const env = yield* shellEnvironment(input.env, input.cwd);
+          const runtimeEnv = normalizedRuntimeEnv(env);
           const insertCandidates =
             input.mode === "insert"
               ? planCommandInsertCandidates(
@@ -5213,7 +5236,7 @@ export const makeTerminalManagerWithOptions = Effect.fn("makeTerminalManagerWith
               createdAt: yield* nowIso,
               cols,
               rows,
-              env: input.env,
+              env,
               subprocessPoll: freshSubprocessPollSchedule(),
             });
             endedTabs.delete(toSessionKey(input.threadId, terminalId));

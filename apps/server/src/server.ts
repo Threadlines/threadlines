@@ -84,6 +84,7 @@ import { WorktreeAutoCleanupSweeperLive } from "./vcs/WorktreeAutoCleanupSweeper
 import { WorktreeBuildFilesLive } from "./vcs/WorktreeBuildFilesLive.ts";
 import { StorageInsightsLive } from "./storage/StorageInsightsLive.ts";
 import { StorageMeasureLive } from "./storage/StorageMeasureLive.ts";
+import { WorktreeCleanupScriptsLive } from "./vcs/WorktreeCleanupScripts.ts";
 import { CheckpointDiffQueryLive } from "./checkpointing/Layers/CheckpointDiffQuery.ts";
 import { ProjectMediaLive } from "./media/ProjectMedia.ts";
 import { CheckpointRevertLive } from "./checkpointing/Layers/CheckpointRevert.ts";
@@ -111,6 +112,7 @@ import { CheckReceiptsLive } from "./verification/CheckReceipts.ts";
 import { CodeSnapshotsLive } from "./verification/CodeSnapshots.ts";
 import { PullRequestReceiptRepositoryLive } from "./verification/PullRequestReceiptRepository.ts";
 import { VerificationRunnerLive } from "./verification/VerificationRunner.ts";
+import { WorktreePortsLive } from "./worktreePorts/WorktreePorts.ts";
 import { ThreadContextSeedBuilderLive } from "./provider/contextSeed/ThreadContextSeedBuilder.ts";
 import { CheckpointReactorLive } from "./orchestration/Layers/CheckpointReactor.ts";
 import { ThreadDeletionReactorLive } from "./orchestration/Layers/ThreadDeletionReactor.ts";
@@ -887,6 +889,12 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
       RelayLayerLive,
       OutsideAgentsLayerLive,
       AssistantAlertRepositoryLive,
+      // The ports are asked for by the terminals, the checks and every agent
+      // start above, the cleanup scripts by whatever deletes a worktree.
+      WorktreeCleanupScriptsLive.pipe(
+        Layer.provide(VerificationRunnerLive),
+        Layer.provideMerge(WorktreePortsLive),
+      ),
     ),
   ),
   Layer.provideMerge(PersistenceLayerLive),

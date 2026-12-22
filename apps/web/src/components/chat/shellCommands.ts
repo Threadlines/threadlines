@@ -2032,7 +2032,7 @@ function tallyForIntent(intent: ShellIntent): ActivityTallyMark | null {
 
 // The payload can contain shell-looking source code. Keep the commands
 // before and after it, including a check that follows the closing marker.
-function withoutHereDocumentBodies(command: string): string {
+export function withoutHereDocumentBodies(command: string): string {
   if (!command.includes("<<") || !command.includes("\n")) return command;
   const kept: string[] = [];
   let marker: string | undefined;
@@ -2200,10 +2200,10 @@ function checkLiveLabel(checks: ReadonlyArray<CheckKind>): string {
 // Check results
 // ---------------------------------------------------------------------------
 
-/** Claude's reply for a shell command it sent to the background: from the start,
- *  by hand, or after its timeout ran out. */
+/** Claude's and OpenCode's reply for a shell command they sent to the
+ *  background: from the start, by hand, or after its timeout ran out. */
 const BACKGROUNDED_REPLY =
-  /^[ \t]*Command\b.{0,200}?(?:\b(?:running in background|backgrounded by user) with ID: \S|\bmoved to the background \(ID: \S)/imu;
+  /^[ \t]*Command\b.{0,200}?(?:\b(?:running in background|backgrounded by user) with ID: \S|\bmoved to the background \((?:shell )?ID: \S)/imu;
 
 /** Whether a command's output says that it went on in the background, so that
  *  nobody knows yet how it ends. */
@@ -2282,6 +2282,9 @@ const FAILED_SUITES =
 const FAILED_TEST =
   /^(?:--- FAIL: |[#ℹ] fail [1-9]|[1-9]\d* fail(?:ed)?$|error: (?:test|\d+ targets?) failed)/u;
 
+/** Every test passed, but too little of the code ran. */
+const MISSED_COVERAGE = /\bcoverage\b.*\b(?:not (?:reached|met)|does not meet)\b/iu;
+
 const CARGO_ERROR = /^error(?:\[E\d+\]|: could not compile)/u;
 
 /** What the tools of each check print when they find something wrong. */
@@ -2307,14 +2310,21 @@ const FAILED_CHECK: Readonly<Partial<Record<CheckKind, ReadonlyArray<RegExp>>>> 
 };
 
 /** A word that every line above holds, to skip the output that has none. */
-const MENTIONS_FAILURE = /fail|error|issues found|would be reformatted|ELIFECYCLE/iu;
+const MENTIONS_FAILURE =
+  /fail|error|issues found|would be reformatted|ELIFECYCLE|not (?:reached|met)|not meet/iu;
 
 /** What pnpm, npm, Yarn and Bun print when the script they ran failed. */
 const FAILED_SCRIPT =
   /^(?:ELIFECYCLE\s|npm (?:error|ERR!) code ELIFECYCLE|error Command failed with exit code [1-9]|error: script "[^"]+" exited with code [1-9])/u;
 
 function saysTestsFailed(lines: ReadonlyArray<string>): boolean {
-  if (lines.some((line) => FAILED_SUITES.test(line) || FAILED_TEST.test(line))) return true;
+  if (
+    lines.some(
+      (line) => FAILED_SUITES.test(line) || FAILED_TEST.test(line) || MISSED_COVERAGE.test(line),
+    )
+  ) {
+    return true;
+  }
   const summaries = testSummaries(lines);
   // Vitest prints `FAIL` for a test that passes on a retry too.
   return summaries.length > 0
@@ -2463,12 +2473,18 @@ export function checkWords(
   );
 }
 
+/** Checks as something that was run: "tests and the build". */
+export function checksAsRun(checks: ReadonlyArray<CheckKind>): string {
+  return joinWords(
+    checks.map((check) =>
+      check === "build" ? "the build" : check === "format" ? "formatting" : CHECK_WORDS[check],
+    ),
+  );
+}
+
 /** The label of checks without a result: "Started tests and the build". */
 export function unfinishedCheckLabel(checks: ReadonlyArray<CheckKind>, stopped: boolean): string {
-  const words = checks.map((check) =>
-    check === "build" ? "the build" : check === "format" ? "formatting" : CHECK_WORDS[check],
-  );
-  return `${stopped ? "Stopped" : "Started"} ${joinWords(words)}`;
+  return `${stopped ? "Stopped" : "Started"} ${checksAsRun(checks)}`;
 }
 
 /** The checks a check key names (the key leads with them: "test+lint:…"). */

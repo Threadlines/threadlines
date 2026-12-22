@@ -572,14 +572,30 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           canUseNoteTools,
         });
       const text = yield* textFor(input.roomTools === true || input.guideTools === true);
-      if (text === undefined) return gated;
-      const withoutNoteTools = listsNotesByTitle(text) ? yield* textFor(false) : undefined;
+      const worktree =
+        input.cwd !== undefined && projectInstructions.value.worktreeSetup !== undefined
+          ? yield* projectInstructions.value.worktreeSetup({
+              sessionKey: input.threadId,
+              cwd: input.cwd,
+            })
+          : null;
+      const withPorts = (instructions: string | undefined) =>
+        worktree === null
+          ? instructions
+          : [worktree.instruction, instructions].filter((part) => part !== undefined).join("\n\n");
+      const instructions = withPorts(text);
+      if (instructions === undefined) return gated;
+      const withoutNoteTools =
+        text !== undefined && listsNotesByTitle(text)
+          ? withPorts(yield* textFor(false))
+          : undefined;
       return {
         ...gated,
-        projectInstructions: text,
+        projectInstructions: instructions,
         ...(withoutNoteTools !== undefined
           ? { projectInstructionsWithoutNoteTools: withoutNoteTools }
           : {}),
+        ...(worktree !== null ? { worktreeEnvironment: worktree.environment } : {}),
       };
     });
   const runtimeEventPubSub = yield* PubSub.unbounded<ProviderRuntimeEvent>();

@@ -3571,7 +3571,15 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       }
     }
 
-    if (input.saveSnapshot !== false && (hasWorkingTreeChanges || targetLocal.branch === null)) {
+    const needsSnapshot =
+      input.saveSnapshot !== false && (hasWorkingTreeChanges || targetLocal.branch === null);
+    // Without Git storage there is nowhere to save a snapshot, so the removal fails below.
+    const canSave = !needsSnapshot || layout.realBackingGitDir !== null;
+    if (input.beforeDelete !== undefined && canSave) {
+      yield* input.beforeDelete();
+    }
+
+    if (needsSnapshot) {
       // Fail closed if recovery snapshot capture fails: never forget and delete
       // a dirty workspace when the caller asked to save a recovery snapshot.
       const snapshotRef = yield* captureWorktreeRecoverySnapshot(

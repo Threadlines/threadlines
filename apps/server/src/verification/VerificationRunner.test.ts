@@ -15,6 +15,7 @@ import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSna
 import { makeSecretScrubber, SecretScrubber } from "../secrets/SecretScrubber.ts";
 import { VcsStatusBroadcaster } from "../vcs/VcsStatusBroadcaster.ts";
 import { closeWorktree } from "../vcs/worktreeGate.ts";
+import { WorktreePorts } from "../worktreePorts/WorktreePorts.ts";
 import { findProjectChecks, makeProjectChecks, passedTrialOf } from "./projectChecks.ts";
 import { VerificationRunner, VerificationRunnerLive } from "./VerificationRunner.ts";
 
@@ -93,6 +94,21 @@ describe("VerificationRunner", () => {
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true });
     }
+  });
+
+  it("keeps quoted words together", async () => {
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        const runner = yield* VerificationRunner;
+        return yield* runner.run({
+          command: `node -e "console.log(process.argv[1])" "two words"`,
+          cwd: os.tmpdir(),
+          timeoutMs: 10_000,
+        });
+      }).pipe(Effect.provide(runnerLayer)),
+    );
+
+    expect(result).toMatchObject({ exitCode: 0, outputTail: "two words" });
   });
 
   it("captures non-zero exit code and combined stderr/stdout", async () => {
@@ -369,6 +385,7 @@ describe("projectChecks", () => {
       Layer.mock(VcsStatusBroadcaster)({
         refreshLocalStatus: () => Effect.succeed({ hasWorkingTreeChanges: true } as never),
       }),
+      Layer.mock(WorktreePorts)({ environmentFor: () => Effect.succeed({}) }),
     );
     const attempt = (command: string, id = projectId) =>
       Effect.runPromise(
