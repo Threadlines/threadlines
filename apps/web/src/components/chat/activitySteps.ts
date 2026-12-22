@@ -2408,10 +2408,10 @@ const OTHER_STEP_WORDS: Partial<Record<ActivityIcon, (count: number) => string>>
 
 /**
  * A finished stretch of work as one line, in the order a reader asks about it:
- * what the agent looked at, what it changed, what else it did, how its checks
- * came out, and what went wrong ("Read 3 files · edited 2 files +43 / -11 ·
- * 1 of 12 tests failed"). A rerun check counts once, by its last result.
- * Failures stay red and blocks amber.
+ * what went wrong, then what the agent looked at, what it changed, what else it
+ * did, and which checks passed ("1 of 12 tests failed · read 3 files · edited 2
+ * files +43 / -11"). A narrow screen cuts the end off, so the failures (red)
+ * and blocks (amber) lead. A rerun check counts once, by its last result.
  */
 export function summarizeStretch(
   steps: ReadonlyArray<ActivityStep>,
@@ -2520,7 +2520,12 @@ export function summarizeStretch(
   if (parts.length === 0) {
     parts.push({ id: "steps", text: countWord(steps.length, "step"), tone: "neutral" });
   }
-  return parts.map((part, index) => ({
+  const ordered = [
+    ...parts.filter((part) => part.tone === "fail"),
+    ...parts.filter((part) => part.tone === "warning"),
+    ...parts.filter((part) => part.tone !== "fail" && part.tone !== "warning"),
+  ];
+  return ordered.map((part, index) => ({
     id: part.id,
     text:
       index === 0

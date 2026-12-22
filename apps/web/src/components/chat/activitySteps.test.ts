@@ -468,7 +468,7 @@ exit 2`;
       [poll, "Checked CI for PR #12", true],
       ["for f in *.log; do tail -5 build.log; done", "Read build.log", true],
       ["for ((i = 0; i < 3; i++)); do cat notes.md; done", "Read notes.md", true],
-      ['for f in a.ts b.ts; do nl -ba "$f"; done', "Read a file", true],
+      ['for f in a.ts b.ts; do nl -ba "$f"; done', "Read a.ts and b.ts", true],
       ["while read -r f; do rm notes.md; done < list.txt", "Deleted notes.md", false],
       ["until curl -s http://localhost:3000; do sleep 1; done", "Fetched localhost:3000", true],
       ["while kill -0 4242; do sleep 5; done; tail -5 build.log", null, true],
@@ -509,6 +509,107 @@ exit 2`;
     }
   });
 
+  it("names the files behind a variable, and never shows the variable", () => {
+    for (const [command, past] of [
+      ['for f in a.log b.log; do rm "$f"; done', "Deleted a.log and b.log"],
+      ["for f in a.log b.log c.log; do rm $f; done", "Deleted a.log and 2 more"],
+      ["for f in *.log; do rm $f; done", "Deleted *.log"],
+      ["for f (a.log b.log) { rm $f }", "Deleted a.log and b.log"],
+      ["foreach ($f in 'a.log', 'b.log') { Remove-Item $f }", "Deleted a.log and b.log"],
+      ["$t = 'dist'; Remove-Item $t -Recurse", "Deleted dist"],
+      [
+        'for s in answer brand; do node "scripts/regression-$s.ts"; done > results.txt',
+        "Ran regression-answer.ts and regression-brand.ts, and 1 more step",
+      ],
+      [
+        'for i in 1 2 3; do ffmpeg -y -i "in$i.mp4" "out$i.webm"; done',
+        "Ran ffmpeg in1.mp4 and 2 more",
+      ],
+      ["for n in 12 13; do gh pr view $n; done", "Looked up PR #12 and #13"],
+      ["for a in x y; do for b in 1 2; do rm $a$b.log; done; done", "Deleted x1.log and 3 more"],
+      ["for p in 'foo|bar' baz; do rg \"$p\" src; done", "Searched for foo and 2 more"],
+      ["for d in web server; do cat apps/$d/package.json; done", "Read package.json"],
+      [
+        "for f in a.ts b.ts; do cat $f; done; for f in c.ts; do cat $f; done",
+        "Read a.ts and b.ts and read c.ts",
+      ],
+      ["T=/tmp/run; F=$T/out.log; rm -rf $F", "Deleted out.log"],
+      ["export LIST='a.ts b.ts'; for f in $LIST; do cat $f; done", "Read a.ts and b.ts"],
+      // A name only the shell knows gets a general label.
+      ["T=$(dirname run.sh); rm -rf $T", "Deleted files"],
+      ["T=$(dirname run.sh); rm -rf $T/out.log", "Deleted out.log"],
+      ['for f in $(ls *.log); do rm "$f"; done', "Deleted files"],
+      ["for f in {1..9}.log; do rm $f; done", "Deleted files"],
+      ['rm "${files[@]}"', "Deleted files"],
+      ["while read -r f; do cat $f; done", "Read a file"],
+      ["for s in $(ls); do node scripts/run-$s.ts; done", "Ran a Node script"],
+      ["for i in $(seq 3); do ffmpeg -i in$i.mp4; done", "Ran ffmpeg"],
+      ["mkdir -p $OUT", "Created a folder"],
+      ["touch $OUT", "Created a file"],
+      ["git push origin $branch", "Pushed changes"],
+      ["git switch $branch", "Switched to a branch"],
+      ["git branch $branch", "Created a branch"],
+      ['git commit -m "Fix $name"', "Committed changes"],
+      ["gh pr view $n", "Looked up a pull request"],
+      ["npm run $script", "Ran a script"],
+      ["curl https://example.com/$page", "Fetched example.com"],
+      ['"$BIN" --help', "Ran a command"],
+      ['rg "sendMessage|$name" src', "Searched for sendMessage"],
+      // One that changes on the way could name the wrong file.
+      ["f=a.log; [ -f b.log ] && f=b.log; rm $f", "Deleted files"],
+      ["i=0; for x in a b; do rm $i.log; i=$((i+1)); done", "Deleted files"],
+      ["i=0; while ((i < 3)); do rm $i.log; ((i++)); done", "Deleted files"],
+      ["F=other.log rm $F", "Deleted files"],
+      ["f=a.log; printf -v f b.log; rm $f", "Deleted files"],
+      ["rm cache$suffix.log; suffix=-old", "Deleted files"],
+      ["i=7; for ((i=0; i<2; i++)); do rm $i.log; done", "Deleted files"],
+      ["for f in a.log b.log; do echo $f; done; rm $f", "Deleted files"],
+      ['f="$(printf report).log"; rm "$f"', "Deleted files"],
+      ['cat "status-$?.txt"', "Read a file"],
+      ["git reset --hard $sha", "Reset to a commit"],
+      ["cp $from notes.md", "Copied files"],
+      // Quotes and folders around the variable still leave a name to read.
+      ['for f in a b; do rm "$f".log; done', "Deleted a.log and b.log"],
+      ["for f in 'a b.log' 'a c.log'; do rm \"$f\"; done", "Deleted a b.log and 1 more"],
+      ["$f = 'a.log'; Remove-Item \"C:\\logs\\$f\"", "Deleted a.log"],
+      ["foreach ($f in @('a.log', 'b.log')) { Remove-Item $f }", "Deleted a.log and b.log"],
+      ['git checkout "$dir/a.ts"', "Restored a.ts"],
+      ['M="Fix the menu"; git commit -m "$M"', 'Committed "Fix the menu"'],
+      ["sed -n '/^export/,$p' src/a.ts", "Read a.ts"],
+      ["npm test 2>$null", "Ran tests"],
+      // PowerShell copies and prints a string, and runs nothing.
+      ["$tool = 'pytest'; $copy = $tool; Get-Content notes.md", "Read notes.md"],
+      ["$tool = 'pytest'; $tool", "Ran a command"],
+      // Single quotes keep a dollar sign as it is.
+      ["cat 'src/_chat.$threadId.tsx'", "Read _chat.$threadId.tsx"],
+    ] as const) {
+      expect(analyzeShellCommand(command).phrase.past, command).toBe(past);
+    }
+    expect(analyzeShellCommand("for f in a b c; do rm $f; done").phrase.live).toBe(
+      "Deleting a and 2 more",
+    );
+    expect(analyzeShellCommand("for b in x y; do git branch -D $b; done").phrase).toEqual({
+      past: "Deleted branch x and y",
+      live: "Deleting a branch",
+    });
+    const reads = [command("for f in a.ts b.ts; do cat $f; done")!, command("cat c.ts")!];
+    expect(summarizeRoutineSteps(reads)).toBe("Read 3 files");
+  });
+
+  it("never lets a variable turn a failed check into a passed one", () => {
+    // The loop ends with the last one's exit code, whatever the first one did.
+    expect(analyzeShellCommand("for s in test lint; do npm run $s; done")).toMatchObject({
+      checks: [],
+      phrase: { past: "Ran tests and lint" },
+    });
+    const failed = command('s=test:unit; npm run "$s"', { executionState: "failed" })!;
+    const passed = command('s=test:integration; npm run "$s"')!;
+    expect(summarizeStretch([failed, passed]).map((part) => [part.text, part.tone])).toEqual([
+      ["Tests failed", "fail"],
+      ["tests passed", "neutral"],
+    ]);
+  });
+
   it("finds the checks inside a loop or a group", () => {
     for (const [command, checks] of [
       ["for i in 1 2 3; do vp test run; done", ["test"]],
@@ -540,9 +641,22 @@ exit 2`;
 
   it("stays quick on long commands that never close what they open", () => {
     const start = performance.now();
-    for (const text of ["(", "(( ", 'a="$(x)" ', "function f    ", "case x in ", "a & "]) {
+    for (const text of [
+      "(",
+      "(( ",
+      'a="$(x)" ',
+      "function f    ",
+      "case x in ",
+      "a & ",
+      'a="$b',
+      "for a in b c; do cat $a; ",
+    ]) {
       analyzeShellCommand(text.repeat(2_000));
     }
+    // Variables made of each other would grow a thousandfold each time.
+    const grows = (to: string, from: string) => `; ${to}=${`$${from}`.repeat(1_000)}`;
+    const nested = `a=x${grows("b", "a")}${grows("c", "b")}${grows("d", "c")}; cat notes.md $d`;
+    expect(analyzeShellCommand(nested).phrase.past).toBe("Read notes.md");
     expect(performance.now() - start).toBeLessThan(2_000);
   });
 
@@ -1415,7 +1529,7 @@ describe("groups", () => {
     expect(liveActivityLabel(steps.filter((step) => step !== null))).toBe("Reading 3 files");
   });
 
-  it("sums a finished stretch up as one line, failures and blocks keeping their color", () => {
+  it("sums a finished stretch up as one line, failures and blocks first", () => {
     const edit = (path: string, additions: number, deletions: number) =>
       activityStepFromWorkLogEntry(
         entry({
@@ -1451,12 +1565,12 @@ describe("groups", () => {
     ].filter((step) => step !== null);
 
     expect(summarizeStretch(steps).map((part) => [part.text, part.tone, part.diff])).toEqual([
-      ["Read a.ts and searched once", "neutral", null],
+      ["Couldn't take the screenshots", "fail", null],
+      ["auto mode blocked a step", "warning", null],
+      ["read a.ts and searched once", "neutral", null],
       ["edited 2 files", "neutral", { additions: 45, deletions: 11 }],
       ["pushed the branch", "neutral", null],
       ["tests and typecheck passed", "neutral", null],
-      ["couldn't take the screenshots", "fail", null],
-      ["auto mode blocked a step", "warning", null],
     ]);
   });
 

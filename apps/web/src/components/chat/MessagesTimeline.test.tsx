@@ -489,9 +489,8 @@ describe("MessagesTimeline", () => {
 
     expect(markup).toContain('data-activity-folded="true"');
     expect(markup).not.toContain('data-activity-line="true"');
-    expect(markup).toContain("Read a.ts");
-    // A failure folds too, and stays red in the folded line.
-    expect(markup).toMatch(/text-destructive-foreground">1 of 12 tests failed/u);
+    // A failure folds too. It stays red and leads, where a phone cannot cut it off.
+    expect(markup).toMatch(/text-destructive-foreground">1 of 12 tests failed.*read a\.ts/u);
   });
 
   it("surfaces the first error line and output toggle on failed commands", async () => {
