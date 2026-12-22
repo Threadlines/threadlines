@@ -3,6 +3,7 @@ import {
   ORCHESTRATION_WS_METHODS,
   TurnId,
   VerificationRunId,
+  WS_METHODS,
   type OrchestrationReadModel,
 } from "@threadlines/contracts";
 import { page } from "vite-plus/test/browser";
@@ -14,7 +15,9 @@ import {
   isoAt,
   mountChatView,
   registerChatViewSuiteHooks,
+  rpcHarness,
   waitForServerConfigToApply,
+  withPrimaryCapabilities,
   wsRequests,
 } from "./ChatView.browser-harness";
 
@@ -137,6 +140,77 @@ describe("ChatView (full app): project verification checks", () => {
           verifyTimeoutSeconds: 180,
         });
       });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("sets up checks: drafts for an agent, or tries a found command and saves it with the install step", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: MessageId.make("msg-user-checks-setup"),
+        targetText: "Set up checks",
+      }),
+      configureFixture: (fixture) => withPrimaryCapabilities(fixture, { projectChecks: true }),
+      resolveRpc: (body) =>
+        body._tag === WS_METHODS.projectChecksInspect
+          ? {
+              suggestions: [
+                { name: "Typecheck", command: "npm run typecheck", icon: "build" },
+                { name: "Test", command: "npm test", icon: "test" },
+              ],
+              installCommand: "npm install",
+            }
+          : undefined,
+    });
+    const openDialog = async () => {
+      await page.getByRole("button", { name: "Add action" }).click();
+      await page.getByRole("menuitem", { name: "Set up checks" }).click();
+      await expect.element(page.getByRole("dialog")).toBeInTheDocument();
+    };
+    const trials = () =>
+      [...rpcHarness.activeStreams].filter((body) => body._tag === WS_METHODS.projectChecksTry);
+
+    try {
+      await waitForServerConfigToApply();
+      wsRequests.length = 0;
+      await openDialog();
+      await page.getByRole("button", { name: "Ask an agent instead" }).click();
+      await expect
+        .element(page.getByTestId("composer-editor"))
+        .toMatchTextContent(/^Set up a few tests/);
+      expect(dispatchedCommands()).toEqual([]);
+
+      await openDialog();
+      await page.getByText("npm test", { exact: true }).click();
+      await page.getByText("in each new worktree").click();
+      await page.getByRole("button", { name: "Try it" }).click();
+      await vi.waitFor(() => expect(trials()).toMatchObject([{ command: "npm test" }]));
+      await page.getByRole("button", { name: "Stop" }).click();
+      await vi.waitFor(() => expect(trials()).toEqual([]));
+
+      await page.getByRole("button", { name: "Try it" }).click();
+      await vi.waitFor(() => expect(trials()).toHaveLength(1));
+      rpcHarness.emitStreamValue(WS_METHODS.projectChecksTry, {
+        outcome: "passed",
+        durationMs: 4_100,
+        outputTail: "42 passed",
+        uncommittedChanges: false,
+      });
+      await expect.element(page.getByText("Passed in 4.1s.")).toBeInTheDocument();
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await vi.waitFor(() =>
+        expect(dispatchedCommands()).toMatchObject([
+          {
+            type: "project.meta.update",
+            scripts: [
+              { command: "npm test", verifyOnTurnEnd: true, verifyTimeoutSeconds: 120 },
+              { command: "npm install", runOnWorktreeCreate: true },
+            ],
+          },
+        ]),
+      );
     } finally {
       await mounted.cleanup();
     }

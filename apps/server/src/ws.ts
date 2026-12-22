@@ -76,6 +76,7 @@ import {
   WsCoreRpcGroup,
   WsPresenceRpcGroup,
   WsIssuesRpcGroup,
+  WsProjectChecksRpcGroup,
   WsPullRequestsRpcGroup,
   WsProviderExtensionsRpcGroup,
   WsOutsideAgentsRpcGroup,
@@ -228,6 +229,8 @@ import { WorkspaceEntries } from "./workspace/Services/WorkspaceEntries.ts";
 import { WorkspaceFileSystem } from "./workspace/Services/WorkspaceFileSystem.ts";
 import { WorkspacePathOutsideRootError } from "./workspace/Services/WorkspacePaths.ts";
 import { VcsStatusBroadcaster } from "./vcs/VcsStatusBroadcaster.ts";
+import { makeProjectChecks } from "./verification/projectChecks.ts";
+import { VerificationRunnerLive } from "./verification/VerificationRunner.ts";
 import { ensureCheckoutHandoffSafe, ensureWorktreeRemovable } from "./vcs/WorktreeRemovalGuard.ts";
 import { VcsProvisioningService } from "./vcs/VcsProvisioningService.ts";
 import { GitAuthRemediationService } from "./git/GitAuthRemediationService.ts";
@@ -1644,6 +1647,24 @@ const PullRequestsRpcLayer = WsPullRequestsRpcGroup.toLayer(
   }),
 );
 
+/** Open to every paired device, as project actions and the terminal are. */
+const ProjectChecksRpcLayer = WsProjectChecksRpcGroup.toLayer(
+  Effect.gen(function* () {
+    const checks = yield* makeProjectChecks;
+    const aggregate = { "rpc.aggregate": "projectChecks" } as const;
+    return WsProjectChecksRpcGroup.of({
+      [WS_METHODS.projectChecksInspect]: (input) =>
+        observeRpcEffect(WS_METHODS.projectChecksInspect, checks.inspect(input), aggregate),
+      [WS_METHODS.projectChecksTry]: (input) =>
+        observeRpcStream(
+          WS_METHODS.projectChecksTry,
+          Stream.fromEffect(checks.tryCommand(input)),
+          aggregate,
+        ),
+    });
+  }),
+).pipe(Layer.provide(VerificationRunnerLive));
+
 const IssuesRpcLayer = WsIssuesRpcGroup.toLayer(
   Effect.gen(function* () {
     const issues = yield* IssueService;
@@ -1757,6 +1778,7 @@ const makeWsRpcLayer = (
     SwarmRpcLayer,
     PullRequestsRpcLayer,
     IssuesRpcLayer,
+    ProjectChecksRpcLayer,
   );
 
 const makePresenceRpcLayer = (viewerId: string, computer: boolean) =>

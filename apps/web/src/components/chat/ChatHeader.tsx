@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger, TooltipWrapper } from "../ui/tooltip";
+import type { ProjectChecksDialogProps } from "../ProjectChecksDialog";
 import ProjectScriptsControl, { type NewProjectScriptInput } from "../ProjectScriptsControl";
 import { Toggle } from "../ui/toggle";
 import { SidebarOpenTrigger } from "../ui/sidebar";
@@ -138,6 +139,7 @@ interface ChatHeaderProps {
   onAddProjectScript: (input: NewProjectScriptInput) => Promise<void>;
   onUpdateProjectScript: (scriptId: string, input: NewProjectScriptInput) => Promise<void>;
   onDeleteProjectScript: (scriptId: string) => Promise<void>;
+  checksSetup?: Omit<ProjectChecksDialogProps, "scripts"> | undefined;
   verificationPaused?: boolean | undefined;
   verificationRunning?: boolean | undefined;
   onRunVerification?: (() => void) | undefined;
@@ -434,6 +436,7 @@ export const ChatHeader = memo(function ChatHeader({
   onAddProjectScript,
   onUpdateProjectScript,
   onDeleteProjectScript,
+  checksSetup,
   verificationPaused,
   verificationRunning,
   onRunVerification,
@@ -572,6 +575,7 @@ export const ChatHeader = memo(function ChatHeader({
             onAddScript={onAddProjectScript}
             onUpdateScript={onUpdateProjectScript}
             onDeleteScript={onDeleteProjectScript}
+            checksSetup={checksSetup}
           />
         )}
         {onContinueInProject ? (

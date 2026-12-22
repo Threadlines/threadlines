@@ -3,12 +3,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { ProjectId } from "@threadlines/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 
+import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { makeSecretScrubber, SecretScrubber } from "../secrets/SecretScrubber.ts";
+import { VcsStatusBroadcaster } from "../vcs/VcsStatusBroadcaster.ts";
+import { findProjectChecks, makeProjectChecks } from "./projectChecks.ts";
 import { VerificationRunner, VerificationRunnerLive } from "./VerificationRunner.ts";
 
 const runnerLayer = VerificationRunnerLive.pipe(
@@ -232,6 +237,123 @@ describe("VerificationRunner", () => {
       expect(exited).toBe(true);
     } finally {
       fs.rmSync(pidFile, { force: true });
+    }
+  });
+});
+
+describe("projectChecks", () => {
+  const scripts = (entries: Record<string, string>) => JSON.stringify({ scripts: entries });
+  const cases: ReadonlyArray<{
+    readonly files: Record<string, string>;
+    readonly commands: ReadonlyArray<string>;
+    readonly install?: string;
+  }> = [
+    { files: { "README.md": "" }, commands: [] },
+    {
+      files: {
+        "package.json": scripts({ lint: "eslint .", test: "vitest", tsc: "tsc", dev: "vite" }),
+        "pnpm-lock.yaml": "",
+      },
+      commands: ["pnpm run tsc", "pnpm test", "pnpm run lint"],
+      install: "pnpm install",
+    },
+    {
+      // Watchers never end, a fixer rewrites files, and `bun test` isn't the script.
+      files: {
+        "package.json": scripts({
+          test: "jest --watch",
+          "test:ci": "jest --watch=false",
+          lint: "eslint --fix .",
+          "lint:check": "eslint .",
+          typecheck: "tsc --noEmit -w",
+          tsc: "tsc",
+          pretsc: "prettier -w src",
+        }),
+        "bun.lock": "",
+      },
+      commands: ["bun run test:ci", "bun run lint:check"],
+      install: "bun install",
+    },
+    {
+      files: { "package.json": scripts({ test: 'echo "Error: no test specified" && exit 1' }) },
+      commands: [],
+    },
+    {
+      files: { "package.json": "{ not json", "go.mod": "" },
+      commands: ["go vet ./...", "go test ./..."],
+    },
+    {
+      files: {
+        "pyproject.toml": "[tool.ruff]\n[dependency-groups]\ndev = ['pytest']",
+        "uv.lock": "",
+      },
+      commands: ["uv run pytest", "uv run ruff check ."],
+    },
+    {
+      files: {
+        Makefile: "test := 1\n.PHONY: check\ncheck: build\n\ttrue\n",
+        justfile: "lint path:\n  true\ntypecheck:\n  true\n\n  eslint --fix .\ntest:\n  true\n",
+      },
+      commands: ["just test", "make check"],
+    },
+  ];
+
+  it("finds the commands a project already has, without the ones that can't be a check", () => {
+    for (const { files, commands, install } of cases) {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "project-checks-"));
+      try {
+        fs.mkdirSync(path.join(root, ".git"));
+        for (const [name, text] of Object.entries(files)) {
+          fs.writeFileSync(path.join(root, name), text);
+        }
+        const found = findProjectChecks(root);
+        expect(found.suggestions.map((entry) => entry.command)).toEqual(commands);
+        expect(found.installCommand).toBe(install ?? null);
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("tries a command in the project folder and says how it went", async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "project-try-")));
+    fs.writeFileSync(path.join(root, "here.txt"), "");
+    const projectId = ProjectId.make("project-1");
+    const services = Layer.mergeAll(
+      runnerLayer,
+      Layer.mock(ProjectionSnapshotQuery)({
+        getProjectShellById: (id) =>
+          Effect.succeed(
+            id === projectId
+              ? Option.some({ kind: "workspace", workspaceRoot: root } as never)
+              : Option.none(),
+          ),
+      }),
+      Layer.mock(VcsStatusBroadcaster)({
+        refreshLocalStatus: () => Effect.succeed({ hasWorkingTreeChanges: true } as never),
+      }),
+    );
+    const attempt = (command: string, id = projectId) =>
+      Effect.runPromise(
+        Effect.flatMap(makeProjectChecks, (checks) =>
+          checks.tryCommand({ projectId: id, command }),
+        ).pipe(Effect.provide(services)),
+      );
+    try {
+      expect(await attempt(`node -e "require('fs').accessSync('here.txt')"`)).toMatchObject({
+        outcome: "passed",
+        uncommittedChanges: false,
+      });
+      expect(await attempt("exit 3")).toMatchObject({
+        outcome: "failed",
+        uncommittedChanges: true,
+      });
+      expect(await attempt("no-such-command-here")).toMatchObject({ outcome: "could_not_start" });
+      await expect(attempt("exit 0", ProjectId.make("gone"))).rejects.toThrow("folder");
+      fs.rmSync(root, { recursive: true });
+      await expect(attempt("exit 0")).rejects.toThrow("folder");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 });

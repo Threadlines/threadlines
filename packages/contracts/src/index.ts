@@ -52,6 +52,7 @@ export * from "./moves.ts";
 export * from "./settingsChanges.ts";
 export * from "./secretRequests.ts";
 export * from "./projectSetup.ts";
+export * from "./projectChecks.ts";
 export * from "./outsideAgents.ts";
 export * from "./peerRpc.ts";
 export * from "./rpc.ts";

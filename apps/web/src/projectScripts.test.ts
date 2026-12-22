@@ -10,6 +10,7 @@ import {
   nextProjectScriptId,
   primaryProjectScript,
   projectScriptIdFromCommand,
+  withProjectChecks,
 } from "./projectScripts";
 
 describe("projectScripts helpers", () => {
@@ -46,6 +47,40 @@ describe("projectScripts helpers", () => {
 
     expect(primaryProjectScript(scripts)?.id).toBe("test");
     expect(setupProjectScript(scripts)?.id).toBe("setup");
+  });
+
+  it("sets up a check and its install step together, reusing an action with the same command", () => {
+    const scripts = [
+      {
+        id: "tests",
+        name: "My tests",
+        command: "npm test",
+        icon: "play" as const,
+        runOnWorktreeCreate: false,
+      },
+    ];
+    const setup = {
+      name: "Test",
+      command: "npm test",
+      icon: "test" as const,
+      installCommand: null,
+    };
+
+    expect(withProjectChecks(scripts, { ...setup, durationMs: 90_000 })).toEqual([
+      { ...scripts[0], verifyOnTurnEnd: true, verifyTimeoutSeconds: 270 },
+    ]);
+    expect(
+      withProjectChecks(scripts, {
+        ...setup,
+        command: "npm run check",
+        durationMs: 900_000,
+        installCommand: "npm install",
+      }),
+    ).toMatchObject([
+      scripts[0],
+      { id: "test", command: "npm run check", verifyOnTurnEnd: true, verifyTimeoutSeconds: 600 },
+      { id: "install-packages", command: "npm install", runOnWorktreeCreate: true },
+    ]);
   });
 
   it("builds default runtime env for scripts", () => {

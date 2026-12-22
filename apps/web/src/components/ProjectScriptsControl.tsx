@@ -39,7 +39,8 @@ import {
   primaryProjectScript,
 } from "~/projectScripts";
 import { shortcutLabelForCommand } from "~/keybindings";
-import { useWindowDragPress } from "~/hooks/useWindowDragPress";
+import { useWindowDragMenu, useWindowDragPress } from "~/hooks/useWindowDragPress";
+import { ProjectChecksDialog, type ProjectChecksDialogProps } from "./ProjectChecksDialog";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -125,6 +126,8 @@ interface ProjectScriptsControlProps {
   onAddScript: (input: NewProjectScriptInput) => Promise<void> | void;
   onUpdateScript: (scriptId: string, input: NewProjectScriptInput) => Promise<void> | void;
   onDeleteScript: (scriptId: string) => Promise<void> | void;
+  /** Absent where the project's computer can't look for its commands. */
+  checksSetup?: Omit<ProjectChecksDialogProps, "scripts"> | undefined;
 }
 
 export default function ProjectScriptsControl({
@@ -139,6 +142,7 @@ export default function ProjectScriptsControl({
   onAddScript,
   onUpdateScript,
   onDeleteScript,
+  checksSetup,
 }: ProjectScriptsControlProps) {
   const addScriptFormId = React.useId();
   const [editingScriptId, setEditingScriptId] = useState<string | null>(null);
@@ -156,6 +160,7 @@ export default function ProjectScriptsControl({
   const [keybinding, setKeybinding] = useState("");
   const [validationError, setValidationError] = useState<string | null>(null);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [checksDialogOpen, setChecksDialogOpen] = useState(false);
 
   const verifyScript = useMemo(() => verifyProjectScript(scripts), [scripts]);
 
@@ -168,7 +173,10 @@ export default function ProjectScriptsControl({
   }, [preferredScriptId, scripts]);
   const hasPrimaryScript = primaryScript !== null;
   const runDragPress = useWindowDragPress({ enabled: hasPrimaryScript });
-  const addDragPress = useWindowDragPress({ enabled: !hasPrimaryScript });
+  const addDragPress = useWindowDragPress({ enabled: !hasPrimaryScript && !checksSetup });
+  const addDragMenu = useWindowDragMenu({
+    enabled: !hasPrimaryScript && checksSetup !== undefined,
+  });
   const isEditing = editingScriptId !== null;
   const dropdownItemClassName =
     "data-highlighted:bg-transparent data-highlighted:text-foreground hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground data-highlighted:hover:bg-accent data-highlighted:hover:text-accent-foreground data-highlighted:focus-visible:bg-accent data-highlighted:focus-visible:text-accent-foreground";
@@ -281,6 +289,21 @@ export default function ProjectScriptsControl({
     void onDeleteScript(editingScriptId);
   }, [editingScriptId, onDeleteScript]);
 
+  const addMenuItems = (
+    <>
+      {checksSetup && verifyScript === null ? (
+        <MenuItem className={dropdownItemClassName} onClick={() => setChecksDialogOpen(true)}>
+          <CheckCircle2Icon className="size-4" />
+          Set up checks
+        </MenuItem>
+      ) : null}
+      <MenuItem className={dropdownItemClassName} onClick={openAddDialog}>
+        <PlusIcon className="size-4" />
+        Add action
+      </MenuItem>
+    </>
+  );
+
   return (
     <>
       {primaryScript ? (
@@ -386,13 +409,34 @@ export default function ProjectScriptsControl({
                   ) : null}
                 </>
               ) : null}
-              <MenuItem className={dropdownItemClassName} onClick={openAddDialog}>
-                <PlusIcon className="size-4" />
-                Add action
-              </MenuItem>
+              {addMenuItems}
             </MenuPopup>
           </Menu>
         </div>
+      ) : checksSetup ? (
+        <Menu
+          highlightItemOnHover={false}
+          open={addDragMenu.open}
+          onOpenChange={addDragMenu.onOpenChange}
+        >
+          <MenuTrigger
+            render={
+              <Button
+                {...(addDragMenu.triggerProps ?? {})}
+                size="xs"
+                variant="ghost"
+                className="text-muted-foreground hover:text-foreground"
+                tooltip="Add action"
+              />
+            }
+          >
+            <PlusIcon className="size-3.5" />
+            <span className="sr-only @3xl/header-actions:not-sr-only @3xl/header-actions:ml-0.5">
+              Add action
+            </span>
+          </MenuTrigger>
+          <MenuPopup align="end">{addMenuItems}</MenuPopup>
+        </Menu>
       ) : (
         <Button
           {...(addDragPress ?? {})}
@@ -606,6 +650,15 @@ export default function ProjectScriptsControl({
           </DialogFooter>
         </DialogPopup>
       </Dialog>
+
+      {checksSetup ? (
+        <ProjectChecksDialog
+          {...checksSetup}
+          scripts={scripts}
+          open={checksDialogOpen}
+          onOpenChange={setChecksDialogOpen}
+        />
+      ) : null}
 
       <AlertDialog open={deleteConfirmOpen} onOpenChange={setDeleteConfirmOpen}>
         <AlertDialogPopup>

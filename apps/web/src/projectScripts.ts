@@ -1,7 +1,10 @@
 import {
+  DEFAULT_VERIFY_TIMEOUT_SECONDS,
   MAX_SCRIPT_ID_LENGTH,
+  MAX_VERIFY_TIMEOUT_SECONDS,
   SCRIPT_RUN_COMMAND_PATTERN,
   type KeybindingCommand,
+  type ProjectCheckSuggestion,
   type ProjectScript,
 } from "@threadlines/contracts";
 import * as Schema from "effect/Schema";
@@ -60,3 +63,65 @@ export function primaryProjectScript(scripts: ProjectScript[]): ProjectScript | 
   const regular = scripts.find((script) => !script.runOnWorktreeCreate);
   return regular ?? scripts[0] ?? null;
 }
+
+/** What Set up checks saves. */
+export interface ProjectChecksSetup extends ProjectCheckSuggestion {
+  /** How long the command took when it was tried. */
+  readonly durationMs: number;
+  /** Also installs packages in each new worktree. */
+  readonly installCommand: string | null;
+}
+
+/** Three times as long as it took: a busy computer runs the same command slower. */
+function checkTimeoutSeconds(durationMs: number): number {
+  return Math.min(
+    MAX_VERIFY_TIMEOUT_SECONDS,
+    Math.max(DEFAULT_VERIFY_TIMEOUT_SECONDS, Math.ceil((durationMs * 3) / 1_000)),
+  );
+}
+
+/**
+ * The project's actions with its check set up, as one new list: saving the
+ * check and the install step one after the other would lose the first. A
+ * command that is already an action is switched on, not added twice.
+ */
+export function withProjectChecks(
+  scripts: ReadonlyArray<ProjectScript>,
+  setup: ProjectChecksSetup,
+): ProjectScript[] {
+  const next = [...scripts];
+  const upsert = (
+    base: Pick<ProjectScript, "name" | "command" | "icon">,
+    flags: Partial<ProjectScript>,
+  ) => {
+    const index = next.findIndex((script) => script.command === base.command);
+    if (index >= 0) {
+      next[index] = { ...next[index]!, ...flags };
+      return;
+    }
+    const id = nextProjectScriptId(
+      base.name,
+      next.map((script) => script.id),
+    );
+    next.push({ id, ...base, runOnWorktreeCreate: false, ...flags });
+  };
+  upsert(
+    { name: setup.name, command: setup.command, icon: setup.icon },
+    { verifyOnTurnEnd: true, verifyTimeoutSeconds: checkTimeoutSeconds(setup.durationMs) },
+  );
+  if (setup.installCommand !== null) {
+    upsert(
+      { name: "Install packages", command: setup.installCommand, icon: "configure" },
+      { runOnWorktreeCreate: true },
+    );
+  }
+  return next;
+}
+
+/** The draft "Ask an agent instead" opens. The user edits and sends it, or doesn't. */
+export const WRITE_CHECKS_PROMPT = `Set up a few tests for this project.
+
+1. List the user flows that matter most, up to five. Wait for me to approve the list before writing anything.
+2. Write one test for each flow I approve, with the test tools this project already uses. If it has none, suggest one first.
+3. For each test, break the behavior on purpose, show me the test failing, then change it back.
+4. Finish with the one command that runs them all and how long it takes, so I can turn on checks.`;
