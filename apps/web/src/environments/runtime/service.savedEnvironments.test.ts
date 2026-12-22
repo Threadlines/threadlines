@@ -642,6 +642,10 @@ describe("saved environment startup", () => {
     mockListSavedEnvironmentRecords.mockReturnValue([record]);
     const bridge = {
       ensureSshEnvironment: vi.fn(async () => ({ ...record, target: desktopSsh })),
+      resumeSshEnvironment: vi.fn(async () => ({
+        status: "ready",
+        environment: { ...record, target: desktopSsh, pairingToken: null },
+      })),
       fetchSshSessionState: vi.fn(async () => ({ authenticated: true, role: "owner" })),
       disconnectSshEnvironment: vi.fn(),
     };
@@ -1230,26 +1234,441 @@ describe("saved environment startup", () => {
     const { environmentId } = savedRecord;
     const ensureSshEnvironment = vi.fn();
     const disconnectSshEnvironment = vi.fn(async () => undefined);
+    const resumeSshEnvironment = vi.fn();
+    const issueSshWebSocketToken = vi.fn();
+    const ready = {
+      status: "ready",
+      environment: { ...record, target: desktopSsh, pairingToken: null },
+    };
+    const tunnelClosed = new Error("Failed to reach SSH forwarded endpoint.");
+    // As Electron hands it over.
+    const refused = new Error(
+      "Error invoking remote method 'desktop:issue-ssh-websocket-token': DesktopSshRemoteApiError: [ssh_http:401] Unauthorized",
+    );
+    const state = () => savedEnvironmentRuntimeById[environmentId];
 
     beforeEach(() => {
+      ensureSshEnvironment.mockReset();
+      resumeSshEnvironment.mockReset().mockResolvedValue(ready);
+      issueSshWebSocketToken.mockReset().mockResolvedValue({ token: "ticket" });
       mockListSavedEnvironmentRecords.mockReturnValue([record]);
       mockGetSavedEnvironmentRecord.mockReturnValue(record);
       ensureSshEnvironment.mockResolvedValue({ ...record, target: desktopSsh });
       const bridge = {
         ensureSshEnvironment,
         disconnectSshEnvironment,
+        resumeSshEnvironment,
+        issueSshWebSocketToken,
         fetchSshSessionState: vi.fn(async () => ({ authenticated: true, role: "owner" })),
         bootstrapSshBearerSession: vi.fn(async () => ({ sessionToken: "new", role: "owner" })),
       };
       mockWriteSavedEnvironmentBearerToken.mockResolvedValue(true);
       vi.stubGlobal(
         "window",
-        Object.assign(new EventTarget(), { desktopBridge: bridge, setTimeout, clearTimeout }),
+        Object.assign(new EventTarget(), {
+          desktopBridge: bridge,
+          location: { origin: "http://127.0.0.1:3000" },
+          setTimeout,
+          clearTimeout,
+        }),
       );
     });
 
     afterEach(() => {
       vi.unstubAllGlobals();
+    });
+
+    it("opens the tunnel again when it closed, without starting anything there", async () => {
+      const { reconnectSavedEnvironment } = await import("./service");
+      await reconnectSavedEnvironment(environmentId);
+      ensureSshEnvironment.mockClear();
+      const { url } = transports.at(-1)!;
+      expect(await url()).toContain("wsToken=ticket");
+      expect(resumeSshEnvironment).not.toHaveBeenCalled();
+
+      issueSshWebSocketToken.mockRejectedValueOnce(tunnelClosed);
+      resumeSshEnvironment.mockResolvedValueOnce({
+        ...ready,
+        environment: { ...ready.environment, wsBaseUrl: "ws://127.0.0.1:5001/" },
+      });
+      expect(await url()).toBe("ws://127.0.0.1:5001/?wsToken=ticket");
+      expect(resumeSshEnvironment).toHaveBeenCalledTimes(1);
+      expect(ensureSshEnvironment).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["unreachable", "Can't reach Remote environment."],
+      ["server-stopped", "Threadlines isn't running on Remote environment. Reconnect to start it."],
+    ])("keeps trying while the computer is %s", async (status, message) => {
+      const { reconnectSavedEnvironment } = await import("./service");
+      const { TransportUrlUnavailableError } = await import("../../rpc/transportError");
+      await reconnectSavedEnvironment(environmentId);
+      issueSshWebSocketToken.mockRejectedValue(tunnelClosed);
+      resumeSshEnvironment.mockResolvedValue({ status, message: "ssh said no" });
+      const failure = await transports
+        .at(-1)!
+        .url()
+        .catch((error: unknown) => error);
+      // The only failure the socket tries again after.
+      expect(failure).toBeInstanceOf(TransportUrlUnavailableError);
+      expect((failure as Error).message).toContain(message);
+      expect(state()?.serverStopped).toBe(status === "server-stopped");
+      expect(state()?.authState).not.toBe("requires-auth");
+    });
+
+    it("keeps trying while the server answers that it is busy", async () => {
+      const { reconnectSavedEnvironment } = await import("./service");
+      const { TransportUrlUnavailableError } = await import("../../rpc/transportError");
+      await reconnectSavedEnvironment(environmentId);
+      issueSshWebSocketToken.mockRejectedValue(new Error("X: [ssh_http:503] Starting"));
+      await expect(transports.at(-1)!.url()).rejects.toBeInstanceOf(TransportUrlUnavailableError);
+      expect(resumeSshEnvironment).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["the computer refuses the saved sign-in", refused, ready, true],
+      ["SSH needs the password", tunnelClosed, { status: "sign-in-needed", message: "no" }, false],
+    ])(
+      "stops trying when %s, and leaves its threads working",
+      async (_name, error, result, drops) => {
+        const { reconnectSavedEnvironment, readEnvironmentConnection } = await import("./service");
+        await reconnectSavedEnvironment(environmentId);
+        issueSshWebSocketToken.mockRejectedValue(error);
+        resumeSshEnvironment.mockResolvedValue(result);
+        await expect(transports.at(-1)!.url()).rejects.toThrow();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(state()).toMatchObject({
+          authState: "requires-auth",
+          connectionState: "disconnected",
+          lastError: "Your sign-in to Remote environment has ended. Reconnect to sign in again.",
+        });
+        expect(readEnvironmentConnection(environmentId)).toBeNull();
+        expect(disconnectSshEnvironment).not.toHaveBeenCalled();
+        expect(mockRemoveSavedEnvironmentBearerToken).toHaveBeenCalledTimes(drops ? 1 : 0);
+      },
+    );
+
+    it("checks a computer that was off at launch and connects once it's back", async () => {
+      const { startEnvironmentConnectionService, readEnvironmentConnection } =
+        await import("./service");
+      ensureSshEnvironment.mockRejectedValueOnce(new Error("ssh: connect: timed out"));
+      resumeSshEnvironment.mockResolvedValue({ status: "unreachable", message: "timed out" });
+      const stop = startEnvironmentConnectionService(new QueryClient());
+      await vi.advanceTimersByTimeAsync(200);
+      expect(state()).toMatchObject({ connectionState: "disconnected", waitingToReconnect: true });
+      expect(state()?.lastError).toContain("Can't reach Remote environment.");
+      await vi.advanceTimersByTimeAsync(5_000);
+      // Only the first attempt was a full one, which can ask for a password.
+      expect(ensureSshEnvironment).toHaveBeenCalledTimes(1);
+      expect(readEnvironmentConnection(environmentId)).toBeNull();
+
+      resumeSshEnvironment.mockResolvedValue(ready);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(readEnvironmentConnection(environmentId)).not.toBeNull();
+      expect(state()?.waitingToReconnect).toBe(false);
+      expect(ensureSshEnvironment).toHaveBeenCalledTimes(1);
+      stop();
+    });
+
+    it("connects a computer that came back right after the first attempt failed", async () => {
+      const { startEnvironmentConnectionService, readEnvironmentConnection } =
+        await import("./service");
+      ensureSshEnvironment.mockRejectedValueOnce(new Error("timed out"));
+      const stop = startEnvironmentConnectionService(new QueryClient());
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(readEnvironmentConnection(environmentId)).not.toBeNull();
+      expect(ensureSshEnvironment).toHaveBeenCalledTimes(1);
+      stop();
+    });
+
+    it("keeps checking a computer that came back without Threadlines running", async () => {
+      const { startEnvironmentConnectionService, readEnvironmentConnection } =
+        await import("./service");
+      ensureSshEnvironment.mockRejectedValueOnce(new Error("timed out"));
+      resumeSshEnvironment.mockResolvedValue({ status: "server-stopped", message: "stopped" });
+      const stop = startEnvironmentConnectionService(new QueryClient());
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(state()).toMatchObject({
+        serverStopped: true,
+        waitingToReconnect: true,
+        lastError: "Threadlines isn't running on Remote environment. Reconnect to start it.",
+      });
+      resumeSshEnvironment.mockResolvedValue(ready);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(readEnvironmentConnection(environmentId)).not.toBeNull();
+      expect(ensureSshEnvironment).toHaveBeenCalledTimes(1);
+      stop();
+    });
+
+    it("doesn't ask for the password again when other saved computers change", async () => {
+      const { startEnvironmentConnectionService } = await import("./service");
+      ensureSshEnvironment.mockRejectedValue(new Error("SSH authentication cancelled."));
+      resumeSshEnvironment.mockResolvedValue({ status: "sign-in-needed", message: "no" });
+      const stop = startEnvironmentConnectionService(new QueryClient());
+      await vi.advanceTimersByTimeAsync(200);
+      expect(state()).toMatchObject({
+        authState: "requires-auth",
+        lastError: "Your sign-in to Remote environment has ended. Reconnect to sign in again.",
+      });
+      mockSavedEnvironmentRegistrySubscribe.mock.calls[0]?.[0]();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(ensureSshEnvironment).toHaveBeenCalledTimes(1);
+      stop();
+    });
+
+    it("tries only quietly after the launch attempt when other saved computers change", async () => {
+      const { startEnvironmentConnectionService } = await import("./service");
+      ensureSshEnvironment.mockRejectedValue(new Error("Remote host is missing node."));
+      resumeSshEnvironment.mockResolvedValue({ status: "failed", message: "missing node" });
+      const stop = startEnvironmentConnectionService(new QueryClient());
+      await vi.advanceTimersByTimeAsync(200);
+      mockSavedEnvironmentRegistrySubscribe.mock.calls[0]?.[0]();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(ensureSshEnvironment).toHaveBeenCalledTimes(1);
+      expect(state()?.connectionState).toBe("error");
+      stop();
+    });
+
+    it("lets a Reconnect finish when a quiet attempt is refused meanwhile", async () => {
+      const { reconnectSavedEnvironment, readEnvironmentConnection } = await import("./service");
+      await reconnectSavedEnvironment(environmentId);
+      const connection = readEnvironmentConnection(environmentId)!;
+      issueSshWebSocketToken.mockRejectedValue(tunnelClosed);
+      let refuse!: () => void;
+      resumeSshEnvironment.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            refuse = () => resolve({ status: "sign-in-needed", message: "no" });
+          }),
+      );
+      const quiet = transports
+        .at(-1)!
+        .url()
+        .catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(1);
+
+      let enterPassword!: () => void;
+      ensureSshEnvironment.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            enterPassword = () => resolve({ ...record, target: desktopSsh });
+          }),
+      );
+      const reconnecting = reconnectSavedEnvironment(environmentId);
+      await vi.advanceTimersByTimeAsync(1);
+      refuse();
+      await quiet;
+      await vi.advanceTimersByTimeAsync(1);
+      expect(connection.dispose).not.toHaveBeenCalled();
+
+      enterPassword();
+      await reconnecting;
+      expect(connection.reconnect).toHaveBeenCalledTimes(1);
+      expect(readEnvironmentConnection(environmentId)).toBe(connection);
+      expect(state()?.authState).not.toBe("requires-auth");
+    });
+
+    it("ignores a refusal of an older socket once the computer is connected", async () => {
+      const { reconnectSavedEnvironment, readEnvironmentConnection } = await import("./service");
+      await reconnectSavedEnvironment(environmentId);
+      const { url, handlers } = transports.at(-1)!;
+      let refuse!: () => void;
+      issueSshWebSocketToken.mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            refuse = () => reject(refused);
+          }),
+      );
+      const older = url().catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(1);
+      await reconnectSavedEnvironment(environmentId);
+      handlers.onOpen();
+      refuse();
+      await older;
+      await vi.advanceTimersByTimeAsync(1);
+      expect(readEnvironmentConnection(environmentId)).not.toBeNull();
+      expect(state()).toMatchObject({ connectionState: "connected", authState: "authenticated" });
+      expect(mockRemoveSavedEnvironmentBearerToken).not.toHaveBeenCalled();
+    });
+
+    it("connects a computer that came back after Reconnect joined the failed launch attempt", async () => {
+      const {
+        startEnvironmentConnectionService,
+        reconnectSavedEnvironment,
+        readEnvironmentConnection,
+      } = await import("./service");
+      let fail!: () => void;
+      ensureSshEnvironment.mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            fail = () => reject(new Error("timed out"));
+          }),
+      );
+      const stop = startEnvironmentConnectionService(new QueryClient());
+      await vi.advanceTimersByTimeAsync(1);
+      const reconnecting = reconnectSavedEnvironment(environmentId).catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(1);
+      fail();
+      await reconnecting;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(readEnvironmentConnection(environmentId)).not.toBeNull();
+      expect(ensureSshEnvironment).toHaveBeenCalledTimes(1);
+      stop();
+    });
+
+    it("takes over from a quiet attempt when the user asks to connect", async () => {
+      const {
+        startEnvironmentConnectionService,
+        reconnectSavedEnvironment,
+        readEnvironmentConnection,
+      } = await import("./service");
+      ensureSshEnvironment.mockRejectedValueOnce(new Error("timed out"));
+      const stop = startEnvironmentConnectionService(new QueryClient());
+      // Ready for the checks, then stuck once the quiet attempt connects.
+      resumeSshEnvironment
+        .mockResolvedValueOnce(ready)
+        .mockResolvedValueOnce(ready)
+        .mockImplementation(() => new Promise(() => undefined));
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(resumeSshEnvironment).toHaveBeenCalledTimes(3);
+      expect(readEnvironmentConnection(environmentId)).toBeNull();
+
+      await reconnectSavedEnvironment(environmentId);
+      expect(ensureSshEnvironment).toHaveBeenCalledTimes(2);
+      expect(readEnvironmentConnection(environmentId)).not.toBeNull();
+      stop();
+    });
+
+    it("signs in again when a connect finds the saved sign-in refused", async () => {
+      const { reconnectSavedEnvironment, readEnvironmentConnection } = await import("./service");
+      issueSshWebSocketToken.mockRejectedValue(refused);
+      ensureSshEnvironment
+        .mockResolvedValueOnce({ ...record, target: desktopSsh })
+        .mockResolvedValueOnce({ ...record, target: desktopSsh, pairingToken: "pair" })
+        .mockResolvedValue({ ...record, target: desktopSsh });
+      // The socket's refusal reaches the attempt only as a closed connection.
+      mockCreateWsRpcClient.mockImplementationOnce(() => {
+        const client = createClient();
+        client.server.getConfig.mockImplementation(async () => {
+          await transports
+            .at(-1)!
+            .url()
+            .catch(() => undefined);
+          throw new Error("The connection closed.");
+        });
+        return client;
+      });
+      mockCreateEnvironmentConnection.mockImplementationOnce((input) => ({
+        kind: input.kind,
+        environmentId,
+        knownEnvironment: input.knownEnvironment,
+        client: input.client,
+        ensureBootstrapped: vi.fn(async () => undefined),
+        reconnect: vi.fn(async () => undefined),
+        dispose: vi.fn(async () => undefined),
+      }));
+      const connecting = reconnectSavedEnvironment(environmentId);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await connecting;
+      expect(mockWriteSavedEnvironmentBearerToken).toHaveBeenCalledWith(environmentId, "new");
+      expect(readEnvironmentConnection(environmentId)).not.toBeNull();
+    });
+
+    it("still pauses after a day when Reconnect followed a refused sign-in", async () => {
+      const { startEnvironmentConnectionService, reconnectSavedEnvironment } =
+        await import("./service");
+      const stop = startEnvironmentConnectionService(new QueryClient());
+      await vi.advanceTimersByTimeAsync(200);
+      issueSshWebSocketToken.mockRejectedValue(refused);
+      await expect(transports.at(-1)!.url()).rejects.toThrow();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(state()?.authState).toBe("requires-auth");
+
+      ensureSshEnvironment.mockRejectedValue(new Error("timed out"));
+      resumeSshEnvironment.mockResolvedValue({ status: "unreachable", message: "timed out" });
+      await expect(reconnectSavedEnvironment(environmentId)).rejects.toThrow("timed out");
+      await vi.advanceTimersByTimeAsync(25 * 60 * 60_000);
+      expect(state()).toMatchObject({ retriesPaused: true, waitingToReconnect: false });
+      resumeSshEnvironment.mockClear();
+      await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+      expect(resumeSshEnvironment).not.toHaveBeenCalled();
+      stop();
+    });
+
+    it("says what went wrong at launch when the computer itself can be reached", async () => {
+      const { startEnvironmentConnectionService } = await import("./service");
+      ensureSshEnvironment.mockRejectedValue(new Error("Remote host is missing node."));
+      resumeSshEnvironment.mockResolvedValue({ status: "failed", message: "exit 1" });
+      const stop = startEnvironmentConnectionService(new QueryClient());
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(ensureSshEnvironment).toHaveBeenCalledTimes(1);
+      expect(state()).toMatchObject({
+        connectionState: "error",
+        lastError: "Remote host is missing node.",
+        waitingToReconnect: false,
+      });
+      stop();
+    });
+
+    it("asks for nothing when the network returns, and does the full job on Reconnect", async () => {
+      const {
+        startEnvironmentConnectionService,
+        reconnectSavedEnvironment,
+        readEnvironmentConnection,
+      } = await import("./service");
+      vi.stubGlobal("document", new EventTarget());
+      const stop = startEnvironmentConnectionService(new QueryClient());
+      await vi.advanceTimersByTimeAsync(200);
+      ensureSshEnvironment.mockClear();
+      const connection = readEnvironmentConnection(environmentId)!;
+      const { handlers } = transports.at(-1)!;
+      handlers.onError("Offline");
+      handlers.getRetryDelayMs(1_000);
+      vi.mocked(connection.reconnect).mockRejectedValueOnce(tunnelClosed);
+      window.dispatchEvent(new Event("online"));
+      await vi.advanceTimersByTimeAsync(200);
+      expect(connection.reconnect).toHaveBeenCalledTimes(1);
+      expect(ensureSshEnvironment).not.toHaveBeenCalled();
+      // Its socket is still trying, so it stays.
+      expect(readEnvironmentConnection(environmentId)).toBe(connection);
+
+      await reconnectSavedEnvironment(environmentId);
+      expect(ensureSshEnvironment).toHaveBeenCalledTimes(1);
+      stop();
+    });
+
+    it("keeps checking after a Reconnect that couldn't reach the computer", async () => {
+      const {
+        startEnvironmentConnectionService,
+        reconnectSavedEnvironment,
+        readEnvironmentConnection,
+      } = await import("./service");
+      const stop = startEnvironmentConnectionService(new QueryClient());
+      await vi.advanceTimersByTimeAsync(200);
+      ensureSshEnvironment.mockClear().mockRejectedValueOnce(new Error("timed out"));
+      resumeSshEnvironment.mockResolvedValue({ status: "unreachable", message: "timed out" });
+      await expect(reconnectSavedEnvironment(environmentId)).rejects.toThrow("timed out");
+      // Not twice: that would ask for a cancelled password again.
+      expect(ensureSshEnvironment).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(state()?.waitingToReconnect).toBe(true);
+
+      resumeSshEnvironment.mockResolvedValue(ready);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(readEnvironmentConnection(environmentId)).not.toBeNull();
+      stop();
+    });
+
+    it("doesn't open the tunnel again for a computer the user disconnected", async () => {
+      const { disconnectSavedEnvironmentByUser, reconnectSavedEnvironment } =
+        await import("./service");
+      await reconnectSavedEnvironment(environmentId);
+      const { url } = transports.at(-1)!;
+      await disconnectSavedEnvironmentByUser(environmentId);
+      issueSshWebSocketToken.mockRejectedValue(tunnelClosed);
+      await expect(url()).rejects.toThrow();
+      expect(resumeSshEnvironment).not.toHaveBeenCalled();
+      expect(state()?.lastError ?? null).toBeNull();
     });
 
     it("doesn't start Threadlines there again for an attempt Disconnect overtook", async () => {

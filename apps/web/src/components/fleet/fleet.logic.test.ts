@@ -258,6 +258,23 @@ describe("a saved computer whose sign-in ended", () => {
     expect(savedComputerInput(ssh, runtime).connection).toBe("offline");
   });
 
+  it("says Threadlines isn't running on an SSH computer, and what starts it", () => {
+    const ssh = {
+      ...record,
+      desktopSsh: { alias: "devbox", hostname: "devbox", username: null, port: null },
+    };
+    const { problem } = savedComputerInput(ssh, {
+      ...runtime,
+      authState: "unknown",
+      serverStopped: true,
+      nextRetryAtMs: 1_000,
+    });
+    expect(problem).toEqual({
+      reason: `Threadlines isn't running on ${record.label}. Reconnect to start it.`,
+      retry: { atMs: 1_000, kind: "check" },
+    });
+  });
+
   it("stops needing one as soon as it connects", () => {
     expect(
       savedComputerInput(record, { ...runtime, connectionState: "connected" }).connection,

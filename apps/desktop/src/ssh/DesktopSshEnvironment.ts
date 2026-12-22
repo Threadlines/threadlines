@@ -2,6 +2,7 @@ import type {
   DesktopDiscoveredSshHost,
   DesktopSshEnvironmentBootstrap,
   DesktopSshEnvironmentTarget,
+  DesktopSshResumeResult,
 } from "@threadlines/contracts";
 import * as NetService from "@threadlines/shared/Net";
 import {
@@ -18,6 +19,7 @@ import {
   SshPairingError,
   SshPasswordPromptError,
   SshReadinessError,
+  SshServerStoppedError,
 } from "@threadlines/ssh/errors";
 import {
   SshEnvironmentManager,
@@ -46,6 +48,7 @@ export type DesktopSshEnvironmentOperationError =
   | SshLaunchError
   | SshPairingError
   | SshReadinessError
+  | SshServerStoppedError
   | SshPasswordPromptError
   | NetService.NetError;
 
@@ -63,6 +66,9 @@ export interface DesktopSshEnvironmentShape {
     target: DesktopSshEnvironmentTarget,
     options?: { readonly issuePairingToken?: boolean },
   ) => Effect.Effect<DesktopSshEnvironmentBootstrap, DesktopSshEnvironmentOperationError>;
+  readonly resumeEnvironment: (
+    target: DesktopSshEnvironmentTarget,
+  ) => Effect.Effect<DesktopSshResumeResult>;
   readonly disconnectEnvironment: (
     target: DesktopSshEnvironmentTarget,
   ) => Effect.Effect<void, DesktopSshEnvironmentOperationError>;
@@ -127,6 +133,10 @@ const make = Effect.gen(function* () {
           Effect.provide(runtimeContext),
           Effect.withSpan("desktop.ssh.ensureEnvironment"),
         ),
+    resumeEnvironment: (target) =>
+      manager
+        .resumeEnvironment(target)
+        .pipe(Effect.provide(runtimeContext), Effect.withSpan("desktop.ssh.resumeEnvironment")),
     disconnectEnvironment: (target) =>
       manager
         .disconnectEnvironment(target)

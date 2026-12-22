@@ -58,6 +58,21 @@ describe("DesktopSshRemoteApi", () => {
     }).pipe(Effect.provide(layer));
   });
 
+  it.effect("keeps the status of a refusal in its message, which is all the page gets", () => {
+    const layer = makeLayer((request) =>
+      Effect.succeed(jsonResponse(request, { error: "Unauthorized" }, 401)),
+    );
+
+    return Effect.gen(function* () {
+      const remoteApi = yield* DesktopSshRemoteApi.DesktopSshRemoteApi;
+      const error = yield* remoteApi
+        .issueWebSocketToken({ httpBaseUrl: "http://127.0.0.1:41773/", bearerToken: "old" })
+        .pipe(Effect.flip);
+
+      assert.match(error.message, /^\[ssh_http:401\] Unauthorized/u);
+    }).pipe(Effect.provide(layer));
+  });
+
   it.effect("wraps schema decode failures in a typed remote api error", () => {
     const layer = makeLayer((request) =>
       Effect.succeed(jsonResponse(request, { environmentId: "remote-env" })),

@@ -618,6 +618,8 @@ export interface SavedEnvironmentRuntimeState {
   readonly retryStartedAtMs?: number | null;
   /** The automatic retry window ended. A new connection signal can resume it. */
   readonly retriesPaused?: boolean;
+  /** SSH reaches the computer, but Threadlines isn't running there. */
+  readonly serverStopped?: boolean;
   /** What made the relay stop, while the connection is on hold. */
   readonly relayIssue?:
     | "host-offline"
@@ -660,6 +662,7 @@ const DEFAULT_SAVED_ENVIRONMENT_RUNTIME_STATE: SavedEnvironmentRuntimeState = Ob
   nextRetryAtMs: null,
   retryStartedAtMs: null,
   retriesPaused: false,
+  serverStopped: false,
   relayIssue: null,
   replacedByAnotherWindow: false,
 });

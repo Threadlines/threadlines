@@ -1254,6 +1254,9 @@ const createDesktopBridgeStub = (overrides?: {
       wsBaseUrl: "ws://127.0.0.1:3774/",
       pairingToken: "ssh-pairing-token",
     })),
+    resumeSshEnvironment: vi
+      .fn()
+      .mockResolvedValue({ status: "unreachable", message: "Not reachable in this test" }),
     disconnectSshEnvironment: vi.fn().mockResolvedValue(undefined),
     fetchSshEnvironmentDescriptor: vi.fn().mockResolvedValue({
       environmentId: "environment-ssh",

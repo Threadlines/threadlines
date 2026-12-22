@@ -8,6 +8,7 @@ import {
   DesktopSshHttpBaseUrlInputSchema,
   DesktopSshPasswordPromptCancelledType,
   DesktopSshPasswordPromptResolutionInputSchema,
+  DesktopSshResumeResultSchema,
   ExecutionEnvironmentDescriptor,
   AuthBearerBootstrapResult,
   AuthSessionState,
@@ -51,6 +52,16 @@ export const ensureSshEnvironment = makeIpcMethod({
           : Effect.fail(error),
       ),
     );
+  }),
+});
+
+export const resumeSshEnvironment = makeIpcMethod({
+  channel: IpcChannels.RESUME_SSH_ENVIRONMENT_CHANNEL,
+  payload: DesktopSshEnvironmentTargetSchema,
+  result: DesktopSshResumeResultSchema,
+  handler: Effect.fn("desktop.ipc.sshEnvironment.resumeEnvironment")(function* (target) {
+    const sshEnvironment = yield* DesktopSshEnvironment.DesktopSshEnvironment;
+    return yield* sshEnvironment.resumeEnvironment(target);
   }),
 });
 

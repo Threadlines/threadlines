@@ -23,6 +23,11 @@ export class SshLaunchError extends Data.TaggedError("SshLaunchError")<{
   readonly cause?: unknown;
 }> {}
 
+/** SSH works, but no Threadlines server is running on that computer. */
+export class SshServerStoppedError extends Data.TaggedError("SshServerStoppedError")<{
+  readonly message: string;
+}> {}
+
 export class SshPairingError extends Data.TaggedError("SshPairingError")<{
   readonly message: string;
   readonly stdout: string;

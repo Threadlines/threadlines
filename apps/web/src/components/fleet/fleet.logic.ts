@@ -254,6 +254,12 @@ export function savedComputerProblem(
       return relay(`The relay is too busy to connect to ${label}.`);
   }
   if (atMs == null) return null;
+  if (runtime.serverStopped) {
+    return {
+      reason: `Threadlines isn't running on ${label}. Reconnect to start it.`,
+      retry: { atMs, kind: "check" },
+    };
+  }
   if (runtime.waitingToReconnect) {
     return { reason: `${label} isn't responding.`, retry: { atMs, kind: "check" } };
   }

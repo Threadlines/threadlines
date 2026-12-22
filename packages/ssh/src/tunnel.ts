@@ -1,6 +1,7 @@
 import type {
   DesktopSshEnvironmentBootstrap,
   DesktopSshEnvironmentTarget,
+  DesktopSshResumeResult,
 } from "@threadlines/contracts";
 import * as NetService from "@threadlines/shared/Net";
 import { extractJsonObject, fromLenientJson } from "@threadlines/shared/schemaJson";
@@ -48,6 +49,7 @@ import {
   SshPairingError,
   SshPasswordPromptError,
   SshReadinessError,
+  SshServerStoppedError,
 } from "./errors.ts";
 
 export const DEFAULT_REMOTE_PORT = 3773;
@@ -57,6 +59,7 @@ const SSH_READY_PROBE_TIMEOUT_MS = 1_000;
 const TUNNEL_SHUTDOWN_TIMEOUT_MS = 2_000;
 const REMOTE_READY_TIMEOUT_MS = 15_000;
 const REMOTE_REUSE_READY_TIMEOUT_MS = 2_000;
+const REMOTE_FIND_READY_TIMEOUT_MS = 5_000;
 const SSH_HTTP_BRIDGE_TIMEOUT_MS = 15_000;
 const MAX_TUNNEL_CAPTURED_STDERR_BYTES = 16_384;
 
@@ -81,6 +84,8 @@ interface SshTunnelEntry {
   readonly wsBaseUrl: string;
   readonly process: ChildProcessSpawner.ChildProcessHandle;
   readonly scope: Scope.Closeable;
+  /** How often a caller found it working, so a slower check doesn't close it. */
+  readyChecks: number;
 }
 
 type SshEnvironmentEffectContext =
@@ -97,6 +102,7 @@ type SshEnvironmentEffectError =
   | SshLaunchError
   | SshPairingError
   | SshReadinessError
+  | SshServerStoppedError
   | SshPasswordPromptError
   | NetService.NetError;
 
@@ -150,14 +156,59 @@ export interface SshEnvironmentManagerShape {
     SshEnvironmentEffectError,
     SshEnvironmentEffectContext
   >;
+  /**
+   * Opens the tunnel again to a Threadlines that is already running there, for
+   * an app that lost its connection. It never asks for a password, and it
+   * starts, stops and replaces nothing on that computer.
+   */
+  readonly resumeEnvironment: (
+    target: DesktopSshEnvironmentTarget,
+  ) => Effect.Effect<
+    DesktopSshResumeResult,
+    never,
+    Exclude<SshEnvironmentEffectContext, SshPasswordPrompt>
+  >;
   readonly disconnectEnvironment: (
     target: DesktopSshEnvironmentTarget,
   ) => Effect.Effect<void, SshEnvironmentEffectError, SshEnvironmentEffectContext>;
 }
 
+/** ssh exits with this when it could not connect, and with the remote command's own code otherwise. */
+const SSH_CONNECTION_FAILED_EXIT_CODE = 255;
+
+/** What a failed resume means for the app: try again later, or leave it to the user. */
+export function classifySshResumeFailure(
+  error: SshEnvironmentEffectError,
+): Exclude<DesktopSshResumeResult, { readonly status: "ready" }> {
+  const { message } = error;
+  if (isSshAuthFailure(error) || error._tag === "SshPasswordPromptError") {
+    return { status: "sign-in-needed", message };
+  }
+  switch (error._tag) {
+    case "SshServerStoppedError":
+      return { status: "server-stopped", message };
+    case "SshCommandError": {
+      const answered =
+        (error.exitCode !== null && error.exitCode !== SSH_CONNECTION_FAILED_EXIT_CODE) ||
+        message.includes("Host key verification failed");
+      return { status: answered ? "failed" : "unreachable", message };
+    }
+    case "SshInvalidTargetError":
+    case "SshLaunchError":
+      return { status: "failed", message };
+    default:
+      return { status: "unreachable", message };
+  }
+}
+
 const RemoteLaunchResult = Schema.Struct({
   remotePort: Schema.Number,
   serverKind: Schema.optional(Schema.Literals(["external", "managed"])),
+});
+
+const RemoteFindResult = Schema.Struct({
+  server: Schema.Literals(["running", "stopped", "busy"]),
+  remotePort: Schema.optionalKey(Schema.Int),
 });
 
 const RemotePairingResult = Schema.Struct({
@@ -169,6 +220,7 @@ const RemoteHttpError = Schema.Struct({
 });
 
 const decodeRemoteLaunchResult = Schema.decodeEffect(fromLenientJson(RemoteLaunchResult));
+const decodeRemoteFindResult = Schema.decodeEffect(fromLenientJson(RemoteFindResult));
 const decodeRemotePairingResult = Schema.decodeEffect(fromLenientJson(RemotePairingResult));
 const decodeRemoteHttpError = Schema.decodeEffect(Schema.fromJsonString(RemoteHttpError));
 
@@ -194,6 +246,9 @@ const decodeRemoteJsonOutput = <A, E>(
 
 const decodeRemoteLaunchOutput = (stdout: string) =>
   decodeRemoteJsonOutput(stdout, decodeRemoteLaunchResult);
+
+const decodeRemoteFindOutput = (stdout: string) =>
+  decodeRemoteJsonOutput(stdout, decodeRemoteFindResult);
 
 const decodeRemotePairingOutput = (stdout: string) =>
   decodeRemoteJsonOutput(stdout, decodeRemotePairingResult);
@@ -473,6 +528,27 @@ printf 'Remote host is missing the Threadlines CLI and could not install @@THREA
 exit 1
 `;
 
+/** Prints the pid and port of the server running from the default data folder, if one is. */
+const REMOTE_RUNTIME_PORT_SCRIPT = `const fs = require("node:fs");
+const runtimePath = process.argv[2] ?? "";
+try {
+    const runtime = JSON.parse(fs.readFileSync(runtimePath, "utf8"));
+    const pid = Number(runtime.pid);
+    const port = Number(runtime.port);
+    if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(port)) {
+      process.exit(1);
+    }
+  const origin = new URL(String(runtime.origin ?? ""));
+  if (origin.protocol !== "http:" || !["127.0.0.1", "localhost"].includes(origin.hostname)) {
+    process.exit(1);
+  }
+  process.kill(pid, 0);
+  process.stdout.write(\`\${pid} \${port}\`);
+} catch {
+  process.exit(1);
+}
+`;
+
 export const REMOTE_LAUNCH_SCRIPT = `set -eu
 @@THREADLINES_NODE_ENV_SCRIPT@@
 STATE_KEY="$1"
@@ -523,24 +599,7 @@ wait_for_pid_exit() {
 }
 resolve_default_runtime_port() {
   node - "$DEFAULT_RUNTIME_FILE" <<'NODE'
-const fs = require("node:fs");
-const runtimePath = process.argv[2] ?? "";
-try {
-	  const runtime = JSON.parse(fs.readFileSync(runtimePath, "utf8"));
-	  const pid = Number(runtime.pid);
-	  const port = Number(runtime.port);
-	  if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(port)) {
-	    process.exit(1);
-	  }
-  const origin = new URL(String(runtime.origin ?? ""));
-  if (origin.protocol !== "http:" || !["127.0.0.1", "localhost"].includes(origin.hostname)) {
-    process.exit(1);
-  }
-  process.kill(pid, 0);
-  process.stdout.write(\`\${pid} \${port}\`);
-} catch {
-  process.exit(1);
-}
+@@THREADLINES_RUNTIME_PORT_SCRIPT@@
 NODE
 }
 REMOTE_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
@@ -634,6 +693,42 @@ fi
 printf '{"remotePort":%s,"serverKind":"%s"}\\n' "$REMOTE_PORT" "\${REMOTE_MANAGED:-managed}"
 `;
 
+/**
+ * Finds the Threadlines server already running there. It only looks: unlike
+ * the launch script it starts, stops and replaces nothing, so an app may run it
+ * unasked. "busy" is a server process that did not answer in time.
+ */
+export const REMOTE_FIND_SCRIPT = `set -eu
+@@THREADLINES_NODE_ENV_SCRIPT@@
+STATE_DIR="$HOME/.threadlines/ssh-launch/$1"
+DEFAULT_RUNTIME_FILE="$HOME/.threadlines/userdata/server-runtime.json"
+if ! ensure_remote_node_path; then
+  printf 'Remote host is missing node on PATH. Install Node or configure a supported version manager for non-interactive shells.\\n' >&2
+  exit 1
+fi
+REMOTE_PORT="$(node - "$DEFAULT_RUNTIME_FILE" 2>/dev/null <<'NODE' || true
+@@THREADLINES_RUNTIME_PORT_SCRIPT@@
+NODE
+)"
+REMOTE_PORT="\${REMOTE_PORT#* }"
+if [ -z "$REMOTE_PORT" ]; then
+  REMOTE_PID="$(cat "$STATE_DIR/pid" 2>/dev/null || true)"
+  if [ -n "$REMOTE_PID" ] && kill -0 "$REMOTE_PID" 2>/dev/null; then
+    REMOTE_PORT="$(cat "$STATE_DIR/port" 2>/dev/null || true)"
+  fi
+fi
+if [ -z "$REMOTE_PORT" ]; then
+  printf '{"server":"stopped"}\\n'
+elif node - "$REMOTE_PORT" "@@THREADLINES_FIND_READY_TIMEOUT_MS@@" "@@THREADLINES_READY_PROBE_TIMEOUT_MS@@" <<'NODE'
+@@THREADLINES_WAIT_READY_SCRIPT@@
+NODE
+then
+  printf '{"server":"running","remotePort":%s}\\n' "$REMOTE_PORT"
+else
+  printf '{"server":"busy"}\\n'
+fi
+`;
+
 export const REMOTE_PAIRING_SCRIPT = `set -eu
 STATE_DIR="$HOME/.threadlines/ssh-launch/@@THREADLINES_STATE_KEY@@"
 DEFAULT_SERVER_HOME="$HOME/.threadlines"
@@ -703,10 +798,21 @@ export function buildRemoteLaunchScript(input?: RemoteThreadlinesRunnerOptions):
     THREADLINES_RUNNER_SCRIPT: stripTrailingNewlines(buildRemoteThreadlinesRunnerScript(input)),
     THREADLINES_PICK_PORT_SCRIPT: stripTrailingNewlines(REMOTE_PICK_PORT_SCRIPT),
     THREADLINES_WAIT_READY_SCRIPT: stripTrailingNewlines(REMOTE_WAIT_READY_SCRIPT),
+    THREADLINES_RUNTIME_PORT_SCRIPT: stripTrailingNewlines(REMOTE_RUNTIME_PORT_SCRIPT),
     THREADLINES_DEFAULT_REMOTE_PORT: String(DEFAULT_REMOTE_PORT),
     THREADLINES_REMOTE_PORT_SCAN_WINDOW: String(REMOTE_PORT_SCAN_WINDOW),
     THREADLINES_READY_TIMEOUT_MS: String(REMOTE_READY_TIMEOUT_MS),
     THREADLINES_REUSE_READY_TIMEOUT_MS: String(REMOTE_REUSE_READY_TIMEOUT_MS),
+    THREADLINES_READY_PROBE_TIMEOUT_MS: String(SSH_READY_PROBE_TIMEOUT_MS),
+  });
+}
+
+export function buildRemoteFindScript(input?: RemoteThreadlinesRunnerOptions): string {
+  return applyScriptPlaceholders(REMOTE_FIND_SCRIPT, {
+    THREADLINES_NODE_ENV_SCRIPT: buildRemoteNodeEnvScript(input),
+    THREADLINES_RUNTIME_PORT_SCRIPT: stripTrailingNewlines(REMOTE_RUNTIME_PORT_SCRIPT),
+    THREADLINES_WAIT_READY_SCRIPT: stripTrailingNewlines(REMOTE_WAIT_READY_SCRIPT),
+    THREADLINES_FIND_READY_TIMEOUT_MS: String(REMOTE_FIND_READY_TIMEOUT_MS),
     THREADLINES_READY_PROBE_TIMEOUT_MS: String(SSH_READY_PROBE_TIMEOUT_MS),
   });
 }
@@ -789,6 +895,52 @@ export const launchOrReuseRemoteServer = Effect.fn("ssh/tunnel.launchOrReuseRemo
     };
   },
 );
+
+/** The port of the server already running there. Fails when there is none to reach. */
+export const findRunningRemoteServer = Effect.fn("ssh/tunnel.findRunningRemoteServer")(function* (
+  target: DesktopSshEnvironmentTarget,
+  input?: SshAuthOptions,
+  runner?: RemoteThreadlinesRunnerOptions,
+): Effect.fn.Return<
+  { readonly remotePort: number; readonly remoteServerKind: null },
+  | SshCommandError
+  | SshInvalidTargetError
+  | SshLaunchError
+  | SshReadinessError
+  | SshServerStoppedError,
+  ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
+> {
+  const result = yield* runSshCommand(target, {
+    remoteCommandArgs: ["sh", "-s", "--", remoteStateKey(target)],
+    stdin: buildRemoteFindScript(runner),
+    ...(input?.authSecret === undefined ? {} : { authSecret: input.authSecret }),
+    ...(input?.batchMode === undefined ? {} : { batchMode: input.batchMode }),
+    ...(input?.interactiveAuth === undefined ? {} : { interactiveAuth: input.interactiveAuth }),
+  });
+  const found = yield* decodeRemoteFindOutput(result.stdout).pipe(
+    Effect.mapError(
+      (cause) =>
+        new SshLaunchError({
+          message: "SSH returned unparseable output while looking for Threadlines.",
+          stdout: result.stdout,
+          cause,
+        }),
+    ),
+  );
+  yield* Effect.logInfo("ssh.remoteServer.find.done", {
+    ...sshTargetLogFields(target),
+    server: found.server,
+    remotePort: found.remotePort ?? null,
+  });
+  const name = target.alias || target.hostname;
+  if (found.server === "stopped") {
+    return yield* new SshServerStoppedError({ message: `Threadlines isn't running on ${name}.` });
+  }
+  if (found.server === "busy" || found.remotePort === undefined) {
+    return yield* new SshReadinessError({ message: `Threadlines on ${name} didn't answer.` });
+  }
+  return { remotePort: found.remotePort, remoteServerKind: null };
+});
 
 export const issueRemotePairingToken = Effect.fn("ssh/tunnel.issueRemotePairingToken")(function* (
   target: DesktopSshEnvironmentTarget,
@@ -1232,6 +1384,7 @@ const startSshTunnel = Effect.fn("ssh/tunnel.startSshTunnel")(function* (input: 
     wsBaseUrl: input.wsBaseUrl,
     process: child,
     scope,
+    readyChecks: 0,
   };
   // Continuously drain stderr for the lifetime of the tunnel so ssh warnings
   // cannot fill the OS pipe buffer and stall forwarding.
@@ -1367,7 +1520,11 @@ const startSshTunnel = Effect.fn("ssh/tunnel.startSshTunnel")(function* (input: 
   return tunnelEntry;
 });
 
+/** "resume" only reaches a running server; "launch" also starts or updates one. */
+type TunnelMode = "launch" | "resume";
+
 interface PendingTunnelEntry {
+  readonly mode: TunnelMode;
   readonly deferred: Deferred.Deferred<SshTunnelEntry, SshEnvironmentEffectError>;
   fiber: Fiber.Fiber<SshTunnelEntry, SshEnvironmentEffectError> | null;
   cancelled: boolean;
@@ -1381,6 +1538,9 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
   const pendingTunnelEntries = new Map<string, PendingTunnelEntry>();
   const disconnectingTargets = new Map<string, Deferred.Deferred<void>>();
   const authSecrets = new Map<string, string>();
+  // When each target was last disconnected, so a resume that began before then gives up.
+  let disconnectCount = 0;
+  const lastDisconnects = new Map<string, number>();
 
   const closeTunnelEntry = Effect.fn("ssh/tunnel.closeTunnelEntry")(function* (
     entry: SshTunnelEntry,
@@ -1548,6 +1708,7 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
     readonly key: string;
     readonly resolvedTarget: DesktopSshEnvironmentTarget;
     readonly runner?: RemoteThreadlinesRunnerOptions;
+    readonly mode: TunnelMode;
     readonly isCancelled: () => boolean;
   }): Effect.fn.Return<SshTunnelEntry, SshEnvironmentEffectError, SshEnvironmentEffectContext> {
     yield* Effect.logDebug("ssh.environment.tunnel.create.start", {
@@ -1558,8 +1719,19 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
     const remoteLaunch = yield* runWithSshAuth({
       key: input.key,
       target: input.resolvedTarget,
-      operation: (authOptions) =>
-        launchOrReuseRemoteServer(input.resolvedTarget, authOptions, input.runner),
+      operation: (
+        authOptions,
+      ): Effect.Effect<
+        {
+          readonly remotePort: number;
+          readonly remoteServerKind: "external" | "managed" | null;
+        },
+        SshEnvironmentEffectError,
+        SshEnvironmentEffectContext
+      > =>
+        input.mode === "resume"
+          ? findRunningRemoteServer(input.resolvedTarget, authOptions, input.runner)
+          : launchOrReuseRemoteServer(input.resolvedTarget, authOptions, input.runner),
     });
     const remotePort = remoteLaunch.remotePort;
     yield* Effect.logDebug("ssh.environment.remotePort.ready", {
@@ -1672,7 +1844,9 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
   const ensureTunnelEntry = Effect.fn("ssh/tunnel.ensureTunnelEntry")(function* (
     key: string,
     resolvedTarget: DesktopSshEnvironmentTarget,
-    runner?: RemoteThreadlinesRunnerOptions,
+    runner: RemoteThreadlinesRunnerOptions | undefined,
+    mode: TunnelMode,
+    isCancelled: () => boolean = () => false,
   ): Effect.fn.Return<SshTunnelEntry, SshEnvironmentEffectError, SshEnvironmentEffectContext> {
     // Wait for any in-flight disconnect on the same target to finish stopping
     // the remote server before attempting to launch or reuse it.
@@ -1693,16 +1867,22 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
         localPort: entry.localPort,
         remotePort: entry.remotePort,
       });
+      const readyChecksBefore = entry.readyChecks;
       const readinessExit = yield* Effect.exit(
         waitForHttpReady({ baseUrl: entry.httpBaseUrl, timeoutMs: 2_000 }),
       );
       if (Exit.isSuccess(readinessExit)) {
+        entry.readyChecks += 1;
         yield* Effect.logDebug("ssh.environment.tunnel.reused", {
           ...sshTargetLogFields(resolvedTarget),
           key,
           localPort: entry.localPort,
           remotePort: entry.remotePort,
         });
+        return entry;
+      }
+      if (entry.readyChecks !== readyChecksBefore && tunnels.get(key) === entry) {
+        // Another caller found it working in the meantime and is using it.
         return entry;
       }
       yield* Effect.logWarning("ssh.environment.tunnel.existing.stale", {
@@ -1729,22 +1909,40 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
       }
       yield* Deferred.await(pendingDisconnect);
     }
-    const liveAfterWait = tunnels.get(key);
-    if (liveAfterWait !== undefined) {
-      return liveAfterWait;
-    }
-
-    const existingPending = pendingTunnelEntries.get(key);
-    if (existingPending) {
+    for (;;) {
+      const live = tunnels.get(key);
+      if (live !== undefined) {
+        return live;
+      }
+      const existingPending = pendingTunnelEntries.get(key);
+      if (existingPending === undefined) {
+        break;
+      }
       yield* Effect.logDebug("ssh.environment.tunnel.pending.await", {
         ...sshTargetLogFields(resolvedTarget),
         key,
       });
+      if (existingPending.mode === "resume" && mode === "launch") {
+        // A resume gives up where a launch would ask for the password or start
+        // the server, so its failure doesn't answer this call.
+        const resumed = yield* Effect.exit(Deferred.await(existingPending.deferred));
+        if (existingPending.cancelled) {
+          return yield* makeSshTunnelCancelledError(resolvedTarget);
+        }
+        if (Exit.isFailure(resumed)) {
+          continue;
+        }
+      }
       return yield* Deferred.await(existingPending.deferred);
     }
 
     const deferred = yield* Deferred.make<SshTunnelEntry, SshEnvironmentEffectError>();
+    // Right before it registers: from here on, a disconnect finds and cancels it.
+    if (isCancelled()) {
+      return yield* makeSshTunnelCancelledError(resolvedTarget);
+    }
     const pending: PendingTunnelEntry = {
+      mode,
       deferred,
       fiber: null,
       cancelled: false,
@@ -1755,6 +1953,7 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
       key,
       resolvedTarget,
       ...(runner === undefined ? {} : { runner }),
+      mode,
       isCancelled: () => pending.cancelled,
     }).pipe(
       Effect.tapError((cause) =>
@@ -1784,6 +1983,69 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
     return yield* Deferred.await(deferred);
   });
 
+  const resolveConnection = Effect.fn("ssh/tunnel.resolveConnection")(function* (
+    target: DesktopSshEnvironmentTarget,
+  ) {
+    const baseResolved = yield* resolveSshTarget(target.alias || target.hostname);
+    const resolvedTarget: DesktopSshEnvironmentTarget = {
+      ...baseResolved,
+      ...(target.username !== null ? { username: target.username } : {}),
+      ...(target.port !== null ? { port: target.port } : {}),
+    };
+    const key = targetConnectionKey(resolvedTarget);
+    yield* Effect.logDebug("ssh.environment.target.resolved", {
+      ...sshTargetLogFields(resolvedTarget),
+      key,
+    });
+    return { resolvedTarget, key };
+  });
+
+  const resolveRunner = Effect.fn("ssh/tunnel.resolveRunner")(function* () {
+    const packageSpec = options.resolveCliPackageSpec?.();
+    const runner: RemoteThreadlinesRunnerOptions | undefined =
+      options.resolveCliRunner === undefined
+        ? packageSpec === undefined
+          ? undefined
+          : { packageSpec }
+        : yield* options.resolveCliRunner;
+    yield* Effect.logDebug("ssh.environment.runner.resolved", sshRunnerLogFields(runner));
+    return runner;
+  });
+
+  const resumeEnvironment: SshEnvironmentManagerShape["resumeEnvironment"] = Effect.fn(
+    "ssh/tunnel.resumeEnvironment",
+  )(
+    function* (target: DesktopSshEnvironmentTarget) {
+      const startedAfter = disconnectCount;
+      const { resolvedTarget, key } = yield* resolveConnection(target);
+      const runner = yield* resolveRunner();
+      const entry = yield* ensureTunnelEntry(
+        key,
+        resolvedTarget,
+        runner,
+        "resume",
+        () => (lastDisconnects.get(key) ?? 0) > startedAfter,
+      );
+      return {
+        status: "ready",
+        environment: {
+          target: entry.target,
+          httpBaseUrl: entry.httpBaseUrl,
+          wsBaseUrl: entry.wsBaseUrl,
+          pairingToken: null,
+          remotePort: entry.remotePort,
+          ...(entry.remoteServerKind ? { remoteServerKind: entry.remoteServerKind } : {}),
+        },
+      } satisfies DesktopSshResumeResult as DesktopSshResumeResult;
+    },
+    // Unavailable, so a refused sign-in fails at once and a saved password stays.
+    Effect.provideService(
+      SshPasswordPrompt,
+      SshPasswordPrompt.of({ isAvailable: false, request: () => Effect.succeed(null) }),
+    ),
+    Effect.catch((error) => Effect.succeed(classifySshResumeFailure(error))),
+  );
+
   const ensureEnvironment = Effect.fn("ssh/tunnel.ensureEnvironment")(function* (
     target: DesktopSshEnvironmentTarget,
     requestOptions?: { readonly issuePairingToken?: boolean },
@@ -1796,30 +2058,9 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
       ...sshTargetLogFields(target),
       issuePairingToken: requestOptions?.issuePairingToken === true,
     });
-    const baseResolved = yield* resolveSshTarget(target.alias || target.hostname);
-    const resolvedTarget: DesktopSshEnvironmentTarget = {
-      ...baseResolved,
-      ...(target.username !== null ? { username: target.username } : {}),
-      ...(target.port !== null ? { port: target.port } : {}),
-    };
-    const key = targetConnectionKey(resolvedTarget);
-    yield* Effect.logDebug("ssh.environment.target.resolved", {
-      ...sshTargetLogFields(resolvedTarget),
-      key,
-    });
-    const packageSpec = options.resolveCliPackageSpec?.();
-    const runner =
-      options.resolveCliRunner === undefined
-        ? packageSpec === undefined
-          ? undefined
-          : { packageSpec }
-        : yield* options.resolveCliRunner;
-    yield* Effect.logDebug("ssh.environment.runner.resolved", {
-      ...sshTargetLogFields(resolvedTarget),
-      ...sshRunnerLogFields(runner),
-      key,
-    });
-    const entry = yield* ensureTunnelEntry(key, resolvedTarget, runner);
+    const { resolvedTarget, key } = yield* resolveConnection(target);
+    const runner = yield* resolveRunner();
+    const entry = yield* ensureTunnelEntry(key, resolvedTarget, runner, "launch");
 
     const pairingResult = requestOptions?.issuePairingToken
       ? yield* runWithSshAuth({
@@ -1852,13 +2093,7 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
     target: DesktopSshEnvironmentTarget,
   ): Effect.fn.Return<void, SshEnvironmentEffectError, SshEnvironmentEffectContext> {
     yield* Effect.logInfo("ssh.environment.disconnect.start", sshTargetLogFields(target));
-    const baseResolved = yield* resolveSshTarget(target.alias || target.hostname);
-    const resolvedTarget: DesktopSshEnvironmentTarget = {
-      ...baseResolved,
-      ...(target.username !== null ? { username: target.username } : {}),
-      ...(target.port !== null ? { port: target.port } : {}),
-    };
-    const key = targetConnectionKey(resolvedTarget);
+    const { resolvedTarget, key } = yield* resolveConnection(target);
     for (;;) {
       const priorDisconnect = disconnectingTargets.get(key);
       if (priorDisconnect === undefined) {
@@ -1867,6 +2102,8 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
       yield* Deferred.await(priorDisconnect);
     }
     const disconnectDone = yield* Deferred.make<void>();
+    disconnectCount += 1;
+    lastDisconnects.set(key, disconnectCount);
     disconnectingTargets.set(key, disconnectDone);
     return yield* Effect.gen(function* () {
       const entry = tunnels.get(key) ?? null;
@@ -1906,7 +2143,11 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
     );
   });
 
-  return SshEnvironmentManager.of({ ensureEnvironment, disconnectEnvironment });
+  return SshEnvironmentManager.of({
+    ensureEnvironment,
+    resumeEnvironment,
+    disconnectEnvironment,
+  });
 });
 
 /**
