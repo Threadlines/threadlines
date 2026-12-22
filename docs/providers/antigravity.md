@@ -219,9 +219,12 @@ again.
 A message sent while Antigravity is answering steers the running turn with a second `session/prompt`
 (1.5.0+) when Steer now is active, waiting until the prompt is written to `agy` before accepting it
 (so an agent exit or stop before delivery fails the steer instead of recording one Antigravity never
-got). When Send when done is active, the message waits for that turn to end. A message sent while
-the turn only waits on work Antigravity started ends that turn, and goes at once. Prompts reach the
-agent in the order they were sent, each turn's mode and model setup first.
+got). Threadlines adds a line after words you typed, which only Antigravity sees. It asks Antigravity
+to answer a question first and then carry on with the work; without it, Antigravity can answer and
+stop there. A message that starts with a slash command goes without the line. When Send when done is
+active, the message waits for that turn to end. A message sent while the turn only waits on work
+Antigravity started ends that turn, and goes at once. Prompts reach the agent in the order they were
+sent, each turn's mode and model setup first.
 
 All of this is one state machine (`apps/server/src/provider/acp/AcpTurnMachine.ts`), stepped in
 order with the agent's updates. A prompt's answer takes its place among those updates where the

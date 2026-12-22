@@ -34,6 +34,7 @@ import { type AcpTurnMachineSeam, makeAcpAdapter } from "../acp/AcpAdapter.ts";
 import type { AcpToolCallState } from "../acp/AcpRuntimeModel.ts";
 import { makeAntigravityDescriptor } from "../acp/AntigravityAcpSupport.ts";
 import {
+  ANTIGRAVITY_STEER_NOTE,
   antigravityFailure,
   antigravityTurnBehavior,
   antigravityTurnUsageTotals,
@@ -1149,6 +1150,42 @@ describe("Antigravity commands and edits", () => {
         "/plan /compact",
         "/compact",
         "/compact",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(testServices)),
+  );
+
+  it.live("asks for an answer first only after words the user typed mid-turn", () =>
+    Effect.gen(function* () {
+      const steer = (input: string, typed?: { text: string; context?: string }) =>
+        Effect.gen(function* () {
+          const agy = yield* startAgy("steer");
+          const { turnId } = yield* agy.adapter.sendTurn({
+            threadId: agy.threadId,
+            input: "go",
+            typed: { text: "go" },
+            attachments: [],
+          });
+          yield* agy.waitFor((events) => replyTo(events, turnId).includes("Working on it."));
+          yield* agy.adapter.steerTurn!({
+            threadId: agy.threadId,
+            expectedTurnId: turnId,
+            input,
+            ...(typed ? { typed } : {}),
+          });
+          yield* agy.waitFor((events) => completedTurns(events).length === 1);
+          return promptTexts(yield* agy.frames());
+        });
+      // The message that starts the turn goes without it.
+      expect(yield* steer("how's it going?", { text: "how's it going?" })).toEqual([
+        "go",
+        `how's it going?\n\n${ANTIGRAVITY_STEER_NOTE}`,
+      ]);
+      // An agent's reply or a report Threadlines wrote.
+      expect(yield* steer("The review is done.")).toEqual(["go", "The review is done."]);
+      // A command takes everything after its name as its own words.
+      expect(yield* steer("/review the diff", { text: "/review the diff" })).toEqual([
+        "go",
+        "/review the diff",
       ]);
     }).pipe(Effect.scoped, Effect.provide(testServices)),
   );
