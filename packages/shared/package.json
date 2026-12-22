@@ -347,6 +347,10 @@
       "types": "./src/relayChunking.ts",
       "import": "./src/relayChunking.ts"
     },
+    "./worktreeVariables": {
+      "types": "./src/worktreeVariables.ts",
+      "import": "./src/worktreeVariables.ts"
+    },
     "./projectScripts": {
       "types": "./src/projectScripts.ts",
       "import": "./src/projectScripts.ts"

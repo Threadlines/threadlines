@@ -28,6 +28,7 @@ import * as Option from "effect/Option";
 
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { VcsStatusBroadcaster } from "../vcs/VcsStatusBroadcaster.ts";
+import { WorktreePorts } from "../worktreePorts/WorktreePorts.ts";
 import { VerificationRunner } from "./VerificationRunner.ts";
 
 type CheckKind = "types" | "test" | "all" | "lint";
@@ -205,6 +206,7 @@ export const makeProjectChecks = Effect.gen(function* () {
   const snapshots = yield* ProjectionSnapshotQuery;
   const runner = yield* VerificationRunner;
   const vcsStatus = yield* VcsStatusBroadcaster;
+  const worktreePorts = yield* WorktreePorts;
 
   const projectFolder = (projectId: ProjectId) =>
     snapshots.getProjectShellById(projectId).pipe(
@@ -231,7 +233,10 @@ export const makeProjectChecks = Effect.gen(function* () {
       const result = yield* runner.run({
         command,
         cwd,
-        env: projectScriptRuntimeEnv({ project: { cwd } }),
+        env: projectScriptRuntimeEnv({
+          project: { cwd },
+          extraEnv: yield* worktreePorts.environmentFor({ cwd, projectId: input.projectId }),
+        }),
         timeoutMs: MAX_VERIFY_TIMEOUT_SECONDS * 1000,
       });
       const passed = result.exitCode === 0 && !result.timedOut;

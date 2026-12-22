@@ -210,34 +210,46 @@ export interface ProviderRollbackThreadOptions {
   readonly targetUserMessageId?: MessageId;
 }
 
-export type ProviderAdapterSessionStartInput = ProviderSessionStartInput & {
+/** Added by `ProviderService` from the session's folder. Never persisted. */
+export interface ProviderAdapterWorktreeInput {
   /**
-   * True only when `ProviderService.startEarlySession` starts a session
-   * speculatively before Send. Adapters must never auto-approve permissions or
-   * persist user-facing CLI defaults while awaiting the first turn.
+   * The worktree's own ports, for the environment of an agent program that
+   * serves this session alone. `projectInstructions` says the same in words,
+   * for the agents whose program is shared or was started ahead of time.
    */
-  readonly speculativeEarlyStart?: boolean;
-  /**
-   * Persisted working directory of the binding that owns `resumeCursor`, when
-   * known. Lets cwd-bound adapters detect a checkout switch even for legacy
-   * cursors saved before the cursor itself stored `cwd`.
-   */
-  readonly resumeCursorCwd?: string;
-  /**
-   * Persisted working directory of the source binding matched for `forkFrom`,
-   * when known. Lets cwd-bound adapters refuse cross-checkout native forks
-   * even for legacy source cursors that omitted `cwd`.
-   */
-  readonly forkSourceCwd?: string;
-};
+  readonly worktreeEnvironment?: Readonly<Record<string, string>>;
+}
 
-export type ProviderAdapterWarmUpStandbyInput = ProviderSessionStartInput & {
-  /**
-   * True for provider-level hints (such as `project.created`) with no real
-   * thread id: only transferable pool or shared-server adapters should warm.
-   */
-  readonly poolOnly?: boolean;
-};
+export type ProviderAdapterSessionStartInput = ProviderSessionStartInput &
+  ProviderAdapterWorktreeInput & {
+    /**
+     * True only when `ProviderService.startEarlySession` starts a session
+     * speculatively before Send. Adapters must never auto-approve permissions or
+     * persist user-facing CLI defaults while awaiting the first turn.
+     */
+    readonly speculativeEarlyStart?: boolean;
+    /**
+     * Persisted working directory of the binding that owns `resumeCursor`, when
+     * known. Lets cwd-bound adapters detect a checkout switch even for legacy
+     * cursors saved before the cursor itself stored `cwd`.
+     */
+    readonly resumeCursorCwd?: string;
+    /**
+     * Persisted working directory of the source binding matched for `forkFrom`,
+     * when known. Lets cwd-bound adapters refuse cross-checkout native forks
+     * even for legacy source cursors that omitted `cwd`.
+     */
+    readonly forkSourceCwd?: string;
+  };
+
+export type ProviderAdapterWarmUpStandbyInput = ProviderSessionStartInput &
+  ProviderAdapterWorktreeInput & {
+    /**
+     * True for provider-level hints (such as `project.created`) with no real
+     * thread id: only transferable pool or shared-server adapters should warm.
+     */
+    readonly poolOnly?: boolean;
+  };
 
 export interface ProviderAdapterShape<TError> {
   /**

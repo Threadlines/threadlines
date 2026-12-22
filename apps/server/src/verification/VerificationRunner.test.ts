@@ -13,6 +13,7 @@ import * as Option from "effect/Option";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { makeSecretScrubber, SecretScrubber } from "../secrets/SecretScrubber.ts";
 import { VcsStatusBroadcaster } from "../vcs/VcsStatusBroadcaster.ts";
+import { WorktreePorts } from "../worktreePorts/WorktreePorts.ts";
 import { findProjectChecks, makeProjectChecks, passedTrialOf } from "./projectChecks.ts";
 import { VerificationRunner, VerificationRunnerLive } from "./VerificationRunner.ts";
 
@@ -332,6 +333,7 @@ describe("projectChecks", () => {
       Layer.mock(VcsStatusBroadcaster)({
         refreshLocalStatus: () => Effect.succeed({ hasWorkingTreeChanges: true } as never),
       }),
+      Layer.mock(WorktreePorts)({ environmentFor: () => Effect.succeed({}) }),
     );
     const attempt = (command: string, id = projectId) =>
       Effect.runPromise(

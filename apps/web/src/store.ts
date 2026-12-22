@@ -920,6 +920,7 @@ function mapProject(
     createdAt: project.createdAt,
     updatedAt: project.updatedAt,
     scripts: mapProjectScripts(project.scripts),
+    worktreeVariables: project.worktreeVariables,
     phoneAlertsMuted: project.phoneAlertsMuted === true,
     leadThreadId: project.leadThreadId ?? null,
   };
@@ -3064,6 +3065,9 @@ function applyEnvironmentOrchestrationEvent(
           : {}),
         ...(event.payload.scripts !== undefined
           ? { scripts: mapProjectScripts(event.payload.scripts) }
+          : {}),
+        ...(event.payload.worktreeVariables !== undefined
+          ? { worktreeVariables: event.payload.worktreeVariables }
           : {}),
         ...(event.payload.phoneAlertsMuted !== undefined
           ? { phoneAlertsMuted: event.payload.phoneAlertsMuted }

@@ -5174,6 +5174,8 @@ export default function ChatView(props: ChatViewProps) {
         command: input.command,
         icon: input.icon,
         runOnWorktreeCreate: input.runOnWorktreeCreate,
+        // Said either way: a server keeps the cleanup script when an app leaves it out.
+        runOnWorktreeDelete: input.runOnWorktreeDelete === true,
         ...(enableVerify
           ? {
               verifyOnTurnEnd: true,
@@ -5191,6 +5193,9 @@ export default function ChatView(props: ChatViewProps) {
           let next = script;
           if (input.runOnWorktreeCreate && next.runOnWorktreeCreate) {
             next = { ...next, runOnWorktreeCreate: false };
+          }
+          if (input.runOnWorktreeDelete && next.runOnWorktreeDelete) {
+            next = { ...next, runOnWorktreeDelete: false };
           }
           if (enableVerify && !severalChecks && next.verifyOnTurnEnd) {
             const { verifyOnTurnEnd: _cleared, ...rest } = next;
@@ -5263,6 +5268,8 @@ export default function ChatView(props: ChatViewProps) {
         command: input.command,
         icon: input.icon,
         runOnWorktreeCreate: input.runOnWorktreeCreate,
+        // Said either way: a server keeps the cleanup script when an app leaves it out.
+        runOnWorktreeDelete: input.runOnWorktreeDelete === true,
         ...(enableVerify
           ? {
               verifyOnTurnEnd: true,
@@ -5282,6 +5289,9 @@ export default function ChatView(props: ChatViewProps) {
         let next = script;
         if (input.runOnWorktreeCreate && next.runOnWorktreeCreate) {
           next = { ...next, runOnWorktreeCreate: false };
+        }
+        if (input.runOnWorktreeDelete && next.runOnWorktreeDelete) {
+          next = { ...next, runOnWorktreeDelete: false };
         }
         if (enableVerify && !severalChecks && next.verifyOnTurnEnd) {
           const { verifyOnTurnEnd: _cleared, ...rest } = next;
@@ -10567,6 +10577,20 @@ export default function ChatView(props: ChatViewProps) {
           },
     [checksProjectId, environmentId, headerHandlers],
   );
+  const givesWorktreePorts = useConnectedComputerCapability(environmentId, "worktreePorts");
+  const portsProjectId = givesWorktreePorts && isGitRepo ? (activeProject?.id ?? null) : null;
+  const worktreeVariables = activeProject?.worktreeVariables;
+  const worktreePorts = useMemo(
+    () =>
+      portsProjectId === null
+        ? undefined
+        : {
+            projectRef: scopeProjectRef(environmentId, portsProjectId),
+            variables: worktreeVariables ?? [],
+            cwd: gitCwd,
+          },
+    [environmentId, gitCwd, portsProjectId, worktreeVariables],
+  );
 
   const chatHeader = activeThread ? (
     <ChatHeader
@@ -10638,6 +10662,7 @@ export default function ChatView(props: ChatViewProps) {
       onDeleteProjectScript={headerHandlers.onDeleteProjectScript}
       checksSetup={checksSetup}
       onSetProjectChecks={headerHandlers.onSetProjectChecks}
+      worktreePorts={worktreePorts}
       verificationPaused={verificationPaused}
       verificationRunning={verificationRunning || isWorking}
       onRunVerification={headerHandlers.onRunVerification}

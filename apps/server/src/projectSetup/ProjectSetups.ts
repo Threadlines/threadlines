@@ -590,12 +590,14 @@ export const makeProjectSetups = Effect.gen(function* () {
         workspaceRoot,
         createdAt,
       });
-      if (row.request.scripts.length > 0) {
+      const { scripts, worktreeVariables = [] } = row.request;
+      if (scripts.length > 0 || worktreeVariables.length > 0) {
         yield* engine.dispatch({
           type: "project.meta.update",
           commandId: row.scriptsCommandId,
           projectId: row.projectId,
-          scripts: row.request.scripts,
+          scripts,
+          ...(worktreeVariables.length > 0 ? { worktreeVariables } : {}),
         });
       }
       // Only into an empty brief, so a replay never overwrites one written since.

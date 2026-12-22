@@ -3051,7 +3051,7 @@ describe("SourceControlPanel changes", () => {
     }
   });
 
-  it("supports opt-in shipped branch deletion, stopping a batch, continuing, and deleting without snapshot", async () => {
+  it("supports opt-in shipped branch deletion, stopping a batch, continuing, and deleting without snapshot or cleanup script", async () => {
     writePrimaryEnvironmentDescriptor({
       environmentId: ENVIRONMENT_ID,
       label: "Primary",
@@ -3098,6 +3098,7 @@ describe("SourceControlPanel changes", () => {
         path: string;
         force?: boolean;
         saveSnapshot?: boolean;
+        skipCleanupScript?: boolean;
         deleteBranchName?: string;
       }) => {
         if (input.path === shippedOne) {
@@ -3115,6 +3116,21 @@ describe("SourceControlPanel changes", () => {
             command: "git write-tree",
             cwd: conflictPath,
             detail: "error: Your index file is unmerged.",
+          });
+        }
+        if (input.path === conflictPath && input.skipCleanupScript !== true) {
+          throw new GitCommandError({
+            operation: "WorktreeCleanupScripts.remove",
+            command: "docker compose down",
+            cwd: conflictPath,
+            detail:
+              'The cleanup script "Stop database" failed with exit code 1, so the worktree wasn\'t deleted.',
+            cleanupScriptFailed: {
+              scriptName: "Stop database",
+              exitCode: 1,
+              timedOut: false,
+              outputTail: "Cannot connect to the Docker daemon.",
+            },
           });
         }
         worktrees = worktrees.filter((entry) => entry.path !== input.path);
@@ -3179,6 +3195,24 @@ describe("SourceControlPanel changes", () => {
           path: conflictPath,
           force: true,
           saveSnapshot: false,
+        });
+      });
+
+      // The cleanup script fails next. Leaving it out keeps the first choice.
+      await expect
+        .element(page.getByText(/The cleanup script "Stop database" failed with exit code 1/))
+        .toBeVisible();
+      await expect.element(page.getByText("Cannot connect to the Docker daemon.")).toBeVisible();
+      await page
+        .getByRole("button", { name: "Delete feat-conflict without running its cleanup script" })
+        .click();
+      await vi.waitFor(() => {
+        expect(removeWorktree).toHaveBeenLastCalledWith({
+          cwd: CWD,
+          path: conflictPath,
+          force: true,
+          saveSnapshot: false,
+          skipCleanupScript: true,
         });
       });
     } finally {

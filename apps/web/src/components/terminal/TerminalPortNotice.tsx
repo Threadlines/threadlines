@@ -2,9 +2,10 @@
  * The line above a tab's output naming who holds the port its command found
  * taken. When another tab holds
  * it, Show goes there (in its own chat, or the Terminals page, if need be) and Stop interrupts the
- * job holding it, as Ctrl+C in that tab would.
+ * job holding it, as Ctrl+C in that tab would. In a worktree of a project that
+ * hasn't set up its ports, Set up ports does that.
  */
-import { scopeThreadRef } from "@threadlines/client-runtime";
+import { scopeProjectRef, scopeThreadRef } from "@threadlines/client-runtime";
 import {
   type ScopedThreadRef,
   TERMINALS_PAGE_THREAD_ID,
@@ -17,9 +18,12 @@ import { useCallback, useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import { readEnvironmentApi } from "~/environmentApi";
+import { useConnectedComputerCapability } from "~/environments/computerCapabilities";
+import { selectEnvironmentState, selectProjectByRef, useStore } from "~/store";
 import { useThreadTitle } from "../../childThreads";
 import { selectTerminalTabs, useTerminalStateStore } from "../../terminalStateStore";
 import { buildThreadRouteParams } from "../../threadRoutes";
+import { WorktreePortsDialog } from "../WorktreePortsDialog";
 import { TerminalNotice } from "./TerminalNotice";
 
 /**
@@ -88,14 +92,34 @@ export function portNoticeWords(
   }
 }
 
+/**
+ * The project whose app wants a port that another worktree, or the project
+ * folder, already uses. Null when the chat isn't in a worktree.
+ */
+function useWorktreeProject(threadRef: ScopedThreadRef) {
+  const supported = useConnectedComputerCapability(threadRef.environmentId, "worktreePorts");
+  const thread = useStore(
+    (state) =>
+      selectEnvironmentState(state, threadRef.environmentId).threadShellById[threadRef.threadId],
+  );
+  const project = useStore((state) =>
+    thread === undefined
+      ? undefined
+      : selectProjectByRef(state, scopeProjectRef(threadRef.environmentId, thread.projectId)),
+  );
+  return supported && project !== undefined && thread?.worktreePath ? project : null;
+}
+
 export function TerminalPortNotice({
   threadRef,
   terminalId,
+  cwd,
   portInUse,
   onStopFailed,
 }: {
   threadRef: ScopedThreadRef;
   terminalId: string;
+  cwd: string;
   portInUse: TerminalPortInUse;
   /** Stop didn't free the port: says why in the tab. */
   onStopFailed: (message: string) => void;
@@ -151,6 +175,8 @@ export function TerminalPortNotice({
     [onStopFailed, portInUse.id, terminalId, threadRef],
   );
   const stopping = stoppingId === portInUse.id;
+  const worktreeProject = useWorktreeProject(threadRef);
+  const [portsOpen, setPortsOpen] = useState(false);
 
   const show = useCallback(() => {
     if (holderRef === null || holderTab === null || holderNumber === null) return;
@@ -175,40 +201,58 @@ export function TerminalPortNotice({
     chatTitle,
   });
   const canShow = holderTab !== null && !sameTab && holderNumber !== null;
+  const canSetUpPorts =
+    worktreeProject !== null && (worktreeProject.worktreeVariables ?? []).length === 0;
   return (
-    <TerminalNotice
-      title={`${words.lead}${words.code ?? ""}${words.rest}`}
-      message={
-        <>
-          {words.lead}
-          {words.code !== null ? (
-            <code className="font-mono text-foreground">{words.code}</code>
-          ) : null}
-          {words.rest}
-        </>
-      }
-      actions={
-        <>
-          {canShow ? (
-            <Button size="xs" variant="outline" onClick={show}>
-              Show
+    <>
+      <TerminalNotice
+        title={`${words.lead}${words.code ?? ""}${words.rest}`}
+        message={
+          <>
+            {words.lead}
+            {words.code !== null ? (
+              <code className="font-mono text-foreground">{words.code}</code>
+            ) : null}
+            {words.rest}
+          </>
+        }
+        actions={
+          <>
+            {canShow ? (
+              <Button size="xs" variant="outline" onClick={show}>
+                Show
+              </Button>
+            ) : null}
+            {portInUse.canStop ? (
+              <Button size="xs" variant="outline" disabled={stopping} onClick={() => resolve(true)}>
+                {stopping ? "Stopping…" : "Stop it"}
+              </Button>
+            ) : null}
+            {canSetUpPorts ? (
+              <Button size="xs" variant="outline" onClick={() => setPortsOpen(true)}>
+                Set up ports
+              </Button>
+            ) : null}
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              aria-label="Dismiss"
+              onClick={() => resolve(false)}
+            >
+              <XIcon />
             </Button>
-          ) : null}
-          {portInUse.canStop ? (
-            <Button size="xs" variant="outline" disabled={stopping} onClick={() => resolve(true)}>
-              {stopping ? "Stopping…" : "Stop it"}
-            </Button>
-          ) : null}
-          <Button
-            size="icon-xs"
-            variant="ghost"
-            aria-label="Dismiss"
-            onClick={() => resolve(false)}
-          >
-            <XIcon />
-          </Button>
-        </>
-      }
-    />
+          </>
+        }
+      />
+      {worktreeProject !== null ? (
+        <WorktreePortsDialog
+          projectRef={scopeProjectRef(threadRef.environmentId, worktreeProject.id)}
+          variables={worktreeProject.worktreeVariables ?? []}
+          cwd={cwd}
+          open={portsOpen}
+          onOpenChange={setPortsOpen}
+        />
+      ) : null}
+    </>
   );
 }

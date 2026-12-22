@@ -9,6 +9,7 @@ import {
   ProjectSetupSourceRef,
   ProjectSetupStage,
   TrimmedNonEmptyString,
+  WorktreeVariables,
 } from "@threadlines/contracts";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
@@ -37,6 +38,7 @@ export const ProjectSetupStoredRequest = Schema.Struct({
   primaryRemoteName: TrimmedNonEmptyString,
   protocol: ProjectSetupProtocol,
   scripts: Schema.Array(ProjectScript),
+  worktreeVariables: Schema.optional(WorktreeVariables),
   destinationPath: TrimmedNonEmptyString,
   filePaths: Schema.Array(TrimmedNonEmptyString),
   expectedBytes: Schema.optional(Schema.Number),

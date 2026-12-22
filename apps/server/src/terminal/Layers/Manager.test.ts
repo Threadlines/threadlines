@@ -232,6 +232,7 @@ interface CreateManagerOptions {
   ) => Effect.Effect<ReadonlyArray<ListeningPortRow>, Error>;
   freshProcessRowsReader?: () => Effect.Effect<ReadonlyArray<ProcessRow>, Error>;
   processCwdsReader?: (pids: ReadonlyArray<number>) => Effect.Effect<ReadonlyMap<number, string>>;
+  worktreeEnvironment?: (cwd: string) => Effect.Effect<Record<string, string>>;
 }
 
 // Fake pids must never reach the real process table — the default control
@@ -292,6 +293,9 @@ const createManager = (
         freshProcessRowsReader: options.freshProcessRowsReader ?? (() => Effect.succeed([])),
         processCwdsReader: options.processCwdsReader ?? (() => Effect.succeed(new Map())),
         serverPid: 100,
+        ...(options.worktreeEnvironment !== undefined
+          ? { worktreeEnvironment: options.worktreeEnvironment }
+          : {}),
         ...(options.maxRetainedInactiveSessions !== undefined
           ? { maxRetainedInactiveSessions: options.maxRetainedInactiveSessions }
           : {}),
@@ -1828,6 +1832,46 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("TerminalManager", (
           `${posixLocalNodeModulesBinPath(worktreePath)}:${posixLocalNodeModulesBinPath(baseDir)}:/usr/bin`,
         ),
       ).toBe(true);
+    }),
+  );
+
+  it.effect("gives every shell in a worktree the variables with its ports", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      let port = "20010";
+      let worktree = "";
+      const { baseDir, manager, ptyAdapter } = yield* createManager(5, {
+        // The server's own port must not stand in for the worktree's.
+        env: { PATH: "/usr/bin", PORT: "3773" },
+        platform: "linux",
+        worktreeEnvironment: (cwd) =>
+          Effect.succeed(
+            cwd === worktree ? { PORT: port, API_URL: `http://localhost:${port}` } : {},
+          ),
+      });
+      worktree = path.join(baseDir, "worktree-a");
+      yield* fs.makeDirectory(worktree);
+      const lastEnv = () => ptyAdapter.spawnInputs.at(-1)?.env;
+
+      yield* manager.open(openInput({ cwd: baseDir, terminalId: "main" }));
+      expect(lastEnv()?.PORT).toBeUndefined();
+
+      // What the caller asks for wins.
+      const input = openInput({
+        cwd: worktree,
+        terminalId: "own",
+        env: { API_URL: "http://localhost:1" },
+      });
+      yield* manager.open(input);
+      expect(lastEnv()).toMatchObject({ PORT: "20010", API_URL: "http://localhost:1" });
+
+      port = "20020";
+      yield* manager.restart({ ...input, cols: 80, rows: 24 });
+      expect(lastEnv()).toMatchObject({ PORT: "20020" });
+
+      yield* manager.startCommandRun(commandRunInput({ cwd: worktree }));
+      expect(lastEnv()).toMatchObject({ PORT: "20020", API_URL: "http://localhost:20020" });
     }),
   );
 

@@ -944,6 +944,9 @@ export function toShellSnapshot(snapshot: OrchestrationReadModel) {
       repositoryIdentity: project.repositoryIdentity ?? null,
       defaultModelSelection: project.defaultModelSelection,
       scripts: project.scripts,
+      ...(project.worktreeVariables !== undefined
+        ? { worktreeVariables: project.worktreeVariables }
+        : {}),
       ...(project.phoneAlertsMuted !== undefined
         ? { phoneAlertsMuted: project.phoneAlertsMuted }
         : {}),
