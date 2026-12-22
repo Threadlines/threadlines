@@ -4,6 +4,7 @@ import {
   GENERAL_CHATS_PROJECT_ID,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  type GitHubAuthState,
   type LocalApi,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -20,6 +21,7 @@ import {
   Outlet,
   useSearch,
 } from "@tanstack/react-router";
+import * as Option from "effect/Option";
 import { useState, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -29,6 +31,7 @@ import {
   resetPrimaryEnvironmentDescriptorForTests,
   writePrimaryEnvironmentDescriptor,
 } from "../../environments/primary";
+import { resetSourceControlDiscoveryStateForTests } from "../../lib/sourceControlDiscoveryState";
 import { __resetLocalApiForTests } from "../../localApi";
 import { AppAtomRegistryProvider, resetAppAtomRegistryForTests } from "../../rpc/atomRegistry";
 import { resetServerStateForTests, setServerConfigSnapshot } from "../../rpc/serverState";
@@ -187,10 +190,60 @@ describe("AgentSetupScreen", () => {
     resetPrimaryEnvironmentDescriptorForTests();
     useStore.setState({ activeEnvironmentId: null, environmentStateById: {} } as never);
     resetServerStateForTests();
+    resetSourceControlDiscoveryStateForTests();
     resetAppAtomRegistryForTests();
     await __resetLocalApiForTests();
     Reflect.deleteProperty(window, "nativeApi");
     await resetTestPage();
+  });
+
+  it("opens GitHub's page once when its sign-in code arrives", async () => {
+    const verificationUrl = "https://github.com/login/device";
+    let githubAuth: GitHubAuthState = {
+      status: "idle",
+      verificationUrl: null,
+      userCode: null,
+      message: null,
+    };
+    const openExternal = vi.fn(async () => {});
+    window.nativeApi = {
+      server: {
+        discoverSourceControl: async () => ({
+          versionControlSystems: [],
+          sourceControlProviders: [
+            {
+              kind: "github",
+              label: "GitHub",
+              executable: "gh",
+              status: "available",
+              version: Option.some("2.108.0"),
+              installHint: "Install GitHub CLI.",
+              detail: Option.none(),
+              auth: {
+                status: "unauthenticated",
+                account: Option.none(),
+                host: Option.none(),
+                detail: Option.none(),
+              },
+            },
+          ],
+        }),
+        getSourceControlSetup: async () => ({ tools: [], githubAuth }),
+        // The code comes from a later poll, after the row has made room for it.
+        startGitHubAuth: async () => {
+          const started = { ...githubAuth, status: "running" as const };
+          githubAuth = { ...started, verificationUrl, userCode: "ABCD-1234" };
+          return started;
+        },
+      },
+      shell: { openExternal },
+    } as unknown as LocalApi;
+    setServerConfigSnapshot(serverConfig([]));
+    mounted = await renderSetup("/setup?step=folder").mounted;
+
+    await page.getByRole("button", { name: "Sign in to GitHub" }).click();
+    await expect.element(page.getByText("ABCD-1234", { exact: true })).toBeVisible();
+    await expect.poll(() => openExternal.mock.calls).toEqual([[verificationUrl]]);
   });
 
   it("enables OpenCode and starts one install when the server offers it", async () => {

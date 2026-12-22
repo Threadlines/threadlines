@@ -18,6 +18,7 @@ import * as GitLabCli from "./GitLabCli.ts";
 import { findAuthenticatedGitLabHost, parseGitLabAuthStatusHosts } from "./gitLabAuthStatus.ts";
 import * as SourceControlProvider from "./SourceControlProvider.ts";
 import * as SourceControlProviderDiscovery from "./SourceControlProviderDiscovery.ts";
+import { tooSlowDetail } from "./unansweredHost.ts";
 
 function providerError(
   operation: string,
@@ -115,7 +116,12 @@ function toGitLabProviderAccounts(
     .map((entry) => ({
       host: entry.host,
       account: entry.account ? Option.some(entry.account) : Option.none(),
-      status: entry.account !== null ? ("authenticated" as const) : ("unauthenticated" as const),
+      status:
+        entry.account !== null
+          ? ("authenticated" as const)
+          : entry.unreachable
+            ? ("unknown" as const)
+            : ("unauthenticated" as const),
       ...(entry.preferredProtocol !== undefined
         ? { preferredProtocol: entry.preferredProtocol }
         : {}),
@@ -152,6 +158,24 @@ function parseGitLabAuth(input: SourceControlProviderDiscovery.SourceControlAuth
       account,
       host,
       ...(preferredProtocol !== undefined ? { preferredProtocol } : {}),
+      ...(accounts !== undefined ? { accounts } : {}),
+    });
+  }
+
+  // Nobody was signed out: the host just couldn't be asked. A gitlab.com
+  // sign-in that GitLab did refuse still needs signing in again, whatever
+  // another host is up to.
+  const unreachableHosts = parsedHosts.filter((entry) => entry.unreachable);
+  const unreachable =
+    unreachableHosts.find((entry) => entry.host === "gitlab.com") ?? unreachableHosts[0];
+  const gitLabRefused = parsedHosts.some(
+    (entry) => entry.host === "gitlab.com" && !entry.unreachable && !entry.noToken,
+  );
+  if (unreachable && !gitLabRefused) {
+    return SourceControlProviderDiscovery.providerAuth({
+      status: "unknown",
+      host: unreachable.host,
+      detail: unreachable.error ?? undefined,
       ...(accounts !== undefined ? { accounts } : {}),
     });
   }
@@ -220,6 +244,8 @@ export const discovery = {
   versionArgs: ["--version"],
   authArgs: ["auth", "status"],
   parseAuth: parseGitLabAuth,
+  // glab retries a failing host for longer than the check waits.
+  authTimedOutDetail: tooSlowDetail("GitLab"),
   refineUnknownRemote: refineUnknownGitLabRemote,
   installHint:
     "Install the GitLab command-line tool (`glab`) from https://gitlab.com/gitlab-org/cli or your package manager (for example `brew install glab`).",

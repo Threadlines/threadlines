@@ -60,6 +60,8 @@ export type SourceControlCliDiscoverySpec = SourceControlDiscoverySpecBase & {
   readonly authArgs: ReadonlyArray<string>;
   readonly env?: NodeJS.ProcessEnv;
   readonly parseAuth: (input: SourceControlAuthProbeInput) => SourceControlProviderAuth;
+  /** What to say when the auth check runs out of time. */
+  readonly authTimedOutDetail?: string;
   /** Optional custom auth probe used after CLI and prerequisite checks pass. */
   readonly probeAuth?: (input: {
     readonly process: VcsProcess.VcsProcessShape;
@@ -410,7 +412,11 @@ export function probeSourceControlProvider(input: {
           Effect.catch((cause) =>
             Effect.succeed({
               ...item,
-              auth: unknownAuth(Option.getOrUndefined(detailFromCause(cause))),
+              auth: unknownAuth(
+                cause._tag === "VcsProcessTimeoutError" && spec.authTimedOutDetail !== undefined
+                  ? spec.authTimedOutDetail
+                  : Option.getOrUndefined(detailFromCause(cause)),
+              ),
             } satisfies SourceControlProviderDiscoveryItem),
           ),
         );

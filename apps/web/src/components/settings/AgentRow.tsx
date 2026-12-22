@@ -45,6 +45,7 @@ export function AgentRow({
   tone = "none",
   dimmed = false,
   actions,
+  actionsBelow = false,
   trailing,
   expanded = false,
   onToggle,
@@ -66,6 +67,8 @@ export function AgentRow({
   /** Quiets the logo and the name: an agent that is turned off. */
   readonly dimmed?: boolean;
   readonly actions?: ReactNode;
+  /** Gives the actions a full-width line under the name, for a sign-in code. */
+  readonly actionsBelow?: boolean;
   /** After the actions, e.g. the open/close chevron. */
   readonly trailing?: ReactNode;
   readonly expanded?: boolean;
@@ -146,7 +149,12 @@ export function AgentRow({
           </div>
         </div>
         {actions ? (
-          <div className="ml-auto flex min-w-0 max-w-full shrink-0 items-center justify-end gap-2">
+          <div
+            className={cn(
+              "flex min-w-0 shrink-0 items-center gap-2",
+              actionsBelow ? "w-full" : "ml-auto max-w-full justify-end",
+            )}
+          >
             {actions}
           </div>
         ) : null}

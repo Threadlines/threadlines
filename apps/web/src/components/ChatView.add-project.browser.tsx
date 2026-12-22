@@ -1509,6 +1509,92 @@ describe("ChatView (full app): add project", () => {
     }
   });
 
+  it.each([
+    { kind: "github", label: "GitHub", executable: "gh", host: "github.acme.internal" },
+    // gh lists no account for an environment token while it's offline.
+    {
+      kind: "github",
+      label: "GitHub",
+      executable: "gh",
+      host: "ghe.token.internal",
+      listed: false,
+    },
+    { kind: "gitlab", label: "GitLab", executable: "glab", host: "gitlab.acme.internal" },
+  ])(
+    "doesn't browse $kind.com when the only sign-in is $host and it's offline",
+    async (testCase) => {
+      const { host, listed = true, ...tool } = testCase;
+      const listCalls: Array<unknown> = [];
+      const detail = `Couldn't reach ${host} (no such host).`;
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: createSnapshotForTargetUser({
+          targetMessageId: "msg-user-enterprise-offline" as MessageId,
+          targetText: "enterprise offline",
+        }),
+        configureFixture: (nextFixture) =>
+          withPrimaryCapabilities(nextFixture, { sourceControlMultiHostBrowse: true }),
+        resolveRpc: (body) => {
+          if (body._tag === WS_METHODS.serverDiscoverSourceControl) {
+            return {
+              versionControlSystems: [],
+              sourceControlProviders: [
+                {
+                  ...tool,
+                  status: "available",
+                  version: Option.some("2.108.0"),
+                  installHint: `Install ${tool.label} CLI.`,
+                  detail: Option.none(),
+                  auth: {
+                    status: "unknown",
+                    account: Option.none(),
+                    host: Option.some(host),
+                    detail: Option.some(detail),
+                    accounts: !listed
+                      ? []
+                      : [
+                          {
+                            host,
+                            account: Option.some("corp"),
+                            status: "unknown",
+                            active: true,
+                            source: "cli",
+                            detail: Option.some(detail),
+                          },
+                        ],
+                  },
+                },
+              ],
+            };
+          }
+          if (body._tag === WS_METHODS.sourceControlListRepositories) {
+            listCalls.push(body);
+            return { repositories: [] };
+          }
+          if (body._tag === WS_METHODS.filesystemBrowse) {
+            return { parentPath: "/repo", entries: [] };
+          }
+          return undefined;
+        },
+      });
+
+      try {
+        await waitForServerConfigToApply();
+        await page.getByTestId("sidebar-add-project-trigger").click();
+        const dialog = page.getByTestId("add-project-dialog");
+        const title = dialog.getByText(`${tool.label} repository`, { exact: true });
+        await expect.element(title).toBeVisible();
+        const row = title.element().closest<HTMLElement>("[data-disabled]");
+        expect(row).not.toBeNull();
+        await page.elementLocator(row!).getByRole("button", { name: "Setup Required" }).hover();
+        await expect.element(page.getByText(detail)).toBeVisible();
+        expect(listCalls).toEqual([]);
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
   it("hides multi-host switcher and non-GitHub repository browsing on older servers without sourceControlMultiHostBrowse", async () => {
     const listCalls: Array<{ provider: string; host?: string }> = [];
     const mounted = await mountChatView({

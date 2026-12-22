@@ -982,7 +982,11 @@ export const make = Effect.fn("makeGitHubIssueProvider")(function* (
           provider: PROVIDER_KIND,
           host,
           account: account.account,
-          status: account.authenticated ? "ready" : "unauthenticated",
+          status: account.authenticated
+            ? "ready"
+            : account.unreachable
+              ? "failed"
+              : "unauthenticated",
           detail: account.authenticated
             ? null
             : (account.error ?? "Run `gh auth login` to authenticate this GitHub account."),
@@ -993,12 +997,13 @@ export const make = Effect.fn("makeGitHubIssueProvider")(function* (
         const host = resolveHost(workspaceHost);
         if (!coveredHosts.has(host)) {
           coveredHosts.add(host);
+          const unreachable = parsed.unreachableHosts?.get(host);
           discovered.push({
             provider: PROVIDER_KIND,
             host,
             account: null,
-            status: "unauthenticated",
-            detail: `Sign in to ${host} with GitHub CLI to browse its issues.`,
+            status: unreachable ? "failed" : "unauthenticated",
+            detail: unreachable ?? `Sign in to ${host} with GitHub CLI to browse its issues.`,
           });
         }
       }

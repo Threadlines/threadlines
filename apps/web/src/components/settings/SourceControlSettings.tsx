@@ -239,6 +239,7 @@ import { CompactVersionAdvisory, SourceControlToolProgress } from "./CompactVers
 import { IssueTrackersSection } from "./IssueTrackersSection";
 import { AzureDevOpsSignInAction, AzureDevOpsSignInStatus } from "./AzureDevOpsSignInAction";
 import { GitHubSignInAction, GitHubSignInStatus } from "./GitHubSignInAction";
+import { hasUncheckedSignIn, SignInCheckAgainAction } from "./SignInCheckAgainAction";
 import {
   AzureDevOpsHostAuthDialog,
   BitbucketCredentialsDialog,
@@ -337,6 +338,11 @@ function isProviderDiscoveryItem(
   item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem,
 ): item is SourceControlProviderDiscoveryItem {
   return "auth" in item;
+}
+
+/** gh and glab ask the host about each saved sign-in, so being offline leaves it unknown. */
+function checksSignInOnline(item: { readonly kind: string }): boolean {
+  return item.kind === "github" || item.kind === "gitlab";
 }
 
 function isPrimarySourceControlProvider(item: SourceControlProviderDiscoveryItem): boolean {
@@ -537,6 +543,9 @@ function itemSummary({
           </span>
         );
       }
+      if (checksSignInOnline(item) && auth.status === "unknown") {
+        return <span>Your sign-in is still saved. Couldn't check it right now.</span>;
+      }
       return <span>Configured hosts need sign-in.</span>;
     }
 
@@ -600,6 +609,9 @@ function itemSummary({
           tool on the server host to enable pull request features.
         </span>
       );
+    }
+    if (checksSignInOnline(item) && auth.status === "unknown") {
+      return <span>{optionLabel(auth.detail) ?? `Couldn't reach ${item.label}.`}</span>;
     }
     return (
       <span>
@@ -843,11 +855,22 @@ function DiscoveryItemRow({
     item.kind === "azure-devops" &&
     item.status === "available" &&
     azureAuth?.status === "running";
+  // Older servers only sign in to github.com here; any other host just gets
+  // a line saying it's under way.
+  const githubCodeShown =
+    githubBrowserRunning &&
+    (hostAuthSupported ||
+      (auth?.status !== "authenticated" && githubBrowserRunningHost === "github.com"));
+  const signInUnchecked =
+    isProviderDiscoveryItem(item) &&
+    checksSignInOnline(item) &&
+    item.status === "available" &&
+    hasUncheckedSignIn(item.auth);
   const showGitHubSignInAction =
     isProviderDiscoveryItem(item) &&
     item.kind === "github" &&
     item.status === "available" &&
-    (item.auth.status !== "authenticated" || (githubBrowserRunning && hostAuthSupported));
+    (githubCodeShown || item.auth.status === "unauthenticated");
   const showGitHubHostButton =
     hostAuthSupported &&
     isProviderDiscoveryItem(item) &&
@@ -859,6 +882,12 @@ function DiscoveryItemRow({
     isProviderDiscoveryItem(item) &&
     item.kind === "gitlab" &&
     item.status === "available";
+  // A sign-in saved on a host that couldn't be reached counts: signing in there
+  // again won't help, so any sign-in from here is for another host.
+  const addingHost =
+    isProviderDiscoveryItem(item) &&
+    (item.auth.status === "authenticated" ||
+      (item.auth.status === "unknown" && accounts.some((entry) => entry.status === "unknown")));
   const showGiteaAuthButton =
     giteaHostAuthSupported &&
     isProviderDiscoveryItem(item) &&
@@ -894,18 +923,18 @@ function DiscoveryItemRow({
     !azureBrowserRunning &&
     !(hasAzureEntraSignedIn && isAzureEnvPatActive);
 
-  const hasGitHubCloudSignedIn =
+  const hasGitHubCloudSignIn =
     isProviderDiscoveryItem(item) &&
     item.kind === "github" &&
-    (accounts.some((entry) => entry.host === "github.com" && entry.status === "authenticated") ||
+    (accounts.some((entry) => entry.host === "github.com" && entry.status !== "unauthenticated") ||
       (accounts.length === 0 &&
         item.auth.status === "authenticated" &&
         optionLabel(item.auth.host) === "github.com"));
 
-  const hasGitLabCloudSignedIn =
+  const hasGitLabCloudSignIn =
     isProviderDiscoveryItem(item) &&
     item.kind === "gitlab" &&
-    (accounts.some((entry) => entry.host === "gitlab.com" && entry.status === "authenticated") ||
+    (accounts.some((entry) => entry.host === "gitlab.com" && entry.status !== "unauthenticated") ||
       (accounts.length === 0 &&
         item.auth.status === "authenticated" &&
         optionLabel(item.auth.host) === "gitlab.com"));
@@ -1007,7 +1036,10 @@ function DiscoveryItemRow({
     initialBitbucketAuthType === "api-token"
       ? (optionLabel(savedBitbucketEntry?.account ?? Option.none()) ?? "")
       : "";
-  const stackRowActions = showGitHubSignInAction || azureBrowserRunning;
+  const showAzureCode = azureBrowserRunning && !azureDialogOpen;
+  // A sign-in code takes the row's full width, under the name.
+  const codeShown = githubCodeShown || showAzureCode;
+  const stackRowActions = showGitHubSignInAction || signInUnchecked;
   const azureBrowserFailureMessage =
     azureDevOpsHostAuthSupported &&
     isProviderDiscoveryItem(item) &&
@@ -1024,9 +1056,11 @@ function DiscoveryItemRow({
         <div
           className={cn(
             "flex gap-3",
-            stackRowActions
-              ? "flex-col sm:flex-row sm:items-center sm:justify-between"
-              : "items-start justify-between sm:items-center",
+            codeShown
+              ? "flex-col"
+              : stackRowActions
+                ? "flex-col sm:flex-row sm:items-center sm:justify-between"
+                : "items-start justify-between sm:items-center",
           )}
         >
           <div className="min-w-0 flex-1 space-y-1">
@@ -1063,7 +1097,11 @@ function DiscoveryItemRow({
           <div
             className={cn(
               "flex shrink-0 flex-wrap items-center gap-2",
-              stackRowActions ? "w-full sm:w-auto sm:justify-end" : "justify-end pt-0.5 sm:pt-0",
+              codeShown
+                ? "w-full"
+                : stackRowActions
+                  ? "w-full sm:w-auto sm:justify-end"
+                  : "justify-end pt-0.5 sm:pt-0",
             )}
           >
             {isProviderDiscoveryItem(item) &&
@@ -1088,11 +1126,14 @@ function DiscoveryItemRow({
                 }
               />
             ) : null}
-            {azureBrowserRunning && !azureDialogOpen ? (
+            {showAzureCode ? (
               <AzureDevOpsSignInAction
                 key={`azure:${environmentId ?? "primary"}`}
                 environmentId={environmentId}
               />
+            ) : null}
+            {signInUnchecked && !githubCodeShown ? (
+              <SignInCheckAgainAction service={item.label} environmentId={environmentId} />
             ) : null}
             {showGitHubHostButton ? (
               <Button
@@ -1100,16 +1141,14 @@ function DiscoveryItemRow({
                 size="xs"
                 variant="outline"
                 aria-label={
-                  item.auth.status === "authenticated"
-                    ? "Add GitHub host"
-                    : "Sign in to GitHub Enterprise or with a token"
+                  addingHost ? "Add GitHub host" : "Sign in to GitHub Enterprise or with a token"
                 }
                 onClick={() => {
                   setActionError(null);
                   setGitHubDialogOpen(true);
                 }}
               >
-                {item.auth.status === "authenticated" ? "Add host" : "Other host"}
+                {addingHost ? "Add host" : "Other host"}
               </Button>
             ) : null}
             {showGitLabAuthButton ? (
@@ -1117,15 +1156,13 @@ function DiscoveryItemRow({
                 type="button"
                 size="xs"
                 variant="outline"
-                aria-label={
-                  item.auth.status === "authenticated" ? "Add GitLab host" : "Sign in to GitLab"
-                }
+                aria-label={addingHost ? "Add GitLab host" : "Sign in to GitLab"}
                 onClick={() => {
                   setActionError(null);
                   setGitLabDialogOpen(true);
                 }}
               >
-                {item.auth.status === "authenticated" ? "Add host" : "Sign in"}
+                {addingHost ? "Add host" : "Sign in"}
               </Button>
             ) : null}
             {showAzureAuthButton ? (
@@ -1225,8 +1262,8 @@ function DiscoveryItemRow({
           open={githubDialogOpen}
           onOpenChange={setGitHubDialogOpen}
           environmentId={environmentId}
-          defaultHost={hasGitHubCloudSignedIn ? "" : "github.com"}
-          isAddingHost={item.auth.status === "authenticated"}
+          defaultHost={addingHost && hasGitHubCloudSignIn ? "" : "github.com"}
+          isAddingHost={addingHost}
         />
       ) : null}
       {isProviderDiscoveryItem(item) && item.kind === "gitlab" && hostAuthSupported ? (
@@ -1234,8 +1271,8 @@ function DiscoveryItemRow({
           open={gitlabDialogOpen}
           onOpenChange={setGitLabDialogOpen}
           environmentId={environmentId}
-          defaultHost={hasGitLabCloudSignedIn ? "" : "gitlab.com"}
-          isAddingHost={item.auth.status === "authenticated"}
+          defaultHost={addingHost && hasGitLabCloudSignIn ? "" : "gitlab.com"}
+          isAddingHost={addingHost}
         />
       ) : null}
       {isProviderDiscoveryItem(item) && item.kind === "gitea" && giteaHostAuthSupported ? (

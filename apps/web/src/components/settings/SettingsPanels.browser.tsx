@@ -131,6 +131,7 @@ import { useSettingsSearchActive } from "./SettingsSearchField";
 import { SettingsSidebarNav } from "./SettingsSidebarNav";
 import { useSettingsSearchStore } from "./settingsSearchStore";
 import { placePage } from "@threadlines/shared/appPlaces";
+import { GitHubSignInAction } from "./GitHubSignInAction";
 import { SettingsGroup } from "./settingsLayout";
 import {
   SettingsAvailabilityProvider,
@@ -5936,7 +5937,8 @@ describe("SourceControlSettingsPanel discovery states", () => {
           ...state,
           githubAuth: { status: "running", verificationUrl, userCode: "ABCD-1234", message: null },
         };
-        return state.githubAuth;
+        // The code comes from a later poll, after the row has made room for it.
+        return { ...state.githubAuth, verificationUrl: null, userCode: null };
       },
       cancelGitHubAuth: cancel,
     });
@@ -5948,15 +5950,16 @@ describe("SourceControlSettingsPanel discovery states", () => {
     await expect.element(page.getByText("Checking the installed Git version…")).toBeVisible();
     await page.getByRole("button", { name: "Sign in to GitHub" }).click();
     await expect.element(page.getByText("ABCD-1234", { exact: true })).toBeVisible();
-    await expect
-      .element(page.getByRole("button", { name: "Open GitHub", exact: true }))
-      .toBeVisible();
-    await expect
-      .poll(() => vi.mocked(window.nativeApi!.shell.openExternal).mock.calls.length)
-      .toBe(1);
-    expect(window.nativeApi!.shell.openExternal).toHaveBeenCalledWith(
-      "https://github.com/login/device",
-    );
+    // The page opens by itself; copying and opening it again are separate.
+    const openExternal = vi.mocked(window.nativeApi!.shell.openExternal);
+    await expect.poll(() => openExternal.mock.calls).toEqual([["https://github.com/login/device"]]);
+    const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+    await page.getByRole("button", { name: "Copy code", exact: true }).click();
+    expect(writeText).toHaveBeenCalledExactlyOnceWith("ABCD-1234");
+    writeText.mockRestore();
+    expect(openExternal).toHaveBeenCalledTimes(1);
+    await page.getByRole("button", { name: "Open GitHub", exact: true }).click();
+    expect(openExternal).toHaveBeenCalledTimes(2);
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await expect.element(page.getByRole("button", { name: "Sign in to GitHub" })).toBeVisible();
     expect(cancel).toHaveBeenCalledOnce();
@@ -5964,9 +5967,280 @@ describe("SourceControlSettingsPanel discovery states", () => {
     await page.getByRole("button", { name: "Sign in to GitHub" }).click();
     await expect.element(page.getByText("ABCD-1234", { exact: true })).toBeVisible();
     await expect
+      .element(page.getByRole("button", { name: "Copy code", exact: true }))
+      .toBeVisible();
+    await expect
       .element(page.getByRole("button", { name: "Open GitHub", exact: true }))
       .not.toBeInTheDocument();
-    expect(window.nativeApi!.shell.openExternal).toHaveBeenCalledTimes(1);
+    expect(window.nativeApi!.shell.openExternal).toHaveBeenCalledTimes(2);
+  });
+
+  it("offers to check again, not to sign in, when GitHub couldn't be reached", async () => {
+    let online = false;
+    setSourceControlDiscoveryStub(async () => ({
+      versionControlSystems: [],
+      sourceControlProviders: [
+        {
+          kind: "github",
+          label: "GitHub",
+          executable: "gh",
+          status: "available",
+          version: Option.some("2.108.0"),
+          installHint: "Install GitHub CLI.",
+          detail: Option.none(),
+          auth: {
+            status: online ? "authenticated" : "unknown",
+            account: online ? Option.some("octocat") : Option.none(),
+            host: Option.some("github.com"),
+            detail: online
+              ? Option.none()
+              : Option.some("Couldn't reach github.com (no such host)."),
+            accounts: [
+              {
+                host: "github.com",
+                account: Option.some("octocat"),
+                status: online ? "authenticated" : "unknown",
+                active: true,
+                source: "cli",
+                detail: online
+                  ? Option.none()
+                  : Option.some("Couldn't reach github.com (no such host)."),
+              },
+            ],
+          },
+        },
+      ],
+    }));
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <SourceControlSettingsPanel />
+      </TestAppProviders>,
+    );
+
+    await expect.element(page.getByText("Couldn't reach github.com (no such host).")).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Sign in to GitHub", exact: true }))
+      .not.toBeInTheDocument();
+    online = true;
+    await page.getByRole("button", { name: "Check again: GitHub sign-in" }).click();
+    await expect.element(page.getByText("Signed in on 1 host.")).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Check again: GitHub sign-in" }))
+      .not.toBeInTheDocument();
+  });
+
+  it.each([
+    { gitHub: "authenticated" as const, signIn: false },
+    { gitHub: "unauthenticated" as const, signIn: true },
+  ])(
+    "offers to check an offline Enterprise host again while github.com is $gitHub",
+    async ({ gitHub, signIn }) => {
+      setSourceControlDiscoveryStub(async () => ({
+        versionControlSystems: [],
+        sourceControlProviders: [
+          {
+            kind: "github",
+            label: "GitHub",
+            executable: "gh",
+            status: "available",
+            version: Option.some("2.108.0"),
+            installHint: "Install GitHub CLI.",
+            detail: Option.none(),
+            auth: {
+              status: gitHub,
+              account: gitHub === "authenticated" ? Option.some("octocat") : Option.none(),
+              host: Option.some("github.com"),
+              detail: Option.none(),
+              accounts: [
+                {
+                  host: "github.com",
+                  account: Option.some("octocat"),
+                  status: gitHub,
+                  active: true,
+                  source: "cli",
+                  detail: Option.none(),
+                },
+                {
+                  host: "ghe.corp.internal",
+                  account: Option.some("octo-corp"),
+                  status: "unknown",
+                  active: true,
+                  source: "cli",
+                  detail: Option.some("Couldn't reach ghe.corp.internal (no such host)."),
+                },
+              ],
+            },
+          },
+        ],
+      }));
+      mounted = await renderWithTestRouter(
+        <TestAppProviders>
+          <SourceControlSettingsPanel />
+        </TestAppProviders>,
+      );
+
+      await expect
+        .element(page.getByRole("button", { name: "Check again: GitHub sign-in" }))
+        .toBeVisible();
+      const signInButton = page.getByRole("button", { name: "Sign in to GitHub", exact: true });
+      if (signIn) {
+        await expect.element(signInButton).toBeVisible();
+      } else {
+        await expect.element(signInButton).not.toBeInTheDocument();
+      }
+    },
+  );
+
+  it("offers to check again, not to sign in, when GitLab couldn't be reached", async () => {
+    const envId = EnvironmentId.make("env-gitlab-offline");
+    writePrimaryEnvironmentDescriptor({
+      environmentId: envId,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.1.0",
+      capabilities: { repositoryIdentity: true, sourceControlHostAuth: true },
+    });
+    const detail = "Couldn't reach gitlab.com (no such host).";
+    setSourceControlDiscoveryStub(
+      async () => ({
+        versionControlSystems: [],
+        sourceControlProviders: [
+          {
+            kind: "gitlab",
+            label: "GitLab",
+            executable: "glab",
+            status: "available",
+            version: Option.some("1.140.0"),
+            installHint: "Install GitLab CLI.",
+            detail: Option.none(),
+            auth: {
+              status: "unknown",
+              account: Option.none(),
+              host: Option.some("gitlab.com"),
+              detail: Option.some(detail),
+              accounts: [
+                {
+                  host: "gitlab.com",
+                  account: Option.none(),
+                  status: "unknown",
+                  source: "cli",
+                  detail: Option.some(detail),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      undefined,
+      {},
+      envId,
+    );
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <SourceControlSettingsPanel />
+      </TestAppProviders>,
+    );
+
+    await expect.element(page.getByText(detail)).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Check again: GitLab sign-in" }))
+      .toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Sign in to GitLab", exact: true }))
+      .not.toBeInTheDocument();
+    // A blank host must not send another host's token to gitlab.com.
+    await page.getByRole("button", { name: "Add GitLab host" }).click();
+    await page.getByLabelText("Personal access token").fill("glpat-corp");
+    const submit = page.getByRole("button", { name: "Verify and sign in" });
+    await expect.element(submit).toBeDisabled();
+    await page.getByLabelText("Hostname").fill("gitlab.acme.internal");
+    await expect.element(submit).toBeEnabled();
+  });
+
+  it("opens a sign-in's page once, whichever control is on screen when the code arrives", async () => {
+    const idle = { status: "idle", verificationUrl: null, userCode: null, message: null } as const;
+    const waiting = { ...idle, status: "running" } as const;
+    const ready = {
+      ...waiting,
+      verificationUrl: "https://github.com/login/device",
+      userCode: "ABCD-1234",
+    };
+    let githubAuth: SourceControlSetupState["githubAuth"] = idle;
+    const startGitHubAuth = vi.fn(async () => (githubAuth = waiting));
+    setSourceControlDiscoveryStub(
+      async () => ({ versionControlSystems: [], sourceControlProviders: [] }),
+      undefined,
+      { getSourceControlSetup: async () => ({ tools: [], githubAuth }), startGitHubAuth },
+    );
+    function Controls() {
+      const [shown, setShown] = useState<"dialog" | "row" | "both">("dialog");
+      return (
+        <>
+          <button type="button" onClick={() => setShown("row")}>
+            Close dialog
+          </button>
+          <button type="button" onClick={() => setShown("both")}>
+            Open dialog
+          </button>
+          {shown === "row" ? null : <GitHubSignInAction key="dialog" buttonLabel="Dialog" />}
+          {/* The settings row follows whichever host the server says is signing in. */}
+          {shown === "dialog" ? null : (
+            <GitHubSignInAction key="row" host={githubAuth.host ?? undefined} buttonLabel="Row" />
+          )}
+        </>
+      );
+    }
+    mounted = await renderWithTestRouter(
+      <TestAppProviders>
+        <Controls />
+      </TestAppProviders>,
+    );
+    const openExternal = vi.mocked(window.nativeApi!.shell.openExternal);
+
+    // The dialog closes before the code arrives.
+    await page.getByText("Dialog", { exact: true }).click();
+    await expect.element(page.getByText("Getting a code from GitHub…")).toBeVisible();
+    await page.getByText("Close dialog").click();
+    githubAuth = ready;
+    await expect.element(page.getByText("ABCD-1234", { exact: true })).toBeVisible();
+    await expect.poll(() => openExternal.mock.calls.length).toBe(1);
+
+    // That attempt fails, and the retry comes from the other control.
+    githubAuth = { ...idle, status: "failed", message: "The code expired." };
+    await expect.element(page.getByText("The code expired.")).toBeVisible();
+    await page.getByText("Open dialog").click();
+    await page.getByText("Dialog", { exact: true }).click();
+    await expect.poll(() => startGitHubAuth.mock.calls.length).toBe(2);
+    githubAuth = ready;
+    await expect
+      .poll(() => page.getByText("ABCD-1234", { exact: true }).elements().length, {
+        timeout: 5_000,
+      })
+      .toBe(2);
+    await expect.poll(() => openExternal.mock.calls.length).toBe(2);
+    await page.getByText("Close dialog").click();
+    await page.getByText("Open dialog").click();
+    expect(openExternal).toHaveBeenCalledTimes(2);
+
+    // The server comes back with a host nobody here asked for.
+    githubAuth = { ...idle, status: "failed", message: "The code expired again." };
+    await expect.element(page.getByText("The code expired again.").first()).toBeVisible();
+    await page.getByText("Row", { exact: true }).click();
+    await expect.poll(() => startGitHubAuth.mock.calls.length).toBe(3);
+    githubAuth = {
+      ...ready,
+      host: "ghe.corp.internal",
+      verificationUrl: "https://ghe.corp.internal/login/device",
+    };
+    await expect
+      .element(page.getByText("Sign-in in progress for ghe.corp.internal.").first())
+      .toBeVisible();
+    await page.getByText("Close dialog").click();
+    await expect.element(page.getByText("ABCD-1234", { exact: true })).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Open ghe.corp.internal" }))
+      .toBeVisible();
+    expect(openExternal).toHaveBeenCalledTimes(2);
   });
 
   it("shows skeleton sections while the first source control scan is pending", async () => {

@@ -521,7 +521,8 @@ export const make = Effect.fn("makeGitLabIssueProvider")(function* (
           provider: PROVIDER_KIND,
           host,
           account: entry.account,
-          status: entry.account !== null ? "ready" : "unauthenticated",
+          status:
+            entry.account !== null ? "ready" : entry.unreachable ? "failed" : "unauthenticated",
           detail:
             entry.account !== null
               ? null

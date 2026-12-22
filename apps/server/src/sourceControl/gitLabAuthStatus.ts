@@ -1,7 +1,11 @@
+import { failedRequestDetail, serverErrorDetail } from "./unansweredHost.ts";
+
 const HOST_LINE_PATTERN = /^(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?|\[[a-f0-9:.]+\])(?::\d+)?$/iu;
 const LOGGED_IN_PATTERN = /Logged in to .+? as\s+([^\s(]+)/iu;
 const GIT_PROTOCOL_PATTERN = /Git operations for .+? configured to use\s+(https|ssh)\s+protocol/iu;
 const ENV_TOKEN_HINT_PATTERN = /\b(?:GITLAB_TOKEN|GLAB_TOKEN|OAUTH_TOKEN|GITLAB_ACCESS_TOKEN)\b/u;
+const NO_TOKEN_LINE_PATTERN = /^\S\s+no token\b/iu;
+const SERVER_ERROR_PATTERN = /\bhttps?:\/\/\S+: (5\d\d)\b/iu;
 const TOKEN_LINE_PATTERN = /^[✓✔✗x!-*\s]*token(?:\s+found|\s+scopes?)?:/iu;
 
 export interface GitLabAuthStatusHost {
@@ -10,6 +14,19 @@ export interface GitLabAuthStatusHost {
   readonly preferredProtocol?: "ssh" | "https";
   readonly error?: string | null;
   readonly source?: "cli" | "env";
+  /** Nobody has signed in here. glab lists gitlab.com even then. */
+  readonly noToken?: true;
+  /** The host never answered, so the saved sign-in may still be good. */
+  readonly unreachable?: true;
+}
+
+/** What to say when the host never answered, and null when it did. */
+function unreachableDetail(host: string, error: string | null): string | null {
+  if (error === null) return null;
+  const failedRequest = failedRequestDetail(host, error);
+  if (failedRequest !== null) return failedRequest;
+  const serverError = SERVER_ERROR_PATTERN.exec(error)?.[1];
+  return serverError ? serverErrorDetail(host, serverError) : null;
 }
 
 function firstHostErrorLine(lines: ReadonlyArray<string>): string | null {
@@ -38,7 +55,12 @@ export function parseGitLabAuthStatusHosts(text: string): ReadonlyArray<GitLabAu
     const rawProtocol = GIT_PROTOCOL_PATTERN.exec(joined)?.[1]?.trim().toLowerCase();
     const preferredProtocol =
       rawProtocol === "ssh" || rawProtocol === "https" ? rawProtocol : undefined;
-    const error = account === null ? firstHostErrorLine(currentLines) : null;
+    const hostError = account === null ? firstHostErrorLine(currentLines) : null;
+    const noToken =
+      account === null && currentLines.some((line) => NO_TOKEN_LINE_PATTERN.test(line));
+    // glab goes online even with no token to check, and that request can fail too.
+    const noAnswer = noToken ? null : unreachableDetail(currentHost, hostError);
+    const error = noAnswer ?? hostError;
     const source: "cli" | "env" = ENV_TOKEN_HINT_PATTERN.test(joined) ? "env" : "cli";
     hosts.push({
       host: currentHost,
@@ -46,6 +68,8 @@ export function parseGitLabAuthStatusHosts(text: string): ReadonlyArray<GitLabAu
       ...(preferredProtocol !== undefined ? { preferredProtocol } : {}),
       ...(error !== null ? { error } : {}),
       ...(source === "env" ? { source } : {}),
+      ...(noToken ? { noToken: true as const } : {}),
+      ...(noAnswer !== null ? { unreachable: true as const } : {}),
     });
     currentHost = null;
     currentLines = [];
