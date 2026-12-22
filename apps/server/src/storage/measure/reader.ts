@@ -10,6 +10,7 @@ import { StringDecoder } from "node:string_decoder";
 
 import * as Schema from "effect/Schema";
 
+import { HELPER_CWD } from "../../preview/processCwd.ts";
 import {
   ReaderMessage,
   type FolderMeasured,
@@ -87,6 +88,7 @@ export class FolderReader {
   /** The server's own `storage-scan-worker`, forked as DictationEngine forks its worker. */
   static forkWorker(entry: string, limits: ReaderLimits = {}): FolderReader {
     const child = NodeChildProcess.fork(entry, ["storage-scan-worker"], {
+      cwd: HELPER_CWD,
       execPath: process.execPath,
       // Not inherited: `node --watch src/bin.ts` would hand the worker a watch of its own.
       execArgv: [],
@@ -112,6 +114,7 @@ export class FolderReader {
 
   static startHelper(path: string, limits: ReaderLimits = {}): FolderReader {
     const child = NodeChildProcess.spawn(path, [], {
+      cwd: HELPER_CWD,
       stdio: ["pipe", "pipe", "ignore"],
       windowsHide: true,
     });

@@ -11,6 +11,12 @@ import type { PreviewLocalServer } from "@threadlines/contracts";
 
 const CWD_LOOKUP_TIMEOUT_MS = 3_000;
 
+/**
+ * Where this server's helper programs run. In its own folder, which can be a
+ * project, each of them would look like a program that is using it.
+ */
+export const HELPER_CWD = NodePath.parse(process.execPath).root;
+
 export interface LocalServerWorktreeEntry {
   readonly path: string;
   readonly branch: string | null;
@@ -176,10 +182,28 @@ export async function readProcessCwdsStrict(
   });
 }
 
+/** The git commands this server runs itself, in `lsof -FpRcn` output. */
+export function parseLsofOwnGit(output: string, serverPid: number): Set<number> {
+  const own = new Set<number>();
+  let pid = 0;
+  let parent = 0;
+  for (const line of output.split("\n")) {
+    if (line.startsWith("p")) [pid, parent] = [Number(line.slice(1)), 0];
+    else if (line.startsWith("R")) parent = Number(line.slice(1));
+    else if (line === "cgit" && parent === serverPid) own.add(pid);
+  }
+  return own;
+}
+
+/** The same from `/proc/<pid>/stat`: `<pid> (<name>) <state> <parent> ...`. */
+export const isOwnGitStat = (stat: string, serverPid: number) =>
+  new RegExp(`^\\d+ \\(git\\) \\S ${serverPid} `, "u").test(stat);
+
 /**
  * The working directory of every process this user runs, so work started
  * outside Threadlines is seen too. `complete: false` when one of them can't be
- * read. Empty on Windows, which doesn't expose working directories.
+ * read. Empty on Windows, which doesn't expose working directories. Leaves out
+ * the short git commands this server runs in projects all day.
  */
 export async function readUserProcessCwdsStrict(): Promise<StrictProcessCwdsResult> {
   const uid = process.getuid?.();
@@ -196,7 +220,9 @@ export async function readUserProcessCwdsStrict(): Promise<StrictProcessCwdsResu
           try {
             // Root owns the entry of a program that hides itself, such as ssh-agent.
             if ((await NodeFs.stat(`/proc/${pid}`)).uid !== uid) return;
-            cwds.set(pid, await NodeFs.readlink(`/proc/${pid}/cwd`));
+            const cwd = await NodeFs.readlink(`/proc/${pid}/cwd`);
+            const stat = await NodeFs.readFile(`/proc/${pid}/stat`, "utf8");
+            if (!isOwnGitStat(stat, process.pid)) cwds.set(pid, cwd);
           } catch {
             const state = await NodeFs.readFile(`/proc/${pid}/stat`, "utf8").catch(() => null);
             // One that ended has no working directory, even before it is reaped.
@@ -212,7 +238,7 @@ export async function readUserProcessCwdsStrict(): Promise<StrictProcessCwdsResu
       execFile(
         command,
         [...args],
-        { encoding: "utf8", timeout: 15_000, maxBuffer: 32_000_000 },
+        { cwd: HELPER_CWD, encoding: "utf8", timeout: 15_000, maxBuffer: 32_000_000 },
         (error, stdout) => {
           const exitedWithCode = typeof (error as { code?: unknown } | null)?.code === "number";
           resolve(error !== null && (!exitedWithCode || error.killed === true) ? null : stdout);
@@ -220,9 +246,11 @@ export async function readUserProcessCwdsStrict(): Promise<StrictProcessCwdsResu
       );
     });
   const listed = await run("ps", ["-U", String(uid), "-o", "pid=,stat="]);
-  const open = await run("lsof", ["-a", "-u", String(uid), "-d", "cwd", "-Fn"]);
+  const open = await run("lsof", ["-a", "-u", String(uid), "-d", "cwd", "-FRcn"]);
   if (listed === null || open === null) return { complete: false, cwds: new Map() };
   const cwds = parseLsofCwds(open);
+  const ownGit = parseLsofOwnGit(open, process.pid);
+  for (const pid of ownGit) cwds.delete(pid);
   const rows = listed.split("\n").flatMap((line) => {
     const [pid, state] = line.trim().split(/\s+/u);
     return pid && state && !state.startsWith("Z") ? [Number(pid)] : [];
@@ -230,7 +258,9 @@ export async function readUserProcessCwdsStrict(): Promise<StrictProcessCwdsResu
   const complete =
     rows.length > 0 &&
     cwds.size > 0 &&
-    rows.every((pid) => cwds.has(pid) || pid === process.pid || !isPidAlive(pid));
+    rows.every(
+      (pid) => cwds.has(pid) || ownGit.has(pid) || pid === process.pid || !isPidAlive(pid),
+    );
   return { complete, cwds };
 }
 

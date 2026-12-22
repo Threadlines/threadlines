@@ -10,6 +10,7 @@ import * as NodeOs from "node:os";
 import * as Effect from "effect/Effect";
 import * as Semaphore from "effect/Semaphore";
 
+import { HELPER_CWD } from "../preview/processCwd.ts";
 import { removeTree, type FolderIdentity, type RemoveResult } from "./removeFolder.ts";
 
 export interface RemoveRequest {
@@ -53,6 +54,7 @@ export const makeRemoveWorker = Effect.gen(function* () {
 
   const start = () => {
     const child = childProcess.fork(process.argv[1] ?? "", ["storage-remove-worker"], {
+      cwd: HELPER_CWD,
       execPath: process.execPath,
       execArgv: [],
       env: {

@@ -17,6 +17,8 @@ import * as NodePath from "node:path";
 import type { StorageDrive } from "@threadlines/contracts";
 import { runWindowsPowerShellQuery } from "@threadlines/shared/windowsPowerShellWorker";
 
+import { HELPER_CWD } from "../../preview/processCwd.ts";
+
 const COMMAND_TIMEOUT_MS = 3_000;
 const WINDOWS_QUERY_TIMEOUT_MS = 5_000;
 const WINDOWS_LIST_KEPT_MS = 5 * 60_000;
@@ -26,7 +28,12 @@ function run(command: string, args: ReadonlyArray<string>): Promise<string | nul
     NodeChildProcess.execFile(
       command,
       [...args],
-      { timeout: COMMAND_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
+      {
+        cwd: HELPER_CWD,
+        timeout: COMMAND_TIMEOUT_MS,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+      },
       (error, stdout) => resolve(error ? null : stdout),
     );
   });

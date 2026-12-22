@@ -2,6 +2,7 @@
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 
+import { HELPER_CWD } from "../../preview/processCwd.ts";
 import type { ProcessRunnerShape } from "../../processRunner.ts";
 
 export type RunTool = (
@@ -24,7 +25,7 @@ export const makeRunTool =
         command,
         args,
         timeout: options?.timeout ?? "20 seconds",
-        ...(options?.cwd ? { cwd: options.cwd } : {}),
+        cwd: options?.cwd ?? HELPER_CWD,
         outputMode: "truncate",
       })
       .pipe(

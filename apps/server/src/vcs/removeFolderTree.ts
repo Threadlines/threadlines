@@ -43,7 +43,7 @@ export async function readMountPoints(
     return parseMountPoints(await PlainFs.readFile("/proc/self/mountinfo", "utf8"), platform);
   }
   return new Promise((resolve, reject) => {
-    execFile("/sbin/mount", { encoding: "utf8", timeout: 5_000 }, (error, stdout) => {
+    execFile("/sbin/mount", { cwd: "/", encoding: "utf8", timeout: 5_000 }, (error, stdout) => {
       if (error) reject(error);
       else resolve(parseMountPoints(stdout, platform));
     });
