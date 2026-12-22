@@ -15,6 +15,7 @@ import {
 import { Button } from "../ui/button";
 import { pushNavigationPolicy, readBrowserSiteAccess } from "./browserApprovals";
 import { clearPageUserEdit, notePageRendererGone } from "./browserLifecycle";
+import { closeBrowserTab } from "./closeBrowserTab";
 import type { BrowserViewport } from "./pageSizes";
 import { useBrowserLiveStore } from "../../browserLiveStore";
 import { isElectron } from "../../env";
@@ -440,6 +441,16 @@ export function PreviewTabFrame({
       setCrashed(true);
       publishNav(false);
     };
+    // The page closed itself (`window.close()`). Electron has already destroyed
+    // it, so a tab left behind would be blank and answer nothing.
+    const onPageClosed = () => {
+      const projectId =
+        useBrowserLiveStore.getState().liveByThreadKey[scopedThreadKey(threadRef)]?.projectId ??
+        null;
+      if (closeBrowserTab(threadRef, projectId, tab.id)) {
+        useBrowserPanelStore.getState().setBrowserOpen(threadRef, false);
+      }
+    };
 
     webview.addEventListener("did-attach", attachIfReady);
     webview.addEventListener("dom-ready", onDomReady);
@@ -450,6 +461,7 @@ export function PreviewTabFrame({
     webview.addEventListener("did-start-loading", onStart);
     webview.addEventListener("did-stop-loading", onStop);
     webview.addEventListener("render-process-gone", onCrash);
+    webview.addEventListener("close", onPageClosed);
     attachIfReady();
     return () => {
       disposed = true;
@@ -464,6 +476,7 @@ export function PreviewTabFrame({
       webview.removeEventListener("did-start-loading", onStart);
       webview.removeEventListener("did-stop-loading", onStop);
       webview.removeEventListener("render-process-gone", onCrash);
+      webview.removeEventListener("close", onPageClosed);
       if (attachedId !== null) {
         void window.desktopBridge?.previewDetach?.({ webContentsId: attachedId });
       }

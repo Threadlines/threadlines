@@ -614,6 +614,63 @@ describe("PreviewTabFrame attach and initial load", () => {
     }
   });
 
+  it("closes the tab when its page closes itself, and the panel with the last one", async () => {
+    window.desktopBridge = {
+      previewAttach: vi.fn(async () => ({
+        url: "about:blank",
+        title: "",
+        loading: false,
+        controlEpoch: 0,
+      })),
+      previewDetach: vi.fn(async () => {}),
+    } as unknown as NonNullable<typeof window.desktopBridge>;
+
+    const review = { ...makeBrowserTab(), url: "http://localhost:4100/review" };
+    const docs = { ...makeBrowserTab(), url: "https://example.com/docs" };
+    useBrowserPanelStore.setState({
+      browserStateByThreadKey: {
+        [scopedThreadKey(THREAD)]: { open: true, tabs: [review, docs], activeTabId: review.id },
+      },
+    });
+    const panel = () =>
+      useBrowserPanelStore.getState().browserStateByThreadKey[scopedThreadKey(THREAD)];
+    const screen = await render(
+      <>
+        {[review, docs].map((tab) => (
+          <PreviewTabFrame
+            key={tab.id}
+            tab={tab}
+            threadRef={THREAD}
+            partition={PARTITION}
+            scope={PARTITION}
+            isActive={tab === review}
+            mode={tab === review ? "visible" : "hidden"}
+            viewport={tab.viewport}
+            zoomFactor={1}
+            colorScheme="dark"
+          />
+        ))}
+      </>,
+    );
+    try {
+      const closePage = (tabId: string) =>
+        document
+          .querySelector(`[data-testid="browser-frame-${tabId}"] webview`)!
+          .dispatchEvent(new Event("close"));
+
+      closePage(review.id);
+      expect(panel()?.tabs.map((tab) => tab.id)).toEqual([docs.id]);
+      expect(panel()?.activeTabId).toBe(docs.id);
+      expect(panel()?.open).toBe(true);
+
+      closePage(docs.id);
+      expect(panel()?.tabs.map((tab) => tab.url)).toEqual([null]);
+      expect(panel()?.open).toBe(false);
+    } finally {
+      screen.unmount();
+    }
+  });
+
   it("does not overwrite a restored tab title with about:blank", async () => {
     window.desktopBridge = {
       previewAttach: vi.fn(async () => ({
