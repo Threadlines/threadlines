@@ -190,6 +190,13 @@ import {
   ProjectSetupsSnapshot,
 } from "./projectSetup.ts";
 import {
+  ProjectChecksError,
+  ProjectChecksInspectInput,
+  ProjectChecksInspectResult,
+  ProjectChecksTryInput,
+  ProjectChecksTryResult,
+} from "./projectChecks.ts";
+import {
   RelayAccessError,
   RelayAccessSnapshot,
   RelayCancelInviteInput,
@@ -1050,6 +1057,8 @@ export const WS_METHODS = {
   projectSetupsCancel: "projectSetups.cancel",
   projectSetupsDismiss: "projectSetups.dismiss",
   projectSetupsSubscribe: "projectSetups.subscribe",
+  projectChecksInspect: "projectChecks.inspect",
+  projectChecksTry: "projectChecks.try",
 
   // Agents outside Threadlines; owner only.
   outsideAgentsSubscribe: "outsideAgents.subscribe",
@@ -3948,6 +3957,29 @@ export const WsPullRequestsRpcGroup = RpcGroup.make(
   WsPullRequestsRequestReviewersRpc,
 );
 
+export const WsProjectChecksInspectRpc = Rpc.make(WS_METHODS.projectChecksInspect, {
+  payload: ProjectChecksInspectInput,
+  success: ProjectChecksInspectResult,
+  error: ProjectChecksError,
+});
+
+/** One value, when the command ends. A stream so that leaving it stops the command. */
+export const WsProjectChecksTryRpc = Rpc.make(WS_METHODS.projectChecksTry, {
+  payload: ProjectChecksTryInput,
+  success: ProjectChecksTryResult,
+  error: ProjectChecksError,
+  stream: true,
+});
+
+/**
+ * Setting up a project's check. Its own group, merged into WsRpcGroup, so
+ * WsCoreRpcGroup stays below TypeScript's cap on type work per statement.
+ */
+export const WsProjectChecksRpcGroup = RpcGroup.make(
+  WsProjectChecksInspectRpc,
+  WsProjectChecksTryRpc,
+);
+
 export const WsIssuesRpcGroup = RpcGroup.make(
   WsIssuesListRpc,
   WsIssuesDetailRpc,
@@ -3986,4 +4018,5 @@ export const WsRpcGroup = WsCoreRpcGroup.merge(
   WsSwarmRpcGroup,
   WsPullRequestsRpcGroup,
   WsIssuesRpcGroup,
+  WsProjectChecksRpcGroup,
 );

@@ -279,6 +279,9 @@ import {
   commandForProjectScript,
   nextProjectScriptId,
   projectScriptIdFromCommand,
+  withProjectChecks,
+  WRITE_CHECKS_PROMPT,
+  type ProjectChecksSetup,
 } from "~/projectScripts";
 import { newCommandId, newMessageId, newThreadId } from "~/lib/utils";
 import { formatProviderDriverKindLabel } from "../providerModels";
@@ -5181,6 +5184,35 @@ export default function ChatView(props: ChatViewProps) {
     },
     [activeProject, persistProjectScripts],
   );
+  const saveProjectChecks = useCallback(
+    async (setup: ProjectChecksSetup) => {
+      if (!activeProject) return;
+      if (verifyProjectScript(activeProject.scripts) !== null) {
+        throw new Error("This project already has a check.");
+      }
+      const nextScripts = withProjectChecks(activeProject.scripts, setup);
+      await persistProjectScripts({
+        projectId: activeProject.id,
+        projectCwd: activeProject.cwd,
+        previousScripts: activeProject.scripts,
+        nextScripts,
+        keybinding: null,
+        keybindingCommand: commandForProjectScript(verifyProjectScript(nextScripts)!.id),
+      });
+      toastManager.add({
+        type: "success",
+        title: "Checks are on",
+        description: `${setup.command} runs after every turn with edits.`,
+      });
+    },
+    [activeProject, persistProjectScripts],
+  );
+  const askAgentForChecks = useCallback(() => {
+    if (!activeProject) return;
+    void handleNewThread(scopeProjectRef(activeProject.environmentId, activeProject.id), {
+      initialPrompt: WRITE_CHECKS_PROMPT,
+    });
+  }, [activeProject, handleNewThread]);
   const updateProjectScript = useCallback(
     async (scriptId: string, input: NewProjectScriptInput) => {
       if (!activeProject) return;
@@ -10392,6 +10424,8 @@ export default function ChatView(props: ChatViewProps) {
     onAddProjectScript: saveProjectScript,
     onUpdateProjectScript: updateProjectScript,
     onDeleteProjectScript: deleteProjectScript,
+    onSaveChecks: saveProjectChecks,
+    onAskAgentForChecks: askAgentForChecks,
     onRunVerification:
       canControlVerification && activeVerifyScript !== null ? runThreadVerification : undefined,
     onToggleVerificationPaused:
@@ -10418,6 +10452,19 @@ export default function ChatView(props: ChatViewProps) {
         : undefined,
   });
   const headerBackgroundRuns = useKept(backgroundRuns, sameBackgroundRuns);
+  const findsProjectChecks = useConnectedComputerCapability(environmentId, "projectChecks");
+  const checksProjectId = findsProjectChecks ? (activeProject?.id ?? null) : null;
+  const checksSetup = useMemo(
+    () =>
+      checksProjectId === null
+        ? undefined
+        : {
+            projectRef: scopeProjectRef(environmentId, checksProjectId),
+            onSave: headerHandlers.onSaveChecks,
+            onAskAgent: headerHandlers.onAskAgentForChecks,
+          },
+    [checksProjectId, environmentId, headerHandlers],
+  );
 
   const chatHeader = activeThread ? (
     <ChatHeader
@@ -10487,6 +10534,7 @@ export default function ChatView(props: ChatViewProps) {
       onAddProjectScript={headerHandlers.onAddProjectScript}
       onUpdateProjectScript={headerHandlers.onUpdateProjectScript}
       onDeleteProjectScript={headerHandlers.onDeleteProjectScript}
+      checksSetup={checksSetup}
       verificationPaused={verificationPaused}
       verificationRunning={verificationRunning || isWorking}
       onRunVerification={headerHandlers.onRunVerification}

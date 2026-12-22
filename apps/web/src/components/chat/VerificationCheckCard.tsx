@@ -32,7 +32,7 @@ export interface VerificationActions {
   readonly onKeepTests: (run: OrchestrationVerificationRun) => void;
 }
 
-function formatDurationMs(durationMs: number | null): string {
+export function formatDurationMs(durationMs: number | null): string {
   if (durationMs === null || !Number.isFinite(durationMs) || durationMs < 0) return "0s";
   if (durationMs < 1_000) return `${Math.max(1, Math.round(durationMs))}ms`;
   const totalSeconds = Math.floor(durationMs / 1_000);
@@ -47,7 +47,7 @@ function formatDurationMs(durationMs: number | null): string {
   return seconds === 0 ? `${minutes}m` : `${minutes}m ${seconds}s`;
 }
 
-function formatElapsedSince(startedAt: string, nowMs: number): string {
+export function formatElapsedSince(startedAt: string, nowMs: number): string {
   const startedMs = Date.parse(startedAt);
   if (Number.isNaN(startedMs)) return "0s";
   const elapsedMs = Math.max(0, nowMs - startedMs);

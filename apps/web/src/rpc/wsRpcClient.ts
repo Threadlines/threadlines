@@ -702,6 +702,12 @@ export interface WsRpcClient {
     readonly batchStatus: RpcUnaryMethod<typeof WS_METHODS.movesBatchStatus>;
     readonly respondMany: RpcUnaryMethod<typeof WS_METHODS.movesRespondMany>;
   };
+  /** Finding and trying a project's check command, on servers reporting `projectChecks`. */
+  readonly projectChecks: {
+    readonly inspect: RpcUnaryMethod<typeof WS_METHODS.projectChecksInspect>;
+    /** Unsubscribing stops the command. It never runs again by itself. */
+    readonly tryCommand: RpcInputStreamMethod<typeof WS_METHODS.projectChecksTry>;
+  };
   /**
    * Setting up a project on another computer,
    * on servers whose descriptor reports `projectSetup`: `source` and
@@ -1835,6 +1841,19 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.request((client) => client[WS_METHODS.movesBatchStatus](input)),
       respondMany: (input) =>
         transport.request((client) => client[WS_METHODS.movesRespondMany](input)),
+    },
+    projectChecks: {
+      inspect: (input) =>
+        transport.requestWithReconnectRetry(
+          (client) => client[WS_METHODS.projectChecksInspect](input),
+          { label: WS_METHODS.projectChecksInspect },
+        ),
+      tryCommand: (input, listener, options) =>
+        transport.subscribe((client) => client[WS_METHODS.projectChecksTry](input), listener, {
+          tag: WS_METHODS.projectChecksTry,
+          resubscribe: false,
+          ...(options?.onComplete ? { onComplete: options.onComplete } : {}),
+        }),
     },
     // Every call here is safe to send again: the reads are pure, a start is
     // the same job for the same setupId, and cancel and dismiss repeat as

@@ -2,6 +2,7 @@ import "../../index.css";
 
 import {
   EnvironmentId,
+  ProjectId,
   ThreadId,
   type DesktopBridge,
   type ProjectScript,
@@ -417,42 +418,57 @@ describe("Header window drag press", () => {
     }
   });
 
-  it("still drags from Continue in project while disabled and Add action when no scripts exist", async () => {
-    const bridge = installDesktopDragBridge();
-    const props = buildHeaderProps({
-      activeProjectScripts: [],
-      continueInProjectDisabledReason: "Wait for the current response to finish.",
-    });
-    const mounted = await mountInRouter(() => (
-      <>
-        <ChatHeader {...props} />
-        <input aria-label="Composer stub" />
-      </>
-    ));
+  it.each([
+    ["button", undefined, "dialog"],
+    [
+      "menu",
+      {
+        projectRef: { environmentId: ENVIRONMENT_ID, projectId: ProjectId.make("project-1") },
+        onSave: vi.fn(),
+        onAskAgent: vi.fn(),
+      },
+      "menu",
+    ],
+  ] as const)(
+    "still drags from Continue in project while disabled and the Add action %s when no scripts exist",
+    async (_name, checksSetup, opens) => {
+      const bridge = installDesktopDragBridge();
+      const props = buildHeaderProps({
+        activeProjectScripts: [],
+        continueInProjectDisabledReason: "Wait for the current response to finish.",
+        checksSetup,
+      });
+      const mounted = await mountInRouter(() => (
+        <>
+          <ChatHeader {...props} />
+          <input aria-label="Composer stub" />
+        </>
+      ));
 
-    try {
-      const continueButton = page.getByRole("button", { name: "Continue in project" }).element();
-      const addActionButton = page.getByRole("button", { name: "Add action" }).element();
+      try {
+        const continueButton = page.getByRole("button", { name: "Continue in project" }).element();
+        const addActionButton = page.getByRole("button", { name: "Add action" }).element();
 
-      await dragPointer(continueButton, 30, 8);
-      expect(bridge.setWindowDragging.mock.calls).toEqual([[true], [false]]);
+        await dragPointer(continueButton, 30, 8);
+        expect(bridge.setWindowDragging.mock.calls).toEqual([[true], [false]]);
 
-      bridge.setWindowDragging.mockClear();
-      await dragPointer(addActionButton, 30, 8);
-      expect(bridge.setWindowDragging.mock.calls).toEqual([[true], [false]]);
-      expect(document.querySelector('[role="dialog"]')).toBeNull();
+        bridge.setWindowDragging.mockClear();
+        await dragPointer(addActionButton, 30, 8);
+        expect(bridge.setWindowDragging.mock.calls).toEqual([[true], [false]]);
+        expect(document.querySelector(`[role="${opens}"]`)).toBeNull();
 
-      await userEvent.click(continueButton, { force: true });
-      expect(props.onContinueInProject).not.toHaveBeenCalled();
+        await userEvent.click(continueButton, { force: true });
+        expect(props.onContinueInProject).not.toHaveBeenCalled();
 
-      await userEvent.click(addActionButton);
-      await expect.element(page.getByRole("dialog")).toBeVisible();
-      await userEvent.keyboard("{Escape}");
-    } finally {
-      await mounted.cleanup();
-      bridge.restore();
-    }
-  });
+        await userEvent.click(addActionButton);
+        await expect.element(page.getByRole(opens)).toBeVisible();
+        await userEvent.keyboard("{Escape}");
+      } finally {
+        await mounted.cleanup();
+        bridge.restore();
+      }
+    },
+  );
 
   it("stops an active drag if a dynamic header badge disappears mid-drag", async () => {
     const bridge = installDesktopDragBridge();
