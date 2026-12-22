@@ -378,7 +378,13 @@ export const MuseSessionResult = Schema.Struct({
       snapshot: Schema.optional(
         Schema.NullOr(
           Schema.Struct({
-            state: Schema.Struct({ goal: Schema.optional(Schema.NullOr(MuseGoal)) }),
+            state: Schema.Struct({
+              goal: Schema.optional(Schema.NullOr(MuseGoal)),
+              /** The session's own effort, once one was set. */
+              reasoningEffort: Schema.optional(
+                Schema.NullOr(Schema.Struct({ reasoningEffort: Schema.String })),
+              ),
+            }),
           }),
         ),
       ),
