@@ -25,6 +25,7 @@ import { writePrimaryEnvironmentDescriptor } from "~/environments/primary/contex
 import { resetTestPage } from "~/lib/testPage.browser-harness";
 import { TransportRequestLostError } from "~/rpc/transportError";
 import { toastManager } from "../ui/toast";
+import type { ThreadTerminalGroup } from "../../types";
 import { CommandRequestRow, CommandRunActionsContext } from "./CommandRuns";
 import {
   resetPendingCommandRunRevealsForTests,
@@ -94,7 +95,10 @@ function makeRun(
 function Harness(props: {
   readonly threadId?: ThreadId;
   readonly runs: ReadonlyArray<OrchestrationCommandRun>;
+  readonly requests?: ReadonlyArray<OrchestrationCommandRequest>;
   readonly terminalIds?: ReadonlyArray<string>;
+  readonly terminalGroups?: ReadonlyArray<ThreadTerminalGroup>;
+  readonly measureTerminalCols?: () => Promise<number | null>;
   readonly focusTerminal: (terminalId: string) => void;
 }) {
   const actions = useCommandRunActions({
@@ -105,12 +109,16 @@ function Harness(props: {
     projectCwd: "C:\\repo",
     worktreePath: null,
     terminalIds: props.terminalIds ?? ["default"],
+    terminalGroups: props.terminalGroups ?? [],
+    measureTerminalCols: props.measureTerminalCols ?? (() => Promise.resolve(63)),
     focusTerminal: props.focusTerminal,
     agentLabel: () => "Codex",
   });
   return (
     <CommandRunActionsContext value={actions}>
-      <CommandRequestRow request={REQUEST} />
+      {(props.requests ?? [REQUEST]).map((request) => (
+        <CommandRequestRow key={request.requestId} request={request} />
+      ))}
     </CommandRunActionsContext>
   );
 }
@@ -134,6 +142,82 @@ describe("useCommandRunActions", () => {
     __resetEnvironmentApiOverridesForTests();
     writePrimaryEnvironmentDescriptor(null);
     await resetTestPage();
+  });
+
+  it.each([
+    {
+      name: "the drawer's width, for a new tab and an open one",
+      props: {},
+      sent: { cols: 63, colsFitTerminalIds: ["default"] },
+    },
+    {
+      name: "which open tabs have the drawer to themselves",
+      props: {
+        terminalIds: ["left", "right", "alone"],
+        terminalGroups: [
+          { id: "split", terminalIds: ["left", "right"] },
+          { id: "single", terminalIds: ["alone"] },
+        ],
+      },
+      sent: { cols: 63, colsFitTerminalIds: ["alone"] },
+    },
+    {
+      name: "the default width when the drawer can't be measured",
+      props: { measureTerminalCols: () => Promise.reject(new Error("chunk failed")) },
+      sent: { cols: 120, colsFitTerminalIds: undefined },
+    },
+  ])("sends $name", async ({ props, sent }) => {
+    const start = vi.fn(async (input: CommandRunStartInput) => ({ terminalId: input.terminalId }));
+    installApi(start);
+    const screen = await render(<Harness runs={[]} focusTerminal={vi.fn()} {...props} />);
+    try {
+      await page.getByRole("button", { name: "Put in terminal" }).click();
+      await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+      const { cols, colsFitTerminalIds } = start.mock.calls[0]![0];
+      expect({ cols, colsFitTerminalIds }).toEqual(sent);
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("puts a command in once until the server answers, and another one alongside it", async () => {
+    let answer!: () => void;
+    const answered = new Promise<void>((resolve) => void (answer = resolve));
+    const start = vi.fn(async (input: CommandRunStartInput) => {
+      await answered;
+      return { terminalId: input.terminalId };
+    });
+    installApi(start);
+    let measured!: () => void;
+    const width = new Promise<number>((resolve) => void (measured = () => resolve(63)));
+    const focusTerminal = vi.fn();
+    const other = { ...REQUEST, requestId: CommandRequestId.make("other"), command: "gh pr list" };
+    const screen = await render(
+      <Harness
+        runs={[]}
+        requests={[REQUEST, other]}
+        focusTerminal={focusTerminal}
+        measureTerminalCols={() => width}
+      />,
+    );
+    try {
+      const buttons = page.getByRole("button", { name: "Put in terminal" });
+      // Before the width is known, and while the server has yet to answer.
+      await buttons.nth(0).click();
+      await buttons.nth(0).click();
+      await buttons.nth(1).click();
+      measured();
+      await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(2));
+      await buttons.nth(0).click();
+      answer();
+      await vi.waitFor(() => expect(focusTerminal).toHaveBeenCalledTimes(2));
+      expect(start.mock.calls.map(([input]) => input.command)).toEqual([
+        REQUEST.command,
+        other.command,
+      ]);
+    } finally {
+      await screen.unmount();
+    }
   });
 
   it("opens the terminal as soon as the started run streams in, without double-focusing on RPC resolution", async () => {

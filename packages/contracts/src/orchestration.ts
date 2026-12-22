@@ -2236,6 +2236,11 @@ export const CommandRunStartInput = Schema.Struct({
   env: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   cols: Schema.optional(PositiveInt),
   rows: Schema.optional(PositiveInt),
+  /**
+   * The open tabs this device shows `cols` wide: one an `insert` goes into
+   * takes that width first. For any other, `cols` and `rows` only size a new shell.
+   */
+  colsFitTerminalIds: Schema.optional(TerminalReuseIds),
 });
 export type CommandRunStartInput = typeof CommandRunStartInput.Type;
 

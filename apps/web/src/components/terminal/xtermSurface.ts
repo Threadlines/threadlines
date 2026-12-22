@@ -24,6 +24,9 @@ import {
 export const TERMINAL_FONT_FAMILY =
   '"Cascadia Mono Variable", "SF Mono", "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace';
 
+/** The space around the drawer's terminal; its width in columns depends on it. */
+export const TERMINAL_VIEWPORT_PADDING_CLASS = "px-1 pt-1";
+
 /** The terminal's font stack: the active theme's mono font first, when it has one. */
 export function terminalFontFamily(theme: ActiveTheme = readActiveTheme()): string {
   return theme.manifest?.fonts?.mono

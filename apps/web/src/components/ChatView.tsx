@@ -4102,6 +4102,20 @@ export default function ChatView(props: ChatViewProps) {
       roomAgentLabels?.get(roomAgentKey(participantId))?.name ?? activeProviderLabel,
     [activeProviderLabel, roomAgentLabels],
   );
+  const chatViewRef = useRef<HTMLDivElement>(null);
+  const { terminalFontSize, terminalScreenReaderMode } = settings;
+  // The drawer spans this view, open or not. Loaded on demand with the rest
+  // of the terminal code.
+  const measureDrawerCols = useCallback(async () => {
+    const { measureTerminalCols } = await import("./terminal/measureTerminalCols");
+    const view = chatViewRef.current;
+    return view === null
+      ? null
+      : measureTerminalCols(view, {
+          fontSize: terminalFontSize,
+          screenReaderMode: terminalScreenReaderMode,
+        });
+  }, [terminalFontSize, terminalScreenReaderMode]);
   const commandRunActions = useCommandRunActions({
     environmentId: activeThread?.environmentId ?? null,
     threadId: activeThread?.id ?? null,
@@ -4110,6 +4124,8 @@ export default function ChatView(props: ChatViewProps) {
     projectCwd: isGeneralChatThread ? gitCwd : (activeProject?.cwd ?? null),
     worktreePath: activeThread?.worktreePath ?? null,
     terminalIds: terminalState.terminalIds,
+    terminalGroups: terminalState.terminalGroups,
+    measureTerminalCols: measureDrawerCols,
     focusTerminal: showTerminalTab,
     agentLabel: commandRunAgentLabel,
   });
@@ -10780,6 +10796,7 @@ export default function ChatView(props: ChatViewProps) {
 
   return (
     <div
+      ref={chatViewRef}
       data-chat-view=""
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden bg-background"
     >

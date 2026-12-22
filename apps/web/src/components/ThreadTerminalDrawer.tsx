@@ -46,7 +46,11 @@ import {
   openUrlInBrowserPanel,
   readLinkOpenTarget,
 } from "./browser/openInBrowserPanel";
-import { createXtermSurface, followTerminalTheme } from "./terminal/xtermSurface";
+import {
+  createXtermSurface,
+  followTerminalTheme,
+  TERMINAL_VIEWPORT_PADDING_CLASS,
+} from "./terminal/xtermSurface";
 import { TerminalFindBar } from "./terminal/TerminalFindBar";
 import { TerminalNotice } from "./terminal/TerminalNotice";
 import { TerminalPortNotice } from "./terminal/TerminalPortNotice";
@@ -1405,7 +1409,7 @@ export function TerminalViewport({
           ) : null}
         </>
       )}
-      <div className="relative min-h-0 flex-1 px-1 pt-1">
+      <div className={cn("relative min-h-0 flex-1", TERMINAL_VIEWPORT_PADDING_CLASS)}>
         <div ref={terminalMountRef} className="h-full w-full" data-terminal-viewport-mount="true" />
         {findOpen && searchAddon ? (
           <TerminalFindBar searchAddon={searchAddon} onClose={onFindClose} />

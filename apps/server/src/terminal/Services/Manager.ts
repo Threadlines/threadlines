@@ -111,6 +111,10 @@ export interface TerminalCommandRunInput {
   readonly env?: Record<string, string>;
   readonly cols?: number;
   readonly rows?: number;
+  /** The open tabs that take `cols` before an `insert` goes in. */
+  readonly colsFitTerminalIds?: ReadonlyArray<string>;
+  /** The device asking, which is about to show the tab. */
+  readonly viewerId?: string;
 }
 
 /**
