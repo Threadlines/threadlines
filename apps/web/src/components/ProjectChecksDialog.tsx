@@ -1,7 +1,7 @@
 /**
- * Set up checks: picks a command the project already has, runs it once, and
- * saves it as the action that runs after an agent edits files. No agent is
- * involved unless the user asks for one.
+ * Set up checks: picks commands the project already has, runs each once, and
+ * turns them on as the actions that run after an agent edits files. No agent
+ * is involved unless the user asks for one.
  */
 import type {
   ProjectCheckSuggestion,
@@ -11,12 +11,14 @@ import type {
   ScopedProjectRef,
 } from "@threadlines/contracts";
 import { setupProjectScript, verifyProjectScripts } from "@threadlines/shared/projectScripts";
-import { useEffect, useId, useRef, useState } from "react";
+import { LoaderIcon } from "lucide-react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 
 import { readEnvironmentConnection } from "~/environments/runtime";
 import { cn } from "~/lib/utils";
 import type { ProjectChecksSetup } from "~/projectScripts";
 import { formatDuration } from "~/session-logic";
+import { FailedGlyph, PassedGlyph } from "./chat/ReceiptRow";
 import { formatElapsedSince } from "./chat/VerificationCheckCard";
 import { Button } from "./ui/button";
 import { Checkbox } from "./ui/checkbox";
@@ -30,11 +32,10 @@ import {
   DialogTitle,
 } from "./ui/dialog";
 import { Input } from "./ui/input";
-import { Radio, RadioGroup } from "./ui/radio-group";
 import { TickingText } from "./ui/TickingText";
 
 const OWN_COMMAND = "own-command";
-/** A check this slow holds up every turn that edits files. */
+/** Checks this slow, taken together, hold up every turn that edits files. */
 const SLOW_CHECK_MS = 60_000;
 
 /** A command that was tried and didn't pass. */
@@ -47,8 +48,8 @@ export interface ProjectChecksDialogProps {
   readonly projectRef: ScopedProjectRef;
   readonly scripts: ReadonlyArray<ProjectScript>;
   readonly onSave: (setup: ProjectChecksSetup) => Promise<void>;
-  /** Asks an agent to fix a failed command, or to write tests when there is none. */
-  readonly onAskAgent: (failed: FailedCheckTrial | null) => void;
+  /** Asks an agent to fix the failed commands, or to write tests when there are none. */
+  readonly onAskAgent: (failed: ReadonlyArray<FailedCheckTrial>) => void;
   /** A command to start with, filled in and ready to try. */
   readonly startWith?: ProjectCheckSuggestion | undefined;
 }
@@ -67,6 +68,7 @@ export function ProjectChecksDialog({
         <ProjectChecksDialogContent
           key={props.projectRef.projectId}
           {...props}
+          open={open}
           onClose={() => onOpenChange(false)}
         />
       </DialogPopup>
@@ -79,36 +81,138 @@ type Found =
   | ({ readonly status: "ready" } & ProjectChecksInspectResult)
   | { readonly status: "error" };
 
-type Trial =
-  | { readonly status: "idle" }
-  | { readonly status: "running"; readonly startedAt: string }
-  | { readonly status: "done"; readonly result: ProjectChecksTryResult }
-  | { readonly status: "error"; readonly message: string };
+/** The commands left to try. The first is running. */
+interface TrialQueue {
+  readonly commands: ReadonlyArray<string>;
+  readonly startedAt: string;
+}
 
-const IDLE: Trial = { status: "idle" };
+type Trial = "running" | "waiting" | ProjectChecksTryResult;
 
 function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message.trim().length > 0 ? error.message : fallback;
 }
 
-function trialSummary({ outcome, durationMs, uncommittedChanges }: ProjectChecksTryResult): string {
-  const time = formatDuration(durationMs);
+function failureText({ outcome, durationMs }: ProjectChecksTryResult): string {
   switch (outcome) {
-    case "passed":
-      return durationMs > SLOW_CHECK_MS
-        ? `Passed in ${time}. It runs after every turn with edits, so a faster command may work better.`
-        : `Passed in ${time}.`;
     case "timed_out":
-      return `Timed out after ${time}.`;
+      return `Timed out after ${formatDuration(durationMs)}.`;
     case "could_not_start":
       return "Couldn't find or start this command.";
     case "packages_missing":
       return "Packages aren't installed in the project folder. Install them, then try again.";
     case "failed":
-      return uncommittedChanges
-        ? `Failed after ${time}. The project folder has uncommitted changes, which may be why.`
-        : `Failed after ${time}.`;
+    case "passed":
+      return `Failed after ${formatDuration(durationMs)}.`;
   }
+}
+
+/** What the tries come to, and what is left to do before the checks are on. */
+function trialsSummary(
+  pickedCount: number,
+  results: ReadonlyArray<ProjectChecksTryResult>,
+): { readonly text: string; readonly tone: string } {
+  const failures = results.filter(({ outcome }) => outcome !== "passed");
+  const passedCount = results.length - failures.length;
+  const leftCount = pickedCount - results.length;
+  const left = leftCount > 1 ? "the rest" : pickedCount === 2 ? "the other" : "the last one";
+  const [failure] = failures;
+  if (failure !== undefined) {
+    const said =
+      pickedCount === 1
+        ? failureText(failure)
+        : leftCount > 0
+          ? `${failures.length === 1 ? "1 command" : `${failures.length} commands`} didn't pass. Try ${left}.`
+          : passedCount > 0
+            ? `${failures.length} of ${pickedCount} didn't pass. Untick ${failures.length === 1 ? "it" : "them"} to turn on the rest.`
+            : pickedCount === 2
+              ? "Neither passed."
+              : "None of them passed.";
+    const uncommitted = failures.some(
+      ({ outcome, uncommittedChanges }) => outcome === "failed" && uncommittedChanges,
+    );
+    return {
+      text: uncommitted ? `${said} Uncommitted changes in the project folder may be why.` : said,
+      tone: "text-destructive-foreground",
+    };
+  }
+  if (leftCount > 0) {
+    return {
+      text: `${passedCount} of ${pickedCount} passed. Try ${left}, then turn them on.`,
+      tone: "text-muted-foreground",
+    };
+  }
+  const totalMs = results.reduce((sum, { durationMs }) => sum + durationMs, 0);
+  const who =
+    pickedCount === 1 ? "Passed" : `${pickedCount === 2 ? "Both" : `All ${pickedCount}`} passed`;
+  const slow =
+    totalMs <= SLOW_CHECK_MS
+      ? ""
+      : pickedCount === 1
+        ? " It runs after every turn with edits, so a faster command may work better."
+        : " They run after every turn with edits, so faster commands may work better.";
+  return {
+    text: `${who} in ${formatDuration(totalMs)}. Not on yet.${slow}`,
+    tone: "text-success-foreground",
+  };
+}
+
+/** How one command's try went, in place of what kind of check it is. */
+function TrialStatus({ trial }: { readonly trial: Trial }) {
+  if (trial === "waiting") return "Waiting";
+  if (trial === "running") {
+    return (
+      <>
+        <LoaderIcon
+          aria-hidden="true"
+          className="size-3.5 animate-spin motion-reduce:animate-none"
+        />
+        <span className="sr-only">Running</span>
+      </>
+    );
+  }
+  const { outcome, durationMs } = trial;
+  return (
+    <>
+      {outcome === "passed" ? <PassedGlyph /> : <FailedGlyph />}
+      <span className="sr-only">{outcome === "passed" ? "Passed" : "Didn't pass"}</span>
+      {outcome === "could_not_start" || outcome === "packages_missing" ? null : (
+        <span className="font-mono tabular-nums">{formatDuration(durationMs)}</span>
+      )}
+    </>
+  );
+}
+
+function CommandRow({
+  checked,
+  disabled,
+  onCheckedChange,
+  trial,
+  kind,
+  children,
+}: {
+  readonly checked: boolean;
+  readonly disabled: boolean;
+  readonly onCheckedChange: (checked: boolean) => void;
+  readonly trial: Trial | undefined;
+  readonly kind?: string;
+  readonly children: ReactNode;
+}) {
+  const id = useId();
+  return (
+    <label htmlFor={id} className="flex cursor-pointer items-center gap-2.5 py-2 select-none">
+      <Checkbox
+        id={id}
+        checked={checked}
+        disabled={disabled}
+        onCheckedChange={(next) => onCheckedChange(next === true)}
+      />
+      {children}
+      <span className="flex h-4 shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+        {trial === undefined ? kind : <TrialStatus trial={trial} />}
+      </span>
+    </label>
+  );
 }
 
 function ProjectChecksDialogContent({
@@ -117,20 +221,26 @@ function ProjectChecksDialogContent({
   onSave,
   onAskAgent,
   startWith,
+  open,
   onClose,
-}: ProjectChecksDialogProps & { readonly onClose: () => void }) {
+}: ProjectChecksDialogProps & { readonly open: boolean; readonly onClose: () => void }) {
   const { environmentId, projectId } = projectRef;
   const installId = useId();
-  // The checks the project had when this opened. Saving adds one while it closes.
+  // The checks the project had when this opened. Turning more on adds to them while it closes.
   const [checks] = useState(() => verifyProjectScripts(scripts).map((script) => script.command));
   const [found, setFound] = useState<Found>({ status: "loading" });
-  const [choice, setChoice] = useState(OWN_COMMAND);
+  const [ticked, setTicked] = useState<ReadonlySet<string>>(() => new Set([OWN_COMMAND]));
   const [ownCommand, setOwnCommand] = useState(startWith?.command ?? "");
   const [install, setInstall] = useState(false);
-  const [trial, setTrial] = useState<Trial>(IDLE);
+  // By command, and kept until that command finishes again: unticking it, or
+  // stopping a second try, never loses how the first one went.
+  const [results, setResults] = useState<ReadonlyMap<string, ProjectChecksTryResult>>(
+    () => new Map(),
+  );
+  const [queue, setQueue] = useState<TrialQueue | null>(null);
   const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
-  const stopTrialRef = useRef<(() => void) | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const stopTrialsRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     let current = true;
@@ -144,8 +254,10 @@ function ProjectChecksDialogContent({
         const suggestions = result.suggestions.filter(({ command }) => !checks.includes(command));
         setFound({ status: "ready", ...result, suggestions });
         const first = startWith ?? suggestions[0];
-        setChoice(
-          suggestions.find(({ command }) => command === first?.command)?.command ?? OWN_COMMAND,
+        setTicked(
+          new Set([
+            suggestions.find(({ command }) => command === first?.command)?.command ?? OWN_COMMAND,
+          ]),
         );
       })
       .catch(() => {
@@ -156,98 +268,130 @@ function ProjectChecksDialogContent({
     };
   }, [checks, environmentId, projectId, startWith]);
 
-  // Closing the dialog stops the command.
-  useEffect(() => () => stopTrialRef.current?.(), []);
+  // Closing the dialog stops the commands at once, not when it has faded out.
+  useEffect(() => (open ? () => stopTrialsRef.current?.() : undefined), [open]);
 
   const suggestions = found.status === "ready" ? found.suggestions : [];
   const offeredInstall =
     found.status === "ready" && setupProjectScript(scripts) === null ? found.installCommand : null;
-  const suggestion = suggestions.find((entry) => entry.command === choice);
   const typed = ownCommand.trim();
-  const picked: ProjectCheckSuggestion | null =
-    suggestion ??
-    (typed === ""
+  const picked: ReadonlyArray<ProjectCheckSuggestion> = [
+    ...suggestions.filter(({ command }) => ticked.has(command)),
+    ...(typed !== "" &&
+    (suggestions.length === 0 || ticked.has(OWN_COMMAND)) &&
+    !suggestions.some(({ command }) => command === typed && ticked.has(command))
+      ? [
+          typed === startWith?.command
+            ? startWith
+            : { name: "Check", command: typed, icon: "test" as const },
+        ]
+      : []),
+  ];
+  const trialOf = (command: string): Trial | undefined => {
+    const place = queue?.commands.indexOf(command) ?? -1;
+    return place === 0 ? "running" : place > 0 ? "waiting" : results.get(command);
+  };
+  const tried = picked.flatMap(({ command }) => {
+    const result = results.get(command);
+    return result === undefined ? [] : [{ command, result }];
+  });
+  const untried = picked.filter(({ command }) => !results.has(command));
+  const failed: ReadonlyArray<FailedCheckTrial> = tried.filter(
+    ({ result }) => result.outcome !== "passed",
+  );
+  const summary =
+    queue !== null || tried.length === 0
       ? null
-      : typed === startWith?.command
-        ? startWith
-        : { name: "Check", command: typed, icon: "test" });
-  const running = trial.status === "running";
-  const result = trial.status === "done" ? trial.result : null;
-  const failed: FailedCheckTrial | null =
-    picked !== null && result !== null && result.outcome !== "passed"
-      ? { command: picked.command, result }
-      : null;
+      : trialsSummary(
+          picked.length,
+          tried.map(({ result }) => result),
+        );
 
-  const pick = (value: string) => {
-    setChoice(value);
-    setTrial(IDLE);
-    setSaveError(null);
+  const tick = (key: string, checked: boolean) => {
+    const next = new Set(ticked);
+    if (checked) next.add(key);
+    else next.delete(key);
+    setTicked(next);
+    setError(null);
   };
 
-  const stopTrial = () => {
-    stopTrialRef.current?.();
-    stopTrialRef.current = null;
-    setTrial(IDLE);
-  };
-
-  const startTrial = () => {
-    if (picked === null) return;
-    setSaveError(null);
+  /** Runs them one after the other, as they will run once they are on. */
+  const tryCommands = (commands: ReadonlyArray<string>) => {
+    setError(null);
     const connection = readEnvironmentConnection(environmentId);
     if (!connection) {
-      setTrial({ status: "error", message: "The computer isn't connected." });
+      setError("The computer isn't connected.");
       return;
     }
-    setTrial({ status: "running", startedAt: new Date().toISOString() });
-    stopTrialRef.current = connection.client.projectChecks.tryCommand(
-      { projectId, command: picked.command },
-      (value) => {
-        stopTrial();
-        setTrial({ status: "done", result: value });
-      },
-      {
-        onComplete: (failure) => {
-          stopTrialRef.current = null;
-          setTrial((current) =>
-            current.status === "running"
-              ? {
-                  status: "error",
-                  message: errorMessage(failure, "The command stopped before it finished."),
-                }
-              : current,
-          );
+    const runNext = (left: ReadonlyArray<string>) => {
+      const [command, ...rest] = left;
+      if (command === undefined) {
+        setQueue(null);
+        return;
+      }
+      let ended = false;
+      const end = () => {
+        ended = true;
+        stopTrialsRef.current = null;
+        unsubscribe();
+      };
+      setQueue({ commands: left, startedAt: new Date().toISOString() });
+      const unsubscribe = connection.client.projectChecks.tryCommand(
+        { projectId, command },
+        (result) => {
+          if (ended) return;
+          end();
+          setResults((current) => new Map(current).set(command, result));
+          runNext(rest);
         },
-      },
-    );
+        {
+          onComplete: (failure) => {
+            if (ended) return;
+            end();
+            setQueue(null);
+            setError(errorMessage(failure, "The command stopped before it finished."));
+          },
+        },
+      );
+      stopTrialsRef.current = () => {
+        end();
+        setQueue(null);
+      };
+    };
+    runNext(commands);
   };
 
-  const save = async () => {
-    if (picked === null || result === null) return;
+  const turnOn = async () => {
     setSaving(true);
-    setSaveError(null);
+    setError(null);
     try {
       await onSave({
-        ...picked,
-        durationMs: result.durationMs,
+        checks: picked.map((check) => ({
+          ...check,
+          durationMs: results.get(check.command)?.durationMs ?? 0,
+        })),
         installCommand: install ? offeredInstall : null,
       });
       onClose();
-    } catch (error) {
-      setSaveError(errorMessage(error, "Couldn't save the check."));
+    } catch (cause) {
+      setError(
+        errorMessage(cause, `Couldn't turn on the ${picked.length === 1 ? "check" : "checks"}.`),
+      );
       setSaving(false);
     }
   };
 
+  const locked = queue !== null || saving;
   const ownCommandInput = (
     <Input
       aria-label="Command"
       className="font-mono"
       placeholder="npm test"
-      disabled={running}
+      disabled={locked}
       value={ownCommand}
       onChange={(event) => {
         setOwnCommand(event.target.value);
-        setTrial(IDLE);
+        setError(null);
       }}
     />
   );
@@ -255,9 +399,9 @@ function ProjectChecksDialogContent({
   return (
     <>
       <DialogHeader>
-        <DialogTitle>{checks.length > 0 ? "Add a check" : "Set up checks"}</DialogTitle>
+        <DialogTitle>{checks.length > 0 ? "Add checks" : "Set up checks"}</DialogTitle>
         <DialogDescription>
-          Pick a command to run after an agent edits files. If it fails, the agent tries to fix it.
+          Pick commands to run after an agent edits files. If one fails, the agent tries to fix it.
         </DialogDescription>
       </DialogHeader>
       <DialogPanel className="flex flex-col gap-4">
@@ -275,32 +419,32 @@ function ProjectChecksDialogContent({
             {ownCommandInput}
           </div>
         ) : (
-          <div className="space-y-2">
-            <RadioGroup
-              aria-label="Command"
-              className="gap-0"
-              disabled={running}
-              value={choice}
-              onValueChange={(value) => pick(value as string)}
-            >
+          <div role="group" aria-label="Commands" className="space-y-2">
+            <div>
               {suggestions.map((entry) => (
-                <label
+                <CommandRow
                   key={entry.command}
-                  className="flex cursor-pointer items-center gap-2.5 py-2"
+                  checked={ticked.has(entry.command)}
+                  disabled={locked}
+                  onCheckedChange={(checked) => tick(entry.command, checked)}
+                  trial={trialOf(entry.command)}
+                  kind={entry.name}
                 >
-                  <Radio value={entry.command} />
                   <span className="min-w-0 flex-1 truncate font-mono text-[13px]">
                     {entry.command}
                   </span>
-                  <span className="shrink-0 text-xs text-muted-foreground">{entry.name}</span>
-                </label>
+                </CommandRow>
               ))}
-              <label className="flex cursor-pointer items-center gap-2.5 py-2">
-                <Radio value={OWN_COMMAND} />
-                <span className="text-sm">Another command</span>
-              </label>
-            </RadioGroup>
-            {choice === OWN_COMMAND ? ownCommandInput : null}
+              <CommandRow
+                checked={ticked.has(OWN_COMMAND)}
+                disabled={locked}
+                onCheckedChange={(checked) => tick(OWN_COMMAND, checked)}
+                trial={ticked.has(OWN_COMMAND) ? trialOf(typed) : undefined}
+              >
+                <span className="min-w-0 flex-1 text-sm">Another command</span>
+              </CommandRow>
+            </div>
+            {ticked.has(OWN_COMMAND) ? ownCommandInput : null}
           </div>
         )}
 
@@ -319,39 +463,35 @@ function ProjectChecksDialogContent({
         ) : null}
 
         <div aria-live="polite" className="space-y-2 empty:hidden">
-          {trial.status === "running" ? (
+          {queue !== null ? (
             <p className="text-sm text-muted-foreground">
               Running in the project folder...{" "}
               <TickingText
                 active
-                compute={() => formatElapsedSince(trial.startedAt, Date.now())}
+                compute={() => formatElapsedSince(queue.startedAt, Date.now())}
                 className="font-mono text-xs tabular-nums"
               />
             </p>
           ) : null}
-          {trial.status === "error" ? (
-            <p className="text-sm text-destructive-foreground">{trial.message}</p>
-          ) : null}
-          {result !== null ? (
-            <p
-              className={cn(
-                "text-sm",
-                result.outcome === "passed"
-                  ? "text-success-foreground"
-                  : "text-destructive-foreground",
-              )}
-            >
-              {trialSummary(result)}
-            </p>
-          ) : null}
-          {result !== null && result.outcome !== "passed" && result.outputTail ? (
-            <pre className="max-h-48 overflow-auto rounded-md bg-muted/50 px-2.5 py-2 font-mono text-[11px] leading-relaxed break-words whitespace-pre-wrap">
-              {result.outputTail}
-            </pre>
-          ) : null}
-          {saveError !== null ? (
-            <p className="text-sm text-destructive-foreground">{saveError}</p>
-          ) : null}
+          {summary !== null ? <p className={cn("text-sm", summary.tone)}>{summary.text}</p> : null}
+          {queue === null
+            ? failed.map(({ command, result }) => (
+                <div key={command} className="space-y-1.5">
+                  {picked.length > 1 ? (
+                    <p className="text-xs break-words text-muted-foreground">
+                      <span className="font-mono text-foreground">{command}</span>:{" "}
+                      {failureText(result)}
+                    </p>
+                  ) : null}
+                  {result.outputTail ? (
+                    <pre className="max-h-48 overflow-auto rounded-md bg-muted/50 px-2.5 py-2 font-mono text-[11px] leading-relaxed break-words whitespace-pre-wrap">
+                      {result.outputTail}
+                    </pre>
+                  ) : null}
+                </div>
+              ))
+            : null}
+          {error !== null ? <p className="text-sm text-destructive-foreground">{error}</p> : null}
         </div>
       </DialogPanel>
       <DialogFooter>
@@ -364,31 +504,50 @@ function ProjectChecksDialogContent({
             onAskAgent(failed);
           }}
         >
-          {failed === null ? "Ask an agent instead" : "Ask an agent to fix it"}
+          {failed.length === 0
+            ? "Ask an agent instead"
+            : `Ask an agent to fix ${failed.length === 1 ? "it" : "them"}`}
         </Button>
-        {running ? (
-          <Button type="button" variant="outline" onClick={stopTrial}>
+        {queue !== null ? (
+          <Button type="button" variant="outline" onClick={() => stopTrialsRef.current?.()}>
             Stop
           </Button>
-        ) : result === null ? (
-          <Button type="button" disabled={picked === null} onClick={startTrial}>
-            Try it
+        ) : untried.length > 0 || picked.length === 0 ? (
+          <Button
+            type="button"
+            disabled={picked.length === 0}
+            onClick={() => tryCommands(untried.map(({ command }) => command))}
+          >
+            {tried.length > 0
+              ? `Try ${untried.length} more`
+              : untried.length > 1
+                ? `Try ${untried.length} commands`
+                : "Try it"}
           </Button>
-        ) : result.outcome === "passed" ? (
+        ) : failed.length === 0 ? (
           <>
-            <Button type="button" variant="outline" disabled={saving} onClick={startTrial}>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={saving}
+              onClick={() => tryCommands(picked.map(({ command }) => command))}
+            >
               Try again
             </Button>
-            <Button type="button" disabled={saving} onClick={() => void save()}>
-              Save
+            <Button type="button" disabled={saving} onClick={() => void turnOn()}>
+              {picked.length > 1 ? `Turn on ${picked.length} checks` : "Turn on"}
             </Button>
           </>
         ) : (
           <>
-            <Button type="button" variant="outline" disabled={saving} onClick={() => void save()}>
-              Save anyway
+            <Button type="button" variant="outline" disabled={saving} onClick={() => void turnOn()}>
+              Turn on anyway
             </Button>
-            <Button type="button" disabled={saving} onClick={startTrial}>
+            <Button
+              type="button"
+              disabled={saving}
+              onClick={() => tryCommands(failed.map(({ command }) => command))}
+            >
               Try again
             </Button>
           </>

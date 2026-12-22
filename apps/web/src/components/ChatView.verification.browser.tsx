@@ -155,7 +155,7 @@ describe("ChatView (full app): project verification checks", () => {
     }
   });
 
-  it("sets up checks: drafts for an agent, or tries a found command and saves it with the install step", async () => {
+  it("sets up checks: drafts for an agent, or tries the found commands and turns them on with the install step", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
       snapshot: createSnapshotForTargetUser({
@@ -163,7 +163,7 @@ describe("ChatView (full app): project verification checks", () => {
         targetText: "Set up checks",
       }),
       configureFixture: (fixture) => {
-        withPrimaryCapabilities(fixture, { projectChecks: true });
+        withPrimaryCapabilities(fixture, { checkReceipts: true, projectChecks: true });
         fixture.serverConfig = {
           ...fixture.serverConfig,
           settings: { ...fixture.serverConfig.settings, defaultThreadEnvMode: "worktree" },
@@ -215,29 +215,50 @@ describe("ChatView (full app): project verification checks", () => {
       await expect.element(page.getByText("Current checkout")).toBeInTheDocument();
       expect(dispatchedCommands()).toEqual([]);
 
+      const finish = (outcome: "passed" | "failed", durationMs: number) =>
+        rpcHarness.emitStreamValue(WS_METHODS.projectChecksTry, {
+          outcome,
+          durationMs,
+          outputTail: "cart.test.ts",
+          uncommittedChanges: false,
+        });
       await openDialog();
-      await page.getByText("npm test", { exact: true }).click();
+      await page.getByRole("checkbox", { name: /npm test/ }).click();
       await page.getByText("in each new worktree").click();
-      await page.getByRole("button", { name: "Try it" }).click();
-      await vi.waitFor(() => expect(trials()).toMatchObject([{ command: "npm test" }]));
+      await page.getByRole("button", { name: "Try 2 commands" }).click();
+      await vi.waitFor(() => expect(trials()).toMatchObject([{ command: "npm run typecheck" }]));
       await page.getByRole("button", { name: "Stop" }).click();
       await vi.waitFor(() => expect(trials()).toEqual([]));
 
-      await page.getByRole("button", { name: "Try it" }).click();
-      await vi.waitFor(() => expect(trials()).toHaveLength(1));
-      rpcHarness.emitStreamValue(WS_METHODS.projectChecksTry, {
-        outcome: "passed",
-        durationMs: 4_100,
-        outputTail: "42 passed",
-        uncommittedChanges: false,
-      });
-      await expect.element(page.getByText("Passed in 4.1s.")).toBeInTheDocument();
-      await page.getByRole("button", { name: "Save", exact: true }).click();
+      // One after the other. What finished stays when another fails or a second try is stopped.
+      await page.getByRole("button", { name: "Try 2 commands" }).click();
+      await vi.waitFor(() => expect(trials()).toMatchObject([{ command: "npm run typecheck" }]));
+      finish("passed", 1_900);
+      await vi.waitFor(() => expect(trials()).toMatchObject([{ command: "npm test" }]));
+      finish("failed", 3_000);
+      await expect
+        .element(page.getByText("1 of 2 didn't pass. Untick it to turn on the rest."))
+        .toBeInTheDocument();
+      await page.getByRole("button", { name: "Try again" }).click();
+      await vi.waitFor(() => expect(trials()).toMatchObject([{ command: "npm test" }]));
+      await page.getByRole("button", { name: "Stop" }).click();
+      await expect.element(page.getByText(/^1 of 2 didn't pass/)).toBeInTheDocument();
+      await page.getByRole("button", { name: "Try again" }).click();
+      await vi.waitFor(() => expect(trials()).toMatchObject([{ command: "npm test" }]));
+      finish("passed", 4_100);
+      await expect.element(page.getByText("Both passed in 6.0s. Not on yet.")).toBeInTheDocument();
+      await page.getByRole("checkbox", { name: /npm test/ }).click();
+      await expect.element(page.getByText("Passed in 1.9s. Not on yet.")).toBeInTheDocument();
+      await page.getByRole("checkbox", { name: /npm test/ }).click();
+      expect(dispatchedCommands()).toEqual([]);
+
+      await page.getByRole("button", { name: "Turn on 2 checks" }).click();
       await vi.waitFor(() =>
         expect(dispatchedCommands()).toMatchObject([
           {
             type: "project.meta.update",
             scripts: [
+              { command: "npm run typecheck", verifyOnTurnEnd: true, verifyTimeoutSeconds: 120 },
               { command: "npm test", verifyOnTurnEnd: true, verifyTimeoutSeconds: 120 },
               { command: "npm install", runOnWorktreeCreate: true },
             ],
@@ -695,7 +716,7 @@ describe("ChatView (full app): project verification checks", () => {
       await expect.element(card.getByText("Duration 1.2s")).toBeInTheDocument();
       await card.getByRole("button", { name: "Save as a check" }).click();
 
-      const dialog = page.getByRole("dialog", { name: "Add a check" });
+      const dialog = page.getByRole("dialog", { name: "Add checks" });
       await expect
         .element(dialog.getByRole("textbox", { name: "Command" }))
         .toHaveValue("cd apps/web && npx vitest run cart");
@@ -711,7 +732,7 @@ describe("ChatView (full app): project verification checks", () => {
         outputTail: null,
         uncommittedChanges: false,
       });
-      await dialog.getByRole("button", { name: "Save", exact: true }).click();
+      await dialog.getByRole("button", { name: "Turn on", exact: true }).click();
       await vi.waitFor(() =>
         expect(
           dispatchedCommands().findLast((command) => command.type === "project.meta.update"),
@@ -873,9 +894,9 @@ describe("ChatView (full app): project verification checks", () => {
         .toBeInTheDocument();
       expect(page.getByRole("menuitem", { name: "Set up checks" }).query()).toBeNull();
       await page.getByRole("menuitem", { name: "Checks after edits" }).click();
-      await page.getByRole("button", { name: "Add a check" }).click();
+      await page.getByRole("button", { name: "Add checks" }).click();
 
-      const dialog = page.getByRole("dialog", { name: "Add a check" });
+      const dialog = page.getByRole("dialog", { name: "Add checks" });
       await expect.element(dialog.getByText("npm run typecheck")).toBeInTheDocument();
       // It is a check already.
       expect(dialog.getByText("pnpm test", { exact: true }).query()).toBeNull();
@@ -891,7 +912,7 @@ describe("ChatView (full app): project verification checks", () => {
         outputTail: null,
         uncommittedChanges: false,
       });
-      await dialog.getByRole("button", { name: "Save", exact: true }).click();
+      await dialog.getByRole("button", { name: "Turn on", exact: true }).click();
       await vi.waitFor(() =>
         expect(
           dispatchedCommands().findLast((command) => command.type === "project.meta.update"),

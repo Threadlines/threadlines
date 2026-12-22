@@ -49,7 +49,7 @@ export function ProjectCheckSwitchesDialog({
         {onAddCheck ? (
           <DialogFooter>
             <Button type="button" variant="outline" onClick={onAddCheck}>
-              Add a check
+              Add checks
             </Button>
           </DialogFooter>
         ) : null}

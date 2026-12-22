@@ -77,10 +77,14 @@ export function primaryProjectScript(
   );
 }
 
-/** What Set up checks saves. */
-export interface ProjectChecksSetup extends ProjectCheckSuggestion {
-  /** How long the command took when it was tried. */
-  readonly durationMs: number;
+/** What Set up checks turns on. */
+export interface ProjectChecksSetup {
+  readonly checks: ReadonlyArray<
+    ProjectCheckSuggestion & {
+      /** How long the command took when it was tried. */
+      readonly durationMs: number;
+    }
+  >;
   /** Also installs packages in each new worktree. */
   readonly installCommand: string | null;
 }
@@ -94,9 +98,9 @@ function checkTimeoutSeconds(durationMs: number): number {
 }
 
 /**
- * The project's actions with its check set up, as one new list: saving the
- * check and the install step one after the other would lose the first. A
- * command that is already an action is switched on, not added twice.
+ * The project's actions with these checks on, as one new list: saving them and
+ * the install step one after the other would lose all but the last. A command
+ * that is already an action is switched on, not added twice.
  */
 export function withProjectChecks(
   scripts: ReadonlyArray<ProjectScript>,
@@ -118,17 +122,16 @@ export function withProjectChecks(
     );
     next.push({ id, ...base, runOnWorktreeCreate: false, ...flags });
   };
-  upsert(
-    { name: setup.name, command: setup.command, icon: setup.icon },
-    {
+  for (const { durationMs, ...check } of setup.checks) {
+    upsert(check, {
       verifyOnTurnEnd: true,
       // Spelled out: restoreClearedChecks goes by these two.
       verifyMaxRetries: verifyMaxRetriesOf(
-        scripts.find((script) => script.command === setup.command) ?? {},
+        scripts.find((script) => script.command === check.command) ?? {},
       ),
-      verifyTimeoutSeconds: checkTimeoutSeconds(setup.durationMs),
-    },
-  );
+      verifyTimeoutSeconds: checkTimeoutSeconds(durationMs),
+    });
+  }
   if (setup.installCommand !== null) {
     upsert(
       { name: "Install packages", command: setup.installCommand, icon: "configure" },

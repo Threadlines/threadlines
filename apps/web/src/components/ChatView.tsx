@@ -5227,9 +5227,7 @@ export default function ChatView(props: ChatViewProps) {
     async (setup: ProjectChecksSetup) => {
       if (!activeProject) return;
       const isFirst = verifyProjectScripts(activeProject.scripts).length === 0;
-      if (!isFirst && !severalChecks) {
-        throw new Error("This project already has a check.");
-      }
+      const [only, ...others] = setup.checks;
       const nextScripts = withProjectChecks(activeProject.scripts, setup);
       await persistProjectScripts({
         projectId: activeProject.id,
@@ -5241,22 +5239,28 @@ export default function ChatView(props: ChatViewProps) {
       });
       toastManager.add({
         type: "success",
-        title: isFirst ? "Checks are on" : "Check added",
-        description: `${setup.command} runs after every turn with edits.`,
+        title: isFirst ? "Checks are on" : others.length === 0 ? "Check added" : "Checks added",
+        description:
+          only !== undefined && others.length === 0
+            ? `${only.command} runs after every turn with edits.`
+            : `${isFirst ? `${setup.checks.length} commands` : "They"} run after every turn with edits.`,
       });
     },
-    [activeProject, persistProjectScripts, severalChecks],
+    [activeProject, persistProjectScripts],
   );
   const askAgentForChecks = useCallback(
-    (failed: FailedCheckTrial | null) => {
+    (failed: ReadonlyArray<FailedCheckTrial>) => {
       if (!activeProject) return;
-      const outcome = failed?.result.outcome;
       void handleNewThread(scopeProjectRef(activeProject.environmentId, activeProject.id), {
-        initialPrompt: failed
-          ? buildCheckTrialFixPrompt({ ...failed, folder: activeProject.cwd })
-          : WRITE_CHECKS_PROMPT,
+        initialPrompt:
+          failed.length > 0
+            ? buildCheckTrialFixPrompt({ failed, folder: activeProject.cwd })
+            : WRITE_CHECKS_PROMPT,
         // What these two need is in the project folder. A new worktree can't fix it.
-        ...(outcome === "could_not_start" || outcome === "packages_missing"
+        ...(failed.some(
+          ({ result: { outcome } }) =>
+            outcome === "could_not_start" || outcome === "packages_missing",
+        )
           ? { branch: null, worktreePath: null, envMode: "local" as const }
           : {}),
       });
@@ -10502,10 +10506,10 @@ export default function ChatView(props: ChatViewProps) {
       ? capitalize(thisComputerLabel(activeEnvironmentDescriptor?.platform.os))
       : activeThreadComputerLabel;
   const findsProjectChecks = useConnectedComputerCapability(environmentId, "projectChecks");
-  const checksProjectId = findsProjectChecks ? (activeProject?.id ?? null) : null;
+  const checksProjectId = findsProjectChecks && severalChecks ? (activeProject?.id ?? null) : null;
   const saveCheck = useMemo<VerificationActions["saveCheck"]>(
     () =>
-      checksProjectId === null || projectScripts === undefined || !severalChecks
+      checksProjectId === null || projectScripts === undefined
         ? null
         : {
             saved: verifyProjectScripts(projectScripts).map((script) => script.command),
@@ -10515,7 +10519,7 @@ export default function ChatView(props: ChatViewProps) {
               setAddCheckOpen(true);
             },
           },
-    [activeWorkspaceRoot, checksProjectId, projectScripts, severalChecks],
+    [activeWorkspaceRoot, checksProjectId, projectScripts],
   );
   const verificationActions = useMemo<VerificationActions | null>(
     () =>
