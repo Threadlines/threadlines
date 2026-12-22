@@ -282,6 +282,7 @@ export function applyRoomAgentUpdate(
     readonly participantId: ThreadParticipantId | null;
     readonly role?: string | null | undefined;
     readonly modelSelection?: ModelSelection | undefined;
+    readonly pendingUsageSwitch?: OrchestrationThreadParticipant["pendingUsageSwitch"] | null;
     /** The agent's name for its new model, with a model change. */
     readonly handle?: string | undefined;
     /** A guest joins the thread as a member. */
@@ -321,6 +322,12 @@ export function applyRoomAgentUpdate(
             ...(update.modelSelection !== undefined
               ? { modelSelection: update.modelSelection }
               : {}),
+            ...(update.pendingUsageSwitch !== undefined
+              ? { pendingUsageSwitch: update.pendingUsageSwitch ?? undefined }
+              : entry.pendingUsageSwitch &&
+                  update.modelSelection?.instanceId === entry.pendingUsageSwitch
+                ? { pendingUsageSwitch: undefined }
+                : {}),
             ...(update.handle !== undefined ? { handle: update.handle } : {}),
             ...(update.nativeSession !== undefined ? { nativeSession: update.nativeSession } : {}),
           },

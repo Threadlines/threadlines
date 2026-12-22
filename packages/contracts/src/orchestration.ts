@@ -2871,6 +2871,8 @@ export const OrchestrationThreadParticipant = Schema.Struct({
   /** See RoomAgentRole. Absent: none. */
   role: Schema.optional(RoomAgentRole),
   modelSelection: ModelSelection,
+  /** A manual limit switch can prepare this runtime before the provider accepts the turn. */
+  pendingUsageSwitch: Schema.optional(ProviderInstanceId),
   joinedAt: IsoDateTime,
   /**
    * Set when the agent was taken out of the thread. It stays listed so its
@@ -5307,6 +5309,8 @@ const ThreadSessionSetCommand = Schema.Struct({
   continueAfterUsageLimits: Schema.optional(Schema.Boolean),
   /** See TurnStartedBy. */
   turnStartedBy: Schema.optional(TurnStartedBy),
+  /** Server only. Save a room backup on acceptance if this is still the agent's account. */
+  roomSwitchFrom: Schema.optionalKey(ProviderInstanceId),
   /**
    * When true, this update is a runtime observation for a session that must
    * still hold the thread's slot (same participant and provider instance, and
@@ -7218,6 +7222,8 @@ export const ThreadParticipantUpdatedPayload = Schema.Struct({
   role: Schema.optional(Schema.NullOr(RoomAgentRole)),
   /** An added agent's model with its new options. Absent: unchanged. */
   modelSelection: Schema.optional(ModelSelection),
+  /** The backup being prepared. Null clears it after acceptance or return to the saved account. */
+  pendingUsageSwitch: Schema.optional(Schema.NullOr(ProviderInstanceId)),
   /** An added agent's new name, with a model change. Absent: unchanged. */
   handle: Schema.optional(TrimmedNonEmptyString),
   /** A guest the user added to the thread: it becomes a member. */

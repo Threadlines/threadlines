@@ -17,6 +17,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { getPrimaryEnvironmentConnection } from "../environments/runtime";
 import { getClientSettings, updateSettings } from "../hooks/useSettings";
 import { useComposerDraftStore } from "../composerDraftStore";
+import { useRoomRecipientStore } from "../rooms";
 import { COMPOSER_COMPACT_MIN_LEFT_CONTROLS_WIDTH_PX } from "../rightPanelLayout";
 import {
   COMPOSER_FOOTER_RESERVE_ATTRIBUTE,
@@ -38,6 +39,7 @@ import {
   NARROW_DESKTOP_COMPOSER_WIDTH,
   isoAt,
   createSnapshotForTargetUser,
+  createUserMessage,
   createSnapshotWithLongProposedPlan,
   createSnapshotWithPendingUserInput,
   createSnapshotWithPlanFollowUpPrompt,
@@ -1699,6 +1701,177 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       await expect.element(cancel).not.toBeInTheDocument();
       await expect.element(wait).not.toBeChecked();
       await expect.element(manual).toBeVisible();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  const limitedAgentId = ThreadParticipantId.make("c44e73b1-ef58-4fbe-91fc-b65130a50cc2");
+  const limitedModel = createModelSelection(ProviderInstanceId.make("codex-room"), "gpt-5", [
+    { id: "reasoningEffort", value: "persistent" },
+  ]);
+
+  // Only the added agent and its backups share history. The original agent has its own account.
+  function mountRoomLimit({
+    leftAt = null,
+    modelSelection = limitedModel,
+    enableRooms = true,
+    pendingBackgroundTaskCount = 0,
+  }: {
+    leftAt?: string | null;
+    modelSelection?: typeof limitedModel;
+    enableRooms?: boolean;
+    pendingBackgroundTaskCount?: number;
+  } = {}) {
+    const message = createUserMessage({
+      id: MessageId.make("msg-user-room-limit"),
+      text: "continue this work",
+      offsetSeconds: 0,
+    });
+    const snapshot = createSnapshotForTargetUser({
+      targetMessageId: message.id,
+      targetText: message.text,
+      sessionStatus: "error",
+    });
+    const thread = snapshot.threads[0]!;
+    return mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      configureFixture(next) {
+        withEffortModel(next);
+        const own = next.serverConfig.providers[0]!;
+        const account = {
+          ...own,
+          instanceId: limitedModel.instanceId,
+          displayName: "Room",
+          continuation: { groupKey: "shared" },
+        };
+        next.serverConfig = {
+          ...next.serverConfig,
+          settings: { ...next.serverConfig.settings, enableRooms },
+          providers: [
+            own,
+            account,
+            { ...account, instanceId: ProviderInstanceId.make("codex-team"), displayName: "Team" },
+            {
+              ...account,
+              instanceId: ProviderInstanceId.make("codex-restricted"),
+              displayName: "Restricted",
+              supportedRuntimeModes: ["approval-required"],
+            },
+            // Shared history alone cannot make this account run the chosen effort.
+            {
+              ...account,
+              instanceId: ProviderInstanceId.make("codex-basic"),
+              displayName: "Basic",
+              models: [
+                {
+                  ...account.models[0]!,
+                  capabilities: createModelCapabilities({ optionDescriptors: [] }),
+                },
+              ],
+            },
+          ],
+        };
+      },
+      snapshot: {
+        ...snapshot,
+        threads: [
+          {
+            ...thread,
+            messages: [
+              {
+                ...message,
+                participantId: limitedAgentId,
+                agentModels: { [limitedAgentId]: { modelSelection: limitedModel, nameIndex: 2 } },
+              },
+            ],
+            participants: [
+              {
+                id: limitedAgentId,
+                handle: "GPT-5 2",
+                modelSelection,
+                joinedAt: NOW_ISO,
+                leftAt,
+              },
+            ],
+            session: {
+              ...thread.session!,
+              participantId: limitedAgentId,
+              providerInstanceId: limitedModel.instanceId,
+              pendingBackgroundTaskCount,
+              awaitedBackgroundTaskCount: 0,
+              lastError: "You've hit your weekly limit",
+              lastErrorAt: NOW_ISO,
+              lastErrorUsageLimit: { window: "weekly", resetsAt: isoAt(3_600) },
+            },
+          },
+        ],
+      },
+    });
+  }
+
+  it.each(["persistent", "high"])(
+    "continues the limited room agent with its current %s effort and leaves the original draft alone",
+    async (effort) => {
+      const selected = createModelSelection(limitedModel.instanceId, limitedModel.model, [
+        { id: "reasoningEffort", value: effort },
+      ]);
+      const mounted = await mountRoomLimit({ modelSelection: selected });
+      const chosenBefore = useRoomRecipientStore.getState().chosen;
+      try {
+        // The next typed message goes to the original agent, the switch does not.
+        useRoomRecipientStore.getState().choose(THREAD_REF, null);
+        const own = createModelSelection(ProviderInstanceId.make("codex"), "gpt-5");
+        useComposerDraftStore.getState().setModelSelection(THREAD_REF, own);
+        const switchAccount = page.getByRole("button", { name: /Use .*Team/ });
+        await expect.element(page.getByRole("switch", { name: "Continue at reset" })).toBeVisible();
+        await expect.element(page.getByText("GPT-5 2 weekly limit.")).toBeVisible();
+        await expect.element(switchAccount).toBeVisible();
+        await switchAccount.click();
+
+        await vi.waitFor(() => {
+          expect(
+            wsRequests.find(
+              (request) =>
+                request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+                request.type === "thread.turn.start",
+            ),
+          ).toMatchObject({
+            threadId: THREAD_ID,
+            participantId: limitedAgentId,
+            trigger: "accountSwitch",
+            modelSelection: { ...selected, instanceId: "codex-team" },
+            message: { text: "Continue where you left off." },
+          });
+        });
+        await expect.element(switchAccount).toBeEnabled();
+        expect(useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.activeProvider).toBe(
+          own.instanceId,
+        );
+      } finally {
+        useRoomRecipientStore.setState({ chosen: chosenBefore });
+        await mounted.cleanup();
+      }
+    },
+  );
+
+  it.each([
+    { reason: "left the room", leftAt: isoAt(10) },
+    { reason: "is unavailable because rooms are disabled", enableRooms: false },
+    { reason: "still has a background server running", pendingBackgroundTaskCount: 1 },
+    {
+      reason: "already switched accounts",
+      modelSelection: { ...limitedModel, instanceId: ProviderInstanceId.make("codex-team") },
+    },
+  ])("does not switch accounts for a limited agent that $reason", async (agent) => {
+    const mounted = await mountRoomLimit(agent);
+    try {
+      await expect.element(page.getByRole("switch", { name: "Continue at reset" })).toBeVisible();
+      await expect
+        .element(
+          page.getByRole("button", { name: /Use .*(Team|Basic|Restricted)|Use another account/ }),
+        )
+        .not.toBeInTheDocument();
     } finally {
       await mounted.cleanup();
     }

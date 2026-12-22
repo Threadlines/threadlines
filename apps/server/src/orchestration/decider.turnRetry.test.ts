@@ -13,6 +13,7 @@ import {
   ThreadId,
   ThreadMoveId,
   ThreadMoveRequestId,
+  ThreadParticipantId,
   TurnId,
   type OrchestrationCommand,
   type OrchestrationReadModel,
@@ -808,6 +809,198 @@ describe("decider continue at reset", () => {
     interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
     createdAt: now,
   } as const;
+
+  describe("manual room account switch", () => {
+    const participantId = ThreadParticipantId.make("11111111-2222-4333-8444-555555555555");
+    const original = makeThread().modelSelection;
+    const modelSelection = { ...original, instanceId: alternate };
+    const before = makeReadModel(
+      makeThread({
+        participants: [
+          {
+            id: participantId,
+            handle: "Fable 2",
+            modelSelection: original,
+            joinedAt: now,
+            leftAt: null,
+          },
+        ],
+        session: {
+          ...failedSession,
+          participantId,
+          lastError: limitText,
+          lastErrorAt: now,
+          lastErrorUsageLimit: { window: "session", resetsAt },
+        },
+      }),
+    );
+    const { composer: _composer, ...start } = send;
+    const choice = { ...start, participantId, modelSelection, trigger: "accountSwitch" } as const;
+
+    const room = before.threads[0]!;
+    const agent = room.participants[0]!;
+    it.each([
+      { change: "another agent took over", session: failedSession },
+      { change: "the agent resumed", session: { ...room.session!, status: "running" as const } },
+      {
+        change: "the notice was dismissed",
+        session: { ...room.session!, lastErrorDismissedAt: now },
+      },
+      { change: "work is pending", session: { ...room.session!, awaitedBackgroundTaskCount: 1 } },
+      {
+        change: "a background server is still running",
+        session: { ...room.session!, pendingBackgroundTaskCount: 1, awaitedBackgroundTaskCount: 0 },
+      },
+      {
+        change: "the model changed",
+        participants: [{ ...agent, modelSelection: { ...original, model: "claude-opus-4-8" } }],
+      },
+      {
+        change: "the effort changed",
+        participants: [
+          { ...agent, modelSelection: { ...original, options: [{ id: "effort", value: "high" }] } },
+        ],
+      },
+      {
+        change: "the account changed",
+        participants: [
+          {
+            ...agent,
+            modelSelection: { ...original, instanceId: ProviderInstanceId.make("other") },
+          },
+        ],
+      },
+    ])("rejects a stale click after $change", async ({ change: _change, ...update }) => {
+      const newer = makeReadModel({ ...room, ...update });
+
+      await expect(run(newer, choice)).rejects.toThrow("usage limit");
+    });
+
+    it("requires an explicit backup instead of reusing the last sent account", async () => {
+      const missing = { ...start, participantId, trigger: "accountSwitch" } as const;
+
+      await expect(run(before, missing, routing())).rejects.toThrow("Choose a backup account");
+    });
+
+    it("refuses a newly capped backup even when another account is available", async () => {
+      await expect(run(before, choice, routing(90))).rejects.toThrow("usage cap");
+    });
+
+    it.each([
+      { kind: "missing", snapshot: null },
+      { kind: "unreadable", snapshot: { blocked: [original.instanceId] } },
+    ])("requires a fresh history check when routing is $kind", async ({ snapshot }) => {
+      await expect(run(before, choice, snapshot)).rejects.toThrow("Couldn't check the accounts");
+    });
+
+    it.each([
+      { kind: "manual", accounts: [] },
+      { kind: "enrolled", accounts: routing().accounts },
+    ])(
+      "refuses a $kind backup moved to another history before saving the choice",
+      async ({ accounts }) => {
+        const snapshot = routing();
+        const providers = [
+          snapshot.providers[0]!,
+          { ...snapshot.providers[1]!, continuation: { groupKey: "separate" } },
+        ];
+
+        await expect(run(before, choice, { ...snapshot, accounts, providers })).rejects.toThrow(
+          "no longer share",
+        );
+      },
+    );
+
+    it("checks a manually chosen backup even when a goal rules out automatic switching", async () => {
+      const goal: OrchestrationThread["goal"] = {
+        threadId,
+        participantId,
+        objective: "Finish the tests",
+        status: "usageLimited",
+        tokenBudget: null,
+        tokensUsed: 10,
+        timeUsedSeconds: 2,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const limited = makeReadModel({ ...room, goal });
+
+      await expect(run(limited, choice, routing(90))).rejects.toThrow("usage cap");
+    });
+
+    it("binds the backup on the message without saving it before startup", async () => {
+      const { events, readModel } = await run(before, choice, routing());
+
+      const payload = events.find((event) => event.type === "thread.turn-start-requested")?.payload;
+      expect(payload).toMatchObject({
+        participantId,
+        usageBinding: { sourceInstanceId: alternate },
+      });
+      expect(payload).not.toHaveProperty("requireSharedHistory");
+      expect(payload).not.toHaveProperty("modelSelection");
+      expect(
+        readModel.threads[0]?.messages.at(-1)?.agentModels?.[participantId]?.modelSelection,
+      ).toEqual(modelSelection);
+      expect(readModel.threads[0]?.participants[0]?.modelSelection).toEqual(original);
+      expect(readModel.threads[0]?.participants[0]?.pendingUsageSwitch).toBe(alternate);
+      expect(readModel.threads[0]?.modelSelection).toEqual(original);
+    });
+
+    it.each(["account", "effort", "turn", "starting message"])(
+      "preserves a newer %s when the room backup acknowledges a turn late",
+      async (change) => {
+        const started = (await run(before, choice, routing())).readModel.threads[0]!;
+        const turnId = TurnId.make("accepted");
+        const current = {
+          ...original,
+          instanceId: change === "account" ? ProviderInstanceId.make("other") : original.instanceId,
+          options: [{ id: "effort", value: "high" }],
+        };
+        const session = {
+          ...started.session!,
+          providerInstanceId: alternate,
+          activeTurnId: change === "turn" ? TurnId.make("newer") : null,
+        };
+        const { readModel } = await run(
+          makeReadModel({
+            ...started,
+            session,
+            ...(change === "starting message"
+              ? {
+                  latestTurn: { ...room.latestTurn!, turnId, state: "completed" as const },
+                  messages: [
+                    ...started.messages,
+                    { ...started.messages.at(-1)!, id: MessageId.make("newer"), text: "Next" },
+                  ],
+                }
+              : {}),
+            participants: [{ ...started.participants[0]!, modelSelection: current }],
+          }),
+          {
+            type: "thread.session.set",
+            commandId: CommandId.make("accepted"),
+            threadId,
+            session: { ...session, status: "running", activeTurnId: turnId },
+            turnStartedBy: { messageId: choice.message.messageId, turnId },
+            roomSwitchFrom: original.instanceId,
+            createdAt: now,
+          },
+        );
+        expect(readModel.threads[0]?.participants[0]?.modelSelection).toEqual(
+          change === "effort" ? { ...current, instanceId: alternate } : current,
+        );
+      },
+    );
+
+    it("leaves ordinary room messages out of automatic switching", async () => {
+      const message = { ...send, participantId, modelSelection: original };
+      const { events } = await run(before, message, routing());
+
+      const payload = events.find((event) => event.type === "thread.turn-start-requested")?.payload;
+      expect(payload).toMatchObject({ participantId, modelSelection: original });
+      expect(payload).not.toHaveProperty("usageBinding");
+    });
+  });
 
   it("picks 13 hours before 5 days 20 hours on a send, preserving thread, model and user message", async () => {
     const before = makeReadModel(typed(makeThread()));

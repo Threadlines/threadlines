@@ -255,7 +255,7 @@ import {
 import { inviteAnswerRefusal } from "../agentInvites.ts";
 import { handOffReplyText } from "../agentRequestDecisions.ts";
 import { childReportMessageId, isCancelledReport } from "../childThreadDecisions.ts";
-import { NO_BACKGROUND_TASKS } from "../sessionBackgroundTasks.ts";
+import { hasBackgroundWork, NO_BACKGROUND_TASKS } from "../sessionBackgroundTasks.ts";
 import { isRestorePaid } from "../threadMoveDecisions.ts";
 import { isLinkFenced } from "../linkFence.ts";
 import {
@@ -362,6 +362,8 @@ interface EnsureSessionOptions {
   readonly modelSelection?: ModelSelection;
   /** Only the first message can start without a native conversation to reopen. */
   readonly automaticSwitch?: "first" | "resume";
+  /** A manual room backup must still share history when both instances are resolved. */
+  readonly roomAccountSwitch?: boolean;
   readonly excludeContextSeedMessageId?: MessageId;
   /** Keep the projected startup state until a requested turn reaches the
    *  provider. Idle session recycling must settle back to ready. */
@@ -1408,6 +1410,7 @@ const make = Effect.gen(function* () {
     readonly createdAt: string;
     /** For an update that marks a turn running: the message it was asked with. */
     readonly turnStartedBy?: TurnStartedBy;
+    readonly roomSwitchFrom?: ProviderInstanceId;
     readonly keepCurrentSession?: true;
     readonly peerDelivery?: "failed" | "retried";
     readonly sourceProposedPlan?: SourceProposedPlanReference;
@@ -1417,6 +1420,7 @@ const make = Effect.gen(function* () {
       commandId: serverCommandId("provider-session-set"),
       threadId: input.threadId,
       ...(input.turnStartedBy !== undefined ? { turnStartedBy: input.turnStartedBy } : {}),
+      ...(input.roomSwitchFrom !== undefined ? { roomSwitchFrom: input.roomSwitchFrom } : {}),
       ...(input.peerDelivery && { peerDelivery: input.peerDelivery }),
       ...(input.sourceProposedPlan !== undefined
         ? { sourceProposedPlan: input.sourceProposedPlan }
@@ -1594,6 +1598,7 @@ const make = Effect.gen(function* () {
   const markProviderTurnAccepted = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;
     readonly turnId: TurnId;
+    readonly roomSwitchFrom?: ProviderInstanceId;
     readonly peerDelivery?: "failed" | "retried";
     /** The message the provider took this turn for. */
     readonly messageId: MessageId;
@@ -1648,6 +1653,7 @@ const make = Effect.gen(function* () {
         ? { sourceProposedPlan: input.sourceProposedPlan }
         : {}),
       ...(alreadyMovedOn ? { keepCurrentSession: true as const } : {}),
+      ...(input.roomSwitchFrom !== undefined ? { roomSwitchFrom: input.roomSwitchFrom } : {}),
       createdAt: updatedAt,
       turnStartedBy,
     });
@@ -2279,6 +2285,31 @@ const make = Effect.gen(function* () {
       activeSession !== undefined ||
       (projectedSession !== null && projectedSession.providerName !== null);
     const instanceSwitchRequested = hasProviderBinding && replacementRequested;
+    // After a refusal, a retry or a new message can return to the saved
+    // account even if the backup runtime already started.
+    const returningFromBackup =
+      participant?.pendingUsageSwitch === currentInstanceId &&
+      options?.preservePendingTurnStartup === true;
+    // The runtime can already be busy before the thread shows the work.
+    const turnInFlight =
+      (projectedSession?.activeTurnId ?? null) !== null ||
+      (activeSession?.activeTurnId ?? null) !== null ||
+      activeSession?.status === "running";
+    if (
+      (options?.roomAccountSwitch || returningFromBackup) &&
+      instanceSwitchRequested &&
+      (turnInFlight ||
+        hasBackgroundWork(projectedSession, "any") ||
+        (activeSession?.pendingBackgroundTaskCount ?? 0) > 0)
+    ) {
+      return yield* new ProviderAdapterRequestError({
+        provider: preferredProvider,
+        method: "thread.turn.start",
+        detail: turnInFlight
+          ? "Wait for this agent's current turn to finish before switching accounts."
+          : "This agent still has background work. Wait for it to finish before switching accounts.",
+      });
+    }
     // Instances resume each other's conversations natively only when they
     // share a continuation key (same driver, same transcript store).
     const sharesResumeState =
@@ -2295,7 +2326,10 @@ const make = Effect.gen(function* () {
     const isSeededHandoff =
       currentInfo === undefined || (instanceSwitchRequested && !sharesResumeState);
     const requireResume = options?.automaticSwitch === "resume";
-    if (options?.automaticSwitch && (isSeededHandoff || (requireResume && !sharesResumeState))) {
+    if (
+      (options?.automaticSwitch && isSeededHandoff) ||
+      ((requireResume || options?.roomAccountSwitch) && !sharesResumeState)
+    ) {
       return yield* new ProviderAdapterRequestError({
         provider: preferredProvider,
         method: "thread.turn.start",
@@ -2792,8 +2826,8 @@ const make = Effect.gen(function* () {
         requestedModelSelection !== undefined &&
         requestedModelSelection.model !== activeSession?.model;
       const instanceChanged =
-        requestedModelSelection !== undefined &&
-        activeSession?.providerInstanceId !== requestedModelSelection.instanceId;
+        (requestedModelSelection !== undefined || returningFromBackup) &&
+        activeSession?.providerInstanceId !== desiredInstanceId;
       // Model and option changes on a live session are applied in-session by
       // the adapters (Claude: setModel/applyFlagSettings on the running query;
       // Codex: per-turn model/effort params). A restart is only needed when
@@ -2903,10 +2937,6 @@ const make = Effect.gen(function* () {
       // way, and also for a turn in flight: restarting mid-turn would cut the
       // turn short. The next idle turn picks them up. Shedding outside work
       // waits alike: the turn runs with the agent still marked.
-      const turnInFlight =
-        (projectedSession?.activeTurnId ?? null) !== null ||
-        (activeSession?.activeTurnId ?? null) !== null ||
-        activeSession?.status === "running";
       if (
         (cwdChanged ||
           roomToolsMissing ||
@@ -3466,6 +3496,7 @@ const make = Effect.gen(function* () {
   const buildSendTurnRequestForThread = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;
     readonly requireSharedHistory?: boolean;
+    readonly roomAccountSwitch: boolean;
     readonly messageId: MessageId;
     readonly providerMessageId?: MessageId;
     readonly messageText: string;
@@ -3612,6 +3643,7 @@ const make = Effect.gen(function* () {
       ...(input.requireSharedHistory
         ? { automaticSwitch: requireResume ? "resume" : "first" }
         : {}),
+      roomAccountSwitch: input.roomAccountSwitch,
       participantId: input.participantId,
       // Ordinary Send reuses the freshly read thread; a fork's first turn
       // awaited source-thread and capability lookups, so refresh launch settings.
@@ -3630,7 +3662,8 @@ const make = Effect.gen(function* () {
         : {}),
     });
     const nativeForkApplied = ensured.nativeForkApplied;
-    if (input.modelSelection !== undefined) {
+    // An unaccepted room switch must not steer the next message.
+    if (input.modelSelection !== undefined && !input.roomAccountSwitch) {
       threadModelSelections.set(sessionKey, input.modelSelection);
     }
     const activeSession = yield* resolveActiveSession(sessionKey);
@@ -4982,6 +5015,18 @@ const make = Effect.gen(function* () {
       return;
     }
 
+    // Retries and resends have a new provider message ID and use the
+    // agent's current settings. Only the original click uses its stamp.
+    const roomBackup =
+      event.payload.participantId != null &&
+      event.payload.providerMessageId === undefined &&
+      message.trigger === "accountSwitch"
+        ? message.agentModels?.[event.payload.participantId]?.modelSelection
+        : undefined;
+    const roomSwitchFrom = roomBackup
+      ? thread.participants.find((agent) => agent.id === event.payload.participantId)
+          ?.modelSelection.instanceId
+      : undefined;
     const isFirstUserMessageTurn =
       turn?.first ?? thread.messages.filter((entry) => entry.role === "user").length === 1;
     const origin = turnMessageOrigin({
@@ -5565,6 +5610,7 @@ const make = Effect.gen(function* () {
               const stop = yield* Deferred.make<ProviderIntentEvent | null>();
               const codexLaunch = yield* Deferred.make<void>();
               const preparation = { stop, codexLaunch };
+              const modelSelection = roomBackup ?? event.payload.modelSelection;
               const prepare = buildSendTurnRequestForThread({
                 threadId: event.payload.threadId,
                 messageId: event.payload.messageId,
@@ -5573,6 +5619,7 @@ const make = Effect.gen(function* () {
                   : {}),
                 messageText: message.text,
                 requireSharedHistory: event.payload.requireSharedHistory === true,
+                roomAccountSwitch: roomBackup !== undefined,
                 ...(message.attachments !== undefined ? { attachments: message.attachments } : {}),
                 ...(event.payload.skills !== undefined ? { skills: event.payload.skills } : {}),
                 ...(event.payload.providerContext !== undefined
@@ -5581,9 +5628,7 @@ const make = Effect.gen(function* () {
                 ...(event.payload.providerAttachments !== undefined
                   ? { providerAttachments: event.payload.providerAttachments }
                   : {}),
-                ...(event.payload.modelSelection !== undefined
-                  ? { modelSelection: event.payload.modelSelection }
-                  : {}),
+                ...(modelSelection !== undefined ? { modelSelection } : {}),
                 interactionMode: event.payload.interactionMode,
                 participantId: event.payload.participantId ?? null,
                 ...(event.payload.fromThread !== undefined
@@ -6249,6 +6294,9 @@ const make = Effect.gen(function* () {
                     threadId: event.payload.threadId,
                     turnId: turn.turnId,
                     messageId: event.payload.messageId,
+                    ...(turn.undelivered !== true && roomSwitchFrom !== undefined
+                      ? { roomSwitchFrom }
+                      : {}),
                     ...(turn.undelivered !== true && event.payload.sourceProposedPlan !== undefined
                       ? { sourceProposedPlan: event.payload.sourceProposedPlan }
                       : {}),

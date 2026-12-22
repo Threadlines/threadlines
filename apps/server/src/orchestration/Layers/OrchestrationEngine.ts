@@ -36,7 +36,7 @@ import { timeStartupStep } from "../../observability/startupStepTimers.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import { readUsageSwitchConfiguration, ServerSettingsService } from "../../serverSettings.ts";
-import { UsageRouting } from "../usageRouting.ts";
+import { isRoomAccountSwitch, UsageRouting } from "../usageRouting.ts";
 import { OrchestrationEventStore } from "../../persistence/Services/OrchestrationEventStore.ts";
 import { OrchestrationCommandReceiptRepository } from "../../persistence/Services/OrchestrationCommandReceipts.ts";
 import {
@@ -348,12 +348,13 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   const engineScope = yield* Effect.scope;
   let lastStaleRefreshAtMs = Number.NEGATIVE_INFINITY;
   const STALE_USAGE_REFRESH_COOLDOWN_MS = 30_000;
-  const readUsageRouting = Effect.gen(function* () {
+  const readUsageRouting = Effect.fnUntraced(function* (command: OrchestrationCommand) {
     if (Option.isNone(settings) || Option.isNone(registry)) return null;
     const config = yield* readUsageSwitchConfiguration(settings.value);
     if ("blocked" in config) return config;
     const { accounts } = config;
-    if (accounts.length === 0) return null;
+    // A room backup still needs its shared history checked before we save the choice.
+    if (accounts.length === 0 && !isRoomAccountSwitch(command)) return null;
     const providers = yield* registry.value.getProviders;
     const nowMs = yield* Clock.currentTimeMillis;
     const reg = registry.value;
@@ -781,7 +782,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
 
         // A limit continuation chooses and stamps the account in the same decision.
         // Use one lazy snapshot for both. Dispatch reads it again after startup.
-        const routing = yield* Effect.cached(readUsageRouting);
+        const routing = yield* Effect.cached(readUsageRouting(envelope.command));
         const eventBase = yield* decideOrchestrationCommand({
           command: envelope.command,
           readModel: commandReadModel,
