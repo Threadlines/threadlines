@@ -203,7 +203,7 @@ The Windows PC has 53 worktree folders in the badcode project that Git no longer
 
 - **Compacting Threadlines' database.** It frees 1.4 GB on the Mac, needs the server stopped and needs room for up to two extra copies. The page shows its size but offers no button. The mockup had one.
 - **Clearing Jujutsu workspaces.** They are shown with their size only. Clearing them needs its own ignored-file and restore code.
-- **A shared Rust build folder.** It would cut the regrowth, but Cargo locks the build folder, so builds in different worktrees would wait for each other. That is a choice for the ControllerCosplay project.
+- **A shared Rust build folder.** It would cut the regrowth, but Cargo locks the build folder, so builds in different worktrees would wait for each other. That is a choice for each project.
 - **Trimming agent history.** Antigravity uses 22 GB on the Mac, nearly all for sessions Threadlines still has on record.
 
 ## Decisions

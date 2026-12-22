@@ -81,6 +81,8 @@ export const StorageItem = Schema.Struct({
   ),
   /** Why it can't run right now, such as "Gradle is running." */
   blocked: Schema.optionalKey(Schema.String),
+  /** Set once it was cleared after this scan. The row stays, to say what came free. */
+  cleared: Schema.optionalKey(Schema.Struct({ freedBytes: Schema.NullOr(NonNegativeInt) })),
 });
 export type StorageItem = typeof StorageItem.Type;
 
