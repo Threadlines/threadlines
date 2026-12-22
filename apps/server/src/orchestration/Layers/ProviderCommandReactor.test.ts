@@ -2968,7 +2968,55 @@ describe("ProviderCommandReactor", () => {
         }).then(() => harness.drain());
       const agent = async () =>
         (await harness.readModel()).threads.find((entry) => entry.id === threadId)?.participants[0];
-      return { harness, dispatch, choose, agent, providers, source, backup, turn };
+      const setGoal = (goal: { objective?: string; status?: "active" | "paused" }) =>
+        dispatch({
+          type: "thread.goal.set",
+          commandId: CommandId.make(crypto.randomUUID()),
+          threadId,
+          participantId,
+          ...goal,
+          createdAt,
+        }).then(() => harness.drain());
+      const existingGoal = () =>
+        dispatch({
+          type: "thread.goal.state.set",
+          commandId: CommandId.make("existing-goal"),
+          threadId,
+          goal: {
+            threadId,
+            objective: "Finish the review",
+            status: "paused",
+            tokenBudget: null,
+            tokensUsed: 10,
+            timeUsedSeconds: 5,
+            createdAt,
+            updatedAt: createdAt,
+            participantId,
+          },
+          createdAt,
+        });
+      const pickAccount = (modelSelection: ModelSelection) =>
+        dispatch({
+          type: "thread.participant.update",
+          commandId: CommandId.make("pick-account"),
+          threadId,
+          participantId,
+          modelSelection,
+          createdAt,
+        });
+      return {
+        harness,
+        dispatch,
+        choose,
+        agent,
+        providers,
+        source,
+        backup,
+        turn,
+        setGoal,
+        existingGoal,
+        pickAccount,
+      };
     }
 
     it.each([
@@ -3213,6 +3261,111 @@ describe("ProviderCommandReactor", () => {
           providerInstanceId: source.instanceId,
         });
         expect((await projectedSession(harness))?.providerInstanceId).toBe(source.instanceId);
+      },
+    );
+
+    /** Leaves the backup's runtime live after its cap check refused the turn. */
+    async function refusedRoomSwitch() {
+      const room = await limitedRoom(alternate.instanceId, accounts);
+      const release = holdNextStart(room.harness);
+      const switching = room.choose();
+      try {
+        await waitFor(() => room.harness.startSession.mock.calls.length === 2);
+        room.providers[1] = reading(room.backup.instanceId, 90);
+      } finally {
+        release();
+      }
+      await switching;
+      await room.harness.drain();
+      expect(room.harness.runtimeSessions[0]?.providerInstanceId).toBe(room.backup.instanceId);
+      return room;
+    }
+
+    it("sets a goal on the saved account after a refused room limit switch", async () => {
+      const { harness, setGoal, source, turn } = await refusedRoomSwitch();
+
+      await setGoal({ objective: "Finish the review" });
+
+      expect(harness.setThreadGoal.mock.calls[0]?.[0]).toMatchObject({
+        threadId: participantSessionKey(turn.threadId, turn.participantId),
+        modelSelection: source,
+      });
+      expect(harness.runtimeSessions.map((session) => session.providerInstanceId)).toEqual([
+        source.instanceId,
+      ]);
+      expect(harness.seedBuildInputs).toHaveLength(0);
+    });
+
+    it.each([
+      { change: "resuming", goal: { status: "active" as const }, moves: true },
+      { change: "pausing", goal: { status: "paused" as const }, moves: false },
+      { change: "editing", goal: { objective: "Finish it all" }, moves: false },
+    ])(
+      "moves an existing goal off a refused backup only when it starts work ($change)",
+      async ({ goal, moves }) => {
+        const { harness, existingGoal, setGoal, source, backup } = await refusedRoomSwitch();
+        await existingGoal();
+
+        await setGoal(goal);
+
+        expect(harness.setThreadGoal).toHaveBeenCalledTimes(1);
+        expect(harness.runtimeSessions.map((session) => session.providerInstanceId)).toEqual([
+          moves ? source.instanceId : backup.instanceId,
+        ]);
+      },
+    );
+
+    it("keeps an existing goal on its account when the agent's saved account changes later", async () => {
+      const { harness, existingGoal, setGoal, pickAccount, source } = await refusedRoomSwitch();
+      await existingGoal();
+      await setGoal({ status: "active" });
+      await setGoal({ status: "paused" });
+      const starts = harness.startSession.mock.calls.length;
+      await pickAccount({ ...source, instanceId: ProviderInstanceId.make("codex-third") });
+
+      await setGoal({ status: "active" });
+
+      expect(harness.setThreadGoal).toHaveBeenCalledTimes(3);
+      expect(harness.startSession).toHaveBeenCalledTimes(starts);
+      expect(harness.runtimeSessions[0]?.providerInstanceId).toBe(source.instanceId);
+    });
+
+    it("sets a new goal on the account just picked for a room agent", async () => {
+      const { harness, setGoal, pickAccount, backup } = await limitedRoom();
+      await pickAccount(backup);
+
+      await setGoal({ objective: "Finish the review" });
+
+      expect(harness.setThreadGoal.mock.calls[0]?.[0]).toMatchObject({ modelSelection: backup });
+      expect(harness.startSession.mock.calls.at(-1)?.[1]).toMatchObject({
+        providerInstanceId: backup.instanceId,
+        resumeCursor: { opaque: "resume-1" },
+      });
+    });
+
+    it.each(["returns from a refused backup", "moves to the account just picked"])(
+      "refuses a goal that %s while the agent has background work",
+      async (kind) => {
+        const picked = kind === "moves to the account just picked";
+        const room = picked ? await limitedRoom() : await refusedRoomSwitch();
+        const { harness, setGoal, pickAccount, backup } = room;
+        if (picked) await pickAccount(backup);
+        harness.runtimeSessions[0] = {
+          ...harness.runtimeSessions[0]!,
+          pendingBackgroundTaskCount: 1,
+        };
+        const live = harness.runtimeSessions[0].providerInstanceId;
+        const starts = harness.startSession.mock.calls.length;
+
+        await setGoal({ objective: "Finish the review" });
+
+        expect(harness.setThreadGoal).not.toHaveBeenCalled();
+        expect(harness.startSession).toHaveBeenCalledTimes(starts);
+        expect(harness.runtimeSessions[0]?.providerInstanceId).toBe(live);
+        const thread = (await harness.readModel()).threads[0];
+        expect(
+          thread?.activities.find((activity) => activity.kind === "provider.goal.failed")?.payload,
+        ).toMatchObject({ detail: expect.stringContaining("background work") });
       },
     );
 
