@@ -62,10 +62,14 @@ import { ProjectionThreadRepositoryLive } from "../../persistence/Layers/Project
 import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/ProjectionTurns.ts";
 import { ProjectionThreadRepository } from "../../persistence/Services/ProjectionThreads.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
+import { makeClearedPackages } from "../../project/clearedPackages.ts";
 import { isSettingUp, setupIncompleteSince } from "../../project/setupStatus.ts";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import { passedTrialOf } from "../../verification/projectChecks.ts";
-import { VerificationRunner } from "../../verification/VerificationRunner.ts";
+import {
+  VerificationRunner,
+  type VerificationExecResult,
+} from "../../verification/VerificationRunner.ts";
 import { WorkspaceEntries } from "../../workspace/Services/WorkspaceEntries.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
@@ -79,6 +83,9 @@ const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
 /** How long a check waits for the worktree's setup script before it runs anyway. */
 const SETUP_WAIT = "10 minutes";
+
+const PACKAGES_CLEARED =
+  "This worktree's packages were cleared while it was idle. Run the project's setup script or install them, then run the check again.";
 
 const SETUP_SETTLED_ACTIVITY_KINDS: ReadonlySet<string> = new Set([
   "setup-script.finished",
@@ -180,6 +187,8 @@ export const makeVerificationReactor = Effect.gen(function* () {
   const checkpointRevert = yield* CheckpointRevert;
   const workspaceEntries = yield* WorkspaceEntries;
   const vcsStatus = yield* VcsStatusBroadcaster;
+
+  const clearedPackages = yield* makeClearedPackages;
 
   const activeRuns = new Map<ThreadId, ActiveVerificationFiber>();
   const setupWaits = new Map<ThreadId, Deferred.Deferred<void>>();
@@ -313,7 +322,7 @@ export const makeVerificationReactor = Effect.gen(function* () {
               Effect.catch(() => Effect.succeed(false)),
             );
         });
-      const waitsForSetup = isSettingUp(thread);
+      const waitsForSetup = (yield* clearedPackages.startSetup(thread)) || isSettingUp(thread);
       if (!(yield* recordStart(waitsForSetup))) return;
 
       const env = projectScriptRuntimeEnv({
@@ -326,12 +335,20 @@ export const makeVerificationReactor = Effect.gen(function* () {
           yield* waitForSetup(thread.id);
           if (!(yield* recordStart(false))) return;
         }
-        const result = yield* runner.run({
-          command: script.command,
-          cwd,
-          env,
-          timeoutMs: timeoutSeconds * 1000,
-        });
+        const command = { command: script.command, cwd };
+        const packagesCleared = (yield* clearedPackages.missing(cwd)) !== null;
+        const lacksPackages = yield* runner.packagesMissing(command);
+        // Running it would only report a failure the project doesn't have.
+        const result: VerificationExecResult =
+          packagesCleared && lacksPackages
+            ? {
+                exitCode: null,
+                timedOut: false,
+                cancelled: false,
+                durationMs: 0,
+                outputTail: PACKAGES_CLEARED,
+              }
+            : yield* runner.run({ ...command, env, timeoutMs: timeoutSeconds * 1000 });
         if (result.cancelled) {
           return;
         }
@@ -359,7 +376,7 @@ export const makeVerificationReactor = Effect.gen(function* () {
                 failedToStart: result.failedToStart === true,
                 exitCode: result.exitCode,
                 outputTail: result.outputTail,
-                packagesMissing: yield* runner.packagesMissing({ command: script.command, cwd }),
+                packagesMissing: packagesCleared || (yield* runner.packagesMissing(command)),
                 setupIncompleteSince: setupIncompleteSince(freshThread),
                 standing,
                 retryMadeNoEdits: stuckNoChanges && !input.reportedEdits,

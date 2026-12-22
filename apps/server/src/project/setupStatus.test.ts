@@ -39,6 +39,18 @@ describe("worktree setup context", () => {
     ).toBeUndefined();
     expect(setupContext(thread("skipped"))).toBeUndefined();
   });
+  it("tells the agent every turn while cleared packages are still gone", () => {
+    const reply = { role: "assistant", createdAt: "2026-01-01T00:01:00Z" };
+    const answered = {
+      ...thread("finished"),
+      messages: [reply],
+    } as unknown as OrchestrationThread;
+    expect(setupContext(answered)).toBeUndefined();
+    expect(setupContext(answered, true)).toContain("Install packages again");
+    // While setup runs, waiting for it is the better advice.
+    expect(setupContext(thread("started"), true)).toContain("setup_status");
+    expect(setupContext(thread("started"), true)).not.toContain("Install packages again");
+  });
   it("ignores a different checkout and never promises a result for an untracked script", () => {
     expect(setupStatus(thread("started", {}, "/elsewhere"))).toBeUndefined();
     expect(setupStatus(thread("skipped"))).toBeUndefined();
