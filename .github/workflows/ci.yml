@@ -505,39 +505,3 @@ jobs:
     if: ${{ !cancelled() && needs.quality_gate.result == 'success' && needs.browser_gate.result == 'success' && needs.release_smoke.result == 'success' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.deploy == true }}
     uses: ./.github/workflows/deploy-web.yml
     secrets: inherit
-
-  # TEMPORARY: times typecheck orders. Removed before this branch is proposed.
-  typecheck_probe:
-    name: Typecheck probe (${{ matrix.copy }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        copy: [1, 2]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup-vp
-        with:
-          cache-mode: read
-          skip-electron-download: "true"
-      - shell: bash
-        run: |
-          set -uo pipefail
-          current() { vp exec vp run --parallel --concurrency-limit 4 --filter '!@threadlines/monorepo' typecheck; }
-          web_first() {
-            vp exec vp run --filter @threadlines/web typecheck & web=$!
-            vp exec vp run --parallel --concurrency-limit 3 --filter '!@threadlines/monorepo' --filter '!@threadlines/web' typecheck; rest=$?
-            wait $web && [ $rest = 0 ]
-          }
-          limit_2() { vp exec vp run --parallel --concurrency-limit 2 --filter '!@threadlines/monorepo' typecheck; }
-          server_only() { vp exec vp run --filter @threadlines/server typecheck; }
-          web_only() { vp exec vp run --filter @threadlines/web typecheck; }
-          for round in 1 2; do
-            for order in current web_first limit_2 server_only web_only; do
-              find . -name '*.tsbuildinfo' -not -path '*/node_modules/*' -delete
-              start=$(date +%s.%N)
-              TIMEFORMAT="PROBE ${{ matrix.copy }}/$round $order real=%R user=%U sys=%S"
-              time $order > /tmp/out.log 2>&1 || { echo "PROBE $order FAILED"; tail -20 /tmp/out.log; }
-            done
-          done
