@@ -14,3 +14,10 @@
 - Search `.repos/effect` explicitly for Effect 4 APIs (root searches skip hidden folders).
 - Never open a PR unless asked, and never add AI attribution trailers (`Co-Authored-By`, "Generated with", model names) to commits or PRs.
 - Before building or polishing user-facing UI, read `docs/design/design-language.md` and `docs/design/polish-checklist.md`.
+
+## Tests
+
+- Add a test for new behavior someone would notice, or for a bug that really happened. For renames, refactors, copy and style changes, just update the tests that exist.
+- Write one test per behavior, as a case in an existing test when one fits. Skip inputs that take the same path, and tests that only repeat the code or check mocks.
+- Always cover failures that would lose data, expose secrets or get around permissions.
+- Never weaken a test to make it pass. If its expectation is out of date, change it and say so in your report. Suggest removing low-value tests, but don't delete them unasked.
