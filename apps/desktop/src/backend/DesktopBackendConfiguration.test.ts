@@ -4,6 +4,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { ChildProcessSpawner } from "effect/process";
 
@@ -71,17 +72,19 @@ function makeEnvironmentLayer(
   options?: {
     readonly isPackaged?: boolean;
     readonly devServerUrl?: string;
+    readonly resourcesPath?: string;
+    readonly platform?: NodeJS.Platform;
   },
 ) {
   return DesktopEnvironment.layer({
     dirname: "/repo/apps/desktop/src",
     homeDirectory: baseDir,
-    platform: "darwin",
+    platform: options?.platform ?? "darwin",
     processArch: "x64",
     appVersion: "1.2.3",
     appPath: "/repo",
     isPackaged: options?.isPackaged ?? true,
-    resourcesPath: "/missing/resources",
+    resourcesPath: options?.resourcesPath ?? "/missing/resources",
     runningUnderArm64Translation: false,
   }).pipe(
     Layer.provide(
@@ -117,6 +120,8 @@ const withHarness = <A, E, R>(
   options?: {
     readonly occupiedPorts?: readonly number[];
     readonly shellEnvironmentPrepared?: boolean;
+    readonly resourcesPath?: string;
+    readonly platform?: NodeJS.Platform;
   },
 ) =>
   Effect.gen(function* () {
@@ -132,7 +137,7 @@ const withHarness = <A, E, R>(
           Layer.provideMerge(DesktopAppSettings.layerTest()),
           Layer.provideMerge(makeNetLayer(options?.occupiedPorts)),
           Layer.provideMerge(shellEnvironmentLayer(options?.shellEnvironmentPrepared ?? true)),
-          Layer.provideMerge(makeEnvironmentLayer(baseDir)),
+          Layer.provideMerge(makeEnvironmentLayer(baseDir, options)),
         ),
       ),
     );
@@ -238,6 +243,25 @@ describe("DesktopBackendConfiguration", () => {
       }),
       { shellEnvironmentPrepared: false },
     ),
+  );
+
+  it.effect("tells the backend where the Mac app keeps its folder size helper", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const resourcesPath = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "threadlines-resources-",
+      });
+      const helperPath = path.join(resourcesPath, "bin", "threadlines-storage-measure");
+      yield* fileSystem.makeDirectory(path.dirname(helperPath));
+      yield* fileSystem.writeFileString(helperPath, "");
+      const resolvePath = Effect.gen(function* () {
+        const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+        return (yield* configuration.resolve).bootstrap.storageMeasureHelperPath;
+      });
+      assert.equal(yield* withHarness(resolvePath, { resourcesPath }), helperPath);
+      assert.isUndefined(yield* withHarness(resolvePath, { resourcesPath, platform: "win32" }));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect("issues a fresh launch id per resolved start config", () =>
