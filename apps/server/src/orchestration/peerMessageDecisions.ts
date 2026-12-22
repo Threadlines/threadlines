@@ -30,6 +30,7 @@ import { derivedUuid } from "./childRequestIds.ts";
 import type { ChildEventBase, ChildThreadDecision } from "./childThreadDecisions.ts";
 import { isLinkFenced } from "./linkFence.ts";
 import { isOutsideMarked } from "./outsideTurns.ts";
+import type { ProjectionThreadState } from "./Services/ProjectionSnapshotQuery.ts";
 
 type Request = Extract<OrchestrationCommand, { type: "thread.peer-message.request" }>;
 type Response = Extract<OrchestrationCommand, { type: "thread.peer-message.respond" }>;
@@ -49,7 +50,7 @@ export function peerMessageStanding(thread: OrchestrationThread, requestId: stri
   return undefined;
 }
 
-export function quietPeerMessages(thread: OrchestrationThread) {
+export function quietPeerMessages(thread: Pick<OrchestrationThread, "peerMessages">) {
   return thread.peerMessages?.inbox ?? [];
 }
 
@@ -96,7 +97,7 @@ export function quietNoteWithinCeiling(
 
 /** Quiet mail is addressed to an independent thread's own agent. */
 export function canReadQuietPeerMessages(
-  thread: OrchestrationThread,
+  thread: ProjectionThreadState,
   participantId: ThreadParticipantId | null,
 ) {
   return (
@@ -113,7 +114,10 @@ export function canReadQuietPeerMessages(
   );
 }
 
-export function peerSenderSession(sender: OrchestrationThread, runtimeAgentId: string) {
+export function peerSenderSession(
+  sender: Pick<OrchestrationThread, "id" | "session">,
+  runtimeAgentId: string,
+) {
   const session = sender.session;
   // The local routing key stays the same across fresh provider sessions.
   const localKey = participantSessionKey(sender.id, session?.participantId);
@@ -139,7 +143,7 @@ export function peerSenderSession(sender: OrchestrationThread, runtimeAgentId: s
 
 /** A provider account can host many conversations. Match this turn's live runtime or native conversation. */
 export function peerFeedbackForTurn(
-  thread: OrchestrationThread,
+  thread: ProjectionThreadState,
   participantId: ThreadParticipantId | null,
   runtime: ProviderSession | undefined,
   liveAgentId: string | undefined,
@@ -292,7 +296,7 @@ function senderCeiling(sender: OrchestrationThread) {
 type WakePurpose = "queued" | "retry";
 
 function unavailable(
-  thread: OrchestrationThread,
+  thread: ProjectionThreadState,
   mode: PeerMessageProposal["mode"] = "wake",
   purpose: WakePurpose = "queued",
 ) {
@@ -330,7 +334,7 @@ export function crossProjectWakeEligible(
     | (Pick<OrchestrationThread, "projectId" | "move" | "pendingMove"> &
         Partial<Pick<OrchestrationThread, "deletedAt">>)
     | undefined,
-  target: OrchestrationThread | undefined,
+  target: ProjectionThreadState | undefined,
   senderProject: WorkspaceIdentity | undefined,
   targetProject: WorkspaceIdentity | undefined,
   purpose: WakePurpose = "queued",

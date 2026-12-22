@@ -3666,25 +3666,6 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsSettingsChangeReportDeviceRpc,
   WsSecretRequestRespondRpc,
   WsSecretRequestRemoveRpc,
-  WsScheduledTasksWebhookAddressRpc,
-  WsScheduledTasksRotateWebhookAddressRpc,
-  WsScheduledTasksSetWebhookSigningSecretRpc,
-  WsScheduledTasksRevealWebhookSigningSecretRpc,
-  WsScheduledTasksGitHubContextRpc,
-  WsScheduledTasksConnectGitHubRpc,
-  WsScheduledTasksDisconnectGitHubRpc,
-  WsScheduledTasksListWebhookEventsRpc,
-  WsScheduledTasksWebhookEventRpc,
-  WsScheduledTasksTestWebhookRpc,
-  WsScheduledTasksRunWithWebhookEventRpc,
-  WsScheduledTasksDismissWebhookAddressChangeRpc,
-  WsProjectSetupsSourceRpc,
-  WsProjectSetupsReadFilesRpc,
-  WsProjectSetupsInspectDestinationRpc,
-  WsProjectSetupsStartRpc,
-  WsProjectSetupsCancelRpc,
-  WsProjectSetupsDismissRpc,
-  WsProjectSetupsSubscribeRpc,
   WsOrchestrationDispatchCommandRpc,
   WsOrchestrationWarmUpTurnRpc,
   WsSubscribeChoiceDraftRpc,
@@ -3998,6 +3979,36 @@ export const WsIssuesRpcGroup = RpcGroup.make(
   WsIssuesJiraClearCredentialsRpc,
 );
 
+/**
+ * Event tasks: scheduled tasks another service starts. A group of its own for
+ * the same reason as WsPullRequestsRpcGroup.
+ */
+export const WsEventTasksRpcGroup = RpcGroup.make(
+  WsScheduledTasksWebhookAddressRpc,
+  WsScheduledTasksRotateWebhookAddressRpc,
+  WsScheduledTasksSetWebhookSigningSecretRpc,
+  WsScheduledTasksRevealWebhookSigningSecretRpc,
+  WsScheduledTasksGitHubContextRpc,
+  WsScheduledTasksConnectGitHubRpc,
+  WsScheduledTasksDisconnectGitHubRpc,
+  WsScheduledTasksListWebhookEventsRpc,
+  WsScheduledTasksWebhookEventRpc,
+  WsScheduledTasksTestWebhookRpc,
+  WsScheduledTasksRunWithWebhookEventRpc,
+  WsScheduledTasksDismissWebhookAddressChangeRpc,
+);
+
+/** Setting up a project on another computer; its own group for the same reason. */
+export const WsProjectSetupsRpcGroup = RpcGroup.make(
+  WsProjectSetupsSourceRpc,
+  WsProjectSetupsReadFilesRpc,
+  WsProjectSetupsInspectDestinationRpc,
+  WsProjectSetupsStartRpc,
+  WsProjectSetupsCancelRpc,
+  WsProjectSetupsDismissRpc,
+  WsProjectSetupsSubscribeRpc,
+);
+
 export const WsPresenceRpcGroup = RpcGroup.make(
   WsPresenceSetViewingRpc,
   WsPresenceSuggestionRetryRpc,
@@ -4019,4 +4030,6 @@ export const WsRpcGroup = WsCoreRpcGroup.merge(
   WsPullRequestsRpcGroup,
   WsIssuesRpcGroup,
   WsProjectChecksRpcGroup,
+  WsEventTasksRpcGroup,
+  WsProjectSetupsRpcGroup,
 );

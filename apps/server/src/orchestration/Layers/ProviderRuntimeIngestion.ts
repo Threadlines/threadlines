@@ -99,6 +99,7 @@ import {
 } from "./ProviderActivityProjection.ts";
 import { questionRecipient } from "../requesterQuestions.ts";
 import { handOffReplyText } from "../agentRequestDecisions.ts";
+import { readThreadState, readThreadSubagents } from "../threadState.ts";
 import {
   childDeliveryForEndedTurn,
   lastAnswerOfTurn,
@@ -1220,8 +1221,30 @@ const make = Effect.gen(function* () {
 
   const resolveThreadDetail = Effect.fn("resolveThreadDetail")(function* (threadId: ThreadId) {
     return yield* projectionSnapshotQuery
-      .getThreadDetailById(threadId)
+      .getThreadDetailById(threadId, { messages: "recent" })
       .pipe(Effect.map(Option.getOrUndefined));
+  });
+
+  /** The thread as it stands, without its history. */
+  const resolveThreadState = Effect.fn("resolveThreadState")(function* (threadId: ThreadId) {
+    return yield* readThreadState(projectionSnapshotQuery, threadId).pipe(
+      Effect.map(Option.getOrUndefined),
+    );
+  });
+
+  /**
+   * Who an event is from, on a thread whose session doesn't name its
+   * conversation yet (childProviderThreadIdForEvent). Every event asks until
+   * it does, streamed text included, so this never reads the chat.
+   */
+  const resolveAttribution = Effect.fn("resolveAttribution")(function* (
+    thread: Pick<OrchestrationThread, "id" | "session">,
+  ) {
+    const [latest, subagents] = yield* Effect.all([
+      resolveThreadState(thread.id),
+      readThreadSubagents(projectionSnapshotQuery, thread.id),
+    ]);
+    return { session: (latest ?? thread).session, subagents };
   });
 
   const resolveThreadShell = Effect.fn("resolveThreadShell")(function* (threadId: ThreadId) {
@@ -3446,7 +3469,7 @@ const make = Effect.gen(function* () {
     if (child.parentThreadId === null) {
       return;
     }
-    const parent = yield* resolveThreadDetail(child.parentThreadId);
+    const parent = yield* resolveThreadState(child.parentThreadId);
     // Requests to a child on a linked computer are RemoteChildReactor's.
     const owned =
       parent === undefined || parent === null
@@ -3507,8 +3530,8 @@ const make = Effect.gen(function* () {
     readonly pendingMessageId: MessageId | null;
     readonly createdAt: string;
   }) {
-    const child = yield* resolveThreadDetail(input.threadId);
-    if (child === undefined || child === null) return;
+    const child = yield* resolveThreadState(input.threadId);
+    if (child === undefined) return;
     if ((child.childRequests.owedReports ?? []).length === 0) return;
     const stale = staleOwedReports(child, {
       turnId: input.turnId,
@@ -3794,7 +3817,7 @@ const make = Effect.gen(function* () {
 
     const attributionThread =
       providerThreadIdFromEvent(event) !== undefined && !thread.session?.providerThreadId?.trim()
-        ? ((yield* resolveThreadDetail(thread.id)) ?? thread)
+        ? yield* resolveAttribution(thread)
         : thread;
     const now = event.createdAt;
 
@@ -3940,9 +3963,9 @@ const make = Effect.gen(function* () {
         const exitThread =
           thread ??
           Option.getOrUndefined(
-            yield* projectionSnapshotQuery
-              .getThreadDetailById(event.threadId, { includeArchived: true })
-              .pipe(Effect.orElseSucceed(() => Option.none())),
+            yield* readThreadState(projectionSnapshotQuery, event.threadId, {
+              includeArchived: true,
+            }).pipe(Effect.orElseSucceed(() => Option.none())),
           );
         if (exitThread !== undefined) {
           const participantId = event.participantId ?? null;
@@ -4137,7 +4160,7 @@ const make = Effect.gen(function* () {
         const attribution = holdsSlot
           ? providerThreadIdFromEvent(event) !== undefined &&
             !thread.session?.providerThreadId?.trim()
-            ? (detail ?? (yield* resolveThreadDetail(thread.id)) ?? thread)
+            ? (detail ?? (yield* resolveAttribution(thread)))
             : thread
           : { session: null, subagents: [] };
         const activities = yield* projectRuntimeActivities(event, attribution, thread.id);
@@ -4443,9 +4466,11 @@ const make = Effect.gen(function* () {
         });
       const attributionThread =
         providerThreadIdFromEvent(event) !== undefined && !thread.session?.providerThreadId?.trim()
-          ? ((yield* getLoadedThreadDetail()) ?? thread)
+          ? yield* resolveAttribution(thread)
           : thread;
 
+      // As they stood before this event settled any.
+      let loadedSubagents: NonNullable<OrchestrationThread["subagents"]> | undefined;
       const settleLiveSubagents = Effect.fn("settleLiveSubagents")(function* (options: {
         readonly commandTag: string;
         readonly summary: string;
@@ -4454,8 +4479,8 @@ const make = Effect.gen(function* () {
           subagent: NonNullable<OrchestrationThread["subagents"]>[number],
         ) => boolean;
       }) {
-        const detail = yield* getLoadedThreadDetail();
-        const liveSubagents = (detail?.subagents ?? []).filter(
+        loadedSubagents ??= yield* readThreadSubagents(projectionSnapshotQuery, thread.id);
+        const liveSubagents = loadedSubagents.filter(
           (subagent) =>
             (subagent.status === "starting" ||
               subagent.status === "running" ||
@@ -4677,7 +4702,7 @@ const make = Effect.gen(function* () {
           const hasLiveBackgroundSubagents =
             !turnWasInterrupted &&
             eventTurnId !== undefined &&
-            (loadedThreadDetail?.subagents ?? []).some(
+            (loadedSubagents ?? []).some(
               (subagent) =>
                 (subagent.status === "starting" ||
                   subagent.status === "running" ||
@@ -5567,9 +5592,19 @@ const make = Effect.gen(function* () {
         if (turn?.pendingMessageId) {
           const detail = yield* getLoadedThreadDetail();
           if (detail) {
+            const startId = turn.pendingMessageId;
+            // A long turn can push the message that started it out of the recent ones.
+            const start = detail.messages.some((message) => message.id === startId)
+              ? undefined
+              : yield* projectionSnapshotQuery
+                  .getThreadMessage({ threadId: thread.id, messageId: startId })
+                  .pipe(
+                    Effect.map(Option.getOrUndefined),
+                    Effect.orElseSucceed(() => undefined),
+                  );
             recipient = questionRecipient(
-              detail,
-              turn.pendingMessageId,
+              start === undefined ? detail : { ...detail, messages: [start, ...detail.messages] },
+              startId,
               TurnId.make(event.turnId),
               event.participantId ?? null,
             );

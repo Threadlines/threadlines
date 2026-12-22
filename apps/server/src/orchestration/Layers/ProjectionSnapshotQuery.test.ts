@@ -2874,6 +2874,32 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
       );
       assert.deepEqual(retry.thread.checkpoints, []);
       assert.deepEqual(retry.thread.activities, []);
+      assert.equal(retry.wholeHistory, false);
+      assert.equal(retry.messageCount, totalMessages);
+      // With the history asked for it is all there, past the newest rows: the
+      // prompt can quote a message from far back.
+      const whole = Option.getOrThrow(
+        yield* snapshotQuery.getThreadForTurnStart!(id, asMessageId(messageIdAt(totalMessages)), {
+          wholeHistory: true,
+        }),
+      );
+      assert.equal(whole.wholeHistory, true);
+      assert.equal(whole.thread.messages.length, totalMessages);
+      const recent = Option.getOrThrow(
+        yield* snapshotQuery.getThreadDetailById(id, { messages: "recent" }),
+      );
+      assert.equal(recent.messages.length, MAX_THREAD_MESSAGES);
+      // The state is the full read without the history.
+      const full = Option.getOrThrow(yield* snapshotQuery.getThreadDetailById(id));
+      const state = Option.getOrThrow(yield* snapshotQuery.getThreadStateById!(id));
+      assert.equal(full.messages.length, totalMessages);
+      assert.deepEqual(state, {
+        ...full,
+        messages: [],
+        checkpoints: [],
+        activities: [],
+      } as typeof state);
+      assert.isTrue(Option.isNone(yield* snapshotQuery.getThreadStateById!(ThreadId.make("none"))));
       let statements = 0;
       const last = Option.getOrThrow(
         yield* snapshotQuery.getThreadForTurnStart!(
@@ -2887,7 +2913,7 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
         ),
       );
       assert.equal(last.thread.messages.length, 1);
-      assert.equal(statements, 6);
+      assert.equal(statements, 7);
       const legacyLast = asMessageId("legacy-" + messageIdAt(totalMessages));
       yield* sql`UPDATE projection_thread_messages SET sent_from = '{"kind":"computer","place":"here"}'
         WHERE message_id = ${legacyLast}`;

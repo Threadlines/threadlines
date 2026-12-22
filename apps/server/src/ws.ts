@@ -75,8 +75,10 @@ import {
   WS_METHODS,
   WsCoreRpcGroup,
   WsPresenceRpcGroup,
+  WsEventTasksRpcGroup,
   WsIssuesRpcGroup,
   WsProjectChecksRpcGroup,
+  WsProjectSetupsRpcGroup,
   WsPullRequestsRpcGroup,
   WsProviderExtensionsRpcGroup,
   WsOutsideAgentsRpcGroup,
@@ -1739,6 +1741,130 @@ const IssuesRpcLayer = WsIssuesRpcGroup.toLayer(
   }),
 );
 
+const EventTasksRpcLayer = WsEventTasksRpcGroup.toLayer(
+  Effect.gen(function* () {
+    const scheduledTasks = yield* ScheduledTasks;
+    return WsEventTasksRpcGroup.of({
+      // Event tasks: the same callers as the
+      // scheduled-task calls above, paired phones included.
+      [WS_METHODS.scheduledTasksWebhookAddress]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.scheduledTasksWebhookAddress,
+          scheduledTasks.webhookAddress(input),
+          { "rpc.aggregate": "scheduledTasks" },
+        ),
+      [WS_METHODS.scheduledTasksRotateWebhookAddress]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.scheduledTasksRotateWebhookAddress,
+          scheduledTasks.rotateWebhookAddress(input),
+          { "rpc.aggregate": "scheduledTasks" },
+        ),
+      [WS_METHODS.scheduledTasksSetWebhookSigningSecret]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.scheduledTasksSetWebhookSigningSecret,
+          scheduledTasks.setWebhookSigningSecret(input),
+          { "rpc.aggregate": "scheduledTasks" },
+        ),
+      [WS_METHODS.scheduledTasksRevealWebhookSigningSecret]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.scheduledTasksRevealWebhookSigningSecret,
+          scheduledTasks.revealWebhookSigningSecret(input),
+          { "rpc.aggregate": "scheduledTasks" },
+        ),
+      [WS_METHODS.scheduledTasksGitHubContext]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.scheduledTasksGitHubContext,
+          scheduledTasks.gitHubContext(input),
+          { "rpc.aggregate": "scheduledTasks" },
+        ),
+      [WS_METHODS.scheduledTasksConnectGitHub]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.scheduledTasksConnectGitHub,
+          scheduledTasks.connectGitHub(input),
+          { "rpc.aggregate": "scheduledTasks" },
+        ),
+      [WS_METHODS.scheduledTasksDisconnectGitHub]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.scheduledTasksDisconnectGitHub,
+          scheduledTasks.disconnectGitHub(input),
+          { "rpc.aggregate": "scheduledTasks" },
+        ),
+      [WS_METHODS.scheduledTasksDismissWebhookAddressChange]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.scheduledTasksDismissWebhookAddressChange,
+          scheduledTasks.dismissWebhookAddressChange(input),
+          { "rpc.aggregate": "scheduledTasks" },
+        ),
+      [WS_METHODS.scheduledTasksListWebhookEvents]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.scheduledTasksListWebhookEvents,
+          scheduledTasks.listWebhookEvents(input),
+          { "rpc.aggregate": "scheduledTasks" },
+        ),
+      [WS_METHODS.scheduledTasksWebhookEvent]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.scheduledTasksWebhookEvent,
+          scheduledTasks.webhookEvent(input),
+          { "rpc.aggregate": "scheduledTasks" },
+        ),
+      [WS_METHODS.scheduledTasksTestWebhook]: (input) =>
+        observeRpcEffect(WS_METHODS.scheduledTasksTestWebhook, scheduledTasks.testWebhook(input), {
+          "rpc.aggregate": "scheduledTasks",
+        }),
+      [WS_METHODS.scheduledTasksRunWithWebhookEvent]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.scheduledTasksRunWithWebhookEvent,
+          scheduledTasks.runWithWebhookEvent(input),
+          { "rpc.aggregate": "scheduledTasks" },
+        ),
+    });
+  }),
+);
+
+const ProjectSetupsRpcLayer = WsProjectSetupsRpcGroup.toLayer(
+  Effect.gen(function* () {
+    const projectSetups = yield* ProjectSetups;
+    const projectSetupSource = yield* ProjectSetupSource;
+    return WsProjectSetupsRpcGroup.of({
+      // Setting up a project on another computer:
+      // the app reads from the computer that has it and starts
+      // the job on the one that gets the copy.
+      [WS_METHODS.projectSetupsSource]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.projectSetupsSource,
+          projectSetupSource.source(input.projectId),
+          { "rpc.aggregate": "projectSetups" },
+        ),
+      [WS_METHODS.projectSetupsReadFiles]: (input) =>
+        observeRpcEffect(WS_METHODS.projectSetupsReadFiles, projectSetupSource.readFiles(input), {
+          "rpc.aggregate": "projectSetups",
+        }),
+      [WS_METHODS.projectSetupsInspectDestination]: (input) =>
+        observeRpcEffect(
+          WS_METHODS.projectSetupsInspectDestination,
+          projectSetups.inspectDestination(input),
+          { "rpc.aggregate": "projectSetups" },
+        ),
+      [WS_METHODS.projectSetupsStart]: (input) =>
+        observeRpcEffect(WS_METHODS.projectSetupsStart, projectSetups.start(input), {
+          "rpc.aggregate": "projectSetups",
+        }),
+      [WS_METHODS.projectSetupsCancel]: (input) =>
+        observeRpcEffect(WS_METHODS.projectSetupsCancel, projectSetups.cancel(input.setupId), {
+          "rpc.aggregate": "projectSetups",
+        }),
+      [WS_METHODS.projectSetupsDismiss]: (input) =>
+        observeRpcEffect(WS_METHODS.projectSetupsDismiss, projectSetups.dismiss(input.setupId), {
+          "rpc.aggregate": "projectSetups",
+        }),
+      [WS_METHODS.projectSetupsSubscribe]: (_input) =>
+        observeRpcStream(WS_METHODS.projectSetupsSubscribe, projectSetups.changes, {
+          "rpc.aggregate": "projectSetups",
+        }),
+    });
+  }),
+);
+
 /** Every RPC the WebSocket serves, for one connection. */
 const makeWsRpcLayer = (
   currentSession: {
@@ -1779,6 +1905,8 @@ const makeWsRpcLayer = (
     PullRequestsRpcLayer,
     IssuesRpcLayer,
     ProjectChecksRpcLayer,
+    EventTasksRpcLayer,
+    ProjectSetupsRpcLayer,
   );
 
 const makePresenceRpcLayer = (viewerId: string, computer: boolean) =>
@@ -1829,8 +1957,6 @@ const makeCoreRpcLayer = (
       const computerLinks = yield* ComputerLinks;
       const scheduledTasks = yield* ScheduledTasks;
       const projectContext = yield* ProjectContext;
-      const projectSetups = yield* ProjectSetups;
-      const projectSetupSource = yield* ProjectSetupSource;
       const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
       const secretScrubber = yield* SecretScrubber;
       const agentPages = yield* AgentPages;
@@ -4933,116 +5059,6 @@ const makeCoreRpcLayer = (
             agentSettingsChanges.reportDevice(input),
             { "rpc.aggregate": "settingsChange" },
           ),
-        // Event tasks: the same callers as the
-        // scheduled-task calls above, paired phones included.
-        [WS_METHODS.scheduledTasksWebhookAddress]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.scheduledTasksWebhookAddress,
-            scheduledTasks.webhookAddress(input),
-            { "rpc.aggregate": "scheduledTasks" },
-          ),
-        [WS_METHODS.scheduledTasksRotateWebhookAddress]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.scheduledTasksRotateWebhookAddress,
-            scheduledTasks.rotateWebhookAddress(input),
-            { "rpc.aggregate": "scheduledTasks" },
-          ),
-        [WS_METHODS.scheduledTasksSetWebhookSigningSecret]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.scheduledTasksSetWebhookSigningSecret,
-            scheduledTasks.setWebhookSigningSecret(input),
-            { "rpc.aggregate": "scheduledTasks" },
-          ),
-        [WS_METHODS.scheduledTasksRevealWebhookSigningSecret]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.scheduledTasksRevealWebhookSigningSecret,
-            scheduledTasks.revealWebhookSigningSecret(input),
-            { "rpc.aggregate": "scheduledTasks" },
-          ),
-        [WS_METHODS.scheduledTasksGitHubContext]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.scheduledTasksGitHubContext,
-            scheduledTasks.gitHubContext(input),
-            { "rpc.aggregate": "scheduledTasks" },
-          ),
-        [WS_METHODS.scheduledTasksConnectGitHub]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.scheduledTasksConnectGitHub,
-            scheduledTasks.connectGitHub(input),
-            { "rpc.aggregate": "scheduledTasks" },
-          ),
-        [WS_METHODS.scheduledTasksDisconnectGitHub]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.scheduledTasksDisconnectGitHub,
-            scheduledTasks.disconnectGitHub(input),
-            { "rpc.aggregate": "scheduledTasks" },
-          ),
-        [WS_METHODS.scheduledTasksDismissWebhookAddressChange]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.scheduledTasksDismissWebhookAddressChange,
-            scheduledTasks.dismissWebhookAddressChange(input),
-            { "rpc.aggregate": "scheduledTasks" },
-          ),
-        [WS_METHODS.scheduledTasksListWebhookEvents]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.scheduledTasksListWebhookEvents,
-            scheduledTasks.listWebhookEvents(input),
-            { "rpc.aggregate": "scheduledTasks" },
-          ),
-        [WS_METHODS.scheduledTasksWebhookEvent]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.scheduledTasksWebhookEvent,
-            scheduledTasks.webhookEvent(input),
-            { "rpc.aggregate": "scheduledTasks" },
-          ),
-        [WS_METHODS.scheduledTasksTestWebhook]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.scheduledTasksTestWebhook,
-            scheduledTasks.testWebhook(input),
-            { "rpc.aggregate": "scheduledTasks" },
-          ),
-        [WS_METHODS.scheduledTasksRunWithWebhookEvent]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.scheduledTasksRunWithWebhookEvent,
-            scheduledTasks.runWithWebhookEvent(input),
-            { "rpc.aggregate": "scheduledTasks" },
-          ),
-
-        // Setting up a project on another computer:
-        // the app reads from the computer that has it and starts
-        // the job on the one that gets the copy.
-        [WS_METHODS.projectSetupsSource]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.projectSetupsSource,
-            projectSetupSource.source(input.projectId),
-            { "rpc.aggregate": "projectSetups" },
-          ),
-        [WS_METHODS.projectSetupsReadFiles]: (input) =>
-          observeRpcEffect(WS_METHODS.projectSetupsReadFiles, projectSetupSource.readFiles(input), {
-            "rpc.aggregate": "projectSetups",
-          }),
-        [WS_METHODS.projectSetupsInspectDestination]: (input) =>
-          observeRpcEffect(
-            WS_METHODS.projectSetupsInspectDestination,
-            projectSetups.inspectDestination(input),
-            { "rpc.aggregate": "projectSetups" },
-          ),
-        [WS_METHODS.projectSetupsStart]: (input) =>
-          observeRpcEffect(WS_METHODS.projectSetupsStart, projectSetups.start(input), {
-            "rpc.aggregate": "projectSetups",
-          }),
-        [WS_METHODS.projectSetupsCancel]: (input) =>
-          observeRpcEffect(WS_METHODS.projectSetupsCancel, projectSetups.cancel(input.setupId), {
-            "rpc.aggregate": "projectSetups",
-          }),
-        [WS_METHODS.projectSetupsDismiss]: (input) =>
-          observeRpcEffect(WS_METHODS.projectSetupsDismiss, projectSetups.dismiss(input.setupId), {
-            "rpc.aggregate": "projectSetups",
-          }),
-        [WS_METHODS.projectSetupsSubscribe]: (_input) =>
-          observeRpcStream(WS_METHODS.projectSetupsSubscribe, projectSetups.changes, {
-            "rpc.aggregate": "projectSetups",
-          }),
         [WS_METHODS.subscribeAuthAccess]: (_input) =>
           observeRpcStreamEffect(
             WS_METHODS.subscribeAuthAccess,

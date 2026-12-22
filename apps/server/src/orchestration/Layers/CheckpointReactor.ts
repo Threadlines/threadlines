@@ -33,6 +33,12 @@ import * as Stream from "effect/Stream";
 import { settingsChangeTurnsRevertKeeps } from "../settingsChangeDecisions.ts";
 import { turnAdmission } from "../turnAdmission.ts";
 import { checkpointHandover } from "../checkpointHandover.ts";
+import {
+  makeSnapshotWaitBudget,
+  type SnapshotWaitError,
+  SnapshotWaitLimits,
+} from "../snapshotWait.ts";
+import { readThreadState } from "../threadState.ts";
 import { makeKeyedDrainableWorker } from "@threadlines/shared/DrainableWorker";
 import { normalizeWorkspacePath } from "@threadlines/shared/path";
 import { compareTranscriptOrder } from "@threadlines/shared/transcriptOrder";
@@ -192,6 +198,7 @@ const make = Effect.gen(function* () {
   const providerService = yield* ProviderService;
   const checkpointStore = yield* CheckpointStore;
   const checkpointRevert = yield* CheckpointRevert;
+  const snapshotWaitLimits = yield* SnapshotWaitLimits;
   const receiptBus = yield* RuntimeReceiptBus;
   const workspaceEntries = yield* WorkspaceEntries;
   const vcsStatusBroadcaster = yield* VcsStatusBroadcaster;
@@ -419,9 +426,10 @@ const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => undefined),
     );
 
+  /** The thread with its recent messages: all a turn's own snapshot looks at. */
   const resolveThreadDetail = Effect.fn("resolveThreadDetail")(function* (threadId: ThreadId) {
     return yield* projectionSnapshotQuery
-      .getThreadDetailById(threadId)
+      .getThreadDetailById(threadId, { messages: "recent" })
       .pipe(Effect.map(Option.getOrUndefined));
   });
 
@@ -1078,16 +1086,18 @@ const make = Effect.gen(function* () {
         return;
       }
 
-      const thread = yield* resolveThreadDetail(event.threadId);
+      const threadId = event.threadId;
+      const thread = yield* projectionSnapshotQuery
+        .getThreadCheckpointContext(threadId)
+        .pipe(Effect.map(Option.getOrUndefined));
       if (!thread) {
         return;
       }
 
-      const projects = yield* resolveThreadProjects(thread.projectId);
       const checkpointCwd = yield* resolveCheckpointCwd({
-        threadId: thread.id,
+        threadId,
         thread,
-        projects,
+        projects: [{ id: thread.projectId, workspaceRoot: thread.workspaceRoot }],
         preferSessionRuntime: false,
         owner: event.participantId ?? null,
       });
@@ -1099,9 +1109,9 @@ const make = Effect.gen(function* () {
         (maxTurnCount, checkpoint) => Math.max(maxTurnCount, checkpoint.checkpointTurnCount),
         0,
       );
-      const baselineCheckpointRef = checkpointRefForThreadTurn(thread.id, currentTurnCount);
-      const preTurnCheckpointRef = checkpointPreTurnRefForThreadTurn(thread.id, turnId);
-      yield* checkpointHandover.withPreTurnLock(thread.id, (preTurn) =>
+      const baselineCheckpointRef = checkpointRefForThreadTurn(threadId, currentTurnCount);
+      const preTurnCheckpointRef = checkpointPreTurnRefForThreadTurn(threadId, turnId);
+      yield* checkpointHandover.withPreTurnLock(threadId, (preTurn) =>
         Effect.gen(function* () {
           const baselineExists = yield* checkpointStore.hasCheckpointRef({
             cwd: checkpointCwd,
@@ -1129,13 +1139,34 @@ const make = Effect.gen(function* () {
               return;
             }
           }
+          // The message went out without a snapshot. One an earlier request left
+          // under this turn's number is older than edits the user made since,
+          // so Undo would take those back too if the capture below fails.
+          if (preTurn.takeLeftover()) {
+            yield* checkpointStore
+              .deleteCheckpointRefs({
+                cwd: checkpointCwd,
+                checkpointRefs: [
+                  checkpointPreTurnRefForThreadTurnCount(threadId, currentTurnCount + 1),
+                ],
+              })
+              .pipe(
+                Effect.catch((error) =>
+                  Effect.logWarning("could not remove an earlier request's snapshot", {
+                    threadId,
+                    turnId,
+                    detail: error.message,
+                  }),
+                ),
+              );
+          }
           const preTurnCheckpointExists = yield* checkpointStore.hasCheckpointRef({
             cwd: checkpointCwd,
             checkpointRef: preTurnCheckpointRef,
           });
           yield* captureBaselineWith({
             cwd: checkpointCwd,
-            threadId: thread.id,
+            threadId,
             turnCount: currentTurnCount,
             baselineRef: baselineCheckpointRef,
             baselineExists,
@@ -1196,6 +1227,7 @@ const make = Effect.gen(function* () {
         if (!claim.claimed) {
           return;
         }
+        let projectId: ProjectId;
         let checkpointCwd: string | undefined;
         let currentTurnCount: number;
         let turnInFlight: boolean;
@@ -1231,6 +1263,7 @@ const make = Effect.gen(function* () {
             (maxTurnCount, checkpoint) => Math.max(maxTurnCount, checkpoint.checkpointTurnCount),
             0,
           );
+          projectId = checkpointContext.projectId;
           turnInFlight = shell.latestTurn?.state === "running";
           retakesSnapshot = !turnInFlight;
         } else {
@@ -1270,6 +1303,7 @@ const make = Effect.gen(function* () {
             (maxTurnCount, checkpoint) => Math.max(maxTurnCount, checkpoint.checkpointTurnCount),
             0,
           );
+          projectId = checkpointContext.projectId;
           // A snapshot left by an earlier request that never became a turn (the
           // provider failed to start) would stretch this turn's diff back to that
           // attempt, claiming everything that changed in the checkout since. Each
@@ -1290,7 +1324,11 @@ const make = Effect.gen(function* () {
           nextTurnCount,
         );
 
-        yield* checkpointHandover.withPreTurnLock(threadId, (preTurn) =>
+        // The message waits for this claim, so it gets the message's own limit.
+        const snapshotWait = yield* makeSnapshotWaitBudget(projectId).pipe(
+          Effect.provideService(SnapshotWaitLimits, snapshotWaitLimits),
+        );
+        const capture = checkpointHandover.withPreTurnLock(threadId, (preTurn) =>
           Effect.gen(function* () {
             if (claim.isInvalidated()) {
               return;
@@ -1354,6 +1392,7 @@ const make = Effect.gen(function* () {
                       ? headCommitBefore
                       : undefined
                     : undefined;
+              if (claim.isInvalidated()) return;
               preTurn.setLatest({
                 cwd: checkpointCwd,
                 turnCount: nextTurnCount,
@@ -1366,6 +1405,7 @@ const make = Effect.gen(function* () {
             }
           }),
         );
+        yield* snapshotWait.limit(capture);
       }),
     );
   });
@@ -1588,7 +1628,9 @@ const make = Effect.gen(function* () {
 
     // Serialize reverts per physical checkout across concurrent thread lanes so
     // two threads sharing one working tree cannot interleave selective file edits.
-    const threadForLock = yield* resolveThreadDetail(event.payload.threadId);
+    const threadForLock = Option.getOrUndefined(
+      yield* readThreadState(projectionSnapshotQuery, event.payload.threadId),
+    );
     const projectsForLock = threadForLock
       ? yield* resolveThreadProjects(threadForLock.projectId)
       : [];
@@ -1723,7 +1765,11 @@ const make = Effect.gen(function* () {
 
   const processInput = (
     input: ReactorInput,
-  ): Effect.Effect<void, CheckpointStoreError | OrchestrationDispatchError, never> =>
+  ): Effect.Effect<
+    void,
+    CheckpointStoreError | OrchestrationDispatchError | SnapshotWaitError,
+    never
+  > =>
     input.source === "domain" ? processDomainEvent(input.event) : processRuntimeEvent(input.event);
 
   const processInputSafely = (input: ReactorInput) =>
