@@ -85,7 +85,11 @@ import {
   stopReachOf,
 } from "@threadlines/shared/childThreads";
 import { leadSetRefusal } from "@threadlines/shared/projectLead";
-import { restoreClearedChecks, verifyProjectScripts } from "@threadlines/shared/projectScripts";
+import {
+  keepCleanupScript,
+  restoreClearedChecks,
+  verifyProjectScripts,
+} from "@threadlines/shared/projectScripts";
 import {
   activeVerificationRun,
   everyCheckPassed,
@@ -1946,10 +1950,18 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             ? { defaultModelSelection: command.defaultModelSelection }
             : {}),
           ...(command.scripts !== undefined
-            ? { scripts: restoreClearedChecks(project.scripts, command.scripts) }
+            ? {
+                scripts: keepCleanupScript(
+                  project.scripts,
+                  restoreClearedChecks(project.scripts, command.scripts),
+                ),
+              }
             : {}),
           ...(command.phoneAlertsMuted !== undefined
             ? { phoneAlertsMuted: command.phoneAlertsMuted }
+            : {}),
+          ...(command.worktreeVariables !== undefined
+            ? { worktreeVariables: command.worktreeVariables }
             : {}),
           updatedAt: occurredAt,
         },

@@ -128,6 +128,7 @@ import {
   buildPreviewPanelInstructions,
   type PreviewPanelProvider,
 } from "../previewPanelInstructions.ts";
+import { sessionEnvironment } from "../sessionEnvironment.ts";
 import { driverAnswersOnTheSide } from "../sideAnswerDrivers.ts";
 import {
   type ProviderAdapterError,
@@ -3224,7 +3225,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             ? adoptedStandby.value.acp
             : yield* makeAcpProviderRuntime(runtimeDescriptor, {
                 settings: effectiveSettings,
-                ...(options?.environment ? { environment: options.environment } : {}),
+                ...sessionEnvironment(options?.environment, input.worktreeEnvironment),
                 childProcessSpawner,
                 cwd: side?.sessionCwd ?? cwd,
                 ...(standardForkSession !== undefined
@@ -7891,7 +7892,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             const pageAssetsRef = { current: undefined as string | undefined };
             const acp = yield* makeAcpProviderRuntime(descriptor, {
               settings: effectiveSettings,
-              ...(options?.environment ? { environment: options.environment } : {}),
+              ...sessionEnvironment(options?.environment, input.worktreeEnvironment),
               childProcessSpawner,
               cwd,
               // Standby runs in the background while typing, so authenticate

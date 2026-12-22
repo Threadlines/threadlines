@@ -636,6 +636,8 @@ export const VcsRemoveWorktreeInput = Schema.Struct({
    * thread ownership cannot be checked.
    */
   onlyIfUnreferenced: Schema.optional(Schema.Boolean),
+  /** Delete it without running the project's cleanup script. */
+  skipCleanupScript: Schema.optional(Schema.Boolean),
 });
 export type VcsRemoveWorktreeInput = typeof VcsRemoveWorktreeInput.Type;
 
@@ -1217,6 +1219,16 @@ export const VcsDropStashResult = Schema.Struct({
 });
 export type VcsDropStashResult = typeof VcsDropStashResult.Type;
 
+/** The project's cleanup script didn't finish, so its worktree wasn't deleted. */
+export const WorktreeCleanupScriptFailure = Schema.Struct({
+  scriptName: Schema.String,
+  /** Null when it never started, or ran out of time. */
+  exitCode: Schema.NullOr(Schema.Int),
+  timedOut: Schema.Boolean,
+  outputTail: Schema.NullOr(Schema.String),
+});
+export type WorktreeCleanupScriptFailure = typeof WorktreeCleanupScriptFailure.Type;
+
 // RPC / domain errors
 export class GitCommandError extends Schema.TaggedError<GitCommandError>()("GitCommandError", {
   operation: Schema.String,
@@ -1226,6 +1238,7 @@ export class GitCommandError extends Schema.TaggedError<GitCommandError>()("GitC
   remoteAuth: Schema.optional(GitRemoteAuthFailure),
   commitHookFailed: Schema.optional(GitCommitHookFailure),
   pushRejected: Schema.optional(GitPushNonFastForwardFailure),
+  cleanupScriptFailed: Schema.optional(WorktreeCleanupScriptFailure),
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message(): string {

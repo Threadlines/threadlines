@@ -2,6 +2,7 @@ import "../index.css";
 
 import { scopeThreadRef } from "@threadlines/client-runtime";
 import {
+  EnvironmentId,
   ProjectId,
   ThreadId,
   type TerminalEvent,
@@ -9,6 +10,7 @@ import {
   type TerminalSessionSnapshot,
   type TerminalStreamEvent,
   type TerminalSubscribeInput,
+  type WorktreeVariable,
 } from "@threadlines/contracts";
 import { page } from "vite-plus/test/browser";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -259,11 +261,21 @@ import {
   useBrowserPanelStore,
 } from "../browserPanelStore";
 import { useStore, type EnvironmentState } from "../store";
+import {
+  resetPrimaryEnvironmentDescriptorForTests,
+  writePrimaryEnvironmentDescriptor,
+} from "../environments/primary/context";
 
 const THREAD_ID = ThreadId.make("thread-terminal-browser");
 const PROJECT_ID = ProjectId.make("project-terminal-browser");
 
-function seedWorkspaceThread(environmentId: string): void {
+function seedWorkspaceThread(
+  environmentId: string,
+  options: {
+    readonly worktreePath?: string;
+    readonly worktreeVariables?: ReadonlyArray<WorktreeVariable>;
+  } = {},
+): void {
   const environmentState = {
     projectIds: [PROJECT_ID],
     projectById: {
@@ -273,10 +285,16 @@ function seedWorkspaceThread(environmentId: string): void {
         kind: "workspace",
         name: "Project",
         cwd: "/repo/project",
+        worktreeVariables: options.worktreeVariables,
       },
     },
     threadShellById: {
-      [THREAD_ID]: { id: THREAD_ID, environmentId, projectId: PROJECT_ID },
+      [THREAD_ID]: {
+        id: THREAD_ID,
+        environmentId,
+        projectId: PROJECT_ID,
+        worktreePath: options.worktreePath ?? null,
+      },
     },
   } as unknown as EnvironmentState;
   useStore.setState({
@@ -1291,6 +1309,50 @@ describe("TerminalViewport", () => {
     } finally {
       navigateSpy.mockClear();
       await mounted.cleanup();
+    }
+  });
+
+  it("offers a worktree its own ports until its project has set them up", async () => {
+    const environmentId = EnvironmentId.make("environment-a");
+    const threadRef = scopeThreadRef(environmentId, THREAD_ID);
+    environmentApiById.set("environment-a", createEnvironmentApi());
+    writePrimaryEnvironmentDescriptor({
+      environmentId,
+      label: "Primary",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.0.0",
+      capabilities: { repositoryIdentity: true, worktreePorts: true },
+    });
+    seedWorkspaceThread("environment-a", { worktreePath: "/repo/worktrees/feature" });
+    const mounted = await mountTerminalViewport({
+      threadRef,
+      cwd: "/repo/worktrees/feature",
+      portInUse: {
+        id: "notice-ports",
+        port: 3000,
+        holders: [{ kind: "process", pid: 512, name: "node", command: "node" }],
+        canStop: false,
+        seenAt: "2026-10-23T10:00:00.000Z",
+      },
+    });
+
+    try {
+      await page.getByRole("button", { name: "Set up ports" }).click();
+      await expect
+        .element(page.getByRole("dialog", { name: "Worktree ports" }))
+        .toBeInTheDocument();
+      await page.getByRole("button", { name: "Cancel" }).click();
+
+      seedWorkspaceThread("environment-a", {
+        worktreePath: "/repo/worktrees/feature",
+        worktreeVariables: [{ name: "PORT", value: "{port}" }],
+      });
+      await expect
+        .element(page.getByRole("button", { name: "Set up ports" }))
+        .not.toBeInTheDocument();
+    } finally {
+      await mounted.cleanup();
+      resetPrimaryEnvironmentDescriptorForTests();
     }
   });
 

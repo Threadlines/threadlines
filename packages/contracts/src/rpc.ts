@@ -203,6 +203,11 @@ import {
   ProjectChecksTryResult,
 } from "./projectChecks.ts";
 import {
+  WorktreePortsError,
+  WorktreePortsInspectInput,
+  WorktreePortsInspectResult,
+} from "./worktreePorts.ts";
+import {
   RelayAccessError,
   RelayAccessSnapshot,
   RelayCancelInviteInput,
@@ -1070,6 +1075,7 @@ export const WS_METHODS = {
   projectSetupsSubscribe: "projectSetups.subscribe",
   projectChecksInspect: "projectChecks.inspect",
   projectChecksTry: "projectChecks.try",
+  worktreePortsInspect: "worktreePorts.inspect",
 
   // Agents outside Threadlines; owner only.
   outsideAgentsSubscribe: "outsideAgents.subscribe",
@@ -3963,13 +3969,21 @@ export const WsProjectChecksTryRpc = Rpc.make(WS_METHODS.projectChecksTry, {
   stream: true,
 });
 
+export const WsWorktreePortsInspectRpc = Rpc.make(WS_METHODS.worktreePortsInspect, {
+  payload: WorktreePortsInspectInput,
+  success: WorktreePortsInspectResult,
+  error: WorktreePortsError,
+});
+
 /**
- * Setting up a project's check. Its own group, merged into WsRpcGroup, so
- * WsCoreRpcGroup stays below TypeScript's cap on type work per statement.
+ * Setting up a project's check and its worktree ports. Its own group, merged
+ * into WsRpcGroup, so WsCoreRpcGroup stays below TypeScript's cap on type work
+ * per statement.
  */
 export const WsProjectChecksRpcGroup = RpcGroup.make(
   WsProjectChecksInspectRpc,
   WsProjectChecksTryRpc,
+  WsWorktreePortsInspectRpc,
 );
 
 export const WsIssuesRpcGroup = RpcGroup.make(

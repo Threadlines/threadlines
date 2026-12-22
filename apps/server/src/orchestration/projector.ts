@@ -492,6 +492,9 @@ export function projectEvent(
                   ...(payload.phoneAlertsMuted !== undefined
                     ? { phoneAlertsMuted: payload.phoneAlertsMuted }
                     : {}),
+                  ...(payload.worktreeVariables !== undefined
+                    ? { worktreeVariables: payload.worktreeVariables }
+                    : {}),
                   ...(payload.leadThreadId !== undefined
                     ? { leadThreadId: payload.leadThreadId }
                     : {}),

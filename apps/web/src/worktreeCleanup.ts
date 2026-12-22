@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 import {
   GitCommandError,
   VcsWorktreeInUseError,
+  type WorktreeCleanupScriptFailure,
   type VcsRef,
   type VcsWorktreeStatus,
 } from "@threadlines/contracts";
@@ -369,6 +370,7 @@ export function describeWorktreeRemovalError(error: unknown): string {
     const names = error.blockingThreads.map((thread) => `"${threadTitle(thread)}"`);
     return names.length > 0 ? `Now in use by ${names.join(", ")}.` : "Now in use by a thread.";
   }
+  if (isGitCommandError(error) && error.cleanupScriptFailed !== undefined) return error.detail;
   const detail = isGitCommandError(error)
     ? error.detail
     : error instanceof Error
@@ -492,4 +494,12 @@ export function formatWorktreePathForDisplay(worktreePath: string): string {
   const parts = normalized.split("/");
   const lastPart = parts[parts.length - 1]?.trim() ?? "";
   return lastPart.length > 0 ? lastPart : trimmed;
+}
+
+/**
+ * What the project's cleanup script said when it is what kept the worktree.
+ * Callers can offer "Delete anyway", which leaves the script out.
+ */
+export function worktreeCleanupScriptFailure(error: unknown): WorktreeCleanupScriptFailure | null {
+  return isGitCommandError(error) ? (error.cleanupScriptFailed ?? null) : null;
 }

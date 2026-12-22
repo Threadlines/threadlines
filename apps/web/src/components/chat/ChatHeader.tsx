@@ -25,6 +25,7 @@ import {
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger, TooltipWrapper } from "../ui/tooltip";
 import type { ProjectChecksDialogProps } from "../ProjectChecksDialog";
+import type { WorktreePortsDialogProps } from "../WorktreePortsDialog";
 import ProjectScriptsControl, { type NewProjectScriptInput } from "../ProjectScriptsControl";
 import { Toggle } from "../ui/toggle";
 import { SidebarOpenTrigger } from "../ui/sidebar";
@@ -142,6 +143,8 @@ interface ChatHeaderProps {
   checksSetup?: Omit<ProjectChecksDialogProps, "scripts"> | undefined;
   /** Turns on exactly these scripts as checks. Absent where a project can have only one. */
   onSetProjectChecks?: ((scriptIds: ReadonlySet<string>) => Promise<void>) | undefined;
+  /** Absent where the project has no worktrees or its computer gives them no ports. */
+  worktreePorts?: WorktreePortsDialogProps | undefined;
   verificationPaused?: boolean | undefined;
   verificationRunning?: boolean | undefined;
   onRunVerification?: (() => void) | undefined;
@@ -440,6 +443,7 @@ export const ChatHeader = memo(function ChatHeader({
   onDeleteProjectScript,
   checksSetup,
   onSetProjectChecks,
+  worktreePorts,
   verificationPaused,
   verificationRunning,
   onRunVerification,
@@ -580,6 +584,7 @@ export const ChatHeader = memo(function ChatHeader({
             onDeleteScript={onDeleteProjectScript}
             checksSetup={checksSetup}
             onSetChecks={onSetProjectChecks}
+            worktreePorts={worktreePorts}
           />
         )}
         {onContinueInProject ? (

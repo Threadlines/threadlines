@@ -55,6 +55,7 @@ import {
   type ProviderAdapterError,
 } from "../Errors.ts";
 import type {
+  ProviderAdapterSessionStartInput,
   ProviderAdapterShape,
   ProviderSetThreadGoalInput,
   ProviderStopConfirmation,
@@ -68,6 +69,7 @@ import { ProviderService } from "../Services/ProviderService.ts";
 import { ProviderSessionDirectory } from "../Services/ProviderSessionDirectory.ts";
 import { makeProviderServiceLive } from "./ProviderService.ts";
 import { ProjectInstructions } from "../Services/ProjectInstructions.ts";
+import type { WorktreeAgentSetup } from "../../worktreePorts/WorktreePorts.ts";
 import { NoOpProviderEventLoggers, ProviderEventLoggers } from "./ProviderEventLoggers.ts";
 import { ProviderSessionDirectoryLive } from "./ProviderSessionDirectory.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -471,6 +473,7 @@ function makeProviderServiceLayer() {
     brief: undefined as string | undefined,
     notes: [] as ReadonlyArray<{ readonly title: string; readonly summary: string }>,
     generalChatThreads: new Set<string>(),
+    worktrees: new Map<string, WorktreeAgentSetup>(),
   };
   const projectInstructionsLayer = Layer.succeed(ProjectInstructions, {
     forSession: ({ canUseNoteTools }) =>
@@ -480,6 +483,7 @@ function makeProviderServiceLayer() {
           : project.brief,
       ),
     isGeneralChat: (sessionKey) => Effect.sync(() => project.generalChatThreads.has(sessionKey)),
+    worktreeSetup: ({ cwd }) => Effect.sync(() => project.worktrees.get(cwd) ?? null),
   });
 
   const layer = it.layer(
@@ -3921,6 +3925,43 @@ routing.layer("ProviderServiceLive routing", (it) => {
         | undefined;
       assert.equal(recovered?.projectInstructions, "Brief v2");
       routing.project.brief = undefined;
+    }),
+  );
+
+  it.effect("a session in a worktree starts with its ports, with or without a brief", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      routing.project.worktrees.set("/tmp/worktree-a", {
+        environment: { PORT: "20010" },
+        instruction: "Ports 20010 to 20019 are yours.",
+      });
+      const startIn = (cwd: string) =>
+        Effect.gen(function* () {
+          const threadId = asThreadId(`thread-ports-${cwd}`);
+          routing.codex.startSession.mockClear();
+          yield* provider.startSession(threadId, {
+            provider: ProviderDriverKind.make("codex"),
+            providerInstanceId: codexInstanceId,
+            threadId,
+            cwd,
+            runtimeMode: "full-access",
+          });
+          return routing.codex.startSession.mock.calls[0]?.[0] as ProviderAdapterSessionStartInput;
+        });
+
+      const bare = yield* startIn("/tmp/worktree-a");
+      assert.equal(bare.projectInstructions, "Ports 20010 to 20019 are yours.");
+      assert.deepEqual(bare.worktreeEnvironment, { PORT: "20010" });
+
+      routing.project.brief = "Brief";
+      const briefed = yield* startIn("/tmp/worktree-a");
+      assert.equal(briefed.projectInstructions, "Ports 20010 to 20019 are yours.\n\nBrief");
+
+      const elsewhere = yield* startIn("/tmp/project-main");
+      assert.equal(elsewhere.projectInstructions, "Brief");
+      assert.isUndefined(elsewhere.worktreeEnvironment);
+      routing.project.brief = undefined;
+      routing.project.worktrees.clear();
     }),
   );
 

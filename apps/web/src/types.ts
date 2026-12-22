@@ -69,6 +69,7 @@ import type {
   OrchestrationOutsideWork,
   OrchestrationThreadVerificationState,
   SidebarVerificationStatus,
+  WorktreeVariable,
 } from "@threadlines/contracts";
 
 export type SessionPhase = "disconnected" | "connecting" | "ready" | "running";
@@ -207,6 +208,8 @@ export interface Project {
   createdAt?: string | undefined;
   updatedAt?: string | undefined;
   scripts: ProjectScript[];
+  /** Set for every command in the project's worktrees, with their own ports filled in. */
+  worktreeVariables?: ReadonlyArray<WorktreeVariable> | undefined;
   /** This project's threads send no phone alerts. */
   phoneAlertsMuted?: boolean | undefined;
   /**

@@ -3186,7 +3186,10 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
           }
         };
 
-        contents.debugger.on("message", onMessage);
+        // Held for the cleanup below: a page that closes itself is destroyed before
+        // its debugger detaches, and reading `contents.debugger` then throws.
+        const pageDebugger = contents.debugger;
+        pageDebugger.on("message", onMessage);
         trackDestruction(webContentsId, contents);
         // Electron tells us when the attachment goes -- DevTools opening, the guest
         // crashing, someone calling detach. Dropping the record here is what lets
@@ -3202,12 +3205,12 @@ export const make = Effect.gen(function* PreviewAutomationMake() {
             entry.state = "active";
           }
         };
-        contents.debugger.on("detach", onDetach);
+        pageDebugger.on("detach", onDetach);
         tab.dispose = () => {
           clips.get(webContentsId)?.stop();
           siteIdentity.stop();
-          contents.debugger.off("message", onMessage);
-          contents.debugger.off("detach", onDetach);
+          pageDebugger.off("message", onMessage);
+          pageDebugger.off("detach", onDetach);
           contents.off("before-input-event", onBeforeInput);
           contents.off("before-mouse-event", onBeforeMouse);
           contents.off("console-message", onConsole);

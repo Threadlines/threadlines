@@ -8,7 +8,7 @@ import type {
   ThreadId,
   WorktreeStorageMode,
 } from "@threadlines/contracts";
-import { setupProjectScript } from "@threadlines/shared/projectScripts";
+import { cleanupProjectScript, setupProjectScript } from "@threadlines/shared/projectScripts";
 import { isAutoArchiveProtectedThread } from "@threadlines/shared/threadAutoArchive";
 import { threadLastActivityAt } from "@threadlines/shared/threadFiling";
 import * as Effect from "effect/Effect";
@@ -47,6 +47,8 @@ export function canStoreThread(
   return (
     thread.projectId === project.id &&
     thread.id !== project.leadThreadId &&
+    // Its script may drop a database, which bringing the worktree back wouldn't undo.
+    cleanupProjectScript(project.scripts) === null &&
     !thread.worktreeOrigin &&
     !thread.move &&
     !thread.voiceActive &&

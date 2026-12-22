@@ -5,7 +5,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 
-import { ModelSelection, ProjectScript } from "@threadlines/contracts";
+import { ModelSelection, ProjectScript, WorktreeVariables } from "@threadlines/contracts";
 import { toPersistenceSqlError } from "../Errors.ts";
 import {
   DeleteProjectionProjectInput,
@@ -20,6 +20,7 @@ const ProjectionProjectDbRow = ProjectionProject.mapFields(
     defaultModelSelection: Schema.NullOr(Schema.fromJsonString(ModelSelection)),
     scripts: Schema.fromJsonString(Schema.Array(ProjectScript)),
     phoneAlertsMuted: Schema.BooleanFromBit,
+    worktreeVariables: Schema.fromJsonString(WorktreeVariables),
   }),
 );
 type ProjectionProjectDbRow = typeof ProjectionProjectDbRow.Type;
@@ -39,6 +40,7 @@ const makeProjectionProjectRepository = Effect.gen(function* () {
           default_model_selection_json,
           scripts_json,
           phone_alerts_muted,
+          worktree_variables_json,
           lead_thread_id,
           created_at,
           updated_at,
@@ -52,6 +54,7 @@ const makeProjectionProjectRepository = Effect.gen(function* () {
           ${row.defaultModelSelection !== null ? JSON.stringify(row.defaultModelSelection) : null},
           ${JSON.stringify(row.scripts)},
           ${row.phoneAlertsMuted === true ? 1 : 0},
+          ${JSON.stringify(row.worktreeVariables ?? [])},
           ${row.leadThreadId ?? null},
           ${row.createdAt},
           ${row.updatedAt},
@@ -65,6 +68,7 @@ const makeProjectionProjectRepository = Effect.gen(function* () {
           default_model_selection_json = excluded.default_model_selection_json,
           scripts_json = excluded.scripts_json,
           phone_alerts_muted = excluded.phone_alerts_muted,
+          worktree_variables_json = excluded.worktree_variables_json,
           lead_thread_id = excluded.lead_thread_id,
           created_at = excluded.created_at,
           updated_at = excluded.updated_at,
@@ -85,6 +89,7 @@ const makeProjectionProjectRepository = Effect.gen(function* () {
           default_model_selection_json AS "defaultModelSelection",
           scripts_json AS "scripts",
           phone_alerts_muted AS "phoneAlertsMuted",
+          worktree_variables_json AS "worktreeVariables",
           lead_thread_id AS "leadThreadId",
           created_at AS "createdAt",
           updated_at AS "updatedAt",
@@ -107,6 +112,7 @@ const makeProjectionProjectRepository = Effect.gen(function* () {
           default_model_selection_json AS "defaultModelSelection",
           scripts_json AS "scripts",
           phone_alerts_muted AS "phoneAlertsMuted",
+          worktree_variables_json AS "worktreeVariables",
           lead_thread_id AS "leadThreadId",
           created_at AS "createdAt",
           updated_at AS "updatedAt",
