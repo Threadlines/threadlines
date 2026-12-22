@@ -13,6 +13,7 @@ import { type RefObject, useEffect, useState } from "react";
 
 import { CODEX_INLINE_VISUALIZATION_DIRECTIVE } from "../../lib/codexInlineVisualization";
 import { IMAGE_FILE_EXTENSIONS } from "../../lib/imageFilePaths";
+import { findBareImagePaths } from "../../markdown-links";
 import type { TimelineEntry } from "../../session-logic";
 import type { ChatMessage } from "../../types";
 
@@ -60,7 +61,8 @@ const LONG_NOTE_LENGTH = 800;
 /** A picture, a code block (fenced or indented) or a table: something the
  *  agent wanted seen. */
 const SHOWN_CONTENT_RE = /!\[[^\]]*\]\(|^\s*(?:`{3}|~{3})|^(?: {4}|\t)\s*\S|^\s*\|?\s*:?-+:?\s*\|/m;
-/** A link or a path to a picture, which the chat draws as the picture. */
+/** A picture's path in a link or in backticks, which the chat draws as the
+ *  picture. It draws a path in plain text too: findBareImagePaths. */
 const PICTURE_PATH_RE = new RegExp(
   `(?:\\]\\([^)]*|\`[^\`]*)\\.(?:${[...IMAGE_FILE_EXTENSIONS].join("|")})\\b`,
   "i",
@@ -72,6 +74,7 @@ export function foldsAsProgressNote(text: string): boolean {
     text.trim().length < LONG_NOTE_LENGTH &&
     !SHOWN_CONTENT_RE.test(text) &&
     !PICTURE_PATH_RE.test(text) &&
+    findBareImagePaths(text).length === 0 &&
     !text.includes(CODEX_INLINE_VISUALIZATION_DIRECTIVE)
   );
 }

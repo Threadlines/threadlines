@@ -1677,13 +1677,24 @@ describe("finished turns and the live step", () => {
         saying("code", 4, "Run this:\n\n```sh\nmake\n```"),
         saying("table", 5, "| A | B |\n| - | - |\n| 1 | 2 |"),
         saying("picture-link", 5, "Here it is: [the page](/tmp/page.png)"),
+        saying("picture-path", 5, "Here it is: /tmp/page.png"),
         saying("indented", 5, "Run this:\n\n    make"),
       ];
       expect(
         shown(
           derive([userEntry("user", at(0)), ...kept, assistantEntry("answer", at(6))], folding),
         ),
-      ).toEqual(["user", "long", "picture", "code", "table", "picture-link", "indented", "answer"]);
+      ).toEqual([
+        "user",
+        "long",
+        "picture",
+        "code",
+        "table",
+        "picture-link",
+        "picture-path",
+        "indented",
+        "answer",
+      ]);
 
       // It stopped without an answer, you wrote back mid-turn, or it handed over.
       expect(shown(derive(turn, folding))).toContain("note-2");
