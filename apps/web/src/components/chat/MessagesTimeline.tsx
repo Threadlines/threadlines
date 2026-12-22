@@ -203,7 +203,8 @@ import { resolveSessionProviderRef } from "./providerIconUtils";
 import {
   computeStableMessagesTimelineRows,
   NO_STABLE_TIMELINE_ROWS,
-  deriveMessagesTimelineRows,
+  deriveFindTimelineRows,
+  type deriveMessagesTimelineRows,
   deriveRememberedMessagesTimelineRows,
   estimateTimelineRowHeight,
   hasAnswerFooter,
@@ -340,6 +341,16 @@ import {
   useAllowedGitLabHosts,
 } from "../pull-requests/PullRequestHoverCard";
 import { useChatFindStore } from "../../chatFindStore";
+import {
+  type HeldNotes,
+  newestAgentMessage,
+  nextHeldNotes,
+  type ProgressNotesView,
+  readOpenedProgress,
+  rememberOpenedProgress,
+  useReaderHoldsChat,
+  withProgressOpen,
+} from "./progressNotes";
 import { detailEntranceRef, rowEntranceRef } from "./timelineEntrance";
 
 // ---------------------------------------------------------------------------
@@ -404,6 +415,8 @@ interface TimelineRowSharedState {
     | undefined;
   /** Opens or folds a side exchange's row in the chat. */
   onSetSideAnswerOpen: (sideTurnId: SideTurnId, open: boolean) => void;
+  /** Opens or folds a Progress row, in place. */
+  onToggleProgress: (rowId: string, open: boolean) => void;
   /** Scrolls to a message, or to a side exchange's row by its id. */
   onRevealMessage: (messageId: MessageId) => void;
   /** Shows a sent message's picked element again in the preview; absent
@@ -671,11 +684,12 @@ function timelineMessageIndex(rows: ReadonlyArray<TimelineRow>, id: MessageId) {
   if (message >= 0) return message;
   return rows.findIndex(
     (row) =>
-      row.kind === "review-arrival" &&
-      (row.id === id ||
-        row.view.question.id === id ||
-        row.delivery?.id === id ||
-        row.view.answer?.id === id),
+      (row.kind === "progress" && row.noteIds.includes(id)) ||
+      (row.kind === "review-arrival" &&
+        (row.id === id ||
+          row.view.question.id === id ||
+          row.delivery?.id === id ||
+          row.view.answer?.id === id)),
   );
 }
 
@@ -1213,6 +1227,37 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       current.get(sideTurnId) === open ? current : new Map(current).set(sideTurnId, open),
     );
   }, []);
+  // Where this chat opens (threadScrollMemory), decided as it mounts, before
+  // opening it marks the thread seen. Something new to show drops the place.
+  const [rememberedPlace] = useState(() => {
+    if (scrollMemory === null) return null;
+    if (scrollMemory.hasNews) {
+      forgetThreadScroll(scrollMemory.threadKey);
+      return null;
+    }
+    return readThreadScroll(scrollMemory.threadKey);
+  });
+  const opensAtRememberedPlace = rememberedPlace !== null;
+  // How this chat's progress notes fold (progressNotes.ts).
+  const foldsProgressNotes = useSettings((settings) => settings.foldProgressNotes);
+  const [heldNotes, setHeldNotes] = useState<HeldNotes | null>(() =>
+    rememberedPlace?.notesFoldedThrough === undefined
+      ? null
+      : { through: rememberedPlace.notesFoldedThrough, newestId: null },
+  );
+  const [openedProgress, setOpenedProgress] = useState(() => readOpenedProgress(routeThreadKey));
+  useEffect(() => {
+    rememberOpenedProgress(routeThreadKey, openedProgress);
+  }, [openedProgress, routeThreadKey]);
+  const notesFoldedThrough = heldNotes?.through ?? null;
+  const progressNotes = useMemo<ProgressNotesView | null>(
+    () => (foldsProgressNotes ? { through: notesFoldedThrough, opened: openedProgress } : null),
+    [foldsProgressNotes, notesFoldedThrough, openedProgress],
+  );
+  const openProgress = useCallback(
+    (rowId: string) => setOpenedProgress((opened) => withProgressOpen(opened, rowId, true)),
+    [],
+  );
   const roomAgentNames = useRoomAgentNames(roomAgents);
   // In a room with teammates each agent goes by its name there. Anywhere else
   // (a guest brought in for one review included), the thread's own agent goes
@@ -1260,8 +1305,10 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       workingParticipantId,
       roomAgentNames,
       noteSuggestions,
+      progressNotes,
     }),
     [
+      progressNotes,
       noteSuggestions,
       workingParticipantId,
       roomAgentNames,
@@ -1298,15 +1345,24 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     threadStartCallsByTurn,
     resolvedProviderAuthReconnectIds,
   } = rowsShared;
-  // Index the full text of folded side exchanges.
+  // Index the full text of folded side exchanges and progress notes.
   const findOpen = useChatFindStore((state) => state.open);
   const findRows = useMemo(() => {
-    const folded = findOpen ? foldedSideExchanges(sideAnswers, openedSideTurns) : [];
-    if (folded.length === 0) return rows;
+    if (!findOpen) return rows;
+    const folded = foldedSideExchanges(sideAnswers, openedSideTurns);
+    const progress = rows.flatMap((row) => (row.kind === "progress" && !row.open ? [row.id] : []));
+    if (folded.length === 0 && progress.length === 0) return rows;
     const opened = new Map(openedSideTurns);
     for (const sideTurnId of folded) opened.set(sideTurnId, true);
-    return deriveMessagesTimelineRows({ ...rowsInput, openedSideTurns: opened });
-  }, [findOpen, openedSideTurns, rows, rowsInput, sideAnswers]);
+    return deriveFindTimelineRows({
+      ...rowsInput,
+      openedSideTurns: opened,
+      progressNotes: progressNotes && {
+        ...progressNotes,
+        opened: new Set([...progressNotes.opened, ...progress]),
+      },
+    });
+  }, [findOpen, openedSideTurns, progressNotes, rows, rowsInput, sideAnswers]);
   // How many times find asked each folded row to open: each ask opens it,
   // even after the reader folded it again.
   const [findOpenRequests, setFindOpenRequests] =
@@ -1375,6 +1431,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   if (searchTarget && searchRow && searchTarget.requestKey !== openedReviewJump) {
     setOpenedReviewJump(searchTarget.requestKey);
     if (searchRow.kind === "review-arrival") onFindOpenSideExchange(searchRow.view.sideTurnId);
+    if (searchRow.kind === "progress") openProgress(searchRow.id);
   }
   // Wait for the answer body before scrolling. If the reader folds it again
   // the header must not become a second scroll target for the same jump.
@@ -1382,16 +1439,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     searchRow?.kind === "review-arrival" && searchRow.view.answer?.id === searchTarget?.messageId
       ? undefined
       : renderedMessageId(searchRow);
-  // Where this chat opens (threadScrollMemory), decided as it mounts, before
-  // opening it marks the thread seen. Something new to show drops the place.
-  const [opensAtRememberedPlace] = useState(() => {
-    if (scrollMemory === null) return false;
-    if (scrollMemory.hasNews) {
-      forgetThreadScroll(scrollMemory.threadKey);
-      return false;
-    }
-    return readThreadScroll(scrollMemory.threadKey) !== null;
-  });
   // The remembered row, found once the rows are here; only the list's first
   // mount opens there (a later remount is the end following itself).
   // Wait for detail to finish loading before looking up the anchor: shell-only
@@ -1454,6 +1501,19 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   const touchLiftListenersRef = useRef<AbortController | null>(null);
   const pointerReleaseListenersRef = useRef<AbortController | null>(null);
   const timelineContainerRef = useRef<HTMLDivElement | null>(null);
+  // Progress notes fold as a message lands, while the reader follows the end
+  // and has nothing in the chat under their hands.
+  const newestMessage = useMemo(() => newestAgentMessage(timelineEntries), [timelineEntries]);
+  const readerHoldsChat = useReaderHoldsChat(timelineContainerRef, newestMessage?.id ?? null);
+  if (!detailPending) {
+    const nextHeld = nextHeldNotes(heldNotes, {
+      following: autoStickToBottom && !listHeld && !readerHoldsChat,
+      newest: newestMessage,
+    });
+    if (nextHeld !== heldNotes) setHeldNotes(nextHeld);
+  }
+  const notesFoldedThroughRef = useRef(notesFoldedThrough);
+  notesFoldedThroughRef.current = notesFoldedThrough;
   // The timeline's width, for guessing how tall an undrawn row is. Read on
   // first use, then kept current by the resize observer.
   const timelineWidthRef = useRef(0);
@@ -1483,7 +1543,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
           hasAuthorLine =
             agent !== null || resolveAgentLabel(agent, turnId, asWritten) !== undefined;
         }
-      } else if (row.kind === "work" && row.agentLine?.heads) {
+      } else if ((row.kind === "work" || row.kind === "progress") && row.agentLine?.heads) {
         hasAuthorLine =
           row.agentLine.agent !== null ||
           resolveAgentLabel(row.agentLine.agent, row.agentLine.turnId, row.agentLine.asWritten) !==
@@ -1545,13 +1605,14 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         (fallbackRowElement === null
           ? undefined
           : node.getBoundingClientRect().top - fallbackRowElement.getBoundingClientRect().top);
+      const anchor = anchorFromListPlace({
+        isAtEnd: isTimelineListAtEnd(list),
+        firstRowKey,
+        viewTopBelowRowTop,
+      });
       rememberThreadScroll(
         scrollMemoryKey,
-        anchorFromListPlace({
-          isAtEnd: isTimelineListAtEnd(list),
-          firstRowKey,
-          viewTopBelowRowTop,
-        }),
+        anchor && { ...anchor, notesFoldedThrough: notesFoldedThroughRef.current ?? undefined },
       );
     };
   }, [listRef, scrollMemoryKey]);
@@ -1572,9 +1633,20 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     userScrollLockTimerRef.current = null;
   }, []);
 
+  // A jump lands once: rows opened above its message later, or its own Progress
+  // folded and opened again, must not pull the reader back to it.
+  const searchTargetRowIndexRef = useRef(searchTargetRowIndex);
+  searchTargetRowIndexRef.current = searchTargetRowIndex;
+  const landedSearchJumpRef = useRef<{ requestKey: string; list: LegendListRef | null } | null>(
+    null,
+  );
   useEffect(() => {
     setActiveSearchTargetMessageId(null);
-    if (!searchTarget || !searchMessageId || searchTargetRowIndex < 0) {
+    if (!searchTarget || !searchMessageId) {
+      return;
+    }
+    const landed = landedSearchJumpRef.current;
+    if (landed?.requestKey === searchTarget.requestKey && landed.list === listRef.current) {
       return;
     }
 
@@ -1601,7 +1673,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     const prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const cancelReveal = revealTimelineRow({
       getList: () => listRef.current,
-      resolveIndex: () => searchTargetRowIndex,
+      resolveIndex: () => searchTargetRowIndexRef.current,
       findRow: () => {
         const container = timelineContainerRef.current;
         return container ? findRenderedTimelineMessageRow(container, searchMessageId) : null;
@@ -1611,6 +1683,10 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       scrollAttempts: THREAD_SEARCH_TARGET_SCROLL_ATTEMPTS,
       renderAttempts: THREAD_SEARCH_TARGET_RENDER_ATTEMPTS,
       onRow: (messageRow) => {
+        landedSearchJumpRef.current = {
+          requestKey: searchTarget.requestKey,
+          list: listRef.current,
+        };
         highlightCleanup = applyTimelineSearchTextHighlight(messageRow, searchTarget.query, () => {
           revealTimelineSearchMatch(listRef.current, messageRow, searchTarget.query);
         });
@@ -1632,7 +1708,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     listRef,
     onIsAtEndChange,
     searchTarget,
-    searchTargetRowIndex,
     searchMessageId,
     setAutoStickToBottomState,
   ]);
@@ -1734,6 +1809,18 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     [onIsAtEndChange, scheduleStickReArmCheck, setAutoStickToBottomState],
   );
 
+  // The row stays under the reader's pointer: at the end of the chat, following
+  // would scroll it away as its notes come back.
+  const onToggleProgress = useCallback(
+    (rowId: string, open: boolean) => {
+      // The click's own release may have sent the list back to its end.
+      listRef.current?.cancelScroll();
+      markUserScrollIntent();
+      setOpenedProgress((opened) => withProgressOpen(opened, rowId, open));
+    },
+    [listRef, markUserScrollIntent],
+  );
+
   const planScrollTargetRowIndex = useMemo(
     () =>
       planScrollTarget
@@ -1777,6 +1864,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       const arrival =
         rowsForRevealRef.current[timelineMessageIndex(rowsForRevealRef.current, messageId)];
       if (arrival?.kind === "review-arrival") onFindOpenSideExchange(arrival.view.sideTurnId);
+      if (arrival?.kind === "progress") openProgress(arrival.id);
       let targetId = messageId;
       cancelMessageRevealRef.current = revealTimelineRow({
         getList: () => listRef.current,
@@ -1803,7 +1891,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         },
       });
     },
-    [listRef, markUserScrollIntent, onFindOpenSideExchange],
+    [listRef, markUserScrollIntent, onFindOpenSideExchange, openProgress],
   );
 
   // A message jump still on its way ends when the reader takes the list
@@ -2612,6 +2700,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       ...(onStopSideAnswer ? { onStopSideAnswer } : {}),
       ...(onInterrupt ? { onInterrupt } : {}),
       onSetSideAnswerOpen,
+      onToggleProgress,
       onRevealMessage,
       ...(onRevealPickedElement ? { onRevealPickedElement } : {}),
       onImageExpand,
@@ -2666,6 +2755,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       onStopSideAnswer,
       onInterrupt,
       onSetSideAnswerOpen,
+      onToggleProgress,
       onRevealMessage,
       onRevealPickedElement,
       onImageExpand,
@@ -2828,6 +2918,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                   containerRef={timelineContainerRef}
                   onOpenRow={onFindOpenRow}
                   onOpenSideExchange={onFindOpenSideExchange}
+                  onOpenProgress={openProgress}
                   onStopFollowing={onFindStopFollowing}
                 />
               </div>
@@ -2945,6 +3036,7 @@ function rowBottomPadding(row: TimelineRow): string {
       return hasAnswerFooter(row) ? "pb-2" : "pb-1";
     case "side-status":
     case "work":
+    case "progress":
     case "subagent-result":
     case "workflow-run":
     case "mcp-app":
@@ -3028,6 +3120,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       data-thread-search-target={isActiveSearchTarget ? "true" : undefined}
     >
       {row.kind === "work" ? <WorkGroupSection row={row} /> : null}
+      {row.kind === "progress" ? <ProgressTimelineRow row={row} /> : null}
       {row.kind === "message" ? <MessageTimelineRow row={row} /> : null}
       {row.kind === "fork-context" ? <ForkContextTimelineRow row={row} /> : null}
       {row.kind === "moved-in" ? <MovedInTimelineRow row={row} /> : null}
@@ -5801,6 +5894,39 @@ const WorkGroupSection = memo(function WorkGroupSection({
     </div>
   );
 });
+
+/** The notes a stretch's agent has written past, as one line that puts them
+ *  back between their steps (foldProgressNotes). */
+function ProgressTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "progress" }> }) {
+  const { onToggleProgress } = use(TimelineRowCtx);
+  return (
+    <div className="min-w-0 px-1 pt-0.5">
+      {row.agentLine?.heads ? (
+        <AgentAuthorLine
+          agent={row.agentLine.agent}
+          turnId={row.agentLine.turnId}
+          asWritten={row.agentLine.asWritten}
+        />
+      ) : null}
+      <button
+        type="button"
+        className="relative flex w-full min-w-0 items-center gap-[7px] text-left text-xs leading-5 text-foreground/85 transition-colors duration-150 select-none hover:text-foreground pointer-coarse:after:absolute pointer-coarse:after:inset-x-0 pointer-coarse:after:-inset-y-2"
+        aria-expanded={row.open}
+        onClick={() => onToggleProgress(row.id, !row.open)}
+        data-progress-notes="true"
+      >
+        <ChevronRightIcon
+          className={cn(
+            "size-3 shrink-0 text-muted-foreground transition-transform duration-150",
+            row.open && "rotate-90",
+          )}
+          aria-hidden="true"
+        />
+        <span>Progress</span>
+      </button>
+    </div>
+  );
+}
 
 /** A finished `schedule_create` or `schedule_update` call: the steps leave it to its own record. */
 function isSettledScheduleChangeEntry(entry: TimelineWorkEntry): boolean {

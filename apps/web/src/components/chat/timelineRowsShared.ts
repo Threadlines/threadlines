@@ -154,6 +154,8 @@ function collectThreadStartCalls(
 function providerAuthRecoveredAgent(
   row: MessagesTimelineRow,
 ): ThreadParticipantId | null | undefined {
+  // The notes it holds are finished replies too.
+  if (row.kind === "progress") return row.participantId;
   if (
     row.kind !== "message" ||
     row.message.role !== "assistant" ||

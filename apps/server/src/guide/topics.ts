@@ -65,6 +65,8 @@ The agent and model a new thread starts with is {place:threads.agent}. You can s
 
 While an agent works, {place:general.followUpDelivery} sets how a message goes by default (Steer now adds it to the reply in progress, Send when done holds it for the next one), and the arrow beside the send button overrides it for the current thread. Enter sends that way; Cmd+Enter (Ctrl+Enter on Windows and Linux) sends that one message the other way. Queued messages sit above the message box, where you can steer or send one immediately, move it back to edit, or remove it.
 
+While an agent works, its newest note stays visible. When its next message arrives, older notes fold into a Progress row above the steps. Click or tap Progress to put them back between their steps. Notes of 800 characters or more, and notes with a picture, code or a table, never fold. Your messages, questions the agent asked, warnings and errors always show, and a failed step stays marked in red. Nothing folds while you are scrolled up, have text selected or have a step open. This is on by default for every agent. Turn off {place:general.progressNotes} to keep every note open.
+
 After a reply to you, the empty message box can show a suggestion in gray. Press Tab or tap Use to fill it in. Press Escape to dismiss it. You can change each provider's settings under Configuration.
 
 {place:providers.claudeSuggestions}, {place:providers.fxSuggestions} and {place:providers.acpRegistrySuggestions} show suggestions the agent sends. {place:providers.antigravitySuggestions} uses the agent's suggestion when available. With Google sign-in, it can also ask a fast Gemini model for one.

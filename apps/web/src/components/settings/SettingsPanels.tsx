@@ -980,6 +980,7 @@ function UnifiedSwitchRow({
   readonly setting:
     | "chatChangedFilesDefaultExpanded"
     | "autoOpenAgentsPanel"
+    | "foldProgressNotes"
     | "diffWordWrap"
     | "diffIgnoreWhitespace";
   readonly resetLabel: string;
@@ -1089,6 +1090,15 @@ export function TimeFormatRow() {
     />
   );
 }
+
+export const FoldProgressNotesRow = () => (
+  <UnifiedSwitchRow
+    place="general.progressNotes"
+    setting="foldProgressNotes"
+    resetLabel="fold progress notes"
+    ariaLabel="Fold progress notes"
+  />
+);
 
 export const ChangedFilesInChatRow = () => (
   <UnifiedSwitchRow
@@ -1383,6 +1393,7 @@ export function GeneralSettingsPanel({ surface = "full" }: { surface?: "full" | 
         <SettingsSection place="general.chatAndDiffs">
           {/* On a phone this one is the paired computer's: it sits under This Computer. */}
           {!isPhoneSurface ? <AssistantStreamingRow /> : null}
+          <FoldProgressNotesRow />
           <FollowUpDeliveryRow />
           <TimeFormatRow />
           <ChangedFilesInChatRow />

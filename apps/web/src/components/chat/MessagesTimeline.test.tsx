@@ -1737,7 +1737,7 @@ describe("MessagesTimeline", () => {
     expect(markup).not.toContain("Get-Content -Path");
   });
 
-  it("keeps a finished turn's notes in place and puts its summary under the answer", async () => {
+  it("folds a finished turn's notes and puts its summary under the answer", async () => {
     const { MessagesTimeline } = await import("./MessagesTimeline");
     const turnId = TurnId.make("turn-1");
     const message = (
@@ -1792,25 +1792,24 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    // The note and its step stay where they were; the note fades.
-    expect(markup).toContain('data-settled-note="true"');
+    expect(markup).not.toContain("Checking the two PRs first.");
     expect(markup).toContain("Typecheck passed");
     // The footer sits under the answer, where the working row was.
-    const noteAt = markup.indexOf("Checking the two PRs first.");
+    const progressAt = markup.indexOf('data-progress-notes="true"');
     const answerAt = markup.indexOf("Fixed both.");
     const footerAt = markup.indexOf('data-turn-footer="true"');
-    expect(noteAt).toBeGreaterThan(-1);
-    expect(answerAt).toBeGreaterThan(noteAt);
+    expect(progressAt).toBeGreaterThan(-1);
+    expect(answerAt).toBeGreaterThan(progressAt);
     expect(footerAt).toBeGreaterThan(answerAt);
     expect(markup).toContain("Worked for 1m 15s");
     expect(markup).toContain('data-turn-footer-checks="passed"');
-    // The note starts the agent's line, and the line bends into the answer.
+    // Progress starts the agent's line, and the line bends into the answer.
     expect(markup.match(/data-agent-line="[a-z]+"/gu)).toEqual([
       'data-agent-line="start"',
       'data-agent-line="through"',
       'data-agent-line="end"',
     ]);
-    expect(markup.lastIndexOf('data-agent-line="end"', answerAt)).toBeGreaterThan(noteAt);
+    expect(markup.lastIndexOf('data-agent-line="end"', answerAt)).toBeGreaterThan(progressAt);
   });
 
   it("names each turn's stretch by the model it ran on", async () => {
