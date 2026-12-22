@@ -179,6 +179,126 @@ describe("shell commands", () => {
     expect(passed).toMatchObject({ tone: "pass", label: "Typecheck and lint passed" });
   });
 
+  it("reads a failed check out of its output when the command itself ends well", () => {
+    // Each of these exits 0: it ends as `tail`, `git status` or `true` does.
+    for (const [run, outputPreview, label] of [
+      ["npx vitest run | tail -5", " Tests  1 failed | 2 passed (3)", "1 of 3 tests failed"],
+      ["npm test; git status", "Tests: 2 failed, 9 passed, 11 total", "2 of 11 tests failed"],
+      ["pytest -q | tail -3", "1 failed, 4 passed in 0.31s", "1 of 5 tests failed"],
+      ["cargo test | tail", "test result: FAILED. 3 passed; 1 failed; 0", "1 of 4 tests failed"],
+      ["pytest -q | tail -1", "4 passed, 1 error in 0.31s", "Tests failed"],
+      ["go test ./... | tail", "--- FAIL: TestAdd (0.00s)", "Tests failed"],
+      ["go test ./... | tail -1", "FAIL", "Tests failed"],
+      ["node --test | tail -8", "ℹ pass 4\nℹ fail 1", "Tests failed"],
+      ["npx playwright test | tail", "  2 failed\n  5 passed (3.1s)", "Tests failed"],
+      // A test file that cannot load leaves every test that ran passing.
+      [
+        "npx vitest run | tail -4",
+        " Test Files  1 failed | 1 passed (2)\n Tests  5 passed (5)",
+        "Tests failed",
+      ],
+      // One suite after another: the second one passing does not settle the first.
+      [
+        "vp test run a | tail -2; vp test run b | tail -2",
+        "Tests  1 failed | 3 passed (4)\nTests  9 passed (9)",
+        "1 of 4 tests failed",
+      ],
+      [
+        "npx tsc --noEmit | head -20",
+        "src/a.ts(3,1): error TS2304: Cannot find name 'x'.",
+        "Typecheck found 1 error",
+      ],
+      ["npx tsc -b 2>&1 | head", "src/a.ts:3:1 - error TS2304: Cannot find", "Build failed"],
+      ["npx eslint . | tail -3", "✖ 3 problems (2 errors, 1 warning)", "Lint found 3 problems"],
+      ["vp lint | tail -1", "Found 1 warning and 2 errors.", "Lint found 2 problems"],
+      [
+        "npx prettier --check . | tail -1",
+        "[warn] Code style issues found in 2 files.",
+        "Formatting check failed",
+      ],
+      [
+        "npm run fmt:check | tail -1",
+        "Format issues found in 2 files. Run without `--check` to fix.",
+        "Formatting check failed",
+      ],
+      [
+        "npx vitest run | tail -1; node --test | tail -1",
+        "Tests  5 passed (5)\n# fail 1",
+        "Tests failed",
+      ],
+      [
+        "mypy src | tail -1; npx eslint .",
+        "Found 2 errors in 1 file (checked 3 source files)",
+        "Typecheck found 2 errors",
+      ],
+      ["npx tsc | tail -1; ruff check .", "Found 3 errors.", "Lint failed"],
+      ["pnpm build | tail -2", " ELIFECYCLE  Command failed with exit code 1.", "Build failed"],
+      // Only the ones that failed are named.
+      [
+        "npm test | tail -1; npx tsc --noEmit | head; vp lint | tail -1",
+        "Tests  1 failed | 11 passed (12)\na.ts(1,2): error TS1005: ';' expected.\nFound 0 warnings and 0 errors.",
+        "1 of 12 tests failed and typecheck found 1 error",
+      ],
+      // The command prints how the check ended.
+      ["npm test > test.log 2>&1; echo EXIT $?", "EXIT 1", "Tests failed"],
+      ['npm test > test.log 2>&1; echo EXIT "$?"', "EXIT 1", "Tests failed"],
+      ['npm test | tail -1; echo "code ${PIPESTATUS[0]}"', "ok\ncode 1", "Tests failed"],
+      [
+        "npm test > a.log; echo done $?; vp lint > b.log; echo done $?",
+        "done 0\ndone 1",
+        "Lint failed",
+      ],
+    ] as const) {
+      expect(command(run, { outputPreview }), run).toMatchObject({ tone: "fail", label });
+    }
+  });
+
+  it("does not take other output for a failed check", () => {
+    for (const [run, outputPreview, label] of [
+      ["npx vitest run | tail -5", " Tests  3 passed | 1 expected fail (4)", "3 tests passed"],
+      // A retry saved it. Vitest still prints what went wrong the first time.
+      [
+        "npx vitest run | tail -9",
+        "FAIL  a.test.ts > adds\n Test Files  1 passed (1)\n Tests  4 passed (4)",
+        "4 tests passed",
+      ],
+      ["pytest -q | tail -1", "4 passed, 1 xfailed in 0.31s", "4 tests passed"],
+      [
+        "npx tsc --noEmit | tail; rg 'error TS' docs",
+        "docs/a.md: `error TS2304:`",
+        "Typecheck passed",
+      ],
+      ["npx tsc | tail -1", "Found 0 errors. Watching for file changes.", "Typecheck passed"],
+      ["vp lint | tail -1", "Found 3 warnings and 0 errors.", "Lint passed"],
+      ["npx eslint . | tail -1", "✖ 2 problems (0 errors, 2 warnings)", "Lint passed"],
+      // It puts right what the check found.
+      [
+        "npx prettier --check . ; npx prettier --write .",
+        "[warn] Code style issues found in 2 files.",
+        "Formatted code",
+      ],
+      // `$?` is how grep ended, and a bare number could be anything.
+      ["npm test | grep FAIL; echo EXIT $?", "EXIT 1", "Tests passed"],
+      ['npm test | grep FAIL; echo "EXIT ${PIPESTATUS[1]}"', "EXIT 1", "Tests passed"],
+      ["npm test; echo $?", "1", "Tests passed"],
+      [
+        "npx tsc --noEmit && rg -n Found docs",
+        "docs/a.md:12:Found 2 errors in 1 file.",
+        "Typecheck passed",
+      ],
+      ["npm test && rg -c foo a.ts; echo EXIT $?", "3\nEXIT 1", "Tests passed"],
+    ] as const) {
+      expect(command(run, { outputPreview }), run).toMatchObject({ tone: "pass", label });
+    }
+    // Half of the output says nothing yet.
+    expect(
+      command("npx vitest run | cat", {
+        executionState: "running",
+        outputPreview: "FAIL  a.test.ts > adds",
+      }),
+    ).toMatchObject({ running: true, tone: "pass" });
+  });
+
   it("never words a failed step as if it worked", () => {
     expect(
       command('Remove-Item "C:\\repo\\scratch.md"', { executionState: "failed" }),
@@ -666,6 +786,30 @@ exit 2`;
     }
   });
 
+  it("knows a rerun of a check through another tail or into another log", () => {
+    const key = commandCheckKey("npx vitest run a.test.ts 2>&1 | tail -80");
+    for (const rerun of [
+      "npx vitest run a.test.ts",
+      "npx vitest run a.test.ts 2>&1 | tail -5",
+      "npx vitest run a.test.ts > /tmp/2.log 2>&1; tail -5 /tmp/2.log",
+      "cd web && npx vitest run a.test.ts | grep -E 'FAIL|Tests'",
+    ]) {
+      expect(commandCheckKey(rerun), rerun).toBe(key);
+    }
+    expect(commandCheckKey("npx vitest run b.test.ts 2>&1 | tail -80")).not.toBe(key);
+    // The same first check, then a different one.
+    expect(commandCheckKey("npx tsc; npx eslint a.ts | tail -2")).not.toBe(
+      commandCheckKey("npx tsc; npx eslint b.ts | tail -2"),
+    );
+    // What is in quotes is what to run, not where its output goes.
+    expect(commandCheckKey("npx vitest run -t 'a > b'")).not.toBe(
+      commandCheckKey("npx vitest run -t 'a > c'"),
+    );
+    expect(commandCheckKey("git ls-files a | xargs eslint | tail -1")).not.toBe(
+      commandCheckKey("git ls-files b | xargs eslint | tail -1"),
+    );
+  });
+
   it("tells two loops that feed the same xargs check apart", () => {
     const [unit, integration] = ["unit", "integration"].map((folder) =>
       commandCheckKey(`for f in ${folder}/*; do echo "$f"; done | xargs node --test`),
@@ -713,6 +857,131 @@ exit 2`;
       ["Tests failed", "fail"],
       ["tests passed", "neutral"],
     ]);
+  });
+
+  describe("a failed check and a later one that passes", () => {
+    const failsAfter = (
+      first: string,
+      later: string,
+      overrides: Partial<WorkLogEntry> = {},
+      firstOverrides: Partial<WorkLogEntry> = {},
+    ) =>
+      summarizeStretch([
+        command(first, { executionState: "failed", ...firstOverrides })!,
+        command(later, overrides)!,
+      ]).some((part) => part.tone === "fail");
+
+    it.each([
+      ["npx vitest run src/a.test.ts", "npm test"],
+      ["npx vitest run src/a.test.ts", "npx vitest run"],
+      ["npx vitest run src/a.test.ts", "npx vitest run src/a.test.ts src/b.test.ts"],
+      ["npx vitest run src/chat/a.test.ts", "npx vitest run src/chat"],
+      ["npx vitest run src/chat/a.test.ts --bail 1", "npx vitest run a.test --reporter=dot"],
+      ['npx vitest run a.test.ts -t "adds a user"', "npx vitest run a.test.ts 2>&1 | tail -5"],
+      ["vp run '@app/web#test' a.test.ts", "vp run --cache '@app/web#test'"],
+      ["npx eslint src/a.ts", "npm run lint"],
+      ["npx tsc --noEmit --pretty false", "pnpm typecheck"],
+      ["vp fmt --check", "vp fmt"],
+      ["pytest tests/test_a.py::test_adds", "pytest tests"],
+      ["go test ./pkg/a -run TestAdd", "go test ./..."],
+      ["CI=1 npx vitest run a.test.ts", "npx vitest run"],
+      ["cargo test -p api adds", "cargo test -p api"],
+      ["npx vitest run a.test.ts", "npm test > test.log 2>&1; echo EXIT $?"],
+      ["npx vitest run a.test.ts", "npm test > test.log 2>&1; code=$?; tail test.log; exit $code"],
+      ["export PATH=/opt/bin:$PATH; npx vitest run a.test.ts", "npm test 2>/dev/null; date"],
+      // The shell can still be in the folder of the first one.
+      ["cd apps/web && npm test", "npm test"],
+    ])("lets %s go once %s passes", (first, later) => {
+      expect(failsAfter(first, later)).toBe(false);
+    });
+
+    it.each([
+      // Fewer tests.
+      ["npm test", "npx vitest run a.test.ts"],
+      ["npx vitest run a.test.ts b.test.ts", "npx vitest run a.test.ts"],
+      ["npx vitest run a.test.ts", 'npx vitest run a.test.ts -t "adds a user"'],
+      ["go test ./pkg/a", "go test"],
+      ["go test ./pkg/a", "go test ."],
+      // Other tests.
+      ["npx vitest run a.test.ts", "npx vitest run b.test.ts"],
+      ["vp run '@app/web#test'", "vp run '@app/server#test'"],
+      ["pnpm --filter web test", "pnpm --filter server test"],
+      ["npx playwright test a.spec.ts", "npm test"],
+      ["pytest app/tests/test_a.py", "pytest tests"],
+      // Another way to run them.
+      ["npx vitest run a.test.ts --config browser.config.ts", "npx vitest run"],
+      ["E2E=1 npm test", "npm test"],
+      ["env E2E=1 npm test", "npm test"],
+      ["env -C apps/web npm test", "env -C apps/server npm test"],
+      ["export E2E=1; npx vitest run a.test.ts", "npm test"],
+      ["cargo test", "cargo test --no-run"],
+      ["cargo test -p api-server", "cargo test -p api"],
+      ["npx vitest run --config browser.config.ts", "npx vitest run --config config.ts"],
+      ["pytest -m smoke", "pytest -k smoke"],
+      ["npx eslint . --max-warnings 0", "npx eslint ."],
+      ["npx vitest run --coverage", "npx vitest run"],
+      // It checked nothing, or nobody can say how it ended.
+      ["npx tsc --noEmit", "npx tsc -v"],
+      ["npx vitest run a.test.ts", "true || npm test"],
+      ["npx vitest run a.test.ts", "npm test > /dev/null 2>&1 || true"],
+      ["npx vitest run a.test.ts", "npm test > test.log 2>&1; date"],
+      ["npx vitest run a.test.ts", "npm test > test.log; date; code=$?; exit $code"],
+      ["npx vitest run a.test.ts", "if npm test; then date; fi"],
+      ["npx tsc -p tsconfig.node.json", "npx tsc"],
+      // Another folder or kind of check.
+      ["cd apps/web && npm test", "cd apps/server && npm test"],
+      ["cd apps/web && npm test", "cd apps/server && npm test -- --bail"],
+      ["npm run typecheck", "npm test"],
+      // Only part of it ran again.
+      ["npx vitest run a.test.ts && npx tsc", "npx vitest run"],
+      // Nobody can say what it ran.
+      ['npx vitest run "$FILE"', "npm test"],
+      ["npx vitest run $(cat failing.txt)", "npx vitest run $(cat other.txt)"],
+      ["for f in a b; do npx vitest run $f; done", "npm test"],
+      ["npx vitest run a.test.ts", "npx vitest run $(git diff --name-only)"],
+      ["npx vitest run a.test.ts", 'npx vitest run -t "$(cat name.txt)"'],
+      ["npx vitest run a.test.ts", "for f in a b; do npx vitest run $f; done"],
+      ["npx vitest run a.test.ts", "git diff --name-only | xargs npx vitest run"],
+    ])("keeps %s after %s passes", (first, later) => {
+      expect(failsAfter(first, later)).toBe(true);
+    });
+
+    it("needs the later one to finish well in the same folder", () => {
+      const first = "npx vitest run a.test.ts";
+
+      expect(failsAfter(first, "npm test", { executionState: "running" })).toBe(true);
+      expect(failsAfter(first, "npm test", { executionState: "failed" })).toBe(true);
+      expect(
+        failsAfter(first, "npm test | tail -5", { outputPreview: "Tests  1 failed (3)" }),
+      ).toBe(true);
+      expect(
+        failsAfter(first, "npm test", { commandCwd: "/repo/b" }, { commandCwd: "/repo/a" }),
+      ).toBe(true);
+      expect(failsAfter(first, first, { commandCwd: "/repo/b" }, { commandCwd: "/repo/a" })).toBe(
+        true,
+      );
+      expect(
+        failsAfter(first, "npm test", { commandCwd: "/repo/a" }, { commandCwd: "/repo/a" }),
+      ).toBe(false);
+    });
+
+    it("does not count an earlier pass", () => {
+      const parts = summarizeStretch([
+        command("npm test")!,
+        command("npx vitest run a.test.ts", { executionState: "failed" })!,
+      ]);
+
+      expect(parts.map((part) => part.tone).toSorted()).toEqual(["fail", "neutral"]);
+    });
+
+    it("takes several runs to settle a command with several checks", () => {
+      const both = command("npx vitest run a.test.ts && npx tsc", { executionState: "failed" })!;
+      const parts = summarizeStretch([both, command("npm test")!, command("npm run typecheck")!]);
+
+      expect(parts.map((part) => [part.text, part.tone])).toEqual([
+        ["Tests and typecheck passed", "neutral"],
+      ]);
+    });
   });
 
   it("finds the checks inside a loop or a group", () => {

@@ -46,12 +46,15 @@ import {
   urlLabel,
   type Phrase,
 } from "./activityWording";
+import { checkScope, setupOf, standingCheckResults, type CheckResult } from "./checkScope";
 import {
   analyzeShellCommand,
   checkKindsOfKey,
   checkResultLabel,
   checkWords,
+  failedChecksInOutput,
   firstFailureLine,
+  type CheckKind,
 } from "./shellCommands";
 
 /** How the summary sentence counts a step that folds into it. */
@@ -140,6 +143,8 @@ export interface ActivityStep {
   /** Identifies which check a verification step ran, so a rerun of the same
    *  check replaces the earlier result in a turn's summary. */
   readonly checkKey: string | null;
+  /** How that check ended, and what it covered. */
+  readonly checkResult?: CheckResult;
 }
 
 // ---------------------------------------------------------------------------
@@ -170,7 +175,7 @@ interface StepDraft {
   readonly diff?: ActivityStep["diff"];
   readonly note?: string | null;
   readonly detail?: ActivityStepDetail;
-  readonly checkKey?: string | null;
+  readonly checkResult?: CheckResult | null;
 }
 
 function finishStep(
@@ -191,7 +196,8 @@ function finishStep(
     note: draft.note ?? null,
     durationMs: timing.durationMs,
     detail: draft.detail ?? {},
-    checkKey: draft.checkKey ?? null,
+    checkKey: draft.checkResult?.key ?? null,
+    ...(draft.checkResult ? { checkResult: draft.checkResult } : {}),
   };
 }
 
@@ -247,29 +253,85 @@ function displayPath(path: string, workspaceRoot: string | undefined): string {
 
 /** Names which check a command ran, equal across reruns of the same check. */
 function checkKeyFor(analysis: ReturnType<typeof analyzeShellCommand>, command: string): string {
-  return `${analysis.checks.join("+")}:${(analysis.checkStatement ?? command).replace(/\s+/gu, " ").trim()}`;
+  // `npm test $(cat a.txt)` lost what is in the brackets, so the whole command
+  // has to tell it from `npm test $(cat b.txt)`.
+  const { checks, checkStatement } = analysis;
+  const what = checkStatement === null || /""|…/u.test(checkStatement) ? command : checkStatement;
+  return `${checks.join("+")}:${what.replace(/\s+/gu, " ").trim()}`;
 }
 
-const CHECK_KEY_CACHE_LIMIT = 5_000;
-const checkKeyByCommand = new Map<string, string | null>();
+const CHECK_CACHE_LIMIT = 5_000;
+interface CommandCheck extends Pick<
+  ReturnType<typeof analyzeShellCommand>,
+  "checks" | "formatWrites" | "echoedExits"
+> {
+  readonly key: string;
+  readonly scopes: CheckResult["scopes"];
+  readonly setup: string;
+}
+const checkByCommand = new Map<string, CommandCheck | null>();
 
 /**
  * Which check a shell command runs, or null when it runs none. Remembered by
  * the command's text: the conversation rebuilds its steps on every activity,
  * but a command's text never changes, so a long thread reads each one once.
  */
-export function commandCheckKey(command: string): string | null {
-  const cached = checkKeyByCommand.get(command);
+function commandCheck(command: string): CommandCheck | null {
+  const cached = checkByCommand.get(command);
   if (cached !== undefined) {
     return cached;
   }
   const analysis = analyzeShellCommand(command);
-  const key = analysis.checks.length > 0 ? checkKeyFor(analysis, command) : null;
-  if (checkKeyByCommand.size >= CHECK_KEY_CACHE_LIMIT) {
-    checkKeyByCommand.clear();
+  const { checks, checkRuns, formatWrites, echoedExits } = analysis;
+  const check =
+    checks.length > 0
+      ? {
+          checks,
+          formatWrites,
+          echoedExits,
+          key: checkKeyFor(analysis, command),
+          scopes: checkRuns.map((run) =>
+            run.statement ? checkScope(run.check, run.statement, run.resultLost) : null,
+          ),
+          setup: setupOf(command),
+        }
+      : null;
+  if (checkByCommand.size >= CHECK_CACHE_LIMIT) {
+    checkByCommand.clear();
   }
-  checkKeyByCommand.set(command, key);
-  return key;
+  checkByCommand.set(command, check);
+  return check;
+}
+
+export function commandCheckKey(command: string): string | null {
+  return commandCheck(command)?.key ?? null;
+}
+
+/** How the checks in a command ended, or null when it runs none. One that ends
+ *  well can still say in its output that a check failed. */
+export function commandCheckResult(input: {
+  readonly command: string;
+  readonly cwd: string | undefined;
+  readonly failed: boolean;
+  readonly running?: boolean | undefined;
+  readonly endUnseen?: boolean | undefined;
+  readonly output: string | undefined;
+}): CheckResult | null {
+  const check = commandCheck(input.command);
+  return (
+    check && {
+      key: check.key,
+      scopes: check.scopes,
+      cwd: input.cwd ?? "",
+      setup: check.setup,
+      ended: !input.running && !input.endUnseen,
+      failed: input.failed
+        ? check.checks
+        : input.running
+          ? []
+          : failedChecksInOutput(check, input.output),
+    }
+  );
 }
 
 /** A shell command step: classified by what it did, worded by the agent's own
@@ -280,6 +342,9 @@ export function commandStepDraft(input: {
   readonly failed: boolean;
   readonly output: string | undefined;
   readonly exitCode: number | undefined;
+  readonly cwd?: string | undefined;
+  readonly running?: boolean;
+  readonly endUnseen?: boolean | undefined;
 }): StepDraft {
   const analysis = analyzeShellCommand(input.command);
   const described = input.description ? describeAgentLabel(input.description) : null;
@@ -288,22 +353,36 @@ export function commandStepDraft(input: {
     ...(input.output ? { output: input.output } : {}),
     ...(input.exitCode !== undefined ? { exitCode: input.exitCode } : {}),
   };
-  if (analysis.checks.length > 0) {
-    const label = checkResultLabel(
-      analysis.checks,
-      input.failed,
-      input.output,
-      analysis.formatWrites,
-    );
+  const result = commandCheckResult({
+    command: input.command,
+    cwd: input.cwd,
+    failed: input.failed,
+    running: input.running,
+    endUnseen: input.endUnseen,
+    output: input.output,
+  });
+  if (result) {
+    const failed = result.failed.length > 0;
+    const hidden = input.failed ? [] : result.failed;
+    const labelFor = (checks: ReadonlyArray<CheckKind>) =>
+      checkResultLabel(checks, failed, input.output, analysis.formatWrites);
     return {
       routine: false,
       icon: "check",
-      tone: input.failed ? "fail" : "pass",
-      label,
+      tone: failed ? "fail" : "pass",
+      // "1 of 12 tests failed and lint found 2 problems"
+      label:
+        hidden.length > 0
+          ? joinWords(
+              hidden.map((check, index) =>
+                index === 0 ? labelFor([check]) : lowerFirst(labelFor([check])),
+              ),
+            )
+          : labelFor(analysis.checks),
       liveLabel: described?.live ?? analysis.phrase.live,
-      note: input.failed ? firstFailureLine(input.output) : null,
+      note: failed ? firstFailureLine(input.output) : null,
       detail,
-      checkKey: checkKeyFor(analysis, input.command),
+      checkResult: result,
     };
   }
   const wording = described ?? analysis.phrase;
@@ -1818,6 +1897,9 @@ function entryDraft(entry: WorkLogEntry, options: ActivityStepOptions, failed: b
       failed,
       output: entry.outputPreview,
       exitCode: entry.exitCode,
+      cwd: entry.commandCwd,
+      endUnseen: entry.endUnseen,
+      running: entry.executionState === "running",
     });
   }
   if (isCommandEntry(entry) || commandLikeTitle(entry)) {
@@ -2077,6 +2159,7 @@ export function activityStepFromTranscriptTool(
         failed,
         output: call.output,
         exitCode: undefined,
+        running: timing.running,
       }),
       timing,
     );
@@ -2458,18 +2541,17 @@ export function summarizeStretch(
       });
     }
   }
-  const latestChecks = new Map<string, ActivityStep>();
-  for (const step of notable) {
-    if (step.checkKey !== null) latestChecks.set(step.checkKey, step);
-  }
-  const passed = [...latestChecks.values()].filter((step) => step.tone !== "fail");
+  const checks = standingCheckResults(
+    notable.flatMap((step) => (step.checkResult ? [{ step, result: step.checkResult }] : [])),
+  ).map(({ step }) => step);
+  const passed = checks.filter((step) => step.tone !== "fail");
   if (passed.length === 1) {
     parts.push({ id: "passed", text: passed[0]!.label, tone: "neutral" });
   } else if (passed.length > 1) {
     const kinds = [...new Set(passed.flatMap((step) => checkKindsOfKey(step.checkKey!)))];
     parts.push({ id: "passed", text: `${checkWords(kinds)} passed`, tone: "neutral" });
   }
-  for (const step of latestChecks.values()) {
+  for (const step of checks) {
     if (step.tone === "fail")
       parts.push({ id: `check:${step.checkKey}`, text: step.label, tone: "fail" });
   }
