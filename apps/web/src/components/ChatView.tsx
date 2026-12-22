@@ -40,6 +40,7 @@ import {
   type OrchestrationQueuedFollowUp,
   type OrchestrationThreadGoal,
   type OrchestrationVerificationRun,
+  type ProjectCheckSuggestion,
   OrchestrationThreadActivity,
   ProviderInteractionMode,
   ProviderDriverKind,
@@ -475,6 +476,7 @@ import {
   useThreadMoveNotice,
 } from "./chat/threadMoveNotice";
 import { useOutsideWorkNotice } from "./chat/outsideWorkNotice";
+import { ProjectChecksDialog } from "./ProjectChecksDialog";
 import { openProjectSetupDialog } from "./ProjectSetupDialog";
 import { useProjectSetupTargets } from "../environments/projectSetups/projectSetupTargets";
 import { useComputerLabel } from "./sidebar/linkedComputers";
@@ -1295,6 +1297,9 @@ export default function ChatView(props: ChatViewProps) {
   const [crossProviderDontAskAgain, setCrossProviderDontAskAgain] = useState(false);
   const [forkDialogState, setForkDialogState] = useState<ForkThreadDialogState | null>(null);
   const [revertDialogState, setRevertDialogState] = useState<RevertThreadDialogState | null>(null);
+  // A command an agent ran, in "Add a check". It stays while the dialog closes.
+  const [checkToAdd, setCheckToAdd] = useState<ProjectCheckSuggestion | null>(null);
+  const [addCheckOpen, setAddCheckOpen] = useState(false);
   const setStickyComposerModelSelection = useComposerDraftStore(
     (store) => store.setStickyModelSelection,
   );
@@ -10475,6 +10480,22 @@ export default function ChatView(props: ChatViewProps) {
     (window.desktopBridge !== undefined || isLoopbackHostname(window.location.hostname))
       ? capitalize(thisComputerLabel(activeEnvironmentDescriptor?.platform.os))
       : activeThreadComputerLabel;
+  const findsProjectChecks = useConnectedComputerCapability(environmentId, "projectChecks");
+  const checksProjectId = findsProjectChecks ? (activeProject?.id ?? null) : null;
+  const saveCheck = useMemo<VerificationActions["saveCheck"]>(
+    () =>
+      checksProjectId === null || projectScripts === undefined || !severalChecks
+        ? null
+        : {
+            saved: verifyProjectScripts(projectScripts).map((script) => script.command),
+            root: activeWorkspaceRoot,
+            onSave: (check) => {
+              setCheckToAdd(check);
+              setAddCheckOpen(true);
+            },
+          },
+    [activeWorkspaceRoot, checksProjectId, projectScripts, severalChecks],
+  );
   const verificationActions = useMemo<VerificationActions | null>(
     () =>
       canControlVerification
@@ -10486,6 +10507,7 @@ export default function ChatView(props: ChatViewProps) {
             receipt: checkReceipt,
             agentName: fixingAgentName,
             computerLabel: checksComputerLabel,
+            saveCheck,
             onRun: runThreadVerification,
             onCancel: cancelThreadVerification,
             onTogglePaused: toggleThreadVerificationPaused,
@@ -10508,6 +10530,7 @@ export default function ChatView(props: ChatViewProps) {
       keepVerificationTests,
       requestThreadVerification,
       runThreadVerification,
+      saveCheck,
       toggleThreadVerificationPaused,
       verificationPaused,
       verificationRunning,
@@ -10554,8 +10577,6 @@ export default function ChatView(props: ChatViewProps) {
         : undefined,
   });
   const headerBackgroundRuns = useKept(backgroundRuns, sameBackgroundRuns);
-  const findsProjectChecks = useConnectedComputerCapability(environmentId, "projectChecks");
-  const checksProjectId = findsProjectChecks ? (activeProject?.id ?? null) : null;
   const checksSetup = useMemo(
     () =>
       checksProjectId === null
@@ -10860,6 +10881,15 @@ export default function ChatView(props: ChatViewProps) {
           void confirmRevertThread();
         }}
       />
+      {checksSetup && checkToAdd && activeProject ? (
+        <ProjectChecksDialog
+          {...checksSetup}
+          scripts={activeProject.scripts}
+          startWith={checkToAdd}
+          open={addCheckOpen}
+          onOpenChange={setAddCheckOpen}
+        />
+      ) : null}
       {/* Main content area. The browser splits the centre beside the chat; the
           bottom edge belongs to the terminal. Expanding hides the chat. */}
       <div className="flex min-h-0 min-w-0 flex-1">

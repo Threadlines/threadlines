@@ -256,40 +256,40 @@ describe("shell commands", () => {
 
   it("does not take other output for a failed check", () => {
     for (const [run, outputPreview, label] of [
-      ["npx vitest run | tail -5", " Tests  3 passed | 1 expected fail (4)", "3 tests passed"],
+      ["npx vitest run | tail -5", " Tests  3 passed | 1 expected fail (4)", "Ran tests"],
       // A retry saved it. Vitest still prints what went wrong the first time.
       [
         "npx vitest run | tail -9",
         "FAIL  a.test.ts > adds\n Test Files  1 passed (1)\n Tests  4 passed (4)",
-        "4 tests passed",
+        "Ran tests",
       ],
-      ["pytest -q | tail -1", "4 passed, 1 xfailed in 0.31s", "4 tests passed"],
+      ["pytest -q | tail -1", "4 passed, 1 xfailed in 0.31s", "Ran tests"],
       [
         "npx tsc --noEmit | tail; rg 'error TS' docs",
         "docs/a.md: `error TS2304:`",
-        "Typecheck passed",
+        "Ran typecheck",
       ],
-      ["npx tsc | tail -1", "Found 0 errors. Watching for file changes.", "Typecheck passed"],
-      ["vp lint | tail -1", "Found 3 warnings and 0 errors.", "Lint passed"],
-      ["npx eslint . | tail -1", "✖ 2 problems (0 errors, 2 warnings)", "Lint passed"],
+      ["npx tsc | tail -1", "Found 0 errors. Watching for file changes.", "Ran typecheck"],
+      ["vp lint | tail -1", "Found 3 warnings and 0 errors.", "Ran lint"],
+      ["npx eslint . | tail -1", "✖ 2 problems (0 errors, 2 warnings)", "Ran lint"],
       // It puts right what the check found.
       [
         "npx prettier --check . ; npx prettier --write .",
         "[warn] Code style issues found in 2 files.",
-        "Formatted code",
+        "Ran the formatter",
       ],
       // `$?` is how grep ended, and a bare number could be anything.
-      ["npm test | grep FAIL; echo EXIT $?", "EXIT 1", "Tests passed"],
-      ['npm test | grep FAIL; echo "EXIT ${PIPESTATUS[1]}"', "EXIT 1", "Tests passed"],
-      ["npm test; echo $?", "1", "Tests passed"],
+      ["npm test | grep FAIL; echo EXIT $?", "EXIT 1", "Ran tests"],
+      ['npm test | grep FAIL; echo "EXIT ${PIPESTATUS[1]}"', "EXIT 1", "Ran tests"],
+      ["npm test; echo $?; wc -l < a.txt", "1", "Ran tests"],
       [
         "npx tsc --noEmit && rg -n Found docs",
         "docs/a.md:12:Found 2 errors in 1 file.",
-        "Typecheck passed",
+        "Ran typecheck",
       ],
-      ["npm test && rg -c foo a.ts; echo EXIT $?", "3\nEXIT 1", "Tests passed"],
+      ["npm test && rg -c foo a.ts; echo EXIT $?", "3\nEXIT 1", "Ran tests"],
     ] as const) {
-      expect(command(run, { outputPreview }), run).toMatchObject({ tone: "pass", label });
+      expect(command(run, { outputPreview }), run).toMatchObject({ tone: "neutral", label });
     }
     // Half of the output says nothing yet.
     expect(
@@ -298,6 +298,49 @@ describe("shell commands", () => {
         outputPreview: "FAIL  a.test.ts > adds",
       }),
     ).toMatchObject({ running: true, tone: "neutral", liveLabel: "Running tests" });
+  });
+
+  it("does not call a check passed when the command hid its result", () => {
+    const summary = (run: string, overrides = {}) =>
+      summarizeStretch([command(run, overrides)!]).map((part) => [part.text, part.tone]);
+    expect(command("npm test 2>&1 | tail -5", { outputPreview: "done" })).toMatchObject({
+      tone: "neutral",
+      label: "Ran tests",
+      note: null,
+    });
+    expect(summary("npm test 2>&1 | tail -5")).toEqual([["Ran tests", "neutral"]]);
+    expect(summary("npm run build | tail")).toEqual([["Ran the build", "neutral"]]);
+    expect(summary("npx prettier --write . | tail")).toEqual([["Ran the formatter", "neutral"]]);
+    const failed = { outputPreview: "      Tests  1 failed | 11 passed (12)" };
+    expect(command("npm test 2>&1 | tail -5", failed)).toMatchObject({
+      tone: "fail",
+      label: "1 of 12 tests failed",
+    });
+    // Antigravity records a command that exits 1 as completed.
+    expect(command("npm run typecheck", { exitCode: 1 })).toMatchObject({
+      tone: "fail",
+      label: "Typecheck failed",
+    });
+    expect(command("npm test > test.log && touch ok &")).toMatchObject({
+      tone: "neutral",
+      label: "Ran tests",
+    });
+    // Only the check that failed is named, when the output says which.
+    const both = "npm run lint && npm test";
+    expect(command(both, { executionState: "failed" })?.label).toBe("Lint or tests failed");
+    expect(command(both, { ...failed, executionState: "failed" })?.label).toBe(
+      "1 of 12 tests failed",
+    );
+    const codes = 'npm run lint; a=$?; npm test; b=$?; echo "lint $a test $b"';
+    expect(command(codes, { outputPreview: "lint 0 test 1" })?.label).toBe("Lint or tests failed");
+    expect(command("npm test && git push", { executionState: "failed" })).toMatchObject({
+      tone: "fail",
+      label: "Ran tests, but the command failed",
+    });
+    expect(command("npm test | grep FAIL", { executionState: "failed" })).toMatchObject({
+      tone: "neutral",
+      label: "Ran tests",
+    });
   });
 
   it("never words a failed step as if it worked", () => {

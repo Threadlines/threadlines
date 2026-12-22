@@ -53,6 +53,7 @@ import {
   unfinishedCheckRuns,
   type CheckResult,
 } from "./checkScope";
+import { checkVerdict, endsInEmptySearch } from "./checkVerdict";
 import {
   analyzeShellCommand,
   checkKindsOfKey,
@@ -314,31 +315,63 @@ export function commandCheckKey(command: string): string | null {
   return commandCheck(command)?.key ?? null;
 }
 
-/** How the checks in a command ended, or null when it runs none. One that ends
- *  well can still say in its output that a check failed. */
-export function commandCheckResult(input: {
-  readonly command: string;
-  readonly cwd: string | undefined;
+interface CommandEnd {
   readonly failed: boolean;
-  readonly running?: boolean | undefined;
-  readonly unfinished?: boolean | undefined;
-  readonly output: string | undefined;
-}): CheckResult | null {
+  readonly exitCode: number | undefined;
+}
+
+/** Antigravity records a command that exits 1 as completed. */
+function commandFailed(end: CommandEnd): boolean {
+  return end.failed || (end.exitCode ?? 0) !== 0;
+}
+
+/** How the checks in a command ended, or null when it runs none. A command that
+ *  ends well can still say in its output that a check failed, and one that fails
+ *  can do so after its checks passed. */
+export function commandCheckResult(
+  input: CommandEnd & {
+    readonly command: string;
+    readonly cwd: string | undefined;
+    readonly running?: boolean | undefined;
+    readonly unfinished?: boolean | undefined;
+    readonly output: string | undefined;
+  },
+): CheckResult | null {
   const check = commandCheck(input.command);
-  return (
-    check && {
-      key: check.key,
-      scopes: check.scopes,
-      cwd: input.cwd ?? "",
-      setup: check.setup,
-      ended: !input.running && !input.unfinished,
-      failed: input.failed
-        ? check.checks
-        : input.running
-          ? []
-          : failedChecksInOutput(check, input.output),
-    }
-  );
+  if (!check) return null;
+  const saidToFail = input.running ? [] : failedChecksInOutput(check, input.output);
+  const ended = !input.running && !input.unfinished;
+  const verdict = ended
+    ? checkVerdict({ ...input, saysFailed: saidToFail.length > 0 })
+    : saidToFail.length > 0
+      ? "failed"
+      : "unconfirmed";
+  return {
+    key: check.key,
+    scopes: check.scopes,
+    cwd: input.cwd ?? "",
+    setup: check.setup,
+    onlyRewrites: check.formatWrites && check.checks.join() === "format",
+    verdict,
+    // Something else in the command failed: "npm test && git push".
+    failedElsewhere:
+      verdict !== "failed" && commandFailed(input) && !endsInEmptySearch(input.command),
+    ended,
+    failed: verdict !== "failed" ? [] : saidToFail.length > 0 ? saidToFail : check.checks,
+    saysWhich: saidToFail.length > 0,
+  };
+}
+
+/** "Ran tests": what a command checked, when it hid how that ended. */
+function unconfirmedCheckLabel(analysis: ReturnType<typeof analyzeShellCommand>): string {
+  switch (analysis.checks.join()) {
+    case "format":
+      return analysis.formatWrites ? "Ran the formatter" : "Ran a formatting check";
+    case "build":
+      return "Ran the build";
+    default:
+      return analysis.phrase.past;
+  }
 }
 
 /** A shell command step: classified by what it did, worded by the agent's own
@@ -364,6 +397,7 @@ export function commandStepDraft(input: {
     command: input.command,
     cwd: input.cwd,
     failed: input.failed,
+    exitCode: input.exitCode,
     running: input.running,
     unfinished: input.unfinished !== undefined,
     output: input.output,
@@ -380,23 +414,25 @@ export function commandStepDraft(input: {
     };
   }
   if (result) {
-    const failed = result.failed.length > 0;
-    const hidden = input.failed ? [] : result.failed;
     const labelFor = (checks: ReadonlyArray<CheckKind>) =>
-      checkResultLabel(checks, failed, input.output, analysis.formatWrites);
-    return {
-      routine: false,
-      icon: "check",
-      tone: failed ? "fail" : "pass",
-      // "1 of 12 tests failed and lint found 2 problems"
-      label:
-        hidden.length > 0
-          ? joinWords(
-              hidden.map((check, index) =>
+      checkResultLabel(checks, result.verdict === "failed", input.output, analysis.formatWrites);
+    const label =
+      result.verdict === "unconfirmed"
+        ? unconfirmedCheckLabel(analysis)
+        : result.verdict === "failed" && result.saysWhich
+          ? // "1 of 12 tests failed and lint found 2 problems"
+            joinWords(
+              result.failed.map((check, index) =>
                 index === 0 ? labelFor([check]) : lowerFirst(labelFor([check])),
               ),
             )
-          : labelFor(analysis.checks),
+          : labelFor(analysis.checks);
+    const failed = result.verdict === "failed" || result.failedElsewhere;
+    return {
+      routine: false,
+      icon: "check",
+      tone: failed ? "fail" : result.verdict === "passed" ? "pass" : "neutral",
+      label: result.failedElsewhere ? `${label}, but the command failed` : label,
       liveLabel: described?.live ?? analysis.phrase.live,
       note: failed ? firstFailureLine(input.output) : null,
       detail,
@@ -2566,7 +2602,18 @@ export function summarizeStretch(
     step.checkResult ? [{ step, result: step.checkResult }] : [],
   );
   const checks = standingCheckResults(checkRuns).map(({ step }) => step);
-  const passed = checks.filter((step) => step.tone !== "fail");
+  // The command hid how these ended ("npm test | tail").
+  const unconfirmed = checks.filter((step) => step.tone === "neutral");
+  if (unconfirmed.length > 0) {
+    const [label, ...others] = new Set(unconfirmed.map((step) => step.label));
+    const kinds = [...new Set(unconfirmed.flatMap((step) => checkKindsOfKey(step.checkKey!)))];
+    parts.push({
+      id: "ran",
+      text: others.length === 0 ? label! : `ran ${checkWords(kinds)}`,
+      tone: "neutral",
+    });
+  }
+  const passed = checks.filter((step) => step.tone === "pass");
   if (passed.length === 1) {
     parts.push({ id: "passed", text: passed[0]!.label, tone: "neutral" });
   } else if (passed.length > 1) {

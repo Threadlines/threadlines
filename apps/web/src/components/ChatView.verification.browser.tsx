@@ -1,4 +1,5 @@
 import {
+  EventId,
   MessageId,
   ORCHESTRATION_WS_METHODS,
   TurnId,
@@ -579,6 +580,196 @@ describe("ChatView (full app): project verification checks", () => {
       await expect
         .element(card.getByRole("link", { name: "View on PR #214" }))
         .toHaveAttribute("href", commentUrl);
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  /** The snapshot with commands the agent ran in the checked turn. */
+  const withCommands = (
+    snapshot: OrchestrationReadModel,
+    commands: ReadonlyArray<{
+      readonly command: string;
+      readonly exitCode?: number;
+      readonly output?: string;
+    }>,
+  ): OrchestrationReadModel => ({
+    ...snapshot,
+    threads: snapshot.threads.map((thread, index) =>
+      index === 0
+        ? {
+            ...thread,
+            activities: commands.map(({ command, exitCode = 0, output = "" }, position) => ({
+              id: EventId.make(`activity-check-${position}`),
+              tone: "tool" as const,
+              kind: "tool.completed" as const,
+              summary: "Command run",
+              payload: {
+                itemType: "command_execution",
+                status: exitCode === 0 ? "completed" : "failed",
+                data: {
+                  item: {
+                    type: "commandExecution",
+                    id: `check-${position}`,
+                    command,
+                    exitCode,
+                    aggregatedOutput: output,
+                  },
+                },
+              },
+              turnId: VERIFY_TURN_ID,
+              sequence: position + 1,
+              createdAt: VERIFY_TURN_AT,
+            })),
+          }
+        : thread,
+    ),
+  });
+  const AGENT_COMMANDS = [
+    { command: "npx tsc --noEmit" },
+    { command: "cd apps/web && npx vitest run cart 2>&1 | tail -3", output: "Duration  1.2s" },
+    { command: "npm run lint", exitCode: 1, output: "cart.ts\n  4:7  error  unused" },
+  ];
+
+  it("lists what the agent ran itself on the receipt, and saves one as a check", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      configureFixture: (fixture) =>
+        withPrimaryCapabilities(fixture, { checkReceipts: true, projectChecks: true }),
+      snapshot: withCommands(
+        withVerifyProjectAndTurn(
+          createSnapshotForTargetUser({
+            targetMessageId: MessageId.make("msg-user-verify-agent"),
+            targetText: "Fix the cart",
+          }),
+          { paused: false, runs: [CHECKED_RUN] },
+        ),
+        AGENT_COMMANDS,
+      ),
+      resolveRpc: (body) =>
+        body._tag === WS_METHODS.projectChecksInspect
+          ? {
+              suggestions: [{ name: "Typecheck", command: "npm run typecheck", icon: "build" }],
+              installCommand: null,
+            }
+          : undefined,
+    });
+
+    try {
+      await waitForServerConfigToApply();
+      const card = page.getByRole("region", { name: "Receipt" });
+      const line = card.getByRole("button", { name: /also ran 3 checks/ });
+      await expect.element(line.getByText("1 failed", { exact: true })).toBeInTheDocument();
+      expect(document.querySelectorAll("[data-agent-check]")).toHaveLength(0);
+      await line.click();
+      expect(
+        [...document.querySelectorAll("[data-agent-check]")].map((row) =>
+          row.getAttribute("data-agent-check-verdict"),
+        ),
+      ).toEqual(["passed", "unconfirmed", "failed"]);
+
+      await card.getByRole("button", { name: /npx vitest run cart/ }).click();
+      await expect.element(card.getByText("Duration 1.2s")).toBeInTheDocument();
+      await card.getByRole("button", { name: "Save as a check" }).click();
+
+      const dialog = page.getByRole("dialog", { name: "Add a check" });
+      await expect
+        .element(dialog.getByRole("textbox", { name: "Command" }))
+        .toHaveValue("cd apps/web && npx vitest run cart");
+      await dialog.getByRole("button", { name: "Try it" }).click();
+      await vi.waitFor(() =>
+        expect(
+          [...rpcHarness.activeStreams].find((body) => body._tag === WS_METHODS.projectChecksTry),
+        ).toMatchObject({ command: "cd apps/web && npx vitest run cart" }),
+      );
+      rpcHarness.emitStreamValue(WS_METHODS.projectChecksTry, {
+        outcome: "passed",
+        durationMs: 2_000,
+        outputTail: null,
+        uncommittedChanges: false,
+      });
+      await dialog.getByRole("button", { name: "Save", exact: true }).click();
+      await vi.waitFor(() =>
+        expect(
+          dispatchedCommands().findLast((command) => command.type === "project.meta.update"),
+        ).toMatchObject({
+          scripts: [
+            { id: "verify", verifyOnTurnEnd: true },
+            { id: "lint" },
+            {
+              name: "Test",
+              command: "cd apps/web && npx vitest run cart",
+              verifyOnTurnEnd: true,
+            },
+          ],
+        }),
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  const mountWithoutReceipt = (options?: { readonly includeScript?: boolean }) =>
+    mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: withCommands(
+        withVerifyProjectAndTurn(
+          createSnapshotForTargetUser({
+            targetMessageId: MessageId.make("msg-user-verify-alone"),
+            targetText: "Do the types still check?",
+          }),
+          {
+            paused: false,
+            runs: [{ ...CHECKED_RUN, status: "skipped", skipReason: "no_edits", checks: [] }],
+          },
+          options,
+        ),
+        AGENT_COMMANDS.slice(0, 1),
+      ),
+    });
+
+  it("gives what the agent ran a card of its own on a turn without a receipt", async () => {
+    const mounted = await mountWithoutReceipt();
+    try {
+      await waitForServerConfigToApply();
+      const card = page.getByRole("region", { name: "Checks the agent ran" });
+      await card.getByRole("button", { name: /ran 1 check/ }).click();
+      await expect.element(card.getByText("npx tsc --noEmit")).toBeInTheDocument();
+      expect(page.getByRole("region", { name: "Receipt" }).query()).toBeNull();
+      // This computer can't keep more than one check.
+      expect(card.getByRole("button", { name: "Save as a check" }).query()).toBeNull();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("holds that card back until it is known whether a receipt is coming", async () => {
+    const snapshot = withCommands(
+      withVerifyProjectAndTurn(
+        createSnapshotForTargetUser({
+          targetMessageId: MessageId.make("msg-user-verify-waits"),
+          targetText: "Fix the cart",
+        }),
+        { paused: false, runs: [] },
+      ),
+      AGENT_COMMANDS.slice(0, 1),
+    );
+    const mounted = await mountChatView({ viewport: DEFAULT_VIEWPORT, snapshot });
+    try {
+      await waitForServerConfigToApply();
+      await expect.element(page.getByText("Updated the parser and tests.")).toBeInTheDocument();
+      expect(document.querySelector("[data-agent-checks]")).toBeNull();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("leaves what the agent ran out of a project without checks", async () => {
+    const mounted = await mountWithoutReceipt({ includeScript: false });
+    try {
+      await waitForServerConfigToApply();
+      await expect.element(page.getByText("Updated the parser and tests.")).toBeInTheDocument();
+      expect(document.querySelector("[data-agent-checks]")).toBeNull();
     } finally {
       await mounted.cleanup();
     }
