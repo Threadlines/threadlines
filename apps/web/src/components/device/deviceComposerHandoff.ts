@@ -45,6 +45,7 @@ import {
   type PickedElementContextDraft,
   pickedElementContextDedupKey,
 } from "~/lib/pickedElementContext";
+import { boundPictureDataUrl, compressPicture, dataUrlToBlob } from "~/lib/pictureBytes";
 import { randomUUID } from "~/lib/utils";
 import { composerAcceptsImages } from "../chat/composerImageSupport";
 import { toastManager } from "../ui/toast";
@@ -52,8 +53,6 @@ import { keepDeviceRecording } from "./deviceRecordingHandoff";
 
 const SAVE_ATTEMPTS = 5;
 const DOWNLOAD_URL_LIFETIME_MS = 60_000;
-const FALLBACK_MAX_EDGE = 1600;
-const FALLBACK_JPEG_QUALITY = 0.85;
 
 export type DeviceComposerAttachResult =
   | { readonly status: "attached"; readonly ids: ReadonlyArray<string> }
@@ -88,95 +87,17 @@ export function deviceContextUrl(
   return foregroundApp?.id ? `${base}/${encodeURIComponent(foregroundApp.id)}` : base;
 }
 
-/** Converts a Blob to a base64 data URL. */
-export function blobToDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.addEventListener("load", () => {
-      if (typeof reader.result === "string") resolve(reader.result);
-      else reject(new Error("Could not read image data."));
-    });
-    reader.addEventListener("error", () => reject(new Error("Could not read image data.")));
-    reader.readAsDataURL(blob);
-  });
-}
-
-function dataUrlToBlob(dataUrl: string): Blob | null {
-  const comma = dataUrl.indexOf(",");
-  if (comma < 0) return null;
-  const header = dataUrl.slice(0, comma);
-  const payload = dataUrl.slice(comma + 1);
-  if (!payload) return null;
-  const match = /^data:([^;,]+);base64$/i.exec(header);
-  if (!match) return null;
-  try {
-    const binary = atob(payload);
-    const bytes = new Uint8Array(binary.length);
-    for (let index = 0; index < binary.length; index += 1) {
-      bytes[index] = binary.charCodeAt(index);
-    }
-    const mimeType = match[1];
-    return new Blob([bytes], mimeType ? { type: mimeType } : undefined);
-  } catch {
-    return null;
-  }
-}
-
-function dataUrlByteSize(dataUrl: string): number {
-  const comma = dataUrl.indexOf(",");
-  const payload = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
-  const padding = payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0;
-  return Math.max(0, Math.floor((payload.length * 3) / 4) - padding);
-}
-
-/** Scales and JPEG-compresses an oversized screenshot so it fits under the image byte cap. */
-async function compressImageBlob(blob: Blob, maxEdge = FALLBACK_MAX_EDGE): Promise<Blob | null> {
-  try {
-    const bitmap = await createImageBitmap(blob);
-    const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-    canvas.getContext("2d")?.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-    bitmap.close();
-    return await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, "image/jpeg", FALLBACK_JPEG_QUALITY),
-    );
-  } catch {
-    return null;
-  }
-}
-
 async function prepareImageFile(blob: Blob, baseName: string): Promise<File | null> {
   if (blob.size <= PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
     const mimeType = blob.type === "image/jpeg" ? "image/jpeg" : "image/png";
     const ext = mimeType === "image/jpeg" ? "jpg" : "png";
     return new File([blob], `${baseName}.${ext}`, { type: mimeType });
   }
-  const compressed = await compressImageBlob(blob);
+  const compressed = await compressPicture(blob);
   if (compressed && compressed.size <= PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
     return new File([compressed], `${baseName}.jpg`, { type: "image/jpeg" });
   }
   return null;
-}
-
-async function prepareBoundedDrawingDataUrl(
-  imageDataUrl: string,
-): Promise<
-  | { readonly ok: true; readonly dataUrl: string }
-  | { readonly ok: false; readonly reason: "invalid_image" | "too_large" }
-> {
-  const blob = dataUrlToBlob(imageDataUrl);
-  if (!blob) return { ok: false, reason: "invalid_image" };
-  if (dataUrlByteSize(imageDataUrl) <= PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
-    return { ok: true, dataUrl: imageDataUrl };
-  }
-  const compressed = await compressImageBlob(blob);
-  if (!compressed || compressed.size > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
-    return { ok: false, reason: "too_large" };
-  }
-  const dataUrl = await blobToDataUrl(compressed).catch(() => null);
-  return dataUrl ? { ok: true, dataUrl } : { ok: false, reason: "too_large" };
 }
 
 function freeSlots(threadRef: ScopedThreadRef): number {
@@ -602,7 +523,7 @@ export async function attachDeviceDrawingToComposer(input: {
     return { status: "declined", reason: "attachment_limit" };
   }
 
-  const bounded = await prepareBoundedDrawingDataUrl(input.imageDataUrl);
+  const bounded = await boundPictureDataUrl(input.imageDataUrl);
   if (!bounded.ok) {
     toastManager.add({
       type: "error",

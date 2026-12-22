@@ -74,7 +74,13 @@ function DrawingChip({
   const descriptor = formatDrawingDescriptor(context);
   const expandDrawing = () => {
     openExpandedImagePreview({
-      images: [{ src: context.imageDataUrl, name: descriptor }],
+      images: [
+        {
+          src: context.imageDataUrl,
+          name: descriptor,
+          pending: { kind: "drawing", id: context.id, note: context.note ?? undefined },
+        },
+      ],
       index: 0,
     });
   };

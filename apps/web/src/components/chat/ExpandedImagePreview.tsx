@@ -1,5 +1,7 @@
 import { create } from "zustand";
 
+import type { PendingPicture } from "../markup/pictureDrawingTarget";
+
 export interface ExpandedImageItem {
   /** The picture, when the caller already holds it. */
   src?: string | undefined;
@@ -10,6 +12,10 @@ export interface ExpandedImageItem {
    */
   load?: (() => Promise<string | null>) | undefined;
   name: string;
+  /** Where the picture is on the agent's machine, so a drawing on it can say which file it shows. */
+  path?: string | undefined;
+  /** Set for a picture still in the message box: a drawing on it takes its place there. */
+  pending?: PendingPicture | undefined;
   /** A line under the name: what changed it, and where. */
   detail?: string | undefined;
   /**
@@ -27,11 +33,29 @@ export interface ExpandedImagePreview {
 }
 
 export function buildExpandedImagePreview(
-  images: ReadonlyArray<{ id: string; name: string; previewUrl?: string | undefined }>,
+  images: ReadonlyArray<{
+    id: string;
+    name: string;
+    previewUrl?: string | undefined;
+    path?: string | undefined;
+    pending?: PendingPicture | undefined;
+  }>,
   selectedImageId: string,
 ): ExpandedImagePreview | null {
   const previewableImages = images.flatMap((image) =>
-    image.previewUrl ? [{ id: image.id, src: image.previewUrl, name: image.name }] : [],
+    image.previewUrl
+      ? [
+          {
+            id: image.id,
+            item: {
+              src: image.previewUrl,
+              name: image.name,
+              ...(image.path !== undefined ? { path: image.path } : {}),
+              ...(image.pending !== undefined ? { pending: image.pending } : {}),
+            },
+          },
+        ]
+      : [],
   );
   if (previewableImages.length === 0) {
     return null;
@@ -41,10 +65,7 @@ export function buildExpandedImagePreview(
     return null;
   }
   return {
-    images: previewableImages.map((image) => ({
-      src: image.src,
-      name: image.name,
-    })),
+    images: previewableImages.map((image) => image.item),
     index: selectedIndex,
   };
 }

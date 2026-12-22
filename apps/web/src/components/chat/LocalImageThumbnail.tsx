@@ -31,7 +31,7 @@ export const LocalImageThumbnail = memo(function LocalImageThumbnail({
   className,
 }: LocalImageThumbnailProps) {
   const expand = () => {
-    if (openExpandedImagePreview({ images: [{ src: dataUrl, name }], index: 0 })) {
+    if (openExpandedImagePreview({ images: [{ src: dataUrl, name, path: filePath }], index: 0 })) {
       return;
     }
     // No image viewer is mounted; the file viewer shows the same image and

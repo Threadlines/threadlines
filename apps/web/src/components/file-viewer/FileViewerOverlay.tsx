@@ -848,11 +848,15 @@ function usePierreHighlighterReady(path: string | null, themeName: string): bool
 function FileViewerImage(props: {
   readonly src: string;
   readonly name: string;
+  readonly path: string;
   /** A control in the corner (an SVG's "Show source"). */
   readonly action?: React.ReactNode;
 }) {
   const expand = () => {
-    openExpandedImagePreview({ images: [{ src: props.src, name: props.name }], index: 0 });
+    openExpandedImagePreview({
+      images: [{ src: props.src, name: props.name, path: props.path }],
+      index: 0,
+    });
   };
   const pinchRef = usePinchToExpand(expand);
   return (
@@ -1170,6 +1174,7 @@ function FileViewerPreview({
       <FileViewerImage
         src={`data:${file.mimeType};base64,${file.base64}`}
         name={basenameOf(activePath)}
+        path={activePath}
         action={
           isSvg ? (
             <Button size="xs" variant="outline" onClick={() => setSvgSourcePath(activePath)}>
