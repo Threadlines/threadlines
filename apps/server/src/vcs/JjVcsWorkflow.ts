@@ -40,6 +40,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { ServerConfig } from "../config.ts";
+import { PlainFs } from "./plainFs.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { parseGitConfigList, type GitConfigSnapshot } from "./gitConfigSnapshot.ts";
 import type {
@@ -97,6 +98,7 @@ import {
 } from "./jjParsers.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 import { canRebuildIgnoredPaths } from "./rebuildableIgnoredPaths.ts";
+import { holdsMount } from "./removeFolderTree.ts";
 import { copyWorktreeIncludeFiles } from "./worktreeInclude.ts";
 import { isSameFolderIdentity, resolveActiveWorktreesDir } from "./worktreeRoots.ts";
 import {
@@ -3529,6 +3531,14 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
           detail: "Workspace has uncommitted, untracked, or ignored files.",
         });
       }
+      if (yield* Effect.promise(() => holdsMount(targetLayout.realWorkspaceRoot))) {
+        return yield* new GitCommandError({
+          operation,
+          command: `jj workspace forget ${targetWorkspaceName}`,
+          cwd: input.cwd,
+          detail: "Another drive is mounted in the workspace.",
+        });
+      }
       // Verify ancestry against `trunk()` when available, or the local default
       // bookmark in local-only repositories where `trunk()` resolves to `root()`.
       const [remotes, bookmarks] = yield* Effect.all([
@@ -3613,13 +3623,11 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
     forgetRecordedJjWorkspaceSync(layout.realJjRepoDir, targetWorkspaceName);
     writeJjWorkspaceActiveBookmarkSync(layout.realJjRepoDir, targetWorkspaceName, null);
 
-    yield* fileSystem
-      .remove(targetLayout.realWorkspaceRoot, { recursive: true, force: true })
-      .pipe(
-        Effect.mapError((error) =>
-          mapVcsErrorToGitCommandError(operation, "rm", targetLayout.realWorkspaceRoot, error),
-        ),
-      );
+    yield* Effect.tryPromise({
+      try: () => PlainFs.rm(targetLayout.realWorkspaceRoot, { recursive: true, force: true }),
+      catch: (error) =>
+        mapVcsErrorToGitCommandError(operation, "rm", targetLayout.realWorkspaceRoot, error),
+    });
 
     // Honor `deleteBranchName` only when target was on that exact non-default
     // bookmark, no other workspace holds it, and it has no unmerged work.

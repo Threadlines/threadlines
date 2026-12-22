@@ -131,6 +131,7 @@ const QUIESCE_START_WAIT = Duration.seconds(90);
 /** How long a revert waits for a stopping agent's process to go, before ending it, and after. */
 const REVERT_STOP_WAIT = Duration.seconds(20);
 import { AnalyticsService } from "../../telemetry/Services/AnalyticsService.ts";
+import { holdWorktree } from "../../vcs/worktreeGate.ts";
 import {
   analyticsAgentProperties,
   analyticsModelProperties,
@@ -1484,49 +1485,51 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         const startBeganAtMs = yield* Clock.currentTimeMillis;
         const startBeganNanos = yield* Clock.monotonicTimeNanos;
         yield* discardOtherThreadStandby(input.binding.threadId, bindingInstanceId);
-        const resumed = yield* adapter.startSession(
-          yield* withProjectInstructions({
-            threadId: input.binding.threadId,
-            provider: input.binding.provider,
-            providerInstanceId: bindingInstanceId,
-            ...(persistedCwd ? { cwd: persistedCwd, resumeCursorCwd: persistedCwd } : {}),
-            ...(persistedModelSelection ? { modelSelection: persistedModelSelection } : {}),
-            ...(hasResumeCursor ? { resumeCursor: input.binding.resumeCursor } : {}),
-            ...(readPersistedRoomToolsRequest(input.binding.runtimePayload)
-              ? { roomTools: true }
-              : {}),
-            ...(readPersistedStartToolFlag(input.binding.runtimePayload, "guideTools")
-              ? { guideTools: true }
-              : {}),
-            ...(readPersistedStartToolFlag(input.binding.runtimePayload, "scheduleTools")
-              ? { scheduleTools: true }
-              : {}),
-            ...(readPersistedStartToolFlag(input.binding.runtimePayload, "scheduledRunTools")
-              ? { scheduledRunTools: true }
-              : {}),
-            ...(readPersistedStartToolFlag(input.binding.runtimePayload, "agentPages")
-              ? { agentPages: true }
-              : {}),
-            ...(readPersistedStartToolFlag(input.binding.runtimePayload, "artifacts")
-              ? { artifacts: true }
-              : {}),
-            ...(readPersistedStartToolFlag(input.binding.runtimePayload, "commandRequests")
-              ? { commandRequests: true }
-              : {}),
-            ...(readPersistedStartToolFlag(input.binding.runtimePayload, "deviceTools")
-              ? { deviceTools: true }
-              : {}),
-            ...(readPersistedStartToolFlag(input.binding.runtimePayload, "computerTools")
-              ? { computerTools: true }
-              : {}),
-            // Older versions persisted false on all unattended threads. Only
-            // ACP needs that choice before the first turn after recovery.
-            ...(negotiatesSuggestionsAtStartup(adapter.provider) &&
-            readPersistedStartFlagDisabled(input.binding.runtimePayload, "promptSuggestions")
-              ? { promptSuggestions: false }
-              : {}),
-            runtimeMode: input.binding.runtimeMode ?? "full-access",
-          }),
+        const resumeInput = yield* withProjectInstructions({
+          threadId: input.binding.threadId,
+          provider: input.binding.provider,
+          providerInstanceId: bindingInstanceId,
+          ...(persistedCwd ? { cwd: persistedCwd, resumeCursorCwd: persistedCwd } : {}),
+          ...(persistedModelSelection ? { modelSelection: persistedModelSelection } : {}),
+          ...(hasResumeCursor ? { resumeCursor: input.binding.resumeCursor } : {}),
+          ...(readPersistedRoomToolsRequest(input.binding.runtimePayload)
+            ? { roomTools: true }
+            : {}),
+          ...(readPersistedStartToolFlag(input.binding.runtimePayload, "guideTools")
+            ? { guideTools: true }
+            : {}),
+          ...(readPersistedStartToolFlag(input.binding.runtimePayload, "scheduleTools")
+            ? { scheduleTools: true }
+            : {}),
+          ...(readPersistedStartToolFlag(input.binding.runtimePayload, "scheduledRunTools")
+            ? { scheduledRunTools: true }
+            : {}),
+          ...(readPersistedStartToolFlag(input.binding.runtimePayload, "agentPages")
+            ? { agentPages: true }
+            : {}),
+          ...(readPersistedStartToolFlag(input.binding.runtimePayload, "artifacts")
+            ? { artifacts: true }
+            : {}),
+          ...(readPersistedStartToolFlag(input.binding.runtimePayload, "commandRequests")
+            ? { commandRequests: true }
+            : {}),
+          ...(readPersistedStartToolFlag(input.binding.runtimePayload, "deviceTools")
+            ? { deviceTools: true }
+            : {}),
+          ...(readPersistedStartToolFlag(input.binding.runtimePayload, "computerTools")
+            ? { computerTools: true }
+            : {}),
+          // Older versions persisted false on all unattended threads. Only
+          // ACP needs that choice before the first turn after recovery.
+          ...(negotiatesSuggestionsAtStartup(adapter.provider) &&
+          readPersistedStartFlagDisabled(input.binding.runtimePayload, "promptSuggestions")
+            ? { promptSuggestions: false }
+            : {}),
+          runtimeMode: input.binding.runtimeMode ?? "full-access",
+        });
+        const resumed = yield* holdWorktree(
+          persistedCwd,
+          Effect.suspend(() => adapter.startSession(resumeInput)),
         );
         if (activeStandbys.get(input.binding.threadId)?.instanceId === bindingInstanceId) {
           activeStandbys.delete(input.binding.threadId);
@@ -1873,23 +1876,26 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           startingInstancesByThread.set(threadId, inFlightHandoff);
         });
         yield* discardOtherThreadStandby(threadId, resolvedInstanceId);
-        const session = yield* adapter.startSession(
-          yield* withProjectInstructions({
-            ...startInput,
-            providerInstanceId: resolvedInstanceId,
-            ...(effectiveCwd !== undefined ? { cwd: effectiveCwd } : {}),
-            ...(effectiveResumeCursor !== undefined ? { resumeCursor: effectiveResumeCursor } : {}),
-            ...(resumeCursorCwd !== undefined ? { resumeCursorCwd } : {}),
-            ...(forkSourceCwd !== undefined ? { forkSourceCwd } : {}),
-            // An early start reopens the conversation or fails: starting it fresh
-            // instead is left to the ordinary start, which tells the thread.
-            ...(early &&
-            (effectiveResumeCursor !== undefined ||
-              adapter.capabilities.earlySessionStart === "resume-only")
-              ? { resumePolicy: "required" as const }
-              : {}),
-            ...(early ? { speculativeEarlyStart: true as const } : {}),
-          }),
+        const adapterInput = yield* withProjectInstructions({
+          ...startInput,
+          providerInstanceId: resolvedInstanceId,
+          ...(effectiveCwd !== undefined ? { cwd: effectiveCwd } : {}),
+          ...(effectiveResumeCursor !== undefined ? { resumeCursor: effectiveResumeCursor } : {}),
+          ...(resumeCursorCwd !== undefined ? { resumeCursorCwd } : {}),
+          ...(forkSourceCwd !== undefined ? { forkSourceCwd } : {}),
+          // An early start reopens the conversation or fails: starting it fresh
+          // instead is left to the ordinary start, which tells the thread.
+          ...(early &&
+          (effectiveResumeCursor !== undefined ||
+            adapter.capabilities.earlySessionStart === "resume-only")
+            ? { resumePolicy: "required" as const }
+            : {}),
+          ...(early ? { speculativeEarlyStart: true as const } : {}),
+        });
+        // Until the session is listed, nothing else shows the folder is in use.
+        const session = yield* holdWorktree(
+          effectiveCwd ?? startInput.cwd,
+          Effect.suspend(() => adapter.startSession(adapterInput)),
         );
         // Release any standby that this start adopted or discarded (never drop
         // a cwd-scoped pool entry that belonged to a different checkout).
@@ -2372,7 +2378,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           });
         }
       }
-      yield* warmUpAdapterStandby(warmInput);
+      yield* holdWorktree(
+        input.cwd,
+        Effect.suspend(() => warmUpAdapterStandby(warmInput)),
+      );
     }).pipe(Effect.ignoreCause({ log: false }));
 
   const discardStandbysForCwd: NonNullable<ProviderServiceShape["discardStandbysForCwd"]> = (

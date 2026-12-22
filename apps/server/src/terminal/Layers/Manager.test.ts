@@ -39,6 +39,7 @@ import {
   PtySpawnError,
 } from "../Services/PTY.ts";
 import { makeSecretScrubber } from "../../secrets/SecretScrubber.ts";
+import { closeWorktree } from "../../vcs/worktreeGate.ts";
 import { makeTerminalManagerWithOptions, type TerminalProcessTreeControl } from "./Manager.ts";
 import {
   SERVER_ADDED_VARIABLE,
@@ -411,6 +412,24 @@ it.layer(NodeServices.layer, { excludeTestServices: true })("TerminalManager", (
       assert.equal(first.terminalId, "default");
       assert.equal(second.threadId, "thread-1");
       assert.equal(third.threadId, "thread-1");
+      expect(ptyAdapter.spawnInputs).toHaveLength(1);
+    }),
+  );
+
+  it.effect("waits to open while the worktree is being cleared", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter, baseDir } = yield* createManager();
+      const opened = yield* Deferred.make<void>();
+      const clearing = yield* Effect.forkChild(
+        closeWorktree(baseDir, Deferred.await(opened), Effect.die("already in use")),
+      );
+      yield* Effect.sleep("20 millis");
+      const terminal = yield* Effect.forkChild(manager.open(openInput({ cwd: baseDir })));
+      yield* Effect.sleep("100 millis");
+      expect(ptyAdapter.spawnInputs).toHaveLength(0);
+      yield* Deferred.succeed(opened, undefined);
+      yield* Fiber.join(clearing);
+      yield* Fiber.join(terminal);
       expect(ptyAdapter.spawnInputs).toHaveLength(1);
     }),
   );

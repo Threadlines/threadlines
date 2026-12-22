@@ -203,6 +203,18 @@ import {
   ProjectChecksTryResult,
 } from "./projectChecks.ts";
 import {
+  StorageCancelScanInput,
+  StorageError,
+  StorageJob,
+  StorageReadSpaceInput,
+  StorageRunInput,
+  StorageScanInput,
+  StorageSnapshot,
+  StorageSpace,
+  StorageSubscribeInput,
+  StorageUseDriveInput,
+} from "./storage.ts";
+import {
   WorktreePortsError,
   WorktreePortsInspectInput,
   WorktreePortsInspectResult,
@@ -1076,6 +1088,14 @@ export const WS_METHODS = {
   projectChecksInspect: "projectChecks.inspect",
   projectChecksTry: "projectChecks.try",
   worktreePortsInspect: "worktreePorts.inspect",
+
+  // What fills this computer's disk
+  storageReadSpace: "storage.readSpace",
+  storageSubscribe: "storage.subscribe",
+  storageScan: "storage.scan",
+  storageCancelScan: "storage.cancelScan",
+  storageRun: "storage.run",
+  storageUseDrive: "storage.useDrive",
 
   // Agents outside Threadlines; owner only.
   outsideAgentsSubscribe: "outsideAgents.subscribe",
@@ -3986,6 +4006,52 @@ export const WsProjectChecksRpcGroup = RpcGroup.make(
   WsWorktreePortsInspectRpc,
 );
 
+export const WsStorageReadSpaceRpc = Rpc.make(WS_METHODS.storageReadSpace, {
+  payload: StorageReadSpaceInput,
+  success: StorageSpace,
+  error: StorageError,
+});
+
+export const WsStorageSubscribeRpc = Rpc.make(WS_METHODS.storageSubscribe, {
+  payload: StorageSubscribeInput,
+  success: StorageSnapshot,
+  error: StorageError,
+  stream: true,
+});
+
+/** Starts a scan. One already under way is kept. */
+export const WsStorageScanRpc = Rpc.make(WS_METHODS.storageScan, {
+  payload: StorageScanInput,
+  error: StorageError,
+});
+
+export const WsStorageCancelScanRpc = Rpc.make(WS_METHODS.storageCancelScan, {
+  payload: StorageCancelScanInput,
+  error: StorageError,
+});
+
+/** Answers once the work is saved and under way. `storage.subscribe` follows it. */
+export const WsStorageRunRpc = Rpc.make(WS_METHODS.storageRun, {
+  payload: StorageRunInput,
+  success: StorageJob,
+  error: StorageError,
+});
+
+export const WsStorageUseDriveRpc = Rpc.make(WS_METHODS.storageUseDrive, {
+  payload: StorageUseDriveInput,
+  error: StorageError,
+});
+
+/** A computer's disk space. Its own group for the same reason as project checks. */
+export const WsStorageRpcGroup = RpcGroup.make(
+  WsStorageReadSpaceRpc,
+  WsStorageSubscribeRpc,
+  WsStorageScanRpc,
+  WsStorageCancelScanRpc,
+  WsStorageRunRpc,
+  WsStorageUseDriveRpc,
+);
+
 export const WsIssuesRpcGroup = RpcGroup.make(
   WsIssuesListRpc,
   WsIssuesDetailRpc,
@@ -4085,5 +4151,6 @@ export const WsRpcGroup = WsCoreRpcGroup.merge(
   WsPullRequestsRpcGroup,
   WsIssuesRpcGroup,
   WsProjectChecksRpcGroup,
+  WsStorageRpcGroup,
   WsEventTasksRpcGroup,
 );

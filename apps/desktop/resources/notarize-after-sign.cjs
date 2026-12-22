@@ -371,16 +371,15 @@ function verifyRestrictedEntitlements(appPath, options = {}) {
   console.log(`[threadlines-notary] ${appPath} starts with its restricted entitlements.`);
 }
 
-const BUNDLED_MAC_HELPER_REL_PATH = path.join(
-  "Contents",
-  "Resources",
-  "bin",
-  "threadlines-computer-use",
-);
+/** The first is the default of verifyBundledMacHelper. */
+const BUNDLED_MAC_HELPERS = [
+  { label: "computer-use", fileName: "threadlines-computer-use" },
+  { label: "folder size", fileName: "threadlines-storage-measure" },
+];
 const HARDENED_RUNTIME_FLAG = /^CodeDirectory\b.*\bflags=0x[0-9a-f]+\([^)]*\bruntime\b/mu;
 const SECURE_TIMESTAMP_LINE = /^Timestamp=/mu;
 
-function verifyHelperCodeSignature(helperPath) {
+function verifyHelperCodeSignature(helperPath, label) {
   const verify = spawnSync("codesign", ["--verify", "--strict", "--verbose=2", helperPath], {
     encoding: "utf8",
   });
@@ -388,18 +387,18 @@ function verifyHelperCodeSignature(helperPath) {
   if (verify.status !== 0) {
     const out = `${verify.stdout || ""}${verify.stderr || ""}`.trim();
     throw new Error(
-      `Bundled macOS computer-use helper failed codesign verification (${helperPath}).${out ? `\n\n${out}` : ""}`,
+      `Bundled macOS ${label} helper failed codesign verification (${helperPath}).${out ? `\n\n${out}` : ""}`,
     );
   }
 }
 
-function inspectHelperSliceSignature(helperPath, arch) {
+function inspectHelperSliceSignature(helperPath, arch, label) {
   const details = spawnSync("codesign", ["-dvv", "-a", arch, helperPath], { encoding: "utf8" });
   if (details.error) throw details.error;
   const output = `${details.stdout || ""}${details.stderr || ""}`.trim();
   if (details.status !== 0) {
     throw new Error(
-      `Could not read signature details for bundled macOS computer-use helper slice '${arch}' (${helperPath}).${output ? `\n\n${output}` : ""}`,
+      `Could not read signature details for bundled macOS ${label} helper slice '${arch}' (${helperPath}).${output ? `\n\n${output}` : ""}`,
     );
   }
   return output;
@@ -429,29 +428,31 @@ function readAppExecutablePath(appPath) {
 }
 
 /**
- * Verifies that `Contents/Resources/bin/threadlines-computer-use` is present,
- * executable, covers every architecture of the app binary, passes strict
+ * Verifies that one helper in `Contents/Resources/bin` is present, executable,
+ * covers every architecture of the app binary, passes strict
  * verification across all slices, and carries Hardened Runtime and a secure
  * timestamp on every Mach-O slice before notarization.
  */
 function verifyBundledMacHelper(appPath, options = {}) {
   const {
+    helper = BUNDLED_MAC_HELPERS[0],
     checkExecutable = (target) => fs.accessSync(target, fs.constants.X_OK),
     verifySignature = verifyHelperCodeSignature,
     inspectSignature = inspectHelperSliceSignature,
     readArchs = readMachOArchs,
     resolveAppExecutable = readAppExecutablePath,
   } = options;
-  const helperPath = path.join(appPath, BUNDLED_MAC_HELPER_REL_PATH);
+  const relativePath = path.join("Contents", "Resources", "bin", helper.fileName);
+  const helperPath = path.join(appPath, relativePath);
   if (!fs.existsSync(helperPath)) {
     throw new Error(
-      `${appPath} is missing the bundled macOS computer-use helper at ${BUNDLED_MAC_HELPER_REL_PATH}.`,
+      `${appPath} is missing the bundled macOS ${helper.label} helper at ${relativePath}.`,
     );
   }
   try {
     checkExecutable(helperPath);
   } catch (error) {
-    throw new Error(`Bundled macOS computer-use helper at ${helperPath} is not executable.`, {
+    throw new Error(`Bundled macOS ${helper.label} helper at ${helperPath} is not executable.`, {
       cause: error,
     });
   }
@@ -465,26 +466,26 @@ function verifyBundledMacHelper(appPath, options = {}) {
   const missingArchs = appArchs.filter((arch) => !helperArchs.has(arch));
   if (missingArchs.length > 0) {
     throw new Error(
-      `Bundled macOS computer-use helper at ${helperPath} is missing architecture(s) [${missingArchs.join(", ")}] required by ${appPath} (helper has: ${helperArchList.join(", ") || "none"}).`,
+      `Bundled macOS ${helper.label} helper at ${helperPath} is missing architecture(s) [${missingArchs.join(", ")}] required by ${appPath} (helper has: ${helperArchList.join(", ") || "none"}).`,
     );
   }
 
-  verifySignature(helperPath);
+  verifySignature(helperPath, helper.label);
   for (const arch of helperArchList) {
-    const signatureOutput = inspectSignature(helperPath, arch);
+    const signatureOutput = inspectSignature(helperPath, arch, helper.label);
     if (!HARDENED_RUNTIME_FLAG.test(signatureOutput)) {
       throw new Error(
-        `Bundled macOS computer-use helper slice '${arch}' at ${helperPath} is not signed with Hardened Runtime (required for Apple notarization).\n\n${signatureOutput}`,
+        `Bundled macOS ${helper.label} helper slice '${arch}' at ${helperPath} is not signed with Hardened Runtime (required for Apple notarization).\n\n${signatureOutput}`,
       );
     }
     if (!SECURE_TIMESTAMP_LINE.test(signatureOutput)) {
       throw new Error(
-        `Bundled macOS computer-use helper slice '${arch}' at ${helperPath} is missing a secure timestamp (required for Apple notarization).\n\n${signatureOutput}`,
+        `Bundled macOS ${helper.label} helper slice '${arch}' at ${helperPath} is missing a secure timestamp (required for Apple notarization).\n\n${signatureOutput}`,
       );
     }
   }
   console.log(
-    `[threadlines-notary] Verified signed macOS computer-use helper (${helperArchList.join(" ")}) in ${appPath}.`,
+    `[threadlines-notary] Verified signed macOS ${helper.label} helper (${helperArchList.join(" ")}) in ${appPath}.`,
   );
 }
 
@@ -493,7 +494,7 @@ module.exports = async function notarizeAfterSign(context) {
 
   const appPath = findAppPath(context.appOutDir);
   verifyRestrictedEntitlements(appPath);
-  verifyBundledMacHelper(appPath);
+  for (const helper of BUNDLED_MAC_HELPERS) verifyBundledMacHelper(appPath, { helper });
   console.log(`[threadlines-notary] Preparing ${appPath} for notarization.`);
 
   const { tempDir, zipPath } = createNotarizationZip(appPath);
@@ -515,3 +516,4 @@ module.exports.validateStapledTicket = validateStapledTicket;
 module.exports.isStaplerNetworkFailure = isStaplerNetworkFailure;
 module.exports.verifyRestrictedEntitlements = verifyRestrictedEntitlements;
 module.exports.verifyBundledMacHelper = verifyBundledMacHelper;
+module.exports.BUNDLED_MAC_HELPERS = BUNDLED_MAC_HELPERS;

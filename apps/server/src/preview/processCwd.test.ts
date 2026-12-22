@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { findWindowsDeviceToolProcessIdsFromJson } from "./deviceToolPorts.ts";
-import { parseLsofCwds, rankLocalServers } from "./processCwd.ts";
+import {
+  isOwnGitStat,
+  parseLsofCwds,
+  parseLsofOwnGit,
+  parseWindowsPrograms,
+  rankLocalServers,
+} from "./processCwd.ts";
 
 describe("parseLsofCwds", () => {
   it("parses cwd entries per pid and ignores non-cwd descriptors", () => {
@@ -23,6 +29,27 @@ describe("parseLsofCwds", () => {
       ]),
     );
   });
+});
+
+it("tells the server's own git from everyone else's", () => {
+  const lsof = ["p11", "R7", "cgit", "fcwd", "n/repo", "p12", "R8", "cgit", "fcwd", "n/repo"];
+  const agent = ["p13", "R7", "cclaude", "fcwd", "n/repo"];
+  const output = [...lsof, ...agent].join("\n");
+  expect(parseLsofOwnGit(output, 7)).toEqual(new Set([11]));
+  expect(parseLsofCwds(output).size).toBe(3);
+
+  expect(isOwnGitStat("11 (git) R 7 11 7 0", 7)).toBe(true);
+  expect(isOwnGitStat("12 (git) R 8 12 8 0", 7)).toBe(false);
+  expect(isOwnGitStat("13 (claude) S 7 13 7 0", 7)).toBe(false);
+});
+
+it("reads where Windows programs are, whatever language the folder is in", () => {
+  const output = `4120|C%3A%5CUsers%5CJos%C3%A9%5Capp%20one%5Ctool.exe\r\nnot a program\r\n`;
+  expect(parseWindowsPrograms(`${output}end\r\n`)).toEqual(
+    new Map([[4120, "C:\\Users\\José\\app one\\tool.exe"]]),
+  );
+  // Cut short, so a program that is missing may still run.
+  expect(parseWindowsPrograms(output)).toBeNull();
 });
 
 describe("rankLocalServers", () => {

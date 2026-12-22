@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -20,6 +21,7 @@ import {
   createStagePackageJson,
   createBuildConfig,
   MAC_COMPUTER_USE_HELPER_RESOURCE_PATH,
+  MAC_HELPERS,
   resolveGitHubPublishConfig,
   resolveDesktopRuntimeDependencies,
   resolveBuildOptions,
@@ -549,6 +551,44 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
           "Threadlines captures windows of apps you approve for agent computer use.",
       });
     }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "ships every staged macOS helper outside app.asar, and checks each before notarizing",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const stageResourcesDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "threadlines-mac-helpers-stage-",
+        });
+        yield* fs.makeDirectory(`${stageResourcesDir}/bin`, { recursive: true });
+        for (const helper of MAC_HELPERS) {
+          yield* fs.writeFileString(`${stageResourcesDir}/${helper.resourcePath}`, "bin");
+        }
+        const config = yield* createBuildConfig(
+          "mac",
+          "dmg",
+          "0.0.19",
+          true,
+          false,
+          undefined,
+          stageResourcesDir,
+        );
+        const resources = (config.mac as Record<string, unknown>).extraResources as Array<
+          Record<string, unknown>
+        >;
+        assert.deepStrictEqual(
+          resources.map((entry) => entry.to),
+          ["bin/threadlines-computer-use", "bin/threadlines-storage-measure"],
+        );
+        const { BUNDLED_MAC_HELPERS } = createRequire(import.meta.url)(
+          "../apps/desktop/resources/notarize-after-sign.cjs",
+        ) as { readonly BUNDLED_MAC_HELPERS: ReadonlyArray<{ readonly fileName: string }> };
+        assert.deepStrictEqual(
+          BUNDLED_MAC_HELPERS.map((helper) => `bin/${helper.fileName}`),
+          MAC_HELPERS.map((helper) => helper.resourcePath),
+        );
+      }).pipe(Effect.scoped),
   );
 
   it.effect("ships the staged macOS computer-use helper outside app.asar", () =>

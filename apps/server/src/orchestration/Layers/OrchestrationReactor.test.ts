@@ -49,6 +49,7 @@ describe("OrchestrationReactor", () => {
             drain: Effect.void,
             warmUp: () => Effect.void,
             warmUpStandby: () => Effect.void,
+            prepareWorktree: () => Effect.void,
             continueTurnsCutByRestart: Effect.void,
           }),
         ),

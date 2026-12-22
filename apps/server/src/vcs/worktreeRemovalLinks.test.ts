@@ -6,7 +6,6 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
@@ -49,8 +48,13 @@ const setUp = (
     NodeFs.writeFileSync(NodePath.join(outside, "mine.txt"), "keep");
 
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const fileSystem = yield* FileSystem.FileSystem;
-    const driver = yield* makeGitVcsDriverCore({ platform: "win32", parallelism: 1 }).pipe(
+    const driver = yield* makeGitVcsDriverCore({
+      platform: "win32",
+      parallelism: 1,
+      removeFolder: async (target) => {
+        if (onRemove(target)) await NodeFs.promises.rm(target, { recursive: true, force: true });
+      },
+    }).pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, {
         ...spawner,
         spawn: (command) => {
@@ -60,13 +64,6 @@ const setUp = (
             instead ? ChildProcess.make(process.execPath, ["-e", ...instead]) : command,
           );
         },
-      }),
-      Effect.provideService(FileSystem.FileSystem, {
-        ...fileSystem,
-        remove: (target, options) =>
-          Effect.suspend(() =>
-            onRemove(target) ? fileSystem.remove(target, options) : Effect.void,
-          ),
       }),
     );
     const git = (args: ReadonlyArray<string>) =>

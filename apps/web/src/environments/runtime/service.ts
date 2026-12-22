@@ -3322,6 +3322,11 @@ export async function removeSavedEnvironment(
       .getState()
       .removeTerminalState(scopeThreadRef(environmentId, ThreadId.make(TERMINALS_PAGE_THREAD_ID)));
     await removeSavedEnvironmentBearerToken(environmentId);
+    // Its last storage scan. Loaded here so that startup doesn't carry it.
+    await import("../../components/fleet/storage/storageStore").then(
+      ({ forgetComputerStorage }) => forgetComputerStorage(environmentId),
+      () => undefined,
+    );
   } finally {
     unmarkEnvironmentRemoving(environmentId);
   }

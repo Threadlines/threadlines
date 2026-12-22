@@ -24,10 +24,12 @@ import {
 } from "./cli/connectCommands.ts";
 import { CommandExit } from "./cli/connectExit.ts";
 import { dictationWorkerCommand } from "./cli/dictationWorker.ts";
+import { storageRemoveWorkerCommand } from "./cli/storageRemoveWorker.ts";
 import { sharedServerCommandFlags } from "./cli/config.ts";
 import { assertSingleEffectRuntime } from "./cli/effectRuntimeCheck.ts";
 import { projectCommand } from "./cli/project.ts";
 import { runServerCommand, serveCommand, startCommand } from "./cli/server.ts";
+import { storageScanWorkerCommand } from "./cli/storageScanWorker.ts";
 import { isForeignDatabaseCause } from "./persistence/MigrationHistory.ts";
 import * as ChildEnvironment from "./process/childEnvironment.ts";
 
@@ -51,6 +53,8 @@ export const cli = Command.make("threadlines", { ...sharedServerCommandFlags }).
     agentsCommand,
     threadCommand,
     dictationWorkerCommand,
+    storageRemoveWorkerCommand,
+    storageScanWorkerCommand,
     compactDbCommand,
   ]),
 );

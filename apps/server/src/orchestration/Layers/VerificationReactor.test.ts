@@ -1,3 +1,8 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFs from "node:fs";
+import * as NodeOs from "node:os";
+import * as NodePath from "node:path";
+
 import {
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
@@ -28,18 +33,25 @@ import {
   verificationFixMessageId,
   type VerificationEvent,
 } from "@threadlines/shared/threadVerification";
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
 
+import { ServerConfig } from "../../config.ts";
 import { CheckpointRevert, type TurnPaths } from "../../checkpointing/Services/CheckpointRevert.ts";
 import { ProjectionThreadRepository } from "../../persistence/Services/ProjectionThreads.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
+import {
+  ProjectSetupScriptRunner,
+  type ProjectSetupScriptRunnerShape,
+} from "../../project/Services/ProjectSetupScriptRunner.ts";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import { setupProcessId } from "../../project/setupStatus.ts";
+import { makeClearedWorktrees } from "../../vcs/clearedWorktrees.ts";
+import { setupHash } from "../../vcs/storedWorktrees.ts";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import { CodeSnapshots, type CodeSnapshot } from "../../verification/CodeSnapshots.ts";
 import {
@@ -200,6 +212,11 @@ interface HarnessOptions {
   readonly onRun?: (input: VerificationExecInput) => VerificationExecResult;
   readonly startupThreadIds?: ReadonlyArray<ThreadId>;
   readonly packagesMissing?: boolean;
+  /** Where the server keeps what it cleared, and how setup starts there. */
+  readonly cleared?: {
+    readonly stateDir: string;
+    readonly setup: ProjectSetupScriptRunnerShape["runForThread"];
+  };
   /** What the check last showed in this folder, in any thread. */
   readonly newestStanding?: OrchestrationVerificationStanding | undefined;
   /** Why the test edits can't be undone. */
@@ -346,6 +363,14 @@ const makeHarness = (options: HarnessOptions = {}) =>
           Effect.succeed(cwd === options.movedTo ? (options.worktreeEnvironment ?? {}) : {}),
       }),
       Layer.mock(VcsStatusBroadcaster)({ refreshLocalStatus: () => Effect.succeed({} as never) }),
+      options.cleared === undefined
+        ? Layer.empty
+        : Layer.mergeAll(
+            Layer.succeed(ServerConfig, { stateDir: options.cleared.stateDir } as never),
+            Layer.succeed(ProjectSetupScriptRunner, {
+              runForThread: options.cleared.setup,
+            }),
+          ),
     );
 
     const reactor = yield* makeVerificationReactor.pipe(Effect.provide(layer));
@@ -1378,6 +1403,142 @@ describe("VerificationReactor", () => {
         }),
       ),
   );
+
+  describe("in a worktree whose packages were cleared", () => {
+    const clearedWorktree = (ranSetup: boolean) =>
+      Effect.acquireRelease(
+        Effect.promise(async () => {
+          const base = NodeFs.realpathSync.native(
+            NodeFs.mkdtempSync(NodePath.join(NodeOs.tmpdir(), "tl-check-cleared-")),
+          );
+          const worktreePath = NodePath.join(base, "worktree");
+          const stateDir = NodePath.join(base, "state");
+          NodeFs.mkdirSync(worktreePath);
+          const store = makeClearedWorktrees(stateDir);
+          await store.markMissing({
+            path: worktreePath,
+            roots: [{ path: "node_modules", markers: [".modules.yaml"] }],
+            setupHash: ranSetup ? setupHash("vp install") : null,
+            sinceMs: Date.now() - 60_000,
+          });
+          return { base, worktreePath, stateDir, store };
+        }),
+        ({ base }) => Effect.sync(() => NodeFs.rmSync(base, { recursive: true, force: true })),
+      );
+    const project = makeProject({
+      scripts: [
+        ...makeProject().scripts,
+        {
+          id: "setup",
+          name: "Setup",
+          command: "vp install",
+          icon: "configure",
+          runOnWorktreeCreate: true,
+        },
+      ],
+    });
+    type Harness = Effect.Success<ReturnType<typeof makeHarness>>;
+    const requestCheck = (h: Harness) =>
+      h.emit({
+        aggregateKind: "thread",
+        aggregateId: THREAD,
+        type: "thread.verification-requested",
+        payload: { threadId: THREAD, createdAt: NOW },
+      });
+    const failing = () => ({
+      exitCode: 1,
+      timedOut: false,
+      cancelled: false,
+      durationMs: 5,
+      outputTail: "Cannot find module",
+    });
+
+    it.effect("says the packages are missing instead of reporting a failure", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { worktreePath, stateDir } = yield* clearedWorktree(false);
+          const setup = vi.fn(() => Effect.die("setup never ran in this checkout"));
+          const h = yield* makeHarness({
+            project,
+            thread: makeThread({ worktreePath }),
+            packagesMissing: true,
+            onRun: failing,
+            cleared: { stateDir, setup },
+          });
+          yield* requestCheck(h);
+          yield* h.reactor.drain;
+          expect(setup).not.toHaveBeenCalled();
+          expect(h.runnerCalls).toHaveLength(0);
+          expect(h.dispatched.some((c) => c.type === "thread.turn.start")).toBe(false);
+          expect(h.state.thread.verification?.runs).toMatchObject([
+            {
+              status: "failed",
+              failureCause: "packages_missing",
+              outputTail: expect.stringContaining("packages were cleared"),
+            },
+          ]);
+        }),
+      ),
+    );
+
+    it.effect("starts setup once, waits for it, and then runs", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { worktreePath, stateDir, store } = yield* clearedWorktree(true);
+          const setupActivity = (state: "started" | "finished") => ({
+            id: EventId.make(`setup-${state}`),
+            tone: "info" as const,
+            kind: `setup-script.${state}`,
+            summary: "Setup",
+            payload: { worktreePath, setupProcessId },
+            turnId: null,
+            createdAt: NOW,
+          });
+          const setup = vi.fn(() =>
+            Effect.sync(() => {
+              h.state.thread = { ...h.state.thread, activities: [setupActivity("started")] };
+              return {
+                status: "started" as const,
+                scriptId: "setup",
+                scriptName: "Setup",
+                terminalId: "setup-tab",
+                cwd: worktreePath,
+              };
+            }),
+          );
+          const h: Harness = yield* makeHarness({
+            project,
+            thread: makeThread({ worktreePath }),
+            cleared: { stateDir, setup },
+          });
+          yield* requestCheck(h);
+          yield* Effect.promise(() => vi.waitFor(() => expect(setup).toHaveBeenCalledOnce()));
+          yield* Effect.promise(() =>
+            vi.waitFor(() =>
+              expect(h.state.thread.verification?.runs).toMatchObject([
+                { status: "running", waitingForSetup: true },
+              ]),
+            ),
+          );
+          expect(h.runnerCalls).toHaveLength(0);
+
+          yield* Effect.promise(() => store.packagesBack(worktreePath));
+          const finished = setupActivity("finished");
+          h.state.thread = { ...h.state.thread, activities: [finished] };
+          yield* h.emit({
+            aggregateKind: "thread",
+            aggregateId: THREAD,
+            type: "thread.activity-appended",
+            payload: { threadId: THREAD, activity: finished },
+          });
+          yield* h.reactor.drain;
+          expect(setup).toHaveBeenCalledOnce();
+          expect(h.runnerCalls).toHaveLength(1);
+          expect(h.state.thread.verification?.runs).toMatchObject([{ status: "passed" }]);
+        }),
+      ),
+    );
+  });
 
   it.effect("runs manual verification without auto-retry on failure", () =>
     Effect.scoped(

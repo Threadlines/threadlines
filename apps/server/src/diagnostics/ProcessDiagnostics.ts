@@ -712,7 +712,8 @@ function readWindowsAllProcessRows(): Effect.Effect<
   });
 }
 
-function readAllProcessRows(
+/** Every process on the computer. On Windows `readProcessRows` has only this server's own. */
+export function readAllProcessRows(
   platform = process.platform,
 ): Effect.Effect<
   ReadonlyArray<ProcessRow>,

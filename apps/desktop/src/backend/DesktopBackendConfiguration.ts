@@ -11,6 +11,7 @@ import * as NetService from "@threadlines/shared/Net";
 
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopControlServer from "../computerUse/DesktopControlServer.ts";
+import { resolveHelperBinaryPath } from "../computerUse/NativeHelperSupervisor.ts";
 import * as DesktopBackendManager from "./DesktopBackendManager.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopObservability from "../app/DesktopObservability.ts";
@@ -40,6 +41,9 @@ const emptyBackendObservabilitySettings: BackendObservabilitySettings = {
   otlpTracesUrl: Option.none(),
   otlpMetricsUrl: Option.none(),
 };
+
+/** Built by scripts/build-macos-storage-measure.mjs. */
+const STORAGE_MEASURE_HELPER = "threadlines-storage-measure";
 
 const DESKTOP_BACKEND_ENV_NAMES = [
   "APP_VERSION",
@@ -199,6 +203,12 @@ const resolveBackendStartConfig = Effect.fn("desktop.backendConfiguration.resolv
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
     const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
     const backendExposure = yield* serverExposure.backendConfig;
+    const storageMeasureHelperPath =
+      environment.platform === "darwin"
+        ? resolveHelperBinaryPath(STORAGE_MEASURE_HELPER, {
+            resourcesPath: environment.resourcesPath,
+          })
+        : null;
 
     return {
       executablePath: process.execPath,
@@ -236,6 +246,7 @@ const resolveBackendStartConfig = Effect.fn("desktop.backendConfiguration.resolv
                 : {}),
             }
           : {}),
+        ...(storageMeasureHelperPath !== null ? { storageMeasureHelperPath } : {}),
         ...Option.match(input.observabilitySettings.otlpTracesUrl, {
           onNone: () => ({}),
           onSome: (otlpTracesUrl) => ({ otlpTracesUrl }),

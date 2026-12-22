@@ -93,6 +93,8 @@ export interface ServerConfigShape extends ServerDerivedPaths {
   readonly desktopControlUrl?: string | undefined;
   /** Per-launch bearer secret authenticating this server to `desktopControlUrl`. */
   readonly desktopControlToken?: string | undefined;
+  /** The Mac app's program for reading folder sizes. */
+  readonly storageMeasureHelperPath?: string | undefined;
   /** The desktop already loaded the user's shell environment into this process. */
   readonly shellEnvironmentPrepared: boolean;
   readonly autoBootstrapProjectFromCwd: boolean;

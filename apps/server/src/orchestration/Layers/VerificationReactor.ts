@@ -68,12 +68,16 @@ import { ProjectionThreadRepositoryLive } from "../../persistence/Layers/Project
 import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/ProjectionTurns.ts";
 import { ProjectionThreadRepository } from "../../persistence/Services/ProjectionThreads.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
+import { makeClearedPackages } from "../../project/clearedPackages.ts";
 import { isSettingUp, setupIncompleteSince } from "../../project/setupStatus.ts";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import { passedTrialOf } from "../../verification/projectChecks.ts";
 import { CodeSnapshots } from "../../verification/CodeSnapshots.ts";
-import { VerificationRunner } from "../../verification/VerificationRunner.ts";
+import {
+  VerificationRunner,
+  type VerificationExecResult,
+} from "../../verification/VerificationRunner.ts";
 import { WorktreePorts } from "../../worktreePorts/WorktreePorts.ts";
 import { WorkspaceEntries } from "../../workspace/Services/WorkspaceEntries.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
@@ -88,6 +92,9 @@ const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
 /** How long a check waits for the worktree's setup script before it runs anyway. */
 const SETUP_WAIT = "10 minutes";
+
+const PACKAGES_CLEARED =
+  "This worktree's packages were cleared while it was idle. Run the project's setup script or install them, then run the check again.";
 
 const SETUP_SETTLED_ACTIVITY_KINDS: ReadonlySet<string> = new Set([
   "setup-script.finished",
@@ -197,6 +204,8 @@ export const makeVerificationReactor = Effect.gen(function* () {
   const workspaceEntries = yield* WorkspaceEntries;
   const vcsStatus = yield* VcsStatusBroadcaster;
   const providers = yield* ProviderService;
+
+  const clearedPackages = yield* makeClearedPackages;
 
   const activeRuns = new Map<ThreadId, ActiveVerificationFiber>();
   const setupWaits = new Map<ThreadId, Deferred.Deferred<void>>();
@@ -385,7 +394,8 @@ export const makeVerificationReactor = Effect.gen(function* () {
 
       // Setup is about the thread's own worktree, not one the agent moved to.
       const moved = folder.worktreePath !== thread.worktreePath;
-      const waitsForSetup = !moved && isSettingUp(thread);
+      const waitsForSetup =
+        !moved && ((yield* clearedPackages.startSetup(thread)) || isSettingUp(thread));
       if (!waitsForSetup) updateCheck(0, { status: "running", startedAt: firstStartedAt });
       if (!(yield* recordRun(waitsForSetup ? "wait" : "start", firstStartedAt, waitsForSetup))) {
         return;
@@ -408,17 +418,29 @@ export const makeVerificationReactor = Effect.gen(function* () {
 
         const codeBefore = yield* codeSnapshots.capture(cwd);
         const failedToStart = new Set<number>();
+        const packagesCleared = new Set<number>();
         for (const [index, script] of scripts.entries()) {
           if (index > 0) {
             updateCheck(index, { status: "running", startedAt: yield* nowIso });
             if (!(yield* recordRun(`check-${index}`, startedAt))) return;
           }
-          const result = yield* runner.run({
-            command: script.command,
-            cwd,
-            env,
-            timeoutMs: verifyTimeoutSecondsOf(script) * 1000,
-          });
+          const command = { command: script.command, cwd };
+          if ((yield* clearedPackages.missing(cwd)) !== null) packagesCleared.add(index);
+          // Running it would only report a failure the project doesn't have.
+          const result: VerificationExecResult =
+            packagesCleared.has(index) && (yield* runner.packagesMissing(command))
+              ? {
+                  exitCode: null,
+                  timedOut: false,
+                  cancelled: false,
+                  durationMs: 0,
+                  outputTail: PACKAGES_CLEARED,
+                }
+              : yield* runner.run({
+                  ...command,
+                  env,
+                  timeoutMs: verifyTimeoutSecondsOf(script) * 1000,
+                });
           if (result.cancelled) return;
           if (result.failedToStart === true) failedToStart.add(index);
           updateCheck(index, {
@@ -461,7 +483,9 @@ export const makeVerificationReactor = Effect.gen(function* () {
               failedToStart: failedToStart.has(index),
               exitCode: check.exitCode ?? null,
               outputTail: check.outputTail ?? null,
-              packagesMissing: yield* runner.packagesMissing({ command: check.command, cwd }),
+              packagesMissing:
+                packagesCleared.has(index) ||
+                (yield* runner.packagesMissing({ command: check.command, cwd })),
               setupIncompleteSince: moved ? null : setupIncompleteSince(freshThread),
               standing,
               retryMadeNoEdits: stuckNoChanges && !input.reportedEdits,

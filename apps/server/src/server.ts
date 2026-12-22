@@ -81,6 +81,9 @@ import { ThreadBootstrapLive } from "./orchestration/Layers/ThreadBootstrap.ts";
 import { StandbyWorktreeRepositoryLive } from "./persistence/Layers/StandbyWorktrees.ts";
 import { StandbyWorktreePoolLive } from "./vcs/StandbyWorktreePool.ts";
 import { WorktreeAutoCleanupSweeperLive } from "./vcs/WorktreeAutoCleanupSweeper.ts";
+import { WorktreeBuildFilesLive } from "./vcs/WorktreeBuildFilesLive.ts";
+import { StorageInsightsLive } from "./storage/StorageInsightsLive.ts";
+import { StorageMeasureLive } from "./storage/StorageMeasureLive.ts";
 import { WorktreeCleanupScriptsLive } from "./vcs/WorktreeCleanupScripts.ts";
 import { CheckpointDiffQueryLive } from "./checkpointing/Layers/CheckpointDiffQuery.ts";
 import { ProjectMediaLive } from "./media/ProjectMedia.ts";
@@ -473,6 +476,16 @@ const ProjectSetupsLayerLive = Layer.mergeAll(ProjectSetupsLive, ProjectSetupSou
   Layer.provide(ProcessRunnerLive),
 );
 
+// The Storage page asks the sweeper what is idle, and has it put those away.
+// Both clear build files, which first asks the scheduler, links and sessions
+// who uses a worktree.
+const WorktreeStorageLayerLive = StorageInsightsLive.pipe(
+  Layer.provide(StorageMeasureLive),
+  Layer.provideMerge(WorktreeAutoCleanupSweeperLive),
+  Layer.provideMerge(WorktreeBuildFilesLive),
+  Layer.provide(SystemWakeLayerLive),
+);
+
 const ReactorLayerLive = Layer.empty.pipe(
   // Phone alerts read the event log, threads and
   // the scheduler's waiting changes from the layers below, and send through
@@ -498,7 +511,7 @@ const ReactorLayerLive = Layer.empty.pipe(
     Layer.mergeAll(
       GoalWaitReactorLive,
       ThreadAutoArchiveSweeperLive,
-      WorktreeAutoCleanupSweeperLive.pipe(Layer.provide(SystemWakeLayerLive)),
+      WorktreeStorageLayerLive,
       RemoteRequestTurnEndsLive,
       RemoteRequestGateLive,
     ),

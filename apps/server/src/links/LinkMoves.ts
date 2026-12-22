@@ -801,6 +801,16 @@ const make = Effect.gen(function* () {
         Effect.orElseSucceed(() => ({ ok: false, out: "" })),
       );
 
+  /** A worktree this move made. What follows checks whether it went. */
+  const removeOwnWorktree = (cwd: string, path: string) =>
+    git
+      .removeWorktree({ cwd, path, force: true, saveSnapshot: false })
+      .pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("link move could not remove its worktree", { path, error }),
+        ),
+      );
+
   /** The import's command id: its receipt is how a restart knows the import landed. */
   const importCommandId = (row: Pick<LinkMoveRow, "transferKey">) =>
     CommandId.make(`server:link-move:${row.transferKey}:import`);
@@ -941,7 +951,7 @@ const make = Effect.gen(function* () {
           clean = false;
         } else if (!inUse) {
           if (repo !== null && ours) {
-            yield* runGit(repo, ["worktree", "remove", "--force", row.worktreePath]);
+            yield* removeOwnWorktree(repo, row.worktreePath);
           }
           // A folder this move made goes. Anything else there stays, an
           // empty one excepted (a worktree that was never made).
@@ -1833,7 +1843,7 @@ const make = Effect.gen(function* () {
         if ((yield* pathInUse(path)) !== false) {
           return yield* stop(`A thread on ${ownLabel()} is using that folder.`);
         }
-        yield* runGit(land.root, ["worktree", "remove", "--force", path]);
+        yield* removeOwnWorktree(land.root, path);
       }
       // The saved name is ours only if this move made it (a restart after
       // making it); one taken by anyone else since gets another name. Made

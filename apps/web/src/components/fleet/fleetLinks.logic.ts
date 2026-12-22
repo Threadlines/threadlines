@@ -902,3 +902,14 @@ export function fleetEntryRoute(entry: Pick<FleetDirectoryEntry, "environmentId"
     ? ({ to: "/fleet/$environmentId", params: { environmentId: entry.environmentId } } as const)
     : ({ to: "/fleet/device/$deviceId", params: { deviceId: entry.deviceId ?? "" } } as const);
 }
+
+/**
+ * The entry a Fleet address is about, by its key, so its row stays marked on
+ * the pages under it (Storage). Null on All computers.
+ */
+export function fleetPathEntryKey(pathname: string): string | null {
+  const device = /^\/fleet\/device\/([^/]+)\/?$/u.exec(pathname);
+  if (device !== null) return `${FLEET_DEVICE_KEY_PREFIX}${decodeURIComponent(device[1]!)}`;
+  const computer = /^\/fleet\/([^/]+)(?:\/storage)?\/?$/u.exec(pathname);
+  return computer === null ? null : decodeURIComponent(computer[1]!);
+}

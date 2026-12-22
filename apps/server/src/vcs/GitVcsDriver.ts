@@ -590,6 +590,24 @@ export interface GitVcsDriverShape {
     readonly cwd: string;
     readonly path: string;
   }) => Effect.Effect<boolean>;
+  /**
+   * What git ignores in a worktree, as git prints it, and when its commit was
+   * made. Null unless nothing is uncommitted, untracked or hidden in the index.
+   */
+  readonly readCleanWorktree?: (path: string) => Effect.Effect<{
+    readonly ignored: ReadonlyArray<string>;
+    readonly lastCommitAt: string | null;
+  } | null>;
+  /** The same list for a checkout that may have changes. Null when git can't read it. */
+  readonly readIgnoredPaths?: (path: string) => Effect.Effect<ReadonlyArray<string> | null>;
+  /**
+   * Runs `effect` holding the repository permit that removing, moving and
+   * restoring a worktree take. It is not reentrant.
+   */
+  readonly withWorktreeMutationPermit?: <A, E, R>(
+    cwd: string,
+    effect: Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E | GitCommandError, R>;
   readonly listWorktreeSnapshots: (
     input: VcsListWorktreeSnapshotsInput,
   ) => Effect.Effect<VcsListWorktreeSnapshotsResult, GitCommandError>;

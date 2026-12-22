@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 
 import { ProjectId } from "@threadlines/contracts";
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it, vi } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -13,6 +14,7 @@ import * as Option from "effect/Option";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { makeSecretScrubber, SecretScrubber } from "../secrets/SecretScrubber.ts";
 import { VcsStatusBroadcaster } from "../vcs/VcsStatusBroadcaster.ts";
+import { closeWorktree } from "../vcs/worktreeGate.ts";
 import { WorktreePorts } from "../worktreePorts/WorktreePorts.ts";
 import { findProjectChecks, makeProjectChecks, passedTrialOf } from "./projectChecks.ts";
 import { VerificationRunner, VerificationRunnerLive } from "./VerificationRunner.ts";
@@ -57,6 +59,41 @@ describe("VerificationRunner", () => {
     expect(result.cancelled).toBe(false);
     expect(result.outputTail).toBe("verification-ok");
     expect(result.durationMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("waits for a clear under way, and keeps the worktree from being cleared while it runs", async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "tl-check-gate-"));
+    const clear = <A>(effect: Effect.Effect<A>) =>
+      closeWorktree(cwd, effect, Effect.succeed("busy" as const));
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const runner = yield* VerificationRunner;
+          const opened = yield* Deferred.make<void>();
+          const clearing = yield* Effect.forkChild(clear(Deferred.await(opened)));
+          yield* Effect.sleep("20 millis");
+          const check = yield* Effect.forkChild(
+            runner.run({
+              command: `node -e "require('fs').writeFileSync('ran',''); setTimeout(() => {}, 1500)"`,
+              cwd,
+              timeoutMs: 10_000,
+            }),
+          );
+          yield* Effect.sleep("300 millis");
+          expect(fs.existsSync(path.join(cwd, "ran"))).toBe(false);
+          yield* Deferred.succeed(opened, undefined);
+          yield* Fiber.join(clearing);
+          yield* Effect.promise(() =>
+            vi.waitFor(() => expect(fs.existsSync(path.join(cwd, "ran"))).toBe(true), 5_000),
+          );
+          expect(yield* clear(Effect.succeed("cleared"))).toBe("busy");
+          expect((yield* Fiber.join(check)).exitCode).toBe(0);
+          expect(yield* clear(Effect.succeed("cleared"))).toBe("cleared");
+        }).pipe(Effect.provide(runnerLayer)),
+      );
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
   });
 
   it("keeps quoted words together", async () => {

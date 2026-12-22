@@ -155,6 +155,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   projectSetup: Schema.optionalKey(Schema.Boolean),
   /** The server finds and tries a project's check command (`projectChecks.*`). */
   projectChecks: Schema.optionalKey(Schema.Boolean),
+  /** The server reports what fills its disk and clears it (`storage.*`). */
+  storageReport: Schema.optionalKey(Schema.Boolean),
   /**
    * Worktrees have their own ports (`worktreeVariables`, `worktreePorts.inspect`),
    * and a project can have a script that runs before one is deleted

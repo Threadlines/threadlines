@@ -80,6 +80,7 @@ import {
   WsIssuesRpcGroup,
   WsProjectChecksRpcGroup,
   WsPullRequestsRpcGroup,
+  WsStorageRpcGroup,
   WsProviderExtensionsRpcGroup,
   WsOutsideAgentsRpcGroup,
   WsRpcGroup,
@@ -234,6 +235,7 @@ import { WorkspacePathOutsideRootError } from "./workspace/Services/WorkspacePat
 import { CheckReceipts } from "./verification/CheckReceipts.ts";
 import { VcsStatusBroadcaster } from "./vcs/VcsStatusBroadcaster.ts";
 import { makeProjectChecks } from "./verification/projectChecks.ts";
+import { StorageInsights } from "./storage/StorageInsights.ts";
 import { VerificationRunnerLive } from "./verification/VerificationRunner.ts";
 import { makeInspectWorktreePorts } from "./worktreePorts/inspectWorktreePorts.ts";
 import { ensureCheckoutHandoffSafe, ensureWorktreeRemovable } from "./vcs/WorktreeRemovalGuard.ts";
@@ -1722,6 +1724,28 @@ const ProjectChecksRpcLayer = WsProjectChecksRpcGroup.toLayer(
   }),
 ).pipe(Layer.provide(VerificationRunnerLive));
 
+/** Open to every paired device: one can already remove worktrees and open a terminal. */
+const StorageRpcLayer = WsStorageRpcGroup.toLayer(
+  Effect.gen(function* () {
+    const storage = yield* StorageInsights;
+    const aggregate = { "rpc.aggregate": "storage" } as const;
+    return WsStorageRpcGroup.of({
+      [WS_METHODS.storageReadSpace]: () =>
+        observeRpcEffect(WS_METHODS.storageReadSpace, storage.readSpace, aggregate),
+      [WS_METHODS.storageSubscribe]: (input) =>
+        observeRpcStream(WS_METHODS.storageSubscribe, storage.subscribe(input), aggregate),
+      [WS_METHODS.storageScan]: () =>
+        observeRpcEffect(WS_METHODS.storageScan, storage.scan, aggregate),
+      [WS_METHODS.storageCancelScan]: () =>
+        observeRpcEffect(WS_METHODS.storageCancelScan, storage.cancelScan, aggregate),
+      [WS_METHODS.storageRun]: (input) =>
+        observeRpcEffect(WS_METHODS.storageRun, storage.run(input), aggregate),
+      [WS_METHODS.storageUseDrive]: (input) =>
+        observeRpcEffect(WS_METHODS.storageUseDrive, storage.useDrive(input), aggregate),
+    });
+  }),
+);
+
 const IssuesRpcLayer = WsIssuesRpcGroup.toLayer(
   Effect.gen(function* () {
     const issues = yield* IssueService;
@@ -1918,6 +1942,7 @@ const makeWsRpcLayer = (
     PullRequestsRpcLayer,
     IssuesRpcLayer,
     ProjectChecksRpcLayer,
+    StorageRpcLayer,
     EventTasksRpcLayer,
   );
 
@@ -3123,6 +3148,7 @@ const makeCoreRpcLayer = (
               providerService,
               projectionSnapshotQuery,
               orchestrationEngine,
+              prepareWorktree: providerCommandReactor.prepareWorktree,
             }),
             { "rpc.aggregate": "server" },
           ),

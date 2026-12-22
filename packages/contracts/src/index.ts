@@ -54,6 +54,7 @@ export * from "./settingsChanges.ts";
 export * from "./secretRequests.ts";
 export * from "./projectSetup.ts";
 export * from "./projectChecks.ts";
+export * from "./storage.ts";
 export * from "./worktreePorts.ts";
 export * from "./outsideAgents.ts";
 export * from "./peerRpc.ts";

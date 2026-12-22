@@ -8,8 +8,18 @@ import * as NodeFs from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import type { PreviewLocalServer } from "@threadlines/contracts";
+import { resolveWindowsSystemExecutable } from "@threadlines/shared/shell";
+
+import { runWindowsPowerShellQuery } from "./windowsPowerShellWorker.ts";
 
 const CWD_LOOKUP_TIMEOUT_MS = 3_000;
+const PROGRAMS_TIMEOUT_MS = 15_000;
+
+/**
+ * Where this server's helper programs run. In its own folder, which can be a
+ * project, each of them would look like a program that is using it.
+ */
+export const HELPER_CWD = NodePath.parse(process.execPath).root;
 
 export interface LocalServerWorktreeEntry {
   readonly path: string;
@@ -174,6 +184,169 @@ export async function readProcessCwdsStrict(
       },
     );
   });
+}
+
+/** The git commands this server runs itself, in `lsof -FpRcn` output. */
+export function parseLsofOwnGit(output: string, serverPid: number): Set<number> {
+  const own = new Set<number>();
+  let pid = 0;
+  let parent = 0;
+  for (const line of output.split("\n")) {
+    if (line.startsWith("p")) [pid, parent] = [Number(line.slice(1)), 0];
+    else if (line.startsWith("R")) parent = Number(line.slice(1));
+    else if (line === "cgit" && parent === serverPid) own.add(pid);
+  }
+  return own;
+}
+
+/** The same from `/proc/<pid>/stat`: `<pid> (<name>) <state> <parent> ...`. */
+export const isOwnGitStat = (stat: string, serverPid: number) =>
+  new RegExp(`^\\d+ \\(git\\) \\S ${serverPid} `, "u").test(stat);
+
+/**
+ * Whether a process of this user whose working directory can't be read is one
+ * that never works in a project. Every Linux login has a few of these.
+ */
+async function isLinuxProcessWithoutProject(
+  pid: number,
+  uid: number,
+  error: unknown,
+): Promise<boolean> {
+  // It ended, or is ending and has let go of its folder.
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (code === "ENOENT" || code === "ESRCH") return true;
+  // Root owns the links of a program that hides itself, such as ssh-agent or
+  // the sshd of a login. The folder around them still belongs to the user.
+  const owner = await NodeFs.lstat(`/proc/${pid}/cwd`).then(
+    (link) => link.uid,
+    () => null,
+  );
+  if (owner !== uid) return true;
+  const stat = await NodeFs.readFile(`/proc/${pid}/stat`, "utf8").catch(() => null);
+  // Ended and not reaped yet, or the systemd that runs this user's services. It
+  // may set wake-up alarms, and Linux hides it from programs that may not.
+  return stat === null || /\) [ZXx] /u.test(stat) || /^\d+ \(systemd\) \S 1 /u.test(stat);
+}
+
+// Escaped, because the session prints in the PC's old code page, which has no
+// room for most names. The last line says that nothing cut the list short.
+const WINDOWS_PROGRAMS_SCRIPT =
+  "& { $ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process -Property ProcessId,ExecutablePath | Where-Object { $_.ExecutablePath } | ForEach-Object { [string]$_.ProcessId + '|' + [uri]::EscapeDataString($_.ExecutablePath) }; 'end' }";
+
+/** Each process's program file, from `<pid>|<escaped path>` lines. Null without the `end` line. */
+export function parseWindowsPrograms(output: string | null): Map<number, string> | null {
+  const lines = (output ?? "").trimEnd().split("\n");
+  if (lines.pop()?.trim() !== "end") return null;
+  const programs = new Map<number, string>();
+  for (const line of lines) {
+    const match = /^(\d+)\|(\S+)$/u.exec(line.trim());
+    if (match) programs.set(Number(match[1]), decodeURIComponent(match[2]!));
+  }
+  return programs;
+}
+
+/**
+ * Windows doesn't say where a program works, but it refuses to move a folder
+ * one stands in. It does not refuse for a program that only runs from there:
+ * the folder moves, and then everything but the running file gets deleted.
+ */
+async function readWindowsPrograms(): Promise<StrictProcessCwdsResult> {
+  const programs =
+    parseWindowsPrograms(
+      await runWindowsPowerShellQuery(WINDOWS_PROGRAMS_SCRIPT, PROGRAMS_TIMEOUT_MS),
+    ) ??
+    parseWindowsPrograms(
+      await run(resolveWindowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe"), [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        WINDOWS_PROGRAMS_SCRIPT,
+      ]),
+    );
+  if (programs === null) return { complete: false, cwds: new Map() };
+  // Windows gives the path a program was started by, such as a short name or
+  // one through a junction.
+  const real = new Map<string, string>();
+  await Promise.all(
+    [...new Set(programs.values())].map(async (path) => {
+      real.set(path, await NodeFs.realpath(path).catch(() => path));
+    }),
+  );
+  return {
+    // This server is always among them. The few without a path are Windows' own.
+    complete: programs.has(process.pid),
+    cwds: new Map([...programs].map(([pid, path]) => [pid, real.get(path)!])),
+  };
+}
+
+const run = (command: string, args: ReadonlyArray<string>) =>
+  new Promise<string | null>((resolve) => {
+    execFile(
+      command,
+      [...args],
+      {
+        cwd: HELPER_CWD,
+        encoding: "utf8",
+        timeout: PROGRAMS_TIMEOUT_MS,
+        maxBuffer: 32_000_000,
+        windowsHide: true,
+      },
+      (error, stdout) => {
+        const exitedWithCode = typeof (error as { code?: unknown } | null)?.code === "number";
+        resolve(error !== null && (!exitedWithCode || error.killed === true) ? null : stdout);
+      },
+    );
+  });
+
+/**
+ * The working directory of every process this user runs, so work started
+ * outside Threadlines is seen too. On Windows, which doesn't expose those, the
+ * program file of each process instead. `complete: false` when one of them
+ * can't be read. Leaves out the short git commands this server runs in
+ * projects all day.
+ */
+export async function readUserProcessCwdsStrict(): Promise<StrictProcessCwdsResult> {
+  if (process.platform === "win32") return readWindowsPrograms();
+  const uid = process.getuid?.();
+  if (uid === undefined) return { complete: true, cwds: new Map() };
+  if (process.platform === "linux") {
+    const cwds = new Map<number, string>();
+    let complete = true;
+    const pids = (await NodeFs.readdir("/proc")).filter((name) => /^\d+$/u.test(name)).map(Number);
+    for (let start = 0; start < pids.length; start += 64) {
+      await Promise.all(
+        pids.slice(start, start + 64).map(async (pid) => {
+          try {
+            if ((await NodeFs.stat(`/proc/${pid}`)).uid !== uid) return;
+            const cwd = await NodeFs.readlink(`/proc/${pid}/cwd`);
+            const stat = await NodeFs.readFile(`/proc/${pid}/stat`, "utf8");
+            if (!isOwnGitStat(stat, process.pid)) cwds.set(pid, cwd);
+          } catch (error) {
+            if (!(await isLinuxProcessWithoutProject(pid, uid, error))) complete = false;
+          }
+        }),
+      );
+    }
+    return { complete, cwds };
+  }
+  const listed = await run("ps", ["-U", String(uid), "-o", "pid=,stat="]);
+  const open = await run("lsof", ["-a", "-u", String(uid), "-d", "cwd", "-FRcn"]);
+  if (listed === null || open === null) return { complete: false, cwds: new Map() };
+  const cwds = parseLsofCwds(open);
+  const ownGit = parseLsofOwnGit(open, process.pid);
+  for (const pid of ownGit) cwds.delete(pid);
+  const rows = listed.split("\n").flatMap((line) => {
+    const [pid, state] = line.trim().split(/\s+/u);
+    return pid && state && !state.startsWith("Z") ? [Number(pid)] : [];
+  });
+  const complete =
+    rows.length > 0 &&
+    cwds.size > 0 &&
+    rows.every(
+      (pid) => cwds.has(pid) || ownGit.has(pid) || pid === process.pid || !isPidAlive(pid),
+    );
+  return { complete, cwds };
 }
 
 function normalizePath(value: string): string {

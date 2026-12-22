@@ -214,6 +214,7 @@ import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
 import * as GitAuthRemediationService from "./git/GitAuthRemediationService.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import { IssueService } from "./issue/IssueService.ts";
+import { StorageInsights } from "./storage/StorageInsights.ts";
 import { CheckReceipts } from "./verification/CheckReceipts.ts";
 import { WorktreeCleanupScripts } from "./vcs/WorktreeCleanupScripts.ts";
 import { WorktreePorts } from "./worktreePorts/WorktreePorts.ts";
@@ -1155,6 +1156,7 @@ const buildAppUnderTest = (options?: {
             remove: ({ removeWorktree }) => removeWorktree({}),
           }),
           Layer.mock(IssueService)({}),
+          Layer.mock(StorageInsights)({}),
           PullRequestObservations.layer,
         ),
       ),

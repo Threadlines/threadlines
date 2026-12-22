@@ -135,6 +135,7 @@ import {
   ProjectSetupScriptRunner,
   type ProjectSetupScriptRunnerShape,
 } from "../../project/Services/ProjectSetupScriptRunner.ts";
+import { makeClearedWorktrees } from "../../vcs/clearedWorktrees.ts";
 import { setupHash } from "../../vcs/storedWorktrees.ts";
 import { GitWorkflowService, type GitWorkflowServiceShape } from "../../git/GitWorkflowService.ts";
 import {
@@ -1002,6 +1003,7 @@ describe("ProviderCommandReactor", () => {
         Effect.runPromise(reactor.warmUp(warmUpInput)),
       warmUpStandby: (warmUpInput: OrchestrationWarmUpTurnInput) =>
         Effect.runPromise(reactor.warmUpStandby(warmUpInput)),
+      prepareWorktree: (threadId: ThreadId) => Effect.runPromise(reactor.prepareWorktree(threadId)),
       startSession,
       startEarlySession,
       warmUpStandbySpy: warmUpStandby,
@@ -1192,6 +1194,169 @@ describe("ProviderCommandReactor", () => {
         (a) => a.kind === "thread.checkout.missing",
       ),
     ).toBe(false);
+  });
+
+  it("restores the checkout for a code review, which starts without a turn", async () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-restore-"));
+    const target = path.join(baseDir, "checkout");
+    const restored = vi.fn(() =>
+      Effect.sync(() => {
+        fs.mkdirSync(target);
+        return { setupHash: null, clearedPackages: false };
+      }),
+    );
+    const h = await createHarness({ baseDir, storedCheckout: target, restoreCheckout: restored });
+    const threadId = ThreadId.make("thread-1");
+    await Effect.runPromise(
+      h.engine.dispatch({
+        type: "thread.meta.update",
+        commandId: CommandId.make("store-branch"),
+        threadId,
+        branch: "topic",
+        worktreePath: target,
+      }),
+    );
+    await h.prepareWorktree(threadId);
+    expect(restored).toHaveBeenCalledOnce();
+    expect(h.startSession).not.toHaveBeenCalled();
+  });
+
+  describe("when cleanup cleared a worktree's packages", () => {
+    const threadId = ThreadId.make("thread-1");
+    const setupScript = {
+      id: "setup",
+      name: "Setup",
+      icon: "configure" as const,
+      command: "install",
+      runOnWorktreeCreate: true,
+    };
+
+    async function clearedThread(options: { ranSetup: string | null; subfolder?: string }) {
+      const baseDir = fs.realpathSync.native(
+        fs.mkdtempSync(path.join(os.tmpdir(), "tl-cleared-thread-")),
+      );
+      const target = path.join(baseDir, "checkout");
+      const cwd = path.join(target, options.subfolder ?? "");
+      fs.mkdirSync(cwd, { recursive: true });
+      const setup = vi.fn((_input: unknown) =>
+        Effect.succeed({
+          status: "started" as const,
+          scriptName: "Setup",
+          scriptId: "setup",
+          cwd,
+          terminalId: "setup-tab",
+        }),
+      );
+      const h = await createHarness({ baseDir, setup });
+      const store = makeClearedWorktrees(h.stateDir);
+      await store.markMissing({
+        path: target,
+        roots: [{ path: "node_modules", markers: [".modules.yaml"] }],
+        setupHash: options.ranSetup === null ? null : setupHash(options.ranSetup),
+        sinceMs: Date.now() - 60_000,
+      });
+      await Effect.runPromise(
+        h.engine.dispatch({
+          type: "project.meta.update",
+          commandId: CommandId.make("configure-setup"),
+          projectId: asProjectId("project-1"),
+          scripts: [setupScript],
+        }),
+      );
+      await Effect.runPromise(
+        h.engine.dispatch({
+          type: "thread.meta.update",
+          commandId: CommandId.make("use-worktree"),
+          threadId,
+          branch: "topic",
+          worktreePath: cwd,
+        }),
+      );
+      const sentTurn = async (name: string, count: number) => {
+        await startTurn(h, name);
+        await waitFor(() => h.sendTurn.mock.calls.length === count);
+        return JSON.stringify(h.sendTurn.mock.calls[count - 1]);
+      };
+      const endTurn = async (name: string) => {
+        await waitFor(async () => (await projectedSession(h))?.status === "running");
+        await Effect.runPromise(
+          h.engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make(`cmd-end-${name}`),
+            threadId,
+            session: { ...(await projectedSession(h))!, status: "ready", activeTurnId: null },
+            createdAt: "2026-01-02T00:00:00.000Z",
+          }),
+        );
+      };
+      const reinstall = () => {
+        fs.mkdirSync(path.join(target, "node_modules"), { recursive: true });
+        fs.writeFileSync(path.join(target, "node_modules", ".modules.yaml"), "");
+      };
+      return { h, setup, cwd, sentTurn, endTurn, reinstall };
+    }
+
+    it("tells the agent on every turn until the packages are back", async () => {
+      const { setup, sentTurn, endTurn, reinstall } = await clearedThread({ ranSetup: null });
+      expect(await sentTurn("first", 1)).toContain("Install packages again");
+      await endTurn("first");
+      expect(await sentTurn("second", 2)).toContain("Install packages again");
+      await endTurn("second");
+      reinstall();
+      expect(await sentTurn("third", 3)).not.toContain("Install packages again");
+      expect(setup).not.toHaveBeenCalled();
+    });
+
+    it("never runs a setup script that changed since", async () => {
+      const { setup, sentTurn } = await clearedThread({ ranSetup: "something else" });
+      expect(await sentTurn("first", 1)).toContain("Install packages again");
+      expect(setup).not.toHaveBeenCalled();
+    });
+
+    it.each(["", "apps/web"])("starts setup once for a thread in '%s'", async (subfolder) => {
+      const { setup, cwd, sentTurn, endTurn } = await clearedThread({
+        ranSetup: "install",
+        subfolder,
+      });
+      await sentTurn("first", 1);
+      expect(setup).toHaveBeenCalledOnce();
+      expect(setup.mock.calls[0]?.[0]).toMatchObject({
+        worktreePath: cwd,
+        expectedCommand: "install",
+      });
+      await endTurn("first");
+      expect(await sentTurn("second", 2)).toContain("Install packages again");
+      expect(setup).toHaveBeenCalledOnce();
+    });
+
+    it("starts setup while the user is still typing", async () => {
+      const { h, setup, sentTurn } = await clearedThread({ ranSetup: "install" });
+      await h.warmUp({
+        threadId,
+        participantId: null,
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
+        runtimeMode: "approval-required",
+      });
+      await waitFor(() => h.earlyKeys.has(threadId));
+      expect(setup).toHaveBeenCalledOnce();
+      await sentTurn("first", 1);
+      expect(setup).toHaveBeenCalledOnce();
+    });
+
+    it("starts setup for a goal", async () => {
+      const { h, setup } = await clearedThread({ ranSetup: "install" });
+      await Effect.runPromise(
+        h.engine.dispatch({
+          type: "thread.goal.set",
+          commandId: CommandId.make("cleared-goal"),
+          threadId,
+          objective: "Resume",
+          createdAt: "2026-01-02T00:00:00.000Z",
+        }),
+      );
+      await waitFor(() => h.setThreadGoal.mock.calls.length === 1);
+      expect(setup).toHaveBeenCalledOnce();
+    });
   });
 
   // The incident this guards: an agent merged its PR and deleted the worktree

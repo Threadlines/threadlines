@@ -266,6 +266,7 @@ function makeHarness(input: {
   readonly standbyPaths?: ReadonlySet<string>;
   readonly openLinkMoveWorktreePaths?: ReadonlyArray<string>;
   readonly readProcessCwds?: (pids: ReadonlyArray<number>) => Promise<StrictProcessCwdsResult>;
+  readonly readUserProcessCwds?: () => Promise<StrictProcessCwdsResult>;
   readonly expandProcessTrees?: (
     rootPids: ReadonlyArray<number>,
     timeoutMs: number,
@@ -364,6 +365,9 @@ function makeHarness(input: {
   const sweeperLayer = makeWorktreeAutoCleanupSweeperLive({
     readProcessCwds:
       input.readProcessCwds ?? (async () => ({ complete: true, cwds: new Map<number, string>() })),
+    readUserProcessCwds:
+      input.readUserProcessCwds ??
+      (async () => ({ complete: true, cwds: new Map<number, string>() })),
     expandProcessTrees: input.expandProcessTrees ?? (async (rootPids) => [...rootPids]),
     ...(input.storageChecksPerSweep !== undefined
       ? { storageChecksPerSweep: input.storageChecksPerSweep }
@@ -774,6 +778,41 @@ describe("WorktreeAutoCleanupSweeper", () => {
       git(repoRoot, ["gc", "--quiet"]);
       const preview = await runtime.runPromise(sweeper.previewCleanup({}));
       expect(preview.candidates.map((candidate) => candidate.path)).toEqual([worktree.path]);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("keeps a worktree a program from outside Threadlines works in", async () => {
+    const { baseDir, repoRoot } = await createRepoFixture();
+    let running: StrictProcessCwdsResult = { complete: true, cwds: new Map() };
+    const runtime = makeHarness({
+      baseDir,
+      projects: [makeProject(repoRoot)],
+      days: 7,
+      readUserProcessCwds: async () => running,
+    });
+    try {
+      const workflow = await runtime.runPromise(Effect.service(GitWorkflowService));
+      const sweeper = await runtime.runPromise(Effect.service(WorktreeAutoCleanupSweeper));
+      const { worktree } = await runtime.runPromise(
+        workflow.createWorktree({
+          cwd: repoRoot,
+          refName: "main",
+          newRefName: "feat/dev-server",
+          path: null,
+        }),
+      );
+      const { path } = worktree;
+      await ageWorktree(path, OLD_ISO, OLD_DATE);
+      running = { complete: true, cwds: new Map([[4242, NodePath.join(path, "docs")]]) };
+      const kept = await runtime.runPromise(sweeper.sweepNow());
+      expect(kept).toMatchObject({ removedCount: 0, failed: [] });
+      expect(kept.skipped).toMatchObject([
+        { path, reason: "Worktree is still in use by a running program." },
+      ]);
+      running = { complete: true, cwds: new Map() };
+      expect((await runtime.runPromise(sweeper.sweepNow())).removedCount).toBe(1);
     } finally {
       await runtime.dispose();
     }

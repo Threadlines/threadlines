@@ -21,6 +21,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 import { SecretScrubber } from "../secrets/SecretScrubber.ts";
+import { holdWorktree } from "../vcs/worktreeGate.ts";
 
 const MAX_BUFFER_BYTES = 64 * 1024;
 const KILL_ESCALATION_MS = 2_000;
@@ -212,7 +213,7 @@ export const makeVerificationRunner = Effect.gen(function* () {
     }
   };
 
-  const run: VerificationRunnerShape["run"] = (input) =>
+  const runCommand: VerificationRunnerShape["run"] = (input) =>
     Effect.callback<VerificationExecResult>((resume) => {
       const startedAtMs = Date.now();
       const { executable, args, windowsVerbatimArguments } = resolveShellLaunch(input.command);
@@ -306,6 +307,9 @@ export const makeVerificationRunner = Effect.gen(function* () {
         clearEscalation = terminateProcessTree(child);
       });
     });
+
+  // For as long as it runs: a check isn't listed anywhere as using the folder.
+  const run: VerificationRunnerShape["run"] = (input) => holdWorktree(input.cwd, runCommand(input));
 
   const packagesMissing: VerificationRunnerShape["packagesMissing"] = (input) =>
     Effect.sync(() => checkoutLacksPackages(input));

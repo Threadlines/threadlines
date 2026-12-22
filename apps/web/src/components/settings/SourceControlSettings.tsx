@@ -2550,10 +2550,18 @@ export function WorktreeStorageRow() {
 }
 
 export function RebuildDependenciesRow() {
-  const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
+  const { settings, descriptor, isConfigReady, updateSettings } =
+    useScopedSourceControlServerSettings();
+  // Threadlines from before the Storage page clears nothing in worktrees that stay.
+  const isOlder = descriptor != null && descriptor.capabilities.storageReport !== true;
   return (
     <SettingsRow
       place="sourceControl.rebuildDependencies"
+      description={
+        isOlder
+          ? "Also clean up worktrees that still hold packages, build files or tool caches. Worktrees with any other ignored file, such as .env, are kept."
+          : undefined
+      }
       control={
         <Switch
           checked={settings.worktreeRebuildDependencies}
