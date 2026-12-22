@@ -49,8 +49,8 @@ export type ProjectBrief = typeof ProjectBrief.Type;
 export const PROJECT_NOTE_TITLE_MAX_CHARS = 80;
 export const PROJECT_NOTE_SUMMARY_MAX_CHARS = 200;
 export const PROJECT_NOTE_TEXT_MAX_CHARS = 8_000;
-/** Kept notes a project holds. */
-export const PROJECT_NOTES_KEPT_MAX = 60;
+/** Kept notes a project holds. Every agent session starts with the list of their titles. */
+export const PROJECT_NOTES_KEPT_MAX = 150;
 /** Suggestions waiting for the user, from one thread and in one project. */
 export const PROJECT_NOTE_SUGGESTIONS_PER_THREAD_MAX = 5;
 export const PROJECT_NOTE_SUGGESTIONS_PER_PROJECT_MAX = 40;

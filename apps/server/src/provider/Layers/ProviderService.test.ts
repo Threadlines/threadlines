@@ -73,6 +73,7 @@ import { ProviderSessionDirectoryLive } from "./ProviderSessionDirectory.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ProviderSessionRuntimeRepositoryLive } from "../../persistence/Layers/ProviderSessionRuntime.ts";
 import { ProviderSessionRuntimeRepository } from "../../persistence/Services/ProviderSessionRuntime.ts";
+import { projectNotesText } from "../../projectContext/projectNotesAccess.ts";
 import {
   makeSqlitePersistenceLive,
   SqlitePersistenceMemory,
@@ -468,10 +469,16 @@ function makeProviderServiceLayer() {
   // The project's brief and General Chat membership; tests change them.
   const project = {
     brief: undefined as string | undefined,
+    notes: [] as ReadonlyArray<{ readonly title: string; readonly summary: string }>,
     generalChatThreads: new Set<string>(),
   };
   const projectInstructionsLayer = Layer.succeed(ProjectInstructions, {
-    forSession: () => Effect.sync(() => project.brief),
+    forSession: ({ canUseNoteTools }) =>
+      Effect.sync(() =>
+        project.notes.length > 0
+          ? projectNotesText({ notes: project.notes, mode: "ask", canUseNoteTools })
+          : project.brief,
+      ),
     isGeneralChat: (sessionKey) => Effect.sync(() => project.generalChatThreads.has(sessionKey)),
   });
 
@@ -3907,6 +3914,40 @@ routing.layer("ProviderServiceLive routing", (it) => {
         | undefined;
       assert.equal(recovered?.projectInstructions, "Brief v2");
       routing.project.brief = undefined;
+    }),
+  );
+
+  it.effect("sends the note summaries along when the list goes by title", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const note = { title: "Flaky test", summary: "x".repeat(200) };
+      const startWith = (id: string, notes: ReadonlyArray<typeof note>) =>
+        Effect.gen(function* () {
+          routing.project.notes = notes;
+          routing.codex.startSession.mockClear();
+          yield* provider.startSession(asThreadId(id), {
+            provider: ProviderDriverKind.make("codex"),
+            providerInstanceId: codexInstanceId,
+            threadId: asThreadId(id),
+            cwd: "/tmp/project-notes",
+            runtimeMode: "full-access",
+            roomTools: true,
+          });
+          return routing.codex.startSession.mock.calls[0]?.[0] as ProviderSessionStartInput;
+        });
+
+      const long = yield* startWith(
+        "thread-notes-long",
+        Array.from({ length: 40 }, () => note),
+      );
+      assert.notInclude(long.projectInstructions ?? "", note.summary);
+      assert.include(long.projectInstructionsWithoutNoteTools ?? "", note.summary);
+      assert.notInclude(long.projectInstructionsWithoutNoteTools ?? "", "project_note_");
+
+      const short = yield* startWith("thread-notes-short", [note]);
+      assert.include(short.projectInstructions ?? "", note.summary);
+      assert.isUndefined(short.projectInstructionsWithoutNoteTools);
+      routing.project.notes = [];
     }),
   );
 

@@ -316,6 +316,12 @@ export const ProviderSessionStartInput = Schema.Struct({
    * Absent: nothing to add (no brief, a fenced thread, a side runtime).
    */
   projectInstructions: Schema.optional(Schema.String),
+  /**
+   * What to send in its place when the session turns out to have no note
+   * tools. Filled by `ProviderService` only when `projectInstructions` lists
+   * notes by title, which an agent that cannot read a note can't use.
+   */
+  projectInstructionsWithoutNoteTools: Schema.optional(Schema.String),
 });
 export type ProviderSessionStartInput = typeof ProviderSessionStartInput.Type;
 

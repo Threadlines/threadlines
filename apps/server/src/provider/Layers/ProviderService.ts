@@ -56,6 +56,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import { restartAdmission } from "../../fleet/restartAdmission.ts";
+import { listsNotesByTitle } from "../../projectContext/projectNotesAccess.ts";
 import * as Fiber from "effect/Fiber";
 import { parseSessionKey, sessionKeyThreadId } from "@threadlines/shared/threadParticipants";
 import * as Layer from "effect/Layer";
@@ -549,7 +550,11 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
    */
   const withProjectInstructions = <T extends ProviderSessionStartInput>(input: T) =>
     Effect.gen(function* () {
-      const { projectInstructions: _ignored, ...rest } = input;
+      const {
+        projectInstructions: _ignored,
+        projectInstructionsWithoutNoteTools: _ignoredToo,
+        ...rest
+      } = input;
       if (Option.isNone(projectInstructions)) return rest;
       // General Chats have no Device tab; strip persisted or passed `deviceTools`
       // on start, standby, and recovery alike.
@@ -559,12 +564,22 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           : false;
       const { deviceTools: _strippedDeviceTools, ...withoutDeviceTools } = rest;
       const gated = generalChat ? withoutDeviceTools : rest;
-      const text = yield* projectInstructions.value.forSession({
-        sessionKey: input.threadId,
-        runtimeMode: input.runtimeMode,
-        canUseNoteTools: input.roomTools === true || input.guideTools === true,
-      });
-      return text === undefined ? gated : { ...gated, projectInstructions: text };
+      const textFor = (canUseNoteTools: boolean) =>
+        projectInstructions.value.forSession({
+          sessionKey: input.threadId,
+          runtimeMode: input.runtimeMode,
+          canUseNoteTools,
+        });
+      const text = yield* textFor(input.roomTools === true || input.guideTools === true);
+      if (text === undefined) return gated;
+      const withoutNoteTools = listsNotesByTitle(text) ? yield* textFor(false) : undefined;
+      return {
+        ...gated,
+        projectInstructions: text,
+        ...(withoutNoteTools !== undefined
+          ? { projectInstructionsWithoutNoteTools: withoutNoteTools }
+          : {}),
+      };
     });
   const runtimeEventPubSub = yield* PubSub.unbounded<ProviderRuntimeEvent>();
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);

@@ -997,7 +997,8 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
           runtimeMode: "full-access",
           modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model: "default" },
           roomTools: true,
-          projectInstructions: `Project brief for "Demo".\n\n${PROJECT_NOTE_WRITE_INSTRUCTION}`,
+          projectInstructions: `Project brief for "Demo".\n\n- Flaky test\n${PROJECT_NOTE_WRITE_INSTRUCTION}`,
+          projectInstructionsWithoutNoteTools: `Project brief for "Demo".\n\n- Flaky test: Wait for the picker.`,
         });
         assert.equal(session.roomTools, false);
         const completed = yield* adapter.streamEvents.pipe(
@@ -1020,6 +1021,7 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
           .map((part) => part.text ?? "")
           .join("");
         assert.include(text, 'Project brief for "Demo".');
+        assert.include(text, "- Flaky test: Wait for the picker.");
         assert.notInclude(text, "project_note_write");
       }).pipe(Effect.provide(isolatedLayer));
     },
