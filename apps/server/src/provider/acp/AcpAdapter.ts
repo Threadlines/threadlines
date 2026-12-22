@@ -6383,9 +6383,15 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         }
         const text = input.input?.trim() ?? "";
         const userMessageText = (input.typed?.text ?? input.input ?? "").trim();
+        // Only for the user's own words, and never after a slash command,
+        // which would take the note as part of what it was given.
+        const steerNote =
+          input.typed !== undefined && slashCommandAtStart(input.typed.text.trim()) === undefined
+            ? descriptor.turnMachine?.steerNote
+            : undefined;
         const parts = yield* promptContent(
           ctx,
-          text.length > 0 ? text : undefined,
+          [text, steerNote].filter(Boolean).join("\n\n") || undefined,
           input.attachments,
           "turn/steer",
         );

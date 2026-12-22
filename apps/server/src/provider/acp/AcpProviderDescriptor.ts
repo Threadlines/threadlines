@@ -317,6 +317,12 @@ export interface AcpTurnMachineOptions {
    */
   readonly steer: boolean;
   /**
+   * Sent after the words of a message the user typed mid-turn, for the agent
+   * only: the chat and the thread's history keep the user's words. A slash
+   * command goes without it.
+   */
+  readonly steerNote?: string;
+  /**
    * How long the turn waits without a word from the agent while only
    * commands and subagents hold it; past it, the turn ends. A timer the
    * agent set holds it with no limit (a timer is silent until it fires).

@@ -52,6 +52,14 @@ export const ANTIGRAVITY_SILENT_WORK_LIMIT = Duration.minutes(30);
  * `session/prompt`, 1.5.0+). Off, it waits for the turn to end.
  */
 export const ANTIGRAVITY_STEERS = true;
+/**
+ * Goes with a message the user types mid-turn. Without it the agent can take
+ * a question as its new task: agy 1.6.1 answered an opinion question and ended
+ * the turn with the work unfinished. In long turns it also works on through
+ * many steps before it answers.
+ */
+export const ANTIGRAVITY_STEER_NOTE =
+  "<threadlines_note>The user sent this while you were working. If it asks something, answer that first, in a short chat message, before you go on with the work. Check only what the answer needs. Then carry on, with any change the message asks for.</threadlines_note>";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -340,6 +348,7 @@ export function antigravityTurnBehavior<Settings extends AcpProviderSettings>(
     turnMachine: {
       workAfterPrompt: antigravityWorkAfterPrompt,
       steer: ANTIGRAVITY_STEERS,
+      steerNote: ANTIGRAVITY_STEER_NOTE,
       silentLimit: ANTIGRAVITY_SILENT_WORK_LIMIT,
       outcome: antigravityPromptOutcome(profileDir, readUsageLimit, onPromptSettled),
     },
