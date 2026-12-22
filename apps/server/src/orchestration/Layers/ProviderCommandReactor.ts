@@ -368,6 +368,8 @@ interface EnsureSessionOptions {
   /** Keep the projected startup state until a requested turn reaches the
    *  provider. Idle session recycling must settle back to ready. */
   readonly preservePendingTurnStartup?: boolean;
+  /** A goal is created or resumed here, so it must not run on a refused backup. */
+  readonly goalStart?: boolean;
   /** Same-driver native fork request for a fresh session start. Falls
    *  back to a plain start (context-seed seeding) when the fork fails. */
   readonly forkFrom?: ProviderSessionForkFrom;
@@ -2285,18 +2287,23 @@ const make = Effect.gen(function* () {
       activeSession !== undefined ||
       (projectedSession !== null && projectedSession.providerName !== null);
     const instanceSwitchRequested = hasProviderBinding && replacementRequested;
-    // After a refusal, a retry or a new message can return to the saved
-    // account even if the backup runtime already started.
+    // After a refusal, a retry, a new message or a goal can return to the
+    // saved account even if the backup runtime already started.
     const returningFromBackup =
       participant?.pendingUsageSwitch === currentInstanceId &&
-      options?.preservePendingTurnStartup === true;
+      (options?.preservePendingTurnStartup === true || options?.goalStart === true);
     // The runtime can already be busy before the thread shows the work.
     const turnInFlight =
       (projectedSession?.activeTurnId ?? null) !== null ||
       (activeSession?.activeTurnId ?? null) !== null ||
       activeSession?.status === "running";
+    // A new goal moves an added agent to the account picked for it.
+    const goalSwitchesAccount =
+      options?.goalStart === true &&
+      participantId !== null &&
+      requestedModelSelection !== undefined;
     if (
-      (options?.roomAccountSwitch || returningFromBackup) &&
+      (options?.roomAccountSwitch || returningFromBackup || goalSwitchesAccount) &&
       instanceSwitchRequested &&
       (turnInFlight ||
         hasBackgroundWork(projectedSession, "any") ||
@@ -7264,47 +7271,56 @@ const make = Effect.gen(function* () {
     // Goals live provider-side, so the thread needs a live session before the
     // goal RPC. Cold threads get their session started (or resumed) here. In a
     // room the goal targets the requested participant, else the current goal's
-    // owner, else the agent holding the session slot. The thread's own agent
-    // goes to the model the client saved just before the goal, as a turn
-    // would: picking another agent and then setting a goal hands the thread
-    // over first, rather than asking the old agent, which may not keep goals
-    // at all. (Room agents never change agent in place.)
+    // owner, else the agent holding the session slot. The agent goes to the
+    // model saved for it just before the goal, as a turn would: picking
+    // another model or account and then setting a goal hands over first,
+    // rather than asking the old agent, which may not keep goals at all.
     const goalHolderId =
       event.payload.participantId !== undefined
         ? event.payload.participantId
         : thread.goal?.participantId !== undefined
           ? thread.goal.participantId
           : sessionSlotParticipantId(thread.session);
-    // Only let thread.modelSelection switch providers when creating a new goal
+    const goalAgent = thread.participants.find((entry) => entry.id === goalHolderId);
+    // Only let the saved selection switch providers when creating a new goal
     // (no existing goal). Editing, pausing, or resuming an existing goal must
     // stay on the session that owns that goal rather than triggering a handoff.
-    const ownModelSelection =
-      goalHolderId === null && thread.goal === null ? thread.modelSelection : undefined;
+    const savedModelSelection =
+      thread.goal !== null
+        ? undefined
+        : goalHolderId === null
+          ? thread.modelSelection
+          : goalAgent?.modelSelection;
+    // The goal editor names no status when it leaves an active or paused goal
+    // as it is.
+    const startsGoalWork =
+      event.payload.status === "active" ||
+      (thread.goal === null &&
+        event.payload.status === undefined &&
+        event.payload.objective !== undefined);
     // Providers that start the goal's work as a turn of their own (Claude)
     // run it on the model a turn to this agent would use.
     const goalHolderSessionKey = participantSessionKey(event.payload.threadId, goalHolderId);
     const goalModelSelection =
-      ownModelSelection ??
+      savedModelSelection ??
       threadModelSelections.get(goalHolderSessionKey) ??
-      thread.participants.find((entry) => entry.id === goalHolderId)?.modelSelection ??
+      goalAgent?.modelSelection ??
       thread.modelSelection;
     agentGitGuardLookup.clearPendingGoal(
       participantSessionKey(event.payload.threadId, goalHolderId),
     );
     yield* ensureSessionForThread(event.payload.threadId, event.payload.createdAt, {
       participantId: goalHolderId,
-      ...(ownModelSelection !== undefined ? { modelSelection: ownModelSelection } : {}),
+      ...(savedModelSelection !== undefined ? { modelSelection: savedModelSelection } : {}),
+      goalStart: startsGoalWork,
     })
       .pipe(
         // Remembered as a turn's selection is, so a later restart (an access
         // change) keeps the agent the goal moved the thread to.
         Effect.tap(() =>
           Effect.sync(() => {
-            if (ownModelSelection !== undefined) {
-              threadModelSelections.set(
-                participantSessionKey(event.payload.threadId, null),
-                ownModelSelection,
-              );
+            if (savedModelSelection !== undefined) {
+              threadModelSelections.set(goalHolderSessionKey, savedModelSelection);
             }
           }),
         ),
