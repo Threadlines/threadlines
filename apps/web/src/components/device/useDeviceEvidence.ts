@@ -20,6 +20,7 @@ import {
 } from "@threadlines/client-runtime/device";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { blobToDataUrl } from "~/lib/pictureBytes";
 import type { PinnedBeforeCapture, VisualDiffComparison } from "../browser/BrowserVisualDiff";
 import { openExpandedImagePreview } from "../chat/ExpandedImagePreview";
 import { toastManager } from "../ui/toast";
@@ -29,7 +30,6 @@ import {
   attachDeviceScreenshotToComposer,
   attachDeviceTextToComposer,
   attachDeviceVisualDiffPairToComposer,
-  blobToDataUrl,
   type DeviceComposerAttachResult,
   deviceContextUrl,
   downloadDeviceScreenshot,

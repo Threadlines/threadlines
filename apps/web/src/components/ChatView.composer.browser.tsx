@@ -2384,6 +2384,52 @@ describe("ChatView (full app): composer", () => {
     }
   });
 
+  it("puts a drawing on a pasted picture in that picture's place", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-draw-on-picture" as MessageId,
+        targetText: "draw on it",
+      }),
+    });
+    const draftNow = () => useComposerDraftStore.getState().getComposerDraft(THREAD_REF);
+
+    try {
+      const input = await waitForElement(
+        () =>
+          document.querySelector<HTMLInputElement>('input[type="file"][multiple]:not([accept])'),
+        "The attach-files picker did not render.",
+      );
+      const canvas = document.createElement("canvas");
+      canvas.width = 320;
+      canvas.height = 200;
+      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([blob!], "login.png", { type: "image/png" }));
+      transfer.items.add(new File([blob!], "other.png", { type: "image/png" }));
+      input.files = transfer.files;
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+
+      await page.getByRole("button", { name: "Preview login.png" }).click();
+      await page.getByRole("button", { name: "Draw on this picture" }).click();
+      await page.getByLabelText("Drawing area").click();
+      await page.getByLabelText("Note for the agent").fill("move this up");
+      await page.getByRole("button", { name: "Attach to chat" }).click();
+
+      await vi.waitFor(() => {
+        expect(draftNow()?.attachments.map((entry) => entry.name)).toEqual(["other.png"]);
+        expect(draftNow()?.drawingContexts).toEqual([
+          expect.objectContaining({ note: "move this up", url: "picture:login.png" }),
+        ]);
+      });
+      await expect
+        .element(page.getByRole("button", { name: "Draw on this picture" }))
+        .not.toBeInTheDocument();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("still saves a file attached just before the user leaves the thread", async () => {
     // Reading a file into a data URL takes a moment; hold this one's read open.
     let releaseRead: () => void = () => {};

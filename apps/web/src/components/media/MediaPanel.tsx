@@ -262,6 +262,7 @@ export const MediaPanel = memo(function MediaPanel(props: MediaPanelProps) {
           .map((picture) => ({
             key: mediaEntryKey(picture),
             name: mediaFileName(picture),
+            path: absolutePath(picture),
             detail: describeChange(picture, true),
             load: () => readCurrent(picture),
             ...(picture.change === "modified"

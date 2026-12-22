@@ -247,6 +247,7 @@ import {
   type PickedElementContextDraft,
 } from "~/lib/pickedElementContext";
 import {
+  formatDrawingSource,
   formatParsedDrawingDescriptor,
   type ParsedDrawingContextEntry,
 } from "~/lib/drawingContext";
@@ -6573,7 +6574,7 @@ const UserMessageDrawingInlineLabel = memo(function UserMessageDrawingInlineLabe
         <p className="truncate text-xs font-medium text-foreground">{descriptor}</p>
         {props.entry.url.length === 0 ? null : (
           <p className="mb-1.5 truncate font-mono text-[10px] text-muted-foreground/70">
-            {props.entry.url}
+            {formatDrawingSource(props.entry.url)}
           </p>
         )}
         {props.entry.circled.length === 0 ? null : (

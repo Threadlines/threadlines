@@ -22,6 +22,7 @@ export interface DrawingContext {
   note: string | null;
   /** A PNG data URL of the page with the ink on it. */
   imageDataUrl: string;
+  /** The page, a `device://` screen, or a picture (`pictureDrawingUrl`). */
   url: string;
   /** What the closed strokes went round. Empty for an arrow or a sketch. */
   elements: PickedElementContext[];
@@ -31,6 +32,18 @@ export interface DrawingContextDraft extends DrawingContext {
   id: string;
   threadId: ThreadId;
   createdAt: string;
+}
+
+const PICTURE_URL_PREFIX = "picture:";
+
+/** The address of a drawing on a picture: its path where it has one, else its name. */
+export function pictureDrawingUrl(pathOrName: string): string {
+  return `${PICTURE_URL_PREFIX}${pathOrName.replace(/\s+/g, " ").trim()}`;
+}
+
+/** What was drawn on, as people read it. */
+export function formatDrawingSource(url: string): string {
+  return url.startsWith(PICTURE_URL_PREFIX) ? url.slice(PICTURE_URL_PREFIX.length) : url;
 }
 
 /** The chip's label. A drawing has no name of its own, so it says what it is. */
@@ -58,14 +71,25 @@ const DRAWING_IMAGE_SENTENCE =
   "The attached image is a screenshot of this page with the user's drawing on top.";
 const DEVICE_DRAWING_IMAGE_SENTENCE =
   "The attached image is a screenshot of this device with the user's drawing on top.";
+const PICTURE_DRAWING_IMAGE_SENTENCE =
+  "The attached image is a copy of this picture with the user's drawing on top.";
+const DRAWING_IMAGE_SENTENCES: ReadonlySet<string> = new Set([
+  DRAWING_IMAGE_SENTENCE,
+  DEVICE_DRAWING_IMAGE_SENTENCE,
+  PICTURE_DRAWING_IMAGE_SENTENCE,
+]);
 
 export function formatDrawingContextBlock(context: DrawingContext): string {
   const imageSentence = context.url.startsWith("device://")
     ? DEVICE_DRAWING_IMAGE_SENTENCE
-    : DRAWING_IMAGE_SENTENCE;
+    : context.url.startsWith(PICTURE_URL_PREFIX)
+      ? PICTURE_DRAWING_IMAGE_SENTENCE
+      : DRAWING_IMAGE_SENTENCE;
   const lines = [
     ...(context.note === null ? [] : [`note: ${context.note}`]),
-    `url: ${context.url}`,
+    context.url.startsWith(PICTURE_URL_PREFIX)
+      ? `picture: ${formatDrawingSource(context.url)}`
+      : `url: ${context.url}`,
     ...(context.elements.length === 0
       ? []
       : [
@@ -115,10 +139,13 @@ function parseDrawingContextBlock(block: string): ParsedDrawingContextEntry {
   let circled: string[] = [];
   let inNote = false;
   for (const line of block.split("\n")) {
-    if (line === DRAWING_IMAGE_SENTENCE || line === DEVICE_DRAWING_IMAGE_SENTENCE) {
+    if (DRAWING_IMAGE_SENTENCES.has(line)) {
       inNote = false;
     } else if (line.startsWith("url: ")) {
       url = line.slice("url: ".length);
+      inNote = false;
+    } else if (line.startsWith("picture: ")) {
+      url = pictureDrawingUrl(line.slice("picture: ".length));
       inNote = false;
     } else if (line.startsWith("circled: ")) {
       circled = line.slice("circled: ".length).split("; ");

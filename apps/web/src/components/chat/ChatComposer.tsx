@@ -21,6 +21,11 @@ import type {
 } from "@threadlines/contracts";
 import { resolveFollowUpDelivery, useFollowUpDeliveryStore } from "../../followUpDeliveryStore";
 import { publishComposerImageSupport } from "./composerImageSupport";
+import {
+  type PendingPicture,
+  type PictureDrawing,
+  registerPictureDrawingTarget,
+} from "../markup/pictureDrawingTarget";
 import { type PromptRecall, recallablePrompts, stepPromptRecall } from "./composerPromptRecall";
 import { containsWorkflowKeyword } from "@threadlines/shared/workflowRuns";
 import { ComposerWorkflowKeywordHint } from "./ComposerWorkflowKeywordHint";
@@ -3796,6 +3801,65 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // ------------------------------------------------------------------
   // Imperative handle
   // ------------------------------------------------------------------
+  /** Whether the draft can take one more drawing, or one in place of a picture it holds. */
+  const canAttachDrawing = useCallback(
+    (replaces: PendingPicture | undefined) => {
+      if (!selectedModelSupportsImages) {
+        toastManager.add({
+          type: "error",
+          title: "Selected model doesn't accept images",
+        });
+        return false;
+      }
+      const draftNow = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+      const kept = composerDraftAttachmentCount(draftNow) - (replaces ? 1 : 0);
+      if (kept >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS) {
+        toastManager.add({
+          type: "error",
+          title: `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} items per message.`,
+        });
+        return false;
+      }
+      return true;
+    },
+    [composerDraftTarget, selectedModelSupportsImages],
+  );
+
+  // A drawing made in the picture viewer, which opens from anywhere.
+  const attachPictureDrawing = useEffectEvent((drawing: PictureDrawing) => {
+    const { imageDataUrl, note, url, replaces } = drawing;
+    if (!activeThread || !canAttachDrawing(replaces)) return false;
+    const stamp = {
+      id: randomUUID(),
+      threadId: activeThread.id,
+      createdAt: new Date().toISOString(),
+    };
+    const drawings = drawingContextsRef.current;
+    const redrawn =
+      replaces?.kind === "drawing" ? drawings.find((entry) => entry.id === replaces.id) : undefined;
+    commitDrawingContexts(
+      redrawn
+        ? drawings.map((entry) =>
+            entry === redrawn ? { ...entry, ...stamp, imageDataUrl, note } : entry,
+          )
+        : [...drawings, { ...stamp, imageDataUrl, note, url, elements: [] }],
+    );
+    if (replaces?.kind === "attachment") {
+      removeComposerAttachmentFromDraft(replaces.id);
+    }
+    focusComposer();
+    return true;
+  });
+  const canAttachPictureDrawing = useEffectEvent(canAttachDrawing);
+  useEffect(
+    () =>
+      registerPictureDrawingTarget({
+        canAttach: (replaces) => canAttachPictureDrawing(replaces),
+        attach: (drawing) => attachPictureDrawing(drawing),
+      }),
+    [],
+  );
+
   useImperativeHandle(
     composerRef,
     () => ({
@@ -3896,22 +3960,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         }
       },
       addDrawingContext: (context: DrawingContext) => {
-        if (!activeThread) return;
-        if (!selectedModelSupportsImages) {
-          toastManager.add({
-            type: "error",
-            title: "Selected model doesn't accept images",
-          });
-          return;
-        }
-        const draftNow = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
-        if (composerDraftAttachmentCount(draftNow) >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS) {
-          toastManager.add({
-            type: "error",
-            title: `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} items per message.`,
-          });
-          return;
-        }
+        if (!activeThread || !canAttachDrawing(undefined)) return;
         commitDrawingContexts([
           ...drawingContextsRef.current,
           {
@@ -3979,6 +4028,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     }),
     [
       activeThread,
+      canAttachDrawing,
       routeThreadRef,
       addComposerDraftTerminalContext,
       addComposerDraftTranscriptHighlightContext,
@@ -4474,7 +4524,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                               previewUrl={attachment.previewUrl}
                               onExpand={() => {
                                 const preview = buildExpandedImagePreview(
-                                  composerAttachments,
+                                  composerAttachments.map((entry) => ({
+                                    ...entry,
+                                    pending: { kind: "attachment" as const, id: entry.id },
+                                  })),
                                   attachment.id,
                                 );
                                 if (!preview) return;

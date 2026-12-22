@@ -5,7 +5,9 @@ import {
   extractTrailingDrawingContexts,
   formatDrawingContextBlock,
   formatDrawingDescriptor,
+  formatDrawingSource,
   formatParsedDrawingDescriptor,
+  pictureDrawingUrl,
   type DrawingContext,
 } from "./drawingContext";
 import type { PickedElementContext } from "./pickedElementContext";
@@ -130,6 +132,21 @@ describe("extractTrailingDrawingContexts", () => {
         },
       ],
     });
+  });
+
+  it("names the picture a drawing was made on and reads it back", () => {
+    const url = pictureDrawingUrl("/Users/me/Desktop/shots/my home\npage.png");
+    const prompt = appendDrawingContextsToPrompt("tighten this", [
+      drawing({ url, note: "too much space", elements: [] }),
+    ]);
+
+    expect(prompt).toContain("picture: /Users/me/Desktop/shots/my home page.png");
+    expect(prompt).toContain("copy of this picture with the user's drawing on top");
+    expect(extractTrailingDrawingContexts(prompt)).toEqual({
+      promptText: "tighten this",
+      contexts: [{ note: "too much space", url, circled: [] }],
+    });
+    expect(formatDrawingSource(url)).toBe("/Users/me/Desktop/shots/my home page.png");
   });
 
   it("leaves a prompt without blocks untouched", () => {
