@@ -213,6 +213,41 @@ describe("download caches", () => {
     }),
   );
 
+  it.effect("counts only what comes free of a cache that projects share", () =>
+    Effect.gen(function* () {
+      const { home, source } = yield* setUp();
+      const uv = NodePath.join(home, ".cache/uv");
+      const npm = NodePath.join(home, ".npm");
+      put(NodePath.join(uv, "archive-v0/x"));
+      put(NodePath.join(npm, "_cacache/tmp/x"));
+      const { requests } = yield* source.collect;
+      assert.deepStrictEqual(
+        requests.map(({ key, count }) => [key, count]),
+        [
+          ["cache:npm", "allocated"],
+          ["cache:uv", "freed"],
+        ],
+      );
+      const { items } = yield* describeSource(
+        source,
+        new Map([
+          [
+            "cache:uv",
+            size(uv, 2, {
+              exact: false,
+              children: [
+                { ...folderSize(NodePath.join(uv, "archive-v0"), 2), exact: false },
+                folderSize(NodePath.join(uv, "wheels-v5"), 1),
+              ],
+            }),
+          ],
+        ]),
+      );
+      assert.strictEqual(items[0]?.item.bytes, 2 * GB);
+      assert.isTrue(items[0]?.item.upTo);
+    }),
+  );
+
   it("knows the folders on Windows", () => {
     const host = hostAt("C:\\Users\\me", "win32", {
       LOCALAPPDATA: "C:\\Users\\me\\AppData\\Local",

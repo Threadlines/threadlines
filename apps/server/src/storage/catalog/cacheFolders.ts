@@ -55,6 +55,8 @@ export interface CacheFolder {
   /** What the tool writes at the top of such a folder. A folder with anything else stays. */
   readonly entry?: RegExp;
   readonly tools: ReadonlyArray<ToolMatch>;
+  /** Projects link to its files or clone them, so only what nothing shares comes free. */
+  readonly shared?: boolean;
 }
 
 /** What the system itself drops into any folder. */
@@ -133,6 +135,7 @@ export const DOWNLOAD_CACHES: ReadonlyArray<CacheFolder> = [
     child:
       /^(?:archive|binaries|builds|built-wheels|environments|files|flat-index|git|interpreter|python|sdists|simple|wheels)-v\d+$/u,
     tools: [UV],
+    shared: true,
   },
   {
     id: "node-gyp",
@@ -290,7 +293,10 @@ export function cacheFolderSource(
     const children = (size?.children ?? []).filter((child) =>
       entry.folder.child.test(NodePath.basename(child.path)),
     );
-    return { children, bytes: sumBytes(children.map((child) => child.bytes)) };
+    const sum = sumBytes(children.map((child) => child.bytes));
+    // A file linked from two of them counts in both, and once in the whole.
+    const bytes = sum === null || size?.bytes == null ? sum : Math.min(sum, size.bytes);
+    return { children, bytes, upTo: children.some((child) => !child.exact) };
   };
 
   const clearOne = (entry: FoundFolder, size: MeasuredSize | undefined) =>
@@ -365,18 +371,19 @@ export function cacheFolderSource(
           requests: found.map(({ folder, root }) => ({
             key: key(folder.id),
             path: root,
-            count: "allocated" as const,
+            count: folder.shared ? ("freed" as const) : ("allocated" as const),
             children: true,
           })),
           describe: (all) => {
             const lines: SourceLine[] = [];
             const items: SourceItem[] = [];
             const shared: Array<{ part: StoragePart; lineId: string }> = [];
+            let sharedUpTo = false;
             for (const entry of found) {
               const { folder, root } = entry;
               const size = all.get(key(folder.id));
               if (!size || size.missing) continue;
-              const { bytes } = sizes(entry, size);
+              const { bytes, upTo } = sizes(entry, size);
               if (bytes !== null && bytes < WORTH_A_LINE) continue;
               const lineId = key(folder.id);
               // The whole folder is the line. What can be cleared may be less.
@@ -398,10 +405,12 @@ export function cacheFolderSource(
                     detail: folder.detail,
                     bytes,
                     parts: [],
+                    ...(upTo ? { upTo } : {}),
                   },
                   lineIds: [lineId],
                 });
               } else {
+                if (upTo) sharedUpTo = true;
                 shared.push({
                   part: { id: folder.id, title: folder.title, bytes, selectable: true },
                   lineId,
@@ -418,6 +427,7 @@ export function cacheFolderSource(
                   detail: words.detail,
                   bytes: sumBytes(shared.map(({ part }) => part.bytes)),
                   parts: shared.map(({ part }) => part),
+                  ...(sharedUpTo ? { upTo: true } : {}),
                   ...(words.action ? { action: words.action } : {}),
                 },
                 lineIds: shared.map(({ lineId }) => lineId),
