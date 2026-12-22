@@ -1,4 +1,5 @@
 import type { EnvironmentId, FleetUpdateStatus } from "@threadlines/contracts";
+import { compareSemverVersions } from "@threadlines/shared/semver";
 
 // Relay reconnects can wait 30 seconds and then 60 more. Leave time
 // for the desktop to return and send a fresh snapshot after the second try.
@@ -76,6 +77,10 @@ export function restartMessage(
   if (last?.outcome === "unconfirmed") {
     // The desktop can explain why this install failed after its server returns.
     if (status?.desktop?.error === "install" && status.desktop.version === last.version) {
+      return null;
+    }
+    // A later update already took this computer past the one in doubt.
+    if (status?.desktop && compareSemverVersions(status.desktop.currentVersion, last.version) > 0) {
       return null;
     }
     return `Couldn't confirm the update to ${last.version}. Check Threadlines on ${label} before trying again.`;

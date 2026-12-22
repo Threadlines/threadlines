@@ -843,7 +843,8 @@ describe("ChatView (full app): Fleet and computer links", () => {
           .getState()
           .patch(environmentId, { serverConfig: config, serverConfigStale: false });
         const software = page.getByTestId("fleet-software");
-        const schedule = software.getByRole("button", { name: "Update Threadlines when idle" });
+        const schedule = page.getByRole("button", { name: "Update Threadlines when idle" });
+        await software.getByRole("button", { name: "Download", exact: true }).click();
         await expect.element(schedule).toBeVisible();
         await schedule.click();
         const dialog = page.getByTestId("idle-update-review");
@@ -872,7 +873,8 @@ describe("ChatView (full app): Fleet and computer links", () => {
           environmentId,
           command: { action: "cancelIdle", requestId: "idle" },
         });
-        await software.getByRole("button", { name: "Update Codex when idle" }).click();
+        await software.getByRole("button", { name: "Update", exact: true }).click();
+        await page.getByRole("button", { name: "Update Codex when idle" }).click();
         await dialog.getByRole("button", { name: "Schedule update", exact: true }).click();
         await expect.element(row).toMatchTextContent("Codex 0.178.0 when idle");
         expect(requests[2]).toEqual({
@@ -1005,7 +1007,7 @@ describe("ChatView (full app): Fleet and computer links", () => {
       const runtime = useSavedEnvironmentRuntimeStore.getState();
       runtime.patch(environmentId, { serverConfig: config, serverConfigStale: false });
       const app = page.getByTestId("fleet-desktop");
-      await expect.element(app).toMatchTextContent("0.8.2 is available.");
+      await expect.element(app).toMatchTextContent("0.8.2 available");
       await app.getByRole("button", { name: "Download", exact: true }).click();
       await expect
         .element(page.getByText("Download Threadlines 0.8.2 on Windows PC?"))
@@ -1124,6 +1126,9 @@ describe("ChatView (full app): Fleet and computer links", () => {
         const app = page.getByTestId("fleet-desktop");
         await expect.element(app).toMatchTextContent("1 active thread (Fix login)");
         await expect.element(app).toMatchTextContent("Continue after a restart is on.");
+        await expect
+          .element(app.getByRole("button", { name: "Update Threadlines when idle" }))
+          .toBeVisible();
         const forceButton = app.getByRole("button", { name: "Restart anyway", exact: true });
         await expect.element(forceButton).toBeVisible();
         await forceButton.click();

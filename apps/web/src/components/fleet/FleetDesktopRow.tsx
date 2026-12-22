@@ -31,6 +31,7 @@ import {
 import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
 import { IdleUpdateButton } from "./FleetIdleUpdate";
+import { FleetSoftwareRow } from "./FleetSoftwareRow";
 import { fleetAgents } from "./fleetSoftware.logic";
 import {
   FLEET_RECONNECT_WAIT_MS,
@@ -41,36 +42,37 @@ import {
 } from "./fleetRestart";
 import { desktopQuery, useDesktopCommand } from "./fleetDesktopUpdates";
 
-function describe(desktop: FleetDesktopStatus) {
-  if (desktop.checking) return "Checking the downloaded version...";
+/** How the app stands in a few words, or the sentence that says what went wrong. */
+function describe(desktop: FleetDesktopStatus): { status?: string; problem?: string } {
+  if (desktop.checking) return { status: "Checking the downloaded version..." };
   if (desktop.error === "download" && desktop.stage === "available")
-    return `Couldn't download ${desktop.version}. Try again.`;
+    return { problem: `Couldn't download ${desktop.version}. Try again.` };
   if (desktop.error === "install" && desktop.stage === "available")
-    return `The installer for ${desktop.version} is missing. Download it again.`;
+    return { problem: `The installer for ${desktop.version} is missing. Download it again.` };
   if (desktop.error === "install" && desktop.stage === "downloaded")
-    return `Couldn't install ${desktop.version}. The download is still available.`;
+    return {
+      problem: `Couldn't install ${desktop.version}. The download is still available.`,
+    };
   switch (desktop.stage) {
     case "checking":
-      return "Checking for updates...";
+      return { status: "Checking for updates..." };
     case "current":
-      return "Up to date.";
+      return { status: "Up to date" };
     case "available":
-      return `${desktop.version} is available.`;
+      return { status: `${desktop.version} available` };
     case "downloading":
-      return `Downloading ${desktop.version}${desktop.percent === null ? "..." : ` (${Math.floor(desktop.percent)}%)`}`;
+      return {
+        status: `Downloading ${desktop.version}${desktop.percent === null ? "..." : ` (${Math.floor(desktop.percent)}%)`}`,
+      };
     case "downloaded":
-      return `${desktop.version} is ready to install.`;
+      return { status: `${desktop.version} ready` };
     case "restarting":
-      return "Restarting Threadlines...";
+      return { status: "Restarting Threadlines..." };
     case "error":
-      return "The last update failed. Check again.";
+      return { problem: "The last update failed. Check again." };
     case "idle":
-      return "Check for a new version.";
+      return {};
   }
-}
-
-export function threadlinesVersionTitle(version: string) {
-  return `${placeById("fleet.threadlines").title} ${version}`;
 }
 
 export function FleetDesktopRow({
@@ -121,10 +123,11 @@ export function FleetDesktopRow({
     if (pending) return <SettingsRow place="fleet.threadlines" description={receipt} />;
     if (supported && query.isError)
       return (
-        <SettingsRow
+        <FleetSoftwareRow
           place="fleet.threadlines"
-          title={threadlinesVersionTitle(config.environment.serverVersion)}
-          description="Couldn't reach the desktop updater."
+          name={placeById("fleet.threadlines").title}
+          version={config.environment.serverVersion}
+          note="Couldn't reach the desktop updater."
           control={
             <Button size="xs" variant="outline" onClick={() => void query.refetch()}>
               Try again
@@ -214,47 +217,56 @@ export function FleetDesktopRow({
             ? `Waiting for ${status.blockers.join(", ")}. Update ${label} or allow restarting with active work on ${label} in Fleet, or wait until idle.`
             : `Waiting for ${status.blockers.join(", ")}. Finish work or close busy terminals on ${label} first.`
       : "";
+  const standing = describe(desktop);
+  const idleUpdate =
+    config.fleetIdleUpdates &&
+    !failedMoves.length &&
+    desktop.version &&
+    desktop.offerId &&
+    (ready || desktop.stage === "available")
+      ? {
+          id,
+          label,
+          nightly: desktop.channel === "nightly",
+          target: {
+            kind: "app" as const,
+            offerId: desktop.offerId,
+            currentVersion: desktop.currentVersion,
+            version: desktop.version,
+          },
+        }
+      : null;
   return (
-    <SettingsRow
+    <FleetSoftwareRow
       place="fleet.threadlines"
       data-testid="fleet-desktop"
-      title={threadlinesVersionTitle(desktop.currentVersion)}
-      description={
-        <span aria-live="polite">
-          {[
-            describe(desktop),
-            !status.allowed
-              ? `Ask the owner of ${label} to allow app updates for this device in Fleet.`
-              : hasPendingIdleUpdate(status.idleUpdate)
-                ? null
-                : blockers,
-            receipt,
-          ]
-            .filter(Boolean)
-            .join(" ")}
-        </span>
-      }
-      status={desktop.channel === "nightly" ? "Nightly" : "Stable"}
+      name={placeById("fleet.threadlines").title}
+      version={desktop.currentVersion}
+      status={standing.status ?? null}
+      details={[
+        // A newer version on the line already shows which channel it is from.
+        standing.status && desktop.stage !== "current"
+          ? null
+          : desktop.channel === "nightly"
+            ? "Nightly"
+            : "Stable",
+      ]}
+      note={[
+        standing.problem,
+        !status.allowed
+          ? `Ask the owner of ${label} to allow app updates for this device in Fleet.`
+          : hasPendingIdleUpdate(status.idleUpdate)
+            ? null
+            : blockers,
+        receipt,
+      ]
+        .filter(Boolean)
+        .join(" ")}
       control={
         !status.allowed || running ? null : (
           <div className="flex flex-wrap items-center gap-2 sm:justify-end">
-            {config.fleetIdleUpdates &&
-            !failedMoves.length &&
-            desktop.version &&
-            desktop.offerId &&
-            (ready || desktop.stage === "available") ? (
-              <IdleUpdateButton
-                id={id}
-                label={label}
-                nightly={desktop.channel === "nightly"}
-                target={{
-                  kind: "app",
-                  offerId: desktop.offerId,
-                  currentVersion: desktop.currentVersion,
-                  version: desktop.version,
-                }}
-              />
-            ) : null}
+            {/* Busy: waiting is one of the ways forward. Otherwise the review offers it. */}
+            {idleUpdate && ready && blocked ? <IdleUpdateButton {...idleUpdate} size="xs" /> : null}
             {ready && blocked ? (
               needsDecision ? (
                 <Button
@@ -365,6 +377,9 @@ export function FleetDesktopRow({
               >
                 Cancel
               </AlertDialogClose>
+              {idleUpdate && !forcing ? (
+                <IdleUpdateButton {...idleUpdate} onSchedule={() => setOffer(null)} />
+              ) : null}
               <Button
                 variant={forcing ? "destructive" : "default"}
                 disabled={running || (offer.action === "restart" && restartBlocked)}
@@ -382,6 +397,6 @@ export function FleetDesktopRow({
           </AlertDialogPopup>
         </AlertDialog>
       ) : null}
-    </SettingsRow>
+    </FleetSoftwareRow>
   );
 }

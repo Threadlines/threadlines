@@ -41,12 +41,15 @@ export function ProviderUpdatePopover({
   liveProvider,
   displayName,
   controls,
+  manualOn,
   trigger,
 }: {
   readonly liveProvider: ServerProvider | undefined;
   readonly displayName: string;
   /** Omit for manual instructions on a computer that cannot run this update. */
   readonly controls?: ProviderUpdateControls;
+  /** The computer to run those instructions on, when it may not be this one. */
+  readonly manualOn?: string;
   /** The element that opens the popover (a version tag or an Update button). */
   readonly trigger: ReactElement;
 }) {
@@ -97,6 +100,7 @@ export function ProviderUpdatePopover({
               )}
             >
               {versionAdvisory.detail}
+              {manualOn ? ` Update manually on ${manualOn}.` : null}
             </p>
             {liveProvider?.community ? (
               // A community agent: the new version is as unreviewed as the old.

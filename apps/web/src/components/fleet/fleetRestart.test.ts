@@ -58,3 +58,23 @@ it("needs the same receipt and running version, including after a sleeping phone
   expect(restartResolved({ ...status, lastRestart: null }, pending, 1000)).toBe(true);
   expect(restartMessage(status, null, 95_000, "Mac")).toBe("Updated to 2.");
 });
+
+it("drops an unconfirmed update once the computer runs a newer version", () => {
+  const message = (currentVersion: string) =>
+    restartMessage(
+      {
+        ...status,
+        desktop: { ...status.desktop!, currentVersion },
+        lastRestart: {
+          requestId: "old",
+          version: "0.15.1-nightly.20261220.485",
+          outcome: "unconfirmed",
+        },
+      },
+      null,
+      95_000,
+      "Mac",
+    );
+  expect(message("0.15.1-nightly.20261219.480")).toContain("Couldn't confirm the update");
+  expect(message("0.15.3-nightly.20261222.498")).toBeNull();
+});
