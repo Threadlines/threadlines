@@ -252,6 +252,85 @@ describe("decider verification", () => {
     expect(archiveEvents.some((e) => e.type === "thread.verification-cancelled")).toBe(true);
   });
 
+  it("lets the user keep or undo test edits once, and never restarts a stopped wait", async () => {
+    const seeded = await seedProjectAndThread();
+    const decide = (
+      readModel: OrchestrationReadModel,
+      command: Parameters<typeof decideOrchestrationCommand>[0]["command"],
+    ) => Effect.runPromise(decideOrchestrationCommand({ command, readModel }));
+    const keep = {
+      type: "thread.verification.tests.keep",
+      commandId: CommandId.make("cmd-keep"),
+      threadId: THREAD,
+      runId: RUN_1,
+      createdAt: NOW,
+    } as const;
+
+    for (const [exitCode, status] of [
+      [0, "passed"],
+      [1, "failed"],
+    ] as const) {
+      const undecided = await applyEvents(
+        seeded,
+        makeEvent("thread.verification-started", "thread", THREAD, {
+          threadId: THREAD,
+          run: makeRun({
+            status: "failed",
+            exitCode,
+            failureCause: "tests_changed",
+            changedTests: [{ path: "a.test.ts", turnId: TURN_1 }],
+          }),
+        }),
+      );
+      const kept = await decide(undecided, keep);
+      expect(kept).toMatchObject({
+        type: "thread.verification-finished",
+        payload: { status, exitCode, testsDecision: "kept", failureCause: null },
+      });
+      const decided = await applyEvents(undecided, kept as OrchestrationEvent);
+      await expect(decide(decided, keep)).rejects.toThrow("already kept or undid");
+
+      const undo = {
+        type: "thread.verification.run",
+        commandId: CommandId.make("cmd-undo"),
+        threadId: THREAD,
+        undoTestsOfRunId: RUN_1,
+        createdAt: NOW,
+      } as const;
+      expect(await decide(undecided, undo)).toMatchObject({
+        type: "thread.verification-requested",
+        payload: { scriptId: "verify", undoTestsOfRunId: RUN_1 },
+      });
+      // An undo elsewhere already started a newer check: this card is out of date.
+      const superseded = await applyEvents(
+        undecided,
+        makeEvent("thread.verification-started", "thread", THREAD, {
+          threadId: THREAD,
+          run: makeRun({ runId: VerificationRunId.make("vrun-2") }),
+        }),
+      );
+      await expect(decide(superseded, keep)).rejects.toThrow("newer check");
+      await expect(decide(superseded, undo)).rejects.toThrow("newer check");
+    }
+
+    const stopped = await applyEvents(
+      seeded,
+      makeEvent("thread.verification-started", "thread", THREAD, {
+        threadId: THREAD,
+        run: makeRun({ status: "cancelled", waitingForSetup: true }),
+      }),
+    );
+    await expect(
+      decide(stopped, {
+        type: "thread.verification.start",
+        commandId: CommandId.make("cmd-start-again"),
+        threadId: THREAD,
+        run: makeRun(),
+        createdAt: NOW,
+      }),
+    ).rejects.toThrow("no longer running");
+  });
+
   it("cancels live verification when checkpoint revert is requested", async () => {
     const base = await seedProjectAndThread();
     const withRunning = await applyEvents(

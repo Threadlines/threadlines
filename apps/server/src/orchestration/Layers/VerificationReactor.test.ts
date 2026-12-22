@@ -16,8 +16,9 @@ import {
   VerificationRunId,
 } from "@threadlines/contracts";
 import {
-  appendVerificationRun,
-  updateVerificationRun,
+  applyVerificationEvent,
+  verificationFixMessageId,
+  type VerificationEvent,
 } from "@threadlines/shared/threadVerification";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -26,13 +27,17 @@ import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
 
+import { CheckpointRevert, type TurnPaths } from "../../checkpointing/Services/CheckpointRevert.ts";
 import { ProjectionThreadRepository } from "../../persistence/Services/ProjectionThreads.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
+import { setupProcessId } from "../../project/setupStatus.ts";
+import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import {
   VerificationRunner,
   type VerificationExecInput,
   type VerificationExecResult,
 } from "../../verification/VerificationRunner.ts";
+import { WorkspaceEntries } from "../../workspace/Services/WorkspaceEntries.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { makeVerificationReactor } from "./VerificationReactor.ts";
@@ -154,6 +159,9 @@ interface HarnessOptions {
   }>;
   readonly onRun?: (input: VerificationExecInput) => VerificationExecResult;
   readonly startupThreadIds?: ReadonlyArray<ThreadId>;
+  readonly packagesMissing?: boolean;
+  /** Why the test edits can't be undone. */
+  readonly undoFailure?: string;
 }
 
 const makeHarness = (options: HarnessOptions = {}) =>
@@ -161,6 +169,7 @@ const makeHarness = (options: HarnessOptions = {}) =>
     const pubsub = yield* PubSub.unbounded<OrchestrationEvent>();
     const dispatched: OrchestrationCommand[] = [];
     const runnerCalls: VerificationExecInput[] = [];
+    const undone: Array<ReadonlyArray<TurnPaths>> = [];
     const state = {
       project: options.project ?? makeProject(),
       thread: options.thread ?? makeThread(),
@@ -180,7 +189,10 @@ const makeHarness = (options: HarnessOptions = {}) =>
             ) {
               state.thread = {
                 ...state.thread,
-                verification: appendVerificationRun(state.thread.verification, command.run),
+                verification: applyVerificationEvent(state.thread.verification, {
+                  type: "thread.verification-started",
+                  payload: command,
+                } as unknown as VerificationEvent),
               };
             } else if (
               command.type === "thread.verification.finish" &&
@@ -188,22 +200,10 @@ const makeHarness = (options: HarnessOptions = {}) =>
             ) {
               state.thread = {
                 ...state.thread,
-                verification: updateVerificationRun(
-                  state.thread.verification,
-                  command.runId,
-                  (entry) => ({
-                    ...entry,
-                    status: command.status,
-                    finishedAt: command.finishedAt,
-                    durationMs: command.durationMs,
-                    exitCode: command.exitCode,
-                    timedOut: command.timedOut,
-                    outputTail: command.outputTail,
-                    willRetry: command.willRetry,
-                    retryMessageId: command.retryMessageId ?? null,
-                    exhaustedReason: command.exhaustedReason ?? null,
-                  }),
-                ),
+                verification: applyVerificationEvent(state.thread.verification, {
+                  type: "thread.verification-finished",
+                  payload: command,
+                } as unknown as VerificationEvent),
               };
             }
             return { sequence: seq++ };
@@ -243,7 +243,17 @@ const makeHarness = (options: HarnessOptions = {}) =>
               outputTail: "ok",
             };
           }),
+        packagesMissing: () => Effect.succeed(options.packagesMissing === true),
       }),
+      Layer.mock(CheckpointRevert)({
+        undoTurnPaths: ({ edits }) =>
+          Effect.sync(() => {
+            undone.push(edits);
+            return options.undoFailure ?? null;
+          }),
+      }),
+      Layer.mock(WorkspaceEntries)({ invalidate: () => Effect.void }),
+      Layer.mock(VcsStatusBroadcaster)({ refreshLocalStatus: () => Effect.succeed({} as never) }),
     );
 
     const reactor = yield* makeVerificationReactor.pipe(Effect.provide(layer));
@@ -279,7 +289,7 @@ const makeHarness = (options: HarnessOptions = {}) =>
         yield* Effect.yieldNow;
       });
 
-    return { reactor, state, dispatched, runnerCalls, emit };
+    return { reactor, state, dispatched, runnerCalls, undone, emit };
   });
 
 describe("VerificationReactor", () => {
@@ -549,7 +559,10 @@ describe("VerificationReactor", () => {
       ),
   );
 
-  it.effect("stops retrying with no_changes when a git retry turn changed zero files", () =>
+  it.effect.each([
+    { passedBefore: true, exhaustedReason: "no_changes", failureCause: undefined },
+    { passedBefore: false, exhaustedReason: undefined, failureCause: "unresolved" },
+  ])("stops when a git retry turn changed zero files (passed before: $passedBefore)", (expected) =>
     Effect.scoped(
       Effect.gen(function* () {
         const retryMsgId = MessageId.make("retry-msg-1");
@@ -588,6 +601,17 @@ describe("VerificationReactor", () => {
             ],
             verification: {
               paused: false,
+              ...(expected.passedBefore
+                ? {
+                    standing: {
+                      outcome: "passed" as const,
+                      command: "pnpm test",
+                      cwd: "/tmp/verify-repo",
+                      turnId: TURN_1,
+                      at: NOW,
+                    },
+                  }
+                : {}),
               runs: [
                 {
                   runId: VerificationRunId.make("prev-run"),
@@ -633,9 +657,252 @@ describe("VerificationReactor", () => {
           { type: "thread.verification.finish" }
         >;
         expect(finish.willRetry).toBe(false);
-        expect(finish.exhaustedReason).toBe("no_changes");
+        expect(finish.exhaustedReason).toBe(expected.exhaustedReason);
+        expect(finish.failureCause).toBe(expected.failureCause);
       }),
     ),
+  );
+
+  /** A turn that edited a test, started by `messageId`, whose check exits with `exitCode`. */
+  const checkTestEdit = (
+    input: { readonly messageId: string; readonly exitCode: number } & Pick<
+      HarnessOptions,
+      "undoFailure"
+    >,
+  ) =>
+    Effect.gen(function* () {
+      const messageId = MessageId.make(input.messageId);
+      const thread = makeThread();
+      const h = yield* makeHarness({
+        thread: {
+          ...thread,
+          messages: [
+            {
+              id: messageId,
+              role: "user",
+              text: "Go",
+              turnId: TURN_1,
+              streaming: false,
+              createdAt: NOW,
+              updatedAt: NOW,
+            },
+          ],
+          checkpoints: [
+            {
+              ...thread.checkpoints[0]!,
+              checkpointTurnCount: 3,
+              files: [
+                { path: "src/app.ts", kind: "modified", additions: 4, deletions: 1 },
+                {
+                  path: "src/app.test.ts",
+                  previousPath: "src/old.test.ts",
+                  kind: "modified",
+                  additions: 1,
+                  deletions: 1,
+                },
+              ],
+            },
+          ],
+        },
+        turnRows: [{ turnId: TURN_1, pendingMessageId: messageId, state: "completed" }],
+        onRun: () => ({
+          exitCode: input.exitCode,
+          timedOut: false,
+          cancelled: false,
+          durationMs: 5,
+          outputTail: "done",
+        }),
+        ...(input.undoFailure ? { undoFailure: input.undoFailure } : {}),
+      });
+      yield* h.reactor.ensureTurnVerified(THREAD, TURN_1);
+      yield* h.reactor.drain;
+      return h;
+    });
+
+  it.effect("holds a fix turn's result for the user when it edited a test, whatever it was", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        for (const exitCode of [0, 1]) {
+          const h = yield* checkTestEdit({
+            messageId: verificationFixMessageId("vrun-0", "key"),
+            exitCode,
+          });
+          expect(h.dispatched.map((c) => c.type)).toEqual([
+            "thread.verification.start",
+            "thread.verification.finish",
+          ]);
+          expect(h.state.thread.verification?.runs[0]).toMatchObject({
+            status: "failed",
+            exitCode,
+            failureCause: "tests_changed",
+            changedTests: [{ path: "src/app.test.ts" }],
+          });
+        }
+        // A turn the user asked for may change tests: it passes or retries as ever.
+        const normal = yield* checkTestEdit({ messageId: "msg-1", exitCode: 0 });
+        expect(normal.state.thread.verification?.runs[0]?.status).toBe("passed");
+
+        // Moving on to other work keeps the question open. Working on that test settles it.
+        const later = yield* checkTestEdit({
+          messageId: verificationFixMessageId("vrun-0", "key"),
+          exitCode: 0,
+        });
+        for (const [turn, path, status] of [
+          [4, "src/other.ts", "failed"],
+          [5, "src/app.test.ts", "passed"],
+        ] as const) {
+          const turnId = TurnId.make(`turn-${turn}`);
+          const { thread } = later.state;
+          later.state.thread = {
+            ...thread,
+            latestTurn: { ...thread.latestTurn!, turnId },
+            checkpoints: [
+              ...thread.checkpoints,
+              {
+                ...thread.checkpoints[0]!,
+                turnId,
+                checkpointTurnCount: turn,
+                files: [{ path, kind: "modified", additions: 1, deletions: 1 }],
+              },
+            ],
+          };
+          later.state.turnRows = [
+            ...later.state.turnRows,
+            { turnId, pendingMessageId: MessageId.make(`msg-${turn}`), state: "completed" },
+          ];
+          yield* later.reactor.ensureTurnVerified(THREAD, turnId);
+          yield* later.reactor.drain;
+          expect(later.state.thread.verification?.runs.at(-1)).toMatchObject({ turnId, status });
+        }
+        yield* later.emit({
+          aggregateKind: "thread",
+          aggregateId: THREAD,
+          type: "thread.verification-requested",
+          payload: { threadId: THREAD, requestedAt: NOW },
+        });
+        yield* later.reactor.drain;
+        expect(later.runnerCalls).toHaveLength(4);
+        expect(later.state.thread.verification?.runs.at(-1)?.status).toBe("passed");
+      }),
+    ),
+  );
+
+  it.effect("undoes only the test edits and checks again, or says why it couldn't", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        for (const undoFailure of [undefined, "This file changed since that turn: a.test.ts"]) {
+          const h = yield* checkTestEdit({
+            messageId: verificationFixMessageId("vrun-0", "key"),
+            exitCode: 0,
+            ...(undoFailure ? { undoFailure } : {}),
+          });
+          const undoTestsOfRunId = h.state.thread.verification!.runs[0]!.runId;
+          yield* h.emit({
+            aggregateKind: "thread",
+            aggregateId: THREAD,
+            type: "thread.verification-requested",
+            payload: { threadId: THREAD, undoTestsOfRunId, requestedAt: NOW },
+          });
+          yield* h.reactor.drain;
+
+          expect(h.undone).toEqual([
+            [{ turnId: TURN_1, paths: ["src/app.test.ts", "src/old.test.ts"] }],
+          ]);
+          if (undoFailure) {
+            expect(h.runnerCalls).toHaveLength(1);
+            expect(h.dispatched.at(-1)).toMatchObject({
+              type: "thread.verification.tests.undo.fail",
+              runId: undoTestsOfRunId,
+              detail: undoFailure,
+            });
+            continue;
+          }
+          expect(h.state.thread.verification?.runs.at(-1)).toMatchObject({
+            status: "passed",
+            trigger: "manual",
+            testsDecision: "undone",
+          });
+          // Decided once: running it again and again doesn't ask again.
+          for (let again = 0; again < 2; again += 1) {
+            yield* h.emit({
+              aggregateKind: "thread",
+              aggregateId: THREAD,
+              type: "thread.verification-requested",
+              payload: { threadId: THREAD, requestedAt: NOW },
+            });
+            yield* h.reactor.drain;
+            expect(h.state.thread.verification?.runs.at(-1)?.status).toBe("passed");
+          }
+        }
+      }),
+    ),
+  );
+
+  it.effect(
+    "waits for worktree setup, and spends no agent turn on a checkout that isn't ready",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const worktreePath = "/tmp/verify-worktree";
+          const setup = (state: "started" | "failed") => ({
+            id: EventId.make(`setup-${state}`),
+            tone: "info" as const,
+            kind: `setup-script.${state}`,
+            summary: "Setup",
+            payload: { worktreePath, setupProcessId },
+            turnId: null,
+            createdAt: NOW,
+          });
+          const h = yield* makeHarness({
+            thread: makeThread({ worktreePath, activities: [setup("started")] }),
+            onRun: () => ({
+              exitCode: 1,
+              timedOut: false,
+              cancelled: false,
+              durationMs: 5,
+              outputTail: "FAIL",
+            }),
+          });
+          yield* h.reactor.ensureTurnVerified(THREAD, TURN_1);
+          yield* Effect.yieldNow.pipe(Effect.repeat({ times: 20 }));
+          expect(h.runnerCalls).toHaveLength(0);
+          expect(h.state.thread.verification?.runs).toMatchObject([
+            { status: "running", waitingForSetup: true },
+          ]);
+
+          h.state.thread = { ...h.state.thread, activities: [setup("failed")] };
+          yield* h.emit({
+            aggregateKind: "thread",
+            aggregateId: THREAD,
+            type: "thread.activity-appended",
+            payload: { threadId: THREAD, activity: setup("failed") },
+          });
+          yield* h.reactor.drain;
+          expect(h.runnerCalls).toHaveLength(1);
+          expect(h.dispatched.some((c) => c.type === "thread.turn.start")).toBe(false);
+          expect(h.state.thread.verification?.runs).toMatchObject([
+            { status: "failed", failureCause: "setup_incomplete" },
+          ]);
+          expect(h.state.thread.verification?.runs[0]?.waitingForSetup).toBeUndefined();
+
+          const noPackages = yield* makeHarness({
+            packagesMissing: true,
+            onRun: () => ({
+              exitCode: 1,
+              timedOut: false,
+              cancelled: false,
+              durationMs: 5,
+              outputTail: "Cannot find module",
+            }),
+          });
+          yield* noPackages.reactor.ensureTurnVerified(THREAD, TURN_1);
+          yield* noPackages.reactor.drain;
+          expect(noPackages.dispatched.some((c) => c.type === "thread.turn.start")).toBe(false);
+          expect(noPackages.state.thread.verification?.runs[0]?.failureCause).toBe(
+            "packages_missing",
+          );
+        }),
+      ),
   );
 
   it.effect("runs manual verification without auto-retry on failure", () =>

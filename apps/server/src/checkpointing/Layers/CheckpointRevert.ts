@@ -38,7 +38,10 @@ import {
   type SelectiveRevertOutcome,
 } from "../Services/CheckpointRevert.ts";
 import { CheckpointStore } from "../Services/CheckpointStore.ts";
-import type { WorktreePathState } from "../Services/CheckpointStore.ts";
+import type {
+  RestoreCheckpointPathsInput,
+  WorktreePathState,
+} from "../Services/CheckpointStore.ts";
 import {
   checkpointPreTurnRefForThreadTurn,
   checkpointPreTurnRefForThreadTurnCount,
@@ -626,6 +629,74 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const undoTurnPaths: CheckpointRevertShape["undoTurnPaths"] = Effect.fn("undoTurnPaths")(
+    function* ({ threadId, edits }) {
+      const noSnapshot = "The snapshot from before that turn is missing.";
+      const restores: Array<RestoreCheckpointPathsInput> = [];
+      const changedSince: string[] = [];
+      const thread = yield* projectionSnapshotQuery
+        .getThreadDetailById(threadId)
+        .pipe(Effect.map(Option.getOrUndefined));
+      for (const { turnId, paths } of edits) {
+        const checkpoint = thread?.checkpoints.find((entry) => entry.turnId === turnId);
+        if (!checkpoint) return noSnapshot;
+        const turnCount = checkpoint.checkpointTurnCount;
+        // Also refuses a turn that ran in another checkout.
+        const resolved = yield* resolveContext({ threadId, turnCount: turnCount - 1 });
+        if (resolved.kind === "unavailable") return resolved.detail;
+        const { cwd } = resolved.context;
+
+        // Only the turn's own starting snapshot will do, freshest first. The one
+        // from the end of the turn before lacks what the user changed in between.
+        let before: string | null = null;
+        for (const checkpointRef of [
+          checkpointPreTurnRefForThreadTurn(threadId, turnId),
+          checkpointPreTurnRefForThreadTurnCount(threadId, turnCount),
+        ]) {
+          before ??= yield* checkpointStore.resolveCheckpointCommit({ cwd, checkpointRef });
+        }
+        const after = yield* checkpointStore.resolveCheckpointCommit({
+          cwd,
+          checkpointRef: checkpoint.checkpointRef,
+        });
+        if (before === null || after === null) return noSnapshot;
+
+        const entries = (yield* checkpointStore.diffCheckpointEntries({
+          cwd,
+          fromCommit: before,
+          toCommit: after,
+        })).filter((entry) => paths.includes(entry.path));
+        if (entries.length < new Set(paths).size) return noSnapshot;
+        const states = yield* checkpointStore.hashWorktreePaths({
+          cwd,
+          paths: entries.map((entry) => entry.path),
+        });
+        const plan = buildSelectiveRevertPlan({
+          entries,
+          attributedPaths: new Set(paths.map(normalizeCheckpointFilePath)),
+          contestedPaths: new Set(),
+          worktreeStates: new Map(states.map((state) => [state.path, state])),
+        });
+        changedSince.push(
+          ...plan.hunkCandidatePaths,
+          ...plan.conflicts.map((conflict) => conflict.path),
+        );
+        restores.push({
+          cwd,
+          checkpointCommit: before,
+          restorePaths: plan.restorePaths,
+          deletePaths: plan.deletePaths,
+        });
+      }
+      if (changedSince.length > 0) {
+        const files = changedSince.length === 1 ? "This file" : "These files";
+        return `${files} changed since that turn: ${changedSince.join(", ")}`;
+      }
+      yield* Effect.forEach(restores, checkpointStore.restoreCheckpointPaths, { discard: true });
+      return null;
+    },
+  );
+
   const MAX_PLAN_TRANSPORT_ITEMS = 50;
 
   const getRevertPlan: CheckpointRevertShape["getRevertPlan"] = Effect.fn("getRevertPlan")(
@@ -685,6 +756,7 @@ const make = Effect.gen(function* () {
     resolveContext,
     planRevert,
     applyRevert,
+    undoTurnPaths,
     getRevertPlan,
   } satisfies CheckpointRevertShape;
 });

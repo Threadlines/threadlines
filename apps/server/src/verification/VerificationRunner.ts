@@ -7,6 +7,8 @@
  * @module VerificationRunner
  */
 import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
 
 import { resolveWindowsSystemExecutable } from "@threadlines/shared/shell";
 import {
@@ -32,6 +34,8 @@ export interface VerificationExecInput {
 
 export interface VerificationExecResult {
   readonly exitCode: number | null;
+  /** True when the shell itself couldn't be started, so nothing ran. */
+  readonly failedToStart?: boolean;
   readonly timedOut: boolean;
   readonly cancelled: boolean;
   readonly durationMs: number;
@@ -40,6 +44,10 @@ export interface VerificationExecResult {
 
 export interface VerificationRunnerShape {
   readonly run: (input: VerificationExecInput) => Effect.Effect<VerificationExecResult>;
+  /** Whether the command needs npm packages that this checkout doesn't have. */
+  readonly packagesMissing: (
+    input: Pick<VerificationExecInput, "command" | "cwd">,
+  ) => Effect.Effect<boolean>;
 }
 
 export class VerificationRunner extends Context.Service<
@@ -155,6 +163,35 @@ class TailBuffer {
   }
 }
 
+/** Tools that a check can only run once `package.json` is installed. */
+const NODE_TOOL_COMMAND =
+  /(?:^|[\s;&|(])(?:npm|npx|pnpm|pnpx|yarn|bun|bunx|vp|turbo|nx|lerna|node|tsc|vite|vitest|jest|eslint|biome|playwright|cypress|next)(?:\.cmd)?(?=$|[\s;&|)])/;
+
+function declaresPackages(manifestPath: string): boolean {
+  try {
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+    return ["dependencies", "devDependencies"].some((key) => {
+      const packages = manifest[key];
+      return typeof packages === "object" && packages !== null && Object.keys(packages).length > 0;
+    });
+  } catch {
+    return false;
+  }
+}
+
+function checkoutLacksPackages(input: { readonly command: string; readonly cwd: string }): boolean {
+  if (!NODE_TOOL_COMMAND.test(input.command)) return false;
+  let needsPackages = false;
+  // Node looks for packages in every parent folder, so this does too.
+  for (let folder = path.resolve(input.cwd); ; folder = path.dirname(folder)) {
+    // Yarn's Plug'n'Play keeps no node_modules.
+    if (["node_modules", ".pnp.cjs", ".pnp.js"].some((name) => existsSync(path.join(folder, name))))
+      return false;
+    needsPackages ||= declaresPackages(path.join(folder, "package.json"));
+    if (path.dirname(folder) === folder) return needsPackages;
+  }
+}
+
 export const makeVerificationRunner = Effect.gen(function* () {
   const scrubber = yield* SecretScrubber;
 
@@ -197,6 +234,7 @@ export const makeVerificationRunner = Effect.gen(function* () {
         resume(
           Effect.succeed({
             exitCode: null,
+            failedToStart: true,
             timedOut: false,
             cancelled: false,
             durationMs: Math.max(0, Date.now() - startedAtMs),
@@ -206,7 +244,7 @@ export const makeVerificationRunner = Effect.gen(function* () {
         return Effect.void;
       }
 
-      const finish = (exitCode: number | null) => {
+      const finish = (exitCode: number | null, failedToStart = false) => {
         if (settled) return;
         settled = true;
         if (timeoutHandle !== null) {
@@ -222,6 +260,7 @@ export const makeVerificationRunner = Effect.gen(function* () {
         resume(
           Effect.succeed({
             exitCode,
+            failedToStart,
             timedOut,
             cancelled,
             durationMs: Math.max(0, Date.now() - startedAtMs),
@@ -234,7 +273,7 @@ export const makeVerificationRunner = Effect.gen(function* () {
       child.stderr?.on("data", (chunk: Buffer) => tail.push(chunk));
       child.once("error", (error) => {
         tail.push(Buffer.from(`\n${error.message}`, "utf8"));
-        finish(null);
+        finish(null, child.pid === undefined);
       });
       child.once("close", (code) => {
         finish(code);
@@ -260,7 +299,10 @@ export const makeVerificationRunner = Effect.gen(function* () {
       });
     });
 
-  return { run } satisfies VerificationRunnerShape;
+  const packagesMissing: VerificationRunnerShape["packagesMissing"] = (input) =>
+    Effect.sync(() => checkoutLacksPackages(input));
+
+  return { run, packagesMissing } satisfies VerificationRunnerShape;
 });
 
 export const VerificationRunnerLive = Layer.effect(VerificationRunner, makeVerificationRunner);

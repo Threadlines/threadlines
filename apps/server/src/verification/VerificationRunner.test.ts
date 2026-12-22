@@ -71,6 +71,35 @@ describe("VerificationRunner", () => {
     expect(result.outputTail).toContain("err-line");
   });
 
+  it("tells a command that never ran, and a checkout without its packages, from a failing check", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "verify-packages-"));
+    const app = path.join(root, "apps", "web");
+    fs.mkdirSync(app, { recursive: true });
+    const on = <A>(use: (runner: VerificationRunner["Service"]) => Effect.Effect<A>) =>
+      Effect.runPromise(
+        Effect.flatMap(Effect.service(VerificationRunner), use).pipe(Effect.provide(runnerLayer)),
+      );
+    const missing = (command: string) => on((r) => r.packagesMissing({ command, cwd: app }));
+    try {
+      const result = await on((r) =>
+        r.run({ command: "echo hi", cwd: path.join(root, "gone"), timeoutMs: 10_000 }),
+      );
+      expect(result).toMatchObject({ failedToStart: true, exitCode: null });
+
+      expect(await missing("pnpm test")).toBe(false);
+      fs.writeFileSync(
+        path.join(root, "package.json"),
+        JSON.stringify({ devDependencies: { vitest: "1.0.0" } }),
+      );
+      expect(await missing("cd . && pnpm test")).toBe(true);
+      expect(await missing("make test")).toBe(false);
+      fs.mkdirSync(path.join(root, "node_modules"));
+      expect(await missing("pnpm test")).toBe(false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("scrubs secrets from verification output", async () => {
     const fakeKey = "sk-ant-api03-TESTSECRETVALUE1234567890ABCDEF";
     const scrubber = makeSecretScrubber();

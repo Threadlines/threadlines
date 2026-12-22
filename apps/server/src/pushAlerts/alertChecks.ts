@@ -19,7 +19,11 @@ import {
   collectOpenPendingRequests,
   USER_INPUT_ACTIVITY_KINDS,
 } from "@threadlines/shared/pendingRequests";
-import { isVerificationLive, verificationRunForTurn } from "@threadlines/shared/threadVerification";
+import {
+  isVerificationLive,
+  undecidedTestsRun,
+  verificationRunForTurn,
+} from "@threadlines/shared/threadVerification";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
@@ -221,6 +225,10 @@ export const makeAlertChecks = Effect.gen(function* () {
               : undefined;
           return plan !== undefined ? send("needs_you", "plan", plan.id) : DROP;
         }
+        case "verification-tests":
+          return undecidedTestsRun(thread.verification, alert.subjectId) !== undefined
+            ? send("needs_you", "verification-tests")
+            : DROP;
         case "finished": {
           if (alert.alertId.startsWith("turn:")) {
             // A newer turn took over: that one alerts for itself.
