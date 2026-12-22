@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { SideTurnId } from "@threadlines/contracts";
 import type { TimestampFormat } from "@threadlines/contracts/settings";
 import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
@@ -14,8 +14,9 @@ import { WorkingAnchorDots } from "./WorkingAnchorDots";
 import {
   sideLive,
   sideAnswerLiveWork,
+  sideCount,
   sideEndedAt,
-  sideReviewGroup,
+  sideLiveWords,
   sideResult,
   type SideAnswerView,
 } from "./sideAnswers";
@@ -32,39 +33,119 @@ interface RowProps {
   stop?: (id: SideTurnId) => void;
   open: boolean;
   toggle: () => void;
+  /** Above the composer: a thinner row that keeps to one line on a phone. */
+  slim?: boolean;
 }
-export function SideRow({ view, agents, names, note, tail, stop, open, toggle }: RowProps) {
+
+/** What it is doing now, or how it ended. */
+function sideTitle(view: SideAnswerView, names: RoomAgentNames | null, tail?: string) {
+  if (view.state === "stopping") return "Stopping";
+  if (!sideLive(view)) return tail ?? sideResult(view);
+  return (
+    sideAnswerLiveWork(view, names).step ||
+    sideLiveWords(view.answer?.text ?? "") ||
+    (view.steps.length ? "Thinking" : "Starting")
+  );
+}
+
+function sideTone(view: SideAnswerView, tail?: string) {
+  if (sideLive(view) || (tail !== undefined && view.state === "answered"))
+    return "text-muted-foreground";
+  return (
+    view.state === "failed" &&
+    (view.outcome ?? view.question.requestOutcome) !== "timeout" &&
+    "text-destructive-foreground"
+  );
+}
+
+function SideClock({ view, className }: { view: SideAnswerView; className?: string }) {
+  return (
+    <span
+      className={cn(
+        "shrink-0 font-mono text-[10.5px] text-muted-foreground tabular-nums",
+        className,
+      )}
+    >
+      {sideLive(view) ? (
+        <WorkingTimer createdAt={view.question.createdAt} />
+      ) : (
+        formatWorkingDuration(Date.parse(sideEndedAt(view)) - Date.parse(view.question.createdAt))
+      )}
+    </span>
+  );
+}
+
+function StopSide({
+  view,
+  name,
+  stop,
+  onTouch,
+  className,
+}: {
+  view: SideAnswerView;
+  name: string;
+  stop: (id: SideTurnId) => void;
+  /** What a finger does instead, where Stop only shows to a mouse. */
+  onTouch?: () => void;
+  className: string;
+}) {
+  return (
+    <Button
+      variant="ghost"
+      size="xs"
+      aria-label={`Stop ${view.kind === "review" ? "review" : "answer"} by ${name}`}
+      className={cn("text-muted-foreground hover:text-foreground", className)}
+      onClick={(event) => {
+        const { nativeEvent } = event;
+        if (onTouch && "pointerType" in nativeEvent && nativeEvent.pointerType === "touch")
+          onTouch();
+        else stop(view.sideTurnId);
+      }}
+    >
+      Stop
+    </Button>
+  );
+}
+
+export function SideRow({
+  view,
+  agents,
+  names,
+  note,
+  tail,
+  stop,
+  open,
+  toggle,
+  slim = false,
+}: RowProps) {
   const agent = agents?.get(roomAgentKey(view.participantId));
   const name = agent?.name ?? "Former agent";
-  const live = sideLive(view);
-  const title =
-    view.state === "stopping"
-      ? "Stopping"
-      : live
-        ? sideAnswerLiveWork(view, names).step ||
-          view.answer?.text.trim().slice(-300) ||
-          (view.steps.length ? "Thinking" : "Starting")
-        : (tail ?? sideResult(view));
   const canStop = stop && view.state === "answering";
+  // A slim row's Stop takes the clock's place while the row is pointed at.
+  // Open, the row has its Stop underneath, which is also where touch finds it.
+  const stopOverClock = slim && canStop && !open;
   return (
     <div
-      className="side-row relative isolate flex min-w-0 items-center text-[13px]"
+      className="side-row group/side relative isolate flex min-w-0 items-center text-[13px]"
       data-side-summary=""
+      data-slim={slim ? "" : undefined}
     >
       {/* The hover backing is a layer of this button, drawn behind it. The
           row's own box stays put, so the rise still measures it and the text
           keeps its left edge under the heading. The backing starts 8px left
-          of the agent's mark. In the chat that is where the branch line ends.
-          It stops short of Stop, which is a button of its own with its own
-          hover. Above the composer a row with no Stop reaches 8px past its
-          text on the right instead. */}
+          of the agent's mark. In the chat that is where the branch line ends,
+          and it stops short of Stop, which is a button of its own with its own
+          hover. A slim row's Stop sits inside the row, so the backing covers
+          both and reaches 8px past the text on the right. */}
       <button
         type="button"
         aria-expanded={open}
         onClick={toggle}
         className={cn(
-          "relative flex h-full min-w-0 flex-1 cursor-pointer flex-wrap items-center gap-x-2 pr-2 text-left before:absolute before:inset-y-0 before:right-0 before:-left-2 before:-z-10 before:rounded-md hover:before:bg-muted/60",
-          !canStop && "in-data-side-box:pr-0 in-data-side-box:before:-right-2",
+          "relative flex h-full min-w-0 flex-1 cursor-pointer flex-wrap items-center gap-x-2 text-left before:absolute before:inset-y-0 before:-left-2 before:-z-10 before:rounded-md",
+          slim
+            ? "before:-right-2 group-hover/side:before:bg-muted/60"
+            : "pr-2 before:right-0 hover:before:bg-muted/60",
         )}
       >
         <span className="side-name flex min-w-0 items-center gap-2 font-semibold">
@@ -74,7 +155,7 @@ export function SideRow({ view, agents, names, note, tail, stop, open, toggle }:
           <span className="truncate">{name}</span>
           {agent?.reasoning && (
             <span
-              className="-ml-0.5 flex shrink-0 gap-1.5 font-normal text-muted-foreground"
+              className="side-effort -ml-0.5 flex shrink-0 gap-1.5 font-normal text-muted-foreground"
               data-room-agent-reasoning=""
             >
               <span aria-hidden>·</span>
@@ -82,23 +163,10 @@ export function SideRow({ view, agents, names, note, tail, stop, open, toggle }:
             </span>
           )}
         </span>
-        <span
-          className={cn(
-            "side-tail flex min-w-0 items-center gap-1.5",
-            live || (tail !== undefined && view.state === "answered")
-              ? "text-muted-foreground"
-              : view.state === "failed" &&
-                  (view.outcome ?? view.question.requestOutcome) !== "timeout" &&
-                  "text-destructive-foreground",
-          )}
-        >
+        <span className={cn("side-tail flex min-w-0 items-center gap-1.5", sideTone(view, tail))}>
           {view.state === "answering" && <WorkingAnchorDots state="working" className="shrink-0" />}
-          <span
-            data-chat-find-body={!stop && !view.answer ? "" : undefined}
-            dir={live ? "rtl" : "ltr"}
-            className="truncate text-left"
-          >
-            <bdi>{title}</bdi>
+          <span data-chat-find-body={!stop && !view.answer ? "" : undefined} className="truncate">
+            <bdi>{sideTitle(view, names, tail)}</bdi>
           </span>
           {note && (
             <span className="max-w-1/2 shrink-0 truncate text-xs text-muted-foreground">
@@ -106,36 +174,59 @@ export function SideRow({ view, agents, names, note, tail, stop, open, toggle }:
             </span>
           )}
         </span>
-        <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground tabular-nums">
-          {live ? (
-            <WorkingTimer createdAt={view.question.createdAt} />
-          ) : (
-            formatWorkingDuration(
-              Date.parse(sideEndedAt(view)) - Date.parse(view.question.createdAt),
-            )
-          )}
-        </span>
+        <SideClock
+          view={view}
+          {...(stopOverClock
+            ? {
+                className:
+                  "min-w-11 text-right group-hover/side:opacity-0 group-has-[.side-stop:focus-visible]/side:opacity-0",
+              }
+            : {})}
+        />
         <ChevronRightIcon
           aria-hidden
           className={cn("side-chevron size-3 shrink-0 text-muted-foreground", open && "rotate-90")}
         />
       </button>
-      {canStop && (
-        <Button
-          variant="ghost"
-          size="xs"
-          aria-label={`Stop ${view.kind === "review" ? "review" : "answer"} by ${name}`}
-          className="side-stop -mr-2 ml-1 text-muted-foreground hover:text-foreground"
-          onClick={() => stop(view.sideTurnId)}
-        >
-          Stop
-        </Button>
+      {canStop && (!slim || stopOverClock) && (
+        <StopSide
+          view={view}
+          name={name}
+          stop={stop}
+          // A laptop with a touchscreen can hover too, so a tap on the clock
+          // lands on the Stop hidden there. It opens the row instead.
+          {...(slim ? { onTouch: toggle } : {})}
+          className={cn(
+            "side-stop",
+            slim
+              ? "absolute right-4 hidden opacity-0 can-hover:inline-flex group-hover/side:opacity-100 focus-visible:opacity-100"
+              : "-mr-2 ml-1",
+          )}
+        />
       )}
     </div>
   );
 }
 
-function SideDetails({ view, names }: { view: SideAnswerView; names: RoomAgentNames | null }) {
+/** Who a review is for, in the words that follow "for". */
+function sideAsker(view: SideAnswerView, agents: Agents) {
+  if (!view.askedBy) return "you";
+  return agents?.get(roomAgentKey(view.askedBy.participantId))?.name ?? "the caller";
+}
+
+function SideDetails({
+  view,
+  agents,
+  names,
+  timestampFormat,
+  stop,
+}: {
+  view: SideAnswerView;
+  agents: Agents;
+  names: RoomAgentNames | null;
+  timestampFormat: TimestampFormat;
+  stop: (id: SideTurnId) => void;
+}) {
   const end = useRef(true);
   const area = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -143,27 +234,149 @@ function SideDetails({ view, names }: { view: SideAnswerView; names: RoomAgentNa
     if (el && end.current) el.scrollTop = el.scrollHeight;
   });
   return (
-    <div
-      className="max-h-60 overflow-y-auto overscroll-contain pb-2 pl-[22px] text-sm leading-5 wrap-anywhere"
-      ref={area}
-      onScroll={(e) => {
-        const el = e.currentTarget;
-        end.current = el.scrollHeight - el.scrollTop - el.clientHeight < 4;
-      }}
-    >
-      {view.steps.map((entry) => {
-        const step = activityStepFromWorkLogEntry(entry, { roomAgentNames: names });
-        return step ? (
-          <p key={step.id} className="text-xs leading-5 text-muted-foreground">
-            {step.running && sideLive(view) ? step.liveLabel : step.label}
-          </p>
-        ) : null;
-      })}
-      <p className="whitespace-pre-wrap">
-        {view.answer?.text ||
-          (view.steps.length ? null : sideLive(view) ? "No steps yet." : sideResult(view))}
-      </p>
+    <div className="pb-2 pl-[22px]">
+      <div className="flex h-7 min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+        {view.kind === "review" ? (
+          <>
+            <span className="truncate">Independent review for {sideAsker(view, agents)}</span>
+            <RoomReviewTag
+              request={view.question}
+              timestampFormat={timestampFormat}
+              label="Request"
+            />
+          </>
+        ) : (
+          <span className="truncate">{view.question.text}</span>
+        )}
+        {view.state === "answering" && (
+          <StopSide
+            view={view}
+            name={agents?.get(roomAgentKey(view.participantId))?.name ?? "Former agent"}
+            stop={stop}
+            className="-mr-2 ml-auto"
+          />
+        )}
+      </div>
+      <div
+        className="max-h-60 overflow-y-auto overscroll-contain text-sm leading-5 wrap-anywhere"
+        ref={area}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          end.current = el.scrollHeight - el.scrollTop - el.clientHeight < 4;
+        }}
+      >
+        {view.steps.map((entry) => {
+          const step = activityStepFromWorkLogEntry(entry, { roomAgentNames: names });
+          return step ? (
+            <p key={step.id} className="text-xs leading-5 text-muted-foreground">
+              {step.running && sideLive(view) ? step.liveLabel : step.label}
+            </p>
+          ) : null;
+        })}
+        <p className="whitespace-pre-wrap">
+          {view.answer?.text ||
+            (view.steps.length ? null : sideLive(view) ? "No steps yet." : sideResult(view))}
+        </p>
+      </div>
     </div>
+  );
+}
+
+/** How long the one line stays on a reviewer before it moves to the next. */
+const LINE_TURN_MS = 4000;
+/** The count says how many there are; more marks than this crowd it out. */
+const LINE_MARKS = 5;
+
+/**
+ * Everything running above the composer, in one line. It gives each agent a
+ * turn to say what it is doing, and a result as soon as one is in. Unfolded,
+ * it is the heading over a row for each.
+ */
+function SideLine({
+  views,
+  agents,
+  names,
+  unfolded,
+  held,
+  toggle,
+}: {
+  views: readonly SideAnswerView[];
+  agents: Agents;
+  names: RoomAgentNames | null;
+  unfolded: boolean;
+  /** The pointer is on it, so what it says stays put to be read. */
+  held: boolean;
+  toggle: () => void;
+}) {
+  const [turn, setTurn] = useState(0);
+  const live = views.filter(sideLive);
+  const turning = !unfolded && !held && live.length > 1;
+  useEffect(() => {
+    if (!turning) return;
+    const timer = setInterval(() => setTurn((n) => n + 1), LINE_TURN_MS);
+    return () => clearInterval(timer);
+  }, [turning]);
+  // The next to leave for the chat is the one to read: the first in, but your
+  // own answers ahead of a review, which waits for its caller to finish writing.
+  const ended = views
+    .filter((view) => !sideLive(view))
+    .toSorted(
+      (a, b) =>
+        Number(a.askedBy !== null) - Number(b.askedBy !== null) ||
+        Date.parse(sideEndedAt(a)) - Date.parse(sideEndedAt(b)),
+    );
+  const shown = ended[0] ?? live[turn % live.length]!;
+  // The clock is the longest wait of the ones still running.
+  const longest = live.toSorted(
+    (a, b) => Date.parse(a.question.createdAt) - Date.parse(b.question.createdAt),
+  )[0];
+  const askers = new Set(
+    views.map((view) => (view.kind === "review" ? sideAsker(view, agents) : null)),
+  );
+  const asker = askers.size === 1 ? [...askers][0] : null;
+  return (
+    <button
+      type="button"
+      data-side-line=""
+      aria-expanded={unfolded}
+      onClick={toggle}
+      className="side-line relative isolate flex w-full min-w-0 cursor-pointer items-center gap-2 text-left text-[13px] before:absolute before:-inset-x-2 before:inset-y-0 before:-z-10 before:rounded-md hover:before:bg-muted/60"
+    >
+      <span className="flex shrink-0 gap-1.25" aria-hidden>
+        {views.slice(0, LINE_MARKS).map((view) => {
+          const entry = agents?.get(roomAgentKey(view.participantId))?.entry;
+          return entry ? <RoomAgentIcon key={view.sideTurnId} entry={entry} /> : null;
+        })}
+      </span>
+      <span className="min-w-0 shrink-0 text-muted-foreground">
+        <span className="font-semibold text-foreground">{sideCount(views)}</span>
+        {asker && <span className="side-asker"> for {asker}</span>}
+      </span>
+      <span
+        className={cn("side-tail flex min-w-0 items-center gap-1.5", !unfolded && sideTone(shown))}
+      >
+        {!unfolded && (
+          <>
+            {shown.state === "answering" && (
+              <WorkingAnchorDots state="working" className="shrink-0" />
+            )}
+            <span className="truncate">
+              <bdi>
+                <span className="side-who">
+                  {agents?.get(roomAgentKey(shown.participantId))?.name ?? "Former agent"}:{" "}
+                </span>
+                {sideTitle(shown, names)}
+              </bdi>
+            </span>
+          </>
+        )}
+      </span>
+      {!unfolded && <SideClock key={(longest ?? shown).sideTurnId} view={longest ?? shown} />}
+      <ChevronRightIcon
+        aria-hidden
+        className={cn("size-3 shrink-0 text-muted-foreground", unfolded && "rotate-90")}
+      />
+    </button>
   );
 }
 
@@ -184,84 +397,115 @@ export function SideBox({
   stop: (id: SideTurnId) => void;
   changed: () => void;
 }) {
-  const [open, setOpen] = useState(new Set<SideTurnId>());
-  const groups = new Map<string, SideAnswerView[]>();
-  for (const view of views) {
-    if (view.kind !== "review" && view.askedBy) continue;
-    const id = view.kind === "review" ? sideReviewGroup(view) : view.sideTurnId;
-    const group = groups.get(id) ?? [];
-    group.push(view);
-    groups.set(id, group);
+  const [open, setOpen] = useState<ReadonlySet<SideTurnId>>(new Set());
+  const [listOpen, setListOpen] = useState(false);
+  const [keyboard, setKeyboard] = useState(false);
+  // The rows there were when the pointer came in. The box grows upward, so a
+  // row added now would slide another agent's Stop under the pointer. It waits
+  // for the pointer to leave, as a finished one does.
+  const [pointedAt, setPointedAt] = useState<ReadonlySet<SideTurnId> | null>(null);
+  const seated = views.filter(
+    (view) => (view.kind === "review" || !view.askedBy) && visible.has(view.sideTurnId),
+  );
+  const steady = pointedAt ? seated.filter((view) => pointedAt.has(view.sideTurnId)) : seated;
+  const shown = steady.length > 0 ? steady : seated;
+  // One is its own row. More share a line that opens into a row for each.
+  const several = shown.length > 1;
+  const [wasSeveral, setWasSeveral] = useState(several);
+  if (several !== wasSeveral) {
+    setWasSeveral(several);
+    // A new pair starts folded, unless that would take away the focused row.
+    setListOpen(several && keyboard);
   }
+  const unfolded = !several || listOpen || shown.some((view) => open.has(view.sideTurnId));
+  const row = (view: SideAnswerView) => (
+    <SideRow
+      slim
+      view={view}
+      agents={agents}
+      names={names}
+      stop={stop}
+      open={open.has(view.sideTurnId)}
+      toggle={() => {
+        const next = new Set(open);
+        if (!next.delete(view.sideTurnId)) next.add(view.sideTurnId);
+        // Closing the last open row leaves the list as it was.
+        if (several) setListOpen(true);
+        setOpen(next);
+        changed();
+      }}
+    />
+  );
   return (
     <div
       data-side-box=""
-      className="mx-auto flex w-[calc(100%-1.5rem)] flex-col overflow-y-auto overscroll-contain rounded-t-xl border border-b-0 border-border bg-card pb-1"
+      className="mx-auto flex w-[calc(100%-1.5rem)] flex-col overflow-y-auto overscroll-contain rounded-t-xl border border-b-0 border-border bg-card"
       onPointerEnter={changed}
-      onPointerLeave={changed}
-      onFocus={changed}
-      onBlur={changed}
+      // A move, not an enter: the box also opens under a pointer at rest.
+      onPointerMove={() => {
+        if (!pointedAt) setPointedAt(new Set(shown.map((view) => view.sideTurnId)));
+      }}
+      onPointerLeave={() => {
+        setPointedAt(null);
+        changed();
+      }}
+      onFocus={(event) => {
+        setKeyboard(event.target.matches(":focus-visible"));
+        changed();
+      }}
+      onBlur={() => {
+        setKeyboard(false);
+        changed();
+      }}
     >
-      {[...groups].map(([key, group]) => {
-        const shown = group.filter((v) => visible.has(v.sideTurnId));
-        if (!shown.length) return null;
-        const first = group[0]!;
-        return (
-          // A group with no heading keeps its first row's backing off the edge above.
-          <div
-            key={key}
-            className={cn("shrink-0 px-3 first:mt-auto", first.kind !== "review" && "pt-1")}
-          >
-            {first.kind === "review" && (
-              <div
-                data-side-header={key}
-                className="flex h-8 min-w-0 items-center gap-1.5 text-xs text-muted-foreground"
-              >
-                <span className="truncate">
-                  <span className="font-medium text-foreground">
-                    Independent {group.length === 1 ? "review" : "reviews"}
-                  </span>{" "}
-                  for{" "}
-                  {first.askedBy
-                    ? (agents?.get(roomAgentKey(first.askedBy.participantId))?.name ?? "the caller")
-                    : "you"}
-                </span>
-                {group.length > 1 && (
-                  <span className="ml-auto shrink-0 tabular-nums">
-                    {group.filter((v) => !sideLive(v)).length} of {group.length} in
-                  </span>
-                )}
-                <RoomReviewTag
-                  request={first.question}
-                  timestampFormat={timestampFormat}
-                  label="Request"
-                />
-              </div>
-            )}
-            {shown.map((view) => {
-              const id = view.sideTurnId;
-              return (
-                <div key={id} data-side-seat={id}>
-                  <SideRow
-                    view={view}
-                    agents={agents}
-                    names={names}
-                    stop={stop}
-                    open={open.has(id)}
-                    toggle={() => {
-                      const next = new Set(open);
-                      if (!next.delete(id)) next.add(id);
-                      setOpen(next);
-                      changed();
-                    }}
-                  />
-                  {open.has(id) && <SideDetails view={view} names={names} />}
-                </div>
-              );
-            })}
+      <div className="mt-auto shrink-0 px-3 pt-0.75 pb-1">
+        {several && (
+          <div data-side-header="" className="relative">
+            <SideLine
+              views={shown}
+              agents={agents}
+              names={names}
+              unfolded={unfolded}
+              held={pointedAt !== null}
+              toggle={() => {
+                setListOpen(!unfolded);
+                if (unfolded) setOpen(new Set());
+                changed();
+              }}
+            />
+            {/* A result leaves the line as its own row. It waits here, out of
+                sight, so the rise has a row to lift off. */}
+            {!unfolded &&
+              shown
+                .filter((view) => !sideLive(view))
+                .map((view) => (
+                  <div
+                    key={view.sideTurnId}
+                    data-side-seat={view.sideTurnId}
+                    inert
+                    className="pointer-events-none absolute inset-0"
+                  >
+                    <div className="opacity-0">{row(view)}</div>
+                  </div>
+                ))}
           </div>
-        );
-      })}
+        )}
+        {unfolded &&
+          shown.map((view) => (
+            <div key={view.sideTurnId} data-side-seat={view.sideTurnId}>
+              {row(view)}
+              {open.has(view.sideTurnId) && (
+                <SideDetails
+                  view={view}
+                  agents={agents}
+                  names={names}
+                  timestampFormat={timestampFormat}
+                  stop={stop}
+                />
+              )}
+            </div>
+          ))}
+      </div>
     </div>
   );
 }

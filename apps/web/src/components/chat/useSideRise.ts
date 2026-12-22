@@ -69,7 +69,11 @@ export function useSideRise(
     if (!root) return;
     if (!views.length && !state.current.seats.size && !display.visible.size) return;
     const canHover = window.matchMedia("(hover: hover)").matches;
-    const hovered = canHover && root.querySelector("[data-side-box]:hover") !== null;
+    // The one line the reviews fold into leaves with the last but one, so
+    // keyboard focus on it holds them all, as a pointer over the box does.
+    const boxHeld =
+      (canHover && root.querySelector("[data-side-box]:hover") !== null) ||
+      root.querySelector("[data-side-line]:focus-visible") !== null;
     const events = views
       .filter(
         (v) =>
@@ -83,7 +87,7 @@ export function useSideRise(
           live: sideLive(view),
           ended: Date.parse(sideEndedAt(view)),
           held:
-            hovered ||
+            boxHeld ||
             (canHover
               ? !!seat?.matches(":focus-within")
               : !!seat?.querySelector(":focus-visible")) ||

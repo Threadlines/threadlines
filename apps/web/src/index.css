@@ -3288,6 +3288,12 @@ label:has(> select#reasoning-effort) select {
   height: 36px;
   line-height: 20px;
 }
+/* Above the composer, where every pixel comes out of the chat. */
+.side-row[data-slim],
+.side-line {
+  height: 30px;
+  line-height: 20px;
+}
 /* The name takes the width it needs, so the step follows straight after it.
    A long name gives way before it can starve the step. */
 .side-name {
@@ -3325,24 +3331,34 @@ label:has(> select#reasoning-effort) select {
     no-repeat;
 }
 @container side-chat (width < 512px) {
-  .side-row {
+  .side-row:not([data-slim]) {
     height: 56px;
   }
-  .side-row > button:first-child {
+  .side-row[data-slim],
+  .side-line {
+    height: 38px;
+  }
+  .side-row:not([data-slim]) > button:first-child {
     padding-block: 6px;
   }
-  .side-name {
+  .side-row:not([data-slim]) .side-name {
     flex: 1;
     max-width: none;
   }
-  .side-tail {
+  .side-row:not([data-slim]) .side-tail {
     order: 1;
     flex: 0 0 100%;
     margin-left: 0;
     padding-left: 22px;
   }
+  /* One line has no room for these. The open row says who asked. */
+  .side-row[data-slim] .side-effort,
+  .side-asker,
+  .side-who {
+    display: none;
+  }
   /* Stop sits beside the first of the row's two lines. */
-  .side-stop {
+  .side-row:not([data-slim]) .side-stop {
     align-self: flex-start;
     height: 28px;
     margin-top: 3px;
