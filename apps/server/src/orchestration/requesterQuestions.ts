@@ -16,7 +16,7 @@ export const REQUESTER_GUIDANCE =
 
 /** Only the request that actually started this turn can supply a return address. */
 export function reportsToRequester(
-  thread: OrchestrationThread,
+  thread: Pick<OrchestrationThread, "attachedToParent" | "parentThreadId" | "remoteOrigin">,
   origin: ThreadMessageOrigin,
 ): boolean {
   if (origin.kind !== "request" || origin.peer || origin.ceiling || origin.noReport) return false;

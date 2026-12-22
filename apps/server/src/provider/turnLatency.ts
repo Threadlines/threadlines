@@ -3,6 +3,8 @@ import {
   type CanonicalItemType,
   type ProviderRuntimeEvent,
   type ProviderTurnHandoffSteps,
+  type ProviderTurnLane,
+  type ProviderTurnOrigin,
   type TurnId,
 } from "@threadlines/contracts";
 
@@ -44,6 +46,13 @@ export interface TurnLatencySample {
   readonly communityAgentId?: string | undefined;
   readonly model: string | undefined;
   readonly attachmentCount: number;
+  /** Who the message came from. */
+  readonly origin?: ProviderTurnOrigin | undefined;
+  /** A side answer or review is timed apart from the thread's own reply. */
+  readonly lane?: ProviderTurnLane | undefined;
+  readonly roomAgentCount?: number | undefined;
+  /** Messages in the chat when the turn started. */
+  readonly chatMessageCount?: number | undefined;
   /** The agent's session started after the message arrived, so the wait includes its startup. */
   readonly sessionStarted: boolean;
   /** The agent's session was started early, while the user typed, and this was its first turn. */
@@ -121,6 +130,10 @@ export const makeTurnLatencyTracker = () => {
     communityAgentId: turn.communityAgentId,
     model: turn.model,
     attachmentCount: turn.attachmentCount,
+    ...(turn.origin !== undefined ? { origin: turn.origin } : {}),
+    ...(turn.lane !== undefined ? { lane: turn.lane } : {}),
+    ...(turn.roomAgentCount !== undefined ? { roomAgentCount: turn.roomAgentCount } : {}),
+    ...(turn.chatMessageCount !== undefined ? { chatMessageCount: turn.chatMessageCount } : {}),
     sessionStarted: turn.sessionStarted,
     sessionStartedEarly: turn.sessionStartedEarly,
     ...(turn.sessionStart !== undefined ? { sessionStart: turn.sessionStart } : {}),

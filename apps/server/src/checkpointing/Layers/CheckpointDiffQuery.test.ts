@@ -338,7 +338,11 @@ describe("CheckpointDiffQueryLive", () => {
 
     const checkpointStore = makeCheckpointStoreStub({
       hasCheckpointRef: ({ checkpointRef }) =>
-        Effect.succeed(checkpointRef === preTurnCheckpointRef),
+        Effect.succeed(
+          checkpointRef === preTurnCheckpointRef ||
+            // Left over from a request that never became a turn.
+            checkpointRef === checkpointPreTurnRefForThreadTurnCount(threadId, 2),
+        ),
       diffCheckpoints: ({ fromCheckpointRef, toCheckpointRef, cwd, ignoreWhitespace }) =>
         Effect.sync(() => {
           diffCheckpointsCalls.push({
@@ -580,8 +584,8 @@ describe("CheckpointDiffQueryLive", () => {
     );
 
     expect(hasCheckpointRefCalls).toEqual([
-      checkpointPreTurnRefForThreadTurnCount(threadId, 1),
       checkpointPreTurnRefForThreadTurn(threadId, TurnId.make("turn-1")),
+      checkpointPreTurnRefForThreadTurnCount(threadId, 1),
     ]);
     expect(diffCheckpointsCalls).toEqual([checkpointRefForThreadTurn(threadId, 0)]);
   });

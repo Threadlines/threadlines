@@ -3677,18 +3677,6 @@ export const WsCoreRpcGroup = RpcGroup.make(
   WsSettingsChangeReportDeviceRpc,
   WsSecretRequestRespondRpc,
   WsSecretRequestRemoveRpc,
-  WsScheduledTasksWebhookAddressRpc,
-  WsScheduledTasksRotateWebhookAddressRpc,
-  WsScheduledTasksSetWebhookSigningSecretRpc,
-  WsScheduledTasksRevealWebhookSigningSecretRpc,
-  WsScheduledTasksGitHubContextRpc,
-  WsScheduledTasksConnectGitHubRpc,
-  WsScheduledTasksDisconnectGitHubRpc,
-  WsScheduledTasksListWebhookEventsRpc,
-  WsScheduledTasksWebhookEventRpc,
-  WsScheduledTasksTestWebhookRpc,
-  WsScheduledTasksRunWithWebhookEventRpc,
-  WsScheduledTasksDismissWebhookAddressChangeRpc,
   WsOrchestrationDispatchCommandRpc,
   WsOrchestrationWarmUpTurnRpc,
   WsSubscribeChoiceDraftRpc,
@@ -4002,6 +3990,25 @@ export const WsIssuesRpcGroup = RpcGroup.make(
   WsIssuesJiraClearCredentialsRpc,
 );
 
+/**
+ * Event tasks: scheduled tasks another service starts. A group of its own for
+ * the same reason as WsPullRequestsRpcGroup.
+ */
+export const WsEventTasksRpcGroup = RpcGroup.make(
+  WsScheduledTasksWebhookAddressRpc,
+  WsScheduledTasksRotateWebhookAddressRpc,
+  WsScheduledTasksSetWebhookSigningSecretRpc,
+  WsScheduledTasksRevealWebhookSigningSecretRpc,
+  WsScheduledTasksGitHubContextRpc,
+  WsScheduledTasksConnectGitHubRpc,
+  WsScheduledTasksDisconnectGitHubRpc,
+  WsScheduledTasksListWebhookEventsRpc,
+  WsScheduledTasksWebhookEventRpc,
+  WsScheduledTasksTestWebhookRpc,
+  WsScheduledTasksRunWithWebhookEventRpc,
+  WsScheduledTasksDismissWebhookAddressChangeRpc,
+);
+
 /** Where a thread's check results stand now, and again after each change. */
 export const WsCheckReceiptsSubscribeRpc = Rpc.make(WS_METHODS.checkReceiptsSubscribe, {
   payload: CheckReceiptInput,
@@ -4064,4 +4071,5 @@ export const WsRpcGroup = WsCoreRpcGroup.merge(
   WsPullRequestsRpcGroup,
   WsIssuesRpcGroup,
   WsProjectChecksRpcGroup,
+  WsEventTasksRpcGroup,
 );

@@ -126,7 +126,9 @@ Threadlines sends product and reliability events such as:
   start up for it, and whether it was started early while you typed. When it
   was started for the message or early, also how long that start took and what
   kind of start it was (a new conversation, an existing one reopened, or a
-  switch from another agent);
+  switch from another agent). It also carries the kind of sender (as above),
+  whether it was the chat's own reply, a side answer or a side review, how many
+  agents share the chat, and how many messages the chat had;
 - when an agent started early while you typed went unused and was stopped, with
   why (you stopped typing, or it started work or asked something on its own)
   and how long it had been running;
