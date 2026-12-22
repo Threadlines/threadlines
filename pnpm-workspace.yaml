@@ -50,8 +50,9 @@ overrides:
   "@effect/vitest": "catalog:"
   # Move electron-builder and electron-winstaller off @electron/asar 3 (glob 7.2.3, CVE-2026-144291).
   # Pair with @electron/universal 3, which uses @electron/asar 4's named ESM exports.
+  # Pin universal to the version patched below for plist 5.
   "@electron/asar@3": ^4.3.4
-  "@electron/universal@2": ^3.0.6
+  "@electron/universal@2": 3.0.6
   # Keep emnapi on 1.x. rolldown's wasm binding pins a 2.0 beta, and pnpm then hands
   # that beta to astro check's wasm runtime next to a 1.x core, which crashes on load.
   # Drop these once emnapi 2.0 is final and the astro checker runs on it.
@@ -59,7 +60,6 @@ overrides:
   "@emnapi/runtime": ^1.11.1
   "@hono/node-server": 2.1.6
   "@types/node": "catalog:"
-  "@xmldom/xmldom@0.8": 0.8.15
   brace-expansion: 5.0.12
   cross-spawn@7: 7.1.2
   # Move svgo and css-select off vulnerable css-what 7 (CVE-2026-141399, CVE-2026-141400, CVE-2026-141401; fixed in 8.1.0).
@@ -75,6 +75,9 @@ overrides:
   nanoid@3: 3.3.18
   # Pin node-gyp 12 to the version patched below for tar v8 streaming extraction.
   node-gyp@12: 12.4.0
+  # Move electron-builder off plist 3 (CVE-2026-124078). 5.1.2 finishes the fix that 5.0.1 started.
+  # @electron/universal is patched below for plist 5.
+  plist@3: ^5.2.2
   postcss: 8.5.34
   # Move temp@0.9.4 off rimraf 2 (glob 7.2.3, CVE-2026-144291); temp@0.9.4 is patched below for rimraf 6.
   rimraf@2: ^6.1.4
@@ -103,6 +106,8 @@ packageExtensions:
       vite: "catalog:"
 
 patchedDependencies:
+  # plist 5 has no default export, so import its namespace.
+  "@electron/universal@3.0.6": patches/@electron__universal@3.0.6.patch
   "@legendapp/list@3.10.0": patches/@legendapp__list@3.10.0.patch
   # Strip the leading space from non-italic ctx.font strings rejected by Chromium 156+ / Electron 45.2.3 (xterm.js #6297).
   "@xterm/addon-webgl@0.19.0": patches/@xterm__addon-webgl@0.19.0.patch
