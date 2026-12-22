@@ -473,6 +473,13 @@ const ProjectSetupsLayerLive = Layer.mergeAll(ProjectSetupsLive, ProjectSetupSou
   Layer.provide(ProcessRunnerLive),
 );
 
+// The Storage page asks the sweeper what is idle, and has it put those away.
+const WorktreeStorageLayerLive = StorageInsightsLive.pipe(
+  Layer.provide(StorageMeasureLive),
+  Layer.provideMerge(WorktreeAutoCleanupSweeperLive),
+  Layer.provide(SystemWakeLayerLive),
+);
+
 const ReactorLayerLive = Layer.empty.pipe(
   // Phone alerts read the event log, threads and
   // the scheduler's waiting changes from the layers below, and send through
@@ -490,8 +497,6 @@ const ReactorLayerLive = Layer.empty.pipe(
   ),
   Layer.provideMerge(ProviderCommandReactorLive),
   Layer.provideMerge(ProviderRuntimeIngestionLive),
-  // Asks the worktree sweeper below what is idle.
-  Layer.provideMerge(StorageInsightsLive.pipe(Layer.provide(StorageMeasureLive))),
   // Both reactors above take the remote request layers (optionally), so they
   // come after them. The goal wait reactor (started by the orchestration
   // reactor) and auto-archive sweeper read the scheduler's waiting cards, so
@@ -500,7 +505,7 @@ const ReactorLayerLive = Layer.empty.pipe(
     Layer.mergeAll(
       GoalWaitReactorLive,
       ThreadAutoArchiveSweeperLive,
-      WorktreeAutoCleanupSweeperLive.pipe(Layer.provide(SystemWakeLayerLive)),
+      WorktreeStorageLayerLive,
       RemoteRequestTurnEndsLive,
       RemoteRequestGateLive,
     ),

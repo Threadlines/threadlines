@@ -18,6 +18,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FiberHandle from "effect/FiberHandle";
+import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
@@ -213,7 +214,10 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
               Effect.andThen(
                 change((before) => ({
                   ...before,
-                  scanError: "The scan did not finish. Try again.",
+                  scanError: Option.match(Cause.findErrorOption(exit.cause), {
+                    onNone: () => "Something went wrong.",
+                    onSome: ({ message }) => message,
+                  }),
                 })),
               ),
             ),

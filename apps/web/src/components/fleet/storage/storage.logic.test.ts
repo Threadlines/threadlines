@@ -172,10 +172,16 @@ describe("a job on the rows", () => {
   it("follows each row, then says what came free or why it was left", () => {
     expect(stateOf({ itemId: "npm" }).status).toBe("waiting");
     expect(stateOf({ itemId: "npm", status: "running" }).status).toBe("running");
-    expect(stateOf({ itemId: "npm", status: "done", freedBytes: GB })).toMatchObject({
-      status: "cleared",
-      freedBytes: GB,
-    });
+    expect(stateOf({ itemId: "npm", status: "running", message: "Worktree 3 of 40" }).message).toBe(
+      "Worktree 3 of 40",
+    );
+    expect(
+      stateOf(
+        { itemId: "npm", status: "done", freedBytes: GB },
+        {},
+        { ...item, cleared: { freedBytes: GB } },
+      ),
+    ).toMatchObject({ status: "cleared", freedBytes: GB });
     expect(
       stateOf({ itemId: "npm", status: "skipped", message: "npm is running." }, finished),
     ).toMatchObject({ status: "idle", message: "npm is running.", failed: false });
@@ -184,6 +190,17 @@ describe("a job on the rows", () => {
       message: "Couldn't clear this.",
       failed: true,
     });
+  });
+
+  it("lets what is left of a row be cleared too", () => {
+    const [row] = TEST_CHECK_ITEMS.filter(({ id }) => id === "emulators");
+    expect(
+      stateOf(
+        { itemId: "emulators", status: "done", freedBytes: GB, message: "Old phone is running." },
+        finished,
+        row,
+      ),
+    ).toMatchObject({ status: "idle", message: "Freed 1.0 GB. Old phone is running." });
   });
 
   it("does not call a started program cleared", () => {

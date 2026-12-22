@@ -379,8 +379,14 @@ describe("Storage in Fleet", () => {
     await expect.element(item("build").getByRole("checkbox")).not.toBeInTheDocument();
 
     const { requestId } = input;
+    const cleared = testReport({
+      items: TEST_SAFE_ITEMS.map((safe) =>
+        safe.id === "build" ? { ...safe, cleared: { freedBytes: 40e9 } } : safe,
+      ),
+    });
     studio.push(
       testSnapshot({
+        report: cleared,
         job: testJob(
           [
             { itemId: "build", status: "done", freedBytes: 40e9 },
@@ -400,11 +406,7 @@ describe("Storage in Fleet", () => {
           drives: [{ ...TEST_DRIVE, freeBytes: 252e9 }],
           readAt: finished(),
         },
-        report: testReport({
-          items: TEST_SAFE_ITEMS.map((safe) =>
-            safe.id === "build" ? { ...safe, cleared: { freedBytes: 40e9 } } : safe,
-          ),
-        }),
+        report: cleared,
         job: testJob(
           [
             {
@@ -423,9 +425,6 @@ describe("Storage in Fleet", () => {
     await expect.element(item("downloads")).toMatchTextContent("Electron's cache is locked.");
     await expect.element(item("downloads").getByRole("checkbox")).toBeChecked();
     await expect.element(clearButton()).toHaveTextContent("Clear 3.2 GB");
-    await expect
-      .element(page.getByTestId("storage-scan-line"))
-      .toMatchTextContent("before the last cleanup");
     await expect.element(page.getByText("252 GB free", { exact: true })).toBeVisible();
   });
 

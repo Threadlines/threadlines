@@ -257,7 +257,7 @@ export interface StorageRowState {
   readonly status: "idle" | "waiting" | "running" | "cleared";
   /** Once cleared. Null when what it freed can't be known. */
   readonly freedBytes: number | null;
-  /** Why it was left, or what is left of it. */
+  /** How far it is, why it was left, or what is left of it. */
   readonly message: string | null;
   readonly failed: boolean;
 }
@@ -269,7 +269,8 @@ export function storageRowState(
 ): StorageRowState {
   const running = isStorageJobRunning(job);
   if (running && (jobItem?.status === "waiting" || jobItem?.status === "running")) {
-    return { status: jobItem.status, freedBytes: null, message: null, failed: false };
+    const progress = jobItem.message ?? null;
+    return { status: jobItem.status, freedBytes: null, message: progress, failed: false };
   }
   const interrupted = !running && (jobItem?.status === "waiting" || jobItem?.status === "running");
   const failed = jobItem?.status === "failed";
@@ -280,12 +281,15 @@ export function storageRowState(
   if (item.cleared !== undefined) {
     return { status: "cleared", freedBytes: item.cleared.freedBytes, message, failed };
   }
-  // A `check` action may only have started a program, so without a size freed
-  // it has not cleared anything.
-  if (jobItem?.status === "done" && (jobItem.freedBytes !== null || item.group === "safe")) {
-    return { status: "cleared", freedBytes: jobItem.freedBytes, message, failed };
-  }
-  return { status: "idle", freedBytes: null, message, failed };
+  // The server marks a row that is done with. This one it cleared in part, and
+  // what is left can still be cleared.
+  const freed = !running && jobItem?.freedBytes ? `${describeFreed(jobItem.freedBytes)}.` : null;
+  return {
+    status: "idle",
+    freedBytes: null,
+    message: [freed, message].filter((words) => words !== null).join(" ") || null,
+    failed,
+  };
 }
 
 export function describeFreed(freedBytes: number | null): string {

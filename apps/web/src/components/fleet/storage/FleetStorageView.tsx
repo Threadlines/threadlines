@@ -182,8 +182,6 @@ function ComputerStorageContent({
   const scan = snapshot?.scan ?? null;
   const scanTime =
     report === null ? null : formatScanTime(report.scannedAt, nowMs, timestampFormat);
-  // The rows know what was cleared since; the bar and its sizes don't.
-  const clearedSince = report?.items.some((item) => item.cleared !== undefined) === true;
 
   let scanLine: ReactNode = null;
   if (scan !== null) {
@@ -197,7 +195,7 @@ function ComputerStorageContent({
       </>
     );
   } else if (report !== null) {
-    scanLine = `${status === "offline" ? "Offline. " : status === "connecting" ? "Connecting. " : ""}${describeScannedAt(report.scannedAt, nowMs, timestampFormat)}${clearedSince ? ", before the last cleanup" : ""}`;
+    scanLine = `${status === "offline" ? "Offline. " : status === "connecting" ? "Connecting. " : ""}${describeScannedAt(report.scannedAt, nowMs, timestampFormat)}`;
   }
   const scanButton = ready && (report !== null || scan !== null);
 

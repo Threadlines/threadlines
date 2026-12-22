@@ -148,7 +148,10 @@ function RowWords({
   );
 }
 
-/** What is inside a row. Parts that can be left out have a checkbox, so they show from the start. */
+/** More than this pushes the rows below out of sight. */
+const PARTS_SHOWN = 6;
+
+/** What is inside a row. A few that can be left out show from the start, as they have a checkbox. */
 function RowParts({
   item,
   selection,
@@ -160,7 +163,10 @@ function RowParts({
   readonly onToggle: ((partId: string) => void) | null;
   readonly locked: boolean;
 }) {
-  const [open, setOpen] = useState(() => selectableParts(item).length > 0);
+  const [open, setOpen] = useState(() => {
+    const count = selectableParts(item).length;
+    return count > 0 && count <= PARTS_SHOWN;
+  });
   const listId = useId();
   if (item.parts.length === 0) return null;
   const rowOff = selection.unticked.has(item.id);

@@ -176,7 +176,7 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
         const reasons: string[] = [];
         const alsoShrinks: Array<{ itemId: string; partId: string; bytes: number }> = [];
         for (const [index, tree] of targets.entries()) {
-          yield* progress(`${index + 1} of ${targets.length}`);
+          yield* progress(`Worktree ${index + 1} of ${targets.length}`);
           const result = yield* deps.buildFiles.clear({ path: tree.path, kinds });
           if (result.status !== "cleared") {
             reasons.push(result.reason);

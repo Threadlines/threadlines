@@ -381,7 +381,7 @@ describe("scanning", () => {
       fail = true;
       yield* jobs.scan;
       const after = yield* until(({ scanError }) => scanError !== null);
-      assert.strictEqual(after.scanError, "The scan did not finish. Try again.");
+      assert.strictEqual(after.scanError, "worker died");
       assert.strictEqual(after.report?.scanId, scanId);
       fail = false;
       yield* jobs.scan;
