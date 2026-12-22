@@ -308,8 +308,11 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
 
   it("reassembles fragmented frames with interleaved ping/pong and fails fast on half-open FIN", async () => {
     let sawPongPayload = "";
+    const upgradedSockets = new Set<Duplex>();
     const server = http.createServer();
     server.on("upgrade", (req, socket) => {
+      upgradedSockets.add(socket);
+      socket.on("close", () => upgradedSockets.delete(socket));
       const key = req.headers["sec-websocket-key"];
       const accept = crypto
         .createHash("sha1")
@@ -359,8 +362,7 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
     try {
       const res = await client.send<{ readonly blob: string }>("Test.fragmented");
       expect(res.blob.length).toBe(70_000);
-      await new Promise((r) => setTimeout(r, 20));
-      expect(sawPongPayload).toBe("keepalive");
+      await vi.waitFor(() => expect(sawPongPayload).toBe("keepalive"));
 
       let caught: unknown = null;
       try {
@@ -373,6 +375,7 @@ describe("liveChrome CdpClient RFC 6455 loopback client", () => {
       expect(client.isOpen()).toBe(false);
     } finally {
       client.close();
+      for (const s of upgradedSockets) s.destroy();
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
