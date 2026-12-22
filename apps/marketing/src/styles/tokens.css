@@ -48,23 +48,24 @@
   --radius-sm: 8px;
   --radius-lg: 16px;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
-  /* The agents' thread colors: one lightness and chroma, nine hues round the wheel. */
-  --t0: light-dark(oklch(0.585 0.15 248), oklch(0.765 0.125 248));
-  --t1: light-dark(oklch(0.585 0.15 288), oklch(0.765 0.125 288));
-  --t2: light-dark(oklch(0.585 0.15 328), oklch(0.765 0.125 328));
-  --t3: light-dark(oklch(0.585 0.15 8), oklch(0.765 0.125 8));
-  --t4: light-dark(oklch(0.585 0.15 48), oklch(0.765 0.125 48));
-  --t5: light-dark(oklch(0.585 0.13 88), oklch(0.765 0.125 88));
-  --t6: light-dark(oklch(0.585 0.14 136), oklch(0.765 0.125 136));
-  --t7: light-dark(oklch(0.585 0.13 172), oklch(0.765 0.115 172));
-  --t8: light-dark(oklch(0.585 0.13 208), oklch(0.765 0.115 208));
-  /* The trunk's line, and the deeper cloth of a band. */
+  /*
+   * The agents' thread colors: nine hues round the wheel, each as strong as it goes at
+   * its own lightness, so eight of them side by side still read as color and not as grey.
+   */
+  --t0: light-dark(oklch(0.57 0.19 250), oklch(0.72 0.165 248));
+  --t1: light-dark(oklch(0.56 0.21 288), oklch(0.71 0.18 288));
+  --t2: light-dark(oklch(0.59 0.23 330), oklch(0.74 0.2 328));
+  --t3: light-dark(oklch(0.6 0.22 12), oklch(0.72 0.19 12));
+  --t4: light-dark(oklch(0.64 0.19 45), oklch(0.77 0.17 52));
+  --t5: light-dark(oklch(0.68 0.155 78), oklch(0.84 0.17 90));
+  --t6: light-dark(oklch(0.6 0.175 142), oklch(0.8 0.2 140));
+  --t7: light-dark(oklch(0.6 0.125 172), oklch(0.78 0.15 172));
+  --t8: light-dark(oklch(0.6 0.13 215), oklch(0.78 0.14 210));
+  /* The trunk's line. */
   --nt-ink: light-dark(#161a22, #e8eaee);
-  --nt-band: light-dark(#eff1f4, #101318);
   /* The page's fine weave, quieter on phones: this color through this 8px pattern (a mask). */
   --nt-weave-pattern: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8'%3E%3Cpath d='M0 1h4v1H0zM0 3h4v1H0zM5 0h1v4H5zM7 0h1v4H7zM1 4h1v4H1zM3 4h1v4H3zM4 5h4v1H4zM4 7h4v1H4z'/%3E%3C/svg%3E");
   --nt-weave: light-dark(rgb(13 16 23 / 0.06), rgb(255 255 255 / 0.045));
-  --nt-weave-band: light-dark(rgb(13 16 23 / 0.055), rgb(255 255 255 / 0.04));
   /* The trunk's gutter on the homepage (styles/threads.css). */
   --gut: 64px;
   --nt-pad: 24px;
@@ -75,7 +76,6 @@
     --gut: 30px;
     --nt-pad: 20px;
     --nt-weave: light-dark(rgb(13 16 23 / 0.035), rgb(255 255 255 / 0.028));
-    --nt-weave-band: light-dark(rgb(13 16 23 / 0.03), rgb(255 255 255 / 0.025));
   }
 }
 

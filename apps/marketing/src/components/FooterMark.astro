@@ -1,0 +1,176 @@
+---
+/**
+ * The footer's logo: the mark opened up around the wordmark (lib/footerMark.ts has the
+ * geometry). The agents' threads come in at the top left, become the mark's main line,
+ * and its branch ends as the name's period. The nav and the copyright line name the
+ * brand; this one is decorative.
+ *
+ * `--at` and `--for` time the drawing, and `--lit` is the color of the agent under the
+ * pointer, which runs along `.fm-route` to the node (Footer.astro).
+ */
+import { footerMark, NARROW, WIDE, WORD } from "../lib/footerMark";
+
+const TAIL = 1500;
+const views = [
+  ["wide", WIDE, footerMark(WIDE, TAIL)],
+  ["narrow", NARROW, footerMark(NARROW, TAIL)],
+] as const;
+const one = (value: number) => Math.round(value * 100) / 100;
+/** When each part of the main line is drawn, in ms after the threads set off. */
+const TRUNK = [
+  [600, 330],
+  [930, 160],
+  [1090, 500],
+] as const;
+const [, , wide] = views[0];
+const [, , narrow] = views[1];
+---
+
+<div class="fm" aria-hidden="true">
+  {
+    views.map(([view, spec, mark]) => (
+      <svg
+        class:list={["fm-lines", `fm-${view}`]}
+        viewBox={`0 0 ${spec.width} ${one(mark.height)}`}
+        fill="none"
+        style={`--thread: ${spec.thread}; --line: ${spec.line}`}
+      >
+        <defs>
+          <linearGradient
+            id={`fm-branch-${view}`}
+            gradientUnits="userSpaceOnUse"
+            x1={one(mark.dots[1]!.x)}
+            y1={one(mark.dots[1]!.y)}
+            x2={one(mark.node.x)}
+            y2={one(mark.node.y)}
+          >
+            <stop class="fm-stop-line" offset="0.04" />
+            <stop class="fm-stop-node" offset="0.55" />
+          </linearGradient>
+        </defs>
+        <g data-string>
+          {mark.strands.map((d, k) => (
+            <path class={`th th${k}`} d={d} pathLength="1" style="--for: 600ms" />
+          ))}
+        </g>
+        {mark.trunk.map((d, i) => (
+          <g data-string>
+            <path class="fm-trunk" d={d} pathLength="1" style={`--at: ${TRUNK[i]![0]}ms; --for: ${TRUNK[i]![1]}ms`} />
+          </g>
+        ))}
+        <g data-string>
+          <path
+            class="fm-branch"
+            d={mark.branch}
+            pathLength="1"
+            stroke={`url(#fm-branch-${view})`}
+            style="--at: 930ms; --for: 460ms"
+          />
+        </g>
+        <path class="fm-route" d={mark.route} pathLength="1" />
+        {mark.dots.map(({ x, y, r }, i) => (
+          <circle class="fm-dot" cx={one(x)} cy={one(y)} r={one(r)} style={`--at: ${TRUNK[i]![0] - 40}ms`} />
+        ))}
+        <circle class="fm-halo" cx={one(mark.node.x)} cy={one(mark.node.y)} r={one(mark.node.halo)} />
+        <circle class="fm-node" cx={one(mark.node.x)} cy={one(mark.node.y)} r={one(mark.node.r)} />
+      </svg>
+    ))
+  }
+  <svg
+    class="fm-word"
+    viewBox={`${WORD.left} ${WORD.top} ${WORD.width} ${WORD.height}`}
+    style={`--wide-y: ${one(wide.word.y)}; --wide-w: ${one(wide.word.width)}; --narrow-y: ${one(narrow.word.y)}; --narrow-w: ${one(narrow.word.width)}`}
+  >
+    <path d={WORD.d}></path>
+  </svg>
+</div>
+
+<style>
+  .fm {
+    --mark-line: color-mix(in srgb, var(--fg) 38%, var(--bg));
+    --mark-dot: color-mix(in srgb, var(--fg) 64%, var(--bg));
+    position: relative;
+  }
+
+  .fm-lines {
+    display: block;
+    width: 100%;
+    max-width: none;
+    height: auto;
+    overflow: visible;
+  }
+
+  .fm-narrow {
+    display: none;
+  }
+
+  .fm-word {
+    position: absolute;
+    left: 0;
+    top: calc(var(--wide-y) * var(--u));
+    width: calc(var(--wide-w) * var(--u));
+    height: auto;
+    overflow: visible;
+    fill: var(--fg);
+    pointer-events: none;
+  }
+
+  @media (max-width: 640px) {
+    .fm-wide {
+      display: none;
+    }
+
+    .fm-narrow {
+      display: block;
+    }
+
+    .fm-word {
+      top: calc(var(--narrow-y) * var(--u));
+      width: calc(var(--narrow-w) * var(--u));
+    }
+  }
+
+  .fm-lines .th {
+    stroke-width: var(--thread);
+  }
+
+  .fm-trunk,
+  .fm-branch {
+    stroke-width: var(--line);
+  }
+
+  .fm-trunk {
+    stroke: var(--mark-line);
+  }
+
+  .fm-stop-line {
+    stop-color: var(--mark-line);
+  }
+
+  .fm-stop-node {
+    stop-color: var(--accent-bright);
+  }
+
+  .fm-dot {
+    fill: var(--mark-dot);
+  }
+
+  .fm-node,
+  .fm-halo {
+    fill: var(--accent-bright);
+  }
+
+  .fm-halo {
+    fill-opacity: 0.18;
+  }
+
+  /* The picked-out agent's color, waiting at the join. */
+  .fm-route {
+    stroke: var(--lit, var(--mark-line));
+    stroke-width: var(--line);
+    stroke-dasharray: 1 2;
+    stroke-dashoffset: 1.01;
+    opacity: 0;
+    pointer-events: none;
+  }
+</style>

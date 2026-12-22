@@ -5,6 +5,11 @@
  * theme strip above its message box to pick them. A theme with art runs the app's own backdrop frame
  * behind the window's panels (scripts/heroWindow.ts).
  *
+ * The window opens split: the app's own look (Default) on the left, the theme
+ * on the right, with a seam to drag between them (scripts/heroSwipe.ts). The
+ * plain side is a copy of the window's markup, made before first paint by the
+ * inline script below. Without scripts the whole window wears the theme.
+ *
  * The window is one picture (`role="img"`): nothing inside it is a control.
  * The theme strip is a real control, so it sits over the window as a sibling
  * (placed by scripts/heroWindow.ts), with a zone of its own for the art.
@@ -251,6 +256,12 @@ const svg = (name: keyof typeof icon) =>
     </div>
   </fieldset>
 
+  <!-- The swipe. The grab area sits under the theme strip, so the tiles still take their clicks. -->
+  <div class="hw-grab" aria-hidden="true"></div>
+  <div class="hw-plain" aria-hidden="true" inert></div>
+  <input class="hw-swipe" type="range" min="0" max="100" value="60" aria-label="Swipe between the app's own look and the theme" />
+  <span class="hw-seam" aria-hidden="true"><i></i></span>
+
   <div class="hw-pick">
     <div class="hw-now" aria-live="polite">
       {
@@ -277,10 +288,16 @@ const svg = (name: keyof typeof icon) =>
     </div>
   </div>
   <script is:inline>
-    // Before the strip shows: check the theme the head script chose.
+    // Before the strip shows: check the theme the head script chose, and copy the window for its plain side.
     {
       const id = document.documentElement.dataset.heroTheme;
       for (const input of document.querySelectorAll('input[name="hero-theme"]')) input.checked = input.value === id;
+      const wrap = document.currentScript.parentElement;
+      const strip = wrap.querySelector(".hw-strip").cloneNode(true);
+      strip.classList.remove("hw-tokens");
+      for (const input of strip.querySelectorAll("input")) input.name = "hero-theme-plain";
+      wrap.querySelector(".hw-plain").append(wrap.querySelector(".hw-app").cloneNode(true), strip);
+      wrap.dataset.swipe = "";
     }
   </script>
 </div>
@@ -293,9 +310,116 @@ const svg = (name: keyof typeof icon) =>
 
 <style>
   .hw-wrap {
+    --hw-seam: 60;
+    /* Past the thread list, so the whole thread shows the theme. */
+    --hw-picked-seam: 33;
     position: relative;
     container-type: inline-size;
     width: 100%;
+    transition: --hw-seam var(--hw-seam-ms, 0ms) cubic-bezier(0.5, 0, 0.14, 1);
+  }
+
+  /* ---- The swipe: the plain look on the left of the seam, the theme on the right ---- */
+
+  @property --hw-seam {
+    syntax: "<number>";
+    inherits: true;
+    initial-value: 60;
+  }
+
+  /*
+   * No thread list: past the icons down the side, then in the margin beside the
+   * thread. These are the 940px and 600px container steps below plus the page's
+   * margins, because a container can't query itself.
+   */
+  @media (max-width: 988px) {
+    .hw-wrap {
+      --hw-picked-seam: 7;
+    }
+  }
+
+  @media (max-width: 648px) {
+    .hw-wrap {
+      --hw-picked-seam: 2;
+    }
+  }
+
+  /* A kept theme (this visit or an earlier one). */
+  :global(html[data-hero-picked]) .hw-wrap {
+    --hw-seam: var(--hw-picked-seam);
+  }
+
+  .hw-plain,
+  .hw-grab,
+  .hw-seam,
+  .hw-swipe {
+    display: none;
+    position: absolute;
+    top: 0;
+    left: 0;
+    height: var(--hw-height);
+  }
+
+  /* Default has nothing to swipe to. */
+  :global(html:not([data-hero-theme="default"])) .hw-wrap[data-swipe] :is(.hw-plain, .hw-grab, .hw-seam, .hw-swipe) {
+    display: block;
+  }
+
+  .hw-grab {
+    z-index: 1;
+    width: 100%;
+    cursor: ew-resize;
+    touch-action: pan-y pinch-zoom;
+  }
+
+  /* Over the strip too: its plain copy is in here, and clicks pass through to the real one. */
+  .hw-plain {
+    z-index: 2;
+    width: 100%;
+    overflow: hidden;
+    border-radius: var(--hw-radius);
+    background: var(--hw-surface-solid);
+    clip-path: inset(0 calc(100% - var(--hw-seam) * 1%) 0 0);
+    pointer-events: none;
+  }
+
+  .hw-swipe {
+    z-index: 1;
+    width: 100%;
+    margin: 0;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .hw-seam {
+    z-index: 3;
+    left: calc(var(--hw-seam) * 1%);
+    width: 2px;
+    margin-left: -1px;
+    background: #fff;
+    box-shadow: 0 0 0 0.5px rgb(13 16 23 / 0.22);
+    pointer-events: none;
+  }
+
+  .hw-seam i {
+    position: absolute;
+    top: 30%;
+    left: 50%;
+    width: 40px;
+    height: 40px;
+    margin: -20px;
+    border-radius: 50%;
+    background: #fff
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%230d1017' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 7l-5 5 5 5M15 7l5 5-5 5'/%3E%3C/svg%3E")
+      center / 20px no-repeat;
+    box-shadow:
+      0 0 0 0.5px rgb(13 16 23 / 0.22),
+      0 3px 12px rgb(13 16 23 / 0.28);
+  }
+
+  .hw-swipe:focus-visible + .hw-seam i {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
   }
 
   /* The rings on the window's edges: the top one takes each arriving pulse, the bottom one answers. */
@@ -352,26 +476,36 @@ const svg = (name: keyof typeof icon) =>
 
   /* ---- The window ------------------------------------------------------ */
 
-  .hw {
-    /* Default's tokens, for when no theme is chosen (no script). */
-    --hw-gap: 16px;
-    position: relative;
-    height: 660px;
-    border-radius: 14px;
-    overflow: hidden;
-    isolation: isolate;
-    background: var(--hw-surface-solid, var(--bg-elev));
+  .hw-wrap > * {
+    --hw-height: 660px;
+    --hw-radius: 14px;
+  }
+
+  /* Both sides of the seam. */
+  .hw,
+  .hw-plain {
     color: var(--hw-foreground, var(--fg));
     font-family: var(--hw-sans, var(--font-sans));
     font-size: 14px;
     line-height: 1.5;
     text-align: left;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  .hw {
+    /* Default's tokens, for when no theme is chosen (no script). */
+    --hw-gap: 16px;
+    position: relative;
+    height: var(--hw-height);
+    border-radius: var(--hw-radius);
+    overflow: hidden;
+    isolation: isolate;
+    background: var(--hw-surface-solid, var(--bg-elev));
     box-shadow:
       0 0 0 1px var(--frame-edge),
       0 2px 4px light-dark(rgba(13, 16, 23, 0.04), rgba(0, 0, 0, 0.3)),
       0 40px 90px -30px light-dark(rgba(13, 16, 23, 0.34), rgba(0, 0, 0, 0.7));
-    -webkit-font-smoothing: antialiased;
-    user-select: none;
   }
 
   .hw-art {
@@ -815,10 +949,17 @@ const svg = (name: keyof typeof icon) =>
 
   /* A phone: the thread's header, its column and the composer, as the app draws it there. */
   @container (max-width: 600px) {
-    .hw {
-      height: 560px;
-      border-radius: 12px;
-      font-size: 14px;
+    .hw-wrap > * {
+      --hw-height: 560px;
+      --hw-radius: 12px;
+    }
+
+    /* Beside the thread's two short lines: longer ones reach the seam on a phone. */
+    .hw-seam i {
+      top: 57%;
+      width: 36px;
+      height: 36px;
+      margin: -18px;
     }
 
     .hw-app {
@@ -899,7 +1040,7 @@ const svg = (name: keyof typeof icon) =>
   }
 
   /* Over live art the frame tints the strip, as it does the message box. */
-  .hw-wrap:has(.hw[data-art="live"]) .hw-strip {
+  .hw-wrap:has(.hw[data-art="live"]) .hw-strip.hw-tokens {
     background-color: transparent;
   }
 
@@ -1002,7 +1143,7 @@ const svg = (name: keyof typeof icon) =>
     color: var(--hw-foreground);
   }
 
-  .hw-tile:has(input:not(:checked)):hover .hw-tile-pic {
+  .hw-tile:has(input:not(:checked)):is(:hover, [data-hover]) .hw-tile-pic {
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--hw-foreground) 28%, transparent);
   }
 
@@ -1016,6 +1157,7 @@ const svg = (name: keyof typeof icon) =>
   }
 
   .hw-tile:has(input:focus-visible) .hw-tile-pic,
+  .hw-tile[data-focus] .hw-tile-pic,
   .hw-tile-yours:focus-visible .hw-tile-pic {
     outline: 2px solid var(--accent);
     outline-offset: 3px;
@@ -1098,7 +1240,7 @@ const svg = (name: keyof typeof icon) =>
     height: 16px;
   }
 
-  .hw-tile-yours:hover .hw-tile-pic {
+  .hw-tile-yours:is(:hover, [data-hover]) .hw-tile-pic {
     color: var(--hw-foreground);
   }
 
@@ -1107,11 +1249,11 @@ const svg = (name: keyof typeof icon) =>
     display: none;
   }
 
-  .hw[data-yours] .hw-ask :global(.hw-for) {
+  :is(.hw, .hw-plain)[data-yours] .hw-ask :global(.hw-for) {
     display: none !important;
   }
 
-  .hw[data-yours] .hw-yours {
+  :is(.hw, .hw-plain)[data-yours] .hw-yours {
     display: inline;
   }
 
@@ -1152,6 +1294,25 @@ const svg = (name: keyof typeof icon) =>
     max-width: 46em;
     margin-top: 18px;
     text-align: left;
+  }
+
+  /* Room for both: asking for a theme first, the one on show beside it. */
+  @container (min-width: 860px) {
+    .hw-pick {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+      gap: 0 clamp(36px, 5vw, 72px);
+      max-width: none;
+      margin-top: 28px;
+    }
+
+    .hw-intro {
+      grid-row: 1;
+    }
+
+    .hw-now {
+      padding-top: 5px;
+    }
   }
 
   .hw-intro p {

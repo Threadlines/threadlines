@@ -2,7 +2,8 @@
 /**
  * "Get help without losing the thread": Rooms, Threads and Fleet, each its
  * words and Watch button beside a piece of the app drawn in markup. The
- * pieces wear the hero window's theme (`.hw-tokens`, lib/heroThemes.ts) and
+ * pieces wear the app's own look in the page's light or dark, whatever theme the
+ * hero window shows (`.hw-tokens`, lib/heroThemes.ts), and use
  * its parts (styles/window-parts.css). The trunk's strands pass through them
  * (scripts/threads/spine.ts): the `data-nt-*` hooks are where they join, and
  * each piece plays once when it scrolls into view (`data-play`).
@@ -193,15 +194,16 @@ const order: HelpIdea["id"][] = ["rooms", "threads", "fleet"];
   }
 
   .nt-copy h3 {
-    font-size: var(--text-b, 1.125rem);
+    font-size: var(--text-f, 1.875rem);
     font-weight: 600;
-    line-height: 1.55;
+    letter-spacing: -0.025em;
+    line-height: 1.15;
   }
 
   .nt-copy p {
     color: var(--fg-muted);
     text-wrap: pretty;
-    margin-top: 6px;
+    margin-top: 12px;
   }
 
   .nt-stage {

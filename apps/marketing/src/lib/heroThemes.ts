@@ -480,6 +480,33 @@ export function heroFontFiles(): Map<string, Uint8Array<ArrayBuffer>> {
   return files;
 }
 
+/**
+ * Default's dark as this site draws it. The app's own is a neutral grey, which
+ * looks washed out on the page's blue-black, so the drawing takes the page's
+ * ink: the same steps from ground to card, deeper and a little blue.
+ */
+const PAGE_DARK: ThemeTokens = {
+  ...BUILTIN_THEME_TOKENS.dark,
+  background: "#0f1218",
+  "surface-solid": "#0f1218",
+  frame: "#151922",
+  rail: "#12151d",
+  sidebar: "#12151d",
+  card: "#181c26",
+  popover: "#1b202b",
+  foreground: "#eef0f4",
+  "card-foreground": "#eef0f4",
+  "sidebar-foreground": "#eef0f4",
+  "sidebar-accent-foreground": "#eef0f4",
+  "secondary-foreground": "#eef0f4",
+  "muted-foreground": "#99a1b0",
+  placeholder: "#7a8291",
+  "sidebar-accent": "rgb(160 180 255 / 0.1)",
+  secondary: "rgb(160 180 255 / 0.09)",
+  "sidebar-border": "rgb(190 205 255 / 0.11)",
+  border: "rgb(190 205 255 / 0.13)",
+};
+
 const tokenCss = (tokens: ThemeTokens, dark?: ThemeTokens) =>
   WINDOW_TOKENS.map(
     (name) =>
@@ -491,6 +518,9 @@ const tokenCss = (tokens: ThemeTokens, dark?: ThemeTokens) =>
  * show, keyed by the page's `data-hero-theme` (set before first paint).
  * Default's colors follow the page's light or dark. Without the attribute
  * (no script), the light scheme's first theme shows.
+ *
+ * The window's plain side always wears Default. So do the panels down the
+ * page: they are glass, and a light theme over a dark page turns them grey.
  */
 export function heroThemeCss(themes: ReadonlyArray<HeroTheme>): string {
   // Declared here so the showing theme's fonts load with the page, not when its art starts.
@@ -513,9 +543,9 @@ export function heroThemeCss(themes: ReadonlyArray<HeroTheme>): string {
       const scheme = theme.base ? `color-scheme:${theme.base};` : "";
       const tokens =
         theme.base === null
-          ? tokenCss(BUILTIN_THEME_TOKENS.light, BUILTIN_THEME_TOKENS.dark)
+          ? tokenCss(BUILTIN_THEME_TOKENS.light, PAGE_DARK)
           : tokenCss(theme.tokens);
-      // The window and the panels down the page (`.hw-tokens`) wear the same theme.
+      // `.hw-tokens`: the window's own pieces that sit outside it (the strip, the ports).
       const window = `${on} :is(.hw, .hw-tokens)`;
       const words = `${on} .hw-for[data-for="${theme.id}"]`;
       const body = `{${tokens}--hw-sans:${theme.fontStacks.ui};--hw-mono:${theme.fontStacks.mono};}`;
@@ -527,7 +557,11 @@ export function heroThemeCss(themes: ReadonlyArray<HeroTheme>): string {
       return `${window}${body}${inside(window)}\n${words}{display:revert;}${fallback}`;
     })
     .join("\n");
-  return [...faces, rules].join("\n");
+  const stacks = `--hw-sans:${SANS_FALLBACK};--hw-mono:${MONO_FALLBACK};`;
+  // As specific as a theme's rule, and after it.
+  const panels = "html .nt-feats .hw-tokens";
+  const plain = `:is(.hw-plain, ${panels}){${tokenCss(BUILTIN_THEME_TOKENS.light, PAGE_DARK)}${stacks}}\n${panels} > *{color-scheme:inherit;}`;
+  return [...faces, rules, plain].join("\n");
 }
 
 // ---------------------------------------------------------------------------
