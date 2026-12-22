@@ -80,6 +80,7 @@ import {
 } from "../../persistence/Layers/Sqlite.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { AnalyticsService } from "../../telemetry/Services/AnalyticsService.ts";
+import { closeWorktree } from "../../vcs/worktreeGate.ts";
 import { makeAdapterRegistryMock } from "../testUtils/providerAdapterRegistryMock.ts";
 import {
   ThreadSessionAdmission,
@@ -1180,14 +1181,16 @@ it.effect("ProviderServiceLive keeps a turn the provider took when a write after
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-const makeEarlyStartHarness = () => {
+const makeEarlyStartHarness = (
+  adapter: Partial<ProviderAdapterShape<ProviderAdapterError>> = {},
+) => {
   const codex = makeFakeCodexAdapter();
   const recorded: Array<{
     readonly event: string;
     readonly properties: Readonly<Record<string, unknown>> | undefined;
   }> = [];
   const registry = makeAdapterRegistryMock({
-    [ProviderDriverKind.make("codex")]: codex.adapter,
+    [ProviderDriverKind.make("codex")]: { ...codex.adapter, ...adapter },
   });
   const runtimeRepositoryLayer = ProviderSessionRuntimeRepositoryLive.pipe(
     Layer.provide(SqlitePersistenceMemory),
@@ -1574,6 +1577,57 @@ it.effect(
         assert.equal(yield* provider.isEarlySession(threadId), false);
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("no agent starts or warms up in a worktree while it is being cleared", () =>
+  Effect.gen(function* () {
+    const warmUps = vi.fn((_input: unknown) => Effect.void);
+    const { codex, layer, earlyInput } = makeEarlyStartHarness({
+      standbyPoolScope: "thread",
+      warmUpStandby: warmUps,
+      discardStandby: () => Effect.void,
+    });
+    yield* Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const opened = yield* Deferred.make<void>();
+      const clearing = yield* Effect.forkChild(
+        closeWorktree("/tmp/being-cleared", Deferred.await(opened), Effect.die("already in use")),
+      );
+      yield* Effect.yieldNow;
+
+      const inWorktree = (name: string) =>
+        earlyInput(asThreadId(name), "/tmp/being-cleared/apps/web");
+      const turn = yield* Effect.forkChild(
+        provider.startSession(asThreadId("turn"), inWorktree("turn")),
+      );
+      yield* provider.startEarlySession(asThreadId("typing"), inWorktree("typing"));
+      const focus = yield* Effect.forkChild(
+        provider.warmUpStandby!(asThreadId("focus"), inWorktree("focus")),
+      );
+      yield* provider.startSession(
+        asThreadId("elsewhere"),
+        earlyInput(asThreadId("elsewhere"), "/tmp/being-cleared-not"),
+      );
+      yield* advanceTestClock(10);
+      assert.deepEqual(
+        codex.startSession.mock.calls.map(([input]) => input.threadId),
+        ["elsewhere"],
+      );
+      assert.equal(warmUps.mock.calls.length, 0);
+
+      yield* Deferred.succeed(opened, undefined);
+      yield* Fiber.join(clearing);
+      yield* Fiber.join(turn);
+      yield* Fiber.join(focus);
+      yield* advanceTestClock(10);
+      assert.deepEqual(codex.startSession.mock.calls.map(([input]) => input.threadId).toSorted(), [
+        "elsewhere",
+        "turn",
+        "typing",
+      ]);
+      assert.equal(warmUps.mock.calls.length, 1);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect(
