@@ -184,10 +184,19 @@ const CLAUDE_BASH_MAX_TIMEOUT_MS = String(2 ** 31 - 1);
  * Claude Code's native foreground Bash timeout ceiling (10 minutes). Because
  * `makeClaudeEnvironment` raises `BASH_MAX_TIMEOUT_MS` to 24 days so
  * background dev servers stay alive, `ClaudeAdapter` enforces this ceiling for
- * foreground shell calls (including foreground calls Claude auto-backgrounds)
- * unless the user explicitly configured `BASH_MAX_TIMEOUT_MS`.
+ * foreground shell calls unless the user explicitly configured
+ * `BASH_MAX_TIMEOUT_MS`.
  */
 export const CLAUDE_FOREGROUND_BASH_MAX_TIMEOUT_MS = 10 * 60 * 1_000;
+
+/**
+ * How long a foreground command may keep running once it moved to the
+ * background. Claude Code moves one there when its timeout runs out, and "steer
+ * now" does it early; either way the agent is told the command still runs. Long
+ * enough for a slow test run or a CI wait, and still an end for a hung command,
+ * which would otherwise get the 24-day ceiling.
+ */
+export const CLAUDE_MOVED_BASH_MAX_RUNTIME_MS = 60 * 60 * 1_000;
 
 /**
  * Resolves the effective foreground Bash timeout cap in milliseconds from the

@@ -15,7 +15,7 @@ import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@threadlines/cont
 import { useEffect, useEffectEvent, useState } from "react";
 
 import { readEnvironmentApi } from "../../environmentApi";
-import { lastPrintedLine } from "../../lib/terminalText";
+import { lastPrintedLine, looksLikeInputPrompt } from "../../lib/terminalText";
 import {
   acquireTerminalThreadStream,
   readTerminalBuffer,
@@ -168,8 +168,9 @@ export interface LiveCommandOutput {
   readonly outputUpdatedAt: string | null;
 }
 
-/** Silence duration after which a running foreground shell command surfaces a
- *  quiet stall nudge so the user never sits on an unnoticed hang. */
+/** Silence duration after which the working row says how long a running
+ *  foreground command has printed nothing. Most such commands are fine: they
+ *  wait on CI, or send their output to a file or through `tail`. */
 export const FOREGROUND_COMMAND_STALL_THRESHOLD_MS = 3 * 60 * 1_000;
 
 export interface LiveStalledCommand {
@@ -178,12 +179,15 @@ export interface LiveStalledCommand {
   readonly silentMinutes: number;
   /** True when more than one foreground command is currently running. */
   readonly hasSiblings: boolean;
+  /** True when the last line it printed asks for input. Silence alone never says so. */
+  readonly awaitingInput: boolean;
 }
 
 export interface LiveCommandsStatus {
   /** The newest printed line among the running foreground commands. */
   readonly outputLine: string | null;
-  /** Longest-silent running foreground command past the stall threshold, if any. */
+  /** The running foreground command past the stall threshold, if any: one that
+   *  asks for input first, then the longest silent. */
   readonly stalled: LiveStalledCommand | null;
 }
 
@@ -221,7 +225,7 @@ export function commandSilentSinceMs(
  * - Tracks silence independently per command so a noisy parallel command or
  *   reasoning update cannot hide a silently hung sibling.
  * - Schedules a single deadline timer at `stallThresholdMs` (and once per
- *   minute after) so unchanged output still transitions into the stall nudge.
+ *   minute after) so unchanged output still brings up the silence note.
  */
 export function useLiveCommandsStatus(
   environmentId: EnvironmentId | null,
@@ -379,9 +383,8 @@ export function useLiveCommandsStatus(
         ? `${environmentId}\u0000${threadId}\u0000${command.id}\u0000${command.toolCallId}`
         : null;
     const polled = key !== null ? polledByKey.get(key) : undefined;
-    if (outputLine === null) {
-      outputLine = lastPrintedLine(command.streamedOutput) ?? polled?.line ?? null;
-    }
+    const line = lastPrintedLine(command.streamedOutput) ?? polled?.line ?? null;
+    outputLine ??= line;
     if (!active) continue;
     const silentSince = commandSilentSinceMs(command, polled?.lastOutputAtMs ?? null);
     if (silentSince === null) continue;
@@ -389,12 +392,20 @@ export function useLiveCommandsStatus(
       earliestSilentSinceMs = silentSince;
     }
     const elapsed = nowMs - silentSince;
-    if (elapsed >= stallThresholdMs && (stalled === null || silentSince < stalled.silentSinceMs)) {
+    if (elapsed < stallThresholdMs) continue;
+    const awaitingInput = looksLikeInputPrompt(line);
+    if (
+      stalled === null ||
+      (awaitingInput === stalled.awaitingInput
+        ? silentSince < stalled.silentSinceMs
+        : awaitingInput)
+    ) {
       stalled = {
         command,
         silentSinceMs: silentSince,
         silentMinutes: Math.max(1, Math.floor(elapsed / 60_000)),
         hasSiblings: commands.length > 1,
+        awaitingInput,
       };
     }
   }

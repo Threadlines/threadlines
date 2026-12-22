@@ -619,7 +619,7 @@ describe("MessagesTimeline", () => {
     }
   });
 
-  it("shows a quiet stall nudge with Cancel turn when a foreground command has no output for 3m", async () => {
+  it("calmly says a command is still running, with Cancel turn, after 3m without output", async () => {
     const onInterrupt = vi.fn();
     const fourMinutesAgo = new Date(Date.now() - 4 * 60 * 1_000).toISOString();
     const screen = await render(
@@ -648,10 +648,9 @@ describe("MessagesTimeline", () => {
     );
 
     try {
-      const stall = document.querySelector<HTMLElement>("[data-turn-working-stall='true']");
-      expect(stall).not.toBeNull();
-      expect(stall?.textContent).toContain("No output for 4m");
-      expect(stall?.textContent).toContain("may be waiting for input");
+      const stall = document.querySelector<HTMLElement>("[data-turn-working-stall]");
+      expect(stall?.dataset.turnWorkingStall).toBe("quiet");
+      expect(stall?.textContent).toBe("Still running·no output for 4m·Cancel turn");
       const cancelButton = page.getByRole("button", { name: "Cancel turn" });
       await expect.element(cancelButton).toBeVisible();
       await cancelButton.click();
@@ -661,7 +660,14 @@ describe("MessagesTimeline", () => {
     }
   });
 
-  it("says 'No new output' below the last printed line when a command prints and then goes quiet", async () => {
+  it.each([
+    {
+      printed: "✓ src/a.test.ts (3 tests)",
+      tone: "quiet",
+      says: "Still running·no output for 4m·Cancel turn",
+    },
+    { printed: "Proceed? [y/N]", tone: "input", says: "May be waiting for input·Cancel turn" },
+  ])("reads the last printed line '$printed' as $tone once a command goes quiet", async (c) => {
     const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1_000).toISOString();
     const fourMinutesAgo = new Date(Date.now() - 4 * 60 * 1_000).toISOString();
     const screen = await render(
@@ -683,7 +689,7 @@ describe("MessagesTimeline", () => {
               itemType: "command_execution",
               command: "npm publish",
               executionState: "running",
-              outputPreview: "Proceed? [y/N]\n",
+              outputPreview: `${c.printed}\n`,
               outputUpdatedAt: fourMinutesAgo,
             },
           },
@@ -693,11 +699,10 @@ describe("MessagesTimeline", () => {
 
     try {
       const output = document.querySelector<HTMLElement>("[data-turn-working-output='true']");
-      expect(output?.textContent).toBe("Proceed? [y/N]");
-      const stall = document.querySelector<HTMLElement>("[data-turn-working-stall='true']");
-      expect(stall).not.toBeNull();
-      expect(stall?.textContent).toContain("No new output for 4m");
-      expect(stall?.textContent).toContain("may be waiting for input");
+      expect(output?.textContent).toBe(c.printed);
+      const stall = document.querySelector<HTMLElement>("[data-turn-working-stall]");
+      expect(stall?.dataset.turnWorkingStall).toBe(c.tone);
+      expect(stall?.textContent).toBe(c.says);
     } finally {
       await screen.unmount();
     }
@@ -748,12 +753,11 @@ describe("MessagesTimeline", () => {
     );
 
     try {
-      const stall = document.querySelector<HTMLElement>("[data-turn-working-stall='true']");
-      expect(stall).not.toBeNull();
+      const stall = document.querySelector<HTMLElement>("[data-turn-working-stall]");
+      expect(stall?.dataset.turnWorkingStall).toBe("quiet");
       expect(stall?.textContent).toContain("no output for 5m");
-      expect(stall?.textContent).toContain("may be waiting for input");
 
-      // While waiting for user approval, the stall nudge is suppressed.
+      // While waiting for user approval, the note is suppressed.
       await screen.rerender(
         <MessagesTimeline
           {...buildProps()}
@@ -779,7 +783,48 @@ describe("MessagesTimeline", () => {
           ]}
         />,
       );
-      expect(document.querySelector("[data-turn-working-stall='true']")).toBeNull();
+      expect(document.querySelector("[data-turn-working-stall]")).toBeNull();
+    } finally {
+      await screen.unmount();
+    }
+  });
+
+  it("names the command that asks for input ahead of one that is only quiet", async () => {
+    const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+    const command = (id: string, minutes: number, outputPreview?: string) => ({
+      id: `entry-${id}`,
+      kind: "work" as const,
+      createdAt: minutesAgo(minutes),
+      entry: {
+        id: `work-${id}`,
+        createdAt: minutesAgo(minutes),
+        label: id,
+        tone: "tool" as const,
+        itemType: "command_execution" as const,
+        command: id,
+        executionState: "running" as const,
+        ...(outputPreview ? { outputPreview, outputUpdatedAt: minutesAgo(minutes) } : {}),
+      },
+    });
+    const screen = await render(
+      <MessagesTimeline
+        {...buildProps()}
+        isWorking
+        activeTurnStartedAt={minutesAgo(9)}
+        onInterrupt={vi.fn()}
+        timelineEntries={[
+          command("./quiet.sh", 9),
+          command("./publish.sh", 4, "Proceed? [y/N]\n"),
+          command("./later.sh", 3.5),
+        ]}
+      />,
+    );
+
+    try {
+      const stall = document.querySelector<HTMLElement>("[data-turn-working-stall]");
+      expect(stall?.dataset.turnWorkingStall).toBe("input");
+      expect(stall?.textContent).toContain("publish.sh");
+      expect(stall?.textContent).toContain("may be waiting for input");
     } finally {
       await screen.unmount();
     }

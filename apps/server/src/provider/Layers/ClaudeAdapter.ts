@@ -250,6 +250,7 @@ import {
   type ClaudeMcpAppState,
 } from "../Drivers/ClaudeMcpApps.ts";
 import {
+  CLAUDE_MOVED_BASH_MAX_RUNTIME_MS,
   claudeSdkExecutable,
   makeClaudeEnvironment,
   resolveClaudeForegroundBashMaxTimeoutMs,
@@ -831,11 +832,15 @@ interface ClaudeSessionContext {
   /** Foreground Bash/PowerShell calls (`run_in_background !== true`) tracked by
    *  tool_use_id with their runtime budget (`limitMs`). The countdown starts
    *  when `task_started` arrives (after any approval wait) so permission waits
-   *  never eat into command runtime, and stops a hung or auto-backgrounded
-   *  foreground task instead of letting it inherit the 24-day ceiling. */
+   *  never eat into command runtime. A command that moves to the background
+   *  starts a new, longer one, so a hung command never inherits the 24-day
+   *  ceiling. */
   readonly foregroundBashToolUseIds: Map<string, { readonly limitMs: number }>;
-  /** Active deadline fibers for foreground-originated `local_bash` tasks, keyed by task_id. */
-  readonly foregroundBashDeadlineFibers: Map<string, Fiber.Fiber<void, never>>;
+  /** Running countdowns for foreground-originated `local_bash` tasks, keyed by task_id. */
+  readonly foregroundBashDeadlines: Map<
+    string,
+    { readonly fiber: Fiber.Fiber<void, never>; readonly movedToBackground: boolean }
+  >;
   /** Background `codex exec` runs promoted to subagent rows, keyed by task id. */
   readonly codexExecRuns: Map<string, CodexExecRun>;
   /** Rollout files already attributed to a run in this session, so two
@@ -3539,6 +3544,9 @@ const MINIMUM_CLAUDE_APPEND_ONLY_VERSION = "2.1.226";
 /** How long a `/goal` command waits for the CLI's answer. Sent with
  *  priority "now", it is answered within moments even mid-turn. */
 const CLAUDE_GOAL_REPLY_TIMEOUT = Duration.seconds(30);
+/** How far past its limit a foreground command may run before Threadlines stops
+ *  it. Claude Code moves it to the background at the limit; this leaves it time to. */
+const CLAUDE_FOREGROUND_BASH_GRACE_MS = 30_000;
 /** How often the transcript is read for goal records while a goal is live. */
 const CLAUDE_GOAL_WATCH_INTERVAL = Duration.millis(1_500);
 /** How long after the model proposes a goal its record may still land. */
@@ -5214,6 +5222,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   const serverConfig = yield* ServerConfig;
   const tokenTelemetry = yield* Effect.serviceOption(TokenUsageTelemetry);
   const foregroundBashMaxTimeoutMs = resolveClaudeForegroundBashMaxTimeoutMs(options?.environment);
+  // A user who allows longer foreground commands gets at least that long here.
+  const movedBashMaxRuntimeMs = Math.max(
+    CLAUDE_MOVED_BASH_MAX_RUNTIME_MS,
+    foregroundBashMaxTimeoutMs,
+  );
   const claudeEnvironment = yield* makeClaudeEnvironment(claudeSettings, options?.environment).pipe(
     Effect.provideService(Path.Path, path),
   );
@@ -6969,76 +6982,141 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     taskId: string,
     toolUseId?: string,
   ) {
-    const fiber = context.foregroundBashDeadlineFibers.get(taskId);
-    if (fiber !== undefined) {
-      context.foregroundBashDeadlineFibers.delete(taskId);
-      yield* Fiber.interrupt(fiber);
+    const deadline = context.foregroundBashDeadlines.get(taskId);
+    if (deadline !== undefined) {
+      context.foregroundBashDeadlines.delete(taskId);
+      yield* Fiber.interrupt(deadline.fiber);
     }
     if (toolUseId !== undefined) {
       context.foregroundBashToolUseIds.delete(toolUseId);
     }
   });
 
+  /**
+   * Tells the agent that Threadlines stopped its command. Claude Code's own
+   * notice blames the user or the app and says to leave the command off, and it
+   * waits for the next message, so an agent that ended its turn to wait for the
+   * command would never hear of it. This note starts a turn when none is
+   * running. That turn opens here, not at the reply's first words: a message the
+   * user sends in between joins it, where a turn of its own would be ended by
+   * the note's reply.
+   */
+  const noteStoppedCommand = Effect.fn("noteStoppedCommand")(function* (
+    context: ClaudeSessionContext,
+    command: {
+      readonly taskId: string;
+      readonly description: string | undefined;
+      readonly ranByAgent: boolean;
+      readonly reason: string;
+    },
+  ) {
+    const who = command.ranByAgent ? "a command one of your agents ran" : "a command you ran";
+    const text = [
+      "This is an automatic note from Threadlines, not the user.",
+      `Threadlines stopped ${who}${command.description ? `, "${command.description}"` : ""} (task ${command.taskId}), because ${command.reason}.`,
+      "The user did not stop it, so it may run again.",
+      "If its result is still needed, find out why it took so long first, then start it with run_in_background: true and a timeout that covers it.",
+      // Only the main conversation can be written to from outside.
+      ...(command.ranByAgent
+        ? ["The agent that ran it may think the user stopped it. If it is still working, tell it."]
+        : []),
+    ].join(" ");
+    if (context.pendingManualCompaction === undefined && context.activeCompaction === undefined) {
+      yield* ensureSyntheticTurn(context);
+    }
+    yield* Queue.offer(context.promptQueue, {
+      type: "message",
+      message: buildUserMessage({ sdkContent: [{ type: "text", text }] }),
+    });
+  });
+
+  /**
+   * Starts the countdown that ends a command the agent ran in the foreground,
+   * or restarts it with the longer limit when the command moves to the background.
+   */
   const scheduleForegroundBashDeadline = Effect.fn("scheduleForegroundBashDeadline")(function* (
     context: ClaudeSessionContext,
     taskId: string,
     toolUseId: string,
+    movedToBackground: boolean,
   ) {
-    if (
-      context.stopped ||
-      context.unawaitedBackgroundTaskIds.has(taskId) ||
-      context.foregroundBashDeadlineFibers.has(taskId)
-    ) {
+    const foregroundLimitMs = context.foregroundBashToolUseIds.get(toolUseId)?.limitMs;
+    const running = context.foregroundBashDeadlines.get(taskId);
+    // Neither: the agent asked for a background command, which keeps its own timeout.
+    if (foregroundLimitMs === undefined && running === undefined) {
       return;
     }
-    const record = context.foregroundBashToolUseIds.get(toolUseId);
-    if (record === undefined) {
+    if (context.stopped || context.unawaitedBackgroundTaskIds.has(taskId)) {
       return;
     }
-    const fiber = yield* Effect.sleep(Duration.millis(record.limitMs)).pipe(
+    if (running !== undefined) {
+      if (!movedToBackground || running.movedToBackground) {
+        return;
+      }
+      context.foregroundBashDeadlines.delete(taskId);
+      yield* Fiber.interrupt(running.fiber);
+    }
+    const limitMs = movedToBackground
+      ? movedBashMaxRuntimeMs
+      : (foregroundLimitMs ?? foregroundBashMaxTimeoutMs);
+    const graceMs = movedToBackground ? 0 : CLAUDE_FOREGROUND_BASH_GRACE_MS;
+    const fiber = yield* Effect.sleep(Duration.millis(limitMs + graceMs)).pipe(
       Effect.andThen(
         Effect.gen(function* () {
-          context.foregroundBashDeadlineFibers.delete(taskId);
-          if (context.stopped || context.unawaitedBackgroundTaskIds.has(taskId)) {
-            context.foregroundBashToolUseIds.delete(toolUseId);
-            return;
-          }
-          const snapshot = context.tasks.get(taskId);
-          if (
-            snapshot !== undefined &&
-            completedTaskStatusFromClaudeStatus(snapshot.status) !== undefined
-          ) {
-            context.foregroundBashToolUseIds.delete(toolUseId);
-            return;
-          }
+          // Both, so a move reported after this can't start another countdown.
+          context.foregroundBashDeadlines.delete(taskId);
+          context.foregroundBashToolUseIds.delete(toolUseId);
+          const ended = () =>
+            completedTaskStatusFromClaudeStatus(context.tasks.get(taskId)?.status);
           const stopTask = context.query.stopTask;
-          if (stopTask === undefined) {
-            context.foregroundBashToolUseIds.delete(toolUseId);
+          if (
+            context.stopped ||
+            context.unawaitedBackgroundTaskIds.has(taskId) ||
+            ended() !== undefined ||
+            stopTask === undefined
+          ) {
             return;
           }
           const stopped = yield* Effect.tryPromise(() => stopTask.call(context.query, taskId)).pipe(
             Effect.as(true),
             Effect.orElseSucceed(() => false),
           );
-          const minutes = Math.max(1, Math.round(foregroundBashMaxTimeoutMs / 60_000));
-          if (stopped) {
-            context.foregroundBashToolUseIds.delete(toolUseId);
-            yield* emitRuntimeWarning(
-              context,
-              `Stopped foreground shell command after exceeding the ${minutes}-minute foreground timeout. Use run_in_background: true for long-running processes.`,
-            );
-          } else {
-            yield* emitRuntimeWarning(
-              context,
-              `Foreground shell command exceeded the ${minutes}-minute foreground timeout, and stopping it failed. Cancel the turn or stop it from running tasks.`,
-            );
+          // While the stop was on its way the session closed, or the command
+          // finished by itself: nothing to report.
+          const outcome = ended();
+          if (context.stopped || outcome === "completed" || outcome === "failed") {
+            return;
           }
+          const minutes = Math.max(1, Math.round(limitMs / 60_000));
+          const reason = movedToBackground
+            ? `it was still running ${minutes} minutes after it moved to the background`
+            : `it ran past its ${minutes}-minute limit`;
+          const task = context.tasks.get(taskId);
+          const description = task?.description?.slice(0, 120);
+          const name = description ? `"${description}"` : "a command";
+          if (!stopped) {
+            yield* emitRuntimeWarning(
+              context,
+              `Threadlines couldn't stop ${name}, and ${reason}. Cancel the turn or stop it from the running tasks.`,
+            );
+            return;
+          }
+          yield* emitRuntimeWarning(
+            context,
+            `Threadlines stopped ${name} because ${reason}. The agent was told and can run it again.`,
+          );
+          yield* noteStoppedCommand(context, {
+            taskId,
+            description,
+            ranByAgent: task?.ownerAgentToolUseId !== undefined,
+            reason,
+          });
         }),
       ),
       Effect.ignore,
       Effect.forkIn(adapterScope),
     );
-    context.foregroundBashDeadlineFibers.set(taskId, fiber);
+    context.foregroundBashDeadlines.set(taskId, { fiber, movedToBackground });
   });
 
   const emitTaskStartedOnce = Effect.fn("emitTaskStartedOnce")(function* (
@@ -9299,7 +9377,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           });
         }
         if (taskType === "local_bash" && toolUseId !== undefined) {
-          yield* scheduleForegroundBashDeadline(context, message.task_id, toolUseId);
+          yield* scheduleForegroundBashDeadline(
+            context,
+            message.task_id,
+            toolUseId,
+            isBackgrounded === true,
+          );
         }
         if (taskType === "local_workflow") {
           const workflowName = nonEmptyString(
@@ -9443,7 +9526,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           previous?.taskType === "local_bash" &&
           previous.toolUseId !== undefined
         ) {
-          yield* scheduleForegroundBashDeadline(context, message.task_id, previous.toolUseId);
+          yield* scheduleForegroundBashDeadline(context, message.task_id, previous.toolUseId, true);
         }
         if (
           patch.is_backgrounded === true &&
@@ -10183,10 +10266,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (context.stopped) return;
 
     context.stopped = true;
-    for (const fiber of context.foregroundBashDeadlineFibers.values()) {
+    for (const { fiber } of context.foregroundBashDeadlines.values()) {
       yield* Fiber.interrupt(fiber);
     }
-    context.foregroundBashDeadlineFibers.clear();
+    context.foregroundBashDeadlines.clear();
     context.foregroundBashToolUseIds.clear();
     // First, so nothing this runtime left running can use its tools again.
     if (context.mcpCredentialGeneration !== undefined) {
@@ -12243,7 +12326,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         pendingTurnTrigger: undefined,
         bashCommandsByToolUseId: new Map(),
         foregroundBashToolUseIds: new Map(),
-        foregroundBashDeadlineFibers: new Map(),
+        foregroundBashDeadlines: new Map(),
         codexExecRuns: new Map(),
         claimedCodexExecRolloutPaths: new Set(),
         startedTaskIds: new Set(),
