@@ -266,6 +266,7 @@ describe("threadVerification", () => {
     expect(prompt).toContain("couldn't be found or started");
     expect(prompt).toContain("```\nexec: corepack: not found\n```");
     expect(prompt).toContain("ask me before you install or change anything outside this project");
+    expect(prompt).toContain("a code block that has only the command I should turn on");
     expect(prompt).not.toContain("uncommitted");
 
     const several = ask(

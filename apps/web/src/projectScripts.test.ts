@@ -5,7 +5,11 @@ import {
   setupProjectScript,
 } from "@threadlines/shared/projectScripts";
 
+import { buildCheckTrialFixPrompt } from "@threadlines/shared/threadVerification";
+
 import {
+  asksForChecks,
+  buildChecksRequest,
   commandForProjectScript,
   nextProjectScriptId,
   primaryProjectScript,
@@ -103,6 +107,29 @@ describe("projectScripts helpers", () => {
         runOnWorktreeCreate: true,
       },
     ]);
+  });
+
+  it("asks for help with the commands a project has, or for its first tests", () => {
+    const pick = buildChecksRequest({ found: ["npm test", "npm run lint"], on: ["npm run types"] });
+    expect(pick).toContain("- `npm test`\n- `npm run lint`\n\nAlready on:\n- `npm run types`");
+    expect(pick).toContain("Don't write new tests yet.");
+    const write = buildChecksRequest({ found: [], on: ["npm run types"] });
+    expect(write).toMatch(/^Set up a few tests/);
+
+    // The chat knows these threads by their first message.
+    const failed = {
+      command: "npm test",
+      result: { outcome: "failed", durationMs: 1, outputTail: null, uncommittedChanges: false },
+    } as const;
+    for (const draft of [
+      pick,
+      write,
+      buildCheckTrialFixPrompt({ folder: "/repo", failed: [failed] }),
+      buildCheckTrialFixPrompt({ folder: "/repo", failed: [failed, failed] }),
+    ]) {
+      expect(asksForChecks(draft), draft).toBe(true);
+    }
+    expect(asksForChecks("Fix the checkout page")).toBe(false);
   });
 
   it("builds default runtime env for scripts", () => {

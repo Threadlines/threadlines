@@ -4,6 +4,7 @@ import {
   agentChecksResult,
   agentChecksTitle,
   agentCheckWords,
+  checksToTurnOn,
   checkToSave,
   type AgentCheck,
 } from "./agentChecks.logic";
@@ -96,6 +97,9 @@ describe("checkToSave", () => {
       [`cd "${ROOT}/my app" && npm test`, 'cd "my app" && npm test'],
       ['export PATH="$PATH:/opt/bin"; npm test', "npm test"],
       ["npm test && git push", "npm test"],
+      ["time npm test 2>&1 | tail -3", "npm test"],
+      ["/usr/bin/time -p npm test", "npm test"],
+      ["npx eslint . --ext .ts", "npx eslint . --ext .ts"],
     ] as const) {
       expect(saved(command), command).toBe(check);
     }
@@ -142,5 +146,56 @@ describe("checkToSave", () => {
     }
     expect(saved("npm test", { cwd: "/Users/ada/other" })).toBeNull();
     expect(checkToSave(ran("npm test"), undefined)).toBeNull();
+  });
+});
+
+describe("checksToTurnOn", () => {
+  const offered = (
+    answer: string,
+    ran: ReadonlyArray<AgentCheck> = [],
+    saved: ReadonlyArray<string> = [],
+  ) => checksToTurnOn({ answer, ran, root: ROOT, saved }).map(({ command }) => command);
+  const block = (...lines: ReadonlyArray<string>) => ["```sh", ...lines, "```"].join("\n");
+
+  it("takes the commands in the last code block, one per line", () => {
+    const example = block("npm run e2e");
+    const answer = `To run one:\n\n${example}\n\nTurn these on:\n\n${block(
+      "# about 9s",
+      "$ npm run typecheck",
+      `cd ${ROOT}/apps/web && npm test`,
+    )}\n\nThey take 9s.`;
+    expect(offered(answer)).toEqual(["npm run typecheck", "cd apps/web && npm test"]);
+    expect(offered(answer, [], ["npm run typecheck"])).toEqual(["cd apps/web && npm test"]);
+    // It doesn't pass, so it isn't ready.
+    expect(offered(answer, [ran("npm run typecheck", { verdict: "failed" })])).toEqual([
+      "cd apps/web && npm test",
+    ]);
+    expect(offered(block("cd apps/web", "npm test"))).toEqual(["cd apps/web && npm test"]);
+    // Nor does the one that failed and was then stopped halfway through a second run.
+    const stopped = ran("npm run lint", { unfinished: "stopped" });
+    expect(offered(block("npm run lint"), [stopped])).toEqual(["npm run lint"]);
+    expect(
+      offered(block("npm run lint"), [ran("npm run lint", { verdict: "failed" }), stopped]),
+    ).toEqual([]);
+    // Reading this one took half a second.
+    expect(offered(block(`${"$(".repeat(300)}npm test`))).toEqual([]);
+  });
+
+  it("knows the commands setup suggests, and leaves out ones that rewrite files or never end", () => {
+    const suggested = ["uv run pytest", "poetry run mypy .", "uv run --group dev ruff check ."];
+    expect(offered(block(...suggested, "npm run validate"))).toEqual([
+      ...suggested,
+      "npm run validate",
+    ]);
+    const unfit = ["npx prettier --write .", "npx eslint . --fix", "npm run test:watch"];
+    expect(offered(block(...unfit, "npm test"))).toEqual(["npm test"]);
+  });
+
+  it("goes by what the agent ran when the answer has no such block", () => {
+    const answer = "`npm test` takes 4s. `npm run e2e` is too slow, and `src/a.ts` changed.";
+    expect(offered(answer)).toEqual([]);
+    expect(offered(answer, [ran("time npm test 2>&1 | tail -3")])).toEqual(["npm test"]);
+    expect(offered(`${answer}\n\n${block('{ "a": 1 }')}`, [ran("npm test")])).toEqual(["npm test"]);
+    expect(offered(answer, [ran("npm test"), ran("npm test", { verdict: "failed" })])).toEqual([]);
   });
 });

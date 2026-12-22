@@ -141,10 +141,44 @@ export function withProjectChecks(
   return next;
 }
 
-/** The draft "Ask an agent instead" opens. The user edits and sends it, or doesn't. */
-export const WRITE_CHECKS_PROMPT = `Set up a few tests for this project.
+/** Asks for a project's first tests. */
+const WRITE_CHECKS_PROMPT = `Set up a few tests for this project, so I can turn on checks.
 
 1. List the user flows that matter most, up to five. Wait for me to approve the list before writing anything.
 2. Write one test for each flow I approve, with the test tools this project already uses. If it has none, suggest one first.
 3. For each test, break the behavior on purpose, show me the test failing, then change it back.
-4. Finish with the one command that runs them all and how long it takes, so I can turn on checks.`;
+4. Tell me how long they take together, and finish with a code block that has only the one command that runs them all.`;
+
+/**
+ * The draft "Ask an agent instead" opens. The user edits and sends it, or
+ * doesn't. A project that has commands gets help picking from those, and one
+ * without any gets its first tests. Both end on the commands in a code block:
+ * the chat offers to turn those on (checksToTurnOn).
+ */
+export function buildChecksRequest(commands: {
+  /** Commands of the project that could be checks. */
+  readonly found: ReadonlyArray<string>;
+  /** Commands that are checks already. */
+  readonly on: ReadonlyArray<string>;
+}): string {
+  if (commands.found.length === 0) return WRITE_CHECKS_PROMPT;
+  return [
+    "Help me turn on checks for this project. They run after every turn where an agent edits files.",
+    "",
+    "Commands I could turn on:",
+    ...commands.found.map((command) => `- \`${command}\``),
+    ...(commands.on.length > 0
+      ? ["", "Already on:", ...commands.on.map((command) => `- \`${command}\``)]
+      : []),
+    "",
+    "1. Run each command I could turn on. Tell me if it passes, how long it takes and what it catches.",
+    "2. Suggest which ones to turn on. All checks together should take about a minute or less. If one is too slow, look for a faster version of it.",
+    "3. Don't write new tests yet. If an important user flow isn't tested, tell me which one and ask first.",
+    "4. Finish with a code block that has only the commands I should turn on, one per line.",
+  ].join("\n");
+}
+
+/** Whether a thread began with a draft from "Set up checks". */
+export function asksForChecks(firstMessage: string): boolean {
+  return /\bturn on (?:a )?checks?\b/u.test(firstMessage);
+}

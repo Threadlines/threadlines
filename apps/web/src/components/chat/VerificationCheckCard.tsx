@@ -22,6 +22,7 @@ import { Button } from "../ui/button";
 import { TickingText } from "../ui/TickingText";
 import type { AgentCheck } from "./agentChecks.logic";
 import { AgentChecks, type SaveCheckActions } from "./AgentChecks";
+import type { TurnOnChecksActions } from "./ChecksToTurnOn";
 import {
   FailedGlyph,
   PassedGlyph,
@@ -55,6 +56,8 @@ export interface VerificationActions {
   readonly computerLabel: string;
   /** Null where the project can't get another check. */
   readonly saveCheck: SaveCheckActions | null;
+  /** Null outside the threads "Set up checks" started. */
+  readonly turnOnChecks: TurnOnChecksActions | null;
   readonly onRun: () => void;
   readonly onCancel: () => void;
   readonly onTogglePaused: (paused: boolean) => void;

@@ -136,7 +136,8 @@ export function buildFileLinkLabel(
   return labelParts.join(" · ");
 }
 
-const INLINE_CODE_RUN_PATTERN = /(`+)([^`\n]+)\1/g;
+// Starting only where a run of backticks starts keeps a long run quick to read.
+const INLINE_CODE_RUN_PATTERN = /(?<!`)(`+)([^`\n]+)\1/g;
 
 /**
  * Every inline code span in a markdown document, skipping fenced blocks.
@@ -145,7 +146,7 @@ const INLINE_CODE_RUN_PATTERN = /(`+)([^`\n]+)\1/g;
  * references the `code` renderer will, and anything it misses falls through to
  * plain inline code rather than to a wrong label.
  */
-function extractInlineCodeSpans(text: string): string[] {
+export function extractInlineCodeSpans(text: string): string[] {
   const spans: string[] = [];
   const fence = createFenceTracker();
 

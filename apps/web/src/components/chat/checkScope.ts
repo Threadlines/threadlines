@@ -9,6 +9,7 @@ import {
   commandName,
   FLAGS_WITH_VALUES,
   PACKAGE_MANAGERS,
+  PYTHON_RUNNERS,
   splitShellStatements,
   tokenizeShell,
   UNKNOWN,
@@ -147,7 +148,11 @@ export function checkScope(
   }
   const options = variables.filter((word) => !DISPLAY_VARIABLE.test(word));
   words = words.slice(1);
-  if (PACKAGE_MANAGERS.has(name) || ["npx", "bunx", "vp"].includes(name)) {
+  if (
+    PACKAGE_MANAGERS.has(name) ||
+    PYTHON_RUNNERS.has(name) ||
+    ["npx", "bunx", "vp"].includes(name)
+  ) {
     // `pnpm --filter web run test` is `test`, limited to `web`.
     const withValues = FLAGS_WITH_VALUES[name];
     let index = 0;

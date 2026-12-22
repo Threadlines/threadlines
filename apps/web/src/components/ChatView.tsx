@@ -40,7 +40,6 @@ import {
   type OrchestrationQueuedFollowUp,
   type OrchestrationThreadGoal,
   type OrchestrationVerificationRun,
-  type ProjectCheckSuggestion,
   OrchestrationThreadActivity,
   ProviderInteractionMode,
   ProviderDriverKind,
@@ -284,11 +283,12 @@ import { beginGoalThreadSetup, isGoalSettingUpThread } from "./chat/goalThreadSe
 import { decodeProjectScriptKeybindingRule } from "~/lib/projectScriptKeybindings";
 import { type NewProjectScriptInput } from "./ProjectScriptsControl";
 import {
+  asksForChecks,
+  buildChecksRequest,
   commandForProjectScript,
   nextProjectScriptId,
   projectScriptIdFromCommand,
   withProjectChecks,
-  WRITE_CHECKS_PROMPT,
   type ProjectChecksSetup,
 } from "~/projectScripts";
 import { newCommandId, newMessageId, newThreadId } from "~/lib/utils";
@@ -477,7 +477,11 @@ import {
   useThreadMoveNotice,
 } from "./chat/threadMoveNotice";
 import { useOutsideWorkNotice } from "./chat/outsideWorkNotice";
-import { ProjectChecksDialog, type FailedCheckTrial } from "./ProjectChecksDialog";
+import {
+  ProjectChecksDialog,
+  type ChecksHelpRequest,
+  type ChecksToStartWith,
+} from "./ProjectChecksDialog";
 import { openProjectSetupDialog } from "./ProjectSetupDialog";
 import { useProjectSetupTargets } from "../environments/projectSetups/projectSetupTargets";
 import { useComputerLabel } from "./sidebar/linkedComputers";
@@ -1299,7 +1303,7 @@ export default function ChatView(props: ChatViewProps) {
   const [forkDialogState, setForkDialogState] = useState<ForkThreadDialogState | null>(null);
   const [revertDialogState, setRevertDialogState] = useState<RevertThreadDialogState | null>(null);
   // A command an agent ran, in "Add a check". It stays while the dialog closes.
-  const [checkToAdd, setCheckToAdd] = useState<ProjectCheckSuggestion | null>(null);
+  const [checksToAdd, setChecksToAdd] = useState<ChecksToStartWith | null>(null);
   const [addCheckOpen, setAddCheckOpen] = useState(false);
   const setStickyComposerModelSelection = useComposerDraftStore(
     (store) => store.setStickyModelSelection,
@@ -5249,13 +5253,13 @@ export default function ChatView(props: ChatViewProps) {
     [activeProject, persistProjectScripts],
   );
   const askAgentForChecks = useCallback(
-    (failed: ReadonlyArray<FailedCheckTrial>) => {
+    ({ failed, found, on }: ChecksHelpRequest) => {
       if (!activeProject) return;
       void handleNewThread(scopeProjectRef(activeProject.environmentId, activeProject.id), {
         initialPrompt:
           failed.length > 0
             ? buildCheckTrialFixPrompt({ failed, folder: activeProject.cwd })
-            : WRITE_CHECKS_PROMPT,
+            : buildChecksRequest({ found, on }),
         // What these two need is in the project folder. A new worktree can't fix it.
         ...(failed.some(
           ({ result: { outcome } }) =>
@@ -5577,6 +5581,9 @@ export default function ChatView(props: ChatViewProps) {
 
   useEffect(() => {
     setPullRequestDialogState(null);
+    // It would try this thread's commands in the next one's project.
+    setChecksToAdd(null);
+    setAddCheckOpen(false);
     programmaticStickToBottomSuppressUntilRef.current = 0;
     isAtEndRef.current = true;
     showScrollDebouncer.current.cancel();
@@ -10515,11 +10522,37 @@ export default function ChatView(props: ChatViewProps) {
             saved: verifyProjectScripts(projectScripts).map((script) => script.command),
             root: activeWorkspaceRoot,
             onSave: (check) => {
-              setCheckToAdd(check);
+              setChecksToAdd({ checks: [check], tryNow: false, branch: null });
               setAddCheckOpen(true);
             },
           },
     [activeWorkspaceRoot, checksProjectId, projectScripts],
+  );
+  const threadAsksForChecks = asksForChecks(
+    activeThread?.messages.find((message) => message.role === "user")?.text ?? "",
+  );
+  // Checks are tried in the project folder. What this thread changed in a
+  // worktree gets there with its branch.
+  const checksBranch =
+    activeThread?.worktreePath == null || !turnDiffSummaries.some(({ files }) => files.length > 0)
+      ? null
+      : gitStatusQuery.data?.pr?.state === "merged"
+        ? "merged"
+        : "unmerged";
+  const turnOnChecks = useMemo<VerificationActions["turnOnChecks"]>(
+    () =>
+      saveCheck === null || !threadAsksForChecks
+        ? null
+        : {
+            saved: saveCheck.saved,
+            root: saveCheck.root,
+            branch: checksBranch,
+            onTurnOn: (checks) => {
+              setChecksToAdd({ checks, tryNow: true, branch: checksBranch });
+              setAddCheckOpen(true);
+            },
+          },
+    [checksBranch, saveCheck, threadAsksForChecks],
   );
   const verificationActions = useMemo<VerificationActions | null>(
     () =>
@@ -10533,6 +10566,7 @@ export default function ChatView(props: ChatViewProps) {
             agentName: fixingAgentName,
             computerLabel: checksComputerLabel,
             saveCheck,
+            turnOnChecks,
             onRun: runThreadVerification,
             onCancel: cancelThreadVerification,
             onTogglePaused: toggleThreadVerificationPaused,
@@ -10557,6 +10591,7 @@ export default function ChatView(props: ChatViewProps) {
       runThreadVerification,
       saveCheck,
       toggleThreadVerificationPaused,
+      turnOnChecks,
       verificationPaused,
       verificationRunning,
     ],
@@ -10921,11 +10956,11 @@ export default function ChatView(props: ChatViewProps) {
           void confirmRevertThread();
         }}
       />
-      {checksSetup && checkToAdd && activeProject ? (
+      {checksSetup && checksToAdd && activeProject ? (
         <ProjectChecksDialog
           {...checksSetup}
           scripts={activeProject.scripts}
-          startWith={checkToAdd}
+          startWith={checksToAdd}
           open={addCheckOpen}
           onOpenChange={setAddCheckOpen}
         />

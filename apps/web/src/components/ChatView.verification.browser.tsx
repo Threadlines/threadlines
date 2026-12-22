@@ -1,7 +1,9 @@
 import {
+  CheckpointRef,
   EventId,
   MessageId,
   ORCHESTRATION_WS_METHODS,
+  ThreadId,
   TurnId,
   VerificationRunId,
   WS_METHODS,
@@ -11,13 +13,16 @@ import {
 import { page } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import { buildChecksRequest } from "~/projectScripts";
 import {
   createSnapshotForTargetUser,
   DEFAULT_VIEWPORT,
   isoAt,
+  LOCAL_ENVIRONMENT_ID,
   mountChatView,
   registerChatViewSuiteHooks,
   rpcHarness,
+  SECOND_PROJECT_ID,
   THREAD_ID,
   waitForServerConfigToApply,
   withPrimaryCapabilities,
@@ -195,7 +200,7 @@ describe("ChatView (full app): project verification checks", () => {
       await page.getByRole("button", { name: "Ask an agent instead" }).click();
       await expect
         .element(page.getByTestId("composer-editor"))
-        .toMatchTextContent(/^Set up a few tests/);
+        .toMatchTextContent(/^Help me turn on checks.*npm run typecheck.*npm test/);
       expect(dispatchedCommands()).toEqual([]);
 
       // After a failed try it asks about that, in the folder where it failed.
@@ -747,6 +752,142 @@ describe("ChatView (full app): project verification checks", () => {
             },
           ],
         }),
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("offers to turn on what the agent suggests, in a thread that asked for checks", async () => {
+    const base = withVerifyProjectAndTurn(
+      createSnapshotForTargetUser({
+        targetMessageId: MessageId.make("msg-user-verify-suggests"),
+        targetText: "All five",
+      }),
+      { paused: false, runs: [] },
+      { includeScript: false },
+    );
+    const [thread] = base.threads as [OrchestrationReadModel["threads"][number]];
+    const asked = thread.messages.find((message) => message.role === "user")!.id;
+    const otherThreadId = ThreadId.make("thread-other-project");
+    const read = {
+      suggestions: [{ name: "Typecheck", command: "npm run typecheck", icon: "build" }],
+      installCommand: null,
+    };
+    let finishReading: ((result: typeof read) => void) | null = null;
+    let slowRead: Promise<typeof read> | null = new Promise((resolve) => {
+      finishReading = resolve;
+    });
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      configureFixture: (fixture) =>
+        withPrimaryCapabilities(fixture, { checkReceipts: true, projectChecks: true }),
+      snapshot: {
+        ...base,
+        projects: [
+          ...base.projects,
+          { ...base.projects[0]!, id: SECOND_PROJECT_ID, workspaceRoot: "/repo/other" },
+        ],
+        threads: [
+          {
+            ...thread,
+            worktreePath: "/repo/worktrees/flows",
+            checkpoints: [
+              {
+                turnId: VERIFY_TURN_ID,
+                checkpointTurnCount: 1,
+                checkpointRef: CheckpointRef.make("refs/checkpoints/flows"),
+                status: "ready",
+                files: [{ path: "flows.test.ts", kind: "added", additions: 40, deletions: 0 }],
+                assistantMessageId: ASSISTANT_MSG_ID,
+                completedAt: VERIFY_TURN_AT,
+              },
+            ],
+            messages: thread.messages.map((message) =>
+              message.id === asked
+                ? { ...message, text: buildChecksRequest({ found: [], on: [] }) }
+                : message.id === ASSISTANT_MSG_ID
+                  ? { ...message, text: "They take 4s.\n\n```sh\nnpm test -- flows\n```" }
+                  : message,
+            ),
+          },
+          {
+            ...thread,
+            id: otherThreadId,
+            projectId: SECOND_PROJECT_ID,
+            messages: [{ ...thread.messages[0]!, text: "Another project" }],
+          },
+        ],
+      },
+      resolveRpc: (body) =>
+        body._tag === WS_METHODS.projectChecksInspect ? (slowRead ?? read) : undefined,
+    });
+    const trials = () =>
+      [...rpcHarness.activeStreams].filter((body) => body._tag === WS_METHODS.projectChecksTry);
+    const finish = (outcome: "passed" | "failed") =>
+      rpcHarness.emitStreamValue(WS_METHODS.projectChecksTry, {
+        outcome,
+        durationMs: 4_000,
+        outputTail: "No test files found",
+        uncommittedChanges: false,
+      });
+
+    try {
+      await waitForServerConfigToApply();
+      const card = page.getByRole("region", { name: "Checks to turn on" });
+      await expect.element(card.getByText("npm test -- flows")).toBeInTheDocument();
+      await expect.element(card.getByText(/merge the branch and run git pull/)).toBeInTheDocument();
+      await card.getByRole("button", { name: "Turn on" }).click();
+
+      // Closed before it has read the project, the window starts nothing.
+      await expect.element(page.getByText("Looking for commands...")).toBeInTheDocument();
+      // Until then it doesn't know what else to try, or to tell an agent about.
+      for (const name of ["Try it", "Ask an agent instead"]) {
+        await expect.element(page.getByRole("button", { name })).toBeDisabled();
+      }
+      const close = page.getByRole("dialog").getByRole("button", { name: "Close" }).element();
+      (close as HTMLElement).click();
+      finishReading!(read);
+      slowRead = null;
+      await expect.element(page.getByText("Pick commands to run after")).not.toBeInTheDocument();
+      expect(wsRequests.filter((body) => body._tag === WS_METHODS.projectChecksTry)).toEqual([]);
+
+      // The window opens with it running, and says why it can fail there.
+      await card.getByRole("button", { name: "Turn on" }).click();
+      await vi.waitFor(() => expect(trials()).toMatchObject([{ command: "npm test -- flows" }]));
+      finish("failed");
+      const dialog = page.getByRole("dialog", { name: "Set up checks" });
+      await expect
+        .element(dialog.getByText(/merge the branch and run git pull/))
+        .toBeInTheDocument();
+
+      // It closes with its thread. It never tries the command in another project.
+      const openThread = (threadId: ThreadId) =>
+        mounted.router.navigate({
+          to: "/$environmentId/$threadId",
+          params: { environmentId: LOCAL_ENVIRONMENT_ID, threadId },
+        });
+      wsRequests.length = 0;
+      await openThread(otherThreadId);
+      await expect.element(page.getByText("Another project")).toBeInTheDocument();
+      await expect.element(dialog).not.toBeInTheDocument();
+      await openThread(THREAD_ID);
+      await expect.element(card).toBeInTheDocument();
+      await expect.element(dialog).not.toBeInTheDocument();
+      expect(wsRequests.filter((body) => body._tag === WS_METHODS.projectChecksTry)).toEqual([]);
+
+      await card.getByRole("button", { name: "Turn on" }).click();
+      await vi.waitFor(() => expect(trials()).toHaveLength(1));
+      finish("passed");
+      wsRequests.length = 0;
+      await dialog.getByRole("button", { name: "Turn on", exact: true }).click();
+      await vi.waitFor(() =>
+        expect(dispatchedCommands()).toMatchObject([
+          {
+            type: "project.meta.update",
+            scripts: [{ name: "Test", command: "npm test -- flows", verifyOnTurnEnd: true }],
+          },
+        ]),
       );
     } finally {
       await mounted.cleanup();

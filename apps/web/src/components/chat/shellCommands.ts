@@ -726,6 +726,9 @@ const NEUTRAL_COMMANDS: ReadonlySet<string> = new Set([
   "write-output",
 ]);
 
+/** `uv run pytest` is `pytest`, with the project's own packages. */
+export const PYTHON_RUNNERS: ReadonlySet<string> = new Set(["poetry", "uv"]);
+
 export const WRAPPER_COMMANDS: ReadonlySet<string> = new Set([
   "command",
   "env",
@@ -853,6 +856,17 @@ export const FLAGS_WITH_VALUES: Readonly<Record<string, ReadonlySet<string>>> = 
   yarn: new Set(["--cwd"]),
   bun: new Set(["--cwd", "--filter"]),
   vp: new Set(["--filter", "-F", "-C", "--dir"]),
+  uv: new Set([
+    "--directory",
+    "--env-file",
+    "--extra",
+    "--group",
+    "--package",
+    "--project",
+    "-p",
+    "--python",
+    "--with",
+  ]),
   rg: new Set([
     "-g",
     "--glob",
@@ -1033,14 +1047,14 @@ function checkForScript(script: string): CheckKind | null {
   const name = script.toLowerCase();
   const base = name.includes("#") ? name.slice(name.lastIndexOf("#") + 1) : name;
   const head = base.split(":")[0] ?? base;
-  if (head === "test" || head === "tests" || head === "vitest" || head === "jest") return "test";
+  if (["test", "tests", "unit", "vitest", "jest"].includes(head)) return "test";
   if (["typecheck", "type-check", "check-types", "tsc", "types"].includes(head)) {
     return "typecheck";
   }
-  if (head === "lint" || head === "eslint" || head === "oxlint") return "lint";
+  if (["lint", "lint-check", "eslint", "oxlint"].includes(head)) return "lint";
   if (head === "fmt" || head === "format" || head === "prettier") return "format";
   if (head === "build") return "build";
-  if (head === "check" || head === "ci" || head === "verify") return "check";
+  if (["check", "ci", "validate", "verify"].includes(head)) return "check";
   return null;
 }
 
@@ -1692,6 +1706,10 @@ function classifyTokens(name: string, args: ReadonlyArray<string>): ShellIntent 
   }
   if (name === "timeout" || name === "gtimeout") {
     const [, inner, ...rest] = wrappedCommand("timeout", args);
+    return inner ? classifyTokens(commandName(inner), rest) : null;
+  }
+  if (PYTHON_RUNNERS.has(name) && args[0] === "run") {
+    const [inner, ...rest] = wrappedCommand(name, args.slice(1));
     return inner ? classifyTokens(commandName(inner), rest) : null;
   }
   if (name === "git") {

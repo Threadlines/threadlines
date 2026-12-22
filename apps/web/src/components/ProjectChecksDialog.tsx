@@ -12,7 +12,7 @@ import type {
 } from "@threadlines/contracts";
 import { setupProjectScript, verifyProjectScripts } from "@threadlines/shared/projectScripts";
 import { LoaderIcon } from "lucide-react";
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useEffect, useEffectEvent, useId, useRef, useState } from "react";
 
 import { readEnvironmentConnection } from "~/environments/runtime";
 import { cn } from "~/lib/utils";
@@ -44,15 +44,34 @@ export interface FailedCheckTrial {
   readonly result: ProjectChecksTryResult;
 }
 
+/** What the user knows when they ask an agent for help with the checks. */
+export interface ChecksHelpRequest {
+  readonly failed: ReadonlyArray<FailedCheckTrial>;
+  /** Commands of the project that could be checks. */
+  readonly found: ReadonlyArray<string>;
+  /** Commands that are checks already. */
+  readonly on: ReadonlyArray<string>;
+}
+
+/** Commands from a thread to start with. */
+export interface ChecksToStartWith {
+  readonly checks: ReadonlyArray<ProjectCheckSuggestion>;
+  /** Tries them as soon as the window opens. */
+  readonly tryNow: boolean;
+  /** Where the thread's changes are, when the project folder may not have them. */
+  readonly branch: "unmerged" | "merged" | null;
+}
+
 export interface ProjectChecksDialogProps {
   readonly projectRef: ScopedProjectRef;
   readonly scripts: ReadonlyArray<ProjectScript>;
   readonly onSave: (setup: ProjectChecksSetup) => Promise<void>;
-  /** Asks an agent to fix the failed commands, or to write tests when there are none. */
-  readonly onAskAgent: (failed: ReadonlyArray<FailedCheckTrial>) => void;
-  /** A command to start with, filled in and ready to try. */
-  readonly startWith?: ProjectCheckSuggestion | undefined;
+  /** Asks an agent to fix the failed commands, or to help pick or write checks. */
+  readonly onAskAgent: (request: ChecksHelpRequest) => void;
+  readonly startWith?: ChecksToStartWith | undefined;
 }
+
+const NO_CHECKS: ReadonlyArray<ProjectCheckSuggestion> = [];
 
 export function ProjectChecksDialog({
   open,
@@ -111,6 +130,7 @@ function failureText({ outcome, durationMs }: ProjectChecksTryResult): string {
 function trialsSummary(
   pickedCount: number,
   results: ReadonlyArray<ProjectChecksTryResult>,
+  branch: ChecksToStartWith["branch"],
 ): { readonly text: string; readonly tone: string } {
   const failures = results.filter(({ outcome }) => outcome !== "passed");
   const passedCount = results.length - failures.length;
@@ -131,8 +151,13 @@ function trialsSummary(
     const uncommitted = failures.some(
       ({ outcome, uncommittedChanges }) => outcome === "failed" && uncommittedChanges,
     );
+    const why = branch
+      ? ` If ${failures.length === 1 ? "it needs" : "they need"} this thread's changes, ${branch === "merged" ? "" : "merge the branch and "}run git pull in the project folder.`
+      : uncommitted
+        ? " Uncommitted changes in the project folder may be why."
+        : "";
     return {
-      text: uncommitted ? `${said} Uncommitted changes in the project folder may be why.` : said,
+      text: `${said}${why}`,
       tone: "text-destructive-foreground",
     };
   }
@@ -230,7 +255,9 @@ function ProjectChecksDialogContent({
   const [checks] = useState(() => verifyProjectScripts(scripts).map((script) => script.command));
   const [found, setFound] = useState<Found>({ status: "loading" });
   const [ticked, setTicked] = useState<ReadonlySet<string>>(() => new Set([OWN_COMMAND]));
-  const [ownCommand, setOwnCommand] = useState(startWith?.command ?? "");
+  const given = startWith?.checks ?? NO_CHECKS;
+  // One command can be edited before it is tried. Several get a row each.
+  const [ownCommand, setOwnCommand] = useState(given.length === 1 ? given[0]!.command : "");
   const [install, setInstall] = useState(false);
   // By command, and kept until that command finishes again: unticking it, or
   // stopping a second try, never loses how the first one went.
@@ -242,48 +269,30 @@ function ProjectChecksDialogContent({
   const [error, setError] = useState<string | null>(null);
   const stopTrialsRef = useRef<(() => void) | null>(null);
 
-  useEffect(() => {
-    let current = true;
-    const connection = readEnvironmentConnection(environmentId);
-    (
-      connection?.client.projectChecks.inspect({ projectId }) ??
-      Promise.reject(new Error("Offline"))
-    )
-      .then((result) => {
-        if (!current) return;
-        const suggestions = result.suggestions.filter(({ command }) => !checks.includes(command));
-        setFound({ status: "ready", ...result, suggestions });
-        const first = startWith ?? suggestions[0];
-        setTicked(
-          new Set([
-            suggestions.find(({ command }) => command === first?.command)?.command ?? OWN_COMMAND,
-          ]),
-        );
-      })
-      .catch(() => {
-        if (current) setFound({ status: "error" });
-      });
-    return () => {
-      current = false;
-    };
-  }, [checks, environmentId, projectId, startWith]);
-
   // Closing the dialog stops the commands at once, not when it has faded out.
   useEffect(() => (open ? () => stopTrialsRef.current?.() : undefined), [open]);
 
   const suggestions = found.status === "ready" ? found.suggestions : [];
+  const rows = [
+    ...(given.length > 1 && found.status !== "loading"
+      ? given.filter(({ command }) => !suggestions.some((entry) => entry.command === command))
+      : []),
+    ...suggestions,
+  ];
   const offeredInstall =
     found.status === "ready" && setupProjectScript(scripts) === null ? found.installCommand : null;
   const typed = ownCommand.trim();
   const picked: ReadonlyArray<ProjectCheckSuggestion> = [
-    ...suggestions.filter(({ command }) => ticked.has(command)),
+    ...rows.filter(({ command }) => ticked.has(command)),
     ...(typed !== "" &&
-    (suggestions.length === 0 || ticked.has(OWN_COMMAND)) &&
-    !suggestions.some(({ command }) => command === typed && ticked.has(command))
+    (rows.length === 0 || ticked.has(OWN_COMMAND)) &&
+    !rows.some(({ command }) => command === typed && ticked.has(command))
       ? [
-          typed === startWith?.command
-            ? startWith
-            : { name: "Check", command: typed, icon: "test" as const },
+          given.find(({ command }) => command === typed) ?? {
+            name: "Check",
+            command: typed,
+            icon: "test" as const,
+          },
         ]
       : []),
   ];
@@ -305,6 +314,7 @@ function ProjectChecksDialogContent({
       : trialsSummary(
           picked.length,
           tried.map(({ result }) => result),
+          startWith?.branch ?? null,
         );
 
   const tick = (key: string, checked: boolean) => {
@@ -360,6 +370,48 @@ function ProjectChecksDialogContent({
     };
     runNext(commands);
   };
+  // Reading the project can outlast the window, and a closed one starts nothing.
+  const tryAtOnce = useEffectEvent((commands: ReadonlyArray<string>) => {
+    if (open) tryCommands(commands);
+  });
+
+  useEffect(() => {
+    let current = true;
+    const connection = readEnvironmentConnection(environmentId);
+    const begin = (suggestions: ReadonlyArray<ProjectCheckSuggestion>) => {
+      const first = (given.length > 0 ? given : suggestions.slice(0, 1)).map(
+        ({ command }) => command,
+      );
+      const hasRow = (command: string) =>
+        given.length > 1 || suggestions.some((entry) => entry.command === command);
+      setTicked(
+        new Set(
+          first.length === 0
+            ? [OWN_COMMAND]
+            : first.map((command) => (hasRow(command) ? command : OWN_COMMAND)),
+        ),
+      );
+      if (startWith?.tryNow) tryAtOnce(first);
+    };
+    (
+      connection?.client.projectChecks.inspect({ projectId }) ??
+      Promise.reject(new Error("Offline"))
+    )
+      .then((result) => {
+        if (!current) return;
+        const suggestions = result.suggestions.filter(({ command }) => !checks.includes(command));
+        setFound({ status: "ready", ...result, suggestions });
+        begin(suggestions);
+      })
+      .catch(() => {
+        if (!current) return;
+        setFound({ status: "error" });
+        begin([]);
+      });
+    return () => {
+      current = false;
+    };
+  }, [checks, environmentId, given, projectId, startWith]);
 
   const turnOn = async () => {
     setSaving(true);
@@ -407,7 +459,7 @@ function ProjectChecksDialogContent({
       <DialogPanel className="flex flex-col gap-4">
         {found.status === "loading" ? (
           <p className="text-sm text-muted-foreground">Looking for commands...</p>
-        ) : suggestions.length === 0 ? (
+        ) : rows.length === 0 ? (
           <div className="space-y-2">
             <p className="text-sm text-muted-foreground">
               {found.status === "error"
@@ -421,7 +473,7 @@ function ProjectChecksDialogContent({
         ) : (
           <div role="group" aria-label="Commands" className="space-y-2">
             <div>
-              {suggestions.map((entry) => (
+              {rows.map((entry) => (
                 <CommandRow
                   key={entry.command}
                   checked={ticked.has(entry.command)}
@@ -499,9 +551,10 @@ function ProjectChecksDialogContent({
           type="button"
           variant="ghost"
           className="sm:mr-auto"
+          disabled={found.status === "loading"}
           onClick={() => {
             onClose();
-            onAskAgent(failed);
+            onAskAgent({ failed, found: suggestions.map(({ command }) => command), on: checks });
           }}
         >
           {failed.length === 0
@@ -515,7 +568,7 @@ function ProjectChecksDialogContent({
         ) : untried.length > 0 || picked.length === 0 ? (
           <Button
             type="button"
-            disabled={picked.length === 0}
+            disabled={picked.length === 0 || found.status === "loading"}
             onClick={() => tryCommands(untried.map(({ command }) => command))}
           >
             {tried.length > 0
