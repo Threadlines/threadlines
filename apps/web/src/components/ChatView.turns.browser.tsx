@@ -652,7 +652,9 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       // The card steps aside: the message box is back, and says what Send does.
       await waitForComposerEditor();
       await expect.element(page.getByText("Replying in chat", { exact: true })).toBeVisible();
-      useComposerDraftStore.getState().setPrompt(THREAD_REF, "Keep it to the footer for now");
+      useComposerDraftStore
+        .getState()
+        .setPrompt(THREAD_REF, "Keep it to the footer for now", ["to the footer for now"]);
       await waitForComposerText("Keep it to the footer for now");
       await pressComposerKey("Enter");
 
@@ -668,7 +670,11 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
             requestId: "req-browser-user-input",
             answers: { scope: "Tight" },
             unanswered: { risk: "replied_in_chat" },
-            reply: { text: "Keep it to the footer for now" },
+            // Claude reads an answer as the user's words, so the part that is not says so.
+            reply: {
+              text: "Keep it to the footer for now",
+              pastedRanges: [{ start: 8, end: 29 }],
+            },
           });
         },
         { timeout: 8_000, interval: 16 },
@@ -2106,6 +2112,7 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
                     messageId: "msg-queued-earlier" as MessageId,
                     text: "then run the tests",
                     attachments: [],
+                    pastedRanges: [{ start: 5, end: 18 }],
                     runtimeMode: "full-access" as const,
                     interactionMode: "default" as const,
                     createdAt: NOW_ISO,
@@ -2165,6 +2172,10 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
         expect(dispatched("thread.turn.interrupt")).toBeDefined();
       });
       await waitForComposerText("then run the tests");
+      // What the user had brought into it is still known as that.
+      expect(useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.pastedTexts).toEqual([
+        "run the tests",
+      ]);
     } finally {
       updateSettings({ followUpDelivery: "steer" });
       await mounted.cleanup();

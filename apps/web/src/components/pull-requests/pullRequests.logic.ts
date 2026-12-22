@@ -2700,7 +2700,7 @@ export function buildReviewCommentHandoff(input: {
   readonly body: string;
 }): string {
   const by = input.author === null ? "" : ` by ${input.author}`;
-  return `Address this review comment on pull request #${input.number}${by}:\n\n${quotePullRequestBody(input.body)}`;
+  return `Address this review comment on pull request #${input.number}.\n\nReview comment${by}:\n${quotePullRequestBody(input.body)}`;
 }
 
 /**

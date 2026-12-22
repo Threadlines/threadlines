@@ -574,35 +574,33 @@ export function resolveIssueListSpan(entries: readonly IssueEntry[]): {
   };
 }
 
-/**
- * Builds the initial prompt handed to a new coding thread started from an issue,
- * including title, URL, labels, description, and recent discussion context.
- */
-export function buildIssueThreadHandoff(
-  issue: Pick<
-    IssueDetail,
-    | "provider"
-    | "container"
-    | "number"
-    | "displayKey"
-    | "title"
-    | "url"
-    | "body"
-    | "labels"
-    | "comments"
-  >,
-): string {
-  const keyLabel = formatIssueDisplayKey(issue);
-  const closingKeyword =
-    issue.provider === "azure-devops"
-      ? `AB#${issue.number}`
-      : issue.provider === "jira"
-        ? keyLabel
-        : `Fixes #${issue.number}`;
-  const lines: string[] = [
-    `Work on issue ${keyLabel} in ${issue.container}: ${issue.title}`,
-    `URL: ${issue.url}`,
-  ];
+type IssueHandoffSource = Pick<
+  IssueDetail,
+  | "provider"
+  | "container"
+  | "number"
+  | "displayKey"
+  | "title"
+  | "url"
+  | "body"
+  | "labels"
+  | "comments"
+>;
+
+/** What a new thread started from an issue opens with, and which of it other people wrote. */
+export function issueThreadStart(issue: IssueHandoffSource): {
+  readonly initialPrompt: string;
+  readonly initialPromptPastes: ReadonlyArray<string>;
+} {
+  return {
+    initialPrompt: buildIssueThreadHandoff(issue),
+    initialPromptPastes: [issue.title, issueContextLines(issue).join("\n")],
+  };
+}
+
+/** The issue as its host tells it: none of this is the user's request. */
+function issueContextLines(issue: IssueHandoffSource): string[] {
+  const lines = [`URL: ${issue.url}`];
   if (issue.labels.length > 0) {
     lines.push(`Labels: ${issue.labels.map((label) => label.name).join(", ")}`);
   }
@@ -617,9 +615,25 @@ export function buildIssueThreadHandoff(
       lines.push(`- ${who}: ${comment.body.trim()}`);
     }
   }
-  lines.push(
+  return lines;
+}
+
+/**
+ * Builds the initial prompt handed to a new coding thread started from an issue,
+ * including title, URL, labels, description, and recent discussion context.
+ */
+export function buildIssueThreadHandoff(issue: IssueHandoffSource): string {
+  const keyLabel = formatIssueDisplayKey(issue);
+  const closingKeyword =
+    issue.provider === "azure-devops"
+      ? `AB#${issue.number}`
+      : issue.provider === "jira"
+        ? keyLabel
+        : `Fixes #${issue.number}`;
+  return [
+    `Work on issue ${keyLabel} in ${issue.container}: ${issue.title}`,
+    ...issueContextLines(issue),
     "",
     `Investigate the codebase, propose or implement the fix, and reference ${closingKeyword} in the commit or PR.`,
-  );
-  return lines.join("\n");
+  ].join("\n");
 }

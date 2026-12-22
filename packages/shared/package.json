@@ -571,6 +571,10 @@
       "types": "./src/workflowScript.ts",
       "import": "./src/workflowScript.ts"
     },
+    "./pastedText": {
+      "types": "./src/pastedText.ts",
+      "import": "./src/pastedText.ts"
+    },
     "./workflowRuns": {
       "types": "./src/workflowRuns.ts",
       "import": "./src/workflowRuns.ts"

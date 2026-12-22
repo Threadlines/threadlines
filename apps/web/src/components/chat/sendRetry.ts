@@ -87,6 +87,7 @@ export function composerContentsKey(
 type ComposerContents = Pick<
   ComposerThreadDraftState,
   | "prompt"
+  | "pastedTexts"
   | "attachments"
   | "terminalContexts"
   | "transcriptHighlightContexts"
@@ -110,7 +111,7 @@ export function isComposerEmpty(draft: ComposerContents | null): boolean {
 
 function putBackInComposer(target: ScopedThreadRef | DraftId, draft: ComposerContents): void {
   const drafts = useComposerDraftStore.getState();
-  drafts.setPrompt(target, draft.prompt);
+  drafts.setPrompt(target, draft.prompt, draft.pastedTexts);
   drafts.addAttachments(target, draft.attachments.map(cloneComposerAttachmentForRetry));
   drafts.setTerminalContexts(target, draft.terminalContexts);
   drafts.setTranscriptHighlightContexts(target, draft.transcriptHighlightContexts);

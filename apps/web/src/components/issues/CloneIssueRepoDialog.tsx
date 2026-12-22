@@ -51,7 +51,7 @@ import {
 } from "../ui/dialog";
 import { Input } from "../ui/input";
 import { failureNotice, toastManager } from "../ui/toast";
-import { buildIssueThreadHandoff, formatIssueDisplayKey } from "./issues.logic";
+import { formatIssueDisplayKey, issueThreadStart } from "./issues.logic";
 
 export type IssueThreadStartSource = Pick<
   IssueListEntry,
@@ -162,7 +162,7 @@ export function CloneIssueRepoDialog({
   if (!issue) return null;
 
   const issueKey = formatIssueDisplayKey(issue);
-  const handoffPrompt = buildIssueThreadHandoff({
+  const threadStart = issueThreadStart({
     provider: issue.provider,
     container: issue.container,
     number: issue.number,
@@ -177,9 +177,7 @@ export function CloneIssueRepoDialog({
   const handleStartInWorkspaceProject = async (projectId: ProjectId) => {
     setIsWorking(true);
     try {
-      await handleNewThread(scopeProjectRef(environmentId, projectId), {
-        initialPrompt: handoffPrompt,
-      });
+      await handleNewThread(scopeProjectRef(environmentId, projectId), threadStart);
       onOpenChange(false);
     } catch (error) {
       toastManager.add(
@@ -235,9 +233,7 @@ export function CloneIssueRepoDialog({
       });
       const createdProjectRef = scopeProjectRef(environmentId, projectId);
       await waitForProjectInStore(createdProjectRef);
-      await handleNewThread(createdProjectRef, {
-        initialPrompt: handoffPrompt,
-      });
+      await handleNewThread(createdProjectRef, threadStart);
       onOpenChange(false);
     } catch (error) {
       toastManager.add(
@@ -391,7 +387,7 @@ export function CloneIssueRepoDialog({
             variant="ghost"
             size="sm"
             className="sm:mr-auto"
-            onClick={() => copyToClipboard(handoffPrompt)}
+            onClick={() => copyToClipboard(threadStart.initialPrompt)}
           >
             <CopyIcon className="size-3.5" />
             {isCopied ? "Prompt copied" : "Copy prompt"}

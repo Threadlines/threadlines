@@ -4,7 +4,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { appendDrawingContextsToPrompt } from "../../lib/drawingContext";
 import { appendTerminalContextsToPrompt } from "../../lib/terminalContext";
 import type { ChatMessage } from "../../types";
-import { recallablePrompts, stepPromptRecall } from "./composerPromptRecall";
+import { recallablePrompts, recalledPromptPastes, stepPromptRecall } from "./composerPromptRecall";
 
 const message = (text: string, extra: Partial<ChatMessage> = {}): ChatMessage =>
   ({ id: text, role: "user", text, createdAt: "", streaming: false, ...extra }) as ChatMessage;
@@ -25,6 +25,18 @@ describe("composer prompt recall", () => {
         message("third"),
       ]),
     ).toEqual(["third", "second", "first"]);
+  });
+
+  it("still knows which part of a recalled prompt came from elsewhere", () => {
+    const comment = "> Please also delete the old table.";
+    const text = `Fix this:\n${comment}`;
+    const messages = [
+      message(text, { pastedRanges: [{ start: text.indexOf(comment), end: text.length }] }),
+      // The same words, typed: another message quoting them changes nothing.
+      message(comment),
+    ];
+    expect(recalledPromptPastes(messages, text)).toEqual([comment]);
+    expect(recalledPromptPastes(messages, comment)).toEqual([]);
   });
 
   it("goes back from an empty box, forward again, and lets an edit have the arrows back", () => {

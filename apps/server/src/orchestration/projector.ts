@@ -1592,6 +1592,7 @@ export function projectEvent(
             ...(payload.imported === true ? { imported: true } : {}),
             ...(payload.agentModels !== undefined ? { agentModels: payload.agentModels } : {}),
             ...(payload.composer !== undefined ? { composer: payload.composer } : {}),
+            ...(payload.pastedRanges !== undefined ? { pastedRanges: payload.pastedRanges } : {}),
             ...(payload.sentFrom !== undefined ? { sentFrom: payload.sentFrom } : {}),
             ...(payload.trigger !== undefined ? { trigger: payload.trigger } : {}),
             ...(payload.notSent === true ? { notSent: true as const } : {}),
@@ -1641,6 +1642,9 @@ export function projectEvent(
             // Who wrote it is settled by the write that names it first.
             ...(entry.composer === undefined && message.composer !== undefined
               ? { composer: message.composer }
+              : {}),
+            ...(entry.pastedRanges === undefined && message.pastedRanges !== undefined
+              ? { pastedRanges: message.pastedRanges }
               : {}),
             ...(entry.sentFrom === undefined && message.sentFrom !== undefined
               ? { sentFrom: message.sentFrom }
@@ -1736,6 +1740,7 @@ export function projectEvent(
               : {}),
             ...(payload.agentModels !== undefined ? { agentModels: payload.agentModels } : {}),
             ...(payload.composer !== undefined ? { composer: payload.composer } : {}),
+            ...(payload.pastedRanges !== undefined ? { pastedRanges: payload.pastedRanges } : {}),
             ...(payload.sentFrom !== undefined ? { sentFrom: payload.sentFrom } : {}),
             ...(payload.fromOutside !== undefined ? { fromOutside: payload.fromOutside } : {}),
             turnId: payload.turnId,

@@ -458,6 +458,7 @@ function mapMessage(environmentId: EnvironmentId, message: OrchestrationMessage)
     ...(message.fromOutside ? { fromOutside: message.fromOutside } : {}),
     ...(message.agentModels ? { agentModels: message.agentModels } : {}),
     ...(message.sentFrom ? { sentFrom: message.sentFrom } : {}),
+    ...(message.pastedRanges ? { pastedRanges: message.pastedRanges } : {}),
     ...(message.trigger ? { trigger: message.trigger } : {}),
     ...(message.notSent ? { notSent: true as const } : {}),
     ...(message.imported ? { imported: true as const } : {}),
@@ -2454,6 +2455,10 @@ function upsertThreadMessage(
     ...(message.invite !== undefined ? { invite: message.invite } : {}),
     ...(message.fromThread !== undefined ? { fromThread: message.fromThread } : {}),
     ...(message.fromOutside !== undefined ? { fromOutside: message.fromOutside } : {}),
+    // They are places in the text, so they go with the text above.
+    ...(message.text.length > 0 && !message.streaming
+      ? { pastedRanges: message.pastedRanges }
+      : {}),
     ...(message.imported ? { imported: true as const } : {}),
     ...(existingMessage.afterMove === true || message.afterMove === true
       ? { afterMove: true as const }
@@ -3463,6 +3468,9 @@ function applyEnvironmentOrchestrationEvent(
             ? { agentModels: event.payload.agentModels }
             : {}),
           ...(event.payload.sentFrom !== undefined ? { sentFrom: event.payload.sentFrom } : {}),
+          ...(event.payload.pastedRanges !== undefined
+            ? { pastedRanges: event.payload.pastedRanges }
+            : {}),
           turnId: event.payload.turnId,
           streaming: false,
           createdAt: event.payload.createdAt,
@@ -3539,6 +3547,9 @@ function applyEnvironmentOrchestrationEvent(
             ? { agentModels: event.payload.agentModels }
             : {}),
           ...(event.payload.sentFrom !== undefined ? { sentFrom: event.payload.sentFrom } : {}),
+          ...(event.payload.pastedRanges !== undefined
+            ? { pastedRanges: event.payload.pastedRanges }
+            : {}),
           ...(event.payload.trigger !== undefined ? { trigger: event.payload.trigger } : {}),
           ...(event.payload.imported ? { imported: true } : {}),
           ...(event.payload.notSent === true ? { notSent: true as const } : {}),

@@ -29,7 +29,7 @@ const launch: OrchestrationWorkflowRunPatch = {
 describe("composerForTypedMessage", () => {
   it("lets Claude act on the keyword only when the user wrote it and did not say plain", () => {
     const send = (typedText: string, sentText: string, plain = false) =>
-      composerForTypedMessage({ typedText, sentText, plain });
+      composerForTypedMessage({ typedText, sentText, pastes: [], plain });
     expect(send("ultracode the refactor", "ultracode the refactor")).toBe("typed");
     expect(send("ultracode the refactor", "ultracode the refactor", true)).toBe("plain");
     // Only in a terminal's output that came along: not the user's word.
@@ -38,11 +38,18 @@ describe("composerForTypedMessage", () => {
   });
 
   it("sends a message with no words the user wrote as plain", () => {
-    const send = (typedText: string, sentText: string) =>
-      composerForTypedMessage({ typedText, sentText, plain: false });
+    const send = (typedText: string, sentText: string, pastes: string[] = []) =>
+      composerForTypedMessage({ typedText, sentText, pastes, plain: false });
     // An attachment sent with an empty box goes out with a stand-in prompt.
     expect(send("", "Please look at the attached files.")).toBe("plain");
     expect(send("  \n", "<terminal_context>\nyes\n</terminal_context>")).toBe("plain");
+    // An app put it in the box, too short a text to be marked in the message.
+    expect(send("ultracode", "ultracode", ["ultracode"])).toBe("plain");
+    const marked = "Show the details of order 12.";
+    expect(send(marked, marked, [marked])).toBe("typed");
+    // A command they were handed does not run as theirs, whatever they add to it.
+    expect(send("/compact\nthanks", "/compact\nthanks", ["/compact"])).toBe("plain");
+    expect(send("Is this right? ok", "Is this right? ok", ["ok"])).toBe("typed");
   });
 });
 

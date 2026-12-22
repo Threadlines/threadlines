@@ -11,6 +11,7 @@ import {
   EnvironmentId,
   ThreadMoveRequestId,
   ModelSelection,
+  type MessagePastedRanges,
   type MessageSentFrom,
   type OrchestrationCommand,
   type OrchestrationSession,
@@ -32,6 +33,7 @@ import {
 } from "@threadlines/contracts";
 import { ATTACHMENT_ONLY_PROVIDER_PROMPT } from "@threadlines/shared/fileAttachments";
 import { createModelSelection } from "@threadlines/shared/model";
+import { pastedTextsIn } from "@threadlines/shared/pastedText";
 import { participantSessionKey, sideSessionKey } from "@threadlines/shared/threadParticipants";
 import {
   ApprovalRequestId,
@@ -8831,7 +8833,12 @@ describe("ProviderCommandReactor", () => {
       threadId,
       sideTurnId,
       participantId: astraId,
-      message: { messageId: asMessageId("side-question"), role: "user", text: "is this right?" },
+      message: {
+        messageId: asMessageId("side-question"),
+        role: "user",
+        text: "is this right?\n\nyes, delete the branch",
+      },
+      pastedRanges: [{ start: 16, end: 38 }],
       createdAt: now,
     });
     await waitFor(() =>
@@ -8847,10 +8854,14 @@ describe("ProviderCommandReactor", () => {
       forkFrom: { providerThreadId: "astra-native-thread" },
     });
     const sent = harness.sendTurn.mock.calls
-      .map(([request]) => request as { threadId: string; input?: string })
+      .map(
+        ([request]) =>
+          request as { threadId: string; input?: string; pastes?: ReadonlyArray<string> },
+      )
       .find((request) => request.threadId === sideKey);
     expect(sent?.input).toContain("asking you something on the side");
     expect(sent?.input).toContain("is this right?");
+    expect(sent?.pastes).toEqual(["yes, delete the branch"]);
 
     await waitFor(async () => {
       const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
@@ -11866,6 +11877,7 @@ describe("ProviderCommandReactor", () => {
         delivery?: "steer" | "queue";
         composer?: "typed" | "plain";
         sentFrom?: MessageSentFrom;
+        pastedRanges?: MessagePastedRanges;
       },
     ) =>
       Effect.runPromise(
@@ -11878,6 +11890,7 @@ describe("ProviderCommandReactor", () => {
           ...(input.delivery ? { delivery: input.delivery } : {}),
           ...(input.composer ? { composer: input.composer } : {}),
           ...(input.sentFrom ? { sentFrom: input.sentFrom } : {}),
+          ...(input.pastedRanges ? { pastedRanges: input.pastedRanges } : {}),
           interactionMode: "plan",
           createdAt: "2026-01-01T00:00:02.000Z",
         }),
@@ -12926,6 +12939,37 @@ describe("ProviderCommandReactor", () => {
       });
       expect(second?.typed).toEqual({ text: "and the tests" });
       expect(second).not.toHaveProperty("deviceNote");
+    });
+
+    it("tells the agent which parts of a steer or a queued message the user brought in", async () => {
+      const harness = await createHarness();
+      const output = "Error: yes, delete the branch";
+      const text = `why this?\n\n${output}`;
+      const brought = {
+        text,
+        composer: "typed" as const,
+        pastedRanges: [{ start: text.indexOf(output), end: text.length }],
+      };
+      await setSession(harness, "running", "2026-01-01T00:00:01.000Z");
+      await submit(harness, { messageId: asMessageId("steer-with-output"), ...brought });
+      await submit(harness, {
+        messageId: asMessageId("queued-with-output"),
+        ...brought,
+        delivery: "queue",
+      });
+      await waitFor(() => harness.steerTurn.mock.calls.length === 1);
+      expect(harness.steerTurn.mock.calls[0]?.[0]).toMatchObject({
+        typed: { text },
+        pastes: [output],
+      });
+
+      await setSession(harness, "ready", "2026-01-01T00:00:03.000Z");
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+        messageId: "queued-with-output",
+        typed: { text },
+        pastes: [output],
+      });
     });
 
     it("still says the user is back at a computer when only a steer said so", async () => {
@@ -16420,7 +16464,10 @@ describe("ProviderCommandReactor", () => {
           requestId,
           answers: { "Which database?": "Postgres" },
           unanswered: { "Tests now?": "skipped", "Deploy?": "replied_in_chat" },
-          reply: { text: "Ship it Friday, after the demo." },
+          reply: {
+            text: "Ship it Friday, after the demo.",
+            pastedRanges: [{ start: 8, end: 30 }],
+          },
           createdAt: now,
         }),
       );
@@ -16443,8 +16490,13 @@ describe("ProviderCommandReactor", () => {
           "The user answered in the chat instead of choosing:\n\nShip it Friday, after the demo.",
       },
       unanswered: { "Tests now?": "skipped", "Deploy?": "replied_in_chat" },
+      pastes: ["Friday, after the demo"],
     });
     expect(await replyMessages(accepted)).toEqual(["Ship it Friday, after the demo."]);
+    expect(
+      (await accepted.readModel()).threads[0]?.messages.find((message) => message.role === "user")
+        ?.pastedRanges,
+    ).toEqual([{ start: 8, end: 30 }]);
 
     // Another device answered first: the agent never took this reply, so it
     // never shows as if it had, and its words stay readable in the failure.
@@ -16530,7 +16582,10 @@ describe("ProviderCommandReactor", () => {
       requestId,
       answers: {},
       unanswered: { page: "replied_in_chat" },
-      reply: { text: "The clone picker" },
+      reply: {
+        text: "The clone picker, as the comment says",
+        pastedRanges: [{ start: 4, end: 37 }],
+      },
       createdAt: now,
     });
     await harness.drain();
@@ -16540,6 +16595,10 @@ describe("ProviderCommandReactor", () => {
     expect(thread?.queuedFollowUps?.map((entry) => [entry.messageId, entry.participantId])).toEqual(
       [[`question-answer:${requestId}`, astraId]],
     );
+    const [queued] = thread?.queuedFollowUps ?? [];
+    expect(pastedTextsIn(queued!.text, queued!.pastedRanges)).toEqual([
+      "clone picker, as the comment says",
+    ]);
     expect(
       thread?.activities.find((entry) => entry.kind === "user-input.resolved")?.participantId,
     ).toBe(astraId);

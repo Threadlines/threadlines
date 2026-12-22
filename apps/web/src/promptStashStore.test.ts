@@ -162,6 +162,7 @@ describe("promptStashStore", () => {
     const threadId = ThreadId.make("thread-1");
     const entry: PromptStashEntry = {
       ...makeEntry({ id: "chips", prompt: "look at this ￼" }),
+      pastedTexts: ["a review comment somebody left"],
       terminalContexts: [
         {
           id: "term-1",
@@ -195,6 +196,7 @@ describe("promptStashStore", () => {
     writePromptStashStorageForTest(raw);
 
     const hydrated = usePromptStashStore.getState().entries[0];
+    expect(hydrated?.pastedTexts).toEqual(["a review comment somebody left"]);
     expect(hydrated?.terminalContexts?.[0]?.text).toBe("npm run build\nfailed");
     expect(hydrated?.fileSelectionContexts?.[0]?.relativePath).toBe("src/app.ts");
     expect(stashEntryChipCount(hydrated as PromptStashEntry)).toBe(2);

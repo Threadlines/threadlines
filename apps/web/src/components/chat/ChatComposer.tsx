@@ -26,7 +26,12 @@ import {
   type PictureDrawing,
   registerPictureDrawingTarget,
 } from "../markup/pictureDrawingTarget";
-import { type PromptRecall, recallablePrompts, stepPromptRecall } from "./composerPromptRecall";
+import {
+  type PromptRecall,
+  recallablePrompts,
+  recalledPromptPastes,
+  stepPromptRecall,
+} from "./composerPromptRecall";
 import { containsWorkflowKeyword } from "@threadlines/shared/workflowRuns";
 import { ComposerWorkflowKeywordHint } from "./ComposerWorkflowKeywordHint";
 import {
@@ -3033,14 +3038,25 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       }
       promptRecallRef.current = step.recall;
       promptRef.current = step.value;
-      setPrompt(step.value);
+      setComposerDraftPrompt(
+        composerDraftTarget,
+        step.value,
+        step.value.length > 0 ? recalledPromptPastes(threadMessages ?? [], step.value) : [],
+      );
       const nextCursor = collapseExpandedComposerCursor(step.value, step.value.length);
       setComposerCursor(nextCursor);
       setComposerTrigger(null);
       focusAfterWrite(step.value, nextCursor);
       return true;
     },
-    [focusAfterWrite, promptRef, readComposerSnapshot, setPrompt, threadMessages],
+    [
+      composerDraftTarget,
+      focusAfterWrite,
+      promptRef,
+      readComposerSnapshot,
+      setComposerDraftPrompt,
+      threadMessages,
+    ],
   );
   // Stays set while the box fills and empties again, so the editor keeps the
   // suggestion mounted and its fade-in plays once.

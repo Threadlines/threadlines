@@ -1,5 +1,6 @@
 import { DEFAULT_NEW_THREAD_RUNTIME_MODE } from "@threadlines/contracts";
 import type {
+  MessagePastedRanges,
   MessageSentFrom,
   MessageTrigger,
   OrchestrationContinueAtReset,
@@ -144,6 +145,8 @@ export interface ChatMessage {
   agentModels?: Readonly<Record<string, MessageAgentModel>> | undefined;
   /** See OrchestrationMessage.sentFrom: the device the user sent it from. */
   sentFrom?: MessageSentFrom | undefined;
+  /** See OrchestrationMessage.pastedRanges: the parts of `text` its sender brought in. */
+  pastedRanges?: MessagePastedRanges | undefined;
   /** See OrchestrationMessage.trigger: why Threadlines sent it for the user. */
   trigger?: MessageTrigger | undefined;
   /** See OrchestrationMessage.notSent: it never reached the agent (a continue the user overtook, a pass refused). */

@@ -341,10 +341,9 @@ export function formatPickedElementGroupBlock(
   return `<selected_elements>\n${lines.join("\n")}\n</selected_elements>`;
 }
 
-export function appendPickedElementContextsToPrompt(
-  prompt: string,
+function pickedElementClusters(
   contexts: ReadonlyArray<PickedElementContext>,
-): string {
+): ReadonlyArray<ReadonlyArray<PickedElementContext>> {
   const seen = new Set<string>();
   const deduped = contexts.filter((context) => {
     const key = pickedElementContextDedupKey(context);
@@ -354,17 +353,54 @@ export function appendPickedElementContextsToPrompt(
     seen.add(key);
     return true;
   });
-  return groupPickedElementContexts(deduped).reduce((current, cluster) => {
-    const [first] = cluster;
-    if (first === undefined) {
-      return current;
-    }
-    const block =
-      cluster.length === 1
-        ? formatPickedElementContextBlock(first)
-        : formatPickedElementGroupBlock(cluster);
-    return appendBlockToPrompt(current, block);
-  }, prompt);
+  return groupPickedElementContexts(deduped);
+}
+
+function formatPickedElementCluster(cluster: ReadonlyArray<PickedElementContext>): string {
+  return cluster.length === 1
+    ? formatPickedElementContextBlock(cluster[0]!)
+    : formatPickedElementGroupBlock(cluster);
+}
+
+export function appendPickedElementContextsToPrompt(
+  prompt: string,
+  contexts: ReadonlyArray<PickedElementContext>,
+): string {
+  return pickedElementClusters(contexts).reduce(
+    (current, cluster) => appendBlockToPrompt(current, formatPickedElementCluster(cluster)),
+    prompt,
+  );
+}
+
+/**
+ * What the elements bring into the message that its sender did not write: the
+ * page's own words. The note and the proposed styles are the sender's.
+ */
+export function pickedElementContextPastes(
+  contexts: ReadonlyArray<PickedElementContext>,
+): string[] {
+  return pickedElementClusters(contexts)
+    .flatMap((cluster) => {
+      if (cluster.length === 1)
+        return [formatPickedElementContextBlock(pageWordsOnly(cluster[0]!))];
+      // Proposed styles stand between two elements of a group, so what the page
+      // says is one paste up to them and another after.
+      const pastes: string[] = [];
+      let run: PickedElementContext[] = [];
+      for (const context of cluster) {
+        run.push(pageWordsOnly(context));
+        if (context.styleChanges.length === 0 && context !== cluster.at(-1)) continue;
+        const block = formatPickedElementGroupBlock(run);
+        pastes.push(pastes.length === 0 ? block : block.replace(/\nurl: .*/u, ""));
+        run = [];
+      }
+      return pastes;
+    })
+    .map((block) => block.split("\n").slice(1, -1).join("\n"));
+}
+
+function pageWordsOnly(context: PickedElementContext): PickedElementContext {
+  return { ...context, note: null, styleChanges: [] };
 }
 
 // The body must not cross a closing tag, or two adjacent blocks read as one

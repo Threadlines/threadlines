@@ -251,7 +251,12 @@ export async function handOffDeviceRecording(input: {
     notes,
   });
   const draft = useComposerDraftStore.getState();
-  draft.setPrompt(threadRef, appendToPrompt(draft.getComposerDraft(threadRef)?.prompt ?? "", text));
+  // The log names what the device showed, so none of it is the user's words.
+  draft.setPrompt(
+    threadRef,
+    appendToPrompt(draft.getComposerDraft(threadRef)?.prompt ?? "", text),
+    [text],
+  );
 
   if (result.video && !videoAttached) {
     keepDeviceRecording(

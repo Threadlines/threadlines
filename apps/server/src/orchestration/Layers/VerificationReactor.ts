@@ -31,6 +31,7 @@ import {
 } from "@threadlines/shared/projectScripts";
 import { hasPendingSecretRequest } from "@threadlines/shared/secretRequestState";
 import { hasPendingSettingsChange } from "@threadlines/shared/settingsChangeState";
+import { findPastedRanges } from "@threadlines/shared/pastedText";
 import { hasLiveSideTurn } from "@threadlines/shared/sideTurns";
 import { parseSessionKey } from "@threadlines/shared/threadParticipants";
 import {
@@ -48,6 +49,7 @@ import {
   touchesTestEdit,
   undecidedTestsRun,
   verificationFailureCause,
+  verificationPromptPastes,
   verificationRunForRetryMessage,
   verificationStandingFor,
 } from "@threadlines/shared/threadVerification";
@@ -561,22 +563,24 @@ export const makeVerificationReactor = Effect.gen(function* () {
             );
           if (!finishRecorded) return;
 
+          // A check set to no retries is only reported.
+          const failedChecks = codeFailures
+            .filter(({ script }) => retriesOf(script) > 0)
+            .map(({ script, check }) => ({
+              scriptName: check.scriptName,
+              command: check.command,
+              exitCode: check.exitCode ?? null,
+              timedOut: check.timedOut === true,
+              timeoutSeconds: verifyTimeoutSecondsOf(script),
+              outputTail: check.outputTail ?? null,
+              passedHereBefore: passedHereBefore.has(check.command),
+            }));
           const promptText = buildVerificationRetryPrompt({
-            // A check set to no retries is only reported.
-            checks: codeFailures
-              .filter(({ script }) => retriesOf(script) > 0)
-              .map(({ script, check }) => ({
-                scriptName: check.scriptName,
-                command: check.command,
-                exitCode: check.exitCode ?? null,
-                timedOut: check.timedOut === true,
-                timeoutSeconds: verifyTimeoutSecondsOf(script),
-                outputTail: check.outputTail ?? null,
-                passedHereBefore: passedHereBefore.has(check.command),
-              })),
+            checks: failedChecks,
             nextAttempt: input.attempt + 1,
             maxRetries: retryLimit,
           });
+          const pastedRanges = findPastedRanges(promptText, verificationPromptPastes(failedChecks));
           const retryCreatedAt = yield* nowIso;
           const retryDispatched = yield* engine
             .dispatch({
@@ -589,6 +593,7 @@ export const makeVerificationReactor = Effect.gen(function* () {
                 text: promptText,
                 attachments: [],
               },
+              ...(pastedRanges.length > 0 ? { pastedRanges } : {}),
               ...(input.participantId !== null ? { participantId: input.participantId } : {}),
               trigger: "verificationRetry",
               runtimeMode: freshThread.runtimeMode,

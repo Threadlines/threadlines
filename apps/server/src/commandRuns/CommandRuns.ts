@@ -29,10 +29,12 @@ import {
 } from "@threadlines/contracts";
 import {
   buildCommandOutputMessage,
+  commandOutputPaste,
   commandOutputMessageId,
   commandRunAwaitsAutoSend,
   isCommandRunSettled,
 } from "@threadlines/shared/commandRuns";
+import { findPastedRanges } from "@threadlines/shared/pastedText";
 import {
   assessShellCommand,
   MAX_SHELL_COMMAND_LENGTH,
@@ -262,6 +264,12 @@ const make = Effect.gen(function* () {
       }
       const sendKey = automatic ? undefined : randomUUID().slice(0, 8);
       const messageId = commandOutputMessageId(runId, sendKey);
+      // The whole message, command and folder included: a card or a
+      // record made before a key was saved still holds it whole.
+      const text = secretScrubber.scrubText(buildCommandOutputMessage({ run, output })).text;
+      const pastedRanges = findPastedRanges(text, [
+        secretScrubber.scrubText(commandOutputPaste({ run, output })).text,
+      ]);
       yield* engine
         .dispatch({
           type: "thread.command-run.deliver-output",
@@ -269,12 +277,8 @@ const make = Effect.gen(function* () {
           threadId,
           runId: run.runId,
           automatic,
-          message: {
-            messageId,
-            // The whole message, command and folder included: a card or a
-            // record made before a key was saved still holds it whole.
-            text: secretScrubber.scrubText(buildCommandOutputMessage({ run, output })).text,
-          },
+          message: { messageId, text },
+          ...(pastedRanges.length > 0 ? { pastedRanges } : {}),
           createdAt: yield* nowIso,
         })
         .pipe(Effect.mapError((error) => failWith(error.message)));

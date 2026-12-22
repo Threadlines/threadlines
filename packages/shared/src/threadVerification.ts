@@ -504,8 +504,36 @@ function quotedNames(checks: ReadonlyArray<{ readonly scriptName: string }>): st
   return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
 }
 
-function fencedOutput(title: string, output: string | null): ReadonlyArray<string> {
-  return output === null ? [] : ["", title, "```", output, "```"];
+function fencedOutput(title: string, output: string): string {
+  return [title, "```", output, "```"].join("\n");
+}
+
+/**
+ * The outputs the two prompts below end with, each under its title. They are
+ * a command's words, never the user's request, so whoever sends the prompt
+ * marks these as brought in.
+ */
+export function verificationPromptPastes(
+  checks: ReadonlyArray<{
+    readonly scriptName: string;
+    readonly outputTail?: string | null | undefined;
+  }>,
+): string[] {
+  return shareOutput(
+    checks.map((check) => check.outputTail?.trim() || null),
+    VERIFICATION_PROMPT_OUTPUT_MAX_CHARS,
+  ).flatMap((output, index) =>
+    output === null
+      ? []
+      : [
+          fencedOutput(
+            checks.length === 1
+              ? "Verification output:"
+              : `Output of "${checks[index]!.scriptName}":`,
+            output,
+          ),
+        ],
+  );
 }
 
 export function buildVerificationRetryPrompt(input: {
@@ -520,10 +548,7 @@ export function buildVerificationRetryPrompt(input: {
       : check.exitCode === null
         ? "stopped unexpectedly"
         : `failed with exit code ${check.exitCode}`;
-  const outputs = shareOutput(
-    input.checks.map((check) => check.outputTail?.trim() || null),
-    VERIFICATION_PROMPT_OUTPUT_MAX_CHARS,
-  );
+  const outputs = verificationPromptPastes(input.checks).flatMap((output) => ["", output]);
   const neverPassed = input.checks.filter((check) => !check.passedHereBefore);
   const [only, ...others] = input.checks;
   if (only !== undefined && others.length === 0) {
@@ -536,7 +561,7 @@ export function buildVerificationRetryPrompt(input: {
             `Threadlines has not seen this check pass in this checkout yet, so the failure may be older than your changes. ${FIND_THE_CAUSE_FIRST}`,
           ]
         : []),
-      ...fencedOutput("Verification output:", outputs[0] ?? null),
+      ...outputs,
     ].join("\n");
   }
   return [
@@ -551,9 +576,7 @@ export function buildVerificationRetryPrompt(input: {
           `Threadlines has not seen ${quotedNames(neverPassed)} pass in this checkout yet, so that failure may be older than your changes. ${FIND_THE_CAUSE_FIRST}`,
         ]
       : []),
-    ...input.checks.flatMap((check, index) =>
-      fencedOutput(`Output of "${check.scriptName}":`, outputs[index] ?? null),
-    ),
+    ...outputs,
   ].join("\n");
 }
 
@@ -580,10 +603,6 @@ function changedTestNames(run: Pick<OrchestrationVerificationRun, "changedTests"
 
 export function buildManualVerificationFixPrompt(run: OrchestrationVerificationRun): string {
   const failed = verificationChecksOf(run).filter((check) => check.status === "failed");
-  const outputs = shareOutput(
-    failed.map((check) => check.outputTail?.trim() || null),
-    VERIFICATION_PROMPT_OUTPUT_MAX_CHARS,
-  );
   const describe = (check: OrchestrationVerificationCheck) =>
     `"${check.scriptName}" (\`${check.command}\`) ${failureOutcomeText(check)}`;
   const [only, ...others] = failed;
@@ -599,13 +618,15 @@ export function buildManualVerificationFixPrompt(run: OrchestrationVerificationR
         ]),
     LEAVE_TESTS_ALONE,
     ...(run.testsDecision === "undone" ? [`I undid your edits to ${changedTestNames(run)}.`] : []),
-    ...failed.flatMap((check, index) =>
-      fencedOutput(
-        others.length === 0 ? "Verification output:" : `Output of "${check.scriptName}":`,
-        outputs[index] ?? null,
-      ),
-    ),
+    ...verificationPromptPastes(failed).flatMap((output) => ["", output]),
   ].join("\n");
+}
+
+/** The outputs in the prompt above: see `verificationPromptPastes`. */
+export function manualVerificationFixPastes(run: OrchestrationVerificationRun): string[] {
+  return verificationPromptPastes(
+    verificationChecksOf(run).filter((check) => check.status === "failed"),
+  );
 }
 
 function trialOutcomeText(result: ProjectChecksTryResult): string {
@@ -622,22 +643,20 @@ function trialOutcomeText(result: ProjectChecksTryResult): string {
   }
 }
 
+interface FailedTrial {
+  readonly command: string;
+  readonly result: ProjectChecksTryResult;
+}
+
 /** The draft that asks an agent about commands that didn't pass in "Set up checks". */
 export function buildCheckTrialFixPrompt(input: {
-  readonly failed: ReadonlyArray<{
-    readonly command: string;
-    readonly result: ProjectChecksTryResult;
-  }>;
+  readonly failed: ReadonlyArray<FailedTrial>;
   /** The project folder, where they were tried. The agent may start in a worktree. */
   readonly folder: string;
 }): string {
   const { failed, folder } = input;
   const only = failed.length === 1 ? failed[0] : undefined;
   const timedOut = failed.some(({ result }) => result.outcome === "timed_out");
-  const outputs = shareOutput(
-    failed.map(({ result }) => result.outputTail?.trim() || null),
-    VERIFICATION_PROMPT_OUTPUT_MAX_CHARS,
-  );
   const limits =
     "Don't weaken, skip or delete tests or checks, and ask me before you install or change anything outside this project.";
   return [
@@ -666,10 +685,25 @@ export function buildCheckTrialFixPrompt(input: {
     ...(failed.some(({ result }) => result.uncommittedChanges)
       ? ["", "That folder has uncommitted changes. Don't discard them."]
       : []),
-    ...failed.flatMap(({ command }, index) =>
-      fencedOutput(only ? "Its output:" : `Output of \`${command}\`:`, outputs[index] ?? null),
-    ),
+    ...checkTrialFixPastes(failed).flatMap((output) => ["", output]),
   ].join("\n");
+}
+
+/** The outputs in the prompt above: the commands' words, never the user's request. */
+export function checkTrialFixPastes(failed: ReadonlyArray<FailedTrial>): string[] {
+  return shareOutput(
+    failed.map(({ result }) => result.outputTail?.trim() || null),
+    VERIFICATION_PROMPT_OUTPUT_MAX_CHARS,
+  ).flatMap((output, index) =>
+    output === null
+      ? []
+      : [
+          fencedOutput(
+            failed.length === 1 ? "Its output:" : `Output of \`${failed[index]!.command}\`:`,
+            output,
+          ),
+        ],
+  );
 }
 
 export function formatVerificationChildReportSuffix(
@@ -712,9 +746,12 @@ export function formatVerificationChildReportSuffix(
   }
   return [
     `\n\nVerification ${outcomes}.${rest}`,
-    ...failed.flatMap((check, index) =>
-      fencedOutput(`Output of "${check.scriptName}":`, outputs[index] ?? null),
-    ),
+    ...failed.flatMap((check, index) => {
+      const checkOutput = outputs[index] ?? null;
+      return checkOutput === null
+        ? []
+        : ["", fencedOutput(`Output of "${check.scriptName}":`, checkOutput)];
+    }),
   ].join("\n");
 }
 

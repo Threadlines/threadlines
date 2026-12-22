@@ -112,6 +112,16 @@ export function appendDrawingContextsToPrompt(
   );
 }
 
+/** What the drawings bring into the message that its sender did not write: all but the note. */
+export function drawingContextPastes(contexts: ReadonlyArray<DrawingContext>): string[] {
+  return contexts.map((context) =>
+    formatDrawingContextBlock({ ...context, note: null })
+      .split("\n")
+      .slice(1, -1)
+      .join("\n"),
+  );
+}
+
 // The body must not cross a closing tag, or two adjacent blocks read as one.
 const TRAILING_DRAWING_BLOCK_PATTERN =
   /\n*<drawing>\n((?:(?!<drawing>\n|<\/drawing>)[\s\S])*)\n<\/drawing>\s*$/;

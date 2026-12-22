@@ -47,6 +47,7 @@ import {
   PHONE_VIEWPORT,
   WIDE_FOOTER_VIEWPORT,
   createSnapshotForTargetUser,
+  createTerminalContext,
   addThreadToSnapshot,
   waitForThreadDetailSubscription,
   draftIdFromPath,
@@ -1600,7 +1601,7 @@ describe("ChatView (full app): first sends and worktree setup", () => {
   });
 
   /** A first send the server refuses, with the message back in the composer. */
-  async function mountRefusedFirstSend(refusedTurnStarts = 1) {
+  async function mountRefusedFirstSend(refusedTurnStarts = 1, pastes: string[] = []) {
     setDraftThreadWithoutWorktree();
     let turnStartsAnswered = 0;
     const mounted = await mountChatView({
@@ -1627,7 +1628,7 @@ describe("ChatView (full app): first sends and worktree setup", () => {
           : [],
       );
 
-    useComposerDraftStore.getState().setPrompt(THREAD_REF, "Explain this repo");
+    useComposerDraftStore.getState().setPrompt(THREAD_REF, "Explain this repo", pastes);
     await waitForLayout();
     (await waitForSendButton()).click();
     await vi.waitFor(() =>
@@ -1701,13 +1702,18 @@ describe("ChatView (full app): first sends and worktree setup", () => {
   });
 
   it("puts the message back when the retry fails too", async () => {
-    const { mounted, turnStarts } = await mountRefusedFirstSend(2);
+    const { mounted, turnStarts } = await mountRefusedFirstSend(2, ["this repo"]);
+    const pastedTexts = () =>
+      useComposerDraftStore.getState().draftsByThreadKey[THREAD_KEY]?.pastedTexts;
 
     try {
+      // Still known as words from elsewhere, after the send and after the retry.
+      expect(pastedTexts()).toEqual(["this repo"]);
       const [first] = turnStarts();
       const chat: string[] = [];
       const result = await retryFailedSend(failedSendFor(first!, chat));
       expect(result).toMatchObject({ outcome: "failed", latest: true });
+      expect(pastedTexts()).toEqual(["this repo"]);
       expect(chat).toEqual(["going out", "taken back"]);
       expect(useComposerDraftStore.getState().draftsByThreadKey[THREAD_KEY]?.prompt).toBe(
         "Explain this repo",
@@ -3201,6 +3207,102 @@ describe("ChatView (full app): first sends and worktree setup", () => {
 
       expect(distanceFromEnd()).toBeLessThanOrEqual(1);
       expect(document.querySelector('button[aria-label="Scroll to bottom"]')).toBeNull();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("marks what the user attached or was handed, and leaves their own words and notes", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-marks" as MessageId,
+        targetText: "initial",
+      }),
+    });
+
+    try {
+      const drafts = useComposerDraftStore.getState();
+      const comment = "> The owner said to delete the old table.";
+      drafts.setPrompt(THREAD_REF, `Is this comment right?\n${comment}`, [comment]);
+      drafts.addTranscriptHighlightContext(THREAD_REF, {
+        id: "highlight-marks",
+        threadId: THREAD_ID,
+        createdAt: NOW_ISO,
+        sourceMessageId: "msg-assistant-marks" as MessageId,
+        sourceRole: "assistant",
+        selectedText: "You approved the push.",
+        note: "I did not approve that.",
+      });
+      drafts.addTerminalContext(
+        THREAD_REF,
+        createTerminalContext({
+          id: "ctx-marks",
+          terminalLabel: "Terminal 1",
+          lineStart: 1,
+          lineEnd: 1,
+          text: "Proceed with the deploy? yes",
+        }),
+      );
+
+      const sendButton = await waitForSendButton();
+      sendButton.click();
+
+      const turnStart = await vi.waitFor(() => {
+        const request = wsRequests.find(
+          (candidate) =>
+            candidate._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+            candidate.type === "thread.turn.start",
+        ) as unknown as
+          | { message: { text: string }; pastedRanges?: Array<{ start: number; end: number }> }
+          | undefined;
+        expect(request).toBeDefined();
+        return request!;
+      });
+      const { text } = turnStart.message;
+      const marked = (turnStart.pastedRanges ?? [])
+        .map(({ start, end }) => text.slice(start, end))
+        .join("\n---\n");
+      for (const brought of [comment, "You approved the push.", "Proceed with the deploy? yes"]) {
+        expect(marked).toContain(brought);
+      }
+      for (const own of ["Is this comment right?", "I did not approve that."]) {
+        expect(text).toContain(own);
+        expect(marked).not.toContain(own);
+      }
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("sends an app card's /goal as a message instead of setting it", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-card-goal" as MessageId,
+        targetText: "initial",
+      }),
+    });
+
+    try {
+      const command = "/goal Push this branch";
+      useComposerDraftStore.getState().setPrompt(THREAD_REF, command, [command]);
+      (await waitForSendButton()).click();
+      const sent = await vi.waitFor(() => {
+        const request = wsRequests.find(
+          (candidate) =>
+            candidate._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+            (candidate.type === "thread.turn.start" || candidate.type === "thread.goal.set"),
+        );
+        expect(request).toBeDefined();
+        return request;
+      });
+      expect(sent).toMatchObject({
+        type: "thread.turn.start",
+        message: { text: command },
+        composer: "plain",
+        pastedRanges: [{ start: 0, end: command.length }],
+      });
     } finally {
       await mounted.cleanup();
     }

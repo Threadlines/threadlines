@@ -176,17 +176,37 @@ function fenceFor(text: string): string {
   return "`".repeat(longest + 1);
 }
 
-/**
- * The user's message carrying a run's output, written for the agent: what
- * ran, where, how it ended, then the output itself in a fence.
- */
-export function buildCommandOutputMessage(input: {
+interface CommandOutputMessageInput {
   readonly run: Pick<
     OrchestrationCommandRun,
     "command" | "cwd" | "mode" | "status" | "exitCode" | "startedAt" | "finishedAt"
   >;
   readonly output: string;
-}): string {
+}
+
+/**
+ * The user's message carrying a run's output, written for the agent: what
+ * ran, where, how it ended, then the output itself in a fence.
+ */
+export function buildCommandOutputMessage(input: CommandOutputMessageInput): string {
+  const { run } = input;
+  const lead =
+    run.mode === "insert"
+      ? `I put this command in my terminal (in ${run.cwd}):`
+      : `I ran this command in my terminal (in ${run.cwd}):`;
+  return [
+    lead,
+    "",
+    `${fenceFor(run.command)}sh`,
+    run.command,
+    fenceFor(run.command),
+    "",
+    commandOutputPaste(input),
+  ].join("\n");
+}
+
+/** The end of that message: how the run went and what it printed, none of it the user's words. */
+export function commandOutputPaste(input: CommandOutputMessageInput): string {
   const { run } = input;
   const duration = commandRunDuration(run);
   // An insert's exit code is unknown: the shell it was typed into doesn't say.
@@ -210,23 +230,7 @@ export function buildCommandOutputMessage(input: {
         : run.status === "interrupted"
           ? "It stopped before finishing (the terminal was closed or the command was interrupted). Output so far:"
           : "It is still running. Output so far:";
-  const lead =
-    run.mode === "insert"
-      ? `I put this command in my terminal (in ${run.cwd}):`
-      : `I ran this command in my terminal (in ${run.cwd}):`;
   const output = input.output.trim().length > 0 ? input.output : "(no output)";
   const fence = fenceFor(output);
-  return [
-    lead,
-    "",
-    `${fenceFor(run.command)}sh`,
-    run.command,
-    fenceFor(run.command),
-    "",
-    ending,
-    "",
-    `${fence}text`,
-    output,
-    fence,
-  ].join("\n");
+  return [ending, "", `${fence}text`, output, fence].join("\n");
 }

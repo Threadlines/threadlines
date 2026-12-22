@@ -22,6 +22,7 @@ import {
   PullRequestServiceError,
   type VcsStatusRemoteResult,
 } from "@threadlines/contracts";
+import { pastedTextsIn } from "@threadlines/shared/pastedText";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -991,6 +992,10 @@ describe("PullRequestAutomationWatcher", () => {
         "Fix what needs fixing, run the project's checks, commit on this branch, and push so the pull request updates.",
       ].join("\n"),
     );
+    // Whoever writes a workflow names its checks, so the names are not the user's words.
+    expect(pastedTextsIn(dispatched[0]!.message.text, dispatched[0]!.pastedRanges)).toEqual([
+      "These checks failed:\n- typecheck (https://github.com/acme/widgets/runs/1)",
+    ]);
 
     // The same failure is not news twice.
     expect(await sweep()).toBe(0);
@@ -1013,6 +1018,10 @@ describe("PullRequestAutomationWatcher", () => {
     expect(await sweep()).toBe(1);
     expect(dispatched[0]?.message.text).toContain("New review comments:");
     expect(dispatched[0]?.message.text).toContain("dana wrote:\n> This leaks.");
+    // Somebody else's words: the agent must not read them as the user's.
+    expect(pastedTextsIn(dispatched[0]!.message.text, dispatched[0]!.pastedRanges)).toEqual([
+      "New review comments:\ndana wrote:\n> This leaks.",
+    ]);
 
     expect(await sweep()).toBe(0);
     expect(dispatched).toHaveLength(1);

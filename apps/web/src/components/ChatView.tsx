@@ -47,6 +47,12 @@ import {
   RuntimeTaskId,
 } from "@threadlines/contracts";
 import { liveSideTurns, sideAnswerBlocksTurn } from "@threadlines/shared/sideTurns";
+import {
+  findPastedRanges,
+  opensWithPastedCommand,
+  pastedTextsIn,
+  pastesCarriedInto,
+} from "@threadlines/shared/pastedText";
 import { composerForTypedMessage } from "@threadlines/shared/workflowRuns";
 import { providerNotReady } from "@threadlines/shared/providerAuth";
 import {
@@ -78,6 +84,8 @@ import {
 import {
   buildCheckTrialFixPrompt,
   buildManualVerificationFixPrompt,
+  checkTrialFixPastes,
+  manualVerificationFixPastes,
   isVerificationRunning,
   verificationFixMessageId,
 } from "@threadlines/shared/threadVerification";
@@ -336,6 +344,7 @@ import {
 import { hasPendingStashRestore, waitForPendingStashRestore } from "../promptStashStore";
 import {
   appendTerminalContextBlockToPrompt,
+  buildTerminalContextBlock,
   deriveDisplayedUserMessageState,
   formatTerminalContextLabel,
   materializeInlineTerminalContextPrompt,
@@ -345,11 +354,13 @@ import {
 import {
   appendTranscriptHighlightContextsToPrompt,
   formatTranscriptHighlightContextLabel,
+  transcriptHighlightContextPastes,
   type TranscriptHighlightContextDraft,
   type TranscriptHighlightContextSelection,
 } from "../lib/transcriptHighlightContext";
 import {
   appendFileSelectionContextsToPrompt,
+  fileSelectionContextPastes,
   type FileSelectionContextDraft,
 } from "../lib/fileSelectionContext";
 import {
@@ -408,9 +419,10 @@ import {
 } from "./chat/ChatHeader";
 import { useThreadTitle } from "../childThreads";
 import type { DesktopPreviewPickedElement } from "@threadlines/contracts";
-import { appendDrawingContextsToPrompt } from "../lib/drawingContext";
+import { appendDrawingContextsToPrompt, drawingContextPastes } from "../lib/drawingContext";
 import {
   appendPickedElementContextsToPrompt,
+  pickedElementContextPastes,
   pickedElementFromPreview,
   type PickedElementContextDraft,
 } from "../lib/pickedElementContext";
@@ -855,6 +867,8 @@ type SteeringMessageHandoff = {
   readonly threadKey: string;
   readonly text: string;
   readonly attachments: ReadonlyArray<Pick<ChatAttachment, "type" | "name">>;
+  /** See ChatMessage.pastedRanges. */
+  readonly pastedRanges?: ChatMessage["pastedRanges"];
   readonly includesDrawingImages?: boolean | undefined;
   readonly createdAt: string;
   readonly status: "queued" | "read";
@@ -881,6 +895,8 @@ type ForkThreadDialogState = {
   readonly sourceAttachmentCount: number;
   readonly instruction: string;
   readonly preservedInstructionSuffix: string;
+  /** What the edited message's sender brought into it: see OrchestrationMessage.pastedRanges. */
+  readonly instructionPastes: ReadonlyArray<string>;
   readonly replacementAttachments: ReadonlyArray<ChatAttachment>;
   readonly replacementSkills: ReadonlyArray<ChatSkillReference>;
   readonly modelSelection: ModelSelection;
@@ -1034,10 +1050,16 @@ function ForkThreadDialog(props: {
     </AlertDialog>
   );
 }
+/** The message a revert takes back, for the composer to edit. */
+interface RevertedMessage {
+  readonly text: string;
+  readonly pastes: ReadonlyArray<string>;
+}
+
 interface RevertThreadDialogState {
   readonly threadRef: ScopedThreadRef;
   readonly turnCount: number;
-  readonly revertedMessageText: string | undefined;
+  readonly revertedMessage: RevertedMessage | undefined;
   readonly view: RevertConfirmView;
 }
 
@@ -2838,7 +2860,11 @@ export default function ChatView(props: ChatViewProps) {
       restoredFailedSteerIdsRef.current.add(message.id);
       const nextPrompt = appendRestoredFollowUpText(promptRef.current, [message.text]);
       promptRef.current = nextPrompt;
-      setComposerDraftPrompt(composerDraftTarget, nextPrompt);
+      setComposerDraftPrompt(
+        composerDraftTarget,
+        nextPrompt,
+        pastedTextsIn(message.text, message.pastedRanges),
+      );
       composerRef.current?.resetCursorState({
         cursor: collapseExpandedComposerCursor(nextPrompt, nextPrompt.length),
         prompt: nextPrompt,
@@ -4604,7 +4630,7 @@ export default function ChatView(props: ChatViewProps) {
     (text: string) => {
       const nextPrompt = appendRestoredFollowUpText(promptRef.current, [text]);
       promptRef.current = nextPrompt;
-      setComposerDraftPrompt(composerDraftTarget, nextPrompt);
+      setComposerDraftPrompt(composerDraftTarget, nextPrompt, [text]);
       const composer = composerRef.current;
       composer?.resetCursorState({
         cursor: collapseExpandedComposerCursor(nextPrompt, nextPrompt.length),
@@ -5260,6 +5286,7 @@ export default function ChatView(props: ChatViewProps) {
           failed.length > 0
             ? buildCheckTrialFixPrompt({ failed, folder: activeProject.cwd })
             : buildChecksRequest({ found, on }),
+        initialPromptPastes: checkTrialFixPastes(failed),
         // What these two need is in the project folder. A new worktree can't fix it.
         ...(failed.some(
           ({ result: { outcome } }) =>
@@ -5931,7 +5958,7 @@ export default function ChatView(props: ChatViewProps) {
   });
 
   const onRevertToTurnCount = useCallback(
-    async (turnCount: number, revertedMessageText?: string) => {
+    async (turnCount: number, revertedMessage?: RevertedMessage) => {
       const api = readEnvironmentApi(environmentId);
       if (!api || !activeThread || isRevertingCheckpoint) return;
 
@@ -5967,7 +5994,7 @@ export default function ChatView(props: ChatViewProps) {
       setRevertDialogState({
         threadRef: targetThreadRef,
         turnCount,
-        revertedMessageText,
+        revertedMessage,
         view: buildRevertConfirmView({
           turnCount,
           isWorktreeThread: activeThread.worktreePath !== null,
@@ -6018,8 +6045,9 @@ export default function ChatView(props: ChatViewProps) {
       });
       // Restore the reverted-away message for editing so rewinding a thread
       // never loses the prompt the user wants to iterate on.
-      if (state.revertedMessageText !== undefined) {
-        prefillComposerDraftPrompt(targetThreadRef, state.revertedMessageText);
+      if (state.revertedMessage !== undefined) {
+        const { text, pastes } = state.revertedMessage;
+        prefillComposerDraftPrompt(targetThreadRef, text, pastes);
       }
     } catch (err) {
       setThreadError(
@@ -6272,6 +6300,15 @@ export default function ChatView(props: ChatViewProps) {
       needsPreSendHydration && hydratedDraft ? hydratedDraft.prompt : promptRef.current;
     const { text: resolvedPrompt, references: composerSkillReferences } =
       sendCtx.resolveReferences(promptForSend);
+    // The words in the box that came from elsewhere, also as they go out: a
+    // plugin named in them is written differently there.
+    const draftPastedTexts =
+      useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.pastedTexts ?? [];
+    const sentPastedTexts = draftPastedTexts.flatMap((paste) => [
+      paste,
+      sendCtx.resolveReferences(paste).text,
+    ]);
+    const opensWithOthersCommand = opensWithPastedCommand(resolvedPrompt, sentPastedTexts);
     const {
       trimmedPrompt: trimmed,
       sendableTerminalContexts: sendableComposerTerminalContexts,
@@ -6319,13 +6356,21 @@ export default function ChatView(props: ChatViewProps) {
       // Watched from before it goes: the agent may refuse it before the send
       // returns, and then the reply comes back to the box (sentChatRepliesRef).
       const replyCommandId = newCommandId();
-      sentChatRepliesRef.current.set(replyCommandId, { text: promptForSend.trim(), failed: false });
+      sentChatRepliesRef.current.set(replyCommandId, {
+        text: promptForSend.trim(),
+        pastes: draftPastedTexts,
+        failed: false,
+      });
+      const pastedRanges = findPastedRanges(replyText, [
+        ...sentPastedTexts,
+        ...sentPastedTexts.map(visiblePluginMentions),
+      ]);
       beginSendInFlight(sendGuardKey);
       let sent = false;
       try {
         sent = await onRespondToUserInput(replyingInChatTo.requestId, response.answers, {
           unanswered: response.unanswered,
-          reply: { text: replyText },
+          reply: { text: replyText, ...(pastedRanges.length > 0 ? { pastedRanges } : {}) },
           commandId: replyCommandId,
         });
       } finally {
@@ -6348,7 +6393,7 @@ export default function ChatView(props: ChatViewProps) {
       if (currentPrompt === promptForSend) {
         // Only text was sent as the chat reply; keep any attachment or context
         // added meanwhile intact.
-        setComposerDraftPrompt(composerDraftTarget, "");
+        setComposerDraftPrompt(composerDraftTarget, "", []);
         if (stillOnSendComposer) {
           promptRef.current = "";
           composerRef.current?.resetCursorState();
@@ -6451,7 +6496,8 @@ export default function ChatView(props: ChatViewProps) {
       sendableTranscriptHighlightContexts.length === 0 &&
       composerFileSelectionContexts.length === 0 &&
       composerPickedElementContexts.length === 0 &&
-      composerDrawingContexts.length === 0
+      composerDrawingContexts.length === 0 &&
+      !opensWithOthersCommand
         ? parseStandaloneComposerSlashCommand(trimmed)
         : null;
     if (standaloneSlashCommand) {
@@ -6470,7 +6516,9 @@ export default function ChatView(props: ChatViewProps) {
       sendableTranscriptHighlightContexts.length === 0 &&
       composerFileSelectionContexts.length === 0 &&
       composerPickedElementContexts.length === 0 &&
-      composerDrawingContexts.length === 0
+      composerDrawingContexts.length === 0 &&
+      // An app card's "/goal" is not the user setting one.
+      !opensWithOthersCommand
         ? parseComposerGoalCommand(trimmed)
         : null;
     const goalCommand =
@@ -6798,10 +6846,22 @@ export default function ChatView(props: ChatViewProps) {
     );
     const messageCreatedAt = new Date().toISOString();
     const outgoingMessageText = formatOutgoingPrompt(messageTextForSend);
+    // What the user brought into the message rather than wrote: words already
+    // in the box that came from elsewhere, and what the chips carry.
+    const pastedRanges = findPastedRanges(outgoingMessageText, [
+      ...sentPastedTexts,
+      ...fileSelectionContextPastes(composerFileSelectionContextsSnapshot),
+      buildTerminalContextBlock(composerTerminalContextsSnapshot),
+      ...transcriptHighlightContextPastes(composerTranscriptHighlightContextsSnapshot),
+      ...pickedElementContextPastes(composerPickedElementContextsSnapshot),
+      ...drawingContextPastes(composerDrawingContextsSnapshot),
+    ]);
+    const pastedFields = pastedRanges.length > 0 ? { pastedRanges } : {};
     // The user wrote these words; Claude may act on "ultracode" in them.
     const composer = composerForTypedMessage({
       typedText: resolvedPrompt,
       sentText: outgoingMessageText,
+      pastes: sentPastedTexts,
       plain: workflowKeywordSuppressed,
     });
     setWorkflowKeywordSuppressed(false);
@@ -6857,6 +6917,7 @@ export default function ChatView(props: ChatViewProps) {
       ...(composerSkillReferences.length > 0 ? { skills: composerSkillReferences } : {}),
       ...(isSteeringFollowUp && activeSteerTurnId !== null ? { turnId: activeSteerTurnId } : {}),
       ...(roomRecipientId !== null ? { participantId: roomRecipientId } : {}),
+      ...pastedFields,
       createdAt: messageCreatedAt,
       streaming: false,
     };
@@ -6880,6 +6941,7 @@ export default function ChatView(props: ChatViewProps) {
               threadKey: steeringThreadKey,
               text: message.text,
               attachments: message.attachments ?? [],
+              ...pastedFields,
               createdAt: message.createdAt,
               status: "queued",
             },
@@ -6992,6 +7054,7 @@ export default function ChatView(props: ChatViewProps) {
             // Reasoning picked for the agent rides along; it stays picked for
             // the agent's next real turn.
             modelSelection: sendModelSelection,
+            ...pastedFields,
             createdAt: messageCreatedAt,
           },
           () => rememberRoomSend(threadRefForSend, false),
@@ -7020,6 +7083,7 @@ export default function ChatView(props: ChatViewProps) {
             },
             delivery: followUpDelivery,
             composer,
+            ...pastedFields,
             // What a queued message runs with, like a normal send would.
             ...(followUpDelivery === "queue"
               ? {
@@ -7099,6 +7163,7 @@ export default function ChatView(props: ChatViewProps) {
           modelSelection: sendModelSelection,
           ...(roomRecipientId !== null ? { participantId: roomRecipientId } : {}),
           composer,
+          ...pastedFields,
           titleSeed: title,
           runtimeMode,
           interactionMode,
@@ -7189,7 +7254,7 @@ export default function ChatView(props: ChatViewProps) {
           ...composerPickedElementContextsSnapshot,
           ...currentPickedElementContexts,
         ];
-        setComposerDraftPrompt(composerDraftTarget, restoredPrompt);
+        setComposerDraftPrompt(composerDraftTarget, restoredPrompt, draftPastedTexts);
         addComposerDraftAttachments(composerDraftTarget, retryComposerAttachments);
         setComposerDraftTerminalContexts(composerDraftTarget, terminalContexts);
         setComposerDraftTranscriptHighlightContexts(
@@ -7485,7 +7550,11 @@ export default function ChatView(props: ChatViewProps) {
         )
         .map((followUp) => followUp.text),
     );
-    setComposerDraftPrompt(target, nextPrompt);
+    setComposerDraftPrompt(
+      target,
+      nextPrompt,
+      taken.flatMap((followUp) => pastedTextsIn(followUp.text, followUp.pastedRanges)),
+    );
     if (activeThreadKeyRef.current === threadKeyAtStart) {
       promptRef.current = nextPrompt;
       composerRef.current?.resetCursorState({
@@ -8893,7 +8962,9 @@ export default function ChatView(props: ChatViewProps) {
   // names that command in the failure it records when the agent refuses a
   // reply (its question was answered elsewhere first), so only a reply this
   // device sent, and only the attempt that failed, comes back to the box.
-  const sentChatRepliesRef = useRef(new Map<string, { text: string; failed: boolean }>());
+  const sentChatRepliesRef = useRef(
+    new Map<string, { text: string; pastes: ReadonlyArray<string>; failed: boolean }>(),
+  );
   useEffect(() => {
     const sent = sentChatRepliesRef.current;
     if (sent.size === 0) return;
@@ -8911,7 +8982,7 @@ export default function ChatView(props: ChatViewProps) {
       sent.delete(commandId as string);
       const nextPrompt = appendRestoredFollowUpText(promptRef.current, [entry.text]);
       promptRef.current = nextPrompt;
-      setComposerDraftPrompt(composerDraftTarget, nextPrompt);
+      setComposerDraftPrompt(composerDraftTarget, nextPrompt, entry.pastes);
       composerRef.current?.resetCursorState({
         cursor: collapseExpandedComposerCursor(nextPrompt, nextPrompt.length),
         prompt: nextPrompt,
@@ -9377,6 +9448,12 @@ export default function ChatView(props: ChatViewProps) {
         sourceAttachmentCount: selectedMessage.attachments?.length ?? 0,
         instruction: editableInstruction,
         preservedInstructionSuffix,
+        // A message from before the server kept those has at least its
+        // attached blocks after the user's words.
+        instructionPastes:
+          selectedMessage.pastedRanges !== undefined
+            ? pastedTextsIn(selectedMessage.text, selectedMessage.pastedRanges)
+            : [preservedInstructionSuffix],
         replacementAttachments: editsUserPrompt ? (selectedMessage.attachments ?? []) : [],
         replacementSkills: editsUserPrompt ? (selectedMessage.skills ?? []) : [],
         modelSelection: resolveInitialForkModelSelection(),
@@ -9436,6 +9513,7 @@ export default function ChatView(props: ChatViewProps) {
           sourceAttachmentCount: lastMessage.attachments?.length ?? 0,
           instruction: DEFAULT_CONTINUE_IN_PROJECT_INSTRUCTION,
           preservedInstructionSuffix: "",
+          instructionPastes: [],
           replacementAttachments: [],
           replacementSkills: [],
           modelSelection: resolveInitialForkModelSelection(),
@@ -9688,6 +9766,7 @@ export default function ChatView(props: ChatViewProps) {
 
     const createdAt = new Date().toISOString();
     const nextThreadId = newThreadId();
+    const pastedRanges = findPastedRanges(instruction, state.instructionPastes);
 
     beginSendInFlight(sourceThreadKey);
     const sendId = beginLocalDispatch();
@@ -9717,8 +9796,10 @@ export default function ChatView(props: ChatViewProps) {
         composer: composerForTypedMessage({
           typedText: visibleInstruction,
           sentText: instruction,
+          pastes: state.instructionPastes,
           plain: false,
         }),
+        ...(pastedRanges.length > 0 ? { pastedRanges } : {}),
         modelSelection: state.modelSelection,
         runtimeMode,
         interactionMode,
@@ -10177,8 +10258,11 @@ export default function ChatView(props: ChatViewProps) {
       : undefined;
     void onRevertToTurnCountRef.current(
       targetTurnCount,
-      revertedMessageText && revertedMessageText.trim().length > 0
-        ? revertedMessageText
+      revertedMessage && revertedMessageText && revertedMessageText.trim().length > 0
+        ? {
+            text: revertedMessageText,
+            pastes: pastesCarriedInto(revertedMessageText, revertedMessage),
+          }
         : undefined,
     );
   }, []);
@@ -10443,6 +10527,8 @@ export default function ChatView(props: ChatViewProps) {
       const modelSelection =
         composerRef.current?.getSendContext().selectedModelSelection ?? activeThread.modelSelection;
       const createdAt = new Date().toISOString();
+      const text = buildManualVerificationFixPrompt(run);
+      const pastedRanges = findPastedRanges(text, manualVerificationFixPastes(run));
       void api.orchestration
         .dispatchCommand({
           type: "thread.turn.start",
@@ -10451,9 +10537,10 @@ export default function ChatView(props: ChatViewProps) {
           message: {
             messageId: verificationFixMessageId(run.runId, newMessageId()),
             role: "user",
-            text: buildManualVerificationFixPrompt(run),
+            text,
             attachments: [],
           },
+          ...(pastedRanges.length > 0 ? { pastedRanges } : {}),
           modelSelection,
           titleSeed: activeThread.title,
           runtimeMode,

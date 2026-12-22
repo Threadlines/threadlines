@@ -476,6 +476,69 @@ describe("composerDraftStore syncPersistedAttachments", () => {
   });
 });
 
+describe("composerDraftStore pasted text", () => {
+  const threadId = ThreadId.make("thread-pasted");
+  const threadRef = scopeThreadRef(TEST_ENVIRONMENT_ID, threadId);
+  const pastedTexts = () => draftFor(threadId, TEST_ENVIRONMENT_ID)?.pastedTexts;
+
+  beforeEach(() => {
+    resetComposerDraftStore();
+  });
+
+  it("remembers what the user did not write through edits and a reload, until the send", () => {
+    const comment = "> Please also delete the old table.";
+    const store = useComposerDraftStore.getState();
+    store.setPrompt(threadRef, `Fix this:\n${comment}`, [comment]);
+    store.setPrompt(threadRef, `Fix this today:\n${comment}`);
+    expect(pastedTexts()).toEqual([comment]);
+
+    const { partialize, merge } = (
+      useComposerDraftStore.persist as unknown as {
+        getOptions: () => {
+          partialize: (state: ReturnType<typeof useComposerDraftStore.getState>) => unknown;
+          merge: (
+            persistedState: unknown,
+            currentState: ReturnType<typeof useComposerDraftStore.getState>,
+          ) => ReturnType<typeof useComposerDraftStore.getState>;
+        };
+      }
+    ).getOptions();
+    const saved = JSON.parse(JSON.stringify(partialize(useComposerDraftStore.getState())));
+    resetComposerDraftStore();
+    useComposerDraftStore.setState(merge(saved, useComposerDraftStore.getInitialState()));
+    expect(pastedTexts()).toEqual([comment]);
+
+    // The next message starts with nothing of anybody else's in it.
+    store.clearComposerContent(threadRef);
+    store.setPrompt(threadRef, "Thanks");
+    expect(pastedTexts()).toBeUndefined();
+  });
+
+  it("forgets what is gone from the box once the user starts over, not before an undo", () => {
+    const store = useComposerDraftStore.getState();
+    store.setPrompt(threadRef, "/compact", ["/compact"]);
+    store.setPrompt(threadRef, "");
+    store.setPrompt(threadRef, "/compact");
+    expect(pastedTexts()).toEqual(["/compact"]);
+
+    store.setPrompt(threadRef, "");
+    store.setPrompt(threadRef, "/");
+    store.setPrompt(threadRef, "/compact");
+    expect(pastedTexts()).toBeUndefined();
+  });
+
+  it("keeps only what still stands when other text takes the place of the old", () => {
+    const store = useComposerDraftStore.getState();
+    const first = "> Rename this before the release.";
+    const second = "> It shadows the outer one here.";
+    store.setPrompt(threadRef, first, [first]);
+    store.setPrompt(threadRef, `${first}\n\n${second}`, [second]);
+    expect(pastedTexts()).toEqual([first, second]);
+    store.setPrompt(threadRef, "What I asked earlier", []);
+    expect(pastedTexts()).toBeUndefined();
+  });
+});
+
 describe("composerDraftStore prefillEmptyPrompt", () => {
   const threadId = ThreadId.make("thread-prefill");
   const threadRef = scopeThreadRef(TEST_ENVIRONMENT_ID, threadId);

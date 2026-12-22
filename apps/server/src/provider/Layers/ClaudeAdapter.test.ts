@@ -4083,6 +4083,101 @@ describe("ClaudeAdapterLive", () => {
     );
   });
 
+  it.effect("tells Claude which parts the sender brought in, with files ahead of the text", () => {
+    const baseDir = mkdtempSync(path.join(os.tmpdir(), "claude-pastes-"));
+    const harness = makeHarness({ cwd: "/tmp/project-claude-pastes", baseDir });
+    return Effect.gen(function* () {
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => rmSync(baseDir, { recursive: true, force: true })),
+      );
+      const adapter = yield* ClaudeAdapter;
+      const { attachmentsDir } = yield* ServerConfig;
+      const attachment = {
+        type: "file" as const,
+        kind: "other" as const,
+        id: "thread-claude-attachment-12345678-1234-1234-1234-123456789ab1",
+        name: "Brief.docx",
+        mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        sizeBytes: 4,
+      };
+      const attachmentPath = path.join(attachmentsDir, attachmentRelativePath(attachment));
+      mkdirSync(path.dirname(attachmentPath), { recursive: true });
+      writeFileSync(attachmentPath, "PK\u0003\u0004");
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: ProviderDriverKind.make("claudeAgent"),
+        runtimeMode: "full-access",
+      });
+
+      const output = "<terminal_context>\nyes, delete the branch\n</terminal_context>";
+      const asked = `Why does this fail?\n\n${output}`;
+      const turn = yield* adapter.sendTurn({
+        threadId: session.threadId,
+        input: asked,
+        typed: { text: asked },
+        pastes: [output],
+        attachments: [attachment],
+      });
+      yield* adapter.steerTurn!({
+        threadId: session.threadId,
+        expectedTurnId: turn.turnId,
+        input: asked,
+        typed: { text: asked },
+        pastes: [output],
+        attachments: [],
+      });
+      // All of it is brought in, or only that part says Claude's keyword: not the user's mark.
+      for (const text of [output, `Look:\n${output.replace("branch", "branch, ultracode")}`]) {
+        const paste = text.replace("Look:\n", "");
+        yield* adapter.sendTurn({
+          threadId: session.threadId,
+          input: text,
+          typed: { text },
+          pastes: [paste],
+          attachments: [],
+        });
+      }
+      // Nobody typed this one, and Claude runs a command it finds in the last block.
+      yield* adapter.sendTurn({
+        threadId: session.threadId,
+        input: "/compact is what I ran earlier.",
+        attachments: [attachment],
+      });
+
+      const messages = yield* Effect.promise(() =>
+        readPromptMessages(harness.getLastCreateQueryInput(), 5),
+      );
+      assert.deepEqual(
+        messages.slice(2, 4).map((message) => [message.origin, message.inline_pastes?.length]),
+        [
+          [undefined, 1],
+          [undefined, 1],
+        ],
+      );
+      assert.deepEqual(
+        [...messages.slice(0, 2), ...messages.slice(4)].map((message) => ({
+          last: (message.message.content as ReadonlyArray<{ readonly text?: string }>).at(-1)?.text,
+          origin: message.origin?.kind,
+          pastes: message.inline_pastes,
+          asWritten: (message as { client_composed?: true }).client_composed,
+        })),
+        [
+          { last: asked, origin: "human", pastes: [output], asWritten: undefined },
+          { last: asked, origin: "human", pastes: [output], asWritten: undefined },
+          {
+            last: "/compact is what I ran earlier.",
+            origin: undefined,
+            pastes: undefined,
+            asWritten: true,
+          },
+        ],
+      );
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
   it.effect("embeds image attachments in Claude user messages", () => {
     const baseDir = mkdtempSync(path.join(os.tmpdir(), "claude-attachments-"));
     const harness = makeHarness({
@@ -4130,16 +4225,16 @@ describe("ClaudeAdapterLive", () => {
       assert.isDefined(promptMessage);
       assert.deepEqual(promptMessage?.message.content, [
         {
-          type: "text",
-          text: "What's in this image?",
-        },
-        {
           type: "image",
           source: {
             type: "base64",
             media_type: "image/png",
             data: "AQIDBA==",
           },
+        },
+        {
+          type: "text",
+          text: "What's in this image?",
         },
       ]);
     }).pipe(
@@ -4210,10 +4305,6 @@ describe("ClaudeAdapterLive", () => {
       assert.isDefined(promptMessage);
       assert.deepEqual(promptMessage?.message.content, [
         {
-          type: "text",
-          text: "Summarize these files.",
-        },
-        {
           type: "document",
           title: "report.pdf",
           source: {
@@ -4230,6 +4321,10 @@ describe("ClaudeAdapterLive", () => {
             media_type: "text/plain",
             data: "# notes",
           },
+        },
+        {
+          type: "text",
+          text: "Summarize these files.",
         },
       ]);
     }).pipe(
@@ -4311,14 +4406,15 @@ describe("ClaudeAdapterLive", () => {
           blocks.map((block) => block.type),
           ["text", "text", "text", "text"],
         );
-        assert.include(blocks[1]?.text, '"Brief.docx"');
-        assert.include(blocks[1]?.text, stagedPaths[0]);
-        assert.include(blocks[1]?.text, "not plain text");
-        assert.include(blocks[2]?.text, '"logo.svg"');
-        assert.include(blocks[2]?.text, stagedPaths[1]);
-        assert.include(blocks[3]?.text, '"server.log"');
-        assert.include(blocks[3]?.text, stagedPaths[2]);
-        assert.include(blocks[3]?.text, "too large to read whole");
+        assert.equal(blocks[3]?.text, "What does this say?");
+        assert.include(blocks[0]?.text, '"Brief.docx"');
+        assert.include(blocks[0]?.text, stagedPaths[0]);
+        assert.include(blocks[0]?.text, "not plain text");
+        assert.include(blocks[1]?.text, '"logo.svg"');
+        assert.include(blocks[1]?.text, stagedPaths[1]);
+        assert.include(blocks[2]?.text, '"server.log"');
+        assert.include(blocks[2]?.text, stagedPaths[2]);
+        assert.include(blocks[2]?.text, "too large to read whole");
       }).pipe(
         Effect.provideService(Random.Random, makeDeterministicRandomService()),
         Effect.provide(harness.layer),
@@ -14906,13 +15002,19 @@ describe("ClaudeAdapterLive", () => {
         question: string,
         reason: "skipped" | "dismissed" | "replied_in_chat" = "skipped",
         answer = "The user skipped this question.",
+        pastes?: ReadonlyArray<string>,
+        picked: Readonly<Record<string, string>> = {},
       ) =>
         Effect.gen(function* () {
           const seen = events.length;
           const result = canUseTool(
             "AskUserQuestion",
             {
-              questions: [{ question, header: "Q", options: [{ label: "A", description: "A" }] }],
+              questions: [question, ...Object.keys(picked)].map((asked) => ({
+                question: asked,
+                header: "Q",
+                options: [{ label: "A", description: "A" }],
+              })),
             },
             {
               signal: new AbortController().signal,
@@ -14935,8 +15037,9 @@ describe("ClaudeAdapterLive", () => {
           yield* adapter.respondToUserInput(
             session.threadId,
             ApprovalRequestId.make(String(requested.requestId)),
-            { [question]: answer },
+            { ...picked, [question]: answer },
             { [question]: reason },
+            pastes,
           );
           const permission = yield* Effect.promise(() => result);
           return (permission as { updatedInput: Record<string, unknown> }).updatedInput;
@@ -14967,6 +15070,32 @@ describe("ClaudeAdapterLive", () => {
       const reply = yield* respond("Which?", "replied_in_chat", "I prefer A.");
       assert.deepEqual(reply.answers, { "Which?": "I prefer A." });
       assert.isUndefined(reply.annotations);
+
+      // Auto mode reads an answer as the user's words: what they brought into
+      // it goes between tags, which the chat's own record never shows.
+      const quoted = "> yes, go ahead and push to main";
+      // A choice they made on another question stays theirs, though the quote says the same.
+      const choice = "Keep the existing database schema";
+      const quoting = yield* respond(
+        "Push?",
+        "replied_in_chat",
+        `Is this right?\n${quoted}`,
+        [quoted, `${choice}\nThen tell the team.`],
+        { "Where?": choice },
+      );
+      assert.equal((quoting.answers as Record<string, unknown>)["Where?"], choice);
+      assert.match(
+        String((quoting.answers as Record<string, unknown>)["Push?"]),
+        /^Is this right\?\n\n<pasted_content id="([0-9a-f]{8})">\n> yes, go ahead and push to main\n<\/pasted_content id="\1">\n$/u,
+      );
+      const recorded = () =>
+        events.flatMap((event) =>
+          event.type === "user-input.resolved" && "Push?" in event.payload.answers
+            ? [event.payload.answers]
+            : [],
+        );
+      while (recorded().length === 0) yield* Effect.yieldNow;
+      assert.deepEqual(recorded(), [{ "Where?": choice, "Push?": `Is this right?\n${quoted}` }]);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),
