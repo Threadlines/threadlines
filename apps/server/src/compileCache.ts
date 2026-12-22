@@ -25,6 +25,8 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { serverStartupSteps } from "./startupSteps.ts";
+
 /** The current build's folder plus the most recently used others. */
 const KEPT_BUILD_FOLDERS = 4;
 
@@ -124,6 +126,17 @@ function buildFolderName(version: string, entryUrl: string): string {
   return `${version}-${hash.digest("hex").slice(0, 12)}`;
 }
 
+/** Whether an earlier start left compiled code here. Node keeps it one folder down. */
+export function hasCompiledCode(directory: string): boolean {
+  try {
+    return NodeFS.readdirSync(directory).some(
+      (entry) => NodeFS.readdirSync(NodePath.join(directory, entry)).length > 0,
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Turns the cache on for this process. Call before loading the server: Node
  * only caches what it compiles afterwards. Skipped under coverage, where
@@ -144,10 +157,12 @@ export function enableServerCompileCache(input: {
   if (root === undefined) return;
   const folder = buildFolderName(input.version, input.entryUrl);
   const directory = NodePath.join(root, folder);
+  const firstRunOfBuild = !hasCompiledCode(directory);
   // Not ENABLED when NODE_COMPILE_CACHE already chose a folder, the user set
   // NODE_DISABLE_COMPILE_CACHE, or the folder is unusable: leave ours alone.
   const { status } = enableCompileCache(directory);
   if (status !== NodeModule.constants.compileCacheStatus.ENABLED) return;
+  serverStartupSteps.setFirstRunOfBuild(firstRunOfBuild);
   try {
     // Marks this build as recently used, which is what pruning keeps.
     const now = new Date();

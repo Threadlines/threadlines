@@ -304,7 +304,7 @@ describe("migration runner concurrency and guards", () => {
     );
     // Migrations that intentionally touch large tables only via selective indexed lookups
     // (or create empty initial tables in 1..5).
-    const indexedOrInitialAllowlist = new Set([1, 2, 3, 4, 5, 77]);
+    const indexedOrInitialAllowlist = new Set([1, 2, 3, 4, 5, 77, 140]);
     const heavyStatementPattern =
       /\b(?:CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX|UPDATE|DELETE\s+FROM|INSERT\s+INTO[^;`]*?SELECT)\b[^;`]*\b(?:(?:orchestration_events|projection_thread_activities|projection_thread_messages|orchestration_command_receipts|checkpoint_diff_blobs)\b|(?:idx_orch_|idx_projection_thread_activities_|idx_projection_thread_messages_)\w+)/i;
 

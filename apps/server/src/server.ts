@@ -224,6 +224,8 @@ import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as ThreadCpuUsage from "./diagnostics/ThreadCpuUsage.ts";
 import * as StallMonitor from "./observability/StallMonitor.ts";
+import { timeStartupLayer } from "./observability/startupStepTimers.ts";
+import { databaseUntouchedSinceReboot, serverStartupSteps } from "./startupSteps.ts";
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
 import { OrchestrationLayerLive } from "./orchestration/runtimeLayer.ts";
 import { ThreadSearchLive } from "./orchestration/Layers/ThreadSearch.ts";
@@ -557,7 +559,7 @@ const ProviderLayerLive = ProviderServiceLive.pipe(
   ),
 );
 
-const PersistenceLayerLive = Layer.empty.pipe(Layer.provideMerge(SqlitePersistenceLayerLive));
+const PersistenceLayerLive = SqlitePersistenceLayerLive.pipe(timeStartupLayer("databaseMs"));
 
 const VcsDriverRegistryLayerLive = VcsDriverRegistry.layer.pipe(
   Layer.provide(VcsProjectConfig.layer),
@@ -1075,6 +1077,9 @@ export const makeRoutesLayer = Layer.mergeAll(
 export const makeServerLayer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig;
+
+    serverStartupSteps.markLoaded();
+    serverStartupSteps.setFirstRunSinceReboot(databaseUntouchedSinceReboot(config.dbPath));
 
     fixPath({ shellEnvironmentPrepared: config.shellEnvironmentPrepared });
 

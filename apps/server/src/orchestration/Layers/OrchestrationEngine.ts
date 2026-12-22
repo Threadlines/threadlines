@@ -32,6 +32,7 @@ import {
   orchestrationCommandsTotal,
   orchestrationCommandDuration,
 } from "../../observability/Metrics.ts";
+import { timeStartupStep } from "../../observability/startupStepTimers.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import { readUsageSwitchConfiguration, ServerSettingsService } from "../../serverSettings.ts";
@@ -929,18 +930,21 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     );
   };
 
-  yield* projectionPipeline.bootstrap;
-  if (
-    projectionSnapshotQuery.getCommandReadModelShell &&
-    projectionSnapshotQuery.getCommandThreadDetails
-  ) {
-    commandReadModel = yield* projectionSnapshotQuery.getCommandReadModelShell();
-    for (const thread of commandReadModel.threads) {
-      unhydratedThreadIds.add(thread.id);
+  // The window waits for this. `startupReads.test.ts` keeps it off chat history.
+  yield* Effect.gen(function* () {
+    yield* projectionPipeline.bootstrap;
+    if (
+      projectionSnapshotQuery.getCommandReadModelShell &&
+      projectionSnapshotQuery.getCommandThreadDetails
+    ) {
+      commandReadModel = yield* projectionSnapshotQuery.getCommandReadModelShell();
+      for (const thread of commandReadModel.threads) {
+        unhydratedThreadIds.add(thread.id);
+      }
+    } else {
+      commandReadModel = yield* projectionSnapshotQuery.getCommandReadModel();
     }
-  } else {
-    commandReadModel = yield* projectionSnapshotQuery.getCommandReadModel();
-  }
+  }).pipe(timeStartupStep("chatsMs"));
 
   const worker = Effect.forever(
     Queue.take(commandQueue).pipe(Effect.flatMap(restartAdmission.guard(processEnvelope))),

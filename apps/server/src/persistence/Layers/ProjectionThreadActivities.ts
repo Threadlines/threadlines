@@ -225,6 +225,9 @@ const makeProjectionThreadActivityRepository = Effect.gen(function* () {
 
   const deleteByThreadId: ProjectionThreadActivityRepositoryShape["deleteByThreadId"] = (input) =>
     deleteProjectionThreadActivityRows(input).pipe(
+      Effect.andThen(
+        sql`DELETE FROM projection_thread_action_reviews WHERE thread_id = ${input.threadId}`,
+      ),
       Effect.andThen(deleteThreadMediaForThread(sql, input.threadId, "activity")),
       Effect.mapError(
         toPersistenceSqlError("ProjectionThreadActivityRepository.deleteByThreadId:query"),

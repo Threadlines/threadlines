@@ -2704,8 +2704,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       `,
   });
 
-  // Startup needs only the latest turn's review and receipt. Start with active
-  // threads for an indexed lookup by thread and turn, without loading history.
+  // Startup needs only the latest turn's review and receipt. Start with the
+  // short list of them (migration 140): finding them by kind reads every
+  // activity of the turn, which takes seconds when the file is not cached.
   const listThreadActionReviewRows = SqlSchema.findAll({
     Request: Schema.Void,
     Result: ProjectionThreadActivityDbRowSchema,
@@ -2716,11 +2717,13 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         a.side_turn_id AS "sideTurnId", a.participant_id AS "participantId",
         a.tone, a.kind, a.summary, a.payload_json AS "payload", a.sequence,
         a.created_at AS "createdAt"
-      FROM projection_threads AS t CROSS JOIN projection_thread_activities AS a
-      WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
-        AND t.latest_turn_id IS NOT NULL
-        AND a.thread_id = t.thread_id AND a.turn_id = t.latest_turn_id
-        AND a.kind IN (${THREAD_ACTION_REQUESTED}, ${THREAD_ACTION_ANSWERED})
+      FROM projection_thread_action_reviews AS r
+        CROSS JOIN projection_threads AS t
+        CROSS JOIN projection_thread_activities AS a
+      WHERE t.thread_id = r.thread_id AND t.latest_turn_id = r.turn_id
+        AND t.deleted_at IS NULL AND t.archived_at IS NULL
+        AND a.activity_id = r.activity_id
+        AND a.thread_id = r.thread_id AND a.turn_id = r.turn_id
       ORDER BY a.thread_id, a.event_sequence, a.sequence, a.created_at, a.activity_id
     `,
   });

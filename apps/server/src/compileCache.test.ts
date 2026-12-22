@@ -4,7 +4,11 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
-import { pruneCompileCacheFolders, resolveCompileCacheRoot } from "./compileCache.ts";
+import {
+  hasCompiledCode,
+  pruneCompileCacheFolders,
+  resolveCompileCacheRoot,
+} from "./compileCache.ts";
 
 const home = "/Users/test";
 const cacheRootIn = (...homePath: ReadonlyArray<string>) =>
@@ -42,6 +46,22 @@ describe("resolveCompileCacheRoot", () => {
         homeDirectory: home,
       }),
     ).toBe(cacheRootIn("/desktop-home"));
+  });
+});
+
+describe("hasCompiledCode", () => {
+  it("is true only once an earlier start wrote code, not for the empty folder Node makes", () => {
+    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "compile-cache-filled-"));
+    try {
+      expect(hasCompiledCode(NodePath.join(root, "missing"))).toBe(false);
+      const folder = NodePath.join(root, "v26-arm64");
+      NodeFS.mkdirSync(folder);
+      expect(hasCompiledCode(root)).toBe(false);
+      NodeFS.writeFileSync(NodePath.join(folder, "a1b2c3"), "cached");
+      expect(hasCompiledCode(root)).toBe(true);
+    } finally {
+      NodeFS.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
