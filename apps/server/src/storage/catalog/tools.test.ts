@@ -3,6 +3,7 @@ import * as NodeFs from "node:fs";
 import * as NodePath from "node:path";
 
 import { assert, describe, it } from "@effect/vitest";
+import { resolveWindowsSystemExecutable } from "@threadlines/shared/shell";
 import * as Effect from "effect/Effect";
 
 import { dockerSource, parseDockerSize, parseDockerUsage, parseReclaimed } from "./docker.ts";
@@ -255,7 +256,9 @@ describe("the Recycle Bin", () => {
           asked.push(script);
           return "S-1-5-21-1-2-3-1001\r\n";
         });
-      const { lines, run } = fakeRun({ "C:\\Windows\\System32\\WindowsPowerShell": "OK\r\n" });
+      const { lines, run } = fakeRun({
+        [resolveWindowsSystemExecutable("WindowsPowerShell")]: "OK\r\n",
+      });
       const source = recycleBinSource({ host: hostAt("C:\\Users\\me", "win32"), ask, run });
       const { requests } = yield* source.collect;
       assert.deepStrictEqual(

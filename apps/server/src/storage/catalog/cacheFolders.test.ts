@@ -166,8 +166,9 @@ describe("download caches", () => {
         ["cache:pnpm-metadata", measured(pnpm, "dlx", 1)],
       ]);
       commands.push(
-        `node ${NodePath.join(npm, "_npx/1/node_modules/.bin/server")}`,
-        `node ${NodePath.join(pnpm, "dlx/1/node_modules/.bin/server")}`,
+        // With the Mac's slash wherever this runs, like the source it asks.
+        `node ${NodePath.join(npm, "_npx")}/1/node_modules/.bin/server`,
+        `node ${NodePath.join(pnpm, "dlx")}/1/node_modules/.bin/server`,
       );
       const outcome = yield* clearSource(source, "download-caches", sizes);
       assert.deepStrictEqual(asked, [NodePath.join(npm, "_cacache")]);
