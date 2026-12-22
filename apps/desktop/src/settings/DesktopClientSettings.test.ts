@@ -24,6 +24,7 @@ const clientSettings: ClientSettings = {
   autoOpenAgentsPanel: false,
   alertSound: false,
   chatChangedFilesDefaultExpanded: false,
+  foldProgressNotes: true,
   confirmThreadArchive: true,
   confirmThreadDelete: false,
   wrapUpThreadsOnPullRequestSettled: true,

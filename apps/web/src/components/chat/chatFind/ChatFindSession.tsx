@@ -50,7 +50,7 @@ const SETTLE_FRAMES = 3;
 export interface ChatFindProps {
   /** The rows the list draws, in order. */
   readonly rows: ReadonlyArray<MessagesTimelineRow>;
-  /** The rows find searches: `rows` plus any side answer folded out of them. */
+  /** The rows find searches: `rows` plus any side answer or note folded out of them. */
   readonly findRows: ReadonlyArray<MessagesTimelineRow>;
   readonly rowContext: ChatFindRowContext;
   readonly listRef: RefObject<LegendListRef | null>;
@@ -59,6 +59,8 @@ export interface ChatFindProps {
   readonly onOpenRow: (rowId: string) => void;
   /** Opens a side answer folded to its status line. */
   readonly onOpenSideExchange: (sideTurnId: SideTurnId) => void;
+  /** Opens the Progress row a note is folded into. */
+  readonly onOpenProgress: (rowId: string) => void;
   /** Stops the list following new output: the reader is looking back. */
   readonly onStopFollowing: () => void;
 }
@@ -231,9 +233,20 @@ export default function ChatFindSession(props: ChatFindSessionProps) {
       const drawnIndex = rowsRef.current.findIndex((row) => row.id === match.rowId);
       if (drawnIndex < 0) {
         // Folded out of the list (a side exchange's folded row): open
-        // its exchange, and jump once the list draws it.
-        if (findRow.kind === "message" && findRow.message.sideTurnId !== undefined) {
-          callbacks.onOpenSideExchange(findRow.message.sideTurnId);
+        // its exchange, and jump once the list draws it. A progress note
+        // opens the row it is folded into.
+        if (findRow.kind !== "message") return;
+        const { id: messageId, sideTurnId } = findRow.message;
+        if (sideTurnId !== undefined) {
+          callbacks.onOpenSideExchange(sideTurnId);
+          pendingJumpRef.current = match;
+          return;
+        }
+        const progress = rowsRef.current.find(
+          (row) => row.kind === "progress" && row.noteIds.includes(messageId),
+        );
+        if (progress) {
+          callbacks.onOpenProgress(progress.id);
           pendingJumpRef.current = match;
         }
         return;

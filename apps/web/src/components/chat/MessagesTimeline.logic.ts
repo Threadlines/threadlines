@@ -13,6 +13,7 @@ import {
   type WorkLogEntry,
 } from "../../session-logic";
 import { isUserWrittenMessage } from "@threadlines/shared/roomAgentRequests";
+import { compareTranscriptPosition } from "@threadlines/shared/transcriptOrder";
 import { isTurnAside } from "@threadlines/shared/transcriptRevert";
 import { agentPageFrameHeight } from "@threadlines/shared/agentPages";
 import { type ChatMessage, type ProposedPlan, type TurnDiffSummary } from "../../types";
@@ -36,6 +37,7 @@ import { threadMemoOfInput } from "../../lib/derivationMemo";
 import { shallow } from "zustand/vanilla/shallow";
 import { deriveDisplayedUserMessageState } from "../../lib/terminalContext";
 import {
+  type ActivityStep,
   activityStepFromWorkLogEntry,
   commandCheckResult,
   isSilentWorkLogEntry,
@@ -58,6 +60,11 @@ import {
 } from "./sideAnswers";
 import { checkKindsOfKey } from "./shellCommands";
 import { NO_LIVE_AGENT_TRACKER_KEYS, type LiveAgentTrackerKeys } from "./agentsPanel.logic";
+import {
+  foldsAsProgressNote,
+  sameProgressNotesView,
+  type ProgressNotesView,
+} from "./progressNotes";
 import type { LiveCommandOutput } from "./backgroundRunOutput";
 import {
   deriveTimelineRowsShared,
@@ -226,6 +233,18 @@ export type MessagesTimelineRow = TimelineRowPlacement &
         /** Your side question, with its link or note in the next row: that row
          *  takes most of the gap under the bubble. */
         noteBelow?: boolean | undefined;
+      }
+    | {
+        /** The notes a stretch's agent has written past, above its steps
+         *  (foldProgressNotes). Open, they follow it in their places. */
+        kind: "progress";
+        id: string;
+        createdAt: string;
+        turnId: TurnId | null;
+        participantId: ThreadParticipantId | null;
+        /** The notes it holds, oldest first. */
+        noteIds: ReadonlyArray<MessageId>;
+        open: boolean;
       }
     | {
         kind: "proposed-plan";
@@ -507,7 +526,10 @@ function deriveModelFallbackByTurn(
  */
 export const deriveRememberedMessagesTimelineRows = threadMemoOfInput(
   (input: Parameters<typeof deriveMessagesTimelineRows>[0]) => deriveMessagesTimelineRows(input),
-  { roomAgentNames: (left, right) => shallow(left, right) },
+  {
+    roomAgentNames: (left, right) => shallow(left, right),
+    progressNotes: sameProgressNotesView,
+  },
 );
 
 type TimelineRowsInput = {
@@ -549,6 +571,8 @@ type TimelineRowsInput = {
   roomAgentNames?: RoomAgentNames | null | undefined;
   /** Notes agents suggested in this thread, still waiting for the user. */
   noteSuggestions?: ReadonlyArray<ProjectNoteSuggestion> | undefined;
+  /** How progress notes fold; absent when every note stays in the chat. */
+  progressNotes?: ProgressNotesView | null | undefined;
 };
 
 interface CompletedPrefix {
@@ -560,7 +584,9 @@ interface CompletedPrefix {
 
 // deriveTimelineEntries rebuilds the envelopes on every chunk. The payloads
 // are immutable and survive until their thread leaves the detail cache.
-const completedPrefixes = new WeakMap<object, CompletedPrefix>();
+type CompletedPrefixes = WeakMap<object, CompletedPrefix>;
+const completedPrefixes: CompletedPrefixes = new WeakMap();
+const completedFindPrefixes: CompletedPrefixes = new WeakMap();
 
 function payload(entry: TimelineEntry): object {
   switch (entry.kind) {
@@ -595,6 +621,7 @@ function samePrefix(prefix: CompletedPrefix, input: TimelineRowsInput, userIndex
     prefix.userIndex !== userIndex ||
     prior.activeTurnId !== input.activeTurnId ||
     prior.workingParticipantId !== input.workingParticipantId ||
+    !sameProgressNotesView(prior.progressNotes, input.progressNotes) ||
     !shallow(
       prior.turnDiffSummaryByAssistantMessageId,
       input.turnDiffSummaryByAssistantMessageId,
@@ -702,10 +729,24 @@ function canKeepPrefix(input: TimelineRowsInput, userIndex: number) {
 }
 
 export function deriveMessagesTimelineRows(input: TimelineRowsInput): MessagesTimelineRow[] {
+  return deriveRowsAfterPrefix(input, completedPrefixes);
+}
+
+/** The rows find in chat reads, with what is folded opened. They change with
+ *  every chunk beside the drawn ones, so they keep finished exchanges of their
+ *  own: sharing would have each throw the other's away. */
+export function deriveFindTimelineRows(input: TimelineRowsInput): MessagesTimelineRow[] {
+  return deriveRowsAfterPrefix(input, completedFindPrefixes);
+}
+
+function deriveRowsAfterPrefix(
+  input: TimelineRowsInput,
+  prefixes: CompletedPrefixes,
+): MessagesTimelineRow[] {
   const userIndex = independentExchange(input);
   if (userIndex < 0) return deriveRows(input);
   const key = payload(input.timelineEntries.find((entry) => entry.kind === "message")!);
-  const prefix = completedPrefixes.get(key);
+  const prefix = prefixes.get(key);
   if (prefix && samePrefix(prefix, input, userIndex)) {
     const tail = deriveRows(
       { ...input, timelineEntries: input.timelineEntries.slice(userIndex) },
@@ -724,7 +765,7 @@ export function deriveMessagesTimelineRows(input: TimelineRowsInput): MessagesTi
       const row = rows[i]!;
       if (row.kind === "page") shownPageIds.add(row.page.pageId);
     }
-    completedPrefixes.set(key, {
+    prefixes.set(key, {
       input,
       userIndex,
       rows: rows.slice(0, boundary + 1),
@@ -1073,13 +1114,14 @@ function deriveRows(
     });
   }
 
+  const placed = placeNoteSuggestions(
+    placeSideExchanges(foldFinishedStretches(rows, input.isWorking), sidePlans, {
+      pending: input.pendingSideTurnIds,
+    }),
+    input.noteSuggestions ?? [],
+  );
   return placeRows(
-    placeNoteSuggestions(
-      placeSideExchanges(foldFinishedStretches(rows, input.isWorking), sidePlans, {
-        pending: input.pendingSideTurnIds,
-      }),
-      input.noteSuggestions ?? [],
-    ),
+    input.progressNotes ? foldProgressNotes(placed, input.progressNotes) : placed,
     input.isWorking,
     input.workingParticipantId ?? null,
   );
@@ -1106,6 +1148,8 @@ function rowTurnId(row: MessagesTimelineRow): TurnId | null {
       return row.request.turnId;
     case "note-suggestion":
       return row.suggestion.turnId;
+    case "progress":
+      return row.turnId;
     default:
       return null;
   }
@@ -1268,6 +1312,192 @@ function foldFinishedStretches(
   return folded;
 }
 
+type WorkRow = Extract<MessagesTimelineRow, { kind: "work" }>;
+
+/**
+ * Folds the notes an agent has written past under one Progress row at the top
+ * of its stretch. The last message of a stretch always stays: the newest note
+ * while the agent works, its answer once it is done, or what it last said if
+ * it stopped without one. So a turn ending folds nothing, and neither does an
+ * answer turning out to be one. Your message ends a stretch, which keeps the
+ * reply you wrote back to above it, and so does a step that waited for you.
+ *
+ * With the notes gone, the steps on either side of them read as one line.
+ * Opening the row puts the notes back between their steps.
+ */
+function foldProgressNotes(
+  rows: MessagesTimelineRow[],
+  view: ProgressNotesView,
+): MessagesTimelineRow[] {
+  interface Stretch {
+    first: number;
+    readonly notes: number[];
+    readonly turnId: TurnId | null;
+    readonly participantId: ThreadParticipantId | null;
+  }
+  const byFirstRow = new Map<number, Stretch>();
+  let stretch: Stretch | null = null;
+  const close = () => {
+    if (stretch !== null && stretch.notes.length > 0) {
+      stretch.notes.reverse();
+      byFirstRow.set(stretch.first, stretch);
+    }
+    stretch = null;
+  };
+  // Back from the end, so each stretch is met at its last message.
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    const row = rows[index]!;
+    if (isSideRow(row)) continue;
+    if (row.kind === "fork-context" || row.kind === "moved-in") {
+      close();
+      continue;
+    }
+    if (row.kind === "work" && row.groupedEntries.some(waitedForReader)) {
+      close();
+      continue;
+    }
+    const open = stretch as Stretch | null;
+    if (row.kind !== "message") {
+      if (open !== null && (isAgentRow(row) || isAnswerPanel(row))) {
+        const turnId = rowTurnId(row);
+        if (turnId === null || open.turnId === null || turnId === open.turnId) open.first = index;
+      }
+      continue;
+    }
+    const { message } = row;
+    if (message.role !== "assistant") {
+      if (startsExchange(message) || message.fromAgent !== undefined) close();
+      continue;
+    }
+    // One with no words yet has not arrived, nor has one the reader is away for.
+    if (
+      message.text.trim().length === 0 ||
+      (view.through !== null && compareTranscriptPosition(message, view.through) > 0)
+    ) {
+      continue;
+    }
+    const turnId = message.turnId ?? null;
+    const participantId = message.participantId ?? null;
+    if (
+      open === null ||
+      open.turnId !== turnId ||
+      open.participantId !== participantId ||
+      row.turnSummary !== null
+    ) {
+      close();
+      stretch = { first: index, notes: [], turnId, participantId };
+      continue;
+    }
+    open.first = index;
+    if (row.assistantTurnDiffSummary === undefined && foldsAsProgressNote(message.text)) {
+      open.notes.push(index);
+    }
+  }
+  close();
+  if (byFirstRow.size === 0) return rows;
+
+  const result: MessagesTimelineRow[] = [];
+  const folded = new Set<number>();
+  // Step groups with only folded notes between them, joined once all are met.
+  let run: WorkRow[] = [];
+  let afterFoldedNote = false;
+  const endRun = () => {
+    if (run.length > 0) result.push(joinWork(run));
+    run = [];
+  };
+  rows.forEach((row, index) => {
+    const starts = byFirstRow.get(index);
+    if (starts !== undefined) {
+      endRun();
+      const firstNote = rows[starts.notes[0]!]!;
+      const id = `progress:${firstNote.id}`;
+      const open = view.opened.has(id);
+      result.push({
+        ...UNPLACED,
+        kind: "progress",
+        id,
+        createdAt: firstNote.createdAt!,
+        turnId: starts.turnId,
+        participantId: starts.participantId,
+        noteIds: starts.notes.map((note) => (rows[note] as MessageRow).message.id),
+        open,
+      });
+      if (!open) starts.notes.forEach((note) => folded.add(note));
+    }
+    if (folded.has(index)) {
+      afterFoldedNote = true;
+      return;
+    }
+    if (row.kind === "work") {
+      const above = run.at(-1);
+      if (!afterFoldedNote || (above && !joins(above, row))) endRun();
+      run.push(row);
+    } else {
+      endRun();
+      result.push(row);
+    }
+    afterFoldedNote = false;
+  });
+  endRun();
+  return result;
+}
+
+/** Whether a step stopped for the reader: a question, or a sign-in. What the
+ *  agent said before it stays, and what it says after comes after it. */
+function waitedForReader(entry: WorkLogEntry): boolean {
+  return (
+    entry.authReconnect !== undefined ||
+    entry.mcpAuthReconnect !== undefined ||
+    entry.activityKind === "user-input.requested" ||
+    activityStepLook(entry).icon === "question"
+  );
+}
+
+const stepLooks = new WeakMap<WorkLogEntry, Pick<ActivityStep, "icon" | "tone">>();
+
+/** A step's icon and tone. Kept by entry: rows are derived with every chunk. */
+function activityStepLook(entry: WorkLogEntry): Pick<ActivityStep, "icon" | "tone"> {
+  let look = stepLooks.get(entry);
+  if (look === undefined) {
+    look = activityStepFromWorkLogEntry(entry) ?? { icon: "info", tone: "neutral" };
+    stepLooks.set(entry, look);
+  }
+  return look;
+}
+
+/** Whether two groups of steps read as one. One that shows a picture, a
+ *  warning or an error of the agent's own keeps to itself: a lone step shows
+ *  those in full, a longer line only names them. */
+function joins(above: WorkRow, below: WorkRow): boolean {
+  const keepsToItself = (row: WorkRow) =>
+    row.sideTurnId !== undefined ||
+    row.groupedEntries.some(
+      (entry) =>
+        (entry.images?.length ?? 0) > 0 ||
+        (entry.tone === "error" && entry.itemType === undefined && entry.command === undefined) ||
+        waitedForReader(entry) ||
+        activityStepLook(entry).tone === "warning",
+    );
+  return !keepsToItself(above) && !keepsToItself(below);
+}
+
+function joinWork(run: ReadonlyArray<WorkRow>): WorkRow {
+  const first = run[0]!;
+  if (run.length === 1) return first;
+  const last = run.at(-1)!;
+  return {
+    ...first,
+    groupedEntries: run.flatMap((row) => row.groupedEntries),
+    agentAnchorEntries: run.flatMap((row) => row.agentAnchorEntries),
+    trackerTurnIds: run.flatMap((row) => row.trackerTurnIds),
+    trackerAgentSpawnIds: run.flatMap((row) => row.trackerAgentSpawnIds),
+    isLive: last.isLive,
+    liveStartedAt: last.liveStartedAt,
+    inActiveExchange: run.some((row) => row.inActiveExchange),
+    folded: run.every((row) => row.folded),
+  };
+}
+
 type MessageRow = Extract<MessagesTimelineRow, { kind: "message" }>;
 
 /** Rows the agent produced, as opposed to your messages and the page between
@@ -1279,6 +1509,7 @@ function isAgentRow(row: MessagesTimelineRow): boolean {
     row.kind === "workflow-run" ||
     row.kind === "mcp-app" ||
     row.kind === "working" ||
+    row.kind === "progress" ||
     (row.kind === "message" && row.message.role === "assistant")
   );
 }
@@ -1433,7 +1664,9 @@ function placeAgentLines(
                 ? row.page.turnId
                 : row.kind === "command-request"
                   ? row.request.turnId
-                  : null;
+                  : row.kind === "progress"
+                    ? row.turnId
+                    : null;
   // The agent whose own row this is; undefined for rows that are not one
   // agent's own work (your messages, side exchanges, plans). A page or a
   // command card is the agent's that showed it. A turn no message names yet is
@@ -1444,6 +1677,9 @@ function placeAgentLines(
     }
     if (row.kind === "command-request") {
       return row.request.participantId;
+    }
+    if (row.kind === "progress") {
+      return row.participantId;
     }
     if (isSideRow(row) || !isAgentRow(row)) {
       return undefined;
@@ -2556,6 +2792,8 @@ function timelineRowTurnId(row: MessagesTimelineRow): TurnId | null | undefined 
       return row.run.turnId;
     case "mcp-app":
       return row.app.turnId;
+    case "progress":
+      return row.turnId;
     default:
       return null;
   }
@@ -2738,6 +2976,16 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         }) &&
         sameIds(a.trackerTurnIds, bw.trackerTurnIds) &&
         sameIds(a.trackerAgentSpawnIds, bw.trackerAgentSpawnIds)
+      );
+    }
+
+    case "progress": {
+      const bp = b as typeof a;
+      return (
+        a.open === bp.open &&
+        a.turnId === bp.turnId &&
+        a.participantId === bp.participantId &&
+        sameIds(a.noteIds, bp.noteIds)
       );
     }
 
@@ -3185,6 +3433,8 @@ function estimateRowContentHeight(
         : Math.min(steps, OPEN_TAIL_LINES) + (steps > OPEN_TAIL_LINES || thoughts > 0 ? 1 : 0);
       return 10 + (hasAuthorLine ? AUTHOR_LINE_PX : 0) + STEP_LINE_PX * lines;
     }
+    case "progress":
+      return 10 + (hasAuthorLine ? AUTHOR_LINE_PX : 0) + STEP_LINE_PX;
     case "working":
       return row.thought || row.commands.length > 0 ? 46 : 30;
     case "check-back":

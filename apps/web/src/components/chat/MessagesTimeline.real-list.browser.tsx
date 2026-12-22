@@ -43,6 +43,7 @@ import {
 } from "../../session-logic";
 import type { ChatMessage, ProposedPlan } from "../../types";
 import { useChatFindStore } from "../../chatFindStore";
+import { updateSettings } from "../../hooks/useSettings";
 import { forgetThreadScroll, readThreadScroll } from "../../threadScrollMemory";
 import { CHAT_FIND_CURRENT_HIGHLIGHT, CHAT_FIND_MATCH_HIGHLIGHT } from "./chatFind/chatFindDom";
 import { TIMELINE_ENTRANCE_ANIMATION_ID } from "./timelineEntrance";
@@ -293,6 +294,8 @@ describe("MessagesTimeline with the real virtual list", () => {
   // mounted, so every row reads 0x0 while the agent keeps writing behind it. A
   // thread this long used to run out of React's nested updates.
   it("keeps a long thread working behind the expanded browser", async () => {
+    // One turn wrote all of it: with its notes folded there is no long list.
+    updateSettings({ foldProgressNotes: false });
     const props = buildProps();
     const sentence = "A reply long enough to wrap onto another line of the chat, and then some. ";
     const entries = (count: number): TimelineEntry[] =>
@@ -360,6 +363,7 @@ describe("MessagesTimeline with the real virtual list", () => {
       });
     } finally {
       await screen.unmount();
+      updateSettings({ foldProgressNotes: true });
     }
   });
 
@@ -2568,7 +2572,7 @@ describe("find in chat with the real virtual list", () => {
       await new Promise((resolve) => setTimeout(resolve, 300));
       const matchTop = currentFindHighlight()!.rect.top;
 
-      const body = document.querySelector<HTMLElement>('[data-message-id="message-9"]')!;
+      const body = document.querySelector<HTMLElement>('[data-message-id="message-streaming"]')!;
       for (const type of ["pointerdown", "pointerup"] as const) {
         body.dispatchEvent(
           new PointerEvent(type, { bubbles: true, button: 0, pointerId: 1, pointerType: "mouse" }),

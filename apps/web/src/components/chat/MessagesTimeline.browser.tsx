@@ -83,6 +83,7 @@ vi.mock("@legendapp/list/react", async () => {
       () =>
         ({
           scrollToEnd: scrollToEndSpy,
+          cancelScroll: () => undefined,
           scrollToIndex: async ({ index }: { index: number }) => {
             scrollToRowSpy(props.data[index]?.id);
           },
@@ -2545,7 +2546,10 @@ describe("MessagesTimeline", () => {
     try {
       const note = page.getByText("Checking where the row gets its status.");
       const answer = page.getByText("Fixed. The row now refreshes after a merge.");
+      const progress = page.getByRole("button", { name: "Progress" });
       await expect.element(answer, { timeout: 5_000 }).toBeVisible();
+      await progress.click();
+      await expect.element(note).toBeVisible();
       // Live rows slide in 3px as they mount; measure where they rest.
       await Promise.all(
         document
@@ -2553,6 +2557,7 @@ describe("MessagesTimeline", () => {
           .filter((animation) => animation.id === TIMELINE_ENTRANCE_ANIMATION_ID)
           .map((animation) => animation.finished),
       );
+      const progressTop = progress.element().getBoundingClientRect().top;
       const noteTop = note.element().getBoundingClientRect().top;
       const answerTop = answer.element().getBoundingClientRect().top;
 
@@ -2561,6 +2566,7 @@ describe("MessagesTimeline", () => {
 
       // The working row turned into the footer under the answer; the note only
       // faded.
+      expect(progress.element().getBoundingClientRect().top).toBe(progressTop);
       expect(note.element().getBoundingClientRect().top).toBe(noteTop);
       expect(answer.element().getBoundingClientRect().top).toBe(answerTop);
       expect(note.element().closest("[data-settled-note='true']")).not.toBeNull();

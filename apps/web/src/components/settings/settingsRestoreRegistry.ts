@@ -76,6 +76,7 @@ function modelChoice(
 export const SETTINGS_RESTORE_ENTRIES: ReadonlyArray<SettingsRestoreEntry> = [
   // General
   plain("general.streamReplies", "enableAssistantStreaming", "Stream replies"),
+  plain("general.progressNotes", "foldProgressNotes"),
   plain("general.followUpDelivery", "followUpDelivery"),
   plain("general.timeFormat", "timestampFormat", "Time format"),
   plain("general.changedFilesInChat", "chatChangedFilesDefaultExpanded", "Changed files in chat"),
