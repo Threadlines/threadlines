@@ -69,6 +69,7 @@ interface FakeGuest {
     readonly params: Record<string, unknown> | undefined;
   }>;
   readonly simulateDetach: () => void;
+  readonly simulateSelfClose: () => void;
 }
 
 function makeFakeGuest(id: number, url = "about:blank"): FakeGuest {
@@ -77,6 +78,7 @@ function makeFakeGuest(id: number, url = "about:blank"): FakeGuest {
     readonly params: Record<string, unknown> | undefined;
   }> = [];
   let debuggerAttached = false;
+  let destroyed = false;
   const debuggerEmitter = Object.assign(new EventEmitter(), {
     isAttached: () => debuggerAttached,
     attach: vi.fn(() => {
@@ -99,11 +101,10 @@ function makeFakeGuest(id: number, url = "about:blank"): FakeGuest {
   const contents = Object.assign(new EventEmitter(), {
     id,
     hostWebContents: null,
-    debugger: debuggerEmitter,
     session: {
       storagePath: null,
     },
-    isDestroyed: () => false,
+    isDestroyed: () => destroyed,
     getType: () => "webview",
     getOSProcessId: () => 1000 + id,
     getURL: () => url,
@@ -113,6 +114,12 @@ function makeFakeGuest(id: number, url = "about:blank"): FakeGuest {
     setBackgroundThrottling: vi.fn(),
     capturePage: vi.fn(async () => ({})),
   }) as unknown as Electron.WebContents;
+  Object.defineProperty(contents, "debugger", {
+    get: () => {
+      if (destroyed) throw new TypeError("Object has been destroyed");
+      return debuggerEmitter;
+    },
+  });
 
   return {
     contents,
@@ -120,6 +127,14 @@ function makeFakeGuest(id: number, url = "about:blank"): FakeGuest {
     simulateDetach: () => {
       debuggerAttached = false;
       debuggerEmitter.emit("detach", {}, "replaced_with_devtools");
+    },
+    // Electron's order when a page calls `window.close()`: the page is gone
+    // before its debugger reports the detach.
+    simulateSelfClose: () => {
+      destroyed = true;
+      debuggerAttached = false;
+      contents.emit("destroyed");
+      debuggerEmitter.emit("detach", {}, "target closed");
     },
   };
 }
@@ -252,6 +267,23 @@ describe("PreviewAutomation", () => {
         method: "Emulation.setDefaultBackgroundColorOverride",
         params: { color: { r: 255, g: 255, b: 255, a: 1 } },
       });
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("cleans up without throwing when a page closes itself", () =>
+    Effect.gen(function* () {
+      const guest = makeFakeGuest(106);
+      fakeWebContentsById.set(106, guest.contents);
+      const pageDebugger = guest.contents.debugger;
+
+      const automation = yield* PreviewAutomation.PreviewAutomation;
+      yield* automation.attachAhead(106);
+      assert.strictEqual(pageDebugger.listenerCount("message"), 1);
+
+      assert.doesNotThrow(guest.simulateSelfClose);
+      assert.strictEqual(pageDebugger.listenerCount("message"), 0);
+      assert.strictEqual(pageDebugger.listenerCount("detach"), 0);
+      assert.strictEqual(guest.contents.listenerCount("before-input-event"), 0);
     }).pipe(Effect.provide(testLayer)),
   );
 
