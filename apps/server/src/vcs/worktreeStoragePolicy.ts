@@ -15,6 +15,12 @@ import * as Effect from "effect/Effect";
 
 import { setupHash, type StoredWorktreeOwner } from "./storedWorktrees.ts";
 
+/** A thread whose worktree may go, or be cleared, because the thread is idle. */
+export type ReleasedWorktreeOwner = StoredWorktreeOwner & { readonly projectRoot: string };
+
+/** Clearing in place and the "Idle worktrees" action both wait this long. */
+export const IDLE_WORKTREE_DAYS = 7;
+
 export interface WorktreeStoragePolicy {
   readonly mode: Exclude<WorktreeStorageMode, "manual">;
 }
@@ -61,20 +67,11 @@ export function canStoreThread(
   );
 }
 
-// Rank physically present checkouts, per volume. An already stored thread
-// must not displace a real checkout from the recent set on the next sweep.
-export const selectStorageOwners = (input: {
-  threads: readonly OrchestrationThreadShell[];
-  projects: readonly OrchestrationProjectShell[];
-  scheduled: ReadonlySet<ThreadId>;
-  policy: WorktreeStoragePolicy;
-  now: number;
-}) =>
+/** The threads' checkouts that are on disk, and which of them are shared or hold another. */
+const readThreadWorktrees = (threads: readonly OrchestrationThreadShell[]) =>
   Effect.gen(function* () {
-    const projects = new Map(input.projects.map((project) => [project.id, project]));
-    const owners = new Map<string, StoredWorktreeOwner & { projectRoot: string }>();
     const counts = new Map<string, number>();
-    for (const thread of input.threads) {
+    for (const thread of threads) {
       if (thread.worktreePath)
         counts.set(thread.worktreePath, (counts.get(thread.worktreePath) ?? 0) + 1);
     }
@@ -105,6 +102,78 @@ export const selectStorageOwners = (input: {
         parent = path.dirname(parent);
       }
     }
+    return { counts, devices, parents };
+  });
+
+type ThreadWorktrees = Effect.Success<ReturnType<typeof readThreadWorktrees>>;
+
+function releasedOwner(
+  thread: OrchestrationThreadShell,
+  worktrees: ThreadWorktrees,
+  projects: ReadonlyMap<string, OrchestrationProjectShell>,
+  scheduled: ReadonlySet<ThreadId>,
+  now: number,
+): ReleasedWorktreeOwner | null {
+  const target = thread.worktreePath!;
+  const project = projects.get(thread.projectId);
+  if (
+    worktrees.counts.get(target) !== 1 ||
+    worktrees.parents.has(target) ||
+    !project ||
+    !path.isAbsolute(target) ||
+    (thread.effectiveCwd && thread.effectiveCwd !== target) ||
+    !canStoreThread(thread, project, scheduled, now)
+  )
+    return null;
+  return {
+    projectRoot: project.workspaceRoot,
+    threadId: thread.id,
+    branch: thread.branch ?? "",
+    setupHash: setupHash(setupProjectScript(project.scripts)?.command),
+  };
+}
+
+/**
+ * Every thread idle for `IDLE_WORKTREE_DAYS`, however few there are. Without
+ * `needsBranch`, also one on no branch: its `branch` is then empty.
+ */
+export const selectIdleOwners = (input: {
+  readonly threads: ReadonlyArray<OrchestrationThreadShell>;
+  readonly projects: ReadonlyArray<OrchestrationProjectShell>;
+  readonly scheduled: ReadonlySet<ThreadId>;
+  readonly now: number;
+  readonly needsBranch: boolean;
+}) =>
+  Effect.gen(function* () {
+    const projects = new Map(input.projects.map((project) => [project.id, project]));
+    const worktrees = yield* readThreadWorktrees(input.threads);
+    const owners = new Map<string, ReleasedWorktreeOwner>();
+    for (const thread of input.threads) {
+      if (!thread.worktreePath || thread.worktreeOrigin) continue;
+      if (!worktrees.devices.has(thread.worktreePath)) continue;
+      if (input.needsBranch && !thread.branch) continue;
+      const activity = storageActivity(thread);
+      if (!Number.isFinite(activity) || input.now - activity < IDLE_WORKTREE_DAYS * 86_400_000)
+        continue;
+      const owner = releasedOwner(thread, worktrees, projects, input.scheduled, input.now);
+      if (owner !== null) owners.set(thread.worktreePath, owner);
+    }
+    return owners;
+  });
+
+// Rank physically present checkouts, per volume. An already stored thread
+// must not displace a real checkout from the recent set on the next sweep.
+export const selectStorageOwners = (input: {
+  threads: readonly OrchestrationThreadShell[];
+  projects: readonly OrchestrationProjectShell[];
+  scheduled: ReadonlySet<ThreadId>;
+  policy: WorktreeStoragePolicy;
+  now: number;
+}) =>
+  Effect.gen(function* () {
+    const projects = new Map(input.projects.map((project) => [project.id, project]));
+    const owners = new Map<string, ReleasedWorktreeOwner>();
+    const worktrees = yield* readThreadWorktrees(input.threads);
     const volumes = new Map<number, { days: number; keep: number; seen: number }>();
     const seen = new Set<string>();
     const recent = input.threads
@@ -113,7 +182,7 @@ export const selectStorageOwners = (input: {
       .sort((left, right) => right.activity - left.activity);
     for (const { thread, activity } of recent) {
       const target = thread.worktreePath!;
-      const device = devices.get(target);
+      const device = worktrees.devices.get(target);
       if (device === undefined || !Number.isFinite(activity) || seen.has(target)) continue;
       seen.add(target);
       let volume = volumes.get(device);
@@ -129,23 +198,9 @@ export const selectStorageOwners = (input: {
         volumes.set(device, volume);
       }
       if (++volume.seen <= volume.keep || input.now - activity < volume.days * 86400000) continue;
-      const project = projects.get(thread.projectId);
-      if (
-        counts.get(target) !== 1 ||
-        parents.has(target) ||
-        !project ||
-        !thread.branch ||
-        !path.isAbsolute(target) ||
-        (thread.effectiveCwd && thread.effectiveCwd !== target) ||
-        !canStoreThread(thread, project, input.scheduled, input.now)
-      )
-        continue;
-      owners.set(target, {
-        projectRoot: project.workspaceRoot,
-        threadId: thread.id,
-        branch: thread.branch,
-        setupHash: setupHash(setupProjectScript(project.scripts)?.command),
-      });
+      if (!thread.branch) continue;
+      const owner = releasedOwner(thread, worktrees, projects, input.scheduled, input.now);
+      if (owner !== null) owners.set(target, owner);
     }
     return owners;
   });

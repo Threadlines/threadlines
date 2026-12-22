@@ -28,7 +28,7 @@ const PLAIN_OUTPUT_FOLDERS: ReadonlySet<string> = new Set([
 ]);
 
 /** Folders only a tool writes to. */
-const TOOL_FOLDERS: ReadonlySet<string> = new Set([
+export const TOOL_FOLDERS: ReadonlySet<string> = new Set([
   // Build output
   "cdk.out",
   "storybook-static",
@@ -135,7 +135,10 @@ function folderName(ignored: string): string {
 }
 
 /** True as well when the folder can't be read. */
-async function holdsPersonalFile(folder: string): Promise<boolean> {
+export async function holdsPersonalFile(
+  folder: string,
+  alsoPersonal: (name: string) => boolean = () => false,
+): Promise<boolean> {
   let entries;
   try {
     entries = await NodeFs.readdir(folder, { withFileTypes: true });
@@ -144,12 +147,12 @@ async function holdsPersonalFile(folder: string): Promise<boolean> {
   }
   for (const entry of entries) {
     if (!entry.isDirectory()) {
-      if (PERSONAL_FILE.test(entry.name)) return true;
+      if (PERSONAL_FILE.test(entry.name) || alsoPersonal(entry.name)) return true;
       continue;
     }
     // Packages, and Xcode's own build database.
     if (entry.name === "node_modules" || entry.name === "XCBuildData") continue;
-    if (await holdsPersonalFile(NodePath.join(folder, entry.name))) return true;
+    if (await holdsPersonalFile(NodePath.join(folder, entry.name), alsoPersonal)) return true;
   }
   return false;
 }

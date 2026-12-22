@@ -81,6 +81,7 @@ import { ThreadBootstrapLive } from "./orchestration/Layers/ThreadBootstrap.ts";
 import { StandbyWorktreeRepositoryLive } from "./persistence/Layers/StandbyWorktrees.ts";
 import { StandbyWorktreePoolLive } from "./vcs/StandbyWorktreePool.ts";
 import { WorktreeAutoCleanupSweeperLive } from "./vcs/WorktreeAutoCleanupSweeper.ts";
+import { WorktreeBuildFilesLive } from "./vcs/WorktreeBuildFilesLive.ts";
 import { StorageInsightsLive } from "./storage/StorageInsightsLive.ts";
 import { CheckpointDiffQueryLive } from "./checkpointing/Layers/CheckpointDiffQuery.ts";
 import { ProjectMediaLive } from "./media/ProjectMedia.ts";
@@ -494,6 +495,9 @@ const ReactorLayerLive = Layer.empty.pipe(
       RemoteRequestGateLive,
     ),
   ),
+  // Read by the storage page and the cleanup sweeper above. It finds out who
+  // uses a worktree from the scheduler, links and sessions below.
+  Layer.provideMerge(WorktreeBuildFilesLive),
   // Ingestion reads who spoke; the WebSocket route notes it.
   Layer.provideMerge(RealtimeVoiceDevicesLive),
   Layer.provideMerge(ScheduledTasksLayerLive),

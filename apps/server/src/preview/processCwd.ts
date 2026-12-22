@@ -176,6 +176,64 @@ export async function readProcessCwdsStrict(
   });
 }
 
+/**
+ * The working directory of every process this user runs, so work started
+ * outside Threadlines is seen too. `complete: false` when one of them can't be
+ * read. Empty on Windows, which doesn't expose working directories.
+ */
+export async function readUserProcessCwdsStrict(): Promise<StrictProcessCwdsResult> {
+  const uid = process.getuid?.();
+  if (process.platform === "win32" || uid === undefined) {
+    return { complete: true, cwds: new Map() };
+  }
+  if (process.platform === "linux") {
+    const cwds = new Map<number, string>();
+    let complete = true;
+    const pids = (await NodeFs.readdir("/proc")).filter((name) => /^\d+$/u.test(name)).map(Number);
+    for (let start = 0; start < pids.length; start += 64) {
+      await Promise.all(
+        pids.slice(start, start + 64).map(async (pid) => {
+          try {
+            // Root owns the entry of a program that hides itself, such as ssh-agent.
+            if ((await NodeFs.stat(`/proc/${pid}`)).uid !== uid) return;
+            cwds.set(pid, await NodeFs.readlink(`/proc/${pid}/cwd`));
+          } catch {
+            const state = await NodeFs.readFile(`/proc/${pid}/stat`, "utf8").catch(() => null);
+            // One that ended has no working directory, even before it is reaped.
+            if (state !== null && !/\) [ZXx] /u.test(state)) complete = false;
+          }
+        }),
+      );
+    }
+    return { complete, cwds };
+  }
+  const run = (command: string, args: ReadonlyArray<string>) =>
+    new Promise<string | null>((resolve) => {
+      execFile(
+        command,
+        [...args],
+        { encoding: "utf8", timeout: 15_000, maxBuffer: 32_000_000 },
+        (error, stdout) => {
+          const exitedWithCode = typeof (error as { code?: unknown } | null)?.code === "number";
+          resolve(error !== null && (!exitedWithCode || error.killed === true) ? null : stdout);
+        },
+      );
+    });
+  const listed = await run("ps", ["-U", String(uid), "-o", "pid=,stat="]);
+  const open = await run("lsof", ["-a", "-u", String(uid), "-d", "cwd", "-Fn"]);
+  if (listed === null || open === null) return { complete: false, cwds: new Map() };
+  const cwds = parseLsofCwds(open);
+  const rows = listed.split("\n").flatMap((line) => {
+    const [pid, state] = line.trim().split(/\s+/u);
+    return pid && state && !state.startsWith("Z") ? [Number(pid)] : [];
+  });
+  const complete =
+    rows.length > 0 &&
+    cwds.size > 0 &&
+    rows.every((pid) => cwds.has(pid) || pid === process.pid || !isPidAlive(pid));
+  return { complete, cwds };
+}
+
 function normalizePath(value: string): string {
   const resolved = NodePath.resolve(value);
   const trimmed = resolved.length > 1 ? resolved.replace(/[\\/]+$/, "") : resolved;

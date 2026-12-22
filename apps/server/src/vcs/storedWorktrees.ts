@@ -5,9 +5,12 @@ import * as path from "node:path";
 
 import { GitCommandError } from "@threadlines/contracts";
 import { normalizeFilesystemPathForComparison } from "@threadlines/shared/path";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import { NODE_PACKAGE_MARKERS, type PackageRoot } from "./clearableFolders.ts";
+import { makeClearedWorktrees, renameFolder } from "./clearedWorktrees.ts";
 import {
   isSameFolderIdentity,
   readWorktreeFolderIdentity,
@@ -50,6 +53,12 @@ const RecordSchema = Schema.Struct({
   folderIdentity: Schema.String,
   // Records from before cleanup could remove these don't have it.
   clearedPackages: Schema.optionalKey(Schema.Boolean),
+  /** Where those packages were, to see when they are back. */
+  packageRoots: Schema.optionalKey(
+    Schema.Array(Schema.Struct({ path: Schema.String, markers: Schema.Array(Schema.String) })),
+  ),
+  /** When deleting began. From then on the original folder can be missing packages. */
+  removingAtMs: Schema.optionalKey(Schema.Number),
 });
 
 const decodeRecord = Schema.decodeUnknownSync(RecordSchema);
@@ -73,6 +82,7 @@ const absent = (cause: unknown) => (cause as NodeJS.ErrnoException)?.code === "E
 // Only this server's state can authorize automatic restoration. A fetched ref
 // or a file in a checkout must never be able to choose the destination.
 export function makeStoredWorktrees(stateDir: string, git: Git) {
+  const cleared = makeClearedWorktrees(stateDir);
   const directory = path.join(stateDir, "stored-worktrees");
   const file = (target: string) =>
     path.join(
@@ -118,14 +128,37 @@ export function makeStoredWorktrees(stateDir: string, git: Git) {
         );
       }
     });
+  /** So every turn hears about it until the packages are back. */
+  const notePackagesMissing = (record: Stored, sinceMs: number) =>
+    record.clearedPackages !== true
+      ? Effect.void
+      : Effect.tryPromise(async () => {
+          const roots: ReadonlyArray<PackageRoot> =
+            record.packageRoots ??
+            (await fs.access(path.join(record.path, "package.json")).then(
+              () => [{ path: "node_modules", markers: NODE_PACKAGE_MARKERS }],
+              () => [],
+            ));
+          await cleared.markMissing({
+            path: record.path,
+            roots,
+            setupHash: record.setupHash,
+            sinceMs,
+          });
+        }).pipe(Effect.ignoreCause({ log: true }));
   const store = (
     cwd: string,
     target: string,
     owner: StoredWorktreeOwner,
-    clearedPackages: boolean,
-    remove: Effect.Effect<void, GitCommandError>,
+    packages: { readonly present: boolean; readonly roots: ReadonlyArray<PackageRoot> },
+    /** Runs what it is given right before it deletes anything. */
+    remove: (
+      deleting: Effect.Effect<void, GitCommandError>,
+    ) => Effect.Effect<void, GitCommandError>,
   ) =>
     Effect.gen(function* () {
+      // Cleared in place earlier, and never installed again since.
+      const missing = yield* io(target, () => cleared.missingPackages(target));
       const marker = yield* readWorktreeOriginMarker(target);
       const identity = yield* Effect.promise(() => readWorktreeFolderIdentity(target));
       if (
@@ -142,13 +175,20 @@ export function makeStoredWorktrees(stateDir: string, git: Git) {
         path: target,
         threadId: owner.threadId,
         branch: owner.branch,
-        setupHash: owner.setupHash,
+        // The script this checkout ran is the one from before that clear.
+        setupHash: missing === null ? owner.setupHash : missing.setupRan ? missing.setupHash : null,
         folderIdentity: identity,
         copyWorktreeInclude: marker.copyWorktreeInclude,
         parent: yield* io(target, () => fs.realpath(path.dirname(target))),
         sha: yield* head(target),
         ref: "refs/threadlines/stored-worktrees/" + randomUUID(),
-        clearedPackages,
+        clearedPackages: packages.present || missing !== null,
+        packageRoots: [
+          ...packages.roots,
+          ...(missing?.roots ?? []).filter(
+            (root) => !packages.roots.some((present) => present.path === root.path),
+          ),
+        ],
       };
       yield* check(record);
       // Pin the exact commit even if a squash merge or later branch deletion
@@ -166,7 +206,22 @@ export function makeStoredWorktrees(stateDir: string, git: Git) {
           git(operation, cwd, ["update-ref", "-d", record.ref, record.sha]).pipe(Effect.ignore),
         ),
       );
-      yield* remove.pipe(
+      let removingAtMs: number | null = null;
+      const deleting = Effect.gen(function* () {
+        const at = yield* Clock.currentTimeMillis;
+        const next = `${file(target)}.${randomUUID()}.tmp`;
+        yield* io(target, async () => {
+          await fs.writeFile(next, JSON.stringify({ ...record, removingAtMs: at }), {
+            flag: "wx",
+            mode: 0o600,
+            flush: true,
+          });
+          await renameFolder(next, file(target));
+        });
+        removingAtMs = at;
+      });
+      yield* remove(record.clearedPackages ? deleting : Effect.void).pipe(
+        Effect.tap(() => Effect.promise(() => cleared.packagesBack(target).catch(() => undefined))),
         Effect.onError(() =>
           Effect.gen(function* () {
             // A failed removal can still have lost the folder. Keep recovery in
@@ -177,8 +232,10 @@ export function makeStoredWorktrees(stateDir: string, git: Git) {
                 (yield* readWorktreeOriginMarker(target))?.folderIdentity,
                 identity,
               )
-            )
+            ) {
+              if (removingAtMs !== null) yield* notePackagesMissing(record, removingAtMs);
               yield* forget(record);
+            }
           }),
         ),
       );
@@ -226,8 +283,14 @@ export function makeStoredWorktrees(stateDir: string, git: Git) {
           (yield* readWorktreeOriginMarker(input.path))?.folderIdentity,
         )
       ) {
+        if (record.clearedPackages !== true || record.removingAtMs === undefined) {
+          yield* forget(record);
+          return null;
+        }
+        // Packages go first, so they can be gone from a folder git still has.
+        yield* notePackagesMissing(record, record.removingAtMs);
         yield* forget(record);
-        return null;
+        return { setupHash: record.setupHash, clearedPackages: true } satisfies RestoredWorktree;
       }
       if (exists) {
         return yield* failure(
@@ -248,6 +311,7 @@ export function makeStoredWorktrees(stateDir: string, git: Git) {
         );
       yield* create(record, !current);
       yield* check(record);
+      yield* notePackagesMissing(record, yield* Clock.currentTimeMillis);
       yield* forget(record);
       return {
         setupHash: record.setupHash,

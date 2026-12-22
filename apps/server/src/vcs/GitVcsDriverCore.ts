@@ -75,6 +75,7 @@ import {
   parseRemoteNamesInGitOrder,
   parseRemoteRefWithRemoteNames,
 } from "../git/remoteRefs.ts";
+import { findPackageRoots, type PackageRoot } from "./clearableFolders.ts";
 import { makeStoredWorktrees } from "./storedWorktrees.ts";
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -6505,6 +6506,28 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
    * among them. Fails closed (`other`) on any inspection error.
    */
   const inspectWorktreeLeftovers = (worktreePath: string): Effect.Effect<WorktreeLeftovers> =>
+    listIgnoredWhenClean(worktreePath).pipe(
+      Effect.flatMap((ignored): Effect.Effect<WorktreeLeftovers> => {
+        const other: WorktreeLeftovers = { left: "other", packages: false, ignored: [] };
+        if (ignored === null) return Effect.succeed(other);
+        if (ignored.length === 0) return Effect.succeed({ ...other, left: "none" });
+        return Effect.promise(() => canRebuildIgnoredPaths(worktreePath, ignored)).pipe(
+          Effect.map((rebuildable) =>
+            rebuildable
+              ? { left: "rebuildable", packages: includesPackages(ignored), ignored }
+              : other,
+          ),
+        );
+      }),
+    );
+
+  /**
+   * What git ignores in a worktree with nothing uncommitted, untracked or
+   * hidden in the index. Null for any other worktree, or one git can't read.
+   */
+  const listIgnoredWhenClean = (
+    worktreePath: string,
+  ): Effect.Effect<ReadonlyArray<string> | null> =>
     Effect.all(
       [
         executeGit(
@@ -6555,18 +6578,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         }
         return ignored;
       }),
-      Effect.flatMap((ignored): Effect.Effect<WorktreeLeftovers> => {
-        const other: WorktreeLeftovers = { left: "other", packages: false, ignored: [] };
-        if (ignored === null) return Effect.succeed(other);
-        if (ignored.length === 0) return Effect.succeed({ ...other, left: "none" });
-        return Effect.promise(() => canRebuildIgnoredPaths(worktreePath, ignored)).pipe(
-          Effect.map((rebuildable) =>
-            rebuildable
-              ? { left: "rebuildable", packages: includesPackages(ignored), ignored }
-              : other,
-          ),
-        );
-      }),
+    );
+
+  const readCleanWorktree: NonNullable<GitVcsDriver.GitVcsDriverShape["readCleanWorktree"]> = (
+    worktreePath,
+  ) =>
+    Effect.all([listIgnoredWhenClean(worktreePath), readWorktreeLastCommitAt(worktreePath)], {
+      concurrency: "unbounded",
+    }).pipe(
+      Effect.map(([ignored, lastCommitAt]) =>
+        ignored === null ? null : { ignored, lastCommitAt },
+      ),
     );
 
   const isWorktreeCleanIncludingIgnored: NonNullable<
@@ -9610,7 +9632,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                   ),
               })
             : Effect.void;
-        let clearedPackages = false;
+        let packages: { present: boolean; roots: ReadonlyArray<PackageRoot> } = {
+          present: false,
+          roots: [],
+        };
         if (input.requireCleanIncludingIgnored === true) {
           if (
             target.registration !== "registered" ||
@@ -9632,7 +9657,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             ],
             { concurrency: "unbounded" },
           );
-          clearedPackages = leftovers.packages;
+          packages = {
+            present: leftovers.packages,
+            roots:
+              leftovers.packages && input.storeForThread
+                ? yield* Effect.promise(() =>
+                    findPackageRoots(target.resolvedPath, leftovers.ignored),
+                  )
+                : [],
+          };
           if (mustKeep(leftovers)) {
             return yield* createGitCommandError(
               "GitVcsDriver.removeWorktree.requireClean",
@@ -9709,11 +9742,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             input.cwd,
             target.resolvedPath,
             owner,
-            clearedPackages,
-            Effect.gen(function* () {
+            packages,
+            Effect.fnUntraced(function* (deleting) {
               const now = yield* inspectWorktreeLeftovers(target.resolvedPath);
               // The record already says whether packages went.
-              if (mustKeep(now) || now.packages !== clearedPackages) {
+              if (mustKeep(now) || now.packages !== packages.present) {
                 return yield* createGitCommandError(
                   "GitVcsDriver.storeWorktree",
                   input.cwd,
@@ -9721,6 +9754,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                   "Worktree changed during verification.",
                 );
               }
+              yield* deleting;
               yield* removeIgnoredBeforeGit(now);
               yield* removeWorktreeUnlocked({
                 cwd: input.cwd,
@@ -11289,6 +11323,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     setBranchUpstream: (input) => withListRefsInvalidation(input.cwd, setBranchUpstream(input)),
     removeWorktree: (input) => withListRefsInvalidation(input.cwd, removeWorktree(input)),
     isWorktreeCleanIncludingIgnored,
+    readCleanWorktree,
+    withWorktreeMutationPermit: withGitMutationPermitForCwd,
     releaseUnusedStoredWorktrees: storedWorktrees.releaseUnused,
     storedWorktreeOwner: storedWorktrees.owner,
     restoreStoredWorktree: (input) =>

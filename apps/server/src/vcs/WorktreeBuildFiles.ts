@@ -51,3 +51,9 @@ export class WorktreeBuildFiles extends Context.Service<
   WorktreeBuildFiles,
   WorktreeBuildFilesShape
 >()("threadlines/vcs/WorktreeBuildFiles") {}
+
+/**
+ * Starts the name of every folder a clear moved aside, beside its worktree and
+ * on its way out. Anything that lists worktree folders skips these.
+ */
+export const CLEARING_FOLDER_PREFIX = ".threadlines-clearing-";
