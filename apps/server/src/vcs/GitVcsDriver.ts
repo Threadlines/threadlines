@@ -592,6 +592,8 @@ export interface GitVcsDriverShape {
     readonly ignored: ReadonlyArray<string>;
     readonly lastCommitAt: string | null;
   } | null>;
+  /** The same list for a checkout that may have changes. Null when git can't read it. */
+  readonly readIgnoredPaths?: (path: string) => Effect.Effect<ReadonlyArray<string> | null>;
   /**
    * Runs `effect` holding the repository permit that removing, moving and
    * restoring a worktree take. It is not reentrant.

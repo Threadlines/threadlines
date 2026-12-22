@@ -16,6 +16,7 @@ import * as Schema from "effect/Schema";
 
 import { CLEARING_FOLDER_PREFIX } from "./WorktreeBuildFiles.ts";
 import { type PackageRoot, readRealFolderIdentity } from "./clearableFolders.ts";
+import { removeFolderTree } from "./removeFolderTree.ts";
 import { isSameFolderIdentity, readWorktreeFolderIdentity } from "./worktreeRoots.ts";
 
 const PackageRootSchema = Schema.Struct({
@@ -50,6 +51,8 @@ const RecordSchema = Schema.Struct({
    * changes. Null once every move is done and `missing` says what went.
    */
   modifiedAtMs: Schema.NullOr(Schema.Number),
+  /** The user's own checkout: no idle age hangs on its modified time, so that stays as it is. */
+  leaveModifiedTime: Schema.optionalKey(Schema.Boolean),
   setupHash: Schema.NullOr(Schema.String),
   /** Whether this checkout ran that setup script before. */
   setupRan: Schema.Boolean,
@@ -244,6 +247,7 @@ export function makeClearedWorktrees(stateDir: string) {
     readonly setupHash: string | null;
     readonly setupRan: boolean;
     readonly nowMs: number;
+    readonly leaveModifiedTime?: boolean;
     readonly rename?: Rename;
   }): Promise<{ readonly moved: ReadonlyArray<MovedFolder>; readonly failure: string | null }> => {
     const rename: Rename = (from, to) => renameFolder(from, to, input.rename);
@@ -267,6 +271,7 @@ export function makeClearedWorktrees(stateDir: string) {
         identity,
         clearedAtMs: input.nowMs,
         modifiedAtMs: before.mtimeMs,
+        ...(input.leaveModifiedTime ? { leaveModifiedTime: true } : {}),
         setupHash: earlier ? earlier.setupHash : input.setupHash,
         setupRan: earlier ? earlier.setupRan : input.setupRan,
         setupStartedAtMs: earlier ? earlier.setupStartedAtMs : null,
@@ -309,12 +314,17 @@ export function makeClearedWorktrees(stateDir: string) {
       moved.push(folder);
     }
     if (failure === null && moved.length === 0) {
-      failure = "Its build files are in use by another program.";
+      failure =
+        process.platform === "win32"
+          ? "Its build files are in use by another program."
+          : "Its build files could not be moved.";
     }
 
-    await NodeFs.utimes(input.path, before.atimeMs / 1000, before.mtimeMs / 1000).catch(
-      () => undefined,
-    );
+    if (!input.leaveModifiedTime) {
+      await NodeFs.utimes(input.path, before.atimeMs / 1000, before.mtimeMs / 1000).catch(
+        () => undefined,
+      );
+    }
     const stranded: MovedFolder[] = [];
     for (const folder of planned) {
       if (moved.includes(folder)) continue;
@@ -390,7 +400,12 @@ export function makeClearedWorktrees(stateDir: string) {
     const settled = record;
     // A clear that was cut short never got to put the modified time back.
     // Later work in the folder is not ours to hide.
-    if (here && settled.modifiedAtMs !== null && gone.length + waiting.length > 0) {
+    if (
+      here &&
+      settled.modifiedAtMs !== null &&
+      !settled.leaveModifiedTime &&
+      gone.length + waiting.length > 0
+    ) {
       const now = await NodeFs.stat(worktreePath);
       if (now.mtimeMs > settled.modifiedAtMs && now.mtimeMs < settled.clearedAtMs + 60_000) {
         await NodeFs.utimes(
@@ -412,23 +427,8 @@ export function makeClearedWorktrees(stateDir: string) {
 
     const left: MovedFolder[] = [];
     if (waiting.length > 0) {
-      const mounts = await readMounts().catch(() => null);
       for (const folder of waiting) {
-        const crossesVolume =
-          mounts === null ||
-          mounts.some(
-            (mount) => mount === folder.holding || mount.startsWith(folder.holding + NodePath.sep),
-          );
-        if (crossesVolume) {
-          left.push(folder);
-          continue;
-        }
-        await NodeFs.rm(folder.holding, {
-          recursive: true,
-          force: true,
-          maxRetries: 5,
-          retryDelay: 100,
-        }).catch(() => left.push(folder));
+        if (!(await removeFolderTree(folder.holding, readMounts))) left.push(folder);
       }
       await update(worktreePath, (now) =>
         now === null ? null : { ...now, folders: [...left, ...unknown] },

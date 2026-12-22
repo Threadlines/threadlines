@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFs from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import type {
@@ -33,16 +34,17 @@ import {
   findClearableFolders,
   type FoundFolder,
   newestChangeInFolders,
-  readMountPoints,
   readRealFolderIdentity,
 } from "./clearableFolders.ts";
 import { makeClearedWorktrees, type Rename } from "./clearedWorktrees.ts";
+import { readMountPoints } from "./removeFolderTree.ts";
 import { setupHash } from "./storedWorktrees.ts";
 import { closeWorktree, worktreeCleanupLock } from "./worktreeGate.ts";
 import {
   makeReadWorktreeOwnership,
   readWorktreeActivityTimestampsMs,
   safeRealPath,
+  type ReleaseWorktreeOwners,
   type WorktreeOwnership,
   type WorktreeOwnershipOptions,
 } from "./worktreeOwnership.ts";
@@ -80,6 +82,50 @@ interface Inspected {
   readonly blocked: string | null;
 }
 
+/** A folder that was checked, with what tells it from another at the same place. */
+interface CheckedFolder extends FoundFolder {
+  readonly identity: string | null;
+}
+
+/** The main checkout of one or more open projects. */
+interface ProjectCheckout {
+  readonly project: OrchestrationProjectShell;
+  readonly worktree: VcsWorktreeStatus;
+  readonly realPath: string;
+  /** The open projects' own folders, which can be deeper than the checkout. */
+  readonly projectFolders: ReadonlyArray<string>;
+  readonly otherWorktrees: ReadonlyArray<string>;
+}
+
+const releaseIdle: ReleaseWorktreeOwners = (input) =>
+  selectIdleOwners({ ...input, needsBranch: false });
+
+const isCargoFolder = (ignored: string) => ignored === "target/" || ignored.endsWith("/target/");
+
+const readIdentities = (realPath: string, folders: ReadonlyArray<FoundFolder>) =>
+  Effect.promise(() =>
+    Promise.all(
+      folders.map(async (folder): Promise<CheckedFolder> => ({
+        ...folder,
+        identity: await readRealFolderIdentity(NodePath.join(realPath, folder.path)),
+      })),
+    ),
+  );
+
+/** False when a link or another folder took the place of one. */
+async function areStillThere(realPath: string, folders: ReadonlyArray<CheckedFolder>) {
+  for (const folder of folders) {
+    const absolute = NodePath.join(realPath, folder.path);
+    const identity = await readRealFolderIdentity(absolute);
+    if (identity === null || identity !== folder.identity) return false;
+    if ((await safeRealPath(absolute)) !== absolute) return false;
+  }
+  return true;
+}
+
+const NOTHING_LEFT = "It has nothing left to clear.";
+const CHANGED = "It changed while it was being checked.";
+const BUSY = "Its repository was busy.";
 const RECENT = `Used in the last ${IDLE_WORKTREE_DAYS} days.`;
 
 export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) =>
@@ -97,11 +143,12 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
     const cleared = makeClearedWorktrees(stateDir);
     const scope = yield* Effect.scope;
 
-    const readUsage = (operation: string): Effect.Effect<Usage, GitCommandError> =>
+    const readUsage = (
+      operation: string,
+      release?: ReleaseWorktreeOwners,
+    ): Effect.Effect<Usage, GitCommandError> =>
       Effect.gen(function* () {
-        const ownership = yield* readOwnership(operation, undefined, (input) =>
-          selectIdleOwners({ ...input, needsBranch: false }),
-        );
+        const ownership = yield* readOwnership(operation, undefined, release);
         const [programs, mounts] = yield* Effect.promise(() =>
           Promise.all([
             readUserProcessCwds().catch(() => ({
@@ -248,7 +295,7 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
       });
 
     const survey: WorktreeBuildFilesShape["survey"] = Effect.gen(function* () {
-      const usage = yield* readUsage("WorktreeBuildFiles.survey");
+      const usage = yield* readUsage("WorktreeBuildFiles.survey", releaseIdle);
       return yield* Effect.forEach(
         yield* listAll(usage.ownership.workspaceProjects),
         ({ project, worktree, realPath }) =>
@@ -268,6 +315,156 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
         { concurrency: SURVEY_CONCURRENCY },
       );
     }).pipe(Effect.withSpan("WorktreeBuildFiles.survey"));
+
+    const listProjectCheckouts = (projects: ReadonlyArray<OrchestrationProjectShell>) =>
+      Effect.gen(function* () {
+        const listed = yield* Effect.forEach(
+          projects,
+          (project) =>
+            gitWorkflow.listWorktreeStatuses({ cwd: project.workspaceRoot, statuses: false }).pipe(
+              Effect.flatMap(({ worktrees }) =>
+                Effect.promise(async (): Promise<ProjectCheckout | null> => {
+                  const present = await Promise.all(
+                    worktrees
+                      .filter((worktree) => !worktree.missing)
+                      .map(async (worktree) => ({
+                        worktree,
+                        realPath: await safeRealPath(worktree.path),
+                      })),
+                  );
+                  const projectFolder = await safeRealPath(project.workspaceRoot);
+                  const around = present
+                    .filter((entry) => isWorkspacePathAtOrInside(projectFolder, entry.realPath))
+                    .toSorted((left, right) => right.realPath.length - left.realPath.length)[0];
+                  // Someone opened a linked worktree as a project of its own.
+                  if (!around?.worktree.isRoot) return null;
+                  return {
+                    ...around,
+                    project,
+                    projectFolders: [projectFolder],
+                    otherWorktrees: present
+                      .filter((entry) => entry !== around)
+                      .map((entry) => entry.realPath),
+                  };
+                }),
+              ),
+              Effect.catchCause((cause) =>
+                Effect.logWarning("vcs.worktree-build-files.list-failed", {
+                  projectId: project.id,
+                  cause,
+                }).pipe(Effect.as(null)),
+              ),
+            ),
+          { concurrency: SURVEY_CONCURRENCY },
+        );
+        const checkouts = new Map<string, ProjectCheckout>();
+        for (const checkout of listed) {
+          if (checkout === null) continue;
+          const key = normalizeFilesystemPathForComparison(checkout.realPath);
+          const known = checkouts.get(key);
+          checkouts.set(
+            key,
+            known
+              ? {
+                  ...known,
+                  projectFolders: [...known.projectFolders, ...checkout.projectFolders],
+                }
+              : checkout,
+          );
+        }
+        return [...checkouts.values()];
+      });
+
+    /** As `inspect`, for a checkout the user works in: no idle time, and changes are fine. */
+    const inspectProject = (checkout: ProjectCheckout, usage: Usage): Effect.Effect<Inspected> =>
+      Effect.gen(function* () {
+        const { ownership, programs, mounts, nowMs } = usage;
+        const { realPath } = checkout;
+        const activity = ownership.threads
+          .filter((thread) => thread.projectId === checkout.project.id && !thread.worktreePath)
+          .map(storageActivity)
+          .filter(Number.isFinite);
+        const touched = yield* Effect.promise(() =>
+          Promise.all(
+            ["", ".git/HEAD", ".git/index"].map((file) =>
+              NodeFs.stat(NodePath.join(realPath, file)).then(
+                (info) => info.mtimeMs,
+                () => 0,
+              ),
+            ),
+          ),
+        );
+        const lastUsedMs = Math.max(0, ...activity, ...touched);
+        const blocked = (reason: string): Inspected => ({
+          lastUsedMs,
+          folders: [],
+          blocked: reason,
+        });
+        const isInside = (folder: string) => isWorkspacePathAtOrInside(folder, realPath);
+        if (ownership.activeRealPaths.some(isInside)) {
+          return blocked("An agent or terminal is open in it.");
+        }
+        if ([...programs.cwds.values()].some(isInside)) {
+          return blocked("A program is running in it.");
+        }
+        if (!programs.complete || mounts === null) {
+          return blocked("Threadlines could not check whether a program is using it.");
+        }
+        const ignored = git.readIgnoredPaths ? yield* git.readIgnoredPaths(realPath) : null;
+        if (ignored === null) return blocked("Git could not read it.");
+        const found = yield* Effect.promise(() =>
+          findClearableFolders(realPath, ignored.filter(isCargoFolder), mounts),
+        );
+        const folders = found.filter((folder) => {
+          const absolute = NodePath.join(realPath, folder.path);
+          return (
+            checkout.projectFolders.some((root) => isWorkspacePathAtOrInside(absolute, root)) &&
+            // Someone's work can be in there, or it can be in someone's work.
+            !checkout.otherWorktrees.some(
+              (other) =>
+                isWorkspacePathAtOrInside(other, absolute) ||
+                isWorkspacePathAtOrInside(absolute, other),
+            ) &&
+            !ownership.ownerRealPaths.some((owner) => isWorkspacePathAtOrInside(owner, absolute))
+          );
+        });
+        const builtMs = yield* Effect.promise(() =>
+          newestChangeInFolders(
+            folders.map((folder) => NodePath.join(realPath, folder.path)),
+            Infinity,
+          ),
+        );
+        if (!Number.isFinite(builtMs)) {
+          return blocked("Threadlines could not read its build files.");
+        }
+        return {
+          lastUsedMs: Math.min(nowMs, Math.max(lastUsedMs, builtMs)),
+          folders,
+          blocked: null,
+        };
+      });
+
+    const surveyProjects: WorktreeBuildFilesShape["surveyProjects"] = Effect.gen(function* () {
+      const usage = yield* readUsage("WorktreeBuildFiles.surveyProjects");
+      return yield* Effect.forEach(
+        yield* listProjectCheckouts(usage.ownership.workspaceProjects),
+        (checkout) =>
+          inspectProject(checkout, usage).pipe(
+            Effect.map((found): WorktreeBuildFilesSurvey => ({
+              path: checkout.worktree.path,
+              projectTitle: checkout.project.title,
+              branch: checkout.worktree.refName,
+              lastUsedMs: found.lastUsedMs,
+              folders: found.folders.map((folder) => ({
+                path: NodePath.join(checkout.realPath, folder.path),
+                kind: folder.kind,
+              })),
+              blocked: found.blocked,
+            })),
+          ),
+        { concurrency: SURVEY_CONCURRENCY },
+      );
+    }).pipe(Effect.withSpan("WorktreeBuildFiles.surveyProjects"));
 
     /** Finishes what a stop or a locked file cut short. */
     const recover = (onlyProbes: boolean) =>
@@ -298,6 +495,57 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
       Effect.repeat({ schedule: Schedule.spaced(Duration.seconds(10)), times: 30 }),
     );
 
+    /** The last step of every clear. Can't be interrupted, so its result is always known. */
+    const moveOut = (
+      input: {
+        readonly path: string;
+        readonly realPath: string;
+        readonly folders: ReadonlyArray<CheckedFolder>;
+        readonly setupHash: string | null;
+        readonly setupRan: boolean;
+        readonly nowMs: number;
+        readonly isProject: boolean;
+      },
+      moved: (result: ClearWorktreeResult) => void,
+    ): Effect.Effect<ClearWorktreeResult> =>
+      Effect.uninterruptible(
+        Effect.promise(async (): Promise<ClearWorktreeResult> => {
+          const { path, realPath, nowMs } = input;
+          const skipped = (reason: string): ClearWorktreeResult => ({
+            status: "skipped",
+            path,
+            reason,
+          });
+          const rename = options?.rename ? { rename: options.rename } : {};
+          // Never for a project's own folder, which the user can have open
+          // anywhere. Windows says no to moving a `target` that is in use.
+          if (
+            platform === "win32" &&
+            !input.isProject &&
+            !(await cleared.isFolderFree({ path: realPath, nowMs, ...rename }))
+          ) {
+            return skipped("A program is running in it.");
+          }
+          const { moved: gone, failure } = await cleared.moveOut({
+            path: realPath,
+            folders: input.folders.map((folder) => ({ ...folder, identity: folder.identity! })),
+            setupHash: input.setupHash,
+            setupRan: input.setupRan,
+            nowMs,
+            leaveModifiedTime: input.isProject,
+            ...rename,
+          });
+          if (failure === null) {
+            return {
+              status: "cleared",
+              path,
+              folders: gone.map((folder) => NodePath.join(realPath, folder.path)),
+            };
+          }
+          return gone.length > 0 ? { status: "failed", path, reason: failure } : skipped(failure);
+        }).pipe(Effect.tap((result) => Effect.sync(() => moved(result)))),
+      );
+
     const clearChecked = (
       input: Parameters<WorktreeBuildFilesShape["clear"]>[0],
       realPath: string,
@@ -309,7 +557,7 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
           path: input.path,
           reason,
         });
-        const usage = yield* readUsage("WorktreeBuildFiles.clear");
+        const usage = yield* readUsage("WorktreeBuildFiles.clear", releaseIdle);
         const include = new Set([input.path, realPath]);
         let found: { project: OrchestrationProjectShell; worktree: VcsWorktreeStatus } | undefined;
         for (const project of usage.ownership.workspaceProjects) {
@@ -325,17 +573,11 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
         const { project, worktree } = found;
         const inspected = yield* inspect(worktree, realPath, usage);
         if (inspected.blocked !== null) return skipped(inspected.blocked);
-        const folders = yield* Effect.promise(() =>
-          Promise.all(
-            inspected.folders
-              .filter((folder) => input.kinds.includes(folder.kind))
-              .map(async (folder) => ({
-                ...folder,
-                identity: await readRealFolderIdentity(NodePath.join(realPath, folder.path)),
-              })),
-          ),
+        const folders = yield* readIdentities(
+          realPath,
+          inspected.folders.filter((folder) => input.kinds.includes(folder.kind)),
         );
-        if (folders.length === 0) return skipped("It has nothing left to clear.");
+        if (folders.length === 0) return skipped(NOTHING_LEFT);
 
         const script = setupProjectScript(project.scripts);
         const owner = usage.ownership.releasedOwners.get(worktree.path);
@@ -347,10 +589,10 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
             : false;
 
         const move = Effect.gen(function* () {
-          const changed = skipped("It changed while it was being checked.");
+          const changed = skipped(CHANGED);
           // Whoever had the repository before may have worked in this worktree.
           if ((yield* Clock.currentTimeMillis) - askedMs > permitWaitMs) {
-            return skipped("Its repository was busy.");
+            return skipped(BUSY);
           }
           const [latest] = yield* listWorktrees(project, new Set([worktree.path]));
           if (
@@ -368,12 +610,8 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
           const nowMs = yield* Clock.currentTimeMillis;
           // Everything git can't see: a link in place of a folder, or a build.
           const unchanged = yield* Effect.promise(async () => {
+            if (!(await areStillThere(realPath, folders))) return false;
             const paths = folders.map((folder) => NodePath.join(realPath, folder.path));
-            for (const [index, folder] of folders.entries()) {
-              const identity = await readRealFolderIdentity(paths[index]!);
-              if (identity === null || identity !== folder.identity) return false;
-              if ((await safeRealPath(paths[index]!)) !== paths[index]) return false;
-            }
             const timestamps = await readWorktreeActivityTimestampsMs(realPath);
             const newest = Math.max(
               ...(timestamps ?? [Infinity]),
@@ -383,29 +621,17 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
           });
           if (!unchanged) return changed;
 
-          return yield* Effect.uninterruptible(
-            Effect.promise(async (): Promise<ClearWorktreeResult> => {
-              const rename = options?.rename ? { rename: options.rename } : {};
-              if (
-                platform === "win32" &&
-                !(await cleared.isFolderFree({ path: realPath, nowMs, ...rename }))
-              ) {
-                return skipped("A program is running in it.");
-              }
-              const { moved: gone, failure } = await cleared.moveOut({
-                path: realPath,
-                folders: folders.map((folder) => ({ ...folder, identity: folder.identity! })),
-                setupHash: setupHash(script?.command),
-                setupRan,
-                nowMs,
-                ...rename,
-              });
-              const paths = gone.map((folder) => NodePath.join(realPath, folder.path));
-              if (failure === null) return { status: "cleared", path: input.path, folders: paths };
-              return gone.length > 0
-                ? { status: "failed", path: input.path, reason: failure }
-                : skipped(failure);
-            }).pipe(Effect.tap((result) => Effect.sync(() => moved(result)))),
+          return yield* moveOut(
+            {
+              path: input.path,
+              realPath,
+              folders,
+              setupHash: setupHash(script?.command),
+              setupRan,
+              nowMs,
+              isProject: false,
+            },
+            moved,
           );
         });
 
@@ -415,7 +641,69 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
           : Effect.succeed(skipped("Git can't clear it here."));
       });
 
-    const clear: WorktreeBuildFilesShape["clear"] = (input) =>
+    const clearProjectChecked = (
+      input: { readonly path: string },
+      realPath: string,
+      moved: (result: ClearWorktreeResult) => void,
+    ): Effect.Effect<ClearWorktreeResult, GitCommandError> =>
+      Effect.gen(function* () {
+        const skipped = (reason: string): ClearWorktreeResult => ({
+          status: "skipped",
+          path: input.path,
+          reason,
+        });
+        const usage = yield* readUsage("WorktreeBuildFiles.clearProject");
+        const checkout = (yield* listProjectCheckouts(usage.ownership.workspaceProjects)).find(
+          (entry) => entry.realPath === realPath,
+        );
+        if (!checkout) return skipped("It is not the main checkout of an open project.");
+        const inspected = yield* inspectProject(checkout, usage);
+        if (inspected.blocked !== null) return skipped(inspected.blocked);
+        const folders = yield* readIdentities(realPath, inspected.folders);
+        if (folders.length === 0) return skipped(NOTHING_LEFT);
+        const paths = folders.map((folder) => NodePath.join(realPath, folder.path));
+        const builtMs = yield* Effect.promise(() => newestChangeInFolders(paths, Infinity));
+
+        const askedMs = yield* Clock.currentTimeMillis;
+        const move = Effect.gen(function* () {
+          if ((yield* Clock.currentTimeMillis) - askedMs > permitWaitMs) return skipped(BUSY);
+          const ignored = git.readIgnoredPaths ? yield* git.readIgnoredPaths(realPath) : null;
+          const stillIgnored = new Set(ignored);
+          if (folders.some((folder) => !stillIgnored.has(`${folder.path}/`)))
+            return skipped(CHANGED);
+          const unchanged = yield* Effect.promise(
+            async () =>
+              (await areStillThere(realPath, folders)) &&
+              (await newestChangeInFolders(paths, Infinity)) === builtMs,
+          );
+          if (!unchanged) return skipped(CHANGED);
+          return yield* moveOut(
+            {
+              path: input.path,
+              realPath,
+              folders,
+              setupHash: null,
+              setupRan: false,
+              nowMs: yield* Clock.currentTimeMillis,
+              isProject: true,
+            },
+            moved,
+          );
+        });
+        return yield* git.withWorktreeMutationPermit
+          ? git.withWorktreeMutationPermit(checkout.project.workspaceRoot, move)
+          : Effect.succeed(skipped("Git can't clear it here."));
+      });
+
+    /** What every clear does around its own checks: takes the folder alone, then deletes. */
+    const clearAlone = (
+      input: { readonly path: string },
+      check: (
+        realPath: string,
+        moved: (result: ClearWorktreeResult) => void,
+      ) => Effect.Effect<ClearWorktreeResult, GitCommandError>,
+      standbyFolders: ReadonlyArray<string> = [],
+    ): Effect.Effect<ClearWorktreeResult> =>
       worktreeCleanupLock
         .withPermits(1)(
           Effect.gen(function* () {
@@ -429,13 +717,15 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
               } satisfies ClearWorktreeResult;
             }
             // Before the gate closes: warming one up holds the worktree too.
-            if (Option.isSome(providerService) && providerService.value.discardStandbysForCwd) {
-              yield* providerService.value.discardStandbysForCwd(realPath).pipe(Effect.ignore);
+            for (const folder of new Set([realPath, ...standbyFolders])) {
+              if (Option.isNone(providerService)) break;
+              if (!providerService.value.discardStandbysForCwd) break;
+              yield* providerService.value.discardStandbysForCwd(folder).pipe(Effect.ignore);
             }
             let moved: ClearWorktreeResult | null = null;
             const result = yield* closeWorktree(
               realPath,
-              clearChecked(input, realPath, (value) => (moved = value)).pipe(
+              check(realPath, (value) => (moved = value)).pipe(
                 Effect.timeoutOption(CHECKS_TIMEOUT),
                 Effect.map(
                   Option.getOrElse(
@@ -481,8 +771,28 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
               Effect.tap(() => retryProbes.pipe(Effect.forkIn(scope))),
             ),
           ),
-          Effect.withSpan("WorktreeBuildFiles.clear"),
         );
+
+    const clear: WorktreeBuildFilesShape["clear"] = (input) =>
+      clearAlone(input, (realPath, moved) => clearChecked(input, realPath, moved)).pipe(
+        Effect.withSpan("WorktreeBuildFiles.clear"),
+      );
+
+    const clearProject: WorktreeBuildFilesShape["clearProject"] = (input) =>
+      Effect.gen(function* () {
+        // A project can be a folder inside its checkout, with agents warmed up there.
+        const { projects } = yield* projectionSnapshotQuery
+          .getShellSnapshot({ includeRepositoryIdentities: false })
+          .pipe(Effect.orElseSucceed(() => ({ projects: [] })));
+        const folders = projects
+          .map((project) => project.workspaceRoot)
+          .filter((folder) => isWorkspacePathAtOrInside(folder, input.path));
+        return yield* clearAlone(
+          input,
+          (realPath, moved) => clearProjectChecked(input, realPath, moved),
+          folders,
+        );
+      }).pipe(Effect.withSpan("WorktreeBuildFiles.clearProject"));
 
     // A worktree that is itself aside has to be back before anything looks for it.
     yield* recover(true);
@@ -491,7 +801,7 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
       Effect.forkScoped,
     );
 
-    return { survey, clear } satisfies WorktreeBuildFilesShape;
+    return { survey, clear, surveyProjects, clearProject } satisfies WorktreeBuildFilesShape;
   });
 
 export const makeWorktreeBuildFilesLive = (options?: WorktreeBuildFilesLiveOptions) =>

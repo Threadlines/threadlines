@@ -6,12 +6,8 @@ import * as NodePath from "node:path";
 
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
-import {
-  findClearableFolders,
-  newestChangeInFolders,
-  parseMountPoints,
-  readMountPoints,
-} from "./clearableFolders.ts";
+import { findClearableFolders, newestChangeInFolders } from "./clearableFolders.ts";
+import { readMountPoints, removeFolderTree } from "./removeFolderTree.ts";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -104,22 +100,26 @@ describe("findClearableFolders", () => {
     expect(await find([".env", "app.log"], [".env", "app.log"])).toEqual([]);
   });
 
-  it.each([".env", "keys/server.pem", "gradle.properties", "notes.md", "todo.txt"])(
-    "keeps every kind of folder but packages when it holds %s",
-    async (personal) => {
-      const folders = {
-        target: CARGO,
-        ".venv": [".venv/pyvenv.cfg"],
-        ".next": [".next/build.js"],
-        ".turbo": [".turbo/cache/x"],
-        ".gradle": [".gradle/8.0/x"],
-      };
-      for (const [folder, files] of Object.entries(folders)) {
-        expect(await find(files, [`${folder}/`])).toEqual([folder]);
-        expect(await find([...files, `${folder}/${personal}`], [`${folder}/`])).toEqual([]);
-      }
-    },
-  );
+  it.each([
+    ".env",
+    "keys/server.pem",
+    "gradle.properties",
+    "notes.md",
+    "todo.txt",
+    "someones-worktree/.git",
+  ])("keeps every kind of folder but packages when it holds %s", async (personal) => {
+    const folders = {
+      target: CARGO,
+      ".venv": [".venv/pyvenv.cfg"],
+      ".next": [".next/build.js"],
+      ".turbo": [".turbo/cache/x"],
+      ".gradle": [".gradle/8.0/x"],
+    };
+    for (const [folder, files] of Object.entries(folders)) {
+      expect(await find(files, [`${folder}/`])).toEqual([folder]);
+      expect(await find([...files, `${folder}/${personal}`], [`${folder}/`])).toEqual([]);
+    }
+  });
 
   it.each([
     ["an unfinished pnpm patch", ["node_modules/.pnpm_patches/a@1/index.js"]],
@@ -206,22 +206,6 @@ it("sees a change up to two levels inside a folder", async () => {
   expect(await newestChangeInFolders([target], Infinity)).toBeCloseTo(now.getTime(), -1);
 });
 
-it("reads mount points with spaces in them", async () => {
-  expect(
-    parseMountPoints(
-      "/dev/disk3s1 on / (apfs, local)\n//me@nas/Share on /Volumes/My Share (smbfs, nodev)\n",
-      "darwin",
-    ),
-  ).toEqual(["/", "/Volumes/My Share"]);
-  expect(
-    parseMountPoints(
-      "36 35 98:0 / /mnt/my\\040disk rw,noatime master:1 - ext3 /dev/x rw\n",
-      "linux",
-    ),
-  ).toEqual(["/mnt/my disk"]);
-  if (process.platform !== "win32") expect(await readMountPoints()).toContain("/");
-});
-
 it.runIf(process.platform === "darwin")(
   "keeps a folder with a real disk image mounted inside",
   async () => {
@@ -234,6 +218,8 @@ it.runIf(process.platform === "darwin")(
     execFileSync("hdiutil", ["attach", image, "-mountpoint", mounted, "-nobrowse"]);
     try {
       expect(await findClearableFolders(root, ["target/"], await readMountPoints())).toEqual([]);
+      expect(await removeFolderTree(NodePath.join(root, "target"))).toBe(false);
+      expect(await NodeFs.readdir(NodePath.join(root, "target"))).toHaveLength(3);
     } finally {
       execFileSync("hdiutil", ["detach", mounted, "-force"]);
     }

@@ -189,6 +189,7 @@ async function makeFixture(options: FixtureOptions = {}) {
   /** Threads whose worktree ran the setup script. */
   const ranSetup = new Set<string>();
   const discarded: string[] = [];
+  const sessions: Array<{ status: string; cwd: string }> = [];
 
   const config = ServerConfig.layerTest(base, NodePath.join(base, "home"));
   const settingsLayer = Layer.succeed(ServerSettingsService, {
@@ -226,7 +227,7 @@ async function makeFixture(options: FixtureOptions = {}) {
         Layer.provideMerge(snapshots),
         Layer.provideMerge(
           Layer.succeed(ProviderService, {
-            listSessions: () => Effect.succeed([]),
+            listSessions: () => Effect.sync(() => [...sessions]),
             listAgentProcessesStrict: Effect.succeed({ complete: true, processes: [] }),
             discardStandbysForCwd: (cwd: string) => Effect.sync(() => void discarded.push(cwd)),
           } as unknown as ProviderServiceShape),
@@ -261,6 +262,7 @@ async function makeFixture(options: FixtureOptions = {}) {
     threads,
     ranSetup,
     discarded,
+    sessions,
     stateDir,
     runtime,
     makeRuntime,
@@ -283,6 +285,8 @@ async function makeFixture(options: FixtureOptions = {}) {
       (await runtime.runPromise(service.survey)).find((entry) => entry.path === target)!,
     clear: (path: string, kinds: ReadonlyArray<"packages" | "build"> = ["packages", "build"]) =>
       runtime.runPromise(service.clear({ path, kinds })),
+    surveyProjects: () => runtime.runPromise(service.surveyProjects),
+    clearProject: (path: string) => runtime.runPromise(service.clearProject({ path })),
     leftovers: async (target: string) =>
       (await NodeFs.readdir(NodePath.dirname(target))).filter((name) =>
         name.startsWith(CLEARING_FOLDER_PREFIX),
@@ -834,5 +838,297 @@ describe("coming back to a cleared worktree", () => {
     });
     expect(await f.run(f.packages.missing(target))).not.toBeNull();
     expect(await record()).toEqual([]);
+  });
+});
+
+describe("a project's own checkout", () => {
+  it("clears only ignored Rust targets, whatever else is going on there", async () => {
+    const f = await makeFixture();
+    // Built a moment ago, on a thread's branch, with changes everywhere.
+    await put(f.repo, [...PACKAGES, ...CARGO, ...CARGO.map((file) => `app/${file}`), ".env"]);
+    await put(f.repo, [".next/build.js", "new.txt", "dist/app.js", "other/target/mine"]);
+    await NodeFs.writeFile(NodePath.join(f.repo, "README.md"), "changed");
+    f.threads.push(makeThread("main", { branch: "main" }));
+    const targets = [NodePath.join(f.repo, "target"), NodePath.join(f.repo, "app/target")];
+    expect(await f.surveyProjects()).toEqual([
+      {
+        path: f.repo,
+        projectTitle: "Demo",
+        branch: "main",
+        lastUsedMs: expect.any(Number),
+        folders: targets.map((path) => ({ path, kind: "build" })),
+        blocked: null,
+      },
+    ]);
+    const status = git(f.repo, "status", "--porcelain");
+    expect(await f.clearProject(f.repo)).toEqual({
+      status: "cleared",
+      path: f.repo,
+      folders: targets,
+    });
+    for (const target of targets) expect(await exists(target)).toBe(false);
+    for (const kept of [PACKAGES[1]!, ".env", ".next/build.js", "dist/app.js", "other/target/mine"])
+      expect(await exists(NodePath.join(f.repo, kept))).toBe(true);
+    expect(git(f.repo, "status", "--porcelain")).toBe(status);
+    expect(await f.leftovers(f.repo)).toEqual([]);
+    expect(await f.cleared.list()).toEqual([]);
+    expect(await f.clearProject(f.repo)).toMatchObject({ status: "skipped" });
+  });
+
+  it("is not offered through a worktree's clear, nor a worktree through this one", async () => {
+    const f = await makeFixture();
+    await put(f.repo, CARGO);
+    const target = await f.add("topic", CARGO);
+    expect(await f.clear(f.repo)).toMatchObject({ status: "skipped" });
+    expect(await f.clearProject(target)).toMatchObject({ status: "skipped" });
+    // Even when someone opened that worktree as a project.
+    f.project.workspaceRoot = target;
+    expect(await f.surveyProjects()).toEqual([]);
+    expect(await f.clearProject(target)).toMatchObject({ status: "skipped" });
+    for (const root of [f.repo, target])
+      expect(await exists(NodePath.join(root, "target/debug/app"))).toBe(true);
+  });
+
+  it("stays inside the project when that is one folder of a repository", async () => {
+    const f = await makeFixture();
+    await put(f.repo, [...CARGO, ...CARGO.map((file) => `app/${file}`)]);
+    f.project.workspaceRoot = NodePath.join(f.repo, "app");
+    expect(await f.clearProject(f.repo)).toMatchObject({
+      status: "cleared",
+      folders: [NodePath.join(f.repo, "app/target")],
+    });
+    expect(f.discarded).toContain(NodePath.join(f.repo, "app"));
+    expect(await exists(NodePath.join(f.repo, "target/debug/app"))).toBe(true);
+  });
+
+  it("leaves worktrees inside the project alone, and a target that holds one", async () => {
+    const f = await makeFixture();
+    await NodeFs.appendFile(NodePath.join(f.repo, ".git/info/exclude"), "hidden/\n");
+    await put(f.repo, [...CARGO, ...CARGO.map((file) => `app/${file}`)]);
+    const nested = ["inside", "hidden/inside", "target/inside"].map((name) =>
+      NodePath.join(f.repo, name),
+    );
+    for (const [index, folder] of nested.entries()) {
+      git(f.repo, "worktree", "add", "-q", "-b", `nested-${index}`, folder);
+      await put(folder, CARGO);
+    }
+    expect(await f.clearProject(f.repo)).toMatchObject({
+      status: "cleared",
+      folders: [NodePath.join(f.repo, "app/target")],
+    });
+    for (const folder of nested)
+      expect(await exists(NodePath.join(folder, "target/debug/app"))).toBe(true);
+  });
+
+  it("keeps a target that is tracked, not ignored, a link or holds something personal", async () => {
+    const f = await makeFixture();
+    const outside = NodePath.join(f.base, "outside");
+    await put(
+      outside,
+      CARGO.map((file) => file.slice("target/".length)),
+    );
+    for (const name of ["tracked", "personal", "unmarked", "linked"])
+      await NodeFs.mkdir(NodePath.join(f.repo, name));
+    await put(
+      f.repo,
+      CARGO.map((file) => `tracked/${file}`),
+    );
+    git(f.repo, "add", "-f", "tracked/target/debug/app");
+    git(f.repo, "commit", "-q", "-m", "tracked");
+    await put(f.repo, [...CARGO.map((file) => `personal/${file}`), "personal/target/debug/.env"]);
+    await put(f.repo, ["unmarked/target/debug/app"]);
+    await NodeFs.symlink(outside, NodePath.join(f.repo, "linked/target"), "junction");
+    await NodeFs.appendFile(NodePath.join(f.repo, ".git/info/exclude"), "linked/target\n");
+    expect((await f.surveyProjects())[0]).toMatchObject({ folders: [], blocked: null });
+    expect(await f.clearProject(f.repo)).toMatchObject({ status: "skipped" });
+
+    await NodeFs.writeFile(NodePath.join(f.repo, ".gitignore"), "");
+    await put(f.repo, CARGO);
+    expect(await f.clearProject(f.repo)).toMatchObject({ status: "skipped" });
+    expect(await exists(NodePath.join(f.repo, "target/debug/app"))).toBe(true);
+    expect(await exists(NodePath.join(outside, "debug/app"))).toBe(true);
+  });
+
+  it("waits until no agent, start or program is in it", async () => {
+    const { readUserProcessCwdsStrict } = await import("../preview/processCwd.ts");
+    let canTell = true;
+    const f = await makeFixture({
+      service: {
+        readUserProcessCwds: async () => {
+          const found = await readUserProcessCwdsStrict();
+          return { ...found, complete: found.complete && canTell };
+        },
+      },
+    });
+    await put(f.repo, CARGO);
+    const isKept = async (reason: string) => {
+      expect(await f.clearProject(f.repo)).toMatchObject({ status: "skipped", reason });
+      expect(await exists(NodePath.join(f.repo, "target/debug/app"))).toBe(true);
+    };
+    f.sessions.push({ status: "ready", cwd: NodePath.join(f.repo, "app") });
+    await isKept("An agent or terminal is open in it.");
+    f.sessions.pop();
+    canTell = false;
+    await isKept("Threadlines could not check whether a program is using it.");
+    canTell = true;
+    await f.run(
+      holdWorktree(
+        f.repo,
+        Effect.promise(() => isKept("Something is starting in it.")),
+      ),
+    );
+    if (process.platform !== "win32") {
+      const program = spawn(
+        process.execPath,
+        ["-e", "console.log(1); setInterval(() => {}, 1000)"],
+        { cwd: f.repo, stdio: ["ignore", "pipe", "ignore"] },
+      );
+      try {
+        await new Promise((resolve) => program.stdout.once("data", resolve));
+        await isKept("A program is running in it.");
+      } finally {
+        program.kill();
+        await new Promise((resolve) => program.once("exit", resolve));
+      }
+    }
+    expect(await f.clearProject(f.repo)).toMatchObject({ status: "cleared" });
+  }, 60_000);
+
+  it.runIf(process.platform === "win32")(
+    "leaves a target a program has a file open in",
+    async () => {
+      const f = await makeFixture();
+      await put(f.repo, CARGO);
+      // Its folder is elsewhere, so only moving the target finds it.
+      const program = spawn(
+        process.execPath,
+        [
+          "-e",
+          "process.chdir(process.argv[1]); console.log(1); setInterval(() => {}, 1000)",
+          NodePath.join(f.repo, "target/debug"),
+        ],
+        { cwd: f.base, stdio: ["ignore", "pipe", "ignore"] },
+      );
+      try {
+        await new Promise((resolve) => program.stdout.once("data", resolve));
+        expect(await f.clearProject(f.repo)).toMatchObject({
+          status: "skipped",
+          reason: "Its build files are in use by another program.",
+        });
+        expect(await exists(NodePath.join(f.repo, "target/debug/app"))).toBe(true);
+      } finally {
+        program.kill();
+        await new Promise((resolve) => program.once("exit", resolve));
+      }
+      expect(await f.clearProject(f.repo)).toMatchObject({ status: "cleared" });
+    },
+    60_000,
+  );
+
+  it("never moves the project's own folder, also on Windows", async () => {
+    const asked: string[] = [];
+    const f = await makeFixture({
+      service: {
+        platform: "win32",
+        rename: async (from, to) => {
+          asked.push(from);
+          await NodeFs.rename(from, to);
+        },
+      },
+    });
+    await put(f.repo, CARGO);
+    expect(await f.clearProject(f.repo)).toMatchObject({ status: "cleared" });
+    expect(asked).toEqual([NodePath.join(f.repo, "target")]);
+  });
+
+  it.each([
+    ["a build", "target/debug/new", undefined, "It changed while it was being checked."],
+    [
+      "an ignore rule taken away",
+      ".gitignore",
+      undefined,
+      "It changed while it was being checked.",
+    ],
+    ["nothing, but took too long", null, 500, "Its repository was busy."],
+  ] as const)(
+    "checks again after waiting for the repository, which brought %s",
+    async (_, written, permitWaitMs, reason) => {
+      const f = await makeFixture({ service: permitWaitMs ? { permitWaitMs } : {} });
+      await put(f.repo, CARGO);
+      let release!: () => void;
+      let held!: () => void;
+      const holding = new Promise<void>((resolve) => (held = resolve));
+      const permit = f.run(
+        f.driver.withWorktreeMutationPermit!(
+          f.repo,
+          Effect.promise(() => {
+            held();
+            return new Promise<void>((resolve) => releases.push((release = resolve)));
+          }),
+        ),
+      );
+      await holding;
+      const clear = f.clearProject(f.repo);
+      await wait(1_500);
+      if (written) await NodeFs.writeFile(NodePath.join(f.repo, written), "");
+      release();
+      await permit;
+      expect(await clear).toMatchObject({ status: "skipped", reason });
+      expect(await exists(NodePath.join(f.repo, "target/debug/app"))).toBe(true);
+    },
+  );
+
+  it("makes a start wait while the target is on its way out", async () => {
+    const pause = makePause();
+    const f = await makeFixture({ service: { rename: pause.rename } });
+    await put(f.repo, CARGO);
+    const clear = f.clearProject(f.repo);
+    await pause.atRename;
+    let started = false;
+    const start = f.run(
+      holdWorktree(
+        f.repo,
+        Effect.sync(() => (started = true)),
+      ),
+    );
+    await wait(100);
+    expect(started).toBe(false);
+    pause.go();
+    expect(await clear).toMatchObject({ status: "cleared" });
+    await start;
+  });
+
+  it("finishes after a stop, and leaves the folder's modified time to its user", async () => {
+    const f = await makeFixture();
+    await put(f.repo, CARGO);
+    let moved!: () => void;
+    const stopped = new Promise<void>((resolve) => (moved = resolve));
+    void f.cleared.moveOut({
+      path: f.repo,
+      folders: [
+        {
+          path: "target",
+          kind: "build",
+          root: null,
+          identity: (await readRealFolderIdentity(NodePath.join(f.repo, "target")))!,
+        },
+      ],
+      setupHash: null,
+      setupRan: false,
+      nowMs: Date.now(),
+      leaveModifiedTime: true,
+      rename: async (from, to) => {
+        await NodeFs.rename(from, to);
+        moved();
+        return new Promise(() => undefined);
+      },
+    });
+    await stopped;
+    const { mtimeMs } = await NodeFs.stat(f.repo);
+    await f.makeRuntime().runPromise(Effect.service(WorktreeBuildFiles));
+    await expect.poll(() => f.leftovers(f.repo), { timeout: 5_000 }).toEqual([]);
+    expect((await NodeFs.stat(f.repo)).mtimeMs).toBe(mtimeMs);
+    expect(await f.run(f.packages.missing(f.repo))).toBeNull();
+    await expect.poll(() => f.cleared.list()).toEqual([]);
   });
 });

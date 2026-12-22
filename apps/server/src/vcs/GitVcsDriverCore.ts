@@ -6521,6 +6521,43 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }),
     );
 
+  /** Everything `git status` lists in a checkout, ignored files included, or null. */
+  const readStatusWithIgnored = (
+    worktreePath: string,
+  ): Effect.Effect<ReadonlyArray<string> | null> =>
+    executeGit(
+      "GitVcsDriver.isWorktreeCleanIncludingIgnored.status",
+      worktreePath,
+      [
+        "--no-optional-locks",
+        "-c",
+        "diff.ignoreSubmodules=none",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "-uall",
+        "--ignored=matching",
+      ],
+      { timeoutMs: 10_000, allowNonZeroExit: true, env: { LC_ALL: "C" } },
+    ).pipe(
+      Effect.map((result) =>
+        result.exitCode !== 0 || result.stdoutTruncated
+          ? null
+          : result.stdout.split("\0").filter((entry) => entry.length > 0),
+      ),
+      Effect.catch(() => Effect.succeed(null)),
+    );
+
+  const ignoredEntries = (entries: ReadonlyArray<string>): ReadonlyArray<string> =>
+    entries.flatMap((entry) => (entry.startsWith("!! ") ? [entry.slice(3)] : []));
+
+  const readIgnoredPaths: NonNullable<GitVcsDriver.GitVcsDriverShape["readIgnoredPaths"]> = (
+    checkoutPath,
+  ) =>
+    readStatusWithIgnored(checkoutPath).pipe(
+      Effect.map((entries) => (entries === null ? null : ignoredEntries(entries))),
+    );
+
   /**
    * What git ignores in a worktree with nothing uncommitted, untracked or
    * hidden in the index. Null for any other worktree, or one git can't read.
@@ -6530,21 +6567,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   ): Effect.Effect<ReadonlyArray<string> | null> =>
     Effect.all(
       [
-        executeGit(
-          "GitVcsDriver.isWorktreeCleanIncludingIgnored.status",
-          worktreePath,
-          [
-            "--no-optional-locks",
-            "-c",
-            "diff.ignoreSubmodules=none",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "-uall",
-            "--ignored=matching",
-          ],
-          { timeoutMs: 10_000, allowNonZeroExit: true, env: { LC_ALL: "C" } },
-        ).pipe(Effect.catch(() => Effect.succeed(null))),
+        readStatusWithIgnored(worktreePath),
         executeGit(
           "GitVcsDriver.isWorktreeCleanIncludingIgnored.lsFiles",
           worktreePath,
@@ -6554,14 +6577,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ],
       { concurrency: "unbounded" },
     ).pipe(
-      Effect.map(([statusRes, lsFilesRes]) => {
-        if (statusRes === null || statusRes.exitCode !== 0 || statusRes.stdoutTruncated) {
-          return null;
-        }
-        const leftovers = statusRes.stdout.split("\0").filter((entry) => entry.length > 0);
-        const ignored = leftovers.flatMap((entry) =>
-          entry.startsWith("!! ") ? [entry.slice(3)] : [],
-        );
+      Effect.map(([leftovers, lsFilesRes]) => {
+        if (leftovers === null) return null;
+        const ignored = ignoredEntries(leftovers);
         if (ignored.length < leftovers.length) {
           return null;
         }
@@ -11324,6 +11342,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     removeWorktree: (input) => withListRefsInvalidation(input.cwd, removeWorktree(input)),
     isWorktreeCleanIncludingIgnored,
     readCleanWorktree,
+    readIgnoredPaths,
     withWorktreeMutationPermit: withGitMutationPermitForCwd,
     releaseUnusedStoredWorktrees: storedWorktrees.releaseUnused,
     storedWorktreeOwner: storedWorktrees.owner,
