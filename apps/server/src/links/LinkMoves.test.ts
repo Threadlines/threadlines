@@ -1553,6 +1553,7 @@ describe("LinkMoves, a room (Part 3f, (i))", () => {
           role: "user",
           text: "Sol, review it",
           participantId: SOL,
+          fromOutside: { connectionId: "connection-1", name: "Chat" },
           turnId: null,
           streaming: false,
           createdAt: at,
@@ -1666,6 +1667,9 @@ describe("LinkMoves, a room (Part 3f, (i))", () => {
         );
         // Its messages name it by its id here.
         const reply = command.messages.find((message) => message.text === "Looks right.");
+        // One an outside agent wrote is still not the user's.
+        const asked = command.messages.find((message) => message.text === "Sol, review it");
+        assert.equal(asked?.fromOutside?.name, "Chat");
         assert.equal(reply?.participantId, sol.id);
         // Its carried session saw up to its own reply: named by its id here.
         assert.equal(sol.movedSeenThrough, reply?.messageId);

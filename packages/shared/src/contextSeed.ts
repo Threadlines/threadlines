@@ -14,6 +14,7 @@
  * @module contextSeed
  */
 import type {
+  AgentText,
   ProviderDriverKind,
   ThreadContextSeed,
   ThreadContextSeedEntry,
@@ -114,20 +115,37 @@ export function splitSeedEntriesByBudget(
  * Empty-text entries are skipped.
  */
 export function renderSeedEntries(entries: ReadonlyArray<ThreadContextSeedEntry>): string {
-  const lines: string[] = [];
+  return entries.flatMap((entry) => renderSeedEntry(entry) ?? []).join("\n");
+}
+
+function renderSeedEntry(entry: ThreadContextSeedEntry): string | undefined {
+  const text = entry.text.trim();
+  if (text.length === 0) return undefined;
+  if (entry.kind === "tool") return `- (tool) ${text}`;
+  const label = entry.author ?? ROLE_LABEL[entry.role ?? "user"] ?? "User";
+  return `**${label}:** ${text}`;
+}
+
+/**
+ * The parts of `renderSeedEntries`, by who wrote them: the user's own messages,
+ * and all that stands between two of those (agents' replies and messages, and
+ * what tools did) as one.
+ */
+export function seedAgentTexts(entries: ReadonlyArray<ThreadContextSeedEntry>): AgentText[] {
+  const parts: AgentText[] = [];
   for (const entry of entries) {
-    const text = entry.text.trim();
-    if (text.length === 0) {
+    const text = renderSeedEntry(entry);
+    if (text === undefined) continue;
+    const byUser =
+      entry.kind === "message" && (entry.role ?? "user") === "user" && entry.author === undefined;
+    if (byUser) {
+      parts.push({ text });
       continue;
     }
-    if (entry.kind === "tool") {
-      lines.push(`- (tool) ${text}`);
-      continue;
-    }
-    const label = entry.author ?? ROLE_LABEL[entry.role ?? "user"] ?? "User";
-    lines.push(`**${label}:** ${text}`);
+    const before = parts.at(-1)?.from !== undefined ? `${parts.pop()!.text}\n` : "";
+    parts.push({ from: "earlier in this conversation", text: before + text });
   }
-  return lines.join("\n");
+  return parts;
 }
 
 function providerLabel(provider: ProviderDriverKind): string {

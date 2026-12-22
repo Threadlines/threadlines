@@ -129,7 +129,7 @@ describe("buildRoomCatchUp", () => {
       message("a2", "assistant", "One ordering issue remains.", astraId),
       message("u3", "user", "what did astra find?"),
     ];
-    const note = buildRoomCatchUp({
+    const catchUp = buildRoomCatchUp({
       thread: thread(messages, {
         checkpoints: [
           {
@@ -146,7 +146,8 @@ describe("buildRoomCatchUp", () => {
       participantId: null,
       messageId: MessageId.make("u3"),
       ...main,
-    })?.note;
+    });
+    const note = catchUp?.note;
 
     expect(note).toContain("since you were last caught up");
     expect(note).toContain("User, to GPT-6 Astra (gpt-6-astra):\nreview Fable's change");
@@ -155,6 +156,14 @@ describe("buildRoomCatchUp", () => {
     // The agent's own earlier words, and the message being sent, are not repeated.
     expect(note).not.toContain("Fixed it.");
     expect(note).not.toContain("what did astra find?");
+    // What the other agent said and did is told apart from the user's messages.
+    expect(catchUp?.agentTexts).toEqual([
+      { text: expect.stringMatching(/^User, to /u) },
+      {
+        from: "GPT-6 Astra (gpt-6-astra)",
+        text: "GPT-6 Astra (gpt-6-astra):\nOne ordering issue remains.\nFiles changed in that turn:\n  connection.ts +4 -1",
+      },
+    ]);
   });
 
   it("introduces every agent by the name the user gave it", () => {
@@ -343,13 +352,21 @@ describe("buildRoomCatchUp", () => {
       }),
       handOff,
     ];
-    const note = buildRoomCatchUp({
+    const catchUp = buildRoomCatchUp({
       thread: thread(messages),
       participantId: astraId,
       messageId: handOff.id,
       ...main,
-    })?.note;
+    });
+    const note = catchUp?.note;
     expect(note).toContain("asked GPT-6 Astra (gpt-6-astra) for an independent review");
+    expect(catchUp?.agentTexts).toEqual([
+      { text: expect.stringMatching(/^User, to /u) },
+      {
+        from: "the thread's own agent (fable-5-1)",
+        text: expect.stringMatching(/asked GPT-6 Astra .*:\nReview the retry change\.$/u),
+      },
+    ]);
     // The turn itself came from another agent, and says so.
     expect(note).toContain("handing this turn to you on the user's behalf");
   });

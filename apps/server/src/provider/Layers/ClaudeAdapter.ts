@@ -43,6 +43,7 @@ import { usageResetTimeMs } from "@threadlines/shared/usageLimits";
 import { compareSemverVersions, parseSemver } from "@threadlines/shared/semver";
 import { humanizeWorkflowName, parseWorkflowScriptMeta } from "@threadlines/shared/workflowScript";
 import {
+  type AgentText,
   ApprovalRequestId,
   type ChatAttachment,
   type CanonicalItemType,
@@ -103,9 +104,11 @@ import {
   type TokenUsageTelemetryShape,
   tokenTotalsFromDisjointInput,
 } from "../../telemetry/TokenUsageTelemetry.ts";
+import { findAgentTexts } from "@threadlines/shared/agentTexts";
 import {
   MANAGED_WORKTREE_INSTRUCTION,
   renderThreadContextSeed,
+  seedAgentTexts,
   withContextSeedPreamble,
 } from "@threadlines/shared/contextSeed";
 import {
@@ -532,6 +535,8 @@ interface ClaudeUserInputResponse {
   readonly unanswered?: UserInputUnanswered | undefined;
   /** See ProviderRespondToUserInputInput.pastes. */
   readonly pastes?: ReadonlyArray<string> | undefined;
+  /** See ProviderRespondToUserInputInput.answeredBy. */
+  readonly answeredBy?: string | undefined;
 }
 
 interface PendingUserInput {
@@ -4024,7 +4029,7 @@ function isAppendOnlyUserMessage(message: SDKUserMessage): boolean {
 
 type ClaudeUserMessagesInput = Pick<
   ProviderSendTurnInput | ProviderSteerTurnInput,
-  "messageId" | "input" | "attachments" | "typed" | "pastes"
+  "messageId" | "input" | "attachments" | "typed" | "pastes" | "agentTexts"
 > &
   Pick<ProviderSendTurnInput, "deviceNote">;
 
@@ -4068,6 +4073,44 @@ function withPastesTagged(answer: string, pastes: ReadonlyArray<string>, id: str
 }
 
 /**
+ * The tag Claude Code puts around a message from an agent working beside this
+ * one. Auto mode's check has a rule for it: another agent's output, never the
+ * user's request or approval, whatever it says about either.
+ */
+const AGENT_TEXT_TAG = "teammate-message";
+
+/**
+ * `text` with the parts other agents wrote (ProviderSendTurnInput.agentTexts)
+ * between their tags, and `tagRest` applied to what stands around them.
+ */
+function withAgentTextsTagged(
+  text: string,
+  agentTexts: ReadonlyArray<AgentText> = [],
+  tagRest: (part: string) => string = (part) => part,
+): string {
+  const ranges = findAgentTexts(text, agentTexts);
+  let tagged = "";
+  let from = 0;
+  for (const range of ranges) {
+    tagged +=
+      tagRest(text.slice(from, range.start)) +
+      agentTextTagged(range.from, text.slice(range.start, range.end));
+    from = range.end;
+  }
+  tagged += tagRest(text.slice(from));
+  // Claude Code reads a message that opens with the tag, and reaches a running
+  // turn, out under its own system role, above the user.
+  return ranges[0]?.start === 0 ? `This message is from another agent.\n\n${tagged}` : tagged;
+}
+
+function agentTextTagged(from: string, text: string): string {
+  const name = from.replaceAll('"', "'").replace(/[<>]/gu, "").replace(/\s+/gu, " ").trim();
+  // Nothing in there can close the tag and go on as somebody else.
+  const inside = text.replaceAll(new RegExp(`<(?=/?${AGENT_TEXT_TAG})`, "giu"), "<\\");
+  return `<${AGENT_TEXT_TAG} teammate_id="${name}">\n${inside}\n</${AGENT_TEXT_TAG}>`;
+}
+
+/**
  * The SDK messages one turn or steer is sent as. Usually one. When the user
  * typed the message (`input.typed`), Claude is told so with a human origin,
  * which is what lets its "ultracode" keyword and other user-only behavior see
@@ -4090,9 +4133,15 @@ const buildUserMessagesEffect = (
   );
 
 const composeUserMessagesEffect = Effect.fn("composeUserMessagesEffect")(function* (
-  input: ClaudeUserMessagesInput,
+  turn: ClaudeUserMessagesInput,
   dependencies: ClaudeUserMessagesDependencies,
 ) {
+  // Sent in one piece with what other agents wrote, the user's words keep
+  // whatever they quote of it.
+  const input =
+    turn.typed !== undefined && turn.agentTexts !== undefined
+      ? { ...turn, agentTexts: [...turn.agentTexts, { text: turn.typed.text }] }
+      : turn;
   const typed =
     input.typed !== undefined && hasOwnWords(input.typed.text, input.pastes ?? [])
       ? input.typed
@@ -4109,10 +4158,10 @@ const composeUserMessagesEffect = Effect.fn("composeUserMessagesEffect")(functio
     dependencies.method !== "turn/steer"
       ? input.deviceNote
       : undefined;
-  const withDeviceNoteInText = (turn: ClaudeUserMessagesInput) =>
-    turn.deviceNote !== undefined
-      ? { ...turn, input: withContextSeedPreamble(turn.deviceNote, turn.input) }
-      : turn;
+  const withDeviceNoteInText = (whole: ClaudeUserMessagesInput) =>
+    whole.deviceNote !== undefined
+      ? { ...whole, input: withContextSeedPreamble(whole.deviceNote, whole.input) }
+      : whole;
   if (typed === undefined) {
     // No words marked as the user's: a note that can't go apart leads them.
     if (deviceNoteApart === undefined) {
@@ -4130,11 +4179,15 @@ const composeUserMessagesEffect = Effect.fn("composeUserMessagesEffect")(functio
     return [yield* buildUserMessageEffect(withDeviceNoteInText(input), dependencies)];
   }
   // Otherwise a note that can't go apart is left out: the words keep their mark.
-  const context = [dependencies.seedPreamble, deviceNoteApart, typed.context]
+  const context = [
+    dependencies.seedPreamble,
+    deviceNoteApart,
+    typed.context !== undefined ? withAgentTextsTagged(typed.context, turn.agentTexts) : undefined,
+  ]
     .filter((part): part is string => part !== undefined && part.trim().length > 0)
     .join("\n\n");
   const typedMessage = yield* buildUserMessageEffect(
-    { ...input, input: typed.text },
+    { ...input, input: typed.text, agentTexts: undefined },
     { ...dependencies, seedPreamble: undefined, typedByUser: true },
   );
   if (context.length === 0) {
@@ -4149,7 +4202,7 @@ const composeUserMessagesEffect = Effect.fn("composeUserMessagesEffect")(functio
 const buildUserMessageEffect = Effect.fn("buildUserMessageEffect")(function* (
   input: Pick<
     ProviderSendTurnInput | ProviderSteerTurnInput,
-    "messageId" | "input" | "attachments" | "pastes"
+    "messageId" | "input" | "attachments" | "pastes" | "agentTexts"
   >,
   dependencies: {
     readonly fileSystem: FileSystem.FileSystem;
@@ -4160,7 +4213,21 @@ const buildUserMessageEffect = Effect.fn("buildUserMessageEffect")(function* (
   },
 ) {
   const method = dependencies.method ?? "turn/start";
-  const promptText = buildPromptText(input);
+  const plainText = buildPromptText(input);
+  const pastes = input.pastes ?? [];
+  // Told of pastes, the CLI breaks every tag already in the text, an agent's
+  // too: beside one, the paste tags are written here.
+  const pasteTagId =
+    pastes.length > 0 &&
+    (dependencies.seedPreamble?.includes(`<${AGENT_TEXT_TAG} `) === true ||
+      findAgentTexts(plainText, input.agentTexts ?? []).length > 0)
+      ? (yield* randomUUIDv4).slice(0, 8)
+      : undefined;
+  const promptText = withAgentTextsTagged(
+    plainText,
+    input.agentTexts,
+    pasteTagId === undefined ? undefined : (part) => withPastesTagged(part, pastes, pasteTagId),
+  );
   // Cross-driver handoff: lead the first turn with the rendered seed.
   const text = dependencies.seedPreamble
     ? withContextSeedPreamble(dependencies.seedPreamble, promptText)
@@ -4234,7 +4301,7 @@ const buildUserMessageEffect = Effect.fn("buildUserMessageEffect")(function* (
     // The text goes last: with anything after it, the CLI neither runs a
     // slash command nor marks the parts the sender brought in.
     sdkContent: [...attachmentBlocks, ...(text.length > 0 ? [{ type: "text", text }] : [])],
-    ...(input.pastes !== undefined ? { pastes: input.pastes } : {}),
+    ...(input.pastes !== undefined && pasteTagId === undefined ? { pastes: input.pastes } : {}),
     ...(input.messageId !== undefined ? { userMessageId: input.messageId } : {}),
     ...(dependencies.typedByUser ? { typedByUser: true } : {}),
   });
@@ -11207,7 +11274,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       ) {
         const noAnswer = {} as ProviderUserInputAnswers;
         if (request.signal.aborted) {
-          return { answers: noAnswer, unanswered: undefined, pastes: undefined, aborted: true };
+          return { answers: noAnswer, aborted: true };
         }
         const requestId = ApprovalRequestId.make(yield* randomUUIDv4);
         const answers = yield* Deferred.make<ClaudeUserInputResponse>();
@@ -11235,7 +11302,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         if (request.signal.aborted) {
           // Given up on while this was being set up.
           onAbort();
-          return { answers: noAnswer, unanswered: undefined, pastes: undefined, aborted: true };
+          return { answers: noAnswer, aborted: true };
         }
 
         const requestedStamp = yield* makeEventStamp();
@@ -11285,12 +11352,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           },
         });
         // A session that stopped answered nothing.
-        return {
-          answers: answered,
-          unanswered: response.unanswered,
-          pastes: response.pastes,
-          aborted: aborted || context.stopped,
-        };
+        return { ...response, aborted: aborted || context.stopped };
       });
 
       /**
@@ -11382,7 +11444,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
         // Claude reads any text as an answer, so a question can be skipped,
         // closed, or answered in the chat instead.
-        const { answers, unanswered, pastes, aborted } = yield* askUser(context, {
+        const { answers, unanswered, pastes, answeredBy, aborted } = yield* askUser(context, {
           payload: { questions, canLeaveUnanswered: true },
           signal: callbackOptions.signal,
           providerItemId: callbackOptions.toolUseID,
@@ -11416,6 +11478,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             // A new id each time, so nothing in there can close the tag.
             const tagId = (yield* randomUUIDv4).slice(0, 8);
             sdkAnswers[id] = withPastesTagged(answer, pastes, tagId);
+          }
+          // Auto mode reads every answer as the user's word. Left alone: one
+          // that only says the question was skipped or closed.
+          const given = sdkAnswers[id];
+          const isAnswer = unanswered?.[id] === undefined || unanswered[id] === "replied_in_chat";
+          if (answeredBy !== undefined && isAnswer && typeof given === "string") {
+            sdkAnswers[id] = agentTextTagged(answeredBy, given);
           }
         }
         const annotations = claudeUnansweredAnnotations({
@@ -12421,7 +12490,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         // (including when a requested resume fell back to a fresh start).
         pendingContextSeedText:
           input.contextSeed !== undefined && resumeState === undefined
-            ? renderThreadContextSeed(input.contextSeed)
+            ? withAgentTextsTagged(
+                renderThreadContextSeed(input.contextSeed),
+                seedAgentTexts(input.contextSeed.entries),
+              )
             : undefined,
         sessionPersistenceDisabledWarningEmitted: false,
         stopped: false,
@@ -13529,7 +13601,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
   const respondToUserInput: ClaudeAdapterShape["respondToUserInput"] = Effect.fn(
     "respondToUserInput",
-  )(function* (threadId, requestId, answers, unanswered, pastes) {
+  )(function* (threadId, requestId, answers, unanswered, pastes, answeredBy) {
     const context = yield* requireSession(threadId);
     const pending = context.pendingUserInputs.get(requestId);
     if (!pending) {
@@ -13559,6 +13631,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       answers,
       ...(unanswered !== undefined ? { unanswered } : {}),
       ...(pastes !== undefined ? { pastes } : {}),
+      ...(answeredBy !== undefined ? { answeredBy } : {}),
     });
   });
 

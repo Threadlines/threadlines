@@ -451,7 +451,8 @@ export interface ProviderAdapterShape<TError> {
    * question, the unanswered ones in words the agent reads; `unanswered` says
    * which those were and how (skipped, closed, answered in chat), for a
    * provider that records it alongside the answer. `pastes` are the parts of
-   * a chat reply the user brought in (ProviderRespondToUserInputInput.pastes).
+   * a chat reply the user brought in (ProviderRespondToUserInputInput.pastes),
+   * and `answeredBy` the agent that answered in the user's place.
    */
   readonly respondToUserInput: (
     threadId: ThreadId,
@@ -459,6 +460,7 @@ export interface ProviderAdapterShape<TError> {
     answers: ProviderUserInputAnswers,
     unanswered?: UserInputUnanswered,
     pastes?: ReadonlyArray<string>,
+    answeredBy?: string,
   ) => Effect.Effect<void, TError>;
 
   /**

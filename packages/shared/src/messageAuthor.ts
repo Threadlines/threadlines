@@ -120,3 +120,13 @@ export function messageAuthor(
   }
   return { author: "User", origin: "user" };
 }
+
+/** The agent that wrote the message, as `messageAuthor` names it. Undefined: the user did. */
+export function agentAuthor(
+  message: Parameters<typeof messageAuthor>[0],
+  names: MessageAuthorNames,
+): string | undefined {
+  return message.role === "user" && !isAgentOrigin(message)
+    ? undefined
+    : messageAuthor(message, names).author;
+}

@@ -13,6 +13,7 @@ import {
   TurnId,
 } from "./baseSchemas.ts";
 import {
+  AgentText,
   ChatAttachment,
   ChatSkillReferenceList,
   MessageDeviceKind,
@@ -465,6 +466,16 @@ export const ProviderSendTurnInput = Schema.Struct({
   /** The parts of `input` the sender brought in, word for word (see MessagePastedRanges). */
   pastes: Schema.optional(Schema.Array(Schema.String)),
   /**
+   * The parts of `input` (and of `typed.context`) other agents wrote, in the
+   * order they stand there: a room agent's or another thread's message, what
+   * agents said in a catch-up or a handed-over conversation, with the user's
+   * messages between them (not `typed.text`). A driver that can say so to its provider does
+   * (Claude), so nothing an agent wrote is taken for the user's request or
+   * approval. Absent when no agent wrote any of it, and for a side answer,
+   * which only reads.
+   */
+  agentTexts: Schema.optional(Schema.Array(AgentText)),
+  /**
    * A line for the agent about the device the user sent this from (see
    * MessageSentFrom), kept out of `input` and `typed`. A driver with a way to
    * send it apart from the user's words does so, and drops it rather than
@@ -526,6 +537,8 @@ export const ProviderSteerTurnInput = Schema.Struct({
   typed: Schema.optional(ProviderTypedInput),
   /** The parts of `input` the sender brought in, word for word (see MessagePastedRanges). */
   pastes: Schema.optional(Schema.Array(Schema.String)),
+  /** See ProviderSendTurnInput.agentTexts. */
+  agentTexts: Schema.optional(Schema.Array(AgentText)),
   /** See ProviderSendTurnInput.deviceNote. */
   deviceNote: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(1_000))),
   /** See ProviderTurnClient. */
@@ -951,6 +964,8 @@ export const ProviderRespondToUserInputInput = Schema.Struct({
   unanswered: Schema.optional(UserInputUnanswered),
   /** The parts of a chat reply among `answers` the user brought in, word for word (see MessagePastedRanges). */
   pastes: Schema.optional(Schema.Array(Schema.String)),
+  /** The agent outside Threadlines that gave the answers, when the user did not. */
+  answeredBy: Schema.optional(Schema.String),
 });
 export type ProviderRespondToUserInputInput = typeof ProviderRespondToUserInputInput.Type;
 

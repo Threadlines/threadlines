@@ -248,6 +248,21 @@ export const MessagePastedRanges = Schema.Array(MessageTextRange).check(
 export type MessagePastedRanges = typeof MessagePastedRanges.Type;
 
 /**
+ * A part of a text an agent is sent, word for word, and what the agent that
+ * wrote it is called. No `from`: the user wrote it, so what they quote in there
+ * isn't taken for the agent's. Whole lines, never the middle of one.
+ */
+export const AgentText = Schema.Struct({
+  from: Schema.optional(Schema.String),
+  text: Schema.String,
+});
+export type AgentText = typeof AgentText.Type;
+
+/** Where an agent's part stands, for a text that is stored. */
+export const AgentTextRange = Schema.Struct({ ...MessageTextRange.fields, from: Schema.String });
+export type AgentTextRange = typeof AgentTextRange.Type;
+
+/**
  * The longest chat reply that answers questions. Claude takes up to 32,768
  * characters per answer; this leaves room for the words around the reply.
  */
@@ -1635,6 +1650,8 @@ export const ThreadForkContextPayload = Schema.Struct({
   includedAttachmentCount: NonNegativeInt,
   omittedAttachmentCount: NonNegativeInt,
   contextText: Schema.String,
+  /** What in `contextText` the user did not write. Absent on forks made before it was kept. */
+  contextAgentRanges: Schema.optional(Schema.Array(AgentTextRange)),
   attachments: Schema.Array(ChatAttachment),
   modelSelection: ModelSelection,
   createdAt: IsoDateTime,
