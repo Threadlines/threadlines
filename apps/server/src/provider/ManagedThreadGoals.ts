@@ -62,6 +62,49 @@ export function extractTrailingManagedGoalMarker(replyTail: string): ManagedGoal
   return null;
 }
 
+const TRAILING_GOAL_MARKER =
+  /(^|\s)<!--\s*GOAL_(?:COMPLETE|CANCELLED|BLOCKED(?::(?:(?!-->)[^\n])*)?)\s*-->$/u;
+
+/**
+ * `text` without the goal marker that ends it. Markers are for Threadlines,
+ * which reads them off the provider's own events; the goal bar says what they
+ * mean, so a saved reply leaves them out. A marker stands apart from the words
+ * before it: pass `startsApart: false` when `text` goes straight on from some.
+ */
+export function withoutTrailingGoalMarker(text: string, startsApart = true): string {
+  const trimmed = text.trimEnd();
+  const marker = trimmed.endsWith("-->") ? TRAILING_GOAL_MARKER.exec(trimmed) : null;
+  if (marker === null || (marker[1] === "" && !startsApart)) {
+    return text;
+  }
+  return trimmed.slice(0, marker.index).trimEnd();
+}
+
+const GOAL_MARKER_NAMES = ["GOAL_COMPLETE", "GOAL_CANCELLED", "GOAL_BLOCKED"] as const;
+
+/**
+ * Where a goal marker may be starting at the end of a reply still streaming in,
+ * so it can wait until the reply shows whether the marker ends it.
+ */
+export function possibleGoalMarkerStart(text: string, startsApart = true): number | null {
+  const standsApart = (index: number) =>
+    index === 0 ? startsApart : /\s/u.test(text.charAt(index - 1));
+  const start = text.lastIndexOf("<!--");
+  if (start !== -1 && standsApart(start)) {
+    const comment = text.slice(start);
+    const body = comment.slice("<!--".length).trimStart();
+    const unfinished =
+      !body.includes("\n") &&
+      !body.includes("-->") &&
+      GOAL_MARKER_NAMES.some((name) => name.startsWith(body) || body.startsWith(name));
+    if (unfinished || withoutTrailingGoalMarker(comment) === "") {
+      return start;
+    }
+  }
+  const opening = /<(?:!-?)?$/u.exec(text);
+  return opening !== null && standsApart(opening.index) ? opening.index : null;
+}
+
 /** Maximum autonomous rounds before pausing to prevent runaway loops. */
 export const MANAGED_GOAL_MAX_ROUNDS = 25;
 

@@ -51,7 +51,33 @@ export interface ShellCommandAnalysis {
   readonly checkStatement: string | null;
 }
 
-/** Splits a command line at `&&`, `||`, `;` and newlines outside quotes. */
+/** Where the `$(...)` that starts at `index` closes: null when none starts
+ *  there, or when it never closes. */
+function substitutionEndAt(text: string, index: number): number | null {
+  if (text[index] !== "$" || text[index + 1] !== "(") {
+    return null;
+  }
+  let depth = 0;
+  let quote: '"' | "'" | null = null;
+  for (let cursor = index + 1; cursor < text.length; cursor += 1) {
+    const char = text[cursor]!;
+    if (char === "\\" && quote !== "'") {
+      cursor += 1;
+    } else if (quote) {
+      if (char === quote) quote = null;
+    } else if (char === '"' || char === "'") {
+      quote = char;
+    } else if (char === "(") {
+      depth += 1;
+    } else if (char === ")") {
+      depth -= 1;
+      if (depth === 0) return cursor;
+    }
+  }
+  return null;
+}
+
+/** Splits a command line at `&&`, `||`, `;` and newlines outside quotes and `$(...)`. */
 export function splitShellStatements(command: string): string[] {
   const statements: string[] = [];
   let current = "";
@@ -80,6 +106,12 @@ export function splitShellStatements(command: string): string[] {
       current += char;
       continue;
     }
+    const substitutionClose = substitutionEndAt(command, index);
+    if (substitutionClose !== null) {
+      current += command.slice(index, substitutionClose + 1);
+      index = substitutionClose;
+      continue;
+    }
     if (char === ";" || char === "\n") {
       push();
       continue;
@@ -93,6 +125,45 @@ export function splitShellStatements(command: string): string[] {
   }
   push();
   return statements;
+}
+
+/**
+ * A statement and the ones it runs inside `$(...)`, which come first:
+ * `n=$(wc -l < notes.txt)` is `wc -l < notes.txt`, then `n=""`.
+ */
+function withSubstitutedStatements(statement: string): string[] {
+  const inner: string[] = [];
+  let outer = "";
+  let quote: '"' | "'" | null = null;
+  for (let index = 0; index < statement.length; index += 1) {
+    const char = statement[index]!;
+    // `n="$(...)"` captures what runs inside, quoted or not.
+    const captures = quote === '"' && /^[A-Za-z_]\w*\+?="$/u.test(outer);
+    if (statement.startsWith("$(", index) && (quote === null || captures)) {
+      // A shortened command may never close it.
+      const end = substitutionEndAt(statement, index) ?? statement.length;
+      if (statement[index + 2] !== "(") {
+        const body = statement.slice(index + 2, end);
+        inner.push(...splitShellStatements(body).flatMap(withSubstitutedStatements));
+      }
+      const wholeWord = /(?:^|\s)$/u.test(outer) && /^(?:\s|$)/u.test(statement.slice(end + 1));
+      outer += wholeWord ? '""' : quote === null ? "…" : "";
+      index = end;
+      continue;
+    }
+    outer += char;
+    if (quote) {
+      if (char === "\\" && quote === '"') {
+        outer += statement[index + 1] ?? "";
+        index += 1;
+      } else if (char === quote) {
+        quote = null;
+      }
+    } else if (char === '"' || char === "'") {
+      quote = char;
+    }
+  }
+  return [...inner, outer];
 }
 
 function firstPipelineStage(statement: string): string {
@@ -125,17 +196,21 @@ function tokenizeShell(stage: string): string[] {
   return tokens;
 }
 
-/** `> file` or `>> file`, but not the harmless `2>&1`, `2>/dev/null`, `>$null`. */
-function redirectsToFile(stage: string): boolean {
-  const unquoted = stage.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/gu, '""');
-  for (const match of unquoted.matchAll(/(\d?)>{1,2}\s*([^\s&|;]+)/gu)) {
-    const target = match[2] ?? "";
+/** The file `> file` or `>> file` writes, but not the harmless `2>&1`,
+ *  `2>/dev/null`, `>$null`. */
+function redirectTarget(stage: string): string | null {
+  const masked = stage.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/gu, (quoted) =>
+    "_".repeat(quoted.length),
+  );
+  for (const match of masked.matchAll(/(\d?)>{1,2}\s*([^\s&|;]+)/gu)) {
+    const end = match.index + match[0].length;
+    const target = stage.slice(end - match[2]!.length, end).replace(/["']/gu, "");
     if (/^(?:&\d|\/dev\/null|\$null|nul)$/iu.test(target)) {
       continue;
     }
-    return true;
+    return target;
   }
-  return false;
+  return null;
 }
 
 function commandName(token: string): string {
@@ -146,10 +221,12 @@ function commandName(token: string): string {
 
 const NEUTRAL_COMMANDS: ReadonlySet<string> = new Set([
   ":",
+  "basename",
   "cd",
   "chcp",
   "clear",
   "cls",
+  "dirname",
   "echo",
   "export",
   "false",
@@ -168,6 +245,15 @@ const NEUTRAL_COMMANDS: ReadonlySet<string> = new Set([
   "true",
   "unset",
   "write-host",
+  "write-output",
+]);
+
+/** Neutral on their own, but a redirect makes them write a file. */
+const PRINT_COMMANDS: ReadonlySet<string> = new Set([
+  "basename",
+  "dirname",
+  "echo",
+  "printf",
   "write-output",
 ]);
 
@@ -830,6 +916,23 @@ function githubIntent(args: ReadonlyArray<string>): ShellIntent {
     }
   }
   if (group === "api") {
+    if (action === "graphql") {
+      // GraphQL sends reads as fields too, so only the query says which it is.
+      const start = args.findIndex((arg) => arg.startsWith("query="));
+      const query =
+        start < 0
+          ? ""
+          : args
+              .slice(start)
+              .join(" ")
+              .replace(/^query=["']*/u, "");
+      if (/\bmutation\b/u.test(query)) {
+        return change("Changed something through the GitHub API", "Calling the GitHub API", 3);
+      }
+      return /^\s*(?:\{|(?:query|fragment)\b)/u.test(query)
+        ? look("Called the GitHub API", "Calling the GitHub API")
+        : change("Called the GitHub API", "Calling the GitHub API", 3);
+    }
     const method = flagValue(args, "-X", "--method")?.toUpperCase() ?? "GET";
     const sendsFields = hasFlag(args, "-f", "-F", "--field", "--raw-field", "--input");
     return method === "GET" && !sendsFields
@@ -1111,8 +1214,19 @@ function classifyStatement(statement: string): ShellIntent | null {
   if (!head || head.startsWith("[") || head.startsWith("#") || head.startsWith("(")) {
     return null;
   }
-  const intent = classifyTokens(commandName(head), args);
-  if (intent && redirectsToFile(stage) && intent.kind !== "change" && intent.kind !== "check") {
+  const name = commandName(head);
+  const intent = classifyTokens(name, args);
+  const written = redirectTarget(stage);
+  if (PRINT_COMMANDS.has(name)) {
+    // `echo $? > status` and `echo $! > pid` only keep track of another command.
+    if (written === null || /^echo\s+"?\$[?!]"?\s*>/u.test(stage)) {
+      return null;
+    }
+    const name = pathBasename(written);
+    const file = /^[\w.~-]+$/u.test(name) ? truncate(name, 48) : "a file";
+    return { kind: "change", phrase: phrase(`Wrote ${file}`, `Writing ${file}`), weight: 0 };
+  }
+  if (intent && written !== null && intent.kind !== "change" && intent.kind !== "check") {
     return {
       kind: "change",
       phrase: phrase("Wrote output to a file", "Writing output to a file"),
@@ -1156,6 +1270,7 @@ function intentPhrase(intent: ShellIntent): Phrase {
 /** One intent standing for several statements (a nested `-Command` body). */
 function summarizeStatements(statements: ReadonlyArray<string>): ShellIntent | null {
   const intents = statements
+    .flatMap(withSubstitutedStatements)
     .map(classifyStatement)
     .filter((intent): intent is ShellIntent => intent !== null);
   const check = intents.find((intent) => intent.kind === "check");
@@ -1210,7 +1325,9 @@ function withoutHereDocumentBodies(command: string): string {
 
 /** What a shell command does, statement by statement. */
 export function analyzeShellCommand(command: string): ShellCommandAnalysis {
-  const statements = splitShellStatements(withoutHereDocumentBodies(command));
+  const statements = splitShellStatements(withoutHereDocumentBodies(command)).flatMap(
+    withSubstitutedStatements,
+  );
   const classified = statements
     .map((statement) => ({ statement, intent: classifyStatement(statement) }))
     .filter((item): item is { statement: string; intent: ShellIntent } => item.intent !== null);

@@ -7,12 +7,17 @@
  * so what the earlier batches left open travels in `StreamingMarkdownState`:
  * a code block, a table, and whether the next batch starts a line.
  *
+ * A goal marker (`<!-- GOAL_COMPLETE -->`) waits as well: one that ends the
+ * reply is left out of it.
+ *
  * Inside a code block nothing is markdown, so only a last line that may still
  * become its closing fence waits. A fenced block also ends any span before it,
  * so the inline rules read only the text after the last block.
  *
  * @module streamingMarkdownFlush
  */
+
+import { possibleGoalMarkerStart } from "../provider/ManagedThreadGoals.ts";
 
 const MARKDOWN_FENCE_INDENT_LIMIT = 3;
 
@@ -29,6 +34,8 @@ export interface StreamingMarkdownState {
   readonly continuingTable: boolean;
   /** The text sent so far ends a line (or none was sent). */
   readonly atLineStart: boolean;
+  /** The text sent so far ends in space (or none was sent). */
+  readonly atWordStart: boolean;
 }
 
 /** A reply nothing has been sent of yet. */
@@ -36,6 +43,7 @@ export const STREAMING_MARKDOWN_START: StreamingMarkdownState = {
   fence: null,
   continuingTable: false,
   atLineStart: true,
+  atWordStart: true,
 };
 
 /** A line made of up to three spaces, a run of one fence marker, and the rest. */
@@ -467,6 +475,11 @@ export function splitStreamingAssistantMarkdownFlush(
       continuingTable: blocks.outsideStart === 0 && state.continuingTable,
     });
     if (tableStart !== null) pendingStarts.push(blocks.outsideStart + tableStart);
+    const markerStart = possibleGoalMarkerStart(
+      outside,
+      blocks.outsideStart > 0 || state.atWordStart,
+    );
+    if (markerStart !== null) pendingStarts.push(blocks.outsideStart + markerStart);
   }
   if (pendingStarts.length === 0) {
     return { readyText: text, pendingText: "" };
@@ -498,5 +511,6 @@ export function streamingMarkdownStateAfter(
         },
       ),
     atLineStart: sentText.endsWith("\n"),
+    atWordStart: /\s$/u.test(sentText),
   };
 }

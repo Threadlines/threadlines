@@ -11,6 +11,7 @@ import {
   formatManagedGoalContinuePrompt,
   formatManagedGoalElapsed,
   formatManagedGoalStartPrompt,
+  withoutTrailingGoalMarker,
 } from "./ManagedThreadGoals.ts";
 
 const makeState = (overrides: Partial<ManagedGoalState> = {}): ManagedGoalState => ({
@@ -218,5 +219,26 @@ describe("ManagedThreadGoals", () => {
     const tail = appendManagedGoalReplyTail("x".repeat(9_000), MANAGED_GOAL_COMPLETE_MARKER);
     expect(tail.length).toBeLessThanOrEqual(8_192);
     expect(tail).toContain(MANAGED_GOAL_COMPLETE_MARKER);
+  });
+
+  it("leaves the marker that ends a reply out of its text, and only that one", () => {
+    for (const marker of [
+      MANAGED_GOAL_COMPLETE_MARKER,
+      MANAGED_GOAL_CANCELLED_MARKER,
+      "<!-- GOAL_BLOCKED: need a <key> -->",
+      "<!-- GOAL_BLOCKED -->",
+    ]) {
+      expect(withoutTrailingGoalMarker(`All green.\n\n${marker}\n`)).toBe("All green.");
+      expect(withoutTrailingGoalMarker(`All green. ${marker}`)).toBe("All green.");
+      expect(withoutTrailingGoalMarker(marker)).toBe("");
+      for (const text of [
+        `Ends with \`${marker}\``,
+        `${marker}\nStill working.`,
+        "```\n" + marker + "\n```",
+      ]) {
+        expect(withoutTrailingGoalMarker(text)).toBe(text);
+      }
+    }
+    expect(withoutTrailingGoalMarker("Kept. <!-- a note -->\n")).toBe("Kept. <!-- a note -->\n");
   });
 });
