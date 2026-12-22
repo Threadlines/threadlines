@@ -34,6 +34,7 @@ import type {
   OrchestrationWorkflowRun,
   OrchestrationSecretRequest,
   OrchestrationSettingsChangeRequest,
+  ThreadParticipantId,
 } from "@threadlines/contracts";
 import * as Context from "effect/Context";
 import type * as Option from "effect/Option";
@@ -137,6 +138,45 @@ export interface ProjectionThreadTurnStartGuard {
   readonly remoteOrigin?: OrchestrationThread["remoteOrigin"];
   readonly outsideOrigin?: OrchestrationThread["outsideOrigin"];
   readonly outsideWork?: OrchestrationThread["outsideWork"];
+}
+
+/** The parts of a thread that grow with its history. */
+type ThreadHistoryField =
+  | "messages"
+  | "activities"
+  | "proposedPlans"
+  | "checkpoints"
+  | "subagents"
+  | "pages"
+  | "workflowRuns"
+  | "commandRequests"
+  | "commandRuns";
+
+/**
+ * A thread as it stands now (its own fields, session and latest turn),
+ * without its history. The history fields are left out of the type, so code
+ * that needs them can't read an empty list by mistake.
+ */
+export type ProjectionThreadState = Omit<OrchestrationThread, ThreadHistoryField>;
+
+/** What `getThreadForTurnStart` read for the turn about to be sent. */
+export interface ProjectionTurnStartThread {
+  readonly thread: OrchestrationThread;
+  /**
+   * False when `thread` holds only the history this turn's prompt needs: its
+   * message, and what the agent has missed in a room. Read the thread again
+   * before using anything older.
+   */
+  readonly wholeHistory: boolean;
+  /** Whether the turn's message is the chat's first from the user. */
+  readonly first: boolean;
+  /**
+   * The device the agent's previous message came from, when `wholeHistory` is
+   * false and it can matter (see previousMessageSentFrom).
+   */
+  readonly previous: OrchestrationMessage["sentFrom"];
+  /** How many messages the chat holds, for usage analytics only. */
+  readonly messageCount: number;
 }
 
 /**
@@ -531,24 +571,51 @@ export interface ProjectionSnapshotQueryShape {
   /**
    * Read a single active thread detail snapshot by id. A move can include
    * an archived thread. Goal checks can skip history when no goal is stored.
+   * `messages: "recent"` reads only the newest `MAX_THREAD_MESSAGES`, the
+   * window the decider keeps; use it wherever older ones can't matter.
    */
   readonly getThreadDetailById: (
     threadId: ThreadId,
-    options?: { readonly includeArchived?: boolean; readonly requireGoal?: boolean },
+    options?: {
+      readonly includeArchived?: boolean;
+      readonly requireGoal?: boolean;
+      readonly messages?: "recent";
+    },
   ) => Effect.Effect<Option.Option<OrchestrationThread>, ProjectionRepositoryError>;
 
-  /** Send preparation only. Ordinary turns load only the requested message. */
+  /**
+   * Read a thread without its history. Its cost doesn't grow with the chat,
+   * so checks that run on every turn or session change use this. Call it
+   * through `readThreadState`, which covers services without it.
+   */
+  readonly getThreadStateById?: (
+    threadId: ThreadId,
+    options?: { readonly includeArchived?: boolean; readonly requireGoal?: boolean },
+  ) => Effect.Effect<Option.Option<ProjectionThreadState>, ProjectionRepositoryError>;
+
+  /**
+   * The agents a thread's own agent started. Telling whose event arrived, and
+   * settling the ones a turn left behind, needs nothing else of the history.
+   * Call it through `readThreadSubagents`.
+   */
+  readonly listThreadSubagents?: (
+    threadId: ThreadId,
+  ) => Effect.Effect<NonNullable<OrchestrationThread["subagents"]>, ProjectionRepositoryError>;
+
+  /**
+   * Send preparation only: the thread with the history `participantId`'s next
+   * prompt needs, or its recent history when that can't be told up front or
+   * the caller asks for it (`wholeHistory`).
+   */
   readonly getThreadForTurnStart?: (
     threadId: ThreadId,
     messageId: MessageId,
-  ) => Effect.Effect<
-    Option.Option<{
-      readonly thread: OrchestrationThread;
-      readonly first: boolean | undefined;
-      readonly previous: OrchestrationMessage["sentFrom"];
-    }>,
-    ProjectionRepositoryError
-  >;
+    options?: {
+      /** The agent the turn is for. Absent or null: the thread's own. */
+      readonly participantId?: ThreadParticipantId | null | undefined;
+      readonly wholeHistory?: boolean;
+    },
+  ) => Effect.Effect<Option.Option<ProjectionTurnStartThread>, ProjectionRepositoryError>;
 
   /**
    * Read every activity of one turn, in thread order. Thread detail keeps only

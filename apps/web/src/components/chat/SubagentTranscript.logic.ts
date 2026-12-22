@@ -14,6 +14,7 @@ import {
   activityStepFromWorkLogEntry,
   type ActivityStep,
 } from "./activitySteps";
+import { saysBackgrounded } from "./shellCommands";
 
 export interface SubagentTranscriptEntryLike {
   readonly id?: string | undefined;
@@ -277,6 +278,7 @@ function toolsItemSteps(item: SubagentTranscriptToolsItem): ReadonlyArray<Activi
     return item.output ? [activityStepForOrphanOutput(item.id, item.output)] : [];
   }
   const lone = item.tools.length === 1;
+  const wentToBackground = item.output !== null && saysBackgrounded(item.output);
   return item.tools.map((tool) =>
     activityStepFromTranscriptTool({
       id: tool.id,
@@ -285,6 +287,7 @@ function toolsItemSteps(item: SubagentTranscriptToolsItem): ReadonlyArray<Activi
       description: tool.description,
       output: lone ? (item.output ?? undefined) : undefined,
       failed: lone && item.outputFailed,
+      wentToBackground,
     }),
   );
 }

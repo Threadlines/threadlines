@@ -223,12 +223,13 @@ const make = Effect.gen(function* () {
         .filter((checkpoint) => checkpoint.checkpointTurnCount > input.turnCount)
         .toSorted((left, right) => left.checkpointTurnCount - right.checkpointTurnCount);
       // Per turn: its completion snapshot, then the two refs its starting
-      // snapshot can be under (by count, or by turn id on older threads).
+      // snapshot can be under. The one by turn id wins: it is only taken when
+      // the one by count is missing or left over from an earlier request.
       const snapshotsOf = (checkpoint: RevertCheckpointContext) =>
         [
           checkpoint.checkpointRef,
-          checkpointPreTurnRefForThreadTurnCount(input.threadId, checkpoint.checkpointTurnCount),
           checkpointPreTurnRefForThreadTurn(input.threadId, checkpoint.turnId),
+          checkpointPreTurnRefForThreadTurnCount(input.threadId, checkpoint.checkpointTurnCount),
         ] as const;
       const [targetTakenIn = "unknown", ...undoneTakenIn] =
         yield* checkpointStore.checkpointCheckouts({
@@ -342,8 +343,17 @@ const make = Effect.gen(function* () {
               ? input.targetCheckpointRef
               : (input.checkpoints.find((entry) => entry.checkpointTurnCount === turnCount - 1)
                   ?.checkpointRef ?? checkpointRefForThreadTurn(input.threadId, turnCount - 1));
-          let [preTurnCommit, previousCommit] = yield* Effect.all(
+          const [turnIdCommit, turnCountCommit, previousCommit] = yield* Effect.all(
             [
+              checkpoint
+                ? checkpointStore.resolveCheckpointCommit({
+                    cwd: input.cwd,
+                    checkpointRef: checkpointPreTurnRefForThreadTurn(
+                      input.threadId,
+                      checkpoint.turnId,
+                    ),
+                  })
+                : Effect.succeed(null),
               checkpointStore.resolveCheckpointCommit({
                 cwd: input.cwd,
                 checkpointRef: checkpointPreTurnRefForThreadTurnCount(input.threadId, turnCount),
@@ -356,12 +366,7 @@ const make = Effect.gen(function* () {
             ],
             { concurrency: "unbounded" },
           );
-          if (!preTurnCommit && checkpoint) {
-            preTurnCommit = yield* checkpointStore.resolveCheckpointCommit({
-              cwd: input.cwd,
-              checkpointRef: checkpointPreTurnRefForThreadTurn(input.threadId, checkpoint.turnId),
-            });
-          }
+          const preTurnCommit = turnIdCommit ?? turnCountCommit;
           if (!preTurnCommit || !previousCommit || previousCommit === preTurnCommit) {
             return [] as ReadonlyArray<string>;
           }
@@ -535,13 +540,13 @@ const make = Effect.gen(function* () {
         const postCommit = yield* resolveCommitCached(checkpoint.checkpointRef);
         const preCommit =
           (yield* resolveCommitCached(
+            checkpointPreTurnRefForThreadTurn(context.threadId, checkpoint.turnId),
+          )) ??
+          (yield* resolveCommitCached(
             checkpointPreTurnRefForThreadTurnCount(
               context.threadId,
               checkpoint.checkpointTurnCount,
             ),
-          )) ??
-          (yield* resolveCommitCached(
-            checkpointPreTurnRefForThreadTurn(context.threadId, checkpoint.turnId),
           ));
         if (!postCommit || !preCommit) {
           steps = null;

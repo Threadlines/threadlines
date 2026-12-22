@@ -89,9 +89,10 @@ const make = Effect.gen(function* () {
   const checkpointStore = yield* CheckpointStore;
 
   // A single turn's change starts from the snapshot taken just before that
-  // turn ran, when one was kept (by turn count, then by turn id), so writes
-  // between turns never show as the turn's own. Any wider range starts from
-  // the previous turn's end.
+  // turn ran, when one was kept, so writes between turns never show as the
+  // turn's own. One under the turn's id was taken because the one by count was
+  // missing or left over from an earlier request, so it wins. Any wider range
+  // starts from the previous turn's end.
   const resolveSingleTurnFromRef = Effect.fn("CheckpointDiffQuery.resolveSingleTurnFromRef")(
     function* (input: {
       readonly threadId: ThreadId;
@@ -99,31 +100,20 @@ const make = Effect.gen(function* () {
       readonly toCheckpoint: OrchestrationCheckpointSummary;
       readonly fallback: CheckpointRef;
     }) {
-      const preTurnCountCheckpointRef = checkpointPreTurnRefForThreadTurnCount(
-        input.threadId,
-        input.toCheckpoint.checkpointTurnCount,
+      const candidates = [
+        checkpointPreTurnRefForThreadTurn(input.threadId, input.toCheckpoint.turnId),
+        checkpointPreTurnRefForThreadTurnCount(
+          input.threadId,
+          input.toCheckpoint.checkpointTurnCount,
+        ),
+      ];
+      const kept = yield* Effect.forEach(
+        candidates,
+        (checkpointRef) =>
+          checkpointStore.hasCheckpointRef({ cwd: input.workspaceCwd, checkpointRef }),
+        { concurrency: "unbounded" },
       );
-      if (
-        yield* checkpointStore.hasCheckpointRef({
-          cwd: input.workspaceCwd,
-          checkpointRef: preTurnCountCheckpointRef,
-        })
-      ) {
-        return preTurnCountCheckpointRef;
-      }
-      const preTurnCheckpointRef = checkpointPreTurnRefForThreadTurn(
-        input.threadId,
-        input.toCheckpoint.turnId,
-      );
-      if (
-        yield* checkpointStore.hasCheckpointRef({
-          cwd: input.workspaceCwd,
-          checkpointRef: preTurnCheckpointRef,
-        })
-      ) {
-        return preTurnCheckpointRef;
-      }
-      return input.fallback;
+      return candidates.find((_, index) => kept[index]) ?? input.fallback;
     },
   );
 

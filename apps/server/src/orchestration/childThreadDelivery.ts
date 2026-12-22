@@ -372,7 +372,7 @@ export function childDeliveryForEndedTurn(input: {
  * start, or the one bound to this turn), are kept.
  */
 export function staleOwedReports(
-  child: OrchestrationThread,
+  child: Pick<OrchestrationThread, "id" | "title" | "childRequests">,
   keep: { readonly turnId: TurnId; readonly messageIds: ReadonlyArray<MessageId> },
 ): ReadonlyArray<ChildReportDelivery> {
   return (child.childRequests.owedReports ?? [])
@@ -515,7 +515,7 @@ export function childDeliveryForQuietCandidate(
  * turn since the answer so far, nothing running, nothing owed, nothing queued.
  */
 export function isQuietCandidate(
-  child: OrchestrationThread,
+  child: Pick<OrchestrationThread, "session" | "latestTurn" | "verification" | "queuedFollowUps">,
   request: ChildDeliveryRequest,
 ): boolean {
   const session = child.session;

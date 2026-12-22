@@ -449,7 +449,7 @@ function settleSupersededRunningCommandEntry(
   if (!supersededRunningCommandEntryIds.has(entry.id)) {
     return entry;
   }
-  return { ...entry, executionState: "completed", endUnseen: true };
+  return { ...entry, executionState: "completed", unfinished: "running" };
 }
 
 function deriveTerminalAssistantMessageIds(timelineEntries: ReadonlyArray<TimelineEntry>) {
@@ -2015,7 +2015,7 @@ function summarizeTurnWork(
               command: entry.command,
               cwd: entry.commandCwd,
               failed: entry.executionState === "failed",
-              endUnseen: entry.endUnseen,
+              unfinished: entry.unfinished !== undefined,
               output: entry.outputPreview,
             })
           : null;
