@@ -385,6 +385,28 @@ function buildAddProjectRemoteSourceReadiness(
       };
       continue;
     }
+    // With only self-hosted sign-ins and none of them reachable, browsing would
+    // quietly look on github.com or gitlab.com instead.
+    const uncheckedHosts = [
+      ...Option.toArray(provider.auth.host),
+      ...(provider.auth.accounts ?? [])
+        .filter((account) => account.status === "unknown")
+        .map((account) => account.host),
+    ];
+    if (
+      (kind === "github" || kind === "gitlab") &&
+      provider.auth.status === "unknown" &&
+      uncheckedHosts.length > 0 &&
+      !uncheckedHosts.includes(defaultSourceControlHost(kind) ?? "")
+    ) {
+      readiness[source] = {
+        ready: false,
+        hint:
+          Option.getOrNull(provider.auth.detail) ??
+          `Couldn't reach your ${provider.label} host. Open Settings -> Source Control to check again.`,
+      };
+      continue;
+    }
     if (kind === "gitea" && authenticatedHostsForProvider(discovery, "gitea").length === 0) {
       readiness[source] = {
         ready: false,

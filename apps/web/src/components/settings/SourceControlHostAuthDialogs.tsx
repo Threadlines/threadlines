@@ -60,6 +60,9 @@ function GitHubHostAuthForm({
       : normalizeSourceControlAuthHost(trimmedHost);
   const hostInvalid = trimmedHost.length > 0 && normalizedHost === null;
   const browserHostReady = normalizedHost !== null;
+  const { githubAuth } = useSourceControlSetup({ environmentId });
+  const browserSignInRunning =
+    githubAuth.status === "running" && (githubAuth.host ?? "github.com") === normalizedHost;
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -141,26 +144,27 @@ function GitHubHostAuthForm({
 
         {method === "browser" ? (
           <div className="space-y-3 rounded-lg bg-muted/50 px-3.5 py-3">
-            <p className="text-xs text-muted-foreground">
-              {browserHostReady ? (
-                <>
-                  Starts a device-code sign-in for{" "}
-                  <span className="font-mono text-foreground">{normalizedHost}</span> and opens the
-                  verification page in your browser.
-                </>
-              ) : (
-                "Enter a hostname above to start a browser device-code sign-in."
-              )}
-            </p>
+            {browserSignInRunning ? null : (
+              <p className="text-xs text-muted-foreground">
+                {browserHostReady ? (
+                  <>
+                    Opens <span className="font-mono text-foreground">{normalizedHost}</span> in
+                    your browser and gives you a one-time code to enter there.
+                  </>
+                ) : (
+                  "Enter a hostname above to sign in with your browser."
+                )}
+              </p>
+            )}
             {browserHostReady ? (
-              <div className="flex justify-start">
-                <GitHubSignInAction
-                  environmentId={environmentId}
-                  host={normalizedHost}
-                  buttonLabel="Start browser sign-in"
-                  onSucceeded={onClose}
-                />
-              </div>
+              <GitHubSignInAction
+                environmentId={environmentId}
+                host={normalizedHost}
+                buttonLabel="Start browser sign-in"
+                align="start"
+                panelClassName="bg-transparent p-0"
+                onSucceeded={onClose}
+              />
             ) : null}
           </div>
         ) : (
@@ -909,11 +913,13 @@ function AzureDevOpsHostAuthForm({
 
         {effectiveMethod === "browser" ? (
           <div className="space-y-3 rounded-lg bg-muted/50 px-3.5 py-3">
-            <p className="text-xs text-muted-foreground">
-              Sign in to Azure CLI with Microsoft Entra ID using a browser device code. Unlocks
-              repository browsing across organizations, pull requests, inline diffs, automation, and
-              Azure Boards.
-            </p>
+            {browserSignInRunning ? null : (
+              <p className="text-xs text-muted-foreground">
+                Sign in to Azure CLI with Microsoft Entra ID using a browser device code. Unlocks
+                repository browsing across organizations, pull requests, inline diffs, automation,
+                and Azure Boards.
+              </p>
+            )}
             {isEnvPatActive ? (
               <p className="text-xs text-muted-foreground">
                 <code className="font-mono text-foreground">AZURE_DEVOPS_EXT_PAT</code> is set on
@@ -924,6 +930,7 @@ function AzureDevOpsHostAuthForm({
               environmentId={environmentId}
               buttonLabel="Start browser sign-in"
               align="start"
+              panelClassName="bg-transparent p-0"
               onSucceeded={onClose}
             />
           </div>

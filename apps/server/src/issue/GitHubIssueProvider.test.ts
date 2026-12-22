@@ -125,6 +125,54 @@ describe("GitHubIssueProvider", () => {
       }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("says a host couldn't be reached instead of asking for a sign-in", () =>
+    Effect.gen(function* () {
+      // gh can't name an environment token's account while it's offline.
+      const offline = (host: string, login: string) => ({
+        state: "error",
+        active: true,
+        host,
+        login,
+        error: `Get "https://${host}/": dial tcp: lookup ${host}: no such host`,
+      });
+      mockExecute.mockImplementation(() =>
+        Effect.succeed(
+          processOutput(
+            JSON.stringify({
+              hosts: {
+                "github.com": [offline("github.com", "")],
+                "ghe.corp.internal": [offline("ghe.corp.internal", "will-ent")],
+              },
+            }),
+          ),
+        ),
+      );
+
+      const provider = yield* GitHubIssueProvider.make();
+      const accounts = yield* provider.discoverAccounts({
+        cwd: "/tmp",
+        workspaceHosts: ["github.com", "ghe.corp.internal"],
+      });
+
+      expect(accounts).toEqual([
+        {
+          provider: "github",
+          host: "ghe.corp.internal",
+          account: "will-ent",
+          status: "failed",
+          detail: "Couldn't reach ghe.corp.internal (no such host).",
+        },
+        {
+          provider: "github",
+          host: "github.com",
+          account: null,
+          status: "failed",
+          detail: "Couldn't reach github.com (no such host).",
+        },
+      ]);
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("passes per-account GH_TOKEN via env and paginates maintained repos exhaustively", () =>
     Effect.gen(function* () {
       mockExecute.mockImplementation((input) => {

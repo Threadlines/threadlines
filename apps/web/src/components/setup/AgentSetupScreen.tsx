@@ -80,6 +80,7 @@ import {
 } from "../settings/providerEnablement";
 import { getProviderVersionLabel } from "../settings/providerStatus";
 import { ProviderUpdatePopover } from "../settings/ProviderUpdatePopover";
+import { SignInCheckAgainAction } from "../settings/SignInCheckAgainAction";
 import { useProviderConnectFlow } from "../settings/useProviderConnectFlow";
 import {
   useProviderUpdateRunner,
@@ -461,9 +462,15 @@ function gitVersionLabel(raw: string | null): string | null {
 
 function SourceControlRows({ environmentId }: { readonly environmentId: EnvironmentId | null }) {
   const { data } = useSourceControlDiscovery({ environmentId });
-  useSourceControlSetup({ environmentId });
+  const { githubAuth } = useSourceControlSetup({ environmentId });
   const git = data?.versionControlSystems.find((item) => item.kind === "git");
   const github = data?.sourceControlProviders.find((item) => item.kind === "github");
+  const githubUnchecked = github?.status === "available" && github.auth.status === "unknown";
+  const githubCodeShown =
+    github?.status === "available" &&
+    github.auth.status !== "authenticated" &&
+    githubAuth.status === "running" &&
+    (githubAuth.host ?? "github.com") === "github.com";
   return (
     <>
       {git ? (
@@ -506,7 +513,13 @@ function SourceControlRows({ environmentId }: { readonly environmentId: Environm
           icon={<GitHubIcon className="size-4 text-muted-foreground" aria-hidden />}
           name="GitHub"
           label="Optional"
-          status="Lets agents open pull requests and read issues."
+          status={
+            githubUnchecked
+              ? (Option.getOrNull(github.auth.detail) ?? "Couldn't reach GitHub.")
+              : "Lets agents open pull requests and read issues."
+          }
+          tone={githubUnchecked ? "warning" : "none"}
+          actionsBelow={githubCodeShown}
           actions={
             github.status !== "available" ? (
               github.versionAdvisory ? (
@@ -529,6 +542,8 @@ function SourceControlRows({ environmentId }: { readonly environmentId: Environm
                 <SourceControlToolProgress target="github-cli" environmentId={environmentId} />
                 {github.auth.status === "authenticated" ? (
                   <GitHubSignInStatus environmentId={environmentId} />
+                ) : githubUnchecked && !githubCodeShown ? (
+                  <SignInCheckAgainAction service="GitHub" environmentId={environmentId} />
                 ) : (
                   <GitHubSignInAction
                     key={environmentId ?? "primary"}

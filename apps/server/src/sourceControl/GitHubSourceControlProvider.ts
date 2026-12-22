@@ -25,6 +25,7 @@ import {
 import * as GitHubPullRequests from "./gitHubPullRequests.ts";
 import * as SourceControlProvider from "./SourceControlProvider.ts";
 import * as SourceControlProviderDiscovery from "./SourceControlProviderDiscovery.ts";
+import { tooSlowDetail } from "./unansweredHost.ts";
 const isSourceControlProviderError = Schema.is(SourceControlProviderError);
 
 const MERGED_SAMPLE_FETCH_MULTIPLIER = 4;
@@ -142,7 +143,11 @@ function toGitHubProviderAccounts(
   return sortGitHubAuthAccounts(accounts).map((entry) => ({
     host: entry.host,
     account: Option.some(entry.account),
-    status: entry.authenticated ? ("authenticated" as const) : ("unauthenticated" as const),
+    status: entry.authenticated
+      ? ("authenticated" as const)
+      : entry.unreachable
+        ? ("unknown" as const)
+        : ("unauthenticated" as const),
     active: entry.active,
     ...(entry.preferredProtocol !== null ? { preferredProtocol: entry.preferredProtocol } : {}),
     source: entry.source ?? "cli",
@@ -177,7 +182,28 @@ function parseGitHubAuth(input: SourceControlProviderDiscovery.SourceControlAuth
     });
   }
 
-  const failedAccount = authStatus.accounts.find((entry) => entry.active) ?? authStatus.accounts[0];
+  // Nobody was signed out: the host just couldn't be asked. A github.com
+  // sign-in that GitHub did refuse still needs signing in again, whatever
+  // another host is up to.
+  const refusedAccount = sortedAccounts.find(
+    (entry) => entry.host === "github.com" && !entry.unreachable,
+  );
+  const unreachableHosts = [...(authStatus.unreachableHosts ?? [])];
+  const unreachable =
+    unreachableHosts.find(([entryHost]) => entryHost === "github.com") ?? unreachableHosts[0];
+  if (unreachable && !refusedAccount) {
+    return SourceControlProviderDiscovery.providerAuth({
+      status: "unknown",
+      host: unreachable[0],
+      detail: unreachable[1],
+      ...(accounts !== undefined ? { accounts } : {}),
+    });
+  }
+
+  const failedAccount =
+    (unreachable ? refusedAccount : undefined) ??
+    authStatus.accounts.find((entry) => entry.active) ??
+    authStatus.accounts[0];
   if (authStatus.parsed) {
     return SourceControlProviderDiscovery.providerAuth({
       status: "unauthenticated",
@@ -234,6 +260,9 @@ export const discovery = {
   authArgs: ["auth", "status", "--json", "hosts"],
   env: THREADLINES_GITHUB_CLI_ENV,
   parseAuth: parseGitHubAuth,
+  // gh goes online only for sign-ins it has saved, so running out of time
+  // means there is one, not that anyone is signed out.
+  authTimedOutDetail: tooSlowDetail("GitHub"),
   refineUnknownRemote: refineUnknownGitHubRemote,
   installHint:
     "Install the GitHub command-line tool (`gh`) via https://cli.github.com/ or your package manager (for example `brew install gh`).",

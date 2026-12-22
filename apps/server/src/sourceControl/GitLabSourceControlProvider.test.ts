@@ -154,6 +154,92 @@ selfhosted
   );
 });
 
+// What glab 1.140 prints for each case. It exits 1 for all of them.
+const glabHost = (
+  host: string,
+  error: string,
+  token = "✓ Token found in configuration file (plaintext): **************************",
+) =>
+  `${host}
+  x ${host}: API call failed: ${error}
+  ✓ Git operations for ${host} configured to use https protocol.
+  ✓ REST API Endpoint: https://${host}/api/v4/
+  ${token}
+`;
+const glabLookupFailure = (host: string) =>
+  `Get "https://${host}/api/v4/user": dial tcp: lookup ${host}: no such host`;
+const glabRefusal = (host: string) =>
+  `GET https://${host}/api/v4/user: 401 {message: 401 Unauthorized}`;
+const NO_GLAB_TOKEN = "! No token found (checked config file, keyring, and environment variables).";
+
+it.each([
+  {
+    name: "a failed lookup",
+    hosts: [glabHost("gitlab.com", glabLookupFailure("gitlab.com"))],
+    status: "unknown",
+    detail: "Couldn't reach gitlab.com (no such host).",
+    accounts: ["unknown"],
+  },
+  {
+    name: "GitLab being down",
+    hosts: [
+      glabHost(
+        "gitlab.com",
+        "GET https://gitlab.com/api/v4/user: 503 {message: 503 Service Unavailable}",
+      ),
+    ],
+    status: "unknown",
+    detail: "gitlab.com returned an error (HTTP 503).",
+    accounts: ["unknown"],
+  },
+  {
+    name: "a refused token",
+    hosts: [glabHost("gitlab.com", glabRefusal("gitlab.com"))],
+    status: "unauthenticated",
+    accounts: ["unauthenticated"],
+  },
+  {
+    name: "no token while offline",
+    hosts: [glabHost("gitlab.com", glabLookupFailure("gitlab.com"), NO_GLAB_TOKEN)],
+    status: "unauthenticated",
+    accounts: ["unauthenticated"],
+  },
+  {
+    name: "a self-hosted sign-in while offline, with none on gitlab.com",
+    hosts: [
+      glabHost("gitlab.com", glabLookupFailure("gitlab.com"), NO_GLAB_TOKEN),
+      glabHost("gitlab.acme.internal", glabLookupFailure("gitlab.acme.internal")),
+    ],
+    status: "unknown",
+    detail: "Couldn't reach gitlab.acme.internal (no such host).",
+    accounts: ["unauthenticated", "unknown"],
+  },
+  {
+    name: "gitlab.com refusing the token while a self-hosted one is offline",
+    hosts: [
+      glabHost("gitlab.com", glabRefusal("gitlab.com")),
+      glabHost("gitlab.acme.internal", glabLookupFailure("gitlab.acme.internal")),
+    ],
+    status: "unauthenticated",
+    accounts: ["unauthenticated", "unknown"],
+  },
+])("only calls a saved GitLab sign-in signed out when GitLab refused it: $name", (testCase) => {
+  const auth = GitLabSourceControlProvider.discovery.parseAuth({
+    exitCode: ChildProcessSpawner.ExitCode(1),
+    stdout: "",
+    stderr: testCase.hosts.join(""),
+  });
+
+  assert.strictEqual(auth.status, testCase.status);
+  if (testCase.detail !== undefined) {
+    assert.strictEqual(Option.getOrNull(auth.detail), testCase.detail);
+  }
+  assert.deepStrictEqual(
+    auth.accounts?.map((account) => account.status),
+    testCase.accounts,
+  );
+});
+
 it("populates all parsed GitLab hosts and flags truncated output as unknown", () => {
   const auth = GitLabSourceControlProvider.discovery.parseAuth({
     exitCode: ChildProcessSpawner.ExitCode(1),

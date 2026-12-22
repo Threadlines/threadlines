@@ -77,6 +77,41 @@ describe("GitLabIssueProvider", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("says a host couldn't be reached instead of asking for a sign-in", () =>
+    Effect.gen(function* () {
+      const lookupFailure = (host: string) =>
+        `  x ${host}: API call failed: Get "https://${host}/api/v4/user": dial tcp: lookup ${host}: no such host`;
+      mockExecute.mockImplementation(() =>
+        Effect.succeed(
+          processOutput(
+            "",
+            1,
+            [
+              "gitlab.com",
+              lookupFailure("gitlab.com"),
+              "  ! No token found (checked config file, keyring, and environment variables).",
+              "gitlab.corp.internal",
+              lookupFailure("gitlab.corp.internal"),
+              "  ✓ Token found in configuration file (plaintext): **************************",
+            ].join("\n"),
+          ),
+        ),
+      );
+
+      const provider = yield* GitLabIssueProvider.make();
+      const accounts = yield* provider.discoverAccounts({
+        cwd: "/tmp",
+        workspaceHosts: ["gitlab.corp.internal"],
+      });
+
+      expect(accounts.map(({ host, status }) => ({ host, status }))).toEqual([
+        { host: "gitlab.com", status: "unauthenticated" },
+        { host: "gitlab.corp.internal", status: "failed" },
+      ]);
+      expect(accounts[1]?.detail).toBe("Couldn't reach gitlab.corp.internal (no such host).");
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("queries maintained projects individually and never sends scope=all", () =>
     Effect.gen(function* () {
       const seenPaths: string[] = [];

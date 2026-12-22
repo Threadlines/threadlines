@@ -399,7 +399,12 @@ export function ReportProblemDialogContent({
           onClose={onClose}
         />
         <Button
-          variant={canPost ? "outline" : "default"}
+          // The sign-in's own button leads while its code waits to be used.
+          variant={
+            canPost || (account.status === "signedOut" && githubAuth.status === "running")
+              ? "outline"
+              : "default"
+          }
           disabled={posting}
           onClick={() => void finishOnGitHub()}
         >

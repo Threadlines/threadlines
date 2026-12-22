@@ -4,11 +4,13 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { ChildProcessSpawner } from "effect/process";
-import { VcsProcessExitError } from "@threadlines/contracts";
+import { VcsProcessExitError, VcsProcessTimeoutError } from "@threadlines/contracts";
 
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as GitHubCli from "./GitHubCli.ts";
 import * as GitHubSourceControlProvider from "./GitHubSourceControlProvider.ts";
+import * as GitLabSourceControlProvider from "./GitLabSourceControlProvider.ts";
+import { probeSourceControlProvider } from "./SourceControlProviderDiscovery.ts";
 
 import { parseGitHubAuthStatus } from "./gitHubAuthStatus.ts";
 
@@ -655,6 +657,174 @@ it("parses GitHub auth status accounts by host and active state", () => {
     },
   );
 });
+
+// The error lines are what gh 2.108 prints for each case.
+it.each([
+  {
+    name: "a failed lookup",
+    account: {
+      state: "error",
+      login: "octocat",
+      error: `Get "https://api.github.com/": dial tcp: lookup api.github.com: no such host`,
+    },
+    status: "unknown",
+    detail: "Couldn't reach github.com (no such host).",
+    accounts: ["unknown"],
+  },
+  {
+    name: "a timeout",
+    account: { state: "timeout", login: "octocat" },
+    status: "unknown",
+    detail: "github.com took too long to answer.",
+    accounts: ["unknown"],
+  },
+  {
+    name: "GitHub being down",
+    account: {
+      state: "error",
+      login: "octocat",
+      error: "HTTP 503: Service Unavailable (https://api.github.com/)",
+    },
+    status: "unknown",
+    detail: "github.com returned an error (HTTP 503).",
+    accounts: ["unknown"],
+  },
+  {
+    name: "an environment token whose login gh couldn't look up",
+    account: {
+      state: "error",
+      login: "",
+      tokenSource: "GH_TOKEN",
+      error: `Post "https://api.github.com/graphql": dial tcp 127.0.0.1:1: connect: connection refused`,
+    },
+    status: "unknown",
+    detail: "Couldn't reach github.com (connection refused).",
+    accounts: [],
+  },
+  {
+    name: "a refused token",
+    account: {
+      state: "error",
+      login: "octocat",
+      error: "HTTP 401: Bad credentials (https://api.github.com/)",
+    },
+    status: "unauthenticated",
+    detail: "HTTP 401: Bad credentials (https://api.github.com/)",
+    accounts: ["unauthenticated"],
+  },
+])("only calls a saved GitHub sign-in signed out when GitHub refused it: $name", (testCase) => {
+  const auth = GitHubSourceControlProvider.discovery.parseAuth(
+    processResult(
+      JSON.stringify({
+        hosts: { "github.com": [{ active: true, host: "github.com", ...testCase.account }] },
+      }),
+    ),
+  );
+
+  assert.strictEqual(auth.status, testCase.status);
+  assert.strictEqual(Option.getOrNull(auth.host), "github.com");
+  assert.strictEqual(Option.getOrNull(auth.detail), testCase.detail);
+  assert.deepStrictEqual(
+    auth.accounts?.map((account) => account.status),
+    testCase.accounts,
+  );
+});
+
+it.each([
+  {
+    name: "github.com refused the sign-in",
+    gitHub: { state: "error", error: "HTTP 401: Bad credentials (https://api.github.com/)" },
+    status: "unauthenticated",
+    detail: "HTTP 401: Bad credentials (https://api.github.com/)",
+    accounts: ["unauthenticated", "unknown"],
+  },
+  {
+    name: "github.com is signed in",
+    gitHub: { state: "success" },
+    status: "authenticated",
+    detail: null,
+    accounts: ["authenticated", "unknown"],
+  },
+])("keeps github.com's own answer when an Enterprise host is offline: $name", (testCase) => {
+  const auth = GitHubSourceControlProvider.discovery.parseAuth(
+    processResult(
+      JSON.stringify({
+        hosts: {
+          "ghe.corp.internal": [
+            {
+              state: "error",
+              active: true,
+              host: "ghe.corp.internal",
+              login: "octo-corp",
+              error: `Get "https://ghe.corp.internal/api/v3/": dial tcp: lookup ghe.corp.internal: no such host`,
+            },
+          ],
+          "github.com": [
+            { active: true, host: "github.com", login: "octocat", ...testCase.gitHub },
+          ],
+        },
+      }),
+    ),
+  );
+
+  assert.strictEqual(auth.status, testCase.status);
+  assert.strictEqual(Option.getOrNull(auth.host), "github.com");
+  assert.strictEqual(Option.getOrNull(auth.detail), testCase.detail);
+  assert.deepStrictEqual(
+    auth.accounts?.map((account) => account.status),
+    testCase.accounts,
+  );
+});
+
+it("names github.com first when several hosts are offline", () => {
+  const offline = (host: string) => [
+    { state: "error", active: true, host, login: "", error: `Get "https://${host}/": EOF` },
+  ];
+  const auth = GitHubSourceControlProvider.discovery.parseAuth(
+    processResult(
+      JSON.stringify({
+        hosts: {
+          "ghe.corp.internal": offline("ghe.corp.internal"),
+          "github.com": offline("github.com"),
+        },
+      }),
+    ),
+  );
+
+  assert.strictEqual(auth.status, "unknown");
+  assert.strictEqual(Option.getOrNull(auth.host), "github.com");
+  assert.strictEqual(Option.getOrNull(auth.detail), "Couldn't reach github.com (EOF).");
+});
+
+it.effect.each([
+  { spec: GitHubSourceControlProvider.discovery, detail: "GitHub took too long to answer." },
+  { spec: GitLabSourceControlProvider.discovery, detail: "GitLab took too long to answer." },
+])("says $spec.label took too long when the sign-in check runs out of time", ({ spec, detail }) =>
+  Effect.gen(function* () {
+    const item = yield* probeSourceControlProvider({
+      spec,
+      cwd: "/repo",
+      commandAvailable: () => true,
+      process: {
+        run: (input) =>
+          input.args[0] === "auth"
+            ? Effect.fail(
+                new VcsProcessTimeoutError({
+                  operation: input.operation,
+                  command: input.command,
+                  cwd: input.cwd,
+                  timeoutMs: 5_000,
+                }),
+              )
+            : Effect.succeed(processResult(`${spec.executable} version 2.108.0 (2026-12-01)\n`)),
+      },
+    });
+
+    assert.strictEqual(item.status, "available");
+    assert.strictEqual(item.auth.status, "unknown");
+    assert.strictEqual(Option.getOrNull(item.auth.detail), detail);
+  }),
+);
 
 it.effect("samples merged pull requests written by people, newest first", () =>
   Effect.gen(function* () {
