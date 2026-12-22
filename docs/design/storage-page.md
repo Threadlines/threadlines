@@ -1,12 +1,12 @@
-# Storage in Fleet: build plan
+# Storage in Fleet
 
-Status: being built. Revised after two independent reviews (GPT-6.3-Astra and Gemini Neon).
+Status: built. This is the plan it was built from, updated where the build went another way. "What the build changed" lists those places.
 
 ## Goal
 
-Show what fills each computer's disk, clear what is safe to clear, and do it from any computer in the fleet. The approved mockup is the design: a free-space line in the Computers list, a Storage section on the computer's page, and a Storage page with a used-space bar, "Safe to clear", "Check first" and "Automatic cleanup".
+Show what fills each computer's disk, clear what is safe to clear, and do it from any computer in the fleet. The design: a free-space line in the Computers list, a Storage section on the computer's page, and a Storage page with a used-space bar, "Safe to clear", "Check first" and "Automatic cleanup".
 
-Measured on Dec 22 2026:
+Measured on two development machines in December 2026:
 
 |                                    | Windows PC          | Mac                          |
 | ---------------------------------- | ------------------- | ---------------------------- |
@@ -17,7 +17,20 @@ Measured on Dec 22 2026:
 
 This is one build. The steps below are an order of work, not separate releases.
 
-## What exists and what is missing
+## What the build changed
+
+- **Electron and `.asar` files.** Inside the desktop app, Node's file functions treat an `.asar` file as a folder, so deleting an installed Electron failed. The server uses Node's plain functions for every deletion, and the scan workers turn the `.asar` handling off.
+- **Whole worktrees with secrets in tool folders.** Storing a worktree looks for personal files inside its tool folders too, as clearing does.
+- **An edited setup script.** A worktree remembers which setup script it ran. If the script changed since, restoring the worktree never starts it by itself. The stored record says `changed` in place of the script's hash.
+- **Windows programs, also before storing.** The rename check runs before a whole worktree is stored, not only before a clear.
+- **Reviews.** A code review that starts in a stored worktree restores it first, as a message does.
+- **A clear that a restart cut short.** The job says so, and the next visit to the page scans again even when the last scan is recent.
+- **Caches need proof.** uv's folder must hold its `CACHEDIR.TAG`, and each Playwright browser its `INSTALLATION_COMPLETE`. Anything else stays.
+- **The drive offer.** It tries each roomier drive in order and checks the chosen one again when the user accepts.
+- **A project someone works in.** While a program, agent or terminal is open in a project folder, its build files are not listed under "Build files in your project folders".
+- **Server speed during a scan.** Reading 18.3 million files on the Mac took 347 seconds, and the server was never held up for more than 3 ms.
+
+## What existed before
 
 - `WorktreeAutoCleanupSweeper` removes whole worktrees. It requires a clean, unlocked, named branch whose commits are merged. It cannot clear build files and keep the checkout. That operation is new.
 - `rebuildableIgnoredPaths.ts` already recognises `node_modules`, `target`, `dist` and tool caches, and looks for keys, databases and `.env` files inside plainly named output folders. Its answer covers the whole worktree: one unknown ignored file rejects everything.
@@ -172,7 +185,7 @@ Today's computer route renders its view directly, so the Storage route must sit 
 
 ### Leftover worktree folders on Windows
 
-The Windows PC has 53 worktree folders in the badcode project that Git no longer lists. They hold 83,946 folders and 167,659 junctions, and no files. Each belongs to an archived thread.
+The Windows PC had 53 worktree folders that Git no longer lists. They hold folders and junctions, and no files. Each belongs to an archived thread.
 
 **Cause.** pnpm fills `node_modules` with junctions, and Git for Windows mishandles them in `git worktree remove`. From 2.54 it skips them, leaves the folders around them and exits 0. Before 2.54 its source shows it going into them and deleting what they point to. `removeWorktreeUnlocked` took exit 0 as finished, and the cleanup dialog did not delete ignored folders before calling Git, as the sweeper does.
 
@@ -212,4 +225,4 @@ The Windows PC has 53 worktree folders in the badcode project that Git no longer
 2. Is it fine to leave out database compaction? Recommended: yes, for 1.4 GB.
 3. Should the Windows deletion fix ship first, as its own change? Recommended: yes. It affects the cleanup dialog today.
 
-Will agreed to all three on Dec 22 2026.
+All three were agreed on Dec 22 2026.
