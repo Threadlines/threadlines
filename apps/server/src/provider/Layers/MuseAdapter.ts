@@ -388,6 +388,9 @@ interface SessionContext {
   host: HostState | undefined;
   nextGeneration: number;
   model: string | undefined;
+  /** The effort of turns Muse starts itself, as a goal's are; null is its
+   *  default, and undefined is not known. */
+  effort: string | null | undefined;
   pendingSeed: string | undefined;
   /** Threadlines' instructions still have to reach this conversation. */
   instructionsPending: boolean;
@@ -438,6 +441,13 @@ interface SessionContext {
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** The effort a reopened session still holds for its own turns. Muse can leave
+ *  the snapshot out of a long conversation, which then says nothing. */
+const savedEffort = (session: MuseSessionResult): string | null | undefined => {
+  const snapshot = session.history?.snapshot;
+  return snapshot ? (snapshot.state.reasoningEffort?.reasoningEffort ?? null) : undefined;
+};
 
 /** The session's resume cursor: its Muse conversation, and the brief's hash it holds. */
 const museResumeCursor = (ctx: {
@@ -2669,6 +2679,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             });
           }
           if (session.session.modelId) ctx.model = session.session.modelId;
+          ctx.effort = input.mode.kind === "new" ? null : savedEffort(session);
           const state: HostState = {
             generation,
             host,
@@ -2975,6 +2986,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             host: undefined,
             nextGeneration: 1,
             model: boundSelection?.model,
+            effort: null,
             pendingSeed: undefined,
             instructionsPending: true,
             projectBrief: { text: undefined, hash: undefined },
@@ -3202,6 +3214,34 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
       return descriptor.options.some((option) => option.id === effort) ? effort : undefined;
     };
 
+    /** Set the effort of the turns Muse starts itself. A message carries its own. */
+    const setSessionEffort = (ctx: SessionContext, picked: string | undefined) =>
+      Effect.gen(function* () {
+        const effort = picked ?? null;
+        if (effort === ctx.effort) return;
+        const method = "session/setReasoningEffort";
+        const state = yield* requireHost(ctx, method);
+        // Not known until Muse answers: a change that timed out can still land.
+        ctx.effort = undefined;
+        yield* state.host
+          .command(method, { sessionId: ctx.museSessionId, reasoningEffort: effort })
+          .pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                ctx.effort = effort;
+              }),
+            ),
+            // A Muse Code without it still runs the goal, on its default effort.
+            Effect.catchIf(museMethodUnavailable, (cause) =>
+              Effect.logWarning("muse cannot set the effort for a goal", {
+                threadId: ctx.threadId,
+                cause,
+              }),
+            ),
+            Effect.mapError(requestError(method)),
+          );
+      });
+
     const sendTurn: MuseAdapterShape["sendTurn"] = (input) =>
       Effect.flatMap(requireSession(input.threadId), (ctx) =>
         ctx.lifecycle.withPermit(
@@ -3239,6 +3279,18 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
               ctx.session = { ...ctx.session, model: selection.model };
             }
             const effort = reasoningEffortFor(selection);
+            // A goal goes on with the message's effort, as it does with its
+            // model. The message has its own, so it goes out either way.
+            if (selection && (ctx.goal || ctx.effort)) {
+              yield* setSessionEffort(ctx, effort).pipe(
+                Effect.catch((cause) =>
+                  Effect.logWarning("muse did not take the effort for its goal", {
+                    threadId: ctx.threadId,
+                    cause,
+                  }),
+                ),
+              );
+            }
             const host = yield* requireHost(ctx, "turn/start");
             const turnId = TurnId.make(host.host.mintCommandId());
             // The device note is a part of its own, so Muse shows only the
@@ -3613,13 +3665,19 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
             if (objective || input.status === "active") {
               yield* ensureHost(ctx, ctx.host?.plan ?? false);
               ctx.stoppedWork.clear();
-              const selection = input.modelSelection;
-              if (selection?.instanceId === boundInstanceId && selection.model !== ctx.model) {
+              const selection =
+                input.modelSelection?.instanceId === boundInstanceId
+                  ? input.modelSelection
+                  : undefined;
+              if (selection && selection.model !== ctx.model) {
                 yield* sessionCommand(ctx, "session/setModel", {
                   model: { modelId: selection.model, providerId: options.providerId ?? "meta" },
                 });
                 ctx.model = selection.model;
                 ctx.session = { ...ctx.session, model: selection.model };
+              }
+              if (selection && ctx.nativeGoals) {
+                yield* setSessionEffort(ctx, reasoningEffortFor(selection));
               }
             }
             if (objective && objective !== ctx.goal?.objective)
@@ -3700,6 +3758,7 @@ export function makeMuseAdapter(options: MuseAdapterOptions) {
               }
               ctx.museSessionId = child.session.sessionId;
               ctx.model = child.session.modelId ?? undefined;
+              ctx.effort = savedEffort(child);
               ctx.instructionsPending = true;
               ctx.projectBriefHash = undefined;
               ctx.projectBrief = projectBriefPreface({

@@ -360,6 +360,188 @@ describe("MuseAdapter", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  describe("goal effort", () => {
+    const pick = (effort?: string) => ({
+      instanceId: INSTANCE_ID,
+      model: "muse-spark",
+      ...(effort ? { options: [{ id: "reasoningEffort", value: effort }] } : {}),
+    });
+    /** A thread whose host answers each goal command with the goal it leaves. */
+    const goalThread = (
+      onEffort: Responder = () => ({ status: "accepted" }),
+      snapshot: unknown = { state: { goal: null, reasoningEffort: { reasoningEffort: "low" } } },
+    ) =>
+      Effect.gen(function* () {
+        const made = yield* setup({
+          version: "1.5.0",
+          responder: (call) => {
+            const { method, params } = call;
+            if (method === "session/setReasoningEffort") return onEffort(call);
+            if (method.startsWith("goal/")) return { status: "accepted" };
+            if (method === "session/resume")
+              return {
+                session: { sessionId: params.sessionId, modelId: "muse-spark" },
+                history: { snapshot },
+              };
+            return undefined;
+          },
+        });
+        const { adapter, hosts, threadId } = made;
+        const change = (
+          input: { readonly objective: string } | { readonly status: "active" | "paused" },
+          effort?: string,
+        ) =>
+          Effect.gen(function* () {
+            const host = hosts.at(-1)!;
+            const before = host.calls.length;
+            const fiber = yield* Effect.forkChild(
+              adapter.setThreadGoal({
+                threadId,
+                origin: "user",
+                modelSelection: pick(effort),
+                ...input,
+              }),
+            );
+            const sent = () => host.calls.slice(before).some((c) => c.method.startsWith("goal/"));
+            for (let i = 0; i < 50 && !sent(); i++) yield* Effect.yieldNow;
+            if (sent()) {
+              yield* host.notify("session/goalChanged", {
+                sessionId: SESSION,
+                goal: {
+                  objective: "one",
+                  status: "status" in input ? input.status : "active",
+                  percentComplete: 0,
+                  createdAtMs: 1000,
+                  updatedAtMs: 2000,
+                },
+              });
+            }
+            return yield* Fiber.join(fiber);
+          });
+        const message = (text: string, effort?: string) =>
+          adapter.sendTurn({
+            threadId,
+            messageId: MessageId.make(`message-${text}`),
+            input: text,
+            modelSelection: pick(effort),
+          });
+        /** The effort, goal and message commands so far, in order. */
+        const sent = () =>
+          hosts
+            .flatMap((host) => host.calls)
+            .flatMap(({ method, params }) =>
+              method === "session/setReasoningEffort"
+                ? [`effort ${params.reasoningEffort}`]
+                : method.startsWith("goal/") || method === "turn/start"
+                  ? [method]
+                  : [],
+            );
+        return { ...made, change, message, sent };
+      });
+
+    it.effect("starts, resumes and carries on a goal with the effort picked for it", () =>
+      Effect.gen(function* () {
+        const { start, change, message, sent } = yield* goalThread();
+        yield* start();
+        yield* change({ objective: "one" }, "high");
+        yield* change({ status: "paused" }, "low");
+        yield* change({ status: "active" }, "low");
+        yield* message("carry on harder", "max");
+        expect(sent()).toEqual([
+          "effort high",
+          "goal/set",
+          "goal/pause",
+          "effort low",
+          "goal/resume",
+          "effort max",
+          "turn/start",
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect("sends a message in a thread without a goal as before", () =>
+      Effect.gen(function* () {
+        const { start, message, sent } = yield* goalThread();
+        yield* start();
+        yield* message("hello", "max");
+        expect(sent()).toEqual(["turn/start"]);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect.each([
+      { saved: "kept", snapshot: undefined },
+      // Muse leaves the snapshot out of a long conversation.
+      { saved: "may have kept", snapshot: null },
+    ])("clears an effort a reopened session $saved when none is picked", ({ snapshot }) =>
+      Effect.gen(function* () {
+        const { adapter, threadId, change, sent } = yield* goalThread(undefined, snapshot);
+        yield* adapter.startSession({
+          threadId,
+          cwd: workspace(),
+          runtimeMode: "approval-required",
+          resumeCursor: { schemaVersion: 1, sessionId: SESSION },
+        });
+        yield* change({ objective: "one" });
+        expect(sent()).toEqual(["effort null", "goal/set"]);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect("sets the effort again after a change that may have landed", () =>
+      Effect.gen(function* () {
+        let answers = 0;
+        const { start, change, sent } = yield* goalThread(() =>
+          answers++ === 0
+            ? new MuseHostError({ operation: "effort", detail: "timed out" })
+            : { status: "accepted" },
+        );
+        yield* start();
+        yield* Effect.flip(change({ objective: "one" }, "high"));
+        yield* change({ objective: "one" });
+        expect(sent()).toEqual(["effort high", "effort null", "goal/set"]);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect("sends a message even when Muse refuses its effort for the goal", () =>
+      Effect.gen(function* () {
+        const { start, change, message, sent } = yield* goalThread(({ params }) =>
+          params.reasoningEffort === "max"
+            ? new MuseHostError({ operation: "effort", detail: "refused", code: -32030 })
+            : { status: "accepted" },
+        );
+        yield* start();
+        yield* change({ objective: "one" }, "high");
+        yield* message("hello", "max");
+        expect(sent()).toEqual(["effort high", "goal/set", "effort max", "turn/start"]);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect("still starts the goal on a Muse Code that can't set the effort", () =>
+      Effect.gen(function* () {
+        const { start, change } = yield* goalThread(
+          () =>
+            new MuseHostError({ operation: "effort", detail: "method not found", code: -32601 }),
+        );
+        yield* start();
+        expect(yield* change({ objective: "one" }, "high")).toMatchObject({ status: "active" });
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect("doesn't start the goal on another effort when Muse refuses the change", () =>
+      Effect.gen(function* () {
+        const { start, change, message, sent } = yield* goalThread(
+          () => new MuseHostError({ operation: "effort", detail: "refused", code: -32030 }),
+        );
+        yield* start();
+        expect((yield* Effect.flip(change({ objective: "one" }, "high"))).message).toContain(
+          "refused",
+        );
+        expect(sent()).toEqual(["effort high"]);
+        yield* message("hello", "high");
+        expect(sent()).toEqual(["effort high", "turn/start"]);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+  });
+
   it.effect("uses managed goals for older hosts and unsupported native commands", () =>
     Effect.gen(function* () {
       for (const version of ["1.4.28", "1.5.0"]) {
