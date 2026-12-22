@@ -833,6 +833,10 @@ const FLAGS_WITH_VALUES: Readonly<Record<string, ReadonlySet<string>>> = {
   grep: new Set(["-m", "--max-count", "-A", "-B", "-C", "--include", "--exclude"]),
   git: new Set(["-C", "-c", "--git-dir", "--work-tree"]),
   gh: new Set(["-R", "--repo", "--json", "-q", "--jq", "-t", "--template", "-L", "--limit"]),
+  env: new Set(["-u", "--unset", "-C", "--chdir"]),
+  nice: new Set(["-n", "--adjustment"]),
+  sudo: new Set(["-u", "--user", "-g", "--group", "-D", "--chdir", "-p", "--prompt"]),
+  timeout: new Set(["-k", "--kill-after", "-s", "--signal"]),
 };
 
 function positionalArgs(tool: string, args: ReadonlyArray<string>): string[] {
@@ -849,6 +853,17 @@ function positionalArgs(tool: string, args: ReadonlyArray<string>): string[] {
     positional.push(arg);
   }
   return positional;
+}
+
+/** What a wrapper runs, after its own flags and `NAME=value` words:
+ *  `npm test` in `env -u HOME CI=1 npm test`. */
+function wrappedCommand(wrapper: string, args: ReadonlyArray<string>): ReadonlyArray<string> {
+  const withValues = FLAGS_WITH_VALUES[wrapper];
+  let start = 0;
+  while (start < args.length && /^(?:-|[A-Za-z_]\w*=)/u.test(args[start]!)) {
+    start += withValues?.has(args[start]!) ? 2 : 1;
+  }
+  return args.slice(start);
 }
 
 function flagValue(args: ReadonlyArray<string>, ...names: string[]): string | null {
@@ -1536,7 +1551,9 @@ function classifyTokens(name: string, args: ReadonlyArray<string>): ShellIntent 
     return null;
   }
   if (WRAPPER_COMMANDS.has(name)) {
-    const [inner, ...rest] = args.filter((arg, index) => index > 0 || !arg.startsWith("-"));
+    // `command -v node` only asks whether there is one.
+    if (name === "command" && /^-[vV]$/u.test(args[0] ?? "")) return { kind: "env" };
+    const [inner, ...rest] = wrappedCommand(name, args);
     return inner ? classifyTokens(commandName(inner), rest) : null;
   }
   if (name === "trap") {
@@ -1547,7 +1564,7 @@ function classifyTokens(name: string, args: ReadonlyArray<string>): ShellIntent 
     return later?.kind === "change" ? { ...later, weight: 0 } : null;
   }
   if (name === "timeout" || name === "gtimeout") {
-    const [, inner, ...rest] = positionalArgs(name, args);
+    const [, inner, ...rest] = wrappedCommand("timeout", args);
     return inner ? classifyTokens(commandName(inner), rest) : null;
   }
   if (name === "git") {
