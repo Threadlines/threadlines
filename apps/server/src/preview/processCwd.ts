@@ -200,6 +200,31 @@ export const isOwnGitStat = (stat: string, serverPid: number) =>
   new RegExp(`^\\d+ \\(git\\) \\S ${serverPid} `, "u").test(stat);
 
 /**
+ * Whether a process of this user whose working directory can't be read is one
+ * that never works in a project. Every Linux login has a few of these.
+ */
+async function isLinuxProcessWithoutProject(
+  pid: number,
+  uid: number,
+  error: unknown,
+): Promise<boolean> {
+  // It ended, or is ending and has let go of its folder.
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (code === "ENOENT" || code === "ESRCH") return true;
+  // Root owns the links of a program that hides itself, such as ssh-agent or
+  // the sshd of a login. The folder around them still belongs to the user.
+  const owner = await NodeFs.lstat(`/proc/${pid}/cwd`).then(
+    (link) => link.uid,
+    () => null,
+  );
+  if (owner !== uid) return true;
+  const stat = await NodeFs.readFile(`/proc/${pid}/stat`, "utf8").catch(() => null);
+  // Ended and not reaped yet, or the systemd that runs this user's services. It
+  // may set wake-up alarms, and Linux hides it from programs that may not.
+  return stat === null || /\) [ZXx] /u.test(stat) || /^\d+ \(systemd\) \S 1 /u.test(stat);
+}
+
+/**
  * The working directory of every process this user runs, so work started
  * outside Threadlines is seen too. `complete: false` when one of them can't be
  * read. Empty on Windows, which doesn't expose working directories. Leaves out
@@ -218,15 +243,12 @@ export async function readUserProcessCwdsStrict(): Promise<StrictProcessCwdsResu
       await Promise.all(
         pids.slice(start, start + 64).map(async (pid) => {
           try {
-            // Root owns the entry of a program that hides itself, such as ssh-agent.
             if ((await NodeFs.stat(`/proc/${pid}`)).uid !== uid) return;
             const cwd = await NodeFs.readlink(`/proc/${pid}/cwd`);
             const stat = await NodeFs.readFile(`/proc/${pid}/stat`, "utf8");
             if (!isOwnGitStat(stat, process.pid)) cwds.set(pid, cwd);
-          } catch {
-            const state = await NodeFs.readFile(`/proc/${pid}/stat`, "utf8").catch(() => null);
-            // One that ended has no working directory, even before it is reaped.
-            if (state !== null && !/\) [ZXx] /u.test(state)) complete = false;
+          } catch (error) {
+            if (!(await isLinuxProcessWithoutProject(pid, uid, error))) complete = false;
           }
         }),
       );
