@@ -81,7 +81,9 @@ it("deletes ignored folders without following links out of the worktree", async 
     for (const link of ["dist", "node_modules/linked", "node_modules/@scope/linked"]) {
       await NodeFs.symlink(outside, NodePath.join(worktree, link), "junction");
     }
-    await removeIgnoredPaths(worktree, ["dist/", "node_modules/"]);
+    // Git for Windows lists what is behind a junction as if it were inside.
+    await NodeFs.symlink(root, NodePath.join(worktree, "beside"), "junction");
+    await removeIgnoredPaths(worktree, ["dist/", "node_modules/", "beside/outside/", "gone/x/"]);
     expect(await NodeFs.readdir(worktree)).toEqual([]);
     expect(await NodeFs.readdir(outside)).toEqual(["keep"]);
   } finally {

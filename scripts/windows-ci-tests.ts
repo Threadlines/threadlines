@@ -66,6 +66,7 @@ export const WINDOWS_SERVER_TEST_FILES = [
   "src/vcs/gitFastRefs.test.ts",
   "src/vcs/gitLaunch.test.ts",
   "src/vcs/scratchIndex.test.ts",
+  "src/vcs/worktreeRemovalLinks.test.ts",
   "src/workspace/Layers/WorkspaceEntries.test.ts",
   "src/workspace/Layers/WorkspaceFileSystem.test.ts",
   "src/workspace/Layers/WorkspacePaths.test.ts",
