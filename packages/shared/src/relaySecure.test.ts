@@ -1,6 +1,6 @@
 import { createECDH } from "node:crypto";
 
-import { describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
   binaryFrameBytes,
@@ -800,6 +800,10 @@ describe("pairing", () => {
 });
 
 describe("SecureChannel close code preservation", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("keeps the relay close code when error fires right before close, and uses NO_ROUTE when unreachable", async () => {
     const deviceKey = await generateStoredKeyPair();
     const hostKey = await generateStoredKeyPair();
@@ -998,9 +1002,11 @@ describe("SecureChannel close code preservation", () => {
 
       scenario = "fast-direct";
       created.length = 0;
-      // Generous head-start prevents busy CI runners from dialing the relay while the direct
-      // WebCrypto Noise handshake is still completing.
-      const fastDirect = await openChannel(2_000);
+      // The handshake runs real WebCrypto, which can outlast the direct route's 1.5 s budget on a
+      // busy CI runner. Frozen timers keep that budget and the head start from running out.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const fastDirect = await openChannel();
+      vi.useRealTimers();
       expect(fastDirect.route).toBe("direct");
       expect(created.map((entry) => entry.url)).toEqual([
         "wss://direct.test/relay/direct/device-1",
