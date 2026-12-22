@@ -1,6 +1,12 @@
 import "vite-plus/test/config";
 import { defineConfig, mergeConfig } from "vite-plus";
 
+import {
+  BUNDLED_SERVER_DIST_DIR,
+  BUNDLED_SERVER_IMPORTS,
+  isImportedByBundledServer,
+  SERVER_DIST_DIR,
+} from "../../scripts/lib/server-bundles.ts";
 import { createWeightedShardSequencer, shardTimingsConfig } from "../../scripts/lib/test-shards.ts";
 import baseConfig from "../../vite.config.ts";
 import shardWeights from "./vitest.shard-weights.json" with { type: "json" };
@@ -35,6 +41,21 @@ export function shouldBundleCliDependency(id: string): boolean {
   return bundledPackagePrefixes.some((prefix) => id.startsWith(prefix));
 }
 
+const sharedPackConfig = {
+  define: {
+    __THREADLINES_BUNDLED_POSTHOG_KEY__: JSON.stringify(bundledTelemetryConfig.posthogKey),
+    __THREADLINES_BUNDLED_POSTHOG_HOST__: JSON.stringify(bundledTelemetryConfig.posthogHost),
+  },
+  // Built as bin.mjs: the launcher checks the Node version, then loads src/bin.ts.
+  entry: { bin: "src/launcher.ts" },
+  sourcemap: true,
+  clean: true,
+  dts: false,
+  banner: {
+    js: "#!/usr/bin/env node\n",
+  },
+};
+
 export default mergeConfig(
   baseConfig,
   defineConfig({
@@ -47,25 +68,31 @@ export default mergeConfig(
         },
       },
     },
-    pack: {
-      define: {
-        __THREADLINES_BUNDLED_POSTHOG_KEY__: JSON.stringify(bundledTelemetryConfig.posthogKey),
-        __THREADLINES_BUNDLED_POSTHOG_HOST__: JSON.stringify(bundledTelemetryConfig.posthogHost),
+    // What each build is for: scripts/lib/server-bundles.ts.
+    pack: [
+      {
+        ...sharedPackConfig,
+        name: "server",
+        outDir: SERVER_DIST_DIR,
+        deps: {
+          alwaysBundle: shouldBundleCliDependency,
+          onlyBundle: false,
+        },
       },
-      // Built as dist/bin.mjs: the launcher checks the Node version, then loads src/bin.ts.
-      entry: { bin: "src/launcher.ts" },
-      outDir: "dist",
-      sourcemap: true,
-      clean: true,
-      dts: false,
-      deps: {
-        alwaysBundle: shouldBundleCliDependency,
-        onlyBundle: false,
+      {
+        ...sharedPackConfig,
+        name: "bundled-server",
+        outDir: BUNDLED_SERVER_DIST_DIR,
+        deps: {
+          alwaysBundle: (id) => !isImportedByBundledServer(id),
+          onlyBundle: false,
+          onlyImport: [...BUNDLED_SERVER_IMPORTS],
+        },
+        // server.ts loads the Node or the Bun platform on demand. Other modules
+        // already import the Node one, so here it stays in the main file.
+        suppressWarnings: /INEFFECTIVE_DYNAMIC_IMPORT/,
       },
-      banner: {
-        js: "#!/usr/bin/env node\n",
-      },
-    },
+    ],
     test: {
       // The server suite exercises sqlite, git, temp worktrees, and orchestration
       // runtimes heavily; running files in parallel brings load-sensitive flakes.

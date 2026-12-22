@@ -19,6 +19,11 @@ import {
   buildMacAdaptiveIconSync,
 } from "./lib/mac-adaptive-icon.ts";
 import { resolveCatalogDependencies } from "./lib/resolve-catalog.ts";
+import {
+  BUNDLED_SERVER_DIST_DIR,
+  desktopServerDependencies,
+  SERVER_DIST_DIR,
+} from "./lib/server-bundles.ts";
 import { parseUpdateManifest, serializeUpdateManifest } from "./lib/update-manifest.ts";
 import { isTransientNetworkFailure } from "./fetch-with-network-retry.ts";
 import { APP_THREAD_LINK_SCHEMES } from "@threadlines/shared/appThreadLinks";
@@ -1233,6 +1238,31 @@ const assertPlatformBuildResources = Effect.fn("assertPlatformBuildResources")(f
   }
 });
 
+/** Which build of the server an app ships (see lib/server-bundles.ts). */
+export function shipsBundledServer(platform: typeof BuildPlatform.Type): boolean {
+  return platform === "win";
+}
+
+/**
+ * Copies the server and its web client into the staged app. Both builds of the
+ * server land in the same place, so the app starts either one the same way.
+ * Only `serverDist` holds the web client.
+ */
+export const stageServer = Effect.fn("stageServer")(function* (input: {
+  readonly serverDist: string;
+  readonly bundledServerDist: string | undefined;
+  readonly target: string;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  if (input.bundledServerDist === undefined) {
+    yield* fs.copy(input.serverDist, input.target);
+    return;
+  }
+  yield* fs.copy(input.bundledServerDist, input.target);
+  yield* fs.copy(path.join(input.serverDist, "client"), path.join(input.target, "client"));
+});
+
 const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
   options: ResolvedBuildOptions,
 ) {
@@ -1270,16 +1300,17 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
       }),
   });
 
-  // Electron runs the bundled server on Node (`node:sqlite`), never Bun; omit
-  // Bun-only runtime packages so they do not bloat app.asar and installers.
-  const desktopServerDependencies = Object.fromEntries(
-    Object.entries(serverDependencies).filter(
-      ([name]) => name !== "@effect/platform-bun" && name !== "@effect/sql-sqlite-bun",
-    ),
-  );
+  // Packages the server never loads in this app would only bloat app.asar and
+  // the installers.
   const resolvedServerDependencies = yield* Effect.try({
     try: () =>
-      resolveCatalogDependencies(desktopServerDependencies, workspaceCatalog, "apps/server"),
+      resolveCatalogDependencies(
+        desktopServerDependencies(serverDependencies, {
+          bundledServer: shipsBundledServer(options.platform),
+        }),
+        workspaceCatalog,
+        "apps/server",
+      ),
     catch: (cause) =>
       new BuildScriptError({
         message: "Could not resolve production dependencies from apps/server/package.json.",
@@ -1308,8 +1339,11 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
   const distDirs = {
     desktopDist: path.join(repoRoot, "apps/desktop/dist-electron"),
     desktopResources: path.join(repoRoot, "apps/desktop/resources"),
-    serverDist: path.join(repoRoot, "apps/server/dist"),
+    serverDist: path.join(repoRoot, "apps/server", SERVER_DIST_DIR),
   };
+  const bundledServerDist = shipsBundledServer(options.platform)
+    ? path.join(repoRoot, "apps/server", BUNDLED_SERVER_DIST_DIR)
+    : undefined;
   const bundledClientEntry = path.join(distDirs.serverDist, "client/index.html");
 
   if (!options.skipBuild) {
@@ -1327,7 +1361,11 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
     );
   }
 
-  for (const [label, dir] of Object.entries(distDirs)) {
+  const requiredDirs = Object.entries({
+    ...distDirs,
+    ...(bundledServerDist === undefined ? {} : { bundledServerDist }),
+  });
+  for (const [label, dir] of requiredDirs) {
     if (!(yield* fs.exists(dir))) {
       return yield* new BuildScriptError({
         message: `Missing ${label} at ${dir}. Run 'vp run build:desktop' first.`,
@@ -1364,7 +1402,11 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
   yield* Effect.log("[desktop-artifact] Staging release app...");
   yield* fs.copy(distDirs.desktopDist, path.join(stageAppDir, "apps/desktop/dist-electron"));
   yield* fs.copy(distDirs.desktopResources, stageResourcesDir);
-  yield* fs.copy(distDirs.serverDist, path.join(stageAppDir, "apps/server/dist"));
+  yield* stageServer({
+    serverDist: distDirs.serverDist,
+    bundledServerDist,
+    target: path.join(stageAppDir, "apps/server/dist"),
+  });
 
   yield* assertPlatformBuildResources(
     options.platform,

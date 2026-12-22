@@ -21,6 +21,7 @@
 **/node_modules
 **/dist
 **/dist-electron
+**/dist-bundled
 **/.vite-plus
 **/*.tsbuildinfo
 **/.electron-runtime

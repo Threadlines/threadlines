@@ -30,18 +30,17 @@ describe("server pack configuration", () => {
     });
   });
 
-  it("injects the bundled PostHog configuration into vp pack", () => {
-    const packConfig = config.pack;
+  it("injects the bundled PostHog configuration into both server builds", () => {
+    const packConfigs = Array.isArray(config.pack) ? config.pack : [];
     const expected = resolveBundledTelemetryConfig();
 
-    expect(packConfig).toBeDefined();
-    expect(Array.isArray(packConfig)).toBe(false);
-    if (!packConfig || Array.isArray(packConfig)) return;
-
-    expect(packConfig.define).toMatchObject({
-      __THREADLINES_BUNDLED_POSTHOG_KEY__: JSON.stringify(expected.posthogKey),
-      __THREADLINES_BUNDLED_POSTHOG_HOST__: JSON.stringify(expected.posthogHost),
-    });
+    expect(packConfigs.map((packConfig) => packConfig.outDir)).toEqual(["dist", "dist-bundled"]);
+    for (const packConfig of packConfigs) {
+      expect(packConfig.define).toMatchObject({
+        __THREADLINES_BUNDLED_POSTHOG_KEY__: JSON.stringify(expected.posthogKey),
+        __THREADLINES_BUNDLED_POSTHOG_HOST__: JSON.stringify(expected.posthogHost),
+      });
+    }
     expect(config.define).toBeUndefined();
   });
 });
