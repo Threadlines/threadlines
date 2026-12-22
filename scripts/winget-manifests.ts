@@ -102,6 +102,7 @@ export function wingetManifests(release: WingetRelease): ReadonlyArray<WingetMan
       Publisher: "Threadlines",
       PublisherUrl: `${SITE_URL}/`,
       PublisherSupportUrl: "https://github.com/Threadlines/threadlines/issues",
+      PrivacyUrl: `${SITE_URL}/privacy`,
       PackageName: "Threadlines",
       PackageUrl: `${SITE_URL}/`,
       License: "MIT",

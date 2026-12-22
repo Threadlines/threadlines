@@ -62,6 +62,11 @@ it.layer(NodeServices.layer)("winget-manifests cli", (it) => {
           ["Threadlines.Threadlines.yaml", "Threadlines.Threadlines", "0.9.0", "version"],
         ],
       );
+      // winget-pkgs moderators hold a package back without it.
+      assert.equal(
+        manifests.get("Threadlines.Threadlines.locale.en-US.yaml")?.PrivacyUrl,
+        "https://www.threadlines.dev/privacy",
+      );
       const installer = manifests.get("Threadlines.Threadlines.installer.yaml");
       assert.equal(installer?.ReleaseDate, "2026-11-06");
       // The uninstall entry every install so far registered. If it changed,
