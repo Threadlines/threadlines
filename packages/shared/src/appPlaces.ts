@@ -1527,6 +1527,17 @@ const ROWS = [
     ...editableServerSwitch("enableAssistantStreaming"),
   },
   {
+    id: "general.progressNotes",
+    kind: "row",
+    parent: "general.chatAndDiffs",
+    title: "Fold progress notes",
+    about:
+      "While an agent works, its newest note stays visible. Older ones fold into a Progress row.",
+    keywords: ["updates", "commentary", "minimal", "compact", "group", "collapse"],
+    scope: "device",
+    edit: editableDeviceSwitch("foldProgressNotes"),
+  },
+  {
     id: "general.followUpDelivery",
     kind: "row",
     parent: "general.chatAndDiffs",

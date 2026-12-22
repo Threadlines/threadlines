@@ -11,6 +11,7 @@ import type { ChatMessage } from "../../types";
 import {
   computeStableMessagesTimelineRows,
   NO_STABLE_TIMELINE_ROWS,
+  deriveFindTimelineRows,
   deriveMessagesTimelineRows,
   estimateTimelineRowHeight,
   resolveAssistantMessageCopyState,
@@ -1579,6 +1580,204 @@ describe("finished turns and the live step", () => {
     ]);
   });
 
+  describe("progress notes", () => {
+    const at = (second: number) => `2026-01-01T00:00:${String(second).padStart(2, "0")}Z`;
+    const folding = { progressNotes: { through: null, opened: new Set<string>() } };
+    const working = {
+      isWorking: true,
+      activeTurnInProgress: true,
+      activeTurnId: "turn-1" as never,
+      activeTurnStartedAt: at(0),
+    };
+    const saying = (id: string, second: number, text: string) => {
+      const entry = assistantEntry(id, at(second));
+      return { ...entry, message: { ...entry.message, text } };
+    };
+    /** Each row by id, a step group by its steps. */
+    const shown = (rows: ReturnType<typeof derive>) =>
+      rows.map((row) =>
+        row.kind === "work"
+          ? row.groupedEntries.map((entry) => entry.id).join("+")
+          : row.id.replace(/-entry$/u, ""),
+      );
+    const turn = [
+      userEntry("user", at(0)),
+      workEntry("read-1", at(1)),
+      assistantEntry("note-1", at(2)),
+      workEntry("read-2", at(3)),
+      assistantEntry("note-2", at(4)),
+      workEntry("read-3", at(5)),
+    ];
+
+    it("keeps the newest note until the next message, and a turn ending folds nothing", () => {
+      const live = derive(turn, { ...working, ...folding });
+      expect(shown(live)).toEqual([
+        "user",
+        "progress:note-1",
+        "read-1+read-2",
+        "note-2",
+        "read-3",
+        "working-indicator-row",
+      ]);
+      // It heads the agent's line, where the first step did.
+      expect(live[1]).toMatchObject({
+        padTop: true,
+        agentLine: { placement: "start", heads: true, turnId: "turn-1" },
+      });
+
+      const answered = [...turn, assistantEntry("answer", at(6), at(9))];
+      const settled = ["user", "progress:note-1", "read-1+read-2+read-3", "answer"];
+      expect(shown(derive(answered, { ...working, ...folding }))).toEqual([
+        ...settled,
+        "working-indicator-row",
+      ]);
+      expect(shown(derive(answered, folding))).toEqual(settled);
+      // A message with no words yet takes nothing's place.
+      expect(shown(derive([...turn, saying("next", 6, "")], { ...working, ...folding }))).toContain(
+        "note-2",
+      );
+    });
+
+    it("puts the notes back between their steps while its row is open", () => {
+      const answered = [...turn, assistantEntry("answer", at(6), at(9))];
+      const rows = derive(answered, {
+        progressNotes: { through: null, opened: new Set(["progress:note-1-entry"]) },
+      });
+      expect(shown(rows)).toEqual(["user", "progress:note-1", ...shown(derive(answered)).slice(1)]);
+      expect(rows[1]).toMatchObject({ open: true, noteIds: ["note-1", "note-2"] });
+    });
+
+    it("folds nothing for messages that arrived while the reader was away", () => {
+      // Written in the same millisecond, one event apart.
+      const sequenced = [...turn, assistantEntry("answer", at(4), at(9))].map((entry, index) => ({
+        ...entry,
+        eventSequence: index,
+        ...(entry.kind === "message"
+          ? { message: { ...entry.message, eventSequence: index } }
+          : {}),
+      })) as typeof turn;
+      const rows = derive(sequenced, {
+        progressNotes: { through: { createdAt: at(4), eventSequence: 4 }, opened: new Set() },
+      });
+      expect(shown(rows)).toEqual([
+        "user",
+        "progress:note-1",
+        "read-1+read-2",
+        "note-2",
+        "read-3",
+        "answer",
+      ]);
+    });
+
+    it("keeps what may be the answer, and what an agent last said", () => {
+      // Long, or something it wanted seen.
+      const kept = [
+        saying("long", 2, "word ".repeat(200)),
+        saying("picture", 3, "Here it is:\n\n![The page](/tmp/page.png)"),
+        saying("code", 4, "Run this:\n\n```sh\nmake\n```"),
+        saying("table", 5, "| A | B |\n| - | - |\n| 1 | 2 |"),
+        saying("picture-link", 5, "Here it is: [the page](/tmp/page.png)"),
+        saying("indented", 5, "Run this:\n\n    make"),
+      ];
+      expect(
+        shown(
+          derive([userEntry("user", at(0)), ...kept, assistantEntry("answer", at(6))], folding),
+        ),
+      ).toEqual(["user", "long", "picture", "code", "table", "picture-link", "indented", "answer"]);
+
+      // It stopped without an answer, you wrote back mid-turn, or it handed over.
+      expect(shown(derive(turn, folding))).toContain("note-2");
+      const steered = [
+        ...turn,
+        userEntry("steer", at(6)),
+        assistantEntry("note-3", at(7)),
+        assistantEntry("answer", at(8)),
+      ];
+      expect(shown(derive(steered, folding))).toEqual([
+        "user",
+        "progress:note-1",
+        "read-1+read-2",
+        "note-2",
+        "read-3",
+        "steer",
+        "progress:note-3",
+        "answer",
+      ]);
+      const handOff = userEntry("hand-off", at(6));
+      const handedOver = [
+        ...turn,
+        {
+          ...handOff,
+          message: {
+            ...handOff.message,
+            fromAgent: { participantId: null },
+            requestKind: "hand_off" as const,
+          },
+        },
+        assistantEntry("next-agent", at(7), at(8), "turn-2"),
+      ];
+      expect(shown(derive(handedOver, folding))).toContain("note-2");
+    });
+
+    it.each([
+      ["a picture", { images: [{ id: "image" } as never] }],
+      [
+        "a warning",
+        { tone: "warning" as const, itemType: undefined as never, detail: "Nearly at your limit" },
+      ],
+      [
+        "an error",
+        { tone: "error" as const, itemType: undefined as never, detail: "Lost the connection" },
+      ],
+    ])("leaves a step that shows %s on its own line", (_, fields) => {
+      const rows = derive(
+        [
+          userEntry("user", at(0)),
+          workEntry("read", at(1)),
+          assistantEntry("note", at(2)),
+          workEntry("shown", at(3), fields),
+          assistantEntry("answer", at(4)),
+        ],
+        folding,
+      );
+      expect(shown(rows)).toEqual(["user", "progress:note", "read", "shown", "answer"]);
+    });
+
+    it("keeps what the agent said before a step that waited for you", () => {
+      const waiting = (fields: Partial<WorkLogEntry>) =>
+        derive(
+          [
+            userEntry("user", at(0)),
+            assistantEntry("note-1", at(1)),
+            assistantEntry("note-2", at(2)),
+            workEntry("waited", at(3), fields),
+            assistantEntry("note-3", at(4), at(5)),
+            saying("answer", 6, "Writing"),
+          ],
+          folding,
+        );
+      const expected = ["user", "progress:note-1", "note-2", "waited", "progress:note-3", "answer"];
+      expect(
+        shown(
+          waiting({
+            itemType: "dynamic_tool_call",
+            toolTitle: "Question",
+            detail: "Which?",
+          }),
+        ),
+      ).toEqual(expected);
+
+      const signIn = waiting({
+        tone: "error",
+        authReconnect: { provider: "codex" as never, command: "codex login", message: "Sign in" },
+      });
+      expect(shown(signIn)).toEqual(expected);
+      // The note it wrote since proves the sign-in works again, folded or not.
+      const { shared } = computeStableMessagesTimelineRows(signIn, NO_STABLE_TIMELINE_ROWS);
+      expect(shared.resolvedProviderAuthReconnectIds).toEqual(new Set(["waited"]));
+    });
+  });
+
   it("names a stretch by its turn even when its first steps name none", () => {
     // Reasoning can arrive without a turn id; the stretch is still the turn's.
     const rows = derive([
@@ -2892,6 +3091,29 @@ describe("streaming timeline prefix", () => {
       activeTurnId: next,
     });
   });
+  it("keeps the prefix while find in chat reads the same thread with its notes opened", () => {
+    const base = stream();
+    const input = {
+      ...base,
+      timelineEntries: [
+        base.timelineEntries[0]!,
+        message("note", "assistant", old),
+        ...base.timelineEntries.slice(1),
+      ],
+    };
+    const drawn = () => ({ ...input, progressNotes: { through: null, opened: new Set<string>() } });
+    const found = () => ({
+      ...input,
+      progressNotes: { through: null, opened: new Set(["progress:note"]) },
+    });
+    const row = (rows: ReturnType<typeof deriveMessagesTimelineRows>) =>
+      rows.find(({ id }) => id === "progress:note");
+    const first = row(deriveMessagesTimelineRows(drawn()));
+    const firstFound = row(deriveFindTimelineRows(found()));
+    expect([first, firstFound]).toMatchObject([{ open: false }, { open: true }]);
+    expect(row(deriveMessagesTimelineRows(drawn()))).toBe(first);
+    expect(row(deriveFindTimelineRows(found()))).toBe(firstFound);
+  });
   it("keeps the prefix when only the suffix reorders, without reading the full index", () => {
     const rows = check(stream());
     const first = computeStableMessagesTimelineRows(rows, NO_STABLE_TIMELINE_ROWS);
@@ -2978,5 +3200,16 @@ describe("streaming timeline prefix", () => {
       });
     }
     check({ ...input, timelineEntries: [...entries, message("reply", "assistant", active)] });
+    const progressNotes = { through: null, opened: new Set<string>() };
+    const noted = [message("first", "user", old), message("note", "assistant", old)];
+    noted.push(...(entries.slice(2) as typeof noted));
+    const folded = check({ ...input, timelineEntries: noted, progressNotes });
+    expect(folded.map((row) => row.id)).toContain("progress:note");
+    check({
+      ...input,
+      timelineEntries: noted,
+      progressNotes: { ...progressNotes, opened: new Set(["progress:note"]) },
+    });
+    check({ ...input, timelineEntries: noted });
   });
 });
