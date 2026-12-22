@@ -233,7 +233,7 @@ jobs:
       # One failing shard still lets the others report their own failures.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5]
     steps:
       - name: Reuse passing pull_request CI verdict
         if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
@@ -272,14 +272,21 @@ jobs:
   # Native Windows regression guardrail: runs all Node/desktop/shared/scripts
   # unit tests plus the curated Windows-critical server suite on windows-latest
   # so NTFS, cmd.exe/PowerShell, junction, CRLF, and Windows desktop regressions
-  # fail on PRs rather than after release.
-  # scripts/verify-release-ci.ts requires this job by name.
+  # fail on PRs rather than after release. Each suite in
+  # scripts/windows-ci-tests.ts gets its own runner: one after another they took
+  # about ten minutes, and every PR waited for them.
+  # Release verification requires each suite by name, so a suite change updates
+  # DEFAULT_REQUIRED_CHECKS in scripts/verify-release-ci.ts too.
   windows_test:
-    name: Windows Test
+    name: Windows Test (${{ matrix.suite }})
     needs: [precheck]
     if: ${{ !cancelled() && !(github.event_name == 'push' && needs.precheck.result == 'success' && needs.precheck.outputs.skip_push_ci == 'true') }}
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [desktop, packages, git]
     steps:
       - name: Reuse passing pull_request CI verdict
         if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}
@@ -296,23 +303,25 @@ jobs:
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         uses: ./.github/actions/setup-vp
         with:
-          cache-mode: ${{ github.ref == 'refs/heads/main' && 'write' || 'read' }}
+          # One Windows cache writer on full main runs.
+          cache-mode: ${{ github.ref == 'refs/heads/main' && matrix.suite == 'desktop' && 'write' || 'read' }}
           skip-electron-download: "true"
 
       # Parallel desktop tests can race to extract electron.exe on first import.
+      # The other suites never import Electron.
       - name: Ensure Electron binary is installed
-        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        if: ${{ matrix.suite == 'desktop' && !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         run: node scripts/ensure-electron-binary.ts
 
       - name: Run Electron browser smoke test
-        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        if: ${{ matrix.suite == 'desktop' && !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         shell: bash
         run: vp run '@threadlines/desktop#smoke-test:browser'
 
-      - name: Run Windows guardrail suites
+      - name: Run Windows guardrail suite
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         shell: bash
-        run: node scripts/windows-ci-tests.ts
+        run: node scripts/windows-ci-tests.ts ${{ matrix.suite }}
 
   # Branch protection requires this check by name, so it keeps the name of the
   # single job that used to do all of this work. It passes only when every job
@@ -336,8 +345,8 @@ jobs:
           echo "$RESULTS" | jq -e 'del(.precheck) | all(.[]; .result == "success")' > /dev/null
 
   # The browser suite is CPU-bound (every spec renders the whole app), so one
-  # 4-core runner tops out at about two tabs' worth of work. Two shards on two
-  # runners halve it. Files split by recorded time (scripts/lib/test-shards.ts);
+  # 4-core runner tops out at about two tabs' worth of work. Each shard gets its
+  # own runner. Files split by recorded time (scripts/lib/test-shards.ts);
   # release verification requires each shard by name, so a shard count change
   # updates DEFAULT_REQUIRED_CHECKS in scripts/verify-release-ci.ts too.
   browser:
@@ -349,7 +358,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     steps:
       - name: Reuse passing pull_request CI verdict
         if: ${{ github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true' }}

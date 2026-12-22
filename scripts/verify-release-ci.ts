@@ -31,18 +31,22 @@ type CheckRunEvaluation = {
 // Build" gate: the gate runs even when its workflow run is cancelled and
 // reports that as a failure, while a cancelled job reports "cancelled", which
 // yields to the merge queue's verdict on the same commit. "Browser Test" is a
-// gate the same way. Keep the shards in step with the `server_test` and
-// `browser` matrices in .github/workflows/ci.yml.
+// gate the same way. Keep these in step with the `server_test`, `windows_test`
+// and `browser` matrices in .github/workflows/ci.yml.
 export const DEFAULT_REQUIRED_CHECKS = [
   "Checks and Build",
   "Unit Test",
-  "Server Test (1/4)",
-  "Server Test (2/4)",
-  "Server Test (3/4)",
-  "Server Test (4/4)",
-  "Windows Test",
-  "Browser Test (1/2)",
-  "Browser Test (2/2)",
+  "Server Test (1/5)",
+  "Server Test (2/5)",
+  "Server Test (3/5)",
+  "Server Test (4/5)",
+  "Server Test (5/5)",
+  "Windows Test (desktop)",
+  "Windows Test (packages)",
+  "Windows Test (git)",
+  "Browser Test (1/3)",
+  "Browser Test (2/3)",
+  "Browser Test (3/3)",
   "Release Smoke",
 ];
 const DEFAULT_WAIT_TIMEOUT_SECONDS = 15 * 60;

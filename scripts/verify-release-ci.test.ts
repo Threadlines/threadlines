@@ -4,8 +4,8 @@ import { fileURLToPath } from "node:url";
 import { assert, it } from "@effect/vitest";
 import { parse as parseYaml } from "yaml";
 
-import { evaluateRequiredChecks } from "./verify-release-ci.ts";
-import { WINDOWS_SERVER_TEST_FILES } from "./windows-ci-tests.ts";
+import { DEFAULT_REQUIRED_CHECKS, evaluateRequiredChecks } from "./verify-release-ci.ts";
+import { WINDOWS_CI_SUITES, WINDOWS_SERVER_TEST_FILES } from "./windows-ci-tests.ts";
 
 const CHECK = "Format, Lint, Typecheck, Test, Build";
 
@@ -199,14 +199,44 @@ it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invar
   // desktop-smoke.yml must include a Windows build smoke job, and every curated
   // Windows server regression test path must exist on disk.
   type Step = { uses?: string; run?: string; if?: string };
+  type ShardJob = { name: string; strategy: { matrix: { shard: number[] } } };
   const { jobs } = parseYaml(repoFile(".github/workflows/ci.yml")) as {
     jobs: {
-      windows_test: { "runs-on": string; steps: Step[] };
+      windows_test: {
+        name: string;
+        "runs-on": string;
+        strategy: { matrix: { suite: string[] } };
+        steps: Step[];
+      };
+      server_test: ShardJob;
+      browser: ShardJob;
       quality_gate: { needs: string[] };
+      browser_gate: { needs: string[] };
     };
   };
   assert.equal(jobs.windows_test["runs-on"], "windows-latest");
   assert.include(jobs.quality_gate.needs, "windows_test");
+  assert.include(jobs.quality_gate.needs, "server_test");
+  assert.include(jobs.browser_gate.needs, "browser");
+
+  // Releases and reused PR results look jobs up by name, so the required names
+  // must be exactly the ones the matrices produce.
+  const { suite } = jobs.windows_test.strategy.matrix;
+  assert.sameMembers(suite, [...WINDOWS_CI_SUITES]);
+  const shardNames = ({ name, strategy: { matrix } }: ShardJob) =>
+    matrix.shard.map((shard) =>
+      name
+        .replace("${{ matrix.shard }}", String(shard))
+        .replace("${{ strategy.job-total }}", String(matrix.shard.length)),
+    );
+  assert.sameMembers(
+    DEFAULT_REQUIRED_CHECKS.filter((name) => /^(?:Windows|Server|Browser) Test/.test(name)),
+    [
+      ...suite.map((name) => jobs.windows_test.name.replace("${{ matrix.suite }}", name)),
+      ...shardNames(jobs.server_test),
+      ...shardNames(jobs.browser),
+    ],
+  );
 
   const { steps } = jobs.windows_test;
   const setup = steps.findIndex((step) => step.uses === "./.github/actions/setup-vp");
@@ -214,7 +244,9 @@ it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invar
   const browserSmoke = steps.findIndex(
     (step) => step.run === "vp run '@threadlines/desktop#smoke-test:browser'",
   );
-  const tests = steps.findIndex((step) => step.run === "node scripts/windows-ci-tests.ts");
+  const tests = steps.findIndex(
+    (step) => step.run === "node scripts/windows-ci-tests.ts ${{ matrix.suite }}",
+  );
   assert.isAtLeast(setup, 0);
   assert.isAbove(install, setup, "Windows CI must install Electron after dependencies");
   assert.isAbove(
@@ -228,7 +260,11 @@ it("keeps deployment, service-worker, Linux runner pin, and CLAUDE.md shim invar
     "Reuse the same PR verdict for browser smoke",
   );
   assert.isAbove(tests, install, "Windows CI must install Electron before parallel tests");
-  assert.equal(steps[install]?.if, steps[tests]?.if, "Skip both steps when reusing PR checks");
+  assert.equal(
+    steps[install]?.if,
+    steps[tests]?.if?.replace("${{ ", "${{ matrix.suite == 'desktop' && "),
+    "Install Electron for the desktop suite, and skip both steps when reusing PR checks",
+  );
 
   const desktopSmokeWorkflow = repoFile(".github/workflows/desktop-smoke.yml");
   assert.match(

@@ -85,11 +85,6 @@ function makeHealthyMergeGroupRoutes(overrides: Record<string, unknown> = {}) {
       sha: PRECHECK_BLOB_SHA,
     },
     [`repos/${REPO}/git/commits/${QUEUED_SHA}`]: { tree: { sha: TREE_SHA } },
-    [`repos/${REPO}/git/commits/${PR_HEAD_SHA}`]: { tree: { sha: TREE_SHA } },
-    [`repos/${REPO}/compare/${BASE_SHA}...${PR_HEAD_SHA}`]: {
-      status: "ahead",
-      behind_by: 0,
-    },
     [`repos/${REPO}/commits/${PR_HEAD_SHA}/pulls?per_page=100`]: [
       { number: 1202, base: { ref: "main" } },
     ],
@@ -200,7 +195,7 @@ describe("ci-precheck", () => {
     assert.equal(result.reusePrVerdict, false);
   });
 
-  it("runs full CI on merge_group when queued tree differs from PR head tree (batched PRs or moved main)", async () => {
+  it("runs full CI on merge_group when the queued tree differs from the tree the PR run tested", async () => {
     const result = await evaluatePrecheck({
       ...baseMergeGroupInput(),
       api: makeStubApi(
@@ -215,11 +210,16 @@ describe("ci-precheck", () => {
     assert.equal(result.reusePrVerdict, false);
   });
 
-  it("runs full CI on merge_group when PR head is behind the merge queue base", async () => {
+  it("reuses the PR run when the PR branch is behind main but main has not moved since that run", async () => {
     const result = await evaluatePrecheck({
       ...baseMergeGroupInput(),
       api: makeStubApi(
         makeHealthyMergeGroupRoutes({
+          // The branch alone lacks main's newer commits, so its own tree is not
+          // the queued one. The merge commit its run tested is.
+          [`repos/${REPO}/git/commits/${PR_HEAD_SHA}`]: {
+            tree: { sha: "9999999999999999999999999999999999999999" },
+          },
           [`repos/${REPO}/compare/${BASE_SHA}...${PR_HEAD_SHA}`]: {
             status: "diverged",
             behind_by: 1,
@@ -228,7 +228,7 @@ describe("ci-precheck", () => {
       ),
     });
 
-    assert.equal(result.reusePrVerdict, false);
+    assert.equal(result.reusePrVerdict, true);
   });
 
   it("runs full CI on merge_group when another PR shares the same head SHA", async () => {
