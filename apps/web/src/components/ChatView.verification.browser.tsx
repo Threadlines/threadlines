@@ -162,7 +162,13 @@ describe("ChatView (full app): project verification checks", () => {
         targetMessageId: MessageId.make("msg-user-checks-setup"),
         targetText: "Set up checks",
       }),
-      configureFixture: (fixture) => withPrimaryCapabilities(fixture, { projectChecks: true }),
+      configureFixture: (fixture) => {
+        withPrimaryCapabilities(fixture, { projectChecks: true });
+        fixture.serverConfig = {
+          ...fixture.serverConfig,
+          settings: { ...fixture.serverConfig.settings, defaultThreadEnvMode: "worktree" },
+        };
+      },
       resolveRpc: (body) =>
         body._tag === WS_METHODS.projectChecksInspect
           ? {
@@ -190,6 +196,23 @@ describe("ChatView (full app): project verification checks", () => {
       await expect
         .element(page.getByTestId("composer-editor"))
         .toMatchTextContent(/^Set up a few tests/);
+      expect(dispatchedCommands()).toEqual([]);
+
+      // After a failed try it asks about that, in the folder where it failed.
+      await openDialog();
+      await page.getByRole("button", { name: "Try it" }).click();
+      await vi.waitFor(() => expect(trials()).toHaveLength(1));
+      rpcHarness.emitStreamValue(WS_METHODS.projectChecksTry, {
+        outcome: "could_not_start",
+        durationMs: 40,
+        outputTail: "exec: corepack: not found",
+        uncommittedChanges: false,
+      });
+      await page.getByRole("button", { name: "Ask an agent to fix it" }).click();
+      const composer = page.getByTestId("composer-editor");
+      await expect.element(composer).toMatchTextContent(/npm run typecheck/);
+      await expect.element(composer).toMatchTextContent(/corepack: not found/);
+      await expect.element(page.getByText("Current checkout")).toBeInTheDocument();
       expect(dispatchedCommands()).toEqual([]);
 
       await openDialog();

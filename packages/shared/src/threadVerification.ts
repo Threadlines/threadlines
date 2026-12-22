@@ -6,6 +6,7 @@ import type {
   OrchestrationVerificationCheck,
   OrchestrationVerificationRun,
   OrchestrationVerificationStanding,
+  ProjectChecksTryResult,
   SidebarVerificationStatus,
   TurnId,
   VerificationCode,
@@ -603,6 +604,48 @@ export function buildManualVerificationFixPrompt(run: OrchestrationVerificationR
         others.length === 0 ? "Verification output:" : `Output of "${check.scriptName}":`,
         outputs[index] ?? null,
       ),
+    ),
+  ].join("\n");
+}
+
+function trialOutcomeText(result: ProjectChecksTryResult): string {
+  switch (result.outcome) {
+    case "could_not_start":
+      return "The command couldn't be found or started.";
+    case "packages_missing":
+      return "The project's packages aren't installed in that folder.";
+    case "timed_out":
+      return `It was still running after ${Math.round(result.durationMs / 1_000)}s and was stopped.`;
+    case "failed":
+    case "passed":
+      return `It ${result.outcome}.`;
+  }
+}
+
+/** The draft that asks an agent about a command that didn't pass in "Set up checks". */
+export function buildCheckTrialFixPrompt(input: {
+  readonly command: string;
+  /** The project folder, where it was tried. The agent may start in a worktree. */
+  readonly folder: string;
+  readonly result: ProjectChecksTryResult;
+}): string {
+  const { command, folder, result } = input;
+  return [
+    "I want to turn on a check for this project, but its command doesn't pass yet.",
+    "",
+    `Command: \`${command}\``,
+    `Folder: ${folder}`,
+    `Result: ${trialOutcomeText(result)}`,
+    "",
+    "1. Find the cause in that folder and tell me what it is.",
+    `2. Fix it${result.outcome === "timed_out" ? ", or suggest a faster command that checks the same thing" : ""}. Don't weaken, skip or delete tests or checks, and ask me before you install or change anything outside this project.`,
+    "3. Run the command again to show that it passes.",
+    ...(result.uncommittedChanges
+      ? ["", "That folder has uncommitted changes. Don't discard them."]
+      : []),
+    ...fencedOutput(
+      "Its output:",
+      clipVerificationOutputTail(result.outputTail, VERIFICATION_PROMPT_OUTPUT_MAX_CHARS),
     ),
   ].join("\n");
 }
