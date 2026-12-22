@@ -172,6 +172,7 @@ import {
   openCodeMcpAppCall,
   openCodeMcpAppResult,
   openCodeMcpIdentity,
+  openCodeShellEnd,
   openCodeToolData,
   openCodeToolDetail,
   openCodeToolOutputText,
@@ -2827,10 +2828,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
             taskType: "local_bash",
             toolUseId: shell.callId,
             pendingCountManagedBySnapshot: true,
-            status:
-              event.data.exit === 0 || event.data.exit === undefined || event.data.exit === null
-                ? "completed"
-                : "failed",
+            status: openCodeShellEnd(event.data),
           },
         } as ProviderRuntimeEvent);
         yield* publishBackgroundTasks(ctx);
@@ -3204,9 +3202,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 Effect.map((found) =>
                   found.data?.status === "running"
                     ? ("running" as const)
-                    : found.data?.exit === 0 || found.data?.exit === undefined
-                      ? ("completed" as const)
-                      : ("failed" as const),
+                    : openCodeShellEnd(found.data ?? {}),
                 ),
                 Effect.catch((error) =>
                   Effect.succeed(
@@ -5396,11 +5392,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 ctx.client.shell.get({ id: taskId, location }, { signal }),
               ).pipe(
                 Effect.map((found) =>
-                  found.data.status === "running"
-                    ? null
-                    : found.data.exit === 0 || found.data.exit === undefined
-                      ? ("completed" as const)
-                      : ("failed" as const),
+                  found.data.status === "running" ? null : openCodeShellEnd(found.data),
                 ),
                 Effect.catch((lookup) =>
                   Effect.succeed(
