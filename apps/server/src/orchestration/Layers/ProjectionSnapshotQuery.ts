@@ -110,6 +110,7 @@ import {
   collectOpenPendingRequests,
   USER_INPUT_ACTIVITY_KINDS,
 } from "@threadlines/shared/pendingRequests";
+import { roomAgentKey } from "@threadlines/shared/threadParticipants";
 import { compareTranscriptOrder } from "@threadlines/shared/transcriptOrder";
 import {
   MAX_THREAD_COMMAND_REQUESTS,
@@ -165,6 +166,7 @@ import {
   type ProjectionSnapshotQueryShape,
 } from "../Services/ProjectionSnapshotQuery.ts";
 
+import { isAutomaticContinue } from "../continueTurns.ts";
 import { previousMessageSentFrom } from "../messageSentFrom.ts";
 
 const decodeReadModel = Schema.decodeUnknownEffect(OrchestrationReadModel);
@@ -2238,10 +2240,67 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       `,
   });
 
+  /**
+   * The messages one turn's prompt is built from: its own, those a room agent
+   * has missed (`afterSequence`, and `messageIds` it is still owed), and the
+   * user's when the turn's origin has to be traced back.
+   */
+  const listTurnMessageRows = SqlSchema.findAll({
+    Request: Schema.Struct({
+      threadId: ThreadId,
+      messageIds: Schema.Array(MessageId),
+      afterSequence: Schema.NullOr(NonNegativeInt),
+      userMessages: Schema.Boolean,
+    }),
+    Result: ProjectionThreadMessageDbRowSchema,
+    execute: ({ threadId, messageIds, afterSequence, userMessages }) =>
+      sql`
+        SELECT ${threadMessageColumns}
+        FROM projection_thread_messages
+        WHERE rowid IN (
+          SELECT rowid FROM projection_thread_messages
+          WHERE thread_id = ${threadId} AND ${sql.in("message_id", messageIds)}
+          UNION
+          SELECT rowid FROM projection_thread_messages
+          WHERE thread_id = ${threadId} AND event_sequence > ${afterSequence}
+          UNION
+          SELECT rowid FROM projection_thread_messages
+          WHERE ${userMessages ? 1 : 0} = 1 AND thread_id = ${threadId} AND role = 'user'
+        )
+        ORDER BY event_sequence ASC, created_at ASC, message_id ASC
+      `,
+  });
+
+  /** Every message of the given room requests, so a reply is named for what it answers. */
+  const listRequestMessageRows = SqlSchema.findAll({
+    Request: Schema.Struct({ threadId: ThreadId, requestIds: Schema.Array(RoomAgentRequestId) }),
+    Result: ProjectionThreadMessageDbRowSchema,
+    execute: ({ threadId, requestIds }) =>
+      sql`
+        SELECT ${threadMessageColumns}
+        FROM projection_thread_messages
+        WHERE thread_id = ${threadId} AND ${sql.in("request_id", requestIds)}
+      `,
+  });
+
+  /** From the ordering index alone: no row is read. */
+  const countThreadMessages = (threadId: ThreadId) =>
+    sql<{ readonly count: number }>`
+      SELECT COUNT(*) AS count FROM projection_thread_messages WHERE thread_id = ${threadId}
+    `.pipe(
+      Effect.map((rows) => rows[0]?.count ?? 0),
+      Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.countThreadMessages")),
+    );
+
   // A failed turn never told the agent about the device. Read backwards
   // through answered turns, including steers, without fetching transcripts.
   const previousDeviceRows = SqlSchema.findAll({
-    Request: Schema.Struct({ threadId: ThreadId, messageId: MessageId, limit: Schema.Number }),
+    Request: Schema.Struct({
+      threadId: ThreadId,
+      messageId: MessageId,
+      participantId: Schema.NullOr(ThreadParticipantId),
+      limit: Schema.Number,
+    }),
     Result: Schema.Struct({
       id: MessageId,
       role: Schema.Literals(["assistant", "user"]),
@@ -2249,12 +2308,12 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       sentFrom: Schema.NullOr(Schema.fromJsonString(MessageSentFrom)),
       text: Schema.String,
     }),
-    execute: ({ threadId, messageId, limit }) => sql`
+    execute: ({ threadId, messageId, participantId, limit }) => sql`
       SELECT message_id AS id, role, turn_id AS "turnId", sent_from AS "sentFrom",
         CASE WHEN role = 'user' AND sent_from IS NOT NULL THEN text ELSE '' END AS text
       FROM projection_thread_messages
       WHERE thread_id = ${threadId} AND role IN ('assistant', 'user')
-        AND participant_id IS NULL AND side_turn_id IS NULL AND imported IS NOT 1
+        AND participant_id IS ${participantId} AND side_turn_id IS NULL AND imported IS NOT 1
         AND (coalesce(event_sequence,-1), created_at, message_id) < (
           SELECT coalesce(event_sequence,-1), created_at, message_id FROM projection_thread_messages
           WHERE thread_id = ${threadId} AND message_id = ${messageId}
@@ -2263,10 +2322,14 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     `,
   });
 
-  const previousDevice = (threadId: ThreadId, messageId: MessageId) =>
+  const previousDevice = (
+    threadId: ThreadId,
+    messageId: MessageId,
+    participantId: ThreadParticipantId | null,
+  ) =>
     Effect.gen(function* () {
       for (let limit = 8; ; limit *= 2) {
-        const rows = yield* previousDeviceRows({ threadId, messageId, limit }).pipe(
+        const rows = yield* previousDeviceRows({ threadId, messageId, participantId, limit }).pipe(
           Effect.mapError(
             toPersistenceSqlOrDecodeError(
               "ProjectionSnapshotQuery.previousDevice:query",
@@ -2285,7 +2348,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         if (limit === 8) {
           const earlier = yield* sql`SELECT 1 FROM projection_thread_messages
             WHERE thread_id = ${threadId} AND role = 'user' AND sent_from IS NOT NULL
-              AND message_id <> ${messageId} AND participant_id IS NULL
+              AND message_id <> ${messageId} AND participant_id IS ${participantId}
               AND side_turn_id IS NULL AND imported IS NOT 1 LIMIT 1`.pipe(
             Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.hasEarlierDevice")),
           );
@@ -2879,24 +2942,41 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       `,
   });
 
+  const checkpointColumns = sql`
+    thread_id AS "threadId",
+    turn_id AS "turnId",
+    checkpoint_turn_count AS "checkpointTurnCount",
+    checkpoint_ref AS "checkpointRef",
+    checkpoint_status AS "status",
+    checkpoint_files_json AS "files",
+    checkpoint_thread_diff_stat_json AS "threadDiffStat",
+    assistant_message_id AS "assistantMessageId",
+    checkpoint_completed_at AS "completedAt"
+  `;
+
   const listCheckpointRowsByThread = SqlSchema.findAll({
     Request: ThreadIdLookupInput,
     Result: ProjectionCheckpointDbRowSchema,
     execute: ({ threadId }) =>
       sql`
-        SELECT
-          thread_id AS "threadId",
-          turn_id AS "turnId",
-          checkpoint_turn_count AS "checkpointTurnCount",
-          checkpoint_ref AS "checkpointRef",
-          checkpoint_status AS "status",
-          checkpoint_files_json AS "files",
-          checkpoint_thread_diff_stat_json AS "threadDiffStat",
-          assistant_message_id AS "assistantMessageId",
-          checkpoint_completed_at AS "completedAt"
+        SELECT ${checkpointColumns}
         FROM projection_turns
         WHERE thread_id = ${threadId}
           AND checkpoint_turn_count IS NOT NULL
+        ORDER BY checkpoint_turn_count ASC
+      `,
+  });
+
+  const listCheckpointRowsByMessages = SqlSchema.findAll({
+    Request: Schema.Struct({ threadId: ThreadId, messageIds: Schema.Array(MessageId) }),
+    Result: ProjectionCheckpointDbRowSchema,
+    execute: ({ threadId, messageIds }) =>
+      sql`
+        SELECT ${checkpointColumns}
+        FROM projection_turns
+        WHERE thread_id = ${threadId}
+          AND checkpoint_turn_count IS NOT NULL
+          AND ${sql.in("assistant_message_id", messageIds)}
         ORDER BY checkpoint_turn_count ASC
       `,
   });
@@ -5456,14 +5536,143 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       ),
     );
 
+  type ThreadRow = Schema.Schema.Type<typeof ProjectionThreadDbRowSchema>;
+  type ThreadMessageRow = Schema.Schema.Type<typeof ProjectionThreadMessageDbRowSchema>;
+  type TurnHistory = {
+    readonly messages: ReadonlyArray<ThreadMessageRow>;
+    readonly checkpoints: ReadonlyArray<Schema.Schema.Type<typeof ProjectionCheckpointDbRowSchema>>;
+  };
+
+  /**
+   * The history one turn's prompt needs, when it can be told from the thread's
+   * own row. Undefined: read all of it. What the prompt is built from is in
+   * ProviderCommandReactor's buildSendTurnRequestForThread.
+   */
+  const readTurnHistory = (
+    row: ThreadRow,
+    messageId: MessageId,
+    participantId: ThreadParticipantId | null,
+  ): Effect.Effect<TurnHistory | undefined, ProjectionRepositoryError> =>
+    Effect.gen(function* () {
+      const threadId = row.threadId;
+      if (
+        row.movedFrom ||
+        row.remoteOrigin ||
+        row.outsideOrigin ||
+        row.historySeedOwed ||
+        row.moveRestoreOwed ||
+        (yield* needsTurnHistory(threadId, row.worktreePath !== null))
+      ) {
+        return undefined;
+      }
+      const message = yield* getThreadMessageRow({ threadId, messageId });
+      if (Option.isNone(message)) return undefined;
+      // Whose turn a continue or a scheduled run carries on is found by walking
+      // back through the user's messages (continuesPersonTurn).
+      const userMessages =
+        Boolean(row.scheduledRun) || isAutomaticContinue(mapThreadMessageRow(message.value));
+      const hasOtherAgents = (row.participants?.length ?? 0) > 0;
+      if (!hasOtherAgents && !userMessages) {
+        return { messages: [message.value], checkpoints: [] };
+      }
+
+      // A room agent's note covers what it missed since its cursor
+      // (buildRoomCatchUp). Without a cursor, or for a reply, whose note is
+      // matched against the steps of the turn it came from, that takes it all.
+      const cursor = row.roomContext?.[roomAgentKey(participantId)];
+      if (hasOtherAgents && (cursor === undefined || message.value.requestKind === "reply")) {
+        return undefined;
+      }
+      const messages = yield* listTurnMessageRows({
+        threadId,
+        messageIds: [
+          messageId,
+          ...(cursor?.partialMessageIds ?? []),
+          ...(cursor?.pendingMessageIds ?? []),
+          ...(row.queuedFollowUps ?? []).map((queued) => queued.messageId),
+          ...(row.agentRequests?.open ?? [])
+            .filter((request) => request.status === "pending")
+            .map((request) => request.requestMessageId),
+        ],
+        afterSequence: hasOtherAgents && cursor !== undefined ? cursor.throughSequence : null,
+        userMessages,
+      });
+      if (!hasOtherAgents) return { messages, checkpoints: [] };
+      // The note repeats the questions a failed hand-off left, from its steps.
+      if (
+        messages.some(
+          (entry) =>
+            entry.requestKind === "hand_off" &&
+            entry.requestOutcome === "failed" &&
+            (entry.fromAgent?.participantId ?? null) === participantId,
+        )
+      ) {
+        return undefined;
+      }
+      const repliedTo = messages.flatMap((entry) =>
+        entry.requestKind === "reply" && entry.requestId !== null ? [entry.requestId] : [],
+      );
+      const loaded = new Set(messages.map((entry) => entry.messageId));
+      const requests =
+        repliedTo.length === 0
+          ? []
+          : (yield* listRequestMessageRows({ threadId, requestIds: repliedTo })).filter(
+              (entry) => !loaded.has(entry.messageId),
+            );
+      const answers = messages.flatMap((entry) =>
+        entry.role === "assistant" ? [entry.messageId] : [],
+      );
+      return {
+        messages:
+          requests.length === 0
+            ? messages
+            : [...messages, ...requests].toSorted(
+                (left, right) =>
+                  (left.eventSequence ?? -1) - (right.eventSequence ?? -1) ||
+                  left.createdAt.localeCompare(right.createdAt) ||
+                  left.messageId.localeCompare(right.messageId),
+              ),
+        checkpoints:
+          answers.length === 0
+            ? []
+            : yield* listCheckpointRowsByMessages({ threadId, messageIds: answers }),
+      };
+    }).pipe(
+      Effect.mapError((error) =>
+        isPersistenceError(error)
+          ? error
+          : toPersistenceSqlOrDecodeError(
+              "ProjectionSnapshotQuery.readTurnHistory:query",
+              "ProjectionSnapshotQuery.readTurnHistory:decodeRows",
+            )(error),
+      ),
+    );
+
+  type ThreadHistoryScope =
+    | { readonly kind: "all" | "recent" | "none" }
+    | {
+        readonly kind: "turn";
+        readonly messageId: MessageId;
+        readonly participantId: ThreadParticipantId | null;
+      };
+
   const readThread = (
     threadId: ThreadId,
-    options?: Parameters<ProjectionSnapshotQueryShape["getThreadDetailById"]>[1],
-    turnMessageId?: MessageId,
-  ): ReturnType<NonNullable<ProjectionSnapshotQueryShape["getThreadForTurnStart"]>> =>
+    options: { readonly includeArchived?: boolean; readonly requireGoal?: boolean } | undefined,
+    scope: ThreadHistoryScope,
+  ): Effect.Effect<
+    Option.Option<{ readonly thread: OrchestrationThread; readonly wholeHistory: boolean }>,
+    ProjectionRepositoryError
+  > =>
     Effect.gen(function* () {
       // Check eligibility before loading messages, activities and other history.
-      const threadRow = yield* getActiveThreadRowById({ ...options, threadId }).pipe(
+      const threadRow = yield* getActiveThreadRowById({
+        threadId,
+        ...(options?.includeArchived !== undefined
+          ? { includeArchived: options.includeArchived }
+          : {}),
+        ...(options?.requireGoal !== undefined ? { requireGoal: options.requireGoal } : {}),
+      }).pipe(
         Effect.mapError(
           toPersistenceSqlOrDecodeError(
             "ProjectionSnapshotQuery.getThreadDetailById:getThread:query",
@@ -5475,21 +5684,16 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         return Option.none();
       }
 
-      const row = threadRow.value;
-      const narrow =
-        turnMessageId !== undefined &&
-        !row.participants?.length &&
-        !row.scheduledRun &&
-        !row.movedFrom &&
-        !row.parentThreadId &&
-        !row.remoteOrigin &&
-        !row.outsideOrigin &&
-        !row.historySeedOwed &&
-        !row.moveRestoreOwed &&
-        !(yield* needsTurnHistory(threadId, row.worktreePath !== null));
+      // Set when only part of the history is read, or none of it.
+      const partial: TurnHistory | undefined =
+        scope.kind === "none"
+          ? { messages: [], checkpoints: [] }
+          : scope.kind === "turn"
+            ? yield* readTurnHistory(threadRow.value, scope.messageId, scope.participantId)
+            : undefined;
 
       const historyOnly = <A, E>(read: Effect.Effect<ReadonlyArray<A>, E>) =>
-        narrow ? Effect.succeed<ReadonlyArray<A>>([]) : read;
+        partial !== undefined ? Effect.succeed<ReadonlyArray<A>>([]) : read;
       const [
         messageRows,
         proposedPlanRows,
@@ -5503,11 +5707,11 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         commandRequestRows,
         commandRunRows,
       ] = yield* Effect.all([
-        (narrow
-          ? getThreadMessageRow({ threadId, messageId: turnMessageId }).pipe(
-              Effect.map(Option.toArray),
-            )
-          : listThreadMessageRowsByThread({ threadId })
+        (partial !== undefined
+          ? Effect.succeed(partial.messages)
+          : scope.kind === "recent"
+            ? listCappedThreadMessageRowsByThread({ threadId })
+            : listThreadMessageRowsByThread({ threadId })
         ).pipe(
           Effect.mapError(
             toPersistenceSqlOrDecodeError(
@@ -5546,8 +5750,10 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
             ),
           ),
         ),
-        listCheckpointRowsByThread({ threadId }).pipe(
-          historyOnly,
+        (partial !== undefined
+          ? Effect.succeed(partial.checkpoints)
+          : listCheckpointRowsByThread({ threadId })
+        ).pipe(
           Effect.mapError(
             toPersistenceSqlOrDecodeError(
               "ProjectionSnapshotQuery.getThreadDetailById:listCheckpoints:query",
@@ -5683,19 +5889,45 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           toPersistenceDecodeError("ProjectionSnapshotQuery.getThreadDetailById:decodeThread"),
         ),
       );
-      if (!narrow) return Option.some({ thread: decoded, first: undefined, previous: undefined });
-      const other = yield* sql`SELECT 1 FROM projection_thread_messages
-        WHERE thread_id = ${threadId} AND role = 'user' AND message_id <> ${turnMessageId} LIMIT 1`.pipe(
-        Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.hasOtherUserMessage")),
+      return Option.some({ thread: decoded, wholeHistory: partial === undefined });
+    });
+
+  const getThreadForTurnStart: NonNullable<
+    ProjectionSnapshotQueryShape["getThreadForTurnStart"]
+  > = (threadId, messageId, options) =>
+    Effect.gen(function* () {
+      const participantId = options?.participantId ?? null;
+      const read = yield* readThread(
+        threadId,
+        undefined,
+        options?.wholeHistory === true
+          ? { kind: "all" }
+          : { kind: "turn", messageId, participantId },
       );
-      const current = decoded.messages[0];
+      if (Option.isNone(read)) return Option.none();
+      const { thread, wholeHistory } = read.value;
+      const [others, messageCount] = yield* Effect.all([
+        sql`SELECT 1 FROM projection_thread_messages
+          WHERE thread_id = ${threadId} AND role = 'user' AND message_id <> ${messageId} LIMIT 1`.pipe(
+          Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.hasOtherUserMessage")),
+        ),
+        countThreadMessages(threadId),
+      ]);
+      const sentFrom = thread.messages.find((message) => message.id === messageId)?.sentFrom;
       const previous =
-        current?.sentFrom?.kind === "computer" &&
-        current.sentFrom.place !== "elsewhere" &&
-        other.length > 0
-          ? yield* previousDevice(threadId, turnMessageId)
+        !wholeHistory &&
+        sentFrom?.kind === "computer" &&
+        sentFrom.place !== "elsewhere" &&
+        others.length > 0
+          ? yield* previousDevice(threadId, messageId, participantId)
           : undefined;
-      return Option.some({ thread: decoded, first: other.length === 0, previous });
+      return Option.some({
+        thread,
+        wholeHistory,
+        first: others.length === 0,
+        previous,
+        messageCount,
+      });
     });
 
   return {
@@ -5748,8 +5980,24 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       ),
     listActiveThreadWorkspacePaths,
     getThreadDetailById: (threadId, options) =>
-      readThread(threadId, options).pipe(Effect.map(Option.map((result) => result.thread))),
-    getThreadForTurnStart: (threadId, messageId) => readThread(threadId, undefined, messageId),
+      readThread(threadId, options, { kind: options?.messages ?? "all" }).pipe(
+        Effect.map(Option.map((result) => result.thread)),
+      ),
+    getThreadStateById: (threadId, options) =>
+      readThread(threadId, options, { kind: "none" }).pipe(
+        Effect.map(Option.map((result) => result.thread)),
+      ),
+    listThreadSubagents: (threadId) =>
+      listThreadSubagentRowsByThread({ threadId }).pipe(
+        Effect.map((rows) => rows.map(mapThreadSubagentRow)),
+        Effect.mapError(
+          toPersistenceSqlOrDecodeError(
+            "ProjectionSnapshotQuery.listThreadSubagents:query",
+            "ProjectionSnapshotQuery.listThreadSubagents:decodeRows",
+          ),
+        ),
+      ),
+    getThreadForTurnStart,
     getTurnActivities,
     getThreadMessage,
     hasAssistantMessageForTurn,

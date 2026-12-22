@@ -44,6 +44,7 @@ import {
   clampLaunchToCeiling,
 } from "../childThreadDecisions.ts";
 import { familyWorkStopped } from "../threadMoveCarry.ts";
+import { readThreadState } from "../threadState.ts";
 import {
   childDeliveryAfterRestart,
   childDeliveryForQuietCandidate,
@@ -182,7 +183,15 @@ export const makeChildThreadReactor = Effect.gen(function* () {
   const turns = yield* ProjectionTurnRepository;
   const verificationReactorOption = yield* Effect.serviceOption(VerificationReactor);
 
+  /** The thread without its history: enough to tell what it is doing. */
   const readThread = (threadId: ThreadId) =>
+    readThreadState(snapshots, threadId).pipe(
+      Effect.map(Option.getOrUndefined),
+      Effect.orElseSucceed(() => undefined),
+    );
+
+  /** The thread and its messages, to quote its answer or name the message behind a turn. */
+  const readThreadWithHistory = (threadId: ThreadId) =>
     snapshots.getThreadDetailById(threadId).pipe(
       Effect.map(Option.getOrUndefined),
       Effect.orElseSucceed(() => undefined),
@@ -206,7 +215,7 @@ export const makeChildThreadReactor = Effect.gen(function* () {
    * request it had.
    */
   const settle = (
-    parent: OrchestrationThread,
+    parent: Pick<OrchestrationThread, "id" | "pendingMove" | "move">,
     request: OrchestrationChildRequest,
     settlement: {
       readonly outcome: "answered" | "failed" | "stopped" | "cancelled";
@@ -248,7 +257,10 @@ export const makeChildThreadReactor = Effect.gen(function* () {
    * at work in it again. Its setup looks the folder itself up again
    * (ThreadBootstrap).
    */
-  const lentCheckoutBlock = (parent: OrchestrationThread, checkout: ChildThreadCheckout) =>
+  const lentCheckoutBlock = (
+    parent: Pick<OrchestrationThread, "id">,
+    checkout: ChildThreadCheckout,
+  ) =>
     Effect.gen(function* () {
       const allowed = yield* settingsService.getSettings.pipe(
         Effect.map(agentThreadsShareWorktrees),
@@ -258,7 +270,7 @@ export const makeChildThreadReactor = Effect.gen(function* () {
         return "putting a thread in another thread's checkout was turned off in Settings.";
       }
       if (checkout.threadId !== parent.id) {
-        const owner = yield* readThread(checkout.threadId);
+        const owner = yield* readThreadWithHistory(checkout.threadId);
         if (owner !== undefined && childHasLiveWork(owner)) {
           return `'${owner.title}' is working in that checkout now. Start it again once that thread has finished.`;
         }
@@ -387,9 +399,10 @@ export const makeChildThreadReactor = Effect.gen(function* () {
         // start landed must not fail a thread that is already working. A
         // transient read failure bails out rather than treating an existing
         // child as new.
-        const existingChild = yield* snapshots
-          .getThreadDetailById(starting.request.childThreadId)
-          .pipe(Effect.result);
+        const existingChild = yield* readThreadState(
+          snapshots,
+          starting.request.childThreadId,
+        ).pipe(Effect.result);
         if (Result.isFailure(existingChild)) {
           return;
         }
@@ -569,7 +582,10 @@ export const makeChildThreadReactor = Effect.gen(function* () {
       }
     });
 
-  const childNeedsVerificationForTurn = (child: OrchestrationThread, turnId: TurnId) =>
+  const childNeedsVerificationForTurn = (
+    child: Pick<OrchestrationThread, "projectId" | "verification" | "interactionMode">,
+    turnId: TurnId,
+  ) =>
     Effect.gen(function* () {
       if (
         child.verification?.paused === true ||
@@ -587,7 +603,7 @@ export const makeChildThreadReactor = Effect.gen(function* () {
 
   const settleIfStillQuiet = (parentId: ThreadId, childId: ThreadId, requestId: ChildRequestId) =>
     Effect.gen(function* () {
-      const [parent, child] = [yield* readThread(parentId), yield* readThread(childId)];
+      const [parent, child] = [yield* readThread(parentId), yield* readThreadWithHistory(childId)];
       const request = parent?.childRequests.open.find((entry) => entry.requestId === requestId);
       if (parent === undefined || child === undefined || request === undefined) {
         return;
@@ -617,11 +633,15 @@ export const makeChildThreadReactor = Effect.gen(function* () {
 
   const onChildVerificationSettled = (childId: ThreadId, settledTurnId: TurnId | null) =>
     Effect.gen(function* () {
-      const child = yield* readThread(childId);
-      if (child === undefined || child.parentThreadId === null) {
+      const parentId = (yield* readThread(childId))?.parentThreadId ?? null;
+      if (parentId === null) {
         return;
       }
-      const parent = yield* readThread(child.parentThreadId);
+      const child = yield* readThreadWithHistory(childId);
+      if (child === undefined) {
+        return;
+      }
+      const parent = yield* readThread(parentId);
       if (parent !== undefined && !familyWorkStopped(parent)) {
         for (const request of parent.childRequests.open) {
           if (
@@ -677,7 +697,7 @@ export const makeChildThreadReactor = Effect.gen(function* () {
           entry.status === "awaiting_background",
       );
       if (request === undefined) return;
-      const child = yield* readThread(request.childThreadId);
+      const child = yield* readThreadWithHistory(request.childThreadId);
       if (child === undefined || !isQuietCandidate(child, request)) return;
       if (
         request.candidateTurnId !== undefined &&
@@ -718,7 +738,7 @@ export const makeChildThreadReactor = Effect.gen(function* () {
    */
   const settleStoppedAnswers = (parentId: ThreadId, childId: ThreadId) =>
     Effect.gen(function* () {
-      const [parent, child] = [yield* readThread(parentId), yield* readThread(childId)];
+      const [parent, child] = [yield* readThread(parentId), yield* readThreadWithHistory(childId)];
       if (parent === undefined || child === undefined) {
         return;
       }
@@ -836,7 +856,7 @@ export const makeChildThreadReactor = Effect.gen(function* () {
           yield* setUpChild(parent.id, request.requestId).pipe(Effect.forkDetach);
           continue;
         }
-        const child = yield* readThread(request.childThreadId);
+        const child = yield* readThreadWithHistory(request.childThreadId);
         if (child === undefined) {
           yield* settle(parent, request, {
             outcome: "cancelled",
@@ -894,7 +914,7 @@ export const makeChildThreadReactor = Effect.gen(function* () {
         .listChildIdsWithOwedReports()
         .pipe(Effect.orElseSucceed(() => [] as const));
       for (const childId of childIds) {
-        const child = yield* readThread(childId);
+        const child = yield* readThreadWithHistory(childId);
         if (child === undefined || child.parentThreadId === null || !child.attachedToParent)
           continue;
         const owed = (child.childRequests.owedReports ?? []).filter(

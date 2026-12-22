@@ -764,6 +764,14 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           ...analyticsAgentProperties(latency),
           ...analyticsModelProperties({ model: latency.model, provider: latency.provider }),
           attachmentCount: latency.attachmentCount,
+          ...(latency.origin !== undefined ? { origin: latency.origin } : {}),
+          ...(latency.lane !== undefined ? { lane: latency.lane } : {}),
+          ...(latency.roomAgentCount !== undefined
+            ? { roomAgentCount: latency.roomAgentCount }
+            : {}),
+          ...(latency.chatMessageCount !== undefined
+            ? { chatMessageCount: latency.chatMessageCount }
+            : {}),
           sessionStarted: latency.sessionStarted,
           sessionStartedEarly: latency.sessionStartedEarly,
           ...(latency.sessionStart !== undefined
@@ -2794,6 +2802,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             instanceId: routed.instanceId,
             model: input.modelSelection?.model,
             attachmentCount: input.attachments.length,
+            origin: input.origin,
+            lane: input.lane,
+            roomAgentCount: input.roomAgentCount,
+            chatMessageCount: input.chatMessageCount,
             sessionStartedEarly,
             ...(input.handoffSteps !== undefined ? { handoffSteps: input.handoffSteps } : {}),
           });

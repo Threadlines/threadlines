@@ -17,6 +17,7 @@ import {
   summarizeRoutineSteps,
   summarizeStretch,
   threadlinesRoomToolOf,
+  type ActivityStep,
 } from "./activitySteps";
 import { describeAgentLabel } from "./activityWording";
 import { analyzeShellCommand } from "./shellCommands";
@@ -296,7 +297,7 @@ describe("shell commands", () => {
         executionState: "running",
         outputPreview: "FAIL  a.test.ts > adds",
       }),
-    ).toMatchObject({ running: true, tone: "pass" });
+    ).toMatchObject({ running: true, tone: "neutral", liveLabel: "Running tests" });
   });
 
   it("never words a failed step as if it worked", () => {
@@ -965,6 +966,75 @@ exit 2`;
       ).toBe(false);
     });
 
+    it("waits for the result of a run that did not end", () => {
+      const failed = command("npm test", { executionState: "failed" })!;
+      const unfinished = command("npm test", { unfinished: "running" })!;
+      const texts = (...steps: ReadonlyArray<ActivityStep>) =>
+        summarizeStretch(steps).map((part) => [part.text, part.tone]);
+
+      expect(texts(failed, unfinished)).toEqual([
+        ["Tests failed", "fail"],
+        ["started tests", "neutral"],
+      ]);
+      expect(
+        texts(command("npx vitest run a.test.ts", { executionState: "failed" })!, unfinished),
+      ).toEqual([
+        ["Tests failed", "fail"],
+        ["started tests", "neutral"],
+      ]);
+      // A rerun that ended says it all.
+      expect(texts(failed, unfinished, command("npm test")!)).toEqual([
+        ["Tests passed", "neutral"],
+      ]);
+      expect(texts(unfinished, command("npx vitest run", { unfinished: "running" })!)).toEqual([
+        ["Started tests", "neutral"],
+      ]);
+      // One that failed before it was left alone did fail.
+      expect(
+        texts(
+          command("npm test", { unfinished: "running", outputPreview: "Tests  1 failed (3)" })!,
+        ),
+      ).toEqual([["1 of 3 tests failed", "fail"]]);
+    });
+
+    it("keeps what failed before when a rerun did not get that far", () => {
+      const both = "npm test && npm run lint";
+      const failed = command(both, { executionState: "failed" })!;
+      const partial = command(both, {
+        unfinished: "running",
+        outputPreview: "Tests  1 failed | 2 passed (3)",
+      })!;
+      const tones = (...steps: ReadonlyArray<ActivityStep>) =>
+        summarizeStretch(steps)
+          .map((part) => part.tone)
+          .toSorted();
+
+      expect(tones(failed, partial, command("npm test")!)).toEqual(["fail", "neutral"]);
+      expect(tones(failed, partial, command("npm test")!, command("npm run lint")!)).toEqual([
+        "neutral",
+      ]);
+      expect(tones(failed, partial, command(both)!)).toEqual(["neutral"]);
+    });
+
+    it("names a run that goes on beside one that was stopped", () => {
+      const parts = summarizeStretch([
+        command("npm test", { unfinished: "running" })!,
+        command("npm test", { unfinished: "stopped" })!,
+      ]);
+
+      expect(parts.map((part) => part.text)).toEqual(["Started tests", "stopped tests"]);
+    });
+
+    it("stays quick with many runs without a result", () => {
+      const steps = Array.from({ length: 2_000 }, (_, index) =>
+        command(`npx vitest run src/a${index}.test.ts`, { unfinished: "running" })!,
+      );
+
+      const start = performance.now();
+      expect(summarizeStretch(steps)).toHaveLength(1);
+      expect(performance.now() - start).toBeLessThan(500);
+    });
+
     it("does not count an earlier pass", () => {
       const parts = summarizeStretch([
         command("npm test")!,
@@ -982,6 +1052,31 @@ exit 2`;
         ["Tests and typecheck passed", "neutral"],
       ]);
     });
+  });
+
+  it("does not say how a check without a result ended", () => {
+    const label = (text: string, unfinished: "running" | "stopped") => {
+      const step = command(text, { unfinished })!;
+      return [step.label, step.tone, step.icon];
+    };
+
+    expect(label("npm test", "running")).toEqual(["Started tests", "neutral", "command"]);
+    expect(label("npm test", "stopped")).toEqual(["Stopped tests", "neutral", "command"]);
+    expect(label("npm run build && npx tsc", "running")[0]).toBe("Started the build and typecheck");
+    expect(label("vp fmt", "running")[0]).toBe("Started formatting");
+    // Only checks have a result to wait for.
+    expect(label("node deploy.mjs", "running")[0]).toBe(command("node deploy.mjs")!.label);
+  });
+
+  it("does not count a retry without a result as one that worked", () => {
+    const failed = command("node deploy.mjs", { executionState: "failed" })!;
+    const texts = summarizeStretch([
+      failed,
+      command("node deploy.mjs", { unfinished: "running" })!,
+    ]);
+
+    expect(texts.some((part) => part.tone === "fail")).toBe(true);
+    expect(texts.some((part) => part.text.includes("succeeded"))).toBe(false);
   });
 
   it("finds the checks inside a loop or a group", () => {

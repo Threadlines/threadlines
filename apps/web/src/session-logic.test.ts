@@ -2556,6 +2556,80 @@ describe("deriveWorkLogEntries", () => {
     });
   });
 
+  it("leaves a background command without a result until its task ends", () => {
+    const activitiesFor = (reply: string, taskStatus?: string) => [
+      makeActivity({
+        id: "bash-output",
+        createdAt: "2026-02-23T00:00:01.000Z",
+        kind: "tool.output.updated",
+        summary: "Command output",
+        payload: {
+          itemType: "command_execution",
+          toolCallId: "toolu_1",
+          status: "inProgress",
+          title: "Command output",
+          detail: reply,
+          streamKind: "command_output",
+        },
+      }),
+      makeActivity({
+        id: "bash-done",
+        createdAt: "2026-02-23T00:00:01.000Z",
+        kind: "tool.completed",
+        summary: "Command run",
+        payload: {
+          itemType: "command_execution",
+          toolCallId: "toolu_1",
+          title: "Command run",
+          detail: "pnpm test",
+          data: {
+            toolName: "Bash",
+            input: { command: "pnpm test", description: "Run tests" },
+            result: { type: "tool_result", content: reply },
+          },
+        },
+      }),
+      ...(taskStatus
+        ? [
+            makeActivity({
+              id: "task-done",
+              createdAt: "2026-02-23T00:00:40.000Z",
+              kind: "task.completed",
+              summary: "Task ended",
+              payload: { taskId: "b1", status: taskStatus, toolUseId: "toolu_1" },
+            }),
+          ]
+        : []),
+    ];
+    const states = (activities: ReadonlyArray<OrchestrationThreadActivity>) =>
+      deriveWorkLogEntries(activities).map((entry) => [entry.executionState, entry.unfinished]);
+    const entryAfter = (reply: string, taskStatus?: string) =>
+      states(activitiesFor(reply, taskStatus));
+
+    for (const reply of [
+      "Command running in background with ID: b1. Output is being written to: /tmp/b1.output",
+      "Command was manually backgrounded by user with ID: b1. Output is being written to: /tmp/b1",
+      "Command did not complete within its 60s timeout and was moved to the background (ID: b1).",
+    ]) {
+      expect(entryAfter(reply)).toEqual([["completed", "running"]]);
+      expect(entryAfter(reply, "completed")).toEqual([["completed", undefined]]);
+      expect(entryAfter(reply, "failed")).toEqual([["failed", undefined]]);
+      expect(entryAfter(reply, "stopped")).toEqual([["completed", "stopped"]]);
+      // What it printed before its timeout ran out comes first.
+      expect(entryAfter(`${"line\n".repeat(2_000)}${reply}`)).toEqual([["completed", "running"]]);
+      // A thread moved to another computer has no output of its own.
+      const moved = activitiesFor(reply).filter(({ kind }) => kind !== "tool.output.updated");
+      expect(states(moved)).toEqual([["completed", "running"]]);
+    }
+    // Its own output, about something else.
+    for (const output of [
+      "ok: tells when a command was moved to the background",
+      "Command queue was moved to the background\nTests  3 passed (3)",
+    ]) {
+      expect(entryAfter(output)).toEqual([["completed", undefined]]);
+    }
+  });
+
   it("keeps a foreground command's own result when its task disagrees", () => {
     // The build worked and the final `grep -c` counted nothing, which fails
     // the task but not the command.

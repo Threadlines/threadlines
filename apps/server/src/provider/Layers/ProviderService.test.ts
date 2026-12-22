@@ -816,6 +816,9 @@ it.effect(
             fallbackMs: 150,
           },
           roomAgentCount: 3,
+          origin: "person",
+          lane: "side",
+          chatMessageCount: 42,
         });
         const turnEvent = (eventId: string) => ({
           eventId: asEventId(eventId),
@@ -863,6 +866,10 @@ it.effect(
         sessionStarted: true,
         sessionStartKind: "fresh",
         agentStartMs: 700,
+        origin: "person",
+        lane: "side",
+        roomAgentCount: 3,
+        chatMessageCount: 42,
         attachmentCount: 0,
         handoffMs: 1_200,
         handoffBeforePrepareMs: 75,

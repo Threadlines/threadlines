@@ -26,6 +26,7 @@ import {
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import { checkpointHandover } from "../checkpointHandover.ts";
 import { participantSessionKey } from "@threadlines/shared/threadParticipants";
 import { turnAdmission } from "../turnAdmission.ts";
 import * as Exit from "effect/Exit";
@@ -1736,6 +1737,52 @@ describe("CheckpointReactor", () => {
     expect(runGit(harness.cwd, ["rev-parse", preTurnRef])).toBe(
       runGit(harness.cwd, ["rev-parse", baselineRef]),
     );
+  });
+
+  it("drops an earlier request's snapshot when a message went out without its own", async () => {
+    const harness = await createHarness({
+      hasSession: false,
+      seedFilesystemCheckpoints: false,
+      threadWorktreePath: null,
+    });
+    const threadId = ThreadId.make("thread-1");
+    const turnId = asTurnId("turn-sent-without");
+    const leftoverRef = checkpointPreTurnRefForThreadTurnCount(threadId, 1);
+    // A request that never became a turn left its snapshot behind.
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-turn-start-left-behind"),
+        threadId,
+        message: {
+          messageId: MessageId.make("message-user-left-behind"),
+          role: "user",
+          text: "start turn",
+          attachments: [],
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      }),
+    );
+    await waitForGitRefExists(harness.cwd, leftoverRef);
+    await harness.drain();
+
+    // The user edits a file, and the next message's snapshot runs out of time.
+    fs.writeFileSync(path.join(harness.cwd, "README.md"), "edited by the user\n", "utf8");
+    await Effect.runPromise(checkpointHandover.dropPreTurn(threadId, { sentWithout: true }));
+    harness.provider.emit({
+      type: "turn.started",
+      eventId: EventId.make("evt-turn-started-sent-without"),
+      provider: ProviderDriverKind.make("codex"),
+      createdAt: "2026-01-01T00:01:00.000Z",
+      threadId,
+      turnId,
+    });
+    const ownRef = checkpointPreTurnRefForThreadTurn(threadId, turnId);
+    await waitForGitRefExists(harness.cwd, ownRef);
+    expect(gitShowFileAtRef(harness.cwd, ownRef, "README.md")).toBe("edited by the user\n");
+    expect(gitRefExists(harness.cwd, leftoverRef)).toBe(false);
   });
 
   it("retakes the pre-turn snapshot when a failed turn start is retried", async () => {

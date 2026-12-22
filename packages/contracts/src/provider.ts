@@ -475,6 +475,8 @@ export const ProviderSendTurnInput = Schema.Struct({
   lane: Schema.optional(ProviderTurnLane),
   /** Active agents in the room (1 for a single-agent thread), for usage analytics only. */
   roomAgentCount: Schema.optional(PositiveInt),
+  /** Messages in the chat when this turn started, for usage analytics only. */
+  chatMessageCount: Schema.optional(NonNegativeInt),
   /** See ProviderTurnClient. */
   clientDevice: Schema.optional(ProviderTurnClient),
   /**

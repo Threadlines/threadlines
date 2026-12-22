@@ -125,6 +125,7 @@ import {
 } from "../Services/ScheduledTaskNotes.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Clock from "effect/Clock";
+import type * as Context from "effect/Context";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { RESTART_CONTINUE_MESSAGE } from "../continueTurns.ts";
 import { APPROVAL_ACTIVITY_KINDS } from "@threadlines/shared/pendingRequests";
@@ -146,6 +147,7 @@ import {
 } from "../../checkpointing/Utils.ts";
 import { makeCheckpointStoreStub } from "../../checkpointing/testing/CheckpointStoreStub.ts";
 import { checkpointHandover, HandoverCaptureWait } from "../checkpointHandover.ts";
+import { SnapshotWaitLimits } from "../snapshotWait.ts";
 
 const asProjectId = (value: string): ProjectId => ProjectId.make(value);
 const asApprovalRequestId = (value: string): ApprovalRequestId => ApprovalRequestId.make(value);
@@ -280,6 +282,7 @@ describe("ProviderCommandReactor", () => {
     readonly scheduledTaskNotes?: ScheduledTaskNotesShape;
     /** The reactor's reads of a thread fail while this says so. */
     readonly failThreadRead?: (threadId: ThreadId) => boolean;
+    readonly snapshotWaitLimits?: Context.Service.Shape<typeof SnapshotWaitLimits>;
     /** Runs before each of the reactor's reads of a thread (it may hold the read). */
     readonly beforeThreadRead?: (threadId: ThreadId) => Effect.Effect<void>;
     /** The seed builder finds no conversation to give while this says so. */
@@ -740,7 +743,14 @@ describe("ProviderCommandReactor", () => {
           : Layer.empty,
       ),
       // No checkpoint reactor here to report captures done: hand over at once.
-      Layer.provideMerge(Layer.succeed(HandoverCaptureWait, Duration.zero)),
+      Layer.provideMerge(
+        Layer.merge(
+          Layer.succeed(HandoverCaptureWait, Duration.zero),
+          input?.snapshotWaitLimits !== undefined
+            ? Layer.succeed(SnapshotWaitLimits, input.snapshotWaitLimits)
+            : Layer.empty,
+        ),
+      ),
       Layer.provideMerge(orchestrationLayer),
       Layer.provideMerge(
         input?.failThreadRead === undefined && input?.beforeThreadRead === undefined
@@ -751,42 +761,39 @@ describe("ProviderCommandReactor", () => {
                 const real = yield* ProjectionSnapshotQuery;
                 const failThreadRead = input.failThreadRead ?? (() => false);
                 const beforeThreadRead = input.beforeThreadRead ?? (() => Effect.void);
+                // Every read a turn's start or its checks can take, whole or narrow.
+                const hooked = <A, E>(
+                  operation: string,
+                  threadId: ThreadId,
+                  read: () => Effect.Effect<A, E>,
+                ): Effect.Effect<A, E | PersistenceSqlError> =>
+                  beforeThreadRead(threadId).pipe(
+                    Effect.andThen(
+                      Effect.suspend((): Effect.Effect<A, E | PersistenceSqlError> =>
+                        failThreadRead(threadId)
+                          ? Effect.fail(new PersistenceSqlError({ operation, detail: "busy" }))
+                          : read(),
+                      ),
+                    ),
+                  );
                 return {
                   ...real,
                   getThreadDetailById: (threadId, options) =>
-                    beforeThreadRead(threadId).pipe(
-                      Effect.andThen(
-                        Effect.suspend(() =>
-                          failThreadRead(threadId)
-                            ? Effect.fail(
-                                new PersistenceSqlError({
-                                  operation: "getThreadDetailById",
-                                  detail: "busy",
-                                }),
-                              )
-                            : real.getThreadDetailById(threadId, options),
-                        ),
-                      ),
+                    hooked("getThreadDetailById", threadId, () =>
+                      real.getThreadDetailById(threadId, options),
                     ),
-                  ...(real.getThreadTurnStartGuardById !== undefined
-                    ? {
-                        getThreadTurnStartGuardById: (threadId: ThreadId) =>
-                          beforeThreadRead(threadId).pipe(
-                            Effect.andThen(
-                              Effect.suspend(() =>
-                                failThreadRead(threadId)
-                                  ? Effect.fail(
-                                      new PersistenceSqlError({
-                                        operation: "getThreadTurnStartGuardById",
-                                        detail: "busy",
-                                      }),
-                                    )
-                                  : real.getThreadTurnStartGuardById!(threadId),
-                              ),
-                            ),
-                          ),
-                      }
-                    : {}),
+                  getThreadStateById: (threadId, options) =>
+                    hooked("getThreadStateById", threadId, () =>
+                      real.getThreadStateById!(threadId, options),
+                    ),
+                  getThreadForTurnStart: (threadId, messageId, options) =>
+                    hooked("getThreadForTurnStart", threadId, () =>
+                      real.getThreadForTurnStart!(threadId, messageId, options),
+                    ),
+                  getThreadTurnStartGuardById: (threadId) =>
+                    hooked("getThreadTurnStartGuardById", threadId, () =>
+                      real.getThreadTurnStartGuardById!(threadId),
+                    ),
                 } satisfies typeof real;
               }),
             ).pipe(Layer.provide(projectionSnapshotLayer)),
@@ -5866,6 +5873,54 @@ describe("ProviderCommandReactor", () => {
     });
     expect(publishedCalls).toEqual([[preTurnRef]]);
     expect(captureCalls).toEqual([]);
+  });
+
+  it("sends a message whose snapshot hangs once its wait runs out, even with the lock held", async () => {
+    const threadId = ThreadId.make("thread-1");
+    let captureCalls = 0;
+    const harness = await createHarness({
+      snapshotWaitLimits: { usual: 150, slowProject: 150, slowFor: 0, grace: 50 },
+      checkpointStoreOverrides: {
+        hasCheckpointRef: () => Effect.succeed(false),
+        hasCheckpointRefs: ({ checkpointRefs }) =>
+          Effect.succeed(new Map(checkpointRefs.map((ref) => [ref, false]))),
+        resolveHeadCommit: () => Effect.succeed("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        stageCheckpoint: () => Effect.never,
+        publishCheckpointRefs: () => Effect.void,
+        captureCheckpoint: () =>
+          Effect.sync(() => {
+            captureCalls += 1;
+          }),
+      },
+    });
+    // Another capture of this thread holds the lock the whole time.
+    const release = Effect.runSync(Deferred.make<void>());
+    const holder = Effect.runFork(
+      checkpointHandover.withPreTurnLock(threadId, () => Deferred.await(release)),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-snapshot-hangs"),
+        threadId,
+        message: {
+          messageId: asMessageId("msg-snapshot-hangs"),
+          role: "user",
+          text: "don't wait for git",
+          attachments: [],
+        },
+        interactionMode: "default",
+        runtimeMode: "full-access",
+        createdAt: "2026-01-01T00:00:10.000Z",
+      }),
+    );
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+    expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+      handoffSteps: { checkpointFailed: true, checkpointFailKind: "timeout" },
+    });
+    expect(captureCalls).toBe(0);
+    await Effect.runPromise(Deferred.succeed(release, undefined));
+    await Effect.runPromise(Fiber.join(holder));
   });
 
   it("does not re-run a pre-turn checkpoint that already failed in CheckpointReactor or during staging", async () => {
@@ -16922,7 +16977,14 @@ describe("ProviderCommandReactor", () => {
     const sideTurnCall = harness.sendTurn.mock.calls.find(
       ([request]) => (request as { lane?: string }).lane === "side",
     )?.[0];
-    expect(sideTurnCall).toEqual(expect.objectContaining({ lane: "side", roomAgentCount: 3 }));
+    expect(sideTurnCall).toEqual(
+      expect.objectContaining({
+        lane: "side",
+        roomAgentCount: 3,
+        // Timed from when the server got the question.
+        requestedAt: expect.any(String),
+      }),
+    );
 
     // Promoting the guest records source: "promoted_guest" and roomAgentCount: 4.
     await dispatch({
@@ -18106,6 +18168,51 @@ describe("ProviderCommandReactor", () => {
         },
       }),
     );
+    expect(harness.dispatchManagedGoalTurn).not.toHaveBeenCalled();
+  });
+
+  it("starts no managed goal turn while a question the agent left waits for the user", async () => {
+    const now = "2026-01-01T00:00:00.000Z";
+    const threadId = ThreadId.make("thread-1");
+    const harness = await createHarness({
+      threadModelSelection: {
+        instanceId: ProviderInstanceId.make("cursor"),
+        model: "sonnet-4",
+      },
+    });
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.activity.append",
+        commandId: CommandId.make("cmd-goal-open-question"),
+        threadId,
+        activity: {
+          id: EventId.make("activity-goal-open-question"),
+          tone: "info",
+          kind: "user-input.requested",
+          summary: "User input requested",
+          payload: {
+            requestId: "goal-open-question",
+            isBlocking: false,
+            responseMode: "message",
+            questions: [{ id: "q", header: "Scope", question: "Which part first?", options: [] }],
+          },
+          turnId: null,
+          createdAt: now,
+        },
+        createdAt: now,
+      }),
+    );
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.goal.set",
+        commandId: CommandId.make("cmd-goal-with-question"),
+        threadId,
+        objective: "Audit the auth layer",
+        createdAt: now,
+      }),
+    );
+    await waitFor(() => harness.setThreadGoal.mock.calls.length === 1);
+    await harness.drain();
     expect(harness.dispatchManagedGoalTurn).not.toHaveBeenCalled();
   });
 

@@ -176,6 +176,8 @@ export interface PreTurnCaptureGate {
   readonly getLatest: () => LatestPreTurnCapture | null;
   readonly setLatest: (capture: LatestPreTurnCapture) => void;
   readonly clearLatest: () => void;
+  /** Whether the kept snapshot of this turn's number belongs to an earlier request; asked once. */
+  readonly takeLeftover: () => boolean;
 }
 
 interface InFlightPreTurnClaim {
@@ -189,6 +191,8 @@ interface ThreadGate {
   readonly lock: Semaphore.Semaphore;
   readonly preTurnLock: Semaphore.Semaphore;
   latestPreTurn: LatestPreTurnCapture | null;
+  /** A message went out without its snapshot, so one kept under its turn's number is not its own. */
+  leftoverPreTurn: boolean;
   /** Active single-flight pre-turn captures keyed by requestKey. */
   readonly inFlightPreTurn: Map<string, InFlightPreTurnClaim>;
   /** Request keys whose pre-turn capture already failed, mapped to coarse failure category. */
@@ -212,6 +216,7 @@ const getOrCreateGate = (threadId: string): ThreadGate => {
     lock: Semaphore.makeUnsafe(1),
     preTurnLock: Semaphore.makeUnsafe(1),
     latestPreTurn: null,
+    leftoverPreTurn: false,
     inFlightPreTurn: new Map(),
     failedPreTurn: new Map(),
     pending: new Map(),
@@ -432,9 +437,15 @@ export const checkpointHandover = {
         getLatest: () => gate.latestPreTurn,
         setLatest: (capture) => {
           gate.latestPreTurn = capture;
+          gate.leftoverPreTurn = false;
         },
         clearLatest: () => {
           gate.latestPreTurn = null;
+        },
+        takeLeftover: () => {
+          const leftover = gate.leftoverPreTurn;
+          gate.leftoverPreTurn = false;
+          return leftover;
         },
       };
       return yield* gate.preTurnLock.withPermits(1)(run(preTurnGate));
@@ -471,5 +482,24 @@ export const checkpointHandover = {
           }
         }),
       );
+    }),
+
+  /**
+   * The same without waiting for the lock, for a message on its way: what
+   * holds the lock may be the very capture it gave up on. Captures still
+   * running see their claim invalidated and record nothing. `sentWithout`:
+   * the message goes out with no snapshot of its own.
+   */
+  dropPreTurn: (threadId: string, options?: { readonly sentWithout?: boolean }) =>
+    Effect.sync(() => {
+      const gate = gates.get(threadId);
+      if (gate === undefined) {
+        return;
+      }
+      gate.latestPreTurn = null;
+      if (options?.sentWithout === true) gate.leftoverPreTurn = true;
+      for (const entry of gate.inFlightPreTurn.values()) {
+        entry.invalidated = true;
+      }
     }),
 };
