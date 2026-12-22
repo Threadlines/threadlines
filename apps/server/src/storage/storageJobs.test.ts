@@ -213,78 +213,93 @@ describe("clearing", () => {
     }),
   );
 
-  it.effect("looks at a source again when its rows share files", () =>
+  it.effect("lets a source whose rows share files describe itself again", () =>
     Effect.gen(function* () {
-      const disk = { packages: 40, rest: 20, partial: false };
-      const seen: Array<number | null | undefined> = [];
+      let incomplete = false;
+      const seen: Array<ReadonlyArray<string>> = [];
+      const row = (id: string, mb: number, paths: ReadonlyArray<string>) => ({
+        item: { id, group: "safe", title: id, detail: "", bytes: mb * MB, parts: [] } as const,
+        lineIds: [],
+        paths,
+      });
       const trees: StorageSource = {
         id: "worktrees",
-        collect: Effect.sync(() => {
-          const { packages, rest, partial } = disk;
-          const row = (id: string, mb: number) => ({
-            item: { id, group: "safe", title: id, detail: "", bytes: mb * MB, parts: [] } as const,
-            lineIds: [],
-          });
-          const line = (id: string, mb: number) =>
-            ({ id, category: "worktrees", title: id, bytes: mb * MB }) as const;
-          return {
-            partial,
-            requests: [{ key: "tree", path: "/tree", count: "freed" }],
-            describe: () => ({
-              lines: [
-                ...(packages > 0 ? [line("packages", packages)] : []),
-                ...(rest > 0 ? [line("others", rest)] : []),
-              ],
+        collect: Effect.succeed({
+          requests: ["packages", "files"].map((key) => ({ key, path: `/${key}`, count: "freed" })),
+          describe: (sizes) => {
+            const left = [...sizes].map(([id, { bytes }]) => ({ id, bytes: bytes ?? 0 }));
+            const sum = left.reduce((total, { bytes }) => total + bytes, 0);
+            return {
+              incomplete,
+              lines: left.map(({ id, bytes }) => ({ id, category: "worktrees", title: id, bytes })),
               items: [
-                ...(packages > 0 ? [row("build", packages)] : []),
-                ...(rest > 0 ? [row("idle", packages + rest)] : []),
+                ...(sizes.has("packages") ? [row("build", 40, ["/a", "/b"])] : []),
+                ...(sizes.has("files")
+                  ? [row("idle", sum / MB, sizes.has("packages") ? ["/a"] : [])]
+                  : []),
               ],
+              notes: { worktrees: `${left.length} on another drive.` },
+            };
+          },
+          clear: ({ itemId, sizes, paths }) =>
+            Effect.sync((): ClearOutcome => {
+              seen.push(paths);
+              const left = new Map(sizes);
+              left.delete("packages");
+              if (itemId === "idle") left.delete("files");
+              return { status: "done", freedBytes: 40 * MB, message: "One stays.", sizes: left };
             }),
-            clear: ({ itemId, sizes }) =>
-              Effect.sync((): ClearOutcome => {
-                const before = sizes.get("tree")!;
-                seen.push(before.bytes);
-                const freed = itemId === "build" ? packages : packages + rest;
-                disk.packages = 0;
-                if (itemId === "idle") disk.rest = 0;
-                const bytes = before.bytes! - freed * MB;
-                return {
-                  status: "done",
-                  freedBytes: freed * MB,
-                  sizes: new Map([["tree", { ...before, bytes }]]),
-                };
-              }),
-          };
         }),
       };
-      const { jobs, scanned, until } = yield* setUp([{ id: "tree", mb: 60 }], { sources: [trees] });
-      const { scanId } = yield* scanned;
-      const cleared = (itemId: string) =>
-        jobs.run({ scanId, requestId: itemId, items: [{ itemId }] }).pipe(
-          Effect.andThen(until(({ job }) => job?.requestId === itemId && job.finishedAt !== null)),
-          Effect.map(({ report }) => ({
+      const run = (cut: boolean, ...itemIds: ReadonlyArray<string>) =>
+        Effect.gen(function* () {
+          incomplete = false;
+          const { jobs, scanned, finished } = yield* setUp(
+            [
+              { id: "packages", mb: 40 },
+              { id: "files", mb: 20 },
+            ],
+            { sources: [trees] },
+          );
+          const { scanId } = yield* scanned;
+          incomplete = cut;
+          const items = itemIds.map((itemId) => ({ itemId }));
+          yield* jobs.run({ scanId, requestId: "one", items });
+          const { report, job } = yield* finished;
+          return {
             rows: report?.items.map((item) => [
               item.id,
               item.bytes! / MB,
               item.cleared !== undefined,
             ]),
-            lines: report?.categories[0]?.lines.map(({ id, bytes }) => [id, bytes! / MB]),
-          })),
-        );
-      assert.deepStrictEqual(yield* cleared("build"), {
+            lines: report?.categories[0]?.lines.map(({ id }) => id),
+            note: report?.categories[0]?.note,
+            message: job?.items[0]?.message,
+          };
+        });
+      assert.deepStrictEqual(yield* run(false, "build"), {
         rows: [
           ["idle", 20, false],
           ["build", 40, true],
         ],
-        lines: [["others", 20]],
+        lines: ["files"],
+        note: "1 on another drive.",
+        message: "One stays.",
       });
       // Git's list can't be read just now, which is no sign that a row is gone.
-      disk.partial = true;
-      assert.deepStrictEqual((yield* cleared("idle")).rows, [
-        ["idle", 20, true],
-        ["build", 40, true],
-      ]);
-      assert.deepStrictEqual(seen, [60 * MB, 20 * MB]);
+      assert.deepStrictEqual(yield* run(true, "build"), {
+        rows: [
+          ["idle", 60, false],
+          ["build", 40, true],
+        ],
+        lines: ["packages", "files"],
+        note: "2 on another drive.",
+        message: "One stays. Scan again to see what is left.",
+      });
+      // Each row hears what it counted at the start, not after the one before it.
+      seen.length = 0;
+      yield* run(false, "build", "idle");
+      assert.deepStrictEqual(seen, [["/a", "/b"], ["/a"]]);
     }),
   );
 
@@ -389,14 +404,16 @@ describe("clearing", () => {
       assert.strictEqual(yield* refused(run("old", old.scanId, "npm")), "stale");
       assert.strictEqual(yield* refused(run("unknown", scanId, "docker")), "stale");
       assert.strictEqual(yield* refused(run("parts", scanId, "trees", ["gone"])), "stale");
+      // It has to say which: there can be one more than that client saw.
+      assert.strictEqual(yield* refused(run("all", scanId, "trees")), "stale");
 
       yield* run("one", scanId, "npm");
-      assert.strictEqual(yield* refused(run("two", scanId, "trees")), "busy");
+      assert.strictEqual(yield* refused(run("two", scanId, "trees", ["a"])), "busy");
       assert.strictEqual(yield* refused(jobs.scan), "busy");
       yield* Deferred.succeed(hold, undefined);
       yield* finished;
       assert.strictEqual(yield* refused(run("three", scanId, "npm")), "stale");
-      assert.strictEqual((yield* run("four", scanId, "trees")).items[0]?.itemId, "trees");
+      assert.strictEqual((yield* run("four", scanId, "trees", ["a"])).items[0]?.itemId, "trees");
     }),
   );
 

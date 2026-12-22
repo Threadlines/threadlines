@@ -38,7 +38,9 @@ const setUp = (overrides?: (home: string) => Partial<WorktreeSourceDeps>, answer
     const root = NodePath.join(home, "worktrees");
     const tree = (name: string, more: Partial<WorktreeBuildFilesSurvey> = {}) => {
       const path = NodePath.join(root, "app", name);
-      NodeFs.mkdirSync(path, { recursive: true });
+      for (const folder of ["node_modules", "target"]) {
+        NodeFs.mkdirSync(NodePath.join(path, folder), { recursive: true });
+      }
       return {
         path,
         projectTitle: "App",
@@ -81,7 +83,7 @@ const setUp = (overrides?: (home: string) => Partial<WorktreeSourceDeps>, answer
               (folder) => input.kinds.includes(folder.kind) && !stuck.has(folder.path),
             );
             if (gone.length === 0) return { status: "skipped", path, reason: "In use by git." };
-            now(path, { folders: folders.filter((folder) => !gone.includes(folder)) });
+            for (const folder of gone) NodeFs.rmSync(folder.path, { recursive: true });
             return { status: "cleared", path, folders: gone.map((folder) => folder.path) };
           }),
         clearProject: ({ path }) => Effect.succeed({ status: "skipped", path, reason: "no" }),
@@ -90,7 +92,7 @@ const setUp = (overrides?: (home: string) => Partial<WorktreeSourceDeps>, answer
       storeIdle: ({ paths }) =>
         Effect.sync(() => {
           stored.push(...paths);
-          for (const path of paths) now(path, null);
+          for (const path of paths) NodeFs.rmSync(path, { recursive: true });
           return { removedCount: paths.length, deletedBranchCount: 0, skipped: [], failed: [] };
         }),
       roots: Effect.succeed({ standard: root, all: [root] }),
@@ -112,7 +114,7 @@ const setUp = (overrides?: (home: string) => Partial<WorktreeSourceDeps>, answer
       [`worktree:${used}`, size(used, 20)],
     ]);
     const source = worktreeSource(deps);
-    return { home, root, a, b, used, now, stuck, cleared, stored, asked, sizes, source };
+    return { home, root, a, b, used, trees, now, stuck, cleared, stored, asked, sizes, source };
   });
 
 /** Lines and rows as "title, GB", with the parts of the rows. */
@@ -208,6 +210,21 @@ describe("worktrees", () => {
       assert.strictEqual(outcome?.message, "1 skipped: In use by a running program.");
       now(b, null);
       assert.strictEqual((yield* clear("worktree-idle", [partIdOf(b)]))?.status, "skipped");
+    }),
+  );
+
+  it.effect("go by what the scan measured, and say when some of it isn't listed now", () =>
+    Effect.gen(function* () {
+      const { b, now, trees, source, sizes } = yield* setUp();
+      trees.push({ ...trees[0]!, path: NodePath.join(NodePath.dirname(b), "new") });
+      const before = yield* describeSource(source, sizes);
+      assert.strictEqual(
+        before.items[0]?.item.title,
+        "Packages and build files in 2 idle worktrees",
+      );
+      assert.isFalse(before.incomplete);
+      now(b, null);
+      assert.isTrue((yield* describeSource(source, sizes)).incomplete);
     }),
   );
 
@@ -386,7 +403,13 @@ describe("project folders", () => {
           survey: Effect.succeed([]),
           surveyProjects: Effect.succeed([
             project(at, "one"),
-            project(at, "two"),
+            {
+              ...project(at, "two"),
+              folders: ["target", "sub/target"].map((name) => ({
+                path: NodePath.join(at, "two", name),
+                kind: "build" as const,
+              })),
+            },
             { ...project(at, "busy"), blocked: "cargo is running." },
           ]),
           clear: () => assert.fail("cleared"),
@@ -400,7 +423,7 @@ describe("project folders", () => {
       }));
       const target = (name: string) => NodePath.join(home, name, "target");
       const sizes = new Map(
-        ["one", "two", "busy"].map((name) => [
+        ["one", "two", "two/sub", "busy"].map((name) => [
           `project-build:${target(name)}`,
           size(target(name), 7),
         ]),
@@ -415,7 +438,12 @@ describe("project folders", () => {
       const outcome = yield* clearSource(source, "project-build-files", sizes, picked);
       assert.strictEqual(outcome?.freedBytes, 7 * GB);
       assert.deepStrictEqual(outcome?.clearedPartIds, picked);
-      assert.deepStrictEqual(asked, [one]);
+      // One of its two folders would not move.
+      const two = partIdOf(NodePath.join(home, "two"));
+      const partly = yield* clearSource(source, "project-build-files", sizes, [two]);
+      assert.deepStrictEqual(partly?.clearedPartIds, []);
+      assert.strictEqual(partly?.message, "1 not finished: Some build files could not be deleted.");
+      assert.deepStrictEqual(asked, [one, NodePath.join(home, "two")]);
     }),
   );
 });

@@ -153,6 +153,7 @@ export function replaceSource(
     /** What the source had on the report. */
     readonly itemIds: ReadonlySet<string>;
     readonly lineIds: ReadonlySet<string>;
+    readonly notes?: Readonly<Record<string, string>> | undefined;
     readonly described: Described;
     /** The row a clear took something from. It stays, as cleared, with nothing left of it. */
     readonly cleared?: { readonly itemId: string; readonly freedBytes: number | null };
@@ -176,7 +177,11 @@ export function replaceSource(
         ...described.lines.filter((line) => line.category === category.id).map(publicLine),
       ].sort((left, right) => (right.bytes ?? -1) - (left.bytes ?? -1));
       const all = [...lines, ...category.lines.filter((line) => line.id === REST)];
-      return all.length === 0 ? [] : [{ ...category, lines: all, bytes: total(all) }];
+      if (all.length === 0) return [];
+      const { note: _note, ...others } = category;
+      const kept = category.note?.replace(input.notes?.[category.id] ?? "", "").trim();
+      const note = [described.notes?.[category.id as CategoryId], kept].filter(Boolean).join(" ");
+      return [{ ...others, lines: all, bytes: total(all), ...(note ? { note } : {}) }];
     }),
     // A row keeps its place, unless a new one has to find its own.
     items:

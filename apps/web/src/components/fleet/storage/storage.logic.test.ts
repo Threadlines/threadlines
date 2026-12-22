@@ -128,10 +128,13 @@ describe("category colors", () => {
 });
 
 describe("selection", () => {
-  it("starts with everything ticked and sends no part ids then", () => {
+  it("starts with everything ticked, and names every part", () => {
     expect(itemTick(TEST_SAFE_ITEMS[0]!, EMPTY_STORAGE_SELECTION)).toBe("on");
     expect(itemTick(emulators, EMPTY_STORAGE_SELECTION)).toBe("on");
-    expect(runItemFor(emulators, EMPTY_STORAGE_SELECTION)).toEqual({ itemId: "emulators" });
+    expect(runItemFor(emulators, EMPTY_STORAGE_SELECTION)).toEqual({
+      itemId: "emulators",
+      partIds: ["phone", "tablet", "old"],
+    });
   });
 
   it("sends the chosen parts once one is left out", () => {
@@ -158,7 +161,7 @@ describe("selection", () => {
     const some = togglePart(EMPTY_STORAGE_SELECTION, emulators, "tablet");
     const last = { ...emulators, parts: emulators.parts.filter((part) => part.id === "tablet") };
     expect(nothingChosen(last, some)).toBe(false);
-    expect(runItemFor(last, some)).toEqual({ itemId: "emulators" });
+    expect(runItemFor(last, some)).toEqual({ itemId: "emulators", partIds: ["tablet"] });
   });
 
   it("takes one part alone from a row that was off", () => {

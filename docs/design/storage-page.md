@@ -28,7 +28,8 @@ This is one build. The steps below are an order of work, not separate releases.
 - **Caches need proof.** uv's folder must hold its `CACHEDIR.TAG`, and each Playwright browser its `INSTALLATION_COMPLETE`. Anything else stays.
 - **The drive offer.** It tries each roomier drive in order and checks the chosen one again when the user accepts.
 - **A project someone works in.** While a program, agent or terminal is open in a project folder, its build files are not listed under "Build files in your project folders".
-- **Rows after a clear.** Rows share files: a worktree's packages are in the build files row and in the idle worktrees row. So after a clear, Threadlines looks at those folders again and builds their rows and lines from the sizes it still has. A worktree that a program started using since the scan leaves the row, and the row says so.
+- **Rows after a clear.** Rows share files: a worktree's packages are in the build files row and in the idle worktrees row. So after a clear, Threadlines checks which of those folders are still on disk and builds their rows and lines again from the sizes it has. A worktree that a program started using since the scan leaves the row, and the row says so. When Git can't list everything at that moment, the row says to scan again.
+- **Named parts.** The page names every part it wants cleared, also when all are ticked, because the server may know of one more by then. The server refuses a row with parts without that list.
 - **A quieter page.** What fills the disk is a plain list under the bar, without a box. Lists inside rows start closed. A "Check first" row says what is lost and opens to its list and its button, so no Delete button shows at rest. Automatic cleanup is one row without a heading.
 - **Server speed during a scan.** Reading 18.3 million files on the Mac took 347 seconds, and the server was never held up for more than 3 ms.
 

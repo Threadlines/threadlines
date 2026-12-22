@@ -34,6 +34,8 @@ export const SavedReport = Schema.Struct({
   /** Which source each row and each line came from. */
   itemSources: Schema.Record(Schema.String, Schema.String),
   lineSources: Schema.Record(Schema.String, Schema.String),
+  /** What each source had to say about a category, inside the category's note. */
+  sourceNotes: Schema.Record(Schema.String, Schema.Record(Schema.String, Schema.String)),
 });
 export type SavedReport = typeof SavedReport.Type;
 

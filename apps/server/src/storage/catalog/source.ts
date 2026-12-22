@@ -5,11 +5,11 @@
  * clears its own rows. It looks its folders up afresh each time, so a clear
  * never trusts a path from an older scan.
  */
+import * as NodeFs from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import type { StorageItem, StorageLine } from "@threadlines/contracts";
-import { normalizeFilesystemPathForComparison } from "@threadlines/shared/path";
-import type * as Effect from "effect/Effect";
+import * as Effect from "effect/Effect";
 
 import type { MeasureRequest } from "../StorageMeasure.ts";
 
@@ -56,6 +56,8 @@ export interface Described {
   readonly lines: ReadonlyArray<SourceLine>;
   readonly items: ReadonlyArray<SourceItem>;
   readonly notes?: Partial<Record<CategoryId, string>>;
+  /** Something with a size was not found this time, so a row that is missing may still exist. */
+  readonly incomplete?: boolean;
 }
 
 export interface ClearOutcome {
@@ -65,8 +67,8 @@ export interface ClearOutcome {
   /** Of the parts picked, the ones that are gone. The others stay on the row. */
   readonly clearedPartIds?: ReadonlyArray<string>;
   /**
-   * The sizes without what is gone (`withoutGone`). The source then describes
-   * itself again with them, for rows that share files or say how many they hold.
+   * The sizes of what is left (`stillThere`). The source then describes itself
+   * again with them, for rows that share files or say how many they hold.
    */
   readonly sizes?: Sizes;
   /** Describe the source again instead of marking the row cleared: Docker was started. */
@@ -88,8 +90,7 @@ export interface ClearInput {
 
 export interface Collected {
   readonly requests: ReadonlyArray<MeasureRequest>;
-  /** Something could not be read, so what is missing here may still exist. */
-  readonly partial?: boolean;
+  /** Leaves out what has no size: it is newer than the scan, or gone since. */
   readonly describe: (sizes: Sizes) => Described;
   /** Null when the row is not one of this source's. */
   readonly clear: (input: ClearInput) => Effect.Effect<ClearOutcome> | null;
@@ -124,27 +125,31 @@ export function sumBytes(values: ReadonlyArray<number | null | undefined>): numb
   return known.length === 0 ? null : known.reduce((total, value) => total + value, 0);
 }
 
-/** The sizes once these folders are deleted, by path. */
-export function withoutGone(sizes: Sizes, paths: ReadonlyArray<string>): Sizes {
-  const gone = new Set(paths.map(normalizeFilesystemPathForComparison));
-  const isGone = ({ path }: FolderSize) => gone.has(normalizeFilesystemPathForComparison(path));
-  return new Map(
-    [...sizes].flatMap(([key, size]): Array<[string, MeasuredSize]> => {
-      if (isGone(size)) return [];
-      const deleted = sumBytes(size.folders.filter(isGone).map((folder) => folder.bytes));
-      return [
-        [
-          key,
-          {
-            ...size,
-            bytes: size.bytes === null ? null : Math.max(0, size.bytes - (deleted ?? 0)),
-            folders: size.folders.filter((folder) => !isGone(folder)),
-          },
-        ],
-      ];
-    }),
-  );
-}
+/** The sizes without this source's folders that are no longer on disk. */
+export const stillThere = (sizes: Sizes, isOwn: (key: string) => boolean): Effect.Effect<Sizes> =>
+  Effect.promise(async () => {
+    const isThere = ({ path }: FolderSize) =>
+      NodeFs.lstat(path).then(
+        () => true,
+        (cause: { code?: string }) => cause.code !== "ENOENT" && cause.code !== "ENOTDIR",
+      );
+    const left = new Map<string, MeasuredSize>();
+    for (const [key, size] of sizes) {
+      if (!isOwn(key)) {
+        left.set(key, size);
+        continue;
+      }
+      if (!(await isThere(size))) continue;
+      const there = await Promise.all(size.folders.map(isThere));
+      const gone = sumBytes(size.folders.map((folder, at) => (there[at] ? 0 : folder.bytes)));
+      left.set(key, {
+        ...size,
+        bytes: size.bytes === null ? null : Math.max(0, size.bytes - (gone ?? 0)),
+        folders: size.folders.filter((_, at) => there[at]),
+      });
+    }
+    return left;
+  });
 
 export function localAppData(host: StorageHost): string {
   return host.env.LOCALAPPDATA || NodePath.win32.join(host.home, "AppData", "Local");

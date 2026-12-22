@@ -163,7 +163,7 @@ export const StorageRunInput = Schema.Struct({
   items: Schema.Array(
     Schema.Struct({
       itemId: TrimmedNonEmptyString,
-      /** Of the selectable parts, the ones to clear. Absent: all of them. */
+      /** The selectable parts to clear. A row that has some is refused without this list. */
       partIds: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
     }),
   ).check(Schema.isMinLength(1), Schema.isMaxLength(100)),

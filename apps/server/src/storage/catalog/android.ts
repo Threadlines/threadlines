@@ -21,8 +21,8 @@ import {
   type SourceLine,
   type StorageHost,
   type StorageSource,
+  stillThere,
   sumBytes,
-  withoutGone,
 } from "./source.ts";
 
 const EMULATORS = "android-emulators";
@@ -42,6 +42,10 @@ interface SystemImage {
   readonly relative: string;
   readonly title: string;
 }
+
+const emulatorKey = (emulator: Emulator) => `${EMULATORS}:${emulator.name}`;
+const imageKey = (image: SystemImage) => `${IMAGES}:${image.relative}`;
+const isOwn = (key: string) => key.startsWith(`${EMULATORS}:`) || key.startsWith(`${IMAGES}:`);
 
 /** An emulator's name as the device list and the disk both spell it. */
 export const deviceKey = (name: string) => name.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
@@ -174,12 +178,12 @@ export function androidSource(deps: {
       return { sdk, registered, images: sdk ? await readImages(sdk) : [] };
     });
     const { sdk, images } = found;
-    const { emulators } = found.registered;
-    if (sdk === null && emulators.length === 0) return NOTHING;
-    const unused = unusedImages(images, found.registered);
-
-    const emulatorKey = (emulator: Emulator) => `${EMULATORS}:${emulator.name}`;
-    const imageKey = (image: SystemImage) => `${IMAGES}:${image.relative}`;
+    if (sdk === null && found.registered.emulators.length === 0) return NOTHING;
+    const foundUnused = unusedImages(images, found.registered);
+    const foundKeys = new Set([
+      ...found.registered.emulators.map(emulatorKey),
+      ...images.map(imageKey),
+    ]);
 
     const removeEmulator = (emulator: Emulator, bytes: number | null) =>
       Effect.gen(function* () {
@@ -248,7 +252,7 @@ export function androidSource(deps: {
 
     return {
       requests: [
-        ...emulators.map((emulator) => ({
+        ...found.registered.emulators.map((emulator) => ({
           key: emulatorKey(emulator),
           path: emulator.folder,
           count: "allocated" as const,
@@ -270,6 +274,9 @@ export function androidSource(deps: {
           : []),
       ],
       describe: (sizes) => {
+        const emulators = found.registered.emulators.filter((one) => sizes.has(emulatorKey(one)));
+        const unused = foundUnused.filter((image) => sizes.has(imageKey(image)));
+        const measuredImages = images.filter((image) => sizes.has(imageKey(image)));
         const lines: SourceLine[] = [];
         const items: SourceItem[] = [];
         const line = (id: string, title: string, bytes: number | null, path: string) => {
@@ -314,11 +321,11 @@ export function androidSource(deps: {
             lineIds: [EMULATORS],
           });
         }
-        if (images.length > 0) {
+        if (measuredImages.length > 0) {
           line(
             IMAGES,
             "Android system images",
-            sumBytes(images.map((image) => bytesOf(imageKey(image)))),
+            sumBytes(measuredImages.map((image) => bytesOf(imageKey(image)))),
             sdk!,
           );
           if (unused.length > 0) {
@@ -350,7 +357,8 @@ export function androidSource(deps: {
           }
         }
         if (sdk) line(TOOLS, "Android tools", bytesOf(TOOLS), sdk);
-        return { lines, items };
+        const incomplete = [...sizes.keys()].some((key) => isOwn(key) && !foundKeys.has(key));
+        return { lines, items, incomplete };
       },
       clear: ({ itemId, partIds, sizes, progress }) => {
         if (itemId !== EMULATORS && itemId !== IMAGES) return null;
@@ -358,35 +366,29 @@ export function androidSource(deps: {
         return Effect.gen(function* () {
           const outcomes: ClearOutcome[] = [];
           const clearedPartIds: string[] = [];
-          const gone: string[] = [];
           const targets =
             itemId === EMULATORS
-              ? emulators.map((emulator) => ({
+              ? found.registered.emulators.map((emulator) => ({
                   id: emulator.name,
                   title: emulator.title,
-                  folder: emulator.folder,
                   remove: removeEmulator(emulator, sizes.get(emulatorKey(emulator))?.bytes ?? null),
                 }))
-              : unused.map((image) => ({
+              : foundUnused.map((image) => ({
                   id: image.relative,
                   title: image.title,
-                  folder: image.path,
                   remove: removeImage(image, sizes.get(imageKey(image))?.bytes ?? null),
                 }));
           for (const target of targets) {
             if (!wanted(target.id)) continue;
             yield* progress(`Deleting ${target.title}`);
             const outcome = yield* target.remove;
-            if (outcome.status === "done") {
-              clearedPartIds.push(target.id);
-              gone.push(target.folder);
-            }
+            if (outcome.status === "done") clearedPartIds.push(target.id);
             outcomes.push(outcome);
           }
           return {
             ...combine(outcomes),
             clearedPartIds,
-            ...(gone.length > 0 ? { sizes: withoutGone(sizes, gone) } : {}),
+            ...(clearedPartIds.length > 0 ? { sizes: yield* stillThere(sizes, isOwn) } : {}),
           };
         });
       },

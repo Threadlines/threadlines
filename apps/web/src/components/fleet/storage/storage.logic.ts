@@ -231,10 +231,10 @@ export function runItemFor(
   selection: StorageSelection,
 ): StorageRunInput["items"][number] {
   const all = selectableParts(item);
+  if (all.length === 0) return { itemId: item.id };
+  // Also when it is all of them: the server may know of one more by now.
   const chosen = all.filter((part) => isPartChosen(item, part, selection));
-  return chosen.length === all.length
-    ? { itemId: item.id }
-    : { itemId: item.id, partIds: chosen.map((part) => part.id) };
+  return { itemId: item.id, partIds: chosen.map((part) => part.id) };
 }
 
 // ----- a job on the rows ---------------------------------------------------
