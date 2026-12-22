@@ -108,7 +108,7 @@ Codex agents can use ask_choice with mode "many" for multiple picks. Native Code
 - Auto: no routine prompts; a safety check reviews risky actions.
 - Full access: no prompts or sandbox. For trusted repos only.
 
-In Auto, Claude's safety check goes by what you wrote. What Threadlines adds to your message, such as terminal output, file selections, highlighted text, page elements, review comments, issues and check output, is marked as not your words, so the check does not treat it as your approval. This needs an up-to-date Claude Code. Text you paste into the message box yourself is not marked.
+In Auto, Claude's safety check goes by what you wrote. What Threadlines adds to your message, such as terminal output, file selections, highlighted text, page elements, review comments, issues and check output, is marked as not your words, so the check does not treat it as your approval. Messages and answers from other agents and threads are marked the same way, so the check does not count their words as your approval. This needs an up-to-date Claude Code. Text you paste into the message box yourself is not marked.
 
 Some agents lack a level; they run at the next safer one they have, and the composer shows what actually applies. Threads started for you by other means never get more than they were allowed: a thread an agent starts gets at most its parent's level, one another computer starts gets at most what that link allows ({place:fleet.worksWith}), and an outside agent starts, messages or answers only in threads at or under the most access you approved for it ({place:connections.agentsUsingThis}), an assistant the same ({place:connections.assistantsUsingThis}).`,
   },

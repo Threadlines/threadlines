@@ -28,6 +28,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { describe, expect, it } from "vite-plus/test";
 
+import { agentTextsAt } from "@threadlines/shared/agentTexts";
 import { liveSideTurns } from "@threadlines/shared/sideTurns";
 
 import { ServerConfig } from "../config.ts";
@@ -1037,8 +1038,16 @@ describe("decider rooms", () => {
       });
       expect(events[0]?.type).toBe("thread.created");
       expect(command.forkContext.sourceMessageText).toBe(anchor.text);
-      expect(command.providerContext).toBe(command.forkContext.contextText);
-      return command.forkContext.contextText;
+      const { contextText, contextAgentRanges } = command.forkContext;
+      expect(command.providerContext).toBe(contextText);
+      // All of the carried conversation but the user's own lines is marked as not theirs.
+      const carried = contextText.split("## Carried context\n")[1]?.split("\n\n")[0] ?? "";
+      expect(
+        agentTextsAt(contextText, contextAgentRanges).flatMap(({ from, text }) =>
+          from === undefined ? [] : text.split("\n"),
+        ),
+      ).toEqual(carried.split("\n").filter((line) => !line.startsWith("**User:**")));
+      return contextText;
     }
 
     const at = (seconds: number) => new Date(Date.parse(now) + seconds * 1000).toISOString();

@@ -619,6 +619,8 @@ describe("connect tools: access", () => {
           detail: expect.stringContaining("form"),
         });
         expect((yield* answer("q-1", ["Red"])).detail).toContain("one answer per question");
+        // Claude takes no answer much longer than this.
+        expect((yield* answer("q-1", ["x".repeat(30_001), ["Fries"]])).detail).toContain("30000");
         expect((yield* answer("q-1", ["Red", ["Burger"]])).detail).toContain(
           "isn't one of the options",
         );

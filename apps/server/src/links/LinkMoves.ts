@@ -2712,6 +2712,8 @@ const make = Effect.gen(function* () {
             : linkMoveTurnId(row, row.manifest.source.threadId, message.turnId),
         ...(message.completesTurn !== undefined ? { completesTurn: message.completesTurn } : {}),
         ...(message.agentModels !== undefined ? { agentModels: message.agentModels } : {}),
+        // An outside agent's: without it, a history here would call it the user's.
+        ...(message.fromOutside !== undefined ? { fromOutside: message.fromOutside } : {}),
         ...(message.sentFrom !== undefined ? { sentFrom: message.sentFrom } : {}),
         // Never reached the agent there: no history here may carry it either.
         ...(message.notSent === true ? { notSent: true as const } : {}),

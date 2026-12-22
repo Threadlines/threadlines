@@ -8,10 +8,11 @@
  * The details (a command, a question, a plan's title) are the agent's words,
  * clipped; the summary is Threadlines' and says only what kind of thing waits.
  */
-import type {
-  OrchestrationThread,
-  OrchestrationThreadShell,
-  ScheduledTaskRequest,
+import {
+  type OrchestrationThread,
+  type OrchestrationThreadShell,
+  type ScheduledTaskRequest,
+  USER_INPUT_CHAT_REPLY_MAX_CHARS,
 } from "@threadlines/contracts";
 import {
   APPROVAL_ACTIVITY_KINDS,
@@ -153,6 +154,11 @@ export function outsideQuestionAnswers(
     if (typeof answer === "string") {
       const said = answer.trim();
       if (said.length === 0) return { detail: `Answer ${which}.` };
+      if (said.length > USER_INPUT_CHAT_REPLY_MAX_CHARS) {
+        return {
+          detail: `Keep the answer to ${which} under ${USER_INPUT_CHAT_REPLY_MAX_CHARS} characters.`,
+        };
+      }
       keyed[id] = said;
       continue;
     }

@@ -4342,17 +4342,19 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         "provider.request_id": input.requestId,
       });
       // A question shown with a key hidden is answered under its original text.
-      const answers = secretScrubber.restoreAnswer(routed.threadId, input.requestId, input.answers);
-      yield* input.unanswered === undefined
+      const restored = <Value>(value: Value) =>
+        secretScrubber.restoreAnswer(routed.threadId, input.requestId, value);
+      const answers = restored(input.answers);
+      const plain = input.unanswered === undefined && input.answeredBy === undefined;
+      yield* plain
         ? routed.adapter.respondToUserInput(routed.threadId, input.requestId, answers)
         : routed.adapter.respondToUserInput(
             routed.threadId,
             input.requestId,
             answers,
-            secretScrubber.restoreAnswer(routed.threadId, input.requestId, input.unanswered),
-            ...(input.pastes !== undefined
-              ? [secretScrubber.restoreAnswer(routed.threadId, input.requestId, input.pastes)]
-              : []),
+            restored(input.unanswered),
+            restored(input.pastes),
+            input.answeredBy,
           );
     }).pipe(
       withMetrics({

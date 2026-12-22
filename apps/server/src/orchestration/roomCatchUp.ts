@@ -18,6 +18,7 @@
  * Pure: the reactor calls it right before a turn is sent.
  */
 import type {
+  AgentText,
   MessageId,
   OrchestrationAgentRequest,
   OrchestrationCheckpointSummary,
@@ -32,7 +33,7 @@ import type {
 import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import { isRoomThread } from "@threadlines/shared/threadParticipants";
 
-import { messageAuthor, reachedAgent } from "@threadlines/shared/messageAuthor";
+import { agentAuthor, messageAuthor, reachedAgent } from "@threadlines/shared/messageAuthor";
 import { REQUESTER_GUIDANCE, withRequesterQuestions } from "./requesterQuestions.ts";
 import { roomAgentName } from "./messageAgentModels.ts";
 import { handOffReplyText } from "./agentRequestDecisions.ts";
@@ -116,6 +117,8 @@ export interface RoomCatchUpInput {
 export interface RoomCatchUp {
   /** Absent when there is nothing new to tell. */
   readonly note: string | undefined;
+  /** What the note tells of each message, by who wrote it (ProviderSendTurnInput.agentTexts). */
+  readonly agentTexts: ReadonlyArray<AgentText>;
   /** What the conversation will have been told once this note is delivered. */
   readonly cursor: Omit<OrchestrationRoomContextCursor, "conversationId">;
 }
@@ -314,6 +317,7 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
   if (!isRoomThread(thread)) {
     return {
       note: repliedTo === "invite" ? currentFrame : undefined,
+      agentTexts: [],
       cursor: {
         throughSequence: nextThroughSequence,
         partialMessageIds: [],
@@ -365,7 +369,7 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
     currentFrom === undefined &&
     input.introduce !== true
   ) {
-    return { note: undefined, cursor };
+    return { note: undefined, agentTexts: [], cursor };
   }
 
   const changedFilesByMessage = new Map<MessageId, string>();
@@ -488,7 +492,15 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
     used += entry.length;
   }
 
-  const keptMessageIds = new Set(missed.slice(dropped).map((message) => message.id));
+  const keptMessages = missed.slice(dropped);
+  const keptMessageIds = new Set(keptMessages.map((message) => message.id));
+  const agentTexts = keptMessages.map((message, index) => ({
+    from: agentAuthor(message, {
+      agentName: (id) => roomAgentName(thread, id ?? null, message),
+      threadTitle: () => undefined,
+    }),
+    text: kept[index]!,
+  }));
   const omittedOwnSideAnswers = joining
     ? ownSideAnswers.filter((message) => !keptMessageIds.has(message.id))
     : missed.slice(0, dropped).filter(isOwnSideAnswer);
@@ -582,6 +594,7 @@ export function buildRoomCatchUp(input: RoomCatchUpInput): RoomCatchUp | undefin
 
   return {
     note: [header, ...(omittedLine !== undefined ? [omittedLine] : []), ...kept].join("\n\n"),
+    agentTexts,
     cursor,
   };
 }
