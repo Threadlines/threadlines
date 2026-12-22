@@ -181,7 +181,7 @@ it.layer(NodeServices.layer)("server settings", (it) => {
   );
 
   it.effect(
-    "seeds automatic storage only on a fresh install and honors manual after a restart",
+    "seeds automatic storage only on a fresh install and honors turning it off after a restart",
     () =>
       Effect.gen(function* () {
         const config = yield* ServerConfig;
@@ -190,7 +190,10 @@ it.layer(NodeServices.layer)("server settings", (it) => {
             const settings = yield* ServerSettingsService;
             yield* settings.start;
             const initial = yield* settings.readStored;
-            yield* settings.updateSettings({ worktreeStorageMode: "manual" });
+            yield* settings.updateSettings({
+              worktreeStorageMode: "manual",
+              worktreeRebuildDependencies: false,
+            });
             return initial;
           }).pipe(
             Effect.provide(
@@ -202,8 +205,10 @@ it.layer(NodeServices.layer)("server settings", (it) => {
           );
         const fresh = yield* load(true);
         assert.strictEqual(fresh.worktreeStorageMode, "automatic");
-        assert.strictEqual(fresh.worktreeRebuildDependencies, false);
-        assert.strictEqual((yield* load(false)).worktreeStorageMode, "manual");
+        assert.strictEqual(fresh.worktreeRebuildDependencies, true);
+        const restarted = yield* load(false);
+        assert.strictEqual(restarted.worktreeStorageMode, "manual");
+        assert.strictEqual(restarted.worktreeRebuildDependencies, false);
       }).pipe(Effect.provide(makeServerSettingsLayer())),
   );
   it.effect(

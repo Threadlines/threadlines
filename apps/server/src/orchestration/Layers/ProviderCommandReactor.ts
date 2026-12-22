@@ -1861,7 +1861,7 @@ const make = Effect.gen(function* () {
       });
       if (!restored) return false;
       yield* vcsStatusBroadcaster.refreshLocalStatus(target).pipe(Effect.ignore);
-      if (!restored.setupHash) return false;
+      if (!restored.setupHash && !restored.clearedPackages) return false;
 
       // Use the same visible terminal as a fresh checkout. A failed install
       // must leave the agent available to help fix it.
@@ -1891,14 +1891,17 @@ const make = Effect.gen(function* () {
           activity: {
             id: EventId.make(crypto.randomUUID()),
             kind: started ? "setup-script.started" : "setup-script.skipped",
-            tone: started ? "info" : "warning",
+            tone: started || !restored.setupHash ? "info" : "warning",
             summary: started
               ? "Setup script started"
-              : unchanged
-                ? "Worktree restored. Run setup manually in the terminal."
-                : "Worktree restored. The setup script changed. Review it before running it.",
+              : !restored.setupHash
+                ? "Worktree restored without its installed packages"
+                : unchanged
+                  ? "Worktree restored. Run setup manually in the terminal."
+                  : "Worktree restored. The setup script changed. Review it before running it.",
             payload: {
               worktreePath: target,
+              ...(restored.clearedPackages ? { clearedPackages: true } : {}),
               ...(started
                 ? {
                     scriptId: launched.scriptId,
@@ -7165,6 +7168,7 @@ const make = Effect.gen(function* () {
         })
       : undefined;
     const contextParts = [
+      setupContext(thread),
       resumeContextText,
       roomCatchUp?.note,
       leadContext,
@@ -7345,11 +7349,17 @@ const make = Effect.gen(function* () {
         ),
         // A goal that starts work in the lead carries the lead's role, as a
         // turn there would: the provider runs that work without a turn start
-        // of ours. Include active
-        // Agent Git rules for `/goal` runs as well.
+        // of ours. Include active Agent Git rules for `/goal` runs as well, and
+        // what the agent needs to know about setup: starting the session above
+        // may have just restored the worktree.
         Effect.flatMap(({ restored, isManaged }) =>
           (event.payload.objective !== undefined || event.payload.status === "active"
             ? Effect.all({
+                setup: thread.worktreePath
+                  ? resolveThread(event.payload.threadId).pipe(
+                      Effect.map((latest) => latest && setupContext(latest)),
+                    )
+                  : Effect.succeed(undefined),
                 leadContext: providerService
                   .listSessions()
                   .pipe(
@@ -7366,8 +7376,8 @@ const make = Effect.gen(function* () {
                   forceGoalScope: true,
                 }),
               }).pipe(
-                Effect.map(({ leadContext, gitRulesContext }) => {
-                  const parts = [leadContext, gitRulesContext].filter(
+                Effect.map(({ setup, leadContext, gitRulesContext }) => {
+                  const parts = [setup, leadContext, gitRulesContext].filter(
                     (part): part is string => part !== undefined && part.length > 0,
                   );
                   return parts.length > 0 ? parts.join("\n\n") : undefined;

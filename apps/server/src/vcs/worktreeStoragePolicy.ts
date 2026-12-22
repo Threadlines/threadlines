@@ -17,7 +17,6 @@ import { setupHash, type StoredWorktreeOwner } from "./storedWorktrees.ts";
 
 export interface WorktreeStoragePolicy {
   readonly mode: Exclude<WorktreeStorageMode, "manual">;
-  readonly rebuildDependencies: boolean;
 }
 
 export function storageLimits(mode: WorktreeStoragePolicy["mode"], freeBytes: number) {
@@ -141,13 +140,11 @@ export const selectStorageOwners = (input: {
         !canStoreThread(thread, project, input.scheduled, input.now)
       )
         continue;
-      const script = setupProjectScript(project.scripts);
       owners.set(target, {
         projectRoot: project.workspaceRoot,
         threadId: thread.id,
         branch: thread.branch,
-        setupHash: setupHash(script?.command),
-        rebuildDependencies: !!script && input.policy.rebuildDependencies,
+        setupHash: setupHash(setupProjectScript(project.scripts)?.command),
       });
     }
     return owners;

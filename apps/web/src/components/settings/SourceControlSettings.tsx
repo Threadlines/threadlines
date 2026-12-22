@@ -2516,16 +2516,15 @@ export function RebuildDependenciesRow() {
   const { settings, isConfigReady, updateSettings } = useScopedSourceControlServerSettings();
   return (
     <SettingsRow
-      nested
       place="sourceControl.rebuildDependencies"
       control={
         <Switch
           checked={settings.worktreeRebuildDependencies}
-          disabled={!isConfigReady || settings.worktreeStorageMode === "manual"}
+          disabled={!isConfigReady}
           onCheckedChange={(checked) =>
             updateSettings({ worktreeRebuildDependencies: Boolean(checked) })
           }
-          aria-label="Rebuild dependencies"
+          aria-label="Clear packages and build files"
         />
       }
     />
@@ -2558,7 +2557,7 @@ export function AutoCleanupWorktreesRow() {
     return paths;
   }, [draftThreadsByThreadKey, resolvedEnvironmentId]);
 
-  const scopeKey = `${resolvedEnvironmentId ?? "none"}:${autoCleanupDays}:${deleteBranch ? "1" : "0"}`;
+  const scopeKey = `${resolvedEnvironmentId ?? "none"}:${autoCleanupDays}:${deleteBranch ? "1" : "0"}:${settings.worktreeRebuildDependencies ? "1" : "0"}`;
   const requestIdRef = useRef(0);
   const [cleanupState, setCleanupState] = useState<{
     readonly scopeKey: string;
@@ -3061,14 +3060,10 @@ function WorktreeCleanupSection({ description }: { readonly description?: ReactN
   const { isPrimaryBackend, descriptor } = useScopedSourceControlServerSettings();
   const content = (
     <SettingsSection place="worktrees.cleanup" description={description}>
-      {descriptor?.capabilities.worktreeStorage ? (
-        <>
-          <WorktreeStorageRow />
-          <RebuildDependenciesRow />
-        </>
-      ) : null}
+      {descriptor?.capabilities.worktreeStorage ? <WorktreeStorageRow /> : null}
       <AutoCleanupWorktreesRow />
       <AutoCleanupWorktreesDeleteBranchRow nested />
+      {descriptor?.capabilities.worktreeStorage ? <RebuildDependenciesRow /> : null}
     </SettingsSection>
   );
   if (isPrimaryBackend) return <ShownPlace place="worktrees.cleanup">{content}</ShownPlace>;

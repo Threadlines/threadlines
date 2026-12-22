@@ -1345,7 +1345,12 @@ const makeServerSettings = Effect.gen(function* () {
     const startup = Effect.gen(function* () {
       if (freshInstall && !(yield* readConfigExists)) {
         yield* writeSemaphore.withPermits(1)(
-          applyPatchLocked(() => Effect.succeed({ worktreeStorageMode: "automatic" as const })),
+          applyPatchLocked(() =>
+            Effect.succeed({
+              worktreeStorageMode: "automatic" as const,
+              worktreeRebuildDependencies: true,
+            }),
+          ),
         );
       }
       yield* startWatcher;

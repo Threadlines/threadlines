@@ -36,6 +36,10 @@ import {
   type ProjectionSnapshotQueryShape,
 } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import type { StrictProcessCwdsResult } from "../preview/processCwd.ts";
+import {
+  ProviderService,
+  type ProviderServiceShape,
+} from "../provider/Services/ProviderService.ts";
 import { ServerSettingsService, type ServerSettingsShape } from "../serverSettings.ts";
 import { TerminalManager, type TerminalManagerShape } from "../terminal/Services/Manager.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
@@ -120,11 +124,7 @@ async function ageWorktree(worktreePath: string, iso: string, date: Date): Promi
     } catch {
       // Unmarked worktree
     }
-    for (const target of [
-      adminDir,
-      NodePath.join(adminDir, "HEAD"),
-      NodePath.join(adminDir, "index"),
-    ]) {
+    for (const target of [NodePath.join(adminDir, "HEAD"), NodePath.join(adminDir, "index")]) {
       await NodeFs.utimes(target, date, date).catch(() => undefined);
     }
   }
@@ -202,6 +202,9 @@ function makeHarness(input: {
   readonly days?: AutoCleanupUnusedWorktreesDays;
   readonly storage?: ServerSettings["worktreeStorageMode"];
   readonly rebuild?: boolean;
+  readonly storageChecksPerSweep?: number;
+  /** Runs while a removal waits for the thread's standby agents to close. */
+  readonly onDiscardStandbys?: (settings: { worktreeRebuildDependencies: boolean }) => void;
   readonly deleteBranch?: boolean;
   readonly activeTerminals?: ReadonlyArray<{
     readonly threadId: string;
@@ -222,7 +225,7 @@ function makeHarness(input: {
     input: Parameters<GitWorkflowServiceShape["listWorktreeStatuses"]>[0],
   ) => void;
 }) {
-  const settings: ServerSettings = {
+  const settings = {
     ...DEFAULT_SERVER_SETTINGS,
     worktreeStorageMode: input.storage ?? "manual",
     worktreeRebuildDependencies: input.rebuild ?? false,
@@ -313,6 +316,9 @@ function makeHarness(input: {
     readProcessCwds:
       input.readProcessCwds ?? (async () => ({ complete: true, cwds: new Map<number, string>() })),
     expandProcessTrees: input.expandProcessTrees ?? (async (rootPids) => [...rootPids]),
+    ...(input.storageChecksPerSweep !== undefined
+      ? { storageChecksPerSweep: input.storageChecksPerSweep }
+      : {}),
   }).pipe(
     Layer.provideMerge(serverSettingsLayer),
     Layer.provideMerge(projectionLayer),
@@ -320,6 +326,13 @@ function makeHarness(input: {
     Layer.provideMerge(terminalLayer),
     Layer.provideMerge(standbyLayer),
     Layer.provideMerge(linkMoveLayer),
+    Layer.provideMerge(
+      Layer.succeed(ProviderService, {
+        listSessions: () => Effect.succeed([]),
+        listAgentProcessesStrict: Effect.succeed({ complete: true, processes: [] }),
+        discardStandbysForCwd: () => Effect.sync(() => input.onDiscardStandbys?.(settings)),
+      } as unknown as ProviderServiceShape),
+    ),
     Layer.provideMerge(
       Layer.succeed(ScheduledTaskRepository, {
         listTasks: Effect.succeed([]),
@@ -426,6 +439,7 @@ describe("WorktreeAutoCleanupSweeper", () => {
       await NodeFs.rmdir(target);
       expect(await runtime.runPromise(workflow.restoreStoredWorktree!(restore))).toEqual({
         setupHash: null,
+        clearedPackages: false,
       });
       expect(git(target, ["rev-parse", "HEAD"])).toBe(tip);
       expect(git(target, ["branch", "--show-current"])).toBe("old-thread");
@@ -440,7 +454,7 @@ describe("WorktreeAutoCleanupSweeper", () => {
       await runtime.dispose();
     }
   });
-  it("requires consent before reclaiming node_modules and returns the saved setup fingerprint once", async () => {
+  it("requires consent before reclaiming packages and build files, and returns the saved setup fingerprint once", async () => {
     const { baseDir, repoRoot } = await createRepoFixture();
     const runtime = makeHarness({ baseDir, projects: [makeProject(repoRoot)], days: 0 });
     try {
@@ -454,38 +468,58 @@ describe("WorktreeAutoCleanupSweeper", () => {
         }),
       );
       const target = created.worktree.path;
-      const deps = NodePath.join(target, "node_modules");
       await NodeFs.appendFile(
         NodePath.join(repoRoot, ".git", "info", "exclude"),
-        "node_modules/\n",
+        "node_modules/\ndist/\n*.tsbuildinfo\n",
       );
-      await NodeFs.mkdir(deps);
-      await NodeFs.writeFile(NodePath.join(deps, "installed"), "ok");
+      for (const folder of ["node_modules", "apps/web/node_modules", "apps/web/dist"]) {
+        await NodeFs.mkdir(NodePath.join(target, folder), { recursive: true });
+        await NodeFs.writeFile(NodePath.join(target, folder, "made"), "ok");
+      }
+      await NodeFs.writeFile(NodePath.join(target, "apps/web/tsconfig.tsbuildinfo"), "{}");
+      // A package linked from another project, which has to survive.
+      const linked = NodePath.join(baseDir, "linked-package");
+      await NodeFs.mkdir(linked);
+      await NodeFs.writeFile(NodePath.join(linked, "index.js"), "mine");
+      await NodeFs.symlink(linked, NodePath.join(target, "node_modules/linked"), "junction");
       const owner = {
         threadId: "deps",
         branch: "with-deps",
         setupHash: setupHash("install"),
-        rebuildDependencies: true,
       };
       const remove = {
         cwd: repoRoot,
         path: target,
         force: false,
         requireCleanIncludingIgnored: true,
+        allowRebuildable: true,
         storeForThread: owner,
       };
       await expect(
-        runtime.runPromise(
-          workflow.removeWorktree({
-            ...remove,
-            storeForThread: { ...owner, rebuildDependencies: false },
-          }),
-        ),
+        runtime.runPromise(workflow.removeWorktree({ ...remove, allowRebuildable: false })),
       ).rejects.toThrow();
       await NodeFs.writeFile(NodePath.join(target, ".env"), "keep");
       await expect(runtime.runPromise(workflow.removeWorktree(remove))).rejects.toThrow();
       await NodeFs.unlink(NodePath.join(target, ".env"));
+      // Git reports only `apps/web/dist/`, not what is inside it.
+      const buried = NodePath.join(target, "apps/web/dist/.env");
+      await NodeFs.writeFile(buried, "keep");
+      await expect(runtime.runPromise(workflow.removeWorktree(remove))).rejects.toThrow();
+      await NodeFs.unlink(buried);
+      // A file saved while the last checks run, in a worktree no thread uses.
+      const { storeForThread: _, ...unused } = remove;
+      await expect(
+        runtime.runPromise(
+          workflow.removeWorktree({
+            ...unused,
+            beforeRemove: () => Effect.promise(() => NodeFs.writeFile(buried, "keep")),
+          }),
+        ),
+      ).rejects.toThrow("changed during verification");
+      expect(await NodeFs.readFile(buried, "utf8")).toBe("keep");
+      await NodeFs.unlink(buried);
       await runtime.runPromise(workflow.removeWorktree(remove));
+      expect(await NodeFs.readdir(linked)).toEqual(["index.js"]);
       const restore = {
         cwd: repoRoot,
         path: target,
@@ -494,8 +528,192 @@ describe("WorktreeAutoCleanupSweeper", () => {
       };
       expect(await runtime.runPromise(workflow.restoreStoredWorktree!(restore))).toEqual({
         setupHash: owner.setupHash,
+        clearedPackages: true,
       });
       expect(await runtime.runPromise(workflow.restoreStoredWorktree!(restore))).toBeNull();
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("clears an idle thread's packages without a setup script, moving past worktrees it has to keep", async () => {
+    const { baseDir, repoRoot } = await createRepoFixture();
+    const archived: OrchestrationThreadShell[] = [];
+    const live: OrchestrationThreadShell[] = [];
+    // The most recent checkouts are always kept, so fill those places first.
+    for (let index = 0; index < 5; index++) {
+      const recent = NodePath.join(baseDir, "recent-" + index);
+      await NodeFs.mkdir(recent);
+      live.push(
+        makeThread("recent-" + index, {
+          worktreePath: recent,
+          lastSeenAt: new Date().toISOString(),
+        }),
+      );
+    }
+    const harness = {
+      baseDir,
+      projects: [makeProject(repoRoot)],
+      days: 0 as const,
+      storage: "save-space" as const,
+      storageChecksPerSweep: 1,
+      archivedThreads: archived,
+      liveThreads: live,
+    };
+    const runtime = makeHarness({ ...harness, rebuild: true });
+    const withoutConsent = makeHarness(harness);
+    const consentWithdrawn = makeHarness({
+      ...harness,
+      storageChecksPerSweep: 2,
+      rebuild: true,
+      onDiscardStandbys: (settings) => {
+        settings.worktreeRebuildDependencies = false;
+      },
+    });
+    try {
+      const workflow = await runtime.runPromise(Effect.service(GitWorkflowService));
+      await NodeFs.appendFile(
+        NodePath.join(repoRoot, ".git", "info", "exclude"),
+        "node_modules/\n",
+      );
+      const add = async (name: string, ignored: string, idleSince: Date) => {
+        const made = await runtime.runPromise(
+          workflow.createWorktree({
+            cwd: repoRoot,
+            refName: "main",
+            newRefName: name,
+            path: null,
+            copyWorktreeInclude: false,
+          }),
+        );
+        const target = made.worktree.path;
+        await NodeFs.mkdir(NodePath.dirname(NodePath.join(target, ignored)), { recursive: true });
+        await NodeFs.writeFile(NodePath.join(target, ignored), "made");
+        await ageWorktree(target, idleSince.toISOString(), idleSince);
+        archived.push(
+          makeThread(name, { branch: name, worktreePath: target, archivedAt: OLD_ISO }),
+        );
+        return target;
+      };
+      const day = 24 * 60 * 60 * 1_000;
+      const secret = await add("has-secret", ".env", new Date(OLD_DATE.getTime() - day));
+      const installed = await add("has-packages", "node_modules/a/index.js", OLD_DATE);
+
+      const blocked = await withoutConsent.runPromise(Effect.service(WorktreeAutoCleanupSweeper));
+      await withoutConsent.runPromise(blocked.sweepNow());
+      await withoutConsent.runPromise(blocked.sweepNow());
+      await expect(NodeFs.stat(installed)).resolves.toBeDefined();
+
+      // Turned off between the first checks and the removal.
+      const withdrawn = await consentWithdrawn.runPromise(
+        Effect.service(WorktreeAutoCleanupSweeper),
+      );
+      const stopped = await consentWithdrawn.runPromise(withdrawn.sweepNow());
+      expect(stopped).toMatchObject({ removedCount: 0, skipped: [{ path: installed }] });
+      await expect(NodeFs.stat(installed)).resolves.toBeDefined();
+
+      const sweeper = await runtime.runPromise(Effect.service(WorktreeAutoCleanupSweeper));
+      expect((await runtime.runPromise(sweeper.sweepNow())).removedCount).toBe(0);
+      expect((await runtime.runPromise(sweeper.sweepNow())).removedCount).toBe(1);
+      await expect(NodeFs.stat(installed)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await NodeFs.readFile(NodePath.join(secret, ".env"), "utf8")).toBe("made");
+      expect(
+        await runtime.runPromise(
+          workflow.restoreStoredWorktree!({
+            cwd: repoRoot,
+            path: installed,
+            threadId: "has-packages",
+            branch: "has-packages",
+          }),
+        ),
+      ).toEqual({ setupHash: null, clearedPackages: true });
+    } finally {
+      await runtime.dispose();
+      await withoutConsent.dispose();
+      await consentWithdrawn.dispose();
+    }
+  });
+
+  it.each([
+    "a restart gave the disk a new number",
+    "it was made before worktrees were marked",
+    "it was made before marks named the folder",
+  ])("clears an idle thread's worktree after %s", async (reason) => {
+    const { baseDir, repoRoot } = await createRepoFixture();
+    const threads: OrchestrationThreadShell[] = [];
+    for (let index = 0; index < 5; index++) {
+      const recent = NodePath.join(baseDir, "recent-" + index);
+      await NodeFs.mkdir(recent);
+      threads.push(
+        makeThread("recent-" + index, {
+          worktreePath: recent,
+          lastSeenAt: new Date().toISOString(),
+        }),
+      );
+    }
+    const runtime = makeHarness({
+      baseDir,
+      projects: [makeProject(repoRoot)],
+      days: 0,
+      storage: "save-space",
+      liveThreads: threads,
+    });
+    try {
+      const workflow = await runtime.runPromise(Effect.service(GitWorkflowService));
+      const sweeper = await runtime.runPromise(Effect.service(WorktreeAutoCleanupSweeper));
+      const { worktree } = await runtime.runPromise(
+        workflow.createWorktree({
+          cwd: repoRoot,
+          refName: "main",
+          newRefName: "old-thread",
+          path: null,
+          copyWorktreeInclude: false,
+        }),
+      );
+      const target = worktree.path;
+      await ageWorktree(target, OLD_ISO, OLD_DATE);
+      threads.push(makeThread("old-thread", { branch: "old-thread", worktreePath: target }));
+      const markerPath = NodePath.join(
+        (await resolveLinkedWorktreeAdminDir(target))!,
+        WORKTREE_ORIGIN_FILENAME,
+      );
+      if (reason.startsWith("a restart")) {
+        const marker = JSON.parse(await NodeFs.readFile(markerPath, "utf8"));
+        marker.folderIdentity = "1" + marker.folderIdentity;
+        await NodeFs.writeFile(markerPath, JSON.stringify(marker));
+      } else if (reason.includes("marks named")) {
+        const marker = JSON.parse(await NodeFs.readFile(markerPath, "utf8"));
+        delete marker.folderIdentity;
+        await NodeFs.writeFile(markerPath, JSON.stringify(marker));
+      } else {
+        await NodeFs.unlink(markerPath);
+      }
+      const result = await runtime.runPromise(sweeper.sweepNow());
+      expect(result).toMatchObject({ removedCount: 1, skipped: [], failed: [] });
+      await expect(NodeFs.stat(target)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("does not count git's own maintenance as activity", async () => {
+    const { baseDir, repoRoot } = await createRepoFixture();
+    const runtime = makeHarness({ baseDir, projects: [makeProject(repoRoot)], days: 7 });
+    try {
+      const workflow = await runtime.runPromise(Effect.service(GitWorkflowService));
+      const sweeper = await runtime.runPromise(Effect.service(WorktreeAutoCleanupSweeper));
+      const { worktree } = await runtime.runPromise(
+        workflow.createWorktree({
+          cwd: repoRoot,
+          refName: "main",
+          newRefName: "feat/idle",
+          path: null,
+        }),
+      );
+      await ageWorktree(worktree.path, OLD_ISO, OLD_DATE);
+      git(repoRoot, ["gc", "--quiet"]);
+      const preview = await runtime.runPromise(sweeper.previewCleanup({}));
+      expect(preview.candidates.map((candidate) => candidate.path)).toEqual([worktree.path]);
     } finally {
       await runtime.dispose();
     }

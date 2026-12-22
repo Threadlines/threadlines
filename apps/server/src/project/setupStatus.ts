@@ -27,7 +27,22 @@ export function setupStatus(thread: Pick<OrchestrationThread, "activities" | "wo
   return { status: activity.kind === "setup-script.requested" ? "starting" : "running" };
 }
 
+/** Cleanup removed the agent's packages while it was away, and no setup script put them back. */
+function needsInstallAfterRestore(thread: OrchestrationThread) {
+  const last = thread.activities.findLast((a) => a.kind.startsWith("setup-script."));
+  if (last?.kind !== "setup-script.skipped" || !thread.worktreePath) return false;
+  const data = last.payload as Record<string, unknown> | null;
+  return (
+    data?.clearedPackages === true &&
+    typeof data.worktreePath === "string" &&
+    areFilesystemPathsEqual(data.worktreePath, thread.worktreePath) &&
+    !thread.messages.some((m) => m.role === "assistant" && m.createdAt > last.createdAt)
+  );
+}
+
 export function setupContext(thread: OrchestrationThread) {
+  if (needsInstallAfterRestore(thread))
+    return "This worktree was cleaned up while idle and has just been restored. Its installed packages are gone, and so is any build output. Install packages again before running builds, tests or checks.";
   const result = setupStatus(thread);
   if (!result) return undefined;
   if (result.status === "running" || result.status === "starting") {

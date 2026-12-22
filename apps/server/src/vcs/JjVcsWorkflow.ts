@@ -96,8 +96,9 @@ import {
   type ParsedJjRemote,
 } from "./jjParsers.ts";
 import * as VcsProcess from "./VcsProcess.ts";
+import { canRebuildIgnoredPaths } from "./rebuildableIgnoredPaths.ts";
 import { copyWorktreeIncludeFiles } from "./worktreeInclude.ts";
-import { resolveActiveWorktreesDir } from "./worktreeRoots.ts";
+import { isSameFolderIdentity, resolveActiveWorktreesDir } from "./worktreeRoots.ts";
 import {
   buildWorktreeSnapshotCommitMessage,
   buildWorktreeSnapshotRefName,
@@ -662,10 +663,11 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
    * Strict cleanliness check proving zero Jujutsu working-copy diffs, zero
    * conflicts, zero untracked files, and zero gitignored files on disk
    * (excluding `.jj` and `.git`). Fails closed (`false`) on any error.
+   * `allowRebuildable` accepts ignored packages, build output and tool caches.
    */
   const checkWorktreeCleanIncludingIgnored = Effect.fn(
     "JjVcsWorkflow.checkWorktreeCleanIncludingIgnored",
-  )(function* (worktreePath: string): Effect.fn.Return<boolean> {
+  )(function* (worktreePath: string, allowRebuildable: boolean): Effect.fn.Return<boolean> {
     const targetLayout = yield* resolveJjWorkspaceLayout(worktreePath);
     if (targetLayout === null || targetLayout.realBackingGitDir === null) {
       return false;
@@ -740,9 +742,14 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
       ) {
         return false;
       }
-      const hasLeftover = (stdout: string) =>
-        stdout.split("\0").some((entry) => entry.length > 0 && !isProtectedMetadataPath(entry));
-      return !hasLeftover(ignored.stdout) && !hasLeftover(untracked.stdout);
+      const leftovers = (stdout: string) =>
+        stdout.split("\0").filter((entry) => entry.length > 0 && !isProtectedMetadataPath(entry));
+      if (leftovers(untracked.stdout).length > 0) return false;
+      const ignoredPaths = leftovers(ignored.stdout);
+      if (ignoredPaths.length === 0 || !allowRebuildable) return ignoredPaths.length === 0;
+      return yield* Effect.promise(() =>
+        canRebuildIgnoredPaths(targetLayout.realWorkspaceRoot, ignoredPaths),
+      );
     }).pipe(
       Effect.ensuring(
         Effect.sync(() => {
@@ -758,7 +765,7 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
 
   const isWorktreeCleanIncludingIgnored: NonNullable<
     GitVcsDriverShape["isWorktreeCleanIncludingIgnored"]
-  > = (input) => checkWorktreeCleanIncludingIgnored(input.path);
+  > = (input) => checkWorktreeCleanIncludingIgnored(input.path, input.allowRebuildable === true);
 
   const readConfigSnapshotInternal = Effect.fn("JjVcsWorkflow.readConfigSnapshot")(function* (
     cwd: string,
@@ -3030,7 +3037,7 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
         candidateRecorded !== undefined &&
         areFilesystemPathsEqual(candidateRecorded.path, ws.path) &&
         (candidateRecorded.folderIdentity === undefined ||
-          (liveFolderIdentity !== null && liveFolderIdentity === candidateRecorded.folderIdentity))
+          isSameFolderIdentity(candidateRecorded.folderIdentity, liveFolderIdentity))
           ? candidateRecorded
           : undefined;
       const managed =
@@ -3510,7 +3517,10 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
           detail: "Workspace is dirty or has no active bookmark.",
         });
       }
-      const cleanAll = yield* checkWorktreeCleanIncludingIgnored(targetLayout.realWorkspaceRoot);
+      const cleanAll = yield* checkWorktreeCleanIncludingIgnored(
+        targetLayout.realWorkspaceRoot,
+        input.allowRebuildable === true,
+      );
       if (!cleanAll) {
         return yield* new GitCommandError({
           operation,

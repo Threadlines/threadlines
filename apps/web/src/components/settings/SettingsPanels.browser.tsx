@@ -8068,7 +8068,7 @@ describe("SourceControlSettingsPanel discovery states", () => {
       await page.getByRole("option", { name: "Automatic", exact: true }).click();
       await vi.waitFor(() => expect(latestConfig.settings.worktreeStorageMode).toBe("automatic"));
       await expect
-        .element(page.getByRole("switch", { name: "Rebuild dependencies" }))
+        .element(page.getByRole("switch", { name: "Clear packages and build files" }))
         .not.toBeChecked();
       await deleteBranchSwitch.click();
       await vi.waitFor(() =>
@@ -8092,6 +8092,11 @@ describe("SourceControlSettingsPanel discovery states", () => {
       await expect.element(page.getByText("Demo Repo")).toBeVisible();
 
       const cleanUpButton = page.getByRole("button", { name: "Clean up 2 worktrees..." });
+      await expect.element(cleanUpButton).toBeVisible();
+      // The switch changes what cleanup may remove, so an earlier preview no longer holds.
+      await page.getByRole("switch", { name: "Clear packages and build files" }).click();
+      await expect.element(cleanUpButton).not.toBeInTheDocument();
+      await previewButton.click();
       await expect.element(cleanUpButton).toBeVisible();
       await cleanUpButton.click();
 

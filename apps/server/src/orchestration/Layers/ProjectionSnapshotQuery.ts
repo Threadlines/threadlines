@@ -2296,7 +2296,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
 
   // Fork and setup records only survive in the recent activity window.
   // Limit by the ordering index before inspecting kinds, without decoding
-  // tool payloads. A finished setup needs no note after an assistant reply.
+  // tool payloads. A finished setup needs no note after an assistant reply, and
+  // a skipped one needs a note only when a restore left packages out.
   const needsTurnHistory = (threadId: ThreadId, worktree: boolean) =>
     sql`
     WITH recent AS (
@@ -2304,7 +2305,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       ORDER BY event_sequence DESC, sequence DESC, created_at DESC, activity_id DESC
       LIMIT ${MAX_THREAD_ACTIVITIES}
     ), relevant AS (
-      SELECT kind, created_at, event_sequence, sequence, activity_id FROM projection_thread_activities
+      SELECT kind, payload_json, created_at, event_sequence, sequence, activity_id
+      FROM projection_thread_activities
       WHERE rowid IN (SELECT id FROM recent)
         AND (kind = 'thread.fork.context' OR (${worktree ? 1 : 0} AND kind GLOB 'setup-script.*'))
     ), setup AS (
@@ -2312,8 +2314,10 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       ORDER BY event_sequence DESC, sequence DESC, created_at DESC, activity_id DESC LIMIT 1
     )
     SELECT 1 FROM relevant WHERE kind = 'thread.fork.context'
-    UNION ALL SELECT 1 FROM setup WHERE kind <> 'setup-script.skipped' AND (
-      kind NOT IN ('setup-script.finished', 'setup-script.failed') OR NOT EXISTS (
+    UNION ALL SELECT 1 FROM setup WHERE (
+      kind <> 'setup-script.skipped' OR json_extract(payload_json, '$.clearedPackages') = 1
+    ) AND (
+      kind NOT IN ('setup-script.finished', 'setup-script.failed', 'setup-script.skipped') OR NOT EXISTS (
         SELECT 1 FROM projection_thread_messages WHERE thread_id = ${threadId}
           AND role = 'assistant' AND created_at > setup.created_at
       )

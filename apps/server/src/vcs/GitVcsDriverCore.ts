@@ -61,6 +61,11 @@ import { checkoutPresence } from "./CheckoutPresence.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { makeGitFastRefs } from "./gitFastRefs.ts";
 import { makeCheckoutProjectResolver } from "./resolveProjectForCheckout.ts";
+import {
+  canRebuildIgnoredPaths,
+  includesPackages,
+  removeIgnoredPaths,
+} from "./rebuildableIgnoredPaths.ts";
 import { makeScratchIndexes } from "./scratchIndex.ts";
 import { resolveGitLaunch, spawnGitWithFallback } from "./gitLaunch.ts";
 import { parseGitConfigList, type GitConfigSnapshot } from "./gitConfigSnapshot.ts";
@@ -78,6 +83,7 @@ import {
   findWorktreeAdminEntry,
   loadWorktreeAdminEntries,
   readLocalWorktreeSnapshotMeta,
+  isSameFolderIdentity,
   readWorktreeFolderIdentity,
   readWorktreeOriginMarker,
   recordLocalWorktreeSnapshotMeta,
@@ -1382,6 +1388,14 @@ export function worktreeCheckoutWorkerArgs(host?: WorktreeCheckoutHost): string[
   if ((host?.platform ?? process.platform) !== "win32") return [];
   const workers = Math.min(4, Math.max(1, host?.parallelism ?? NodeOS.availableParallelism()));
   return workers >= 2 ? ["-c", `checkout.workers=${workers}`] : [];
+}
+
+/** What a worktree holds that its commits don't. */
+interface WorktreeLeftovers {
+  readonly left: "none" | "rebuildable" | "other";
+  readonly packages: boolean;
+  /** Ignored paths as git prints them. Empty for `other`. */
+  readonly ignored: ReadonlyArray<string>;
 }
 
 export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* (
@@ -6458,6 +6472,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.catch(() => Effect.succeed(null)),
     );
 
+  /** The default `~/.threadlines/worktrees` folder, where every checkout is one Threadlines made. */
+  const isInDefaultWorktreesDir = (realPath: string): Effect.Effect<boolean> =>
+    realPathOrSelf(worktreesDir).pipe(
+      Effect.map((root) => {
+        const relative = path.relative(root, realPath);
+        return relative.length > 0 && !relative.startsWith("..") && !path.isAbsolute(relative);
+      }),
+    );
+
   /** When the commit a checkout is on was made, or null (no commit yet, unreadable). */
   const readWorktreeLastCommitAt = (cwd: string): Effect.Effect<string | null> =>
     executeGit(
@@ -6476,12 +6499,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   /**
    * Strict cleanliness verification proving zero modified, staged, untracked,
    * submodule, or gitignored files and zero `--assume-unchanged` /
-   * `--skip-worktree` flags. Fails closed (`false`) on any inspection error.
+   * `--skip-worktree` flags. `rebuildable` means the only leftovers are ignored
+   * packages, build output and tool caches, and `packages` that packages are
+   * among them. Fails closed (`other`) on any inspection error.
    */
-  const checkWorktreeCleanIncludingIgnored = (
-    worktreePath: string,
-    rebuildDependencies = false,
-  ): Effect.Effect<boolean> =>
+  const inspectWorktreeLeftovers = (worktreePath: string): Effect.Effect<WorktreeLeftovers> =>
     Effect.all(
       [
         executeGit(
@@ -6509,33 +6531,51 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       { concurrency: "unbounded" },
     ).pipe(
       Effect.map(([statusRes, lsFilesRes]) => {
-        if (
-          statusRes === null ||
-          statusRes.exitCode !== 0 ||
-          statusRes.stdoutTruncated ||
-          (statusRes.stdout.length > 0 &&
-            !(rebuildDependencies && statusRes.stdout === "!! node_modules/\0"))
-        ) {
-          return false;
+        if (statusRes === null || statusRes.exitCode !== 0 || statusRes.stdoutTruncated) {
+          return null;
+        }
+        const leftovers = statusRes.stdout.split("\0").filter((entry) => entry.length > 0);
+        const ignored = leftovers.flatMap((entry) =>
+          entry.startsWith("!! ") ? [entry.slice(3)] : [],
+        );
+        if (ignored.length < leftovers.length) {
+          return null;
         }
         if (lsFilesRes === null || lsFilesRes.exitCode !== 0 || lsFilesRes.stdoutTruncated) {
-          return false;
+          return null;
         }
         for (const item of lsFilesRes.stdout.split("\0")) {
           if (item.length === 0) continue;
           // Only plain tracked entries (`H `) are untouched. Lowercase `h` is
           // `--assume-unchanged` and `S`/`s` is `--skip-worktree`.
           if (!item.startsWith("H ")) {
-            return false;
+            return null;
           }
         }
-        return true;
+        return ignored;
+      }),
+      Effect.flatMap((ignored): Effect.Effect<WorktreeLeftovers> => {
+        const other: WorktreeLeftovers = { left: "other", packages: false, ignored: [] };
+        if (ignored === null) return Effect.succeed(other);
+        if (ignored.length === 0) return Effect.succeed({ ...other, left: "none" });
+        return Effect.promise(() => canRebuildIgnoredPaths(worktreePath, ignored)).pipe(
+          Effect.map((rebuildable) =>
+            rebuildable
+              ? { left: "rebuildable", packages: includesPackages(ignored), ignored }
+              : other,
+          ),
+        );
       }),
     );
 
   const isWorktreeCleanIncludingIgnored: NonNullable<
     GitVcsDriver.GitVcsDriverShape["isWorktreeCleanIncludingIgnored"]
-  > = (input) => checkWorktreeCleanIncludingIgnored(input.path, input.rebuildDependencies);
+  > = (input) =>
+    inspectWorktreeLeftovers(input.path).pipe(
+      Effect.map(
+        ({ left }) => left === "none" || (left === "rebuildable" && !!input.allowRebuildable),
+      ),
+    );
 
   const branchShippingCache = new Map<string, BranchShipping>();
   const rememberBranchShipping = (key: string, shipping: BranchShipping): BranchShipping => {
@@ -7070,7 +7110,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ? path.dirname(gitCommonDir)
         : null;
     const mainRealPath = mainWorktreePath === null ? null : yield* realPathOrSelf(mainWorktreePath);
-    const legacyManagedRoot = yield* realPathOrSelf(worktreesDir);
     const adminEntries = gitCommonDir !== null ? yield* loadWorktreeAdminEntries(gitCommonDir) : [];
     const shippingBaseCache = createShippingBaseCache();
     // Share repo-level config/remote/ref reads across all worktrees in this
@@ -7095,12 +7134,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             adminEntry?.origin?.createdAt && adminEntry.origin.createdAt.length > 0
               ? adminEntry.origin.createdAt
               : null;
-          const relativeToLegacyManaged = path.relative(legacyManagedRoot, realPath);
-          const inLegacyManagedRoot =
-            relativeToLegacyManaged.length > 0 &&
-            !relativeToLegacyManaged.startsWith("..") &&
-            !path.isAbsolute(relativeToLegacyManaged);
-          const managed = !isRoot && (hasOriginMarker || inLegacyManagedRoot);
+          const managed =
+            !isRoot && (hasOriginMarker || (yield* isInDefaultWorktreesDir(realPath)));
           // Active standby checkouts owned by this server stay hidden from Cleanup.
           if (input.excludeRealPaths !== undefined && input.excludeRealPaths.has(realPath)) {
             return null;
@@ -9118,14 +9153,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       return { pruned: false, folderIdentityMatches: false };
     }
     // Only authorize recursive folder deletion when the current directory on
-    // disk has the exact filesystem identity recorded when Threadlines created
-    // that worktree, so a replacement folder placed at the old path is never erased.
-    const recordedIdentity = matched.origin?.folderIdentity;
-    const currentIdentity = yield* readFolderIdentity(worktreePath);
-    const folderIdentityMatches =
-      recordedIdentity !== undefined &&
-      currentIdentity !== null &&
-      recordedIdentity === currentIdentity;
+    // disk is the one recorded when Threadlines created that worktree, so a
+    // replacement folder placed at the old path is never erased.
+    const folderIdentityMatches = isSameFolderIdentity(
+      matched.origin?.folderIdentity,
+      yield* readFolderIdentity(worktreePath),
+    );
     yield* fileSystem
       .remove(matched.adminDir, { recursive: true, force: true })
       .pipe(Effect.catch(() => Effect.void));
@@ -9403,6 +9436,23 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           );
         }
 
+        const mustKeep = ({ left }: WorktreeLeftovers) =>
+          left === "other" || (left === "rebuildable" && !input.allowRebuildable);
+        const removeIgnoredBeforeGit = ({ ignored }: WorktreeLeftovers) =>
+          globalThis.process.platform === "win32" && ignored.length > 0
+            ? Effect.tryPromise({
+                try: () => removeIgnoredPaths(target.resolvedPath, ignored),
+                catch: (cause) =>
+                  createGitCommandError(
+                    "GitVcsDriver.removeWorktree.ignored",
+                    input.cwd,
+                    ["worktree", "remove", target.resolvedPath],
+                    "Worktree is still in use by another program.",
+                    cause,
+                  ),
+              })
+            : Effect.void;
+        let clearedPackages = false;
         if (input.requireCleanIncludingIgnored === true) {
           if (
             target.registration !== "registered" ||
@@ -9417,17 +9467,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               "Worktree is not an unlocked registered named-branch checkout.",
             );
           }
-          const [cleanAll, shipping] = yield* Effect.all(
+          const [leftovers, shipping] = yield* Effect.all(
             [
-              checkWorktreeCleanIncludingIgnored(
-                target.resolvedPath,
-                input.storeForThread?.rebuildDependencies,
-              ),
+              inspectWorktreeLeftovers(target.resolvedPath),
               readBranchShipping(input.cwd, target.branch, createShippingBaseCache()),
             ],
             { concurrency: "unbounded" },
           );
-          if (!cleanAll) {
+          clearedPackages = leftovers.packages;
+          if (mustKeep(leftovers)) {
             return yield* createGitCommandError(
               "GitVcsDriver.removeWorktree.requireClean",
               input.cwd,
@@ -9453,13 +9501,25 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           yield* input.beforeRemove();
         }
 
+        // A stored worktree is checked again below, once its commit is pinned.
+        // Git's own check before deleting does not look at ignored files, so
+        // one saved during the checks above would be lost.
+        if (input.requireCleanIncludingIgnored === true && !input.storeForThread) {
+          const leftovers = yield* inspectWorktreeLeftovers(target.resolvedPath);
+          if (mustKeep(leftovers)) {
+            return yield* createGitCommandError(
+              "GitVcsDriver.removeWorktree.requireClean",
+              input.cwd,
+              ["worktree", "remove", target.resolvedPath],
+              "Worktree changed during verification.",
+            );
+          }
+          yield* removeIgnoredBeforeGit(leftovers);
+        }
+
         if (input.storeForThread) {
           const owner = input.storeForThread;
-          if (
-            !input.requireCleanIncludingIgnored ||
-            target.branch !== owner.branch ||
-            (owner.rebuildDependencies && !owner.setupHash)
-          ) {
+          if (!input.requireCleanIncludingIgnored || target.branch !== owner.branch) {
             return yield* createGitCommandError(
               "GitVcsDriver.storeWorktree",
               input.cwd,
@@ -9467,17 +9527,35 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               "Worktree changed during verification.",
             );
           }
+          // Worktrees from before Threadlines marked its own, or before marks named
+          // the folder, have nothing to check the folder against. The default
+          // folder holds only ours, and the thread names this path as its own,
+          // so mark it now.
+          const marker = yield* readWorktreeOriginMarker(target.resolvedPath);
+          if (
+            !marker?.folderIdentity &&
+            (yield* isInDefaultWorktreesDir(yield* realPathOrSelf(target.resolvedPath)))
+          ) {
+            const madeAt = Number((yield* readFolderIdentity(target.resolvedPath))?.split(":")[2]);
+            yield* writeWorktreeOriginMarker({
+              worktreePath: target.resolvedPath,
+              copyWorktreeInclude: marker?.copyWorktreeInclude ?? false,
+              ...(marker
+                ? { createdAt: marker.createdAt }
+                : madeAt > 0
+                  ? { createdAt: new Date(madeAt).toISOString() }
+                  : {}),
+            });
+          }
           return yield* storedWorktrees.store(
             input.cwd,
             target.resolvedPath,
             owner,
+            clearedPackages,
             Effect.gen(function* () {
-              if (
-                !(yield* checkWorktreeCleanIncludingIgnored(
-                  target.resolvedPath,
-                  owner.rebuildDependencies,
-                ))
-              ) {
+              const now = yield* inspectWorktreeLeftovers(target.resolvedPath);
+              // The record already says whether packages went.
+              if (mustKeep(now) || now.packages !== clearedPackages) {
                 return yield* createGitCommandError(
                   "GitVcsDriver.storeWorktree",
                   input.cwd,
@@ -9485,6 +9563,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                   "Worktree changed during verification.",
                 );
               }
+              yield* removeIgnoredBeforeGit(now);
               yield* removeWorktreeUnlocked({
                 cwd: input.cwd,
                 path: target.resolvedPath,

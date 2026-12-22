@@ -2901,6 +2901,30 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
       yield* sql`UPDATE projection_thread_messages SET sent_from = '{"kind":"phone"}'
         WHERE message_id = ${"legacy-" + messageIdAt(totalMessages - 12)}`;
       assert.deepEqual(yield* legacyDevice(), { kind: "phone" });
+      // A restore that left packages out has to reach the agent's next turn,
+      // until the agent has answered once.
+      yield* sql`UPDATE projection_threads SET worktree_path = '/repo/topic' WHERE thread_id = 'legacy'`;
+      const restoredWith = (payload: string, createdAt: string) =>
+        Effect.gen(function* () {
+          yield* sql`DELETE FROM projection_thread_activities WHERE thread_id = 'legacy'`;
+          yield* sql`
+            INSERT INTO projection_thread_activities (
+              activity_id, thread_id, tone, kind, summary, payload_json, sequence, created_at
+            ) VALUES (
+              'restored', 'legacy', 'info', 'setup-script.skipped', 'Restored',
+              ${payload}, 1, ${createdAt}
+            )`;
+          const read = yield* snapshotQuery.getThreadForTurnStart!(
+            ThreadId.make("legacy"),
+            legacyLast,
+          );
+          return Option.getOrThrow(read).thread.activities.length;
+        });
+      const afterMessages = "2026-04-03T00:00:00.000Z";
+      assert.equal(yield* restoredWith('{"clearedPackages":true}', afterMessages), 1);
+      assert.equal(yield* restoredWith("{}", afterMessages), 0);
+      assert.equal(yield* restoredWith('{"clearedPackages":true}', "2026-04-01T00:00:00.000Z"), 0);
+      yield* sql`DELETE FROM projection_thread_activities WHERE thread_id = 'legacy'`;
       const commandReadModel = yield* snapshotQuery.getCommandReadModel();
       const legacy = commandReadModel.threads.find((entry) => entry.id === ThreadId.make("legacy"));
       assert.equal(legacy?.messages.length, MAX_THREAD_MESSAGES);
