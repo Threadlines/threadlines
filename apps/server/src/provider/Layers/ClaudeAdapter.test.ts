@@ -13538,92 +13538,175 @@ describe("ClaudeAdapterLive", () => {
     },
   );
 
-  it.live(
-    "stops foreground-originated local_bash tasks past the foreground deadline while leaving explicit background dev servers running",
-    () => {
-      const harness = makeHarness({
-        environment: {
-          ...missingClaudeConfigEnvironment(),
-          BASH_MAX_TIMEOUT_MS: "60",
-        },
-      });
-      return Effect.gen(function* () {
+  describe("limits on commands run in the foreground", () => {
+    const LIMIT_MS = 120_000;
+    // Set here, since a shell that Threadlines runs in carries its 24-day ceiling.
+    const environment = { ...missingClaudeConfigEnvironment(), BASH_MAX_TIMEOUT_MS: "600000" };
+    /** A session whose foreground command and background dev server were both allowed to run. */
+    const runningCommands = (harness: ReturnType<typeof makeHarness>) =>
+      Effect.gen(function* () {
         const adapter = yield* ClaudeAdapter;
         yield* adapter.startSession({
           threadId: RESUME_THREAD_ID,
           provider: ProviderDriverKind.make("claudeAgent"),
           runtimeMode: "full-access",
         });
-        const options = harness.getLastCreateQueryInput()!.options;
-        const bashEntry = options.hooks?.PreToolUse?.find(
+        const input = harness.getLastCreateQueryInput()!;
+        const allow = input.options.hooks!.PreToolUse!.find(
           (candidate) => candidate.matcher === "Bash|PowerShell",
-        );
-        assert.isDefined(bashEntry);
+        )!.hooks[0]!;
+        const emit = (message: Record<string, unknown>) =>
+          Effect.gen(function* () {
+            harness.query.emit({ type: "system", ...message } as never);
+            // The adapter reads the message on the real event loop.
+            yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 5)));
+          });
+        const start = (taskId: string, toolInput: Record<string, unknown>) =>
+          Effect.gen(function* () {
+            yield* Effect.promise(() =>
+              allow(
+                {
+                  tool_name: "Bash",
+                  tool_use_id: `call-${taskId}`,
+                  tool_input: toolInput,
+                } as never,
+                undefined,
+                { signal: new AbortController().signal },
+              ),
+            );
+            // Waiting for an approval doesn't count: the limit starts with the command.
+            yield* TestClock.adjust("20 minutes");
+            yield* emit({
+              subtype: "task_started",
+              task_id: taskId,
+              tool_use_id: `call-${taskId}`,
+              task_type: "local_bash",
+              is_backgrounded: toolInput.run_in_background === true,
+              description: toolInput.command,
+            });
+          });
+        yield* start("dev", { command: "pnpm dev", run_in_background: true });
+        yield* start("tests", { command: "pnpm test", timeout: LIMIT_MS });
+        const move = emit({
+          subtype: "task_updated",
+          task_id: "tests",
+          patch: { is_backgrounded: true },
+        });
+        const pass = (duration: Duration.Input) =>
+          TestClock.adjust(duration).pipe(
+            Effect.andThen(Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 5)))),
+          );
+        /** The note that reached the agent, which has to start a turn if it is idle. */
+        const note = Effect.gen(function* () {
+          const sent = promptMessageShape(
+            yield* Effect.promise(() => readFirstPromptMessage(input)),
+          );
+          assert.isUndefined(sent.origin);
+          assert.notEqual(sent.shouldQuery, false);
+          return sent.text ?? "";
+        });
+        return { move, pass, note };
+      });
 
-        // 1. Foreground Bash call allowed by PreToolUse -> tracked with foreground deadline.
-        yield* Effect.promise(() =>
-          bashEntry!.hooks[0]!(
-            {
-              tool_name: "Bash",
-              tool_use_id: "toolu_fg_1",
-              tool_input: { command: "sleep 600" },
-            } as never,
-            undefined,
-            { signal: new AbortController().signal },
-          ),
-        );
-
-        // 2. Explicit background dev server allowed by PreToolUse -> NOT tracked as foreground.
-        yield* Effect.promise(() =>
-          bashEntry!.hooks[0]!(
-            {
-              tool_name: "Bash",
-              tool_use_id: "toolu_bg_dev",
-              tool_input: { command: "pnpm dev", run_in_background: true },
-            } as never,
-            undefined,
-            { signal: new AbortController().signal },
-          ),
-        );
-
-        // Simulate waiting on user approval longer than the 60ms timeout before execution starts:
-        // the foreground timer must start at task_started, not at PreToolUse.
-        yield* Effect.sleep("90 millis");
-
-        // Emit task_started for both local_bash tasks (with foreground one auto-backgrounded).
-        harness.query.emit({
-          type: "system",
-          subtype: "task_started",
-          task_id: "task-fg-hung",
-          tool_use_id: "toolu_fg_1",
-          task_type: "local_bash",
-          is_backgrounded: true,
-          description: "sleep 600",
-        } as never);
-        harness.query.emit({
-          type: "system",
-          subtype: "task_started",
-          task_id: "task-bg-dev",
-          tool_use_id: "toolu_bg_dev",
-          task_type: "local_bash",
-          is_backgrounded: true,
-          description: "pnpm dev",
-        } as never);
-
-        // Immediately after task_started, the newly approved command must still be running.
-        yield* Effect.sleep("15 millis");
+    it.effect("gives a command that moved to the background an hour, then tells the agent", () => {
+      const harness = makeHarness({ environment });
+      return Effect.gen(function* () {
+        const { move, pass, note } = yield* runningCommands(harness);
+        yield* pass(LIMIT_MS);
+        yield* move;
+        yield* pass("30 minutes");
+        // A repeated report must not start the hour again.
+        yield* move;
+        yield* pass("29 minutes");
         assert.deepEqual(harness.query.stopTaskCalls, []);
 
-        // Once the 60ms runtime budget expires after task_started, only the foreground task is stopped.
-        yield* Effect.sleep("120 millis");
-
-        assert.deepEqual(harness.query.stopTaskCalls, ["task-fg-hung"]);
+        yield* pass("1 minute");
+        assert.deepEqual(harness.query.stopTaskCalls, ["tests"]);
+        const text = yield* note;
+        assert.include(text, "pnpm test");
+        assert.include(text, "still running 60 minutes after it moved to the background");
+        assert.include(text, "The user did not stop it");
+        // The turn is already open, so a message the user sends now joins it.
+        const [session] = yield* (yield* ClaudeAdapter).listSessions();
+        assert.isDefined(session?.activeTurnId);
       }).pipe(
         Effect.provideService(Random.Random, makeDeterministicRandomService()),
         Effect.provide(harness.layer),
       );
-    },
-  );
+    });
+
+    it.effect("does not start the hour again after a stop that failed", () => {
+      const harness = makeHarness({ environment });
+      return Effect.gen(function* () {
+        const { move, pass } = yield* runningCommands(harness);
+        const attempts: Array<string> = [];
+        Object.assign(harness.query, {
+          stopTask: async (taskId: string) => {
+            attempts.push(taskId);
+            throw new Error("no answer");
+          },
+        });
+        yield* move;
+        yield* pass("60 minutes");
+        yield* move;
+        yield* pass("2 hours");
+        assert.deepEqual(attempts, ["tests"]);
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+
+    it.effect("says nothing about a stop that finishes after the session closed", () => {
+      const harness = makeHarness({ environment });
+      return Effect.gen(function* () {
+        const { move, pass } = yield* runningCommands(harness);
+        const adapter = yield* ClaudeAdapter;
+        const warnings: Array<string> = [];
+        yield* adapter.streamEvents.pipe(
+          Stream.runForEach((event) =>
+            Effect.sync(() => {
+              if (event.type === "runtime.warning") warnings.push(event.payload.message);
+            }),
+          ),
+          Effect.forkScoped,
+        );
+        let refuse: (error: Error) => void = () => undefined;
+        Object.assign(harness.query, {
+          stopTask: () =>
+            new Promise<void>((_, reject) => {
+              refuse = reject;
+            }),
+        });
+        yield* move;
+        yield* pass("60 minutes");
+        yield* adapter.stopSession(RESUME_THREAD_ID);
+        refuse(new Error("closed"));
+        yield* pass("1 second");
+        assert.deepEqual(warnings, []);
+      }).pipe(
+        Effect.scoped,
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+
+    it.effect("stops a command that never left the foreground shortly after its own limit", () => {
+      const harness = makeHarness({ environment });
+      return Effect.gen(function* () {
+        const { pass, note } = yield* runningCommands(harness);
+        yield* pass(LIMIT_MS + 29_000);
+        assert.deepEqual(harness.query.stopTaskCalls, []);
+
+        yield* pass("1 second");
+        assert.deepEqual(harness.query.stopTaskCalls, ["tests"]);
+        assert.include(yield* note, "it ran past its 2-minute limit");
+      }).pipe(
+        Effect.provideService(Random.Random, makeDeterministicRandomService()),
+        Effect.provide(harness.layer),
+      );
+    });
+  });
 
   it.effect(
     "redirects windowed Android emulator and Simulator.app Bash launches only while device tools are active",
