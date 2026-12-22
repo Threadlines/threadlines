@@ -5,7 +5,8 @@
  * A version file is kept while a page row of a thread that is not deleted
  * names it. Everything else goes: versions a later publish in the same turn
  * replaced, versions of turns a revert took back, every page of a deleted
- * thread, and files whose publish never committed.
+ * thread, and files whose publish never committed. Folders of threads this
+ * database has no row for are left alone (see `knownThreadFolders`).
  *
  * It decides from committed projection rows only, after the commit that
  * changed them, so it never deletes a file a row will be restored to name;
@@ -26,6 +27,7 @@ import * as Stream from "effect/Stream";
 
 import { ServerConfig } from "../config.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
+import { knownThreadFolders } from "../persistence/knownThreadFolders.ts";
 import { ProjectionThreadPageRepository } from "../persistence/Services/ProjectionThreadPages.ts";
 import { toSafeThreadAttachmentSegment } from "../attachmentStore.ts";
 import { AgentPages } from "./AgentPages.ts";
@@ -48,11 +50,13 @@ const isPageRowLoss = (event: OrchestrationEvent) =>
   event.type === "thread.page-published";
 
 /**
- * One pass over the pages folder. `keep` holds `<thread segment>/<pageId>/<versionId>`
- * for every live version; `pending` the versions mid-publish.
+ * One pass over the pages folder. `threads` holds the folders it may touch;
+ * `keep` holds `<thread segment>/<pageId>/<versionId>` for every live version;
+ * `pending` the versions mid-publish.
  */
 export async function sweepPageFiles(input: {
   readonly pagesDir: string;
+  readonly threads: Pick<ReadonlySet<string>, "has">;
   readonly keep: ReadonlySet<string>;
   readonly pending: ReadonlySet<string>;
   readonly now: number;
@@ -62,7 +66,7 @@ export async function sweepPageFiles(input: {
   let removed = 0;
   const entries = (dir: string) => NodeFs.readdir(dir, { withFileTypes: true }).catch(() => []);
   for (const threadEntry of await entries(input.pagesDir)) {
-    if (!threadEntry.isDirectory()) continue;
+    if (!threadEntry.isDirectory() || !input.threads.has(threadEntry.name)) continue;
     const threadDir = NodePath.join(input.pagesDir, threadEntry.name);
     for (const pageEntry of await entries(threadDir)) {
       if (!pageEntry.isDirectory()) continue;
@@ -92,31 +96,36 @@ export async function sweepPageFiles(input: {
   return removed;
 }
 
+/** One pass, against the rows as they are now. */
+export const runPageFileSweep = Effect.gen(function* () {
+  const config = yield* ServerConfig;
+  const rows = yield* ProjectionThreadPageRepository;
+  const pages = yield* AgentPages;
+  const threads = yield* knownThreadFolders;
+  const live = yield* rows.listLiveVersions();
+  const keep = new Set(
+    live.flatMap((ref) => {
+      const segment = toSafeThreadAttachmentSegment(ref.threadId);
+      return segment === null
+        ? []
+        : [`${segment}/${ref.pageId.toLowerCase()}/${ref.versionId.toLowerCase()}`];
+    }),
+  );
+  const pending = new Set([...(yield* pages.pendingVersionIds)].map((id) => id.toLowerCase()));
+  const removed = yield* Effect.tryPromise(() =>
+    sweepPageFiles({ pagesDir: config.pagesDir, threads, keep, pending, now: Date.now() }),
+  );
+  if (removed > 0) {
+    yield* Effect.logDebug("removed agent page files nothing shows", { removed });
+  }
+});
+
 export const PageFileSweepLive = Layer.effectDiscard(
   Effect.gen(function* () {
-    const config = yield* ServerConfig;
-    const rows = yield* ProjectionThreadPageRepository;
-    const pages = yield* AgentPages;
     const engine = yield* OrchestrationEngineService;
-
-    const runOnce = Effect.gen(function* () {
-      const live = yield* rows.listLiveVersions();
-      const keep = new Set(
-        live.flatMap((ref) => {
-          const segment = toSafeThreadAttachmentSegment(ref.threadId);
-          return segment === null
-            ? []
-            : [`${segment}/${ref.pageId.toLowerCase()}/${ref.versionId.toLowerCase()}`];
-        }),
-      );
-      const pending = new Set([...(yield* pages.pendingVersionIds)].map((id) => id.toLowerCase()));
-      const removed = yield* Effect.tryPromise(() =>
-        sweepPageFiles({ pagesDir: config.pagesDir, keep, pending, now: Date.now() }),
-      );
-      if (removed > 0) {
-        yield* Effect.logDebug("removed agent page files nothing shows", { removed });
-      }
-    }).pipe(
+    const services = yield* Effect.context<Effect.Services<typeof runPageFileSweep>>();
+    const runOnce = runPageFileSweep.pipe(
+      Effect.provide(services),
       Effect.catchCause((cause) =>
         Effect.logWarning("agent page file sweep failed", { cause: String(cause) }),
       ),
