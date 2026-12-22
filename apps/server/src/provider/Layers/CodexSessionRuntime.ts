@@ -521,6 +521,13 @@ export interface CodexSessionRuntimeRealtimeStartInput {
   readonly outputModality?: "audio" | "text";
 }
 
+export interface CodexGoalSettings {
+  readonly model: string;
+  /** Absent: the model's default. */
+  readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort;
+  readonly serviceTier?: CodexServiceTierOverride;
+}
+
 export interface CodexSessionRuntimeSetGoalInput {
   readonly objective?: string;
   readonly status?: EffectCodexSchema.V2ThreadGoalSetParams__ThreadGoalStatus;
@@ -528,6 +535,9 @@ export interface CodexSessionRuntimeSetGoalInput {
   /** Codex 0.163+ records only "user" edits in the model's history; older
    *  app-servers ignore the field. */
   readonly origin: "user" | "automatic";
+  /** What the goal's turns run on. Codex starts those turns itself, so there
+   *  is no `turn/start` to carry it. Absent: whatever the thread last used. */
+  readonly settings?: CodexGoalSettings;
   /** Put in the model's history as a developer message just before the goal
    *  is set, so the turns Codex runs for the goal read it (a lead chat's
    *  role). Best effort: an app-server that refuses it still gets the goal. */
@@ -1165,6 +1175,18 @@ function isCodexRequestTimeoutError(error: unknown): boolean {
   return (
     isCodexAppServerRequestError(error) &&
     error.errorMessage.startsWith(CODEX_REQUEST_TIMEOUT_PREFIX)
+  );
+}
+
+/** For a goal on a model Codex names no default effort for. Every model it lists takes this one. */
+const FALLBACK_GOAL_EFFORT: EffectCodexSchema.V2TurnStartParams__ReasoningEffort = "medium";
+
+/** An app-server that predates `method` names it in the refusal. */
+export function isUnsupportedCodexMethodError(error: unknown, method: string): boolean {
+  return (
+    isCodexAppServerRequestError(error) &&
+    (error.code === -32601 ||
+      (error.code === -32600 && error.errorMessage.includes(`unknown variant \`${method}\``)))
   );
 }
 
@@ -3138,6 +3160,83 @@ const makeCodexSessionRuntimeIn = (
       tier: CodexServiceTierOverride | undefined,
     ): tier is CodexServiceTier =>
       typeof tier === "string" && tier !== DEFAULT_CODEX_SERVICE_TIER_SELECTION;
+    const nextServiceTier = (
+      requested: CodexServiceTierOverride | undefined,
+    ): CodexServiceTierOverride | undefined =>
+      requested !== undefined
+        ? requested
+        : isNonDefaultServiceTier(currentServiceTier)
+          ? null
+          : undefined;
+    const getGoal = Effect.gen(function* () {
+      const providerThreadId = yield* readProviderThreadId;
+      const rawResponse = yield* withCodexRequestTimeout(
+        "read a Codex thread goal",
+        client.raw.request("thread/goal/get", {
+          threadId: providerThreadId,
+        }),
+      );
+      const response = yield* decodeV2ThreadGoalGetResponse(rawResponse).pipe(
+        Effect.mapError((error) =>
+          toProtocolParseError("Invalid thread/goal/get response payload", error),
+        ),
+      );
+      return response.goal ?? null;
+    });
+    /** Codex keeps the status of a goal it holds unless told otherwise, so new
+     *  text or a new budget starts nothing. */
+    const editsHeldGoal = (input: CodexSessionRuntimeSetGoalInput) =>
+      input.status !== undefined
+        ? Effect.succeed(false)
+        : getGoal.pipe(
+            Effect.map((held) => held !== null),
+            Effect.orElseSucceed(() => false),
+          );
+    /** Set what the thread's next turns run on, for turns Codex starts itself. */
+    const applyGoalSettings = Effect.fn("CodexSessionRuntime.applyGoalSettings")(function* (
+      providerThreadId: string,
+      settings: CodexGoalSettings,
+    ) {
+      const model = normalizeCodexModelSlug(settings.model);
+      if (model === undefined) return;
+      // Codex keeps the last effort when none is sent, and the new model may
+      // not take it. Name the default a message would fall back to.
+      const effort =
+        settings.effort ??
+        (yield* requestCodexModelCatalog(client).pipe(
+          Effect.map(
+            (catalog) => catalog.find((entry) => entry.model === model)?.defaultReasoningEffort,
+          ),
+          Effect.timeout(Duration.seconds(3)),
+          Effect.orElseSucceed(() => undefined),
+        )) ??
+        FALLBACK_GOAL_EFFORT;
+      const previousServiceTier = currentServiceTier;
+      const serviceTier = nextServiceTier(settings.serviceTier);
+      if (isNonDefaultServiceTier(serviceTier)) {
+        currentServiceTier = serviceTier;
+      }
+      yield* withCodexRequestTimeout(
+        "set the model for a Codex goal",
+        client.request("thread/settings/update", {
+          threadId: providerThreadId,
+          model,
+          effort,
+          ...(serviceTier !== undefined ? { serviceTier } : {}),
+        }),
+      ).pipe(
+        // Refused, so the thread kept its tier. A lost reply may have set it.
+        Effect.tapError((error) =>
+          Effect.sync(() => {
+            if (isCodexAppServerRequestError(error)) currentServiceTier = previousServiceTier;
+          }),
+        ),
+      );
+      if (serviceTier === null || serviceTier === DEFAULT_CODEX_SERVICE_TIER_SELECTION) {
+        currentServiceTier = null;
+      }
+      yield* updateSession(sessionRef, { model });
+    });
     /**
      * The hash of the project brief the conversation holds, kept in every
      * resume cursor this session writes. A thread Codex creates (start, fork,
@@ -3434,12 +3533,7 @@ const makeCodexSessionRuntimeIn = (
           const normalizedModel = normalizeCodexModelSlug(
             input.model ?? (yield* Ref.get(sessionRef)).model,
           );
-          const effectiveServiceTier: CodexServiceTierOverride | undefined =
-            input.serviceTier !== undefined
-              ? input.serviceTier
-              : isNonDefaultServiceTier(currentServiceTier)
-                ? null
-                : undefined;
+          const effectiveServiceTier = nextServiceTier(input.serviceTier);
           const [managedWorktree, agentPageAssetsDir] = yield* Effect.all(
             [runsInManagedWorktree, resolveAgentPageAssetsDir],
             { concurrency: "unbounded" },
@@ -3800,6 +3894,21 @@ const makeCodexSessionRuntimeIn = (
               ),
             );
           }
+          // Last before the goal, so a message still on its way can't slip its
+          // own model in between.
+          if (input.settings !== undefined && !(yield* editsHeldGoal(input))) {
+            yield* applyGoalSettings(providerThreadId, input.settings).pipe(
+              // An older app-server still runs the goal, on the last model used.
+              Effect.catchIf(
+                (error) => isUnsupportedCodexMethodError(error, "thread/settings/update"),
+                (cause) =>
+                  Effect.logWarning("codex cannot set the model for a goal", {
+                    threadId: providerThreadId,
+                    cause,
+                  }),
+              ),
+            );
+          }
           const rawResponse = yield* withCodexRequestTimeout(
             "set a Codex thread goal",
             client.raw.request("thread/goal/set", {
@@ -3817,21 +3926,7 @@ const makeCodexSessionRuntimeIn = (
           );
           return response.goal;
         }),
-      getGoal: Effect.gen(function* () {
-        const providerThreadId = yield* readProviderThreadId;
-        const rawResponse = yield* withCodexRequestTimeout(
-          "read a Codex thread goal",
-          client.raw.request("thread/goal/get", {
-            threadId: providerThreadId,
-          }),
-        );
-        const response = yield* decodeV2ThreadGoalGetResponse(rawResponse).pipe(
-          Effect.mapError((error) =>
-            toProtocolParseError("Invalid thread/goal/get response payload", error),
-          ),
-        );
-        return response.goal ?? null;
-      }),
+      getGoal,
       clearGoal: Effect.gen(function* () {
         const providerThreadId = yield* readProviderThreadId;
         yield* withCodexRequestTimeout(

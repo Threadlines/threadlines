@@ -97,6 +97,7 @@ import {
   CodexSessionRuntimeThreadIdMissingError,
   makeCodexSessionRuntime,
   withCodexStartupSpan,
+  type CodexGoalSettings,
   type CodexSessionRuntimeError,
   type CodexSessionRuntimeOptions,
   type CodexSessionRuntimeShape,
@@ -4854,17 +4855,51 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
       Effect.mapError(mapMcpAppError(threadId, "mcpServerStatus/list")),
     );
 
+  /** The model settings a goal's own turns need. A pause or a budget change starts none. */
+  const goalSettings = (
+    input: Parameters<NonNullable<CodexAdapterShape["setThreadGoal"]>>[0],
+  ): CodexGoalSettings | undefined => {
+    const startsWork =
+      input.status === "active" || (input.status === undefined && input.objective !== undefined);
+    const selection = input.modelSelection;
+    if (!startsWork || selection?.instanceId !== boundInstanceId) return undefined;
+    const effort = getModelSelectionStringOptionValue(selection, "reasoningEffort");
+    const serviceTier = resolveCodexAppServerServiceTier(selection, {
+      instanceId: boundInstanceId,
+    });
+    return {
+      model: selection.model,
+      ...(effort ? { effort: effort as EffectCodexSchema.V2TurnStartParams__ReasoningEffort } : {}),
+      ...(serviceTier !== undefined ? { serviceTier } : {}),
+    };
+  };
+
   const setThreadGoal: NonNullable<CodexAdapterShape["setThreadGoal"]> = (input) =>
     requireSession(input.threadId).pipe(
-      Effect.flatMap((session) =>
-        session.runtime.setGoal({
-          origin: input.origin,
-          ...(input.objective !== undefined ? { objective: input.objective } : {}),
-          ...(input.status !== undefined ? { status: input.status } : {}),
-          ...(input.tokenBudget !== undefined ? { tokenBudget: input.tokenBudget } : {}),
-          ...(input.context !== undefined ? { context: input.context } : {}),
-        }),
-      ),
+      Effect.flatMap((session) => {
+        const settings = goalSettings(input);
+        return session.runtime
+          .setGoal({
+            origin: input.origin,
+            ...(input.objective !== undefined ? { objective: input.objective } : {}),
+            ...(input.status !== undefined ? { status: input.status } : {}),
+            ...(input.tokenBudget !== undefined ? { tokenBudget: input.tokenBudget } : {}),
+            ...(settings !== undefined ? { settings } : {}),
+            ...(input.context !== undefined ? { context: input.context } : {}),
+          })
+          .pipe(
+            // The runtime knows whether Codex took the model. Usage is counted against it.
+            Effect.tap(() =>
+              settings === undefined
+                ? Effect.void
+                : session.runtime.getSession.pipe(
+                    Effect.map(({ model }) => {
+                      session.turnProgress.activeModel = normalizeModelSlug(model) ?? undefined;
+                    }),
+                  ),
+            ),
+          );
+      }),
       Effect.map(normalizeCodexThreadGoal),
       Effect.mapError((cause) =>
         cause._tag === "ProviderAdapterSessionNotFoundError"
