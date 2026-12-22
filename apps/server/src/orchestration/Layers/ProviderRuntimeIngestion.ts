@@ -59,6 +59,10 @@ import { turnAdmission } from "../turnAdmission.ts";
 import { metricAttributes, providerFirstOutputDuration } from "../../observability/Metrics.ts";
 import { isAgentOutputEvent } from "../../provider/turnLatency.ts";
 import {
+  possibleGoalMarkerStart,
+  withoutTrailingGoalMarker,
+} from "../../provider/ManagedThreadGoals.ts";
+import {
   isAttachmentBootstrapPromptEcho,
   repeatsAttachmentPrompt,
 } from "../../provider/promptSuggestions.ts";
@@ -1587,9 +1591,19 @@ const make = Effect.gen(function* () {
             return "";
           }
 
-          // Safety valve: flush full buffered text as an assistant delta to cap memory.
-          yield* Cache.invalidate(bufferedAssistantTextByMessageId, messageId);
-          return nextText;
+          // Safety valve: flush full buffered text as an assistant delta to cap
+          // memory. A goal marker that may end the reply still waits.
+          const markerStart = possibleGoalMarkerStart(nextText) ?? 0;
+          if (markerStart === 0) {
+            yield* Cache.invalidate(bufferedAssistantTextByMessageId, messageId);
+            return nextText;
+          }
+          yield* Cache.set(
+            bufferedAssistantTextByMessageId,
+            messageId,
+            nextText.slice(markerStart),
+          );
+          return nextText.slice(0, markerStart);
         }),
       ),
     );
@@ -2681,7 +2695,11 @@ const make = Effect.gen(function* () {
     commandTag: string;
   }) =>
     Effect.gen(function* () {
-      const bufferedText = yield* takeBufferedAssistantText(input.messageId);
+      const { atWordStart } = yield* getStreamingMarkdownState(input.messageId);
+      const bufferedText = withoutTrailingGoalMarker(
+        yield* takeBufferedAssistantText(input.messageId),
+        atWordStart,
+      );
       if (!hasRenderableAssistantText(bufferedText)) {
         return false;
       }
@@ -2742,7 +2760,10 @@ const make = Effect.gen(function* () {
       const bufferedText = yield* takeBufferedAssistantText(input.messageId);
       const usesFallback =
         bufferedText.length === 0 && (input.fallbackText?.trim().length ?? 0) > 0;
-      const text = usesFallback ? input.fallbackText! : bufferedText;
+      const { atWordStart } = yield* getStreamingMarkdownState(input.messageId);
+      const text = usesFallback
+        ? withoutTrailingGoalMarker(input.fallbackText!)
+        : withoutTrailingGoalMarker(bufferedText, atWordStart);
       // The fallback is the message's whole text: what the message held of
       // earlier pieces is in it already, so it is not sent twice.
       if (usesFallback) {

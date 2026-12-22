@@ -421,6 +421,88 @@ describe("shell commands", () => {
     ]);
     expect(analyzeShellCommand("python -m pytest tests").checks).toEqual(["test"]);
   });
+
+  it("reads what runs inside $(...) instead of splitting it at spaces", () => {
+    const label = (text: string) => analyzeShellCommand(text).phrase.past;
+
+    expect(label("n=$(wc -l < codex-log.txt 2>/dev/null || echo 0)")).toBe("Read codex-log.txt");
+    expect(label('N=$(grep -n "sendTurn" src/adapter.ts | head -1 | cut -d: -f1)')).toBe(
+      "Searched for sendTurn",
+    );
+    expect(label("ID=$(gh pr checks 12 --json link -q '.[] | .link') && cat notes.md")).toBe(
+      "Checked CI for PR #12 and read notes.md",
+    );
+    // Arithmetic, and the folder a path is in, are setup.
+    expect(label('n=$((n + 1)); d=$(dirname "$(pwd)"); cat notes.md')).toBe("Read notes.md");
+    // A shortened command can end before it closes.
+    expect(label("n=$(wc -l codex-log.txt")).toBe("Read codex-log.txt");
+  });
+
+  it("counts every command inside $(...), not only the first", () => {
+    expect(
+      analyzeShellCommand("out=$(cd app && npm test && npm run lint && npm run build)").checks,
+    ).toEqual(["test", "lint", "build"]);
+    for (const command of [
+      "echo $(cd build && rm -f artifact.zip && pwd); cat notes.md",
+      'n="$(rm -f artifact.zip)"; cat notes.md',
+      "cat $(rm -f artifact.zip; ls)",
+    ]) {
+      expect(analyzeShellCommand(command)).toMatchObject({
+        routine: false,
+        phrase: { past: "Deleted artifact.zip" },
+      });
+    }
+  });
+
+  it("tells a GitHub GraphQL read from a change", () => {
+    const read = `{repository(owner:"o",name:"r"){pullRequest(number:12){state}}}`;
+    for (const [command, past, routine] of [
+      [`gh api graphql -f query='${read}'`, "Called the GitHub API", true],
+      [`r=$(gh api graphql -f query='query${read}' --jq .data)`, "Called the GitHub API", true],
+      [
+        `gh api graphql -F n=12 -f query='\n  query {\n    viewer { login }\n  }'`,
+        "Called the GitHub API",
+        true,
+      ],
+      [
+        `gh api graphql -f query='fragment A on User { id } mutation { b { c } }'`,
+        "Changed something through the GitHub API",
+        false,
+      ],
+      [
+        `gh api graphql -f query='mutation { enqueuePullRequest(input: {}) { clientMutationId } }'`,
+        "Changed something through the GitHub API",
+        false,
+      ],
+      // The query is out of sight, so the row claims neither.
+      ['gh api graphql -f query="$q"', "Called the GitHub API", false],
+      ["gh api repos/o/r/issues -f title=Bug", "Changed something through the GitHub API", false],
+    ] as const) {
+      expect(analyzeShellCommand(command)).toMatchObject({ routine, phrase: { past } });
+    }
+  });
+
+  it("says a command writes a file when it prints into one", () => {
+    const analysis = analyzeShellCommand(
+      `sleep 6; n=$(wc -l < codex-log.txt 2>/dev/null || echo 0); printf '%s\\n' "$((n + 1))" >> codex-log.txt`,
+    );
+    expect(analysis.phrase).toEqual({ past: "Wrote codex-log.txt", live: "Writing codex-log.txt" });
+    expect(analysis.routine).toBe(false);
+
+    for (const [command, past] of [
+      [`printf 'done\\n' > "codex-log.txt"`, "Wrote codex-log.txt"],
+      ['echo done > "$OUT/codex log/run.txt"', "Wrote run.txt"],
+      ["echo done > $OUT", "Wrote a file"],
+      [`printf 'exit=%s\\n' "$?" >> audit.log`, "Wrote audit.log"],
+      ["dirname src/app.ts > directory.txt; cat notes.md", "Wrote directory.txt"],
+      // Keeping another command's exit status is not what the command is for.
+      ["echo $? > lint.status; tail -5 lint.log", "Read lint.log"],
+    ] as const) {
+      expect(analyzeShellCommand(command).phrase.past).toBe(past);
+    }
+    expect(analyzeShellCommand('echo "no file" >&2; cat notes.md').routine).toBe(true);
+    expect(analyzeShellCommand('cat notes.md > "/dev/null"').routine).toBe(true);
+  });
 });
 
 describe("agent labels", () => {

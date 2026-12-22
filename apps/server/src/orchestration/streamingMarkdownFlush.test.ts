@@ -47,6 +47,31 @@ describe("splitStreamingAssistantMarkdownFlush", () => {
     }
   });
 
+  it("never sends a goal marker that ends a reply, however it is cut", () => {
+    for (const marker of ["<!-- GOAL_COMPLETE -->", "<!-- GOAL_BLOCKED: need a <key> -->\n"]) {
+      const text = "Done.\n" + marker;
+      for (let size = 1; size <= text.length; size++) {
+        expect(stream(text, size)).toMatchObject({ sent: "Done.\n", buffered: marker });
+      }
+      const goesOn = text + " More.";
+      expect(stream(goesOn, 1).sent).toBe(goesOn);
+    }
+  });
+
+  it("does not wait on other comments or a plain less-than sign", () => {
+    for (const text of [
+      "a < b",
+      "a <!-- note --> b",
+      "<!-- GOAL_POST",
+      "x <!- y",
+      "Show \\<!-- GOAL_COMPLETE -->",
+    ]) {
+      for (let size = 1; size <= text.length; size++) {
+        expect(stream(text, size).sent).toBe(text);
+      }
+    }
+  });
+
   it("keeps table separators outside inline code", () => {
     const header = "| Test | Result |\n| --- | --- |\n";
     const row = "| `a || b` | true |";

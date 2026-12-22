@@ -6680,6 +6680,55 @@ describe("ProviderRuntimeIngestion", () => {
     expect(finalMessage?.streaming).toBe(false);
   });
 
+  const marker = "<!-- GOAL_COMPLETE -->";
+  const long = "x".repeat(24_000);
+  it.each([
+    { name: "streamed", deltas: ["All green.\n\n<!-- GOAL_", "COMPLETE -->"], text: "All green." },
+    { name: "sent whole", deltas: [], full: `All green.\n\n${marker}`, text: "All green." },
+    { name: "too long to hold", deltas: [`${long}\n${marker}`], text: long },
+    { name: "cut while too long", deltas: [`${long}\n<!-- GOAL`, "_COMPLETE -->"], text: long },
+    // Not a marker: it goes straight on from the words before it.
+    { name: "about markers", deltas: ["Show \\", marker], text: `Show \\${marker}` },
+  ])("leaves only a closing goal marker out of a reply $name", async ({ deltas, full, text }) => {
+    for (const streaming of [true, false]) {
+      const harness = await createHarness({
+        serverSettings: { enableAssistantStreaming: streaming },
+      });
+      const base = {
+        provider: ProviderDriverKind.make("codex"),
+        createdAt: "2026-01-01T00:00:00.000Z",
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-goal-marker"),
+        itemId: asItemId("item-goal-marker"),
+      };
+      deltas.forEach((delta, index) =>
+        harness.emit({
+          ...base,
+          type: "content.delta",
+          eventId: asEventId(`evt-goal-marker-delta-${index}`),
+          payload: { streamKind: "assistant_text", delta },
+        }),
+      );
+      harness.emit({
+        ...base,
+        type: "item.completed",
+        eventId: asEventId("evt-goal-marker-completed"),
+        payload: {
+          itemType: "assistant_message",
+          status: "completed",
+          detail: full ?? deltas.join(""),
+        },
+      });
+
+      const isReply = (message: ProviderRuntimeTestMessage) =>
+        message.id === "assistant:item-goal-marker";
+      const thread = await waitForThread(harness.readModel, (entry) =>
+        entry.messages.some((message) => isReply(message) && !message.streaming),
+      );
+      expect(thread.messages.find(isReply)?.text.trimEnd()).toBe(text);
+    }
+  });
+
   it("sends a reply's first words at once and batches the rapid deltas after them", async () => {
     const harness = await createHarness({ serverSettings: { enableAssistantStreaming: true } });
     const now = "2026-01-01T00:00:00.000Z";
