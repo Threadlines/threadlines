@@ -2463,10 +2463,10 @@ const ROWS = [
     id: "sourceControl.rebuildDependencies",
     kind: "row",
     parent: "worktrees.cleanup",
-    title: "Rebuild dependencies",
+    title: "Clear packages and build files",
     about:
-      "Allow cleanup to delete ignored top-level node_modules folders and any local edits inside them. Only enable this if your projects' setup scripts reinstall dependencies.",
-    keywords: ["dependencies", "node_modules", "worktree", "storage"],
+      "Also clean up worktrees that still hold installed packages, build output or tool caches. Worktrees with any other ignored file, such as .env, are kept.",
+    keywords: ["dependencies", "node_modules", "dist", "rebuild", "cache", "worktree", "storage"],
     value: { kind: "switch", read: (settings) => settings.worktreeRebuildDependencies },
     widensAgents: true,
   },

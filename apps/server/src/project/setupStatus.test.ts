@@ -29,6 +29,16 @@ describe("worktree setup context", () => {
     expect(setupContext(failed)).toContain("exit code 2");
     expect(setupContext(failed)).not.toContain("installation failed");
   });
+  it("tells the agent once to install again after cleanup cleared its packages", () => {
+    const restored = thread("skipped", { clearedPackages: true });
+    expect(setupContext(restored)).toContain("Install packages again");
+    expect(setupContext({ ...restored, worktreePath: "/elsewhere" })).toBeUndefined();
+    const reply = { role: "assistant", createdAt: "2026-01-01T00:01:00Z" };
+    expect(
+      setupContext({ ...restored, messages: [reply] } as unknown as OrchestrationThread),
+    ).toBeUndefined();
+    expect(setupContext(thread("skipped"))).toBeUndefined();
+  });
   it("ignores a different checkout and never promises a result for an untracked script", () => {
     expect(setupStatus(thread("started", {}, "/elsewhere"))).toBeUndefined();
     expect(setupStatus(thread("skipped"))).toBeUndefined();

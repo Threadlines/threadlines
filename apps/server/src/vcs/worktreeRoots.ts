@@ -55,6 +55,25 @@ export async function readWorktreeFolderIdentity(folderPath: string): Promise<st
   }
 }
 
+/**
+ * Whether two recorded identities (`dev:ino:birthtimeMs`) are the same folder.
+ * macOS numbers its volumes again at every restart, so the device can differ
+ * for a folder that never moved. The inode and birth time settle it. Without a
+ * birth time only an exact match counts, because inodes get reused.
+ */
+export function isSameFolderIdentity(
+  recorded: string | null | undefined,
+  current: string | null | undefined,
+): boolean {
+  if (!recorded || !current) return false;
+  if (recorded === current) return true;
+  const [, recordedInode, recordedBirth] = recorded.split(":");
+  const [, currentInode, currentBirth] = current.split(":");
+  return (
+    recordedInode === currentInode && recordedBirth === currentBirth && Number(recordedBirth) > 0
+  );
+}
+
 export interface ManagedWorktreeAdminEntry {
   readonly worktreePath: string;
   readonly realWorktreePath: string;
@@ -197,6 +216,8 @@ export const writeWorktreeOriginMarker = (input: {
   readonly copyWorktreeInclude: boolean;
   readonly gitDir?: string | null;
   readonly gitCommonDir?: string | null;
+  /** When the folder was made, for one that already existed. Defaults to now. */
+  readonly createdAt?: string;
 }): Effect.Effect<boolean> =>
   Effect.promise(async () => {
     const adminDir = input.gitDir ?? (await resolveLinkedWorktreeAdminDir(input.worktreePath));
@@ -216,7 +237,7 @@ export const writeWorktreeOriginMarker = (input: {
     const marker: WorktreeOriginMarker = {
       managedBy: "threadlines",
       version: 1,
-      createdAt: new Date().toISOString(),
+      createdAt: input.createdAt ?? new Date().toISOString(),
       copyWorktreeInclude: input.copyWorktreeInclude,
       ...(folderIdentity !== null ? { folderIdentity } : {}),
     };

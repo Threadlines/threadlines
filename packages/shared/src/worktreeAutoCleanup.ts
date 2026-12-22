@@ -116,15 +116,20 @@ export function hasBlockingOwnerInsideWorktree(
  *
  * Only removes existing, live-verified, Threadlines-managed, unlocked,
  * unreferenced worktrees on a named shipped branch with no uncommitted changes,
- * no ignored files, and no activity within `olderThanDays`. Missing and
- * prunable registrations are intentionally left for manual cleanup.
+ * no ignored files the caller didn't allow, and no activity within
+ * `olderThanDays`. Missing and prunable registrations are intentionally left
+ * for manual cleanup.
  */
 export function evaluateWorktreeAutoCleanupCandidate(input: {
   readonly worktree: VcsWorktreeStatus;
   readonly worktreeRealPath: string;
   readonly blockingOwnerRealPaths: ReadonlyArray<string>;
   readonly defaultBranchName: string | null;
-  /** True only when a strict check proved zero modified, untracked, submodule, or ignored files. */
+  /**
+   * True only when a strict check proved zero modified, untracked, submodule, or
+   * ignored files. With "Clear packages and build files" on, ignored packages,
+   * build output and tool caches pass too.
+   */
   readonly cleanIncludingIgnored: boolean;
   /**
    * Latest activity timestamps read from the filesystem (folder & admin/VCS

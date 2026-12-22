@@ -65,7 +65,7 @@ import {
   GitVcsDriver,
   STANDBY_WORKTREE_LOCK_PREFIX,
 } from "./GitVcsDriver.ts";
-import { writeWorktreeOriginMarker } from "./worktreeRoots.ts";
+import { isSameFolderIdentity, writeWorktreeOriginMarker } from "./worktreeRoots.ts";
 import { findNearestVcsMarkerSync, resolveJjWorkspaceLayoutSync } from "./jjLayout.ts";
 import { readRepoRootConfiguredVcsKindSync } from "./VcsProjectConfig.ts";
 
@@ -854,7 +854,7 @@ export const makeStandbyWorktreePool = (options?: StandbyWorktreePoolOptions) =>
           const currentIdentity = yield* Effect.promise(() =>
             readFolderIdentity(record.worktreePath),
           );
-          if (currentIdentity !== record.dirIdentity) {
+          if (!isSameFolderIdentity(record.dirIdentity, currentIdentity)) {
             return {
               kind: "disown",
               hasExactOurLock: false,

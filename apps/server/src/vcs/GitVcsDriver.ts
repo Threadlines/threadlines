@@ -1,4 +1,8 @@
-import type { RestoreStoredWorktreeInput, StoredWorktreeOwner } from "./storedWorktrees.ts";
+import type {
+  RestoredWorktree,
+  RestoreStoredWorktreeInput,
+  StoredWorktreeOwner,
+} from "./storedWorktrees.ts";
 import { checkoutPresence } from "./CheckoutPresence.ts";
 import * as nodeOs from "node:os";
 import * as nodePath from "node:path";
@@ -206,6 +210,8 @@ export interface GitRemoveWorktreeInput extends VcsRemoveWorktreeInput {
    * submodule, and gitignored files), clean index flags, and a shipped branch.
    */
   readonly requireCleanIncludingIgnored?: boolean;
+  /** With `requireCleanIncludingIgnored`: installed packages, build output and tool caches may go too. */
+  readonly allowRebuildable?: boolean;
 }
 
 export interface GitListWorktreeStatusesInput extends VcsListWorktreesInput {
@@ -565,15 +571,16 @@ export interface GitVcsDriverShape {
   readonly storedWorktreeOwner?: (target: string) => Effect.Effect<string | null>;
   readonly restoreStoredWorktree?: (
     input: RestoreStoredWorktreeInput,
-  ) => Effect.Effect<{ readonly setupHash: string | null } | null, GitCommandError>;
+  ) => Effect.Effect<RestoredWorktree | null, GitCommandError>;
   readonly removeWorktree: (input: GitRemoveWorktreeInput) => Effect.Effect<void, GitCommandError>;
   /**
    * Strict cleanliness check proving zero modified, staged, untracked,
    * submodule, or gitignored files and zero hidden index flags. Fails closed
-   * (`false`) on any inspection error.
+   * (`false`) on any inspection error. `allowRebuildable` accepts ignored
+   * packages, build output and tool caches (`isRebuildableIgnoredPath`).
    */
   readonly isWorktreeCleanIncludingIgnored?: (input: {
-    readonly rebuildDependencies?: boolean;
+    readonly allowRebuildable?: boolean;
     readonly cwd: string;
     readonly path: string;
   }) => Effect.Effect<boolean>;

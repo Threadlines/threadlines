@@ -8,13 +8,22 @@ import { normalizeFilesystemPathForComparison } from "@threadlines/shared/path";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import { readWorktreeFolderIdentity, readWorktreeOriginMarker } from "./worktreeRoots.ts";
+import {
+  isSameFolderIdentity,
+  readWorktreeFolderIdentity,
+  readWorktreeOriginMarker,
+} from "./worktreeRoots.ts";
 
 export interface StoredWorktreeOwner {
   readonly threadId: string;
   readonly branch: string;
   readonly setupHash: string | null;
-  readonly rebuildDependencies: boolean;
+}
+
+export interface RestoredWorktree {
+  readonly setupHash: string | null;
+  /** Installed packages were removed with the folder, so they need installing again. */
+  readonly clearedPackages: boolean;
 }
 
 export function setupHash(command: string | undefined) {
@@ -39,6 +48,8 @@ const RecordSchema = Schema.Struct({
   ref: Schema.String,
   copyWorktreeInclude: Schema.Boolean,
   folderIdentity: Schema.String,
+  // Records from before cleanup could remove these don't have it.
+  clearedPackages: Schema.optionalKey(Schema.Boolean),
 });
 
 const decodeRecord = Schema.decodeUnknownSync(RecordSchema);
@@ -111,6 +122,7 @@ export function makeStoredWorktrees(stateDir: string, git: Git) {
     cwd: string,
     target: string,
     owner: StoredWorktreeOwner,
+    clearedPackages: boolean,
     remove: Effect.Effect<void, GitCommandError>,
   ) =>
     Effect.gen(function* () {
@@ -119,7 +131,7 @@ export function makeStoredWorktrees(stateDir: string, git: Git) {
       if (
         !marker ||
         !identity ||
-        identity !== marker.folderIdentity ||
+        !isSameFolderIdentity(marker.folderIdentity, identity) ||
         (yield* io(target, () => fs.realpath(target))) !== target ||
         (yield* read(target)) !== null
       ) {
@@ -136,6 +148,7 @@ export function makeStoredWorktrees(stateDir: string, git: Git) {
         parent: yield* io(target, () => fs.realpath(path.dirname(target))),
         sha: yield* head(target),
         ref: "refs/threadlines/stored-worktrees/" + randomUUID(),
+        clearedPackages,
       };
       yield* check(record);
       // Pin the exact commit even if a squash merge or later branch deletion
@@ -160,7 +173,10 @@ export function makeStoredWorktrees(stateDir: string, git: Git) {
             // that case, and if the original checkout cannot be verified.
             if (
               (yield* Effect.promise(() => readWorktreeFolderIdentity(target))) === identity &&
-              (yield* readWorktreeOriginMarker(target))?.folderIdentity === identity
+              isSameFolderIdentity(
+                (yield* readWorktreeOriginMarker(target))?.folderIdentity,
+                identity,
+              )
             )
               yield* forget(record);
           }),
@@ -201,9 +217,14 @@ export function makeStoredWorktrees(stateDir: string, git: Git) {
       // storage between publishing the record and asking git to remove it.
       if (
         exists &&
-        record.folderIdentity ===
-          (yield* Effect.promise(() => readWorktreeFolderIdentity(input.path))) &&
-        record.folderIdentity === (yield* readWorktreeOriginMarker(input.path))?.folderIdentity
+        isSameFolderIdentity(
+          record.folderIdentity,
+          yield* Effect.promise(() => readWorktreeFolderIdentity(input.path)),
+        ) &&
+        isSameFolderIdentity(
+          record.folderIdentity,
+          (yield* readWorktreeOriginMarker(input.path))?.folderIdentity,
+        )
       ) {
         yield* forget(record);
         return null;
@@ -228,7 +249,10 @@ export function makeStoredWorktrees(stateDir: string, git: Git) {
       yield* create(record, !current);
       yield* check(record);
       yield* forget(record);
-      return { setupHash: record.setupHash };
+      return {
+        setupHash: record.setupHash,
+        clearedPackages: record.clearedPackages === true,
+      } satisfies RestoredWorktree;
     });
   let cursor = 0;
   // Deleting a thread or switching checkouts leaves no send to release its pin.

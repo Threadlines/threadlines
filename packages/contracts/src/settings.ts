@@ -1234,10 +1234,12 @@ export const ServerSettings = Schema.Struct({
   ),
   /** Optional custom directory where new managed worktrees are created. Empty uses `~/.threadlines/worktrees`. */
   worktreesDirectory: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
-  // Older installations have no stored choice. Only first launch seeds automatic.
+  // Older installations have no stored choice. Only first launch seeds automatic,
+  // and turns on worktreeRebuildDependencies with it.
   worktreeStorageMode: WorktreeStorageMode.pipe(
     Schema.withDecodingDefault(Effect.succeed("manual" as const)),
   ),
+  /** "Clear packages and build files": both cleanups may remove worktrees whose only ignored files can be rebuilt. */
   worktreeRebuildDependencies: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),

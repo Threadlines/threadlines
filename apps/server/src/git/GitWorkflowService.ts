@@ -213,7 +213,7 @@ export interface GitWorkflowServiceShape {
   readonly removeWorktree: (input: GitRemoveWorktreeInput) => Effect.Effect<void, GitCommandError>;
   /** See GitVcsDriverShape.isWorktreeCleanIncludingIgnored. Fails closed (`false`). */
   readonly isWorktreeCleanIncludingIgnored?: (input: {
-    readonly rebuildDependencies?: boolean;
+    readonly allowRebuildable?: boolean;
     readonly cwd: string;
     readonly path: string;
   }) => Effect.Effect<boolean>;
