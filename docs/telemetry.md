@@ -12,7 +12,11 @@ Threadlines sends product and reliability events such as:
 
 - app/server startup heartbeat;
 - in the desktop app, how long its background service took to answer after
-  the app started it, in milliseconds, how many tries that took, whether it
+  the app started it, in milliseconds, how much of that went to each step
+  (loading its code, opening the database, reading the list of projects and
+  chats, and everything else), whether this version had saved compiled code yet
+  (it has none on its first start), whether the database had been written since
+  the computer restarted, how many tries that took, whether it
   outlasted the readiness deadline, whether the database-update status window
   appeared, how many database migrations ran, their total duration, and the
   slowest migration's numeric id and duration; and if the background service

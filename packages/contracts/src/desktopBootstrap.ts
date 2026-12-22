@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 
-import { PortSchema, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { NonNegativeInt, PortSchema, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 export const DesktopBackendBootstrap = Schema.Struct({
   mode: Schema.Literal("desktop"),
@@ -43,6 +43,33 @@ export const DesktopBackendBootstrap = Schema.Struct({
 export type DesktopBackendBootstrap = typeof DesktopBackendBootstrap.Type;
 
 export const DESKTOP_LAUNCH_ID_HEADER = "x-threadlines-desktop-launch-id";
+
+/** Carries `DesktopStartupSteps` as JSON, next to the launch id. */
+export const DESKTOP_STARTUP_STEPS_HEADER = "x-threadlines-startup-steps";
+
+/** Where the server's start went, for the desktop app's start report. */
+export const DesktopStartupSteps = Schema.Struct({
+  /** From the process starting to the server's own code running. */
+  loadMs: NonNegativeInt,
+  /** Opening the database, migrations included. */
+  databaseMs: NonNegativeInt,
+  /** Reading the projects and chats that commands are checked against. */
+  chatsMs: NonNegativeInt,
+  /** Everything else before the first healthy answer. */
+  servicesMs: NonNegativeInt,
+  /**
+   * Whether this build had no saved compiled code, as on the first start after
+   * an update or once its cache is cleared. Absent when the server keeps none.
+   */
+  firstRunOfBuild: Schema.optionalKey(Schema.Boolean),
+  /**
+   * Whether nothing had written the database since the computer started, so its
+   * files were likely read from disk. Absent for a new database. Windows' Fast
+   * Startup keeps its clock across a shutdown, so only a restart counts there.
+   */
+  firstRunSinceReboot: Schema.optionalKey(Schema.Boolean),
+});
+export type DesktopStartupSteps = typeof DesktopStartupSteps.Type;
 
 /**
  * Prefixes of the per-migration log lines the server writes while the database

@@ -24,7 +24,11 @@ import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import * as Crypto from "node:crypto";
 import * as NodeOS from "node:os";
 
-import { DEFAULT_SERVER_SETTINGS, ServerSettings } from "@threadlines/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  type DesktopStartupSteps,
+  ServerSettings,
+} from "@threadlines/contracts";
 import { fromLenientJson } from "@threadlines/shared/schemaJson";
 import {
   isThrowawayTelemetryRun,
@@ -72,6 +76,8 @@ export interface DesktopStartupFailureReport {
 export interface DesktopBackendStartedReport {
   /** From starting the backend process to its first healthy answer. */
   readonly startupMs: number;
+  /** Where the process that answered says that time went. */
+  readonly startupSteps?: DesktopStartupSteps | undefined;
   /** 1 when the first process made it; more when earlier ones died first. */
   readonly attempts: number;
   /** Whether it outlasted the 60s readiness deadline without migrating. */
@@ -255,6 +261,7 @@ const makeDesktopCrashReport = Effect.gen(function* () {
   const reportBackendStarted: DesktopCrashReportShape["reportBackendStarted"] = (report) =>
     sendEvent("desktop.backend.started", {
       startupMs: Math.round(report.startupMs),
+      ...report.startupSteps,
       attempts: report.attempts,
       slowStart: report.slowStart,
       migrationNoticeShown: report.migrationNoticeShown,

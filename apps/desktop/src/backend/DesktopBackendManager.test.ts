@@ -1,5 +1,6 @@
 import {
   DESKTOP_LAUNCH_ID_HEADER,
+  DESKTOP_STARTUP_STEPS_HEADER,
   DesktopBackendBootstrap,
   FOREIGN_DATABASE_EXIT_CODE,
   type DesktopBackendBootstrap as DesktopBackendBootstrapValue,
@@ -392,8 +393,14 @@ describe("DesktopBackendManager", () => {
               request,
               new Response(null, {
                 status: next.status,
+                // Steps the desktop cannot read must not hold up the window.
                 headers:
-                  next.launchId === undefined ? {} : { [DESKTOP_LAUNCH_ID_HEADER]: next.launchId },
+                  next.launchId === undefined
+                    ? {}
+                    : {
+                        [DESKTOP_LAUNCH_ID_HEADER]: next.launchId,
+                        [DESKTOP_STARTUP_STEPS_HEADER]: "{not json",
+                      },
               }),
             );
           }),
@@ -1027,6 +1034,13 @@ describe("DesktopBackendManager", () => {
         const statusOpen = yield* Ref.make(false);
         const windowOpened = yield* Deferred.make<void>();
         const answersReadiness = yield* Ref.make(false);
+        const startupSteps = {
+          loadMs: 900,
+          databaseMs: 60,
+          chatsMs: 148_000,
+          servicesMs: 1_000,
+          firstRunSinceReboot: true,
+        };
         const terminations = yield* Ref.make(0);
         const failurePrompts = yield* Ref.make(0);
         const startReports =
@@ -1063,7 +1077,17 @@ describe("DesktopBackendManager", () => {
           spawnerLayer,
           httpClientLayer: httpClientLayer((request) =>
             Effect.flatMap(Ref.get(answersReadiness), (ready) =>
-              ready ? Effect.succeed(responseForRequest(request, 200)) : Effect.never,
+              ready
+                ? Effect.succeed(
+                    HttpClientResponse.fromWeb(
+                      request,
+                      new Response(null, {
+                        status: 200,
+                        headers: { [DESKTOP_STARTUP_STEPS_HEADER]: JSON.stringify(startupSteps) },
+                      }),
+                    ),
+                  )
+                : Effect.never,
             ),
           ),
           startupFailurePrompt: {
@@ -1116,6 +1140,7 @@ describe("DesktopBackendManager", () => {
           assert.equal(report.attempts, 1);
           assert.isAtLeast(report.startupMs, 150_000);
           assert.isAtMost(report.startupMs, 153_000);
+          assert.deepEqual(report.startupSteps, startupSteps);
         }).pipe(Effect.provide(Layer.merge(TestClock.layer(), managerLayer)));
       }),
   );

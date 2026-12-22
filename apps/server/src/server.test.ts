@@ -31,6 +31,7 @@ import {
   PEER_MESSAGE_UNTRUSTED_CLIENT_DETAIL,
   ProjectId,
   DESKTOP_LAUNCH_ID_HEADER,
+  DESKTOP_STARTUP_STEPS_HEADER,
   ProviderDriverKind,
   ProviderInstanceId,
   ResolvedKeybindingRule,
@@ -2019,6 +2020,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(response.status, 200);
       assert.deepEqual(body, testEnvironmentDescriptor);
       assert.isNull(response.headers.get(DESKTOP_LAUNCH_ID_HEADER));
+      assert.isNull(response.headers.get(DESKTOP_STARTUP_STEPS_HEADER));
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
@@ -2031,6 +2033,9 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       assert.equal(response.status, 200);
       assert.equal(response.headers.get(DESKTOP_LAUNCH_ID_HEADER), "launch-under-test");
+      // And where its start went, which the desktop app reports.
+      const steps = JSON.parse(response.headers.get(DESKTOP_STARTUP_STEPS_HEADER) ?? "{}");
+      assert.containsAllKeys(steps, ["loadMs", "databaseMs", "chatsMs", "servicesMs"]);
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 

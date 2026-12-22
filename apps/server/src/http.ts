@@ -1,4 +1,8 @@
-import { DESKTOP_LAUNCH_ID_HEADER } from "@threadlines/contracts";
+import {
+  DESKTOP_LAUNCH_ID_HEADER,
+  DESKTOP_STARTUP_STEPS_HEADER,
+  DesktopStartupSteps,
+} from "@threadlines/contracts";
 import { decodeOtlpTraceRecords } from "@threadlines/shared/observability";
 import { brotliCompress, constants as zlibConstants, gzip } from "node:zlib";
 import * as Data from "effect/Data";
@@ -7,6 +11,7 @@ import * as Mime from "effect/http/Mime";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import { cast } from "effect/Function";
 import {
   HttpBody,
@@ -33,6 +38,7 @@ import { ServerEnvironment } from "./environment/Services/ServerEnvironment.ts";
 import { browserApiCors, browserApiCorsHeaders } from "./httpCors.ts";
 import { IMAGE_MIME_TYPE_BY_EXTENSION, SAFE_IMAGE_FILE_EXTENSIONS } from "./imageMime.ts";
 import { isCurrentProviderExtensionPluginIconPath } from "./provider/providerExtensions.ts";
+import { serverStartupSteps } from "./startupSteps.ts";
 
 const PROJECT_FAVICON_CACHE_CONTROL = "public, max-age=3600";
 const PROJECT_FAVICON_FALLBACK_CACHE_CONTROL = "no-store";
@@ -185,6 +191,8 @@ const requireAuthenticatedRequest = Effect.gen(function* () {
   yield* serverAuth.authenticateHttpRequest(request);
 });
 
+const encodeStartupSteps = Schema.encodeSync(Schema.fromJsonString(DesktopStartupSteps));
+
 const serverEnvironmentRouteHandler = Effect.gen(function* () {
   const descriptor = yield* Effect.service(ServerEnvironment).pipe(
     Effect.flatMap((serverEnvironment) => serverEnvironment.getDescriptor),
@@ -197,7 +205,11 @@ const serverEnvironmentRouteHandler = Effect.gen(function* () {
     status: 200,
     headers:
       config.desktopLaunchId !== undefined
-        ? { ...browserApiCorsHeaders, [DESKTOP_LAUNCH_ID_HEADER]: config.desktopLaunchId }
+        ? {
+            ...browserApiCorsHeaders,
+            [DESKTOP_LAUNCH_ID_HEADER]: config.desktopLaunchId,
+            [DESKTOP_STARTUP_STEPS_HEADER]: encodeStartupSteps(serverStartupSteps.finish()),
+          }
         : browserApiCorsHeaders,
   });
 });

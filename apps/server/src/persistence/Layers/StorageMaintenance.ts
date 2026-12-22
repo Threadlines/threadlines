@@ -731,6 +731,9 @@ const makeStorageMaintenance = Effect.gen(function* () {
           if (res.hitBudget) return returnBudgetExhausted(thread.deletedSequence);
         }
         if (probe.hasActivities) {
+          yield* sql`
+            DELETE FROM projection_thread_action_reviews WHERE thread_id = ${thread.threadId}
+          `;
           const res = yield* deleteAllBatches(
             DELETE_BATCH_SIZE,
             (limit) => sql`

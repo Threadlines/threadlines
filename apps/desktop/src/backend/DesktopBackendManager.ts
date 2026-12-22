@@ -25,8 +25,10 @@ import { hideWindowsConsole } from "@threadlines/shared/childProcess";
 
 import {
   DESKTOP_LAUNCH_ID_HEADER,
+  DESKTOP_STARTUP_STEPS_HEADER,
   DesktopBackendBootstrap,
   type DesktopBackendBootstrap as DesktopBackendBootstrapValue,
+  DesktopStartupSteps,
 } from "@threadlines/contracts";
 
 import * as DesktopBackendConfiguration from "./DesktopBackendConfiguration.ts";
@@ -149,7 +151,8 @@ export type BackendReadinessTimeoutDecision =
 interface RunBackendProcessOptions extends DesktopBackendStartConfig {
   readonly readinessTimeout?: Duration.Duration;
   readonly onStarted?: (pid: number) => Effect.Effect<void>;
-  readonly onReady?: () => Effect.Effect<void>;
+  /** `steps` is where the server says its start went, when it says so. */
+  readonly onReady?: (steps: Option.Option<DesktopStartupSteps>) => Effect.Effect<void>;
   readonly onReadinessTimeout?: (
     error: BackendTimeoutError,
   ) => Effect.Effect<BackendReadinessTimeoutDecision>;
@@ -325,11 +328,17 @@ class BackendIdentityMismatchError extends Data.TaggedError("BackendIdentityMism
   }
 }
 
+const decodeStartupSteps = Schema.decodeUnknownOption(Schema.fromJsonString(DesktopStartupSteps));
+
 const waitForHttpReady = Effect.fn("desktop.backendManager.waitForHttpReady")(function* (
   baseUrl: URL,
   timeout: Duration.Duration,
   expectedLaunchId: string | undefined,
-): Effect.fn.Return<void, BackendTimeoutError, HttpClient.HttpClient> {
+): Effect.fn.Return<
+  Option.Option<DesktopStartupSteps>,
+  BackendTimeoutError,
+  HttpClient.HttpClient
+> {
   const readinessUrl = new URL(BACKEND_READINESS_PATH, baseUrl);
   const timeoutMs = Duration.toMillis(timeout);
   const client = (yield* HttpClient.HttpClient).pipe(
@@ -356,9 +365,9 @@ const waitForHttpReady = Effect.fn("desktop.backendManager.waitForHttpReady")(fu
     ),
   );
 
-  yield* client.get(readinessUrl).pipe(
+  return yield* client.get(readinessUrl).pipe(
     Effect.withTracerEnabled(false),
-    Effect.asVoid,
+    Effect.map((response) => decodeStartupSteps(response.headers[DESKTOP_STARTUP_STEPS_HEADER])),
     Effect.timeout(timeout),
     Effect.mapError(() => new BackendTimeoutError({ url: readinessUrl, timeoutMs })),
   );
@@ -465,7 +474,7 @@ const runBackendProcess = Effect.fn("runBackendProcess")(function* (
   }
   const awaitReady = (timeout: Duration.Duration) =>
     waitForHttpReady(options.httpBaseUrl, timeout, options.bootstrap.desktopLaunchId).pipe(
-      Effect.tap(() => options.onReady?.() ?? Effect.void),
+      Effect.flatMap((steps) => options.onReady?.(steps) ?? Effect.void),
     );
   const awaitReadyWithin = (
     timeout: Duration.Duration,
@@ -978,7 +987,7 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
             const watcherFiber = yield* Effect.forkIn(watchStartupStatus, runScope);
             yield* Ref.set(statusWatcherRef, Option.some(watcherFiber));
           }),
-          onReady: Effect.fn("desktop.backendManager.onReady")(function* () {
+          onReady: Effect.fn("desktop.backendManager.onReady")(function* (startupSteps) {
             const { isCurrentRun, recoveryNotice, firstStart } = yield* Ref.modify(
               state,
               (
@@ -1044,6 +1053,7 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
                     startupMs: Number(
                       ((yield* Clock.monotonicTimeNanos) - startedAt.value) / 1_000_000n,
                     ),
+                    startupSteps: Option.getOrUndefined(startupSteps),
                     attempts: firstStart.value.attempts,
                     slowStart,
                     migrationNoticeShown,
