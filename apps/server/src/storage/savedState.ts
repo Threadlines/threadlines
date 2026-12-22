@@ -26,6 +26,8 @@ const Size = Schema.Struct({
 export const SavedReport = Schema.Struct({
   version: Schema.Literal(1),
   report: StorageReport,
+  /** A clear left rows that may say too much. The next visit to the page scans again. */
+  unsure: Schema.optionalKey(Schema.Boolean),
   sizes: Schema.Record(Schema.String, Size),
   /** The lines each row shrinks when it is cleared. */
   itemLines: Schema.Record(Schema.String, Schema.Array(Schema.String)),

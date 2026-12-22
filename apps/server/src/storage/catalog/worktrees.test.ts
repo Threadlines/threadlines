@@ -228,6 +228,14 @@ describe("worktrees", () => {
     }),
   );
 
+  it.effect("clear only the ones the row counted at the scan", () =>
+    Effect.gen(function* () {
+      const { a, cleared, source, sizes } = yield* setUp();
+      yield* clearSource(source, "worktree-build-files", sizes, ["packages"], [a]);
+      assert.deepStrictEqual(cleared, [{ path: a, kinds: ["packages"] }]);
+    }),
+  );
+
   it.effect("name their kind when only one can come free, and clear no more than that", () =>
     Effect.gen(function* () {
       const { a, b, cleared, source, sizes } = yield* setUp();

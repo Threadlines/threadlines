@@ -55,7 +55,7 @@ describe("Android", () => {
         ),
       });
       const sizes = new Map([
-        ["android-emulators:Pixel_9", size("a", 6)],
+        ["android-emulators:Pixel_9", size(`${avd}/Pixel_9.avd`, 6)],
         [`android-images:system-images/${images[0]}`, size("b", 2)],
         [`android-images:system-images/${images[1]}`, size("c", 3)],
         ["android-tools", size("d", 1)],
@@ -143,6 +143,17 @@ describe("Android", () => {
         assert.deepStrictEqual(asked, []);
         assert.isTrue(NodeFs.existsSync(NodePath.join(avd, "Pixel_9.ini")));
       }
+    }),
+  );
+
+  it.effect("leaves an emulator alone whose file names another folder since the scan", () =>
+    Effect.gen(function* () {
+      const { avd, asked, source, sizes } = yield* setUp();
+      put(NodePath.join(avd, "Pixel_9.ini"), `path=${avd}/Other.avd\n`);
+      put(NodePath.join(avd, "Other.avd/config.ini"), "avd.ini.displayname = Other\n");
+      const outcome = yield* clearSource(source, "android-emulators", sizes, ["Pixel_9"]);
+      assert.strictEqual(outcome?.status, "skipped");
+      assert.deepStrictEqual(asked, []);
     }),
   );
 

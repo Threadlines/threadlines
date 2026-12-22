@@ -254,7 +254,7 @@ describe("clearing", () => {
       const run = (cut: boolean, ...itemIds: ReadonlyArray<string>) =>
         Effect.gen(function* () {
           incomplete = false;
-          const { jobs, scanned, finished } = yield* setUp(
+          const { jobs, disk, scanned, finished, until } = yield* setUp(
             [
               { id: "packages", mb: 40 },
               { id: "files", mb: 20 },
@@ -266,7 +266,10 @@ describe("clearing", () => {
           const items = itemIds.map((itemId) => ({ itemId }));
           yield* jobs.run({ scanId, requestId: "one", items });
           const { report, job } = yield* finished;
+          yield* jobs.subscribe({ scanIfStale: true }).pipe(Stream.runHead);
+          yield* until(({ scan }) => scan === null);
           return {
+            scans: disk.scans,
             rows: report?.items.map((item) => [
               item.id,
               item.bytes! / MB,
@@ -278,6 +281,7 @@ describe("clearing", () => {
           };
         });
       assert.deepStrictEqual(yield* run(false, "build"), {
+        scans: 1,
         rows: [
           ["idle", 20, false],
           ["build", 40, true],
@@ -288,6 +292,7 @@ describe("clearing", () => {
       });
       // Git's list can't be read just now, which is no sign that a row is gone.
       assert.deepStrictEqual(yield* run(true, "build"), {
+        scans: 2,
         rows: [
           ["idle", 60, false],
           ["build", 40, true],

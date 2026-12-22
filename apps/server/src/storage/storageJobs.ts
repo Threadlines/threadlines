@@ -295,10 +295,11 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
         : Number.POSITIVE_INFINITY;
       // Nobody noted what a clear got done that a restart cut short.
       const isUnsure =
-        report !== null &&
-        job?.interrupted === true &&
-        job.finishedAt !== null &&
-        Date.parse(job.finishedAt) > Date.parse(report.scannedAt);
+        saved?.unsure === true ||
+        (report !== null &&
+          job?.interrupted === true &&
+          job.finishedAt !== null &&
+          Date.parse(job.finishedAt) > Date.parse(report.scannedAt));
       if ((age < STALE_AFTER_MS && !isUnsure) || (yield* deps.onBattery)) return;
       yield* scan;
     }).pipe(Effect.ignore);
@@ -378,12 +379,13 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
             itemId,
             freedBytes: outcome.freedBytes,
             clearedPartIds: outcome.clearedPartIds ? new Set(outcome.clearedPartIds) : null,
-            lineIds: before.itemLines[itemId] ?? [],
+            lineIds: outcome.lineIds ?? before.itemLines[itemId] ?? [],
           });
           yield* keepReport({
             ...before,
             report: yield* settle(report),
             sizes: Object.fromEntries(sizes),
+            ...(described ? { unsure: true } : {}),
           });
         }
         return described === undefined;
@@ -437,7 +439,7 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
                       },
                 ),
             });
-            return yield* clear ?? Effect.succeed(skipped("Nothing left to clear."));
+            return yield* clear ?? Effect.succeed(skipped("Nothing left to clear. Scan again."));
           }).pipe(
             Effect.catchCause((cause) =>
               Cause.hasInterruptsOnly(cause)

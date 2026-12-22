@@ -16,6 +16,7 @@ import {
   localAppData,
   NOTHING,
   plural,
+  type Sizes,
   skipped,
   type SourceItem,
   type SourceLine,
@@ -180,6 +181,9 @@ export function androidSource(deps: {
     const { sdk, images } = found;
     if (sdk === null && found.registered.emulators.length === 0) return NOTHING;
     const foundUnused = unusedImages(images, found.registered);
+    /** Those the scan measured. One whose file names another folder by now is not among them. */
+    const measured = (sizes: Sizes) =>
+      found.registered.emulators.filter((one) => sizes.get(emulatorKey(one))?.path === one.folder);
     const foundKeys = new Set([
       ...found.registered.emulators.map(emulatorKey),
       ...images.map(imageKey),
@@ -274,7 +278,7 @@ export function androidSource(deps: {
           : []),
       ],
       describe: (sizes) => {
-        const emulators = found.registered.emulators.filter((one) => sizes.has(emulatorKey(one)));
+        const emulators = measured(sizes);
         const unused = foundUnused.filter((image) => sizes.has(imageKey(image)));
         const measuredImages = images.filter((image) => sizes.has(imageKey(image)));
         const lines: SourceLine[] = [];
@@ -368,7 +372,7 @@ export function androidSource(deps: {
           const clearedPartIds: string[] = [];
           const targets =
             itemId === EMULATORS
-              ? found.registered.emulators.map((emulator) => ({
+              ? measured(sizes).map((emulator) => ({
                   id: emulator.name,
                   title: emulator.title,
                   remove: removeEmulator(emulator, sizes.get(emulatorKey(emulator))?.bytes ?? null),

@@ -190,8 +190,12 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
         archivedOnly === null ||
         [...sizes].some(([key, { path }]) =>
           key.startsWith(projectKey(""))
-            ? // A project in use is listed without its folders.
-              !allProjects.some((project) => isWorkspacePathAtOrInside(path, project.path))
+            ? !allProjects.some((project) =>
+                // One in use is listed without its folders.
+                project.blocked !== null
+                  ? isWorkspacePathAtOrInside(path, project.path)
+                  : project.folders.some((folder) => folder.path === path),
+              )
             : isOwn(key) && !found.has(key),
         )
       );
@@ -248,8 +252,11 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
     ) =>
       Effect.gen(function* () {
         const { trees, clearable } = measuredIn(sizes);
-        const targets = clearable.filter((tree) =>
-          tree.folders.some((folder) => kinds.includes(folder.kind)),
+        const counted = new Set(paths.map(same));
+        const targets = clearable.filter(
+          (tree) =>
+            counted.has(same(tree.path)) &&
+            tree.folders.some((folder) => kinds.includes(folder.kind)),
         );
         let freed = 0;
         let cleared = 0;
@@ -271,7 +278,7 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
           }
         }
         const message = countReasons(left);
-        if (cleared === 0) return skipped(message ?? "Nothing left to clear.");
+        if (cleared === 0) return skipped(message ?? "Nothing left to clear. Scan again.");
         return {
           status: "done",
           freedBytes: freed,
@@ -302,7 +309,9 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
           ...result.skipped.map(({ reason }) => ({ status: "skipped" as const, reason })),
           ...result.failed.map(({ reason }) => ({ status: "failed" as const, reason })),
         ]);
-        if (result.removedCount === 0) return skipped(message ?? "Nothing left to delete.");
+        if (result.removedCount === 0) {
+          return skipped(message ?? "Nothing left to delete. Scan again.");
+        }
         // Windows can leave empty folders of one that is gone.
         const left = new Map(sizes);
         for (const path of gone) left.delete(treeKey(path));
@@ -368,7 +377,7 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
           }
         }
         const message = countReasons(left);
-        if (cleared === 0) return skipped(message ?? "Nothing left to delete.");
+        if (cleared === 0) return skipped(message ?? "Nothing left to delete. Scan again.");
         return {
           status: "done",
           freedBytes: freed,

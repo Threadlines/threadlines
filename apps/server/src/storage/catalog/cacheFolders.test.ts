@@ -122,6 +122,7 @@ describe("download caches", () => {
         status: "done",
         freedBytes: 5 * GB,
         clearedPartIds: ["npm", "gradle"],
+        lineIds: ["cache:npm", "cache:gradle"],
       });
       assert.isNull(yield* clearSource(source, "docker:clear", sizes));
     }),
@@ -148,6 +149,8 @@ describe("download caches", () => {
         freedBytes: GB,
         message: "npm is running. Try again once it stops.",
         clearedPartIds: ["pip"],
+        // Its own line shrinks, and not npm's.
+        lineIds: ["cache:pip"],
       });
     }),
   );

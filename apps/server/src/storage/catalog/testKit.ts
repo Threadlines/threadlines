@@ -105,14 +105,18 @@ export const clearSource = (
   itemId: string,
   sizes: Sizes = new Map(),
   partIds: ReadonlyArray<string> | null = null,
-  paths: ReadonlyArray<string> = [],
+  /** What the row counted at the scan. Without it, what it counts now. */
+  counted?: ReadonlyArray<string>,
 ): Effect.Effect<ClearOutcome | null> =>
   Effect.gen(function* () {
     const collected = yield* source.collect;
     const clear = collected.clear({
       itemId,
       partIds: partIds === null ? null : new Set(partIds),
-      paths,
+      paths:
+        counted ??
+        collected.describe(sizes).items.find(({ item }) => item.id === itemId)?.paths ??
+        [],
       sizes,
       progress: () => Effect.void,
     });

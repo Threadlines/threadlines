@@ -480,13 +480,15 @@ export function cacheFolderSource(
             return Effect.gen(function* () {
               const outcomes: ClearOutcome[] = [];
               const clearedPartIds: string[] = [];
+              const lineIds: string[] = [];
               for (const entry of picked) {
                 yield* progress(`Clearing ${entry.folder.title}`);
                 const outcome = yield* clearOne(entry, all.get(key(entry.folder.id)));
                 if (outcome.status === "done") clearedPartIds.push(entry.folder.id);
+                if (outcome.freedBytes) lineIds.push(key(entry.folder.id));
                 outcomes.push(outcome);
               }
-              return { ...combine(outcomes), clearedPartIds };
+              return { ...combine(outcomes), clearedPartIds, lineIds };
             });
           },
         };
@@ -502,7 +504,7 @@ async function onlyKnown(folder: string, entry: RegExp): Promise<boolean> {
 
 /** One answer for a row that cleared several things. */
 export function combine(outcomes: ReadonlyArray<ClearOutcome>): ClearOutcome {
-  if (outcomes.length === 0) return skipped("Nothing left to clear.");
+  if (outcomes.length === 0) return skipped("Nothing left to clear. Scan again.");
   const messages = [...new Set(outcomes.flatMap((outcome) => outcome.message ?? []))];
   const message = messages.length > 0 ? { message: messages.join(" ") } : {};
   const status = (["done", "failed", "skipped"] as const).find((one) =>

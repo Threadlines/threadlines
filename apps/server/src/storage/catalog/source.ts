@@ -66,6 +66,8 @@ export interface ClearOutcome {
   readonly message?: string;
   /** Of the parts picked, the ones that are gone. The others stay on the row. */
   readonly clearedPartIds?: ReadonlyArray<string>;
+  /** The lines it took something from, when the row has one for each part. */
+  readonly lineIds?: ReadonlyArray<string>;
   /**
    * The sizes of what is left (`stillThere`). The source then describes itself
    * again with them, for rows that share files or say how many they hold.
