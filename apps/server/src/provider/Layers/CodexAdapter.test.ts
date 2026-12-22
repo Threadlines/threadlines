@@ -2004,6 +2004,39 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
     }),
   );
 
+  it.effect("gives a goal that starts work the selected model settings", () =>
+    Effect.gen(function* () {
+      const { adapter, runtime } = yield* startLifecycleRuntime("gpt-5.6-sol");
+      assert.ok(adapter.setThreadGoal);
+      const threadId = asThreadId("thread-1");
+      const modelSelection = createModelSelection(
+        ProviderInstanceId.make("codex"),
+        "gpt-6.3-astra",
+        [
+          { id: "reasoningEffort", value: "high" },
+          { id: "fastMode", value: true },
+        ],
+      );
+      const base = { threadId, modelSelection, origin: "user" as const };
+      const settings = { model: "gpt-6.3-astra", effort: "high", serviceTier: "fast" };
+
+      yield* adapter.setThreadGoal({ ...base, objective: "Ship it" });
+      yield* adapter.setThreadGoal({ ...base, status: "paused" });
+      yield* adapter.setThreadGoal({ ...base, tokenBudget: 5 });
+      yield* adapter.setThreadGoal({ ...base, status: "active" });
+      yield* adapter.setThreadGoal({
+        ...base,
+        objective: "Another account's model",
+        modelSelection: { ...modelSelection, instanceId: ProviderInstanceId.make("codex-work") },
+      });
+
+      assert.deepEqual(
+        runtime.setGoalImpl.mock.calls.map(([goal]) => goal.settings),
+        [settings, undefined, undefined, settings, undefined],
+      );
+    }),
+  );
+
   it.effect("maps safety-buffering updates and preserves a remapped parent turn", () =>
     Effect.gen(function* () {
       const { adapter, runtime } = yield* startLifecycleRuntime();
