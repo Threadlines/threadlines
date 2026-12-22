@@ -1813,6 +1813,23 @@ export const DesktopSshEnvironmentBootstrapSchema = Schema.Struct({
   remoteServerKind: Schema.optionalKey(Schema.Literals(["external", "managed"])),
 });
 
+/**
+ * What came of opening the SSH tunnel again to a Threadlines already running
+ * there. "unreachable" and "server-stopped" can clear up on their own, so the
+ * app tries again later; "sign-in-needed" and "failed" take the user.
+ */
+export const DesktopSshResumeResultSchema = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("ready"),
+    environment: DesktopSshEnvironmentBootstrapSchema,
+  }),
+  Schema.Struct({
+    status: Schema.Literals(["unreachable", "server-stopped", "sign-in-needed", "failed"]),
+    message: Schema.String,
+  }),
+]);
+export type DesktopSshResumeResult = typeof DesktopSshResumeResultSchema.Type;
+
 export interface DesktopSshPasswordPromptRequest {
   requestId: string;
   destination: string;
@@ -1993,6 +2010,7 @@ export interface DesktopBridge {
     target: DesktopSshEnvironmentTarget,
     options?: { issuePairingToken?: boolean },
   ) => Promise<DesktopSshEnvironmentBootstrap>;
+  resumeSshEnvironment: (target: DesktopSshEnvironmentTarget) => Promise<DesktopSshResumeResult>;
   disconnectSshEnvironment: (target: DesktopSshEnvironmentTarget) => Promise<void>;
   fetchSshEnvironmentDescriptor: (httpBaseUrl: string) => Promise<ExecutionEnvironmentDescriptor>;
   bootstrapSshBearerSession: (

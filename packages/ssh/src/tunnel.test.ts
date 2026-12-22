@@ -1,3 +1,9 @@
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NetService from "@threadlines/shared/Net";
@@ -14,11 +20,14 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { SshPasswordPrompt } from "./auth.ts";
+import { SshCommandError } from "./errors.ts";
 import {
+  buildRemoteFindScript,
   buildRemoteLaunchScript,
   buildRemotePairingScript,
   buildRemoteStopScript,
   buildRemoteThreadlinesRunnerScript,
+  classifySshResumeFailure,
   describeReadinessCause,
   fetchLoopbackSshJson,
   issueRemotePairingToken,
@@ -38,6 +47,23 @@ const makeSuccessfulProcess = (stdout: string) => {
     stderr: Stream.empty,
     all: stdoutStream,
     exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+    isRunning: Effect.succeed(false),
+    kill: () => Effect.void,
+    stdin: Sink.drain,
+    getInputFd: () => Sink.drain,
+    getOutputFd: () => Stream.empty,
+    unref: Effect.succeed(Effect.void),
+  });
+};
+
+const makeFailedProcess = (exitCode: number, stderr: string) => {
+  const stream = Stream.make(new TextEncoder().encode(stderr));
+  return ChildProcessSpawner.makeHandle({
+    pid: ChildProcessSpawner.ProcessId(124),
+    stdout: Stream.empty,
+    stderr: stream,
+    all: stream,
+    exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(exitCode)),
     isRunning: Effect.succeed(false),
     kill: () => Effect.void,
     stdin: Sink.drain,
@@ -606,4 +632,289 @@ describe("ssh tunnel scripts", () => {
       ),
     ),
   );
+});
+
+describe("resuming an SSH connection", () => {
+  const target = {
+    alias: "devbox",
+    hostname: "devbox.example.com",
+    username: "julius",
+    port: 2222,
+  } as const;
+
+  /** `find` answers the look for a running server; `launch` answers a full start. */
+  const makeLayer = (input: {
+    readonly find: () => ChildProcessSpawner.ChildProcessHandle;
+    readonly launch?: () => ChildProcessSpawner.ChildProcessHandle;
+    readonly prompt?: () => string | null;
+    readonly http?: HttpClient.HttpClient;
+  }) => {
+    const counts = { find: 0, launch: 0, tunnel: 0, tunnelKills: 0, prompt: 0 };
+    const spawner = ChildProcessSpawner.make((command) =>
+      Effect.gen(function* () {
+        const args = commandArgs(command);
+        if (args.includes("-N")) {
+          counts.tunnel += 1;
+          return makeRunningProcess(() => {
+            counts.tunnelKills += 1;
+          });
+        }
+        if (args.includes("sh") && command._tag === "StandardCommand") {
+          const { stdin } = command.options;
+          const stream =
+            typeof stdin === "object" && "stream" in stdin && Stream.isStream(stdin.stream)
+              ? stdin.stream
+              : Stream.empty;
+          const script = yield* stream.pipe(Stream.decodeText(), Stream.mkString);
+          if (script.includes("nohup")) {
+            counts.launch += 1;
+            return (input.launch ?? (() => makeSuccessfulProcess('{"remotePort":3773}\n')))();
+          }
+          counts.find += 1;
+          return input.find();
+        }
+        return makeSuccessfulProcess("\n");
+      }),
+    );
+    const layer = Layer.mergeAll(
+      NodeServices.layer,
+      Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Layer.succeed(HttpClient.HttpClient, input.http ?? testHttpClient),
+      Layer.succeed(NetService.NetService, testNetService),
+      Layer.succeed(
+        SshPasswordPrompt,
+        SshPasswordPrompt.of({
+          isAvailable: true,
+          request: () =>
+            Effect.sync(() => {
+              counts.prompt += 1;
+              return input.prompt?.() ?? null;
+            }),
+        }),
+      ),
+      SshEnvironmentManager.layer(),
+    );
+    return { counts, layer };
+  };
+
+  it.effect("opens a tunnel to the server already running there, without a launch", () => {
+    const { counts, layer } = makeLayer({
+      find: () => makeSuccessfulProcess('welcome\n{"server":"running","remotePort":3801}\n'),
+    });
+    return Effect.gen(function* () {
+      const manager = yield* SshEnvironmentManager;
+      const result = yield* manager.resumeEnvironment(target);
+      assert.equal(result.status, "ready");
+      assert.equal(result.status === "ready" && result.environment.remotePort, 3801);
+      assert.deepEqual(counts, { find: 1, launch: 0, tunnel: 1, tunnelKills: 0, prompt: 0 });
+      // The open tunnel is used as it is.
+      yield* manager.resumeEnvironment(target);
+      assert.deepEqual(counts, { find: 1, launch: 0, tunnel: 1, tunnelKills: 0, prompt: 0 });
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  });
+
+  it.effect("starts nothing when no server is running", () => {
+    const { counts, layer } = makeLayer({
+      find: () => makeSuccessfulProcess('{"server":"stopped"}\n'),
+    });
+    return Effect.gen(function* () {
+      const manager = yield* SshEnvironmentManager;
+      const result = yield* manager.resumeEnvironment(target);
+      assert.equal(result.status, "server-stopped");
+      assert.deepEqual(counts, { find: 1, launch: 0, tunnel: 0, tunnelKills: 0, prompt: 0 });
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  });
+
+  it.effect("never asks for a password", () => {
+    const { counts, layer } = makeLayer({
+      find: () => makeFailedProcess(255, "julius@devbox: Permission denied (publickey,password)."),
+    });
+    return Effect.gen(function* () {
+      const manager = yield* SshEnvironmentManager;
+      const result = yield* manager.resumeEnvironment(target);
+      assert.equal(result.status, "sign-in-needed");
+      assert.equal(counts.prompt, 0);
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  });
+
+  it.effect("doesn't fail a connect the user asked for while a resume was out", () => {
+    let release!: () => void;
+    const { counts, layer } = makeLayer({
+      find: () =>
+        ChildProcessSpawner.makeHandle({
+          ...makeSuccessfulProcess('{"server":"stopped"}\n'),
+          exitCode: Effect.callback<ChildProcessSpawner.ExitCode>((resume) => {
+            release = () => resume(Effect.succeed(ChildProcessSpawner.ExitCode(0)));
+          }),
+        }),
+    });
+    return Effect.gen(function* () {
+      const manager = yield* SshEnvironmentManager;
+      const resuming = yield* Effect.forkChild(manager.resumeEnvironment(target));
+      while (release === undefined) yield* Effect.yieldNow;
+      const connecting = yield* Effect.forkChild(manager.ensureEnvironment(target));
+      for (let turn = 0; turn < 50; turn += 1) yield* Effect.yieldNow;
+      release();
+      assert.equal((yield* Fiber.join(resuming)).status, "server-stopped");
+      assert.equal((yield* Fiber.join(connecting)).remotePort, 3773);
+      assert.deepEqual(counts, { find: 1, launch: 1, tunnel: 1, tunnelKills: 0, prompt: 0 });
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  });
+
+  it.effect("opens no tunnel again when a disconnect lands while it checks the old one", () => {
+    let answering = true;
+    const { counts, layer } = makeLayer({
+      find: () => makeSuccessfulProcess('{"server":"running","remotePort":3773}\n'),
+      http: HttpClient.make((request) =>
+        answering
+          ? Effect.succeed(HttpClientResponse.fromWeb(request, new Response("", { status: 200 })))
+          : Effect.never,
+      ),
+    });
+    return Effect.gen(function* () {
+      const manager = yield* SshEnvironmentManager;
+      yield* manager.ensureEnvironment(target);
+      assert.equal(counts.tunnel, 1);
+
+      answering = false;
+      const resuming = yield* Effect.forkChild(manager.resumeEnvironment(target));
+      for (let turn = 0; turn < 200; turn += 1) yield* Effect.yieldNow;
+      yield* manager.disconnectEnvironment(target);
+      yield* TestClock.adjust(Duration.seconds(5));
+      answering = true;
+
+      assert.notEqual((yield* Fiber.join(resuming)).status, "ready");
+      assert.equal(counts.tunnel, 1);
+      // Only that one gives up: the next goes ahead.
+      assert.equal((yield* manager.resumeEnvironment(target)).status, "ready");
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  });
+
+  it.effect("leaves a tunnel open that a Reconnect found working during a slower check", () => {
+    let answering = true;
+    const { counts, layer } = makeLayer({
+      find: () => makeSuccessfulProcess('{"server":"running","remotePort":3773}\n'),
+      http: HttpClient.make((request) =>
+        answering
+          ? Effect.succeed(HttpClientResponse.fromWeb(request, new Response("", { status: 200 })))
+          : Effect.never,
+      ),
+    });
+    return Effect.gen(function* () {
+      const manager = yield* SshEnvironmentManager;
+      const first = yield* manager.ensureEnvironment(target);
+
+      answering = false;
+      const resuming = yield* Effect.forkChild(manager.resumeEnvironment(target));
+      for (let turn = 0; turn < 200; turn += 1) yield* Effect.yieldNow;
+      answering = true;
+      const reconnected = yield* manager.ensureEnvironment(target);
+      assert.equal(reconnected.httpBaseUrl, first.httpBaseUrl);
+      answering = false;
+      yield* TestClock.adjust(Duration.seconds(5));
+
+      assert.equal((yield* Fiber.join(resuming)).status, "ready");
+      assert.equal(counts.tunnel, 1);
+      assert.equal(counts.tunnelKills, 0);
+    }).pipe(Effect.provide(layer), Effect.scoped);
+  });
+
+  it("tells a computer that is away from one that needs the user", () => {
+    const failure = (exitCode: number | null, message: string) =>
+      classifySshResumeFailure(
+        new SshCommandError({ command: ["ssh"], exitCode, stderr: message, message }),
+      ).status;
+    assert.equal(
+      failure(255, "ssh: connect to host devbox port 22: Operation timed out"),
+      "unreachable",
+    );
+    assert.equal(failure(null, "SSH command timed out after 60000ms."), "unreachable");
+    assert.equal(failure(255, "Host key verification failed."), "failed");
+    assert.equal(failure(1, "Remote host is missing node on PATH."), "failed");
+    assert.equal(failure(255, "Permission denied (publickey)."), "sign-in-needed");
+  });
+
+  describe.skipIf(process.platform === "win32")("the script that looks for a server", () => {
+    /** Runs it in a home folder of its own, never the real one. */
+    const run = async (
+      prepare: (home: string) => void | Promise<void>,
+    ): Promise<{ readonly output: unknown; readonly files: ReadonlyArray<string> }> => {
+      const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "threadlines-ssh-find-"));
+      try {
+        await prepare(home);
+        const stdout = await new Promise<string>((resolve, reject) => {
+          const child = NodeChildProcess.execFile(
+            "sh",
+            ["-s", "--", "key"],
+            {
+              env: {
+                HOME: home,
+                PATH: `${NodePath.dirname(process.execPath)}:/usr/bin:/bin`,
+              },
+            },
+            (error, out, stderr) =>
+              error ? reject(new Error(`${error.message}\n${stderr}`)) : resolve(out),
+          );
+          child.stdin?.end(buildRemoteFindScript());
+        });
+        return {
+          output: JSON.parse(stdout),
+          files: NodeFS.readdirSync(home, { recursive: true }).map(String).toSorted(),
+        };
+      } finally {
+        NodeFS.rmSync(home, { recursive: true, force: true });
+      }
+    };
+    const writeRuntime = (home: string, pid: number, port: number) => {
+      const folder = NodePath.join(home, ".threadlines", "userdata");
+      NodeFS.mkdirSync(folder, { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(folder, "server-runtime.json"),
+        JSON.stringify({ version: 1, pid, port, origin: `http://127.0.0.1:${port}` }),
+      );
+    };
+    const withServer = async (use: (port: number) => Promise<void>) => {
+      const server = NodeHttp.createServer((_request, response) => response.end("ok"));
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      try {
+        await use(typeof address === "object" && address ? address.port : 0);
+      } finally {
+        server.close();
+      }
+    };
+
+    it("finds a running server", () =>
+      withServer(async (port) => {
+        const { output } = await run((home) => writeRuntime(home, process.pid, port));
+        assert.deepEqual(output, { server: "running", remotePort: port });
+      }));
+
+    it("finds one this app started before the server wrote its own file", () =>
+      withServer(async (port) => {
+        const { output } = await run((home) => {
+          const folder = NodePath.join(home, ".threadlines", "ssh-launch", "key");
+          NodeFS.mkdirSync(folder, { recursive: true });
+          NodeFS.writeFileSync(NodePath.join(folder, "pid"), `${process.pid}\n`);
+          NodeFS.writeFileSync(NodePath.join(folder, "port"), `${port}\n`);
+        });
+        assert.deepEqual(output, { server: "running", remotePort: port });
+      }));
+
+    it("reports a server that has gone, and leaves the computer as it was", async () => {
+      const { output, files } = await run((home) => writeRuntime(home, 2_147_483_646, 3773));
+      assert.deepEqual(output, { server: "stopped" });
+      assert.deepEqual(files, [
+        ".threadlines",
+        ".threadlines/userdata",
+        ".threadlines/userdata/server-runtime.json",
+      ]);
+    });
+
+    it("doesn't call a server that is slow to answer stopped", async () => {
+      // Port 1 on this computer refuses connections.
+      const { output } = await run((home) => writeRuntime(home, process.pid, 1));
+      assert.deepEqual(output, { server: "busy" });
+    }, 15_000);
+  });
 });

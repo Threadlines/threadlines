@@ -273,6 +273,7 @@ function makeDesktopBridge(overrides: Partial<DesktopBridge> = {}): DesktopBridg
     ensureSshEnvironment: async () => {
       throw new Error("ensureSshEnvironment not implemented in test");
     },
+    resumeSshEnvironment: async () => ({ status: "unreachable", message: "Not reachable" }),
     disconnectSshEnvironment: async () => undefined,
     fetchSshEnvironmentDescriptor: async () => {
       throw new Error("fetchSshEnvironmentDescriptor not implemented in test");

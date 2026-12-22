@@ -172,6 +172,10 @@ function isSavedEnvironmentConnectionCancelledError(
 }
 
 interface PendingSavedEnvironmentConnection {
+  /** An SSH attempt nobody asked for; see `resumeDesktopSshConnection`. */
+  readonly quiet: boolean;
+  /** The computer refused the saved sign-in while this attempt was opening its socket. */
+  signInRefused: boolean;
   cancelled: boolean;
   /** Disposes the unregistered client/connection immediately if cancelled before registration. */
   disposeInFlight: (() => void) | null;
@@ -326,7 +330,8 @@ export function bindThreadRowIntentPrewarm(
 const BROWSER_RESUME_RECONNECT_COOLDOWN_MS = 2_000;
 const INITIAL_SERVER_CONFIG_SNAPSHOT_WAIT_MS = 150;
 const NOOP = () => undefined;
-const SSH_HTTP_STATUS_RE = /^\[ssh_http:(\d+)\]\s/u;
+/** Electron puts its own words in front of an error from the desktop side. */
+const SSH_HTTP_STATUS_RE = /\[ssh_http:(\d+)\]\s/u;
 
 function createDeferredPromise<T>() {
   let resolve: ((value: T) => void) | null = null;
@@ -667,13 +672,25 @@ async function prepareSavedEnvironmentRecordForConnection(
   }
   if ("error" in started) throw started.error;
   const { bootstrap } = started;
+  return {
+    record: await saveDesktopSshAddress(record, bootstrap),
+    pairingToken: bootstrap.pairingToken,
+    remotePort: bootstrap.remotePort ?? null,
+    remoteServerKind: bootstrap.remoteServerKind ?? null,
+  };
+}
+
+/** Each tunnel gets its own local port, so a computer's address changes with it. */
+async function saveDesktopSshAddress(
+  record: SavedEnvironmentRecord,
+  bootstrap: DesktopSshEnvironmentBootstrap,
+): Promise<SavedEnvironmentRecord> {
   const nextRecord: SavedEnvironmentRecord = {
     ...record,
     httpBaseUrl: bootstrap.httpBaseUrl,
     wsBaseUrl: bootstrap.wsBaseUrl,
     desktopSsh: bootstrap.target,
   };
-
   if (
     nextRecord.httpBaseUrl !== record.httpBaseUrl ||
     nextRecord.wsBaseUrl !== record.wsBaseUrl ||
@@ -684,13 +701,84 @@ async function prepareSavedEnvironmentRecordForConnection(
       .getState()
       .upsert(keepUserDisconnect(nextRecord, getSavedEnvironmentRecord(record.environmentId)));
   }
+  return nextRecord;
+}
 
-  return {
-    record: nextRecord,
-    pairingToken: bootstrap.pairingToken,
-    remotePort: bootstrap.remotePort ?? null,
-    remoteServerKind: bootstrap.remoteServerKind ?? null,
+/** SSH or the computer refused this app, so only the user can connect it again. */
+class DesktopSshSignInNeededError extends Error {}
+
+/** Reconnects over SSH the user asked for that are still under way. */
+const userSshReconnects = new Map<EnvironmentId, object>();
+
+/** SSH computers this launch has tried in full, which can ask for a password. */
+const sshComputersTriedAtLaunch = new Set<EnvironmentId>();
+
+/**
+ * Opens the tunnel to a computer again without the user: it never asks for a
+ * password, and starts, stops and replaces nothing there. Reconnect does those.
+ * Fails with `TransportUrlUnavailableError` when trying again later can help.
+ */
+async function resumeDesktopSshConnection(
+  record: SavedEnvironmentRecord,
+): Promise<SavedEnvironmentRecord> {
+  const { environmentId, desktopSsh } = record;
+  if (!desktopSsh || isDisconnectedByUser(environmentId)) {
+    throw new SavedEnvironmentConnectionCancelledError(environmentId);
+  }
+  const result = await getDesktopSshBridge().resumeSshEnvironment(desktopSsh);
+  if (!getSavedEnvironmentRecord(environmentId) || isDisconnectedByUser(environmentId)) {
+    throw new SavedEnvironmentConnectionCancelledError(environmentId);
+  }
+  useSavedEnvironmentRuntimeStore
+    .getState()
+    .patch(environmentId, { serverStopped: result.status === "server-stopped" });
+  switch (result.status) {
+    case "ready":
+      return await saveDesktopSshAddress(record, result.environment);
+    case "unreachable":
+      throw new TransportUrlUnavailableError(cantReachComputerMessage(record.label), {
+        cause: result.message,
+      });
+    case "server-stopped":
+      throw new TransportUrlUnavailableError(serverStoppedMessage(record.label));
+    case "sign-in-needed":
+      throw new DesktopSshSignInNeededError(result.message);
+    case "failed":
+      throw new Error(result.message);
+  }
+}
+
+/**
+ * The address for one connection attempt over SSH. When nothing answers behind
+ * the tunnel, it has closed, so this opens it again first.
+ */
+async function resolveDesktopSshSocketUrl(
+  record: SavedEnvironmentRecord,
+  bearerToken: string,
+): Promise<string> {
+  const resolveUrl = async (current: SavedEnvironmentRecord) => {
+    try {
+      return await resolveDesktopSshWebSocketConnectionUrl(
+        current.wsBaseUrl,
+        current.httpBaseUrl,
+        bearerToken,
+      );
+    } catch (error) {
+      const status = readSshHttpErrorStatus(error);
+      if (status !== null && !isTemporaryHttpStatus(status)) throw error;
+      throw new TransportUrlUnavailableError(cantReachComputerMessage(record.label), {
+        cause: error,
+      });
+    }
   };
+  try {
+    return await resolveUrl(record);
+  } catch (error) {
+    // It answered, so the tunnel is fine.
+    if (!(error instanceof TransportUrlUnavailableError)) throw error;
+    if (readSshHttpErrorStatus(error.cause) !== null) throw error;
+  }
+  return await resolveUrl(await resumeDesktopSshConnection(record));
 }
 
 async function issueDesktopSshBearerSession(record: SavedEnvironmentRecord): Promise<{
@@ -791,23 +879,28 @@ function signInEndedFields(record: SavedEnvironmentRecord) {
  * for a connection. Trying again can't help, and the transport's own report of
  * it reads as an unknown socket error. So this says what happened and tears the
  * connection down. The sign-in stays saved: a refusal can also mean that computer
- * couldn't check it just then, and Reconnect or the next launch asks again. An
- * SSH computer's disconnect drops it, so that connect signs in again.
+ * couldn't check it just then, and Reconnect or the next launch asks again. Over
+ * SSH, connecting makes a new sign-in, so a refused one is dropped. Threadlines
+ * keeps running there: only the user's Disconnect stops it.
  */
 function markSavedEnvironmentSignInEnded(
   record: SavedEnvironmentRecord,
   client: WsRpcClient,
+  error: unknown,
 ): void {
   const { environmentId } = record;
   // Now, so the transport's report that follows this refusal finds it said.
   useSavedEnvironmentRuntimeStore.getState().patch(environmentId, signInEndedFields(record));
-  void disconnectSavedEnvironment(environmentId)
+  clearRetryWindow(environmentId);
+  void detachSavedEnvironment(environmentId)
     .catch(() => undefined)
-    .then(() => {
+    .then(async () => {
       // Disconnecting says it was disconnected; what ended it still stands,
       // unless the computer was paired again in the meantime.
-      if (isCurrentSavedEnvironmentClient(environmentId, client)) {
-        useSavedEnvironmentRuntimeStore.getState().patch(environmentId, signInEndedFields(record));
+      if (!isCurrentSavedEnvironmentClient(environmentId, client)) return;
+      useSavedEnvironmentRuntimeStore.getState().patch(environmentId, signInEndedFields(record));
+      if (record.desktopSsh && isSshHttpAuthError(error, 401)) {
+        await removeSavedEnvironmentBearerToken(environmentId);
       }
     });
 }
@@ -830,6 +923,7 @@ function setRuntimeConnecting(environmentId: EnvironmentId) {
   useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
     connectionState: "connecting",
     retriesPaused: false,
+    serverStopped: false,
     serverConfigStale: true,
     replacedByAnotherWindow: false,
     nextRetryAtMs: null,
@@ -845,6 +939,7 @@ function setRuntimeConnected(environmentId: EnvironmentId) {
   useSavedEnvironmentRuntimeStore.getState().patch(environmentId, {
     connectionState: "connected",
     retriesPaused: false,
+    serverStopped: false,
     authState: "authenticated",
     connectedAt,
     disconnectedAt: null,
@@ -1094,18 +1189,28 @@ function cantReachComputerMessage(label: string): string {
   return `Can't reach ${label}. It may be asleep, off, or offline. Threadlines will connect when it's back.`;
 }
 
+function serverStoppedMessage(label: string): string {
+  return `Threadlines isn't running on ${label}. Reconnect to start it.`;
+}
+
+/** A computer that answers with one of these may well take the next request. */
+function isTemporaryHttpStatus(status: number): boolean {
+  return status >= 500 || status === 408 || status === 429;
+}
+
 interface UnreachableSavedEnvironment {
   readonly attempt: number;
   timer: ReturnType<typeof setTimeout> | null;
+  /** Over SSH: the failed connect this is looking into. */
+  readonly failure?: unknown;
 }
 
 /**
- * Direct computers (not relay, not SSH) whose connection could not be made
- * because they did not answer, most often a computer that was asleep when
- * this app started. Each is checked now and then with one unauthenticated
- * request and reconnected as soon as it answers. Relay computers have their
- * own holds; SSH ones wait for the user, since every attempt starts an SSH
- * session.
+ * Direct and SSH computers whose connection could not be made because they did
+ * not answer, most often a computer that was asleep when this app started. Each
+ * is checked now and then, a direct one with an unauthenticated request and an
+ * SSH one by opening its tunnel (see `resumeDesktopSshConnection`), and
+ * reconnected as soon as it answers. Relay computers have their own holds.
  */
 const unreachableSavedEnvironments = new Map<EnvironmentId, UnreachableSavedEnvironment>();
 
@@ -1127,8 +1232,8 @@ function isUnreachableConnectFailure(error: unknown): boolean {
 }
 
 /**
- * After a connect failed: a direct computer that did not answer is checked
- * again until it does. Any other failure, like a refused or missing
+ * After a connect failed: a direct or SSH computer that did not answer is
+ * checked again until it does. Any other failure, like a refused or missing
  * credential, waits for the user.
  */
 function waitForUnreachableSavedEnvironment(record: SavedEnvironmentRecord, error: unknown): void {
@@ -1138,11 +1243,14 @@ function waitForUnreachableSavedEnvironment(record: SavedEnvironmentRecord, erro
   if (
     activeService === null ||
     record.relay ||
-    record.desktopSsh ||
     isDisconnectedByUser(record.environmentId) ||
-    !isUnreachableConnectFailure(error)
+    (!record.desktopSsh && !isUnreachableConnectFailure(error))
   ) {
     stopWaitingForUnreachableSavedEnvironment(record.environmentId);
+    return;
+  }
+  if (record.desktopSsh) {
+    void waitForUnreachableSshEnvironment(record, error);
     return;
   }
   setRuntimeDisconnected(record.environmentId, cantReachComputerMessage(record.label));
@@ -1151,6 +1259,72 @@ function waitForUnreachableSavedEnvironment(record: SavedEnvironmentRecord, erro
     record.environmentId,
     previous === undefined ? 0 : previous.attempt + 1,
   );
+}
+
+/**
+ * After a connect over SSH failed. What the full attempt fails with arrives as
+ * plain text, so this asks once more, quietly, where the computer stands. One
+ * that may come back is checked again; otherwise what failed stands, for the
+ * user to read.
+ */
+async function waitForUnreachableSshEnvironment(
+  record: SavedEnvironmentRecord,
+  error: unknown,
+): Promise<void> {
+  const { environmentId } = record;
+  const previous = unreachableSavedEnvironments.get(environmentId);
+  // Callers that shared one attempt share its failure too.
+  if (previous?.failure === error && error !== undefined) return;
+  if (previous?.timer) clearTimeout(previous.timer);
+  const entry: UnreachableSavedEnvironment = {
+    attempt: previous === undefined ? 0 : previous.attempt + 1,
+    timer: null,
+    failure: error,
+  };
+  unreachableSavedEnvironments.set(environmentId, entry);
+  setRuntimeError(environmentId, error);
+  const isQuietFailure =
+    error instanceof TransportUrlUnavailableError || error instanceof DesktopSshSignInNeededError;
+  const failure = isQuietFailure
+    ? { error }
+    : await resumeDesktopSshConnection(record).then(
+        () => null,
+        (quietError: unknown) => ({ error: quietError }),
+      );
+  // Connected, disconnected or checked from elsewhere in the meantime.
+  if (unreachableSavedEnvironments.get(environmentId) !== entry) return;
+  if (failure === null) {
+    // It came back just now, which is worth one more try. A second one that
+    // fails while the computer answers has another cause.
+    if (previous === undefined) {
+      scheduleUnreachableSavedEnvironmentCheck(environmentId, entry.attempt);
+    } else {
+      stopWaitingForUnreachableSavedEnvironment(environmentId);
+    }
+    return;
+  }
+  settleQuietSshFailure(record, entry.attempt, failure.error, error);
+}
+
+/** Check again after a quiet attempt that can work later, and leave any other to the user. */
+function settleQuietSshFailure(
+  record: SavedEnvironmentRecord,
+  nextAttempt: number,
+  error: unknown,
+  reported: unknown = error,
+): void {
+  const { environmentId } = record;
+  if (error instanceof TransportUrlUnavailableError) {
+    setRuntimeDisconnected(environmentId, error.message);
+    scheduleUnreachableSavedEnvironmentCheck(environmentId, nextAttempt);
+    return;
+  }
+  stopWaitingForUnreachableSavedEnvironment(environmentId);
+  if (error instanceof DesktopSshSignInNeededError) {
+    useSavedEnvironmentRuntimeStore.getState().patch(environmentId, signInEndedFields(record));
+  } else if (!isSavedEnvironmentConnectionCancelledError(error)) {
+    setRuntimeError(environmentId, reported);
+  }
 }
 
 function scheduleUnreachableSavedEnvironmentCheck(
@@ -1206,13 +1380,21 @@ async function checkUnreachableSavedEnvironment(
     if (isCurrent()) stopWaitingForUnreachableSavedEnvironment(environmentId);
     return;
   }
-  const answers = await fetchRemoteEnvironmentDescriptor({ httpBaseUrl: record.httpBaseUrl }).then(
-    () => true,
-    (error: unknown) => !isRemoteEnvironmentUnreachableError(error),
+  const failure = await (
+    record.desktopSsh
+      ? resumeDesktopSshConnection(record)
+      : fetchRemoteEnvironmentDescriptor({ httpBaseUrl: record.httpBaseUrl })
+  ).then(
+    () => null,
+    (error: unknown) => ({ error }),
   );
   // Stopped, or rescheduled from elsewhere, while the check was out.
   if (!isCurrent()) return;
-  if (!answers) {
+  if (record.desktopSsh && failure) {
+    settleQuietSshFailure(record, entry.attempt + 1, failure.error);
+    return;
+  }
+  if (failure && isRemoteEnvironmentUnreachableError(failure.error)) {
     scheduleUnreachableSavedEnvironmentCheck(environmentId, entry.attempt + 1);
     return;
   }
@@ -1404,6 +1586,12 @@ export function wakeSavedEnvironment(environmentId: EnvironmentId): void {
   }
   if (!hold && !runtime.retriesPaused && runtime.retryStartedAtMs == null) return;
   relayOfflineAttempts.delete(environmentId);
+  if (record.desktopSsh && !environmentConnections.has(environmentId)) {
+    // Connecting from nothing can ask for the password, which takes a Reconnect.
+    setRuntimeConnecting(environmentId);
+    scheduleUnreachableSavedEnvironmentCheck(environmentId, 0, 0);
+    return;
+  }
   void retrySavedEnvironment(environmentId).catch(() => undefined);
 }
 
@@ -1969,11 +2157,7 @@ function createSavedEnvironmentClient(
         }
         try {
           const url = record.desktopSsh
-            ? await resolveDesktopSshWebSocketConnectionUrl(
-                record.wsBaseUrl,
-                record.httpBaseUrl,
-                bearerToken,
-              )
+            ? await resolveDesktopSshSocketUrl(record, bearerToken)
             : await resolveRemoteWebSocketConnectionUrl({
                 wsBaseUrl: record.wsBaseUrl,
                 httpBaseUrl: record.httpBaseUrl,
@@ -1991,10 +2175,29 @@ function createSavedEnvironmentClient(
           return url;
         } catch (error) {
           const refused = record.desktopSsh
-            ? isSshHttpAuthError(error, 401)
+            ? isSshHttpAuthError(error, 401) || error instanceof DesktopSshSignInNeededError
             : isRemoteEnvironmentAuthHttpError(error) && error.status === 401;
+          const attempt = pendingSavedEnvironmentConnections.get(environmentId);
+          if (
+            refused &&
+            record.desktopSsh &&
+            (attempt !== undefined || userSshReconnects.has(environmentId))
+          ) {
+            // Whoever is connecting signs in again or reports it. Ending the
+            // connection here would take theirs down with it.
+            if (attempt) attempt.signInRefused = isSshHttpAuthError(error, 401);
+            throw error;
+          }
+          if (
+            record.desktopSsh &&
+            useSavedEnvironmentRuntimeStore.getState().byId[environmentId]?.connectionState ===
+              "connected"
+          ) {
+            // It connected while this was out, so this is about an older socket.
+            throw error;
+          }
           if (isCurrentSavedEnvironmentClient(environmentId, client)) {
-            if (refused) markSavedEnvironmentSignInEnded(record, client);
+            if (refused) markSavedEnvironmentSignInEnded(record, client, error);
             // Other ticket errors end the socket retry loop for good.
             else if (!(error instanceof TransportUrlUnavailableError))
               clearRetryWindow(environmentId);
@@ -2305,8 +2508,11 @@ async function ensureSavedEnvironmentConnection(
     readonly bearerToken?: string;
     readonly role?: AuthSessionRole | null;
     readonly serverConfig?: ServerConfig | null;
+    /** Over SSH: leave out whatever takes the user. See `resumeDesktopSshConnection`. */
+    readonly quiet?: boolean;
   },
 ): Promise<EnvironmentConnection> {
+  const quiet = options?.quiet === true && record.desktopSsh !== undefined;
   const existing = environmentConnections.get(record.environmentId);
   if (existing) {
     return existing;
@@ -2314,7 +2520,11 @@ async function ensureSavedEnvironmentConnection(
 
   const pending = pendingSavedEnvironmentConnections.get(record.environmentId);
   if (pending) {
-    return pending.promise;
+    if (quiet || !pending.quiet) return pending.promise;
+    // A quiet attempt gives up where this one asks the user, so take over.
+    pending.cancelled = true;
+    pendingSavedEnvironmentConnections.delete(record.environmentId);
+    pending.disposeInFlight?.();
   }
 
   if (isPendingRelayJoin(record)) {
@@ -2327,6 +2537,8 @@ async function ensureSavedEnvironmentConnection(
     }
   };
   const pendingEntry: PendingSavedEnvironmentConnection = {
+    quiet,
+    signInRefused: false,
     cancelled: false,
     disposeInFlight: null,
     promise: Promise.resolve().then(async () => {
@@ -2348,6 +2560,7 @@ async function ensureSavedEnvironmentConnection(
           });
           throw new Error("Saved relay connection is missing its device token.");
         } else if (record.desktopSsh) {
+          if (quiet) throw new DesktopSshSignInNeededError(signInEndedFields(record).lastError);
           const issued = await issueDesktopSshBearerSession(record);
           activeRecord = issued.record;
           bearerToken = issued.bearerToken;
@@ -2362,6 +2575,8 @@ async function ensureSavedEnvironmentConnection(
           });
           throw new Error(savedEnvironmentSignInEndedMessage(record));
         }
+      } else if (quiet) {
+        activeRecord = await resumeDesktopSshConnection(record);
       } else {
         const prepared = await prepareSavedEnvironmentRecordForConnection(record);
         activeRecord = prepared.record;
@@ -2484,7 +2699,7 @@ async function ensureSavedEnvironmentConnection(
           );
         } catch (error) {
           const isAuthError = activeRecord.desktopSsh
-            ? isSshHttpAuthError(error, 401)
+            ? pendingEntry.signInRefused || isSshHttpAuthError(error, 401)
             : isRemoteEnvironmentAuthHttpError(error) && error.status === 401;
           if (!isAuthError) {
             throw error;
@@ -2499,6 +2714,10 @@ async function ensureSavedEnvironmentConnection(
             throw new Error(savedEnvironmentSignInEndedMessage(activeRecord), { cause: error });
           }
 
+          if (quiet) {
+            await removeSavedEnvironmentBearerToken(activeRecord.environmentId);
+            throw new DesktopSshSignInNeededError(signInEndedFields(activeRecord).lastError);
+          }
           const issued = await issueDesktopSshBearerSession(activeRecord);
           activeRecord = issued.record;
           bearerToken = issued.bearerToken;
@@ -2634,11 +2853,21 @@ async function syncSavedEnvironmentConnections(
             "requires-auth",
       )
       .map((record) =>
-        ensureSavedEnvironmentConnection(record).catch((error: unknown) =>
-          waitForUnreachableSavedEnvironment(record, error),
-        ),
+        ensureSavedEnvironmentConnection(record, {
+          quiet: !isFirstSshAttemptOfLaunch(record),
+        }).catch((error: unknown) => waitForUnreachableSavedEnvironment(record, error)),
       ),
   );
+}
+
+/**
+ * Any change to the saved computers comes back here for the ones that are not
+ * connected. Only the first time may ask for an SSH password or start a server.
+ */
+function isFirstSshAttemptOfLaunch(record: SavedEnvironmentRecord): boolean {
+  if (sshComputersTriedAtLaunch.has(record.environmentId)) return false;
+  sshComputersTriedAtLaunch.add(record.environmentId);
+  return true;
 }
 
 function stopActiveService() {
@@ -2963,10 +3192,26 @@ export function reconnectSavedEnvironment(environmentId: EnvironmentId): Promise
   clearRetryWindow(environmentId);
   relayOfflineAttempts.delete(environmentId);
   liftUserDisconnect(environmentId);
-  return retrySavedEnvironment(environmentId);
+  if (!getSavedEnvironmentRecord(environmentId)?.desktopSsh) {
+    return retrySavedEnvironment(environmentId, { byUser: true });
+  }
+  // It signs in again, so an earlier refusal no longer holds. Left standing, it
+  // would keep the retries after this from pausing.
+  const runtime = useSavedEnvironmentRuntimeStore.getState();
+  if (runtime.byId[environmentId]?.authState === "requires-auth") {
+    runtime.patch(environmentId, { authState: "unknown" });
+  }
+  const attempt = {};
+  userSshReconnects.set(environmentId, attempt);
+  return retrySavedEnvironment(environmentId, { byUser: true }).finally(() => {
+    if (userSshReconnects.get(environmentId) === attempt) userSshReconnects.delete(environmentId);
+  });
 }
 
-async function retrySavedEnvironment(environmentId: EnvironmentId): Promise<void> {
+async function retrySavedEnvironment(
+  environmentId: EnvironmentId,
+  options?: { readonly byUser: boolean },
+): Promise<void> {
   const record = getSavedEnvironmentRecord(environmentId);
   if (!record) {
     throw new Error("Saved environment not found.");
@@ -2979,7 +3224,7 @@ async function retrySavedEnvironment(environmentId: EnvironmentId): Promise<void
   if (!connection) {
     setRuntimeConnecting(environmentId);
     try {
-      await ensureSavedEnvironmentConnection(record);
+      await ensureSavedEnvironmentConnection(record, { quiet: !options?.byUser });
       return;
     } catch (error) {
       // Disconnect can fail the attempt it overtakes, which says nothing
@@ -2997,9 +3242,17 @@ async function retrySavedEnvironment(environmentId: EnvironmentId): Promise<void
   }
 
   setRuntimeConnecting(environmentId);
+  if (record.desktopSsh && !options?.byUser) {
+    // The new socket opens the tunnel again by itself and keeps trying, and it
+    // reports how that goes. What this waits for can fail before the tunnel is up.
+    await connection.reconnect().catch(() => undefined);
+    return;
+  }
+  let sshReady = false;
   try {
     if (record.desktopSsh) {
       await prepareSavedEnvironmentRecordForConnection(record);
+      sshReady = true;
     }
     await connection.reconnect();
   } catch (error) {
@@ -3007,6 +3260,9 @@ async function retrySavedEnvironment(environmentId: EnvironmentId): Promise<void
     if (environmentConnections.get(environmentId) !== connection) return;
     if (record.desktopSsh) {
       try {
+        // Without SSH there is nothing to sign in to, and it may have just asked
+        // for the password.
+        if (!sshReady) throw error;
         const issued = await issueDesktopSshBearerSession(
           getSavedEnvironmentRecord(environmentId) ?? record,
         );
@@ -3025,7 +3281,13 @@ async function retrySavedEnvironment(environmentId: EnvironmentId): Promise<void
         ) {
           return;
         }
+        // Its socket may have given up, so checking again takes over from it.
+        if (environmentConnections.get(environmentId) === connection) {
+          await removeConnection(environmentId).catch(() => false);
+          if (isDisconnectedByUser(environmentId)) return;
+        }
         setRuntimeError(environmentId, recoveryError);
+        waitForUnreachableSavedEnvironment(record, recoveryError);
         throw recoveryError;
       }
     }
@@ -3355,6 +3617,8 @@ function stopSavedEnvironmentRetries(): void {
 }
 
 export async function resetEnvironmentServiceForTests(): Promise<void> {
+  userSshReconnects.clear();
+  sshComputersTriedAtLaunch.clear();
   stopActiveService();
   stopSavedEnvironmentRetries();
   relayOfflineAttempts.clear();

@@ -28,6 +28,11 @@ export class DesktopSshRemoteApiError extends Data.TaggedError("DesktopSshRemote
   readonly cause: SshHttpBridgeError | Schema.SchemaError;
 }> {
   override get message() {
+    // The page only gets this text, and reads the "[ssh_http:<status>]" mark in
+    // it to tell a refusal from a computer that didn't answer.
+    if (this.cause instanceof SshHttpBridgeError && this.cause.status !== undefined) {
+      return this.cause.message;
+    }
     return `SSH remote API request failed during ${this.operation}.`;
   }
 }

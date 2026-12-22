@@ -132,6 +132,8 @@ contextBridge.exposeInMainWorld("desktopBridge", {
         ...(options === undefined ? {} : { options }),
       }),
     ),
+  resumeSshEnvironment: (target) =>
+    ipcRenderer.invoke(IpcChannels.RESUME_SSH_ENVIRONMENT_CHANNEL, target),
   disconnectSshEnvironment: (target) =>
     ipcRenderer.invoke(IpcChannels.DISCONNECT_SSH_ENVIRONMENT_CHANNEL, target),
   fetchSshEnvironmentDescriptor: (httpBaseUrl) =>

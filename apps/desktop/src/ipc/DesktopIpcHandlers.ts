@@ -28,6 +28,7 @@ import {
   fetchSshSessionState,
   issueSshWebSocketToken,
   resolveSshPasswordPrompt,
+  resumeSshEnvironment,
 } from "./methods/sshEnvironment.ts";
 import {
   checkForUpdate,
@@ -131,6 +132,7 @@ export const installDesktopIpcHandlers = Effect.gen(function* () {
 
   yield* ipc.handle(discoverSshHosts);
   yield* ipc.handle(ensureSshEnvironment);
+  yield* ipc.handle(resumeSshEnvironment);
   yield* ipc.handle(disconnectSshEnvironment);
   yield* ipc.handle(fetchSshEnvironmentDescriptor);
   yield* ipc.handle(bootstrapSshBearerSession);
