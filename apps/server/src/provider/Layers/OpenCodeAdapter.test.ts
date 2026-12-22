@@ -777,6 +777,33 @@ describe("OpenCodeAdapter", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.live("says how a background shell ended", () =>
+    Effect.gen(function* () {
+      const { adapter, send, next, threadId, cwd } = yield* harness;
+      yield* adapter.startSession({ threadId, cwd, runtimeMode: "full-access" });
+      yield* adapter.sendTurn({ threadId, messageId: MessageId.make("m1"), input: "test" });
+      yield* send("session.execution.started", { sessionID: ROOT });
+      const ends = [
+        [{ status: "exited", exit: 0 }, "completed"],
+        [{ status: "exited", exit: 1 }, "failed"],
+        // A signal ended it, so it has no exit code.
+        [{ status: "exited" }, "failed"],
+        // OpenCode ended it: at its time limit, or by hand.
+        [{ status: "timeout" }, "stopped"],
+        [{ status: "killed" }, "stopped"],
+      ] as const;
+      for (const [index, [end, status]] of ends.entries()) {
+        const id = `sh_${index}`;
+        yield* backgroundShell(send, id);
+        const call = yield* next((event) => event.type === "item.completed");
+        expect(call.payload).toMatchObject({ data: { item: { backgrounded: true } } });
+        yield* send("shell.exited", { id, ...end });
+        const ended = yield* next((event) => event.type === "task.completed");
+        expect(ended.payload).toMatchObject({ taskId: id, status });
+      }
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.live("ends a background shell that was already gone when Stop came", () =>
     Effect.gen(function* () {
       // Its exit was lost (a dropped stream): removing it fails, and OpenCode

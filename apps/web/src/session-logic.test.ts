@@ -2557,7 +2557,7 @@ describe("deriveWorkLogEntries", () => {
   });
 
   it("leaves a background command without a result until its task ends", () => {
-    const activitiesFor = (reply: string, taskStatus?: string) => [
+    const activitiesFor = (reply: string, taskStatus?: string, call?: object) => [
       makeActivity({
         id: "bash-output",
         createdAt: "2026-02-23T00:00:01.000Z",
@@ -2585,7 +2585,7 @@ describe("deriveWorkLogEntries", () => {
           data: {
             toolName: "Bash",
             input: { command: "pnpm test", description: "Run tests" },
-            result: { type: "tool_result", content: reply },
+            ...(call ?? { result: { type: "tool_result", content: reply } }),
           },
         },
       }),
@@ -2621,6 +2621,16 @@ describe("deriveWorkLogEntries", () => {
       const moved = activitiesFor(reply).filter(({ kind }) => kind !== "tool.output.updated");
       expect(states(moved)).toEqual([["completed", "running"]]);
     }
+    // OpenCode's notice comes first, with long advice to the agent after it.
+    const notice = `Command moved to the background (shell ID: sh_1).\nPID: 7\n${"advice ".repeat(200)}`;
+    const openCode = (reply: string, taskStatus?: string) =>
+      activitiesFor(reply, taskStatus, { item: { command: "pnpm test", backgrounded: true } });
+    expect(entryAfter(notice)).toEqual([["completed", "running"]]);
+    // A thread that was moved, or a version that words its notice another way.
+    expect(states(openCode("Still going."))).toEqual([["completed", "running"]]);
+    expect(states(openCode(notice, "completed"))).toEqual([["completed", undefined]]);
+    expect(states(openCode(notice, "failed"))).toEqual([["failed", undefined]]);
+    expect(states(openCode(notice, "stopped"))).toEqual([["completed", "stopped"]]);
     // Its own output, about something else.
     for (const output of [
       "ok: tells when a command was moved to the background",

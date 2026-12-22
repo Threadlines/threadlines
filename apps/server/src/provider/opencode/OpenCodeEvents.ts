@@ -235,7 +235,11 @@ const OpenCodeEventSchema = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("shell.exited"),
-    data: Schema.Struct({ id: Id, exit: Schema.optional(Schema.NullOr(Schema.Number)) }),
+    data: Schema.Struct({
+      id: Id,
+      exit: Schema.optional(Schema.NullOr(Schema.Number)),
+      status: OptionalString,
+    }),
   }),
 ]);
 
