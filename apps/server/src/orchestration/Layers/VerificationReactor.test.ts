@@ -9,6 +9,7 @@ import {
   type OrchestrationEvent,
   type OrchestrationProjectShell,
   type OrchestrationThread,
+  type OrchestrationVerificationStanding,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
@@ -160,6 +161,8 @@ interface HarnessOptions {
   readonly onRun?: (input: VerificationExecInput) => VerificationExecResult;
   readonly startupThreadIds?: ReadonlyArray<ThreadId>;
   readonly packagesMissing?: boolean;
+  /** What the check last showed in this folder, in any thread. */
+  readonly newestStanding?: OrchestrationVerificationStanding | undefined;
   /** Why the test edits can't be undone. */
   readonly undoFailure?: string;
 }
@@ -221,6 +224,8 @@ const makeHarness = (options: HarnessOptions = {}) =>
       }),
       Layer.mock(ProjectionThreadRepository)({
         listThreadIdsWithVerification: () => Effect.sync(() => options.startupThreadIds ?? []),
+        newestVerificationStanding: () =>
+          Effect.succeed(Option.fromUndefinedOr(options.newestStanding)),
       }),
       Layer.mock(ProjectionTurnRepository)({
         getByTurnId: ({ turnId }) =>
@@ -560,13 +565,22 @@ describe("VerificationReactor", () => {
   );
 
   it.effect.each([
-    { passedBefore: true, exhaustedReason: "no_changes", failureCause: undefined },
-    { passedBefore: false, exhaustedReason: undefined, failureCause: "unresolved" },
-  ])("stops when a git retry turn changed zero files (passed before: $passedBefore)", (expected) =>
+    { passedIn: "this thread", exhaustedReason: "no_changes", failureCause: undefined },
+    { passedIn: "another thread", exhaustedReason: "no_changes", failureCause: undefined },
+    { passedIn: "no thread", exhaustedReason: undefined, failureCause: "unresolved" },
+  ])("stops when a git retry turn changed zero files (passed in $passedIn)", (expected) =>
     Effect.scoped(
       Effect.gen(function* () {
         const retryMsgId = MessageId.make("retry-msg-1");
+        const passed = {
+          outcome: "passed" as const,
+          command: "pnpm test",
+          cwd: "/tmp/verify-repo",
+          turnId: TURN_1,
+          at: NOW,
+        };
         const h = yield* makeHarness({
+          newestStanding: expected.passedIn === "another thread" ? passed : undefined,
           thread: makeThread({
             latestTurn: {
               turnId: TURN_2,
@@ -601,17 +615,7 @@ describe("VerificationReactor", () => {
             ],
             verification: {
               paused: false,
-              ...(expected.passedBefore
-                ? {
-                    standing: {
-                      outcome: "passed" as const,
-                      command: "pnpm test",
-                      cwd: "/tmp/verify-repo",
-                      turnId: TURN_1,
-                      at: NOW,
-                    },
-                  }
-                : {}),
+              ...(expected.passedIn === "this thread" ? { standing: passed } : {}),
               runs: [
                 {
                   runId: VerificationRunId.make("prev-run"),

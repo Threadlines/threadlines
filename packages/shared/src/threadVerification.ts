@@ -359,7 +359,7 @@ export function buildVerificationRetryPrompt(input: {
   ];
   if (!input.passedHereBefore) {
     lines.push(
-      "This check has not passed in this checkout yet, so the failure may be older than your changes. Work out the cause first. If your changes did not cause it, make no edits and say what you found. Do not stash, reset, or check out other code to find out.",
+      "Threadlines has not seen this check pass in this checkout yet, so the failure may be older than your changes. Work out the cause first. If your changes did not cause it, make no edits and say what you found. Do not stash, reset, or check out other code to find out.",
     );
   }
   if (clipped !== null) {

@@ -3,6 +3,7 @@ import * as NodeSqliteClient from "../NodeSqliteClient.ts";
 import {
   EMPTY_CHILD_REQUEST_STATE,
   OrchestrationChildRequestState,
+  OrchestrationThreadVerificationState,
   ProjectId,
   ThreadId,
   TurnId,
@@ -167,6 +168,50 @@ projectionRepositoriesLayer("Projection repositories", (it) => {
         ThreadId.make("child-z"),
         ThreadId.make("child-a"),
       ]);
+    }),
+  );
+
+  it.effect("finds what a check last showed in a folder, in any thread", () =>
+    Effect.gen(function* () {
+      const threads = yield* ProjectionThreadRepository;
+      const sql = yield* SqlClient.SqlClient;
+      const encode = Schema.encodeEffect(
+        Schema.fromJsonString(OrchestrationThreadVerificationState),
+      );
+      const check = { command: "npm test", cwd: "/tmp/shop" };
+      const standing = (day: number, outcome: "passed" | "unresolved", over = {}) => ({
+        outcome,
+        ...check,
+        turnId: null,
+        at: `2026-12-0${day}T00:00:00.000Z`,
+        ...over,
+      });
+      const add = (id: string, entry?: ReturnType<typeof standing>) =>
+        Effect.gen(function* () {
+          const state = yield* encode({
+            paused: false,
+            runs: [],
+            ...(entry ? { standing: entry } : {}),
+          });
+          yield* sql`
+            INSERT INTO projection_threads (
+              thread_id, project_id, title, model_selection_json, created_at, updated_at,
+              verification_json
+            )
+            VALUES (${id}, 'a', 'Check', '{}', '2026-12-01', '2026-12-01', ${state})
+          `;
+        });
+
+      yield* add("never-finished");
+      assert.isTrue(Option.isNone(yield* threads.newestVerificationStanding(check)));
+      yield* add("newer", standing(3, "passed"));
+      yield* add("older", standing(2, "unresolved"));
+      yield* add("other-folder", standing(4, "unresolved", { cwd: "/tmp/shop-2" }));
+      yield* add("other-command", standing(4, "unresolved", { command: "npm run lint" }));
+      assert.deepStrictEqual(
+        Option.getOrNull(yield* threads.newestVerificationStanding(check)),
+        standing(3, "passed"),
+      );
     }),
   );
 

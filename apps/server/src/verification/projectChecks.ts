@@ -10,6 +10,7 @@ import path from "node:path";
 
 import {
   MAX_VERIFY_TIMEOUT_SECONDS,
+  type OrchestrationVerificationStanding,
   PROJECT_CHECK_SUGGESTIONS_MAX,
   ProjectChecksError,
   type ProjectCheckSuggestion,
@@ -21,6 +22,7 @@ import {
 } from "@threadlines/contracts";
 import { projectScriptRuntimeEnv } from "@threadlines/shared/projectScripts";
 import { verificationFailureCause } from "@threadlines/shared/threadVerification";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
@@ -186,6 +188,19 @@ export function findProjectChecks(folder: string): ProjectChecksInspectResult {
   };
 }
 
+/** Commands whose last trial in a folder passed. Forgotten when the server restarts. */
+const passedTrials = new Map<string, OrchestrationVerificationStanding>();
+const trialKey = (check: { readonly command: string; readonly cwd: string }) =>
+  JSON.stringify([check.cwd, check.command]);
+
+/** A pass the user saw in Set up checks, as a thread would have recorded it. */
+export function passedTrialOf(check: {
+  readonly command: string;
+  readonly cwd: string;
+}): OrchestrationVerificationStanding | undefined {
+  return passedTrials.get(trialKey(check));
+}
+
 export const makeProjectChecks = Effect.gen(function* () {
   const snapshots = yield* ProjectionSnapshotQuery;
   const runner = yield* VerificationRunner;
@@ -220,6 +235,18 @@ export const makeProjectChecks = Effect.gen(function* () {
         timeoutMs: MAX_VERIFY_TIMEOUT_SECONDS * 1000,
       });
       const passed = result.exitCode === 0 && !result.timedOut;
+      if (passed) {
+        const at = DateTime.formatIso(yield* DateTime.now);
+        passedTrials.set(trialKey({ command, cwd }), {
+          outcome: "passed",
+          command,
+          cwd,
+          turnId: null,
+          at,
+        });
+      } else {
+        passedTrials.delete(trialKey({ command, cwd }));
+      }
       const cause = passed
         ? null
         : verificationFailureCause({
