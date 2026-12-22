@@ -1301,6 +1301,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         readonly scheduleTools: boolean;
         readonly runsInManagedWorktree: boolean;
         readonly projectInstructions: string | undefined;
+        readonly projectInstructionsWithoutNoteTools: string | undefined;
         readonly legacyProjectBriefHash: string | undefined;
         readonly preloadedMcpServerNames: ReadonlySet<string>;
       }): NonNullable<AcpSessionRuntimeOptions["resolveSessionSetup"]> =>
@@ -1397,7 +1398,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                       ? (() => {
                           const sessionProjectInstructions = roomAttached
                             ? setup.projectInstructions
-                            : withoutProjectNoteWriteInstruction(setup.projectInstructions);
+                            : (setup.projectInstructionsWithoutNoteTools ??
+                              withoutProjectNoteWriteInstruction(setup.projectInstructions));
                           return sessionProjectInstructions !== undefined
                             ? { projectInstructions: sessionProjectInstructions }
                             : {};
@@ -3210,6 +3212,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             scheduleTools: input.scheduleTools === true,
             runsInManagedWorktree,
             projectInstructions: input.projectInstructions,
+            projectInstructionsWithoutNoteTools: input.projectInstructionsWithoutNoteTools,
             legacyProjectBriefHash:
               resumeSessionId !== undefined && !isFork ? resumed?.projectBriefHash : undefined,
             preloadedMcpServerNames,
@@ -4378,7 +4381,8 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
           const projectBriefHash = keepsHistory ? resumed.projectBriefHash : undefined;
           const effectiveProjectInstructions = roomEndpointAttached
             ? input.projectInstructions
-            : withoutProjectNoteWriteInstruction(input.projectInstructions);
+            : (input.projectInstructionsWithoutNoteTools ??
+              withoutProjectNoteWriteInstruction(input.projectInstructions));
           const projectBrief: ProjectBriefPreface =
             lockdown !== undefined || started.systemPromptApplied === true
               ? { text: undefined, hash: projectBriefHash }
@@ -7914,6 +7918,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
                 scheduleTools: input.scheduleTools === true,
                 runsInManagedWorktree,
                 projectInstructions: input.projectInstructions,
+                projectInstructionsWithoutNoteTools: input.projectInstructionsWithoutNoteTools,
                 legacyProjectBriefHash: undefined,
                 preloadedMcpServerNames,
               }),
