@@ -17,6 +17,7 @@ import {
   type ScopedThreadRef,
   type ServerProvider,
   type ThreadBootstrapCreateThread,
+  type ThreadGoalStatus,
   type ThreadId,
   type ThreadParticipantId,
   type ThreadStartBootstrap,
@@ -1834,6 +1835,24 @@ export function firstWorkNeedsWorktree(input: {
   readonly worktreePath: string | null;
 }): boolean {
   return input.isFirstWork && input.envMode === "worktree" && !input.worktreePath;
+}
+
+/**
+ * Whether a goal change saves the message box's pick on the thread first, so
+ * the goal's work runs on it. Only a change that starts work does. An existing
+ * goal takes a new model, effort or speed, but never another account: that
+ * would hand the thread over and end the goal.
+ */
+export function goalSavesModelPick(input: {
+  readonly hasGoal: boolean;
+  readonly status: ThreadGoalStatus | undefined;
+  readonly pickedInstanceId: ProviderInstanceId;
+  /** The account the thread's own agent runs the existing goal on. */
+  readonly goalInstanceId: ProviderInstanceId;
+}): boolean {
+  return (
+    !input.hasGoal || (input.status === "active" && input.pickedInstanceId === input.goalInstanceId)
+  );
 }
 
 /**

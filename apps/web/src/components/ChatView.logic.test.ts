@@ -64,6 +64,7 @@ import {
   deriveThreadWorkLogEntries,
   requestSetupTerminalReveal,
   settleSetupTerminalReveal,
+  goalSavesModelPick,
 } from "./ChatView.logic";
 import { deriveWorkLogEntries } from "../session-logic";
 import { commandOutputMessageId } from "@threadlines/shared/commandRuns";
@@ -3784,5 +3785,34 @@ describe("a chat's derivations remembered per thread", () => {
 
     expect(kinds([])).toEqual(["message"]);
     expect(kinds(fetchedSteps)).toEqual(["message", "work"]);
+  });
+});
+
+describe("goalSavesModelPick", () => {
+  const codex = ProviderInstanceId.make("codex");
+  const work = ProviderInstanceId.make("codex_work");
+
+  it.each([
+    { change: "a new goal", hasGoal: false, status: undefined, picked: work, saves: true },
+    { change: "a resume", hasGoal: true, status: "active", picked: codex, saves: true },
+    {
+      change: "a resume with another account picked",
+      hasGoal: true,
+      status: "active",
+      picked: work,
+      saves: false,
+    },
+    { change: "a pause", hasGoal: true, status: "paused", picked: codex, saves: false },
+    {
+      change: "an edit that starts nothing",
+      hasGoal: true,
+      status: undefined,
+      picked: codex,
+      saves: false,
+    },
+  ] as const)("$change: $saves", ({ hasGoal, status, picked, saves }) => {
+    expect(
+      goalSavesModelPick({ hasGoal, status, pickedInstanceId: picked, goalInstanceId: codex }),
+    ).toBe(saves);
   });
 });
