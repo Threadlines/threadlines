@@ -51,12 +51,11 @@ overrides:
   '@effect/sql-sqlite-bun': 4.1.2
   '@effect/vitest': 4.1.2
   '@electron/asar@3': ^4.3.4
-  '@electron/universal@2': ^3.0.6
+  '@electron/universal@2': 3.0.6
   '@emnapi/core': ^1.11.1
   '@emnapi/runtime': ^1.11.1
   '@hono/node-server': 2.1.6
   '@types/node': ^24.19.5
-  '@xmldom/xmldom@0.8': 0.8.15
   brace-expansion: 5.0.12
   cross-spawn@7: 7.1.2
   css-what@7: ^8.1.0
@@ -68,6 +67,7 @@ overrides:
   minimatch@11: 11.0.10
   nanoid@3: 3.3.18
   node-gyp@12: 12.4.0
+  plist@3: ^5.2.2
   postcss: 8.5.34
   rimraf@2: ^6.1.4
   semver@7: ^7.8.6
@@ -87,6 +87,9 @@ overrides:
 packageExtensionsChecksum: sha256-q5WdBF7BCWKzly/tgcivWtVAQ00t1e/WaEGl0+mhjaI=
 
 patchedDependencies:
+  '@electron/universal@3.0.6':
+    hash: 57ef3afd01e66bcd1559f29953edc8b30d85e67908de9a7d030cb6b2b18aa63c
+    path: patches/@electron__universal@3.0.6.patch
   '@legendapp/list@3.10.0':
     hash: 37bfd797bdccf35b025eba6bf7b0ea36a4c067afea655c0b962adfba56ccee90
     path: patches/@legendapp__list@3.10.0.patch
@@ -4131,9 +4134,9 @@ packages:
   '@vscode/l10n@0.0.18':
     resolution: {integrity: sha512-KYSIHVmslkaCDyw013pphY+d7x1qV8IZupYfeIfzNA+nsaWHbn5uPuQRvdRFsa9zFzGeudPuoGoZ1Op4jrJXIQ==}
 
-  '@xmldom/xmldom@0.8.15':
-    resolution: {integrity: sha512-/5NV/vDALVFDXgLmfsy9TRCBlKwO2LNBFzpzvb9iIj+jR+eSc6DLYYvVOdivT/jm7MtU6TebYuRmzEOI7w40UA==}
-    engines: {node: '>=10.0.0'}
+  '@xmldom/xmldom@0.9.12':
+    resolution: {integrity: sha512-5AXjrcMClTryPe9LgZrygpB1lj7s0S9E0+W+AHaVKAVyHanafK86iPSvG5xHVSp/jC+VH1UXu0TAEmY279xH7A==}
+    engines: {node: '>=14.6'}
 
   '@xterm/addon-fit@0.11.0':
     resolution: {integrity: sha512-jYcgT6xtVYhnhgxh3QgYDnnNMYTcf8ElbxxFzX0IZo+vabQqSPAjC3c1wJrKB5E19VwQei89QCiZZP86DCPF7g==}
@@ -6153,9 +6156,9 @@ packages:
     engines: {node: '>=20'}
     hasBin: true
 
-  plist@3.1.0:
-    resolution: {integrity: sha512-uysumyrvkUX0rX/dEVqt8gC3sTBzd4zoWfLeS29nb53imdaXVvLINYXTI2GNqzaMuvacNx4uJQ8+b3zXR0pkgQ==}
-    engines: {node: '>=10.4.0'}
+  plist@5.2.2:
+    resolution: {integrity: sha512-RbXXDtOw7DlOUi2yDP0b9TBF67AV1LHDp6uR6hCLxJ08WI4TKCt7PqcFNKtOWNG9t3la1CEZ6cn0GMcnYXFBaA==}
+    engines: {node: '>=18'}
 
   pngjs@7.0.0:
     resolution: {integrity: sha512-LKWqWJRhstyYo9pGvgor/ivk2w94eSjE3RGVuzLGlr3NmD8bf7RcYGze1mNdEHRP6TRP6rMuDHk5t44hnTRyow==}
@@ -8288,7 +8291,7 @@ snapshots:
       fs-extra: 10.1.0
       isbinaryfile: 4.0.10
       minimist: 1.2.8
-      plist: 3.1.0
+      plist: 5.2.2
     transitivePeerDependencies:
       - supports-color
 
@@ -8303,11 +8306,11 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@electron/universal@3.0.6':
+  '@electron/universal@3.0.6(patch_hash=57ef3afd01e66bcd1559f29953edc8b30d85e67908de9a7d030cb6b2b18aa63c)':
     dependencies:
       '@electron/asar': 4.3.4
       debug: 4.4.3
-      plist: 3.1.0
+      plist: 5.2.2
     transitivePeerDependencies:
       - supports-color
 
@@ -10357,7 +10360,7 @@ snapshots:
 
   '@vscode/l10n@0.0.18': {}
 
-  '@xmldom/xmldom@0.8.15': {}
+  '@xmldom/xmldom@0.9.12': {}
 
   '@xterm/addon-fit@0.11.0': {}
 
@@ -10476,7 +10479,7 @@ snapshots:
       '@electron/notarize': 2.5.0
       '@electron/osx-sign': 1.3.3
       '@electron/rebuild': 4.2.1
-      '@electron/universal': 3.0.6
+      '@electron/universal': 3.0.6(patch_hash=57ef3afd01e66bcd1559f29953edc8b30d85e67908de9a7d030cb6b2b18aa63c)
       '@malept/flatpak-bundler': 0.4.0
       '@noble/hashes': 1.8.0
       '@peculiar/webcrypto': 1.7.1
@@ -10504,7 +10507,7 @@ snapshots:
       lazy-val: 1.0.5
       minimatch: 10.2.6
       pkijs: 3.4.0
-      plist: 3.1.0
+      plist: 5.2.2
       proper-lockfile: 4.1.2
       resedit: 1.7.2
       semver: 7.8.6
@@ -12866,10 +12869,9 @@ snapshots:
     dependencies:
       playwright-core: 1.64.1
 
-  plist@3.1.0:
+  plist@5.2.2:
     dependencies:
-      '@xmldom/xmldom': 0.8.15
-      base64-js: 1.5.1
+      '@xmldom/xmldom': 0.9.12
       xmlbuilder: 15.1.1
 
   pngjs@7.0.0: {}
