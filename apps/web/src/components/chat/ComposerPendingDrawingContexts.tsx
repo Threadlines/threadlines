@@ -175,7 +175,7 @@ function DrawingChip({
         >
           <img
             src={context.imageDataUrl}
-            alt="The page with your drawing on it"
+            alt="Your drawing"
             data-testid={`drawing-preview-${context.id}`}
             className="max-h-40 w-full rounded-sm border border-border object-contain object-top"
           />

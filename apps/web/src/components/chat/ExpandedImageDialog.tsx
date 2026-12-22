@@ -158,7 +158,7 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
       toastManager.add({
         type: "error",
         title: "Couldn't open this picture to draw on",
-        description: "Save it or take a screenshot of it, then paste it into the message box.",
+        description: "Take a screenshot and paste it into the message box.",
       });
     } finally {
       if (markupRun.current === run) setOpeningMarkup(false);
@@ -174,7 +174,7 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
       toastManager.add({
         type: "error",
         title: "Couldn't attach the drawing",
-        description: "The picture is too large to send.",
+        description: "It's still too large after compression. Try a smaller picture.",
       });
       return;
     }
