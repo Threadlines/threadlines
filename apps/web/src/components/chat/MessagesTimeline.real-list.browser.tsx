@@ -3392,6 +3392,13 @@ describe("side arrivals on the real list", () => {
   }
   const arrival = '[data-timeline-row-kind="review-arrival"]';
   const box = () => document.querySelector<HTMLElement>("[data-side-box]");
+  const line = () => box()?.querySelector<HTMLButtonElement>("[data-side-line]") ?? null;
+  /** Opens the one line into a row for each, then moves the pointer off it. */
+  const openLine = async () => {
+    await userEvent.click(line()!);
+    await userEvent.hover(page.getByText("Check the timeout for races.").first());
+    expect(line()?.getAttribute("aria-expanded")).toBe("true");
+  };
   const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
   const waitForRiseToFinish = async () => {
     await vi.waitFor(() => {
@@ -3403,6 +3410,7 @@ describe("side arrivals on the real list", () => {
   it("shows a reviewer's reasoning level by its name", async () => {
     const test = await start();
     try {
+      await openLine();
       const names = [...box()!.querySelectorAll(".side-name")].map((name) => name.textContent);
       expect(names).toEqual(["Astra·High", "Neon"]);
     } finally {
@@ -3428,21 +3436,169 @@ describe("side arrivals on the real list", () => {
       await test.close();
     }
   });
-  it("keeps a row's hover highlight off its Stop button", async () => {
+  it("keeps any number of reviews to the height of one", async () => {
     const test = await start();
     try {
-      const row = box()!.querySelector<HTMLElement>("[data-side-summary]")!;
-      const toggle = row.querySelector<HTMLElement>("button")!;
-      const stop = row.querySelector<HTMLElement>(".side-stop")!;
-      const backing = () => getComputedStyle(toggle, "::before");
-      const clear = "rgba(0, 0, 0, 0)";
-      await page.getByRole("button", { name: "Stop review by Astra" }).hover();
-      expect(backing().backgroundColor).toBe(clear);
-      await userEvent.hover(row.querySelector<HTMLElement>(".side-name")!);
-      await vi.waitFor(() => expect(backing().backgroundColor).not.toBe(clear));
-      expect(stop.getBoundingClientRect().left).toBeGreaterThan(
-        toggle.getBoundingClientRect().right - parseFloat(backing().right),
+      expect(line()?.textContent).toMatch(/^2 reviews for Opus(Astra|Neon): Starting/u);
+      expect(box()?.querySelectorAll("[data-side-seat]")).toHaveLength(0);
+      const height = box()!.getBoundingClientRect().height;
+      expect(height).toBeLessThan(40);
+      await test.finish(1);
+      // Its result takes the line before it leaves for the chat.
+      expect(line()?.textContent).toContain("Astra: A delayed timer fires twice.");
+      await vi.waitFor(() => expect(document.querySelector(arrival)).toBeTruthy(), FIND_JUMP_WAIT);
+      await waitForRiseToFinish();
+      expect(line()).toBeNull();
+      expect(box()?.querySelector(".side-name")?.textContent).toBe("Neon");
+      expect(box()!.getBoundingClientRect().height).toBe(height);
+    } finally {
+      await test.close();
+    }
+  });
+  it("gives each reviewer a turn on the line", async () => {
+    const setInterval = window.setInterval.bind(window);
+    const turns = vi
+      .spyOn(window, "setInterval")
+      .mockImplementation(((run: () => void, ms: number) =>
+        setInterval(run, ms === 4000 ? 200 : ms)) as typeof window.setInterval);
+    const test = await start();
+    try {
+      expect(turns.mock.calls.some(([, ms]) => ms === 4000)).toBe(true);
+      const said = new Set<string>();
+      await vi.waitFor(
+        () => {
+          said.add(/(Astra|Neon): Starting/u.exec(line()!.textContent)![1]!);
+          expect([...said].toSorted()).toEqual(["Astra", "Neon"]);
+        },
+        { interval: 40 },
       );
+    } finally {
+      await test.close();
+    }
+  });
+  describe("with another review starting", () => {
+    const stop = vi.fn();
+    const renderBox = (count: number, kinds: ReadonlyArray<SideAnswerView> = reviewViews(0)) => (
+      <div className="flex flex-col justify-end" style={{ width: 700, height: 300 }}>
+        <SideBox
+          views={kinds.slice(0, count)}
+          visible={new Set(kinds.map((view) => view.sideTurnId))}
+          agents={riseAgents}
+          names={null}
+          timestampFormat="24-hour"
+          stop={stop}
+          changed={vi.fn()}
+        />
+        <button type="button">Elsewhere</button>
+      </div>
+    );
+    const seat = () => box()!.querySelector<HTMLElement>("[data-side-summary]")!;
+    async function open(count: number) {
+      await waitForProductionStyles();
+      stop.mockClear();
+      const screen = await renderTimeline(renderBox(count));
+      await userEvent.hover(page.getByRole("button", { name: "Elsewhere" }));
+      return screen;
+    }
+    it("leaves the rows under the pointer alone until it moves away", async () => {
+      const screen = await open(1);
+      try {
+        const button = seat().querySelector<HTMLElement>(".side-stop")!;
+        await userEvent.hover(button);
+        const before = button.getBoundingClientRect();
+        await screen.rerender(renderBox(2));
+        expect(button.getBoundingClientRect()).toEqual(before);
+        await userEvent.click(button);
+        expect(stop).toHaveBeenCalledExactlyOnceWith("test-1");
+        await userEvent.hover(page.getByRole("button", { name: "Elsewhere" }));
+        await vi.waitFor(() => expect(line()?.textContent).toMatch(/^2 reviews/u));
+        expect(line()?.getAttribute("aria-expanded")).toBe("false");
+      } finally {
+        await screen.unmount();
+      }
+    });
+    it("keeps the row that has keyboard focus", async () => {
+      const screen = await open(1);
+      try {
+        await userEvent.tab();
+        const focused = seat().querySelector("button");
+        expect(document.activeElement).toBe(focused);
+        await screen.rerender(renderBox(2));
+        expect(line()?.getAttribute("aria-expanded")).toBe("true");
+        expect(document.activeElement).toBe(focused);
+      } finally {
+        await screen.unmount();
+      }
+    });
+    it("folds a new pair even if the last one was open", async () => {
+      const screen = await open(2);
+      try {
+        await userEvent.click(line()!);
+        await userEvent.hover(page.getByRole("button", { name: "Elsewhere" }));
+        expect(line()?.getAttribute("aria-expanded")).toBe("true");
+        await screen.rerender(renderBox(1));
+        expect(line()).toBeNull();
+        await screen.rerender(renderBox(2));
+        expect(line()?.getAttribute("aria-expanded")).toBe("false");
+      } finally {
+        await screen.unmount();
+      }
+    });
+    it("opens the row when a finger lands on the hidden Stop", async () => {
+      const screen = await open(1);
+      try {
+        seat()
+          .querySelector(".side-stop")!
+          .dispatchEvent(new PointerEvent("click", { bubbles: true, pointerType: "touch" }));
+        await expect.element(page.getByText("Independent review for Opus")).toBeVisible();
+        expect(stop).not.toHaveBeenCalled();
+      } finally {
+        await screen.unmount();
+      }
+    });
+    it("shows your own answer before a review that waits for its caller", async () => {
+      const [review] = reviewViews(2);
+      const [, answer] = reviewViews(2, "ask");
+      const screen = await renderTimeline(renderBox(2, [review!, answer!]));
+      try {
+        expect(line()?.textContent).toMatch(/^1 review, 1 questionNeon: The cleanup looks good/u);
+      } finally {
+        await screen.unmount();
+      }
+    });
+  });
+  it("folds the rows and an open one back into the line", async () => {
+    const test = await start();
+    try {
+      await openLine();
+      await page.getByRole("button", { name: /^Astra.*Starting/u }).click();
+      await expect.element(page.getByText("Independent review for Opus")).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Request" })).toBeVisible();
+      await userEvent.click(line()!);
+      expect(line()?.getAttribute("aria-expanded")).toBe("false");
+      expect(box()?.querySelectorAll("[data-side-seat]")).toHaveLength(0);
+      await openLine();
+      expect(page.getByText("Independent review for Opus").elements()).toHaveLength(0);
+    } finally {
+      await test.close();
+    }
+  });
+  it("puts Stop where the clock was while a row is pointed at", async () => {
+    const test = await start();
+    try {
+      await openLine();
+      const row = box()!.querySelector<HTMLElement>("[data-side-summary]")!;
+      const stop = row.querySelector<HTMLElement>(".side-stop")!;
+      const clock = row.querySelector<HTMLElement>(".font-mono")!;
+      const before = row.getBoundingClientRect();
+      const seen = (element: HTMLElement) => getComputedStyle(element).opacity;
+      expect([seen(stop), seen(clock)]).toEqual(["0", "1"]);
+      await userEvent.hover(row.querySelector<HTMLElement>(".side-name")!);
+      await vi.waitFor(() => expect([seen(stop), seen(clock)]).toEqual(["1", "0"]));
+      expect(row.getBoundingClientRect()).toEqual(before);
+      // Stop covers no more than the clock it stands in for.
+      const tail = row.querySelector(".side-tail")!.getBoundingClientRect();
+      expect(stop.getBoundingClientRect().left).toBeGreaterThanOrEqual(tail.right);
     } finally {
       await test.close();
     }
@@ -3450,9 +3606,24 @@ describe("side arrivals on the real list", () => {
   it("stops only the selected live reviewer", async () => {
     const test = await start();
     try {
+      await openLine();
       expect(box()?.querySelectorAll("[data-side-seat]")).toHaveLength(2);
+      await userEvent.hover(box()!.querySelector('[data-side-seat="test-2"] .side-name')!);
       await page.getByRole("button", { name: "Stop review by Neon" }).click();
       expect(test.stop).toHaveBeenCalledExactlyOnceWith("test-2");
+    } finally {
+      await test.close();
+    }
+  });
+  it("stops a reviewer from its open row", async () => {
+    const test = await start();
+    try {
+      await openLine();
+      await page.getByRole("button", { name: /^Astra.*Starting/u }).click();
+      const stop = page.getByRole("button", { name: "Stop review by Astra" });
+      expect(stop.elements()).toHaveLength(1);
+      await stop.click();
+      expect(test.stop).toHaveBeenCalledExactlyOnceWith("test-1");
     } finally {
       await test.close();
     }
@@ -3473,13 +3644,17 @@ describe("side arrivals on the real list", () => {
   }
   // Measuring a descendant alone misses a transform cropped by the list's
   // paint containment. Check the clip, hit target and composer seam every frame.
-  function watchLanding(list: HTMLElement, { reviews = true } = {}) {
+  function watchLanding(list: HTMLElement) {
     const work = document.querySelector<HTMLElement>('[data-timeline-row-id="work-land"]')!;
     const composer = document.querySelector<HTMLElement>("[data-test-composer]")!;
-    const lower = box()!.querySelector<HTMLElement>('[data-side-seat="test-2"]')!;
-    const initialLower = lower.getBoundingClientRect().top;
+    const lower = box()!.querySelector<HTMLElement>('[data-side-seat="test-2"]');
+    const initialLower = lower?.getBoundingClientRect().top ?? 0;
     const hiddenTop = box()!.scrollTop;
-    const headerTops: number[] = [];
+    const header = () => document.querySelector<HTMLElement>("[data-side-header]");
+    const headerText = header()?.querySelector(".font-semibold")?.textContent;
+    const headerInset = header()
+      ? header()!.getBoundingClientRect().top - box()!.getBoundingClientRect().top
+      : 0;
     const times: number[] = [];
     const initialBottom = composer.getBoundingClientRect().top;
     const failures = new Set<string>();
@@ -3507,27 +3682,22 @@ describe("side arrivals on the real list", () => {
       if (bottom !== initialBottom || (edge && Math.abs(edge.bottom - bottom) > 0.1))
         failures.add("detached box");
       if (shell && getComputedStyle(shell).overflow !== "hidden") failures.add("unclipped shell");
-      if (shell && reviews) {
-        const header = shell.querySelector("[data-side-header]");
-        if (!header?.textContent?.includes("Independent reviews"))
-          failures.add("empty closing shell");
-        else if (
-          Math.abs(
-            header.getBoundingClientRect().top -
-              shell.firstElementChild!.getBoundingClientRect().top -
-              1,
-          ) > 1
-        )
-          failures.add("detached closing header");
-      }
-      if (panel && edge) {
-        const header = panel.querySelector("[data-side-header]")?.getBoundingClientRect();
-        if (header) headerTops.push(header.top);
-        if (header && !hiddenTop && Math.abs(header.top - edge.top - 1) > 1)
+      // The line goes down with the box, still where it was in it. One row
+      // left on its own has no line over it.
+      const top = header()?.getBoundingClientRect().top;
+      const parent = shell?.firstElementChild ?? panel;
+      if (shell && headerText && !shell.textContent?.includes(headerText))
+        failures.add("empty closing shell");
+      if (top !== undefined && parent && !hiddenTop) {
+        if (Math.abs(top - parent.getBoundingClientRect().top - headerInset) > 1)
           failures.add("header left the top edge");
-        if (lower.isConnected && Math.abs(lower.getBoundingClientRect().top - initialLower) > 0.1)
-          failures.add("lower row moved");
       }
+      if (
+        panel &&
+        lower?.isConnected &&
+        Math.abs(lower.getBoundingClientRect().top - initialLower) > 0.1
+      )
+        failures.add("lower row moved");
       for (const row of list.querySelectorAll<HTMLElement>("[data-timeline-row-id]")) {
         const r = row.getBoundingClientRect();
         const x = r.left + r.width / 2;
@@ -3569,51 +3739,50 @@ describe("side arrivals on the real list", () => {
       expect(points.length).toBeGreaterThan(10);
       expect([...failures]).toEqual([]);
       expect(moves).toBeGreaterThan(0);
-      if (hiddenTop && headerTops[0] !== headerTops.at(-1)) expectEased(headerTops, times);
       return { points, times };
     };
   }
-  it.each([false, true])(
-    "paints every row through a swap and the last header closing (capped %s)",
-    async (capped) => {
-      const test = await start();
-      try {
-        if (capped) {
-          box()!.style.maxHeight = "73px";
-          box()!.scrollTop = box()!.scrollHeight;
-          await waitForListToSettle(test.list);
-        }
-        for (const count of [1, 2]) {
-          const finish = watchLanding(test.list);
-          await test.finish(count);
-          await vi.waitFor(() => {
-            expect(document.querySelectorAll(arrival)).toHaveLength(count);
-            expect(document.querySelectorAll("[data-side-branch]")).toHaveLength(count);
-            expect(document.querySelector("[data-side-flight],[data-side-shell]")).toBeNull();
-            expect(document.getAnimations().filter((a) => a.id === "side-rise")).toHaveLength(0);
-          }, FIND_JUMP_WAIT);
-          await nextFrames(2);
-          const { points, times } = finish();
-          if (count === 1 && !capped)
-            expect(Math.max(...points) - Math.min(...points), points.join(",")).toBeLessThanOrEqual(
-              1,
-            );
-          else {
-            expect(points.at(-1)! - points[0]!).toBeCloseTo(count === 1 ? -36 : 37, 0);
-            expectEased(points, times);
-          }
-        }
-      } finally {
-        await test.close();
+  // How far the chat moves as each lands: up by the new row, down by what the
+  // box gives back. Open, the box gives back the first row and the line.
+  it.each([
+    { layout: "folded", moves: [-36, 2] },
+    { layout: "open", moves: [24, 2] },
+    { layout: "capped", moves: [-1, 2] },
+  ])("paints every row through a swap and the box closing ($layout)", async ({ layout, moves }) => {
+    const test = await start();
+    try {
+      if (layout !== "folded") await openLine();
+      if (layout === "capped") {
+        box()!.style.maxHeight = "73px";
+        box()!.scrollTop = box()!.scrollHeight;
+        await waitForListToSettle(test.list);
       }
-    },
-  );
+      for (const [index, move] of moves.entries()) {
+        const count = index + 1;
+        const finish = watchLanding(test.list);
+        await test.finish(count);
+        await vi.waitFor(() => {
+          expect(document.querySelectorAll(arrival)).toHaveLength(count);
+          expect(document.querySelectorAll("[data-side-branch]")).toHaveLength(count);
+          expect(document.querySelector("[data-side-flight],[data-side-shell]")).toBeNull();
+          expect(document.getAnimations().filter((a) => a.id === "side-rise")).toHaveLength(0);
+        }, FIND_JUMP_WAIT);
+        await nextFrames(2);
+        const { points, times } = finish();
+        expect(points.at(-1)! - points[0]!, points.join(",")).toBeCloseTo(move, 0);
+        if (Math.abs(move) > 2) expectEased(points, times);
+        else expect(Math.max(...points) - Math.min(...points), points.join(",")).toBeLessThan(3);
+      }
+    } finally {
+      await test.close();
+    }
+  });
   it("publishes simultaneous reviews together in box order", async () => {
     const test = await start();
     try {
       const finish = watchLanding(test.list);
       await test.finish(2);
-      expect(box()?.textContent).toContain("2 of 2 in");
+      expect(line()?.textContent).toContain("2 reviews for Opus");
       expect(document.querySelector(arrival)).toBeNull();
       await vi.waitFor(
         () => expect(document.querySelectorAll("[data-side-flight]")).toHaveLength(2),
@@ -3775,6 +3944,7 @@ describe("side arrivals on the real list", () => {
   it("cancels the close fade on reentry over the other reviewer", async () => {
     const test = await start();
     try {
+      await openLine();
       await userEvent.hover(page.getByRole("button", { name: /Astra.*Starting/u }));
       await test.finish(1);
       await vi.waitFor(() => expect(document.querySelector(arrival)).toBeTruthy(), FIND_JUMP_WAIT);
@@ -3807,7 +3977,8 @@ describe("side arrivals on the real list", () => {
     );
     const test = await start();
     try {
-      const row = page.getByRole("button", { name: /Astra.*Starting/u });
+      await openLine();
+      const row = page.getByRole("button", { name: /^Astra.*Starting/u });
       await row.click();
       await row.click();
       await test.finish(2);
@@ -3878,7 +4049,8 @@ describe("side arrivals on the real list", () => {
   it("leaves a watched result in the box until it closes and loses focus", async () => {
     const test = await start();
     try {
-      const row = page.getByRole("button", { name: /Astra.*Starting/u });
+      await openLine();
+      const row = page.getByRole("button", { name: /^Astra.*Starting/u });
       await row.click();
       await test.finish(1);
       await vi.waitFor(() => expect(document.querySelector(arrival)).toBeTruthy(), FIND_JUMP_WAIT);
@@ -4048,9 +4220,9 @@ describe("side arrivals on the real list", () => {
     it("lands an answer open on the row it left in the box", async () => {
       const test = await start(0, "ask");
       try {
-        expect(box()?.querySelectorAll("[data-side-seat]")).toHaveLength(2);
+        expect(line()?.textContent).toMatch(/^2 questions(Astra|Neon): Starting/u);
         expect(document.querySelector("[data-side-answer-status]")).toBeNull();
-        const finish = watchLanding(test.list, { reviews: false });
+        const finish = watchLanding(test.list);
         await test.finish(1);
         await vi.waitFor(
           () => expect(document.querySelectorAll("[data-side-flight]")).toHaveLength(1),
@@ -4083,7 +4255,7 @@ describe("side arrivals on the real list", () => {
     it("publishes two side questions that finish together in box order", async () => {
       const test = await start(0, "ask");
       try {
-        const finish = watchLanding(test.list, { reviews: false });
+        const finish = watchLanding(test.list);
         await test.finish(2);
         expect(document.querySelector(arrival)).toBeNull();
         await vi.waitFor(
@@ -4172,6 +4344,7 @@ describe("side arrivals on the real list", () => {
     it("holds a hovered answer in the box until the pointer leaves", async () => {
       const test = await start(0, "ask");
       try {
+        await openLine();
         await userEvent.hover(
           box()!.querySelector<HTMLElement>('[data-side-seat="test-1"] .side-name')!,
         );

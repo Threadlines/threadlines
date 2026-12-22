@@ -202,14 +202,54 @@ export function sideStatus(view: SideAnswerView): string | null {
           : null;
 }
 
-export function sideResult(view: SideAnswerView) {
-  const text = view.answer?.text
-    .trim()
-    .split("\n", 1)[0]
-    ?.replace(/!?(?:\[([^\]]+)\]\([^)]+\))/g, "$1")
+/** One line of Markdown as plain words. */
+const plainLine = (line: string) =>
+  line
+    .replace(/!?(?:\[([^\]]+)\]\([^)]+\))/g, "$1")
     .replace(/^(?:#+|[-+*>]|\d+\.)\s+|[*~`]|(?<!\w)_+|_+(?!\w)/g, "")
     .trim();
+
+export function sideResult(view: SideAnswerView) {
+  const text = plainLine(view.answer?.text.trim().split("\n", 1)[0] ?? "");
   return [sideStatus(view), text].filter(Boolean).join(" · ") || "Ended";
+}
+
+/** Fewer characters than this and the sentence before comes along. */
+const LIVE_WORDS_MIN = 40;
+/** How far back to look for one. */
+const LIVE_WORDS_MAX = 1000;
+
+/**
+ * The newest words of a reply still being written, from the start of a
+ * sentence so the line never opens in the middle of a word. A sentence that
+ * has only just begun brings the one before it.
+ */
+export function sideLiveWords(text: string): string {
+  // Cutting a long text can split a word, so the first piece goes.
+  const recent =
+    text.length > LIVE_WORDS_MAX ? text.slice(-LIVE_WORDS_MAX).replace(/^\S*\s+/u, "") : text;
+  const sentences = recent
+    .split("\n")
+    .map(plainLine)
+    .filter((line) => /[\p{L}\d]/u.test(line))
+    .flatMap((line) => line.split(/(?<=[.!?])\s+/));
+  let words = "";
+  while (sentences.length > 0 && words.length < LIVE_WORDS_MIN) {
+    words = [sentences.pop(), words].filter(Boolean).join(" ");
+  }
+  return words;
+}
+
+/** "3 reviews", "2 reviews, 1 question": what is running above the composer. */
+export function sideCount(views: ReadonlyArray<SideAnswerView>): string {
+  const reviews = views.filter((view) => view.kind === "review").length;
+  const questions = views.length - reviews;
+  return [
+    reviews > 0 && `${reviews} ${reviews === 1 ? "review" : "reviews"}`,
+    questions > 0 && `${questions} ${questions === 1 ? "question" : "questions"}`,
+  ]
+    .filter(Boolean)
+    .join(", ");
 }
 
 /**

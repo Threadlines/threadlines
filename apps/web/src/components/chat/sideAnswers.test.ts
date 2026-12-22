@@ -18,6 +18,8 @@ import { deriveMessagesTimelineRows, type MessagesTimelineRow } from "./Messages
 import {
   deriveSideAnswers,
   foldedSideExchanges,
+  sideCount,
+  sideLiveWords,
   sideOpen,
   sideResult,
   sideStatus,
@@ -168,6 +170,39 @@ describe("deriveSideAnswers", () => {
       expanded: true,
     }).asked.find((row) => row.id === view!.answer?.id);
     expect(answerRow).toMatchObject({ kind: "message", sideReview: request, sideDetail: request });
+  });
+});
+
+describe("sideLiveWords", () => {
+  it("starts at a sentence, never inside a word", () => {
+    const text =
+      "The device picker lists hidden rows too. The object picker has no Connect action. " +
+      "I'll finish checking which saved state survives reconnect.";
+    expect(sideLiveWords(text)).toBe("I'll finish checking which saved state survives reconnect.");
+  });
+  it("keeps the sentence before one that has only just begun", () => {
+    expect(sideLiveWords("One. The object picker has no Connect action. I'll")).toBe(
+      "The object picker has no Connect action. I'll",
+    );
+  });
+  it("starts at a whole word in a sentence too long to look back through", () => {
+    expect(sideLiveWords("checking ".repeat(200))).toMatch(/^checking checking/u);
+  });
+  it("drops Markdown marks and lines with no words", () => {
+    expect(
+      sideLiveWords("## Findings\n\n- **One issue** in [the picker](src/picker.ts:4)\n---\n"),
+    ).toBe("Findings One issue in the picker");
+    expect(sideLiveWords("")).toBe("");
+  });
+});
+
+describe("sideCount", () => {
+  const views = (kinds: ReadonlyArray<SideAnswerView["kind"]>) =>
+    kinds.map((kind) => ({ kind }) as SideAnswerView);
+  it("counts reviews and questions apart", () => {
+    expect(sideCount(views(["review", "review", "review"]))).toBe("3 reviews");
+    expect(sideCount(views(["ask", "ask"]))).toBe("2 questions");
+    expect(sideCount(views(["review", "ask", "review"]))).toBe("2 reviews, 1 question");
   });
 });
 

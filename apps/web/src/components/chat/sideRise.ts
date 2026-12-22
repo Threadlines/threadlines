@@ -31,6 +31,13 @@ function measure(root: HTMLElement) {
   ].map((node) => ({ node, row: node.dataset.timelineRowId, rect: node.getBoundingClientRect() }));
 }
 
+/** The middle of the line a row's name is on. Rows are slimmer in the box than
+ *  in the chat, so a flight lines up on this and not on their top edges. */
+function nameMiddle(face: HTMLElement) {
+  const rect = (face.querySelector(".side-name") ?? face).getBoundingClientRect();
+  return rect.top + rect.height / 2;
+}
+
 export function cancelSideClose(seat: HTMLElement) {
   for (const animation of seat.getAnimations()) {
     if (animation.id === "side-close") animation.cancel();
@@ -53,6 +60,7 @@ export function captureRise(
       seat,
       keys: targetIds(view),
       rect: face?.getBoundingClientRect(),
+      middle: face ? nameMiddle(face) : 0,
       clone: face?.cloneNode(true) as HTMLElement | undefined,
     };
   });
@@ -279,8 +287,8 @@ export function playRise(
   }
   const unseen: SideTurnId[] = [];
   const toButton: { float: HTMLElement; rect: DOMRect; delay: number }[] = [];
-  for (const item of items) {
-    const { seat, keys, mode, clone, rect, delay } = item;
+  for (const [order, item] of items.entries()) {
+    const { seat, keys, mode, clone, rect, middle, delay } = item;
     if (mode === "close") {
       if (seat) {
         const closing = animate(seat, [{ opacity: 1 }, { opacity: 0 }], reduced ? 140 : 180);
@@ -341,7 +349,7 @@ export function playRise(
     }
     if (!rect || !clone || mode === "retain") continue;
     const float = document.createElement("div");
-    float.className = "pointer-events-none fixed z-50 rounded-md";
+    float.className = "pointer-events-none fixed rounded-md";
     float.dataset.sideFlight = item.id;
     float.inert = true;
     const shade = document.createElement("div");
@@ -353,6 +361,9 @@ export function playRise(
       width: rect.width + "px",
       height: rect.height + "px",
       transformOrigin: below ? "center" : "left center",
+      // Results that share the one line lift off it in turn, the next to
+      // leave always on top.
+      zIndex: String(50 + items.length - order),
     });
     const backing = document.createElement("div");
     backing.className = "absolute inset-0 rounded-md bg-card";
@@ -395,7 +406,9 @@ export function playRise(
       const layer = index !== undefined ? state?.elementAtIndex(index) : null;
       const shift =
         layer instanceof HTMLElement ? new DOMMatrix(getComputedStyle(layer).transform).m42 : 0;
-      const y = dest ? dest.top - shift - rect.top : (bounds?.top ?? 0) + (top ?? 0) - rect.top;
+      const y = target
+        ? nameMiddle(target) - shift - middle
+        : (bounds?.top ?? 0) + (top ?? 0) - rect.top;
       const scale = dest && rect.width ? ` scaleX(${dest.width / rect.width})` : "";
       return `translate(${x}px,${y}px)${scale}`;
     };
