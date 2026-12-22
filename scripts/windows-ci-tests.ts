@@ -55,6 +55,8 @@ export const WINDOWS_SERVER_TEST_FILES = [
   "src/secrets/ownerOnlyFolder.test.ts",
   "src/secrets/secretDestinations.test.ts",
   "src/sourceControl/SourceControlDiscovery.test.ts",
+  "src/storage/folderClearing.test.ts",
+  "src/storage/storageJobs.test.ts",
   "src/terminal/Layers/NodePTY.test.ts",
   "src/terminal/portInUse.test.ts",
   "src/vcs/JjVcsDriver.test.ts",

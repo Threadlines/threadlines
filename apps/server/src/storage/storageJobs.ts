@@ -232,13 +232,19 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
           return yield* busy("Threadlines is clearing files. Scan again when it is done.");
         }
         const startedAt = yield* now;
+        // Together, or a client that leaves in between leaves a scan nobody runs.
         yield* change((state) => ({
           ...state,
           scan: { startedAt, filesSeen: 0 },
           scanError: null,
-        }));
-        yield* FiberHandle.run(scanFiber, runScan);
+        })).pipe(Effect.andThen(FiberHandle.run(scanFiber, runScan)), Effect.uninterruptible);
       }),
+    );
+
+    const cancelScan = lock.withPermits(1)(
+      FiberHandle.clear(scanFiber).pipe(
+        Effect.andThen(change((before) => ({ ...before, scan: null }))),
+      ),
     );
 
     const scanIfStale = Effect.gen(function* () {
@@ -333,39 +339,50 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
             outcome.status === "done" ||
             (outcome.freedBytes ?? 0) > 0 ||
             (outcome.clearedPartIds?.length ?? 0) > 0;
-          if (outcome.refresh && source) {
-            const again = yield* source.collect;
-            looked.set(source.id, again);
-            const described = again.describe(new Map(Object.entries(before.sizes)));
-            const old = new Set(
-              Object.keys(before.itemSources).filter((id) => before.itemSources[id] === source.id),
-            );
-            yield* keepReport({
-              ...before,
-              report: yield* settle(replaceSource(before.report, old, described)),
-              itemLines: {
-                ...before.itemLines,
-                ...Object.fromEntries(
-                  described.items.map(({ item, lineIds }) => [item.id, lineIds]),
+          yield* Effect.gen(function* () {
+            if (outcome.refresh && source) {
+              const again = yield* source.collect;
+              looked.set(source.id, again);
+              const described = again.describe(new Map(Object.entries(before.sizes)));
+              const old = new Set(
+                Object.keys(before.itemSources).filter(
+                  (id) => before.itemSources[id] === source.id,
                 ),
-              },
-              itemSources: {
-                ...before.itemSources,
-                ...Object.fromEntries(described.items.map(({ item }) => [item.id, source.id])),
-              },
-            });
-          } else if (changed) {
-            const next = afterClearing(before.report, {
-              itemId,
-              freedBytes: outcome.freedBytes,
-              clearedPartIds: outcome.clearedPartIds ? new Set(outcome.clearedPartIds) : null,
-              lineIds: before.itemLines[itemId] ?? [],
-            });
-            yield* keepReport({
-              ...before,
-              report: yield* settle(shrinkItems(next, outcome.alsoShrinks ?? [])),
-            });
-          }
+              );
+              yield* keepReport({
+                ...before,
+                report: yield* settle(replaceSource(before.report, old, described)),
+                itemLines: {
+                  ...before.itemLines,
+                  ...Object.fromEntries(
+                    described.items.map(({ item, lineIds }) => [item.id, lineIds]),
+                  ),
+                },
+                itemSources: {
+                  ...before.itemSources,
+                  ...Object.fromEntries(described.items.map(({ item }) => [item.id, source.id])),
+                },
+              });
+            } else if (changed) {
+              const next = afterClearing(before.report, {
+                itemId,
+                freedBytes: outcome.freedBytes,
+                clearedPartIds: outcome.clearedPartIds ? new Set(outcome.clearedPartIds) : null,
+                lineIds: before.itemLines[itemId] ?? [],
+              });
+              yield* keepReport({
+                ...before,
+                report: yield* settle(shrinkItems(next, outcome.alsoShrinks ?? [])),
+              });
+            }
+          }).pipe(
+            // The files are gone either way, and the job must still end.
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.failCause(cause)
+                : Effect.logWarning("storage.report-not-updated", { itemId, cause }),
+            ),
+          );
           yield* update(itemId, {
             status: outcome.status,
             freedBytes: outcome.freedBytes,
@@ -411,6 +428,7 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
             items,
           };
           const earlier = jobs;
+          // On disk first, and then run whatever happens to the client that asked.
           yield* keepJob(job).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("storage.job-not-saved", { cause }).pipe(
@@ -425,8 +443,9 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
                 ),
               ),
             ),
+            Effect.andThen(clearing(job, picks).pipe(Effect.forkIn(scope))),
+            Effect.uninterruptible,
           );
-          yield* clearing(job, picks).pipe(Effect.forkIn(scope));
           return job;
         }),
       );
@@ -459,7 +478,7 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
       readSpace,
       subscribe,
       scan,
-      cancelScan: FiberHandle.clear(scanFiber),
+      cancelScan,
       run,
       useDrive,
     } satisfies StorageInsightsShape;

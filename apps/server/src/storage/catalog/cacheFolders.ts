@@ -464,17 +464,13 @@ export function combine(outcomes: ReadonlyArray<ClearOutcome>): ClearOutcome {
   if (outcomes.length === 0) return skipped("There was nothing to clear.");
   const messages = [...new Set(outcomes.flatMap((outcome) => outcome.message ?? []))];
   const message = messages.length > 0 ? { message: messages.join(" ") } : {};
-  const done = outcomes.filter((outcome) => outcome.status === "done");
-  if (done.length > 0) {
-    return {
-      status: "done",
-      freedBytes: sumBytes(done.map((outcome) => outcome.freedBytes)),
-      ...message,
-    };
-  }
+  const status = (["done", "failed", "skipped"] as const).find((one) =>
+    outcomes.some((outcome) => outcome.status === one),
+  )!;
+  // One that failed partway may have freed something too.
   return {
-    status: outcomes.some((outcome) => outcome.status === "failed") ? "failed" : "skipped",
-    freedBytes: null,
+    status,
+    freedBytes: sumBytes(outcomes.map((outcome) => outcome.freedBytes)),
     ...message,
   };
 }

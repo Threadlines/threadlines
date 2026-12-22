@@ -38,7 +38,7 @@ import { worktreeSource } from "./catalog/worktrees.ts";
 import { isFitForWorktrees, offerFor, prepareFolder, roomierDrive } from "./driveOffer.ts";
 import { makeFolderClearing } from "./folderClearing.ts";
 import { onBattery } from "./onBattery.ts";
-import { removeInWorker } from "./removeWorker.ts";
+import { makeRemoveWorker } from "./removeWorker.ts";
 import { makeSavedState } from "./savedState.ts";
 import { StorageInsights } from "./StorageInsights.ts";
 import { makeStorageJobs } from "./storageJobs.ts";
@@ -89,7 +89,7 @@ const make = Effect.gen(function* () {
   );
   const clearing = makeFolderClearing({
     notesDir: NodePath.join(folder, "clearing"),
-    remove: removeInWorker,
+    remove: yield* makeRemoveWorker,
     keep: Effect.all([threads, activeWorktreesDir]).pipe(
       Effect.map(([{ live, archived }, worktrees]) => [
         host.home,

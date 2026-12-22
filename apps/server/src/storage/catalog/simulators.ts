@@ -8,7 +8,6 @@ import * as Schema from "effect/Schema";
 import { combine } from "./cacheFolders.ts";
 import {
   type ClearOutcome,
-  failedOutcome,
   NOTHING,
   plural,
   skipped,
@@ -127,12 +126,17 @@ export function simulatorSource(deps: {
       if (inUse)
         return skipped(`${inUse.name} (${system.title}) is running or a thread is using it.`);
       let freed = 0;
+      const stoppedAt = (message: string): ClearOutcome => ({
+        status: "failed",
+        freedBytes: freed > 0 ? freed : null,
+        message,
+      });
       for (const device of system.devices) {
         const deleted = yield* deps.run("xcrun", ["simctl", "delete", device.udid], {
           timeout: "2 minutes",
         });
         if (deleted?.ok) freed += device.bytes;
-        else return failedOutcome(`${device.name} (${system.title}) could not be deleted.`);
+        else return stoppedAt(`${device.name} (${system.title}) could not be deleted.`);
       }
       for (const image of system.images) {
         const deleted = yield* deps.run(
@@ -142,11 +146,7 @@ export function simulatorSource(deps: {
         );
         if (deleted?.ok) freed += image.bytes;
         else {
-          return {
-            status: "failed",
-            freedBytes: freed,
-            message: `The ${system.title} download could not be deleted.`,
-          } satisfies ClearOutcome;
+          return stoppedAt(`The ${system.title} download could not be deleted.`);
         }
       }
       return { status: "done", freedBytes: freed } satisfies ClearOutcome;

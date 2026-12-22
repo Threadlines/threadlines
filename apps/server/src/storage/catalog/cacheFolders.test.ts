@@ -1,0 +1,256 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFs from "node:fs";
+import * as NodePath from "node:path";
+
+import { assert, describe, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+
+import type { FolderCleared } from "../folderClearing.ts";
+import {
+  type CacheRowWords,
+  cacheFolderSource,
+  DOWNLOAD_CACHES,
+  TEST_BROWSERS,
+  XCODE_DEVICE_FILES,
+} from "./cacheFolders.ts";
+import type { MeasuredSize, StorageHost } from "./source.ts";
+import {
+  clearSource,
+  describeSource,
+  folderSize,
+  GB,
+  hostAt,
+  makeHome,
+  put,
+  recordingClearing,
+  size,
+} from "./testKit.ts";
+
+const words: CacheRowWords = {
+  itemId: "download-caches",
+  group: "safe",
+  category: "caches",
+  title: "Download caches",
+  detail: "",
+  ownRowBytes: 10 * GB,
+};
+
+const setUp = (options?: {
+  readonly host?: (home: string) => StorageHost;
+  readonly commands?: ReadonlyArray<string> | null;
+  readonly answer?: (name: string) => FolderCleared;
+  readonly folders?: typeof DOWNLOAD_CACHES;
+}) =>
+  Effect.gen(function* () {
+    const home = yield* makeHome;
+    const { asked, clearing } = recordingClearing(options?.answer);
+    const commands = options?.commands === undefined ? [] : options.commands;
+    const source = cacheFolderSource(
+      {
+        host: options?.host?.(home) ?? hostAt(home),
+        clearing,
+        processes: Effect.succeed(
+          commands?.map((command, index) => ({ pid: index + 10, ppid: 1, command })) ?? null,
+        ),
+      },
+      options?.folders ?? DOWNLOAD_CACHES,
+      words,
+    );
+    return { home, asked, source };
+  });
+
+/** The folder with one clearable child of this size. */
+const measured = (root: string, child: string, gb: number, whole = gb): MeasuredSize =>
+  size(root, whole, { children: [folderSize(NodePath.join(root, child), gb)] });
+
+describe("download caches", () => {
+  it.effect("puts small ones in one row and gives a large one its own", () =>
+    Effect.gen(function* () {
+      const { home, source } = yield* setUp();
+      const npm = NodePath.join(home, ".npm");
+      const pip = NodePath.join(home, "Library/Caches/pip");
+      const gradle = NodePath.join(home, ".gradle");
+      put(NodePath.join(npm, "_cacache/index-v5/x"));
+      put(NodePath.join(pip, "http-v2/a"));
+      put(NodePath.join(gradle, "caches/9.1/x"));
+      const { lines, items } = yield* describeSource(
+        source,
+        new Map([
+          ["cache:npm", measured(npm, "_cacache", 3, 4)],
+          ["cache:pip", measured(pip, "http-v2", 0.001)],
+          ["cache:gradle", measured(gradle, "caches", 12)],
+        ]),
+      );
+      assert.deepStrictEqual(
+        lines.map(({ id, bytes }) => [id, bytes]),
+        [
+          ["cache:npm", 4 * GB],
+          ["cache:gradle", 12 * GB],
+        ],
+      );
+      assert.deepStrictEqual(
+        items.map(({ item }) => [item.id, item.title, item.bytes, item.parts.length]),
+        [
+          ["cache:gradle", "Gradle cache", 12 * GB, 0],
+          ["download-caches", "Other download caches", 3 * GB, 1],
+        ],
+      );
+    }),
+  );
+
+  it.effect("clears only what the tool writes, and only what was picked", () =>
+    Effect.gen(function* () {
+      const { home, asked, source } = yield* setUp();
+      const npm = NodePath.join(home, ".npm");
+      const gradle = NodePath.join(home, ".gradle");
+      const pip = NodePath.join(home, "Library/Caches/pip");
+      put(NodePath.join(npm, "_cacache/content-v2/x"));
+      put(NodePath.join(npm, "_logs/x"));
+      put(NodePath.join(gradle, "caches/9.1/x"));
+      put(NodePath.join(gradle, "gradle.properties"), "token=1");
+      put(NodePath.join(pip, "http-v2/a/x"));
+      const sizes = new Map([
+        ["cache:npm", measured(npm, "_cacache", 3)],
+        ["cache:gradle", measured(gradle, "caches", 2)],
+        ["cache:pip", measured(pip, "http-v2", 1)],
+      ]);
+      const outcome = yield* clearSource(source, "download-caches", sizes, ["npm", "gradle"]);
+      assert.deepStrictEqual(asked, [
+        NodePath.join(npm, "_cacache"),
+        NodePath.join(gradle, "caches"),
+      ]);
+      assert.deepStrictEqual(outcome, {
+        status: "done",
+        freedBytes: 5 * GB,
+        clearedPartIds: ["npm", "gradle"],
+      });
+      assert.isNull(yield* clearSource(source, "docker:clear", sizes));
+    }),
+  );
+
+  it.effect("leaves a cache alone whose tool is running, and clears the others", () =>
+    Effect.gen(function* () {
+      const { home, asked, source } = yield* setUp({ commands: ["npm install"] });
+      const npm = NodePath.join(home, ".npm");
+      const pip = NodePath.join(home, "Library/Caches/pip");
+      put(NodePath.join(npm, "_cacache/tmp/x"));
+      put(NodePath.join(pip, "http-v2/a/x"));
+      const outcome = yield* clearSource(
+        source,
+        "download-caches",
+        new Map([
+          ["cache:npm", measured(npm, "_cacache", 3)],
+          ["cache:pip", measured(pip, "http-v2", 1)],
+        ]),
+      );
+      assert.deepStrictEqual(asked, [NodePath.join(pip, "http-v2")]);
+      assert.deepStrictEqual(outcome, {
+        status: "done",
+        freedBytes: GB,
+        message: "npm is running.",
+        clearedPartIds: ["pip"],
+      });
+    }),
+  );
+
+  it.effect("clears nothing when the running programs can't be listed", () =>
+    Effect.gen(function* () {
+      const { home, asked, source } = yield* setUp({ commands: null });
+      const npm = NodePath.join(home, ".npm");
+      put(NodePath.join(npm, "_cacache/tmp/x"));
+      const outcome = yield* clearSource(
+        source,
+        "download-caches",
+        new Map([["cache:npm", measured(npm, "_cacache", 3)]]),
+      );
+      assert.strictEqual(outcome?.status, "skipped");
+      assert.deepStrictEqual(asked, []);
+    }),
+  );
+
+  it.effect("does not clear the user's own folder a wrong setting names", () =>
+    Effect.gen(function* () {
+      const { home, asked, source } = yield* setUp({
+        host: (at) => hostAt(at, "darwin", { npm_config_cache: NodePath.join(at, "work") }),
+      });
+      const work = NodePath.join(home, "work");
+      put(NodePath.join(work, "_cacache/thesis.doc"));
+      const outcome = yield* clearSource(
+        source,
+        "download-caches",
+        new Map([["cache:npm", measured(work, "_cacache", 3)]]),
+      );
+      assert.deepStrictEqual(asked, []);
+      assert.strictEqual(outcome?.status, "skipped");
+      assert.include(outcome?.message, "files the tool did not write");
+    }),
+  );
+
+  it.effect("says when files were in use or would not go", () =>
+    Effect.gen(function* () {
+      const answers: Record<string, FolderCleared> = { http: "in-use", wheels: "cleared" };
+      const { home, source } = yield* setUp({ answer: (name) => answers[name] ?? "missing" });
+      const pip = NodePath.join(home, "Library/Caches/pip");
+      put(NodePath.join(pip, "http/a/x"));
+      put(NodePath.join(pip, "wheels/b/x"));
+      const outcome = yield* clearSource(
+        source,
+        "download-caches",
+        new Map([
+          [
+            "cache:pip",
+            size(pip, 3, {
+              children: [
+                folderSize(NodePath.join(pip, "http"), 1),
+                folderSize(NodePath.join(pip, "wheels"), 2),
+              ],
+            }),
+          ],
+        ]),
+      );
+      assert.strictEqual(outcome?.freedBytes, 2 * GB);
+      assert.strictEqual(outcome?.message, "Some pip files are in use.");
+    }),
+  );
+
+  it("knows the folders on Windows", () => {
+    const host = hostAt("C:\\Users\\me", "win32", {
+      LOCALAPPDATA: "C:\\Users\\me\\AppData\\Local",
+    });
+    const roots = DOWNLOAD_CACHES.flatMap((folder) => folder.roots(host)).map((root) =>
+      root.replaceAll("/", "\\"),
+    );
+    assert.include(roots, "C:\\Users\\me\\AppData\\Local\\npm-cache");
+    assert.include(roots, "C:\\Users\\me\\AppData\\Local\\electron\\Cache");
+    assert.isFalse(roots.some((root) => /swiftpm|Homebrew/u.test(root)));
+  });
+});
+
+describe("test browsers and device files", () => {
+  it.effect("never touch the profiles beside the browsers", () =>
+    Effect.gen(function* () {
+      const { home, asked, source } = yield* setUp({ folders: TEST_BROWSERS });
+      const root = NodePath.join(home, "Library/Caches/ms-playwright");
+      for (const name of ["chromium-1200", "webkit-2100", "mcp-chrome-profile", ".links"]) {
+        NodeFs.mkdirSync(NodePath.join(root, name), { recursive: true });
+      }
+      yield* clearSource(
+        source,
+        "download-caches",
+        new Map([["cache:playwright", measured(root, "chromium-1200", 1)]]),
+      );
+      assert.deepStrictEqual(asked.map((path) => NodePath.basename(path)).sort(), [
+        "chromium-1200",
+        "webkit-2100",
+      ]);
+    }),
+  );
+
+  it("know Xcode's names for a device's files, old and new", () => {
+    const { child } = XCODE_DEVICE_FILES[0]!;
+    for (const name of ["iPhone17,1 26.1 (23B85)", "17.0 (21A329) arm64e", "16.4 (20E247)"]) {
+      assert.isTrue(child.test(name), name);
+    }
+    assert.isFalse(child.test("My notes"));
+  });
+});
