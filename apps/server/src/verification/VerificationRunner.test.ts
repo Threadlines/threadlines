@@ -59,6 +59,21 @@ describe("VerificationRunner", () => {
     expect(result.durationMs).toBeGreaterThanOrEqual(0);
   });
 
+  it("keeps quoted words together", async () => {
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        const runner = yield* VerificationRunner;
+        return yield* runner.run({
+          command: `node -e "console.log(process.argv[1])" "two words"`,
+          cwd: os.tmpdir(),
+          timeoutMs: 10_000,
+        });
+      }).pipe(Effect.provide(runnerLayer)),
+    );
+
+    expect(result).toMatchObject({ exitCode: 0, outputTail: "two words" });
+  });
+
   it("captures non-zero exit code and combined stderr/stdout", async () => {
     const result = await Effect.runPromise(
       Effect.gen(function* () {
