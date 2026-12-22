@@ -18,6 +18,7 @@ import { OrchestrationEngineService } from "../../orchestration/Services/Orchest
 import { SecretScrubber } from "../../secrets/SecretScrubber.ts";
 import { ServerConfig } from "../../config.ts";
 import { makeClearedWorktrees } from "../../vcs/clearedWorktrees.ts";
+import { setupHash } from "../../vcs/storedWorktrees.ts";
 import { setupProcessId } from "../setupStatus.ts";
 import { ProjectionSnapshotQuery } from "../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { TerminalManager } from "../../terminal/Services/Manager.ts";
@@ -124,6 +125,7 @@ const makeProjectSetupScriptRunner = Effect.gen(function* () {
               payload: {
                 scriptId: script.id,
                 scriptName: script.name,
+                commandHash: setupHash(script.command),
                 terminalId,
                 worktreePath: cwd,
                 tracked,

@@ -98,6 +98,7 @@ import {
 } from "./jjParsers.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 import { canRebuildIgnoredPaths } from "./rebuildableIgnoredPaths.ts";
+import { holdsMount } from "./removeFolderTree.ts";
 import { copyWorktreeIncludeFiles } from "./worktreeInclude.ts";
 import { isSameFolderIdentity, resolveActiveWorktreesDir } from "./worktreeRoots.ts";
 import {
@@ -3528,6 +3529,14 @@ export const make = Effect.fn("makeJjVcsWorkflow")(function* () {
           command: `jj workspace forget ${targetWorkspaceName}`,
           cwd: input.cwd,
           detail: "Workspace has uncommitted, untracked, or ignored files.",
+        });
+      }
+      if (yield* Effect.promise(() => holdsMount(targetLayout.realWorkspaceRoot))) {
+        return yield* new GitCommandError({
+          operation,
+          command: `jj workspace forget ${targetWorkspaceName}`,
+          cwd: input.cwd,
+          detail: "Another drive is mounted in the workspace.",
         });
       }
       // Verify ancestry against `trunk()` when available, or the local default

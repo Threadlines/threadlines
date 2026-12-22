@@ -22,7 +22,7 @@ import {
   recordingClearing,
   size,
 } from "./testKit.ts";
-import { countReasons, worktreeSource, type WorktreeSourceDeps } from "./worktrees.ts";
+import { countReasons, partIdOf, worktreeSource, type WorktreeSourceDeps } from "./worktrees.ts";
 
 const noGit = new GitCommandError({
   operation: "test",
@@ -129,7 +129,7 @@ describe("worktrees", () => {
               ["build", 6],
             ],
           ],
-          ["1 idle worktree", 10, [[b, 10]]],
+          ["1 idle worktree", 10, [[partIdOf(b), 10]]],
         ],
       );
     }),
@@ -148,10 +148,38 @@ describe("worktrees", () => {
         freedBytes: 6 * GB,
         clearedPartIds: ["build"],
         alsoShrinks: [
-          { itemId: "worktree-idle", partId: a, bytes: 3 * GB },
-          { itemId: "worktree-idle", partId: b, bytes: 3 * GB },
+          { itemId: "worktree-idle", partId: partIdOf(a), bytes: 3 * GB },
+          { itemId: "worktree-idle", partId: partIdOf(b), bytes: 3 * GB },
         ],
       });
+    }),
+  );
+
+  it.effect("name their kind when only one can come free, and clear no more than that", () =>
+    Effect.gen(function* () {
+      const { a, b, cleared, source, sizes } = yield* setUp();
+      // Packages whose files are all in use elsewhere too: nothing to gain.
+      const built = new Map(
+        [...sizes].map(([key, size]) => [
+          key,
+          {
+            ...size,
+            folders: size.folders?.map((folder) =>
+              folder.path.endsWith("node_modules") ? { ...folder, bytes: 0 } : folder,
+            ),
+          },
+        ]),
+      );
+      const { items } = yield* describeSource(source, built);
+      const row = items.find(({ item }) => item.id === "worktree-build-files")!.item;
+      assert.strictEqual(row.title, "Build files in 2 idle worktrees");
+      const offered = row.parts.map(({ id }) => id);
+      assert.deepStrictEqual(offered, ["build"]);
+      yield* clearSource(source, "worktree-build-files", built, offered);
+      assert.deepStrictEqual(cleared, [
+        { path: a, kinds: ["build"] },
+        { path: b, kinds: ["build"] },
+      ]);
     }),
   );
 
@@ -167,7 +195,7 @@ describe("worktrees", () => {
         previewIdle: Effect.succeed([]),
       }));
       assert.strictEqual(
-        (yield* clearSource(source, "worktree-build-files", sizes))?.status,
+        (yield* clearSource(source, "worktree-build-files", sizes, ["build"]))?.status,
         "skipped",
       );
       assert.strictEqual(
@@ -184,10 +212,10 @@ describe("worktrees", () => {
   it.effect("put away only the idle ones that were picked", () =>
     Effect.gen(function* () {
       const { b, used, stored, source, sizes } = yield* setUp();
-      const outcome = yield* clearSource(source, "worktree-idle", sizes, [b, used]);
+      const outcome = yield* clearSource(source, "worktree-idle", sizes, [b, used].map(partIdOf));
       assert.deepStrictEqual(stored, [b]);
       assert.strictEqual(outcome?.freedBytes, 10 * GB);
-      assert.deepStrictEqual(outcome?.clearedPartIds, [b]);
+      assert.deepStrictEqual(outcome?.clearedPartIds, [partIdOf(b)]);
       assert.deepStrictEqual(
         outcome?.alsoShrinks?.map(({ partId, bytes }) => [partId, bytes / GB]),
         [
@@ -315,10 +343,11 @@ describe("project folders", () => {
         [["one", "two"]],
       );
       const one = NodePath.join(home, "one");
-      assert.deepStrictEqual(yield* clearSource(source, "project-build-files", sizes, [one]), {
+      const picked = [partIdOf(one)];
+      assert.deepStrictEqual(yield* clearSource(source, "project-build-files", sizes, picked), {
         status: "done",
         freedBytes: 7 * GB,
-        clearedPartIds: [one],
+        clearedPartIds: picked,
       });
       assert.deepStrictEqual(asked, [one]);
     }),

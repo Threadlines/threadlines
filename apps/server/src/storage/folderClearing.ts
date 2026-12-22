@@ -10,6 +10,7 @@ import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import { readMountPoints } from "../vcs/removeFolderTree.ts";
 import { HOLDING_PREFIX, setAside } from "./removeFolder.ts";
 import type { RemoveFolder } from "./removeWorker.ts";
 
@@ -42,23 +43,39 @@ export const makeFolderClearing = (deps: {
   /** Folders that must never go, nor any folder around them. Null when they can't be read. */
   readonly keep: Effect.Effect<ReadonlyArray<string> | null>;
   readonly remove: RemoveFolder;
+  readonly readMounts?: () => Promise<ReadonlyArray<string>>;
 }): FolderClearing => {
   const forget = (note: string) =>
     Effect.promise(() => NodeFs.rm(note, { force: true }).catch(() => undefined));
 
-  const putBack = (holding: string, original: string) =>
+  const isThere = (target: string) =>
+    NodeFs.lstat(target).then(
+      () => true,
+      (cause: { code?: string }) => cause.code !== "ENOENT",
+    );
+
+  /** Forgets the folder once it is back. Until then the note is all that finds it again. */
+  const putBack = (holding: string, original: string, note: string) =>
     Effect.promise(async () => {
-      const taken = await NodeFs.lstat(original).then(
-        () => true,
-        () => false,
-      );
-      if (!taken) await NodeFs.rename(holding, original).catch(() => undefined);
-    });
+      if (!(await isThere(original))) {
+        await NodeFs.rename(holding, original).catch(() => undefined);
+      }
+      return isThere(holding);
+    }).pipe(
+      Effect.flatMap((stranded) =>
+        stranded
+          ? Effect.logWarning("storage.folder-not-put-back", { holding, original })
+          : forget(note),
+      ),
+    );
 
   const clear: FolderClearing["clear"] = (input) =>
     Effect.gen(function* () {
       const keep = yield* deps.keep;
-      if (keep === null) return "not-safe" as const;
+      const mounts = yield* Effect.promise(() =>
+        (deps.readMounts ?? readMountPoints)().catch(() => null),
+      );
+      if (keep === null || mounts === null) return "not-safe" as const;
       const note = NodePath.join(deps.notesDir, `${randomUUID()}.json`);
       const onlyLinks = input.onlyLinks === true;
       const original = NodePath.join(input.root, input.name);
@@ -67,6 +84,7 @@ export const makeFolderClearing = (deps: {
           root: input.root,
           name: input.name,
           keep,
+          mounts,
           record: async (holding, identity) => {
             await NodeFs.mkdir(deps.notesDir, { recursive: true, mode: 0o700 });
             await NodeFs.writeFile(
@@ -89,8 +107,7 @@ export const makeFolderClearing = (deps: {
       // What would not go is tried again at the next start.
       if (result.left > 0) {
         if (!onlyLinks) return "partly" as const;
-        yield* putBack(aside.holding, original);
-        yield* forget(note);
+        yield* putBack(aside.holding, original, note);
         return "not-safe" as const;
       }
       yield* forget(note);
@@ -118,8 +135,8 @@ export const makeFolderClearing = (deps: {
         identity: { dev: note.dev, ino: note.ino },
         onlyLinks: note.onlyLinks,
       });
-      if (result.left > 0 && note.onlyLinks) yield* putBack(note.holding, note.original);
-      if (result.left === 0 || note.onlyLinks) yield* forget(file);
+      if (result.left === 0) yield* forget(file);
+      else if (note.onlyLinks) yield* putBack(note.holding, note.original, file);
     }
   });
 

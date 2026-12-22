@@ -6,7 +6,11 @@ import * as NodePath from "node:path";
 
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
-import { findClearableFolders, newestChangeInFolders } from "./clearableFolders.ts";
+import {
+  findClearableFolders,
+  newestChangeInFolders,
+  readRealFolderIdentity,
+} from "./clearableFolders.ts";
 import { readMountPoints, removeFolderTree } from "./removeFolderTree.ts";
 
 const roots: string[] = [];
@@ -52,6 +56,8 @@ describe("findClearableFolders", () => {
           ...CARGO,
           ".venv/pyvenv.cfg",
           ".venv/lib/site.py",
+          // Every pip brings this one.
+          ".venv/lib/python3.12/site-packages/pip/_vendor/certifi/cacert.pem",
           ".next/server/app.js",
           "apps/web/.turbo/cache/x",
           "android/.gradle/8.0/x",
@@ -218,11 +224,13 @@ it.runIf(process.platform === "darwin")(
     execFileSync("hdiutil", ["attach", image, "-mountpoint", mounted, "-nobrowse"]);
     try {
       expect(await findClearableFolders(root, ["target/"], await readMountPoints())).toEqual([]);
-      expect(await removeFolderTree(NodePath.join(root, "target"))).toBe(false);
+      const target = NodePath.join(root, "target");
+      const identity = (await readRealFolderIdentity(target))!;
+      expect(await removeFolderTree(target, identity)).toBe(false);
       expect(await NodeFs.readdir(NodePath.join(root, "target"))).toHaveLength(3);
       // Also when nothing says that a volume is there, as on Windows.
       await NodeFs.writeFile(NodePath.join(mounted, "theirs"), "x");
-      expect(await removeFolderTree(NodePath.join(root, "target"), async () => [])).toBe(false);
+      expect(await removeFolderTree(target, identity, async () => [])).toBe(false);
       expect(await NodeFs.readdir(mounted)).toContain("theirs");
     } finally {
       execFileSync("hdiutil", ["detach", mounted, "-force"]);

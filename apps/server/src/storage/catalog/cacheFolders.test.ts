@@ -209,6 +209,16 @@ describe("download caches", () => {
     }),
   );
 
+  it.effect("does not take the home folder for a cache", () =>
+    Effect.gen(function* () {
+      const { home, source } = yield* setUp({
+        host: (at) => hostAt(at, "darwin", { UV_CACHE_DIR: at }),
+      });
+      put(NodePath.join(home, "archive-v1/photos.zip"));
+      assert.deepStrictEqual((yield* source.collect).requests, []);
+    }),
+  );
+
   it.effect("says when files were in use or would not go", () =>
     Effect.gen(function* () {
       const answers: Record<string, FolderCleared> = { http: "in-use", wheels: "cleared" };

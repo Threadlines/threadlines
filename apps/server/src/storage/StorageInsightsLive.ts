@@ -12,7 +12,7 @@ import { ChildProcessSpawner } from "effect/process";
 
 import { ServerConfig } from "../config.ts";
 import { DeviceService } from "../device/DeviceService.ts";
-import { readProcessRows } from "../diagnostics/ProcessDiagnostics.ts";
+import { readAllProcessRows } from "../diagnostics/ProcessDiagnostics.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { runWindowsPowerShellQuery } from "../preview/windowsPowerShellWorker.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -63,7 +63,8 @@ const make = Effect.gen(function* () {
   const run = makeRunTool(yield* ProcessRunner.make());
   const ask: AskPowerShell = (script, timeoutMs) =>
     Effect.promise(() => runWindowsPowerShellQuery(script, timeoutMs).catch(() => null));
-  const processes = readProcessRows().pipe(
+  // Started from anywhere, such as an emulator opened from Android Studio.
+  const processes = readAllProcessRows().pipe(
     Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     Effect.orElseSucceed(() => null),
   );

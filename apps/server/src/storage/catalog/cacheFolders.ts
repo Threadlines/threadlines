@@ -8,6 +8,7 @@ import * as NodeFs from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import type { StorageItem, StoragePart } from "@threadlines/contracts";
+import { isWorkspacePathAtOrInside } from "@threadlines/shared/worktreeUsage";
 import * as Effect from "effect/Effect";
 
 import type { ProcessRow } from "../../diagnostics/ProcessDiagnostics.ts";
@@ -257,6 +258,14 @@ const isFolder = (target: string) =>
     () => false,
   );
 
+/** A setting can name any folder. One with the user's own files in it is not a cache. */
+async function holdsHome(root: string, host: StorageHost): Promise<boolean> {
+  const [cache, home] = await Promise.all(
+    [root, host.home].map((path) => NodeFs.realpath(path).catch(() => NodePath.resolve(path))),
+  );
+  return isWorkspacePathAtOrInside(home!, cache!);
+}
+
 /** Below this a cache is not worth a line. */
 const WORTH_A_LINE = 10_000_000;
 
@@ -281,6 +290,7 @@ export function cacheFolderSource(
     for (const folder of folders) {
       for (const root of folder.roots(deps.host)) {
         if (!NodePath.isAbsolute(root) || !(await isFolder(root))) continue;
+        if (await holdsHome(root, deps.host)) continue;
         found.push({ folder, root });
         break;
       }

@@ -5,7 +5,17 @@ import * as NodePath from "node:path";
 
 import { afterEach, expect, it } from "vite-plus/test";
 
-import { parseMountPoints, readMountPoints, removeFolderTree } from "./removeFolderTree.ts";
+import { readRealFolderIdentity } from "./clearableFolders.ts";
+import {
+  parseMountPoints,
+  readMountPoints,
+  removeFolderTree as removeExpected,
+} from "./removeFolderTree.ts";
+
+const removeFolderTree = async (
+  folder: string,
+  readMounts?: () => Promise<ReadonlyArray<string>>,
+) => removeExpected(folder, (await readRealFolderIdentity(folder)) ?? "", readMounts);
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -49,6 +59,15 @@ it("leaves a folder another volume may be mounted in, however it is reached", as
     await removeFolderTree(NodePath.join(root, "aside"), () => Promise.reject(new Error("no"))),
   ).toBe(false);
   expect(await NodeFs.readdir(NodePath.join(root, "aside"))).toEqual(["deep"]);
+});
+
+it("leaves another folder that took the name", async () => {
+  const root = await makeRoot();
+  const expected = (await readRealFolderIdentity(NodePath.join(root, "aside")))!;
+  await NodeFs.rename(NodePath.join(root, "aside"), NodePath.join(root, "moved"));
+  await NodeFs.rename(NodePath.join(root, "theirs"), NodePath.join(root, "aside"));
+  expect(await removeExpected(NodePath.join(root, "aside"), expected)).toBe(false);
+  expect(await NodeFs.readdir(NodePath.join(root, "aside"))).toEqual(["keep"]);
 });
 
 it("reads mount points with spaces in them", async () => {

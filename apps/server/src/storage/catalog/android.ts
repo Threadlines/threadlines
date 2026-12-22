@@ -61,18 +61,25 @@ const folders = (target: string) =>
     () => [] as string[],
   );
 
-async function readEmulators(avdHome: string): Promise<Emulator[] | null> {
+/** `complete` is false when there may be one more, or one that can't be read. */
+async function readEmulators(
+  avdHome: string,
+): Promise<{ readonly emulators: ReadonlyArray<Emulator>; readonly complete: boolean }> {
   const names = await NodeFs.readdir(avdHome).catch((cause: { code?: string }) =>
     cause.code === "ENOENT" ? [] : null,
   );
-  if (names === null) return null;
+  if (names === null) return { emulators: [], complete: false };
   const emulators: Emulator[] = [];
+  let complete = true;
   for (const file of names) {
     if (!file.endsWith(".ini")) continue;
     const name = file.slice(0, -".ini".length);
     const ini = await text(NodePath.join(avdHome, file));
     const folder = ini === null ? null : setting(ini, /^path$/u);
-    if (!folder) continue;
+    if (!folder) {
+      complete = false;
+      continue;
+    }
     const config = await text(NodePath.join(folder, "config.ini"));
     const image = config === null ? null : setting(config, /^image\.sysdir\.1$/u);
     emulators.push({
@@ -82,7 +89,17 @@ async function readEmulators(avdHome: string): Promise<Emulator[] | null> {
       image: image ? slashes(image) : null,
     });
   }
-  return emulators;
+  return { emulators, complete };
+}
+
+/** The images no emulator uses, or none when one of them could be using any. */
+function unusedImages(
+  images: ReadonlyArray<SystemImage>,
+  { emulators, complete }: Awaited<ReturnType<typeof readEmulators>>,
+): ReadonlyArray<SystemImage> {
+  const used = new Set(emulators.map((emulator) => emulator.image));
+  if (!complete || used.has(null)) return [];
+  return images.filter((image) => !used.has(image.relative));
 }
 
 async function readImages(sdk: string): Promise<SystemImage[]> {
@@ -152,16 +169,13 @@ export function androidSource(deps: {
           break;
         }
       }
-      const emulators = await readEmulators(avdHome);
-      return { sdk, emulators, images: sdk ? await readImages(sdk) : [] };
+      const registered = await readEmulators(avdHome);
+      return { sdk, registered, images: sdk ? await readImages(sdk) : [] };
     });
-    if (found.sdk === null && !found.emulators?.length) return NOTHING;
     const { sdk, images } = found;
-    const emulators = found.emulators ?? [];
-    const used = new Set(emulators.map((emulator) => emulator.image));
-    // An emulator whose image is unknown could be using any of them.
-    const unusedKnown = found.emulators !== null && !used.has(null);
-    const unused = unusedKnown ? images.filter((image) => !used.has(image.relative)) : [];
+    const { emulators } = found.registered;
+    if (sdk === null && emulators.length === 0) return NOTHING;
+    const unused = unusedImages(images, found.registered);
 
     const emulatorKey = (emulator: Emulator) => `${EMULATORS}:${emulator.name}`;
     const imageKey = (image: SystemImage) => `${IMAGES}:${image.relative}`;
@@ -210,6 +224,10 @@ export function androidSource(deps: {
         if (rows === null) return skipped("Could not check whether an emulator is running.");
         if (rows.some(({ command }) => /sdkmanager|avdmanager/u.test(command))) {
           return skipped("The Android SDK manager is running.");
+        }
+        const now = yield* Effect.promise(() => readEmulators(avdHome));
+        if (unusedImages([image], now).length === 0) {
+          return skipped(`An emulator uses ${image.title} now.`);
         }
         const result = yield* deps.clearing.clear({ root: sdk!, name: image.relative });
         if (result === "in-use") return skipped(`${image.title} is in use.`);

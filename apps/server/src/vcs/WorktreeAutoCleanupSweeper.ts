@@ -120,7 +120,11 @@ function classifySkipReasonFromError(error: GitCommandError): string | null {
   if (/submodules/iu.test(detail)) {
     return "Contains initialized submodules; remove manually if no longer needed.";
   }
-  if (/Worktree is still in use|identity could not be verified/iu.test(detail)) {
+  if (
+    /Worktree is still in use|identity could not be verified|Another drive is mounted/iu.test(
+      detail,
+    )
+  ) {
     return detail;
   }
   if (
@@ -690,29 +694,29 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
                   .discardStandbysForCwd(entry.candidate.path)
                   .pipe(Effect.ignore);
               }
-              if (input.storage?.mode === null) {
-                const running = yield* Effect.promise(() =>
-                  readUserProcessCwds().catch(() => ({
-                    complete: false,
-                    cwds: new Map<number, string>(),
-                  })),
+              // Programs started outside Threadlines, such as a dev server in a terminal app.
+              const running = yield* Effect.promise(() =>
+                readUserProcessCwds().catch(() => ({
+                  complete: false,
+                  cwds: new Map<number, string>(),
+                })),
+              );
+              if (
+                !running.complete ||
+                [...running.cwds.values()].some((cwd) =>
+                  isWorkspacePathAtOrInside(cwd, latestRealPath),
+                )
+              ) {
+                return yield* makeWorktreeCleanupError(
+                  input.operation,
+                  entry.candidate.path,
+                  running.complete
+                    ? "Worktree is still in use by a running program."
+                    : "Worktree is still in use, or Threadlines could not check that it isn't.",
                 );
-                if (
-                  !running.complete ||
-                  [...running.cwds.values()].some((cwd) =>
-                    isWorkspacePathAtOrInside(cwd, latestRealPath),
-                  )
-                ) {
-                  return yield* makeWorktreeCleanupError(
-                    input.operation,
-                    entry.candidate.path,
-                    running.complete
-                      ? "Worktree is still in use by a running program."
-                      : "Worktree is still in use, or Threadlines could not check that it isn't.",
-                  );
-                }
-                return;
               }
+              // The user asked for this one, whatever the settings say.
+              if (input.storage?.mode === null) return;
               // Last, because everything above takes time to answer.
               const latestSettings = yield* readSettings;
               if (

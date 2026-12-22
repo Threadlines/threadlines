@@ -102,6 +102,28 @@ describe("Android", () => {
     }),
   );
 
+  it.effect("offers and deletes no image while an emulator's own file can't be read", () =>
+    Effect.gen(function* () {
+      const { avd, asked, source, sizes } = yield* setUp();
+      const collected = yield* source.collect;
+      // A folder in its place can't be read as a file.
+      NodeFs.mkdirSync(NodePath.join(avd, "Old_phone.ini"));
+      const cleared = yield* collected.clear({
+        itemId: "android-images",
+        partIds: null,
+        sizes,
+        progress: () => Effect.void,
+      })!;
+      assert.strictEqual(cleared.status, "skipped");
+      assert.deepStrictEqual(asked, []);
+      const { items } = yield* describeSource(source, sizes);
+      assert.deepStrictEqual(
+        items.map(({ item }) => item.id),
+        ["android-emulators"],
+      );
+    }),
+  );
+
   it.effect("keeps an emulator that runs or that a thread has", () =>
     Effect.gen(function* () {
       for (const options of [

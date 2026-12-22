@@ -13,7 +13,12 @@ import { isWorkspacePathAtOrInside } from "@threadlines/shared/worktreeUsage";
 
 import type { BuildFilesKind } from "./WorktreeBuildFiles.ts";
 import { PlainFs } from "./plainFs.ts";
-import { holdsPersonalFile, TOOL_FOLDERS } from "./rebuildableIgnoredPaths.ts";
+import {
+  holdsPatchEdits,
+  holdsPersonalFile,
+  isToolSettings,
+  TOOL_FOLDERS,
+} from "./rebuildableIgnoredPaths.ts";
 
 /** What each package manager leaves in the `node_modules` it filled. */
 export const NODE_PACKAGE_MARKERS: ReadonlyArray<string> = [
@@ -38,7 +43,7 @@ const CARGO_FILES: ReadonlySet<string> = new Set([
 const NOTE = /\.(?:md|markdown|txt|rtf|docx?|odt|pages|pdf|csv|xlsx?|numbers|key)$/iu;
 
 /** Settings with passwords in them, and the `.git` file of a worktree someone made in here. */
-const isAlsoKept = (name: string) => name.toLowerCase() === "gradle.properties" || name === ".git";
+const isAlsoKept = (name: string) => isToolSettings(name) || name === ".git";
 
 /** A folder that needs installing again once it is gone, and how to see that it was. */
 export interface PackageRoot {
@@ -96,14 +101,6 @@ async function firstMarker(
 async function filesIn(folder: string): Promise<ReadonlyArray<string>> {
   const entries = await PlainFs.readdir(folder, { withFileTypes: true });
   return entries.filter((entry) => !entry.isDirectory()).map((entry) => entry.name);
-}
-
-async function holdsPatchEdits(nodeModules: string): Promise<boolean> {
-  try {
-    return (await PlainFs.readdir(NodePath.join(nodeModules, ".pnpm_patches"))).length > 0;
-  } catch (cause) {
-    return (cause as NodeJS.ErrnoException).code !== "ENOENT";
-  }
 }
 
 const nameOf = (relative: string) => relative.slice(relative.lastIndexOf("/") + 1);

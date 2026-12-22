@@ -511,11 +511,15 @@ export interface ProjectionSnapshotQueryShape {
     path: string,
   ) => Effect.Effect<boolean, ProjectionRepositoryError>;
 
-  /** Only replay setup for checkouts where the thread previously started it. */
+  /**
+   * Only replay setup for checkouts where the thread previously started it. With
+   * `commandHash`, one known to have run another command doesn't count.
+   */
   readonly hasStartedWorktreeSetup?: (
     threadId: string,
     worktreePath: string,
     scriptId: string,
+    commandHash?: string | null,
   ) => Effect.Effect<boolean, ProjectionRepositoryError>;
 
   /**

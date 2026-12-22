@@ -429,7 +429,8 @@ export function makeClearedWorktrees(stateDir: string) {
     const left: MovedFolder[] = [];
     if (waiting.length > 0) {
       for (const folder of waiting) {
-        if (!(await removeFolderTree(folder.holding, readMounts, remove))) left.push(folder);
+        const gone = await removeFolderTree(folder.holding, folder.identity, readMounts, remove);
+        if (!gone) left.push(folder);
       }
       await update(worktreePath, (now) =>
         now === null ? null : { ...now, folders: [...left, ...unknown] },

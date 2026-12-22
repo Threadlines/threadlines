@@ -48,6 +48,8 @@ export async function setAside(input: {
   readonly name: string;
   /** The home folder, project folders and Threadlines' own. */
   readonly keep: ReadonlyArray<string>;
+  /** Real paths where volumes are mounted. A clear never reaches into one. */
+  readonly mounts: ReadonlyArray<string>;
   /** Told the holding name before the rename, to be found again after a crash. */
   readonly record: (holding: string, identity: FolderIdentity) => Promise<void>;
 }): Promise<SetAside> {
@@ -69,6 +71,7 @@ export async function setAside(input: {
   if ((await NodeFs.realpath(target)) !== target) return { ok: false, reason: "not-safe" };
   const parent = await identityOf(NodePath.dirname(target)).catch(() => null);
   if (parent === null || parent.dev !== identity.dev) return { ok: false, reason: "not-safe" };
+  if (input.mounts.some((mount) => inside(target, mount))) return { ok: false, reason: "not-safe" };
   for (const kept of input.keep) {
     const real = await NodeFs.realpath(kept).catch(() => NodePath.resolve(kept));
     if (inside(target, real)) return { ok: false, reason: "not-safe" };

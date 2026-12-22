@@ -595,7 +595,12 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
         const setupRan =
           script !== null && owner !== undefined && projectionSnapshotQuery.hasStartedWorktreeSetup
             ? yield* projectionSnapshotQuery
-                .hasStartedWorktreeSetup(owner.threadId, worktree.path, script.id)
+                .hasStartedWorktreeSetup(
+                  owner.threadId,
+                  worktree.path,
+                  script.id,
+                  setupHash(script.command),
+                )
                 .pipe(Effect.orElseSucceed(() => false))
             : false;
 

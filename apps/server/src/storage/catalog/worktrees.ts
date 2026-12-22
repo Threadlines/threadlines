@@ -4,6 +4,7 @@
  * idle ones, idle ones to put away whole, and empty folders Git for Windows
  * left behind.
  */
+import { createHash } from "node:crypto";
 import * as NodeFs from "node:fs/promises";
 import * as NodePath from "node:path";
 
@@ -47,6 +48,10 @@ const treeKey = (path: string) => `worktree:${path}`;
 const strayKey = (path: string) => `stray:${path}`;
 const projectKey = (path: string) => `project-build:${path}`;
 const same = normalizeFilesystemPathForComparison;
+
+/** What a client sends back to name one worktree or project. Paths never come from it. */
+export const partIdOf = (path: string) =>
+  createHash("sha256").update(path).digest("hex").slice(0, 24);
 
 export interface IdleWorktree {
   readonly path: string;
@@ -191,7 +196,7 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
                 .map((folder) => folder.size?.bytes),
             ) ?? 0;
           freed += bytes;
-          alsoShrinks.push({ itemId: IDLE, partId: tree.path, bytes });
+          alsoShrinks.push({ itemId: IDLE, partId: partIdOf(tree.path), bytes });
         }
         const message = countReasons(reasons);
         if (cleared === 0) return skipped(message ?? "There was nothing to clear.");
@@ -207,7 +212,7 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
       Effect.gen(function* () {
         const paths = idle
           .map((tree) => tree.path)
-          .filter((path) => partIds === null || partIds.has(path));
+          .filter((path) => partIds === null || partIds.has(partIdOf(path)));
         if (paths.length === 0) return skipped("None of these is idle any more.");
         const result = yield* deps.storeIdle({ paths }).pipe(Effect.orElseSucceed(() => null));
         if (result === null) return failedOutcome("Threadlines could not check these worktrees.");
@@ -222,7 +227,7 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
         return {
           status: "done",
           freedBytes: sumBytes(gone.map((path) => sizes.get(treeKey(path))?.bytes)),
-          clearedPartIds: gone,
+          clearedPartIds: gone.map(partIdOf),
           alsoShrinks: clearable
             .filter((tree) => gone.includes(tree.path))
             .flatMap((tree) =>
@@ -264,13 +269,13 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
         const reasons: string[] = [];
         for (const project of projects) {
           if (project.blocked !== null || project.folders.length === 0) continue;
-          if (partIds !== null && !partIds.has(project.path)) continue;
+          if (partIds !== null && !partIds.has(partIdOf(project.path))) continue;
           const result = yield* deps.buildFiles.clearProject({ path: project.path });
           if (result.status !== "cleared") {
             reasons.push(result.reason);
             continue;
           }
-          clearedPartIds.push(project.path);
+          clearedPartIds.push(partIdOf(project.path));
           for (const folder of result.folders) {
             freed += sizes.get(projectKey(folder))?.bytes ?? 0;
           }
@@ -385,7 +390,8 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
               detail:
                 "From worktrees nobody used for 7 days. The next setup or build makes them again.",
               bytes: buildFiles,
-              parts: parts.length > 1 ? parts : [],
+              // Also when there is one, so that a clear takes what the row named and no more.
+              parts,
               ...estimate,
             },
             lineIds: [LINE_IDLE_BUILD],
@@ -419,7 +425,7 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
               bytes: idleBytes,
               parts: idle
                 .map((tree) => ({
-                  id: tree.path,
+                  id: partIdOf(tree.path),
                   title: tree.branch ? `${tree.projectTitle}, ${tree.branch}` : tree.projectTitle,
                   bytes: bytesOf(tree),
                   selectable: true,
@@ -439,22 +445,23 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
           });
         }
 
-        const parts: StoragePart[] = projects
-          .filter((project) => project.blocked === null && project.folders.length > 0)
-          .map((project) => ({
-            id: project.path,
-            title: project.projectTitle,
-            bytes: sumBytes(
-              project.folders.map((folder) => sizes.get(projectKey(folder.path))?.bytes),
-            ),
-            selectable: true,
-          }));
+        const offered = projects.filter(
+          (project) => project.blocked === null && project.folders.length > 0,
+        );
+        const projectSize = (project: WorktreeBuildFilesSurvey) =>
+          sumBytes(project.folders.map((folder) => sizes.get(projectKey(folder.path))?.bytes));
+        const parts: StoragePart[] = offered.map((project) => ({
+          id: partIdOf(project.path),
+          title: project.projectTitle,
+          bytes: projectSize(project),
+          selectable: true,
+        }));
         const projectBytes = sumBytes(parts.map((part) => part.bytes));
         if (projectBytes !== null && projectBytes >= 10_000_000) {
           line(
             LINE_PROJECTS,
             "Build files in your project folders",
-            sumBytes(parts.filter((part) => !elsewhere.has(part.id)).map((part) => part.bytes)),
+            sumBytes(offered.filter(here).map(projectSize)),
           );
           items.push({
             item: {
@@ -488,7 +495,7 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
         switch (itemId) {
           case BUILD: {
             const kinds = (["packages", "build"] as const).filter(
-              (kind) => partIds === null || partIds.has(kind),
+              (kind) => partIds?.has(kind) === true,
             );
             return clearBuildFiles(kinds, sizes, progress).pipe(
               Effect.map((outcome) =>

@@ -41,11 +41,13 @@ const setUp = Effect.gen(function* () {
   const make = (options?: {
     readonly keep?: ReadonlyArray<string> | null;
     readonly remove?: RemoveFolder;
+    readonly mounts?: ReadonlyArray<string>;
   }) =>
     makeFolderClearing({
       notesDir,
       keep: Effect.succeed(options?.keep === undefined ? [] : options.keep),
       remove: options?.remove ?? removeHere,
+      ...(options?.mounts ? { readMounts: async () => options.mounts! } : {}),
     });
   const notes = () => (NodeFs.existsSync(notesDir) ? NodeFs.readdirSync(notesDir) : []);
   const mine = () => NodeFs.readFileSync(NodePath.join(outside, "mine.txt"), "utf8");
@@ -108,6 +110,20 @@ describe("clearing a folder", () => {
       assert.strictEqual(yield* make().clear({ root, name: "nothing" }), "missing");
       assert.isTrue(NodeFs.existsSync(NodePath.join(project, "file")));
       assert.isTrue(NodeFs.existsSync(base));
+      assert.deepStrictEqual(notes(), []);
+    }),
+  );
+
+  it.effect("leaves a folder whole when another one is mounted inside", () =>
+    Effect.gen(function* () {
+      const { root, make, notes } = yield* setUp;
+      const mounted = NodePath.join(root, "data", "mounted");
+      put(NodePath.join(mounted, "file"));
+      assert.strictEqual(
+        yield* make({ mounts: [mounted] }).clear({ root, name: "data" }),
+        "not-safe",
+      );
+      assert.isTrue(NodeFs.existsSync(NodePath.join(mounted, "file")));
       assert.deepStrictEqual(notes(), []);
     }),
   );
@@ -175,6 +191,29 @@ describe("after a restart", () => {
       assert.deepStrictEqual(NodeFs.readdirSync(root), ["data"]);
       assert.isTrue(NodeFs.existsSync(NodePath.join(root, "data", "new")));
       assert.deepStrictEqual(notes(), []);
+    }),
+  );
+
+  it.effect("remembers a folder it could not put back, until it can", () =>
+    Effect.gen(function* () {
+      const { root, make, notes } = yield* setUp;
+      put(NodePath.join(root, "stray", "work.txt"), "mine");
+      const taken: RemoveFolder = () =>
+        Effect.sync(() => {
+          put(NodePath.join(root, "stray", "new"));
+          return { left: 1 };
+        });
+      const clear = make({ remove: taken }).clear({ root, name: "stray", onlyLinks: true });
+      assert.strictEqual(yield* clear, "not-safe");
+      assert.strictEqual(notes().length, 1);
+
+      yield* make().recover;
+      assert.strictEqual(notes().length, 1);
+      NodeFs.renameSync(NodePath.join(root, "stray"), NodePath.join(root, "moved"));
+      yield* make().recover;
+      assert.deepStrictEqual(notes(), []);
+      const work = NodePath.join(root, "stray", "work.txt");
+      assert.strictEqual(NodeFs.readFileSync(work, "utf8"), "mine");
     }),
   );
 

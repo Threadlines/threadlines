@@ -11,6 +11,7 @@ import { isWorkspacePathAtOrInside } from "@threadlines/shared/worktreeUsage";
 
 import { type FolderIdentity, removeTree, type RemoveResult } from "../storage/removeFolder.ts";
 import { PlainFs } from "./plainFs.ts";
+import { isSameFolderIdentity } from "./worktreeRoots.ts";
 
 /** Deletes a folder if it is still this one. The server has it done in another process. */
 export type RemoveHolding = (target: string, identity: FolderIdentity) => Promise<RemoveResult>;
@@ -49,16 +50,30 @@ export async function readMountPoints(
   });
 }
 
+/** Whether deleting a folder would reach into another volume, or that can't be ruled out. */
+export async function holdsMount(
+  folder: string,
+  readMounts: () => Promise<ReadonlyArray<string>> = readMountPoints,
+): Promise<boolean> {
+  try {
+    const real = await PlainFs.realpath(folder);
+    return (await readMounts()).some((mount) => isWorkspacePathAtOrInside(mount, real));
+  } catch {
+    return true;
+  }
+}
+
 /**
  * True once the folder is gone. Links inside it, junctions included, go without
  * being followed. False when it is a link itself, when another volume is
  * mounted in it or that can't be ruled out, and when something in it is locked.
  * It can then be half deleted, and is safe to try again.
  *
- * The caller has already made sure this is the folder it means to delete.
+ * `expected` is the `dev:ino:birthtimeMs` of the folder the caller means.
  */
 export async function removeFolderTree(
   folder: string,
+  expected: string,
   readMounts: () => Promise<ReadonlyArray<string>> = readMountPoints,
   remove: RemoveHolding = removeTree,
 ): Promise<boolean> {
@@ -69,9 +84,9 @@ export async function removeFolderTree(
   if (info === undefined) return false;
   try {
     if (info.isSymbolicLink() || !info.isDirectory()) return false;
-    const real = await PlainFs.realpath(folder);
-    const mounts = await readMounts();
-    if (mounts.some((mount) => isWorkspacePathAtOrInside(mount, real))) return false;
+    const found = `${info.dev}:${info.ino}:${info.birthtime.getTime()}`;
+    if (!isSameFolderIdentity(expected, found)) return false;
+    if (await holdsMount(folder, readMounts)) return false;
     const { left } = await remove(folder, { dev: String(info.dev), ino: String(info.ino) });
     return left === 0;
   } catch {

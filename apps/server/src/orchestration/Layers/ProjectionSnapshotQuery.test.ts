@@ -2455,6 +2455,29 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
         assert.equal(yield* snapshotQuery.isThreadWorkspacePathInUse("/tmp/cwd-archived"), true);
         assert.equal(yield* snapshotQuery.isThreadWorkspacePathInUse("/tmp/wt-deleted"), false);
         assert.equal(yield* snapshotQuery.isThreadWorkspacePathInUse("/tmp/unused"), false);
+
+        const insertSetup = (id: string, worktreePath: string, extra: object) => {
+          const payload = JSON.stringify({ worktreePath, scriptId: "setup", ...extra });
+          return sql`
+            INSERT INTO projection_thread_activities (
+              activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at
+            )
+            VALUES (
+              ${id}, 'thread-active-ctx', NULL, 'info', 'setup-script.started', 'Setup',
+              ${payload}, '2026-02-24T00:00:06.000Z'
+            )
+          `;
+        };
+        yield* insertSetup("setup-new", "/tmp/new", { commandHash: "a" });
+        yield* insertSetup("setup-old", "/tmp/old", {});
+        const ran = (path: string, script: string, hash?: string) =>
+          snapshotQuery.hasStartedWorktreeSetup!("thread-active-ctx", path, script, hash);
+        assert.equal(yield* ran("/tmp/new", "setup"), true);
+        assert.equal(yield* ran("/tmp/new", "setup", "a"), true);
+        assert.equal(yield* ran("/tmp/new", "setup", "b"), false);
+        assert.equal(yield* ran("/tmp/new", "other", "a"), false);
+        // From before the command was recorded.
+        assert.equal(yield* ran("/tmp/old", "setup", "b"), true);
       }),
   );
 

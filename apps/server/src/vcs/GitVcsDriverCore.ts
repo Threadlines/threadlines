@@ -77,6 +77,7 @@ import {
 } from "../git/remoteRefs.ts";
 import { PlainFs } from "./plainFs.ts";
 import { findPackageRoots, type PackageRoot } from "./clearableFolders.ts";
+import { holdsMount } from "./removeFolderTree.ts";
 import { makeStoredWorktrees } from "./storedWorktrees.ts";
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -9693,6 +9694,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               input.cwd,
               ["worktree", "remove", target.resolvedPath],
               "Worktree has uncommitted, untracked, submodule, or ignored files.",
+            );
+          }
+          if (yield* Effect.promise(() => holdsMount(target.resolvedPath))) {
+            return yield* createGitCommandError(
+              "GitVcsDriver.removeWorktree.requireClean",
+              input.cwd,
+              ["worktree", "remove", target.resolvedPath],
+              "Another drive is mounted in the worktree.",
             );
           }
           const shipped =
