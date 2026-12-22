@@ -555,7 +555,8 @@ export function makeClearedWorktrees(stateDir: string) {
     },
     /**
      * Windows says no to renaming a folder while a program stands in it or has
-     * something open inside. Moves the worktree aside and straight back.
+     * something open inside, though not while one only runs from there. Moves
+     * the worktree aside and straight back.
      * Recorded first, so a crash in between is undone at the next start.
      */
     isFolderFree: async (input: {

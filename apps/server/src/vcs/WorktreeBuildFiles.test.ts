@@ -234,7 +234,9 @@ async function makeFixture(options: FixtureOptions = {}) {
   };
   const makeRuntime = (service: WorktreeBuildFilesLiveOptions = {}) => {
     const runtime = ManagedRuntime.make(
-      makeWorktreeAutoCleanupSweeperLive(quiet).pipe(
+      makeWorktreeAutoCleanupSweeperLive({
+        readUserProcessCwds: service.readUserProcessCwds ?? quiet.readUserProcessCwds,
+      }).pipe(
         Layer.provideMerge(makeWorktreeBuildFilesLive({ ...quiet, ...service })),
         Layer.provideMerge(
           Layer.effect(
@@ -471,6 +473,57 @@ describe("WorktreeBuildFiles", () => {
     expect(await exists(NodePath.join(target, "README.md"))).toBe(true);
     expect(await f.leftovers(target)).toEqual([]);
   }, 60_000);
+
+  // Windows lets a folder move while a program in it runs, and pnpm's files have
+  // other names elsewhere, so neither a refused move nor a leftover file tells.
+  it.runIf(process.platform === "win32")(
+    "leaves folders alone while a program inside them runs",
+    async () => {
+      const { readUserProcessCwdsStrict } = await import("../preview/processCwd.ts");
+      const f = await makeFixture({ service: { readUserProcessCwds: readUserProcessCwdsStrict } });
+      const used = await f.add("used", PACKAGES);
+      const idle = await f.add("idle", PACKAGES);
+      await put(f.repo, CARGO);
+      const stored = NodePath.join(f.base, "tool.exe");
+      await NodeFs.copyFile(process.execPath, stored);
+      const inWorktree = NodePath.join(used, "node_modules/a/tool.exe");
+      const inProject = NodePath.join(f.repo, "target/debug/tool.exe");
+      await NodeFs.link(stored, inWorktree);
+      await NodeFs.link(stored, NodePath.join(idle, "node_modules/a/tool.exe"));
+      await NodeFs.copyFile(process.execPath, inProject);
+      for (const target of [used, idle]) await age(target);
+      const programs = [inWorktree, inProject].map((file) =>
+        spawn(file, ["-e", "console.log(1); setInterval(() => {}, 1000)"], {
+          cwd: f.base,
+          stdio: ["ignore", "pipe", "ignore"],
+        }),
+      );
+      try {
+        for (const { stdout } of programs) {
+          await new Promise((resolve) => stdout.once("data", resolve));
+        }
+        const inUse = { status: "skipped", reason: "In use by a running program." };
+        expect(await f.clear(used)).toMatchObject(inUse);
+        expect(await f.clearProject(f.repo)).toMatchObject(inUse);
+        expect(await f.run(f.sweeper.storeIdle({ paths: [used] }))).toMatchObject({
+          removedCount: 0,
+          skipped: [{ path: used, reason: "Worktree is still in use by a running program." }],
+        });
+        expect(await exists(NodePath.join(used, "node_modules/a/index.js"))).toBe(true);
+        expect(await exists(NodePath.join(f.repo, "target/debug/app"))).toBe(true);
+        // The same file, but nothing runs from here.
+        expect(await f.clear(idle)).toMatchObject({ status: "cleared" });
+      } finally {
+        for (const program of programs) {
+          program.kill();
+          await new Promise((resolve) => program.once("exit", resolve));
+        }
+      }
+      expect(await f.clear(used)).toMatchObject({ status: "cleared" });
+      expect(await f.clearProject(f.repo)).toMatchObject({ status: "cleared" });
+    },
+    120_000,
+  );
 
   it("asks Windows whether the worktree itself can move, and stops when it can't", async () => {
     const asked: string[] = [];

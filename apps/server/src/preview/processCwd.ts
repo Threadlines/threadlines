@@ -8,8 +8,12 @@ import * as NodeFs from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import type { PreviewLocalServer } from "@threadlines/contracts";
+import { resolveWindowsSystemExecutable } from "@threadlines/shared/shell";
+
+import { runWindowsPowerShellQuery } from "./windowsPowerShellWorker.ts";
 
 const CWD_LOOKUP_TIMEOUT_MS = 3_000;
+const PROGRAMS_TIMEOUT_MS = 15_000;
 
 /**
  * Where this server's helper programs run. In its own folder, which can be a
@@ -224,17 +228,82 @@ async function isLinuxProcessWithoutProject(
   return stat === null || /\) [ZXx] /u.test(stat) || /^\d+ \(systemd\) \S 1 /u.test(stat);
 }
 
+// Escaped, because the session prints in the PC's old code page, which has no
+// room for most names.
+const WINDOWS_PROGRAMS_SCRIPT =
+  "Get-CimInstance Win32_Process -Property ProcessId,ExecutablePath -ErrorAction Stop | Where-Object { $_.ExecutablePath } | ForEach-Object { [string]$_.ProcessId + '|' + [uri]::EscapeDataString($_.ExecutablePath) }";
+
+/** Each process's program file, from `<pid>|<escaped path>` lines. */
+export function parseWindowsPrograms(output: string): Map<number, string> {
+  const programs = new Map<number, string>();
+  for (const line of output.split("\n")) {
+    const match = /^(\d+)\|(\S+)$/u.exec(line.trim());
+    if (match) programs.set(Number(match[1]), decodeURIComponent(match[2]!));
+  }
+  return programs;
+}
+
+/**
+ * Windows doesn't say where a program works, but it refuses to move a folder
+ * one stands in. It does not refuse for a program that only runs from there:
+ * the folder moves, and then everything but the running file gets deleted.
+ */
+async function readWindowsPrograms(): Promise<StrictProcessCwdsResult> {
+  const output =
+    (await runWindowsPowerShellQuery(WINDOWS_PROGRAMS_SCRIPT, PROGRAMS_TIMEOUT_MS)) ||
+    (await run(resolveWindowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe"), [
+      "-NoLogo",
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      WINDOWS_PROGRAMS_SCRIPT,
+    ]));
+  const programs = parseWindowsPrograms(output ?? "");
+  // Windows gives the path a program was started by, such as a short name or
+  // one through a junction.
+  const real = new Map<string, string>();
+  await Promise.all(
+    [...new Set(programs.values())].map(async (path) => {
+      real.set(path, await NodeFs.realpath(path).catch(() => path));
+    }),
+  );
+  return {
+    // This server is always among them. The few without a path are Windows' own.
+    complete: programs.has(process.pid),
+    cwds: new Map([...programs].map(([pid, path]) => [pid, real.get(path)!])),
+  };
+}
+
+const run = (command: string, args: ReadonlyArray<string>) =>
+  new Promise<string | null>((resolve) => {
+    execFile(
+      command,
+      [...args],
+      {
+        cwd: HELPER_CWD,
+        encoding: "utf8",
+        timeout: PROGRAMS_TIMEOUT_MS,
+        maxBuffer: 32_000_000,
+        windowsHide: true,
+      },
+      (error, stdout) => {
+        const exitedWithCode = typeof (error as { code?: unknown } | null)?.code === "number";
+        resolve(error !== null && (!exitedWithCode || error.killed === true) ? null : stdout);
+      },
+    );
+  });
+
 /**
  * The working directory of every process this user runs, so work started
- * outside Threadlines is seen too. `complete: false` when one of them can't be
- * read. Empty on Windows, which doesn't expose working directories. Leaves out
- * the short git commands this server runs in projects all day.
+ * outside Threadlines is seen too. On Windows, which doesn't expose those, the
+ * program file of each process instead. `complete: false` when one of them
+ * can't be read. Leaves out the short git commands this server runs in
+ * projects all day.
  */
 export async function readUserProcessCwdsStrict(): Promise<StrictProcessCwdsResult> {
+  if (process.platform === "win32") return readWindowsPrograms();
   const uid = process.getuid?.();
-  if (process.platform === "win32" || uid === undefined) {
-    return { complete: true, cwds: new Map() };
-  }
+  if (uid === undefined) return { complete: true, cwds: new Map() };
   if (process.platform === "linux") {
     const cwds = new Map<number, string>();
     let complete = true;
@@ -255,18 +324,6 @@ export async function readUserProcessCwdsStrict(): Promise<StrictProcessCwdsResu
     }
     return { complete, cwds };
   }
-  const run = (command: string, args: ReadonlyArray<string>) =>
-    new Promise<string | null>((resolve) => {
-      execFile(
-        command,
-        [...args],
-        { cwd: HELPER_CWD, encoding: "utf8", timeout: 15_000, maxBuffer: 32_000_000 },
-        (error, stdout) => {
-          const exitedWithCode = typeof (error as { code?: unknown } | null)?.code === "number";
-          resolve(error !== null && (!exitedWithCode || error.killed === true) ? null : stdout);
-        },
-      );
-    });
   const listed = await run("ps", ["-U", String(uid), "-o", "pid=,stat="]);
   const open = await run("lsof", ["-a", "-u", String(uid), "-d", "cwd", "-FRcn"]);
   if (listed === null || open === null) return { complete: false, cwds: new Map() };

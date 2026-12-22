@@ -529,7 +529,8 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
           });
           const rename = options?.rename ? { rename: options.rename } : {};
           // Never for a project's own folder, which the user can have open
-          // anywhere. Windows says no to moving a `target` that is in use.
+          // anywhere. Windows says no to moving a `target` with a file open in
+          // it. A program that runs from there was looked for before.
           if (
             platform === "win32" &&
             !input.isProject &&
