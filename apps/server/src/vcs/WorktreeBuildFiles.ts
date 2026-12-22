@@ -37,6 +37,13 @@ export type ClearWorktreeResult =
   | { readonly status: "cleared"; readonly path: string; readonly folders: ReadonlyArray<string> }
   | { readonly status: "skipped" | "failed"; readonly path: string; readonly reason: string };
 
+export interface ClearProjectInput {
+  /** A project's main checkout. */
+  readonly path: string;
+  /** The folders the user was shown, as in `surveyProjects`. Any other stays. */
+  readonly folders: ReadonlyArray<string>;
+}
+
 export interface WorktreeBuildFilesShape {
   /**
    * Every worktree of the open projects, wherever it is on disk. Reads Git and
@@ -47,8 +54,8 @@ export interface WorktreeBuildFilesShape {
   readonly clear: (input: ClearWorktreeInput) => Effect.Effect<ClearWorktreeResult>;
   /** The main checkouts of the open projects, with only their Rust `target` folders in `folders`. */
   readonly surveyProjects: Effect.Effect<ReadonlyArray<WorktreeBuildFilesSurvey>, GitCommandError>;
-  /** The user confirmed it. `path` is a project's main checkout. */
-  readonly clearProject: (input: { readonly path: string }) => Effect.Effect<ClearWorktreeResult>;
+  /** The user confirmed it. Checks everything again first. */
+  readonly clearProject: (input: ClearProjectInput) => Effect.Effect<ClearWorktreeResult>;
   /**
    * False when a program stands in the worktree, on Windows, where nothing else
    * tells. Elsewhere always true: the working directories of programs do.

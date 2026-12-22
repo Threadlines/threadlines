@@ -26,6 +26,7 @@ import { ProviderService } from "../provider/Services/ProviderService.ts";
 import { makeRemoveWorker } from "../storage/removeWorker.ts";
 import { GitVcsDriver } from "./GitVcsDriver.ts";
 import {
+  type ClearProjectInput,
   type ClearWorktreeResult,
   WorktreeBuildFiles,
   type WorktreeBuildFilesShape,
@@ -661,7 +662,7 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
       });
 
     const clearProjectChecked = (
-      input: { readonly path: string },
+      input: ClearProjectInput,
       realPath: string,
       moved: (result: ClearWorktreeResult) => void,
     ): Effect.Effect<ClearWorktreeResult, GitCommandError> =>
@@ -678,7 +679,13 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
         if (!checkout) return skipped("Not the main folder of an open project.");
         const inspected = yield* inspectProject(checkout, usage);
         if (inspected.blocked !== null) return skipped(inspected.blocked);
-        const folders = yield* readIdentities(realPath, inspected.folders);
+        const shown = new Set(input.folders.map(normalizeFilesystemPathForComparison));
+        const folders = yield* readIdentities(
+          realPath,
+          inspected.folders.filter(({ path }) =>
+            shown.has(normalizeFilesystemPathForComparison(NodePath.join(realPath, path))),
+          ),
+        );
         if (folders.length === 0) return skipped(NOTHING_LEFT);
         const paths = folders.map((folder) => NodePath.join(realPath, folder.path));
         const builtMs = yield* Effect.promise(() => newestChangeInFolders(paths, Infinity));

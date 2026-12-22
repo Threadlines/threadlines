@@ -413,7 +413,8 @@ describe("project folders", () => {
             project(at, "one"),
             {
               ...project(at, "two"),
-              folders: ["target", "sub/target"].map((name) => ({
+              // The last one has no size: it is newer than the scan.
+              folders: ["target", "sub/target", "new/target"].map((name) => ({
                 path: NodePath.join(at, "two", name),
                 kind: "build" as const,
               })),
@@ -421,12 +422,10 @@ describe("project folders", () => {
             { ...project(at, "busy"), blocked: "cargo is running." },
           ]),
           clear: () => assert.fail("cleared"),
-          clearProject: ({ path }) =>
+          clearProject: ({ path, folders }) =>
             Effect.sync((): ClearWorktreeResult => {
-              asked.push(path);
-              // The second is new since the scan.
-              const folders = ["target", "new/target"].map((name) => NodePath.join(path, name));
-              return { status: "cleared", path, folders };
+              asked.push(...folders);
+              return { status: "cleared", path, folders: [NodePath.join(path, "target")] };
             }),
         },
         previewIdle: Effect.succeed([]),
@@ -443,8 +442,7 @@ describe("project folders", () => {
         items.map(({ item }) => item.parts.map(({ title }) => title)),
         [["one", "two"]],
       );
-      const one = NodePath.join(home, "one");
-      const picked = [partIdOf(one)];
+      const picked = [partIdOf(NodePath.join(home, "one"))];
       const outcome = yield* clearSource(source, "project-build-files", sizes, picked);
       assert.strictEqual(outcome?.freedBytes, 7 * GB);
       assert.deepStrictEqual(outcome?.clearedPartIds, picked);
@@ -453,7 +451,7 @@ describe("project folders", () => {
       const partly = yield* clearSource(source, "project-build-files", sizes, [two]);
       assert.deepStrictEqual(partly?.clearedPartIds, []);
       assert.strictEqual(partly?.message, "1 not finished: Some build files could not be deleted.");
-      assert.deepStrictEqual(asked, [one, NodePath.join(home, "two")]);
+      assert.deepStrictEqual(asked, ["one", "two", "two/sub"].map(target));
     }),
   );
 });

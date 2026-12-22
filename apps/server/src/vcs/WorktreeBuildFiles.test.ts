@@ -311,7 +311,14 @@ async function makeFixture(options: FixtureOptions = {}) {
     clear: (path: string, kinds: ReadonlyArray<"packages" | "build"> = ["packages", "build"]) =>
       runtime.runPromise(service.clear({ path, kinds })),
     surveyProjects: () => runtime.runPromise(service.surveyProjects),
-    clearProject: (path: string) => runtime.runPromise(service.clearProject({ path })),
+    /** Names every `target` there is, unless told which. */
+    clearProject: async (path: string, folders?: ReadonlyArray<string>) => {
+      const all = async () =>
+        (await NodeFs.readdir(path, { recursive: true }))
+          .filter((name) => NodePath.basename(name) === "target")
+          .map((name) => NodePath.join(path, name));
+      return runtime.runPromise(service.clearProject({ path, folders: folders ?? (await all()) }));
+    },
     leftovers: async (target: string) =>
       (await NodeFs.readdir(NodePath.dirname(target))).filter((name) =>
         name.startsWith(CLEARING_FOLDER_PREFIX),
@@ -974,12 +981,15 @@ describe("a project's own checkout", () => {
       },
     ]);
     const status = git(f.repo, "status", "--porcelain");
-    expect(await f.clearProject(f.repo)).toEqual({
-      status: "cleared",
-      path: f.repo,
-      folders: targets,
-    });
-    for (const target of targets) expect(await exists(target)).toBe(false);
+    // One that the user was not shown stays.
+    for (const [index, target] of targets.entries()) {
+      expect(await f.clearProject(f.repo, [target])).toEqual({
+        status: "cleared",
+        path: f.repo,
+        folders: [target],
+      });
+      expect(await Promise.all(targets.map(exists))).toEqual([false, index === 0]);
+    }
     for (const kept of [PACKAGES[1]!, ".env", ".next/build.js", "dist/app.js", "other/target/mine"])
       expect(await exists(NodePath.join(f.repo, kept))).toBe(true);
     expect(git(f.repo, "status", "--porcelain")).toBe(status);

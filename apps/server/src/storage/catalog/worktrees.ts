@@ -361,7 +361,10 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
         for (const project of projects) {
           if (project.blocked !== null || project.folders.length === 0) continue;
           if (!picked(project.path)) continue;
-          const result = yield* deps.buildFiles.clearProject({ path: project.path });
+          const result = yield* deps.buildFiles.clearProject({
+            path: project.path,
+            folders: project.folders.map((folder) => folder.path),
+          });
           if (result.status !== "cleared") {
             left.push(result);
             continue;
