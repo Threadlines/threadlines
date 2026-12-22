@@ -651,7 +651,7 @@ export function buildCheckTrialFixPrompt(input: {
           "",
           "1. Find the cause in that folder and tell me what it is.",
           `2. Fix it${timedOut ? ", or suggest a faster command that checks the same thing" : ""}. ${limits}`,
-          "3. Run the command again to show that it passes.",
+          "3. Run the command again to show that it passes. Finish with a code block that has only the command I should turn on.",
         ]
       : [
           `I want to turn on checks for this project, but ${failed.length} commands don't pass yet.`,
@@ -661,7 +661,7 @@ export function buildCheckTrialFixPrompt(input: {
           "",
           "1. Find the causes in that folder and tell me what they are.",
           `2. Fix them${timedOut ? ", or suggest a faster command for any that timed out" : ""}. ${limits}`,
-          "3. Run the commands again to show that they pass.",
+          "3. Run the commands again to show that they pass. Finish with a code block that has only the commands I should turn on, one per line.",
         ]),
     ...(failed.some(({ result }) => result.uncommittedChanges)
       ? ["", "That folder has uncommitted changes. Don't discard them."]

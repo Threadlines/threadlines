@@ -24,8 +24,9 @@ import {
 } from "@threadlines/contracts";
 import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
 import { WorkflowRunCard, type WorkflowRunActions } from "./WorkflowRunCard";
-import type { AgentCheck } from "./agentChecks.logic";
+import { type AgentCheck, checksToTurnOn } from "./agentChecks.logic";
 import { AgentChecksCard } from "./AgentChecks";
+import { ChecksToTurnOnCard } from "./ChecksToTurnOn";
 import {
   VerificationCheckCard,
   VerificationPausedNotice,
@@ -4803,6 +4804,7 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
             onOpenTurnDiff={ctx.onOpenTurnDiff}
           />
           <TurnChecks row={row} />
+          <SuggestedChecks row={row} />
         </div>
       </div>
     </>
@@ -4848,6 +4850,26 @@ function TurnChecks({ row }: { row: Extract<TimelineRow, { kind: "message" }> })
       agentName={agentName}
     />
   ));
+}
+
+/** The checks a finished answer suggests, in a thread that was asked for some. */
+function SuggestedChecks({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
+  const actions = use(TimelineRowCtx).verificationActions?.turnOnChecks ?? null;
+  const answer = row.message.text;
+  const ran =
+    row.message.sideTurnId === undefined && !row.message.streaming
+      ? row.turnSummary?.agentChecks
+      : undefined;
+  const checks = useMemo(
+    () =>
+      actions === null || ran === undefined
+        ? []
+        : checksToTurnOn({ answer, ran, root: actions.root, saved: actions.saved }),
+    [actions, answer, ran],
+  );
+  return actions !== null && checks.length > 0 ? (
+    <ChecksToTurnOnCard checks={checks} actions={actions} />
+  ) : null;
 }
 
 /**

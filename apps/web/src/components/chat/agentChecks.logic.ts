@@ -1,5 +1,7 @@
 import type { ProjectCheckSuggestion } from "@threadlines/contracts";
+import { createFenceTracker } from "@threadlines/shared/markdownBlocks";
 
+import { extractInlineCodeSpans } from "~/lib/chatMarkdownDocument";
 import { isCutCommand, type CheckVerdict } from "./checkVerdict";
 import type { ReceiptWords } from "./receiptCard.logic";
 import {
@@ -115,9 +117,11 @@ const SAVED_AS: Readonly<Record<CheckKind, Pick<ProjectCheckSuggestion, "name" |
 
 /** A shell that was set up first. The saved check would start without that. */
 const SHELL_SETUP =
-  /(?:^|[\s;&|(])(?:export\s+(?!PATH=)|(?:unset|source|\.|nvm|fnm|conda|pyenv|direnv)\s|\$env:(?!PATH\b))/iu;
+  /(?:^|[\s;&|(])(?:export\s+(?!PATH=)|(?:unset|source|nvm|fnm|conda|pyenv|direnv)\s|\$env:(?!PATH\b))|(?:^|[\n;&|(])\s*\.\s/iu;
 const CHANGES_FOLDER =
   /(?:^|[\s;&|(])(?:cd|pushd|Set-Location|Push-Location)\s+("[^"]*"|'[^']*'|[^\s;&|)]+)/gu;
+/** Only says how long the check took. */
+const TIMED = /^(?:\/usr\/bin\/)?time\s+(?:-\w+\s+)*/u;
 /** The reading of a command puts these in for words it cannot know. */
 const MISSING_WORDS = new RegExp(`${UNKNOWN}|…|""|''`, "u");
 /** Variables, other commands (also in "bash -c"), input from elsewhere, and
@@ -135,7 +139,7 @@ export function checkToSave(
 ): ProjectCheckSuggestion | null {
   if (root === undefined || isCutCommand(check.command)) return null;
   const script = withoutHereDocumentBodies(check.command);
-  const statements = checkStatements(check.command);
+  const statements = checkStatements(check.command)?.map((text) => text.replace(TIMED, "")) ?? null;
   if (
     statements === null ||
     SHELL_SETUP.test(script) ||
@@ -153,6 +157,96 @@ export function checkToSave(
     ...(check.kinds.length === 1 ? SAVED_AS[check.kinds[0]!] : SAVED_AS.check),
     command: [...enter, ...statements].join(" && "),
   };
+}
+
+/** Answers are read while the chat draws, and nested substitutions are slow to
+ *  read. Neither those nor anything longer than this could be a check. */
+const NAMED_COMMAND_MAX_LENGTH = 400;
+/** Rewrites files or never ends, as setup's own list leaves out (projectChecks.ts). */
+const UNFIT_CHECK = /(?:--|:)(?:fix|write|watch(?:All)?(?!=false))\b/u;
+
+/**
+ * The checks an answer says to turn on, for a thread that was asked for some.
+ * The drafts ask for them in a code block at the end. An answer without one
+ * counts for the commands it names that the agent ran in the same turn.
+ */
+export function checksToTurnOn({
+  answer,
+  ran,
+  root,
+  saved,
+}: {
+  readonly answer: string;
+  readonly ran: ReadonlyArray<AgentCheck>;
+  readonly root: string | undefined;
+  /** The commands that are checks already. */
+  readonly saved: ReadonlyArray<string>;
+}): ReadonlyArray<ProjectCheckSuggestion> {
+  const read = (command: string) =>
+    command.length > NAMED_COMMAND_MAX_LENGTH || command.includes("$(")
+      ? null
+      : checkToSave(
+          {
+            id: "",
+            kinds: analyzeShellCommand(command).checks,
+            command,
+            cwd: undefined,
+            output: undefined,
+            verdict: "unconfirmed",
+            unfinished: undefined,
+          },
+          root,
+        );
+  // How each one last went in this turn.
+  const failedByCommand = new Map<string, boolean>();
+  for (const check of ran) {
+    const command = checkToSave(check, root)?.command;
+    if (command === undefined) continue;
+    // A run that never finished doesn't make up for one that failed.
+    if (check.unfinished !== undefined && failedByCommand.has(command)) continue;
+    failedByCommand.set(command, check.verdict === "failed");
+  }
+  const { blocks, lastBlock } = codeBlocks(answer);
+  const listed = lastBlock.map(read);
+  const whole = lastBlock.length === 0 ? null : read(lastBlock.join("\n"));
+  const named = listed.every((check) => check !== null)
+    ? listed
+    : whole !== null
+      ? // One command over several lines, such as a `cd` first.
+        [whole]
+      : [];
+  const found =
+    named.length > 0 || failedByCommand.size === 0
+      ? named
+      : [...extractInlineCodeSpans(answer), ...blocks]
+          .map(read)
+          .filter((check) => check !== null && failedByCommand.has(check.command));
+  const offered = new Map<string, ProjectCheckSuggestion>();
+  for (const check of found) {
+    if (check === null || saved.includes(check.command)) continue;
+    if (UNFIT_CHECK.test(check.command) || analyzeShellCommand(check.command).formatWrites)
+      continue;
+    if (failedByCommand.get(check.command) !== true) offered.set(check.command, check);
+  }
+  return [...offered.values()];
+}
+
+/** The lines of an answer's code blocks, and those of the last one, without
+ *  prompts and comments. */
+function codeBlocks(answer: string): { readonly blocks: string[]; readonly lastBlock: string[] } {
+  const fence = createFenceTracker();
+  const blocks: string[] = [];
+  let lastBlock: string[] = [];
+  for (const line of answer.split("\n")) {
+    const kind = fence.feed(line);
+    if (kind === "open") lastBlock = [];
+    if (kind !== "inside") continue;
+    const text = line.trim().replace(/^\$\s+/u, "");
+    if (text === "" || text.startsWith("#")) continue;
+    blocks.push(text);
+    lastBlock.push(text);
+  }
+  return { blocks, lastBlock };
 }
 
 /** Where a command ran, from `root`: "" for `root` itself, and null when that
