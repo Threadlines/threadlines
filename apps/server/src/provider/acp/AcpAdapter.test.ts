@@ -5612,12 +5612,13 @@ it.live(
         {
           ...CURSOR_ACP_DESCRIPTOR,
           supportsReview: () => true,
-          sideRuntime: ({ settings, cwd }) =>
+          sideRuntime: ({ settings, cwd, readRoots }) =>
             Effect.gen(function* () {
               const built = CURSOR_ACP_DESCRIPTOR.spawn(settings, cwd);
               const spawn = Effect.isEffect(built) ? yield* built : built;
               return {
                 spawn,
+                readRoots: readRoots.filter((root) => root !== "/gone"),
                 approvals: "decline" as const,
                 verifyStarted: Effect.void,
               };
@@ -5830,7 +5831,8 @@ it.live(
         assert.equal(stopped.payload.detail, "Session stopped during context compaction.");
       }
 
-      // 6. Lockdown side-review session must NOT advertise session.compaction.
+      // 6. Lockdown side-review session must NOT advertise session.compaction,
+      //    and its prompt lists the folders it can really read.
       const sideThread = ThreadId.make("acp-compaction-side");
       yield* adapter.startSession({
         provider: ProviderDriverKind.make("cursor"),
@@ -5838,7 +5840,12 @@ it.live(
         cwd: process.cwd(),
         runtimeMode: "approval-required",
         lockdown: "side-review",
+        reviewReadRoots: ["/worktrees/plan", "/gone"],
       });
+      const review = yield* adapter.sendTurn({ threadId: sideThread, input: "Review the plan." });
+      yield* waitForEvent(
+        (event) => event.type === "turn.completed" && event.turnId === review.turnId,
+      );
       yield* adapter.stopSession(sideThread);
       yield* Fiber.interrupt(eventFiber);
 
@@ -5859,6 +5866,11 @@ it.live(
       assert.equal(interactiveCaps?.session?.rewind, undefined);
       assert.equal(interactiveCaps?.session?.cursors, undefined);
       assert.equal(lockdownCaps?.session?.compaction, undefined);
+      const reviewPrompt = JSON.stringify(
+        logLines.findLast((entry) => entry.method === "session/prompt")?.params,
+      );
+      assert.include(reviewPrompt, "/worktrees/plan");
+      assert.notInclude(reviewPrompt, "/gone");
     }).pipe(
       Effect.scoped,
       Effect.provide(

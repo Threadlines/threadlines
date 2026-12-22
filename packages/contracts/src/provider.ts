@@ -231,6 +231,11 @@ export const ProviderSessionStartInput = Schema.Struct({
    */
   lockdown: Schema.optional(Schema.Literals(["side-answer", "side-review"])),
   /**
+   * With `side-review`: folders besides `cwd` the review may read, because its
+   * request names them. For a driver that limits a review to the checkout.
+   */
+  reviewReadRoots: Schema.optional(Schema.Array(Schema.String)),
+  /**
    * Attach the room tools endpoint (`threadlines_room`). A main runtime gets
    * every room tool; a locked-down side runtime gets only the read tools its
    * kind allows.

@@ -1694,7 +1694,7 @@ export function makeAntigravityDescriptor(
       }),
     supportsReview: (settings) =>
       Boolean(runtime) && supportsAntigravityReview(platform, settings.binaryPath, signIn),
-    sideRuntime: ({ settings, cwd, kind }) =>
+    sideRuntime: ({ settings, cwd, readRoots, kind }) =>
       Effect.gen(function* () {
         if (
           kind !== "review" ||
@@ -1716,17 +1716,19 @@ export function makeAntigravityDescriptor(
           sweptReviewHomes = true;
           yield* sweepStaleSideRuntimeHomes.pipe(Effect.forkDetach);
         }
-        const { spawn, approvals } = yield* makeAntigravityReview({
+        const review = yield* makeAntigravityReview({
           executable: leased.executable,
           checkout: cwd,
+          readRoots,
           profileDir: paths.profileDir,
           signIn,
           usage,
         }).pipe(Effect.mapError(spawnFailure));
         return {
-          spawn,
-          sessionCwd: spawn.cwd,
-          approvals,
+          spawn: review.spawn,
+          sessionCwd: review.spawn.cwd,
+          approvals: review.approvals,
+          readRoots: review.readRoots,
           verifyStarted: Effect.void,
         };
       }),

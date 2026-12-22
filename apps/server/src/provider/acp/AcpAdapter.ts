@@ -660,6 +660,8 @@ interface AcpSessionContext {
   activeReasoning: { readonly itemId: string; readonly turnId: TurnId; text: string } | undefined;
   /** The session cwd and its real path: agents report real paths (macOS `/private/tmp`). */
   readonly cwdRoots: ReadonlyArray<string>;
+  /** Folders besides the checkout a review can read. */
+  readonly reviewReadRoots: ReadonlyArray<string>;
   /** Canonical working directory resolved at session start, preserved on cursor refreshes. */
   readonly canonicalCwd: string;
   /** The plan the agent wrote this turn (prompt-command plan mode). */
@@ -3158,6 +3160,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
               : yield* sideRuntime({
                   settings: effectiveSettings,
                   cwd,
+                  readRoots: input.reviewReadRoots ?? [],
                   environment: options?.environment ?? process.env,
                   kind: lockdown === "side-review" ? "review" : "ask",
                   childProcessSpawner,
@@ -4529,6 +4532,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
             costReportedThisTurn: false,
             activeReasoning: undefined,
             cwdRoots: realCwd === cwd ? [cwd] : [cwd, realCwd],
+            reviewReadRoots: side?.readRoots ?? [],
             canonicalCwd: realCwd,
             planMarkdown: undefined,
             // A switch from another agent starts without the history: the
@@ -6536,7 +6540,7 @@ export function makeAcpAdapter<Settings extends AcpProviderSettings>(
         const promptParts = yield* promptContent(
           ctx,
           ctx.lockdown === "side-review" && descriptor.supportsReview
-            ? `${seededText}\n\nThe project is read-only at ${JSON.stringify(ctx.cwdRoots[0])}. The current directory is temporary. Use only read_file with absolute paths and room_diff. Review the changes yourself without shell commands or subagents.`
+            ? `${seededText}\n\nThe project is read-only at ${JSON.stringify(ctx.cwdRoots[0])}.${ctx.reviewReadRoots.length > 0 ? ` You can also read ${ctx.reviewReadRoots.map((root) => JSON.stringify(root)).join(" and ")}.` : ""} No other folder can be opened: if the request needs a file from one, say which and review the rest. The current directory is temporary. Use only read_file with absolute paths and room_diff. Review the changes yourself without shell commands or subagents.`
             : seededText.length > 0 || planMode
               ? planMode
                 ? `${planMode.promptPrefix}${seededText}`
