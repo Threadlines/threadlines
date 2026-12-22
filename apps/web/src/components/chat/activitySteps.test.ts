@@ -6,6 +6,7 @@ import { deriveWorkLogEntries, type WorkLogEntry } from "../../session-logic";
 import {
   activityStepFromTranscriptTool,
   activityStepFromWorkLogEntry,
+  commandCheckKey,
   currentWorkLine,
   liveActivityLabel,
   liveStretchLines,
@@ -620,6 +621,84 @@ exit 2`;
       expect(analysis.checks, command).toEqual(checks);
     }
     expect(analyzeShellCommand("timeout 60 prettier --check .").formatWrites).toBe(false);
+  });
+
+  it("labels exec by the command it hands over to", () => {
+    for (const [command, past, checks] of [
+      ["exec npm test", "Ran tests", ["test"]],
+      ["exec -a web node server.js", "Ran server.js", []],
+      ["cd site && exec env -u HOME npx astro dev --port 4420", "Ran astro dev", []],
+      ['exec "$@"', "Ran a command", []],
+      // These only say where later output goes.
+      ["exec > run.log 2>&1", "Checked the environment", []],
+      ["exec 3>&1; git status", "Checked git status", []],
+      ["exec {lock}>/tmp/lock; npm run build", "Ran build", ["build"]],
+    ] as const) {
+      const analysis = analyzeShellCommand(command);
+      expect(analysis.phrase.past, command).toBe(past);
+      expect(analysis.checks, command).toEqual(checks);
+    }
+  });
+
+  it("labels a pipe into xargs by what xargs runs", () => {
+    for (const [command, past, checks] of [
+      ["lsof -ti :3000 | xargs kill -9 2>/dev/null", "Stopped a process", []],
+      ["find . -name '*.log' | xargs rm -f 2>/dev/null", "Deleted files", []],
+      ["xargs rm < list.txt", "Deleted files", []],
+      ["xargs < list.txt rm", "Deleted files", []],
+      ["xargs rm < <(find src -name a.ts)", "Deleted files", []],
+      ["ls | sudo xargs -0n 1 rm", "Deleted files", []],
+      ["for f in a b; do echo $f; done | xargs rm", "Deleted files", []],
+      ["rg -l foo src | xargs sed -i '' 's/foo/bar/'", "Edited files", []],
+      ["rg -l foo src | xargs sed --in-place=.bak 's/foo/bar/'", "Edited files", []],
+      ["ls *.png | xargs -I{} cp {} out/", "Copied files", []],
+      ["ls | xargs -J % mv % done/", "Moved files", []],
+      ["git diff --name-only | xargs vp lint > lint.log 2>&1", "Ran lint", ["lint"]],
+      ["printf '%s\\0' a.ts | xargs -0 -P 4 -n1 eslint", "Ran lint", ["lint"]],
+      ["git ls-files | timeout 60 xargs vp test run | tail -5", "Ran tests", ["test"]],
+      ["cat ids | xargs -P 5 -I{} sh -c 'rm logs/{}.log'", "Deleted files", []],
+      ["rg -l a | xargs grep -l b | xargs rm", "Deleted files", []],
+    ] as const) {
+      const analysis = analyzeShellCommand(command);
+      expect(analysis.phrase.past, command).toBe(past);
+      expect(analysis.checks, command).toEqual(checks);
+      expect(analysis.routine, command).toBe(false);
+    }
+  });
+
+  it("tells two loops that feed the same xargs check apart", () => {
+    const [unit, integration] = ["unit", "integration"].map((folder) =>
+      commandCheckKey(`for f in ${folder}/*; do echo "$f"; done | xargs node --test`),
+    );
+    expect(unit).toContain("unit/*");
+    expect(unit).not.toBe(integration);
+  });
+
+  it("does not hide the file env prints into", () => {
+    expect(analyzeShellCommand("env > .env").phrase.past).toBe("Wrote output to a file");
+    expect(analyzeShellCommand("env > .env").routine).toBe(false);
+    expect(analyzeShellCommand("env 2>/dev/null").phrase.past).toBe("Checked the environment");
+  });
+
+  it("keeps a pipe into xargs a look when nothing in it changes anything", () => {
+    for (const [command, past] of [
+      ["find src | xargs grep -n useState", "Searched for useState"],
+      ["find src -name '*.ts' | xargs cat", "Read files"],
+      ["cat ids | xargs -I % gh run view %", "Checked a CI run"],
+      // What `xargs` runs says less than what feeds it.
+      ["rg -l foo | xargs head -5", "Searched for foo"],
+      ["ls src | xargs stat -f %m", "Listed src"],
+      ["ls src | xargs -n1 basename", "Listed src"],
+      ["cat notes.md | xargs", "Read notes.md"],
+      // Only text that mentions it.
+      ["rg '| xargs rm' src", "Searched for rm"],
+      ["echo 'ls | xargs rm'", "Checked the environment"],
+      ["echo ls \\| xargs npm test", "Checked the environment"],
+    ] as const) {
+      const analysis = analyzeShellCommand(command);
+      expect(analysis.phrase.past, command).toBe(past);
+      expect(analysis.routine, command).toBe(true);
+    }
   });
 
   it("never lets a variable turn a failed check into a passed one", () => {
