@@ -58,8 +58,24 @@ export interface ShellCommandAnalysis {
   readonly formatWrites: boolean;
   /** Wording read off the command, for providers that do not label it. */
   readonly phrase: Phrase;
-  /** The statement that decided a check, for recognizing reruns. */
+  /** The statements that ran its checks, for recognizing reruns. */
   readonly checkStatement: string | null;
+  /** Each check with what ran it. Null when a loop or a pipe feeds it. */
+  readonly checkRuns: ReadonlyArray<{
+    readonly check: CheckKind;
+    readonly statement: string | null;
+    /** Nothing says how it ended, as in `npm test || true`. */
+    readonly resultLost: boolean;
+  }>;
+  /** Where the command prints how a check ended. */
+  readonly echoedExits: ReadonlyArray<EchoedExit>;
+}
+
+/** `echo "lint $?"` right after `npm run lint`: the text around the code. */
+interface EchoedExit {
+  readonly check: CheckKind;
+  readonly before: string;
+  readonly after: string;
 }
 
 /** Where the bracket that opens at `index` closes: null when none opens there,
@@ -375,7 +391,7 @@ function withSubstitutedStatements(statement: string): string[] {
 // ---------------------------------------------------------------------------
 
 /** Stands for a value the command's text does not say, such as `$1`. */
-const UNKNOWN = "\uE000";
+export const UNKNOWN = "\uE000";
 
 /** `text`, or null when it holds a value nobody can read off the command. */
 function known(text: string | null | undefined): string | null {
@@ -464,7 +480,7 @@ function plainValue(word: string, valueOf: ValueOf): string {
 const ASSIGNED_WORD = /([A-Za-z_]\w*)(\+?=)((?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'])*)(?:\s+|$)/uy;
 
 /** The `NAME=value` words at `start`, and where they end. */
-function assignedWords(statement: string, start = 0) {
+export function assignedWords(statement: string, start = 0) {
   const words: { readonly name: string; readonly value: string; readonly adds: boolean }[] = [];
   let end = start;
   while (end < statement.length) {
@@ -634,17 +650,20 @@ function pipelineStages(statement: string): string[] {
   return [...stages, statement.slice(start).trim()];
 }
 
-function tokenizeShell(stage: string): string[] {
+export function tokenizeShell(stage: string): string[] {
   const words = stage.match(/(?:"(?:[^"\\]|\\.)*"|'[^']*'|\\\S|[^\s"'])+|["']\S*/gu) ?? [];
   return words.map((word) => word.replace(/"((?:[^"\\]|\\.)*)"|'([^']*)'/gsu, "$1$2"));
+}
+
+/** The text with everything in quotes blanked out, at the same length. */
+function maskQuoted(text: string): string {
+  return text.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/gu, (quoted) => "_".repeat(quoted.length));
 }
 
 /** The file `> file` or `>> file` writes, but not the harmless `2>&1`,
  *  `2>/dev/null`, `>$null`. */
 function redirectTarget(stage: string): string | null {
-  const masked = stage.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/gu, (quoted) =>
-    "_".repeat(quoted.length),
-  );
+  const masked = maskQuoted(stage);
   for (const match of masked.matchAll(/(\d?)>{1,2}\s*([^\s&|;]+)/gu)) {
     const end = match.index + match[0].length;
     const target = stage.slice(end - match[2]!.length, end).replace(/["']/gu, "");
@@ -656,7 +675,7 @@ function redirectTarget(stage: string): string | null {
   return null;
 }
 
-function commandName(token: string): string {
+export function commandName(token: string): string {
   return pathBasename(token.replace(/^&\s*/u, ""))
     .replace(/\.(?:exe|cmd|bat|ps1)$/iu, "")
     .toLowerCase();
@@ -707,7 +726,7 @@ const NEUTRAL_COMMANDS: ReadonlySet<string> = new Set([
   "write-output",
 ]);
 
-const WRAPPER_COMMANDS: ReadonlySet<string> = new Set([
+export const WRAPPER_COMMANDS: ReadonlySet<string> = new Set([
   "command",
   "env",
   "exec",
@@ -803,7 +822,7 @@ const ENV_COMMANDS: ReadonlySet<string> = new Set([
   "whoami",
 ]);
 
-const PACKAGE_MANAGERS: ReadonlySet<string> = new Set(["npm", "pnpm", "yarn", "bun"]);
+export const PACKAGE_MANAGERS: ReadonlySet<string> = new Set(["npm", "pnpm", "yarn", "bun"]);
 
 const SCRIPT_RUNNERS: Readonly<Record<string, string>> = {
   bash: "a shell script",
@@ -828,7 +847,7 @@ const SCRIPT_FILE_PATTERN = /\.(?:[cm]?js|[cm]?ts|tsx|py|rb|pl|php|ps1|sh|bash)$
 
 /** Flags whose value is the next token, per tool, so it is not read as a
  *  subcommand, script name, or search pattern. */
-const FLAGS_WITH_VALUES: Readonly<Record<string, ReadonlySet<string>>> = {
+export const FLAGS_WITH_VALUES: Readonly<Record<string, ReadonlySet<string>>> = {
   pnpm: new Set(["--filter", "-F", "-C", "--dir", "--workspace", "--reporter"]),
   npm: new Set(["-w", "--workspace", "--prefix", "-C"]),
   yarn: new Set(["--cwd"]),
@@ -903,7 +922,10 @@ function positionalArgs(tool: string, args: ReadonlyArray<string>): string[] {
 
 /** What a wrapper runs, after its own flags and `NAME=value` words:
  *  `npm test` in `env -u HOME CI=1 npm test`. */
-function wrappedCommand(wrapper: string, args: ReadonlyArray<string>): ReadonlyArray<string> {
+export function wrappedCommand(
+  wrapper: string,
+  args: ReadonlyArray<string>,
+): ReadonlyArray<string> {
   const withValues = FLAGS_WITH_VALUES[wrapper];
   // The next word is the value in `-n 1` and `-0n 1`, but not in `-n1`.
   const takesNext = (flag: string) => {
@@ -1116,6 +1138,11 @@ function unwrapRunner(
   return { script: first };
 }
 
+/** Whether a script rewrites files: `fmt` does, `fmt:check` does not. */
+function formatsFiles(check: CheckKind, script: string, args: ReadonlyArray<string>): boolean {
+  return check === "format" && !/check/iu.test(script) && !hasFlag(args, "--check");
+}
+
 function packageManagerIntent(name: string, args: ReadonlyArray<string>): ShellIntent | null {
   const unwrapped = unwrapRunner(name, args);
   if ("name" in unwrapped) {
@@ -1127,7 +1154,7 @@ function packageManagerIntent(name: string, args: ReadonlyArray<string>): ShellI
   const installs = name !== "yarn" && name !== "vp" && !args.includes("run") && lower === "ci";
   const check = installs ? null : checkForScript(lower);
   if (check) {
-    return { kind: "check", check, writes: check === "format" && !hasFlag(args, "--check") };
+    return { kind: "check", check, writes: formatsFiles(check, lower, args) };
   }
   if (["install", "i", "ci", ""].includes(lower)) {
     return {
@@ -1174,7 +1201,7 @@ function vpIntent(args: ReadonlyArray<string>): ShellIntent | null {
   const script = first === "run" ? (second ?? "") : (first ?? "");
   const check = checkForScript(script);
   if (check) {
-    return { kind: "check", check, writes: check === "format" && !hasFlag(args, "--check") };
+    return { kind: "check", check, writes: formatsFiles(check, script, args) };
   }
   const shown = truncate(known(script) ?? "vp", 40);
   return { kind: "change", phrase: phrase(`Ran ${shown}`, `Running ${shown}`), weight: 1 };
@@ -2020,18 +2047,86 @@ function withoutHereDocumentBodies(command: string): string {
   return kept.join("\n");
 }
 
+/** A check without where its output goes, so that a rerun through another
+ *  `tail` or into another log is the same check. */
+function withoutOutputHandling(statement: string): string {
+  const stages = pipelineStages(statement);
+  const last = Math.max(
+    0,
+    stages.findLastIndex((stage) => /\bxargs\b/u.test(stage)),
+  );
+  const kept = stages.slice(0, last + 1).join(" | ");
+  const masked = maskQuoted(kept);
+  let result = "";
+  let start = 0;
+  for (const match of masked.matchAll(/\s*(?:\d|&)?>{1,2}\s*(?:&\d|[^\s&|;]+)/gu)) {
+    result += kept.slice(start, match.index);
+    start = match.index + match[0].length;
+  }
+  return result + kept.slice(start);
+}
+
+/** `$?`, PowerShell's `$LASTEXITCODE`, and how the first command of a pipe ended
+ *  in bash and in zsh. */
+const ECHOED_EXIT =
+  /^(?:echo|[Ww]rite-(?:[Hh]ost|[Oo]utput))\s+([^$]*)\$(\?|LASTEXITCODE\b|\{?PIPESTATUS\[0\]\}?|\{?pipestatus\[1\]\}?)([^$>|]*?)[\s)]*$/u;
+
+function readEchoedExits(statements: ReadonlyArray<string>): EchoedExit[] {
+  return statements.flatMap((statement, index) => {
+    // In single quotes it would print `$?` itself.
+    const echo = statement.includes("'") ? null : ECHOED_EXIT.exec(statement.replaceAll('"', ""));
+    const ran = statements[index - 1];
+    // A bare `echo $?` prints a number that nothing tells from another.
+    if (!echo || !ran || !/\p{L}/u.test(echo[1]! + echo[3]!)) return [];
+    // After `npm test | grep FAIL`, `$?` is how `grep` ended.
+    if (pipelineStages(ran).length > 1 && !/^\{?pipestatus/iu.test(echo[2]!)) return [];
+    const [first] = classifyStatements([ran]).flatMap((item) => item.checks);
+    return first ? [{ check: first.check, before: echo[1]!, after: echo[3]! }] : [];
+  });
+}
+
+/** With one of these, a check can fail or not run at all in a command that ends
+ *  well: `npm test || true`, `if npm test; then ...`. */
+const BRANCHES = /\|\||(?:^|[\s;&|(])(?:if|until|while|!)\s/u;
+/** `> test.log`, but not `2>&1` or `2>/dev/null`. */
+const WRITES_OUTPUT = /(?:^|[^\d&])[1&]?>{1,2}\s*(?!&)\S/u;
+
+/** Whether the command ends the way `statement` does: as its last one, or with
+ *  `npm test > test.log; code=$?; tail test.log; exit $code`. */
+function carriesExit(statements: ReadonlyArray<string>, statement: string): boolean {
+  if (pipelineStages(statement).length > 1) return false;
+  const index = statements.indexOf(statement);
+  if (index === statements.length - 1) return true;
+  const kept = /^(\w+)=\$\?$/u.exec(statements[index + 1] ?? "")?.[1];
+  const ended = /^exit\s+"?\$\{?(\w+)\}?"?$/u.exec(statements.at(-1)!)?.[1];
+  return index >= 0 && kept !== undefined && kept === ended;
+}
+
 /** What a shell command does, statement by statement. */
 export function analyzeShellCommand(command: string): ShellCommandAnalysis {
-  const classified = classifyStatements(splitShellStatements(withoutHereDocumentBodies(command)));
+  const statements = splitShellStatements(withoutHereDocumentBodies(command));
+  const classified = classifyStatements(statements);
   const checks: CheckKind[] = [];
   let formatWrites = false;
-  let checkStatement: string | null = null;
+  const checkStatements = new Set<string>();
+  const checkRuns: { check: CheckKind; statement: string | null; resultLost: boolean }[] = [];
+  const hasChecks = classified.some((item) => item.checks.length > 0);
+  const branches = hasChecks && BRANCHES.test(maskQuoted(command));
+  const echoedExits = hasChecks ? readEchoedExits(statements) : [];
   for (const item of classified) {
     for (const intent of item.checks) {
       if (!checks.includes(intent.check)) checks.push(intent.check);
       formatWrites ||= intent.writes;
+      const statement = withoutOutputHandling(item.statement);
+      const fed = item.statement.startsWith(":") || /\bxargs\b/u.test(statement);
+      const resultLost =
+        branches ||
+        (WRITES_OUTPUT.test(maskQuoted(item.statement)) &&
+          echoedExits.length === 0 &&
+          !carriesExit(statements, item.statement));
       // `done | xargs npm test` needs its loop to be told from another one.
-      checkStatement ??= item.statement.startsWith(":") ? command : item.statement;
+      checkStatements.add(item.statement.startsWith(":") ? command : statement);
+      checkRuns.push({ check: intent.check, statement: fed ? null : statement, resultLost });
     }
   }
   const changes = classified.flatMap((item) => item.changes);
@@ -2075,7 +2170,9 @@ export function analyzeShellCommand(command: string): ShellCommandAnalysis {
     checks,
     formatWrites,
     phrase: commandPhrase,
-    checkStatement,
+    checkStatement: checkStatements.size > 0 ? [...checkStatements].join("; ") : null,
+    checkRuns,
+    echoedExits,
   };
 }
 
@@ -2124,31 +2221,33 @@ interface TestCounts {
   readonly total: number | null;
 }
 
-function parseTestCounts(lines: ReadonlyArray<string>): TestCounts | null {
-  for (const line of [...lines].toReversed()) {
+/** How much of a line can say how a check ended. Output can hold a whole file
+ *  in one line. */
+const MAX_RESULT_LINE = 400;
+
+/** The counts of every test run in the output, in order. */
+function testSummaries(lines: ReadonlyArray<string>): TestCounts[] {
+  return lines.flatMap((fullLine) => {
+    const line = fullLine.slice(0, MAX_RESULT_LINE);
     const vitest = /^Tests\s+(.*?)\s*\((\d+)\)$/u.exec(line);
-    if (vitest) {
-      const body = vitest[1] ?? "";
-      return {
-        failed: Number(/(\d+) failed/u.exec(body)?.[1] ?? 0),
-        passed: Number(/(\d+) passed/u.exec(body)?.[1] ?? 0),
-        total: Number(vitest[2]),
-      };
-    }
     const jest = /^Tests:\s+(.*?)(\d+) total/u.exec(line);
-    if (jest) {
-      const body = jest[1] ?? "";
+    const body = vitest?.[1] ?? jest?.[1];
+    if (body !== undefined) {
       return {
         failed: Number(/(\d+) failed/u.exec(body)?.[1] ?? 0),
         passed: Number(/(\d+) passed/u.exec(body)?.[1] ?? 0),
-        total: Number(jest[2]),
+        total: Number(vitest?.[2] ?? jest?.[2]),
       };
     }
-    const pytest = /^=+\s*(.*?\b(?:passed|failed)\b.*?)\s+in\s+[\d.]+s/u.exec(line);
+    // `pytest -q` leaves out the `====`.
+    const pytest =
+      /^(?:=+\s+(.*?\b(?:passed|failed)\b.*?)|(\d+ (?:failed|passed)\b.*?))\s+in\s+[\d.]+s/u.exec(
+        line,
+      );
     if (pytest) {
-      const body = pytest[1] ?? "";
-      const failed = Number(/(\d+) failed/u.exec(body)?.[1] ?? 0);
-      const passed = Number(/(\d+) passed/u.exec(body)?.[1] ?? 0);
+      const counts = pytest[1] ?? pytest[2] ?? "";
+      const failed = Number(/(\d+) failed/u.exec(counts)?.[1] ?? 0);
+      const passed = Number(/(\d+) passed/u.exec(counts)?.[1] ?? 0);
       return { failed, passed, total: failed + passed };
     }
     const cargo = /^test result: \w+\. (\d+) passed; (\d+) failed/u.exec(line);
@@ -2157,8 +2256,102 @@ function parseTestCounts(lines: ReadonlyArray<string>): TestCounts | null {
       const failed = Number(cargo[2]);
       return { failed, passed, total: passed + failed };
     }
+    return [];
+  });
+}
+
+/** One run's counts: a failed one's when there is any, else the last. */
+function parseTestCounts(lines: ReadonlyArray<string>): TestCounts | null {
+  const summaries = testSummaries(lines);
+  return summaries.findLast((counts) => counts.failed) ?? summaries.at(-1) ?? null;
+}
+
+/** Test files that broke before their tests ran, and errors outside a test. */
+const FAILED_SUITES =
+  /^(?:(?:Test Files|Test Suites:)\s+[1-9]\d* failed|Errors\s+[1-9]\d* errors?$|(?:=+\s+)?(?:\d+ \w+, )*[1-9]\d* errors? in [\d.]+s)/u;
+
+/** What Node, Bun, Playwright, Go and Cargo print when a test failed. */
+const FAILED_TEST =
+  /^(?:--- FAIL: |[#ℹ] fail [1-9]|[1-9]\d* fail(?:ed)?$|error: (?:test|\d+ targets?) failed)/u;
+
+const CARGO_ERROR = /^error(?:\[E\d+\]|: could not compile)/u;
+
+/** What the tools of each check print when they find something wrong. */
+const FAILED_CHECK: Readonly<Partial<Record<CheckKind, ReadonlyArray<RegExp>>>> = {
+  typecheck: [
+    /(?:^|\(\d+,\d+\): |:\d+:\d+ - )error TS\d+:/u,
+    /^(?:Found|svelte-check found) [1-9]\d* errors? (?:and \d+ warnings? )?in\b/u,
+    /^[1-9]\d* errors?, \d+ warnings?/u,
+    CARGO_ERROR,
+  ],
+  lint: [
+    /\([1-9]\d* errors?, \d+ warnings?\)/u,
+    /^Found (?:\d+ warnings? and )?[1-9]\d* errors?\b(?! in\b)/u,
+    CARGO_ERROR,
+  ],
+  format: [/(?:Code style|Format) issues found/u, /^\d+ files? would be reformatted/u],
+  build: [
+    /^(?:error during build:|failed to compile\b|(?:✗ )?build failed\b)/iu,
+    /(?:^|\(\d+,\d+\): |:\d+:\d+ - )error TS\d+:/u,
+    /\bcompiled with [1-9]\d* errors?\b/u,
+    CARGO_ERROR,
+  ],
+};
+
+/** A word that every line above holds, to skip the output that has none. */
+const MENTIONS_FAILURE = /fail|error|issues found|would be reformatted|ELIFECYCLE/iu;
+
+/** What pnpm, npm, Yarn and Bun print when the script they ran failed. */
+const FAILED_SCRIPT =
+  /^(?:ELIFECYCLE\s|npm (?:error|ERR!) code ELIFECYCLE|error Command failed with exit code [1-9]|error: script "[^"]+" exited with code [1-9])/u;
+
+function saysTestsFailed(lines: ReadonlyArray<string>): boolean {
+  if (lines.some((line) => FAILED_SUITES.test(line) || FAILED_TEST.test(line))) return true;
+  const summaries = testSummaries(lines);
+  // Vitest prints `FAIL` for a test that passes on a retry too.
+  return summaries.length > 0
+    ? summaries.some((counts) => counts.failed)
+    : lines.some((line) => /^FAIL(?:\s|$)/u.test(line));
+}
+
+/**
+ * The checks whose own output says that they failed. A command can end well
+ * all the same: `npm test | tail -5` ends as `tail` does, and
+ * `npm test; git status` as `git` does.
+ */
+export function failedChecksInOutput(
+  analysis: Pick<ShellCommandAnalysis, "checks" | "formatWrites" | "echoedExits">,
+  output: string | undefined,
+): CheckKind[] {
+  if (analysis.checks.length === 0 || !output) return [];
+  if (analysis.echoedExits.length === 0 && !MENTIONS_FAILURE.test(output)) return [];
+  const lines = outputLines(output).map((line) => line.slice(0, MAX_RESULT_LINE));
+  const echoed = new Set<CheckKind>();
+  const seen = new Map<string, number>();
+  for (const { check, before, after } of analysis.echoedExits) {
+    // The same text can follow several checks. They print in order.
+    const text = `${before}$?${after}`;
+    const position = seen.get(text) ?? 0;
+    seen.set(text, position + 1);
+    const codes = lines.flatMap((line) => {
+      const code =
+        line.startsWith(before.trim()) && line.endsWith(after.trim())
+          ? line.slice(before.trim().length, line.length - after.trim().length).trim()
+          : "";
+      return /^\d+$/u.test(code) ? [Number(code)] : [];
+    });
+    if (codes[position]) echoed.add(check);
   }
-  return null;
+  return analysis.checks.filter((check) => {
+    if (echoed.has(check)) return true;
+    if (analysis.checks.length === 1 && lines.some((line) => FAILED_SCRIPT.test(line))) return true;
+    if (check === "test") return saysTestsFailed(lines);
+    // `prettier --check . ; prettier --write .` puts right what it finds.
+    if (check === "format" && analysis.formatWrites) return false;
+    return (
+      FAILED_CHECK[check]?.some((pattern) => lines.some((line) => pattern.test(line))) ?? false
+    );
+  });
 }
 
 function countMatch(lines: ReadonlyArray<string>, pattern: RegExp): number | null {
@@ -2184,7 +2377,7 @@ export function firstFailureLine(output: string | undefined): string | null {
   const failLine = lines.find((line) => /^(?:FAIL|×|✗|✕)\s/u.test(line));
   const testName = failLine?.includes(" > ") ? failLine.split(" > ").at(-1)?.trim() : null;
   const candidates = lines.filter(
-    (line) => !/^(?:Progress:|Packages:|[+.-]+$|[{[]|[}\]]|"\w+"\s*:|>\s)/u.test(line),
+    (line) => !/^(?:Progress:|Packages:|[+.~^|\s-]+$|[{[]|[}\]]|"\w+"\s*:|>\s)/u.test(line),
   );
   const errorLine = candidates.find(
     (line) =>

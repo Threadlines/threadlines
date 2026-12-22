@@ -221,6 +221,8 @@ export interface WorkLogEntry {
   spawnedAgentIds?: ReadonlyArray<string>;
   requestKind?: PendingApproval["requestKind"];
   executionState?: "running" | "completed" | "failed";
+  /** The chat moved on while the command ran, so nobody knows how it ended. */
+  endUnseen?: boolean;
   /** Set on a failed step that never ran because something turned it down:
    *  it reads as blocked, not as something that went wrong. */
   blocked?: WorkLogStepBlock;
