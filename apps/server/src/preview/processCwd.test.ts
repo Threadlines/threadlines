@@ -45,9 +45,11 @@ it("tells the server's own git from everyone else's", () => {
 
 it("reads where Windows programs are, whatever language the folder is in", () => {
   const output = `4120|C%3A%5CUsers%5CJos%C3%A9%5Capp%20one%5Ctool.exe\r\nnot a program\r\n`;
-  expect(parseWindowsPrograms(output)).toEqual(
+  expect(parseWindowsPrograms(`${output}end\r\n`)).toEqual(
     new Map([[4120, "C:\\Users\\José\\app one\\tool.exe"]]),
   );
+  // Cut short, so a program that is missing may still run.
+  expect(parseWindowsPrograms(output)).toBeNull();
 });
 
 describe("rankLocalServers", () => {

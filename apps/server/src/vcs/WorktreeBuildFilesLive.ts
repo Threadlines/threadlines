@@ -414,8 +414,10 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
         if (ownership.activeRealPaths.some(isInside)) {
           return blocked("In use by an open agent or terminal.");
         }
-        // This server's own folder is wherever `threadlines` was started.
-        if ([...programs.cwds].some(([pid, cwd]) => pid !== process.pid && isInside(cwd))) {
+        // This server's own folder is wherever `threadlines` was started. On
+        // Windows the list has its program file instead, which has to stay.
+        const isOwnFolder = (pid: number) => pid === process.pid && platform !== "win32";
+        if ([...programs.cwds].some(([pid, cwd]) => !isOwnFolder(pid) && isInside(cwd))) {
           return blocked("In use by a running program.");
         }
         if (!programs.complete || mounts === null) {

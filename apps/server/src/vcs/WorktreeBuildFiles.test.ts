@@ -988,17 +988,27 @@ describe("a project's own checkout", () => {
     expect(await f.clearProject(f.repo)).toMatchObject({ status: "skipped" });
   });
 
-  it("doesn't take this server for a program that uses the project", async () => {
+  it("lets this server stand in the project, but not run from it", async () => {
     const cwds = new Map<number, string>();
-    const f = await makeFixture({
-      service: { readUserProcessCwds: async () => ({ complete: true, cwds }) },
-    });
+    const at = (platform: NodeJS.Platform) =>
+      makeFixture({
+        service: { platform, readUserProcessCwds: async () => ({ complete: true, cwds }) },
+      });
+    const f = await at("linux");
     await put(f.repo, CARGO);
     cwds.set(1, f.repo);
     expect((await f.surveyProjects())[0]?.blocked).toBe("In use by a running program.");
     cwds.clear();
     cwds.set(process.pid, f.repo);
     expect(await f.clearProject(f.repo)).toMatchObject({ status: "cleared" });
+    // Windows lists the program's file, not the folder it works in.
+    const windows = await at("win32");
+    await put(windows.repo, CARGO);
+    cwds.set(process.pid, NodePath.join(windows.repo, "target/debug/threadlines.exe"));
+    expect(await windows.clearProject(windows.repo)).toMatchObject({
+      status: "skipped",
+      reason: "In use by a running program.",
+    });
   });
 
   it("is not offered through a worktree's clear, nor a worktree through this one", async () => {

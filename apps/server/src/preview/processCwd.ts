@@ -229,14 +229,16 @@ async function isLinuxProcessWithoutProject(
 }
 
 // Escaped, because the session prints in the PC's old code page, which has no
-// room for most names.
+// room for most names. The last line says that nothing cut the list short.
 const WINDOWS_PROGRAMS_SCRIPT =
-  "Get-CimInstance Win32_Process -Property ProcessId,ExecutablePath -ErrorAction Stop | Where-Object { $_.ExecutablePath } | ForEach-Object { [string]$_.ProcessId + '|' + [uri]::EscapeDataString($_.ExecutablePath) }";
+  "& { $ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process -Property ProcessId,ExecutablePath | Where-Object { $_.ExecutablePath } | ForEach-Object { [string]$_.ProcessId + '|' + [uri]::EscapeDataString($_.ExecutablePath) }; 'end' }";
 
-/** Each process's program file, from `<pid>|<escaped path>` lines. */
-export function parseWindowsPrograms(output: string): Map<number, string> {
+/** Each process's program file, from `<pid>|<escaped path>` lines. Null without the `end` line. */
+export function parseWindowsPrograms(output: string | null): Map<number, string> | null {
+  const lines = (output ?? "").trimEnd().split("\n");
+  if (lines.pop()?.trim() !== "end") return null;
   const programs = new Map<number, string>();
-  for (const line of output.split("\n")) {
+  for (const line of lines) {
     const match = /^(\d+)\|(\S+)$/u.exec(line.trim());
     if (match) programs.set(Number(match[1]), decodeURIComponent(match[2]!));
   }
@@ -249,16 +251,20 @@ export function parseWindowsPrograms(output: string): Map<number, string> {
  * the folder moves, and then everything but the running file gets deleted.
  */
 async function readWindowsPrograms(): Promise<StrictProcessCwdsResult> {
-  const output =
-    (await runWindowsPowerShellQuery(WINDOWS_PROGRAMS_SCRIPT, PROGRAMS_TIMEOUT_MS)) ||
-    (await run(resolveWindowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe"), [
-      "-NoLogo",
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      WINDOWS_PROGRAMS_SCRIPT,
-    ]));
-  const programs = parseWindowsPrograms(output ?? "");
+  const programs =
+    parseWindowsPrograms(
+      await runWindowsPowerShellQuery(WINDOWS_PROGRAMS_SCRIPT, PROGRAMS_TIMEOUT_MS),
+    ) ??
+    parseWindowsPrograms(
+      await run(resolveWindowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe"), [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        WINDOWS_PROGRAMS_SCRIPT,
+      ]),
+    );
+  if (programs === null) return { complete: false, cwds: new Map() };
   // Windows gives the path a program was started by, such as a short name or
   // one through a junction.
   const real = new Map<string, string>();
