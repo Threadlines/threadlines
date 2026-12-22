@@ -8,16 +8,7 @@ import * as Effect from "effect/Effect";
 import { dockerSource, parseDockerSize, parseDockerUsage, parseReclaimed } from "./docker.ts";
 import { pnpmStoreSource } from "./pnpmStore.ts";
 import { type AskPowerShell, recycleBinSource } from "./recycleBin.ts";
-import {
-  clearSource,
-  describeSource,
-  fakeRun,
-  GB,
-  hostAt,
-  makeHome,
-  recordingClearing,
-  size,
-} from "./testKit.ts";
+import { clearSource, describeSource, fakeRun, GB, hostAt, makeHome, size } from "./testKit.ts";
 
 const USAGE = [
   '{"Active":"2","Reclaimable":"12.5GB (80%)","Size":"15GB","TotalCount":"9","Type":"Images"}',
@@ -26,6 +17,7 @@ const USAGE = [
   '{"Active":"0","Reclaimable":"3.25GB","Size":"3.25GB","TotalCount":"44","Type":"Build Cache"}',
 ].join("\n");
 const CONTEXT = "docker context inspect";
+const noAnswer: AskPowerShell = () => Effect.succeed(null);
 
 describe("Docker", () => {
   it("reads its sizes", () => {
@@ -54,7 +46,7 @@ describe("Docker", () => {
         "docker image prune": "Total reclaimed space: 12GB",
         "docker builder prune": "Total:\t3GB",
       });
-      const source = dockerSource({ host: hostAt("/Users/me"), run });
+      const source = dockerSource({ host: hostAt("/Users/me"), run, ask: noAnswer });
       const { items } = yield* describeSource(source);
       assert.deepStrictEqual(
         items.map(({ item }) => [item.id, item.bytes, item.parts.map(({ id }) => id)]),
@@ -82,11 +74,44 @@ describe("Docker", () => {
       // Docker came up between the scan and the click.
       const { lines, run } = fakeRun({ [CONTEXT]: "unix:///x", "docker system df": USAGE });
       const outcome = yield* clearSource(
-        dockerSource({ host: hostAt("/Users/me"), run }),
+        dockerSource({ host: hostAt("/Users/me"), run, ask: noAnswer }),
         "docker:start",
       );
       assert.deepStrictEqual(outcome, { status: "done", freedBytes: 0, refresh: true });
       assert.isFalse(lines.some((line) => line.includes("prune")));
+    }),
+  );
+
+  it.effect("finds its disk where Windows has it, and does not call that file cleared", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome;
+      const usual = NodePath.join(home, "local", "Docker", "wsl");
+      NodeFs.mkdirSync(usual, { recursive: true });
+      const { run } = fakeRun({
+        [CONTEXT]: "npipe:////./pipe/dockerDesktopLinuxEngine",
+        "docker system df": USAGE,
+        "docker image prune": "Total reclaimed space: 12GB",
+        "docker builder prune": "Total:\t3GB",
+      });
+      const at = (ask: AskPowerShell) =>
+        dockerSource({
+          host: hostAt(home, "win32", { LOCALAPPDATA: NodePath.join(home, "local") }),
+          run,
+          ask,
+        });
+      const pathOf = (ask: AskPowerShell) =>
+        at(ask).collect.pipe(Effect.map(({ requests }) => requests[0]?.path));
+      assert.strictEqual(yield* pathOf(noAnswer), usual);
+      assert.strictEqual(yield* pathOf(() => Effect.succeed("E:\\gone\\wsl\\main\r\n")), usual);
+
+      const outcome = yield* clearSource(
+        at(noAnswer),
+        "docker:clear",
+        new Map([["docker:disk", size(usual, 107.4)]]),
+      );
+      assert.strictEqual(outcome?.freedBytes, 0);
+      assert.include(outcome?.message, "Cleared 15.0 GB inside Docker.");
+      assert.include(outcome?.message, "still takes 107.4 GB");
     }),
   );
 
@@ -96,12 +121,13 @@ describe("Docker", () => {
         [CONTEXT]: "ssh://me@server",
         "docker system df": USAGE,
       });
-      const far = dockerSource({ host: hostAt("/Users/me"), run });
+      const far = dockerSource({ host: hostAt("/Users/me"), run, ask: noAnswer });
       assert.deepStrictEqual((yield* describeSource(far)).items, []);
       assert.isNull(yield* clearSource(far, "docker:clear"));
       const byVariable = dockerSource({
         host: hostAt("/Users/me", "darwin", { DOCKER_HOST: "tcp://10.0.0.2:2375" }),
         run,
+        ask: noAnswer,
       });
       assert.deepStrictEqual((yield* describeSource(byVariable)).items, []);
       assert.isTrue(lines.every((line) => line.includes("context inspect")));
@@ -191,9 +217,10 @@ describe("the Recycle Bin", () => {
       const ask: AskPowerShell = (script) =>
         Effect.sync(() => {
           asked.push(script);
-          return script.includes("WindowsIdentity") ? "S-1-5-21-1-2-3-1001\r\n" : "OK\r\n";
+          return "S-1-5-21-1-2-3-1001\r\n";
         });
-      const source = recycleBinSource({ host: hostAt("C:\\Users\\me", "win32"), ask });
+      const { lines, run } = fakeRun({ "C:\\Windows\\System32\\WindowsPowerShell": "OK\r\n" });
+      const source = recycleBinSource({ host: hostAt("C:\\Users\\me", "win32"), ask, run });
       const { requests } = yield* source.collect;
       assert.deepStrictEqual(
         requests.map(({ path }) => path),
@@ -208,7 +235,8 @@ describe("the Recycle Bin", () => {
         status: "done",
         freedBytes: 8 * GB,
       });
-      assert.include(asked.at(-1), "Clear-RecycleBin -DriveLetter C -Force");
+      assert.include(lines[0], "Clear-RecycleBin -DriveLetter C -Force");
+      assert.isFalse(asked.some((script) => script.includes("Clear-")));
     }),
   );
 
@@ -217,9 +245,9 @@ describe("the Recycle Bin", () => {
       const source = recycleBinSource({
         host: hostAt("/Users/me"),
         ask: () => assert.fail("asked"),
+        run: () => assert.fail("ran"),
       });
       assert.deepStrictEqual((yield* source.collect).requests, []);
-      assert.deepStrictEqual(recordingClearing().asked, []);
     }),
   );
 });

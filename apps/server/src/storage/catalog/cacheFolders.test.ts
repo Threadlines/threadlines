@@ -49,8 +49,8 @@ const setUp = (options?: {
       {
         host: options?.host?.(home) ?? hostAt(home),
         clearing,
-        processes: Effect.succeed(
-          commands?.map((command, index) => ({ pid: index + 10, ppid: 1, command })) ?? null,
+        processes: Effect.sync(
+          () => commands?.map((command, index) => ({ pid: index + 10, ppid: 1, command })) ?? null,
         ),
       },
       options?.folders ?? DOWNLOAD_CACHES,
@@ -150,6 +150,29 @@ describe("download caches", () => {
         message: "npm is running.",
         clearedPartIds: ["pip"],
       });
+    }),
+  );
+
+  it.effect("goes by what runs from the folders it clears, not from beside them", () =>
+    Effect.gen(function* () {
+      const commands: string[] = [];
+      const { home, asked, source } = yield* setUp({ commands });
+      const npm = NodePath.join(home, ".npm");
+      const pnpm = NodePath.join(home, "Library/Caches/pnpm");
+      put(NodePath.join(npm, "_cacache/tmp/x"));
+      put(NodePath.join(npm, "_npx/1/node_modules/.bin/server"));
+      put(NodePath.join(pnpm, "dlx/1/node_modules/.bin/server"));
+      const sizes = new Map([
+        ["cache:npm", measured(npm, "_cacache", 3)],
+        ["cache:pnpm-metadata", measured(pnpm, "dlx", 1)],
+      ]);
+      commands.push(
+        `node ${NodePath.join(npm, "_npx/1/node_modules/.bin/server")}`,
+        `node ${NodePath.join(pnpm, "dlx/1/node_modules/.bin/server")}`,
+      );
+      const outcome = yield* clearSource(source, "download-caches", sizes);
+      assert.deepStrictEqual(asked, [NodePath.join(npm, "_cacache")]);
+      assert.strictEqual(outcome?.message, "Something is running from the pnpm downloads folder.");
     }),
   );
 

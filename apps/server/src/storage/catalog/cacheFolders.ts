@@ -309,12 +309,6 @@ export function cacheFolderSource(
       const busy = busyTool(rows, folder.tools);
       if (busy) return skipped(`${busy.name} is running.`);
       const real = yield* Effect.promise(() => NodeFs.realpath(root).catch(() => root));
-      if (
-        runsFromFolder(rows, root, deps.host.platform) ||
-        runsFromFolder(rows, real, deps.host.platform)
-      ) {
-        return skipped(`Something is running from the ${folder.title} folder.`);
-      }
       const names = yield* Effect.promise(() =>
         NodeFs.readdir(root, { withFileTypes: true })
           .then((entries) =>
@@ -325,6 +319,13 @@ export function cacheFolderSource(
           .catch(() => null),
       );
       if (names === null) return failedOutcome(`Could not read the ${folder.title} folder.`);
+      // Not the whole folder: `npx` runs programs from beside npm's downloads.
+      const runs = names.some((name) =>
+        [root, real].some((at) =>
+          runsFromFolder(rows, NodePath.join(at, name), deps.host.platform),
+        ),
+      );
+      if (runs) return skipped(`Something is running from the ${folder.title} folder.`);
       const bytesOf = new Map(
         sizes(entry, size).children.map((child) => [NodePath.basename(child.path), child.bytes]),
       );

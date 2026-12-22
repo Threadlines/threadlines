@@ -115,6 +115,12 @@ function otherPlaces(host: StorageHost): Place[] {
             "BlueStacks",
             NodePath.win32.join(host.env.ProgramData ?? "C:\\ProgramData", "BlueStacks_nxt"),
           ),
+          place(
+            "nvidia",
+            "other",
+            "NVIDIA shader cache",
+            NodePath.win32.join(localAppData(host), "NVIDIA", "DXCache"),
+          ),
         ]
       : []),
     // Other tools' downloads. Shown, so the numbers add up, but not offered.
@@ -150,16 +156,24 @@ const Folders = Schema.Struct({
 });
 const decodeFolders = Schema.decodeUnknownOption(Schema.fromJsonString(Folders));
 
-/** What only the registry knows: where WSL, game launchers and personal folders are. */
-const WINDOWS_FOLDERS_SCRIPT = [
+/**
+ * What only the registry knows: where WSL, game launchers and personal folders
+ * are. In a block of its own, because the server's other questions share the
+ * session.
+ */
+export const WINDOWS_FOLDERS_SCRIPT = [
+  "& {",
   "$ErrorActionPreference = 'SilentlyContinue';",
   "$wsl = @(Get-ChildItem 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss' | Get-ItemProperty | Where-Object { $_.BasePath -and $_.DistributionName -notlike 'docker-desktop*' } | ForEach-Object { @{ name = [string]$_.DistributionName; path = ([string]$_.BasePath) -replace '^\\\\\\\\\\?\\\\', '' } });",
   "$games = @('HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall', 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall', 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall' | ForEach-Object { Get-ChildItem $_ | Get-ItemProperty } | Where-Object { $_.InstallLocation } | ForEach-Object { $launcher = if ($_.UninstallString -match 'Battle\\.net') { 'Battle.net' } elseif ($_.UninstallString -match 'RiotClient') { 'Riot' } else { $null }; if ($launcher) { @{ launcher = $launcher; path = [string]$_.InstallLocation } } });",
-  "$epic = @(Get-ChildItem (Join-Path $env:ProgramData 'Epic\\EpicGamesLauncher\\Data\\Manifests') -Filter *.item | ForEach-Object { (Get-Content -Raw $_.FullName | ConvertFrom-Json).InstallLocation } | Where-Object { $_ } | ForEach-Object { @{ launcher = 'Epic Games'; path = [string]$_ } });",
+  "$epic = @(Get-ChildItem (Join-Path $env:ProgramData 'Epic\\EpicGamesLauncher\\Data\\Manifests') -Filter *.item | ForEach-Object { (Get-Content -Raw -Encoding UTF8 $_.FullName | ConvertFrom-Json).InstallLocation } | Where-Object { $_ } | ForEach-Object { @{ launcher = 'Epic Games'; path = [string]$_ } });",
   "$steam = (Get-ItemProperty 'HKCU:\\Software\\Valve\\Steam').SteamPath;",
   "$personal = @('Desktop', 'MyDocuments', 'MyPictures', 'MyVideos', 'MyMusic' | ForEach-Object { @{ name = $_ -replace '^My', ''; path = [Environment]::GetFolderPath($_) } }) + @(@{ name = 'Downloads'; path = (Join-Path $env:USERPROFILE 'Downloads') });",
   "if ($env:OneDrive) { $personal += @{ name = 'OneDrive'; path = $env:OneDrive } };",
-  "@{ wsl = @($wsl); games = @($games) + @($epic); steam = $steam; personal = @($personal | Where-Object { $_.path }) } | ConvertTo-Json -Compress -Depth 4",
+  "$json = @{ wsl = @($wsl); games = @($games) + @($epic); steam = $steam; personal = @($personal | Where-Object { $_.path }) } | ConvertTo-Json -Compress -Depth 4;",
+  // The session prints in the PC's old code page, which has no room for most names.
+  "[regex]::Replace($json, '[^\\x00-\\x7F]', { param($m) '\\u{0:x4}' -f [int][char]$m.Value })",
+  "}",
 ].join(" ");
 
 /** Steam writes each game's size in its manifest, so its huge folders need no walk. */
@@ -242,10 +256,15 @@ export function placesSource(deps: {
                   found.games
                     .filter((game) => game.launcher === launcher)
                     .map((game) => game.path)
-                    // A launcher that names a drive root would count the whole drive.
-                    .filter(
-                      (path) => NodePath.win32.parse(path).root !== NodePath.win32.normalize(path),
-                    ),
+                    .filter((path) => {
+                      const { root } = NodePath.win32.parse(NodePath.win32.normalize(path));
+                      return (
+                        // The line is about this drive, and games are often on two.
+                        root.toLowerCase() === drive.toLowerCase() &&
+                        // A launcher that names a drive root would count the whole drive.
+                        root !== NodePath.win32.normalize(path)
+                      );
+                    }),
                 ),
               ],
             });

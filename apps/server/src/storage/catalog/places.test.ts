@@ -78,7 +78,8 @@ describe("folders that are only shown", () => {
               wsl: [{ name: "Ubuntu", path: "C:\\Users\\me\\wsl\\ubuntu" }],
               games: [
                 { launcher: "Riot", path: "C:\\Riot Games\\Game" },
-                { launcher: "Riot", path: "D:\\" },
+                { launcher: "Riot", path: "C:\\" },
+                { launcher: "Riot", path: "D:/Riot Games/Other" },
               ],
               steam: null,
               personal: [

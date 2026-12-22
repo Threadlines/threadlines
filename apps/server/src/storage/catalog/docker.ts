@@ -23,6 +23,7 @@ import {
   type StorageSource,
   sumBytes,
 } from "./source.ts";
+import type { AskPowerShell } from "./recycleBin.ts";
 import type { RunTool } from "./tools.ts";
 
 const LINE = "docker";
@@ -95,11 +96,16 @@ const exists = (target: string) =>
     () => false,
   );
 
+/** Where Docker's own Linux system is registered, "...\\Docker\\wsl\\main". Its disk is beside that. */
+const WSL_FOLDER_SCRIPT =
+  "& { Get-ChildItem 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss' -ErrorAction SilentlyContinue | Get-ItemProperty | Where-Object { $_.DistributionName -eq 'docker-desktop' } | ForEach-Object { [string]$_.BasePath } }";
+
 export function dockerSource(deps: {
   readonly host: StorageHost;
   readonly run: RunTool;
+  readonly ask: AskPowerShell;
 }): StorageSource {
-  const { host, run } = deps;
+  const { host, run, ask } = deps;
   const app =
     host.platform === "darwin"
       ? "/Applications/Docker.app"
@@ -131,6 +137,21 @@ export function dockerSource(deps: {
       ]);
       if (!context?.ok) continue;
       return /^(?:unix|npipe):/u.test(context.stdout.trim()) ? program : null;
+    }
+    return null;
+  });
+
+  /** The folder with Docker's disk files on Windows. */
+  const findDisk = Effect.gen(function* () {
+    if (host.platform !== "win32") return null;
+    const answer = yield* ask(WSL_FOLDER_SCRIPT, 10_000);
+    const registered = answer?.trim().replace(/^\\\\\?\\/u, "") ?? "";
+    const folders = [
+      ...(/\\wsl\\(?:main|distro)$/iu.test(registered) ? [NodePath.win32.dirname(registered)] : []),
+      NodePath.join(localAppData(host), "Docker", "wsl"),
+    ];
+    for (const folder of folders) {
+      if (yield* Effect.promise(() => exists(folder))) return folder;
     }
     return null;
   });
@@ -206,15 +227,13 @@ export function dockerSource(deps: {
     id: LINE,
     collect: Effect.gen(function* () {
       const program = yield* locate;
-      const diskFolder =
-        host.platform === "win32" ? NodePath.join(localAppData(host), "Docker", "wsl") : null;
-      const hasDisk = diskFolder !== null && (yield* Effect.promise(() => exists(diskFolder)));
+      const diskFolder = yield* findDisk;
       const canStart = app !== null && (yield* Effect.promise(() => exists(app)));
-      if (program === null && !hasDisk) return NOTHING;
+      if (program === null && diskFolder === null) return NOTHING;
       const now = program === null ? null : yield* usage(program);
-      if (now === null && !hasDisk && !canStart) return NOTHING;
+      if (now === null && diskFolder === null && !canStart) return NOTHING;
       return {
-        requests: hasDisk ? [{ key: DISK, path: diskFolder, count: "allocated" as const }] : [],
+        requests: diskFolder ? [{ key: DISK, path: diskFolder, count: "allocated" as const }] : [],
         describe: (sizes) => {
           const disk = sizes.get(DISK)?.bytes ?? null;
           const bytes = disk ?? now?.total ?? null;

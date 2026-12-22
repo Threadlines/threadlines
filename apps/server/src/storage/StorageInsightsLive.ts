@@ -217,10 +217,10 @@ const make = Effect.gen(function* () {
           },
         },
       }),
-      dockerSource({ host, run }),
+      dockerSource({ host, ask, run }),
       androidSource({ host, clearing, processes, claimed: claimedDevices }),
       simulatorSource({ host, run, claimed: claimedDevices }),
-      recycleBinSource({ host, ask }),
+      recycleBinSource({ host, ask, run }),
       placesSource({
         host,
         ask,

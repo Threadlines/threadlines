@@ -1,8 +1,10 @@
 /** The Windows Recycle Bin of the report's drive, for this user only. */
 import * as NodePath from "node:path";
 
+import { resolveWindowsSystemExecutable } from "@threadlines/shared/shell";
 import * as Effect from "effect/Effect";
 
+import type { RunTool } from "./tools.ts";
 import { failedOutcome, NOTHING, type StorageHost, type StorageSource } from "./source.ts";
 
 const ITEM = "recycle-bin";
@@ -13,8 +15,9 @@ export type AskPowerShell = (script: string, timeoutMs: number) => Effect.Effect
 export function recycleBinSource(deps: {
   readonly host: StorageHost;
   readonly ask: AskPowerShell;
+  readonly run: RunTool;
 }): StorageSource {
-  const { host, ask } = deps;
+  const { host, ask, run } = deps;
   const drive = NodePath.win32.parse(host.home).root.slice(0, 1).toUpperCase();
   return {
     id: ITEM,
@@ -68,12 +71,20 @@ export function recycleBinSource(deps: {
         },
         clear: ({ itemId, sizes }) => {
           if (itemId !== ITEM) return null;
-          return ask(
-            `try { Clear-RecycleBin -DriveLetter ${drive} -Force -ErrorAction Stop; 'OK' } catch { 'FAILED' }`,
-            30 * 60_000,
+          // Not through `ask`: the whole server shares that session, and this can take minutes.
+          return run(
+            resolveWindowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe"),
+            [
+              "-NoLogo",
+              "-NoProfile",
+              "-NonInteractive",
+              "-Command",
+              `try { Clear-RecycleBin -DriveLetter ${drive} -Force -ErrorAction Stop; 'OK' } catch { 'FAILED' }`,
+            ],
+            { timeout: "30 minutes" },
           ).pipe(
             Effect.map((answer) =>
-              answer?.includes("OK")
+              answer?.stdout.includes("OK")
                 ? { status: "done" as const, freedBytes: sizes.get(ITEM)?.bytes ?? null }
                 : failedOutcome("Windows could not empty the Recycle Bin."),
             ),
