@@ -2,8 +2,12 @@ import { describe, expect, it } from "vitest";
 
 import {
   extractMessagePictures,
+  dropStoredToolPictures,
+  inlineToolPictures,
   readToolImages,
   resolveMessagePicturePath,
+  storedToolPictures,
+  storeToolPictures,
   toolCallIdentity,
 } from "./chatMedia.ts";
 
@@ -141,5 +145,64 @@ describe("tool pictures", () => {
     ]);
     expect(toolCallIdentity({ data: { item: { id: "item-7" } } })).toBe("item-7");
     expect(toolCallIdentity({ data: {} })).toBeNull();
+  });
+
+  const ref = {
+    type: "stored" as const,
+    id: "pic-thread-1-11111111-1111-4111-8111-111111111111",
+    media_type: "image/png",
+    size: 70,
+    width: 1,
+    height: 1,
+  };
+  const block = { type: "image", source: { type: "base64", media_type: "image/png", data: pixel } };
+  const text = { type: "text", text: "Saved." };
+
+  it.each([
+    ["a tool result", { toolCallId: "t", data: { result: { content: [text, block] } } }],
+    ["an item's result", { data: { item: { id: "i", result: { content: [block, text] } } } }],
+    [
+      "a generated image",
+      { data: { item: { id: "i", type: "imageGeneration", result: pixel, status: "completed" } } },
+    ],
+  ])("swaps the bytes of %s for a file and back", (_name, payload) => {
+    const stored = storeToolPictures(payload, (base64) => (base64 === pixel ? ref : null));
+    expect(JSON.stringify(stored)).not.toContain(pixel);
+    expect(storedToolPictures(stored)).toEqual([ref]);
+    const [before] = readToolImages(payload);
+    expect(readToolImages(stored)).toEqual([{ id: before!.id, name: before!.name, stored: ref }]);
+    // The same step again, to the byte.
+    const back = inlineToolPictures(stored, (wanted) => (wanted.id === ref.id ? pixel : null));
+    expect(JSON.stringify(back)).toBe(JSON.stringify(payload));
+    // A file that is gone leaves the reference.
+    expect(inlineToolPictures(stored, () => null)).toBe(stored);
+  });
+
+  it("sees a reference that has a text result beside it", () => {
+    const payload = {
+      data: {
+        result: { content: [text] },
+        item: { id: "i", type: "imageView", storedResult: ref },
+      },
+    };
+    expect(storedToolPictures(payload)).toEqual([ref]);
+    expect(storedToolPictures(dropStoredToolPictures(payload, () => true))).toEqual([]);
+    expect(inlineToolPictures(payload, () => pixel)).toEqual({
+      data: { result: { content: [text] }, item: { id: "i", type: "imageView", result: pixel } },
+    });
+  });
+
+  it("leaves bytes the chat doesn't show as a picture", () => {
+    const refFor = () => ref;
+    const notShown = { data: { item: { id: "i", tool: "hash", result: pixel } } };
+    expect(storeToolPictures(notShown, refFor)).toBe(notShown);
+    const trimmed = {
+      data: {
+        result: {
+          content: [{ type: "image", source: { ...block.source, data: `...${pixel.slice(20)}` } }],
+        },
+      },
+    };
+    expect(storeToolPictures(trimmed, refFor)).toBe(trimmed);
   });
 });

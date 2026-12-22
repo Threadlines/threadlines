@@ -7,9 +7,14 @@
  * and accumulates committed steps across startup attempts so telemetry still
  * reflects a migration that committed on attempt 1 before readiness succeeded
  * on attempt 2.
+ *
+ * It also follows the compaction that can run before the migrations. That one
+ * is not a migration and never counts as one in the telemetry.
  */
 
 import {
+  DATABASE_COMPACTION_FINISHED_LOG_PREFIX,
+  DATABASE_COMPACTION_RUNNING_LOG_PREFIX,
   MIGRATIONS_COMPLETE_LOG_PREFIX,
   MIGRATION_FINISHED_LOG_PREFIX,
   MIGRATION_RUNNING_LOG_PREFIX,
@@ -40,6 +45,10 @@ export interface StartupMigrationSnapshot {
   readonly pendingTotal?: number | undefined;
   readonly allFinishedInCurrentRun: boolean;
   readonly telemetry: StartupMigrationTelemetrySummary;
+  /** The server is compacting the database, before it opens it. */
+  readonly compacting: boolean;
+  /** How long this run's compaction took. 0 until it finished, or without one. */
+  readonly compactionMs: number;
 }
 
 /** Drops the colour codes the server's pretty logger writes around its output. */
@@ -52,6 +61,10 @@ const MIGRATION_RUNNING_PATTERN = new RegExp(
 
 const MIGRATION_FINISHED_PATTERN = new RegExp(
   `${MIGRATION_FINISHED_LOG_PREFIX}(\\d+)_(\\S+) in ([^\\n]+)`,
+);
+
+const COMPACTION_FINISHED_PATTERN = new RegExp(
+  `${DATABASE_COMPACTION_FINISHED_LOG_PREFIX}[^(]*\\((\\d+)ms\\)`,
 );
 
 const EXPLICIT_MILLIS_PATTERN = /\((\d+)ms,\s*CPU\b/i;
@@ -114,6 +127,8 @@ export class StartupMigrationTracker {
   private completedInCurrentRun = 0;
   private pendingTotal: number | undefined = undefined;
   private allFinishedInCurrentRun = false;
+  private compacting = false;
+  private compactionMs = 0;
 
   // Accumulated across startup attempts until initial readiness succeeds or
   // the user explicitly retries after a fatal failure.
@@ -130,6 +145,8 @@ export class StartupMigrationTracker {
     this.completedInCurrentRun = 0;
     this.pendingTotal = undefined;
     this.allFinishedInCurrentRun = false;
+    this.compacting = false;
+    this.compactionMs = 0;
   }
 
   /** Resets everything (used when the user clicks Try Again after a startup failure). */
@@ -225,6 +242,17 @@ export class StartupMigrationTracker {
       return true;
     }
 
+    if (line.includes(DATABASE_COMPACTION_RUNNING_LOG_PREFIX)) {
+      this.compacting = true;
+      return true;
+    }
+
+    if (line.includes(DATABASE_COMPACTION_FINISHED_LOG_PREFIX)) {
+      this.compacting = false;
+      this.compactionMs = Number(line.match(COMPACTION_FINISHED_PATTERN)?.[1] ?? 0);
+      return true;
+    }
+
     if (line.includes(MIGRATIONS_COMPLETE_LOG_PREFIX)) {
       this.running = null;
       this.allFinishedInCurrentRun = true;
@@ -240,6 +268,8 @@ export class StartupMigrationTracker {
       completedInCurrentRun: this.completedInCurrentRun,
       ...(this.pendingTotal !== undefined ? { pendingTotal: this.pendingTotal } : {}),
       allFinishedInCurrentRun: this.allFinishedInCurrentRun,
+      compacting: this.compacting,
+      compactionMs: this.compactionMs,
       telemetry: {
         migrationsRun: this.recordedIds.size,
         migrationDurationMs: this.totalDurationMs,

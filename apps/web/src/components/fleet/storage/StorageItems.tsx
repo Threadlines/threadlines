@@ -45,7 +45,7 @@ interface Row {
  * A button that waits while something else runs. It keeps the keyboard's place,
  * which a `disabled` one would lose the moment its own click starts a job.
  */
-function WaitingButton({
+export function WaitingButton({
   waiting,
   onClick,
   className,
@@ -484,6 +484,7 @@ export function StorageItems({
   job,
   actions,
   ready,
+  checkRow: ownRow = null,
 }: {
   readonly label: string;
   readonly report: StorageReport;
@@ -491,6 +492,8 @@ export function StorageItems({
   readonly actions: StorageActions | null;
   /** The report is current. Until it is, the controls show and wait. */
   readonly ready: boolean;
+  /** A row of its own that "Check first" starts with. */
+  readonly checkRow?: ReactNode;
 }) {
   const [selection, setSelection] = useState(EMPTY_STORAGE_SELECTION);
   // Kept while the dialog closes, so its words don't vanish before it does.
@@ -585,7 +588,7 @@ export function StorageItems({
         </SettingsGroup>
       </section>
 
-      {check.length > 0 ? (
+      {check.length > 0 || ownRow !== null ? (
         <section className="flex flex-col gap-2" data-testid="storage-check">
           <SectionHeader
             title="Check first"
@@ -595,6 +598,7 @@ export function StorageItems({
             <RequestNotice notice={actions.notice} actions={actions} />
           ) : null}
           <SettingsGroup>
+            {ownRow}
             {check.map((row) => (
               <CheckRow
                 key={row.item.id}

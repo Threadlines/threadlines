@@ -12,6 +12,7 @@ import * as NodePath from "node:path";
 
 import * as Console from "effect/Console";
 import * as Data from "effect/Data";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -29,18 +30,32 @@ import {
   StorageMaintenance,
   type StorageMaintenanceReport,
 } from "../persistence/Services/StorageMaintenance.ts";
+import { readPictureMoveState, writePictureMoveState } from "../pictures/pictureMoveState.ts";
 import { baseDirFlag, resolveCliAuthConfig } from "./config.ts";
 
 // VACUUM can need two copies for the temporary database and the WAL.
 const VACUUM_HEADROOM_BYTES = 512 * 1024 * 1024;
+/** A server that is still closing keeps the database a moment longer. */
+const LOCK_WAIT_MS = 5_000;
+
+/** What stood in the way, for a caller that words it itself. */
+export type CompactDbProblem =
+  | { readonly kind: "space"; readonly missingBytes: number; readonly drive: "database" | "temp" }
+  | { readonly kind: "locked" }
+  | { readonly kind: "damaged" };
 
 export class CompactDbError extends Data.TaggedError("CompactDbError")<{
   readonly message: string;
+  readonly problem?: CompactDbProblem;
 }> {}
 
 export interface CompactDatabaseInput {
   readonly dbPath: string;
-  readonly serverRuntimeStatePath: string;
+  /**
+   * Where a running server records its pid. Without it only SQLite's lock says
+   * whether the database is in use.
+   */
+  readonly serverRuntimeStatePath?: string;
   readonly skipPrune?: boolean;
   /** Override available-disk check in tests. */
   readonly availableBytesOverride?: number;
@@ -99,7 +114,7 @@ async function readDatabaseFootprintBytes(dbPath: string): Promise<number> {
   return main + wal + shm;
 }
 
-async function readAvailableDiskBytes(directory: string): Promise<number> {
+export async function readAvailableDiskBytes(directory: string): Promise<number> {
   const statfs = await NodeFs.statfs(directory);
   const available = Number(statfs.bavail) * Number(statfs.bsize);
   if (!Number.isFinite(available) || available < 0) {
@@ -194,7 +209,15 @@ async function sqliteTempDirectory(): Promise<string> {
   throw new Error("No writable SQLite temporary directory.");
 }
 
-const vacuumSpace = (dbPath: string, stats: { databaseBytes: number; reusableBytes: number }) =>
+/**
+ * The free bytes compacting needs on the database's drive and on the drive
+ * SQLite puts temporary files on. For a database that will shrink first, count
+ * the bytes that are about to come free in `reusableBytes`.
+ */
+export const vacuumSpace = (
+  dbPath: string,
+  stats: { readonly databaseBytes: number; readonly reusableBytes: number },
+) =>
   Effect.tryPromise({
     try: async () => {
       const dbDirectory = NodePath.dirname(await NodeFs.realpath(dbPath));
@@ -247,6 +270,7 @@ const checkDirectorySpace = (
   input: CompactDatabaseInput,
   directory: string,
   requiredFreeBytes: number,
+  drive: "database" | "temp",
 ) =>
   Effect.gen(function* () {
     const probeAvailableBytes = input.readAvailableBytes ?? readAvailableDiskBytes;
@@ -263,6 +287,15 @@ const checkDirectorySpace = (
     if (!Number.isFinite(availableBytes) || availableBytes < requiredFreeBytes) {
       return yield* new CompactDbError({
         message: `Not enough free disk space in ${directory}. VACUUM needs at least ${formatBytes(requiredFreeBytes)}. Only ${formatBytes(availableBytes)} is available.`,
+        ...(Number.isFinite(availableBytes)
+          ? {
+              problem: {
+                kind: "space" as const,
+                missingBytes: requiredFreeBytes - availableBytes,
+                drive,
+              },
+            }
+          : {}),
       });
     }
   });
@@ -272,8 +305,8 @@ const checkDiskSpace = (
   space: Effect.Success<ReturnType<typeof vacuumSpace>>,
 ) =>
   Effect.gen(function* () {
-    yield* checkDirectorySpace(input, space.dbDirectory, space.requiredFreeBytes);
-    yield* checkDirectorySpace(input, space.tempDirectory, space.requiredTempBytes);
+    yield* checkDirectorySpace(input, space.dbDirectory, space.requiredFreeBytes, "database");
+    yield* checkDirectorySpace(input, space.tempDirectory, space.requiredTempBytes, "temp");
   });
 
 export const inspectDatabase = (dbPath: string) =>
@@ -305,7 +338,9 @@ const truncateWal = Effect.gen(function* () {
 
 export const compactDatabase = (input: CompactDatabaseInput) =>
   Effect.gen(function* () {
-    yield* assertServerNotRunning(input.serverRuntimeStatePath);
+    if (input.serverRuntimeStatePath !== undefined) {
+      yield* assertServerNotRunning(input.serverRuntimeStatePath);
+    }
     const sizeBeforeBytes = yield* readFootprint(input.dbPath);
     yield* checkDiskSpace(input, yield* inspectDatabase(input.dbPath));
 
@@ -326,12 +361,14 @@ export const compactDatabase = (input: CompactDatabaseInput) =>
             message: "SQLite could not enable exclusive locking.",
           });
         }
+        yield* sql.unsafe(`PRAGMA busy_timeout = ${LOCK_WAIT_MS}`);
         yield* sql`BEGIN EXCLUSIVE`.pipe(
           Effect.mapError(
             () =>
               new CompactDbError({
                 message:
                   "Could not lock the database for compaction. Quit Threadlines and close other database connections.",
+                problem: { kind: "locked" },
               }),
           ),
         );
@@ -348,6 +385,7 @@ export const compactDatabase = (input: CompactDatabaseInput) =>
         if (check?.quick_check !== "ok") {
           return yield* new CompactDbError({
             message: "SQLite failed its pre-compaction check. No rows were pruned.",
+            problem: { kind: "damaged" },
           });
         }
 
@@ -396,6 +434,36 @@ export const compactDatabase = (input: CompactDatabaseInput) =>
       maintenanceReport,
     } satisfies CompactDatabaseResult;
   });
+
+/**
+ * Settles the picture move that was waiting for this, so the Storage page
+ * stops asking. The database was locked, so a start that still says it is
+ * compacting was cut short.
+ */
+const finishPictureMove = (stateDir: string, result: CompactDatabaseResult) =>
+  Effect.gen(function* () {
+    const state = yield* readPictureMoveState(stateDir);
+    if (
+      state === null ||
+      !["waiting", "compacting", "interrupted", "failed"].includes(state.phase)
+    ) {
+      return;
+    }
+    const { reason: _reason, ...rest } = state;
+    yield* writePictureMoveState(stateDir, {
+      ...rest,
+      phase: "done",
+      updatedAt: DateTime.formatIso(yield* DateTime.now),
+      databaseBytesBefore: state.databaseBytesBefore ?? result.sizeBeforeBytes,
+      databaseBytesAfter: result.sizeAfterBytes,
+    });
+  }).pipe(
+    Effect.catch(() =>
+      Console.error(
+        "The database was compacted, but Threadlines could not record it. The Storage page may still ask for it.",
+      ),
+    ),
+  );
 
 const skipPruneFlag = Flag.Boolean("skip-prune").pipe(
   Flag.withDescription("Skip running storage maintenance row pruning before VACUUM."),
@@ -448,6 +516,7 @@ export const compactDbCommand = Command.make("compact-db", {
         serverRuntimeStatePath: config.serverRuntimeStatePath,
         skipPrune: Option.getOrElse(flags.skipPrune, () => false),
       });
+      yield* finishPictureMove(config.stateDir, result);
       yield* Console.log(
         [
           `Compacted ${result.dbPath}`,

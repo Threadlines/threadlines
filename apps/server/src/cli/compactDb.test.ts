@@ -1,4 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import * as NodeFs from "node:fs/promises";
 import * as NodeOs from "node:os";
 import * as NodePath from "node:path";
@@ -20,6 +22,7 @@ import * as Statement from "effect/sql/Statement";
 import { makeSqlitePersistenceLive } from "../persistence/Layers/Sqlite.ts";
 import { StorageMaintenanceLive } from "../persistence/Layers/StorageMaintenance.ts";
 import { StorageMaintenance } from "../persistence/Services/StorageMaintenance.ts";
+import { readPictureMoveState, writePictureMoveState } from "../pictures/pictureMoveState.ts";
 import { compactDatabase, compactDbCommand, inspectDatabase } from "./compactDb.ts";
 
 const NOW_ISO = "2026-07-03T00:00:00.000Z";
@@ -133,9 +136,25 @@ it.layer(NodeServices.layer)("compact-db", (it) => {
         source.close();
       }
       const run = Command.runWith(compactDbCommand, { version: "0.0.0" });
+      // The Storage page asks for this until the state says it is done.
+      const stateDir = NodePath.dirname(dbPath);
+      yield* writePictureMoveState(stateDir, {
+        version: 1,
+        phase: "failed",
+        reason: "The disk needs 2.0 GB more free space.",
+        startedAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+        movedPictures: 1,
+        movedBytes: 1,
+      });
       yield* run(["--base-dir", baseDir, "--check"]);
       assert.equal((yield* inspectDatabase(dbPath)).autoVacuumMode, 0);
+      assert.equal((yield* readPictureMoveState(stateDir))?.phase, "failed");
       yield* run(["--base-dir", baseDir, "--skip-prune"]);
+      const settled = yield* readPictureMoveState(stateDir);
+      assert.equal(settled?.phase, "done");
+      assert.isUndefined(settled?.reason);
+      assert.isBelow(settled?.databaseBytesAfter ?? Infinity, settled?.databaseBytesBefore ?? 0);
       const db = new DatabaseSync(dbPath, { readOnly: true });
       try {
         assert.equal(
@@ -172,6 +191,29 @@ it.layer(NodeServices.layer)("compact-db", (it) => {
         reader.close();
       }
       assert.equal((yield* inspectDatabase(fixture.dbPath)).autoVacuumMode, 0);
+    }),
+  );
+
+  it.effect("waits for a server that is still closing", () =>
+    Effect.gen(function* () {
+      const fixture = yield* legacyFixture;
+      // Its own process: waiting for the lock blocks this one.
+      const closing = spawn(
+        process.execPath,
+        [
+          "-e",
+          `const { DatabaseSync } = require("node:sqlite");
+           const db = new DatabaseSync(process.argv[1]);
+           db.exec("BEGIN; SELECT * FROM records;");
+           process.stdout.write("open");
+           setTimeout(() => db.close(), 1000);`,
+          fixture.dbPath,
+        ],
+        { stdio: ["ignore", "pipe", "inherit"] },
+      );
+      yield* Effect.promise(() => once(closing.stdout, "data"));
+      const result = yield* compactDatabase({ ...fixture, skipPrune: true });
+      assert.equal(result.autoVacuumAfter, 2);
     }),
   );
 

@@ -4,6 +4,7 @@ import type {
   StorageItem,
   StorageJob,
   StorageJobItem,
+  StoragePictureMove,
   StorageReport,
   StorageSnapshot,
 } from "@threadlines/contracts";
@@ -186,6 +187,21 @@ export function testReport(overrides: Partial<StorageReport> = {}): StorageRepor
     ...overrides,
   };
 }
+
+export const TEST_PICTURE_MOVE: StoragePictureMove = {
+  phase: "ready",
+  title: "Threadlines database",
+  detail:
+    "The database holds pictures from old chats. Moving them to files shrinks it. No picture is lost.",
+  bytes: 2.2 * GB,
+  action: {
+    label: "Shrink",
+    confirm: {
+      title: "Shrink the Threadlines database?",
+      text: "Threadlines moves pictures from old chats to files while you keep working. Then restart Threadlines to get the space back. Restarting takes about 3 minutes longer. The drive gets fuller before that, so this needs 23.5 GB of free space.",
+    },
+  },
+};
 
 export function testSnapshot(overrides: Partial<StorageSnapshot> = {}): StorageSnapshot {
   return {

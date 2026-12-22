@@ -3,6 +3,7 @@ import {
   type AnalyticsServiceShape,
 } from "./telemetry/Services/AnalyticsService.ts";
 import { restoreSharedPayloadValues } from "@threadlines/shared/activityPayloadRefs";
+import { storeToolPictures } from "@threadlines/shared/chatMedia";
 import { MAX_THREAD_ACTIVITIES } from "@threadlines/shared/threadLimits";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeWS from "@effect/platform-node/NodeWS";
@@ -200,6 +201,9 @@ import * as LocalServers from "./preview/LocalServers.ts";
 import * as PreviewAutomationBroker from "./preview/PreviewAutomationBroker.ts";
 import * as PreviewTunnel from "./preview/PreviewTunnel.ts";
 import { AgentPages } from "./pages/AgentPages.ts";
+import { pictureToStore, writePictureFile } from "./pictures/pictureFiles.ts";
+import { PictureStoreLive } from "./pictures/PictureStore.ts";
+import { screenshotPayload, testPng, toolStep } from "./testUtils/pictures.ts";
 import { McpApps } from "./mcpApps/McpApps.ts";
 import { CommandRuns } from "./commandRuns/CommandRuns.ts";
 import { ComputerControlService } from "./computerUse/ComputerControlService.ts";
@@ -896,6 +900,8 @@ const buildAppUnderTest = (options?: {
             pendingVersionIds: Effect.succeed(new Set<string>()),
             assetsDirOf: () => null,
           }),
+          // Real: it only reads files a step names.
+          PictureStoreLive,
           // MCP app cards are tested on their own (McpApps.test.ts); here
           // only the routes need something to call.
           Layer.mock(McpApps)({}),
@@ -5823,6 +5829,106 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         threadDetail.activities.map((activity) => activity.payload),
       );
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect(
+    "sends pictures kept as files by reference, or as bytes to clients that need them",
+    () =>
+      Effect.gen(function* () {
+        const bytes = testPng(1);
+        const whole = screenshotPayload(bytes);
+        const picture = pictureToStore("thread-a", bytes.toString("base64"))!;
+        const stored = storeToolPictures(whole, () => picture.ref);
+        const step = toolStep("step-1", stored);
+        const event = (sequence: number) => {
+          const made = makeThreadActivityEvent(sequence);
+          return { ...made, payload: { ...made.payload, activity: step } };
+        };
+        const config = yield* buildAppUnderTest({
+          layers: {
+            orchestrationEngine: {
+              subscribeDomainEvents: Effect.succeed(Stream.make(event(11))),
+              readEvents: () => Stream.make(event(1)),
+            },
+            projectionSnapshotQuery: {
+              getSnapshotSequence: () => Effect.succeed({ snapshotSequence: 10 }),
+              getThreadDetailById: () =>
+                Effect.succeed(
+                  Option.some({
+                    ...makeDefaultOrchestrationReadModel().threads[0]!,
+                    activities: [step],
+                  }),
+                ),
+              getTurnActivities: () => Effect.succeed([step]),
+            },
+          },
+        });
+        yield* Effect.promise(() => writePictureFile(config.attachmentsDir, picture));
+
+        const wsUrl = yield* getWsServerUrl("/ws");
+        const received = (accepts: { acceptsStoredPictures?: true; acceptsPayloadRefs?: true }) =>
+          Effect.scoped(
+            withWsRpcClient(wsUrl, (client) =>
+              Effect.gen(function* () {
+                const items = Array.from(
+                  yield* client[ORCHESTRATION_WS_METHODS.subscribeThread]({
+                    threadId: defaultThreadId,
+                    ...accepts,
+                  }).pipe(Stream.take(2), Stream.runCollect),
+                );
+                const turn = yield* client[ORCHESTRATION_WS_METHODS.getTurnActivities]({
+                  threadId: defaultThreadId,
+                  turnId: TurnId.make("turn-1"),
+                  ...accepts,
+                });
+                return [
+                  ...items.flatMap((item) =>
+                    item.kind === "snapshot"
+                      ? item.snapshot.thread.activities
+                      : item.kind === "event" && item.event.type === "thread.activity-appended"
+                        ? [item.event.payload.activity]
+                        : [],
+                  ),
+                  ...turn.activities,
+                ].map((activity) => activity.payload);
+              }),
+            ),
+          );
+
+        assert.deepEqual(yield* received({ acceptsStoredPictures: true }), [
+          stored,
+          stored,
+          stored,
+        ]);
+        assert.deepEqual(yield* received({}), [whole, whole, whole]);
+        assert.deepEqual(yield* received({ acceptsPayloadRefs: true }), [whole, whole, whole]);
+
+        const replayed = yield* Effect.scoped(
+          withWsRpcClient(wsUrl, (client) =>
+            client[ORCHESTRATION_WS_METHODS.replayEvents]({ fromSequenceExclusive: 0 }),
+          ),
+        );
+        assert.deepEqual(
+          replayed.map((entry) =>
+            entry.type === "thread.activity-appended" ? entry.payload.activity.payload : null,
+          ),
+          [whole],
+        );
+
+        // The app then loads the picture by its reference, here or through a link.
+        const response = yield* HttpClient.get(`/attachments/${picture.ref.id}`, {
+          headers: { cookie: yield* getAuthenticatedSessionCookieHeader() },
+        });
+        assert.equal(response.headers["content-type"], "image/png");
+        assert.deepEqual(Buffer.from(yield* response.arrayBuffer), bytes);
+        const read = yield* Effect.scoped(
+          withWsRpcClient(wsUrl, (client) =>
+            client[WS_METHODS.attachmentsRead]({ attachmentId: picture.ref.id }),
+          ),
+        );
+        assert.equal(read.mimeType, "image/png");
+        assert.equal(read.base64, bytes.toString("base64"));
+      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
   it.effect("resumes threads that missed few events and snapshots ones that missed many", () =>

@@ -1361,6 +1361,171 @@ describe("DesktopBackendManager", () => {
       }),
   );
 
+  /** Its first starts crash, each when its deferred says so. */
+  const compactingBackend = (
+    options: { readonly crashes?: ReadonlyArray<Deferred.Deferred<void>> } = {},
+  ) =>
+    Effect.gen(function* () {
+      const output = yield* Queue.unbounded<Uint8Array>();
+      const modes = yield* Ref.make<ReadonlyArray<string>>([]);
+      const statusOpen = yield* Ref.make(false);
+      let starts = 0;
+      const spawnerLayer = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make(() =>
+          Effect.gen(function* () {
+            const crash = options.crashes?.[starts];
+            starts += 1;
+            const scope = yield* Scope.Scope;
+            const closed = yield* Deferred.make<void>();
+            const close = Deferred.succeed(closed, void 0).pipe(Effect.asVoid);
+            yield* Scope.addFinalizer(scope, close);
+            return makeProcess({
+              stdout: Stream.fromQueue(output),
+              exitCode: Effect.race(
+                Deferred.await(closed).pipe(Effect.as(ChildProcessSpawner.ExitCode(143))),
+                crash === undefined
+                  ? Effect.never
+                  : Deferred.await(crash).pipe(Effect.as(ChildProcessSpawner.ExitCode(1))),
+              ),
+              kill: () => close,
+            });
+          }),
+        ),
+      );
+      return {
+        spawnerLayer,
+        print: (line: string) => Queue.offer(output, new TextEncoder().encode(`${line}\n`)),
+        lastMode: Ref.get(modes).pipe(Effect.map((shown) => shown.at(-1))),
+        statusOpen: Ref.get(statusOpen),
+        startupStatusWindow: {
+          show: (update: DesktopStartupStatusWindow.StartupStatusUpdate) =>
+            Ref.set(statusOpen, true).pipe(
+              Effect.andThen(Ref.update(modes, (shown) => [...shown, update.mode])),
+            ),
+          updateIfOpen: (update: DesktopStartupStatusWindow.StartupStatusUpdate) =>
+            Ref.update(modes, (shown) => [...shown, update.mode]),
+          close: Ref.set(statusOpen, false),
+          isOpen: Ref.get(statusOpen),
+        },
+      };
+    });
+
+  it.effect("waits ten minutes for a compaction and reports a normal start", () =>
+    Effect.gen(function* () {
+      const backend = yield* compactingBackend();
+      const answers = yield* Ref.make(false);
+      const reports = yield* Queue.unbounded<DesktopCrashReport.DesktopBackendStartedReport>();
+      const managerLayer = makeManagerLayer({
+        ...backend,
+        httpClientLayer: httpClientLayer((request) =>
+          Ref.get(answers).pipe(
+            Effect.map((ready) => responseForRequest(request, ready ? 200 : 503)),
+          ),
+        ),
+        crashReport: {
+          reportBackendStarted: (report) => Queue.offer(reports, report).pipe(Effect.asVoid),
+        },
+      });
+
+      yield* Effect.gen(function* () {
+        const manager = yield* DesktopBackendManager.DesktopBackendManager;
+        yield* manager.start;
+        yield* backend.print("Compacting the database before opening it");
+        yield* TestClock.adjust(Duration.seconds(1));
+        assert.isTrue(yield* backend.statusOpen);
+        assert.equal(yield* backend.lastMode, "compacting");
+
+        yield* TestClock.adjust(Duration.minutes(10));
+        yield* backend.print("Finished compacting the database in 10m 1s (601000ms)");
+        yield* TestClock.adjust(Duration.seconds(20));
+        assert.equal(yield* backend.lastMode, "starting");
+        yield* Ref.set(answers, true);
+        yield* TestClock.adjust(Duration.seconds(1));
+
+        const report = yield* Queue.take(reports);
+        assert.isFalse(report.slowStart);
+        assert.isFalse(report.migrationNoticeShown);
+        assert.equal(report.migrationsRun, 0);
+        assert.equal(report.attempts, 1);
+        assert.isBelow(report.startupMs, 60_000);
+      }).pipe(Effect.provide(Layer.merge(TestClock.layer(), managerLayer)));
+    }),
+  );
+
+  it.effect("gives up on a backend that hangs after its compaction", () =>
+    Effect.gen(function* () {
+      const backend = yield* compactingBackend();
+      const prompts =
+        yield* Queue.unbounded<DesktopStartupFailurePrompt.DesktopStartupFailureReport>();
+      const managerLayer = makeManagerLayer({
+        ...backend,
+        httpClientLayer: httpClientLayer(() => Effect.never),
+        startupFailurePrompt: {
+          handle: (report) => Queue.offer(prompts, report).pipe(Effect.as("quit" as const)),
+        },
+      });
+
+      yield* Effect.gen(function* () {
+        const manager = yield* DesktopBackendManager.DesktopBackendManager;
+        yield* manager.start;
+        yield* backend.print("Compacting the database before opening it");
+        yield* TestClock.adjust(Duration.minutes(10));
+        yield* backend.print("Finished compacting the database in 10m (600000ms)");
+        // The usual minute, then the usual four more.
+        yield* TestClock.adjust(Duration.seconds(290));
+        assert.equal(yield* Queue.size(prompts), 0);
+        yield* TestClock.adjust(Duration.seconds(20));
+        assert.equal((yield* Queue.take(prompts)).failureKind, "readiness-timeout");
+      }).pipe(Effect.provide(Layer.merge(TestClock.layer(), managerLayer)));
+    }),
+  );
+
+  it.effect("says so when a backend that crashed comes back compacting, until that crashes", () =>
+    Effect.gen(function* () {
+      const crash = yield* Deferred.make<void>();
+      const crashAgain = yield* Deferred.make<void>();
+      const backend = yield* compactingBackend({ crashes: [crash, crashAgain] });
+      const answers = yield* Ref.make(true);
+      const managerLayer = makeManagerLayer({
+        ...backend,
+        httpClientLayer: httpClientLayer((request) =>
+          Ref.get(answers).pipe(
+            Effect.map((ready) => responseForRequest(request, ready ? 200 : 503)),
+          ),
+        ),
+      });
+
+      yield* Effect.gen(function* () {
+        const manager = yield* DesktopBackendManager.DesktopBackendManager;
+        yield* manager.start;
+        while (!(yield* manager.snapshot).ready) yield* Effect.yieldNow;
+        yield* Ref.set(answers, false);
+        yield* Deferred.succeed(crash, void 0);
+        yield* TestClock.adjust(Duration.seconds(1));
+        yield* backend.print("Compacting the database before opening it");
+        yield* TestClock.adjust(Duration.seconds(1));
+        assert.isTrue(yield* backend.statusOpen);
+        assert.equal(yield* backend.lastMode, "compacting");
+
+        // The next start doesn't try it again, so nothing would change these words.
+        yield* Deferred.succeed(crashAgain, void 0);
+        yield* TestClock.adjust(Duration.millis(10));
+        assert.isFalse(yield* backend.statusOpen);
+
+        yield* TestClock.adjust(Duration.seconds(5));
+        yield* backend.print("Compacting the database before opening it");
+        yield* TestClock.adjust(Duration.seconds(1));
+        assert.isTrue(yield* backend.statusOpen);
+        yield* backend.print("Finished compacting the database in 1s (1000ms)");
+        yield* Ref.set(answers, true);
+        yield* TestClock.adjust(Duration.seconds(1));
+        assert.isTrue((yield* manager.snapshot).ready);
+        assert.isFalse(yield* backend.statusOpen);
+      }).pipe(Effect.provide(Layer.merge(TestClock.layer(), managerLayer)));
+    }),
+  );
+
   it.effect("preserves committed migration telemetry across an automatic startup retry", () =>
     Effect.gen(function* () {
       const startReports = yield* Queue.unbounded<DesktopCrashReport.DesktopBackendStartedReport>();

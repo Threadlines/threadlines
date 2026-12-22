@@ -3,6 +3,7 @@ import { queryOptions } from "@tanstack/react-query";
 import { ensureEnvironmentApi } from "~/environmentApi";
 import {
   environmentRequiresRpcAssetTransport,
+  getEnvironmentHttpBaseUrl,
   resolveEnvironmentHttpUrl,
 } from "~/environments/runtime";
 
@@ -36,6 +37,22 @@ export function chatAttachmentPreviewQueryOptions(input: {
 
 export function attachmentPreviewRoutePath(attachmentId: string): string {
   return `/attachments/${encodeURIComponent(attachmentId)}`;
+}
+
+/**
+ * Where an `<img>` on this computer's own connection finds a stored
+ * attachment. Null when the environment has no known address, such as a
+ * linked computer that was just removed.
+ */
+export function readAttachmentHttpUrl(input: {
+  environmentId: EnvironmentId;
+  attachmentId: string;
+}): string | null {
+  if (getEnvironmentHttpBaseUrl(input.environmentId) === null) return null;
+  return resolveEnvironmentHttpUrl({
+    environmentId: input.environmentId,
+    pathname: attachmentPreviewRoutePath(input.attachmentId),
+  });
 }
 
 /**

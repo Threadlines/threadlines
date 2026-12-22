@@ -134,6 +134,46 @@ export const StorageDriveOffer = Schema.Struct({
 });
 export type StorageDriveOffer = typeof StorageDriveOffer.Type;
 
+/**
+ * Shrinking Threadlines' own database: the pictures of old chats move out of it
+ * into files, and then the next start gives the space back
+ * (docs/design/picture-storage.md). It outlives a restart and can be stopped,
+ * so it is not one of the report's items. The server writes the words.
+ */
+export const StoragePictureMove = Schema.Struct({
+  phase: Schema.Literals([
+    "ready",
+    "moving",
+    "stopped",
+    /** The pictures are out. The database is still as big as it was. */
+    "waiting",
+    /** The start that should have given the space back was cut short. */
+    "interrupted",
+    "failed",
+    "done",
+  ]),
+  title: TrimmedNonEmptyString,
+  detail: Schema.String,
+  /** What should come free, at least. Once done, what did. */
+  bytes: Schema.NullOr(NonNegativeInt),
+  /** What the button starts. Absent when there is nothing to press. */
+  action: Schema.optionalKey(
+    Schema.Struct({
+      label: TrimmedNonEmptyString,
+      confirm: Schema.optionalKey(
+        Schema.Struct({ title: TrimmedNonEmptyString, text: Schema.String }),
+      ),
+    }),
+  ),
+  /** Why it can't start now. */
+  blocked: Schema.optionalKey(Schema.String),
+  /** While moving: pictures done, and about how many there are. */
+  progress: Schema.optionalKey(Schema.Struct({ done: NonNegativeInt, total: NonNegativeInt })),
+  /** What to run on that computer, where a restart alone does not finish it. */
+  command: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type StoragePictureMove = typeof StoragePictureMove.Type;
+
 export const StorageSnapshot = Schema.Struct({
   space: StorageSpace,
   report: Schema.NullOr(StorageReport),
@@ -143,8 +183,17 @@ export const StorageSnapshot = Schema.Struct({
   /** The one running, or the last one. */
   job: Schema.NullOr(StorageJob),
   driveOffer: Schema.NullOr(StorageDriveOffer),
+  /** Absent when there is little to gain, and from a server that can't do it. */
+  pictureMove: Schema.optionalKey(StoragePictureMove),
 });
 export type StorageSnapshot = typeof StorageSnapshot.Type;
+
+export const StorageMovePicturesInput = Schema.Struct({
+  action: Schema.Literals(["start", "stop"]),
+  /** Made by the client. Sent again after a lost connection, it counts once. */
+  requestId: StorageRequestId,
+});
+export type StorageMovePicturesInput = typeof StorageMovePicturesInput.Type;
 
 export const StorageReadSpaceInput = Schema.Struct({});
 export const StorageSubscribeInput = Schema.Struct({

@@ -723,6 +723,7 @@ export interface WsRpcClient {
     /** Safe to send again with the same `requestId`. */
     readonly run: RpcUnaryMethod<typeof WS_METHODS.storageRun>;
     readonly useDrive: RpcUnaryMethod<typeof WS_METHODS.storageUseDrive>;
+    readonly movePictures: RpcUnaryMethod<typeof WS_METHODS.storageMovePictures>;
   };
   /** A project's own ports in each worktree, on servers reporting `worktreePorts`. */
   readonly worktreePorts: {
@@ -1915,6 +1916,11 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
         transport.requestWithReconnectRetry((client) => client[WS_METHODS.storageUseDrive](input), {
           label: WS_METHODS.storageUseDrive,
         }),
+      movePictures: (input) =>
+        transport.requestWithReconnectRetry(
+          (client) => client[WS_METHODS.storageMovePictures](input),
+          { label: WS_METHODS.storageMovePictures },
+        ),
     },
     worktreePorts: {
       inspect: (input) =>

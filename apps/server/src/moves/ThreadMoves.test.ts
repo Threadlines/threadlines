@@ -15,6 +15,7 @@ import {
   type ThreadMovePreview,
   TurnId,
 } from "@threadlines/contracts";
+import { storeToolPictures } from "@threadlines/shared/chatMedia";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -37,6 +38,8 @@ import {
 import { carryBringsWords, threadMoveCarry } from "../orchestration/threadMoveCarry.ts";
 import { linkLineageOf, startedElsewhereOf, startedThereOf } from "./familyMove.ts";
 import { seenThroughOf } from "./roomMove.ts";
+import { pictureToStore } from "../pictures/pictureFiles.ts";
+import { screenshotPayload, testPng, toolStep } from "../testUtils/pictures.ts";
 import { NATIVE_SESSION_MAX_BYTES, type NativeSessionExport } from "../provider/nativeSession.ts";
 
 const THREAD = ThreadId.make("thread-1");
@@ -826,6 +829,20 @@ describe("exportThreadHistory", () => {
     // report's delivery stamps never travel.
     expect(authors(new Set(["member"]))).toEqual([{}, { fromThread: member }, ...apart]);
     expect(authors()).toEqual([{}, { threadAuthor: member }, ...apart]);
+  });
+
+  it("doesn't send references to picture files, which stay on this computer", () => {
+    const payload = storeToolPictures(
+      screenshotPayload(testPng(1)),
+      (base64) => pictureToStore("thread-a", base64)!.ref,
+    );
+    const thread = {
+      messages: [],
+      activities: [toolStep("step-1", payload)],
+    } as unknown as OrchestrationThread;
+    const [sent] = exportThreadHistory(thread).activities;
+    expect(sent!.payload).toMatchObject({ itemType: "mcp_tool_call", toolCallId: "call-1" });
+    expect(JSON.stringify(sent)).not.toContain("pic-");
   });
 
   it("drops ephemeral tool streaming rows and trims oversized payloads without wiping metadata", () => {

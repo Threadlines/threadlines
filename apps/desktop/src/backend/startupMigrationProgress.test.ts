@@ -87,4 +87,29 @@ describe("StartupMigrationTracker", () => {
       slowestMigrationMs: 5000,
     });
   });
+
+  it("follows a compaction without counting it as a migration", () => {
+    const tracker = new StartupMigrationTracker();
+    assert.isFalse(tracker.snapshot().compacting);
+    assert.isTrue(tracker.pushChunk("stdout", "Compacting the database before opening it\n"));
+    assert.isTrue(tracker.snapshot().compacting);
+
+    // The line of a compaction that failed ends the wait too.
+    assert.isTrue(
+      tracker.pushChunk(
+        "stdout",
+        "Finished compacting the database in 2m 51s (171000ms), which failed: The drive needed 3.2 GB more free space to finish shrinking.\n",
+      ),
+    );
+    const finished = tracker.snapshot();
+    assert.isFalse(finished.compacting);
+    assert.equal(finished.compactionMs, 171_000);
+    assert.equal(finished.telemetry.migrationsRun, 0);
+
+    // A process that dies while compacting must not leave the next one waiting.
+    tracker.pushChunk("stdout", "Compacting the database before opening it\n");
+    tracker.beginAttempt();
+    assert.isFalse(tracker.snapshot().compacting);
+    assert.equal(tracker.snapshot().compactionMs, 0);
+  });
 });

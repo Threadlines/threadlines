@@ -4225,6 +4225,12 @@ export const OrchestrationSubscribeThreadInput = Schema.Struct({
    * once. Servers that predate it ignore the field and send activities whole.
    */
   acceptsPayloadRefs: Schema.optionalKey(Schema.Boolean),
+  /**
+   * The client loads a tool step's pictures by reference (@threadlines/shared/
+   * storedPictures). Without it the server puts the bytes back into every step
+   * it sends: the snapshot, a replay and live events.
+   */
+  acceptsStoredPictures: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationSubscribeThreadInput = typeof OrchestrationSubscribeThreadInput.Type;
 
@@ -9523,6 +9529,8 @@ export const OrchestrationGetTurnActivitiesInput = Schema.Struct({
   turnId: TurnId,
   /** See OrchestrationSubscribeThreadInput.acceptsPayloadRefs. */
   acceptsPayloadRefs: Schema.optionalKey(Schema.Boolean),
+  /** See OrchestrationSubscribeThreadInput.acceptsStoredPictures. */
+  acceptsStoredPictures: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationGetTurnActivitiesInput = typeof OrchestrationGetTurnActivitiesInput.Type;
 

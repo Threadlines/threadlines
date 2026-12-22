@@ -1,9 +1,14 @@
-import { TurnId } from "@threadlines/contracts";
+import { type EnvironmentApi, EnvironmentId, ThreadId, TurnId } from "@threadlines/contracts";
 import { MAX_THREAD_ACTIVITIES } from "@threadlines/shared/threadLimits";
-import { describe, expect, it } from "vite-plus/test";
+import { QueryClient } from "@tanstack/react-query";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
+import {
+  __resetEnvironmentApiOverridesForTests,
+  __setEnvironmentApiOverrideForTests,
+} from "~/environmentApi";
 import type { WorkLogEntry } from "~/session-logic";
-import { mergeTurnStepHistory, turnsWithCutSteps } from "./turnStepHistory";
+import { mergeTurnStepHistory, turnStepsQueryOptions, turnsWithCutSteps } from "./turnStepHistory";
 
 const turn = (value: string) => TurnId.make(value);
 const at = (second: number) => `2026-09-27T10:00:${String(second).padStart(2, "0")}.000Z`;
@@ -28,6 +33,34 @@ function step(id: string, turnId: string | null): WorkLogEntry {
     turnId: turnId === null ? null : turn(turnId),
   };
 }
+
+describe("turnStepsQueryOptions", () => {
+  afterEach(() => {
+    __resetEnvironmentApiOverridesForTests();
+    vi.unstubAllGlobals();
+  });
+
+  it("asks for shared values and for pictures by reference", async () => {
+    vi.stubGlobal("window", {});
+    const environmentId = EnvironmentId.make("env-1");
+    const threadId = ThreadId.make("thread-1");
+    const getTurnActivities = vi.fn(async () => ({ activities: [] }));
+    __setEnvironmentApiOverrideForTests(environmentId, {
+      orchestration: { getTurnActivities },
+    } as unknown as EnvironmentApi);
+
+    await new QueryClient().fetchQuery(
+      turnStepsQueryOptions({ environmentId, threadId, turnId: turn("turn-1") }),
+    );
+
+    expect(getTurnActivities).toHaveBeenCalledWith({
+      threadId,
+      turnId: "turn-1",
+      acceptsPayloadRefs: true,
+      acceptsStoredPictures: true,
+    });
+  });
+});
 
 describe("turnsWithCutSteps", () => {
   it("cuts nothing while the live feed has room", () => {

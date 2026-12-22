@@ -9,10 +9,12 @@ import { normalizeFilesystemPathForComparison } from "@threadlines/shared/path";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { ChildProcessSpawner } from "effect/process";
+import * as Stream from "effect/Stream";
 
 import { ServerConfig } from "../config.ts";
 import { DeviceService } from "../device/DeviceService.ts";
 import { readAllProcessRows } from "../diagnostics/ProcessDiagnostics.ts";
+import { PictureMove, PictureMoveLive } from "../pictures/PictureMove.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { runWindowsPowerShellQuery } from "../preview/windowsPowerShellWorker.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -246,7 +248,28 @@ const make = Effect.gen(function* () {
       }),
     ],
   });
-  return StorageInsights.of(jobs);
+  const pictures = yield* PictureMove;
+  return StorageInsights.of({
+    ...jobs,
+    // Its own row: it goes on through a restart, which a clear doesn't.
+    subscribe: (input) =>
+      Stream.unwrap(
+        pictures.refresh.pipe(
+          Effect.as(
+            jobs
+              .subscribe(input)
+              .pipe(
+                Stream.zipLatestWith(pictures.changes, (snapshot, pictureMove) =>
+                  pictureMove === null ? snapshot : { ...snapshot, pictureMove },
+                ),
+              ),
+          ),
+        ),
+      ),
+    movePictures: pictures.request,
+  });
 });
 
-export const StorageInsightsLive = Layer.effect(StorageInsights, make);
+export const StorageInsightsLive = Layer.effect(StorageInsights, make).pipe(
+  Layer.provide(PictureMoveLive),
+);

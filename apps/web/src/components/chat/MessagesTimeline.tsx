@@ -23,6 +23,7 @@ import {
   type TurnId,
 } from "@threadlines/contracts";
 import { isAttachmentOnlyBootstrapPrompt } from "@threadlines/shared/fileAttachments";
+import type { StoredPictureRef } from "@threadlines/shared/storedPictures";
 import { WorkflowRunCard, type WorkflowRunActions } from "./WorkflowRunCard";
 import { type AgentCheck, checksToTurnOn } from "./agentChecks.logic";
 import { AgentChecksCard } from "./AgentChecks";
@@ -59,7 +60,7 @@ import {
   type LegendListRef,
   type OnViewableItemsChangedInfo,
 } from "@legendapp/list/react";
-import { useQueries } from "@tanstack/react-query";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 import {
   deriveTimelineEntries,
   formatSubagentListName,
@@ -292,6 +293,7 @@ import { WorkingShimmer } from "./WorkingShimmer";
 import { formatWorkspaceRelativePath } from "../../filePathDisplay";
 import { formatProviderDriverKindLabel } from "../../providerModels";
 import { useLocalImagePreview } from "~/hooks/useLocalImagePreview";
+import { loadStoredPicture, useStoredPicture } from "~/hooks/useStoredPicture";
 import type {
   ParsedTranscriptHighlightContextEntry,
   TranscriptHighlightContextSelection,
@@ -3012,6 +3014,8 @@ type TimelineImagePreviewItem = {
   /** Set instead of `previewUrl` when the provider only named the file; the
    *  grid loads it over the workspace RPC. */
   path?: string;
+  /** Set instead of `previewUrl` when the server keeps the picture as a file. */
+  stored?: StoredPictureRef;
 };
 
 /**
@@ -4496,7 +4500,9 @@ const TimelineImagePreviewGrid = memo(function TimelineImagePreviewGrid(props: {
  * a Claude `Read` of a screenshot) loads the bytes here, on mount — the
  * timeline is virtualized, so only rows the reader has actually reached ask for
  * anything. Until they arrive, and forever if they never do, the tile shows the
- * file name exactly as it did before.
+ * file name exactly as it did before. A picture the server keeps as a file
+ * loads here too. When its size is known, the tile is as tall from the start
+ * as the picture will be.
  */
 function TimelineImagePreviewTile(props: {
   image: TimelineImagePreviewItem;
@@ -4509,13 +4515,30 @@ function TimelineImagePreviewTile(props: {
     cwd: ctx.markdownCwd,
     path: props.image.previewUrl ? undefined : props.image.path,
   });
-  const previewUrl = props.image.previewUrl ?? loaded.dataUrl;
+  const queryClient = useQueryClient();
+  const { stored } = props.image;
+  const storedPicture = useStoredPicture({
+    environmentId: ctx.activeThreadEnvironmentId,
+    picture: stored,
+  });
+  const previewUrl = props.image.previewUrl ?? storedPicture.src ?? loaded.dataUrl;
   const expand = previewUrl
     ? () => {
         const preview = buildExpandedImagePreview(
-          props.images.map((candidate) =>
-            candidate.id === props.image.id ? { ...candidate, previewUrl } : candidate,
-          ),
+          props.images.map((candidate) => {
+            if (candidate.id === props.image.id) return { ...candidate, previewUrl };
+            const picture = candidate.stored;
+            if (!picture) return candidate;
+            return {
+              ...candidate,
+              load: () =>
+                loadStoredPicture({
+                  queryClient,
+                  environmentId: ctx.activeThreadEnvironmentId,
+                  picture,
+                }),
+            };
+          }),
           props.image.id,
         );
         if (!preview) return;
@@ -4523,6 +4546,21 @@ function TimelineImagePreviewTile(props: {
       }
     : undefined;
   const pinchRef = usePinchToExpand(expand);
+  const heldRatio =
+    storedPicture.status === "loading" && stored?.width && stored.height
+      ? `${stored.width} / ${stored.height}`
+      : null;
+  const nameTile = (
+    <div
+      className={cn(
+        "flex items-center justify-center px-2 text-center text-[11px] text-muted-foreground/70",
+        heldRatio ? cn("w-full overflow-hidden", props.imageClassName) : "min-h-[72px] py-3",
+      )}
+      style={heldRatio ? { aspectRatio: heldRatio } : undefined}
+    >
+      {props.image.name}
+    </div>
+  );
 
   return (
     <div className="overflow-hidden rounded-lg border border-border/80 bg-background/70">
@@ -4537,13 +4575,22 @@ function TimelineImagePreviewTile(props: {
           <img
             src={previewUrl}
             alt={props.image.name}
-            className={cn("block h-auto w-full", props.imageClassName)}
+            width={stored?.width}
+            height={stored?.height}
+            className={cn(
+              "block h-auto w-full",
+              // Nothing holds a place for one of unknown size but this.
+              stored && !stored.width && "min-h-[72px]",
+              props.imageClassName,
+            )}
+            onError={stored ? storedPicture.onError : undefined}
           />
         </button>
+      ) : heldRatio ? (
+        // Inline, as the button above is, so the line under both is as tall.
+        <div className="inline-block w-full overflow-hidden">{nameTile}</div>
       ) : (
-        <div className="flex min-h-[72px] items-center justify-center px-2 py-3 text-center text-[11px] text-muted-foreground/70">
-          {props.image.name}
-        </div>
+        nameTile
       )}
     </div>
   );

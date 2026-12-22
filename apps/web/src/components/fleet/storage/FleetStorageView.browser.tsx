@@ -33,6 +33,7 @@ import { FleetStorageView } from "./FleetStorageView";
 import { forgetComputerStorage } from "./storageStore";
 import {
   TEST_DRIVE,
+  TEST_PICTURE_MOVE,
   TEST_SAFE_ITEMS,
   TEST_SECOND_DRIVE,
   testItem,
@@ -150,6 +151,7 @@ function connect(
       testJob(input.items, { requestId: input.requestId }),
     ),
     useDrive: vi.fn(async () => undefined),
+    movePictures: vi.fn(async () => undefined),
   };
   const config = makeConfig(id, options.capable !== false, options.settings ?? {});
   harness.registryById = {
@@ -573,6 +575,99 @@ describe("Storage in Fleet", () => {
     await page.getByRole("alertdialog").getByRole("button", { name: "Clear" }).click();
     expect(laptop.lastRun().scanId).toBe("laptop-1");
     expect(studio.storage.run).not.toHaveBeenCalled();
+  });
+
+  it("shrinks the database after asking, shows how far it is, and says freed only at the end", async () => {
+    const studio = connect(STUDIO, { snapshot: testSnapshot({ pictureMove: TEST_PICTURE_MOVE }) });
+    await open(storagePath(STUDIO));
+    const row = page.getByTestId("storage-check").getByTestId("storage-picture-move");
+    await expect.element(row).toMatchTextContent("at least 2.2 GB");
+    await row.getByRole("button", { name: "Shrink the Threadlines database" }).click();
+    const dialog = page.getByRole("alertdialog");
+    await expect.element(dialog).toMatchTextContent("On Studio PC. Threadlines moves pictures");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect.element(dialog).not.toBeInTheDocument();
+    expect(studio.storage.movePictures).not.toHaveBeenCalled();
+    await row.getByRole("button", { name: "Shrink the Threadlines database" }).click();
+    await dialog.getByRole("button", { name: "Shrink" }).click();
+    expect(studio.storage.movePictures.mock.calls).toEqual([
+      [{ action: "start", requestId: expect.any(String) }],
+    ]);
+
+    const { title } = TEST_PICTURE_MOVE;
+    studio.push(
+      testSnapshot({
+        // Under way before the first scan: it still shows.
+        report: null,
+        pictureMove: {
+          phase: "moving",
+          title,
+          detail: "Moving pictures into files. You can keep working.",
+          bytes: 2.2e9,
+          progress: { done: 1442, total: 13_559 },
+        },
+      }),
+    );
+    const moving = page.getByTestId("storage-picture-move");
+    await expect.element(moving).toMatchTextContent("1,442 of 13,559");
+    await expect.element(moving).not.toMatchTextContent("GB");
+    await moving.getByRole("button", { name: "Stop shrinking the Threadlines database" }).click();
+    expect(studio.storage.movePictures).toHaveBeenLastCalledWith({
+      action: "stop",
+      requestId: expect.any(String),
+    });
+
+    // Continuing needs no second question.
+    studio.push(
+      testSnapshot({
+        pictureMove: {
+          phase: "stopped",
+          title,
+          detail: "Stopped before all pictures were moved.",
+          bytes: 2.2e9,
+          action: { label: "Continue" },
+        },
+      }),
+    );
+    await row.getByRole("button", { name: "Continue shrinking the Threadlines database" }).click();
+    expect(studio.storage.movePictures).toHaveBeenLastCalledWith({
+      action: "start",
+      requestId: expect.any(String),
+    });
+    await expect.element(dialog).not.toBeInTheDocument();
+
+    studio.push(
+      testSnapshot({
+        pictureMove: {
+          phase: "waiting",
+          title,
+          detail: "To get the space back, stop the Threadlines server and run this command.",
+          bytes: 2.2e9,
+          command: "npx -y @threadlines/server@1.2.3 compact-db",
+        },
+      }),
+    );
+    await expect.element(row).toMatchTextContent("npx -y @threadlines/server@1.2.3 compact-db");
+    await expect.element(row.getByRole("button", { name: "Copy the command" })).toBeVisible();
+    await expect.element(row).not.toMatchTextContent("Freed");
+
+    studio.push(
+      testSnapshot({ pictureMove: { phase: "done", title, detail: "Done.", bytes: 4.6e9 } }),
+    );
+    await expect.element(row).toMatchTextContent("Freed 4.6 GB");
+    await expect.element(row.getByRole("button")).not.toBeInTheDocument();
+  });
+
+  it("says why the database can't be shrunk now, and offers no button that would fail", async () => {
+    connect(STUDIO, {
+      snapshot: testSnapshot({
+        pictureMove: { ...TEST_PICTURE_MOVE, blocked: "The drive needs 4.1 GB more free space." },
+      }),
+    });
+    await open(storagePath(STUDIO));
+    const row = page.getByTestId("storage-picture-move");
+    await expect.element(row).toMatchTextContent("The drive needs 4.1 GB more free space.");
+    await expect.element(row.getByRole("button")).toBeDisabled();
   });
 
   it("offers a bigger drive for new worktrees", async () => {

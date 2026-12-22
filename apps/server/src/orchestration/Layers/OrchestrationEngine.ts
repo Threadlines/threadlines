@@ -34,6 +34,11 @@ import {
 } from "../../observability/Metrics.ts";
 import { timeStartupStep } from "../../observability/startupStepTimers.ts";
 import { toPersistenceSqlError } from "../../persistence/Errors.ts";
+import {
+  PictureStore,
+  PictureStoreLive,
+  type PreparedCommand,
+} from "../../pictures/PictureStore.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import { readUsageSwitchConfiguration, ServerSettingsService } from "../../serverSettings.ts";
 import { isRoomAccountSwitch, UsageRouting } from "../usageRouting.ts";
@@ -63,6 +68,8 @@ const isOrchestrationCommandInvariantError = Schema.is(OrchestrationCommandInvar
 
 interface CommandEnvelope {
   command: OrchestrationCommand;
+  /** Its pictures, on their way to files; null when it has none. */
+  pictures: PreparedCommand | null;
   result: Deferred.Deferred<OrchestrationDispatchResult, OrchestrationDispatchError>;
   startedAtMs: number;
   /** The engine's counters when the command joined the line. */
@@ -561,6 +568,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       }
     });
 
+  const pictureStore = yield* PictureStore;
   const commandQueue = yield* Queue.unbounded<CommandEnvelope>();
   let commandsDone = 0;
   let commandWorkMs = 0;
@@ -947,8 +955,33 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     }
   }).pipe(timeStartupStep("chatsMs"));
 
+  // A step's pictures are on disk before the command that names them commits.
+  // The write began when the command joined the line, so it is mostly done.
+  const awaitPictures = (envelope: CommandEnvelope, pictures: PreparedCommand) =>
+    Effect.promise(() => pictures.ready).pipe(
+      Effect.tap(({ failure }) =>
+        failure === undefined
+          ? Effect.void
+          : Effect.logWarning("kept a picture in the database: its file could not be written", {
+              commandId: envelope.command.commandId,
+              cause: String(failure),
+            }),
+      ),
+      Effect.map(({ command }): CommandEnvelope => ({ ...envelope, command })),
+    );
+  const runEnvelope = restartAdmission.guard(processEnvelope);
   const worker = Effect.forever(
-    Queue.take(commandQueue).pipe(Effect.flatMap(restartAdmission.guard(processEnvelope))),
+    Queue.take(commandQueue).pipe(
+      Effect.flatMap((envelope) => {
+        const pictures = envelope.pictures;
+        return pictures === null
+          ? runEnvelope(envelope)
+          : awaitPictures(envelope, pictures).pipe(
+              Effect.flatMap(runEnvelope),
+              Effect.ensuring(Effect.sync(pictures.settle)),
+            );
+      }),
+    ),
   );
   yield* Effect.forkScoped(worker);
   yield* Effect.logDebug("orchestration engine started").pipe(
@@ -969,6 +1002,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       >();
       yield* Queue.offer(commandQueue, {
         command,
+        pictures: pictureStore.prepare(command),
         result,
         startedAtMs: yield* Clock.currentTimeMillis,
         joined: markCommandLine(),
@@ -997,4 +1031,4 @@ const makeOrchestrationEngine = Effect.gen(function* () {
 export const OrchestrationEngineLive = Layer.effect(
   OrchestrationEngineService,
   makeOrchestrationEngine,
-);
+).pipe(Layer.provideMerge(PictureStoreLive));

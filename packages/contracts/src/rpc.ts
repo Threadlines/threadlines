@@ -206,6 +206,7 @@ import {
   StorageCancelScanInput,
   StorageError,
   StorageJob,
+  StorageMovePicturesInput,
   StorageReadSpaceInput,
   StorageRunInput,
   StorageScanInput,
@@ -1096,6 +1097,7 @@ export const WS_METHODS = {
   storageCancelScan: "storage.cancelScan",
   storageRun: "storage.run",
   storageUseDrive: "storage.useDrive",
+  storageMovePictures: "storage.movePictures",
 
   // Agents outside Threadlines; owner only.
   outsideAgentsSubscribe: "outsideAgents.subscribe",
@@ -4042,6 +4044,12 @@ export const WsStorageUseDriveRpc = Rpc.make(WS_METHODS.storageUseDrive, {
   error: StorageError,
 });
 
+/** Starts or stops shrinking Threadlines' own database. `storage.subscribe` follows it. */
+export const WsStorageMovePicturesRpc = Rpc.make(WS_METHODS.storageMovePictures, {
+  payload: StorageMovePicturesInput,
+  error: StorageError,
+});
+
 /** A computer's disk space. Its own group for the same reason as project checks. */
 export const WsStorageRpcGroup = RpcGroup.make(
   WsStorageReadSpaceRpc,
@@ -4050,6 +4058,7 @@ export const WsStorageRpcGroup = RpcGroup.make(
   WsStorageCancelScanRpc,
   WsStorageRunRpc,
   WsStorageUseDriveRpc,
+  WsStorageMovePicturesRpc,
 );
 
 export const WsIssuesRpcGroup = RpcGroup.make(

@@ -19,6 +19,13 @@ describe("startupStatusHtml", () => {
     assert.equal(step1.stepLabel, "Step 1 of 4");
     assert.equal(step1.progressPercent, 13);
 
+    const compacting = deriveStartupStatusPayload(
+      { displayName: "Threadlines", mode: "compacting" },
+      { dark: true },
+    );
+    assert.equal(compacting.title, "Shrinking the Threadlines database");
+    assert.equal(compacting.progressPercent, null);
+
     const finalizing = deriveStartupStatusPayload(
       { displayName: "Threadlines", mode: "finalizing" },
       { dark: true },

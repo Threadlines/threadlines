@@ -96,6 +96,7 @@ export function turnStepsQueryOptions(input: {
         threadId: input.threadId,
         turnId: input.turnId,
         acceptsPayloadRefs: true,
+        acceptsStoredPictures: true,
       });
       return {
         turnId: input.turnId,

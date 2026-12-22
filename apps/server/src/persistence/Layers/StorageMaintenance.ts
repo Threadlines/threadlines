@@ -14,7 +14,8 @@ import {
   compactStoredToolActivityPayload,
 } from "../activityPayloadCompaction.ts";
 import { toPersistenceSqlError, type PersistenceSqlError } from "../Errors.ts";
-import { isIncompleteWalCheckpoint, SqliteWalCheckpointer } from "../walCheckpointer.ts";
+import { makeReclaimFreePages } from "../reclaimFreePages.ts";
+import { SqliteWalCheckpointer } from "../walCheckpointer.ts";
 import { ProjectionStateRepository } from "../Services/ProjectionState.ts";
 import { ProjectionStateRepositoryLive } from "./ProjectionState.ts";
 import {
@@ -53,10 +54,6 @@ export const COMPACT_ACTIVITY_PAYLOAD_MIN_BYTES = 1_200;
 export const COMPACT_PAYLOAD_BATCH_MAX_BYTES = 512 * 1024;
 /** Stranded freelist threshold (256 MiB) on mode-0 DBs before logging a `compact-db` hint. */
 const COMPACT_DB_HINT_MIN_FREELIST_BYTES = 256 * 1024 * 1024;
-/** Pages reclaimed per yielded `PRAGMA incremental_vacuum` call (~1 MiB). */
-const INCREMENTAL_VACUUM_PAGES_PER_BATCH = 256;
-/** Cap on incremental vacuum batches per maintenance run (~64 MiB). */
-const INCREMENTAL_VACUUM_MAX_BATCHES = 64;
 
 const INITIAL_DELAY = Duration.minutes(2);
 const RUN_INTERVAL = Duration.hours(6);
@@ -243,6 +240,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const projectionStateRepository = yield* ProjectionStateRepository;
   const walCheckpointer = yield* Effect.serviceOption(SqliteWalCheckpointer);
+  const reclaimFreePages = yield* makeReclaimFreePages;
   let payloadByteLengthExpr: string | null = null;
   let loggedCompactDbHint = false;
   let deletedThreadsResumeSequence: number | null = null;
@@ -2198,6 +2196,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
             `;
             const updates: Array<{
               readonly activityId: string;
+              readonly payloadJson: string;
               readonly nextPayloadJson: string;
               readonly savedBytes: number;
             }> = [];
@@ -2211,6 +2210,7 @@ const makeStorageMaintenance = Effect.gen(function* () {
                 if (savedBytes > 0) {
                   updates.push({
                     activityId: row.activityId,
+                    payloadJson: row.payloadJson,
                     nextPayloadJson: compacted,
                     savedBytes,
                   });
@@ -2221,10 +2221,13 @@ const makeStorageMaintenance = Effect.gen(function* () {
               yield* sql.withTransaction(
                 Effect.forEach(
                   updates,
+                  // Only over what was read: the move of old pictures to files
+                  // may have changed the step since.
                   (entry) => sql`
                     UPDATE projection_thread_activities
                     SET payload_json = ${entry.nextPayloadJson}
                     WHERE activity_id = ${entry.activityId}
+                      AND payload_json = ${entry.payloadJson}
                   `,
                   { discard: true },
                 ),
@@ -2593,90 +2596,6 @@ const makeStorageMaintenance = Effect.gen(function* () {
     Effect.map((rows) => rows[0]?.mode ?? null),
     Effect.orElseSucceed(() => null),
   );
-
-  const readFreePages = sql<{ readonly pages: number }>`
-    SELECT freelist_count AS "pages" FROM pragma_freelist_count
-  `.pipe(
-    Effect.map((rows) => rows[0]?.pages ?? 0),
-    Effect.orElseSucceed(() => 0),
-  );
-
-  /**
-   * Returns freed pages to the OS in bounded yielded steps when the database
-   * uses `auto_vacuum = INCREMENTAL` (mode 2). Mode-0 databases skip this
-   * silently so live maintenance never stalls on a full VACUUM.
-   *
-   * When a `SqliteWalCheckpointer` is present, suspends `mmap_size` across the
-   * incremental vacuum and trailing PASSIVE checkpoint so Windows `winTruncate`
-   * can physically shrink the database file without hitting
-   * `ERROR_USER_MAPPED_FILE`.
-   */
-  const reclaimFreePages = (autoVacuumMode: number | null, deadlineMillis: number) =>
-    Effect.gen(function* () {
-      if (autoVacuumMode !== 2) {
-        return {
-          reclaimedPages: 0,
-          checkpointed: false,
-          hitBudget: false,
-          embeddedCheckpointDurationMillis: 0,
-        };
-      }
-      const initialFreePages = yield* readFreePages;
-      if (initialFreePages <= 0) {
-        return {
-          reclaimedPages: 0,
-          checkpointed: false,
-          hitBudget: false,
-          embeddedCheckpointDurationMillis: 0,
-        };
-      }
-
-      let hitBudget = false;
-      const runVacuumBatches = Effect.gen(function* () {
-        let reclaimed = 0;
-        for (let batch = 0; batch < INCREMENTAL_VACUUM_MAX_BATCHES; batch += 1) {
-          const before = yield* readFreePages;
-          if (before <= 0) {
-            break;
-          }
-          yield* sql.unsafe(`PRAGMA incremental_vacuum(${INCREMENTAL_VACUUM_PAGES_PER_BATCH});`);
-          const after = yield* readFreePages;
-          const delta = Math.max(0, before - after);
-          reclaimed += delta;
-          yield* Effect.yieldNow;
-          if (delta === 0) {
-            break;
-          }
-          if (
-            batch + 1 < INCREMENTAL_VACUUM_MAX_BATCHES &&
-            (yield* isPastDeadline(deadlineMillis))
-          ) {
-            hitBudget = true;
-            break;
-          }
-        }
-        return reclaimed;
-      });
-
-      if (Option.isSome(walCheckpointer)) {
-        let checkpointed = false;
-        let embeddedCheckpointDurationMillis = 0;
-        const reclaimedPages = yield* walCheckpointer.value.withMmapSuspended(runVacuumBatches, {
-          onCheckpoint: (result, durationMillis) => {
-            checkpointed = result !== null && !isIncompleteWalCheckpoint(result);
-            embeddedCheckpointDurationMillis += Math.max(0, durationMillis);
-          },
-        });
-        return { reclaimedPages, checkpointed, hitBudget, embeddedCheckpointDurationMillis };
-      }
-      const reclaimedPages = yield* runVacuumBatches;
-      return {
-        reclaimedPages,
-        checkpointed: false,
-        hitBudget,
-        embeddedCheckpointDurationMillis: 0,
-      };
-    });
 
   const STAGE_ORDER = [
     "expiredReceipts",

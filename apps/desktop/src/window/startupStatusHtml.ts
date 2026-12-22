@@ -8,7 +8,7 @@
  * one-time step transition, and no continuous GPU animation loop.
  */
 
-export type StartupStatusMode = "migrating" | "finalizing" | "starting";
+export type StartupStatusMode = "compacting" | "migrating" | "finalizing" | "starting";
 
 export interface StartupStatusViewState {
   readonly displayName: string;
@@ -47,6 +47,19 @@ export function deriveStartupStatusPayload(
   theme: StartupStatusTheme,
 ): StartupStatusRenderPayload {
   const { displayName, mode } = state;
+
+  if (mode === "compacting") {
+    return {
+      title: `Shrinking the ${displayName} database`,
+      description: `Freeing space can take a few minutes. ${displayName} opens automatically when it finishes.`,
+      stepLabel: "Shrinking database...",
+      progressPercent: null,
+      // The new copy only counts once it is whole, so the old one stays until then.
+      footerNote: "Quitting now is safe. Your data stays as it is.",
+      dark: theme.dark,
+      ...(theme.background !== undefined ? { background: theme.background } : {}),
+    };
+  }
 
   if (mode === "migrating") {
     const hasPendingSteps =

@@ -14,6 +14,7 @@ import {
   MAX_THREAD_ACTIVITY_PAYLOAD_AGENT_RESULT_TEXT_LENGTH,
   MAX_THREAD_ACTIVITY_PAYLOAD_TEXT_LENGTH,
 } from "@threadlines/shared/threadLimits";
+import { storedToolPictures } from "@threadlines/shared/chatMedia";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -1029,6 +1030,28 @@ describe("ProviderActivityProjection", () => {
       },
     });
     expect(compactStoredToolActivityPayload(screenshotPayload)).toBeNull();
+
+    // A reference to a picture's file outlives the shortening around it.
+    const ref = {
+      type: "stored",
+      id: "pic-thread-a-11111111-1111-4111-8111-111111111111",
+      media_type: "image/png",
+      size: 20_000,
+    };
+    const shortened = compactStoredToolActivityPayload(
+      JSON.stringify({
+        itemType: "mcp_tool_call",
+        data: {
+          result: {
+            content: [
+              { type: "text", text: "x".repeat(50_000) },
+              { type: "image", source: ref },
+            ],
+          },
+        },
+      }),
+    );
+    expect(storedToolPictures(JSON.parse(shortened!))).toEqual([ref]);
   });
 
   it("live file_change ingestion preserves unified diff stats and full file lists across started, updated, and completed", () => {

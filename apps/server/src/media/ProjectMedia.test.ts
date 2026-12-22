@@ -3,6 +3,7 @@ import * as NodeOs from "node:os";
 import * as NodePath from "node:path";
 
 import { EventId, MessageId, ProjectId, ThreadId, TurnId } from "@threadlines/contracts";
+import { storeToolPictures } from "@threadlines/shared/chatMedia";
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
@@ -11,11 +12,14 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { CheckpointStore } from "../checkpointing/Services/CheckpointStore.ts";
 import { makeCheckpointStoreStub } from "../checkpointing/testing/CheckpointStoreStub.ts";
+import { ServerConfig } from "../config.ts";
 import { ProjectionThreadActivityRepositoryLive } from "../persistence/Layers/ProjectionThreadActivities.ts";
 import { ProjectionThreadMessageRepositoryLive } from "../persistence/Layers/ProjectionThreadMessages.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { ProjectionThreadActivityRepository } from "../persistence/Services/ProjectionThreadActivities.ts";
 import { ProjectionThreadMessageRepository } from "../persistence/Services/ProjectionThreadMessages.ts";
+import { pictureToStore, writePictureFile } from "../pictures/pictureFiles.ts";
+import { screenshotPayload, testPng, toolStep } from "../testUtils/pictures.ts";
 import { canMakeSymlinks } from "../testUtils/symlinks.ts";
 import { VcsDriverRegistry, type VcsDriverHandle } from "../vcs/VcsDriverRegistry.ts";
 import { WorkspaceEntries } from "../workspace/Services/WorkspaceEntries.ts";
@@ -60,6 +64,7 @@ const layer = it.layer(
     Layer.provideMerge(ProjectionThreadMessageRepositoryLive),
     Layer.provideMerge(ProjectionThreadActivityRepositoryLive),
     Layer.provideMerge(SqlitePersistenceMemory),
+    Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "project-media-" })),
     Layer.provideMerge(NodeServices.layer),
     Layer.provideMerge(Layer.succeed(CheckpointStore, makeCheckpointStoreStub())),
     Layer.provideMerge(Layer.mock(WorkspaceFileSystem)({})),
@@ -540,6 +545,55 @@ layer("ProjectMedia", (it) => {
         afterRevert.chat?.map((entry) => entry.name),
         ["shot.png", "browser_screenshot.png", "mock.png", "brief.pdf"],
       );
+    }),
+  );
+
+  it.effect("shows a picture kept as a file the way it showed the bytes", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const { attachmentsDir } = yield* ServerConfig;
+      yield* sql`
+        INSERT INTO projection_projects (
+          project_id, title, workspace_root, default_model_selection_json, scripts_json,
+          created_at, updated_at, deleted_at
+        )
+        VALUES ('project-stored', 'Stored', ${projectFolder}, NULL, '[]',
+          '2026-03-01T00:00:00.000Z', '2026-03-01T00:00:00.000Z', NULL)
+      `;
+      yield* insertThread({
+        threadId: "thread-stored",
+        projectId: "project-stored",
+        title: "Stored",
+        turns: [],
+      });
+      const threadId = ThreadId.make("thread-stored");
+      const bytes = testPng(1);
+      const picture = pictureToStore("thread-stored", bytes.toString("base64"))!;
+      yield* Effect.promise(() => writePictureFile(attachmentsDir, picture));
+      const payload = screenshotPayload(bytes);
+      const { id: activityId, ...step } = toolStep("stored-step", payload);
+      const activities = yield* ProjectionThreadActivityRepository;
+      const media = yield* ProjectMedia;
+      const listed = Effect.gen(function* () {
+        const { chat } = yield* media.listProjectMedia({
+          projectId: ProjectId.make("project-stored"),
+          threadId,
+          includeChat: true,
+        });
+        const read = yield* media.readChatMedia({ threadId, mediaId: chat![0]!.id });
+        return { chat, read };
+      });
+
+      yield* activities.upsert({ ...step, activityId, threadId });
+      const withBytes = yield* listed;
+      yield* activities.upsert({
+        ...step,
+        payload: storeToolPictures(payload, () => picture.ref),
+        activityId,
+        threadId,
+      });
+      assert.strictEqual(withBytes.read.kind, "image");
+      assert.deepEqual(yield* listed, withBytes);
     }),
   );
 

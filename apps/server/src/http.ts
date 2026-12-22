@@ -28,7 +28,7 @@ import {
   normalizeAttachmentRelativePath,
   resolveAttachmentRelativePath,
 } from "./attachmentPaths.ts";
-import { isAttachmentServedAsOwnType, resolveAttachmentPathById } from "./attachmentStore.ts";
+import { isAttachmentServedAsOwnType } from "./attachmentStore.ts";
 import { resolveStaticDir, ServerConfig, shouldEnableTransferCompression } from "./config.ts";
 import { BrowserTraceCollector } from "./observability/Services/BrowserTraceCollector.ts";
 import { ProjectFaviconResolver } from "./project/Services/ProjectFaviconResolver.ts";
@@ -36,6 +36,7 @@ import { ServerAuth } from "./auth/Services/ServerAuth.ts";
 import { respondToAuthError } from "./auth/http.ts";
 import { ServerEnvironment } from "./environment/Services/ServerEnvironment.ts";
 import { browserApiCors, browserApiCorsHeaders } from "./httpCors.ts";
+import { findAttachmentFile } from "./pictures/pictureFiles.ts";
 import { IMAGE_MIME_TYPE_BY_EXTENSION, SAFE_IMAGE_FILE_EXTENSIONS } from "./imageMime.ts";
 import { isCurrentProviderExtensionPluginIconPath } from "./provider/providerExtensions.ts";
 import { serverStartupSteps } from "./startupSteps.ts";
@@ -301,10 +302,9 @@ export const attachmentsRouteLayer = HttpRouter.add(
     const isIdLookup =
       !normalizedRelativePath.includes("/") && !normalizedRelativePath.includes(".");
     const filePath = isIdLookup
-      ? resolveAttachmentPathById({
-          attachmentsDir: config.attachmentsDir,
-          attachmentId: normalizedRelativePath,
-        })
+      ? yield* Effect.promise(() =>
+          findAttachmentFile(config.attachmentsDir, normalizedRelativePath),
+        )
       : resolveAttachmentRelativePath({
           attachmentsDir: config.attachmentsDir,
           relativePath: normalizedRelativePath,

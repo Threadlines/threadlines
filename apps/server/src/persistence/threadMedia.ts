@@ -44,6 +44,16 @@ export type ThreadMediaRef =
       readonly index: number;
       readonly call: string;
       readonly path?: string;
+    }
+  /** The same, with the bytes in a file (pictures/pictureFiles.ts). */
+  | {
+      readonly kind: "stored";
+      readonly id: string;
+      readonly mimeType: string;
+      readonly size: number;
+      readonly index: number;
+      readonly call: string;
+      readonly path?: string;
     };
 
 export type ThreadMediaOrigin = "attached" | "tool" | "reply";
@@ -233,8 +243,16 @@ export function threadMediaForActivity(activity: ThreadMediaActivitySource): Thr
     const url = image.previewUrl;
     const path = image.path ?? namedPath ?? undefined;
     const inline = url ? INLINE_IMAGE_PREFIX.exec(url) : null;
-    if (url && inline) {
-      const mimeType = inline[1]!.toLowerCase();
+    const bytes = image.stored
+      ? { mimeType: image.stored.media_type, size: image.stored.size }
+      : url && inline
+        ? {
+            mimeType: inline[1]!.toLowerCase(),
+            size: base64Size(url, url.length - inline[0].length),
+          }
+        : null;
+    if (bytes !== null) {
+      const { mimeType } = bytes;
       const label = path
         ? baseName(path)
         : `${toolLabel(payload)}${index > 0 ? `-${index + 1}` : ""}.${EXTENSION_BY_MIME[mimeType] ?? "png"}`;
@@ -242,9 +260,10 @@ export function threadMediaForActivity(activity: ThreadMediaActivitySource): Thr
         ...base,
         name: label,
         ref: {
-          kind: "inline",
-          mimeType,
-          size: base64Size(url, url.length - inline[0].length),
+          ...(image.stored
+            ? { kind: "stored" as const, id: image.stored.id }
+            : { kind: "inline" as const }),
+          ...bytes,
           index,
           call,
           ...(path ? { path } : {}),

@@ -17,6 +17,7 @@ import {
   EMPTY_AGENT_REQUEST_STATE,
   EMPTY_CHILD_REQUEST_STATE,
 } from "@threadlines/contracts";
+import { storedToolPictures } from "@threadlines/shared/chatMedia";
 import { MAX_THREAD_MESSAGES } from "@threadlines/shared/threadLimits";
 import {
   THREAD_ACTION_ANSWERED,
@@ -44,13 +45,15 @@ import {
   makeSqlitePersistenceLive,
   SqlitePersistenceMemory,
 } from "../../persistence/Layers/Sqlite.ts";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   OrchestrationEventStore,
   type OrchestrationEventStoreShape,
 } from "../../persistence/Services/OrchestrationEventStore.ts";
+import { picturesDirOf, readPictureFile } from "../../pictures/pictureFiles.ts";
+import { screenshotPayload, testPng, toolStep } from "../../testUtils/pictures.ts";
 import { RepositoryIdentityResolverLive } from "../../project/Layers/RepositoryIdentityResolver.ts";
 import { OrchestrationEngineLive } from "./OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./ProjectionPipeline.ts";
@@ -117,8 +120,10 @@ async function createOrchestrationSystem(
   const engine = await runtime.runPromise(Effect.service(OrchestrationEngineService));
   const snapshotQuery = await runtime.runPromise(Effect.service(ProjectionSnapshotQuery));
   const sweeper = await runtime.runPromise(Effect.service(ContinueAtResetSweeper));
+  const { attachmentsDir } = await runtime.runPromise(Effect.service(ServerConfig));
   return {
     engine,
+    attachmentsDir,
     refreshInstance,
     sweep: () => runtime.runPromise(sweeper.sweepNow()),
     readModel: () => runtime.runPromise(snapshotQuery.getSnapshot()),
@@ -498,6 +503,10 @@ describe("OrchestrationEngine", () => {
       Layer.provide(Layer.succeed(OrchestrationEventStore, eventStore)),
       Layer.provide(OrchestrationCommandReceiptRepositoryLive),
       Layer.provide(SqlitePersistenceMemory),
+      Layer.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-orchestration-engine-test-" }),
+      ),
+      Layer.provide(NodeServices.layer),
     );
 
     const runtime = ManagedRuntime.make(layer);
@@ -1168,6 +1177,84 @@ describe("OrchestrationEngine", () => {
     await system.dispose();
   });
 
+  it("keeps a tool step's pictures in files, and commands in the order they came", async () => {
+    const system = await createOrchestrationSystem();
+    onTestFinished(() => system.dispose());
+    const { engine, run } = system;
+    const createdAt = now();
+    const threadId = ThreadId.make("thread-pictures");
+    const modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" };
+    await run(
+      engine.dispatch({
+        type: "project.create",
+        commandId: CommandId.make("pictures-project"),
+        projectId: asProjectId("project-pictures"),
+        title: "Pictures",
+        workspaceRoot: "/tmp/project-pictures",
+        defaultModelSelection: modelSelection,
+        createdAt,
+      }),
+    );
+    await run(
+      engine.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("pictures-thread"),
+        threadId,
+        projectId: asProjectId("project-pictures"),
+        title: "Pictures",
+        modelSelection,
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        branch: null,
+        worktreePath: null,
+        createdAt,
+      }),
+    );
+    const append = (id: string, payload: unknown) =>
+      engine.dispatch({
+        type: "thread.activity.append",
+        commandId: CommandId.make(id),
+        threadId,
+        activity: toolStep(id, payload),
+        createdAt,
+      });
+    const stepOf = async (id: string) =>
+      (await system.readModel()).threads
+        .find((thread) => thread.id === threadId)!
+        .activities.find((activity) => activity.id === id)!;
+
+    const bytes = testPng(1);
+    await run(
+      Effect.all(
+        [append("step-with-picture", screenshotPayload(bytes)), append("step-after", { data: {} })],
+        { concurrency: "unbounded" },
+      ),
+    );
+    const events = Array.from(await run(Stream.runCollect(engine.readEvents(0))));
+    expect(events.slice(-2).map((event) => event.commandId)).toEqual([
+      "step-with-picture",
+      "step-after",
+    ]);
+    const event = events.at(-2)!;
+    const step = await stepOf("step-with-picture");
+    for (const payload of [
+      step.payload,
+      event.type === "thread.activity-appended" ? event.payload.activity.payload : null,
+    ]) {
+      const [stored] = storedToolPictures(payload as Record<string, unknown>);
+      expect(JSON.stringify(payload).length).toBeLessThan(1_000);
+      expect(await readPictureFile(system.attachmentsDir, stored!.id)).toEqual(bytes);
+    }
+
+    // With nowhere to write, the bytes stay in the step.
+    const pictures = picturesDirOf(system.attachmentsDir);
+    rmSync(pictures, { recursive: true });
+    writeFileSync(pictures, "in the way");
+    const kept = screenshotPayload(testPng(2));
+    await run(append("step-kept", kept));
+    expect((await stepOf("step-kept")).payload).toEqual(kept);
+  });
+
   it("replays append-only events from sequence", async () => {
     const system = await createOrchestrationSystem();
     const { engine } = system;
@@ -1717,6 +1804,9 @@ describe("OrchestrationEngine", () => {
         Layer.provide(OrchestrationCommandReceiptRepositoryLive),
         Layer.provide(RepositoryIdentityResolverLive),
         Layer.provide(SqlitePersistenceMemory),
+        Layer.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-orchestration-engine-test-" }),
+        ),
         Layer.provide(NodeServices.layer),
       ),
     );
@@ -1874,6 +1964,9 @@ describe("OrchestrationEngine", () => {
         Layer.provide(OrchestrationCommandReceiptRepositoryLive),
         Layer.provide(RepositoryIdentityResolverLive),
         Layer.provide(SqlitePersistenceMemory),
+        Layer.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-orchestration-engine-test-" }),
+        ),
         Layer.provide(NodeServices.layer),
       ),
     );

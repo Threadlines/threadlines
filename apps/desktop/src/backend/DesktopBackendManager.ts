@@ -172,6 +172,9 @@ interface RunBackendProcessOptions extends DesktopBackendStartConfig {
 function buildStatusUpdateFromSnapshot(
   snapshot: StartupMigrationSnapshot,
 ): DesktopStartupStatusWindow.StartupStatusUpdate {
+  if (snapshot.compacting) {
+    return { mode: "compacting" };
+  }
   if (Option.isSome(snapshot.running)) {
     const running = snapshot.running.value;
     return {
@@ -682,7 +685,9 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
 
         // Watches initial startup and opens the quiet status window only once a
         // migration runs past MIGRATION_STATUS_DELAY or a non-migration start
-        // runs past SLOW_START_STATUS_DELAY. Interrupted on readiness or run end.
+        // runs past SLOW_START_STATUS_DELAY. Compacting the database takes
+        // minutes, so that opens it right away. Interrupted on readiness or run
+        // end.
         const watchStartupStatus = Effect.gen(function* () {
           const migrationDelayMs = Duration.toMillis(MIGRATION_STATUS_DELAY);
           const slowStartDelayMs = Duration.toMillis(SLOW_START_STATUS_DELAY);
@@ -700,12 +705,18 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
 
           while (true) {
             yield* Effect.sleep(STARTUP_STATUS_CHECK_INTERVAL);
-            // Once a main window has existed, a later backend restart is already visible.
-            if ((yield* Ref.get(state)).everReady) return;
-
             const now = yield* Clock.currentTimeMillis;
             const snap = migrationTracker.snapshot();
             const statusUpdate = buildStatusUpdateFromSnapshot(snap);
+
+            if (snap.compacting) {
+              yield* showIfChanged(statusUpdate);
+              continue;
+            }
+            // Once a main window has existed, a later backend restart is already
+            // visible. Minutes of compacting are not: the window only says that
+            // it lost its connection.
+            if ((yield* Ref.get(state)).everReady) continue;
 
             if (Option.isSome(snap.running)) {
               firstMigrationSeenAt ??= now;
@@ -867,6 +878,9 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
                   yield* flushOutput;
                   migrationTracker.flush();
                   yield* startupStatusWindow.updateIfOpen({ mode: "starting" });
+                } else {
+                  // It was only open for a compaction, which this exit ended.
+                  yield* startupStatusWindow.close;
                 }
                 yield* scheduleRestart(reason);
                 return false;
@@ -1044,16 +1058,25 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
             const startedAt = yield* Ref.get(startedAtRef);
             if (Option.isSome(firstStart) && Option.isSome(startedAt)) {
               migrationTracker.flush();
-              const migrationTelemetry = migrationTracker.snapshot().telemetry;
+              const { telemetry: migrationTelemetry, compactionMs } = migrationTracker.snapshot();
               const slowStart = yield* Ref.get(slowStartGraceUsedRef);
               const migrationNoticeShown = yield* Ref.get(initialMigrationNoticeShownRef);
               yield* Effect.forkIn(
                 crashReport
                   .reportBackendStarted({
-                    startupMs: Number(
-                      ((yield* Clock.monotonicTimeNanos) - startedAt.value) / 1_000_000n,
+                    // The user asked for the compaction, so its minutes say
+                    // nothing about how fast this computer starts.
+                    startupMs: Math.max(
+                      0,
+                      Number(((yield* Clock.monotonicTimeNanos) - startedAt.value) / 1_000_000n) -
+                        compactionMs,
                     ),
-                    startupSteps: Option.getOrUndefined(startupSteps),
+                    startupSteps: Option.getOrUndefined(
+                      Option.map(startupSteps, (steps) => ({
+                        ...steps,
+                        servicesMs: Math.max(0, steps.servicesMs - compactionMs),
+                      })),
+                    ),
                     attempts: firstStart.value.attempts,
                     slowStart,
                     migrationNoticeShown,
@@ -1086,6 +1109,11 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
                 ),
               ),
             );
+            // A first window closes the status window as it appears. One that was
+            // already open does not.
+            if (Option.isNone(firstStart)) {
+              yield* startupStatusWindow.close;
+            }
             if (Option.isSome(recoveryNotice)) {
               yield* Effect.forkIn(
                 startupFailurePrompt.notifyDatabaseRecovery(recoveryNotice.value),
@@ -1093,16 +1121,18 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
               );
             }
           }),
-          // Four ways a deadline can pass, and only the last is a failure.
+          // Five ways a deadline can pass, and only the last is a failure.
           // Once a window exists, an unresponsive restart is visible and
           // recoverable, so keep probing quietly. Before the first window a
           // migration still running is healthy work that a kill would only
           // interrupt, so re-arm a finite deadline (never infinite, so a hang
           // after migrations finish still surfaces) and ensure the status
-          // window is visible. A process that is alive and not migrating at the
-          // first deadline gets the status window and one longer grace deadline.
-          // One that uses that up too is killed so finalizeRun surfaces the
-          // failure prompt instead of scheduling a restart.
+          // window is visible. Compacting the database is the same, and the time
+          // it took does not count towards the first deadline afterwards. A
+          // process that is alive and doing neither at the first deadline gets
+          // the status window and one longer grace deadline. One that uses that
+          // up too is killed so finalizeRun surfaces the failure prompt instead
+          // of scheduling a restart.
           onReadinessTimeout: (error) =>
             Effect.gen(function* () {
               yield* logBackendManagerWarning("backend readiness check failed during bootstrap", {
@@ -1117,6 +1147,9 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
                 (waited) => waited + error.timeoutMs,
               );
               const snap = migrationTracker.snapshot();
+              if (snap.compacting) {
+                return { waitAgainFor: DEFAULT_BACKEND_READINESS_TIMEOUT };
+              }
               if (Option.isSome(snap.running)) {
                 yield* Ref.set(initialMigrationNoticeShownRef, true);
                 yield* logBackendManagerInfo("backend still migrating at readiness deadline", {
@@ -1131,6 +1164,12 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
                 return { waitAgainFor: DEFAULT_BACKEND_READINESS_TIMEOUT };
               }
               const slowStartGraceUsed = yield* Ref.get(slowStartGraceUsedRef);
+              const ownTimeLeftMs =
+                Duration.toMillis(DEFAULT_BACKEND_READINESS_TIMEOUT) -
+                (waitedMs - snap.compactionMs);
+              if (!slowStartGraceUsed && snap.compactionMs > 0 && ownTimeLeftMs > 0) {
+                return { waitAgainFor: Duration.millis(ownTimeLeftMs) };
+              }
               if (!slowStartGraceUsed) {
                 yield* Ref.set(slowStartGraceUsedRef, true);
                 yield* logBackendManagerInfo(
@@ -1163,7 +1202,7 @@ const makeDesktopBackendManager = Effect.fn("makeDesktopBackendManager")(functio
                       ? appended
                       : appended.slice(appended.length - OUTPUT_TAIL_MAX_CHARS);
                   });
-                  if (!(yield* Ref.get(state)).everReady) {
+                  if (!(yield* Ref.get(state)).ready) {
                     const changed = migrationTracker.pushChunk(streamName, decoded);
                     if (changed) {
                       const snap = migrationTracker.snapshot();

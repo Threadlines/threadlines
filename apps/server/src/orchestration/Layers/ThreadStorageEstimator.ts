@@ -31,6 +31,8 @@ import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
 import { AgentPages } from "../../pages/AgentPages.ts";
 import { PAGE_FILE_GRACE_MS, PAGE_VERSION_FILE_PATTERN } from "../../pages/PageFileSweep.ts";
 import { isPageFileId } from "../../pages/PageStore.ts";
+import { PICTURE_FILE_GRACE_MS } from "../../pictures/PictureFileSweep.ts";
+import { picturesDirOf } from "../../pictures/pictureFiles.ts";
 import { ProjectionThreadPageRepository } from "../../persistence/Services/ProjectionThreadPages.ts";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import { measurePathBytes } from "../../storage/measurePathBytes.ts";
@@ -94,7 +96,7 @@ interface CachedEstimateSnapshot {
   readonly databaseAutoReclaimsSpace: boolean;
   readonly databaseBytesPartial: boolean;
   readonly immediateFiles: ReadonlyArray<TrackedFileTarget>;
-  readonly pageFiles: ReadonlyArray<TrackedFileTarget>;
+  readonly sweepableFiles: ReadonlyArray<TrackedFileTarget>;
   readonly databaseByThread: ReadonlyMap<ThreadId, ThreadDatabaseMeasurement>;
   readonly unmeasuredProviderThreadIds: ReadonlySet<ThreadId>;
   readonly orphanedWorktrees: ReadonlyArray<OrchestrationOrphanedWorktreeEstimate>;
@@ -703,7 +705,7 @@ const makeThreadStorageEstimator = Effect.gen(function* () {
       return targets;
     });
 
-  const measureSweepablePageFiles = (
+  const measureSweepableFiles = (
     targetThreadIds: ReadonlyArray<ThreadId>,
     nowMs: number,
   ): Effect.Effect<ReadonlyArray<TrackedFileTarget>> =>
@@ -777,6 +779,14 @@ const makeThreadStorageEstimator = Effect.gen(function* () {
               }
               targets.push({ path: filePath, bytes: info.size, threadIds: owners });
             }
+          }
+          // The pictures its tool steps show go the same way (PictureFileSweep).
+          const pictureDir = NodePath.join(picturesDirOf(config.attachmentsDir), segment);
+          for (const fileName of await NodeFs.readdir(pictureDir).catch(() => [])) {
+            const filePath = NodePath.join(pictureDir, fileName);
+            const info = await NodeFs.lstat(filePath).catch(() => null);
+            if (!info?.isFile() || nowMs - info.mtimeMs < PICTURE_FILE_GRACE_MS) continue;
+            targets.push({ path: filePath, bytes: info.size, threadIds: owners });
           }
         }
         return targets;
@@ -1004,7 +1014,7 @@ const makeThreadStorageEstimator = Effect.gen(function* () {
         databaseAutoReclaimsSpace,
         databaseBytesPartial: false,
         immediateFiles: [],
-        pageFiles: [],
+        sweepableFiles: [],
         databaseByThread: new Map(),
         unmeasuredProviderThreadIds: new Set(),
         orphanedWorktrees: [],
@@ -1039,28 +1049,33 @@ const makeThreadStorageEstimator = Effect.gen(function* () {
       .map((row) => row.threadId);
     const validThreadIdSet = new Set<ThreadId>(validThreadIds);
 
-    const [attachmentTargets, terminalTargets, pageTargets, providerInspection, orphanedWorktrees] =
-      yield* Effect.all([
-        measureAttachments(validThreadIds),
-        measureTerminalFiles(validThreadIds),
-        measureSweepablePageFiles(validThreadIds, nowMs),
-        providerService.inspectThreadStoredSessions
-          ? providerService.inspectThreadStoredSessions(validThreadIds).pipe(
-              Effect.catchCause(() =>
-                Effect.succeed({
-                  targets: [],
-                  unmeasuredThreadIds: [] as ReadonlyArray<ThreadId>,
-                }),
-              ),
-            )
-          : Effect.succeed({ targets: [], unmeasuredThreadIds: [] as ReadonlyArray<ThreadId> }),
-        resolveOrphanedWorktrees({
-          allThreads,
-          allProjects,
-          targetThreadIdSet: validThreadIdSet,
-          includeWorktrees: input.includeWorktrees === true,
-        }),
-      ]);
+    const [
+      attachmentTargets,
+      terminalTargets,
+      sweepableTargets,
+      providerInspection,
+      orphanedWorktrees,
+    ] = yield* Effect.all([
+      measureAttachments(validThreadIds),
+      measureTerminalFiles(validThreadIds),
+      measureSweepableFiles(validThreadIds, nowMs),
+      providerService.inspectThreadStoredSessions
+        ? providerService.inspectThreadStoredSessions(validThreadIds).pipe(
+            Effect.catchCause(() =>
+              Effect.succeed({
+                targets: [],
+                unmeasuredThreadIds: [] as ReadonlyArray<ThreadId>,
+              }),
+            ),
+          )
+        : Effect.succeed({ targets: [], unmeasuredThreadIds: [] as ReadonlyArray<ThreadId> }),
+      resolveOrphanedWorktrees({
+        allThreads,
+        allProjects,
+        targetThreadIdSet: validThreadIdSet,
+        includeWorktrees: input.includeWorktrees === true,
+      }),
+    ]);
 
     // Deduplicate all immediate file/directory targets by resolved path.
     const immediateByPath = new Map<
@@ -1125,7 +1140,7 @@ const makeThreadStorageEstimator = Effect.gen(function* () {
 
     const fileBytes =
       immediateFiles.reduce((sum, item) => sum + item.bytes, 0) +
-      pageTargets.reduce((sum, item) => sum + item.bytes, 0);
+      sweepableTargets.reduce((sum, item) => sum + item.bytes, 0);
     const unmeasuredProviderThreadIds = new Set<ThreadId>(providerInspection.unmeasuredThreadIds);
     const estimateToken = randomUUID();
     estimateCache.set(estimateToken, {
@@ -1133,7 +1148,7 @@ const makeThreadStorageEstimator = Effect.gen(function* () {
       databaseAutoReclaimsSpace,
       databaseBytesPartial,
       immediateFiles,
-      pageFiles: pageTargets,
+      sweepableFiles: sweepableTargets,
       databaseByThread,
       unmeasuredProviderThreadIds,
       orphanedWorktrees,
@@ -1204,7 +1219,7 @@ const makeThreadStorageEstimator = Effect.gen(function* () {
         }
       }
 
-      for (const target of snapshot.pageFiles) {
+      for (const target of snapshot.sweepableFiles) {
         if (!target.threadIds.some((id) => deletedSet.has(id))) {
           continue;
         }

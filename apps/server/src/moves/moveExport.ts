@@ -36,6 +36,7 @@ import type {
   ThreadMoveId,
   ThreadParticipantId,
 } from "@threadlines/contracts";
+import { storedToolPictures } from "@threadlines/shared/chatMedia";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 
@@ -357,7 +358,7 @@ export function exportThreadHistory(
         kind: activity.kind,
         summary: activity.summary,
         payload:
-          payloadSize > MOVE_MAX_ACTIVITY_PAYLOAD_CHARS
+          payloadSize > MOVE_MAX_ACTIVITY_PAYLOAD_CHARS || hasStoredPictures(activity.payload)
             ? trimMoveActivityPayload(activity.payload)
             : activity.payload,
         turnId: null,
@@ -366,6 +367,13 @@ export function exportThreadHistory(
     });
   return { messages, activities };
 }
+
+/** Whether a step's pictures are files here. They don't travel, as big ones never have. */
+const hasStoredPictures = (payload: unknown) =>
+  payload !== null &&
+  typeof payload === "object" &&
+  !Array.isArray(payload) &&
+  storedToolPictures(payload as Record<string, unknown>).length > 0;
 
 /**
  * Keeps a tool activity's identifying metadata and a compact snippet when its

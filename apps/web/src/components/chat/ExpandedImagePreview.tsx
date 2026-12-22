@@ -32,23 +32,28 @@ export interface ExpandedImagePreview {
   index: number;
 }
 
+/**
+ * The viewer's list for a set of pictures, open at `selectedImageId`. A
+ * picture with neither its bytes nor a way to load them is left out.
+ */
 export function buildExpandedImagePreview(
   images: ReadonlyArray<{
     id: string;
     name: string;
     previewUrl?: string | undefined;
+    load?: ExpandedImageItem["load"];
     path?: string | undefined;
     pending?: PendingPicture | undefined;
   }>,
   selectedImageId: string,
 ): ExpandedImagePreview | null {
   const previewableImages = images.flatMap((image) =>
-    image.previewUrl
+    image.previewUrl || image.load
       ? [
           {
             id: image.id,
             item: {
-              src: image.previewUrl,
+              ...(image.previewUrl ? { src: image.previewUrl } : { load: image.load }),
               name: image.name,
               ...(image.path !== undefined ? { path: image.path } : {}),
               ...(image.pending !== undefined ? { pending: image.pending } : {}),
