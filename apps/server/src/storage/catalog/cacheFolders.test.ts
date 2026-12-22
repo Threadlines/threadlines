@@ -147,7 +147,7 @@ describe("download caches", () => {
       assert.deepStrictEqual(outcome, {
         status: "done",
         freedBytes: GB,
-        message: "npm is running.",
+        message: "npm is running. Try again once it stops.",
         clearedPartIds: ["pip"],
       });
     }),
@@ -172,7 +172,10 @@ describe("download caches", () => {
       );
       const outcome = yield* clearSource(source, "download-caches", sizes);
       assert.deepStrictEqual(asked, [NodePath.join(npm, "_cacache")]);
-      assert.strictEqual(outcome?.message, "Something is running from the pnpm downloads folder.");
+      assert.strictEqual(
+        outcome?.message,
+        "Something is running from the pnpm downloads folder. Try again once it stops.",
+      );
     }),
   );
 
@@ -255,7 +258,7 @@ describe("download caches", () => {
         ]),
       );
       assert.strictEqual(outcome?.freedBytes, 2 * GB);
-      assert.strictEqual(outcome?.message, "Some pip files are in use.");
+      assert.strictEqual(outcome?.message, "Some pip files are in use. Try again later.");
     }),
   );
 

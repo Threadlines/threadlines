@@ -103,7 +103,7 @@ export function DriveHeadline({
       </span>
       <span className="text-[12.5px] leading-[18px] text-muted-foreground">
         {drive.name} is {drivePercentFull(drive)}% full
-        {large ? `, ${formatStorageSize(drive.totalBytes)} in all` : null}
+        {large ? `, ${formatStorageSize(drive.totalBytes)} total` : null}
       </span>
     </p>
   );

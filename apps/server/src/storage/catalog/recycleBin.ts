@@ -86,7 +86,9 @@ export function recycleBinSource(deps: {
             Effect.map((answer) =>
               answer?.stdout.includes("OK")
                 ? { status: "done" as const, freedBytes: sizes.get(ITEM)?.bytes ?? null }
-                : failedOutcome("Windows could not empty the Recycle Bin."),
+                : failedOutcome(
+                    "Windows could not empty the Recycle Bin. Try emptying it in Windows.",
+                  ),
             ),
           );
         },

@@ -130,7 +130,7 @@ function AutomaticCleanup({
         status={
           <span className="text-[12.5px] leading-[18px]">
             {nothingRuns
-              ? `Both automatic cleanups are off on ${label}, so this does nothing until one is on. `
+              ? `This does nothing on ${label} until Thread worktrees or Clean up unused worktrees is on. `
               : null}
             <button
               type="button"
@@ -195,7 +195,8 @@ function ComputerStorageContent({
       </>
     );
   } else if (report !== null) {
-    scanLine = `${status === "offline" ? "Offline. " : status === "connecting" ? "Connecting. " : ""}${describeScannedAt(report.scannedAt, nowMs, timestampFormat)}`;
+    const scanned = describeScannedAt(report.scannedAt, nowMs, timestampFormat);
+    scanLine = away ? `${status === "offline" ? "Offline" : "Connecting"}. ${scanned}.` : scanned;
   }
   const scanButton = ready && (report !== null || scan !== null);
 
@@ -217,14 +218,14 @@ function ComputerStorageContent({
               ? `Connecting to ${label}...`
               : error === null
                 ? "Reading free space..."
-                : "Couldn't read the disk"
+                : "Couldn't read free space"
         }
         description={
           status === "offline"
-            ? "Its storage shows here once it's connected."
+            ? `Connect ${label} to see its storage.`
             : error === null
               ? "This takes a moment."
-              : `${label} said: ${error}`
+              : error
         }
       />
     );
@@ -249,8 +250,8 @@ function ComputerStorageContent({
           />
         ) : scan !== null ? (
           <StorageMessage
-            title="First scan"
-            description={`It finds what fills ${drive.name} and what is safe to clear. It can take a few minutes and goes on if you leave this page.`}
+            title="Scanning for the first time..."
+            description={`This finds what fills ${drive.name} and what is safe to clear. It can take a few minutes and keeps going if you leave this page.`}
           />
         ) : (
           <StorageMessage
@@ -334,7 +335,7 @@ function ComputerStorageContent({
             className="text-[12.5px] leading-[18px] text-destructive-foreground"
             data-testid="storage-scan-error"
           >
-            The last scan didn't finish. {snapshot.scanError}
+            The last scan didn't finish. {snapshot.scanError} Try scanning again.
           </p>
         ) : null}
       </header>
@@ -391,7 +392,7 @@ export function FleetStorageView({ entryKey }: { readonly entryKey: string }) {
                       : navigate({ to: "/fleet" }))
                   }
                 >
-                  {entry === null ? "All computers" : entry.displayLabel}
+                  {entry === null ? "All computers" : `Open ${entry.displayLabel}`}
                 </Button>
               }
             />

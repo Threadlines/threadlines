@@ -185,29 +185,31 @@ export function androidSource(deps: {
         const rows = yield* deps.processes;
         const claimed = yield* deps.claimed;
         if (rows === null || claimed === null) {
-          return skipped(`Could not check whether ${emulator.title} is running.`);
+          return skipped(`Could not check whether ${emulator.title} is running. Try again.`);
         }
         if (
           emulatorRuns(rows, emulator) ||
           claimed.has(deviceKey(emulator.name)) ||
           claimed.has(deviceKey(emulator.title))
         ) {
-          return skipped(`${emulator.title} is running or a thread is using it.`);
+          return skipped(`${emulator.title} is running or a thread is using it. Close it first.`);
         }
         const looksRight = yield* Effect.promise(
           async () => (await text(NodePath.join(emulator.folder, "config.ini"))) !== null,
         );
         if (!looksRight || !emulator.folder.endsWith(".avd")) {
-          return skipped(`${emulator.title} was left alone, because its folder looks different.`);
+          return skipped(
+            `${emulator.title} was left alone, because its folder isn't what Threadlines expects. You can delete it in Android Studio.`,
+          );
         }
         const result = yield* deps.clearing.clear({
           root: NodePath.dirname(emulator.folder),
           name: NodePath.basename(emulator.folder),
         });
-        if (result === "in-use") return skipped(`${emulator.title} is in use.`);
+        if (result === "in-use") return skipped(`${emulator.title} is in use. Close it first.`);
         if (result === "not-safe") {
           return skipped(
-            `${emulator.title} was left alone, because its folder leads somewhere else.`,
+            `${emulator.title} was left alone, because its folder leads somewhere else. You can delete it in Android Studio.`,
           );
         }
         yield* Effect.promise(() =>
@@ -221,17 +223,25 @@ export function androidSource(deps: {
     const removeImage = (image: SystemImage, bytes: number | null) =>
       Effect.gen(function* () {
         const rows = yield* deps.processes;
-        if (rows === null) return skipped("Could not check whether an emulator is running.");
+        if (rows === null) {
+          return skipped("Could not check whether the Android SDK manager is running. Try again.");
+        }
         if (rows.some(({ command }) => /sdkmanager|avdmanager/iu.test(command))) {
-          return skipped("The Android SDK manager is running.");
+          return skipped("The Android SDK manager is running. Try again once it stops.");
         }
         const now = yield* Effect.promise(() => readEmulators(avdHome));
         if (unusedImages([image], now).length === 0) {
           return skipped(`An emulator uses ${image.title} now.`);
         }
         const result = yield* deps.clearing.clear({ root: sdk!, name: image.relative });
-        if (result === "in-use") return skipped(`${image.title} is in use.`);
-        if (result === "not-safe") return failedOutcome(`${image.title} could not be deleted.`);
+        if (result === "in-use") {
+          return skipped(`${image.title} is in use. Close Android Studio and any emulator first.`);
+        }
+        if (result === "not-safe") {
+          return failedOutcome(
+            `${image.title} could not be deleted. You can delete it in Android Studio.`,
+          );
+        }
         return { status: "done", freedBytes: bytes } satisfies ClearOutcome;
       });
 

@@ -250,7 +250,7 @@ describe("Apple simulators", () => {
       assert.deepStrictEqual(yield* clearSource(source, "simulators", new Map(), [OLD]), {
         status: "failed",
         freedBytes: 3 * GB,
-        message: "The iOS 26.1 download could not be deleted.",
+        message: "iOS 26.1 could not be deleted. You can delete it in Xcode.",
         clearedPartIds: [],
       });
     }),

@@ -293,7 +293,8 @@ export function storageRowState(
 }
 
 export function describeFreed(freedBytes: number | null): string {
-  return freedBytes === null ? "Cleared" : `Freed ${formatStorageSize(freedBytes)}`;
+  // Zero is true too: empty folders, or files inside Docker's disk file.
+  return freedBytes ? `Freed ${formatStorageSize(freedBytes)}` : "Cleared";
 }
 
 /** Whether a row can be ticked or run, a running job aside. */
@@ -311,7 +312,8 @@ export function clearButtonLabel(input: {
   if (input.running) return "Clearing...";
   if (input.allCleared) return "All cleared";
   if (input.chosen.count === 0) return "Nothing selected";
-  return `Clear ${describeStorageSum(input.chosen) ?? "selected"}`;
+  const size = input.chosen.bytes === 0 ? null : describeStorageSum(input.chosen);
+  return `Clear ${size ?? "selected"}`;
 }
 
 /** The line in the computer page's Storage section: "118.3 GB is safe to clear". */
@@ -319,8 +321,9 @@ export function describeSafeToClear(report: StorageReport): string {
   const left = report.items.filter(
     (item) => item.group === "safe" && item.cleared === undefined && item.blocked === undefined,
   );
-  if (left.length === 0) return "Nothing left to clear";
-  const size = describeStorageSum(sumStorageItems(left));
+  if (left.length === 0) return "Nothing to clear right now";
+  const sum = sumStorageItems(left);
+  const size = sum.bytes === 0 ? null : describeStorageSum(sum);
   return size === null ? "Some files are safe to clear" : `${capitalize(size)} is safe to clear`;
 }
 
@@ -328,6 +331,14 @@ export interface StorageJobSummary {
   readonly title: string;
   readonly description: string | null;
   readonly complete: boolean;
+}
+
+/** A message as a notice: its first sentence, and the rest under it. */
+function messageNotice(message: string, complete: boolean): StorageJobSummary {
+  const end = message.search(/\.\s/u);
+  return end === -1
+    ? { title: message.replace(/\.$/u, ""), description: null, complete }
+    : { title: message.slice(0, end), description: message.slice(end + 1).trim(), complete };
 }
 
 /** The notice for a finished job, or null when the rows already say it all. */
@@ -344,8 +355,8 @@ export function summarizeStorageJob(
     left === 0
       ? null
       : left === 1
-        ? "1 row was not cleared. It says why."
-        : `${left} rows were not cleared. They say why.`;
+        ? "1 item wasn't cleared. Its row says why."
+        : `${left} items weren't cleared. Their rows say why.`;
   if (freed > 0) {
     const free =
       drive === null ? null : `${drive.name} now has ${formatFreeSpace(drive.freeBytes)} free.`;
@@ -355,7 +366,10 @@ export function summarizeStorageJob(
       complete: left === 0,
     };
   }
+  const message = job.items.find((item) => item.message !== undefined)?.message;
   if (left > 0) {
+    // Also for a program that would not start, which is no clearing.
+    if (job.items.length === 1 && message !== undefined) return messageNotice(message, false);
     return {
       title:
         done.length === 0
@@ -365,8 +379,7 @@ export function summarizeStorageJob(
       complete: false,
     };
   }
-  const message = done.find((item) => item.message !== undefined)?.message;
-  return message === undefined ? null : { title: message, description: null, complete: true };
+  return message === undefined ? null : messageNotice(message, true);
 }
 
 /** Changes whenever the server's side of things moved on, so an old notice can go. */

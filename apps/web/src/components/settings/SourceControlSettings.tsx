@@ -2559,7 +2559,7 @@ export function RebuildDependenciesRow() {
       place="sourceControl.rebuildDependencies"
       description={
         isOlder
-          ? "Also clean up worktrees that still hold installed packages, build output or tool caches. Worktrees with any other ignored file, such as .env, are kept."
+          ? "Also clean up worktrees that still hold packages, build files or tool caches. Worktrees with any other ignored file, such as .env, are kept."
           : undefined
       }
       control={

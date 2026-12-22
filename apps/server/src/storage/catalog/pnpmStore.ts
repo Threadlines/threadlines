@@ -70,11 +70,11 @@ export function pnpmStoreSource(deps: {
   const prune = (root: string, unused: number | null) =>
     Effect.gen(function* () {
       const rows = yield* deps.processes;
-      if (rows === null) return skipped("Could not check whether pnpm is running.");
-      if (busyTool(rows, [PNPM])) return skipped("pnpm is running.");
+      if (rows === null) return skipped("Could not check whether pnpm is running. Try again.");
+      if (busyTool(rows, [PNPM])) return skipped("pnpm is running. Try again once it stops.");
       // Pruning some other store would free nothing that the page counted.
       const reported = yield* deps.run("pnpm", ["store", "path"], { cwd: deps.host.home });
-      if (!reported?.ok) return skipped("Could not run pnpm on this computer.");
+      if (!reported?.ok) return skipped("Could not run pnpm, which has to clear its own store.");
       const [store, measured] = yield* Effect.promise(() =>
         Promise.all([realpath(reported.stdout.trim()), realpath(root)]),
       );
@@ -89,7 +89,10 @@ export function pnpmStoreSource(deps: {
         cwd: deps.host.home,
         timeout: "30 minutes",
       });
-      if (!pruned?.ok) return failedOutcome("pnpm could not clear its store.");
+      if (!pruned?.ok)
+        return failedOutcome(
+          "pnpm could not clear its store. Try running pnpm store prune yourself.",
+        );
       return { status: "done", freedBytes: unused } satisfies ClearOutcome;
     });
 
@@ -142,7 +145,8 @@ export function pnpmStoreSource(deps: {
                   id: ITEM,
                   group: "safe",
                   title: "pnpm packages nothing uses",
-                  detail: "No project on this drive links to them any more.",
+                  detail:
+                    "No project on this drive uses them. pnpm downloads them again if one does.",
                   bytes: unused,
                   parts: [],
                 },

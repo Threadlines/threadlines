@@ -119,12 +119,15 @@ export function simulatorSource(deps: {
   const remove = (system: SimulatorSystem) =>
     Effect.gen(function* () {
       const claimed = yield* deps.claimed;
-      if (claimed === null) return skipped("Could not check which simulators are in use.");
+      if (claimed === null)
+        return skipped("Could not check which simulators are in use. Try again.");
       const inUse = system.devices.find(
         (device) => !device.shutDown || claimed.has(device.udid.toUpperCase()),
       );
       if (inUse)
-        return skipped(`${inUse.name} (${system.title}) is running or a thread is using it.`);
+        return skipped(
+          `${inUse.name} (${system.title}) is running or a thread is using it. Close it first.`,
+        );
       let freed = 0;
       const stoppedAt = (message: string): ClearOutcome => ({
         status: "failed",
@@ -136,7 +139,11 @@ export function simulatorSource(deps: {
           timeout: "2 minutes",
         });
         if (deleted?.ok) freed += device.bytes;
-        else return stoppedAt(`${device.name} (${system.title}) could not be deleted.`);
+        else {
+          return stoppedAt(
+            `${device.name} (${system.title}) could not be deleted. You can delete it in Xcode.`,
+          );
+        }
       }
       for (const image of system.images) {
         const deleted = yield* deps.run(
@@ -146,7 +153,7 @@ export function simulatorSource(deps: {
         );
         if (deleted?.ok) freed += image.bytes;
         else {
-          return stoppedAt(`The ${system.title} download could not be deleted.`);
+          return stoppedAt(`${system.title} could not be deleted. You can delete it in Xcode.`);
         }
       }
       return { status: "done", freedBytes: freed } satisfies ClearOutcome;
@@ -180,7 +187,7 @@ export function simulatorSource(deps: {
                     group: "check",
                     title: "Apple simulators",
                     detail:
-                      "Xcode can download a system again. Apps and data in its simulators are lost.",
+                      "Apps and data in these simulators are lost. Xcode can download the runtimes again.",
                     bytes,
                     parts,
                     action: {
@@ -188,7 +195,7 @@ export function simulatorSource(deps: {
                       destructive: true,
                       confirm: {
                         title: "Delete Apple simulators?",
-                        text: "The simulators you pick go, with their apps and data, and so does the system they run. Xcode can download the system again.",
+                        text: "This deletes the simulators, their apps and data, and the runtimes they use. Xcode can download the runtimes again.",
                       },
                     },
                   },

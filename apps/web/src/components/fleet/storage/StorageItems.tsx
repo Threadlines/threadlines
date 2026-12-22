@@ -469,7 +469,7 @@ export function StorageItems({
       <section className="flex flex-col gap-2" data-testid="storage-safe">
         <SectionHeader
           title="Safe to clear"
-          description="Your tools download or build all of this again."
+          description="Your tools download or build this again when they need it."
           action={
             actionable && safe.length > 0 ? (
               <WaitingButton
@@ -572,7 +572,9 @@ export function StorageItems({
             <>
               <AlertDialogHeader>
                 <AlertDialogTitle>{checkRow.item.action.confirm.title}</AlertDialogTitle>
-                <AlertDialogDescription>{checkRow.item.action.confirm.text}</AlertDialogDescription>
+                <AlertDialogDescription>
+                  On {label}. {checkRow.item.action.confirm.text}
+                </AlertDialogDescription>
               </AlertDialogHeader>
               <ConfirmList
                 lines={checkRow.item.parts

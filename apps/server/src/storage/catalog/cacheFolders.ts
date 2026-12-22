@@ -325,10 +325,10 @@ export function cacheFolderSource(
       const { folder, root } = entry;
       const rows = yield* deps.processes;
       if (rows === null) {
-        return skipped(`Could not check whether ${folder.tools[0]!.name} is running.`);
+        return skipped(`Could not check whether anything is using ${folder.title}. Try again.`);
       }
       const busy = busyTool(rows, folder.tools);
-      if (busy) return skipped(`${busy.name} is running.`);
+      if (busy) return skipped(`${busy.name} is running. Try again once it stops.`);
       const real = yield* Effect.promise(() => NodeFs.realpath(root).catch(() => root));
       const names = yield* Effect.promise(() =>
         NodeFs.readdir(root, { withFileTypes: true })
@@ -346,7 +346,11 @@ export function cacheFolderSource(
           runsFromFolder(rows, NodePath.join(at, name), deps.host.platform),
         ),
       );
-      if (runs) return skipped(`Something is running from the ${folder.title} folder.`);
+      if (runs) {
+        return skipped(
+          `Something is running from the ${folder.title} folder. Try again once it stops.`,
+        );
+      }
       const bytesOf = new Map(
         sizes(entry, size).children.map((child) => [NodePath.basename(child.path), child.bytes]),
       );
@@ -372,13 +376,13 @@ export function cacheFolderSource(
       const message = troubles.has("foreign")
         ? `Some of the ${folder.title} folder was left alone, because Threadlines does not recognize everything in it.`
         : troubles.has("in-use")
-          ? `Some ${folder.title} files are in use.`
+          ? `Some ${folder.title} files are in use. Try again later.`
           : troubles.has("not-safe")
             ? `Some of the ${folder.title} folder was left alone, because it leads somewhere else.`
             : troubles.has("partly")
               ? `Some ${folder.title} files could not be deleted. Threadlines tries again when it restarts.`
               : undefined;
-      if (freed === null) return skipped(message ?? "There was nothing to clear.");
+      if (freed === null) return skipped(message ?? "Nothing left to clear.");
       return {
         status: "done",
         freedBytes: freed,
@@ -426,7 +430,9 @@ export function cacheFolderSource(
                   item: {
                     id: lineId,
                     group: words.group,
-                    title: `${folder.title} cache`,
+                    title: /(?:downloads|packages)$/u.test(folder.title)
+                      ? folder.title
+                      : `${folder.title} cache`,
                     detail: folder.detail,
                     bytes,
                     parts: [],
@@ -496,7 +502,7 @@ async function onlyKnown(folder: string, entry: RegExp): Promise<boolean> {
 
 /** One answer for a row that cleared several things. */
 export function combine(outcomes: ReadonlyArray<ClearOutcome>): ClearOutcome {
-  if (outcomes.length === 0) return skipped("There was nothing to clear.");
+  if (outcomes.length === 0) return skipped("Nothing left to clear.");
   const messages = [...new Set(outcomes.flatMap((outcome) => outcome.message ?? []))];
   const message = messages.length > 0 ? { message: messages.join(" ") } : {};
   const status = (["done", "failed", "skipped"] as const).find((one) =>

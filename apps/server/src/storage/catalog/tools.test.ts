@@ -110,8 +110,10 @@ describe("Docker", () => {
         new Map([["docker:disk", size(usual, 107.4)]]),
       );
       assert.strictEqual(outcome?.freedBytes, 0);
-      assert.include(outcome?.message, "Cleared 15.0 GB inside Docker.");
-      assert.include(outcome?.message, "still takes 107.4 GB");
+      assert.strictEqual(
+        outcome?.message,
+        "Cleared 15.0 GB inside Docker. Its disk file stays at 107.4 GB, and Docker reuses that space.",
+      );
     }),
   );
 
@@ -193,7 +195,7 @@ describe("pnpm's store", () => {
       const busy = yield* setUp("win32", ["pnpm install"]);
       assert.strictEqual(
         (yield* clearSource(busy.source, "pnpm-store", busy.sizes))?.message,
-        "pnpm is running.",
+        "pnpm is running. Try again once it stops.",
       );
       const { home, sizes } = yield* setUp("win32");
       const other = NodePath.join(home, "other", "v11");

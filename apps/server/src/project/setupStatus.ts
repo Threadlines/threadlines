@@ -57,7 +57,7 @@ function needsInstallAfterRestore(thread: OrchestrationThread) {
 /** `packagesGone`: cleanup cleared them from the worktree, and they aren't back yet. */
 export function setupContext(thread: OrchestrationThread, packagesGone = false) {
   if (packagesGone && !isSettingUp(thread))
-    return "This worktree was cleaned up while idle. Its installed packages are gone, and so is any build output. Install packages again before running builds, tests or checks.";
+    return "This worktree's installed packages were cleared while it was idle, and its build files may be gone too. Install packages again before running builds, tests or checks.";
   if (needsInstallAfterRestore(thread))
     return "This worktree was cleaned up while idle and has just been restored. Its installed packages are gone, and so is any build output. Install packages again before running builds, tests or checks.";
   const result = setupStatus(thread);

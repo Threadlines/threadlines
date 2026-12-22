@@ -164,7 +164,9 @@ export function useComputerStorage(
     drives,
     drive: drives.find((drive) => drive.main) ?? report?.drive ?? drives[0] ?? null,
     snapshot: live,
-    error: entry?.error ?? null,
+    error: entry?.error
+      ? `${entry.error.replace(/\.\s*$/u, "")}. Threadlines will keep trying.`
+      : null,
   };
 }
 
@@ -235,24 +237,18 @@ export function useStorageActions(
         });
       if (isStorageError(error)) {
         asked.current.delete(input.requestId);
-        if (error.code === "stale") {
-          fail("stale", "These sizes are out of date. Scan again, then choose what to clear.");
-        } else if (error.code === "busy") {
-          fail(
-            "busy",
-            `Something is already being cleared on ${label}, perhaps from another device. Try again when it finishes.`,
-          );
-        } else {
-          fail("failed", error.message);
-        }
+        fail(error.code, error.message);
       } else if (isUncertainDispatchFailure(error)) {
         fail(
           "unsure",
-          `${label} didn't answer, so it may have started clearing or not. Sending it again won't clear anything twice.`,
+          `${label} didn't answer, so clearing may or may not have started. Sending it again won't clear anything twice.`,
         );
       } else {
         asked.current.delete(input.requestId);
-        fail("failed", describeUnknownError(error) || `${label} couldn't start clearing.`);
+        fail(
+          "failed",
+          describeUnknownError(error) || `${label} couldn't start clearing. Try again.`,
+        );
       }
     } finally {
       setSendingGroup(null);

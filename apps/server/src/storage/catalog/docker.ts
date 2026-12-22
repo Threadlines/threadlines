@@ -167,7 +167,8 @@ export function dockerSource(deps: {
         host.platform === "darwin"
           ? yield* run("open", ["-g", "-a", app!])
           : yield* run("cmd.exe", ["/d", "/s", "/c", "start", "", app!]);
-      if (!started?.ok) return failedOutcome("Docker could not be started.");
+      if (!started?.ok)
+        return failedOutcome("Could not start Docker. Open it yourself, then scan again.");
       for (let attempt = 0; attempt < 60; attempt += 1) {
         yield* Effect.sleep("2 seconds");
         if ((yield* run(program, ["info", "--format", "{{.ID}}"]))?.ok) {
@@ -202,24 +203,31 @@ export function dockerSource(deps: {
           : skipped("Nothing was selected.");
       }
       const cleared = sumBytes(freed);
+      const trouble =
+        failures > 0 ? ["Docker could not clear everything. Check that it is running."] : [];
+      const status = failures > 0 ? "failed" : "done";
       // On Windows the disk file keeps its size until Docker compacts it.
       if (host.platform === "win32") {
+        const size = disk === null ? "keeps its size" : `stays at ${formatBytes(disk)}`;
+        const words =
+          cleared === 0
+            ? ["Docker had nothing to clear."]
+            : [
+                `Cleared ${cleared === null ? "files" : formatBytes(cleared)} inside Docker.`,
+                `Its disk file ${size}, and Docker reuses that space.`,
+              ];
         return {
-          status: "done",
+          status,
           freedBytes: 0,
           clearedPartIds,
-          message:
-            `Cleared ${cleared === null ? "the files" : formatBytes(cleared)} inside Docker.` +
-            (disk === null
-              ? " Its disk file on this computer does not shrink by itself."
-              : ` Its disk file still takes ${formatBytes(disk)}, and Docker uses the room inside it again.`),
+          message: [...words, ...trouble].join(" "),
         } satisfies ClearOutcome;
       }
       return {
-        status: failures > 0 ? "failed" : "done",
+        status,
         freedBytes: cleared,
         clearedPartIds,
-        ...(failures > 0 ? { message: "Docker could not clear everything." } : {}),
+        ...(trouble.length > 0 ? { message: trouble.join(" ") } : {}),
       } satisfies ClearOutcome;
     });
 
@@ -274,25 +282,35 @@ export function dockerSource(deps: {
             .filter((part) => part.bytes !== 0)
             .map((part) => ({ ...part, selectable: true }));
           if (parts.length > 0) {
+            const images = parts.some((part) => part.id === "images");
             items.push({
               item: {
                 id: CLEAR,
                 group: "check",
-                title: "Docker images and build cache",
-                detail:
-                  "Images you built yourself have to be built again. Volumes and containers stay.",
+                title: !images
+                  ? "Docker build cache"
+                  : parts.length > 1
+                    ? "Docker images and build cache"
+                    : "Docker images",
+                detail: `${
+                  images
+                    ? "Images you built yourself have to be built again."
+                    : "The next Docker build takes longer."
+                } Volumes and containers stay.`,
                 bytes: sumBytes(parts.map((part) => part.bytes)),
                 parts,
                 action: {
                   label: "Clear",
                   destructive: true,
                   confirm: {
-                    title: "Clear Docker images and build cache?",
+                    // The list under it says which of the two are picked.
+                    title: "Clear this from Docker?",
                     text:
-                      "Docker downloads public images again when you need them. Images you built and never pushed have to be built again. Volumes and containers stay." +
-                      (host.platform === "win32"
-                        ? " Docker's disk file on this computer keeps its size."
-                        : ""),
+                      (images
+                        ? "Docker downloads public images again, but images you built have to be built again. "
+                        : "The next Docker build takes longer. ") +
+                      "Volumes and containers stay." +
+                      (host.platform === "win32" ? " Docker's disk file keeps its size." : ""),
                   },
                 },
               },
@@ -310,7 +328,7 @@ export function dockerSource(deps: {
           }
           if (itemId !== CLEAR) return null;
           return now === null
-            ? Effect.succeed(skipped("Docker isn't running."))
+            ? Effect.succeed(skipped("Docker isn't running. Start it, then scan again."))
             : prune(program, partIds, sizes.get(DISK)?.bytes ?? null);
         },
       };

@@ -289,7 +289,7 @@ describe("Storage in Fleet", () => {
 
     studio.push(testSnapshot({ report: null, scan: scanning(48_200) }));
     await expect.element(page.getByTestId("storage-scan-line")).toMatchTextContent("48,200 files");
-    await expect.element(page.getByText("First scan")).toBeVisible();
+    await expect.element(page.getByText("Scanning for the first time...")).toBeVisible();
   });
 
   it("says how much is safe to clear on the computer's page", async () => {
@@ -476,10 +476,12 @@ describe("Storage in Fleet", () => {
     expect(studio.storage.scan).toHaveBeenCalledTimes(1);
     await expect.element(stale).not.toBeInTheDocument();
 
-    studio.storage.run.mockRejectedValueOnce(new StorageError({ code: "busy", message: "busy" }));
+    studio.storage.run.mockRejectedValueOnce(
+      new StorageError({ code: "busy", message: "A scan is running." }),
+    );
     await clear();
     const busy = page.getByTestId("storage-notice-busy");
-    await expect.element(busy).toMatchTextContent("perhaps from another device");
+    await expect.element(busy).toMatchTextContent("A scan is running.");
     // The other device's clear shows up, and the notice goes with it.
     studio.push(testSnapshot({ job: testJob([{ itemId: "npm", status: "running" }]) }));
     await expect.element(item("npm")).toMatchTextContent("Clearing...");
@@ -590,7 +592,7 @@ describe("Storage in Fleet", () => {
     });
     await open(storagePath(STUDIO));
     const cleanup = page.getByTestId("storage-automatic");
-    await expect.element(cleanup).toMatchTextContent("does nothing until one is on");
+    await expect.element(cleanup).toMatchTextContent("This does nothing on Studio PC until");
     await expect.element(cleanup.getByRole("switch")).toBeVisible();
     await page.getByRole("button", { name: "Studio PC", exact: true }).click();
     await expect.element(page.getByTestId("current-href")).toHaveTextContent(`/fleet/${STUDIO}`);

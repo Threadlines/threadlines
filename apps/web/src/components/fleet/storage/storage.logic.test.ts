@@ -106,7 +106,13 @@ describe("sums", () => {
       describeSafeToClear(
         testReport({ items: [testItem({ id: "a", cleared: { freedBytes: GB } })] }),
       ),
-    ).toBe("Nothing left to clear");
+    ).toBe("Nothing to clear right now");
+    // Empty folders hold nothing, and can still go.
+    const empty = testItem({ id: "a", bytes: 0 });
+    expect(label({ chosen: sumStorageItems([empty]) })).toBe("Clear selected");
+    expect(describeSafeToClear(testReport({ items: [empty] }))).toBe(
+      "Some files are safe to clear",
+    );
   });
 });
 
@@ -237,12 +243,40 @@ describe("a job on the rows", () => {
         { itemId: "build", status: "failed" },
       ]),
     ).toMatchObject({
-      description: "C: now has 212 GB free. 1 row was not cleared. It says why.",
+      description: "C: now has 212 GB free. 1 item wasn't cleared. Its row says why.",
       complete: false,
     });
     expect(summary([{ itemId: "npm", status: "skipped" }])).toMatchObject({
       title: "Nothing was cleared on Studio PC",
     });
     expect(summary([{ itemId: "docker", status: "done" }])).toBeNull();
+    // One row alone gives its own words, with the rest under the first sentence.
+    expect(
+      summary([
+        {
+          itemId: "docker",
+          status: "done",
+          freedBytes: 0,
+          message: "Cleared 3.1 GB inside Docker. Its disk file stays at 80.0 GB.",
+        },
+      ]),
+    ).toEqual({
+      title: "Cleared 3.1 GB inside Docker",
+      description: "Its disk file stays at 80.0 GB.",
+      complete: true,
+    });
+    expect(
+      summary([
+        {
+          itemId: "docker",
+          status: "failed",
+          message: "Could not start Docker. Open it yourself.",
+        },
+      ]),
+    ).toEqual({
+      title: "Could not start Docker",
+      description: "Open it yourself.",
+      complete: false,
+    });
   });
 });

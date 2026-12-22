@@ -231,15 +231,15 @@ To carry on a thread on a linked computer, for example before shutting this one 
     ],
     body: `Fleet's Computers list shows each computer's free space, when this app connects to it and its Threadlines is recent enough. {place:fleet.storage} on a computer's page shows how full its disk is and how much is safe to clear. Review opens the Storage page.
 
-The Storage page shows what fills the disk: worktrees, Docker and virtual machines, package caches, the trash, agents and Threadlines, and everything else. Opening it scans when the last scan is over a day old, except on battery. Scan again scans at any time, and Stop ends a scan. A scan reads sizes and deletes nothing.
+The Storage page shows what fills the disk: worktrees, Docker, emulators and virtual machines, package caches, the Recycle Bin on Windows, agents and Threadlines, and apps and your files. Opening it scans when the last scan is over a day old, except on battery. Scan again scans at any time, and Stop ends a scan. A scan reads sizes and deletes nothing.
 
-"Safe to clear" lists what tools download or build again, such as package caches and the build files of idle worktrees. Each row has a checkbox, and one button clears the ticked ones. "Check first" has a button per row, and each row says what is lost. Depending on the computer, that covers idle worktrees, Docker images and build cache, the trash, emulators, simulators, test browsers and build files in projects. Anything in use is skipped, and its row says why.
+"Safe to clear" lists what tools download or build again, such as package caches and the packages and build files of idle worktrees. Each row has a checkbox, and one button clears the ticked ones. "Check first" has a button per row, and each row says what is lost. Depending on the computer, that covers idle worktrees, Docker images and build cache, the Recycle Bin on Windows, emulators, simulators, test browsers and Rust build files in projects. Anything in use is skipped, and its row says why.
 
-It never offers to delete games, apps, documents, photos, messages, other accounts' files or agent chat history, or Docker volumes. Uncommitted work and branches stay.
+It never offers to delete games, apps, documents, photos, messages, other accounts' files, agent chat history or Docker volumes. Uncommitted work and branches stay.
 
-On Windows, when the worktree drive is nearly full and another one has much more room, the page offers to put new worktrees there. {place:sourceControl.rebuildDependencies} clears packages and build files by itself, and only while an automatic worktree cleanup is on ({place:sourceControl.worktreeStorage} or {place:sourceControl.autoCleanupWorktrees}).
+On Windows, when the worktree drive is nearly full and another one has much more room, the page offers to put new worktrees there. {place:sourceControl.rebuildDependencies} clears the packages and build files of idle worktrees by itself, while an automatic worktree cleanup is on ({place:sourceControl.worktreeStorage} or {place:sourceControl.autoCleanupWorktrees}).
 
-While a computer is offline, the page shows its last scan with nothing to clear. Clearing is for the user: agents have no tool for it.`,
+While a computer is offline, the page shows its last scan, with nothing to press. Clearing is for the user: agents have no tool for it.`,
   },
   {
     id: "devices",

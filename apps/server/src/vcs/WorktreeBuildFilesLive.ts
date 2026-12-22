@@ -126,9 +126,9 @@ async function areStillThere(realPath: string, folders: ReadonlyArray<CheckedFol
   return true;
 }
 
-const NOTHING_LEFT = "It has nothing left to clear.";
-const CHANGED = "It changed while it was being checked.";
-const BUSY = "Its repository was busy.";
+const NOTHING_LEFT = "Nothing left to clear.";
+const CHANGED = "Files changed during the check.";
+const BUSY = "The repository was busy.";
 const RECENT = `Used in the last ${IDLE_WORKTREE_DAYS} days.`;
 
 export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) =>
@@ -210,26 +210,26 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
         if (ownership.excludeStandbyRealPaths.has(realPath)) {
           return blocked("Kept ready for a new thread.");
         }
-        if (!worktree.managed) return blocked("Threadlines did not make this worktree.");
-        if (worktree.lockReason !== null) return blocked("Git has this worktree locked.");
-        if (worktree.prunable) return blocked("Git no longer knows this worktree.");
+        if (!worktree.managed) return blocked("Not made by Threadlines.");
+        if (worktree.lockReason !== null) return blocked("Locked in Git.");
+        if (worktree.prunable) return blocked("No longer listed by Git.");
         if (adminDir === null) return blocked("Jujutsu workspaces can't be cleared.");
         if (timestamps === null) {
-          return blocked("Threadlines could not tell when it was last used.");
+          return blocked("Could not tell the time of last use.");
         }
         if (isRecent()) return blocked(RECENT);
         if (ownership.ownerRealPaths.some((owner) => isWorkspacePathAtOrInside(owner, realPath))) {
-          return blocked("A thread, terminal or agent still needs it.");
+          return blocked("Still needed by a thread, terminal or agent.");
         }
         if ([...programs.cwds.values()].some((cwd) => isWorkspacePathAtOrInside(cwd, realPath))) {
-          return blocked("A program is running in it.");
+          return blocked("In use by a running program.");
         }
         if (!programs.complete || mounts === null) {
-          return blocked("Threadlines could not check whether a program is using it.");
+          return blocked("Could not check for running programs.");
         }
         const state = git.readCleanWorktree ? yield* git.readCleanWorktree(realPath) : null;
         if (state === null) {
-          return blocked("It has uncommitted or untracked files, or Git could not read it.");
+          return blocked("Uncommitted or untracked files, or Git could not check for them.");
         }
         lastUsedMs = Math.max(
           lastUsedMs,
@@ -250,7 +250,7 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
         );
         if (!Number.isFinite(lastUsedMs)) {
           lastUsedMs = nowMs;
-          return blocked("Threadlines could not read its build files.");
+          return blocked("Could not read the build files.");
         }
         if (isRecent()) return blocked(RECENT);
         return { lastUsedMs, folders, blocked: null };
@@ -412,17 +412,17 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
         });
         const isInside = (folder: string) => isWorkspacePathAtOrInside(folder, realPath);
         if (ownership.activeRealPaths.some(isInside)) {
-          return blocked("An agent or terminal is open in it.");
+          return blocked("In use by an open agent or terminal.");
         }
         // This server's own folder is wherever `threadlines` was started.
         if ([...programs.cwds].some(([pid, cwd]) => pid !== process.pid && isInside(cwd))) {
-          return blocked("A program is running in it.");
+          return blocked("In use by a running program.");
         }
         if (!programs.complete || mounts === null) {
-          return blocked("Threadlines could not check whether a program is using it.");
+          return blocked("Could not check for running programs.");
         }
         const ignored = git.readIgnoredPaths ? yield* git.readIgnoredPaths(realPath) : null;
-        if (ignored === null) return blocked("Git could not read it.");
+        if (ignored === null) return blocked("Git could not read the files.");
         const found = yield* Effect.promise(() =>
           findClearableFolders(realPath, ignored.filter(isCargoFolder), mounts),
         );
@@ -446,7 +446,7 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
           ),
         );
         if (!Number.isFinite(builtMs)) {
-          return blocked("Threadlines could not read its build files.");
+          return blocked("Could not read the build files.");
         }
         return {
           lastUsedMs: Math.min(nowMs, Math.max(lastUsedMs, builtMs)),
@@ -535,7 +535,7 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
             !input.isProject &&
             !(await cleared.isFolderFree({ path: realPath, nowMs, ...rename }))
           ) {
-            return skipped("A program is running in it.");
+            return skipped("In use by a running program.");
           }
           const { moved: gone, failure } = await cleared.moveOut({
             path: realPath,
@@ -580,7 +580,7 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
             break;
           }
         }
-        if (!found) return skipped("It is not a worktree of an open project.");
+        if (!found) return skipped("Not a worktree of an open project.");
         const { project, worktree } = found;
         const inspected = yield* inspect(worktree, realPath, usage);
         if (inspected.blocked !== null) return skipped(inspected.blocked);
@@ -654,7 +654,7 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
         const askedMs = yield* Clock.currentTimeMillis;
         return yield* git.withWorktreeMutationPermit
           ? git.withWorktreeMutationPermit(project.workspaceRoot, move)
-          : Effect.succeed(skipped("Git can't clear it here."));
+          : Effect.succeed(skipped("Git can't clear files there."));
       });
 
     const clearProjectChecked = (
@@ -672,7 +672,7 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
         const checkout = (yield* listProjectCheckouts(usage.ownership.workspaceProjects)).find(
           (entry) => entry.realPath === realPath,
         );
-        if (!checkout) return skipped("It is not the main checkout of an open project.");
+        if (!checkout) return skipped("Not the main folder of an open project.");
         const inspected = yield* inspectProject(checkout, usage);
         if (inspected.blocked !== null) return skipped(inspected.blocked);
         const folders = yield* readIdentities(realPath, inspected.folders);
@@ -708,7 +708,7 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
         });
         return yield* git.withWorktreeMutationPermit
           ? git.withWorktreeMutationPermit(checkout.project.workspaceRoot, move)
-          : Effect.succeed(skipped("Git can't clear it here."));
+          : Effect.succeed(skipped("Git can't clear files there."));
       });
 
     /** What every clear does around its own checks: takes the folder alone, then deletes. */
@@ -729,7 +729,7 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
               return {
                 status: "skipped",
                 path: input.path,
-                reason: `An earlier clear left a folder Threadlines does not recognize: ${before.unknown[0]}`,
+                reason: `An earlier clear left a folder Threadlines does not recognize. Check it and delete it yourself: ${before.unknown[0]}`,
               } satisfies ClearWorktreeResult;
             }
             // Before the gate closes: warming one up holds the worktree too.
@@ -750,7 +750,7 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
                       moved ?? {
                         status: "skipped",
                         path: input.path,
-                        reason: "Checking it took too long.",
+                        reason: "The check took too long.",
                       },
                   ),
                 ),
@@ -758,7 +758,7 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
               Effect.succeed<ClearWorktreeResult>({
                 status: "skipped",
                 path: input.path,
-                reason: "Something is starting in it.",
+                reason: "Something is starting there.",
               }),
             );
             if (result.status === "skipped") return result;
@@ -781,7 +781,7 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
               Effect.as<ClearWorktreeResult>({
                 status: "failed",
                 path: input.path,
-                reason: "Threadlines could not finish checking or clearing it.",
+                reason: "Something went wrong while clearing.",
               }),
               // Windows can refuse to put the worktree back from its probe.
               Effect.tap(() => retryProbes.pipe(Effect.forkIn(scope))),

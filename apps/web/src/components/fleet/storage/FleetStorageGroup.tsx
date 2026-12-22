@@ -43,7 +43,7 @@ export function FleetStorageGroup({
             description={`Connect ${label} to see what fills its disk.`}
           />
         ) : error !== null ? (
-          <SettingsRow title="Couldn't read the disk" description={`${label} said: ${error}`} />
+          <SettingsRow title="Couldn't read free space" description={error} />
         ) : (
           <SettingsRow
             title={status === "connecting" ? "Connecting..." : "Reading free space..."}

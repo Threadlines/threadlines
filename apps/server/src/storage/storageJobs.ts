@@ -63,11 +63,10 @@ interface State extends Omit<StorageSnapshot, "space"> {
 
 const failed = (message: string) => new StorageError({ code: "failed", message });
 const busy = (message: string) => new StorageError({ code: "busy", message });
-const stale = () =>
-  new StorageError({
-    code: "stale",
-    message: "This list is out of date. Scan again to see what can be cleared now.",
-  });
+const stale = (message = "These sizes are out of date. Scan again, then choose what to clear.") =>
+  new StorageError({ code: "stale", message });
+
+const NO_DRIVES = "This computer didn't say how full its drives are.";
 
 const now = Clock.currentTimeMillis.pipe(Effect.map((ms) => new Date(ms).toISOString()));
 
@@ -103,9 +102,7 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
       );
 
     const readSpace = Effect.gen(function* () {
-      const drives = yield* deps.measure.drives.pipe(
-        Effect.mapError(() => failed("Could not read this computer's free space.")),
-      );
+      const drives = yield* deps.measure.drives.pipe(Effect.mapError(() => failed(NO_DRIVES)));
       return { drives, readAt: yield* now } satisfies StorageSpace;
     });
     const refreshSpace = readSpace.pipe(
@@ -125,10 +122,14 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
               ...item,
               status: "failed",
               message:
-                "Threadlines restarted while it cleared this. Scan again to see what is left.",
+                "Threadlines restarted before this finished. Scan again to see what is left.",
             }
           : item.status === "waiting"
-            ? { ...item, status: "skipped", message: "Threadlines restarted before it got here." }
+            ? {
+                ...item,
+                status: "skipped",
+                message: "Threadlines restarted before this started, so nothing was cleared.",
+              }
             : item,
       ),
     });
@@ -185,7 +186,7 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
       }
       const space = yield* refreshSpace;
       const drive = space.drives.find((candidate) => candidate.main) ?? space.drives[0];
-      if (!drive) return yield* failed("Could not read this computer's free space.");
+      if (!drive) return yield* failed(NO_DRIVES);
       const report = composeReport({
         scanId: yield* randomUUIDv4,
         scannedAt: yield* now,
@@ -313,7 +314,7 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
           yield* update(itemId, { status: "running" });
           const source = deps.sources.find((entry) => entry.id === before.itemSources[itemId]);
           const outcome = yield* Effect.gen(function* () {
-            if (!source) return skipped("Threadlines no longer knows this one. Scan again.");
+            if (!source) return skipped("This is no longer on the list. Scan again.");
             const found = looked.get(source.id) ?? (yield* source.collect);
             looked.set(source.id, found);
             const clear = found.clear({
@@ -336,13 +337,17 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
                       },
                 ),
             });
-            return yield* clear ?? Effect.succeed(skipped("There is nothing to clear any more."));
+            return yield* clear ?? Effect.succeed(skipped("Nothing left to clear."));
           }).pipe(
             Effect.catchCause((cause) =>
               Cause.hasInterruptsOnly(cause)
                 ? Effect.failCause(cause)
                 : Effect.logWarning("storage.clear-failed", { itemId, cause }).pipe(
-                    Effect.as(failedOutcome("Something went wrong while clearing this.")),
+                    Effect.as(
+                      failedOutcome(
+                        "Something went wrong while clearing this. Scan again to see what is left.",
+                      ),
+                    ),
                   ),
             ),
           );
@@ -415,7 +420,9 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
           if (again) return again;
           const before = yield* current;
           if (jobRuns(before)) {
-            return yield* busy("Threadlines is already clearing files on this computer.");
+            return yield* busy(
+              "Something is already being cleared, perhaps from another device. Try again when it finishes.",
+            );
           }
           if (before.scan !== null) {
             return yield* busy("Wait for the scan to finish, or stop it first.");
@@ -451,7 +458,9 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
                 ),
                 Effect.andThen(change((state) => ({ ...state, job: before.job }))),
                 Effect.andThen(
-                  failed("Threadlines could not write to its own folder, so nothing was cleared."),
+                  failed(
+                    "Threadlines could not save to its own folder, so nothing was cleared. If the drive is full, delete something yourself first.",
+                  ),
                 ),
               ),
             ),
@@ -465,7 +474,9 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
     const useDrive: StorageInsightsShape["useDrive"] = ({ driveId }) =>
       Effect.gen(function* () {
         const { driveOffer } = yield* current;
-        if (driveOffer === null || driveOffer.driveId !== driveId) return yield* stale();
+        if (driveOffer === null || driveOffer.driveId !== driveId) {
+          return yield* stale("This offer is out of date. Scan again to see which drive has room.");
+        }
         yield* deps.useDrive(driveOffer);
         yield* change((before) => ({ ...before, driveOffer: null }));
       });

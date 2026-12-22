@@ -395,24 +395,24 @@ describe("WorktreeBuildFiles", () => {
     const thread = (overrides: Partial<OrchestrationThreadShell>) => () => {
       Object.assign(f.threads.at(-1)!, overrides);
     };
-    await add("untracked", "uncommitted or untracked", async (target) => {
+    await add("untracked", "Uncommitted or untracked", async (target) => {
       await put(target, ["notes.md"]);
       await age(target);
     });
-    await add("hidden", "uncommitted or untracked", async (target) => {
+    await add("hidden", "Uncommitted or untracked", async (target) => {
       git(target, "update-index", "--assume-unchanged", "README.md");
       await NodeFs.writeFile(NodePath.join(target, "README.md"), "changed out of sight");
       await age(target);
     });
-    await add("locked", "locked", (target) => git(f.repo, "worktree", "lock", target));
-    await add("pinned", "still needs it", thread({ pinnedAt: OLD.toISOString() }));
-    await add("shared", "still needs it", (target) => {
+    await add("locked", "Locked", (target) => git(f.repo, "worktree", "lock", target));
+    await add("pinned", "Still needed by", thread({ pinnedAt: OLD.toISOString() }));
+    await add("shared", "Still needed by", (target) => {
       f.threads.push(makeThread("guest", { worktreePath: target }));
     });
-    await add("subfolder", "still needs it", (target) => {
+    await add("subfolder", "Still needed by", (target) => {
       f.threads.push(makeThread("inside", { effectiveCwd: NodePath.join(target, "app") }));
     });
-    await add("elsewhere", "still needs it", thread({ worktreeOrigin: { kind: "existing" } }));
+    await add("elsewhere", "Still needed by", thread({ worktreeOrigin: { kind: "existing" } }));
     await add("seen", "last 7 days", thread({ lastSeenAt: new Date().toISOString() }));
     // A build started outside Threadlines leaves only this.
     await add("built", "last 7 days", (target) =>
@@ -421,7 +421,7 @@ describe("WorktreeBuildFiles", () => {
     const mine = NodePath.join(f.base, "mine");
     git(f.repo, "worktree", "add", "-q", "-b", "mine", mine);
     await put(mine, CARGO);
-    cases.push([mine, "did not make"]);
+    cases.push([mine, "Not made by"]);
 
     for (const [target, reason] of cases) {
       expect((await f.survey(target)).blocked, target).toContain(reason);
@@ -442,7 +442,7 @@ describe("WorktreeBuildFiles", () => {
     const target = await f.add("topic", CARGO);
     expect(await f.clear(target)).toMatchObject({
       status: "skipped",
-      reason: expect.stringContaining("could not check"),
+      reason: "Could not check for running programs.",
     });
   });
 
@@ -460,7 +460,7 @@ describe("WorktreeBuildFiles", () => {
       await new Promise((resolve) => program.stdout.once("data", resolve));
       expect(await f.clear(target)).toMatchObject({
         status: "skipped",
-        reason: "A program is running in it.",
+        reason: "In use by a running program.",
       });
       expect(await exists(NodePath.join(target, "node_modules/a/index.js"))).toBe(true);
     } finally {
@@ -588,7 +588,7 @@ describe("starting work while a worktree is cleared", () => {
         Effect.promise(async () => {
           expect(await f.clear(target)).toMatchObject({
             status: "skipped",
-            reason: "Something is starting in it.",
+            reason: "Something is starting there.",
           });
         }),
       ),
@@ -597,19 +597,9 @@ describe("starting work while a worktree is cleared", () => {
   });
 
   it.each([
-    [
-      "a build from outside",
-      ["target/debug/new"],
-      undefined,
-      "It changed while it was being checked.",
-    ],
-    [
-      "an edit deep inside",
-      ["app/package.json"],
-      undefined,
-      "It changed while it was being checked.",
-    ],
-    ["nothing, but took too long", [], 500, "Its repository was busy."],
+    ["a build from outside", ["target/debug/new"], undefined, "Files changed during the check."],
+    ["an edit deep inside", ["app/package.json"], undefined, "Files changed during the check."],
+    ["nothing, but took too long", [], 500, "The repository was busy."],
   ] as const)(
     "checks again after waiting for the repository, which brought %s",
     async (_, written, permitWaitMs, reason) => {
@@ -952,7 +942,7 @@ describe("a project's own checkout", () => {
     });
     await put(f.repo, CARGO);
     cwds.set(1, f.repo);
-    expect((await f.surveyProjects())[0]?.blocked).toBe("A program is running in it.");
+    expect((await f.surveyProjects())[0]?.blocked).toBe("In use by a running program.");
     cwds.clear();
     cwds.set(process.pid, f.repo);
     expect(await f.clearProject(f.repo)).toMatchObject({ status: "cleared" });
@@ -1049,15 +1039,15 @@ describe("a project's own checkout", () => {
       expect(await exists(NodePath.join(f.repo, "target/debug/app"))).toBe(true);
     };
     f.sessions.push({ status: "ready", cwd: NodePath.join(f.repo, "app") });
-    await isKept("An agent or terminal is open in it.");
+    await isKept("In use by an open agent or terminal.");
     f.sessions.pop();
     canTell = false;
-    await isKept("Threadlines could not check whether a program is using it.");
+    await isKept("Could not check for running programs.");
     canTell = true;
     await f.run(
       holdWorktree(
         f.repo,
-        Effect.promise(() => isKept("Something is starting in it.")),
+        Effect.promise(() => isKept("Something is starting there.")),
       ),
     );
     if (process.platform !== "win32") {
@@ -1068,7 +1058,7 @@ describe("a project's own checkout", () => {
       );
       try {
         await new Promise((resolve) => program.stdout.once("data", resolve));
-        await isKept("A program is running in it.");
+        await isKept("In use by a running program.");
       } finally {
         program.kill();
         await new Promise((resolve) => program.once("exit", resolve));
@@ -1125,14 +1115,9 @@ describe("a project's own checkout", () => {
   });
 
   it.each([
-    ["a build", "target/debug/new", undefined, "It changed while it was being checked."],
-    [
-      "an ignore rule taken away",
-      ".gitignore",
-      undefined,
-      "It changed while it was being checked.",
-    ],
-    ["nothing, but took too long", null, 500, "Its repository was busy."],
+    ["a build", "target/debug/new", undefined, "Files changed during the check."],
+    ["an ignore rule taken away", ".gitignore", undefined, "Files changed during the check."],
+    ["nothing, but took too long", null, 500, "The repository was busy."],
   ] as const)(
     "checks again after waiting for the repository, which brought %s",
     async (_, written, permitWaitMs, reason) => {

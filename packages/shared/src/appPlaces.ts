@@ -1303,7 +1303,7 @@ const SECTIONS = [
     parent: "fleet",
     title: "Storage",
     about:
-      "Free space on this computer, what fills its disk, and a page to clear caches, build files and unused worktrees.",
+      "Free space on this computer, what fills its disk, and a page to clear caches, packages, build files and idle worktrees.",
     keywords: [
       "disk space",
       "free space",
@@ -2484,7 +2484,7 @@ const ROWS = [
     parent: "worktrees.cleanup",
     title: "Clear packages and build files",
     about:
-      "Also clean up worktrees that still hold installed packages, build output or tool caches. Worktrees with any other ignored file, such as .env, are kept. Worktrees that stay have only those folders cleared after 7 idle days.",
+      "Also clean up worktrees that still hold packages, build files or tool caches. Worktrees with any other ignored file, such as .env, are kept. While an automatic cleanup is on, worktrees that stay lose only those folders after 7 idle days, unless they have uncommitted work.",
     keywords: ["dependencies", "node_modules", "dist", "rebuild", "cache", "worktree", "storage"],
     value: { kind: "switch", read: (settings) => settings.worktreeRebuildDependencies },
     widensAgents: true,

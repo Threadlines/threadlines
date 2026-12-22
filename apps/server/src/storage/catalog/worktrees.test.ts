@@ -109,7 +109,7 @@ describe("worktrees", () => {
       assert.deepStrictEqual(
         lines.map(({ title, bytes }) => [title, (bytes ?? 0) / GB]),
         [
-          ["1 in use, recent or with unsaved work", 20],
+          ["1 in use, recent or kept", 20],
           ["2 idle, packages and build files", 16],
           ["2 idle, everything else", 4],
         ],
@@ -203,8 +203,13 @@ describe("worktrees", () => {
         "skipped",
       );
       assert.strictEqual(
-        countReasons(["It is in use.", "It has unsaved work.", "It is in use."]),
-        "2 skipped: It is in use. 1 skipped: It has unsaved work.",
+        countReasons([
+          { status: "skipped", reason: "Locked in Git." },
+          { status: "failed", reason: "Some files are still in use. Threadlines will try again." },
+          { status: "skipped", reason: "Skipped because the branch has unmerged commits." },
+          { status: "skipped", reason: "Locked in Git." },
+        ]),
+        "2 skipped: Locked in Git. 1 not finished: Some files are still in use. Threadlines will try again. 1 skipped: The branch has unmerged commits.",
       );
     }),
   );

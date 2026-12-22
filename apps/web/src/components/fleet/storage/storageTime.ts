@@ -17,10 +17,12 @@ export function formatScanTime(
     : formatDateAndTime(isoDate, timestampFormat);
 }
 
+/** "Scanned at 3:23 AM", or "Scanned Dec 21, 3:23 AM". */
 export function describeScannedAt(
   isoDate: string,
   nowMs: number,
   timestampFormat: TimestampFormat,
 ): string {
-  return `Scanned at ${formatScanTime(isoDate, nowMs, timestampFormat)}`;
+  const at = Date.parse(isoDate) >= startOfLocalDayMs(nowMs) ? "at " : "";
+  return `Scanned ${at}${formatScanTime(isoDate, nowMs, timestampFormat)}`;
 }

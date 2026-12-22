@@ -713,7 +713,7 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
                   entry.candidate.path,
                   running.complete
                     ? "Worktree is still in use by a running program."
-                    : "Worktree is still in use, or Threadlines could not check that it isn't.",
+                    : "Worktree is still in use, or Threadlines could not check for running programs.",
                 );
               }
               // Git deletes the files first and notices a program in the folder last.
@@ -777,7 +777,7 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
               makeWorktreeCleanupError(
                 input.operation,
                 entry.candidate.path,
-                "Worktree is still in use by something that is starting in it.",
+                "Worktree is still in use by something starting in it.",
               ),
             ),
           ).pipe(Effect.result);
@@ -826,7 +826,7 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
               skipped.push({
                 projectTitle: "Worktree",
                 path: rawPath,
-                reason: "No longer eligible for safe automatic cleanup.",
+                reason: "No longer safe to clean up.",
               });
             }
           }

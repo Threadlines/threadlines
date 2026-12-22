@@ -169,22 +169,24 @@ const make = Effect.gen(function* () {
         if (!(yield* isFitForWorktrees(ask, offer.driveId))) {
           return yield* new StorageError({
             code: "failed",
-            message: `${offer.driveName} can't hold worktrees any more.`,
+            message: `${offer.driveName} can no longer hold worktrees. Scan again to see which drive has room.`,
           });
         }
         if (!(yield* prepareFolder(offer.directory))) {
           return yield* new StorageError({
             code: "failed",
-            message: `Threadlines can't write to ${offer.directory}.`,
+            message: `Threadlines can't write to ${offer.directory}. Pick another folder in Worktrees settings.`,
           });
         }
-        yield* settings
-          .updateSettings({ worktreesDirectory: offer.directory })
-          .pipe(
-            Effect.mapError(
-              () => new StorageError({ code: "failed", message: "Could not save the new folder." }),
-            ),
-          );
+        yield* settings.updateSettings({ worktreesDirectory: offer.directory }).pipe(
+          Effect.mapError(
+            () =>
+              new StorageError({
+                code: "failed",
+                message: "Could not save the new worktrees folder. Try again.",
+              }),
+          ),
+        );
       }),
     sources: [
       worktreeSource({
@@ -210,20 +212,20 @@ const make = Effect.gen(function* () {
         group: "safe",
         category: "virtual",
         title: "Xcode device files",
-        detail: "Xcode copies them again the next time you connect that device.",
+        detail: "Xcode copies them again the next time you connect a device.",
       }),
       cacheFolderSource(cacheDeps, TEST_BROWSERS, {
         itemId: "test-browsers",
         group: "check",
         category: "caches",
         title: "Test browsers",
-        detail: "Playwright and Puppeteer tests fail until you install them again.",
+        detail: "Tests that use these browsers fail until you install them again.",
         action: {
           label: "Delete",
           destructive: true,
           confirm: {
             title: "Delete test browsers?",
-            text: "Playwright and Puppeteer tests fail until you install their browsers again.",
+            text: "Tests that use these browsers fail until you install them again.",
           },
         },
       }),

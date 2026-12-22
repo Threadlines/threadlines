@@ -86,15 +86,25 @@ const folders = (target: string) =>
     () => [] as string[],
   );
 
-/** "3 were in use. 1 has unsaved work." from many answers. */
-export function countReasons(reasons: ReadonlyArray<string>): string | undefined {
+export interface LeftWorktree {
+  readonly status: "skipped" | "failed";
+  readonly reason: string;
+}
+
+/** "3 skipped: In use by a running program. 1 not finished: ..." from many answers. */
+export function countReasons(left: ReadonlyArray<LeftWorktree>): string | undefined {
   const counts = new Map<string, number>();
-  for (const reason of reasons) counts.set(reason, (counts.get(reason) ?? 0) + 1);
+  for (const { status, reason } of left) {
+    // Settings shows some of these on their own, where they start this way.
+    const words = reason.replace(/^Skipped because the /u, "The ").replace(/[.\s]+$/u, "");
+    const line = `${status === "failed" ? "not finished" : "skipped"}: ${words}.`;
+    counts.set(line, (counts.get(line) ?? 0) + 1);
+  }
   if (counts.size === 0) return undefined;
   return [...counts]
-    .sort((left, right) => right[1] - left[1])
+    .sort((one, other) => other[1] - one[1])
     .slice(0, 3)
-    .map(([reason, count]) => `${count} skipped: ${reason.replace(/[.\s]+$/u, "")}.`)
+    .map(([line, count]) => `${count} ${line}`)
     .join(" ");
 }
 
@@ -178,13 +188,13 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
         );
         let freed = 0;
         let cleared = 0;
-        const reasons: string[] = [];
+        const left: LeftWorktree[] = [];
         const alsoShrinks: Array<{ itemId: string; partId: string; bytes: number }> = [];
         for (const [index, tree] of targets.entries()) {
           yield* progress(`Worktree ${index + 1} of ${targets.length}`);
           const result = yield* deps.buildFiles.clear({ path: tree.path, kinds });
           if (result.status !== "cleared") {
-            reasons.push(result.reason);
+            left.push(result);
             continue;
           }
           cleared += 1;
@@ -198,8 +208,8 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
           freed += bytes;
           alsoShrinks.push({ itemId: IDLE, partId: partIdOf(tree.path), bytes });
         }
-        const message = countReasons(reasons);
-        if (cleared === 0) return skipped(message ?? "There was nothing to clear.");
+        const message = countReasons(left);
+        if (cleared === 0) return skipped(message ?? "Nothing left to clear.");
         return {
           status: "done",
           freedBytes: freed,
@@ -213,17 +223,20 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
         const paths = idle
           .map((tree) => tree.path)
           .filter((path) => partIds === null || partIds.has(partIdOf(path)));
-        if (paths.length === 0) return skipped("None of these is idle any more.");
+        if (paths.length === 0) return skipped("These worktrees are no longer idle. Scan again.");
         const result = yield* deps.storeIdle({ paths }).pipe(Effect.orElseSucceed(() => null));
-        if (result === null) return failedOutcome("Threadlines could not check these worktrees.");
+        if (result === null) {
+          return failedOutcome("Threadlines could not check these worktrees. Try again.");
+        }
         const kept = new Set(
           [...result.skipped, ...result.failed].map((entry) => same(entry.path)),
         );
         const gone = paths.filter((path) => !kept.has(same(path)));
-        const message = countReasons(
-          [...result.skipped, ...result.failed].map(({ reason }) => reason),
-        );
-        if (result.removedCount === 0) return skipped(message ?? "There was nothing to delete.");
+        const message = countReasons([
+          ...result.skipped.map(({ reason }) => ({ status: "skipped" as const, reason })),
+          ...result.failed.map(({ reason }) => ({ status: "failed" as const, reason })),
+        ]);
+        if (result.removedCount === 0) return skipped(message ?? "Nothing left to delete.");
         return {
           status: "done",
           freedBytes: sumBytes(gone.map((path) => sizes.get(treeKey(path))?.bytes)),
@@ -258,7 +271,11 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
         return {
           status: "done",
           freedBytes: freed,
-          ...(kept > 0 ? { message: `${plural(kept, "folder")} could not be deleted.` } : {}),
+          ...(kept > 0
+            ? {
+                message: `${plural(kept, "folder")} could not be deleted, because of a file inside or a program using ${kept === 1 ? "it" : "them"}.`,
+              }
+            : {}),
         } satisfies ClearOutcome;
       });
 
@@ -266,13 +283,13 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
       Effect.gen(function* () {
         let freed = 0;
         const clearedPartIds: string[] = [];
-        const reasons: string[] = [];
+        const left: LeftWorktree[] = [];
         for (const project of projects) {
           if (project.blocked !== null || project.folders.length === 0) continue;
           if (partIds !== null && !partIds.has(partIdOf(project.path))) continue;
           const result = yield* deps.buildFiles.clearProject({ path: project.path });
           if (result.status !== "cleared") {
-            reasons.push(result.reason);
+            left.push(result);
             continue;
           }
           clearedPartIds.push(partIdOf(project.path));
@@ -280,8 +297,8 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
             freed += sizes.get(projectKey(folder))?.bytes ?? 0;
           }
         }
-        const message = countReasons(reasons);
-        if (clearedPartIds.length === 0) return skipped(message ?? "There was nothing to delete.");
+        const message = countReasons(left);
+        if (clearedPartIds.length === 0) return skipped(message ?? "Nothing left to delete.");
         return {
           status: "done",
           freedBytes: freed,
@@ -352,11 +369,7 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
             bytes,
           });
         };
-        line(
-          LINE_USED,
-          `${inUse.length} in use, recent or with unsaved work`,
-          sumBytes(inUse.map(bytesOf)),
-        );
+        line(LINE_USED, `${inUse.length} in use, recent or kept`, sumBytes(inUse.map(bytesOf)));
         line(
           LINE_IDLE_BUILD,
           `${clearableHere.length} idle, packages and build files`,
@@ -421,7 +434,7 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
               group: "check",
               title: plural(idle.length, "idle worktree"),
               detail:
-                "Merged, with no unsaved work. Branches stay, and opening the thread makes the folder again.",
+                "Merged, with no uncommitted work. Branches stay, and the thread's next message restores the folder.",
               bytes: idleBytes,
               parts: idle
                 .map((tree) => ({
@@ -435,8 +448,9 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
                 label: "Delete",
                 destructive: true,
                 confirm: {
-                  title: `Delete ${plural(idle.length, "idle worktree")}?`,
-                  text: "Their branches and chats stay. If you open one of these threads and continue, Threadlines makes its folder again. This includes their packages and build files.",
+                  // The list under it says which ones are picked.
+                  title: "Delete idle worktrees?",
+                  text: "Branches and chats stay, and a thread's next message restores its folder. Packages and build files inside are deleted too.",
                 },
               },
               ...estimate,
@@ -468,7 +482,8 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
               id: PROJECTS,
               group: "check",
               title: "Build files in your project folders",
-              detail: "Rust output outside worktrees. Your next build there starts from zero.",
+              detail:
+                "Rust target folders outside worktrees. Your next build there starts from scratch.",
               bytes: projectBytes,
               parts,
               action: {
@@ -485,9 +500,9 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
         }
         const note =
           survey === null
-            ? "Threadlines could not read the list of worktrees from Git."
+            ? "Threadlines could not read the list of worktrees from Git. Scan again."
             : treesElsewhere.length > 0 && bytesElsewhere !== null
-              ? `${plural(treesElsewhere.length, "worktree")} on another drive, ${formatBytes(bytesElsewhere)}, ${treesElsewhere.length === 1 ? "is" : "are"} not counted here.`
+              ? `${plural(treesElsewhere.length, "worktree")} on another drive (${formatBytes(bytesElsewhere)}) ${treesElsewhere.length === 1 ? "is" : "are"} not counted here.`
               : null;
         return { lines, items, ...(note ? { notes: { worktrees: note } } : {}) };
       },
