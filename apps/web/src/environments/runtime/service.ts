@@ -117,6 +117,7 @@ import { useUiStateStore } from "~/uiStateStore";
 import type { WsProtocolCloseContext } from "../../rpc/protocol";
 import type { SidebarThreadSummary } from "../../types";
 import { resolveThreadStatusPill } from "../../components/Sidebar.logic";
+import { forgetComputerStorage } from "../../components/fleet/storage/storageStore";
 import { applyServerConfigStreamEvent } from "../../rpc/serverConfigEvents";
 import { getServerConfig } from "../../rpc/serverState";
 import {
@@ -3317,6 +3318,7 @@ export async function removeSavedEnvironment(
     useSavedEnvironmentRegistryStore.getState().remove(environmentId);
     useSavedEnvironmentRuntimeStore.getState().clear(environmentId);
     forgetEnvironmentState(environmentId);
+    forgetComputerStorage(environmentId);
     // Its Terminals page's layout (its threads' terminals go with the cleanup).
     useTerminalStateStore
       .getState()
