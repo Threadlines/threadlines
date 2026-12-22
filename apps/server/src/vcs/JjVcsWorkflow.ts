@@ -40,7 +40,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { ServerConfig } from "../config.ts";
-import { PlainFs } from "../plainFs.ts";
+import { PlainFs } from "./plainFs.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { parseGitConfigList, type GitConfigSnapshot } from "./gitConfigSnapshot.ts";
 import type {

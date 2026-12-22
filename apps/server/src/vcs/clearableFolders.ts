@@ -7,12 +7,12 @@
  * its own marker.
  */
 // @effect-diagnostics nodeBuiltinImport:off
-import * as NodeFs from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import { isWorkspacePathAtOrInside } from "@threadlines/shared/worktreeUsage";
 
 import type { BuildFilesKind } from "./WorktreeBuildFiles.ts";
+import { PlainFs } from "./plainFs.ts";
 import { holdsPersonalFile, TOOL_FOLDERS } from "./rebuildableIgnoredPaths.ts";
 
 /** What each package manager leaves in the `node_modules` it filled. */
@@ -58,7 +58,7 @@ export interface FoundFolder {
 /** A folder that is really there, not a link to one. Null for anything else. */
 export async function readRealFolderIdentity(folder: string): Promise<string | null> {
   try {
-    const info = await NodeFs.lstat(folder, { bigint: true });
+    const info = await PlainFs.lstat(folder, { bigint: true });
     if (!info.isDirectory() || info.isSymbolicLink()) return null;
     return `${info.dev}:${info.ino}:${info.birthtime.getTime()}`;
   } catch {
@@ -68,18 +68,18 @@ export async function readRealFolderIdentity(folder: string): Promise<string | n
 
 /** No link anywhere on the way down, and the same volume all along. */
 async function isPlainFolderInside(worktreePath: string, relative: string): Promise<boolean> {
-  const { dev } = await NodeFs.stat(worktreePath);
+  const { dev } = await PlainFs.stat(worktreePath);
   let current = worktreePath;
   for (const part of relative.split("/")) {
     current = NodePath.join(current, part);
     if ((await readRealFolderIdentity(current)) === null) return false;
-    if ((await NodeFs.stat(current)).dev !== dev) return false;
+    if ((await PlainFs.stat(current)).dev !== dev) return false;
   }
   return true;
 }
 
 const exists = (target: string) =>
-  NodeFs.lstat(target).then(
+  PlainFs.lstat(target).then(
     () => true,
     () => false,
   );
@@ -94,13 +94,13 @@ async function firstMarker(
 
 /** The files, links included, directly inside a folder. */
 async function filesIn(folder: string): Promise<ReadonlyArray<string>> {
-  const entries = await NodeFs.readdir(folder, { withFileTypes: true });
+  const entries = await PlainFs.readdir(folder, { withFileTypes: true });
   return entries.filter((entry) => !entry.isDirectory()).map((entry) => entry.name);
 }
 
 async function holdsPatchEdits(nodeModules: string): Promise<boolean> {
   try {
-    return (await NodeFs.readdir(NodePath.join(nodeModules, ".pnpm_patches"))).length > 0;
+    return (await PlainFs.readdir(NodePath.join(nodeModules, ".pnpm_patches"))).length > 0;
   } catch (cause) {
     return (cause as NodeJS.ErrnoException).code !== "ENOENT";
   }
@@ -126,7 +126,7 @@ async function findNodePackages(
     // Git tracks something in the folder around it.
     if (parentOf(folder).split("/").includes("node_modules")) return [];
     // Package managers keep only hidden files next to the packages.
-    const entries = await NodeFs.readdir(absolute, { withFileTypes: true });
+    const entries = await PlainFs.readdir(absolute, { withFileTypes: true });
     if (entries.some((entry) => entry.isFile() && /^[^.]/u.test(entry.name))) return [];
     if ((await firstMarker(absolute, NODE_PACKAGE_MARKERS)) !== undefined) {
       roots.set(parentOf(folder), { path: folder, markers: NODE_PACKAGE_MARKERS });
@@ -257,10 +257,10 @@ export async function newestChangeInFolders(
   let newest = 0;
   const visit = async (target: string, depth: number): Promise<void> => {
     if (newest > enough) return;
-    const info = await NodeFs.lstat(target);
+    const info = await PlainFs.lstat(target);
     newest = Math.max(newest, info.mtimeMs);
     if (depth === 0 || !info.isDirectory()) return;
-    const names = await NodeFs.readdir(target);
+    const names = await PlainFs.readdir(target);
     for (let start = 0; start < names.length; start += 64) {
       if (newest > enough) return;
       await Promise.all(

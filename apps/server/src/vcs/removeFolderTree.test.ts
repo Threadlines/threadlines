@@ -32,6 +32,13 @@ it("deletes a folder without following the links in it", async () => {
   expect(await NodeFs.readdir(theirs)).toEqual(["keep"]);
 });
 
+it("never says a folder is gone that is still there", async () => {
+  const root = await makeRoot();
+  const vanished = async () => Promise.reject(Object.assign(new Error("no"), { code: "ENOENT" }));
+  expect(await removeFolderTree(NodePath.join(root, "aside"), vanished)).toBe(false);
+  expect(await removeFolderTree(NodePath.join(root, "nothing"))).toBe(true);
+});
+
 it("leaves a folder another volume may be mounted in, however it is reached", async () => {
   const root = await makeRoot();
   const mounted = async () => [NodePath.join(root, "aside/deep")];

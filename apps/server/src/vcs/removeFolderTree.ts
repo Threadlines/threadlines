@@ -6,11 +6,11 @@
  */
 // @effect-diagnostics nodeBuiltinImport:off
 import { execFile } from "node:child_process";
-import * as NodeFs from "node:fs/promises";
 
 import { isWorkspacePathAtOrInside } from "@threadlines/shared/worktreeUsage";
 
 import { type FolderIdentity, removeTree, type RemoveResult } from "../storage/removeFolder.ts";
+import { PlainFs } from "./plainFs.ts";
 
 /** Deletes a folder if it is still this one. The server has it done in another process. */
 export type RemoveHolding = (target: string, identity: FolderIdentity) => Promise<RemoveResult>;
@@ -31,15 +31,15 @@ export function parseMountPoints(output: string, platform: NodeJS.Platform): str
 
 /**
  * Every place another volume is mounted, so nothing is deleted through one.
- * Throws when that can't be read. Windows mounts a volume in a folder through a
- * reparse point, which deleting removes without going in.
+ * Throws when that can't be read. Windows has no such list, and only deleting
+ * notices one.
  */
 export async function readMountPoints(
   platform: NodeJS.Platform = process.platform,
 ): Promise<ReadonlyArray<string>> {
   if (platform === "win32") return [];
   if (platform === "linux") {
-    return parseMountPoints(await NodeFs.readFile("/proc/self/mountinfo", "utf8"), platform);
+    return parseMountPoints(await PlainFs.readFile("/proc/self/mountinfo", "utf8"), platform);
   }
   return new Promise((resolve, reject) => {
     execFile("/sbin/mount", { encoding: "utf8", timeout: 5_000 }, (error, stdout) => {
@@ -62,15 +62,19 @@ export async function removeFolderTree(
   readMounts: () => Promise<ReadonlyArray<string>> = readMountPoints,
   remove: RemoveHolding = removeTree,
 ): Promise<boolean> {
+  const isGone = (cause: unknown) =>
+    (cause as NodeJS.ErrnoException | null)?.code === "ENOENT" ? null : undefined;
+  const info = await PlainFs.lstat(folder, { bigint: true }).catch(isGone);
+  if (info === null) return true;
+  if (info === undefined) return false;
   try {
-    const info = await NodeFs.lstat(folder, { bigint: true });
     if (info.isSymbolicLink() || !info.isDirectory()) return false;
-    const real = await NodeFs.realpath(folder);
+    const real = await PlainFs.realpath(folder);
     const mounts = await readMounts();
     if (mounts.some((mount) => isWorkspacePathAtOrInside(mount, real))) return false;
     const { left } = await remove(folder, { dev: String(info.dev), ino: String(info.ino) });
     return left === 0;
-  } catch (cause) {
-    return (cause as NodeJS.ErrnoException | null)?.code === "ENOENT";
+  } catch {
+    return false;
   }
 }

@@ -75,7 +75,7 @@ import {
   parseRemoteNamesInGitOrder,
   parseRemoteRefWithRemoteNames,
 } from "../git/remoteRefs.ts";
-import { PlainFs } from "../plainFs.ts";
+import { PlainFs } from "./plainFs.ts";
 import { findPackageRoots, type PackageRoot } from "./clearableFolders.ts";
 import { makeStoredWorktrees } from "./storedWorktrees.ts";
 import { ServerConfig } from "../config.ts";

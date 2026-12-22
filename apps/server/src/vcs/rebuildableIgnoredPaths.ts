@@ -1,8 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
-import * as NodeFs from "node:fs/promises";
 import * as NodePath from "node:path";
 
-import { PlainFs } from "../plainFs.ts";
+import { PlainFs } from "./plainFs.ts";
 
 // Ignored folders that an install, build or test run writes again. They leave
 // out names that people mostly use for their own files, such as `out` and `tmp`.
@@ -143,7 +142,7 @@ export async function holdsPersonalFile(
 ): Promise<boolean> {
   let entries;
   try {
-    entries = await NodeFs.readdir(folder, { withFileTypes: true });
+    entries = await PlainFs.readdir(folder, { withFileTypes: true });
   } catch {
     return true;
   }
