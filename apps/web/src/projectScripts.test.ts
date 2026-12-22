@@ -64,7 +64,7 @@ describe("projectScripts helpers", () => {
     expect(primaryProjectScript([cleanup], "stop-db")).toBeNull();
   });
 
-  it("sets up a check and its install step together, reusing an action with the same command", () => {
+  it("turns checks on together with the install step, reusing an action with the same command", () => {
     const scripts = [
       {
         id: "tests",
@@ -74,27 +74,34 @@ describe("projectScripts helpers", () => {
         runOnWorktreeCreate: false,
       },
     ];
-    const setup = {
-      name: "Test",
-      command: "npm test",
-      icon: "test" as const,
-      installCommand: null,
-    };
 
-    expect(withProjectChecks(scripts, { ...setup, durationMs: 90_000 })).toEqual([
-      { ...scripts[0], verifyOnTurnEnd: true, verifyMaxRetries: 2, verifyTimeoutSeconds: 270 },
-    ]);
     expect(
       withProjectChecks(scripts, {
-        ...setup,
-        command: "npm run check",
-        durationMs: 900_000,
+        checks: [
+          { name: "Typecheck", command: "npm run check", icon: "build", durationMs: 900_000 },
+          { name: "Test", command: "npm test", icon: "test", durationMs: 90_000 },
+        ],
         installCommand: "npm install",
       }),
-    ).toMatchObject([
-      scripts[0],
-      { id: "test", command: "npm run check", verifyOnTurnEnd: true, verifyTimeoutSeconds: 600 },
-      { id: "install-packages", command: "npm install", runOnWorktreeCreate: true },
+    ).toEqual([
+      { ...scripts[0], verifyOnTurnEnd: true, verifyMaxRetries: 2, verifyTimeoutSeconds: 270 },
+      {
+        id: "typecheck",
+        name: "Typecheck",
+        command: "npm run check",
+        icon: "build",
+        runOnWorktreeCreate: false,
+        verifyOnTurnEnd: true,
+        verifyMaxRetries: 2,
+        verifyTimeoutSeconds: 600,
+      },
+      {
+        id: "install-packages",
+        name: "Install packages",
+        command: "npm install",
+        icon: "configure",
+        runOnWorktreeCreate: true,
+      },
     ]);
   });
 

@@ -246,31 +246,43 @@ describe("threadVerification", () => {
     ).toContain("I undid your edits to src/a.test.ts.");
   });
 
-  it("asks about a command that didn't pass while a check was set up", () => {
-    const ask = (result: Partial<Parameters<typeof buildCheckTrialFixPrompt>[0]["result"]>) =>
-      buildCheckTrialFixPrompt({
-        command: "pnpm run typecheck",
-        folder: "/repo",
-        result: {
-          outcome: "could_not_start",
-          durationMs: 600_000,
-          outputTail: "exec: corepack: not found",
-          uncommittedChanges: false,
-          ...result,
-        },
-      });
+  it("asks about the commands that didn't pass while checks were set up", () => {
+    type Trial = Parameters<typeof buildCheckTrialFixPrompt>[0]["failed"][number];
+    const trial = (command: string, result: Partial<Trial["result"]> = {}): Trial => ({
+      command,
+      result: {
+        outcome: "could_not_start",
+        durationMs: 600_000,
+        outputTail: "exec: corepack: not found",
+        uncommittedChanges: false,
+        ...result,
+      },
+    });
+    const ask = (...failed: ReadonlyArray<Trial>) =>
+      buildCheckTrialFixPrompt({ folder: "/repo", failed });
 
-    const prompt = ask({});
+    const prompt = ask(trial("pnpm run typecheck"));
     expect(prompt).toContain("Command: `pnpm run typecheck`\nFolder: /repo\n");
     expect(prompt).toContain("couldn't be found or started");
     expect(prompt).toContain("```\nexec: corepack: not found\n```");
     expect(prompt).toContain("ask me before you install or change anything outside this project");
     expect(prompt).not.toContain("uncommitted");
 
-    const failed = ask({ outcome: "failed", outputTail: null, uncommittedChanges: true });
-    expect(failed).toContain("Don't discard them.");
-    expect(failed).not.toContain("```");
-    expect(ask({ outcome: "timed_out" })).toContain("still running after 600s");
+    const several = ask(
+      trial("pnpm lint", { outcome: "failed", outputTail: "x".repeat(9_000) }),
+      trial("pnpm test", {
+        outcome: "timed_out",
+        outputTail: "42 of 90",
+        uncommittedChanges: true,
+      }),
+      trial("pnpm e2e", { outcome: "failed", outputTail: null }),
+    );
+    expect(several).toContain("- `pnpm lint`: It failed.\n- `pnpm test`: It was still running");
+    expect(several).toContain("still running after 600s");
+    expect(several).toContain("Output of `pnpm test`:\n```\n42 of 90\n```");
+    expect(several).not.toContain("Output of `pnpm e2e`");
+    expect(several).toContain("Don't discard them.");
+    expect(several.length).toBeLessThan(7_000);
   });
 
   it("counts only edits to tests from before the thread", () => {

@@ -622,30 +622,52 @@ function trialOutcomeText(result: ProjectChecksTryResult): string {
   }
 }
 
-/** The draft that asks an agent about a command that didn't pass in "Set up checks". */
+/** The draft that asks an agent about commands that didn't pass in "Set up checks". */
 export function buildCheckTrialFixPrompt(input: {
-  readonly command: string;
-  /** The project folder, where it was tried. The agent may start in a worktree. */
+  readonly failed: ReadonlyArray<{
+    readonly command: string;
+    readonly result: ProjectChecksTryResult;
+  }>;
+  /** The project folder, where they were tried. The agent may start in a worktree. */
   readonly folder: string;
-  readonly result: ProjectChecksTryResult;
 }): string {
-  const { command, folder, result } = input;
+  const { failed, folder } = input;
+  const only = failed.length === 1 ? failed[0] : undefined;
+  const timedOut = failed.some(({ result }) => result.outcome === "timed_out");
+  const outputs = shareOutput(
+    failed.map(({ result }) => result.outputTail?.trim() || null),
+    VERIFICATION_PROMPT_OUTPUT_MAX_CHARS,
+  );
+  const limits =
+    "Don't weaken, skip or delete tests or checks, and ask me before you install or change anything outside this project.";
   return [
-    "I want to turn on a check for this project, but its command doesn't pass yet.",
-    "",
-    `Command: \`${command}\``,
-    `Folder: ${folder}`,
-    `Result: ${trialOutcomeText(result)}`,
-    "",
-    "1. Find the cause in that folder and tell me what it is.",
-    `2. Fix it${result.outcome === "timed_out" ? ", or suggest a faster command that checks the same thing" : ""}. Don't weaken, skip or delete tests or checks, and ask me before you install or change anything outside this project.`,
-    "3. Run the command again to show that it passes.",
-    ...(result.uncommittedChanges
+    ...(only
+      ? [
+          "I want to turn on a check for this project, but its command doesn't pass yet.",
+          "",
+          `Command: \`${only.command}\``,
+          `Folder: ${folder}`,
+          `Result: ${trialOutcomeText(only.result)}`,
+          "",
+          "1. Find the cause in that folder and tell me what it is.",
+          `2. Fix it${timedOut ? ", or suggest a faster command that checks the same thing" : ""}. ${limits}`,
+          "3. Run the command again to show that it passes.",
+        ]
+      : [
+          `I want to turn on checks for this project, but ${failed.length} commands don't pass yet.`,
+          "",
+          `Folder: ${folder}`,
+          ...failed.map(({ command, result }) => `- \`${command}\`: ${trialOutcomeText(result)}`),
+          "",
+          "1. Find the causes in that folder and tell me what they are.",
+          `2. Fix them${timedOut ? ", or suggest a faster command for any that timed out" : ""}. ${limits}`,
+          "3. Run the commands again to show that they pass.",
+        ]),
+    ...(failed.some(({ result }) => result.uncommittedChanges)
       ? ["", "That folder has uncommitted changes. Don't discard them."]
       : []),
-    ...fencedOutput(
-      "Its output:",
-      clipVerificationOutputTail(result.outputTail, VERIFICATION_PROMPT_OUTPUT_MAX_CHARS),
+    ...failed.flatMap(({ command }, index) =>
+      fencedOutput(only ? "Its output:" : `Output of \`${command}\`:`, outputs[index] ?? null),
     ),
   ].join("\n");
 }
