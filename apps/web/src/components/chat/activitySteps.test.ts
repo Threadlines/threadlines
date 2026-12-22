@@ -596,6 +596,32 @@ exit 2`;
     expect(summarizeRoutineSteps(reads)).toBe("Read 3 files");
   });
 
+  it("labels a wrapped command by what it runs, not by its settings", () => {
+    for (const [command, past, checks] of [
+      ["env CI=1 npm test", "Ran tests", ["test"]],
+      ["env -u HOME -u CI FOO='a b' npm test", "Ran tests", ["test"]],
+      ['env -u LC_ALL TMPDIR=$(cd "$TMPDIR" && pwd -P) vp test run', "Ran tests", ["test"]],
+      ["env -i PATH=/usr/bin git status", "Checked git status", []],
+      ["env FOO=1", "Checked the environment", []],
+      ["for d in a b; do env X=$d vp lint; done", "Ran lint", ["lint"]],
+      ["time CI=1 npm test", "Ran tests", ["test"]],
+      ["nice -n 10 npm test", "Ran tests", ["test"]],
+      ["sudo -u www rm a.log", "Deleted a.log", []],
+      ["timeout -k 5 60 npm test", "Ran tests", ["test"]],
+      ["timeout 60 env CI=1 npm test", "Ran tests", ["test"]],
+      ["timeout 60 git branch -D old", "Deleted branch old", []],
+      // These ask whether there is a tsc or a pnpm, and run neither.
+      ["command -v tsc", "Checked the environment", []],
+      ["command -v pnpm && cat notes.md", "Checked the environment and read notes.md", []],
+      ["command ls", "Listed files", []],
+    ] as const) {
+      const analysis = analyzeShellCommand(command);
+      expect(analysis.phrase.past, command).toBe(past);
+      expect(analysis.checks, command).toEqual(checks);
+    }
+    expect(analyzeShellCommand("timeout 60 prettier --check .").formatWrites).toBe(false);
+  });
+
   it("never lets a variable turn a failed check into a passed one", () => {
     // The loop ends with the last one's exit code, whatever the first one did.
     expect(analyzeShellCommand("for s in test lint; do npm run $s; done")).toMatchObject({
