@@ -1110,6 +1110,10 @@ exit 2`;
     expect(label("npm test", "stopped")).toEqual(["Stopped tests", "neutral", "command"]);
     expect(label("npm run build && npx tsc", "running")[0]).toBe("Started the build and typecheck");
     expect(label("vp fmt", "running")[0]).toBe("Started formatting");
+    // Its output stays the notice after its result has come.
+    const outputPreview = "Command running in background with ID: b1.";
+    expect(command("npm test", { outputPreview })!.label).toBe("Tests passed");
+    expect(command("npm test | tail", { outputPreview })!.label).toBe("Ran tests");
     // Only checks have a result to wait for.
     expect(label("node deploy.mjs", "running")[0]).toBe(command("node deploy.mjs")!.label);
   });

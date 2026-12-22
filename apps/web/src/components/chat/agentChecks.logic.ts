@@ -98,7 +98,9 @@ export function agentCheckWords(check: AgentCheck): AgentCheckWords {
 function checkStatements(command: string): string[] | null {
   const { checkRuns } = analyzeShellCommand(command);
   const statements = checkRuns.flatMap(({ statement }) => statement ?? []);
-  return statements.length === checkRuns.length ? [...new Set(statements)] : null;
+  return statements.length > 0 && statements.length === checkRuns.length
+    ? [...new Set(statements)]
+    : null;
 }
 
 /** What a saved check would be called, in the words "Set up checks" uses. */

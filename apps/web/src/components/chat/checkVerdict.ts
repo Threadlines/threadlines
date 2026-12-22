@@ -201,7 +201,7 @@ function withFlags(options: ShellOptions, flags: string): ShellOptions {
 
 /** What may follow "||" to keep a failure: "exit" alone passes on the code. */
 const KEEPS_FAILURE =
-  /^(?:(?:exit|return)(?:\s+(?:[1-9]\d*|"?\$\?"?))?|false|\{\s[\s\S]*(?:exit|return)\s+[1-9]\d*\s*;?\s*\})$/u;
+  /^(?:(?:exit|return)(?:\s+(?:[1-9]\d*|"?\$\?"?))?|false|\{\s[\s\S]*(?:exit|return)\s+[1-9]\d*\s*(?:;\s*)?\})$/u;
 const STATUS = String.raw`\$\?|\$\{\?\}`;
 const FIRST_STATUS = String.raw`\$\{PIPESTATUS\[0\]\}|\$\{?pipestatus\[1\]\}?`;
 const ANY_STATUS = new RegExp(`${STATUS}|${FIRST_STATUS}`, "u");
@@ -246,6 +246,18 @@ const PRINTS_FILE =
   /^(?:\S*\/)?(?:cat|bat|tail|head|less|more|sed|awk|[ef]?grep|rg|type|get-content)\s/iu;
 /** A file that can hold what another run printed. */
 const LOG_FILE = /\.(?:log|txt|out)\b|\/tmp\/|\$/u;
+
+/** Any number of "> out.log 2>&1". Each part can match in one way only, since
+ *  this runs on every command while the chat is drawn. */
+const REDIRECTS = String.raw`(?:\s*(?:&>{1,2}|>{1,2}|(?<=[\s)}'"])\d>{1,2})\s*&?[^\s<>&]+)*\s*`;
+const GROUP = new RegExp(
+  String.raw`^(?:time\s+(?:-p\s+)?)?(?:\(([\s\S]*)\)|\{\s([\s\S]*)\})${REDIRECTS}$`,
+  "u",
+);
+const NESTED_SHELL = new RegExp(
+  String.raw`^(?:[\w./=-]+\s+)*?(?:\S*\/)?(?:ba|z|da)?sh((?:\s+(?:-\w+|pipefail|errexit))*?)\s+-(\w*)c\s+(?:'([^']*)'|"((?:[^"\\]|\\.)*)")${REDIRECTS}$`,
+  "u",
+);
 
 /** Where a command's output goes instead of being printed. */
 function outputFile(stage: string): string | null {
@@ -299,10 +311,7 @@ function readProofs(command: string): CheckProofs {
       });
       if (own.length > 0 ? DROPS_LINES.test(stage) : LOG_FILE.test(stage)) summaryIsWhole = false;
     }
-    const group =
-      /^(?:time\s+(?:-p\s+)?)?(?:\(([\s\S]*)\)|\{\s([\s\S]*)\})\s*(?:(?:\d?>{1,2}|&>)\s*\S+\s*)*$/u.exec(
-        stage,
-      );
+    const group = GROUP.exec(stage);
     if (group) {
       const inside = group[1] ?? group[2] ?? "";
       const before = checks.length;
@@ -310,10 +319,7 @@ function readProofs(command: string): CheckProofs {
       if (checks.length > before) goesTo(outputFile(stage.replace(inside, "")));
       return;
     }
-    const nested =
-      /^(?:[\w./=-]+\s+)*?(?:\S*\/)?(?:ba|z|da)?sh((?:\s+(?:-\w+|pipefail|errexit))*?)\s+-(\w*)c\s+(?:'([^']*)'|"((?:[^"\\]|\\.)*)")\s*(?:\d?>{1,2}\s*&?\S+\s*)*$/u.exec(
-        stage,
-      );
+    const nested = NESTED_SHELL.exec(stage);
     if (nested) {
       const flags = withFlags({ errexit: false, pipefail: false }, `${nested[1]} -${nested[2]}`);
       const inside = nested[3] ?? nested[4]!;
@@ -579,9 +585,6 @@ export function checkVerdict(input: {
   const { command } = input;
   const output = input.output ? stripTerminalControlSequences(input.output) : "";
   const proofs = checkProofs(command);
-  const inBackground = /\b(?:running in background with ID|was moved to the background)\b/iu.test(
-    output,
-  );
   const commandFailed = input.failed || (input.exitCode ?? 0) !== 0;
 
   const verdicts = proofs.checks.map((proof): CheckVerdict => {
@@ -589,7 +592,7 @@ export function checkVerdict(input: {
     if (proof.from === "exit") {
       if (!commandFailed) {
         const unsaid = input.exitCode === undefined && EXIT_1_IS_AN_ANSWER.test(proofs.ending);
-        return inBackground || unsaid ? "unconfirmed" : "passed";
+        return unsaid ? "unconfirmed" : "passed";
       }
       // 141 is a pipe that closed early ("npm test | head").
       const notItsOwn =

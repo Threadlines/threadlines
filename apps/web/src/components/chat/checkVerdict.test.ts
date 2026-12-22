@@ -219,10 +219,7 @@ describe("checkVerdict", () => {
     expect(endsInEmptySearch("npm test && git push")).toBe(false);
   });
 
-  it("has no result for a run in the background or a command stored without its end", () => {
-    expect(verdict("npm test", { output: "Command running in background with ID: b1." })).toBe(
-      "unconfirmed",
-    );
+  it("has no result for a command stored without its end", () => {
     const cut = `npm test -- ${"a".repeat(3_987)}...`;
     expect(verdict(cut)).toBe("unconfirmed");
     // The missing end hides the exit code, not what the tests printed.
@@ -233,6 +230,12 @@ describe("checkVerdict", () => {
     const start = performance.now();
     for (const text of ["(", "(( ", '"$(', "{ ", "if ", "a | ", "a && ", "$(( ' "]) {
       verdict(`npm test; ${text.repeat(300)}`);
+    }
+    // CodeQL found that text after a group could match in 2 ** 40 ways.
+    for (const group of ["(npm test)", "{ npm test; }", "bash -c 'npm test'"]) {
+      for (const redirect of ["&>!", ">a2", "2>&1 ", "> a "]) {
+        verdict(`${group}${redirect.repeat(40)} x y`);
+      }
     }
     const variables = 'npm test; echo "$red $bold $label $reset $?"';
     verdict(variables, { output: `${"x ".repeat(600)}\n1` });

@@ -78,6 +78,10 @@ describe("agentCheckWords for a check in the background", () => {
 });
 
 describe("checkToSave", () => {
+  it("offers nothing for a command without a check it can read", () => {
+    expect(checkToSave(ran("cd web", { kinds: ["test"] }), ROOT)).toBeNull();
+  });
+
   const saved = (command: string, overrides?: Partial<AgentCheck>) =>
     checkToSave(ran(command, overrides), ROOT)?.command ?? null;
 
