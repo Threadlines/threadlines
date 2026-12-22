@@ -277,8 +277,11 @@ export function pushAlertActionsForEvent(
       ];
     }
     case "thread.side-turn-settled": {
-      const { threadId, sideTurnId, outcome, error } = event.payload;
+      const { threadId, sideTurnId, outcome, error, askedBy } = event.payload;
       if (outcome === "interrupted") return [];
+      // An answer an agent asked for (a review, say) goes to that agent, which
+      // carries on with it: its own turn's alert is the one that counts.
+      if (outcome === "completed" && askedBy !== undefined) return [];
       return [
         add({
           occurredAt: event.occurredAt,

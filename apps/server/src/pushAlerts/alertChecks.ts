@@ -126,6 +126,13 @@ function actionablePlanOf(thread: OrchestrationThread, turnId: string) {
   );
 }
 
+/** Whether `turn` was still going at `at`, or still is. */
+function endsAfter(turn: OrchestrationThread["latestTurn"], at: string): boolean {
+  if (turn === null) return false;
+  if (turn.state === "running") return true;
+  return turn.completedAt !== null && Date.parse(turn.completedAt) >= Date.parse(at);
+}
+
 export const makeAlertChecks = Effect.gen(function* () {
   const projections = yield* ProjectionSnapshotQuery;
   const linkRequests = yield* Effect.serviceOption(LinkRequestRepository);
@@ -247,6 +254,9 @@ export const makeAlertChecks = Effect.gen(function* () {
             }
             const plan = actionablePlanOf(thread, alert.subjectId);
             if (plan !== undefined) return send("needs_you", "plan", plan.id);
+          } else if (endsAfter(thread.latestTurn, alert.occurredAt)) {
+            // A side answer the thread's turn outlasted: that turn alerts for both.
+            return DROP;
           }
           // Long-running verification checks can exceed the normal 10-minute
           // finished-alert lifetime; extend expiry while checks are live.

@@ -3408,6 +3408,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             outcome,
             ...(answer !== undefined ? { answerMessageId: answer.id } : {}),
             ...(error !== undefined ? { error } : {}),
+            ...(sideTurn.askedBy !== undefined ? { askedBy: sideTurn.askedBy } : {}),
             settledAt: command.createdAt,
           },
         },
