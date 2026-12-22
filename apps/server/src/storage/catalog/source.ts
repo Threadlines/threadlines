@@ -8,6 +8,7 @@
 import * as NodePath from "node:path";
 
 import type { StorageItem, StorageLine } from "@threadlines/contracts";
+import { normalizeFilesystemPathForComparison } from "@threadlines/shared/path";
 import type * as Effect from "effect/Effect";
 
 import type { MeasureRequest } from "../StorageMeasure.ts";
@@ -47,6 +48,8 @@ export interface SourceItem {
   readonly item: StorageItem;
   /** The lines that shrink when it is cleared, in this order. */
   readonly lineIds: ReadonlyArray<string>;
+  /** The folders it counted, so that a clear can say which of them it leaves out by now. */
+  readonly paths?: ReadonlyArray<string>;
 }
 
 export interface Described {
@@ -61,14 +64,11 @@ export interface ClearOutcome {
   readonly message?: string;
   /** Of the parts picked, the ones that are gone. The others stay on the row. */
   readonly clearedPartIds?: ReadonlyArray<string>;
-  /** Rows that counted some of the same files, and by how much they shrink. */
-  readonly alsoShrinks?: ReadonlyArray<{
-    readonly itemId: string;
-    readonly partId: string;
-    readonly bytes: number;
-  }>;
-  /** New titles, by row, for the rows that say how many they hold. */
-  readonly titles?: Readonly<Record<string, string>>;
+  /**
+   * The sizes without what is gone (`withoutGone`). The source then describes
+   * itself again with them, for rows that share files or say how many they hold.
+   */
+  readonly sizes?: Sizes;
   /** Describe the source again instead of marking the row cleared: Docker was started. */
   readonly refresh?: boolean;
 }
@@ -80,12 +80,16 @@ export interface ClearInput {
    * had none to pick. What turned up since the scan is never in here.
    */
   readonly partIds: ReadonlySet<string> | null;
+  /** The row's `paths` at the scan. */
+  readonly paths: ReadonlyArray<string>;
   readonly sizes: Sizes;
   readonly progress: (message: string) => Effect.Effect<void>;
 }
 
 export interface Collected {
   readonly requests: ReadonlyArray<MeasureRequest>;
+  /** Something could not be read, so what is missing here may still exist. */
+  readonly partial?: boolean;
   readonly describe: (sizes: Sizes) => Described;
   /** Null when the row is not one of this source's. */
   readonly clear: (input: ClearInput) => Effect.Effect<ClearOutcome> | null;
@@ -118,6 +122,28 @@ export const failedOutcome = (message: string): ClearOutcome => ({
 export function sumBytes(values: ReadonlyArray<number | null | undefined>): number | null {
   const known = values.filter((value): value is number => typeof value === "number");
   return known.length === 0 ? null : known.reduce((total, value) => total + value, 0);
+}
+
+/** The sizes once these folders are deleted, by path. */
+export function withoutGone(sizes: Sizes, paths: ReadonlyArray<string>): Sizes {
+  const gone = new Set(paths.map(normalizeFilesystemPathForComparison));
+  const isGone = ({ path }: FolderSize) => gone.has(normalizeFilesystemPathForComparison(path));
+  return new Map(
+    [...sizes].flatMap(([key, size]): Array<[string, MeasuredSize]> => {
+      if (isGone(size)) return [];
+      const deleted = sumBytes(size.folders.filter(isGone).map((folder) => folder.bytes));
+      return [
+        [
+          key,
+          {
+            ...size,
+            bytes: size.bytes === null ? null : Math.max(0, size.bytes - (deleted ?? 0)),
+            folders: size.folders.filter((folder) => !isGone(folder)),
+          },
+        ],
+      ];
+    }),
+  );
 }
 
 export function localAppData(host: StorageHost): string {

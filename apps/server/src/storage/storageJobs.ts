@@ -24,14 +24,19 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
-import type { Collected, MeasuredSize, StorageSource } from "./catalog/source.ts";
+import type {
+  Collected,
+  Described,
+  MeasuredSize,
+  SourceLine,
+  StorageSource,
+} from "./catalog/source.ts";
 import { failedOutcome, skipped } from "./catalog/source.ts";
 import {
   afterClearing,
   composeReport,
   fillRest,
   replaceSource,
-  shrinkItems,
   withoutOverlaps,
 } from "./report.ts";
 import type { makeSavedState, SavedReport } from "./savedState.ts";
@@ -154,6 +159,37 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
 
     // ----- scanning ---------------------------------------------------------------
 
+    /** The lines about a folder on another drive, by id. */
+    const linesElsewhere = (lines: ReadonlyArray<SourceLine>) =>
+      Effect.gen(function* () {
+        const elsewhere = new Set<string>();
+        for (const line of lines) {
+          if (line.path !== undefined && !(yield* deps.onMainDrive(line.path))) {
+            elsewhere.add(line.id);
+          }
+        }
+        return elsewhere;
+      });
+
+    /** Whose each row and line is, and what a clear needs to know about them. */
+    const indexOf = (
+      described: ReadonlyArray<{ readonly source: StorageSource; readonly result: Described }>,
+    ) => {
+      const items = described.flatMap(({ source, result }) =>
+        result.items.map((row) => ({ ...row, id: row.item.id, source: source.id })),
+      );
+      return {
+        itemLines: Object.fromEntries(items.map(({ id, lineIds }) => [id, lineIds])),
+        itemPaths: Object.fromEntries(items.map(({ id, paths }) => [id, paths ?? []])),
+        itemSources: Object.fromEntries(items.map(({ id, source }) => [id, source])),
+        lineSources: Object.fromEntries(
+          described.flatMap(({ source, result }) =>
+            result.lines.map((line) => [line.id, source.id]),
+          ),
+        ),
+      };
+    };
+
     const scanning = Effect.gen(function* () {
       let progressAt = 0;
       const collected = yield* Effect.forEach(
@@ -178,12 +214,7 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
         source,
         result: found.describe(sizes),
       }));
-      const elsewhere = new Set<string>();
-      for (const line of described.flatMap(({ result }) => result.lines)) {
-        if (line.path !== undefined && !(yield* deps.onMainDrive(line.path))) {
-          elsewhere.add(line.id);
-        }
-      }
+      const elsewhere = yield* linesElsewhere(described.flatMap(({ result }) => result.lines));
       const space = yield* refreshSpace;
       const drive = space.drives.find((candidate) => candidate.main) ?? space.drives[0];
       if (!drive) return yield* failed(NO_DRIVES);
@@ -195,15 +226,11 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
         described: described.map(({ result }) => result),
         elsewhere,
       });
-      const items = described.flatMap(({ source, result }) =>
-        result.items.map(({ item, lineIds }) => ({ id: item.id, lineIds, source: source.id })),
-      );
       yield* keepReport({
         version: 1,
         report,
         sizes: Object.fromEntries([...sizes].map(([key, size]) => [key, withoutKey(size)])),
-        itemLines: Object.fromEntries(items.map(({ id, lineIds }) => [id, lineIds])),
-        itemSources: Object.fromEntries(items.map(({ id, source }) => [id, source])),
+        ...indexOf(described),
       });
       const driveOffer = yield* deps.offerDrive(space.drives);
       yield* change((before) => ({ ...before, driveOffer }));
@@ -320,6 +347,7 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
             const clear = found.clear({
               itemId,
               partIds: picks.get(itemId) ?? null,
+              paths: before.itemPaths[itemId] ?? [],
               sizes: new Map(Object.entries(before.sizes)),
               // Only for people watching, so it is not worth a write to disk.
               progress: (message) =>
@@ -357,28 +385,36 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
             (outcome.freedBytes ?? 0) > 0 ||
             (outcome.clearedPartIds?.length ?? 0) > 0;
           yield* Effect.gen(function* () {
-            if (outcome.refresh && source) {
-              const again = yield* source.collect;
-              looked.set(source.id, again);
-              const described = again.describe(new Map(Object.entries(before.sizes)));
-              const old = new Set(
-                Object.keys(before.itemSources).filter(
-                  (id) => before.itemSources[id] === source.id,
-                ),
-              );
+            const again =
+              source && (outcome.refresh || outcome.sizes) ? yield* source.collect : null;
+            if (source && again) looked.set(source.id, again);
+            if (source && again && !again.partial) {
+              const sizes = outcome.sizes ?? new Map(Object.entries(before.sizes));
+              const described = again.describe(sizes);
+              const elsewhere = yield* linesElsewhere(described.lines);
+              const own = (sources: Readonly<Record<string, string>>) =>
+                new Set(Object.keys(sources).filter((id) => sources[id] === source.id));
+              const index = indexOf([{ source, result: described }]);
               yield* keepReport({
                 ...before,
-                report: yield* settle(replaceSource(before.report, old, described)),
-                itemLines: {
-                  ...before.itemLines,
-                  ...Object.fromEntries(
-                    described.items.map(({ item, lineIds }) => [item.id, lineIds]),
-                  ),
-                },
-                itemSources: {
-                  ...before.itemSources,
-                  ...Object.fromEntries(described.items.map(({ item }) => [item.id, source.id])),
-                },
+                report: yield* settle(
+                  replaceSource(before.report, {
+                    itemIds: own(before.itemSources),
+                    lineIds: own(before.lineSources),
+                    described: {
+                      ...described,
+                      lines: described.lines.filter((line) => !elsewhere.has(line.id)),
+                    },
+                    ...(outcome.sizes
+                      ? { cleared: { itemId, freedBytes: outcome.freedBytes } }
+                      : {}),
+                  }),
+                ),
+                sizes: Object.fromEntries(sizes),
+                itemLines: { ...before.itemLines, ...index.itemLines },
+                itemPaths: { ...before.itemPaths, ...index.itemPaths },
+                itemSources: { ...before.itemSources, ...index.itemSources },
+                lineSources: { ...before.lineSources, ...index.lineSources },
               });
             } else if (changed) {
               const next = afterClearing(before.report, {
@@ -389,7 +425,8 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
               });
               yield* keepReport({
                 ...before,
-                report: yield* settle(shrinkItems(next, outcome.alsoShrinks ?? [], outcome.titles)),
+                report: yield* settle(next),
+                sizes: outcome.sizes ? Object.fromEntries(outcome.sizes) : before.sizes,
               });
             }
           }).pipe(

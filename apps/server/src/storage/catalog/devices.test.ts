@@ -86,6 +86,7 @@ describe("Android", () => {
       ]);
       const outcome = yield* clearSource(source, "android-emulators", sizes, ["Pixel_9"]);
       assert.deepStrictEqual(outcome?.clearedPartIds, ["Pixel_9"]);
+      assert.isDefined(outcome?.sizes);
       assert.strictEqual(asked.at(-1), NodePath.join(avd, "Pixel_9.avd"));
       assert.isFalse(NodeFs.existsSync(NodePath.join(avd, "Pixel_9.ini")));
     }),
@@ -111,6 +112,7 @@ describe("Android", () => {
       const cleared = yield* collected.clear({
         itemId: "android-images",
         partIds: null,
+        paths: [],
         sizes,
         progress: () => Effect.void,
       })!;

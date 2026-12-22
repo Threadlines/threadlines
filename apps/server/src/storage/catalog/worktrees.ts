@@ -20,6 +20,7 @@ import type {
 import type { FolderClearing } from "../folderClearing.ts";
 import { HOLDING_PREFIX } from "../removeFolder.ts";
 import {
+  type ClearInput,
   type ClearOutcome,
   type Collected,
   failedOutcome,
@@ -31,6 +32,7 @@ import {
   type SourceLine,
   type StorageSource,
   sumBytes,
+  withoutGone,
 } from "./source.ts";
 
 const BUILD = "worktree-build-files";
@@ -110,21 +112,22 @@ export function countReasons(left: ReadonlyArray<LeftWorktree>): string | undefi
 
 export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
   const collect = Effect.gen(function* () {
-    const [survey, projects, idle, roots, archivedOnly] = yield* Effect.all(
+    const [survey, projectSurvey, idleList, roots, archivedOnly] = yield* Effect.all(
       [
         deps.buildFiles.survey.pipe(Effect.orElseSucceed(() => null)),
-        deps.buildFiles.surveyProjects.pipe(
-          Effect.orElseSucceed(() => [] as ReadonlyArray<WorktreeBuildFilesSurvey>),
-        ),
-        deps.previewIdle.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<IdleWorktree>)),
+        deps.buildFiles.surveyProjects.pipe(Effect.orElseSucceed(() => null)),
+        deps.previewIdle.pipe(Effect.orElseSucceed(() => null)),
         deps.roots,
-        deps.archivedOnlyPaths.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>)),
+        deps.archivedOnlyPaths.pipe(Effect.orElseSucceed(() => null)),
       ],
       { concurrency: 3 },
     );
+    const partial = [survey, projectSurvey, idleList, archivedOnly].includes(null);
     const trees = survey ?? [];
+    const projects = projectSurvey ?? [];
+    const idle = idleList ?? [];
     const known = new Set(trees.map((tree) => same(tree.path)));
-    const archived = new Set(archivedOnly.map(same));
+    const archived = new Set((archivedOnly ?? []).map(same));
     // Threadlines keeps worktrees two levels down: project, then worktree.
     const strays = yield* Effect.promise(async () => {
       const found: Array<{ path: string; mayBeEmpty: boolean }> = [];
@@ -167,26 +170,24 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
       sizes: Sizes,
       of: ReadonlyArray<WorktreeBuildFilesSurvey>,
       kinds: ReadonlyArray<BuildFilesKind>,
-      gone?: ReadonlySet<string>,
     ) =>
       sumBytes(
         of.flatMap((tree) =>
           folderBytes(sizes, tree)
-            .filter((folder) => kinds.includes(folder.kind) && !gone?.has(same(folder.path)))
+            .filter((folder) => kinds.includes(folder.kind))
             .map((folder) => folder.size?.bytes),
         ),
       );
-    const buildTitle = (
-      sizes: Sizes,
-      of: ReadonlyArray<WorktreeBuildFilesSurvey>,
-      gone?: ReadonlySet<string>,
-    ) => {
-      const packages = clearableBytes(sizes, of, ["packages"], gone);
-      const build = clearableBytes(sizes, of, ["build"], gone);
-      const what = !packages ? "Build files" : build ? "Packages and build files" : "Packages";
-      return `${what} in ${plural(of.length, "idle worktree")}`;
+    /** What a row counted at the scan and leaves out by now, and why. */
+    const blockedSince = (
+      surveyed: ReadonlyArray<WorktreeBuildFilesSurvey>,
+      counted: ReadonlyArray<string>,
+    ): LeftWorktree[] => {
+      const paths = new Set(counted.map(same));
+      return surveyed.flatMap(({ path, blocked }) =>
+        blocked !== null && paths.has(same(path)) ? [{ status: "skipped", reason: blocked }] : [],
+      );
     };
-    const idleTitle = (count: number) => plural(count, "idle worktree");
     const emptyStrays = (sizes: Sizes) =>
       strays
         .filter((stray) => {
@@ -203,8 +204,7 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
 
     const clearBuildFiles = (
       kinds: ReadonlyArray<BuildFilesKind>,
-      sizes: Sizes,
-      progress: (message: string) => Effect.Effect<void>,
+      { paths, sizes, progress }: ClearInput,
     ) =>
       Effect.gen(function* () {
         const targets = clearable.filter((tree) =>
@@ -212,10 +212,8 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
         );
         let freed = 0;
         let cleared = 0;
-        const left: LeftWorktree[] = [];
-        const alsoShrinks: Array<{ itemId: string; partId: string; bytes: number }> = [];
-        const ownShrinks: typeof alsoShrinks = [];
-        const allGone = new Set<string>();
+        const left = blockedSince(trees, paths);
+        const allGone: string[] = [];
         for (const [index, tree] of targets.entries()) {
           yield* progress(`Worktree ${index + 1} of ${targets.length}`);
           const result = yield* deps.buildFiles.clear({ path: tree.path, kinds });
@@ -224,39 +222,31 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
             continue;
           }
           cleared += 1;
+          allGone.push(...result.folders);
           const gone = new Set(result.folders.map(same));
-          for (const path of gone) allGone.add(path);
-          let bytes = 0;
-          for (const folder of folderBytes(sizes, tree)) {
-            if (!gone.has(same(folder.path))) continue;
-            const size = folder.size?.bytes ?? 0;
-            bytes += size;
-            ownShrinks.push({ itemId: BUILD, partId: folder.kind, bytes: size });
+          const picked = folderBytes(sizes, tree).filter((folder) => kinds.includes(folder.kind));
+          const deleted = picked.filter((folder) => gone.has(same(folder.path)));
+          freed += sumBytes(deleted.map((folder) => folder.size?.bytes)) ?? 0;
+          if (deleted.length < picked.length) {
+            left.push({ status: "failed", reason: "Some build files could not be deleted." });
           }
-          freed += bytes;
-          alsoShrinks.push({ itemId: IDLE, partId: partIdOf(tree.path), bytes });
         }
         const message = countReasons(left);
         if (cleared === 0) return skipped(message ?? "Nothing left to clear.");
-        const still = clearable.filter((tree) =>
-          tree.folders.some((folder) => !allGone.has(same(folder.path))),
-        );
         return {
           status: "done",
           freedBytes: freed,
-          // With some left alone, the row stays for what those hold.
           clearedPartIds: left.length === 0 ? kinds : [],
-          alsoShrinks: left.length === 0 ? alsoShrinks : [...alsoShrinks, ...ownShrinks],
-          ...(still.length > 0 ? { titles: { [BUILD]: buildTitle(sizes, still, allGone) } } : {}),
+          sizes: withoutGone(sizes, allGone),
           ...(message ? { message } : {}),
         } satisfies ClearOutcome;
       });
 
-    const storeIdle = (partIds: ReadonlySet<string> | null, sizes: Sizes) =>
+    const storeIdle = ({ partIds, paths: counted, sizes }: ClearInput) =>
       Effect.gen(function* () {
-        const paths = idle
-          .map((tree) => tree.path)
-          .filter((path) => partIds === null || partIds.has(partIdOf(path)));
+        const picked = (path: string) => partIds === null || partIds.has(partIdOf(path));
+        const paths = idle.map((tree) => tree.path).filter(picked);
+        const usedSince = counted.filter((path) => picked(path) && !idlePaths.has(same(path)));
         if (paths.length === 0) return skipped("These worktrees are no longer idle. Scan again.");
         const result = yield* deps.storeIdle({ paths }).pipe(Effect.orElseSucceed(() => null));
         if (result === null) {
@@ -267,28 +257,16 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
         );
         const gone = paths.filter((path) => !kept.has(same(path)));
         const message = countReasons([
+          ...usedSince.map(() => ({ status: "skipped" as const, reason: "No longer idle." })),
           ...result.skipped.map(({ reason }) => ({ status: "skipped" as const, reason })),
           ...result.failed.map(({ reason }) => ({ status: "failed" as const, reason })),
         ]);
         if (result.removedCount === 0) return skipped(message ?? "Nothing left to delete.");
-        const still = clearable.filter((tree) => !gone.includes(tree.path));
         return {
           status: "done",
           freedBytes: sumBytes(gone.map((path) => sizes.get(treeKey(path))?.bytes)),
           clearedPartIds: gone.map(partIdOf),
-          alsoShrinks: clearable
-            .filter((tree) => gone.includes(tree.path))
-            .flatMap((tree) =>
-              folderBytes(sizes, tree).map((folder) => ({
-                itemId: BUILD,
-                partId: folder.kind,
-                bytes: folder.size?.bytes ?? 0,
-              })),
-            ),
-          titles: {
-            ...(idle.length > gone.length ? { [IDLE]: idleTitle(idle.length - gone.length) } : {}),
-            ...(still.length > 0 ? { [BUILD]: buildTitle(sizes, still) } : {}),
-          },
+          sizes: withoutGone(sizes, gone),
           ...(message ? { message } : {}),
         } satisfies ClearOutcome;
       });
@@ -297,6 +275,7 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
       Effect.gen(function* () {
         let freed = 0;
         let kept = 0;
+        const gone: string[] = [];
         for (const stray of emptyStrays(sizes)) {
           // Looks for files again itself, and puts the folder back if it finds one.
           const result = yield* deps.clearing.clear({
@@ -304,12 +283,15 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
             name: NodePath.basename(stray),
             onlyLinks: true,
           });
-          if (result === "cleared") freed += sizes.get(strayKey(stray))?.bytes ?? 0;
-          else if (result !== "missing") kept += 1;
+          if (result === "cleared") {
+            freed += sizes.get(strayKey(stray))?.bytes ?? 0;
+            gone.push(stray);
+          } else if (result !== "missing") kept += 1;
         }
         return {
           status: "done",
           freedBytes: freed,
+          sizes: withoutGone(sizes, gone),
           ...(kept > 0
             ? {
                 message: `${plural(kept, "folder")} could not be deleted, because of a file inside or a program using ${kept === 1 ? "it" : "them"}.`,
@@ -318,20 +300,26 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
         } satisfies ClearOutcome;
       });
 
-    const clearProjects = (partIds: ReadonlySet<string> | null, sizes: Sizes) =>
+    const clearProjects = ({ partIds, paths, sizes }: ClearInput) =>
       Effect.gen(function* () {
+        const picked = (path: string) => partIds === null || partIds.has(partIdOf(path));
         let freed = 0;
         const clearedPartIds: string[] = [];
-        const left: LeftWorktree[] = [];
+        const gone: string[] = [];
+        const left = blockedSince(projects, paths.filter(picked));
         for (const project of projects) {
           if (project.blocked !== null || project.folders.length === 0) continue;
-          if (partIds !== null && !partIds.has(partIdOf(project.path))) continue;
+          if (!picked(project.path)) continue;
           const result = yield* deps.buildFiles.clearProject({ path: project.path });
           if (result.status !== "cleared") {
             left.push(result);
             continue;
           }
           clearedPartIds.push(partIdOf(project.path));
+          gone.push(...result.folders);
+          if (result.folders.length < project.folders.length) {
+            left.push({ status: "failed", reason: "Some build files could not be deleted." });
+          }
           for (const folder of result.folders) {
             freed += sizes.get(projectKey(folder))?.bytes ?? 0;
           }
@@ -342,11 +330,13 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
           status: "done",
           freedBytes: freed,
           clearedPartIds,
+          sizes: withoutGone(sizes, gone),
           ...(message ? { message } : {}),
         } satisfies ClearOutcome;
       });
 
     return {
+      partial,
       requests: [
         ...trees.map((tree) => ({
           key: treeKey(tree.path),
@@ -421,11 +411,12 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
           ]
             .filter((part) => part.bytes !== null && part.bytes > 0)
             .map((part) => ({ ...part, selectable: true }));
+          const what = !packages ? "Build files" : build ? "Packages and build files" : "Packages";
           items.push({
             item: {
               id: BUILD,
               group: "safe",
-              title: buildTitle(sizes, clearable),
+              title: `${what} in ${plural(clearable.length, "idle worktree")}`,
               detail:
                 "From worktrees nobody used for 7 days. The next setup or build makes them again.",
               bytes: buildFiles,
@@ -434,6 +425,7 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
               ...estimate,
             },
             lineIds: [LINE_IDLE_BUILD],
+            paths: clearable.map((tree) => tree.path),
           });
         }
 
@@ -458,7 +450,7 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
             item: {
               id: IDLE,
               group: "check",
-              title: idleTitle(idle.length),
+              title: plural(idle.length, "idle worktree"),
               detail:
                 "Merged, with no uncommitted work. Branches stay, and the thread's next message restores the folder.",
               bytes: idleBytes,
@@ -482,6 +474,7 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
               ...estimate,
             },
             lineIds: [LINE_IDLE_REST, LINE_IDLE_BUILD],
+            paths: idle.map((tree) => tree.path),
           });
         }
 
@@ -522,6 +515,7 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
               },
             },
             lineIds: [LINE_PROJECTS],
+            paths: offered.map((project) => project.path),
           });
         }
         const note =
@@ -532,20 +526,21 @@ export function worktreeSource(deps: WorktreeSourceDeps): StorageSource {
               : null;
         return { lines, items, ...(note ? { notes: { worktrees: note } } : {}) };
       },
-      clear: ({ itemId, partIds, sizes, progress }) => {
-        switch (itemId) {
+      clear: (input) => {
+        const { partIds, sizes } = input;
+        switch (input.itemId) {
           case BUILD: {
             const kinds = (["packages", "build"] as const).filter(
               (kind) => partIds?.has(kind) === true,
             );
-            return clearBuildFiles(kinds, sizes, progress);
+            return clearBuildFiles(kinds, input);
           }
           case IDLE:
-            return storeIdle(partIds, sizes);
+            return storeIdle(input);
           case EMPTY:
             return clearEmpty(sizes);
           case PROJECTS:
-            return clearProjects(partIds, sizes);
+            return clearProjects(input);
           default:
             return null;
         }

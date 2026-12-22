@@ -105,12 +105,14 @@ export const clearSource = (
   itemId: string,
   sizes: Sizes = new Map(),
   partIds: ReadonlyArray<string> | null = null,
+  paths: ReadonlyArray<string> = [],
 ): Effect.Effect<ClearOutcome | null> =>
   Effect.gen(function* () {
     const collected = yield* source.collect;
     const clear = collected.clear({
       itemId,
       partIds: partIds === null ? null : new Set(partIds),
+      paths,
       sizes,
       progress: () => Effect.void,
     });

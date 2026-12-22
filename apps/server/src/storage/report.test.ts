@@ -7,7 +7,6 @@ import {
   composeReport,
   fillRest,
   replaceSource,
-  shrinkItems,
   withoutOverlaps,
 } from "./report.ts";
 
@@ -191,26 +190,51 @@ describe("after clearing", () => {
     );
   });
 
-  it("does not count the same files in two rows", () => {
-    const next = shrinkItems(report(), [
-      { itemId: "idle", partId: "tree", bytes: 35 * GB },
-      { itemId: "gone", partId: "tree", bytes: 5 * GB },
-    ]);
-    const idle = next.items.find(({ id }) => id === "idle");
-    assert.strictEqual(idle?.bytes, 5 * GB);
-    assert.strictEqual(idle?.parts[0]?.bytes, 5 * GB);
-  });
-
   it("takes a source's new lines and rows", () => {
-    const next = replaceSource(report(), new Set(["npm"]), {
-      lines: [line("npm", "caches", 3)],
-      items: [{ item: item("npm-new", 3), lineIds: ["npm"] }],
+    const next = replaceSource(report(), {
+      itemIds: new Set(["npm"]),
+      lineIds: new Set(["npm"]),
+      described: {
+        lines: [line("npm", "caches", 3)],
+        items: [{ item: item("npm-new", 3), lineIds: ["npm"] }],
+      },
     });
-    assert.strictEqual(category(next, "caches")?.lines[0]?.bytes, 3 * GB);
+    assert.deepStrictEqual(
+      category(next, "caches")?.lines.map(({ id, bytes }) => [id, bytes]),
+      [
+        ["npm", 3 * GB],
+        ["pip", null],
+      ],
+    );
     assert.deepStrictEqual(
       next.items.map(({ id }) => id),
       ["build", "idle", "npm-new"],
     );
+  });
+
+  it("keeps a cleared row in its place, and drops lines with nothing left", () => {
+    const next = replaceSource(report(), {
+      itemIds: new Set(["build", "idle"]),
+      lineIds: new Set(["used", "idle"]),
+      described: {
+        lines: [line("used", "worktrees", 60)],
+        items: [{ item: item("idle", 10, [["tree", 10]]), lineIds: ["idle"] }],
+      },
+      cleared: { itemId: "build", freedBytes: 90 * GB },
+    });
+    assert.deepStrictEqual(
+      next.items.map(({ id, bytes, cleared }) => [id, bytes, cleared]),
+      [
+        ["build", 90 * GB, { freedBytes: 90 * GB }],
+        ["idle", 10 * GB, undefined],
+        ["npm", 5 * GB, undefined],
+      ],
+    );
+    assert.deepStrictEqual(
+      category(next, "worktrees")?.lines.map(({ id }) => id),
+      ["used"],
+    );
+    assert.strictEqual(category(next, "worktrees")?.bytes, 60 * GB);
   });
 });
 

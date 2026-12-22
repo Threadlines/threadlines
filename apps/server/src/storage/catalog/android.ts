@@ -22,6 +22,7 @@ import {
   type StorageHost,
   type StorageSource,
   sumBytes,
+  withoutGone,
 } from "./source.ts";
 
 const EMULATORS = "android-emulators";
@@ -357,32 +358,35 @@ export function androidSource(deps: {
         return Effect.gen(function* () {
           const outcomes: ClearOutcome[] = [];
           const clearedPartIds: string[] = [];
+          const gone: string[] = [];
           const targets =
             itemId === EMULATORS
               ? emulators.map((emulator) => ({
                   id: emulator.name,
                   title: emulator.title,
+                  folder: emulator.folder,
                   remove: removeEmulator(emulator, sizes.get(emulatorKey(emulator))?.bytes ?? null),
                 }))
               : unused.map((image) => ({
                   id: image.relative,
                   title: image.title,
+                  folder: image.path,
                   remove: removeImage(image, sizes.get(imageKey(image))?.bytes ?? null),
                 }));
           for (const target of targets) {
             if (!wanted(target.id)) continue;
             yield* progress(`Deleting ${target.title}`);
             const outcome = yield* target.remove;
-            if (outcome.status === "done") clearedPartIds.push(target.id);
+            if (outcome.status === "done") {
+              clearedPartIds.push(target.id);
+              gone.push(target.folder);
+            }
             outcomes.push(outcome);
           }
-          const left = emulators.length - clearedPartIds.length;
           return {
             ...combine(outcomes),
             clearedPartIds,
-            ...(itemId === EMULATORS && left > 0
-              ? { titles: { [EMULATORS]: plural(left, "Android emulator") } }
-              : {}),
+            ...(gone.length > 0 ? { sizes: withoutGone(sizes, gone) } : {}),
           };
         });
       },

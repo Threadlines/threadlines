@@ -11,13 +11,7 @@ import type {
 } from "@threadlines/contracts";
 import { normalizeFilesystemPathForComparison } from "@threadlines/shared/path";
 
-import {
-  type CategoryId,
-  type ClearOutcome,
-  type Described,
-  formatBytes,
-  type SourceLine,
-} from "./catalog/source.ts";
+import { type CategoryId, type Described, formatBytes, type SourceLine } from "./catalog/source.ts";
 import type { MeasureRequest } from "./StorageMeasure.ts";
 
 const REST = "rest";
@@ -149,57 +143,48 @@ export function composeReport(input: {
   };
 }
 
-/** Rows that counted files a clear just took, and what they say they hold now. */
-export function shrinkItems(
-  report: StorageReport,
-  shrinks: NonNullable<ClearOutcome["alsoShrinks"]>,
-  titles: NonNullable<ClearOutcome["titles"]> = {},
-): StorageReport {
-  return {
-    ...report,
-    items: report.items.map((before) => {
-      if (before.cleared) return before;
-      const item = { ...before, title: titles[before.id] ?? before.title };
-      const own = shrinks.filter((shrink) => shrink.itemId === item.id);
-      if (own.length === 0 || item.bytes === null) return item;
-      const gone = (partId?: string) =>
-        own
-          .filter((shrink) => partId === undefined || shrink.partId === partId)
-          .reduce((sum, shrink) => sum + shrink.bytes, 0);
-      const bytes = Math.max(0, item.bytes - gone());
-      // Nothing left of it, so there is nothing to press either.
-      if (bytes === 0) return { ...item, cleared: { freedBytes: 0 } };
-      return {
-        ...item,
-        bytes,
-        parts: item.parts.map((part) =>
-          part.bytes === null ? part : { ...part, bytes: Math.max(0, part.bytes - gone(part.id)) },
-        ),
-      };
-    }),
-  };
-}
-
-/** The report after one source was looked at again: Docker, once it runs. */
+/**
+ * The report after one source was looked at again: Docker once it runs, or a
+ * source that lost some of its folders. Its lines and rows are the new ones.
+ */
 export function replaceSource(
   report: StorageReport,
-  oldItemIds: ReadonlySet<string>,
-  described: Described,
+  input: {
+    /** What the source had on the report. */
+    readonly itemIds: ReadonlySet<string>;
+    readonly lineIds: ReadonlySet<string>;
+    readonly described: Described;
+    /** The row a clear took something from. It stays, as cleared, with nothing left of it. */
+    readonly cleared?: { readonly itemId: string; readonly freedBytes: number | null };
+  },
 ): StorageReport {
-  const lines = new Map(described.lines.map((line) => [line.id, line]));
+  const { described, cleared } = input;
+  const rows = new Map(described.items.map(({ item }) => [item.id, item]));
+  const items = report.items.flatMap((item): StorageItem[] => {
+    const now = rows.get(item.id);
+    rows.delete(item.id);
+    if (now) return [now];
+    if (!input.itemIds.has(item.id) || item.cleared) return [item];
+    if (item.id !== cleared?.itemId) return [];
+    return [{ ...item, cleared: { freedBytes: cleared.freedBytes } }];
+  });
   return {
     ...report,
-    categories: report.categories.map((category) => ({
-      ...category,
-      lines: category.lines.map((line) => {
-        const now = lines.get(line.id);
-        return now ? publicLine(now) : line;
-      }),
-    })),
-    items: [
-      ...report.items.filter((item) => !oldItemIds.has(item.id)),
-      ...described.items.map(({ item }) => item),
-    ].sort((left, right) => (right.bytes ?? 0) - (left.bytes ?? 0)),
+    categories: report.categories.flatMap((category): StorageCategory[] => {
+      const lines = [
+        ...category.lines.filter((line) => line.id !== REST && !input.lineIds.has(line.id)),
+        ...described.lines.filter((line) => line.category === category.id).map(publicLine),
+      ].sort((left, right) => (right.bytes ?? -1) - (left.bytes ?? -1));
+      const all = [...lines, ...category.lines.filter((line) => line.id === REST)];
+      return all.length === 0 ? [] : [{ ...category, lines: all, bytes: total(all) }];
+    }),
+    // A row keeps its place, unless a new one has to find its own.
+    items:
+      rows.size === 0
+        ? items
+        : [...items, ...rows.values()].sort(
+            (left, right) => (right.bytes ?? 0) - (left.bytes ?? 0),
+          ),
   };
 }
 

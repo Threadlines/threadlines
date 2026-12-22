@@ -61,6 +61,7 @@ describe("folders that are only shown", () => {
         clear({
           itemId: "agent:claude",
           partIds: null,
+          paths: [],
           sizes: new Map(),
           progress: () => Effect.void,
         }),

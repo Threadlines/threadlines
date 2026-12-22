@@ -213,6 +213,81 @@ describe("clearing", () => {
     }),
   );
 
+  it.effect("looks at a source again when its rows share files", () =>
+    Effect.gen(function* () {
+      const disk = { packages: 40, rest: 20, partial: false };
+      const seen: Array<number | null | undefined> = [];
+      const trees: StorageSource = {
+        id: "worktrees",
+        collect: Effect.sync(() => {
+          const { packages, rest, partial } = disk;
+          const row = (id: string, mb: number) => ({
+            item: { id, group: "safe", title: id, detail: "", bytes: mb * MB, parts: [] } as const,
+            lineIds: [],
+          });
+          const line = (id: string, mb: number) =>
+            ({ id, category: "worktrees", title: id, bytes: mb * MB }) as const;
+          return {
+            partial,
+            requests: [{ key: "tree", path: "/tree", count: "freed" }],
+            describe: () => ({
+              lines: [
+                ...(packages > 0 ? [line("packages", packages)] : []),
+                ...(rest > 0 ? [line("others", rest)] : []),
+              ],
+              items: [
+                ...(packages > 0 ? [row("build", packages)] : []),
+                ...(rest > 0 ? [row("idle", packages + rest)] : []),
+              ],
+            }),
+            clear: ({ itemId, sizes }) =>
+              Effect.sync((): ClearOutcome => {
+                const before = sizes.get("tree")!;
+                seen.push(before.bytes);
+                const freed = itemId === "build" ? packages : packages + rest;
+                disk.packages = 0;
+                if (itemId === "idle") disk.rest = 0;
+                const bytes = before.bytes! - freed * MB;
+                return {
+                  status: "done",
+                  freedBytes: freed * MB,
+                  sizes: new Map([["tree", { ...before, bytes }]]),
+                };
+              }),
+          };
+        }),
+      };
+      const { jobs, scanned, until } = yield* setUp([{ id: "tree", mb: 60 }], { sources: [trees] });
+      const { scanId } = yield* scanned;
+      const cleared = (itemId: string) =>
+        jobs.run({ scanId, requestId: itemId, items: [{ itemId }] }).pipe(
+          Effect.andThen(until(({ job }) => job?.requestId === itemId && job.finishedAt !== null)),
+          Effect.map(({ report }) => ({
+            rows: report?.items.map((item) => [
+              item.id,
+              item.bytes! / MB,
+              item.cleared !== undefined,
+            ]),
+            lines: report?.categories[0]?.lines.map(({ id, bytes }) => [id, bytes! / MB]),
+          })),
+        );
+      assert.deepStrictEqual(yield* cleared("build"), {
+        rows: [
+          ["idle", 20, false],
+          ["build", 40, true],
+        ],
+        lines: [["others", 20]],
+      });
+      // Git's list can't be read just now, which is no sign that a row is gone.
+      disk.partial = true;
+      assert.deepStrictEqual((yield* cleared("idle")).rows, [
+        ["idle", 20, true],
+        ["build", 40, true],
+      ]);
+      assert.deepStrictEqual(seen, [60 * MB, 20 * MB]);
+    }),
+  );
+
   it.effect("runs a request once, however often it is sent", () =>
     Effect.gen(function* () {
       let runs = 0;

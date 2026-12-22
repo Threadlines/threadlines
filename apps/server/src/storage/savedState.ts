@@ -29,8 +29,11 @@ export const SavedReport = Schema.Struct({
   sizes: Schema.Record(Schema.String, Size),
   /** The lines each row shrinks when it is cleared. */
   itemLines: Schema.Record(Schema.String, Schema.Array(Schema.String)),
-  /** Which source each row came from. */
+  /** The folders behind a row, for the rows that name them. */
+  itemPaths: Schema.Record(Schema.String, Schema.Array(Schema.String)),
+  /** Which source each row and each line came from. */
   itemSources: Schema.Record(Schema.String, Schema.String),
+  lineSources: Schema.Record(Schema.String, Schema.String),
 });
 export type SavedReport = typeof SavedReport.Type;
 
