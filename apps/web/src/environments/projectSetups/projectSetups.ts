@@ -425,6 +425,9 @@ export async function startProjectSetup(
     primaryRemoteName: plan.sourceInfo.primaryRemoteName,
     protocol: plan.protocol,
     scripts: plan.sourceInfo.scripts,
+    ...(plan.sourceInfo.worktreeVariables !== undefined
+      ? { worktreeVariables: plan.sourceInfo.worktreeVariables }
+      : {}),
     destinationPath: plan.destinationPath,
     files,
     ...(plan.sourceInfo.sizeBytes !== undefined

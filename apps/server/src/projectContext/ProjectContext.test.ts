@@ -33,6 +33,7 @@ import { ProjectionThreadRepository } from "../persistence/Services/ProjectionTh
 import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
 import { ProjectInstructions } from "../provider/Services/ProjectInstructions.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { WorktreePorts } from "../worktreePorts/WorktreePorts.ts";
 import { ProjectBriefRepositoryLive } from "./ProjectBriefRepository.ts";
 import { ProjectContext, ProjectContextLive } from "./ProjectContext.ts";
 import { ProjectNoteRepositoryLive } from "./ProjectNoteRepository.ts";
@@ -46,6 +47,15 @@ const testLayer = Layer.mergeAll(ProjectContextLive, ProjectInstructionsLive).pi
   Layer.provideMerge(ProjectionProjectRepositoryLive),
   Layer.provideMerge(ProjectionThreadRepositoryLive),
   Layer.provideMerge(ProjectionTurnRepositoryLive),
+  Layer.provideMerge(
+    Layer.mock(WorktreePorts)({
+      agentSetupFor: ({ projectId, portsOnly }) =>
+        Effect.succeed({
+          environment: {},
+          instruction: `${projectId} ${portsOnly === true ? "ports only" : "variables"}`,
+        }),
+    }),
+  ),
   Layer.provideMerge(SqlitePersistenceMemory),
 );
 
@@ -285,6 +295,17 @@ layer("ProjectContext", (it) => {
         assert.include((yield* instructionsFor(roomAgent)) ?? "", "Secret plans.");
         assert.strictEqual(yield* instructionsFor(fenced), undefined);
         assert.strictEqual(yield* instructionsFor(general), undefined);
+
+        // The worktree's ports go by the same lines.
+        const { worktreeSetup } = yield* ProjectInstructions;
+        const portsFor = (sessionKey: ThreadId) =>
+          Effect.map(
+            worktreeSetup!({ sessionKey, cwd: "/tmp/worktree" }),
+            (setup) => setup?.instruction ?? null,
+          );
+        assert.strictEqual(yield* portsFor(roomAgent), `${projectId} variables`);
+        assert.strictEqual(yield* portsFor(fenced), `${projectId} ports only`);
+        assert.strictEqual(yield* portsFor(general), null);
 
         const sideOpen = sideSessionKey(
           open,
@@ -605,6 +626,10 @@ layer("ProjectContext", (it) => {
       assert.strictEqual(yield* lookup.isGeneralChat!(workspaceThread), false);
       assert.strictEqual(yield* lookup.isGeneralChat!(builtInGeneralThread), true);
       assert.strictEqual(yield* lookup.isGeneralChat!(customGeneralThread), true);
+      const portsFor = (sessionKey: ThreadId) =>
+        lookup.worktreeSetup!({ sessionKey, cwd: "/tmp/worktree" });
+      assert.isNotNull(yield* portsFor(workspaceThread));
+      assert.isNull(yield* portsFor(customGeneralThread));
       assert.strictEqual(
         yield* lookup.isGeneralChat!(
           participantSessionKey(

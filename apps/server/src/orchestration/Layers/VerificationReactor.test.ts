@@ -48,6 +48,7 @@ import {
   type VerificationExecResult,
 } from "../../verification/VerificationRunner.ts";
 import { WorkspaceEntries } from "../../workspace/Services/WorkspaceEntries.ts";
+import { WorktreePorts } from "../../worktreePorts/WorktreePorts.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { makeVerificationReactor } from "./VerificationReactor.ts";
@@ -214,6 +215,8 @@ interface HarnessOptions {
   /** What differs between the files of any two snapshots, and which of it the first commit has. */
   readonly changedPaths?: ReadonlyArray<string>;
   readonly committedPaths?: ReadonlyArray<string>;
+  /** The variables a command in a worktree gets. */
+  readonly worktreeEnvironment?: Record<string, string>;
 }
 
 const CODE: CodeSnapshot = { tree: "tree-1", headCommit: "commit-1" };
@@ -338,6 +341,10 @@ const makeHarness = (options: HarnessOptions = {}) =>
           }),
       }),
       Layer.mock(WorkspaceEntries)({ invalidate: () => Effect.void }),
+      Layer.mock(WorktreePorts)({
+        environmentFor: ({ cwd }) =>
+          Effect.succeed(cwd === options.movedTo ? (options.worktreeEnvironment ?? {}) : {}),
+      }),
       Layer.mock(VcsStatusBroadcaster)({ refreshLocalStatus: () => Effect.succeed({} as never) }),
     );
 
@@ -900,6 +907,7 @@ describe("VerificationReactor", () => {
         const [checkpoint] = makeThread().checkpoints;
         const h = yield* makeHarness({
           movedTo: "/tmp/moved",
+          worktreeEnvironment: { PORT: "20010" },
           thread: makeThread({
             effectiveCwd: "/tmp/moved/src",
             // The thread's own checkout, which shows no edits.
@@ -911,7 +919,9 @@ describe("VerificationReactor", () => {
         yield* h.reactor.ensureTurnVerified(THREAD, TURN_1);
         yield* h.reactor.drain;
 
-        expect(h.runnerCalls.map((call) => call.cwd)).toEqual(input.checked ? ["/tmp/moved"] : []);
+        expect(h.runnerCalls.map((call) => [call.cwd, call.env?.PORT])).toEqual(
+          input.checked ? [["/tmp/moved", "20010"]] : [],
+        );
         expect(h.dispatched[0]).toMatchObject(
           input.checked
             ? { type: "thread.verification.start", run: { cwd: "/tmp/moved" } }

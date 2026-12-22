@@ -714,6 +714,10 @@ export interface WsRpcClient {
     /** Unsubscribing stops the command. It never runs again by itself. */
     readonly tryCommand: RpcInputStreamMethod<typeof WS_METHODS.projectChecksTry>;
   };
+  /** A project's own ports in each worktree, on servers reporting `worktreePorts`. */
+  readonly worktreePorts: {
+    readonly inspect: RpcUnaryMethod<typeof WS_METHODS.worktreePortsInspect>;
+  };
   /**
    * Setting up a project on another computer,
    * on servers whose descriptor reports `projectSetup`: `source` and
@@ -1872,6 +1876,13 @@ export function createWsRpcClient(transport: WsTransport): WsRpcClient {
           resubscribe: false,
           ...(options?.onComplete ? { onComplete: options.onComplete } : {}),
         }),
+    },
+    worktreePorts: {
+      inspect: (input) =>
+        transport.requestWithReconnectRetry(
+          (client) => client[WS_METHODS.worktreePortsInspect](input),
+          { label: WS_METHODS.worktreePortsInspect },
+        ),
     },
     // Every call here is safe to send again: the reads are pure, a start is
     // the same job for the same setupId, and cancel and dismiss repeat as

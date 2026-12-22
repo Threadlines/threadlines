@@ -3662,9 +3662,22 @@ describe("side arrivals on the real list", () => {
     const failures = new Set<string>();
     const points: number[] = [];
     let moves = 0;
+    // What the list and the box were doing, for a failure only CI shows.
+    const states: string[] = [];
     const sample = () => {
       points.push(work.getBoundingClientRect().top);
       times.push(Number(document.timeline.currentTime));
+      const state = JSON.stringify({
+        toEnd: list.scrollHeight - list.clientHeight - list.scrollTop,
+        list: list.clientHeight,
+        content: list.scrollHeight,
+        box: box()?.getBoundingClientRect().height,
+        pointed: box()?.matches(":hover"),
+        jump: document.querySelector("[data-side-bottom]") !== null,
+        flights: document.querySelectorAll("[data-side-flight]").length,
+        rises: document.getAnimations().filter((a) => a.id === "side-rise").length,
+      });
+      if (!states.at(-1)?.endsWith(state)) states.push(times.at(-1) + " " + state);
       const bounds = list.getBoundingClientRect();
       for (const clone of document.querySelectorAll<HTMLElement>("[data-side-flight]")) {
         const target = list.querySelector<HTMLElement>(
@@ -3740,7 +3753,7 @@ describe("side arrivals on the real list", () => {
       stopWatchers.delete(end);
       expect(points.length).toBeGreaterThan(10);
       expect([...failures]).toEqual([]);
-      expect(moves).toBeGreaterThan(0);
+      expect(moves, [points.join(), times.join(), ...states].join("\n")).toBeGreaterThan(0);
       return { points, times };
     };
   }

@@ -60,9 +60,21 @@ export function nextProjectScriptId(name: string, existingIds: Iterable<string>)
   return `${baseId}-${Date.now()}`.slice(0, MAX_SCRIPT_ID_LENGTH);
 }
 
-export function primaryProjectScript(scripts: ProjectScript[]): ProjectScript | null {
-  const regular = scripts.find((script) => !script.runOnWorktreeCreate);
-  return regular ?? scripts[0] ?? null;
+/**
+ * The action behind the one-click Run button: the one last run, or the first.
+ * Never the cleanup script, which would stop what the worktree is using.
+ */
+export function primaryProjectScript(
+  scripts: ReadonlyArray<ProjectScript>,
+  preferredId: string | null = null,
+): ProjectScript | null {
+  const runnable = scripts.filter((script) => script.runOnWorktreeDelete !== true);
+  return (
+    runnable.find((script) => script.id === preferredId) ??
+    runnable.find((script) => !script.runOnWorktreeCreate) ??
+    runnable[0] ??
+    null
+  );
 }
 
 /** What Set up checks saves. */

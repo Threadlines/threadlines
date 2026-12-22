@@ -8,6 +8,8 @@ import type { RuntimeMode, ThreadId } from "@threadlines/contracts";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 
+import type { WorktreeAgentSetup } from "../../worktreePorts/WorktreePorts.ts";
+
 export interface ProjectInstructionsShape {
   /**
    * The text for the session `sessionKey` (a thread's, a room agent's, or a
@@ -27,6 +29,15 @@ export interface ProjectInstructionsShape {
    * tool grants like `deviceTools` are never restored on recovery). Never fails.
    */
   readonly isGeneralChat?: (sessionKey: ThreadId) => Effect.Effect<boolean>;
+  /**
+   * The ports of the worktree at `cwd`, for the session `sessionKey` about to
+   * start there. Null outside a worktree, and for a side answer, which starts
+   * no servers. Never fails.
+   */
+  readonly worktreeSetup?: (input: {
+    readonly sessionKey: ThreadId;
+    readonly cwd: string;
+  }) => Effect.Effect<WorktreeAgentSetup | null>;
 }
 
 export class ProjectInstructions extends Context.Service<

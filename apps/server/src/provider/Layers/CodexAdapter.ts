@@ -117,6 +117,7 @@ import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogg
 import { initializeCodexAppServerClient, makeCodexAppServerClient } from "./CodexProvider.ts";
 import { holdLaunchGate, type LaunchGate } from "../managedRuntime/LaunchGate.ts";
 import { makeAgentProcessLedger } from "../agentProcessLedger.ts";
+import { sessionEnvironment } from "../sessionEnvironment.ts";
 import { makeStandbyRegistry } from "../standbyWarmUp.ts";
 import { mcpRoomEndpointUrl } from "../../mcp/McpHttpServer.ts";
 import { roomSideKindOf, roomToolsFor } from "../../mcp/roomToolAccess.ts";
@@ -3581,12 +3582,14 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     readonly commandRequests: boolean;
     readonly deviceTools: boolean;
     readonly computerTools: boolean;
+    readonly worktreeEnvironment: Readonly<Record<string, string>> | undefined;
   }) =>
     fileSystem.realPath(input.cwd).pipe(
       Effect.orElseSucceed(() => input.cwd),
       Effect.map((realCwd) =>
         JSON.stringify({
           realCwd,
+          worktreeEnvironment: input.worktreeEnvironment ?? {},
           runtimeMode: input.runtimeMode,
           extensionsGeneration: input.extensionsGeneration,
           binaryPath: codexConfig.binaryPath,
@@ -3826,7 +3829,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           serverPort: serverConfig.port,
           cwd: input.cwd ?? process.cwd(),
           binaryPath: codexConfig.binaryPath,
-          ...(options?.environment ? { environment: options.environment } : {}),
+          ...sessionEnvironment(options?.environment, input.worktreeEnvironment),
           ...(sideAnswer !== undefined
             ? {
                 homePath: sideAnswer.home.homePath,
@@ -3909,6 +3912,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 commandRequests: runtimeInput.commandRequests === true,
                 deviceTools: runtimeInput.deviceTools === true,
                 computerTools: runtimeInput.computerTools === true,
+                worktreeEnvironment: input.worktreeEnvironment,
               })
             : undefined;
         const standbyLaunch = standbyLaunches.get(input.threadId);
@@ -5704,6 +5708,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         commandRequests,
         deviceTools,
         computerTools,
+        worktreeEnvironment: input.worktreeEnvironment,
       });
       const standbyRuntimeInput: CodexSessionRuntimeOptions = {
         threadId: input.threadId,
@@ -5711,7 +5716,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         serverPort: serverConfig.port,
         cwd,
         binaryPath: codexConfig.binaryPath,
-        ...(options?.environment ? { environment: options.environment } : {}),
+        ...sessionEnvironment(options?.environment, input.worktreeEnvironment),
         ...(codexConfig.homePath ? { homePath: codexConfig.homePath } : {}),
         ...(roomTools ? { roomTools: true } : {}),
         ...(guideTools ? { guideTools: true } : {}),

@@ -21,6 +21,7 @@ import {
   isWorktreeBranchDeletable,
   isWorktreeSafeToDelete,
   isWorktreeSnapshotBlockError,
+  worktreeCleanupScriptFailure,
   summarizeWorktreeSelection,
   type WorktreeCleanupRow,
 } from "./worktreeCleanup";
@@ -544,6 +545,25 @@ describe("describeWorktreeRemovalError", () => {
         gitError("fatal: working trees containing submodules cannot be moved or removed"),
       ),
     ).toBe("Working trees containing submodules cannot be moved or removed.");
+  });
+
+  it("says in full why the cleanup script kept the worktree", () => {
+    const detail = `The cleanup script "${"Stop the database and ".repeat(6)}" timed out after 2 minutes, so the worktree wasn't deleted.`;
+    const error = new GitCommandError({
+      operation: "WorktreeCleanupScripts.remove",
+      command: "docker compose down",
+      cwd: "/repo/.worktrees/feature",
+      detail,
+      cleanupScriptFailed: {
+        scriptName: "Stop database",
+        exitCode: null,
+        timedOut: true,
+        outputTail: "timed out waiting for the container",
+      },
+    });
+    expect(describeWorktreeRemovalError(error)).toBe(detail);
+    expect(worktreeCleanupScriptFailure(error)?.timedOut).toBe(true);
+    expect(worktreeCleanupScriptFailure(gitError("fatal: no"))).toBeNull();
   });
 });
 

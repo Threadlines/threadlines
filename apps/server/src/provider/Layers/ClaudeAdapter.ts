@@ -10482,6 +10482,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       computerStandbyKey(input.computerTools === true),
       input.codeMode === true,
       input.promptSuggestions !== false,
+      input.worktreeEnvironment ?? {},
     ]);
 
   // Parking follows the same launch path as a cold query up to the point
@@ -10588,6 +10589,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       const artifacts = input.artifacts === true && agentPages;
       const sdkEnvironment = {
         ...withUsualCommandLookup(claudeEnvironment),
+        ...input.worktreeEnvironment,
         ...(artifacts ? CLAUDE_ARTIFACT_ENVIRONMENT : CLAUDE_ARTIFACT_OFF_ENVIRONMENT),
         ...CLAUDE_STARTUP_FAILURE_RESULTS_ENVIRONMENT,
       };

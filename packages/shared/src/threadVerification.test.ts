@@ -11,7 +11,12 @@ import {
 } from "@threadlines/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { restoreClearedChecks, verifyProjectScripts } from "./projectScripts.ts";
+import {
+  cleanupProjectScript,
+  keepCleanupScript,
+  restoreClearedChecks,
+  verifyProjectScripts,
+} from "./projectScripts.ts";
 import {
   MAX_VERIFICATION_RUNS_PER_THREAD,
   VERIFICATION_UI_OUTPUT_MAX_CHARS,
@@ -575,5 +580,31 @@ describe("provenCode", () => {
     ]) {
       expect(provenCode(run)).toBeNull();
     }
+  });
+});
+
+describe("keepCleanupScript", () => {
+  const script = (id: string, runOnWorktreeDelete?: boolean): ProjectScript => ({
+    id,
+    name: id,
+    command: `run ${id}`,
+    icon: "play",
+    runOnWorktreeCreate: false,
+    ...(runOnWorktreeDelete !== undefined ? { runOnWorktreeDelete } : {}),
+  });
+  const kept = (before: ReadonlyArray<ProjectScript>, after: ReadonlyArray<ProjectScript>) =>
+    cleanupProjectScript(keepCleanupScript(before, after))?.id;
+
+  it("keeps the cleanup script when an older app saves the scripts without saying", () => {
+    const before = [script("dev"), script("stop-db", true)];
+    expect(kept(before, [script("dev"), script("stop-db")])).toBe("stop-db");
+    // The older app deleted it.
+    expect(kept(before, [script("dev")])).toBeUndefined();
+  });
+
+  it("does what a newer app says", () => {
+    const before = [script("dev", false), script("stop-db", true)];
+    expect(kept(before, [script("dev", false), script("stop-db", false)])).toBeUndefined();
+    expect(kept(before, [script("dev", true), script("stop-db", false)])).toBe("dev");
   });
 });

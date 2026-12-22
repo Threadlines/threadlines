@@ -54,6 +54,12 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import { TerminalManager } from "../terminal/Services/Manager.ts";
 import { StandbyWorktreePool } from "./StandbyWorktreePool.ts";
 import { VcsStatusBroadcaster } from "./VcsStatusBroadcaster.ts";
+import {
+  type CleanupScriptRun,
+  isFromCleanupScript,
+  WorktreeCleanupScripts,
+  type WorktreeRemovalAttempt,
+} from "./WorktreeCleanupScripts.ts";
 import { resolveLinkedWorktreeAdminDir } from "./worktreeRoots.ts";
 
 const DEFAULT_INITIAL_DELAY_MS = 5 * 60 * 1_000;
@@ -178,8 +184,10 @@ async function readWorktreeActivityTimestampsMs(
   return timestamps;
 }
 
-function classifySkipReasonFromError(error: GitCommandError): string | null {
-  const detail = error.detail;
+function classifySkipReason(detail: string): string | null {
+  if (/cleanup script/iu.test(detail)) {
+    return null;
+  }
   if (/submodules/iu.test(detail)) {
     return "Contains initialized submodules; remove manually if no longer needed.";
   }
@@ -216,6 +224,7 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
     const providerService = yield* Effect.serviceOption(ProviderService);
     const vcsStatusBroadcaster = yield* Effect.serviceOption(VcsStatusBroadcaster);
     const schedules = yield* Effect.serviceOption(ScheduledTaskRepository);
+    const cleanupScripts = yield* Effect.serviceOption(WorktreeCleanupScripts);
     const storageChecksPerSweep =
       options?.storageChecksPerSweep ?? DEFAULT_STORAGE_CHECKS_PER_SWEEP;
     // Checked since every candidate last had a turn, so ones that keep failing
@@ -932,7 +941,9 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
           const readSettings = serverSettings.getSettings.pipe(
             Effect.mapError((e) => makeCleanupError(input.operation, ".", String(e))),
           );
-          const beforeRemove = (): Effect.Effect<void, GitCommandError> =>
+          const beforeRemove = (
+            scriptRun: CleanupScriptRun | undefined,
+          ): Effect.Effect<void, GitCommandError> =>
             Effect.gen(function* () {
               const latestOwnership = yield* readBlockingOwnership(
                 `${input.operation}.beforeRemove`,
@@ -978,7 +989,12 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
                 blockingOwnerRealPaths: latestOwnership.ownerRealPaths,
                 defaultBranchName: entry.candidate.baseBranchName,
                 cleanIncludingIgnored: true,
-                activityTimestamps: latestActivityTimestamps,
+                activityTimestamps:
+                  latestActivityTimestamps === null || scriptRun === undefined
+                    ? latestActivityTimestamps
+                    : latestActivityTimestamps.filter(
+                        (stamp) => !isFromCleanupScript(stamp, scriptRun),
+                      ),
                 olderThanDays: input.olderThanDays,
                 deleteBranch: input.deleteBranch,
                 nowMs: latestNowMs,
@@ -1012,8 +1028,8 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
               }
             });
 
-          const removalResult = yield* gitWorkflow
-            .removeWorktree({
+          const removeWorktree = ({ beforeDelete, scriptRun }: WorktreeRemovalAttempt) =>
+            gitWorkflow.removeWorktree({
               cwd: entry.project.workspaceRoot,
               path: entry.candidate.path,
               force: false,
@@ -1021,11 +1037,22 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
               saveSnapshot: true,
               requireCleanIncludingIgnored: true,
               allowRebuildable: input.allowRebuildable,
-              beforeRemove,
+              beforeRemove: () => beforeRemove(scriptRun),
+              ...(beforeDelete !== undefined ? { beforeDelete } : {}),
               ...(entry.storeForThread ? { storeForThread: entry.storeForThread } : {}),
               ...(deleteBranchName !== undefined ? { deleteBranchName } : {}),
-            })
-            .pipe(Effect.result);
+            });
+          // A stored worktree comes back, so it keeps its ports.
+          const removalResult = yield* (
+            Option.isSome(cleanupScripts) && !entry.storeForThread
+              ? cleanupScripts.value.remove({
+                  worktreePath: entry.candidate.path,
+                  unusedSinceMs: Date.parse(entry.candidate.lastActivityAt),
+                  retryFailedScript: input.paths !== undefined,
+                  removeWorktree,
+                })
+              : removeWorktree({})
+          ).pipe(Effect.result);
 
           if (removalResult._tag === "Success") {
             removedCount += 1;
@@ -1043,7 +1070,9 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
               }
             }
           } else {
-            const skipReason = classifySkipReasonFromError(removalResult.failure);
+            const { failure } = removalResult;
+            const detail = "detail" in failure ? failure.detail : failure.message;
+            const skipReason = classifySkipReason(detail);
             if (skipReason !== null) {
               skipped.push({
                 projectTitle: entry.candidate.projectTitle,
@@ -1054,7 +1083,7 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
               failed.push({
                 projectTitle: entry.candidate.projectTitle,
                 path: entry.candidate.path,
-                reason: removalResult.failure.detail || removalResult.failure.message,
+                reason: detail || failure.message,
               });
             }
           }

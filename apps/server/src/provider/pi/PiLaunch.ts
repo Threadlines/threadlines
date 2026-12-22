@@ -364,6 +364,8 @@ export interface PiToolServer {
 export function piProcessEnvironment(input: {
   readonly instanceEnvironment: ProviderInstanceEnvironment | undefined;
   readonly baseEnv?: NodeJS.ProcessEnv;
+  /** The ports of the worktree the chat is in. */
+  readonly worktreeEnvironment?: Readonly<Record<string, string>>;
   /** Only for chat processes. */
   readonly extension?: {
     readonly access: PiAccessLevel;
@@ -384,6 +386,7 @@ export function piProcessEnvironment(input: {
       input.instanceEnvironment,
       input.extension ? withNonInteractiveAgentGitEnv(base) : base,
     ),
+    ...input.worktreeEnvironment,
     // Threadlines offers updates itself; Pi's own check is a network call per start.
     PI_SKIP_VERSION_CHECK: "1",
   };

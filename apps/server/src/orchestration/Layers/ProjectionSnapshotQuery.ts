@@ -49,6 +49,7 @@ import {
   SideTurnId,
   ProjectId,
   ThreadId,
+  WorktreeVariables,
   ThreadParticipantId,
   EMPTY_AGENT_REQUEST_STATE,
   EMPTY_CHILD_REQUEST_STATE,
@@ -178,6 +179,7 @@ const ProjectionProjectDbRowSchema = ProjectionProject.mapFields(
     defaultModelSelection: Schema.NullOr(Schema.fromJsonString(ModelSelection)),
     scripts: Schema.fromJsonString(Schema.Array(ProjectScript)),
     phoneAlertsMuted: Schema.BooleanFromBit,
+    worktreeVariables: Schema.fromJsonString(WorktreeVariables),
   }),
 );
 const ProjectionProjectCatalogDbRowSchema = Schema.Struct({
@@ -887,6 +889,7 @@ function mapProjectShellRow(
     defaultModelSelection: row.defaultModelSelection,
     scripts: row.scripts,
     ...(row.phoneAlertsMuted ? { phoneAlertsMuted: true } : {}),
+    ...(row.worktreeVariables.length > 0 ? { worktreeVariables: row.worktreeVariables } : {}),
     ...((row.leadThreadId ?? null) !== null ? { leadThreadId: row.leadThreadId } : {}),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -1022,6 +1025,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           default_model_selection_json AS "defaultModelSelection",
           scripts_json AS "scripts",
           phone_alerts_muted AS "phoneAlertsMuted",
+          worktree_variables_json AS "worktreeVariables",
           lead_thread_id AS "leadThreadId",
           created_at AS "createdAt",
           updated_at AS "updatedAt",
@@ -2047,6 +2051,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           default_model_selection_json AS "defaultModelSelection",
           scripts_json AS "scripts",
           phone_alerts_muted AS "phoneAlertsMuted",
+          worktree_variables_json AS "worktreeVariables",
           lead_thread_id AS "leadThreadId",
           created_at AS "createdAt",
           updated_at AS "updatedAt",
@@ -2072,6 +2077,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           default_model_selection_json AS "defaultModelSelection",
           scripts_json AS "scripts",
           phone_alerts_muted AS "phoneAlertsMuted",
+          worktree_variables_json AS "worktreeVariables",
           lead_thread_id AS "leadThreadId",
           created_at AS "createdAt",
           updated_at AS "updatedAt",
@@ -3327,6 +3333,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
                 defaultModelSelection: row.defaultModelSelection,
                 scripts: row.scripts,
                 ...(row.phoneAlertsMuted ? { phoneAlertsMuted: true } : {}),
+                ...(row.worktreeVariables.length > 0
+                  ? { worktreeVariables: row.worktreeVariables }
+                  : {}),
                 ...((row.leadThreadId ?? null) !== null ? { leadThreadId: row.leadThreadId } : {}),
                 createdAt: row.createdAt,
                 updatedAt: row.updatedAt,
@@ -3749,6 +3758,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         defaultModelSelection: row.defaultModelSelection,
         scripts: row.scripts,
         ...(row.phoneAlertsMuted ? { phoneAlertsMuted: true } : {}),
+        ...(row.worktreeVariables.length > 0 ? { worktreeVariables: row.worktreeVariables } : {}),
         ...((row.leadThreadId ?? null) !== null ? { leadThreadId: row.leadThreadId } : {}),
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,
@@ -4823,6 +4833,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
                     defaultModelSelection: option.value.defaultModelSelection,
                     scripts: option.value.scripts,
                     ...(option.value.phoneAlertsMuted ? { phoneAlertsMuted: true } : {}),
+                    ...(option.value.worktreeVariables.length > 0
+                      ? { worktreeVariables: option.value.worktreeVariables }
+                      : {}),
                     ...((option.value.leadThreadId ?? null) !== null
                       ? { leadThreadId: option.value.leadThreadId }
                       : {}),

@@ -59,6 +59,7 @@ const SCRIPTS = [
     runOnWorktreeCreate: true,
   },
 ];
+const WORKTREE_VARIABLES = [{ name: "PORT", value: "{port}" }];
 
 /**
  * An origin, the project's computer (`a`: ignored files of every kind, a
@@ -122,6 +123,7 @@ function testLayer(
                     title: "App",
                     workspaceRoot: repos.a,
                     scripts: SCRIPTS,
+                    worktreeVariables: WORKTREE_VARIABLES,
                   } as never)
                 : Option.none(),
             ),
@@ -221,6 +223,9 @@ describe("ProjectSetups", () => {
           primaryRemoteName: answer.primaryRemoteName,
           protocol: "other",
           scripts: answer.scripts,
+          ...(answer.worktreeVariables !== undefined
+            ? { worktreeVariables: answer.worktreeVariables }
+            : {}),
           ...(answer.brief !== undefined ? { brief: answer.brief } : {}),
           destinationPath: destination,
           files,
@@ -253,6 +258,7 @@ describe("ProjectSetups", () => {
         const meta = dispatched.find((command) => command.type === "project.meta.update");
         assert(meta?.type === "project.meta.update");
         assert.deepEqual(meta.scripts, SCRIPTS);
+        assert.deepEqual(meta.worktreeVariables, WORKTREE_VARIABLES);
         assert.deepEqual(adoptedBriefs, [[created[0].projectId, "Use pnpm."]]);
 
         // The same start again is the same job.

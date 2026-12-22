@@ -49,6 +49,21 @@ describe("projectScripts helpers", () => {
     expect(setupProjectScript(scripts)?.id).toBe("setup");
   });
 
+  it("never picks the cleanup script as the one to run", () => {
+    const cleanup = {
+      id: "stop-db",
+      name: "Stop database",
+      command: "docker compose down",
+      icon: "configure" as const,
+      runOnWorktreeCreate: false,
+      runOnWorktreeDelete: true,
+    };
+    const dev = { ...cleanup, id: "dev", runOnWorktreeDelete: false };
+
+    expect(primaryProjectScript([cleanup, dev], "stop-db")?.id).toBe("dev");
+    expect(primaryProjectScript([cleanup], "stop-db")).toBeNull();
+  });
+
   it("sets up a check and its install step together, reusing an action with the same command", () => {
     const scripts = [
       {

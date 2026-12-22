@@ -1,3 +1,4 @@
+import { scopeProjectRef } from "@threadlines/client-runtime";
 import type {
   EnvironmentId,
   ProjectId,
@@ -5,6 +6,7 @@ import type {
   VcsWorktreeStatus,
 } from "@threadlines/contracts";
 import { areFilesystemPathsEqual } from "@threadlines/shared/path";
+import { cleanupProjectScript } from "@threadlines/shared/projectScripts";
 import {
   findWorktreeBlockingThreads,
   type WorktreeUsageThread,
@@ -28,7 +30,7 @@ import {
   vcsRestoreWorktreeSnapshotMutationOptions,
 } from "~/lib/gitReactQuery";
 import { cn } from "~/lib/utils";
-import { selectThreadsForEnvironment, useStore } from "~/store";
+import { selectProjectByRef, selectThreadsForEnvironment, useStore } from "~/store";
 import {
   buildWorktreeDisplayLabels,
   classifyWorktreesForCleanup,
@@ -40,6 +42,7 @@ import {
   isWorktreeSafeToDelete,
   isWorktreeSnapshotBlockError,
   summarizeWorktreeSelection,
+  worktreeCleanupScriptFailure,
   type WorktreeCleanupRow,
 } from "~/worktreeCleanup";
 import { RelativeTimeLabel } from "../RelativeTimeLabel";
@@ -264,13 +267,23 @@ export function BranchMenuCleanupItem({
   );
 }
 
+/** Checks a removal leaves out because the user chose to delete past them. */
+interface RemovalOverrides {
+  readonly saveSnapshot?: false;
+  readonly skipCleanupScript?: true;
+}
+
 type WorktreeCleanupProgress =
   | { readonly status: "deleting" }
   | { readonly status: "deleted" }
   | {
       readonly status: "failed";
       readonly message: string;
-      readonly snapshotBlocked?: boolean;
+      /** The end of the cleanup script's output, when that is what failed. */
+      readonly output?: string | null;
+      /** What the user can choose to leave out, and what earlier tries left out already. */
+      readonly blockedBy: "snapshot" | "cleanup-script" | null;
+      readonly overrides: RemovalOverrides;
     };
 
 type BusySnapshotState = {
@@ -324,6 +337,16 @@ export function WorktreeCleanupDialogBody({
     target.environmentId,
     "worktreeRemoveDeleteBranch",
   );
+  const runsCleanupScripts = useConnectedComputerCapability(target.environmentId, "worktreePorts");
+  const projectScripts = useStore((state) =>
+    target.projectId == null
+      ? undefined
+      : selectProjectByRef(state, scopeProjectRef(target.environmentId, target.projectId))?.scripts,
+  );
+  const cleanupScript =
+    runsCleanupScripts && projectScripts !== undefined
+      ? cleanupProjectScript(projectScripts)
+      : null;
   // A mutation per worktree, so a pull in one being removed waits for it.
   const { mutateAsync: removeWorktree } = useMutation(
     gitRemoveWorktreeMutationOptions({ environmentId: target.environmentId }),
@@ -571,7 +594,7 @@ export function WorktreeCleanupDialogBody({
 
   const removeRows = async (
     targets: readonly WorktreeCleanupRow[],
-    options?: { readonly saveSnapshot?: boolean },
+    overrides: RemovalOverrides = {},
   ) => {
     if (isRunning || busySnapshot !== null || targets.length === 0) {
       return;
@@ -612,19 +635,26 @@ export function WorktreeCleanupDialogBody({
             force: true,
             // The row showed its lock and the user ticked it anyway.
             ...(row.lockReason !== null ? { unlock: true } : {}),
-            ...(options?.saveSnapshot === false ? { saveSnapshot: false } : {}),
+            ...overrides,
             ...(shouldDeleteBranch && row.refName !== null
               ? { deleteBranchName: row.refName }
               : {}),
           });
           setProgress((current) => new Map(current).set(row.path, { status: "deleted" }));
         } catch (error) {
+          const scriptFailure = worktreeCleanupScriptFailure(error);
           setProgress((current) =>
             new Map(current).set(row.path, {
               status: "failed",
               message: describeWorktreeRemovalError(error),
-              snapshotBlocked:
-                options?.saveSnapshot !== false && isWorktreeSnapshotBlockError(error),
+              output: scriptFailure?.outputTail ?? null,
+              blockedBy:
+                scriptFailure !== null
+                  ? "cleanup-script"
+                  : overrides.saveSnapshot !== false && isWorktreeSnapshotBlockError(error)
+                    ? "snapshot"
+                    : null,
+              overrides,
             }),
           );
         }
@@ -770,8 +800,33 @@ export function WorktreeCleanupDialogBody({
                         ) : null}
                       </span>
                     </label>
+                    {rowProgress?.status === "failed" && rowProgress.output ? (
+                      <pre className="ms-6 mt-1.5 max-h-28 overflow-auto rounded-md bg-muted/50 px-2 py-1.5 font-mono text-[11px] leading-relaxed break-words whitespace-pre-wrap">
+                        {rowProgress.output}
+                      </pre>
+                    ) : null}
                     {rowProgress?.status === "failed" &&
-                    rowProgress.snapshotBlocked &&
+                    rowProgress.blockedBy === "cleanup-script" &&
+                    !isRunning ? (
+                      <div className="mt-1.5 ps-6">
+                        <Button
+                          aria-label={`Delete ${rowLabel} without running its cleanup script`}
+                          disabled={isSnapshotBusyAny}
+                          onClick={() => {
+                            void removeRows([row], {
+                              ...rowProgress.overrides,
+                              skipCleanupScript: true,
+                            });
+                          }}
+                          size="xs"
+                          variant="destructive-outline"
+                        >
+                          Delete anyway
+                        </Button>
+                      </div>
+                    ) : null}
+                    {rowProgress?.status === "failed" &&
+                    rowProgress.blockedBy === "snapshot" &&
                     !isRunning ? (
                       <div className="mt-1.5 flex items-center gap-1.5 ps-6">
                         {isConfirmingNoSnapshot ? (
@@ -788,7 +843,10 @@ export function WorktreeCleanupDialogBody({
                               aria-label={`Confirm delete ${rowLabel} without snapshot`}
                               disabled={isSnapshotBusyAny}
                               onClick={() => {
-                                void removeRows([row], { saveSnapshot: false });
+                                void removeRows([row], {
+                                  ...rowProgress.overrides,
+                                  saveSnapshot: false,
+                                });
                               }}
                               size="xs"
                               variant="destructive"
@@ -983,6 +1041,11 @@ export function WorktreeCleanupDialogBody({
             {selectedDeletableBranchCount > 0 ? ` (${selectedDeletableBranchCount})` : ""}
           </span>
         </label>
+      ) : null}
+      {!hasRun && !isRunning && cleanupScript !== null && selectedRows.length > 0 ? (
+        <p className="mt-2 px-6 text-xs text-muted-foreground">
+          The cleanup script "{cleanupScript.name}" runs in each worktree before it is deleted.
+        </p>
       ) : null}
       {!hasRun && !isRunning && !isLoading && listError === null && willCaptureRecoverySnapshot ? (
         <p className="mt-2 px-6 text-xs text-muted-foreground">
