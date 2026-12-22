@@ -49,6 +49,13 @@ const HTML_BASE_CSS =
   "html::-webkit-scrollbar{display:none}body{margin:0}code,kbd,pre,samp{font-family:var(--font-mono)}" +
   ":focus-visible{outline:2px solid var(--ring);outline-offset:-2px}[data-tl-zoom]{cursor:zoom-in!important}";
 
+// For a frame sized to its page. A page's own `html,body{height:100%}` (often
+// a project's stylesheet copied into a mockup) ties the page to its frame: with
+// any padding on top it is always taller than the frame, and the two grow each
+// other to the height limit. A body's 100% has nothing to follow once the root
+// is as tall as its content.
+const FIT_CONTENT_CSS = "html:root{height:auto!important;min-height:0!important}";
+
 // Markdown documents: the chat's own reading styles, dense and flat. A
 // document fills its panel in the chat, as the reply around it does; a wider
 // frame (full size) keeps it at the chat's width, centered.
@@ -169,8 +176,11 @@ export function buildAgentPageDocument(input: {
   readonly containScroll?: boolean | undefined;
   /** Forward unhandled Escape presses to the host (for full-size dialogs). */
   readonly forwardEscape?: boolean | undefined;
+  /** The host sizes the frame to the height the page reports, so the page may not follow the frame's. */
+  readonly fitContent?: boolean | undefined;
 }): string {
-  const baseCss = input.kind === "html" ? HTML_BASE_CSS : BASE_CSS;
+  const baseCss =
+    (input.kind === "html" ? HTML_BASE_CSS : BASE_CSS) + (input.fitContent ? FIT_CONTENT_CSS : "");
   const wrapper =
     `<meta charset="utf-8">` +
     `<meta http-equiv="Content-Security-Policy" content="${AGENT_PAGE_CONTENT_SECURITY_POLICY}">` +

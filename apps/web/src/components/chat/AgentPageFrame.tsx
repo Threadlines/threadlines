@@ -145,6 +145,8 @@ export function AgentPageFrame(props: {
   /**
    * The page's own height as it reports it, CSS px, and whether it had
    * loaded. A page still loading a while after its last report counts as loaded.
+   * Given for a frame sized to its page: the page is then as tall as its
+   * content, whatever height its own styles give its root.
    */
   readonly onContentSize?: (size: AgentPageContentSize) => void;
   /** Hands the loaded page up, for saving and viewing its source. */
@@ -198,6 +200,7 @@ export function AgentPageFrame(props: {
     if (load.status === "loaded") onLoaded?.(load.page);
   }, [load, onLoaded]);
 
+  const fitContent = onContentSize !== undefined;
   const pageDocument = useMemo(
     () =>
       load.status === "loaded"
@@ -207,9 +210,10 @@ export function AgentPageFrame(props: {
             theme: load.theme,
             containScroll,
             forwardEscape: onUnhandledEscape !== undefined,
+            fitContent,
           })
         : null,
-    [containScroll, load, onUnhandledEscape],
+    [containScroll, fitContent, load, onUnhandledEscape],
   );
 
   useEffect(() => {

@@ -381,6 +381,7 @@ const measureDocument = (content: string, kind: AgentPageKind) =>
     content,
     kind,
     theme: agentPageTheme(AGENT_PAGE_FALLBACK_THEMES.dark, AGENT_PAGE_MEASURE_FONTS),
+    fitContent: true,
   });
 
 const make = Effect.gen(function* () {
@@ -819,6 +820,7 @@ const make = Effect.gen(function* () {
         content: prepared.content,
         kind: prepared.kind,
         theme: agentPageTheme(theme, AGENT_PAGE_MEASURE_FONTS),
+        fitContent: true,
       });
       return yield* previews.preview({ document, width }).pipe(
         Effect.flatMap((result) =>

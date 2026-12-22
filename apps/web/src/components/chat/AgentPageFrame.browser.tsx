@@ -318,6 +318,47 @@ describe("AgentPageRow", () => {
     }
   });
 
+  it("fits a page whose own styles hold it at its frame's height, without growing after it", async () => {
+    // A project's stylesheet copied into a mockup: with the body's padding on
+    // top of its 100%, the page is always taller than its frame.
+    const version = versionOf(
+      "follows-frame",
+      `<style>html, body { margin: 0; height: 100% } body { padding: 14px 12px }</style>` +
+        `<div style="height: 300px">A mockup</div>`,
+    );
+    await render(
+      <div style={{ width: 600 }}>
+        <AgentPageRow
+          environmentId={version.environmentId}
+          threadId={version.threadId}
+          page={{
+            pageId: version.pageId,
+            versionId: version.versionId,
+            version: 1,
+            turnId: TurnId.make("turn-1"),
+            participantId: null,
+            title: "Mockup",
+            kind: "html",
+            height: 400,
+            heights: [
+              [288, 400],
+              [1144, 400],
+            ],
+            createdAt: "2026-12-22T12:00:00.000Z",
+            updatedAt: "2026-12-22T12:00:00.000Z",
+          }}
+          updated={false}
+        />
+      </div>,
+    );
+    const frame = page.getByTitle("Mockup");
+    // The box, the body's padding and the 8px gutter on each side.
+    const fitted = 300 + 28 + 16;
+    await expect.poll(() => frame.element().getBoundingClientRect().height).toBe(fitted);
+    await settled();
+    expect(frame.element().getBoundingClientRect().height).toBe(fitted);
+  });
+
   it("offers copy and add-note on text the reader selects in a page, as in the chat", async () => {
     const version = versionOf(
       "selectable",
