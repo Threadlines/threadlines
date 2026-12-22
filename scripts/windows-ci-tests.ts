@@ -73,6 +73,7 @@ export const WINDOWS_SERVER_TEST_FILES = [
   "src/vcs/gitBatchReader.test.ts",
   "src/vcs/gitFastRefs.test.ts",
   "src/vcs/gitLaunch.test.ts",
+  "src/vcs/removeFolderTree.test.ts",
   "src/vcs/scratchIndex.test.ts",
   "src/vcs/worktreeGate.test.ts",
   "src/vcs/worktreeRemovalLinks.test.ts",

@@ -1385,7 +1385,10 @@ const collectOutput = Effect.fnUntraced(function* <E>(
 export interface WorktreeCheckoutHost {
   readonly platform: NodeJS.Platform;
   readonly parallelism: number;
+  readonly removeFolder?: (folder: string) => Promise<void>;
 }
+
+const removeFolderWhole = (folder: string) => PlainFs.rm(folder, { recursive: true, force: true });
 
 export function worktreeCheckoutWorkerArgs(host?: WorktreeCheckoutHost): string[] {
   if ((host?.platform ?? process.platform) !== "win32") return [];
@@ -1404,6 +1407,7 @@ interface WorktreeLeftovers {
 export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* (
   checkoutHost?: WorktreeCheckoutHost,
 ) {
+  const removeFolder = checkoutHost?.removeFolder ?? removeFolderWhole;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const fastRefs = yield* makeGitFastRefs;
@@ -6522,6 +6526,43 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }),
     );
 
+  /** Everything `git status` lists in a checkout, ignored files included, or null. */
+  const readStatusWithIgnored = (
+    worktreePath: string,
+  ): Effect.Effect<ReadonlyArray<string> | null> =>
+    executeGit(
+      "GitVcsDriver.isWorktreeCleanIncludingIgnored.status",
+      worktreePath,
+      [
+        "--no-optional-locks",
+        "-c",
+        "diff.ignoreSubmodules=none",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "-uall",
+        "--ignored=matching",
+      ],
+      { timeoutMs: 10_000, allowNonZeroExit: true, env: { LC_ALL: "C" } },
+    ).pipe(
+      Effect.map((result) =>
+        result.exitCode !== 0 || result.stdoutTruncated
+          ? null
+          : result.stdout.split("\0").filter((entry) => entry.length > 0),
+      ),
+      Effect.catch(() => Effect.succeed(null)),
+    );
+
+  const ignoredEntries = (entries: ReadonlyArray<string>): ReadonlyArray<string> =>
+    entries.flatMap((entry) => (entry.startsWith("!! ") ? [entry.slice(3)] : []));
+
+  const readIgnoredPaths: NonNullable<GitVcsDriver.GitVcsDriverShape["readIgnoredPaths"]> = (
+    checkoutPath,
+  ) =>
+    readStatusWithIgnored(checkoutPath).pipe(
+      Effect.map((entries) => (entries === null ? null : ignoredEntries(entries))),
+    );
+
   /**
    * What git ignores in a worktree with nothing uncommitted, untracked or
    * hidden in the index. Null for any other worktree, or one git can't read.
@@ -6531,21 +6572,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   ): Effect.Effect<ReadonlyArray<string> | null> =>
     Effect.all(
       [
-        executeGit(
-          "GitVcsDriver.isWorktreeCleanIncludingIgnored.status",
-          worktreePath,
-          [
-            "--no-optional-locks",
-            "-c",
-            "diff.ignoreSubmodules=none",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "-uall",
-            "--ignored=matching",
-          ],
-          { timeoutMs: 10_000, allowNonZeroExit: true, env: { LC_ALL: "C" } },
-        ).pipe(Effect.catch(() => Effect.succeed(null))),
+        readStatusWithIgnored(worktreePath),
         executeGit(
           "GitVcsDriver.isWorktreeCleanIncludingIgnored.lsFiles",
           worktreePath,
@@ -6555,14 +6582,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ],
       { concurrency: "unbounded" },
     ).pipe(
-      Effect.map(([statusRes, lsFilesRes]) => {
-        if (statusRes === null || statusRes.exitCode !== 0 || statusRes.stdoutTruncated) {
-          return null;
-        }
-        const leftovers = statusRes.stdout.split("\0").filter((entry) => entry.length > 0);
-        const ignored = leftovers.flatMap((entry) =>
-          entry.startsWith("!! ") ? [entry.slice(3)] : [],
-        );
+      Effect.map(([leftovers, lsFilesRes]) => {
+        if (leftovers === null) return null;
+        const ignored = ignoredEntries(leftovers);
         if (ignored.length < leftovers.length) {
           return null;
         }
@@ -6590,31 +6612,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.map(([ignored, lastCommitAt]) =>
         ignored === null ? null : { ignored, lastCommitAt },
       ),
-    );
-
-  const listIgnoredFolders: NonNullable<GitVcsDriver.GitVcsDriverShape["listIgnoredFolders"]> = (
-    cwd,
-  ) =>
-    executeGit(
-      "GitVcsDriver.listIgnoredFolders",
-      cwd,
-      [
-        "--no-optional-locks",
-        "ls-files",
-        "--others",
-        "--ignored",
-        "--exclude-standard",
-        "--directory",
-        "-z",
-      ],
-      { timeoutMs: 10_000, allowNonZeroExit: true, env: { LC_ALL: "C" } },
-    ).pipe(
-      Effect.map((result) =>
-        result.exitCode !== 0 || result.stdoutTruncated
-          ? null
-          : result.stdout.split("\0").filter((entry) => entry.endsWith("/")),
-      ),
-      Effect.orElseSucceed(() => null),
     );
 
   const isWorktreeCleanIncludingIgnored: NonNullable<
@@ -9490,9 +9487,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const current = yield* readFolderIdentity(input.path);
         if (current !== null) {
           if (current !== identity) return true;
-          yield* Effect.tryPromise(() =>
-            PlainFs.rm(input.path, { recursive: true, force: true }),
-          ).pipe(Effect.ignore);
+          yield* Effect.tryPromise(() => removeFolder(input.path)).pipe(Effect.ignore);
         }
         // A folder that can't be looked at is still there: Windows answers
         // that way while the last program lets go of it.
@@ -11350,7 +11345,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     removeWorktree: (input) => withListRefsInvalidation(input.cwd, removeWorktree(input)),
     isWorktreeCleanIncludingIgnored,
     readCleanWorktree,
-    listIgnoredFolders,
+    readIgnoredPaths,
     withWorktreeMutationPermit: withGitMutationPermitForCwd,
     releaseUnusedStoredWorktrees: storedWorktrees.releaseUnused,
     storedWorktreeOwner: storedWorktrees.owner,

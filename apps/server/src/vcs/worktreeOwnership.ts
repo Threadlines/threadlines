@@ -44,6 +44,8 @@ export interface WorktreeOwnership {
   readonly releasedOwners: ReadonlyMap<string, ReleasedWorktreeOwner>;
   readonly workspaceProjects: ReadonlyArray<OrchestrationProjectShell>;
   readonly ownerRealPaths: ReadonlyArray<string>;
+  /** The owners among them that run right now: agents, terminals and moves between computers. */
+  readonly activeRealPaths: ReadonlyArray<string>;
   readonly excludeStandbyRealPaths: ReadonlySet<string>;
   readonly threads: ReadonlyArray<OrchestrationThreadShell>;
 }
@@ -276,6 +278,7 @@ export const makeReadWorktreeOwnership = (options?: WorktreeOwnershipOptions) =>
         }
 
         const rawOwnerPaths = new Set<string>();
+        const rawActivePaths = new Set<string>();
         for (const standbyPath of excludeStandbyRealPaths) {
           rawOwnerPaths.add(standbyPath);
         }
@@ -313,21 +316,21 @@ export const makeReadWorktreeOwnership = (options?: WorktreeOwnershipOptions) =>
             rawOwnerPaths.add(thread.effectiveCwd);
           }
           if (thread.session && thread.session.status !== "stopped" && thread.session.checkoutCwd) {
-            rawOwnerPaths.add(thread.session.checkoutCwd);
+            rawActivePaths.add(thread.session.checkoutCwd);
           }
         }
         for (const terminal of activeTerminals) {
-          if (terminal.cwd) rawOwnerPaths.add(terminal.cwd);
-          if (terminal.worktreePath) rawOwnerPaths.add(terminal.worktreePath);
+          if (terminal.cwd) rawActivePaths.add(terminal.cwd);
+          if (terminal.worktreePath) rawActivePaths.add(terminal.worktreePath);
           if (terminal.pid !== null && Number.isInteger(terminal.pid) && terminal.pid > 0) {
             livePids.push(terminal.pid);
           }
         }
         for (const pathEntry of linkMovePaths) {
-          rawOwnerPaths.add(pathEntry);
+          rawActivePaths.add(pathEntry);
         }
         for (const cwdEntry of providerSessionCwds) {
-          rawOwnerPaths.add(cwdEntry);
+          rawActivePaths.add(cwdEntry);
         }
         for (const excluded of excludePaths ?? []) {
           if (excluded.trim().length > 0) {
@@ -374,13 +377,17 @@ export const makeReadWorktreeOwnership = (options?: WorktreeOwnershipOptions) =>
           }
           for (const cwd of liveCwds.cwds.values()) {
             if (cwd.length > 0) {
-              rawOwnerPaths.add(cwd);
+              rawActivePaths.add(cwd);
             }
           }
         }
 
-        const ownerRealPaths = yield* Effect.promise(() =>
-          Promise.all([...rawOwnerPaths].map((entry) => safeRealPath(entry))),
+        const [idleRealPaths, activeRealPaths] = yield* Effect.promise(() =>
+          Promise.all(
+            [rawOwnerPaths, rawActivePaths].map((paths) =>
+              Promise.all([...paths].map((entry) => safeRealPath(entry))),
+            ),
+          ),
         );
         const workspaceProjects = liveSnapshot.projects.filter(
           (project) => project.kind === "workspace" && project.workspaceRoot.trim().length > 0,
@@ -389,7 +396,8 @@ export const makeReadWorktreeOwnership = (options?: WorktreeOwnershipOptions) =>
         return {
           releasedOwners,
           workspaceProjects,
-          ownerRealPaths,
+          ownerRealPaths: [...new Set([...idleRealPaths!, ...activeRealPaths!])],
+          activeRealPaths: activeRealPaths!,
           excludeStandbyRealPaths,
           threads,
         } satisfies WorktreeOwnership;

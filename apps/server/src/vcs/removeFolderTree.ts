@@ -1,0 +1,76 @@
+/**
+ * Deletes a folder that was renamed aside, and nothing outside it.
+ *
+ * Shared by everything the Storage page clears, so there is one place that
+ * has to get links and mounted volumes right.
+ */
+// @effect-diagnostics nodeBuiltinImport:off
+import { execFile } from "node:child_process";
+import * as NodeFs from "node:fs/promises";
+
+import { isWorkspacePathAtOrInside } from "@threadlines/shared/worktreeUsage";
+
+import { type FolderIdentity, removeTree, type RemoveResult } from "../storage/removeFolder.ts";
+
+/** Deletes a folder if it is still this one. The server has it done in another process. */
+export type RemoveHolding = (target: string, identity: FolderIdentity) => Promise<RemoveResult>;
+
+/** `mount` escapes nothing; `mountinfo` writes spaces and tabs in octal. */
+export function parseMountPoints(output: string, platform: NodeJS.Platform): string[] {
+  return output.split("\n").flatMap((line) => {
+    if (platform === "linux") {
+      const target = line.split(" ")[4];
+      return target
+        ? [target.replace(/\\([0-7]{3})/gu, (_, code) => String.fromCharCode(parseInt(code, 8)))]
+        : [];
+    }
+    const target = / on (\/.*) \([^()]*\)$/u.exec(line)?.[1];
+    return target ? [target] : [];
+  });
+}
+
+/**
+ * Every place another volume is mounted, so nothing is deleted through one.
+ * Throws when that can't be read. Windows mounts a volume in a folder through a
+ * reparse point, which deleting removes without going in.
+ */
+export async function readMountPoints(
+  platform: NodeJS.Platform = process.platform,
+): Promise<ReadonlyArray<string>> {
+  if (platform === "win32") return [];
+  if (platform === "linux") {
+    return parseMountPoints(await NodeFs.readFile("/proc/self/mountinfo", "utf8"), platform);
+  }
+  return new Promise((resolve, reject) => {
+    execFile("/sbin/mount", { encoding: "utf8", timeout: 5_000 }, (error, stdout) => {
+      if (error) reject(error);
+      else resolve(parseMountPoints(stdout, platform));
+    });
+  });
+}
+
+/**
+ * True once the folder is gone. Links inside it, junctions included, go without
+ * being followed. False when it is a link itself, when another volume is
+ * mounted in it or that can't be ruled out, and when something in it is locked.
+ * It can then be half deleted, and is safe to try again.
+ *
+ * The caller has already made sure this is the folder it means to delete.
+ */
+export async function removeFolderTree(
+  folder: string,
+  readMounts: () => Promise<ReadonlyArray<string>> = readMountPoints,
+  remove: RemoveHolding = removeTree,
+): Promise<boolean> {
+  try {
+    const info = await NodeFs.lstat(folder, { bigint: true });
+    if (info.isSymbolicLink() || !info.isDirectory()) return false;
+    const real = await NodeFs.realpath(folder);
+    const mounts = await readMounts();
+    if (mounts.some((mount) => isWorkspacePathAtOrInside(mount, real))) return false;
+    const { left } = await remove(folder, { dev: String(info.dev), ino: String(info.ino) });
+    return left === 0;
+  } catch (cause) {
+    return (cause as NodeJS.ErrnoException | null)?.code === "ENOENT";
+  }
+}

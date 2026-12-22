@@ -7,7 +7,6 @@
  * its own marker.
  */
 // @effect-diagnostics nodeBuiltinImport:off
-import { execFile } from "node:child_process";
 import * as NodeFs from "node:fs/promises";
 import * as NodePath from "node:path";
 
@@ -38,7 +37,8 @@ const CARGO_FILES: ReadonlySet<string> = new Set([
 /** A person's own document. No tool keeps one at the top of its folder. */
 const NOTE = /\.(?:md|markdown|txt|rtf|docx?|odt|pages|pdf|csv|xlsx?|numbers|key)$/iu;
 
-const isGradleSettings = (name: string) => name.toLowerCase() === "gradle.properties";
+/** Settings with passwords in them, and the `.git` file of a worktree someone made in here. */
+const isAlsoKept = (name: string) => name.toLowerCase() === "gradle.properties" || name === ".git";
 
 /** A folder that needs installing again once it is gone, and how to see that it was. */
 export interface PackageRoot {
@@ -159,7 +159,7 @@ async function isCargoTarget(folder: string): Promise<boolean> {
 async function hasNoPersonalFiles(folder: string): Promise<boolean> {
   return (
     !(await filesIn(folder)).some((name) => NOTE.test(name)) &&
-    !(await holdsPersonalFile(folder, isGradleSettings))
+    !(await holdsPersonalFile(folder, isAlsoKept))
   );
 }
 
@@ -274,38 +274,4 @@ export async function newestChangeInFolders(
     return Infinity;
   }
   return newest;
-}
-
-/** `mount` escapes nothing; `mountinfo` writes spaces and tabs in octal. */
-export function parseMountPoints(output: string, platform: NodeJS.Platform): string[] {
-  return output.split("\n").flatMap((line) => {
-    if (platform === "linux") {
-      const target = line.split(" ")[4];
-      return target
-        ? [target.replace(/\\([0-7]{3})/gu, (_, code) => String.fromCharCode(parseInt(code, 8)))]
-        : [];
-    }
-    const target = / on (\/.*) \([^()]*\)$/u.exec(line)?.[1];
-    return target ? [target] : [];
-  });
-}
-
-/**
- * Every place another volume is mounted, so nothing is deleted through one.
- * Throws when that can't be read. Windows mounts a volume in a folder through a
- * reparse point, which deleting removes without going in.
- */
-export async function readMountPoints(
-  platform: NodeJS.Platform = process.platform,
-): Promise<ReadonlyArray<string>> {
-  if (platform === "win32") return [];
-  if (platform === "linux") {
-    return parseMountPoints(await NodeFs.readFile("/proc/self/mountinfo", "utf8"), platform);
-  }
-  return new Promise((resolve, reject) => {
-    execFile("/sbin/mount", { encoding: "utf8", timeout: 5_000 }, (error, stdout) => {
-      if (error) reject(error);
-      else resolve(parseMountPoints(stdout, platform));
-    });
-  });
 }
