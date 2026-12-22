@@ -208,6 +208,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Accepts an empty composer's subscription for a timed-out suggestion. */
   suggestionRetry: Schema.optionalKey(Schema.Boolean),
   /**
+   * Any number of a project's scripts can be checks (`verifyOnTurnEnd`), and
+   * `checkReceipts.*` says how their results stand against the code and the
+   * pull request. An older server refuses a second check.
+   */
+  checkReceipts: Schema.optionalKey(Schema.Boolean),
+  /**
    * Accepts the active reader's resolved theme (`pages.reportViewerTheme`) so
    * `preview_page` screenshots match the reader's light/dark mode and palette.
    */

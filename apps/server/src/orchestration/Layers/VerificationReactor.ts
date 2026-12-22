@@ -8,10 +8,12 @@ import {
   type OrchestrationProjectShell,
   type OrchestrationThread,
   type OrchestrationThreadActivity,
+  type OrchestrationVerificationCheck,
   type ProjectScript,
   type ThreadId,
   type ThreadParticipantId,
   type TurnId,
+  type VerificationCode,
   VerificationRunId,
   type VerificationTestEdit,
 } from "@threadlines/contracts";
@@ -22,23 +24,27 @@ import {
   countPendingUserInputs,
 } from "@threadlines/shared/pendingRequests";
 import {
-  projectScriptCwd,
   projectScriptRuntimeEnv,
   verifyMaxRetriesOf,
-  verifyProjectScript,
+  verifyProjectScripts,
   verifyTimeoutSecondsOf,
 } from "@threadlines/shared/projectScripts";
 import { hasPendingSecretRequest } from "@threadlines/shared/secretRequestState";
 import { hasPendingSettingsChange } from "@threadlines/shared/settingsChangeState";
 import { hasLiveSideTurn } from "@threadlines/shared/sideTurns";
+import { parseSessionKey } from "@threadlines/shared/threadParticipants";
 import {
   buildVerificationRetryPrompt,
+  describeVerificationScripts,
   existingTestEdits,
+  fitCheckOutputs,
+  isTestPath,
   hasTerminalVerificationForTurn,
   isVerificationFixMessage,
   isVerificationLive,
   openTestEdits,
   pendingVerificationRetryRun,
+  summarizeChecks,
   touchesTestEdit,
   undecidedTestsRun,
   verificationFailureCause,
@@ -63,8 +69,10 @@ import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/Projectio
 import { ProjectionThreadRepository } from "../../persistence/Services/ProjectionThreads.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
 import { isSettingUp, setupIncompleteSince } from "../../project/setupStatus.ts";
+import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import { passedTrialOf } from "../../verification/projectChecks.ts";
+import { CodeSnapshots } from "../../verification/CodeSnapshots.ts";
 import { VerificationRunner } from "../../verification/VerificationRunner.ts";
 import { WorkspaceEntries } from "../../workspace/Services/WorkspaceEntries.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
@@ -85,6 +93,11 @@ const SETUP_SETTLED_ACTIVITY_KINDS: ReadonlySet<string> = new Set([
   "setup-script.failed",
   "setup-script.skipped",
 ]);
+
+interface CheckFolder {
+  readonly cwd: string;
+  readonly worktreePath: string | null;
+}
 
 interface ActiveVerificationFiber {
   readonly runId: VerificationRunId;
@@ -177,9 +190,11 @@ export const makeVerificationReactor = Effect.gen(function* () {
   const projectionThreads = yield* ProjectionThreadRepository;
   const projectionTurns = yield* ProjectionTurnRepository;
   const runner = yield* VerificationRunner;
+  const codeSnapshots = yield* CodeSnapshots;
   const checkpointRevert = yield* CheckpointRevert;
   const workspaceEntries = yield* WorkspaceEntries;
   const vcsStatus = yield* VcsStatusBroadcaster;
+  const providers = yield* ProviderService;
 
   const activeRuns = new Map<ThreadId, ActiveVerificationFiber>();
   const setupWaits = new Map<ThreadId, Deferred.Deferred<void>>();
@@ -225,7 +240,7 @@ export const makeVerificationReactor = Effect.gen(function* () {
 
   const dispatchSkip = (
     threadId: ThreadId,
-    script: ProjectScript,
+    scripts: ReadonlyArray<ProjectScript>,
     turnId: TurnId,
     skipReason: string,
   ) =>
@@ -239,24 +254,66 @@ export const makeVerificationReactor = Effect.gen(function* () {
           threadId,
           runId,
           turnId,
-          scriptId: script.id,
-          scriptName: script.name,
-          command: script.command,
+          ...describeVerificationScripts(scripts),
           skipReason,
           createdAt,
         })
         .pipe(Effect.ignoreCause({ log: true }));
     });
 
+  /** The thread's checkout as its checks see it: the agent may have moved to another worktree. */
+  const checkFolderOf = (thread: OrchestrationThread, project: OrchestrationProjectShell) =>
+    codeSnapshots.resolveFolder({
+      projectCwd: project.workspaceRoot,
+      worktreePath: thread.worktreePath,
+      effectiveCwd: thread.effectiveCwd,
+    });
+
+  /** The folders of other threads whose agents are at work now, however long ago they started. */
+  const foldersInUse = (threadId: ThreadId) =>
+    Effect.gen(function* () {
+      const folders: Array<string> = [];
+      for (const session of yield* providers.listSessions()) {
+        if (session.status !== "running" && session.activeTurnId === undefined) continue;
+        // A room's other agents are the same thread, and a side answer only reads.
+        const target = parseSessionKey(session.threadId);
+        if (target.kind === "side" || target.threadId === threadId) continue;
+        const thread = Option.getOrUndefined(yield* snapshots.getThreadShellById(target.threadId));
+        const folder = thread?.effectiveCwd ?? session.cwd;
+        if (folder !== undefined) folders.push(folder);
+      }
+      return folders;
+    });
+
+  /** Whether another thread's agent worked in this checkout at any time since a moment. */
+  const otherThreadWorkedIn = (threadId: ThreadId, cwd: string, sinceIso: string) =>
+    Effect.gen(function* () {
+      const ended = yield* snapshots.listThreadTurnOverlapsSince({
+        excludeThreadId: threadId,
+        sinceIso,
+      });
+      const folders = [
+        ...(yield* foldersInUse(threadId)),
+        ...ended.map((entry) => entry.effectiveCwd ?? entry.worktreePath ?? entry.workspaceRoot),
+      ];
+      const shared = yield* Effect.findFirst(new Set(folders), (folder) =>
+        codeSnapshots.sameCheckout(folder, cwd),
+      );
+      return Option.isSome(shared);
+    }).pipe(
+      // Not knowing is no reason to vouch for the files.
+      Effect.orElseSucceed(() => true),
+    );
+
   const launchVerificationRun = (input: {
     readonly thread: OrchestrationThread;
     readonly project: OrchestrationProjectShell;
-    readonly script: ProjectScript;
+    /** Run one after another, in this order. All of them run, whatever fails. */
+    readonly scripts: ReadonlyArray<ProjectScript>;
     readonly turnId: TurnId | null;
     readonly rootTurnId: TurnId | null;
     readonly trigger: "auto" | "manual";
     readonly attempt: number;
-    readonly maxRetries: number;
     readonly participantId: ThreadParticipantId | null;
     readonly isRetryTurn: boolean;
     readonly isGit: boolean;
@@ -268,73 +325,117 @@ export const makeVerificationReactor = Effect.gen(function* () {
     readonly testsUndone: boolean;
   }) =>
     Effect.gen(function* () {
-      const { thread, project, script } = input;
+      const { thread, project, scripts } = input;
       yield* interruptActiveRun(thread.id);
 
       const runId = VerificationRunId.make(randomUUID());
-      const timeoutSeconds = verifyTimeoutSecondsOf(script);
-      const cwd = projectScriptCwd({
-        project: { cwd: project.workspaceRoot },
-        worktreePath: thread.worktreePath,
-      });
+      const folder = yield* checkFolderOf(thread, project);
+      const { cwd } = folder;
+      const retriesOf = (script: ProjectScript) =>
+        input.trigger === "manual" ? 0 : verifyMaxRetriesOf(script);
+      const maxRetries = Math.max(...scripts.map(retriesOf));
+      const severalChecks = scripts.length > 1;
+      const firstStartedAt = yield* nowIso;
 
-      const recordStart = (waitingForSetup: boolean) =>
+      let checks: ReadonlyArray<OrchestrationVerificationCheck> = scripts.map((script) => ({
+        scriptId: script.id,
+        scriptName: script.name,
+        command: script.command,
+        status: "waiting",
+      }));
+      const updateCheck = (index: number, change: Partial<OrchestrationVerificationCheck>) => {
+        checks = checks.map((check, at) => (at === index ? { ...check, ...change } : check));
+      };
+
+      /** Records the run as it stands. False once it was stopped. */
+      const recordRun = (step: string, startedAt: string, waitingForSetup = false) =>
         Effect.gen(function* () {
-          const startedAt = yield* nowIso;
+          const createdAt = yield* nowIso;
           return yield* engine
             .dispatch({
               type: "thread.verification.start",
-              commandId: CommandId.make(
-                `server:verification:${waitingForSetup ? "wait" : "start"}:${runId}`,
-              ),
+              commandId: CommandId.make(`server:verification:${step}:${runId}`),
               threadId: thread.id,
               run: {
                 runId,
                 turnId: input.turnId,
                 rootTurnId: input.rootTurnId,
-                scriptId: script.id,
-                scriptName: script.name,
-                command: script.command,
+                ...describeVerificationScripts(scripts),
                 trigger: input.trigger,
                 status: "running",
                 attempt: input.attempt,
-                maxRetries: input.maxRetries,
+                maxRetries,
                 ...(input.participantId !== null ? { participantId: input.participantId } : {}),
                 startedAt,
                 cwd,
                 ...(waitingForSetup ? { waitingForSetup } : {}),
                 ...(input.changedTests.length > 0 ? { changedTests: input.changedTests } : {}),
                 ...(input.testsUndone ? { testsDecision: "undone" as const } : {}),
+                ...(severalChecks ? { checks: fitCheckOutputs(checks) } : {}),
               },
-              createdAt: startedAt,
+              createdAt,
             })
             .pipe(
               Effect.as(true),
               Effect.catch(() => Effect.succeed(false)),
             );
         });
-      const waitsForSetup = isSettingUp(thread);
-      if (!(yield* recordStart(waitsForSetup))) return;
+
+      // Setup is about the thread's own worktree, not one the agent moved to.
+      const moved = folder.worktreePath !== thread.worktreePath;
+      const waitsForSetup = !moved && isSettingUp(thread);
+      if (!waitsForSetup) updateCheck(0, { status: "running", startedAt: firstStartedAt });
+      if (!(yield* recordRun(waitsForSetup ? "wait" : "start", firstStartedAt, waitsForSetup))) {
+        return;
+      }
 
       const env = projectScriptRuntimeEnv({
         project: { cwd: project.workspaceRoot },
-        worktreePath: thread.worktreePath,
+        worktreePath: folder.worktreePath,
       });
 
       const execution = Effect.gen(function* () {
+        let startedAt = firstStartedAt;
         if (waitsForSetup) {
           yield* waitForSetup(thread.id);
-          if (!(yield* recordStart(false))) return;
+          startedAt = yield* nowIso;
+          updateCheck(0, { status: "running", startedAt });
+          if (!(yield* recordRun("start", startedAt))) return;
         }
-        const result = yield* runner.run({
-          command: script.command,
-          cwd,
-          env,
-          timeoutMs: timeoutSeconds * 1000,
-        });
-        if (result.cancelled) {
-          return;
+
+        const codeBefore = yield* codeSnapshots.capture(cwd);
+        const failedToStart = new Set<number>();
+        for (const [index, script] of scripts.entries()) {
+          if (index > 0) {
+            updateCheck(index, { status: "running", startedAt: yield* nowIso });
+            if (!(yield* recordRun(`check-${index}`, startedAt))) return;
+          }
+          const result = yield* runner.run({
+            command: script.command,
+            cwd,
+            env,
+            timeoutMs: verifyTimeoutSecondsOf(script) * 1000,
+          });
+          if (result.cancelled) return;
+          if (result.failedToStart === true) failedToStart.add(index);
+          updateCheck(index, {
+            status: result.exitCode === 0 && !result.timedOut ? "passed" : "failed",
+            durationMs: result.durationMs,
+            exitCode: result.exitCode,
+            timedOut: result.timedOut,
+            outputTail: result.outputTail,
+          });
         }
+        const codeAfter = codeBefore === null ? null : yield* codeSnapshots.capture(cwd);
+        // Without both snapshots nobody can say which code this was.
+        const code: VerificationCode | null =
+          codeBefore === null || codeAfter === null
+            ? null
+            : codeAfter.tree !== codeBefore.tree
+              ? { ...codeBefore, disturbedBy: "changes" }
+              : (yield* otherThreadWorkedIn(thread.id, cwd, startedAt))
+                ? { ...codeBefore, disturbedBy: "other_thread" }
+                : codeBefore;
 
         const freshThread = yield* readThread(thread.id);
         if (!freshThread || freshThread.deletedAt !== null || freshThread.archivedAt !== null) {
@@ -345,63 +446,71 @@ export const makeVerificationReactor = Effect.gen(function* () {
           return;
         }
 
-        const passed = result.exitCode === 0 && !result.timedOut;
         const testsUndecided = input.changedTests.length > 0 && !input.testsUndone;
-        const standing = passed
-          ? undefined
-          : yield* standingHere(freshThread, { command: script.command, cwd });
         const stuckNoChanges = input.isRetryTurn && input.isGit && !input.editedFiles;
-        const failureCause = testsUndecided
-          ? ("tests_changed" as const)
-          : passed
-            ? null
-            : verificationFailureCause({
-                failedToStart: result.failedToStart === true,
-                exitCode: result.exitCode,
-                outputTail: result.outputTail,
-                packagesMissing: yield* runner.packagesMissing({ command: script.command, cwd }),
-                setupIncompleteSince: setupIncompleteSince(freshThread),
-                standing,
-                retryMadeNoEdits: stuckNoChanges && !input.reportedEdits,
-              });
-        const finishedAt = yield* nowIso;
-
-        if (failureCause !== null) {
-          yield* engine
-            .dispatch({
-              type: "thread.verification.finish",
-              commandId: CommandId.make(`server:verification:finish:${runId}`),
-              threadId: thread.id,
-              runId,
-              status: "failed",
-              finishedAt,
-              durationMs: result.durationMs,
-              exitCode: result.exitCode,
-              timedOut: result.timedOut,
-              outputTail: result.outputTail,
-              willRetry: false,
-              failureCause,
-              createdAt: finishedAt,
-            })
-            .pipe(Effect.ignoreCause({ log: true }));
-          return;
+        const passedHereBefore = new Set<string>();
+        for (const [index, check] of checks.entries()) {
+          if (check.status !== "failed") continue;
+          const standing = yield* standingHere(freshThread, { command: check.command, cwd });
+          if (standing?.outcome === "passed") passedHereBefore.add(check.command);
+          updateCheck(index, {
+            failureCause: verificationFailureCause({
+              failedToStart: failedToStart.has(index),
+              exitCode: check.exitCode ?? null,
+              outputTail: check.outputTail ?? null,
+              packagesMissing: yield* runner.packagesMissing({ command: check.command, cwd }),
+              setupIncompleteSince: moved ? null : setupIncompleteSince(freshThread),
+              standing,
+              retryMadeNoEdits: stuckNoChanges && !input.reportedEdits,
+            }),
+          });
         }
 
-        if (passed) {
+        const failed = checks.filter((check) => check.status === "failed");
+        /** The failures that are about the code, so an agent can fix them. */
+        const codeFailures = scripts.flatMap((script, index) => {
+          const check = checks[index];
+          return check?.status === "failed" && check.failureCause == null
+            ? [{ script, check }]
+            : [];
+        });
+        const failureCause = testsUndecided
+          ? ("tests_changed" as const)
+          : codeFailures.length === 0
+            ? (failed[0]?.failureCause ?? null)
+            : null;
+        const retryLimit = Math.max(0, ...codeFailures.map(({ script }) => retriesOf(script)));
+        const finishedAt = yield* nowIso;
+        const [onlyCheck] = checks;
+        const fitted = fitCheckOutputs(checks);
+        const finish = {
+          type: "thread.verification.finish",
+          commandId: CommandId.make(`server:verification:finish:${runId}`),
+          threadId: thread.id,
+          runId,
+          status: failed.length === 0 && failureCause === null ? "passed" : "failed",
+          finishedAt,
+          ...(severalChecks
+            ? { ...summarizeChecks(fitted), checks: fitted }
+            : {
+                durationMs: onlyCheck?.durationMs ?? 0,
+                exitCode: onlyCheck?.exitCode ?? null,
+                timedOut: onlyCheck?.timedOut ?? false,
+                outputTail: onlyCheck?.outputTail ?? null,
+              }),
+          ...(codeFailures.length > 0 && retryLimit !== maxRetries
+            ? { maxRetries: retryLimit }
+            : {}),
+          ...(code !== null ? { code } : {}),
+          createdAt: finishedAt,
+        } as const;
+
+        if (failureCause !== null || failed.length === 0) {
           yield* engine
             .dispatch({
-              type: "thread.verification.finish",
-              commandId: CommandId.make(`server:verification:finish:${runId}`),
-              threadId: thread.id,
-              runId,
-              status: "passed",
-              finishedAt,
-              durationMs: result.durationMs,
-              exitCode: 0,
-              timedOut: false,
-              outputTail: result.outputTail,
+              ...finish,
               willRetry: false,
-              createdAt: finishedAt,
+              ...(failureCause !== null ? { failureCause } : {}),
             })
             .pipe(Effect.ignoreCause({ log: true }));
           return;
@@ -409,7 +518,7 @@ export const makeVerificationReactor = Effect.gen(function* () {
 
         const canRetry =
           input.trigger === "auto" &&
-          input.attempt < input.maxRetries &&
+          input.attempt < retryLimit &&
           !stuckNoChanges &&
           freshThread.verification?.paused !== true &&
           (freshThread.queuedFollowUps ?? []).length === 0 &&
@@ -418,21 +527,7 @@ export const makeVerificationReactor = Effect.gen(function* () {
         if (canRetry) {
           const retryMessageId = MessageId.make(randomUUID());
           const finishRecorded = yield* engine
-            .dispatch({
-              type: "thread.verification.finish",
-              commandId: CommandId.make(`server:verification:finish:${runId}`),
-              threadId: thread.id,
-              runId,
-              status: "failed",
-              finishedAt,
-              durationMs: result.durationMs,
-              exitCode: result.exitCode,
-              timedOut: result.timedOut,
-              outputTail: result.outputTail,
-              willRetry: true,
-              retryMessageId,
-              createdAt: finishedAt,
-            })
+            .dispatch({ ...finish, willRetry: true, retryMessageId })
             .pipe(
               Effect.as(true),
               Effect.catch(() => Effect.succeed(false)),
@@ -440,15 +535,20 @@ export const makeVerificationReactor = Effect.gen(function* () {
           if (!finishRecorded) return;
 
           const promptText = buildVerificationRetryPrompt({
-            scriptName: script.name,
-            command: script.command,
-            exitCode: result.exitCode,
-            timedOut: result.timedOut,
-            timeoutSeconds,
+            // A check set to no retries is only reported.
+            checks: codeFailures
+              .filter(({ script }) => retriesOf(script) > 0)
+              .map(({ script, check }) => ({
+                scriptName: check.scriptName,
+                command: check.command,
+                exitCode: check.exitCode ?? null,
+                timedOut: check.timedOut === true,
+                timeoutSeconds: verifyTimeoutSecondsOf(script),
+                outputTail: check.outputTail ?? null,
+                passedHereBefore: passedHereBefore.has(check.command),
+              })),
             nextAttempt: input.attempt + 1,
-            maxRetries: input.maxRetries,
-            outputTail: result.outputTail,
-            passedHereBefore: standing?.outcome === "passed",
+            maxRetries: retryLimit,
           });
           const retryCreatedAt = yield* nowIso;
           const retryDispatched = yield* engine
@@ -499,26 +599,12 @@ export const makeVerificationReactor = Effect.gen(function* () {
             ? ("manual" as const)
             : stuckNoChanges
               ? ("no_changes" as const)
-              : result.timedOut
+              : codeFailures.every(({ check }) => check.timedOut === true)
                 ? ("timeout" as const)
                 : ("max_retries" as const);
 
         yield* engine
-          .dispatch({
-            type: "thread.verification.finish",
-            commandId: CommandId.make(`server:verification:finish:${runId}`),
-            threadId: thread.id,
-            runId,
-            status: "failed",
-            finishedAt,
-            durationMs: result.durationMs,
-            exitCode: result.exitCode,
-            timedOut: result.timedOut,
-            outputTail: result.outputTail,
-            willRetry: false,
-            exhaustedReason,
-            createdAt: finishedAt,
-          })
+          .dispatch({ ...finish, willRetry: false, exhaustedReason })
           .pipe(Effect.ignoreCause({ log: true }));
       }).pipe(
         Effect.ensuring(
@@ -531,10 +617,44 @@ export const makeVerificationReactor = Effect.gen(function* () {
         Effect.catchCause((cause) =>
           Cause.hasInterruptsOnly(cause)
             ? Effect.void
-            : Effect.logWarning("VerificationReactor run failed unexpectedly", {
-                threadId: thread.id,
-                runId,
-                cause: Cause.pretty(cause),
+            : Effect.gen(function* () {
+                yield* Effect.logWarning("VerificationReactor run failed unexpectedly", {
+                  threadId: thread.id,
+                  runId,
+                  cause: Cause.pretty(cause),
+                });
+                // Without this the run would read as running until a restart.
+                const finishedAt = yield* nowIso;
+                yield* engine
+                  .dispatch({
+                    type: "thread.verification.finish",
+                    commandId: CommandId.make(`server:verification:finish-error:${runId}`),
+                    threadId: thread.id,
+                    runId,
+                    status: "failed",
+                    finishedAt,
+                    durationMs: 0,
+                    exitCode: null,
+                    timedOut: false,
+                    outputTail: "Threadlines hit an unexpected error while running this.",
+                    willRetry: false,
+                    failureCause: "could_not_start",
+                    ...(severalChecks
+                      ? {
+                          checks: fitCheckOutputs(checks).map((check) =>
+                            check.status === "running"
+                              ? {
+                                  ...check,
+                                  status: "failed" as const,
+                                  failureCause: "could_not_start" as const,
+                                }
+                              : check,
+                          ),
+                        }
+                      : {}),
+                    createdAt: finishedAt,
+                  })
+                  .pipe(Effect.ignoreCause({ log: true }));
               }),
         ),
       );
@@ -557,13 +677,85 @@ export const makeVerificationReactor = Effect.gen(function* () {
       }
     }).pipe(Effect.ensuring(Effect.sync(() => setupWaits.delete(threadId))));
 
+  /** Finished runs of a folder that say which code they saw, oldest first. */
+  const runsWithCode = (thread: OrchestrationThread, cwd: string) =>
+    (thread.verification?.runs ?? []).flatMap((run) =>
+      (run.status === "passed" || run.status === "failed") &&
+      run.cwd === cwd &&
+      run.code !== undefined
+        ? [{ run, code: run.code }]
+        : [],
+    );
+
+  /** The edits its last check left open. Those in another worktree are none of this one's. */
+  const openTestEditsIn = (thread: OrchestrationThread, cwd: string) =>
+    openTestEdits({
+      paused: false,
+      runs: (thread.verification?.runs ?? []).filter((run) => (run.cwd ?? cwd) === cwd),
+    });
+
+  /**
+   * Whether a turn may have edited files in a worktree the agent moved to. No
+   * turn's snapshot covers it, so its files are held against those of the last
+   * check there. Before the first one, the agent's own actions have to do.
+   */
+  const editedMovedFolder = (
+    thread: OrchestrationThread,
+    cwd: string,
+    activities: ReadonlyArray<OrchestrationThreadActivity>,
+  ) =>
+    Effect.gen(function* () {
+      const acted = activities.some(
+        (activity) =>
+          isFileChangeActivity(activity) || activityItemType(activity) === "command_execution",
+      );
+      if (!acted) return false;
+      const last = runsWithCode(thread, cwd).at(-1)?.code;
+      const now = last === undefined ? null : yield* codeSnapshots.capture(cwd);
+      return last === undefined || last.disturbedBy !== undefined || now === null
+        ? activities.some(
+            (activity) => isFileChangeActivity(activity) || isCommandExecutionActivity(activity),
+          )
+        : now.tree !== last.tree;
+    });
+
+  /**
+   * undecidedTestEdits for a worktree the agent moved to. No turn's snapshot
+   * covers it, so its files are held against those of its last check.
+   */
+  const movedTestEdits = (thread: OrchestrationThread, cwd: string, fixTurnId: TurnId | null) =>
+    Effect.gen(function* () {
+      const open = openTestEditsIn(thread, cwd);
+      const runs = runsWithCode(thread, cwd);
+      const [first] = runs;
+      const last = runs.at(-1);
+      const now = last === undefined ? null : yield* codeSnapshots.capture(cwd);
+      if (first === undefined || last === undefined || now === null) return open;
+      const changed = yield* codeSnapshots.compareCommit({
+        cwd,
+        commit: last.code.tree,
+        tree: now.tree,
+      });
+      if (changed?.kind !== "different") return open;
+      const stillOpen = open.filter((edit) => !changed.paths.includes(edit.path));
+      if (fixTurnId === null) return stillOpen;
+      const tests = changed.paths.filter(isTestPath);
+      const commit = first.code.headCommit;
+      // Tests that weren't there at the first check are the agent's own to fix.
+      const existing =
+        commit === null
+          ? []
+          : ((yield* codeSnapshots.pathsInCommit({ cwd, commit, paths: tests })) ?? tests);
+      return [...stillOpen, ...existing.map((path) => ({ path, turnId: fixTurnId }))];
+    });
+
   /**
    * Existing tests an agent edited while it was asked to fix a check, which
    * the user has yet to keep or undo: those its last check already showed,
    * then those of every turn since. A turn that changed such a file again
    * settles it, since that was asked for.
    */
-  const undecidedTestEdits = (thread: OrchestrationThread) =>
+  const undecidedTestEdits = (thread: OrchestrationThread, folder: CheckFolder) =>
     Effect.gen(function* () {
       const turns = thread.checkpoints
         .filter((entry) => entry.status === "ready")
@@ -592,7 +784,14 @@ export const makeVerificationReactor = Effect.gen(function* () {
           .map((row) => row.turnId),
       );
 
-      let edits = openTestEdits(thread.verification);
+      if (folder.worktreePath !== thread.worktreePath) {
+        const lastFix = turns
+          .slice(Math.max(lastChecked + 1, firstKnown))
+          .findLast((turn) => fixTurnIds.has(turn.turnId));
+        return yield* movedTestEdits(thread, folder.cwd, lastFix?.turnId ?? null);
+      }
+
+      let edits = openTestEditsIn(thread, folder.cwd);
       for (const [index, turn] of turns.entries()) {
         if (index <= lastChecked || index < firstKnown) continue;
         edits = edits.filter((entry) => !touchesTestEdit(turn.files, entry));
@@ -702,10 +901,9 @@ export const makeVerificationReactor = Effect.gen(function* () {
       const thread = yield* readThread(threadId);
       if (!thread || thread.deletedAt !== null || thread.archivedAt !== null) return;
       const project = yield* readProject(thread.projectId);
-      const script =
-        project && project.kind === "workspace" ? verifyProjectScript(project.scripts) : null;
-      if (!project || project.kind !== "workspace" || !script) {
-        // If the verify script was removed mid-retry, clear any pending retry so
+      const scripts = project?.kind === "workspace" ? verifyProjectScripts(project.scripts) : [];
+      if (!project || scripts.length === 0) {
+        // If the last check was removed mid-retry, clear any pending retry so
         // verification stops holding alerts and child reports indefinitely.
         const pendingRetry = pendingVerificationRetryRun(thread.verification);
         if (pendingRetry) {
@@ -749,23 +947,23 @@ export const makeVerificationReactor = Effect.gen(function* () {
       }
 
       if (thread.verification?.paused === true) {
-        yield* dispatchSkip(threadId, script, turnId, "paused");
+        yield* dispatchSkip(threadId, scripts, turnId, "paused");
         return;
       }
       if (thread.interactionMode === "plan") {
-        yield* dispatchSkip(threadId, script, turnId, "plan_mode");
+        yield* dispatchSkip(threadId, scripts, turnId, "plan_mode");
         return;
       }
       if (threadWaitsOnUserOrSideWork(thread, turnId)) {
-        yield* dispatchSkip(threadId, script, turnId, "waiting_on_user");
+        yield* dispatchSkip(threadId, scripts, turnId, "waiting_on_user");
         return;
       }
       if ((thread.queuedFollowUps ?? []).length > 0) {
-        yield* dispatchSkip(threadId, script, turnId, "queued_follow_up");
+        yield* dispatchSkip(threadId, scripts, turnId, "queued_follow_up");
         return;
       }
       if (thread.goal?.status === "active") {
-        yield* dispatchSkip(threadId, script, turnId, "active_goal");
+        yield* dispatchSkip(threadId, scripts, turnId, "active_goal");
         return;
       }
 
@@ -784,7 +982,6 @@ export const makeVerificationReactor = Effect.gen(function* () {
           : undefined;
       const attempt = isRetryTurn ? (priorRetryRun ? priorRetryRun.attempt + 1 : 1) : 0;
       const rootTurnId = priorRetryRun?.rootTurnId ?? turnId;
-      const maxRetries = priorRetryRun?.maxRetries ?? verifyMaxRetriesOf(script);
       const participantId = startMessage?.participantId ?? thread.session?.participantId ?? null;
 
       const checkpoint = thread.checkpoints.find((entry) => entry.turnId === turnId);
@@ -798,32 +995,36 @@ export const makeVerificationReactor = Effect.gen(function* () {
       const turnActivities = thread.activities.filter((activity) => activity.turnId === turnId);
       const activityHasFileChange = turnActivities.some(isFileChangeActivity);
       const activityHasCommand = turnActivities.some(isCommandExecutionActivity);
+      const folder = yield* checkFolderOf(thread, project);
       // In Git checkouts with a ready checkpoint, trust the net checkpoint diff so
       // an edit that was reverted mid-turn still triggers the `no_changes` guard.
-      const editedFiles = hasReadyCheckpoint
-        ? checkpointHasFiles
-        : checkpointHasFiles || activityHasFileChange || (!isGit && activityHasCommand);
+      // That diff is of the thread's own checkout. In another worktree the agent
+      // moved to, the files are held against those of the last check there.
+      const editedFiles =
+        checkpointHasFiles ||
+        (folder.worktreePath !== thread.worktreePath
+          ? yield* editedMovedFolder(thread, folder.cwd, turnActivities)
+          : !hasReadyCheckpoint && (activityHasFileChange || (!isGit && activityHasCommand)));
 
       if (!isRetryTurn && !editedFiles) {
-        yield* dispatchSkip(threadId, script, turnId, "no_edits");
+        yield* dispatchSkip(threadId, scripts, turnId, "no_edits");
         return;
       }
 
       yield* launchVerificationRun({
         thread,
         project,
-        script,
+        scripts,
         turnId,
         rootTurnId,
         trigger: "auto",
         attempt,
-        maxRetries,
         participantId,
         isRetryTurn,
         isGit,
         editedFiles,
         reportedEdits: activityHasFileChange,
-        changedTests: yield* undecidedTestEdits(thread),
+        changedTests: yield* undecidedTestEdits(thread, folder),
         testsUndone: false,
       });
     });
@@ -845,7 +1046,11 @@ export const makeVerificationReactor = Effect.gen(function* () {
           Effect.logWarning("VerificationReactor could not undo test edits", {
             threadId,
             cause: Cause.pretty(cause),
-          }).pipe(Effect.as("An unexpected error stopped the restore.")),
+          }).pipe(
+            Effect.as(
+              "Something went wrong. Try again, or ask the agent to undo the test changes.",
+            ),
+          ),
         ),
       );
 
@@ -859,11 +1064,11 @@ export const makeVerificationReactor = Effect.gen(function* () {
       if (!thread || thread.deletedAt !== null || thread.archivedAt !== null) return;
       const project = yield* readProject(thread.projectId);
       if (!project || project.kind !== "workspace") return;
-      const script =
+      const scripts =
         scriptId !== undefined
-          ? project.scripts.find((entry) => entry.id === scriptId)
-          : verifyProjectScript(project.scripts);
-      if (!script) return;
+          ? project.scripts.filter((entry) => entry.id === scriptId)
+          : verifyProjectScripts(project.scripts);
+      if (scripts.length === 0) return;
 
       const isGit = checkoutEndsTurnsWithCheckpoints({
         worktreePath: thread.worktreePath,
@@ -876,7 +1081,12 @@ export const makeVerificationReactor = Effect.gen(function* () {
           : undefined;
       if (undoTestsOfRunId !== undefined) {
         if (undoRun === undefined) return;
-        const failure = yield* undoTestEdits(threadId, undoRun.changedTests ?? []);
+        // The snapshots to restore from are of the thread's own checkout.
+        const failure =
+          undoRun.cwd !== undefined &&
+          undoRun.cwd !== (thread.worktreePath ?? project.workspaceRoot)
+            ? "The agent made these changes in another worktree. Ask it to undo them."
+            : yield* undoTestEdits(threadId, undoRun.changedTests ?? []);
         if (failure !== null) {
           const createdAt = yield* nowIso;
           yield* engine
@@ -900,18 +1110,19 @@ export const makeVerificationReactor = Effect.gen(function* () {
       yield* launchVerificationRun({
         thread,
         project,
-        script,
+        scripts,
         turnId,
         rootTurnId: turnId,
         trigger: "manual",
         attempt: 0,
-        maxRetries: 0,
         participantId: thread.session?.participantId ?? null,
         isRetryTurn: false,
         isGit,
         editedFiles: true,
         reportedEdits: true,
-        changedTests: undoRun?.changedTests ?? (yield* undecidedTestEdits(thread)),
+        changedTests:
+          undoRun?.changedTests ??
+          (yield* undecidedTestEdits(thread, yield* checkFolderOf(thread, project))),
         testsUndone: undoRun !== undefined,
       });
     });

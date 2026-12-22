@@ -34,7 +34,7 @@ import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionT
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { effectiveRequestCeiling, narrowerModeCeiling } from "@threadlines/shared/childThreads";
-import { verifyProjectScript } from "@threadlines/shared/projectScripts";
+import { verifyProjectScripts } from "@threadlines/shared/projectScripts";
 import { hasTerminalVerificationForTurn } from "@threadlines/shared/threadVerification";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import { childModelRefusal } from "../childThreadAgents.ts";
@@ -598,7 +598,7 @@ export const makeChildThreadReactor = Effect.gen(function* () {
         Effect.map(Option.getOrUndefined),
         Effect.orElseSucceed(() => undefined),
       );
-      return project?.kind === "workspace" && verifyProjectScript(project.scripts) !== null;
+      return project?.kind === "workspace" && verifyProjectScripts(project.scripts).length > 0;
     });
 
   const settleIfStillQuiet = (parentId: ThreadId, childId: ThreadId, requestId: ChildRequestId) =>
@@ -710,7 +710,7 @@ export const makeChildThreadReactor = Effect.gen(function* () {
           Effect.map(Option.getOrUndefined),
           Effect.orElseSucceed(() => undefined),
         );
-        if (project?.kind === "workspace" && verifyProjectScript(project.scripts) !== null) {
+        if (project?.kind === "workspace" && verifyProjectScripts(project.scripts).length > 0) {
           yield* verificationReactorOption.value.ensureTurnVerified(
             child.id,
             request.candidateTurnId,
