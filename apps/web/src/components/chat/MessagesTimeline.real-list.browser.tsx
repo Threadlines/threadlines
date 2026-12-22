@@ -3458,10 +3458,12 @@ describe("side arrivals on the real list", () => {
     }
   });
   // At the steepest point the easing curve covers 0.61 / 0.215 times
-  // the linear distance. A busy browser can skip more than one refresh.
+  // the linear distance. A busy browser can skip refreshes, or spend the
+  // whole slide on one late frame, so don't count the positions it painted.
+  // A jump between frames less than about 100ms apart still fails.
   function expectEased(points: number[], times: number[]) {
     const distance = Math.abs(points.at(-1)! - points[0]!);
-    expect(new Set(points).size).toBeGreaterThan(3);
+    expect(distance).toBeGreaterThan(1);
     for (let i = 1; i < points.length; i++) {
       const elapsed = times[i]! - times[i - 1]!;
       const limit = (distance * (0.61 / 0.215) * elapsed) / 300;
@@ -4069,6 +4071,15 @@ describe("side arrivals on the real list", () => {
         const copy = document.querySelector<HTMLButtonElement>(
           '[data-message-id="answer-1"] [data-turn-footer] button[aria-label="Copy link"]',
         )!;
+        // Hovering the answer while it fades in can make Playwright scroll the
+        // chat to reach it, which reads as the reader leaving the end.
+        await vi.waitFor(
+          () =>
+            expect(
+              document.getAnimations().filter((a) => a.id === "timeline-entrance"),
+            ).toHaveLength(0),
+          FIND_JUMP_WAIT,
+        );
         await userEvent.hover(page.getByText("Test the pelican case.").last());
         expect(getComputedStyle(copy.closest("[data-timeline-row-id]")!).paddingBottom).toBe("8px");
         expectHittable(copy);
