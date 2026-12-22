@@ -3300,6 +3300,30 @@ describe("deriveWorkLogEntries", () => {
     );
   });
 
+  it("reads a quoted command the way the shell does", () => {
+    const shown = (command: string | string[]) =>
+      deriveWorkLogEntries([
+        makeActivity({
+          kind: "tool.completed",
+          summary: "Ran command",
+          payload: { itemType: "command_execution", data: { item: { command } } },
+        }),
+      ])[0]?.command;
+
+    // Codex switches between both quotes inside one word.
+    expect(shown(`/bin/zsh -lc 'cat a.ts; rg -n '"'foo|bar' src; cat "'$F'`)).toBe(
+      `cat a.ts; rg -n 'foo|bar' src; cat $F`,
+    );
+    expect(shown(String.raw`/bin/zsh -lc "rg \"a\\.b\" \$DIR; printf 'x\n'"`)).toBe(
+      String.raw`rg "a\.b" $DIR; printf 'x\n'`,
+    );
+    expect(shown("/bin/zsh -lc 'echo '\\\n'npm test'")).toBe("echo npm test");
+    // A shortened command never closes its quote.
+    expect(shown(`/bin/zsh -lc 'cat a.ts; rg '"'foo...`)).toBe("cat a.ts; rg 'foo...");
+    expect(shown("bash -c 'echo $0' name")).toBe("'echo $0' name");
+    expect(shown(["bash", "-lc", String.raw`printf 'a\\b'`])).toBe(String.raw`printf 'a\\b'`);
+  });
+
   it("extracts command text from command detail when structured command metadata is missing", () => {
     const activities: OrchestrationThreadActivity[] = [
       makeActivity({

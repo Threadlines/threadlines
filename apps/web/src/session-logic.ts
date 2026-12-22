@@ -4585,14 +4585,17 @@ function splitExecutableAndRest(value: string): { executable: string; rest: stri
 
 const SHELL_WRAPPER_SPECS = [
   {
+    posix: false,
     executables: ["pwsh", "pwsh.exe", "powershell", "powershell.exe"],
     wrapperFlagPattern: /(?:^|\s)-command\s+/i,
   },
   {
+    posix: false,
     executables: ["cmd", "cmd.exe"],
     wrapperFlagPattern: /(?:^|\s)\/c\s+/i,
   },
   {
+    posix: true,
     executables: ["bash", "sh", "zsh"],
     wrapperFlagPattern: /(?:^|\s)-(?:l)?c\s+/i,
   },
@@ -4604,7 +4607,45 @@ function findShellWrapperSpec(shell: string) {
   );
 }
 
-function unwrapCommandRemainder(value: string, wrapperFlagPattern: RegExp): string | null {
+/**
+ * What a POSIX shell reads from one quoted word. Codex switches quotes inside
+ * it: `'rg '"'a b' src"` is `rg 'a b' src`. Null when more than one word is
+ * there. A shortened command may never close its last quote.
+ */
+function readQuotedShellWord(value: string): string | null {
+  if (!/^["']/u.test(value)) {
+    return null;
+  }
+  let word = "";
+  let quote: string | null = null;
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index]!;
+    if (char === "\\" && quote !== "'") {
+      const next = value[index + 1] ?? "";
+      // Inside double quotes a backslash only escapes these, and one that ends
+      // a line joins it to the next.
+      if (next !== "\n") {
+        word += quote === null || /["\\$`]/u.test(next) ? next : char + next;
+      }
+      index += 1;
+    } else if (char === quote) {
+      quote = null;
+    } else if (quote === null && (char === '"' || char === "'")) {
+      quote = char;
+    } else if (quote === null && /\s/u.test(char)) {
+      return null;
+    } else {
+      word += char;
+    }
+  }
+  return word.trim();
+}
+
+function unwrapCommandRemainder(
+  value: string,
+  { posix, wrapperFlagPattern }: (typeof SHELL_WRAPPER_SPECS)[number],
+  readsQuotes: boolean,
+): string | null {
   const match = wrapperFlagPattern.exec(value);
   if (!match) {
     return null;
@@ -4615,11 +4656,13 @@ function unwrapCommandRemainder(value: string, wrapperFlagPattern: RegExp): stri
     return null;
   }
 
-  const unwrapped = trimMatchingOuterQuotes(command);
+  const unwrapped =
+    (readsQuotes && posix ? readQuotedShellWord(command) : null) ??
+    trimMatchingOuterQuotes(command);
   return unwrapped.length > 0 ? unwrapped : null;
 }
 
-function unwrapKnownShellCommandWrapper(value: string): string {
+function unwrapKnownShellCommandWrapper(value: string, readsQuotes: boolean): string {
   const split = splitExecutableAndRest(value);
   if (!split || split.rest.length === 0) {
     return value;
@@ -4635,7 +4678,7 @@ function unwrapKnownShellCommandWrapper(value: string): string {
     return value;
   }
 
-  return unwrapCommandRemainder(split.rest, spec.wrapperFlagPattern) ?? value;
+  return unwrapCommandRemainder(split.rest, spec, readsQuotes) ?? value;
 }
 
 function formatCommandArrayPart(value: string): string {
@@ -4661,7 +4704,8 @@ function formatCommandValue(value: unknown): string | null {
 
 function normalizeCommandValue(value: unknown): string | null {
   const formatted = formatCommandValue(value);
-  return formatted ? unwrapKnownShellCommandWrapper(formatted) : null;
+  // A list of arguments was quoted here, for display only.
+  return formatted ? unwrapKnownShellCommandWrapper(formatted, !Array.isArray(value)) : null;
 }
 
 function toRawToolCommand(value: unknown, normalizedCommand: string | null): string | null {

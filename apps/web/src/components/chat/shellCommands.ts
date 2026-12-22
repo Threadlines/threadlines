@@ -51,15 +51,15 @@ export interface ShellCommandAnalysis {
   readonly checkStatement: string | null;
 }
 
-/** Where the `$(...)` that starts at `index` closes: null when none starts
- *  there, or when it never closes. */
-function substitutionEndAt(text: string, index: number): number | null {
-  if (text[index] !== "$" || text[index + 1] !== "(") {
+/** Where the bracket that opens at `index` closes: null when none opens there,
+ *  or when it never closes. */
+function parenEndAt(text: string, index: number): number | null {
+  if (text[index] !== "(") {
     return null;
   }
   let depth = 0;
   let quote: '"' | "'" | null = null;
-  for (let cursor = index + 1; cursor < text.length; cursor += 1) {
+  for (let cursor = index; cursor < text.length; cursor += 1) {
     const char = text[cursor]!;
     if (char === "\\" && quote !== "'") {
       cursor += 1;
@@ -77,16 +77,34 @@ function substitutionEndAt(text: string, index: number): number | null {
   return null;
 }
 
-/** Splits a command line at `&&`, `||`, `;` and newlines outside quotes and `$(...)`. */
+/** The same for a `$(...)`. */
+function substitutionEndAt(text: string, index: number): number | null {
+  return text[index] === "$" ? parenEndAt(text, index + 1) : null;
+}
+
+/** Whether `((` at `index` does arithmetic, unlike the groups in `((a) && (b))`. */
+function isArithmeticAt(text: string, index: number): boolean {
+  if (!text.startsWith("((", index)) return false;
+  const end = parenEndAt(text, index);
+  return end !== null && parenEndAt(text, index + 1) === end - 1;
+}
+
+const CASE_HEADER = /^\s*(?:(?:do|else|then|[{(])\s*)*case\s.+\sin$/su;
+
+/** Splits a command line at `&&`, `||`, `;`, `&` and newlines outside quotes,
+ *  `$(...)` and the brackets of a counting loop. */
 export function splitShellStatements(command: string): string[] {
   const statements: string[] = [];
   let current = "";
   let quote: '"' | "'" | null = null;
+  // The `case`s the text is inside, and whether each one is at a pattern.
+  const cases: { atPattern: boolean }[] = [];
   const push = () => {
     const trimmed = current.trim();
     if (trimmed.length > 0) {
       statements.push(trimmed);
     }
+    if (/^esac\b/u.test(trimmed)) cases.pop();
     current = "";
   };
   for (let index = 0; index < command.length; index += 1) {
@@ -106,13 +124,64 @@ export function splitShellStatements(command: string): string[] {
       current += char;
       continue;
     }
-    const substitutionClose = substitutionEndAt(command, index);
-    if (substitutionClose !== null) {
-      current += command.slice(index, substitutionClose + 1);
-      index = substitutionClose;
+    if (char === "\\") {
+      const lineEnd = /^\r?\n/u.exec(command.slice(index + 1, index + 3));
+      // A line that ends in ` \` goes on in the next one, unlike `cd C:\`.
+      if (lineEnd && /(?:^|\s)$/u.test(current)) {
+        index += lineEnd[0].length;
+        continue;
+      }
+      current += char;
+      if (!lineEnd) {
+        current += command[index + 1] ?? "";
+        index += 1;
+      }
+      continue;
+    }
+    let close = substitutionEndAt(command, index);
+    if (char === "(") {
+      // `for ((i = 0; i < 3; i++))` and `((n < 3 && m))` hold no commands.
+      const before = current.slice(-8);
+      if (
+        /(?:^|\s)for\s*$/u.test(before) ||
+        (/(?:^|\s)$/u.test(before) && isArithmeticAt(command, index))
+      ) {
+        close = parenEndAt(command, index);
+      }
+    }
+    if (close !== null) {
+      current += command.slice(index, close + 1);
+      index = close;
+      continue;
+    }
+    if (/\s/u.test(char) && /\sin$/u.test(current.slice(-3)) && CASE_HEADER.test(current)) {
+      push();
+      cases.push({ atPattern: true });
+      continue;
+    }
+    const inCase = cases.at(-1);
+    if (char === ")" && inCase?.atPattern) {
+      // `a | b)` says when the commands after it run.
+      current = "";
+      inCase.atPattern = false;
       continue;
     }
     if (char === ";" || char === "\n") {
+      push();
+      if (inCase && char === ";" && /[;&]/u.test(command[index + 1] ?? "")) {
+        inCase.atPattern = true;
+        index += 1;
+      }
+      continue;
+    }
+    // `sleep 5 & npm test`, but not PowerShell's `$run = & npm test`, `2>&1`,
+    // `a=1&b=2`, or an escaped `^&`.
+    if (
+      char === "&" &&
+      (/^(?:\s|$)/u.test(command.slice(index + 1, index + 2)) ||
+        (/\s$/u.test(current.slice(-1)) && !/[&>]/u.test(command[index + 1]!))) &&
+      /[^\s=|&({<>^]\s*$/u.test(current.slice(-8))
+    ) {
       push();
       continue;
     }
@@ -127,6 +196,107 @@ export function splitShellStatements(command: string): string[] {
   return statements;
 }
 
+/** Drops the unmatched `)` and `}` that close a group opened earlier. */
+function withoutGroupEnds(statement: string): string {
+  let kept = "";
+  let quote: '"' | "'" | null = null;
+  const open: string[] = [];
+  for (let index = 0; index < statement.length; index += 1) {
+    const char = statement[index]!;
+    if (char === "\\" && quote !== "'") {
+      kept += char + (statement[index + 1] ?? "");
+      index += 1;
+      continue;
+    }
+    if (quote) {
+      if (char === quote) quote = null;
+    } else if (char === '"' || char === "'") {
+      quote = char;
+    } else if (char === "(" || char === "{") {
+      open.push(char);
+    } else if (char === ")" || char === "}") {
+      if (open.at(-1) === (char === ")" ? "(" : "{")) {
+        open.pop();
+      } else if (char === ")" || /(?:^|\s)$/u.test(kept)) {
+        kept += " ";
+        continue;
+      }
+    }
+    kept += char;
+  }
+  return kept.trim();
+}
+
+/** The command a bracketed condition runs: `if (npm test)`, not `if ($x -eq 1)`. */
+function commandsInCondition(condition: string): string[] {
+  let rest = condition.trim().replace(/^\$\w+\s+in\s+/u, "");
+  for (let inner = ""; inner !== rest;) {
+    inner = rest;
+    rest = rest.replace(/^(?:!|\(|-not\b)\s*/iu, "");
+  }
+  const comparesText = /^(?:"[^"]*"|'[^']*')\s+-\w+\s/u.test(rest);
+  return /^[A-Za-z"'&./~\\]/u.test(rest) && !comparesText ? commandsIn(rest) : [];
+}
+
+/** How many brackets and control words can wrap one command. */
+const MAX_CONTROL_DEPTH = 24;
+
+/**
+ * The commands in a statement, without the loop, condition, function or group
+ * around them: `do npm test` is `npm test`, and `for f in *.ts` is nothing.
+ * A closing word keeps its redirect: `done > log.txt` is `: > log.txt`.
+ */
+function commandsIn(statement: string): string[] {
+  const conditions: string[] = [];
+  let rest = statement.trim();
+  for (let depth = 0; depth < MAX_CONTROL_DEPTH; depth += 1) {
+    const closed = /^(?:done|esac|fi|[)}])(?=$|[\s<>|&)}])\s*/u.exec(rest);
+    if (closed) {
+      rest = rest.slice(closed[0].length);
+      if (rest === "" || /^(?:\d?[<>]|[|&])/u.test(rest)) {
+        return [...conditions, `: ${rest}`.trim()];
+      }
+      continue;
+    }
+    // `if (...) {` and `foreach (...) {` in PowerShell, `if (...)` in bash, and
+    // `for f (...)` in zsh.
+    const bracket =
+      /^(?:(?:catch|elseif|for|foreach|if|switch|until|while)\s*|for\s+\w+\s*)(?=\()/iu.exec(rest);
+    const bracketEnd = bracket ? parenEndAt(rest, bracket[0].length) : null;
+    if (bracket && bracketEnd !== null) {
+      const condition = rest.slice(bracket[0].length + 1, bracketEnd);
+      const body = rest.slice(bracketEnd + 1).trim();
+      const counts = /^for\b/iu.test(bracket[0]);
+      if (counts || body === "" || body.startsWith("{")) {
+        if (!counts && !isArithmeticAt(rest, bracket[0].length)) {
+          conditions.push(...commandsInCondition(condition));
+        }
+        rest = body;
+        continue;
+      }
+    }
+    if (/^(?:case\s|(?:for|select)\s+\w+(?:\s+in(?:\s|$)|$))/u.test(rest)) return conditions;
+    const opened =
+      // `do`, `if !`, and `try {`
+      /^(?:(?:do|elif|else|if|then|until|while|!)(?=$|[\s{])|(?:catch|finally|try)(?=\s*\{))\s*/iu.exec(
+        rest,
+      ) ??
+      // `name() {`
+      /^(?:function\s+[\w-]+(?:\s*\(\s*\))?|[\w-]+\s*\(\s*\))\s*(?=[{(]|$)/u.exec(rest) ??
+      // `{ cmd` and `(cmd`, but not `((n + 1))` or PowerShell's `($a).Count`
+      (isArithmeticAt(rest, 0) ? null : /^(?:\{(?=\s|$)|\((?!\$))\s*/u.exec(rest));
+    if (!opened) break;
+    if (opened[0] === "(" && /^[.[]/u.test(rest.slice((parenEndAt(rest, 0) ?? rest.length) + 1))) {
+      return [...conditions, rest];
+    }
+    rest = rest.slice(opened[0].length);
+  }
+  return [...conditions, withoutGroupEnds(rest)];
+}
+
+/** `n="`, just before a `$(...)`, also in `local n="` and `a=1 n="`. */
+const CAPTURE = /(?:^|\s)[A-Za-z_]\w*\+?="$/u;
+
 /**
  * A statement and the ones it runs inside `$(...)`, which come first:
  * `n=$(wc -l < notes.txt)` is `wc -l < notes.txt`, then `n=""`.
@@ -138,8 +308,10 @@ function withSubstitutedStatements(statement: string): string[] {
   for (let index = 0; index < statement.length; index += 1) {
     const char = statement[index]!;
     // `n="$(...)"` captures what runs inside, quoted or not.
-    const captures = quote === '"' && /^[A-Za-z_]\w*\+?="$/u.test(outer);
-    if (statement.startsWith("$(", index) && (quote === null || captures)) {
+    if (
+      statement.startsWith("$(", index) &&
+      (quote === null || (quote === '"' && CAPTURE.test(outer.slice(-64))))
+    ) {
       // A shortened command may never close it.
       const end = substitutionEndAt(statement, index) ?? statement.length;
       if (statement[index + 2] !== "(") {
@@ -163,7 +335,7 @@ function withSubstitutedStatements(statement: string): string[] {
       quote = char;
     }
   }
-  return [...inner, outer];
+  return [...inner, ...commandsIn(outer)];
 }
 
 function firstPipelineStage(statement: string): string {
@@ -171,7 +343,8 @@ function firstPipelineStage(statement: string): string {
   for (let index = 0; index < statement.length; index += 1) {
     const char = statement[index]!;
     if (quote) {
-      if (char === quote) quote = null;
+      if (char === "\\" && quote === '"') index += 1;
+      else if (char === quote) quote = null;
       continue;
     }
     if (char === '"' || char === "'") {
@@ -222,38 +395,45 @@ function commandName(token: string): string {
 const NEUTRAL_COMMANDS: ReadonlySet<string> = new Set([
   ":",
   "basename",
+  "break",
   "cd",
   "chcp",
   "clear",
   "cls",
+  "continue",
+  "declare",
   "dirname",
   "echo",
+  "exit",
   "export",
   "false",
+  "local",
   "pop-location",
   "popd",
   "printf",
   "push-location",
   "pushd",
+  "read",
+  "readonly",
+  "return",
+  "seq",
   "set",
   "set-location",
   "setlocal",
+  "setopt",
+  "shift",
+  "shopt",
   "sl",
   "sleep",
   "source",
   "start-sleep",
+  "test",
   "true",
+  "typeset",
+  "umask",
   "unset",
+  "wait",
   "write-host",
-  "write-output",
-]);
-
-/** Neutral on their own, but a redirect makes them write a file. */
-const PRINT_COMMANDS: ReadonlySet<string> = new Set([
-  "basename",
-  "dirname",
-  "echo",
-  "printf",
   "write-output",
 ]);
 
@@ -450,12 +630,10 @@ function firstPathArg(args: ReadonlyArray<string>): string | null {
 /** The file a read or list names: a path-looking argument, else the last
  *  plain one (`head -n 50 README`). */
 function namedTarget(args: ReadonlyArray<string>): string | null {
-  const path = firstPathArg(args);
-  if (path) {
-    return path;
-  }
   const plain = args.filter((arg) => !arg.startsWith("-") && !/^\d+$/u.test(arg));
-  return plain.at(-1) ?? null;
+  const target = firstPathArg(args) ?? plain.at(-1) ?? null;
+  // In a loop the name is often only a variable, which tells the reader nothing.
+  return target && /^\$(?:\w+|\{\w+\})$/u.test(target) ? null : target;
 }
 
 function targetName(args: ReadonlyArray<string>, fallback: string): string {
@@ -588,7 +766,9 @@ function packageManagerIntent(name: string, args: ReadonlyArray<string>): ShellI
   }
   const script = unwrapped.script;
   const lower = script.toLowerCase();
-  const check = checkForScript(lower);
+  // `npm ci` installs, while `npm run ci` is the project's own check.
+  const installs = name !== "yarn" && name !== "vp" && !args.includes("run") && lower === "ci";
+  const check = installs ? null : checkForScript(lower);
   if (check) {
     return { kind: "check", check, writes: check === "format" && !hasFlag(args, "--check") };
   }
@@ -1075,8 +1255,11 @@ function fileOpIntent(name: string, args: ReadonlyArray<string>): ShellIntent | 
     case "zip":
     case "compress-archive":
       return change("Packed an archive", "Packing an archive", 1);
-    case "stop-process":
     case "kill":
+      // `kill -0` only asks whether a process is still there.
+      if (args[0] === "-0") return { kind: "env" };
+      return change("Stopped a process", "Stopping a process");
+    case "stop-process":
     case "taskkill":
     case "pkill":
     case "killall":
@@ -1096,6 +1279,13 @@ function classifyTokens(name: string, args: ReadonlyArray<string>): ShellIntent 
   if (WRAPPER_COMMANDS.has(name)) {
     const [inner, ...rest] = args.filter((arg, index) => index > 0 || !arg.startsWith("-"));
     return inner ? classifyTokens(commandName(inner), rest) : null;
+  }
+  if (name === "trap") {
+    // What it runs when the script ends is a step, but never the main one.
+    const later = args[0]?.startsWith("-")
+      ? null
+      : summarizeStatements(splitShellStatements(args[0] ?? ""));
+    return later?.kind === "change" ? { ...later, weight: 0 } : null;
   }
   if (name === "timeout" || name === "gtimeout") {
     const [, inner, ...rest] = positionalArgs(name, args);
@@ -1192,6 +1382,9 @@ function classifyTokens(name: string, args: ReadonlyArray<string>): ShellIntent 
   return { kind: "change", phrase: phrase(`Ran ${shown}`, `Running ${shown}`), weight: 1 };
 }
 
+const LATER_WRITE =
+  /\|\s*(?:tee|tee-object|out-file|set-content|add-content)\s+(?:-\S+\s+)*(?!\/dev\/)([^\s|&;>-][^\s|&;>]*)/iu;
+
 function classifyStatement(statement: string): ShellIntent | null {
   const stage = firstPipelineStage(statement);
   // PowerShell assigns command output to variables (`$r = gh run view ...`);
@@ -1216,8 +1409,11 @@ function classifyStatement(statement: string): ShellIntent | null {
   }
   const name = commandName(head);
   const intent = classifyTokens(name, args);
-  const written = redirectTarget(stage);
-  if (PRINT_COMMANDS.has(name)) {
+  // The rest of the pipeline can write too: `cat a | sort > b`, `cat a | tee b`.
+  const later = statement.slice(statement.indexOf(stage) + stage.length);
+  const written =
+    redirectTarget(stage) ?? redirectTarget(later) ?? LATER_WRITE.exec(later)?.[1] ?? null;
+  if (NEUTRAL_COMMANDS.has(name)) {
     // `echo $? > status` and `echo $! > pid` only keep track of another command.
     if (written === null || /^echo\s+"?\$[?!]"?\s*>/u.test(stage)) {
       return null;
