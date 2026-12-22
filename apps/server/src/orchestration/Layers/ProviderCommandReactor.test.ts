@@ -64,6 +64,7 @@ import { TestClock } from "effect/testing";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
 import { deriveServerPaths, ServerConfig } from "../../config.ts";
+import { pageAssetsDir } from "../../pages/PageStore.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
 import {
   makeSecretScrubber,
@@ -160,6 +161,8 @@ const deriveServerPathsSync = (baseDir: string, devUrl: URL | undefined) =>
 // session in a checkout that is not on disk, so a fabricated workspace root
 // would make every turn in this suite fail the pre-flight.
 const PROJECT_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "threadlines-project-"));
+/** Another checkout of the project's repository. */
+const OTHER_CHECKOUT = "/worktrees/other";
 const PROJECT_WORKTREE_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "threadlines-worktree-"));
 
 async function waitFor(
@@ -830,6 +833,13 @@ describe("ProviderCommandReactor", () => {
           storedWorktreeOwner: (target) =>
             Effect.succeed(input?.storedCheckout === target ? "thread-1" : null),
           restoreStoredWorktree: input?.restoreCheckout ?? (() => Effect.succeed(null)),
+          listWorktrees: () =>
+            Effect.succeed([
+              { path: PROJECT_ROOT, branch: "main" },
+              { path: OTHER_CHECKOUT, branch: "plan" },
+              { path: `${OTHER_CHECKOUT}-unnamed`, branch: "unrelated" },
+              { path: `${OTHER_CHECKOUT}-reused`, branch: "old", prunable: true },
+            ]),
           renameBranch,
         } satisfies Partial<GitWorkflowServiceShape>),
       ),
@@ -6649,7 +6659,7 @@ describe("ProviderCommandReactor", () => {
   });
 
   it.each(["agent", "user"])(
-    "runs an independent review fresh for a %s, with only its request and the captured changes",
+    "runs an independent review fresh for a %s, with only its request, the captured changes and the folders it names",
     async (source) => {
       const { harness, threadId, astraId, dispatch, now } =
         await startRoomWithMessageQueuedForAstra();
@@ -6666,7 +6676,9 @@ describe("ProviderCommandReactor", () => {
         createdAt: now,
       };
       const messageId = asMessageId("review-request");
-      const request = "Check the retry backoff.";
+      const assets = pageAssetsDir(threadId)!;
+      const strangers = pageAssetsDir("thread-of-another-project")!;
+      const request = `Check the retry backoff. The plan is ${OTHER_CHECKOUT}/plan.md, not ${OTHER_CHECKOUT}-reused/plan.md, the brief ${assets}/brief.md, and ${strangers}/brief.md is not ours.`;
       await dispatch(
         source === "agent"
           ? {
@@ -6706,7 +6718,11 @@ describe("ProviderCommandReactor", () => {
       );
 
       const started = harness.startSession.mock.calls.find(([key]) => key === sideKey)?.[1];
-      expect(started).toMatchObject({ lockdown: "side-review", roomTools: true });
+      expect(started).toMatchObject({
+        lockdown: "side-review",
+        roomTools: true,
+        reviewReadRoots: [OTHER_CHECKOUT, assets],
+      });
       expect(started).not.toHaveProperty("forkFrom");
       // It never reads the agent's own conversation.
       expect(harness.readConversation).not.toHaveBeenCalled();

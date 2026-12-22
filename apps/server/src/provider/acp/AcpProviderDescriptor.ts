@@ -639,6 +639,8 @@ export interface AcpSideRuntimeInput<Settings extends AcpProviderSettings> {
   readonly settings: Settings;
   /** The thread's checkout, which the side runtime reads. */
   readonly cwd: string;
+  /** Other folders a review may read (ProviderSessionStartInput.reviewReadRoots). */
+  readonly readRoots: ReadonlyArray<string>;
   readonly environment: NodeJS.ProcessEnv;
   /** `review` is an independent review: also no project instructions or memory. */
   readonly kind: "ask" | "review";
@@ -651,6 +653,8 @@ export interface AcpSideRuntime {
   readonly sessionCwd?: string;
   /** Replaces the descriptor's `spawn` for this process. */
   readonly spawn: AcpSpawnInput;
+  /** The `readRoots` it can really read, which a review's prompt lists. */
+  readonly readRoots?: ReadonlyArray<string>;
   /** A side session can grant individual reads once. It never prompts the user. */
   readonly approvals:
     | "decline"
