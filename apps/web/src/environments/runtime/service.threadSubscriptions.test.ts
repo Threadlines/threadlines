@@ -59,6 +59,7 @@ vi.mock("./catalog", () => ({
       remove: vi.fn(),
       markConnected: vi.fn(),
       rename: vi.fn(),
+      setDisconnectedByUser: vi.fn(),
     }),
   },
   useSavedEnvironmentRuntimeStore: {

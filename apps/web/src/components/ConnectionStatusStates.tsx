@@ -6,15 +6,21 @@ import {
   MonitorIcon,
   RefreshCwIcon,
   SmartphoneIcon,
+  UnplugIcon,
   WifiOffIcon,
 } from "lucide-react";
-import type { ScopedThreadRef } from "@threadlines/contracts";
-import { type ReactNode, useEffect } from "react";
+import type { EnvironmentId, ScopedThreadRef } from "@threadlines/contracts";
+import { type ReactNode, useEffect, useState } from "react";
 
 import { APP_BASE_NAME, APP_DISPLAY_NAME, DESKTOP_DOWNLOAD_URL } from "../branding";
 import { desktopAppThreadLink, tryDesktopAppLinkOnce } from "../desktopAppLinks";
+import {
+  useSavedEnvironmentRegistryStore,
+  useSavedEnvironmentRuntimeStore,
+} from "../environments/runtime";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { cn } from "../lib/utils";
+import { connectComputer } from "./disconnectComputer";
 import { openConnectComputerDialog } from "./settings/connections/JoinComputerDialog";
 import { CONNECTIONS_SETTINGS_SECTION_PATH } from "./settings/settingsPaths";
 import { Button } from "./ui/button";
@@ -233,6 +239,108 @@ export function HostedStaticConnectionErrorState({
           <RefreshCwIcon className="size-3.5" />
           Reload
         </Button>
+      }
+    />
+  );
+}
+
+/**
+ * Whether an open chat shows {@link ComputerDisconnectedState} instead: from
+ * when the user disconnects its computer until that computer's threads have
+ * loaded again, so connecting it doesn't pass through an empty page.
+ */
+export function useComputerDisconnected(
+  environmentId: EnvironmentId | null,
+  threadsLoaded: boolean,
+): boolean {
+  const saved = useSavedEnvironmentRegistryStore((state) => {
+    const record = environmentId === null ? undefined : state.byId[environmentId];
+    return record === undefined ? null : record.disconnectedByUser ? "disconnected" : "in-use";
+  });
+  const [comingBack, setComingBack] = useState<EnvironmentId | null>(null);
+  if (saved === "disconnected" && comingBack !== environmentId) {
+    setComingBack(environmentId);
+  } else if (saved !== "disconnected" && threadsLoaded && comingBack !== null) {
+    setComingBack(null);
+  }
+  return (
+    saved === "disconnected" ||
+    (saved === "in-use" && !threadsLoaded && comingBack === environmentId)
+  );
+}
+
+/** An open chat whose computer the user disconnected: where it went, and Connect. */
+export function ComputerDisconnectedState({ environmentId }: { environmentId: EnvironmentId }) {
+  const record = useSavedEnvironmentRegistryStore((state) => state.byId[environmentId] ?? null);
+  const connectionState = useSavedEnvironmentRuntimeStore(
+    (state) => state.byId[environmentId]?.connectionState,
+  );
+  const label = record?.label.trim() || "that computer";
+  const isDisconnected = record?.disconnectedByUser === true;
+  // Connected counts too: its threads are on their way.
+  const isConnecting =
+    !isDisconnected && (connectionState === "connecting" || connectionState === "connected");
+  return (
+    <ConnectionStatusState
+      icon={
+        isConnecting ? (
+          <LoaderCircleIcon className="size-5 animate-spin" />
+        ) : (
+          <UnplugIcon className="size-5" />
+        )
+      }
+      title={
+        isDisconnected
+          ? `Disconnected from ${label}`
+          : isConnecting
+            ? `Connecting to ${label}`
+            : // It was connected again and that didn't work.
+              `Not connected to ${label}`
+      }
+      description={
+        isConnecting
+          ? "This thread opens once you're connected."
+          : "This thread is on that computer. Connect to see it."
+      }
+      action={
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={isConnecting}
+          onClick={() => connectComputer(environmentId)}
+        >
+          {isConnecting ? "Connecting…" : "Connect"}
+        </Button>
+      }
+    />
+  );
+}
+
+/** The phone app with every computer disconnected: nothing to show until one is back. */
+export function ComputersDisconnectedState({
+  environmentIds,
+}: {
+  environmentIds: readonly EnvironmentId[];
+}) {
+  const recordById = useSavedEnvironmentRegistryStore((state) => state.byId);
+  return (
+    <ConnectionStatusState
+      icon={<UnplugIcon className="size-5" />}
+      title="No computer connected"
+      description="You disconnected from your computers. Connect one to see its threads."
+      action={
+        <div className="flex flex-col items-stretch gap-2">
+          {environmentIds.map((environmentId) => (
+            <Button
+              key={environmentId}
+              size="sm"
+              variant="outline"
+              onClick={() => connectComputer(environmentId)}
+            >
+              Connect {recordById[environmentId]?.label ?? "computer"}
+            </Button>
+          ))}
+        </div>
       }
     />
   );

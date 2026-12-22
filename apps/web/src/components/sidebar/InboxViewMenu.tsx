@@ -10,6 +10,7 @@ import {
   MessageSquareIcon,
   MonitorIcon,
   MonitorSmartphoneIcon,
+  PlugIcon,
   RotateCcwIcon,
   SlidersHorizontalIcon,
   UsersRoundIcon,
@@ -42,6 +43,9 @@ const ALL_COMPUTERS = "";
 
 const OPTION_ICON_CLASS_NAME = "size-3.5 shrink-0 text-muted-foreground/70";
 
+/** An action among the choices, lined up with their icons and text. */
+const ACTION_ITEM_CLASS_NAME = "grid grid-cols-[1rem_1fr] gap-x-1.5 pe-4 [&>svg]:mx-0";
+
 /**
  * What the button says while it hides part of the list, or null while it shows
  * everything. Grouping is not a filter: it hides nothing, and the list's own
@@ -59,8 +63,11 @@ export function describeInboxViewFilters(input: {
 }
 
 export interface InboxViewMenuProps {
-  /** Empty or single-entry while only one computer is known: no Computer section. */
+  /** The computers whose threads can be in the list. One or none is not a choice. */
   environmentOptions: readonly EnvironmentScopeOption[];
+  /** Computers the user disconnected: not in the list, each offered back here. */
+  disconnectedComputers: readonly EnvironmentScopeOption[];
+  onConnectComputer: (environmentId: EnvironmentId) => void;
   scopedEnvironmentId: string | null;
   onEnvironmentScopeChange: (environmentId: string | null) => void;
   /** Whether the list shows only rooms. Null while Rooms is off: no Show section. */
@@ -100,6 +107,8 @@ const SORT_OPTIONS: readonly {
 export const InboxViewMenu = memo(function InboxViewMenu(props: InboxViewMenuProps) {
   const {
     environmentOptions,
+    disconnectedComputers,
+    onConnectComputer,
     scopedEnvironmentId,
     onEnvironmentScopeChange,
     roomsOnly,
@@ -112,9 +121,10 @@ export const InboxViewMenu = memo(function InboxViewMenu(props: InboxViewMenuPro
   } = props;
   // One computer is not a choice: its section only appears once there is
   // somewhere else the work could be.
-  const showComputers = environmentOptions.length > 1;
+  const choosesComputer = environmentOptions.length > 1;
+  const showComputers = choosesComputer || disconnectedComputers.length > 0;
   const scopedEnvironment =
-    showComputers && scopedEnvironmentId !== null
+    choosesComputer && scopedEnvironmentId !== null
       ? (environmentOptions.find((option) => option.environmentId === scopedEnvironmentId) ?? null)
       : null;
   const activeFilters = describeInboxViewFilters({
@@ -129,31 +139,44 @@ export const InboxViewMenu = memo(function InboxViewMenu(props: InboxViewMenuPro
       node: (
         <MenuGroup>
           <MenuGroupLabel>Computer</MenuGroupLabel>
-          <MenuRadioGroup
-            value={scopedEnvironment?.environmentId ?? ALL_COMPUTERS}
-            onValueChange={(value) => {
-              onEnvironmentScopeChange(value === ALL_COMPUTERS ? null : String(value));
-            }}
-          >
-            <MenuRadioItem value={ALL_COMPUTERS} data-testid="inbox-machine-scope-all">
-              <MonitorSmartphoneIcon className={OPTION_ICON_CLASS_NAME} />
-              <span className="min-w-0 flex-1 truncate">All computers</span>
-            </MenuRadioItem>
-            {environmentOptions.map((option) => (
-              <MenuRadioItem
-                key={option.environmentId}
-                value={option.environmentId}
-                data-testid={`inbox-machine-scope-${option.environmentId}`}
-              >
-                {option.isPrimary ? (
-                  <MonitorIcon className={OPTION_ICON_CLASS_NAME} />
-                ) : (
-                  <CloudIcon className={OPTION_ICON_CLASS_NAME} />
-                )}
-                <span className="min-w-0 flex-1 truncate">{option.label}</span>
+          {choosesComputer ? (
+            <MenuRadioGroup
+              value={scopedEnvironment?.environmentId ?? ALL_COMPUTERS}
+              onValueChange={(value) => {
+                onEnvironmentScopeChange(value === ALL_COMPUTERS ? null : String(value));
+              }}
+            >
+              <MenuRadioItem value={ALL_COMPUTERS} data-testid="inbox-machine-scope-all">
+                <MonitorSmartphoneIcon className={OPTION_ICON_CLASS_NAME} />
+                <span className="min-w-0 flex-1 truncate">All computers</span>
               </MenuRadioItem>
-            ))}
-          </MenuRadioGroup>
+              {environmentOptions.map((option) => (
+                <MenuRadioItem
+                  key={option.environmentId}
+                  value={option.environmentId}
+                  data-testid={`inbox-machine-scope-${option.environmentId}`}
+                >
+                  {option.isPrimary ? (
+                    <MonitorIcon className={OPTION_ICON_CLASS_NAME} />
+                  ) : (
+                    <CloudIcon className={OPTION_ICON_CLASS_NAME} />
+                  )}
+                  <span className="min-w-0 flex-1 truncate">{option.label}</span>
+                </MenuRadioItem>
+              ))}
+            </MenuRadioGroup>
+          ) : null}
+          {disconnectedComputers.map((computer) => (
+            <MenuItem
+              key={computer.environmentId}
+              data-testid={`inbox-connect-${computer.environmentId}`}
+              className={ACTION_ITEM_CLASS_NAME}
+              onClick={() => onConnectComputer(computer.environmentId)}
+            >
+              <PlugIcon className={OPTION_ICON_CLASS_NAME} />
+              <span className="min-w-0 flex-1 truncate">Connect {computer.label}</span>
+            </MenuItem>
+          ))}
         </MenuGroup>
       ),
     });
@@ -236,8 +259,7 @@ export const InboxViewMenu = memo(function InboxViewMenu(props: InboxViewMenuPro
         {sort === "custom" ? (
           <MenuItem
             data-testid="inbox-sort-reset"
-            // Lines up with the choices above it.
-            className="grid grid-cols-[1rem_1fr] gap-x-1.5 pe-4 [&>svg]:mx-0"
+            className={ACTION_ITEM_CLASS_NAME}
             onClick={onResetCustomOrder}
           >
             <RotateCcwIcon className={OPTION_ICON_CLASS_NAME} />

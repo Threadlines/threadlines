@@ -103,6 +103,9 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 const ROW_ITEM_CLASS_NAME = "group/thread-row relative w-full";
 
+/** A row on a computer this app has lost: still there to read, plainly not live. */
+const ROW_OUT_OF_REACH_CLASS_NAME = "opacity-60";
+
 export const ROW_SURFACE_CLASS_NAME =
   "relative w-full cursor-pointer select-none text-left outline-hidden focus-ring focus-visible:ring-inset [-webkit-touch-callout:none]";
 
@@ -753,7 +756,9 @@ function ChildFamilySummaryLine({
       <span className="min-w-0 truncate" data-testid={`thread-family-text-${threadId}`}>
         {formatChildThreadCount(summary.count)}
         {summary.highlight === null ? (
-          " finished"
+          summary.finished ? (
+            " finished"
+          ) : null
         ) : (
           <>
             <MetaSeparator />
@@ -777,6 +782,8 @@ function ChildFamilySummaryLine({
 export interface InboxThreadRowProps {
   thread: SidebarThreadSummary;
   status: ThreadStatusPill | null;
+  /** This app has lost its computer, so the row dims. */
+  outOfReach?: boolean | undefined;
   /** Null only when the thread's project is unknown here. The name shows even
    *  while the list is scoped: the scope menu is out of sight, and a row
    *  should say where its work lives on its own. */
@@ -873,6 +880,7 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
   const {
     thread,
     status,
+    outOfReach = false,
     projectLabel,
     showProjectMark = true,
     isLead = false,
@@ -1156,8 +1164,9 @@ export const InboxThreadRow = memo(function InboxThreadRow(props: InboxThreadRow
   return (
     // The column measures each kind of row to fill its height.
     <li
-      className={ROW_ITEM_CLASS_NAME}
+      className={cn(ROW_ITEM_CLASS_NAME, outOfReach && ROW_OUT_OF_REACH_CLASS_NAME)}
       data-thread-item
+      data-out-of-reach={outOfReach ? "true" : undefined}
       data-inbox-live-row={family ? "family" : "plain"}
     >
       {/* Swiped right it pins (or unpins); swiped left it wraps up, when the
@@ -1448,6 +1457,8 @@ export interface InboxChildRowProps {
   /** Its title without the topic its siblings share (`childShortTitles`); absent: the title. */
   shortTitle?: string | undefined;
   status: ThreadStatusPill | null;
+  /** See InboxThreadRowProps.outOfReach. */
+  outOfReach?: boolean | undefined;
   /** Filed under Wrapped: a grey check, the time it was wrapped, and reopen on hover. */
   isDone: boolean;
   doneAt: string | null;
@@ -1517,6 +1528,7 @@ export const InboxChildRow = memo(function InboxChildRow(props: InboxChildRowPro
     thread,
     shortTitle,
     status,
+    outOfReach = false,
     isDone,
     doneAt,
     isActive,
@@ -1646,7 +1658,11 @@ export const InboxChildRow = memo(function InboxChildRow(props: InboxChildRowPro
   const showAction = isDone || canMarkDone;
 
   return (
-    <li className={ROW_ITEM_CLASS_NAME} data-thread-item data-inbox-child-row="local">
+    <li
+      className={cn(ROW_ITEM_CLASS_NAME, outOfReach && ROW_OUT_OF_REACH_CLASS_NAME)}
+      data-thread-item
+      data-inbox-child-row="local"
+    >
       {/* The same action as its button: Reopen once wrapped (swiped right),
           Wrap up while it can be (swiped left). */}
       <SwipeableRow

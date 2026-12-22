@@ -158,6 +158,47 @@ describe("DesktopSavedEnvironments", () => {
     ),
   );
 
+  it.effect("remembers a computer the user disconnected", () =>
+    withSavedEnvironments(
+      Effect.gen(function* () {
+        const savedEnvironments = yield* DesktopSavedEnvironments.DesktopSavedEnvironments;
+        const disconnected = { ...savedRegistryRecord, disconnectedByUser: true };
+        yield* savedEnvironments.setRegistry([disconnected]);
+        // A new sign-in is saved beside it, not over it.
+        yield* savedEnvironments.setSecret({
+          environmentId: savedRegistryRecord.environmentId,
+          secret: "bearer-token",
+        });
+        assert.deepEqual(yield* savedEnvironments.getRegistry, [disconnected]);
+      }),
+    ),
+  );
+
+  it.effect("keeps a Disconnect saved at the same moment as a new sign-in", () =>
+    withSavedEnvironments(
+      Effect.gen(function* () {
+        const savedEnvironments = yield* DesktopSavedEnvironments.DesktopSavedEnvironments;
+        const { environmentId } = savedRegistryRecord;
+        const disconnected = { ...savedRegistryRecord, disconnectedByUser: true };
+        for (let round = 0; round < 20; round += 1) {
+          yield* savedEnvironments.setRegistry([savedRegistryRecord]);
+          yield* Effect.all(
+            [
+              savedEnvironments.setSecret({ environmentId, secret: `token-${round}` }),
+              savedEnvironments.setRegistry([disconnected]),
+            ],
+            { concurrency: "unbounded" },
+          );
+          assert.deepEqual(yield* savedEnvironments.getRegistry, [disconnected]);
+          assert.deepEqual(
+            yield* savedEnvironments.getSecret(environmentId),
+            Option.some(`token-${round}`),
+          );
+        }
+      }),
+    ),
+  );
+
   it.effect("keeps relay links (old phone links and Connect a device) across reloads", () =>
     withSavedEnvironments(
       Effect.gen(function* () {

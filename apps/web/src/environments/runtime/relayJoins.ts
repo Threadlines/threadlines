@@ -40,6 +40,7 @@ import { relayWebSocketProtocols } from "../../relayTransport";
 import {
   getSavedEnvironmentRecord,
   hasSavedEnvironmentRegistryHydrated,
+  keepUserDisconnect,
   listSavedEnvironmentRecords,
   persistSavedEnvironmentRecord,
   removeSavedEnvironmentBearerToken,
@@ -408,7 +409,7 @@ async function settle(
       return;
     }
     // The registry change wakes the saved-environment sync, which connects.
-    useSavedEnvironmentRegistryStore.getState().upsert(activeRecord);
+    upsertKeepingDisconnect(activeRecord);
   } else {
     if (finalState === "failed") {
       await cancelRelayRequest({
@@ -421,6 +422,13 @@ async function settle(
     await forgetPendingRecord(environmentId);
   }
   useRelayJoinStore.getState().set(outcome);
+}
+
+/** A Disconnect made while `record` was being saved still counts. */
+function upsertKeepingDisconnect(record: SavedEnvironmentRecord): void {
+  useSavedEnvironmentRegistryStore
+    .getState()
+    .upsert(keepUserDisconnect(record, getSavedEnvironmentRecord(record.environmentId)));
 }
 
 /**
@@ -479,7 +487,7 @@ async function receiveHostNonce(
     },
   };
   await persistSavedEnvironmentRecord(frozen);
-  useSavedEnvironmentRegistryStore.getState().upsert(frozen);
+  upsertKeepingDisconnect(frozen);
   useRelayJoinStore.getState().set({
     environmentId,
     hostLabel: record.label,

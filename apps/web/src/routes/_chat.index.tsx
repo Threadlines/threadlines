@@ -5,6 +5,7 @@ import { useEffect, useEffectEvent, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 
 import {
+  ComputersDisconnectedState,
   HostedStaticConnectionErrorState,
   HostedStaticLoadingState,
   HostedStaticOnboardingState,
@@ -56,6 +57,8 @@ function ChatIndexRouteView() {
   switch (indexState.kind) {
     case "unpaired":
       return <HostedStaticOnboardingState />;
+    case "disconnected":
+      return <ComputersDisconnectedState environmentIds={indexState.environmentIds} />;
     case "loading":
       return <HostedStaticLoadingState label={indexState.label} />;
     case "workspace-loading":

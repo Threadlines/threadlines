@@ -66,15 +66,20 @@ function draftProjectRefKey(session: DraftSessionState): string {
  * General chats have their own page and never join the inbox, so their drafts
  * stay out of it too. A draft whose project is unknown here (another machine,
  * or a project removed since) still gets a row while the inbox is unscoped —
- * it cannot belong to a scope it has no key for.
+ * it cannot belong to a scope it has no key for. A computer the user
+ * disconnected takes its drafts out of the list with its threads.
  */
 function draftSessionMatchesScope(input: {
   session: DraftSessionState;
   project: SidebarDraftProjectInfo | undefined;
   scopedProjectKeys: readonly string[];
   scopedEnvironmentId: string | null;
+  disconnectedEnvironmentIds: readonly string[];
 }): boolean {
   if (input.project?.isGeneralChat === true) {
+    return false;
+  }
+  if (input.disconnectedEnvironmentIds.includes(input.session.environmentId)) {
     return false;
   }
   if (
@@ -103,6 +108,7 @@ export function countVisibleDraftSessions(input: {
   projectInfoByScopedRef: SidebarDraftProjectInfoByScopedRef;
   scopedProjectKeys: readonly string[];
   scopedEnvironmentId: string | null;
+  disconnectedEnvironmentIds: readonly string[];
   routeDraftId: string | null;
   frozenOpenDraftRow: SidebarDraftRowData | null;
 }): number {
@@ -117,6 +123,7 @@ export function countVisibleDraftSessions(input: {
         project: input.projectInfoByScopedRef.get(draftProjectRefKey(session)),
         scopedProjectKeys: input.scopedProjectKeys,
         scopedEnvironmentId: input.scopedEnvironmentId,
+        disconnectedEnvironmentIds: input.disconnectedEnvironmentIds,
       })
     ) {
       continue;
@@ -314,6 +321,7 @@ export const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {
   projectInfoByScopedRef: SidebarDraftProjectInfoByScopedRef;
   scopedProjectKeys: readonly string[];
   scopedEnvironmentId: string | null;
+  disconnectedEnvironmentIds: readonly string[];
   routeDraftId: string | null;
   /** From {@link useFrozenOpenDraftRow}, owned by the sidebar. */
   frozenOpenDraftRow: SidebarDraftRowData | null;
@@ -324,6 +332,7 @@ export const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {
   const clearDraftThread = useComposerDraftStore((store) => store.clearDraftThread);
   const [pendingDiscard, setPendingDiscard] = useState<SidebarDraftRowData | null>(null);
   const {
+    disconnectedEnvironmentIds,
     frozenOpenDraftRow,
     projectInfoByScopedRef,
     routeDraftId,
@@ -345,6 +354,7 @@ export const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {
           project: projectInfoByScopedRef.get(draftProjectRefKey(session)),
           scopedProjectKeys,
           scopedEnvironmentId,
+          disconnectedEnvironmentIds,
         })
       ) {
         continue;
@@ -367,6 +377,7 @@ export const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {
     rows.sort((left, right) => right.session.createdAt.localeCompare(left.session.createdAt));
     return rows;
   }, [
+    disconnectedEnvironmentIds,
     draftThreadsByThreadKey,
     draftsByThreadKey,
     frozenOpenDraftRow,

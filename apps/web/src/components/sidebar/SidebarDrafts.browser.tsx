@@ -64,6 +64,7 @@ function seedDraft(input: {
 function renderDraftBlock(input: {
   routeDraftId?: string | null;
   onNavigateToDraft?: (draftId: DraftId) => void;
+  disconnectedEnvironmentIds?: readonly string[];
 }) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -80,6 +81,7 @@ function renderDraftBlock(input: {
         projectInfoByScopedRef: PROJECT_INFO,
         scopedProjectKeys: [],
         scopedEnvironmentId: null,
+        disconnectedEnvironmentIds: input.disconnectedEnvironmentIds ?? [],
         routeDraftId,
         frozenOpenDraftRow,
       }),
@@ -94,6 +96,7 @@ function renderDraftBlock(input: {
           projectInfoByScopedRef={PROJECT_INFO}
           scopedProjectKeys={[]}
           scopedEnvironmentId={null}
+          disconnectedEnvironmentIds={input.disconnectedEnvironmentIds ?? []}
           routeDraftId={routeDraftId}
           frozenOpenDraftRow={frozenOpenDraftRow}
           onNavigateToDraft={input.onNavigateToDraft ?? vi.fn()}
@@ -148,6 +151,18 @@ describe("SidebarDraftBlock", () => {
     await page.getByTestId("sidebar-draft-row").first().click();
 
     expect(onNavigateToDraft).toHaveBeenCalledWith(DraftId.make("draft-new"));
+  });
+
+  it("takes a disconnected computer's drafts out of the list and the count", async () => {
+    seedDraft({
+      draftId: DraftId.make("draft-there"),
+      projectRef: PROJECT_REF,
+      createdAt: "2026-08-01T00:00:00.000Z",
+      prompt: "waits for its computer",
+    });
+    renderDraftBlock({ disconnectedEnvironmentIds: [ENVIRONMENT_ID] });
+    await expect.element(page.getByTestId("visible-draft-count")).toMatchTextContent("0");
+    expect(document.querySelector("[data-testid='sidebar-draft-row']")).toBeNull();
   });
 
   it("confirms before discarding a draft", async () => {

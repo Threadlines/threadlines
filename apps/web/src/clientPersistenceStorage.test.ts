@@ -84,6 +84,20 @@ describe("clientPersistenceStorage", () => {
     });
   });
 
+  it("remembers a computer the user disconnected, through a new secret too", async () => {
+    getTestWindow();
+    const {
+      readBrowserSavedEnvironmentRegistry,
+      writeBrowserSavedEnvironmentRegistry,
+      writeBrowserSavedEnvironmentSecret,
+    } = await import("./clientPersistenceStorage");
+    const disconnected = { ...savedRegistryRecord, disconnectedByUser: true };
+
+    writeBrowserSavedEnvironmentRegistry([disconnected]);
+    expect(writeBrowserSavedEnvironmentSecret(testEnvironmentId, "bearer-token")).toBe(true);
+    expect(readBrowserSavedEnvironmentRegistry()).toEqual([disconnected]);
+  });
+
   it("preserves relay metadata when browser secrets are written", async () => {
     const testWindow = getTestWindow();
     const relayRecord: PersistedSavedEnvironmentRecord = {

@@ -1,7 +1,8 @@
 /**
  * A computer's menu on the Fleet pages: what right-click (or a held finger)
  * opens on a computer in the list or on the map, and what the list's ⋯
- * button opens. A computer: Open and Rename. A phone or tablet on the map:
+ * button opens. A computer: Open and Rename, and for one this app is linked to,
+ * Disconnect, or Connect once it is disconnected. A phone or tablet on the map:
  * Rename and Connections settings. Rename is read as the computer is when
  * the menu opens, and is shown but off while it can't take a name (offline,
  * or a version too old for names).
@@ -10,6 +11,7 @@ import { AuthSessionId, type ContextMenuItem } from "@threadlines/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback } from "react";
 
+import { isPendingRelayJoin, useSavedEnvironmentRegistryStore } from "../../environments/runtime";
 import { readLocalApi } from "../../localApi";
 import {
   openComputerRenameDialog,
@@ -17,10 +19,11 @@ import {
   readComputerNaming,
   readDeviceNamesAvailable,
 } from "../DeviceRenameDialog";
+import { connectComputer, disconnectComputer } from "../disconnectComputer";
 import type { FleetComputer } from "./fleet.logic";
 import { type FleetDirectoryEntry, fleetEntryRoute } from "./fleetLinks.logic";
 
-export type FleetMenuAction = "open" | "rename" | "connections";
+export type FleetMenuAction = "open" | "rename" | "connections" | "disconnect" | "connect";
 
 /** A computer as its list row or map node knows it, or a phone or tablet on the map. */
 export type FleetMenuTarget =
@@ -35,6 +38,11 @@ export type FleetMenuTarget =
 export function describeFleetComputerMenu(input: {
   readonly target: FleetMenuTarget;
   readonly canRename: boolean;
+  /**
+   * Connect for one the user disconnected, Disconnect for the rest, and
+   * neither while a pairing waits to be allowed.
+   */
+  readonly connection: "connect" | "disconnect" | null;
 }): ContextMenuItem<FleetMenuAction>[] {
   if (input.target.kind === "device") {
     return [
@@ -47,6 +55,15 @@ export function describeFleetComputerMenu(input: {
     ? [
         { id: "open", label: "Open" },
         { id: "rename", label: "Rename…", disabled: !input.canRename },
+        ...(kind === "this" || input.connection === null
+          ? []
+          : [
+              {
+                id: input.connection,
+                label: input.connection === "connect" ? "Connect" : "Disconnect",
+                separatorBefore: true,
+              },
+            ]),
       ]
     : [{ id: "open", label: "Open" }];
 }
@@ -71,8 +88,18 @@ export function useFleetComputerMenu() {
         target.kind === "device"
           ? readDeviceNamesAvailable() && target.computer.device !== undefined
           : environmentId !== null && readComputerNaming(environmentId) !== null;
+      const record =
+        environmentId === null
+          ? undefined
+          : useSavedEnvironmentRegistryStore.getState().byId[environmentId];
+      const connection =
+        record === undefined || isPendingRelayJoin(record)
+          ? null
+          : record.disconnectedByUser
+            ? "connect"
+            : "disconnect";
       const clicked = await api.contextMenu.show(
-        describeFleetComputerMenu({ target, canRename }),
+        describeFleetComputerMenu({ target, canRename, connection }),
         position,
       );
       switch (clicked) {
@@ -81,6 +108,12 @@ export function useFleetComputerMenu() {
             beforeNavigate?.();
             void navigate(fleetEntryRoute(target.entry));
           }
+          return;
+        case "disconnect":
+          if (environmentId !== null) void disconnectComputer(environmentId);
+          return;
+        case "connect":
+          if (environmentId !== null) connectComputer(environmentId);
           return;
         case "connections":
           beforeNavigate?.();

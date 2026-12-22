@@ -266,6 +266,8 @@ export function useFleetModel(): FleetData {
           entry.kind === "saved" &&
           savedRecords[environmentId] !== undefined &&
           savedComputerNeedsNewCode(savedRecords[environmentId], runtime),
+        disconnected:
+          entry.kind === "saved" && savedRecords[environmentId]?.disconnectedByUser === true,
         supportsLinks: descriptor === null ? null : descriptor.capabilities.computerLinks === true,
         links: links[environmentId] ?? null,
       });

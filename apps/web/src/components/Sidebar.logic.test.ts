@@ -30,6 +30,7 @@ import {
   inboxThreadKey,
   buildProjectScopeOptions,
   childThreadsSummaryText,
+  describeInboxGroupMenu,
   countInboxRowAttention,
   countThreadAttention,
   familyParentKeyOf,
@@ -3219,6 +3220,68 @@ describe("seen-aware status", () => {
         threadSeedVisitedAtById: {},
       }).status,
     ).toBeNull();
+  });
+
+  it("doesn't call a thread working once its computer is out of reach", () => {
+    const working = {
+      environmentId: "windows",
+      hasActionableProposedPlan: false,
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
+      interactionMode: "default" as const,
+      latestTurn: makeLatestTurn({ completedAt: null }),
+      session: {
+        provider: ProviderDriverKind.make("codex"),
+        status: "running" as const,
+        createdAt: "2026-10-08T10:00:00.000Z",
+        updatedAt: "2026-10-08T10:00:00.000Z",
+        orchestrationStatus: "running" as const,
+      },
+    };
+    const label = (thread: typeof working, unreachable: readonly string[]) =>
+      resolveSeenThreadStatus(thread, "key", {
+        seenThreadOverlays: {},
+        threadSeedVisitedAtById: {},
+        unreachableComputers: new Set(unreachable),
+      }).status?.label ?? null;
+
+    expect(label(working, [])).toBe("Working");
+    expect(label(working, ["mac"])).toBe("Working");
+    expect(label(working, ["windows"])).toBeNull();
+    // What it was waiting on the user for still stands.
+    expect(label({ ...working, hasPendingApprovals: true }, ["windows"])).toBe("Pending Approval");
+    expect(label({ ...working, hasPendingUserInput: true }, ["windows"])).toBe("Awaiting Input");
+  });
+
+  it("names a family on a lost computer without saying it finished", () => {
+    const child = { status: null, isDone: false, outOfReach: true };
+    expect(childThreadsSummaryText(summarizeChildThreads([child, child, child]))).toBe("3 threads");
+    // Wrapped children did finish, wherever they ran.
+    expect(childThreadsSummaryText(summarizeChildThreads([{ ...child, isDone: true }]))).toBe(
+      "1 thread finished",
+    );
+  });
+});
+
+describe("inbox group menu", () => {
+  const labels = (input: Partial<Parameters<typeof describeInboxGroupMenu>[0]>) =>
+    describeInboxGroupMenu({
+      canMoveUp: true,
+      canMoveDown: false,
+      hasSavedOrder: false,
+      isLinkedComputer: false,
+      ...input,
+    }).map((item) => `${item.separatorBefore ? "| " : ""}${item.label}`);
+
+  it("offers a linked computer's Fleet page and Disconnect after the moves", () => {
+    expect(labels({})).toEqual(["Move up", "Move down"]);
+    expect(labels({ hasSavedOrder: true, isLinkedComputer: true })).toEqual([
+      "Move up",
+      "Move down",
+      "| Use automatic order",
+      "| Open in Fleet",
+      "Disconnect",
+    ]);
   });
 });
 

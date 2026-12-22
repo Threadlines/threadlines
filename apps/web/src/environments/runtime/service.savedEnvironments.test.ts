@@ -39,6 +39,14 @@ function MockWsTransport(url: CapturedTransport["url"], handlers: CapturedTransp
 }
 
 const savedEnvironmentRuntimeById: Record<string, Record<string, unknown>> = {};
+/** The computers whose saved record says the user disconnected them. */
+const disconnectedByUser = new Set<string>();
+const withUserDisconnect = <T extends { readonly environmentId: string } | null>(record: T): T =>
+  record && disconnectedByUser.has(record.environmentId)
+    ? { ...record, disconnectedByUser: true }
+    : record;
+const mockRemoveEnvironmentState = vi.fn();
+const mockSyncServerShellSnapshot = vi.fn();
 let activeEnvironmentId: EnvironmentId | null = null;
 
 vi.mock("../primary", () => ({
@@ -65,9 +73,11 @@ vi.mock("../remote/api", () => ({
 }));
 
 vi.mock("./catalog", () => ({
-  getSavedEnvironmentRecord: mockGetSavedEnvironmentRecord,
+  getSavedEnvironmentRecord: (environmentId: EnvironmentId) =>
+    withUserDisconnect(mockGetSavedEnvironmentRecord(environmentId)),
   hasSavedEnvironmentRegistryHydrated: vi.fn(() => true),
-  listSavedEnvironmentRecords: mockListSavedEnvironmentRecords,
+  keepUserDisconnect: <T>(record: T) => record,
+  listSavedEnvironmentRecords: () => mockListSavedEnvironmentRecords().map(withUserDisconnect),
   persistSavedEnvironmentDirectRoutes: vi.fn(async () => false),
   persistSavedEnvironmentRecord: vi.fn(),
   readSavedEnvironmentBearerToken: mockReadSavedEnvironmentBearerToken,
@@ -79,6 +89,10 @@ vi.mock("./catalog", () => ({
       remove: vi.fn(),
       markConnected: vi.fn(),
       rename: vi.fn(),
+      setDisconnectedByUser: (environmentId: EnvironmentId, disconnected: boolean) => {
+        if (disconnected) disconnectedByUser.add(environmentId);
+        else disconnectedByUser.delete(environmentId);
+      },
     }),
   },
   useSavedEnvironmentRuntimeStore: {
@@ -116,6 +130,7 @@ vi.mock("~/composerDraftStore", () => ({
   useComposerDraftStore: {
     getState: () => ({
       getDraftThreadByRef: vi.fn(() => null),
+      listDraftThreadKeys: vi.fn(() => []),
       clearDraftThread: vi.fn(),
     }),
   },
@@ -158,7 +173,9 @@ vi.mock("~/store", () => ({
       get activeEnvironmentId() {
         return activeEnvironmentId;
       },
-      syncServerShellSnapshot: vi.fn(),
+      environmentStateById: {},
+      removeEnvironmentState: mockRemoveEnvironmentState,
+      syncServerShellSnapshot: mockSyncServerShellSnapshot,
       syncServerThreadDetail: vi.fn(),
       removeServerThreadDetail: vi.fn(),
       applyServerShellEvent: vi.fn(),
@@ -179,6 +196,8 @@ vi.mock("~/terminalStateStore", () => ({
       applyTerminalEvent: vi.fn(),
       removeTerminalState: vi.fn(),
       clearTerminalSelection: vi.fn(),
+      terminalStateByThreadKey: {},
+      removeOrphanedTerminalStates: vi.fn(),
     }),
   },
 }));
@@ -188,6 +207,10 @@ vi.mock("~/uiStateStore", () => ({
     getState: () => ({
       clearThreadUi: vi.fn(),
       syncThread: vi.fn(),
+      syncProjects: vi.fn(),
+      syncThreads: vi.fn(),
+      seenThreadOverlays: {},
+      doneThreadOverlays: {},
       syncPromotedDraftThreadRefs: vi.fn(),
     }),
   },
@@ -293,6 +316,7 @@ describe("saved environment startup", () => {
       delete savedEnvironmentRuntimeById[environmentId];
     }
     activeEnvironmentId = null;
+    disconnectedByUser.clear();
 
     transports.length = 0;
     mockResolveRemoteWebSocketConnectionUrl.mockReturnValue("ws://remote.example.test");
@@ -531,7 +555,7 @@ describe("saved environment startup", () => {
     stop();
   });
 
-  it("wakes a paused computer on network return and respects Stop trying", async () => {
+  it("wakes a paused computer on network return and respects Disconnect", async () => {
     const { environmentId } = savedRecord;
     const {
       startEnvironmentConnectionService,
@@ -1073,7 +1097,7 @@ describe("saved environment startup", () => {
     expect(connected?.dispose).not.toHaveBeenCalled();
     stop();
   });
-  it("stays stopped after Stop trying until the user connects it again", async () => {
+  it("stays disconnected until the user connects it again", async () => {
     mockFetchRemoteSessionState.mockRejectedValueOnce(UNREACHABLE);
     const {
       startEnvironmentConnectionService,
@@ -1087,10 +1111,10 @@ describe("saved environment startup", () => {
     expect(savedEnvironmentRuntimeById[savedRecord.environmentId]?.waitingToReconnect).toBe(true);
 
     await disconnectSavedEnvironmentByUser(savedRecord.environmentId);
-    expect(savedEnvironmentRuntimeById[savedRecord.environmentId]).toMatchObject({
-      waitingToReconnect: false,
-      disconnectedByUser: true,
-    });
+    expect(savedEnvironmentRuntimeById[savedRecord.environmentId]?.waitingToReconnect).toBe(false);
+    expect(disconnectedByUser.has(savedRecord.environmentId)).toBe(true);
+    // Its threads leave the app with it.
+    expect(mockRemoveEnvironmentState).toHaveBeenCalledWith(savedRecord.environmentId);
     // Another saved computer connecting, or a rename, does not undo it.
     mockSavedEnvironmentRegistrySubscribe.mock.calls[0]?.[0]?.();
     await vi.advanceTimersByTimeAsync(60_000);
@@ -1099,8 +1123,270 @@ describe("saved environment startup", () => {
 
     await reconnectSavedEnvironment(savedRecord.environmentId);
     expect(readEnvironmentConnection(savedRecord.environmentId)).not.toBeNull();
-    expect(savedEnvironmentRuntimeById[savedRecord.environmentId]?.disconnectedByUser).toBe(false);
+    expect(disconnectedByUser.has(savedRecord.environmentId)).toBe(false);
     stop();
+  });
+
+  it("leaves a computer disconnected in an earlier launch alone until it's connected", async () => {
+    const { environmentId } = savedRecord;
+    disconnectedByUser.add(environmentId);
+    const {
+      startEnvironmentConnectionService,
+      reconnectSavedEnvironment,
+      readEnvironmentConnection,
+      wakeSavedEnvironment,
+    } = await import("./service");
+    const stop = startEnvironmentConnectionService(new QueryClient());
+    await vi.advanceTimersByTimeAsync(60_000);
+    wakeSavedEnvironment(environmentId);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(mockFetchRemoteSessionState).not.toHaveBeenCalled();
+    expect(readEnvironmentConnection(environmentId)).toBeNull();
+
+    await reconnectSavedEnvironment(environmentId);
+    expect(readEnvironmentConnection(environmentId)).not.toBeNull();
+    stop();
+  });
+
+  it("lets go of a computer another tab disconnected", async () => {
+    const { environmentId } = savedRecord;
+    const { startEnvironmentConnectionService, readEnvironmentConnection } =
+      await import("./service");
+    const stop = startEnvironmentConnectionService(new QueryClient());
+    await vi.advanceTimersByTimeAsync(200);
+    const connection = readEnvironmentConnection(environmentId);
+    expect(connection).not.toBeNull();
+
+    disconnectedByUser.add(environmentId);
+    mockSavedEnvironmentRegistrySubscribe.mock.calls[0]?.[0]?.();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(connection?.dispose).toHaveBeenCalled();
+    expect(readEnvironmentConnection(environmentId)).toBeNull();
+    expect(mockRemoveEnvironmentState).toHaveBeenCalledWith(environmentId);
+    stop();
+  });
+
+  it("stays disconnected when another tab disconnects it while this one is still connecting", async () => {
+    const { environmentId } = savedRecord;
+    const { startEnvironmentConnectionService, readEnvironmentConnection } =
+      await import("./service");
+    let answer!: (session: unknown) => void;
+    mockFetchRemoteSessionState.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const stop = startEnvironmentConnectionService(new QueryClient());
+    await vi.advanceTimersByTimeAsync(200);
+    expect(mockFetchRemoteSessionState).toHaveBeenCalledTimes(1);
+
+    disconnectedByUser.add(environmentId);
+    mockSavedEnvironmentRegistrySubscribe.mock.calls[0]?.[0]?.();
+    answer({ authenticated: true, role: "owner" });
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(readEnvironmentConnection(environmentId)).toBeNull();
+    expect(disconnectedByUser.has(environmentId)).toBe(true);
+    expect(mockFetchRemoteSessionState).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
+  it("loads the threads again after a Disconnect partway through connecting", async () => {
+    const { environmentId } = savedRecord;
+    const { disconnectSavedEnvironmentByUser, reconnectSavedEnvironment } =
+      await import("./service");
+    const snapshot = {
+      snapshotSequence: 7,
+      updatedAt: "2026-12-22T00:00:00.000Z",
+      projects: [],
+      threads: [],
+    };
+    const sendThreads = (attempt: number) =>
+      mockCreateEnvironmentConnection.mock.calls[attempt]?.[0].syncShellSnapshot(
+        snapshot,
+        environmentId,
+      );
+    // The thread list arrives before the sign-in check answers.
+    mockFetchRemoteSessionState.mockImplementationOnce(() => new Promise(() => undefined));
+    const connecting = reconnectSavedEnvironment(environmentId);
+    await vi.advanceTimersByTimeAsync(200);
+    sendThreads(0);
+    expect(mockSyncServerShellSnapshot).toHaveBeenCalledTimes(1);
+
+    await disconnectSavedEnvironmentByUser(environmentId);
+    expect(mockRemoveEnvironmentState).toHaveBeenCalledWith(environmentId);
+    void connecting;
+
+    // Nothing changed there since, so the same list comes back.
+    await reconnectSavedEnvironment(environmentId);
+    sendThreads(1);
+    expect(mockSyncServerShellSnapshot).toHaveBeenCalledTimes(2);
+  });
+
+  describe("over SSH", () => {
+    const desktopSsh = { alias: "test", hostname: "remote.example.test", port: 22 };
+    const record = { ...savedRecord, desktopSsh };
+    const { environmentId } = savedRecord;
+    const ensureSshEnvironment = vi.fn();
+    const disconnectSshEnvironment = vi.fn(async () => undefined);
+
+    beforeEach(() => {
+      mockListSavedEnvironmentRecords.mockReturnValue([record]);
+      mockGetSavedEnvironmentRecord.mockReturnValue(record);
+      ensureSshEnvironment.mockResolvedValue({ ...record, target: desktopSsh });
+      const bridge = {
+        ensureSshEnvironment,
+        disconnectSshEnvironment,
+        fetchSshSessionState: vi.fn(async () => ({ authenticated: true, role: "owner" })),
+        bootstrapSshBearerSession: vi.fn(async () => ({ sessionToken: "new", role: "owner" })),
+      };
+      mockWriteSavedEnvironmentBearerToken.mockResolvedValue(true);
+      vi.stubGlobal(
+        "window",
+        Object.assign(new EventTarget(), { desktopBridge: bridge, setTimeout, clearTimeout }),
+      );
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it("doesn't start Threadlines there again for an attempt Disconnect overtook", async () => {
+      const { disconnectSavedEnvironmentByUser, reconnectSavedEnvironment } =
+        await import("./service");
+      let readToken!: (token: string) => void;
+      mockReadSavedEnvironmentBearerToken.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            readToken = resolve;
+          }),
+      );
+      const connecting = reconnectSavedEnvironment(environmentId);
+      await vi.advanceTimersByTimeAsync(1);
+      await disconnectSavedEnvironmentByUser(environmentId);
+      expect(disconnectSshEnvironment).toHaveBeenCalledTimes(1);
+
+      readToken("saved-bearer-token");
+      await connecting;
+      expect(ensureSshEnvironment).not.toHaveBeenCalled();
+      expect(savedEnvironmentRuntimeById[environmentId]?.connectionState).toBe("disconnected");
+    });
+
+    it("records no problem when Disconnect makes the start fail", async () => {
+      const { disconnectSavedEnvironmentByUser, reconnectSavedEnvironment } =
+        await import("./service");
+      let fail!: (error: Error) => void;
+      ensureSshEnvironment.mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            fail = reject;
+          }),
+      );
+      const connecting = reconnectSavedEnvironment(environmentId);
+      await vi.advanceTimersByTimeAsync(1);
+      await disconnectSavedEnvironmentByUser(environmentId);
+      fail(new Error("SSH connection was cancelled."));
+      await connecting;
+      expect(savedEnvironmentRuntimeById[environmentId]).toMatchObject({
+        connectionState: "disconnected",
+      });
+      expect(savedEnvironmentRuntimeById[environmentId]?.lastError ?? null).toBeNull();
+      // It may have got as far as starting Threadlines there.
+      expect(disconnectSshEnvironment).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps the new connection when an older recovery finishes after it", async () => {
+      const {
+        disconnectSavedEnvironmentByUser,
+        reconnectSavedEnvironment,
+        requireEnvironmentConnection,
+        readEnvironmentConnection,
+      } = await import("./service");
+      await reconnectSavedEnvironment(environmentId);
+      const first = requireEnvironmentConnection(environmentId);
+      vi.mocked(first.reconnect).mockRejectedValueOnce(new Error("The tunnel closed."));
+      // The first call finds the tunnel; the second issues a new sign-in and is slow.
+      let issue!: () => void;
+      ensureSshEnvironment
+        .mockResolvedValueOnce({ ...record, target: desktopSsh })
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              issue = () => resolve({ ...record, target: desktopSsh, pairingToken: "pair" });
+            }),
+        );
+      const recovering = reconnectSavedEnvironment(environmentId);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(issue).toBeTypeOf("function");
+
+      await disconnectSavedEnvironmentByUser(environmentId);
+      await reconnectSavedEnvironment(environmentId);
+      const second = requireEnvironmentConnection(environmentId);
+      expect(second).not.toBe(first);
+
+      issue();
+      await recovering;
+      expect(second.dispose).not.toHaveBeenCalled();
+      expect(readEnvironmentConnection(environmentId)).toBe(second);
+    });
+
+    it("stops it again when Disconnect lands while it is being started", async () => {
+      const { disconnectSavedEnvironmentByUser, reconnectSavedEnvironment } =
+        await import("./service");
+      let started!: () => void;
+      ensureSshEnvironment.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            started = () => resolve({ ...record, target: desktopSsh });
+          }),
+      );
+      const connecting = reconnectSavedEnvironment(environmentId);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(ensureSshEnvironment).toHaveBeenCalledTimes(1);
+      await disconnectSavedEnvironmentByUser(environmentId);
+      expect(disconnectSshEnvironment).toHaveBeenCalledTimes(1);
+
+      started();
+      await connecting;
+      expect(disconnectSshEnvironment).toHaveBeenCalledTimes(2);
+      expect(mockCreateEnvironmentConnection).not.toHaveBeenCalled();
+      expect(savedEnvironmentRuntimeById[environmentId]?.lastError ?? null).toBeNull();
+    });
+  });
+
+  it("drops the threads at once and connects again only after the old connection closed", async () => {
+    const { environmentId } = savedRecord;
+    const {
+      disconnectSavedEnvironmentByUser,
+      reconnectSavedEnvironment,
+      requireEnvironmentConnection,
+      readEnvironmentConnection,
+    } = await import("./service");
+    await reconnectSavedEnvironment(environmentId);
+    const first = requireEnvironmentConnection(environmentId);
+    let finishClosing!: () => void;
+    vi.mocked(first.dispose).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishClosing = resolve;
+        }),
+    );
+    const disconnected = disconnectSavedEnvironmentByUser(environmentId);
+    // Before anything is awaited.
+    expect(mockRemoveEnvironmentState).toHaveBeenCalledWith(environmentId);
+    // A second press is the same disconnect.
+    expect(disconnectSavedEnvironmentByUser(environmentId)).toBe(disconnected);
+    const reconnected = reconnectSavedEnvironment(environmentId);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mockFetchRemoteSessionState).toHaveBeenCalledTimes(1);
+
+    finishClosing();
+    await disconnected;
+    await reconnected;
+    expect(readEnvironmentConnection(environmentId)).not.toBeNull();
+    expect(readEnvironmentConnection(environmentId)).not.toBe(first);
+    expect(disconnectedByUser.has(environmentId)).toBe(false);
   });
 
   it("waits for the relay computer to answer even when it has a cached config", async () => {
@@ -1175,7 +1461,7 @@ describe("saved environment startup", () => {
     expect(savedEnvironmentRuntimeById[environmentId]?.waitingToReconnect).toBe(true);
   });
 
-  it("updates the relay retry time after a second failure and clears it on Stop trying", async () => {
+  it("updates the relay retry time after a second failure and clears it on Disconnect", async () => {
     const { environmentId } = relayRecord;
     mockGetSavedEnvironmentRecord.mockReturnValue(relayRecord);
     const { reconnectSavedEnvironment, disconnectSavedEnvironmentByUser } =
@@ -1192,8 +1478,8 @@ describe("saved environment startup", () => {
     offline();
     expect(savedEnvironmentRuntimeById[environmentId]?.nextRetryAtMs).toBe(Date.now() + 60_000);
     await disconnectSavedEnvironmentByUser(environmentId);
+    expect(disconnectedByUser.has(environmentId)).toBe(true);
     expect(savedEnvironmentRuntimeById[environmentId]).toMatchObject({
-      disconnectedByUser: true,
       waitingToReconnect: false,
       nextRetryAtMs: null,
       relayIssue: null,

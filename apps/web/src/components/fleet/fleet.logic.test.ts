@@ -201,7 +201,6 @@ describe("a saved computer whose sign-in ended", () => {
     disconnectedAt: null,
     route: null,
     waitingToReconnect: false,
-    disconnectedByUser: false,
     replacedByAnotherWindow: false,
   } as const;
 
@@ -231,13 +230,24 @@ describe("a saved computer whose sign-in ended", () => {
     });
     expect(revoked.problem?.reason).toContain("removed this app's access");
     expect(revoked.problem?.retry).toBeUndefined();
-    const stopped = savedComputerInput(record, {
-      ...runtime,
-      authState: "authenticated",
-      disconnectedByUser: true,
-      nextRetryAtMs: NOW_MS,
+  });
+
+  it("says Disconnected, with nothing wrong and nothing to retry, once the user disconnects it", () => {
+    const disconnected = savedComputerInput(
+      { ...record, disconnectedByUser: true },
+      { ...runtime, nextRetryAtMs: NOW_MS },
+    );
+    expect(disconnected.connection).toBe("disconnected");
+    expect(disconnected.problem ?? null).toBeNull();
+    expect(describeComputerLocation(disconnected, NOW_MS)).toBe("Disconnected");
+    const model = buildFleetModel({
+      center: computer({ id: "this", label: "This computer", kind: "this" }),
+      others: [disconnected],
+      threads: [],
     });
-    expect(stopped.problem).toEqual({ reason: "You disconnected from Studio Mac." });
+    expect(describeFleetSummary(model)).toBe("Nothing is running right now.");
+    expect(describeQuietComputers(model.others, NOW_MS)).toBeNull();
+    expect(resolveConnectionLineState(model.others[0]!)).toBe("offline");
   });
 
   it("leaves an SSH computer to sign in again when it reconnects", () => {
@@ -282,7 +292,6 @@ describe("savedComputerInput", () => {
         disconnectedAt: connected ? null : "2026-10-20T10:00:00.000Z",
         route: connected ? "direct" : null,
         waitingToReconnect: false,
-        disconnectedByUser: false,
         replacedByAnotherWindow: false,
       },
     );
@@ -333,7 +342,6 @@ describe("savedComputerInput", () => {
         disconnectedAt: "2026-10-20T10:00:00.000Z",
         route: null,
         waitingToReconnect: true,
-        disconnectedByUser: false,
         replacedByAnotherWindow: false,
       },
     );

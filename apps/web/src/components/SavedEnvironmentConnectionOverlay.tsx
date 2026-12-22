@@ -1,6 +1,7 @@
 import type { EnvironmentId } from "@threadlines/contracts";
-import { useParams } from "@tanstack/react-router";
+import { useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 
 import { APP_DISPLAY_NAME } from "../branding";
 import {
@@ -25,6 +26,7 @@ import {
 } from "../relaySessionStatus";
 import { useStore } from "../store";
 import { resolveThreadRouteRef } from "../threadRoutes";
+import { connectComputer } from "./disconnectComputer";
 import { Button } from "./ui/button";
 import { Spinner } from "./ui/spinner";
 
@@ -291,7 +293,14 @@ function ComputerConnectionOverlay({
     shownEnvironmentId === null ? null : (state.byId[shownEnvironmentId] ?? null),
   );
 
+  // With another computer to use, one the user disconnected doesn't cover the
+  // app: its own page says so and offers Connect.
+  const hasOtherComputers = useSavedEnvironmentRegistryStore(
+    (state) => Object.keys(state.byId).length > 1,
+  );
+
   if (record === null || runtime?.connectionState === "connected") return null;
+  if (record.disconnectedByUser && hasOtherComputers) return null;
   return <OfflineComputerOverlay record={record} runtime={runtime} />;
 }
 
@@ -312,6 +321,15 @@ function OfflineComputerOverlay({
   const [deviceProbe, setDeviceProbe] = useState<RelayDeviceStatusProbe | null>(null);
   const [isRetrying, setIsRetrying] = useState(false);
   const expiredHandledRef = useRef(false);
+  const navigate = useNavigate();
+  const disconnectedComputers = useSavedEnvironmentRegistryStore(
+    useShallow((state) =>
+      Object.values(state.byId).filter(
+        (computer) =>
+          computer.disconnectedByUser && computer.environmentId !== record.environmentId,
+      ),
+    ),
+  );
 
   useEffect(() => {
     const syncOnline = () => setOnline(navigator.onLine !== false);
@@ -347,7 +365,7 @@ function OfflineComputerOverlay({
   const shouldProbe =
     relayOrigin !== null &&
     (relaySessionId !== null || relayDeviceId !== null) &&
-    runtime?.disconnectedByUser !== true &&
+    record.disconnectedByUser !== true &&
     runtime?.replacedByAnotherWindow !== true &&
     runtime?.authState !== "requires-auth" &&
     !terminalProbe &&
@@ -458,7 +476,7 @@ function OfflineComputerOverlay({
     probe,
     deviceProbe,
     awaitingApproval: pendingApproval !== null,
-    disconnectedByUser: runtime?.disconnectedByUser === true,
+    disconnectedByUser: record.disconnectedByUser === true,
     retriesPaused,
     replacedByAnotherWindow: runtime?.replacedByAnotherWindow === true,
   });
@@ -505,6 +523,13 @@ function OfflineComputerOverlay({
       .finally(() => setIsRetrying(false));
   };
 
+  const switchTo = (environmentId: EnvironmentId) => {
+    useStore.getState().setActiveEnvironmentId(environmentId);
+    // Away from a thread on this computer, which would keep it on screen.
+    void navigate({ to: "/" });
+    connectComputer(environmentId);
+  };
+
   return (
     <div className="window-gutters fixed inset-0 z-50 flex items-center justify-center overflow-hidden bg-background py-10 text-foreground [--side-gutter:--spacing(4)] sm:[--side-gutter:--spacing(6)]">
       <div className="pointer-events-none absolute inset-0 opacity-80">
@@ -540,6 +565,17 @@ function OfflineComputerOverlay({
           <Button onClick={() => window.location.reload()} size="sm" variant="outline">
             Reload app
           </Button>
+          {/* This covers the rest of the app, so the way back to them is here. */}
+          {disconnectedComputers.map((computer) => (
+            <Button
+              key={computer.environmentId}
+              onClick={() => switchTo(computer.environmentId)}
+              size="sm"
+              variant="outline"
+            >
+              <span className="truncate">Connect {computer.label}</span>
+            </Button>
+          ))}
         </div>
       </section>
     </div>

@@ -64,6 +64,8 @@ async function renderMenu(
         onScopeChange={vi.fn()}
         onToggleScopeProject={vi.fn()}
         environmentOptions={TWO_MACHINES}
+        disconnectedComputers={[]}
+        onConnectComputer={vi.fn()}
         scopedEnvironmentId={null}
         onEnvironmentScopeChange={onEnvironmentScopeChange}
         roomsOnly={null}
@@ -290,6 +292,28 @@ describe("ProjectScopeMenu", () => {
       await page.getByTestId("inbox-view-trigger").click();
       await page.getByTestId("inbox-sort-reset").click();
       expect(onResetCustomOrder).toHaveBeenCalledTimes(1);
+    } finally {
+      await mounted.unmount();
+    }
+  });
+
+  it("offers back a computer the user disconnected, and keeps grouping by computer", async () => {
+    const onConnectComputer = vi.fn();
+    const { mounted } = await renderMenu({
+      environmentOptions: [TWO_MACHINES[0]!],
+      disconnectedComputers: [TWO_MACHINES[1]!],
+      onConnectComputer,
+      grouping: "computer",
+    });
+    try {
+      await page.getByTestId("inbox-view-trigger").click();
+      await expect.element(page.getByTestId("inbox-grouping-computer")).toBeVisible();
+      // One computer left in the list is nothing to choose between.
+      expect(document.querySelector("[data-testid='inbox-machine-scope-all']")).toBeNull();
+      const connect = page.getByTestId(`inbox-connect-${REMOTE_ENVIRONMENT_ID}`);
+      await expect.element(connect).toHaveTextContent(`Connect ${TWO_MACHINES[1]!.label}`);
+      await connect.click();
+      expect(onConnectComputer).toHaveBeenCalledWith(REMOTE_ENVIRONMENT_ID);
     } finally {
       await mounted.unmount();
     }

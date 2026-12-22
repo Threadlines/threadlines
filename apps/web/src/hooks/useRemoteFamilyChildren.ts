@@ -18,6 +18,7 @@ import { useSettings } from "./useSettings";
 
 /** Every parent without children on other computers shares this. */
 export const NO_REMOTE_CHILDREN: readonly InboxRemoteChild[] = [];
+const NO_HIDDEN_COMPUTERS: readonly EnvironmentId[] = [];
 
 /**
  * Whether a computer still links to another, as its last links snapshot says.
@@ -48,14 +49,19 @@ export function selectEnvironmentIdsWithThreads(state: AppState): string[] {
  * or a start with no thread yet), filed the way the sidebar files them. The
  * sidebar's families and the family tabs both read them through this.
  * `hasThread` says whether the app has a thread of the parent's computer.
+ * `hiddenEnvironmentIds` are computers whose threads stay out all the same:
+ * the sidebar leaves out those the user disconnected.
  */
-export function useRemoteFamilyChildren(nowIso: string) {
+export function useRemoteFamilyChildren(
+  nowIso: string,
+  hiddenEnvironmentIds: readonly EnvironmentId[] = NO_HIDDEN_COMPUTERS,
+) {
   const computerLinksByEnvironmentId = useComputerLinksStore((state) => state.byEnvironmentId);
   const computerLabel = useComputerLabel();
   const environmentIdsWithThreadsList = useStore(useShallow(selectEnvironmentIdsWithThreads));
   const environmentIdsWithThreads = useMemo(
-    () => new Set<string>(environmentIdsWithThreadsList),
-    [environmentIdsWithThreadsList],
+    () => new Set<string>([...environmentIdsWithThreadsList, ...hiddenEnvironmentIds]),
+    [environmentIdsWithThreadsList, hiddenEnvironmentIds],
   );
   const wrapUpChildThreadsOnFinish = useSettings((s) => s.wrapUpChildThreadsOnFinish);
   const wrapUpIdleThreads = useSettings((s) => s.wrapUpIdleThreads);

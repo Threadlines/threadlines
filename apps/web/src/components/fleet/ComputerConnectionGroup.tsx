@@ -4,7 +4,6 @@ import { useState } from "react";
 
 import {
   cancelPendingRelayJoin,
-  disconnectSavedEnvironmentByUser,
   reconnectSavedEnvironment,
   type SavedEnvironmentRecord,
   type SavedEnvironmentRuntimeState,
@@ -14,6 +13,7 @@ import {
 import { useRelativeTimeTick } from "../../hooks/useRelativeTimeTick";
 import { formatElapsedDurationLabel, formatRelativeTimeLabel } from "../../timestampFormat";
 import { resolveServerConfigVersionMismatch } from "../../versionSkew";
+import { disconnectComputer } from "../disconnectComputer";
 import {
   ConnectionStatusDot,
   formatAccessTimestamp,
@@ -72,10 +72,11 @@ async function runConnectionAction(
  * row Settings › Connections used to show. Its
  * live state, how this app reaches it (the route, the SSH target), when it
  * was last connected and the last problem in plain words; a version warning;
- * Disconnect, or Stop trying while the app waits for a computer that didn't
- * answer, both keeping it saved; Reconnect; "Connect again with a new code"
- * once that computer removed this app's access or its sign-in ended; and while
- * it is still being added, the number to compare and Cancel.
+ * Disconnect, which keeps it saved and takes its threads out of the app;
+ * Connect once it is disconnected; Reconnect while it is out of reach;
+ * "Connect again with a new code" once that computer removed this app's access
+ * or its sign-in ended; and while it is still being added, the number to
+ * compare and Cancel.
  */
 export function ComputerConnectionGroup({
   environmentId,
@@ -85,7 +86,7 @@ export function ComputerConnectionGroup({
   const nowMs = useRelativeTimeTick(30_000);
   const record = useSavedEnvironmentRegistryStore((state) => state.byId[environmentId] ?? null);
   const runtime = useSavedEnvironmentRuntimeStore((state) => state.byId[environmentId] ?? null);
-  const [busy, setBusy] = useState<"connect" | "disconnect" | "cancel" | null>(null);
+  const [busy, setBusy] = useState<"connect" | "cancel" | null>(null);
   if (record === null) return null;
 
   const relayLink = record.relay && "version" in record.relay ? record.relay : null;
@@ -95,7 +96,8 @@ export function ComputerConnectionGroup({
   const isConnecting = connectionState === "connecting" || busy === "connect";
   const isWaitingToReconnect =
     !isConnected && !isConnecting && runtime?.waitingToReconnect === true;
-  const canDisconnect = isConnected || isWaitingToReconnect;
+  // Disconnected by the user: nothing to report until they connect it again.
+  const isDisconnected = !isConnected && !isConnecting && record.disconnectedByUser === true;
   const displayLabel = record.label.trim() || runtime?.descriptor?.label || "this computer";
   const versionMismatch = resolveServerConfigVersionMismatch(runtime?.serverConfig);
   // A computer that no longer takes this app's sign-in needs a new code, not a retry.
@@ -109,13 +111,15 @@ export function ComputerConnectionGroup({
       ? "bg-success"
       : connectionState === "connecting"
         ? "bg-warning"
-        : connectionState === "error" || runtime?.authState === "requires-auth"
-          ? "bg-destructive"
-          : "bg-muted-foreground/40";
+        : isDisconnected
+          ? "bg-muted-foreground/40"
+          : connectionState === "error" || runtime?.authState === "requires-auth"
+            ? "bg-destructive"
+            : "bg-muted-foreground/40";
 
   const title = pending
     ? "Waiting for approval"
-    : needsNewCode
+    : needsNewCode && !isDisconnected
       ? accessRemoved
         ? "Access removed"
         : "Sign-in ended"
@@ -123,9 +127,11 @@ export function ComputerConnectionGroup({
         ? "Connected"
         : isConnecting
           ? "Connecting"
-          : isWaitingToReconnect
-            ? "Waiting to retry"
-            : "Not connected";
+          : isDisconnected
+            ? "Disconnected"
+            : isWaitingToReconnect
+              ? "Waiting to retry"
+              : "Not connected";
   // How this app reaches it while connected, as the page's header says it.
   const route = !isConnected
     ? null
@@ -156,6 +162,7 @@ export function ComputerConnectionGroup({
         .join(" · ");
   const lastError =
     !isConnected &&
+    !isDisconnected &&
     !pending &&
     (!problem || runtime?.relayIssue === "limit" || problem.retry?.kind === "socket")
       ? (runtime?.lastError ?? null)
@@ -175,44 +182,45 @@ export function ComputerConnectionGroup({
     >
       Cancel
     </Button>
-  ) : needsNewCode ? (
-    <Button size="xs" variant="outline" onClick={openConnectComputerDialog}>
-      Connect again with a new code
-    </Button>
   ) : (
-    <Button
-      size="xs"
-      variant="outline"
-      data-testid="fleet-connection-action"
-      disabled={canDisconnect ? busy === "disconnect" : isConnecting}
-      onClick={() => {
-        if (canDisconnect) {
-          setBusy("disconnect");
-          void runConnectionAction(() => disconnectSavedEnvironmentByUser(environmentId), {
-            title: "Couldn't disconnect",
-          }).finally(() => setBusy(null));
-          return;
-        }
-        setBusy("connect");
-        void runConnectionAction(() => reconnectSavedEnvironment(environmentId), {
-          title: "Couldn't connect",
-        }).finally(() => setBusy(null));
-      }}
-    >
-      {isConnected
-        ? busy === "disconnect"
-          ? "Disconnecting…"
-          : "Disconnect"
-        : isWaitingToReconnect
-          ? busy === "disconnect"
-            ? "Stopping…"
-            : "Stop trying"
-          : isConnecting
+    <span className="flex flex-wrap items-center gap-2">
+      {isDisconnected ? null : (
+        <Button
+          size="xs"
+          variant="outline"
+          data-testid="fleet-disconnect"
+          onClick={() => void disconnectComputer(environmentId)}
+        >
+          Disconnect
+        </Button>
+      )}
+      {isConnected ? null : needsNewCode ? (
+        <Button size="xs" variant="outline" onClick={openConnectComputerDialog}>
+          Connect again with a new code
+        </Button>
+      ) : (
+        <Button
+          size="xs"
+          variant="outline"
+          data-testid="fleet-connect"
+          disabled={isConnecting}
+          onClick={() => {
+            setBusy("connect");
+            void runConnectionAction(() => reconnectSavedEnvironment(environmentId), {
+              title: "Couldn't connect",
+            }).finally(() => setBusy(null));
+          }}
+        >
+          {isConnecting
             ? "Connecting…"
-            : runtime?.replacedByAnotherWindow
-              ? "Reconnect here"
-              : "Reconnect"}
-    </Button>
+            : isDisconnected
+              ? "Connect"
+              : runtime?.replacedByAnotherWindow
+                ? "Reconnect here"
+                : "Reconnect"}
+        </Button>
+      )}
+    </span>
   );
 
   return (

@@ -75,7 +75,6 @@ const runtimeHarness = vi.hoisted(() => {
         disconnectedAt: null,
         route: null,
         waitingToReconnect: false,
-        disconnectedByUser: false,
         replacedByAnotherWindow: false,
       };
       harness.runtimeById = {

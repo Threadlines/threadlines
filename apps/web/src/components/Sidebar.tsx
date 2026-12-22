@@ -2,6 +2,7 @@ import {
   ChevronDownIcon,
   ChevronsUpIcon,
   CloudIcon,
+  EllipsisIcon,
   MessageCirclePlusIcon,
   MonitorIcon,
   SearchIcon,
@@ -20,7 +21,7 @@ import {
 } from "@threadlines/client-runtime";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import { usePrimaryEnvironmentId } from "../environments/primary";
-import type { ComputerLinkPendingRequest, EnvironmentId } from "@threadlines/contracts";
+import { EnvironmentId, type ComputerLinkPendingRequest } from "@threadlines/contracts";
 import { isTerminalFocused } from "../lib/terminalFocus";
 import { cn, isMacPlatform, newCommandId } from "../lib/utils";
 import { SIDEBAR_LIST_FIELD_CLASS } from "./sidebar/sidebarListField";
@@ -165,6 +166,7 @@ import {
   useFrozenOpenDraftRow,
   type SidebarDraftProjectInfo,
 } from "./sidebar/SidebarDrafts";
+import { connectComputer, disconnectComputer } from "./disconnectComputer";
 import { savedComputerConnection, savedComputerStatusLabels } from "./fleet/fleet.logic";
 import type { EnvironmentScopeOption } from "./sidebar/InboxViewMenu";
 import {
@@ -497,6 +499,7 @@ function InboxPinDivider() {
  * A group's header while the inbox is grouped by project or computer: what
  * the group is, what in it needs the user or is working, and the fold
  * chevron. The whole row folds the group, and dragging it moves the group.
+ * A linked computer's header also carries its menu on a ⋯ button.
  * Not sticky: a group's rows scroll away with it.
  */
 function InboxGroupHeader({
@@ -507,6 +510,7 @@ function InboxGroupHeader({
   needsYou,
   working,
   collapsed,
+  showsMenuButton,
   onToggleCollapsed,
   onOpenMenu,
 }: {
@@ -517,28 +521,31 @@ function InboxGroupHeader({
   needsYou: number;
   working: number;
   collapsed: boolean;
+  /** The ⋯ that opens the menu: on hover, and always on a touch screen. */
+  showsMenuButton: boolean;
   onToggleCollapsed: (groupKey: string) => void;
   onOpenMenu: (groupKey: string, position: { readonly x: number; readonly y: number }) => void;
 }) {
   // Right-click, or press and hold on a touch screen: moving the group, for
-  // whoever can't drag it.
+  // whoever can't drag it, and disconnecting a computer.
+  const openMenuAtPointer = (event: React.MouseEvent) => {
+    event.preventDefault();
+    onOpenMenu(groupKey, { x: event.clientX, y: event.clientY });
+  };
   const touchHold = useTouchHoldMenu<HTMLButtonElement>({
     open: (position) => onOpenMenu(groupKey, position),
-    onContextMenu: (event) => {
-      event.preventDefault();
-      onOpenMenu(groupKey, { x: event.clientX, y: event.clientY });
-    },
+    onContextMenu: openMenuAtPointer,
   });
   return (
     // Padding, not the button's margin, spaces it: the column measures the
     // item's height as a header's whole footprint.
-    <li className="list-none pt-1.5" data-inbox-group-header>
+    <li className="group/inbox-group relative list-none pt-1.5" data-inbox-group-header>
       <button
         type="button"
         data-thread-selection-safe
         data-testid={`inbox-group-${groupKey}`}
         aria-expanded={!collapsed}
-        className="group/inbox-group flex w-full cursor-pointer items-center gap-1.5 px-3 pt-1 pb-1 text-left select-none focus-ring"
+        className="flex w-full cursor-pointer items-center gap-1.5 px-3 pt-1 pb-1 text-left select-none focus-ring"
         onClick={() => onToggleCollapsed(groupKey)}
         {...touchHold}
       >
@@ -548,7 +555,14 @@ function InboxGroupHeader({
         <span className="min-w-0 truncate text-[11px] font-medium text-muted-foreground transition-colors group-hover/inbox-group:text-foreground">
           {label}
         </span>
-        <span className="ms-auto flex shrink-0 items-center gap-1.5">
+        {/* The ⋯ takes this place on hover; on touch it has its own beside it. */}
+        <span
+          className={cn(
+            "ms-auto flex shrink-0 items-center gap-1.5",
+            showsMenuButton &&
+              "pointer-coarse:me-7 pointer-fine:group-has-focus-visible/inbox-group:invisible pointer-fine:group-hover/inbox-group:invisible",
+          )}
+        >
           {status && <span className="text-[11px] text-muted-foreground">{status}</span>}
           <AttentionCounts needsYou={needsYou} working={working} />
         </span>
@@ -560,6 +574,24 @@ function InboxGroupHeader({
           )}
         />
       </button>
+      {showsMenuButton ? (
+        <button
+          type="button"
+          data-thread-selection-safe
+          data-testid={`inbox-menu-${groupKey}`}
+          aria-label={`More for ${label}`}
+          className="absolute right-7 bottom-0 flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-[color,opacity] hover:text-foreground focus-ring pointer-fine:opacity-0 pointer-fine:group-has-focus-visible/inbox-group:opacity-100 pointer-fine:group-hover/inbox-group:opacity-100 pointer-coarse:h-full pointer-coarse:w-8 pointer-coarse:pt-1.5"
+          // A press here is for the menu, not the start of a drag.
+          onPointerDown={(event) => event.stopPropagation()}
+          onContextMenu={openMenuAtPointer}
+          onClick={(event) => {
+            const box = event.currentTarget.getBoundingClientRect();
+            onOpenMenu(groupKey, { x: box.left, y: box.bottom + 4 });
+          }}
+        >
+          <EllipsisIcon aria-hidden="true" className="size-3.5" />
+        </button>
+      ) : null}
     </li>
   );
 }
@@ -631,6 +663,19 @@ const SidebarChromeFooter = memo(function SidebarChromeFooter({
     </SidebarFooter>
   );
 });
+
+/** The linked computer a group stands for; null for this one's, and for a project's. */
+function linkedComputerOfGroup(
+  groupKey: string,
+  primaryEnvironmentId: EnvironmentId | null,
+  savedById: Readonly<Record<EnvironmentId, unknown>>,
+): EnvironmentId | null {
+  if (!groupKey.startsWith("computer:")) return null;
+  const environmentId = EnvironmentId.make(groupKey.slice("computer:".length));
+  return environmentId !== primaryEnvironmentId && savedById[environmentId] !== undefined
+    ? environmentId
+    : null;
+}
 
 function sameItems<T>(a: readonly T[], b: readonly T[]) {
   return a.length === b.length && a.every((item, index) => item === b[index]);
@@ -708,8 +753,6 @@ export default function Sidebar() {
   const inboxGroupOrder = useSettings((s) => s.inboxGroupOrder);
   const savedCustomSeenGroups = useSettings((s) => s.inboxCustomGroupOrder);
   const settingsHydrated = useClientSettingsHydrated();
-  // A family's children on computers this app can't see, as the family tabs read them too.
-  const remoteFamilyChildren = useRemoteFamilyChildren(nowIso);
   const { updateSettings } = useUpdateSettings();
   const roomsEnabled = useRoomsEnabled();
   // The Rooms filter (in the scope menu) narrows what the inbox shows, never
@@ -807,8 +850,12 @@ export default function Sidebar() {
 
   // Every machine the inbox knows about: this device, plus whatever has been
   // added under Settings › Connections. Ordered with this device first, the rest by
-  // name, so the list does not reshuffle as machines connect and drop.
-  const environmentScopeOptions = useMemo<EnvironmentScopeOption[]>(() => {
+  // name, so the list does not reshuffle as machines connect and drop. The ones
+  // the user disconnected have nothing in the list, so they are kept apart.
+  const { environmentScopeOptions, disconnectedComputers } = useMemo((): {
+    readonly environmentScopeOptions: EnvironmentScopeOption[];
+    readonly disconnectedComputers: EnvironmentScopeOption[];
+  } => {
     const resolveLabel = (environmentId: EnvironmentId, isPrimary: boolean) =>
       resolveEnvironmentOptionLabel({
         isPrimary,
@@ -824,19 +871,34 @@ export default function Sidebar() {
         isPrimary: false,
       }))
       .toSorted((left, right) => left.label.localeCompare(right.label));
-    return primaryEnvironmentId === null
-      ? savedOptions
-      : [
-          {
-            environmentId: primaryEnvironmentId,
-            label: resolveLabel(primaryEnvironmentId, true),
-            isPrimary: true,
-          },
-          ...savedOptions,
-        ];
+    const isDisconnected = (option: EnvironmentScopeOption) =>
+      savedEnvironmentRegistry[option.environmentId]?.disconnectedByUser === true;
+    return {
+      environmentScopeOptions: [
+        ...(primaryEnvironmentId === null
+          ? []
+          : [
+              {
+                environmentId: primaryEnvironmentId,
+                label: resolveLabel(primaryEnvironmentId, true),
+                isPrimary: true,
+              },
+            ]),
+        ...savedOptions.filter((option) => !isDisconnected(option)),
+      ],
+      disconnectedComputers: savedOptions.filter(isDisconnected),
+    };
   }, [primaryEnvironmentId, savedEnvironmentRegistry, savedEnvironmentRuntimeById]);
-  // A machine that has been removed since the filter was set stops filtering,
-  // rather than hiding the whole inbox behind a scope nothing can match.
+  const disconnectedEnvironmentIds = useKept(
+    disconnectedComputers.map((computer) => computer.environmentId),
+    sameItems,
+  );
+  // A family's children on computers this app can't see, as the family tabs
+  // read them too. A thread here doesn't bring back those on a computer the
+  // user disconnected.
+  const remoteFamilyChildren = useRemoteFamilyChildren(nowIso, disconnectedEnvironmentIds);
+  // A machine that has been removed or disconnected since the filter was set
+  // stops filtering, rather than hiding the whole inbox behind a scope nothing can match.
   const scopedEnvironmentIdValue =
     inboxEnvironmentScopeId !== null &&
     environmentScopeOptions.length > 1 &&
@@ -906,6 +968,7 @@ export default function Sidebar() {
       projectInfoByScopedRef: draftProjectInfoByScopedRef,
       scopedProjectKeys,
       scopedEnvironmentId: scopedEnvironmentIdValue,
+      disconnectedEnvironmentIds,
       routeDraftId,
       frozenOpenDraftRow,
     }),
@@ -1020,9 +1083,11 @@ export default function Sidebar() {
     [doneEntries, doneRemoteEntries],
   );
 
-  // Grouping by computer needs a second computer to mean anything.
+  // Grouping by computer needs a second computer to mean anything. One the user
+  // disconnected counts, so disconnecting it doesn't also regroup the list.
   const sidebarGrouping: SidebarGrouping =
-    sidebarGroupingSetting === "computer" && environmentScopeOptions.length <= 1
+    sidebarGroupingSetting === "computer" &&
+    environmentScopeOptions.length + disconnectedComputers.length <= 1
       ? "none"
       : sidebarGroupingSetting;
   // The custom sort remembers where it first showed each group, so a group
@@ -1525,6 +1590,13 @@ export default function Sidebar() {
     },
     [updateSettings],
   );
+  const openFleetComputer = useCallback(
+    (environmentId: EnvironmentId) => {
+      closeSheet();
+      void navigate({ to: "/fleet/$environmentId", params: { environmentId } });
+    },
+    [closeSheet, navigate],
+  );
   const openInboxGroupMenu = useCallback(
     async (groupKey: string, position: { readonly x: number; readonly y: number }) => {
       const api = readLocalApi();
@@ -1533,6 +1605,11 @@ export default function Sidebar() {
       const index = before.shownGroups.indexOf(groupKey);
       // "project:" or "computer:": the two groupings keep separate orders.
       const kind = groupKey.slice(0, groupKey.indexOf(":") + 1);
+      const computerId = linkedComputerOfGroup(
+        groupKey,
+        primaryEnvironmentId,
+        useSavedEnvironmentRegistryStore.getState().byId,
+      );
       const clicked = await api.contextMenu.show(
         describeInboxGroupMenu({
           canMoveUp: index > 0,
@@ -1543,9 +1620,18 @@ export default function Sidebar() {
             ...before.inboxGroupOrder,
             ...(inboxSortRef.current === "custom" ? before.customSeenGroups : []),
           ].some((key) => key.startsWith(kind)),
+          isLinkedComputer: computerId !== null,
         }),
         position,
       );
+      if (computerId !== null && clicked === "open-in-fleet") {
+        openFleetComputer(computerId);
+        return;
+      }
+      if (computerId !== null && clicked === "disconnect") {
+        void disconnectComputer(computerId);
+        return;
+      }
       // From wherever it is by the time the item is picked.
       const source = inboxMoveSourceRef.current;
       const current = source.shownGroups.indexOf(groupKey);
@@ -1563,7 +1649,7 @@ export default function Sidebar() {
         }
       }
     },
-    [moveInboxGroup, updateSettings],
+    [moveInboxGroup, openFleetComputer, primaryEnvironmentId, updateSettings],
   );
   const inboxListLayoutKey = useMemo(
     () =>
@@ -1725,14 +1811,6 @@ export default function Sidebar() {
     readsLinked(child.parentRef.environmentId)
       ? openLinkedChild
       : undefined;
-
-  const openFleetComputer = useCallback(
-    (environmentId: EnvironmentId) => {
-      closeSheet();
-      void navigate({ to: "/fleet/$environmentId", params: { environmentId } });
-    },
-    [closeSheet, navigate],
-  );
 
   const navigateToDraft = useCallback(
     (draftId: DraftId) => {
@@ -2279,6 +2357,8 @@ export default function Sidebar() {
                       onScopeChange={handleScopeChange}
                       onToggleScopeProject={handleToggleScopeProject}
                       environmentOptions={environmentScopeOptions}
+                      disconnectedComputers={disconnectedComputers}
+                      onConnectComputer={connectComputer}
                       scopedEnvironmentId={scopedEnvironmentIdValue}
                       onEnvironmentScopeChange={handleEnvironmentScopeChange}
                       roomsOnly={roomsEnabled ? roomsOnly : null}
@@ -2330,6 +2410,7 @@ export default function Sidebar() {
                       projectInfoByScopedRef={draftProjectInfoByScopedRef}
                       scopedProjectKeys={scopedProjectKeys}
                       scopedEnvironmentId={scopedEnvironmentIdValue}
+                      disconnectedEnvironmentIds={disconnectedEnvironmentIds}
                       routeDraftId={routeDraftId}
                       frozenOpenDraftRow={frozenOpenDraftRow}
                       onNavigateToDraft={navigateToDraft}
@@ -2383,6 +2464,13 @@ export default function Sidebar() {
                                 needsYou={section.group.needsYou}
                                 working={section.group.working}
                                 collapsed={section.group.collapsed}
+                                showsMenuButton={
+                                  linkedComputerOfGroup(
+                                    section.group.key,
+                                    primaryEnvironmentId,
+                                    savedEnvironmentRegistry,
+                                  ) !== null
+                                }
                                 onToggleCollapsed={toggleInboxGroup}
                                 onOpenMenu={openInboxGroupMenu}
                               />
@@ -2408,6 +2496,7 @@ export default function Sidebar() {
                                     <InboxThreadRow
                                       thread={entry.thread}
                                       status={entry.status}
+                                      outOfReach={entry.outOfReach}
                                       // A row names its project unless a project group's
                                       // header right above it already does. Scoped
                                       // to projects, it still names it: the menu that
@@ -2462,6 +2551,7 @@ export default function Sidebar() {
                                         thread={child.thread}
                                         shortTitle={childShortTitles.get(child.threadKey)}
                                         status={child.status}
+                                        outOfReach={child.outOfReach}
                                         isDone={child.isDone}
                                         doneAt={child.doneAt}
                                         isActive={routeThreadKey === child.threadKey}

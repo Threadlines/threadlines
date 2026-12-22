@@ -48,6 +48,7 @@ import {
   type PullRequestListSnapshot,
 } from "../lib/pullRequestsReactQuery";
 import { usePullRequestLookups } from "../lib/pullRequestLookups";
+import { useThreadSeenSources } from "../lib/threadInboxSync";
 import { derivePhysicalProjectKey, selectProjectGroupingSettings } from "../logicalProject";
 import {
   buildPhysicalToLogicalProjectKeyMap,
@@ -77,6 +78,8 @@ export interface InboxEntry {
   thread: SidebarThreadSummary;
   threadKey: string;
   status: ThreadStatusPill | null;
+  /** This app has lost its computer: the row dims, and nothing in it reads as working. */
+  outOfReach: boolean;
   lastVisitedAt: string | undefined;
   projectKey: string;
   projectLabel: string | null;
@@ -161,8 +164,7 @@ function useDerivedInboxThreads(): InboxThreads {
     refetchIntervalMs: PULL_REQUEST_COUNT_REFETCH_INTERVAL_MS,
   });
   const settledPullRequestEntries = useCachedSettledPullRequests();
-  const seenThreadOverlays = useUiStateStore((store) => store.seenThreadOverlays);
-  const threadSeedVisitedAtById = useUiStateStore((store) => store.threadSeedVisitedAtById);
+  const seenSources = useThreadSeenSources();
   const doneThreadOverlays = useUiStateStore((store) => store.doneThreadOverlays);
   const threadWrapUpOnPullRequestSettledById = useUiStateStore(
     (store) => store.threadWrapUpOnPullRequestSettledById,
@@ -302,7 +304,7 @@ function useDerivedInboxThreads(): InboxThreads {
         const candidates = fileInboxThreads({
           threads: inboxThreads,
           leadThreadKeys,
-          seenSources: { seenThreadOverlays, threadSeedVisitedAtById },
+          seenSources,
           doneOverlays: doneThreadOverlays,
           now: nowIso,
           wrapUpChildThreadsOnFinish,
@@ -401,12 +403,14 @@ function useDerivedInboxThreads(): InboxThreads {
   const toEntry = useMemo(
     () =>
       memoizeByIdentity((filed: FiledInboxThread): InboxEntry => {
-        const { thread, threadKey, lastVisitedAt, seenAt, status, override, isDone } = filed;
+        const { thread, threadKey, lastVisitedAt, seenAt, status, outOfReach, override, isDone } =
+          filed;
         const projectKey = resolveThreadProjectKey(thread);
         return {
           thread,
           threadKey,
           status,
+          outOfReach,
           lastVisitedAt,
           projectKey,
           projectLabel: sidebarProjectByKey.get(projectKey)?.displayName ?? null,
@@ -451,7 +455,7 @@ function useDerivedInboxThreads(): InboxThreads {
       fileInboxThreads({
         leadThreadKeys,
         threads: inboxThreads,
-        seenSources: { seenThreadOverlays, threadSeedVisitedAtById },
+        seenSources,
         doneOverlays: doneThreadOverlays,
         now: nowIso,
         wrapUpChildThreadsOnFinish,
@@ -470,21 +474,20 @@ function useDerivedInboxThreads(): InboxThreads {
       inboxThreads,
       leadThreadKeys,
       nowIso,
-      seenThreadOverlays,
+      seenSources,
       settledByKey,
       toEntry,
       wrapUpChildThreadsOnFinish,
       wrapUpIdleThreads,
       wrapUpOnPullRequestSettled,
-      threadSeedVisitedAtById,
       threadWrapUpOnPullRequestSettledById,
     ],
   );
 
-  const generalChatEntries = useMemo(() => {
-    const sources = { seenThreadOverlays, threadSeedVisitedAtById };
-    return generalChatThreads.map((thread) => seenInboxThread(thread, sources));
-  }, [generalChatThreads, seenThreadOverlays, threadSeedVisitedAtById]);
+  const generalChatEntries = useMemo(
+    () => generalChatThreads.map((thread) => seenInboxThread(thread, seenSources)),
+    [generalChatThreads, seenSources],
+  );
 
   const heldOpenKey = useHeldOpenKey(entries, nowIso);
 

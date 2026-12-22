@@ -80,6 +80,7 @@ vi.mock("~/localApi", () => ({
 vi.mock("./catalog", () => ({
   getSavedEnvironmentRecord: mockGetSavedEnvironmentRecord,
   hasSavedEnvironmentRegistryHydrated: vi.fn(),
+  keepUserDisconnect: <T>(record: T) => record,
   listSavedEnvironmentRecords: mockListSavedEnvironmentRecords,
   persistSavedEnvironmentDirectRoutes: vi.fn(async () => false),
   persistSavedEnvironmentRecord: mockPersistSavedEnvironmentRecord,
@@ -92,6 +93,7 @@ vi.mock("./catalog", () => ({
       remove: mockRemove,
       markConnected: mockMarkConnected,
       rename: mockRename,
+      setDisconnectedByUser: vi.fn(),
     }),
     setState: mockRegistrySetState,
     subscribe: vi.fn(() => () => {}),

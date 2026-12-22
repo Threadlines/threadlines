@@ -1920,6 +1920,8 @@ export const PersistedSavedEnvironmentRecordSchema = Schema.Struct({
   lastConnectedAt: Schema.NullOr(Schema.String),
   desktopSsh: Schema.optionalKey(DesktopSshEnvironmentTargetSchema),
   relay: Schema.optionalKey(Schema.Union([PersistedRelayLinkV2Schema, PersistedRelayLinkV1Schema])),
+  /** The user disconnected it: this app leaves it alone until they connect it again. */
+  disconnectedByUser: Schema.optionalKey(Schema.Boolean),
 });
 export type PersistedSavedEnvironmentRecord = typeof PersistedSavedEnvironmentRecordSchema.Type;
 
