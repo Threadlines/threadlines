@@ -58,6 +58,20 @@ describe("hero themes", () => {
     }
   });
 
+  it("dresses the plain side of the swipe and the page's panels in Default, whatever the pick", () => {
+    const css = heroThemeCss(heroThemes());
+    const defaults = css.match(
+      /html\[data-hero-theme="default"\] :is\(\.hw, \.hw-tokens\)\{([^}]*)\}/,
+    )?.[1];
+    expect(defaults).toBeTruthy();
+    const panels = "html .nt-feats .hw-tokens";
+    const rule = `:is(.hw-plain, ${panels}){${defaults}}`;
+    expect(css).toContain(rule);
+    // The panels' rule ties with a theme's on specificity, so it has to come last.
+    expect(css.indexOf(rule)).toBeGreaterThan(css.lastIndexOf("html[data-hero-theme="));
+    expect(css).toContain(`${panels} > *{color-scheme:inherit;}`);
+  });
+
   it("has a small picture for every theme with art in the theme strip", async () => {
     const thumbs = await heroThumbnails();
     for (const theme of heroThemes().filter((candidate) => candidate.hasArt)) {

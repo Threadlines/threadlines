@@ -1,6 +1,9 @@
 ---
 import Analytics from "@vercel/analytics/astro";
 
+import Footer from "../components/Footer.astro";
+import Icon from "../components/Icon.astro";
+import ThemeSwitch from "../components/ThemeSwitch.astro";
 import ThreadlinesGlyph from "../components/ThreadlinesGlyph.astro";
 import "../styles/tokens.css";
 import {
@@ -144,25 +147,8 @@ const siteStructuredData = {
               </svg>
               <span class="nav-gh-label">GitHub</span>
             </a>
-            <!-- Light or dark: one click toggles either way; the footer also offers System. -->
-            <button
-              type="button"
-              class="theme-switch"
-              role="switch"
-              aria-checked="false"
-              aria-label="Dark mode"
-            >
-              <span class="theme-opt" data-scheme="light" aria-hidden="true"
-                ><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
-                  ><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path></svg
-                ></span
-              ><span class="theme-opt" data-scheme="dark" aria-hidden="true"
-                ><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
-                  ><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"></path></svg
-                ></span
-              >
-            </button>
-            <a class="btn btn-sm" href="/download">Download</a>
+            <ThemeSwitch />
+            <a class="btn btn-sm" href="/download"><Icon name="download" /> Download</a>
           </nav>
         </div>
       </header>
@@ -171,39 +157,7 @@ const siteStructuredData = {
         <slot />
       </main>
 
-      <footer class="footer">
-        <div class="footer-inner">
-          <div class="footer-brand">
-            <span>&copy; {new Date().getFullYear()} Threadlines</span>
-            <span>
-              Built by <a
-                href="https://wilfredoleon.com"
-                target="_blank"
-                rel="noopener noreferrer">Will</a
-              >
-            </span>
-          </div>
-          <nav class="footer-links" aria-label="Footer">
-            <a href="/download">Download</a>
-            <a href="/agents">Agents</a>
-            <a href="/compare">Compare</a>
-            <a href="/changelog">Changelog</a>
-            <a href="/docs/assistants">Assistants</a>
-            <a href="/support">Support</a>
-            <a href="/privacy">Privacy</a>
-            <a href="/terms">Terms</a>
-            <a href={SITE_GITHUB_URL} target="_blank" rel="noopener noreferrer">GitHub</a>
-            <a href={SITE_X_URL} target="_blank" rel="noopener noreferrer">X</a>
-            <a href="https://github.com/sponsors/Threadlines" target="_blank" rel="noopener noreferrer">Sponsor</a>
-          </nav>
-          <fieldset class="scheme" id="tl-scheme">
-            <legend class="sr-only">Appearance</legend>
-            <label><input type="radio" name="tl-scheme" value="system" checked /><span>System</span></label>
-            <label><input type="radio" name="tl-scheme" value="light" /><span>Light</span></label>
-            <label><input type="radio" name="tl-scheme" value="dark" /><span>Dark</span></label>
-          </fieldset>
-        </div>
-      </footer>
+      <Footer />
     </div>
     <script>
       // The footer's System / Light / Dark choice. System removes the stored
@@ -373,8 +327,9 @@ const siteStructuredData = {
   }
 
   .btn-sm {
+    gap: 7px;
     height: 36px;
-    padding: 0 16px;
+    padding: 0 16px 0 13px;
     border-radius: 8px;
     font-size: 0.875rem;
   }
@@ -433,87 +388,6 @@ const siteStructuredData = {
     background: var(--nt-weave);
     -webkit-mask: var(--nt-weave-pattern) 0 0 / 8px 8px repeat;
     mask: var(--nt-weave-pattern) 0 0 / 8px 8px repeat;
-  }
-
-  /* Light or dark, one click toggles either way. Its look follows the scheme on screen before any script runs. */
-  .theme-switch {
-    display: inline-flex;
-    flex: none;
-    gap: 2px;
-    padding: 2px;
-    border: 0;
-    border-radius: 999px;
-    background: var(--surface-hover);
-    box-shadow: inset 0 0 0 1px var(--border-strong);
-    font: inherit;
-    cursor: pointer;
-    transition:
-      background-color 180ms var(--ease),
-      box-shadow 180ms var(--ease);
-  }
-
-  .theme-switch:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-  }
-
-  .theme-opt {
-    display: grid;
-    place-items: center;
-    width: 30px;
-    height: 26px;
-    border-radius: 999px;
-    background: transparent;
-    color: var(--fg-muted);
-    transition:
-      background-color 180ms var(--ease),
-      color 180ms var(--ease);
-  }
-
-  .theme-switch svg {
-    width: 15px;
-    height: 15px;
-  }
-
-  /* Hover brightens only the inactive icon; active icons always keep contrasting var(--bg) on var(--fg). */
-  .theme-switch:hover .theme-opt {
-    color: var(--fg);
-  }
-
-  .theme-switch .theme-opt[data-scheme="light"],
-  .theme-switch:hover .theme-opt[data-scheme="light"],
-  :global(html[data-theme="dark"]) .theme-switch .theme-opt[data-scheme="dark"],
-  :global(html[data-theme="dark"]) .theme-switch:hover .theme-opt[data-scheme="dark"] {
-    background: var(--fg);
-    color: var(--bg);
-  }
-
-  :global(html[data-theme="dark"]) .theme-switch .theme-opt[data-scheme="light"] {
-    background: transparent;
-    color: var(--fg-muted);
-  }
-
-  :global(html[data-theme="dark"]) .theme-switch:hover .theme-opt[data-scheme="light"] {
-    background: transparent;
-    color: var(--fg);
-  }
-
-  @media (prefers-color-scheme: dark) {
-    :global(html:not([data-theme="light"])) .theme-switch .theme-opt[data-scheme="dark"],
-    :global(html:not([data-theme="light"])) .theme-switch:hover .theme-opt[data-scheme="dark"] {
-      background: var(--fg);
-      color: var(--bg);
-    }
-
-    :global(html:not([data-theme="light"])) .theme-switch .theme-opt[data-scheme="light"] {
-      background: transparent;
-      color: var(--fg-muted);
-    }
-
-    :global(html:not([data-theme="light"])) .theme-switch:hover .theme-opt[data-scheme="light"] {
-      background: transparent;
-      color: var(--fg);
-    }
   }
 
   .nav-inner {
@@ -580,97 +454,6 @@ const siteStructuredData = {
     flex-direction: column;
   }
 
-  .footer {
-    margin-top: auto;
-    border-top: 1px solid var(--border);
-    padding: 32px 0 40px;
-  }
-
-  .footer-inner {
-    max-width: 1200px;
-    margin: 0 auto;
-    padding: 0 24px;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 16px 40px;
-    align-items: center;
-    justify-content: space-between;
-    font-size: 0.875rem;
-    color: var(--fg-dim);
-  }
-
-  .footer-brand {
-    display: flex;
-    gap: 20px;
-  }
-
-  .footer-brand a,
-  .footer-links a {
-    color: var(--fg-dim);
-    transition: color 160ms var(--ease);
-  }
-
-  .footer-brand a:hover,
-  .footer-links a:hover {
-    color: var(--accent);
-  }
-
-  .footer-links {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px 22px;
-  }
-
-  /* System / Light / Dark: a small segmented radio group. */
-  .scheme {
-    display: inline-flex;
-    gap: 2px;
-    padding: 2px;
-    border: 0;
-    border-radius: 9px;
-    background: var(--surface-hover);
-  }
-
-  .scheme label {
-    position: relative;
-    display: inline-flex;
-    cursor: pointer;
-  }
-
-  .scheme input {
-    position: absolute;
-    inset: 0;
-    opacity: 0;
-    margin: 0;
-    cursor: pointer;
-  }
-
-  .scheme span {
-    padding: 4px 11px;
-    border-radius: 7px;
-    font-size: 0.8125rem;
-    color: var(--fg-dim);
-    transition:
-      background-color 160ms var(--ease),
-      color 160ms var(--ease);
-  }
-
-  .scheme label:hover span {
-    color: var(--fg);
-  }
-
-  .scheme input:checked + span {
-    background: var(--bg);
-    color: var(--fg);
-    box-shadow: 0 0 0 1px var(--border);
-  }
-
-  .scheme input:focus-visible + span {
-    outline: 2px solid var(--accent);
-    outline-offset: 1px;
-  }
-
   @media (max-width: 860px) {
     .nav-right {
       gap: 20px;
@@ -687,12 +470,6 @@ const siteStructuredData = {
   @media (max-width: 640px) {
     .nav-inner {
       padding: 18px 20px;
-    }
-
-    .footer-inner {
-      padding: 0 20px;
-      flex-direction: column;
-      align-items: flex-start;
     }
 
     .nav-right {
@@ -740,8 +517,15 @@ const siteStructuredData = {
     }
   }
 
+  /* Between the two, the wordmark and the whole button fit, but not the button's arrow. */
+  @media (min-width: 375px) and (max-width: 389px) {
+    .nav-right .btn-sm :global(svg) {
+      display: none;
+    }
+  }
+
   /* The narrowest phones: the glyph alone is the home link (it keeps its label), so Download stays whole. */
-  @media (max-width: 359px) {
+  @media (max-width: 374px) {
     .nav-brand-name {
       position: absolute;
       width: 1px;

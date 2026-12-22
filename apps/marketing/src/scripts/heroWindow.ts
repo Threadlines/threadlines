@@ -23,6 +23,9 @@
  *   window; on battery unless the Battery API says it's charging; still
  *   under reduced motion and on phones (one frame, then it stands).
  *
+ * The window's plain side (scripts/heroSwipe.ts) carries a copy of the strip
+ * and the thread for show; whatever changes on the real ones is copied there.
+ *
  * Nothing loads until the page is idle. Imports from the shared packages are
  * types only, so none of the theme code reaches the browser.
  */
@@ -34,6 +37,7 @@ import type {
 } from "@threadlines/contracts";
 
 import type { HeroArtPayload } from "../lib/heroThemes";
+import { startHeroSwipe } from "./heroSwipe";
 
 /** No heartbeat, or no new frame while the art should draw, for this long removes the frame (the app's value). */
 const WATCHDOG_MS = 3_000;
@@ -62,7 +66,10 @@ export function startHeroWindow(): void {
   const stage = win?.querySelector<HTMLElement>(".hw-art");
   const wrap = win?.parentElement;
   if (!win || !stage || !wrap) return;
-  const strip = wrap.querySelector<HTMLFieldSetElement>(".hw-strip");
+  const strip = wrap.querySelector<HTMLFieldSetElement>(".hw-strip.hw-tokens");
+  // The plain side of the swipe, and its copy of the strip (made by the inline script in HeroWindow.astro).
+  const plain = wrap.querySelector<HTMLElement>(".hw-plain");
+  const plainStrip = plain?.querySelector<HTMLFieldSetElement>(".hw-strip") ?? null;
   const root = document.documentElement;
   const radios = [...document.querySelectorAll<HTMLInputElement>('input[name="hero-theme"]')];
   const ids = new Set(radios.map((radio) => radio.value));
@@ -71,6 +78,7 @@ export function startHeroWindow(): void {
   const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
   const phone = window.matchMedia("(max-width: 640px)");
+  const swipe = startHeroSwipe({ wrap, win, reducedMotion });
 
   const storedPick = (): string | null => {
     try {
@@ -194,10 +202,17 @@ export function startHeroWindow(): void {
   let typing = 0;
 
   // ---- Picking ----
+  const check = (id: string) => {
+    for (const radio of [
+      ...radios,
+      ...(plainStrip?.querySelectorAll<HTMLInputElement>("input") ?? []),
+    ])
+      radio.checked = radio.value === id;
+  };
   const show = (id: string) => {
     if (!ids.has(id)) return;
     clearYours();
-    for (const radio of radios) radio.checked = radio.value === id;
+    check(id);
     if (root.dataset.heroTheme === id && (session || !idle)) return;
     root.dataset.heroTheme = id;
     startArt();
@@ -207,7 +222,18 @@ export function startHeroWindow(): void {
     try {
       localStorage.setItem(PICK_KEY, id);
     } catch {}
-    show(id);
+    check(id);
+    if (root.dataset.heroTheme === id) {
+      root.dataset.heroPicked = "";
+      show(id);
+      return;
+    }
+    swipe.pick(() => {
+      // A pick made while this one was still covering the window has the last word.
+      if (picked !== id) return;
+      root.dataset.heroPicked = "";
+      show(id);
+    });
   };
   for (const radio of radios) {
     radio.addEventListener("change", () => {
@@ -224,8 +250,10 @@ export function startHeroWindow(): void {
   window.addEventListener("pageshow", (event) => {
     if (!event.persisted) return;
     picked = storedPick();
-    if (picked) show(picked);
-    else followScheme();
+    if (picked) {
+      root.dataset.heroPicked = "";
+      show(picked);
+    } else followScheme();
   });
   // Until the visitor picks, the window follows the page's light or dark.
   const followScheme = () => {
@@ -240,7 +268,10 @@ export function startHeroWindow(): void {
   );
 
   // ---- "Yours": an example ask typed into the message box; the theme stays as it is ----
-  const yoursText = win.querySelector<HTMLElement>(".hw-yours-text");
+  const yoursTexts = wrap.querySelectorAll<HTMLElement>(".hw-yours-text");
+  const typeYours = (text: string) => {
+    for (const el of yoursTexts) el.textContent = text;
+  };
   const yoursSaid = wrap.querySelector<HTMLElement>(".hw-yours-said");
   const asks: string[] = (() => {
     try {
@@ -252,41 +283,45 @@ export function startHeroWindow(): void {
   function clearYours() {
     clearInterval(typing);
     delete win!.dataset.yours;
+    delete plain?.dataset.yours;
   }
   strip?.querySelector<HTMLButtonElement>("[data-yours]")?.addEventListener("click", () => {
-    if (!yoursText || asks.length === 0) return;
+    if (yoursTexts.length === 0 || asks.length === 0) return;
     askIndex = (askIndex + 1) % asks.length;
     const ask = asks[askIndex]!;
     clearInterval(typing);
     win.dataset.yours = "";
+    if (plain) plain.dataset.yours = "";
     // The window is a picture to screen readers: the ask is read out here instead.
     if (yoursSaid) yoursSaid.textContent = ask;
     if (reducedMotion.matches) {
-      yoursText.textContent = ask;
+      typeYours(ask);
       return;
     }
     let shown = 0;
-    yoursText.textContent = "";
+    typeYours("");
     typing = window.setInterval(() => {
       shown = Math.min(ask.length, shown + 2);
-      yoursText.textContent = ask.slice(0, shown);
+      typeYours(ask.slice(0, shown));
       if (shown >= ask.length) clearInterval(typing);
     }, 16);
   });
 
   // ---- The strip's place: over the thread pane, just above the message box ----
   const composer = win.querySelector<HTMLElement>(".hw-composer");
-  const thread = win.querySelector<HTMLElement>(".hw-thread");
+  const threads = wrap.querySelectorAll<HTMLElement>(".hw-thread");
   /**
    * Messages the strip would push under the thread's top edge are left out whole, as if scrolled
    * past, so none shows cut off. The newest one always stays; on a screen too short for all of
    * it, its own first lines are left out the same way.
    */
   let leftOut: HTMLElement[] = [];
-  const fitThread = () => {
-    if (!thread) return;
+  const fitThreads = () => {
     for (const item of leftOut) item.style.display = "";
     leftOut = [];
+    for (const thread of threads) fitThread(thread);
+  };
+  const fitThread = (thread: HTMLElement) => {
     const edge = thread.getBoundingClientRect().top + THREAD_EDGE_PX;
     // The thread sits at its bottom, so leaving out a message moves nothing below it.
     const fit = (parent: Element) => {
@@ -310,14 +345,26 @@ export function startHeroWindow(): void {
     strip.style.left = `${message.left - box.left}px`;
     strip.style.width = `${message.width}px`;
     strip.style.top = `${message.top - box.top - STRIP_GAP_PX - strip.offsetHeight}px`;
-    win.style.setProperty("--hw-strip-space", `${strip.offsetHeight + STRIP_GAP_PX}px`);
-    fitThread();
+    if (plainStrip) {
+      plainStrip.hidden = false;
+      plainStrip.style.cssText = strip.style.cssText;
+    }
+    // On the wrapper, for the thread on both sides of the seam.
+    wrap.style.setProperty("--hw-strip-space", `${strip.offsetHeight + STRIP_GAP_PX}px`);
+    fitThreads();
     // The art frosts behind the strip: tell it where the strip is now.
     strip.dispatchEvent(new Event("tl-strip-placed"));
   };
   if (strip && composer) {
     // Waiting for its entrance, unless motion is off.
-    if (!reducedMotion.matches) strip.dataset.entrance = "waiting";
+    const entrance = (state: "waiting" | "playing" | null) => {
+      for (const el of [strip, plainStrip]) {
+        if (!el) continue;
+        if (state) el.dataset.entrance = state;
+        else delete el.dataset.entrance;
+      }
+    };
+    if (!reducedMotion.matches) entrance("waiting");
     placeStrip();
     const watch = new ResizeObserver(placeStrip);
     for (const el of [win, composer, strip]) watch.observe(el);
@@ -325,12 +372,12 @@ export function startHeroWindow(): void {
     // The first time the window is well on screen (or the strip gets focus), it rises into place.
     const enter = () => {
       if (strip.dataset.entrance !== "waiting") return;
-      strip.dataset.entrance = "playing";
+      entrance("playing");
       // The strip only fades in where it stands, so its frost can come with it.
       strip.dispatchEvent(new Event("tl-strip-placed"));
       // Once every tile has risen, the strip's box is final: the art measures it again.
       window.setTimeout(() => {
-        delete strip.dataset.entrance;
+        entrance(null);
         strip.dispatchEvent(new Event("tl-strip-placed"));
       }, STRIP_ENTRANCE_MS);
     };
@@ -349,7 +396,7 @@ export function startHeroWindow(): void {
     const pictures = new IntersectionObserver(
       ([entry]) => {
         if (!entry?.isIntersecting) return;
-        for (const img of strip.querySelectorAll<HTMLImageElement>("img[data-src]")) {
+        for (const img of wrap.querySelectorAll<HTMLImageElement>(".hw-strip img[data-src]")) {
           img.src = img.dataset.src ?? "";
           img.removeAttribute("data-src");
         }
@@ -358,6 +405,26 @@ export function startHeroWindow(): void {
       { rootMargin: "200px 0px" },
     );
     pictures.observe(strip);
+    // The plain copy covers part of the strip: it shows the real tiles' hover, focus and scroll.
+    const tiles = [...strip.querySelectorAll<HTMLElement>(".hw-tile")];
+    const copies = [...(plainStrip?.querySelectorAll<HTMLElement>(".hw-tile") ?? [])];
+    for (const [i, tile] of tiles.entries()) {
+      const copy = copies[i];
+      if (!copy) continue;
+      tile.addEventListener("pointerenter", () => copy.toggleAttribute("data-hover", true));
+      tile.addEventListener("pointerleave", () => copy.toggleAttribute("data-hover", false));
+      tile.addEventListener("focusin", (event) =>
+        copy.toggleAttribute("data-focus", (event.target as Element).matches(":focus-visible")),
+      );
+      tile.addEventListener("focusout", () => copy.toggleAttribute("data-focus", false));
+    }
+    const row = strip.querySelector<HTMLElement>(".hw-strip-row");
+    const copyRow = plainStrip?.querySelector<HTMLElement>(".hw-strip-row");
+    if (row && copyRow) {
+      row.addEventListener("scroll", () => (copyRow.scrollLeft = row.scrollLeft), {
+        passive: true,
+      });
+    }
   }
 
   // The art waits for the page to finish loading and go idle.

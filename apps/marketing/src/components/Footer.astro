@@ -1,0 +1,504 @@
+---
+/**
+ * Every page's footer. The eight agents stand in a list, a thread leaves each one, and
+ * together they run into the logo at the bottom (FooterMark.astro). An agent under the
+ * pointer or the keyboard keeps its thread while the others step back, and its color runs
+ * on through the logo to the node.
+ *
+ * Everything is measured in the logo's own unit (`--u`), so the threads beside the list
+ * run straight into it at any width without a script. scripts/footerThreads.ts draws it
+ * all in once and lets the pointer flick the lines.
+ */
+import AgentMark from "./AgentMark.astro";
+import FooterMark from "./FooterMark.astro";
+import ThemeSwitch from "./ThemeSwitch.astro";
+import { agentPath, AGENTS } from "../lib/agents";
+import { comparisonPath, COMPARISONS } from "../lib/comparisons";
+import { SITE_GITHUB_URL, SITE_X_URL } from "../lib/site";
+import { NARROW, WIDE } from "../lib/footerMark";
+
+/** From the footer's edge to the logos, in the wide logo's units: the threads run down in it. */
+const GUTTER = 45;
+const NARROW_GUTTER = (GUTTER / WIDE.pitch) * NARROW.pitch;
+/** The turn from a logo into the gutter: units across, and as a share of a row down. */
+const TURN = 10;
+const TURN_DOWN = 0.3;
+
+const rows = AGENTS.length;
+const threads = AGENTS.map((_, i) => {
+  const x = Math.round((i + 0.5) * WIDE.pitch * 100) / 100;
+  const y = i + 0.5;
+  return `M${GUTTER} ${y}H${x + TURN}Q${x} ${y} ${x} ${y + TURN_DOWN}V${rows}`;
+});
+/** Under the list they fall straight, however far down the name starts. */
+const falls = AGENTS.map((_, i) => `M${Math.round((i + 0.5) * WIDE.pitch * 100) / 100} 0V1`);
+
+/** The apps people most often weigh against this one. */
+const COMPARED = ["conductor", "codex-app", "claude-code-desktop", "t3-code", "orca", "emdash"];
+const compared = COMPARED.flatMap((slug) => COMPARISONS.find((entry) => entry.slug === slug) ?? []);
+
+const external = { target: "_blank", rel: "noopener noreferrer" };
+const groups = [
+  {
+    title: "Compare",
+    links: [
+      ...compared.map((entry) => ({ label: entry.name, href: comparisonPath(entry) })),
+      { label: "All comparisons", href: "/compare" },
+    ],
+  },
+  {
+    title: "Product",
+    links: [
+      { label: "Download", href: "/download" },
+      { label: "Changelog", href: "/changelog" },
+      { label: "Assistants", href: "/docs/assistants" },
+      { label: "Video game guide", href: "/guides/vibe-coding-video-games" },
+      { label: "Support", href: "/support" },
+    ],
+  },
+  {
+    title: "Project",
+    links: [
+      { label: "GitHub", href: SITE_GITHUB_URL, ...external },
+      { label: "X", href: SITE_X_URL, ...external },
+      { label: "Sponsor", href: "https://github.com/sponsors/Threadlines", ...external },
+      { label: "Privacy", href: "/privacy" },
+      { label: "Terms", href: "/terms" },
+    ],
+  },
+];
+---
+
+<footer class="footer" data-footer>
+  <div class="ft-inner">
+    <div class="ft-body" style={`--wide: ${WIDE.width}; --narrow: ${NARROW.width}; --wide-gutter: ${GUTTER}; --narrow-gutter: ${NARROW_GUTTER}; --wide-thread: ${WIDE.thread}; --narrow-thread: ${NARROW.thread}`}>
+      <nav class="ft-links" aria-label="Footer">
+        <div class="ft-group ft-agents">
+          <h2><a href="/agents">Agents</a></h2>
+          <ul>
+            {
+              AGENTS.map((agent, i) => (
+                <li>
+                  <a href={agentPath(agent)} style={`--c: var(--t${i})`} data-ft-agent>
+                    <span class="ft-chip" aria-hidden="true">
+                      <AgentMark slug={agent.slug} />
+                    </span>
+                    {agent.name}
+                  </a>
+                </li>
+              ))
+            }
+            <li class="ft-threads" role="presentation" aria-hidden="true">
+              <svg viewBox={`0 0 ${GUTTER} ${rows}`} preserveAspectRatio="none" fill="none">
+                {threads.map((d, k) => (
+                  <path class={`th th${k}`} d={d} vector-effect="non-scaling-stroke" />
+                ))}
+              </svg>
+            </li>
+          </ul>
+          <div class="ft-fall" aria-hidden="true">
+            <svg viewBox={`0 0 ${GUTTER} 1`} preserveAspectRatio="none" fill="none">
+              {falls.map((d, k) => (
+                <path class={`th th${k}`} d={d} vector-effect="non-scaling-stroke" />
+              ))}
+            </svg>
+          </div>
+        </div>
+        {
+          groups.map((group) => (
+            <div class:list={["ft-group", `ft-${group.title.toLowerCase()}`]}>
+              <h2>{group.title}</h2>
+              <ul>
+                {group.links.map(({ label, ...link }) => (
+                  <li>
+                    <a {...link}>{label}</a>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))
+        }
+      </nav>
+      <div class="ft-mark" data-ft-mark>
+        <FooterMark />
+      </div>
+    </div>
+    <div class="ft-end">
+      <p>
+        <span>&copy; {new Date().getFullYear()} Threadlines</span>
+        <span>
+          Built by <a href="https://wilfredoleon.com" {...external}>Will</a>
+        </span>
+      </p>
+      <ThemeSwitch stops />
+    </div>
+  </div>
+</footer>
+
+<script>
+  import { startFooterThreads } from "../scripts/footerThreads";
+
+  const footer = document.querySelector<HTMLElement>("[data-footer]");
+  if (footer) startFooterThreads(footer);
+</script>
+
+<style>
+  .footer {
+    /* How long the threads take to get from the agents to the logo. */
+    --ft-wait: 455ms;
+    margin-top: auto;
+    border-top: 1px solid var(--border);
+    /* The main line runs on past the name to the page's edge. */
+    overflow: clip;
+  }
+
+  .ft-inner {
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 72px 24px 32px;
+  }
+
+  .ft-body {
+    container-type: inline-size;
+  }
+
+  .ft-links,
+  .ft-mark {
+    /* The logo's unit, as a length. */
+    --u: calc(100cqw / var(--wide));
+    --gutter: var(--wide-gutter);
+  }
+
+  .ft-links {
+    --row: 36px;
+    display: grid;
+    grid-template-columns: minmax(0, 1.5fr) repeat(3, minmax(0, 1fr));
+    gap: 0 32px;
+    font-size: 0.9375rem;
+  }
+
+  .ft-group h2 {
+    margin-bottom: 10px;
+    font-size: 0.9375rem;
+    font-weight: 600;
+    line-height: 24px;
+    color: var(--fg);
+  }
+
+  .ft-group h2 a {
+    display: inline-block;
+  }
+
+  .ft-group ul {
+    position: relative;
+    list-style: none;
+  }
+
+  .ft-group li a {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: fit-content;
+    min-height: var(--row);
+    color: var(--fg-muted);
+    transition: color 160ms var(--ease);
+  }
+
+  .ft-group a:hover {
+    color: var(--fg);
+  }
+
+  /* ---- The agents, and the threads that leave them ---- */
+  .ft-agents :is(h2, ul) {
+    padding-left: calc(var(--gutter) * var(--u));
+  }
+
+  /* The threads count on every row being the same height. */
+  .ft-agents li a {
+    height: var(--row);
+    white-space: nowrap;
+  }
+
+  .ft-chip {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    background: var(--bg-card);
+    color: var(--fg);
+    box-shadow: 0 0 0 1.5px color-mix(in oklch, var(--c) 80%, transparent);
+    transition: box-shadow 180ms var(--ease);
+  }
+
+  .ft-chip :global(svg) {
+    width: 13px;
+    height: 13px;
+  }
+
+  .ft-agents a:is(:hover, :focus-visible) .ft-chip {
+    box-shadow: 0 0 0 2.5px var(--c);
+  }
+
+  .ft-threads {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: calc(var(--gutter) * var(--u));
+    pointer-events: none;
+  }
+
+  /* From the last agent to the logo, where another column is the taller one. */
+  .ft-agents {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .ft-fall {
+    display: none;
+    flex: 1;
+    width: calc(var(--gutter) * var(--u));
+    min-height: 0;
+  }
+
+  :is(.ft-threads, .ft-fall) svg {
+    display: block;
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+  }
+
+  :is(.ft-threads, .ft-fall) .th {
+    stroke-width: calc(var(--u) * var(--ft-thread, var(--wide-thread)));
+  }
+
+  .footer :global(.th) {
+    transition: stroke-opacity 200ms var(--ease);
+  }
+
+  .footer :global(.th0) { stroke: var(--t0); }
+  .footer :global(.th1) { stroke: var(--t1); }
+  .footer :global(.th2) { stroke: var(--t2); }
+  .footer :global(.th3) { stroke: var(--t3); }
+  .footer :global(.th4) { stroke: var(--t4); }
+  .footer :global(.th5) { stroke: var(--t5); }
+  .footer :global(.th6) { stroke: var(--t6); }
+  .footer :global(.th7) { stroke: var(--t7); }
+
+  .footer :global(.fm-route) {
+    transition:
+      stroke 200ms var(--ease),
+      opacity 240ms var(--ease),
+      stroke-dashoffset 0s 240ms;
+  }
+
+  .footer :global(:is(.fm-node, .fm-halo)) {
+    transition: fill 240ms var(--ease);
+  }
+
+  /* One agent picked out: its thread stays, the rest step back, and its color runs to the node. */
+  .footer:has([data-ft-agent]:is(:hover, :focus-visible)) :global(.th) {
+    stroke-opacity: 0.16;
+  }
+
+  .footer:has(li:nth-child(1) > [data-ft-agent]:is(:hover, :focus-visible)) { --lit: var(--t0); }
+  .footer:has(li:nth-child(2) > [data-ft-agent]:is(:hover, :focus-visible)) { --lit: var(--t1); }
+  .footer:has(li:nth-child(3) > [data-ft-agent]:is(:hover, :focus-visible)) { --lit: var(--t2); }
+  .footer:has(li:nth-child(4) > [data-ft-agent]:is(:hover, :focus-visible)) { --lit: var(--t3); }
+  .footer:has(li:nth-child(5) > [data-ft-agent]:is(:hover, :focus-visible)) { --lit: var(--t4); }
+  .footer:has(li:nth-child(6) > [data-ft-agent]:is(:hover, :focus-visible)) { --lit: var(--t5); }
+  .footer:has(li:nth-child(7) > [data-ft-agent]:is(:hover, :focus-visible)) { --lit: var(--t6); }
+  .footer:has(li:nth-child(8) > [data-ft-agent]:is(:hover, :focus-visible)) { --lit: var(--t7); }
+
+  .footer:has(li:nth-child(1) > [data-ft-agent]:is(:hover, :focus-visible)) :global(.th0),
+  .footer:has(li:nth-child(2) > [data-ft-agent]:is(:hover, :focus-visible)) :global(.th1),
+  .footer:has(li:nth-child(3) > [data-ft-agent]:is(:hover, :focus-visible)) :global(.th2),
+  .footer:has(li:nth-child(4) > [data-ft-agent]:is(:hover, :focus-visible)) :global(.th3),
+  .footer:has(li:nth-child(5) > [data-ft-agent]:is(:hover, :focus-visible)) :global(.th4),
+  .footer:has(li:nth-child(6) > [data-ft-agent]:is(:hover, :focus-visible)) :global(.th5),
+  .footer:has(li:nth-child(7) > [data-ft-agent]:is(:hover, :focus-visible)) :global(.th6),
+  .footer:has(li:nth-child(8) > [data-ft-agent]:is(:hover, :focus-visible)) :global(.th7) {
+    stroke-opacity: 1;
+  }
+
+  .footer:has([data-ft-agent]:is(:hover, :focus-visible)) :global(.fm-route) {
+    opacity: 1;
+    stroke-dashoffset: 0;
+    transition:
+      stroke 200ms var(--ease),
+      stroke-dashoffset 520ms cubic-bezier(0.3, 0.2, 0.3, 1);
+  }
+
+  .footer:has([data-ft-agent]:is(:hover, :focus-visible)) :global(:is(.fm-node, .fm-halo)) {
+    fill: var(--lit);
+    transition: fill 200ms var(--ease) 300ms;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .footer :global(:is(.fm-route, .fm-node, .fm-halo)),
+    .footer:has([data-ft-agent]:is(:hover, :focus-visible)) :global(:is(.fm-route, .fm-node, .fm-halo)) {
+      transition: none;
+    }
+  }
+
+  /* ---- Drawn in once, as the footer comes into view (scripts/footerThreads.ts) ---- */
+  .footer[data-draw] :global(.fm :is(.th, .fm-trunk, .fm-branch)) {
+    stroke-dasharray: 1 2;
+    stroke-dashoffset: 1.01;
+  }
+
+  .footer[data-draw] :global(.fm :is(.fm-dot, .fm-node, .fm-halo)) {
+    transform: scale(0);
+    transform-box: fill-box;
+    transform-origin: center;
+  }
+
+  .footer[data-draw] :global(.fm-word) {
+    clip-path: inset(-2% 100% -2% 0);
+  }
+
+  .footer[data-draw="run"] :global(.fm :is(.th, .fm-trunk, .fm-branch)) {
+    stroke-dashoffset: 0;
+    transition: stroke-dashoffset var(--for) linear calc(var(--ft-wait) + var(--at, 0ms));
+  }
+
+  .footer[data-draw="run"] :global(.fm .th) {
+    transition-timing-function: cubic-bezier(0.3, 0.1, 0.7, 0.9);
+  }
+
+  .footer[data-draw="run"] :global(.fm .fm-branch) {
+    transition-timing-function: cubic-bezier(0.45, 0, 0.6, 1);
+  }
+
+  .footer[data-draw="run"] :global(.fm .fm-dot) {
+    transform: none;
+    transition: transform 360ms cubic-bezier(0.34, 1.56, 0.64, 1) calc(var(--ft-wait) + var(--at, 0ms));
+  }
+
+  .footer[data-draw="run"] :global(.fm :is(.fm-node, .fm-halo)) {
+    transform: none;
+    transition: transform 460ms cubic-bezier(0.34, 1.7, 0.5, 1) calc(var(--ft-wait) + 1360ms);
+  }
+
+  .footer[data-draw="run"] :global(.fm-word) {
+    clip-path: inset(-2% -2% -2% 0);
+    transition: clip-path 1000ms cubic-bezier(0.4, 0.1, 0.4, 1) calc(var(--ft-wait) + 240ms);
+  }
+
+  /* Beside the list they fall: a dash can't be measured under a stroke that doesn't scale. */
+  .footer[data-draw] :is(.ft-threads, .ft-fall) svg {
+    clip-path: inset(0 0 100% -4px);
+  }
+
+  .footer[data-draw="run"] :is(.ft-threads, .ft-fall) svg {
+    clip-path: inset(0 0 0 -4px);
+    transition: clip-path 460ms cubic-bezier(0.4, 0, 0.8, 0.8);
+  }
+
+  /* Picks up where the list's threads arrive. */
+  .footer[data-draw="run"] .ft-fall svg {
+    transition: clip-path 140ms linear 450ms;
+  }
+
+  /* ---- The last line ---- */
+  .ft-end {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px 40px;
+    margin-top: 56px;
+    font-size: 0.875rem;
+    color: var(--fg-dim);
+  }
+
+  .ft-end p {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 20px;
+  }
+
+  .ft-end a {
+    color: var(--fg-dim);
+    transition: color 160ms var(--ease);
+  }
+
+  .ft-end a:hover {
+    color: var(--fg);
+  }
+
+  @media (max-width: 900px) {
+    .ft-links {
+      grid-template-columns: minmax(0, 1.3fr) repeat(2, minmax(0, 1fr));
+    }
+
+    /* Two short groups share the last column's height with the agents. */
+    .ft-project {
+      grid-column: 3;
+      grid-row: 1;
+      margin-top: calc(34px + 5 * var(--row) + 28px);
+    }
+
+    .ft-product {
+      grid-column: 3;
+      grid-row: 1;
+    }
+  }
+
+  @media (min-width: 641px) and (max-width: 900px) {
+    .footer {
+      --ft-wait: 585ms;
+    }
+
+    .ft-fall {
+      display: block;
+    }
+  }
+
+  @media (max-width: 640px) {
+    .ft-inner {
+      padding: 56px 20px 28px;
+    }
+
+    .ft-links,
+    .ft-mark {
+      --u: calc(100cqw / var(--narrow));
+      --gutter: var(--narrow-gutter);
+      --ft-thread: var(--narrow-thread);
+    }
+
+    .ft-links {
+      --row: 40px;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+      gap: 40px 16px;
+    }
+
+    .ft-product {
+      grid-column: 1;
+      grid-row: 1;
+    }
+
+    .ft-project {
+      grid-column: 2;
+      grid-row: 1;
+      margin-top: 0;
+    }
+
+    /* The agents stand right over the logo, so their threads fall straight into it. */
+    .ft-agents {
+      grid-column: 1;
+      grid-row: 2;
+    }
+
+    .ft-compare {
+      grid-column: 2;
+      grid-row: 2;
+    }
+
+    .ft-end {
+      margin-top: 44px;
+    }
+  }
+</style>

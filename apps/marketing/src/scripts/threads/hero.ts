@@ -95,7 +95,7 @@ export function startHero(heartbeat: Heartbeat): Hero | null {
       );
     }
     // The window's working dots answer in the pulse's color: set once, and back once the bump ends.
-    for (const dot of win!.querySelectorAll<HTMLElement>(
+    for (const dot of wrap!.querySelectorAll<HTMLElement>(
       ".hw-working-dots i, .hw-row.is-on .hw-dot",
     )) {
       dot.style.background = c;
@@ -213,12 +213,19 @@ export function startHero(heartbeat: Heartbeat): Hero | null {
 
   // ---- an agent comes forward on hover or keyboard focus, and the window's message box shows it
   let active: number | null = null;
-  const composerChip = win.querySelector<HTMLElement>(".hw-composer .hw-chip:not(.hw-chip-more)");
-  const composerHold = composerChip?.innerHTML ?? "";
-  const placeholder = win.querySelector<HTMLElement>(
+  // On both sides of the window's swipe.
+  const composerChips = wrap.querySelectorAll<HTMLElement>(
+    ".hw-composer .hw-chip:not(.hw-chip-more)",
+  );
+  const composerHold = composerChips[0]?.innerHTML ?? "";
+  const placeholders = wrap.querySelectorAll<HTMLElement>(
     '.hw-composer .hw-for[data-for="default"] .hw-placeholder',
   );
-  const placeholderHold = placeholder?.textContent ?? "";
+  const placeholderHold = placeholders[0]?.textContent ?? "";
+  const showInComposer = (chip: string, placeholder: string) => {
+    for (const el of composerChips) el.innerHTML = chip;
+    for (const el of placeholders) el.textContent = placeholder;
+  };
   function applyActive() {
     if (active === null) delete svg!.dataset.active;
     else svg!.dataset.active = String(active);
@@ -230,17 +237,17 @@ export function startHero(heartbeat: Heartbeat): Hero | null {
     active = j;
     applyActive();
     for (const [i, agent] of agents.entries()) agent.classList.toggle("is-active", i === j);
-    if (!composerChip) return;
     if (j === null) {
-      composerChip.innerHTML = composerHold;
-      if (placeholder) placeholder.textContent = placeholderHold;
+      showInComposer(composerHold, placeholderHold);
       return;
     }
     const agent = agents[j]!;
     const name = agent.dataset.name ?? "";
     const mark = agent.querySelector(".nt-chip")?.innerHTML ?? "";
-    composerChip.innerHTML = `<span class="hw-mark hw-mark-codex">${mark}</span>${name}`;
-    if (placeholder) placeholder.textContent = `Message ${name} · @ agents or files, / commands`;
+    showInComposer(
+      `<span class="hw-mark hw-mark-codex">${mark}</span>${name}`,
+      `Message ${name} · @ agents or files, / commands`,
+    );
   }
   agents.forEach((agent, j) => {
     agent.addEventListener("pointerenter", () => setActive(j));

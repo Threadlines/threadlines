@@ -1,0 +1,359 @@
+---
+/**
+ * Light or dark. A thread runs through the switch and the knob is the node on it: a
+ * sun by day, with a slack thread beside it, and a moon by night, where the thread
+ * joins the stars. The sun loses its rays and a bite in the knob's own color makes it
+ * the moon.
+ *
+ * The nav has the short one, a click either way. The footer has the long one (`stops`),
+ * which also offers System. Both show the scheme on screen (`--ts-on`) before any script
+ * runs. Layout.astro's script handles the choice and keeps the two in step.
+ */
+import type { HTMLTag } from "astro/types";
+
+interface Props {
+  /** The long switch: System, Light and Dark, as radios. */
+  stops?: boolean;
+}
+
+const { stops = false } = Astro.props;
+const STOPS = [
+  ["system", "System"],
+  ["light", "Light"],
+  ["dark", "Dark"],
+] as const;
+
+/** The night's nodes, `[x, y, radius]`. */
+const STARS = stops
+  ? [
+      [36, 9, 1.8],
+      [61, 20.5, 1.4],
+      [104, 20, 1.5],
+      [131, 9.5, 1.8],
+    ]
+  : [
+      [7.5, 19.5, 1.5],
+      [14, 9.5, 1.8],
+      [22, 17.5, 1.3],
+    ];
+/** The long switch's stops: where the knob's middle goes. */
+const NODES = stops ? [15, 84, 153] : [];
+const day = stops
+  ? "M0 21C5 21 10 18.5 15 15C27 6.5 37 6.5 49.5 15S72 23.5 84 15S106 6.5 118.5 15S141 23.5 153 15S163 9 168 9"
+  : "M28 15C33 8.5 37 8.5 42 15S51 21.5 56 15";
+const night = stops
+  ? "M0 12L15 15L36 9L61 20.5L84 15L104 20L131 9.5L153 15L168 18"
+  : "M0 15L7.5 19.5L14 9.5L22 17.5L28 15";
+
+const Root: HTMLTag = stops ? "fieldset" : "button";
+const attrs = stops
+  ? { class: "ts ts-stops", id: "tl-scheme" }
+  : {
+      class: "ts ts-track theme-switch",
+      type: "button" as const,
+      role: "switch" as const,
+      "aria-checked": "false" as const,
+      "aria-label": "Dark mode",
+    };
+const Track = stops ? "span" : Fragment;
+const trackAttrs = stops ? { class: "ts-track", "aria-hidden": "true" } : {};
+---
+
+<Root {...attrs}>
+  {
+    stops && (
+      <>
+        <legend class="sr-only">Appearance</legend>
+        {STOPS.map(([value, label]) => (
+          <label>
+            <input type="radio" name="tl-scheme" value={value} checked={value === "system"} />
+            <span>{label}</span>
+          </label>
+        ))}
+        <!-- Before the knob is painted, so a saved choice doesn't slide into place. -->
+        <script is:inline>
+          for (const radio of document.querySelectorAll('input[name="tl-scheme"]')) {
+            radio.checked = radio.value === (document.documentElement.dataset.theme ?? "system");
+          }
+        </script>
+      </>
+    )
+  }
+  <Track {...trackAttrs}>
+    <svg class="ts-thread" viewBox={`0 0 ${stops ? 168 : 56} 30`} aria-hidden="true">
+      <path class="ts-day" d={day}></path>
+      <path class="ts-night" d={night}></path>
+      {STARS.map(([x, y, r]) => <circle class="ts-star" cx={x} cy={y} r={r} style={`--fall: ${15 - y!}px`} />)}
+      {NODES.map((x) => <circle class="ts-node" cx={x} cy="15" r="2.6" />)}
+    </svg>
+    <span class="ts-knob" aria-hidden="true">
+      <svg viewBox="0 0 24 24">
+        <path class="ts-rays" d="M12 1.6v2.6M12 19.8v2.6M1.6 12h2.6M19.8 12h2.6M4.65 4.65l1.84 1.84M17.51 17.51l1.84 1.84M4.65 19.35l1.84-1.84M17.51 6.49l1.84-1.84"></path>
+        <circle class="ts-disc" cx="12" cy="12" r="5"></circle>
+        <circle class="ts-bite" cx="12" cy="12" r="7"></circle>
+      </svg>
+    </span>
+  </Track>
+</Root>
+
+<style>
+  .ts {
+    --ts-on: 0;
+    /* How far along the knob is. */
+    --ts-x: calc(var(--ts-on) * (50px - var(--ts-w)));
+    --ts-w: 24px;
+    --ts-knob: light-dark(#ffffff, #f2f3f5);
+    --ts-spring: cubic-bezier(0.34, 1.45, 0.5, 1);
+    /* A string let go: past its shape, back, and still. */
+    --ts-string: linear(0, 0.42 12%, 1.24 27%, 1.34 33%, 0.86 50%, 0.82 55%, 1.07 71%, 1.05 77%, 0.99 90%, 1);
+    --ts-sway: 1;
+    position: relative;
+    flex: none;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    font: inherit;
+  }
+
+  .ts-track {
+    width: 56px;
+    height: 30px;
+    border-radius: 999px;
+    background-color: light-dark(oklch(0.87 0.065 238), oklch(0.35 0.115 274));
+    box-shadow: inset 0 0 0 1px light-dark(rgb(13 16 23 / 0.14), rgb(255 255 255 / 0.16));
+    transition:
+      background-color 360ms var(--ease),
+      box-shadow 180ms var(--ease);
+  }
+
+  :global(html[data-theme="dark"]) .ts {
+    --ts-on: 1;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :global(html:not([data-theme="light"])) .ts {
+      --ts-on: 1;
+    }
+  }
+
+  .theme-switch {
+    cursor: pointer;
+  }
+
+  /* A finger's reach, past the drawn edge. */
+  .theme-switch::after {
+    content: "";
+    position: absolute;
+    inset: -7px -4px;
+  }
+
+  .ts:hover {
+    --ts-sway: 1.35;
+  }
+
+  .ts:hover .ts-track,
+  .ts-track:hover {
+    box-shadow: inset 0 0 0 1px light-dark(rgb(13 16 23 / 0.3), rgb(255 255 255 / 0.34));
+  }
+
+  .theme-switch:focus-visible,
+  .ts-stops:has(:focus-visible) .ts-track {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 999px;
+  }
+
+  /* Pressed: the knob stretches toward the side it's about to go to. */
+  .theme-switch:active {
+    --ts-w: 29px;
+  }
+
+  .ts-knob {
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    display: grid;
+    place-items: center;
+    width: var(--ts-w);
+    height: 24px;
+    overflow: hidden;
+    border-radius: 999px;
+    background-color: var(--ts-knob);
+    box-shadow:
+      0 0 0 0.5px rgb(13 16 23 / 0.14),
+      0 1px 3px rgb(13 16 23 / 0.28);
+    transform: translateX(var(--ts-x));
+    transition:
+      transform 420ms var(--ts-spring),
+      width 200ms var(--ease),
+      background-color 360ms var(--ease);
+  }
+
+  .ts-knob svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  .ts-knob :is(path, circle) {
+    transform-origin: 12px 12px;
+  }
+
+  .ts-rays {
+    fill: none;
+    stroke: oklch(0.7 0.165 62);
+    stroke-width: 2.2;
+    stroke-linecap: round;
+    opacity: calc(1 - var(--ts-on));
+    transform: rotate(calc(var(--ts-on) * 90deg)) scale(calc(1 - var(--ts-on) * 0.55));
+    transition:
+      transform 420ms var(--ts-spring),
+      opacity 200ms var(--ease);
+  }
+
+  .ts-disc {
+    fill: light-dark(oklch(0.7 0.165 62), oklch(0.38 0.13 274));
+    transform: scale(calc(1 + var(--ts-on) * 0.62));
+    transition:
+      transform 420ms var(--ts-spring),
+      fill 360ms var(--ease);
+  }
+
+  .ts-bite {
+    fill: var(--ts-knob);
+    transform: translate(
+        calc(14px - var(--ts-on) * 9.6px),
+        calc(-14px + var(--ts-on) * 10.2px)
+      )
+      scale(calc(0.4 + var(--ts-on) * 0.6));
+    opacity: var(--ts-on);
+    transition:
+      transform 420ms var(--ease),
+      opacity 120ms var(--ease),
+      fill 360ms var(--ease);
+  }
+
+  /*
+   * The thread, in two halves with the knob between them. The half under the
+   * knob is pulled straight; when the knob leaves, it springs into shape.
+   */
+  .ts-thread {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    border-radius: 999px;
+  }
+
+  .ts-thread path {
+    fill: none;
+    stroke: #fff;
+    stroke-width: 1.5;
+    stroke-opacity: calc(1 - 0.45 * var(--ts-on));
+    stroke-linejoin: round;
+    vector-effect: non-scaling-stroke;
+    transform-origin: 28px 15px;
+    transition:
+      transform 620ms var(--ts-string) 60ms,
+      stroke-opacity 240ms var(--ease);
+  }
+
+  .ts-day {
+    transform: scaleY(calc((1.03 - var(--ts-on)) * var(--ts-sway)));
+  }
+
+  .ts-night {
+    transform: scaleY(calc((0.03 + var(--ts-on)) * var(--ts-sway)));
+  }
+
+  /* The stars are the night's nodes: they ride the thread up and down. */
+  .ts-star {
+    fill: #fff;
+    opacity: var(--ts-on);
+    transform: translateY(calc((1 - var(--ts-on) * var(--ts-sway)) * var(--fall)));
+    transition:
+      transform 620ms var(--ts-string) 60ms,
+      opacity 240ms var(--ease) 60ms;
+  }
+
+  /* ---- The long one: System, Light, Dark ---- */
+  .ts-stops {
+    --at: 0;
+    --ts-x: calc(var(--at) * 69px);
+    /* A longer slide needs less spring to stay on the track. */
+    --ts-spring: cubic-bezier(0.3, 1.1, 0.5, 1);
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    width: 168px;
+  }
+
+  .ts-stops:has([value="light"]:checked) {
+    --at: 1;
+  }
+
+  .ts-stops:has([value="dark"]:checked) {
+    --at: 2;
+  }
+
+  .ts-stops .ts-track {
+    position: absolute;
+    inset: 0 0 auto;
+    width: auto;
+    pointer-events: none;
+  }
+
+  /* Its thread runs the whole way, so the day's and the night's take turns. */
+  .ts-stops .ts-thread path {
+    transition:
+      transform 620ms var(--ts-string) 60ms,
+      opacity 260ms var(--ease);
+  }
+
+  .ts-stops .ts-day {
+    opacity: calc(1 - var(--ts-on));
+  }
+
+  .ts-stops .ts-night {
+    opacity: var(--ts-on);
+  }
+
+  .ts-node {
+    fill: #fff;
+  }
+
+  .ts-stops label {
+    position: relative;
+    padding-top: 36px;
+    font-size: 0.8125rem;
+    line-height: 20px;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .ts-stops label:nth-of-type(2) {
+    text-align: center;
+  }
+
+  .ts-stops label:nth-of-type(3) {
+    text-align: right;
+  }
+
+  .ts-stops input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+
+  .ts-stops label span {
+    color: var(--fg-dim);
+    transition: color 160ms var(--ease);
+  }
+
+  .ts-stops label:hover span,
+  .ts-stops input:checked + span {
+    color: var(--fg);
+  }
+</style>

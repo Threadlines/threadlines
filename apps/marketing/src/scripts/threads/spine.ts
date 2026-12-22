@@ -93,7 +93,6 @@ export function startSpine(hero: Hero, heartbeat: Heartbeat): Spine | null {
     const title = hero.titleElement();
     const tx = title ? offBox(title, page!).cx : w.cx;
     const S = w.l + (phone ? TRUNK_INSET.phone : TRUNK_INSET.wide);
-    const help = offBox(document.querySelector<HTMLElement>(".nt-help")!, page!);
     const r = phone ? 12 : 18;
     const sw = phone ? 1.7 : 2;
     const pulse = { width: sw + 0.6 };
@@ -145,14 +144,13 @@ export function startSpine(hero: Hero, heartbeat: Heartbeat): Spine | null {
       return el;
     };
     const nodeAt = (x: number, y: number, color = "var(--nt-ink)") => {
-      const inBand = y > help.t && y < help.b;
       return mk(
         "circle",
         {
           cx: f(x),
           cy: f(y),
           r: phone ? 3.4 : 4,
-          fill: inBand ? "var(--nt-band)" : "var(--bg)",
+          fill: "var(--bg)",
           stroke: color,
           "stroke-width": phone ? 1.6 : 2,
           class: "nt-node",

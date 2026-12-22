@@ -227,6 +227,7 @@ const heroPrepaint = `(() => {
     const dark = forced ? forced === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
     pick = first[dark ? "dark" : "light"];
   }
+  else root.dataset.heroPicked = "";
   root.dataset.heroTheme = pick;
 })();`;
 
@@ -283,7 +284,7 @@ const linuxIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="tru
     <script is:inline set:html={threadsBoot} />
   </section>
 
-  <section class="section band nt-help" aria-labelledby="help-title">
+  <section class="section" aria-labelledby="help-title">
     <div class="wrap nt-in">
       <header class="spread-head">
         <h2 id="help-title">Get help without losing the thread</h2>
@@ -583,10 +584,11 @@ const linuxIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="tru
 </script>
 
 <style>
-  /* Three sizes below the hero: headings, body, small. */
+  /* Four sizes below the hero: headings, the three features' names, body, small. */
   .hero,
   .section {
     --text-h: clamp(2rem, 3.4vw, 2.75rem);
+    --text-f: clamp(1.5rem, 2.2vw, 1.875rem);
     --text-b: 1.125rem;
     --text-s: 0.875rem;
     font-size: var(--text-b);
@@ -641,10 +643,6 @@ const linuxIcon = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="tru
 
   .section {
     padding-block: clamp(80px, 9vw, 128px);
-  }
-
-  .band {
-    background: var(--bg-elev);
   }
 
   /* ---- Hero ------------------------------------------------------------ */
