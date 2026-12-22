@@ -1,4 +1,5 @@
 import { hasPendingIdleUpdate, type EnvironmentId } from "@threadlines/contracts";
+import { placeById } from "@threadlines/shared/appPlaces";
 import { useIsMutating, useMutation, useQueries, useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useState, useSyncExternalStore } from "react";
@@ -40,7 +41,8 @@ import { FleetBatchProgress, FleetBatchReview } from "./FleetBatchReview";
 import { useFleetBatch } from "./useFleetBatch";
 import type { BatchResult } from "./fleetBatch.logic";
 import { IdleUpdateButton, IdleUpdateRow, idleSummary } from "./FleetIdleUpdate";
-import { FleetDesktopRow, threadlinesVersionTitle } from "./FleetDesktopRow";
+import { FleetDesktopRow } from "./FleetDesktopRow";
+import { FleetSoftwareRow } from "./FleetSoftwareRow";
 import { desktopQuery } from "./fleetDesktopUpdates";
 import { useFleetData } from "./FleetLayout";
 import { fleetEntryRoute } from "./fleetLinks.logic";
@@ -233,10 +235,11 @@ export function FleetSoftwareGroup({ environmentId, label }: ComputerProps) {
         config={connected ? config : null}
         fallback={
           config && connected ? (
-            <SettingsRow
+            <FleetSoftwareRow
               place="fleet.threadlines"
-              title={threadlinesVersionTitle(config.environment.serverVersion)}
-              description={
+              name={placeById("fleet.threadlines").title}
+              version={config.environment.serverVersion}
+              note={
                 localDesktop
                   ? "Check for app updates in General settings."
                   : ssh
@@ -363,65 +366,48 @@ function AgentRow({
   const busy = pending || isProviderUpdateActive(provider);
   const current = candidate ?? provider;
   const checked = current.versionAdvisory?.checkedAt;
+  const failed = !busy && (state?.status === "failed" || state?.status === "unchanged");
   const status = busy
     ? state?.status === "queued"
       ? "Waiting to update..."
       : "Updating..."
-    : state?.status === "failed" || state?.status === "unchanged"
-      ? (state.message ?? "Update failed.")
+    : failed
+      ? state?.status === "failed"
+        ? "Update failed"
+        : "Not updated"
       : candidate
-        ? `${candidate.versionAdvisory.latestVersion} is available.${agent.canUpdate ? "" : ` Update manually on ${label}.`}`
+        ? `${candidate.versionAdvisory.latestVersion} available`
         : current.versionAdvisory?.status === "current"
-          ? "Up to date."
-          : "Update status unknown.";
-  const auth =
-    current.auth.status === "authenticated"
-      ? "Signed in"
-      : current.auth.status === "unauthenticated"
-        ? "Signed out"
-        : null;
+          ? "Up to date"
+          : "Update status unknown";
   return (
-    <SettingsRow
+    <FleetSoftwareRow
       data-testid={`fleet-agent-${agent.key}`}
-      title={[name, current.version].filter(Boolean).join(" ")}
-      description={
-        <span className="wrap-anywhere" aria-live="polite">
-          {status}
-        </span>
-      }
-      status={[auth, checked ? `Checked ${formatRelativeTimeLabel(checked, now)}` : null]
-        .filter(Boolean)
-        .join(" · ")}
+      name={name}
+      version={current.version}
+      status={status}
+      details={[
+        // Being signed in is the usual case, so only its absence is worth a word.
+        current.auth.status === "unauthenticated" ? "Signed out" : null,
+        // Once there is an update to act on, when it was found no longer matters.
+        checked && !busy && !failed && !candidate
+          ? `Checked ${formatRelativeTimeLabel(checked, now)}`
+          : null,
+      ]}
+      note={failed ? state?.message : null}
       control={
         busy || !candidate || scheduled ? null : agent.canUpdate ? (
-          <>
-            {canSchedule &&
-            candidate.version &&
-            !candidate.community &&
-            candidate.versionAdvisory.canUpdateWhenIdle ? (
-              <IdleUpdateButton
-                id={environmentId}
-                label={label}
-                target={{
-                  kind: "agent",
-                  provider: candidate.driver,
-                  instanceId: candidate.instanceId,
-                  currentVersion: candidate.version,
-                  version: candidate.versionAdvisory.latestVersion,
-                }}
-              />
-            ) : null}
-            <Button size="xs" variant="outline" onClick={() => setOffer(candidate)}>
-              Update
-            </Button>
-          </>
+          <Button size="xs" variant="outline" onClick={() => setOffer(candidate)}>
+            Update
+          </Button>
         ) : (
           <ProviderUpdatePopover
             liveProvider={candidate}
             displayName={name}
+            manualOn={label}
             trigger={
               <Button size="xs" variant="outline">
-                Update details
+                How to update
               </Button>
             }
           />
@@ -447,6 +433,23 @@ function AgentRow({
             </AlertDialogHeader>
             <AlertDialogFooter>
               <AlertDialogClose render={<Button variant="outline" />}>Cancel</AlertDialogClose>
+              {canSchedule &&
+              candidate?.version &&
+              !candidate.community &&
+              candidate.versionAdvisory.canUpdateWhenIdle ? (
+                <IdleUpdateButton
+                  id={environmentId}
+                  label={label}
+                  target={{
+                    kind: "agent",
+                    provider: candidate.driver,
+                    instanceId: candidate.instanceId,
+                    currentVersion: candidate.version,
+                    version: candidate.versionAdvisory.latestVersion,
+                  }}
+                  onSchedule={() => setOffer(null)}
+                />
+              ) : null}
               <Button
                 disabled={busy}
                 onClick={() => {
@@ -460,6 +463,6 @@ function AgentRow({
           </AlertDialogPopup>
         </AlertDialog>
       ) : null}
-    </SettingsRow>
+    </FleetSoftwareRow>
   );
 }

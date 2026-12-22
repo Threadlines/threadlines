@@ -39,7 +39,15 @@ export function IdleUpdateButton({
   label,
   target,
   nightly = false,
-}: Computer & { target: FleetIdleTarget; nightly?: boolean }) {
+  size,
+  onSchedule,
+}: Computer & {
+  target: FleetIdleTarget;
+  nightly?: boolean;
+  size?: "xs";
+  /** The request is on its way: a dialog this button sits in can close. */
+  onSchedule?: () => void;
+}) {
   const [offer, setOffer] = useState<FleetIdleTarget | null>(null);
   const [duration, setDuration] = useState<keyof typeof durations>("1");
   const action = useDesktopCommand(id, label);
@@ -59,7 +67,7 @@ export function IdleUpdateButton({
   return (
     <>
       <Button
-        size="xs"
+        size={size}
         variant="outline"
         aria-label={`Update ${name} when idle`}
         disabled={action.isPending}
@@ -117,6 +125,7 @@ export function IdleUpdateButton({
                   action.mutate({
                     command: { action: "schedule", target: offer, hours: durations[duration] },
                   });
+                  onSchedule?.();
                 }}
               >
                 {app ? "Schedule update and restart" : "Schedule update"}
