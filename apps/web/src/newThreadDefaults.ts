@@ -27,11 +27,13 @@ import {
 import { saferRuntimeMode } from "@threadlines/shared/runtimeMode";
 import { roomsEnabled } from "@threadlines/shared/serverSettings";
 import { nextRoomAgentName } from "@threadlines/shared/threadParticipants";
+import { isWorkspacePathAtOrInside } from "@threadlines/shared/worktreeUsage";
 
 import { getPickerModelName } from "./components/chat/providerIconUtils";
 import {
   composerDraftActiveModelSelection,
-  type DraftId,
+  composerDraftHasUserContent,
+  DraftId,
   type DraftRoom,
   useComposerDraftStore,
 } from "./composerDraftStore";
@@ -547,6 +549,36 @@ export function placeDraftFromSettings(
     ensureWatchingSettings();
   }
   settlePendingSettings();
+}
+
+/**
+ * After a worktree is deleted: the empty drafts that would have started in it
+ * start where the computer's "Start in" says instead. A draft with something in
+ * it stays, and the composer says its folder is gone: its words may be about
+ * the code that was there, so where it goes is the user's call.
+ */
+export function moveEmptyDraftsOutOfWorktree(
+  environmentId: EnvironmentId,
+  worktreePath: string,
+): void {
+  const store = useComposerDraftStore.getState();
+  for (const [key, session] of Object.entries(store.draftThreadsByThreadKey)) {
+    const draftId = DraftId.make(key);
+    if (
+      session.environmentId !== environmentId ||
+      (session.promotedTo ?? null) !== null ||
+      !isWorkspacePathAtOrInside(session.worktreePath, worktreePath) ||
+      composerDraftHasUserContent(store.getComposerDraft(draftId))
+    ) {
+      continue;
+    }
+    const projectRoot = { branch: null, worktreePath: null } as const;
+    store.setDraftThreadContext(draftId, { ...projectRoot, envMode: "local" });
+    placeDraftFromSettings(draftId, environmentId, (startIn) => ({
+      ...projectRoot,
+      envMode: startIn,
+    }));
+  }
 }
 
 /**

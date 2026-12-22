@@ -72,6 +72,7 @@ import {
   resolveTextGenerationBackupModelSelectionState,
 } from "../../modelSelection";
 import { ensureLocalApi, readLocalApi } from "../../localApi";
+import { moveEmptyDraftsOutOfWorktree } from "../../newThreadDefaults";
 import { compareNames } from "../../lib/nameSort";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -2951,6 +2952,7 @@ export function ArchivedThreadsPanel({ hostedStatic }: { readonly hostedStatic: 
                     onlyIfUnreferenced: true,
                   },
                 );
+                moveEmptyDraftsOutOfWorktree(environmentId, worktree.worktreePath);
                 removedAnyInEnv = true;
                 removedWorktreeCount += 1;
                 const removedList = removedWorktreePathsByEnv.get(environmentId) ?? [];

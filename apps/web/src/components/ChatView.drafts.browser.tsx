@@ -406,6 +406,66 @@ describe("ChatView (full app): new threads and drafts", () => {
     }
   });
 
+  it.each(["the open thread", "a thread from the sidebar"])(
+    "leaves the new-thread box out of a worktree deleted with %s",
+    async (deleted) => {
+      const worktreePath = "/repo/.threadlines/worktrees/existing";
+      const snapshot = createSnapshotForTargetUser({
+        targetMessageId: "msg-user-deleted-worktree-test" as MessageId,
+        targetText: "deleted worktree test",
+      });
+      const openDraft = () => {
+        const { pathname } = mounted.router.state.location;
+        return useComposerDraftStore.getState().getDraftSession(draftIdFromPath(pathname));
+      };
+      let startsInWhileRemoving: string | null | undefined;
+      vi.spyOn(window, "confirm").mockReturnValue(true);
+      await using mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: {
+          ...snapshot,
+          threads: snapshot.threads.map((thread) =>
+            thread.id === THREAD_ID
+              ? Object.assign({}, thread, { branch: "feature/existing", worktreePath })
+              : thread,
+          ),
+        },
+        resolveRpc: (body) => {
+          if (body._tag !== WS_METHODS.vcsRemoveWorktree) return undefined;
+          startsInWhileRemoving = openDraft()?.worktreePath;
+          return null;
+        },
+      });
+      const onDraft = () =>
+        waitForURL(mounted.router, (path) => UUID_ROUTE_RE.test(path), "A new thread should open.");
+      if (deleted !== "the open thread") {
+        // Started from the thread, so it continues in its worktree.
+        await page.getByTestId("new-thread-button").click();
+        await onDraft();
+        expect(openDraft()).toMatchObject({ worktreePath });
+      }
+      const row = await waitForElement(
+        () => document.querySelector<HTMLElement>(`[data-testid="thread-row-${THREAD_ID}"]`),
+        "The thread's sidebar row should be on screen.",
+      );
+      row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+      await page.getByRole("button", { name: "Delete", exact: true }).click();
+
+      await vi.waitFor(() =>
+        expect(wsRequests).toContainEqual(
+          expect.objectContaining({ _tag: WS_METHODS.vcsRemoveWorktree, path: worktreePath }),
+        ),
+      );
+      await onDraft();
+      await vi.waitFor(() =>
+        expect(openDraft()).toMatchObject({ worktreePath: null, branch: null, envMode: "local" }),
+      );
+      // Removing can take minutes (a cleanup script). A box opened for the
+      // deleted thread is ready to type in meanwhile, so it never starts there.
+      if (deleted === "the open thread") expect(startsInWhileRemoving).toBeNull();
+    },
+  );
+
   it("fetches a new thread's upstream once a server that just started says it can", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
