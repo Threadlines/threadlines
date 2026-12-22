@@ -25,7 +25,6 @@ import { CommandPalette, preloadCommandPaletteDialog } from "../components/Comma
 import { preloadDestinationLists } from "../components/sidebar/destinationLists";
 import { PushAlertsRuntime } from "../pushAlerts/PushAlertsRuntime";
 import { AlertSoundRuntime } from "../components/AlertSoundRuntime";
-import { GitHubStarPromptRuntime } from "../components/GitHubStarPromptRuntime";
 import { BrowserProfileReconciler } from "../components/desktop/BrowserProfileReconciler";
 import { DesktopRootDialogsHost } from "../components/desktop/DesktopRootDialogsHost";
 import { ThreadDeleteDialogHost } from "../components/ThreadDeleteDialog";
@@ -182,6 +181,11 @@ const ThemeLibrarySyncLazy = lazyWithPreload(() =>
   import("../themeLibrary/themeLibraryState").then((module) => module.ThemeLibrarySync),
 );
 
+// Shows once, days after the first use and only in a quiet moment.
+const GitHubStarPromptRuntimeLazy = lazyWithPreload(() =>
+  import("../components/GitHubStarPromptRuntime").then((module) => module.GitHubStarPromptRuntime),
+);
+
 export const Route = createRootRouteWithContext<{
   queryClient: QueryClient;
 }>()({
@@ -334,7 +338,9 @@ function RootRouteView() {
           {/* Not over first-run setup: the one chance would go to a screen about something else. */}
           {shownRouteId !== "/setup" ? <WhatsNewNotice /> : null}
           {primaryEnvironmentAuthenticated && shownRouteId !== "/setup" ? (
-            <GitHubStarPromptRuntime />
+            <OptionalChunk>
+              <GitHubStarPromptRuntimeLazy.Component />
+            </OptionalChunk>
           ) : null}
           {primaryEnvironmentAuthenticated ? <ProviderUpdateLaunchNotification /> : null}
           <ProviderUpdateProgress />
