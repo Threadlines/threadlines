@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
-import * as NodeFs from "node:fs/promises";
 import * as NodePath from "node:path";
+
+import { PlainFs } from "./plainFs.ts";
 
 // Ignored folders that an install, build or test run writes again. They leave
 // out names that people mostly use for their own files, such as `out` and `tmp`.
@@ -123,7 +124,7 @@ export async function canRebuildIgnoredPaths(
 /** A symlink, or a junction on Windows. */
 async function isLink(target: string): Promise<boolean> {
   try {
-    return (await NodeFs.lstat(target)).isSymbolicLink();
+    return (await PlainFs.lstat(target)).isSymbolicLink();
   } catch (cause) {
     if ((cause as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw cause;
@@ -141,7 +142,7 @@ export async function holdsPersonalFile(
 ): Promise<boolean> {
   let entries;
   try {
-    entries = await NodeFs.readdir(folder, { withFileTypes: true });
+    entries = await PlainFs.readdir(folder, { withFileTypes: true });
   } catch {
     return true;
   }
@@ -177,6 +178,6 @@ export async function removeIgnoredPaths(
       target = NodePath.join(target, part);
       if (await isLink(target)) break;
     }
-    await NodeFs.rm(target, { recursive: true, force: true, maxRetries: 3 });
+    await PlainFs.rm(target, { recursive: true, force: true, maxRetries: 3 });
   }
 }

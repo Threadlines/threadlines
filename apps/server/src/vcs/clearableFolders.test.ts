@@ -220,6 +220,10 @@ it.runIf(process.platform === "darwin")(
       expect(await findClearableFolders(root, ["target/"], await readMountPoints())).toEqual([]);
       expect(await removeFolderTree(NodePath.join(root, "target"))).toBe(false);
       expect(await NodeFs.readdir(NodePath.join(root, "target"))).toHaveLength(3);
+      // Also when nothing says that a volume is there, as on Windows.
+      await NodeFs.writeFile(NodePath.join(mounted, "theirs"), "x");
+      expect(await removeFolderTree(NodePath.join(root, "target"), async () => [])).toBe(false);
+      expect(await NodeFs.readdir(mounted)).toContain("theirs");
     } finally {
       execFileSync("hdiutil", ["detach", mounted, "-force"]);
     }
