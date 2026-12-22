@@ -6,7 +6,8 @@ import * as NodePath from "node:path";
 import { StorageJob, StorageReport } from "@threadlines/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { randomUUIDv4 } from "@threadlines/shared/uuid";
+
+import { writeDurableFile } from "../vcs/clearedWorktrees.ts";
 
 const Folder = Schema.Struct({
   path: Schema.String,
@@ -51,29 +52,9 @@ export const makeSavedState = (folder: string) => {
       Effect.orElseSucceed(() => null),
     );
 
-  /** Flushed before it is put in place: a job must be on disk before anything is deleted. */
+  /** A job must be on disk before anything is deleted. */
   const write = (file: string, contents: string) =>
-    Effect.gen(function* () {
-      const id = yield* randomUUIDv4;
-      const temporary = `${file}.${id}.tmp`;
-      yield* Effect.tryPromise(async () => {
-        await NodeFs.mkdir(folder, { recursive: true, mode: 0o700 });
-        await NodeFs.writeFile(temporary, contents, { mode: 0o600, flush: true });
-        for (let attempt = 0; ; attempt += 1) {
-          try {
-            await NodeFs.rename(temporary, file);
-            return;
-          } catch (cause) {
-            // A virus scanner can hold the old file for a moment on Windows.
-            if (attempt >= 10 || process.platform !== "win32") {
-              await NodeFs.rm(temporary, { force: true });
-              throw cause;
-            }
-            await new Promise((resolve) => setTimeout(resolve, 50));
-          }
-        }
-      });
-    });
+    Effect.tryPromise(() => writeDurableFile(file, contents));
 
   return {
     readReport: read(reportFile, SavedReport),

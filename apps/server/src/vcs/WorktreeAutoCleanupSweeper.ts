@@ -34,7 +34,7 @@ import { SystemWake } from "../power/Services/SystemWake.ts";
 import { readUserProcessCwdsStrict, type StrictProcessCwdsResult } from "../preview/processCwd.ts";
 import { ProviderService } from "../provider/Services/ProviderService.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
-import type { StoredWorktreeOwner } from "./storedWorktrees.ts";
+import { SETUP_CHANGED, type StoredWorktreeOwner } from "./storedWorktrees.ts";
 import { VcsStatusBroadcaster } from "./VcsStatusBroadcaster.ts";
 import { WorktreeBuildFiles } from "./WorktreeBuildFiles.ts";
 import { closeWorktree, worktreeCleanupLock } from "./worktreeGate.ts";
@@ -103,12 +103,15 @@ interface Stage2Candidate {
   readonly path: string;
   readonly worktreeRealPath: string;
   readonly storeForThread: ReleasedWorktreeOwner | undefined;
+  /** This checkout ran the setup script from before an edit, so it must not start by itself later. */
+  readonly setupChanged: boolean;
   readonly activityTimestamps: ReadonlyArray<number>;
   readonly latestActivityMs: number;
 }
 
 interface ResolvedCandidate {
   readonly storeForThread?: StoredWorktreeOwner;
+  readonly setupChanged: boolean;
   readonly project: OrchestrationProjectShell;
   readonly worktree: VcsWorktreeStatus;
   readonly worktreeRealPath: string;
@@ -313,16 +316,20 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
               continue;
             }
 
+            let setupChanged = false;
             if (storeForThread && storeForThread.setupHash) {
               const script = setupProjectScript(project.scripts);
-              if (
-                !script ||
-                !projectionSnapshotQuery.hasStartedWorktreeSetup ||
-                !(yield* projectionSnapshotQuery
-                  .hasStartedWorktreeSetup(storeForThread.threadId, worktree.path, script.id)
-                  .pipe(Effect.orElseSucceed(() => false)))
-              )
-                continue;
+              const { hasStartedWorktreeSetup } = projectionSnapshotQuery;
+              if (!script || !hasStartedWorktreeSetup) continue;
+              const started = (commandHash?: string) =>
+                hasStartedWorktreeSetup(
+                  storeForThread.threadId,
+                  worktree.path,
+                  script.id,
+                  commandHash,
+                ).pipe(Effect.orElseSucceed(() => false));
+              if (!(yield* started())) continue;
+              setupChanged = !(yield* started(storeForThread.setupHash));
             }
 
             if (!worktree.managed) {
@@ -360,6 +367,7 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
               path: worktree.path,
               worktreeRealPath,
               storeForThread,
+              setupChanged,
               activityTimestamps,
               latestActivityMs: latestCheapActivityMs ?? 0,
             });
@@ -477,6 +485,7 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
 
             resolvedCandidates.push({
               ...(candidate.storeForThread ? { storeForThread: candidate.storeForThread } : {}),
+              setupChanged: candidate.setupChanged,
               project,
               worktree,
               worktreeRealPath: candidate.worktreeRealPath,
@@ -686,14 +695,6 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
                   "Worktree changed during verification and was skipped.",
                 );
               }
-              if (
-                Option.isSome(providerService) &&
-                providerService.value.discardStandbysForCwd !== undefined
-              ) {
-                yield* providerService.value
-                  .discardStandbysForCwd(entry.candidate.path)
-                  .pipe(Effect.ignore);
-              }
               // Programs started outside Threadlines, such as a dev server in a terminal app.
               const running = yield* Effect.promise(() =>
                 readUserProcessCwds().catch(() => ({
@@ -713,6 +714,17 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
                   running.complete
                     ? "Worktree is still in use by a running program."
                     : "Worktree is still in use, or Threadlines could not check that it isn't.",
+                );
+              }
+              // Git deletes the files first and notices a program in the folder last.
+              if (
+                Option.isSome(buildFiles) &&
+                !(yield* buildFiles.value.isFolderFree(entry.candidate.path))
+              ) {
+                return yield* makeWorktreeCleanupError(
+                  input.operation,
+                  entry.candidate.path,
+                  "Worktree is still in use by a running program.",
                 );
               }
               // The user asked for this one, whatever the settings say.
@@ -740,9 +752,24 @@ const makeWorktreeAutoCleanupSweeper = (options?: WorktreeAutoCleanupSweeperLive
             requireCleanIncludingIgnored: true,
             allowRebuildable: input.allowRebuildable,
             beforeRemove,
-            ...(entry.storeForThread ? { storeForThread: entry.storeForThread } : {}),
+            ...(entry.storeForThread
+              ? {
+                  storeForThread: entry.setupChanged
+                    ? { ...entry.storeForThread, setupHash: SETUP_CHANGED }
+                    : entry.storeForThread,
+                }
+              : {}),
             ...(deleteBranchName !== undefined ? { deleteBranchName } : {}),
           });
+          // Before the gate closes: warming one up holds the worktree too.
+          if (
+            Option.isSome(providerService) &&
+            providerService.value.discardStandbysForCwd !== undefined
+          ) {
+            yield* providerService.value
+              .discardStandbysForCwd(entry.candidate.path)
+              .pipe(Effect.ignore);
+          }
           const removalResult = yield* closeWorktree(
             entry.candidate.path,
             removal,

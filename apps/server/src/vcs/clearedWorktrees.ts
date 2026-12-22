@@ -106,6 +106,28 @@ export async function renameFolder(
   }
 }
 
+/** Whole and on disk before this returns, because what the file authorizes comes next. */
+export async function writeDurableFile(file: string, contents: string): Promise<void> {
+  const directory = NodePath.dirname(file);
+  await NodeFs.mkdir(directory, { recursive: true, mode: 0o700 });
+  const next = `${file}.${randomUUID()}.tmp`;
+  try {
+    await NodeFs.writeFile(next, contents, { mode: 0o600, flag: "wx", flush: true });
+    await renameFolder(next, file);
+  } catch (cause) {
+    await NodeFs.rm(next, { force: true }).catch(() => undefined);
+    throw cause;
+  }
+  if (process.platform !== "win32") {
+    const folder = await NodeFs.open(directory, "r");
+    try {
+      await folder.sync();
+    } finally {
+      await folder.close();
+    }
+  }
+}
+
 export function holdingPath(worktreePath: string): string {
   return NodePath.join(NodePath.dirname(worktreePath), CLEARING_FOLDER_PREFIX + randomUUID());
 }
@@ -190,34 +212,13 @@ export function makeClearedWorktrees(stateDir: string) {
     return record;
   };
 
-  /** On disk before this returns, because what it authorizes comes next. */
   const writeFile = async (record: ClearedWorktree): Promise<void> => {
     const file = fileOf(record.path);
     if (record.folders.length === 0 && record.missing.length === 0 && record.probe === null) {
       await NodeFs.rm(file, { force: true, maxRetries: 6, retryDelay: 30 });
       return;
     }
-    await NodeFs.mkdir(directory, { recursive: true, mode: 0o700 });
-    const next = `${file}.${randomUUID()}.tmp`;
-    try {
-      await NodeFs.writeFile(next, JSON.stringify(record), {
-        mode: 0o600,
-        flag: "wx",
-        flush: true,
-      });
-      await renameFolder(next, file);
-    } catch (cause) {
-      await NodeFs.rm(next, { force: true }).catch(() => undefined);
-      throw cause;
-    }
-    if (process.platform !== "win32") {
-      const folder = await NodeFs.open(directory, "r");
-      try {
-        await folder.sync();
-      } finally {
-        await folder.close();
-      }
-    }
+    await writeDurableFile(file, JSON.stringify(record));
   };
 
   const update = (

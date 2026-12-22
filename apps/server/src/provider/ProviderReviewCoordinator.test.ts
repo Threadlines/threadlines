@@ -1,4 +1,5 @@
 import {
+  GitCommandError,
   type OrchestrationCommand,
   type OrchestrationThreadShell,
   OutsideAgentConnectionId,
@@ -401,6 +402,49 @@ describe("startProviderReviewForThread", () => {
     expect(getCapabilities).toHaveBeenCalledWith(claudeInstanceId);
     expect(commands).toEqual([]);
     expect(startReview).not.toHaveBeenCalled();
+  });
+
+  it("starts no review when the thread's worktree can't be brought back", async () => {
+    const commands: OrchestrationCommand[] = [];
+    const threadShell = makeThreadShell({ worktreePath: "/tmp/review-project" });
+    const error = await Effect.runPromise(
+      Effect.flip(
+        startProviderReviewForThread(reviewInput(), {
+          projectionSnapshotQuery: {
+            getThreadShellById: () => Effect.succeed(Option.some(threadShell)),
+          },
+          orchestrationEngine: {
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command);
+                return { sequence: commands.length };
+              }),
+          },
+          providerService: {
+            listSessions: () => Effect.succeed([]),
+            earlyStartInFlight: () => Effect.succeed(undefined),
+            stopSession: () => Effect.void,
+            getCapabilities: () =>
+              Effect.succeed({ sessionModelSwitch: "in-session", reviewStart: "supported" }),
+            getInstanceInfo: () => Effect.succeed(codexInstanceInfo()),
+            startReview: () => Effect.die("must not start"),
+          },
+          prepareWorktree: (threadId) => {
+            expect(threadId).toBe(THREAD_ID);
+            return Effect.fail(
+              new GitCommandError({
+                operation: "restore",
+                command: "git worktree",
+                cwd: "/tmp/review-project",
+                detail: "The saved branch has moved.",
+              }),
+            );
+          },
+        }),
+      ),
+    );
+    expect(error.message).toBe("The saved branch has moved.");
+    expect(commands).toEqual([]);
   });
 
   it("rejects a review while the provider session is still starting", async () => {

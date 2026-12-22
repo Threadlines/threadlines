@@ -51,6 +51,7 @@ import {
 } from "./WorktreeBuildFilesLive.ts";
 import { readRealFolderIdentity } from "./clearableFolders.ts";
 import { makeClearedWorktrees, type Rename } from "./clearedWorktrees.ts";
+import { setupHash } from "./storedWorktrees.ts";
 import { holdWorktree } from "./worktreeGate.ts";
 import {
   readWorktreeFolderIdentity,
@@ -189,6 +190,12 @@ async function makeFixture(options: FixtureOptions = {}) {
   };
   /** Threads whose worktree ran the setup script. */
   const ranSetup = new Set<string>();
+  const hooks: {
+    /** The command it had when it ran, when that is not today's. */
+    ranCommand?: string;
+    /** Runs at the check for programs, with the worktree already closed. */
+    whileClosed?: () => void;
+  } = {};
   const discarded: string[] = [];
   const sessions: Array<{ status: string; cwd: string }> = [];
 
@@ -201,7 +208,17 @@ async function makeFixture(options: FixtureOptions = {}) {
     getShellSnapshot: () => Effect.sync(() => ({ projects: [project], threads: [...threads] })),
     getArchivedShellSnapshot: () => Effect.succeed({ projects: [], threads: [] }),
     getProjectShellById: () => Effect.sync(() => ({ _tag: "Some", value: project }) as unknown),
-    hasStartedWorktreeSetup: (threadId: string) => Effect.sync(() => ranSetup.has(threadId)),
+    hasStartedWorktreeSetup: (
+      threadId: string,
+      _path: string,
+      _script: string,
+      commandHash?: string,
+    ) =>
+      Effect.sync(
+        () =>
+          ranSetup.has(threadId) &&
+          (!commandHash || !hooks.ranCommand || setupHash(hooks.ranCommand) === commandHash),
+      ),
   } as unknown as ProjectionSnapshotQueryShape);
   const driver = GitVcsDriver.layer.pipe(
     Layer.provideMerge(config),
@@ -209,7 +226,10 @@ async function makeFixture(options: FixtureOptions = {}) {
     Layer.provideMerge(NodeServices.layer),
   );
   const quiet = {
-    readUserProcessCwds: async () => ({ complete: true, cwds: new Map<number, string>() }),
+    readUserProcessCwds: async () => {
+      hooks.whileClosed?.();
+      return { complete: true, cwds: new Map<number, string>() };
+    },
     remove: removeTree,
   };
   const makeRuntime = (service: WorktreeBuildFilesLiveOptions = {}) => {
@@ -263,6 +283,7 @@ async function makeFixture(options: FixtureOptions = {}) {
     settings,
     threads,
     ranSetup,
+    hooks,
     discarded,
     sessions,
     stateDir,
@@ -634,8 +655,7 @@ describe("starting work while a worktree is cleared", () => {
     // Starts right after the last look at who uses the worktree.
     let turn: Promise<unknown> | undefined;
     let terminal: Promise<boolean> | undefined;
-    const push = f.discarded.push.bind(f.discarded);
-    f.discarded.push = (...paths: string[]) => {
+    f.hooks.whileClosed = () => {
       terminal ??= f.run(
         holdWorktree(
           target,
@@ -643,7 +663,6 @@ describe("starting work while a worktree is cleared", () => {
         ),
       );
       turn ??= f.run(restore);
-      return push(...paths);
     };
     const [stored] = await Promise.all([
       f.run(f.sweeper.storeIdle({ paths: [target] })),
@@ -655,6 +674,31 @@ describe("starting work while a worktree is cleared", () => {
     expect(await turn).toMatchObject({ clearedPackages: true });
     expect(await exists(NodePath.join(target, "README.md"))).toBe(true);
     expect(await exists(other)).toBe(false);
+  });
+
+  it("asks Windows before storing whether a program stands in the worktree", async () => {
+    let inUse = true;
+    const f = await makeFixture({
+      service: {
+        platform: "win32",
+        rename: async (from, to) => {
+          if (inUse) throw Object.assign(new Error("in use"), { code: "EPERM" });
+          await NodeFs.rename(from, to);
+        },
+      },
+    });
+    const target = await f.add("topic", PACKAGES);
+    expect(await f.run(f.sweeper.storeIdle({ paths: [target] }))).toMatchObject({
+      removedCount: 0,
+      skipped: [{ path: target, reason: "Worktree is still in use by a running program." }],
+    });
+    expect(await exists(NodePath.join(target, "README.md"))).toBe(true);
+    expect(await exists(NodePath.join(target, "node_modules/a/index.js"))).toBe(true);
+    inUse = false;
+    expect(await f.run(f.sweeper.storeIdle({ paths: [target] }))).toMatchObject({
+      removedCount: 1,
+    });
+    expect(await f.leftovers(target)).toEqual([]);
   });
 
   it("doesn't store a whole worktree something is starting in", async () => {
@@ -797,6 +841,30 @@ describe("coming back to a cleared worktree", () => {
       clearedPackages: true,
     });
     expect(await f.run(f.packages.missing(target))).toMatchObject({ path: target });
+  });
+
+  it("does not run a setup script by itself that was edited since the worktree ran it", async () => {
+    const f = await makeFixture();
+    f.project.scripts = [SETUP];
+    const restored = async (name: string, ranCommand: string) => {
+      const target = await f.add(name, PACKAGES);
+      f.ranSetup.add(name);
+      f.hooks.ranCommand = ranCommand;
+      expect(await f.run(f.sweeper.storeIdle({ paths: [target] }))).toMatchObject({
+        removedCount: 1,
+      });
+      const restore = { cwd: f.repo, path: target, threadId: name, branch: name };
+      return f.run(f.driver.restoreStoredWorktree!(restore));
+    };
+    expect(await restored("same", SETUP.command)).toEqual({
+      setupHash: setupHash(SETUP.command),
+      clearedPackages: true,
+    });
+    const edited = await restored("edited", "another command");
+    expect(edited).toMatchObject({ setupHash: expect.any(String), clearedPackages: true });
+    expect(edited!.setupHash).not.toBe(setupHash(SETUP.command));
+    // The fixture's runner dies when it is asked to run anything.
+    expect(await f.run(f.packages.startSetup(f.threads[1]!))).toBe(false);
   });
 
   it("reports packages lost when storing stopped before git removed the worktree", async () => {

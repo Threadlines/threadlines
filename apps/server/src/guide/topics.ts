@@ -237,7 +237,7 @@ The Storage page shows what fills the disk: worktrees, Docker and virtual machin
 
 It never offers to delete games, apps, documents, photos, messages, other accounts' files or agent chat history, or Docker volumes. Uncommitted work and branches stay.
 
-When another drive has much more room, the page offers to put new worktrees there. {place:sourceControl.rebuildDependencies} clears packages and build files by itself, and only while an automatic worktree cleanup is on ({place:sourceControl.worktreeStorage} or {place:sourceControl.autoCleanupWorktrees}).
+On Windows, when the worktree drive is nearly full and another one has much more room, the page offers to put new worktrees there. {place:sourceControl.rebuildDependencies} clears packages and build files by itself, and only while an automatic worktree cleanup is on ({place:sourceControl.worktreeStorage} or {place:sourceControl.autoCleanupWorktrees}).
 
 While a computer is offline, the page shows its last scan with nothing to clear. Clearing is for the user: agents have no tool for it.`,
   },

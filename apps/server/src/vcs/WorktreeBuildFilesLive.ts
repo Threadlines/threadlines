@@ -810,6 +810,29 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
         );
       }).pipe(Effect.withSpan("WorktreeBuildFiles.clearProject"));
 
+    const isFolderFree: WorktreeBuildFilesShape["isFolderFree"] = (path) =>
+      platform !== "win32"
+        ? Effect.succeed(true)
+        : Effect.gen(function* () {
+            const realPath = yield* Effect.promise(() => safeRealPath(path));
+            const nowMs = yield* Clock.currentTimeMillis;
+            return yield* Effect.tryPromise(() =>
+              cleared.isFolderFree({
+                path: realPath,
+                nowMs,
+                ...(options?.rename ? { rename: options.rename } : {}),
+              }),
+            );
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("vcs.worktree-build-files.probe-failed", { path, cause }).pipe(
+                // Windows can refuse to put the worktree back.
+                Effect.andThen(retryProbes.pipe(Effect.forkIn(scope))),
+                Effect.as(false),
+              ),
+            ),
+          );
+
     // A worktree that is itself aside has to be back before anything looks for it.
     yield* recover(true);
     yield* recover(false).pipe(
@@ -817,7 +840,13 @@ export const makeWorktreeBuildFiles = (options?: WorktreeBuildFilesLiveOptions) 
       Effect.forkScoped,
     );
 
-    return { survey, clear, surveyProjects, clearProject } satisfies WorktreeBuildFilesShape;
+    return {
+      survey,
+      clear,
+      surveyProjects,
+      clearProject,
+      isFolderFree,
+    } satisfies WorktreeBuildFilesShape;
   });
 
 export const makeWorktreeBuildFilesLive = (options?: WorktreeBuildFilesLiveOptions) =>

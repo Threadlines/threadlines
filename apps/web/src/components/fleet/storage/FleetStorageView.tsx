@@ -128,23 +128,23 @@ function AutomaticCleanup({
         place="sourceControl.rebuildDependencies"
         includePlaceAnchor={false}
         status={
-          nothingRuns ? (
-            <span className="text-[12.5px] leading-[18px]">
-              Both automatic cleanups are off on {label}, so this does nothing until one is on.{" "}
-              <button
-                type="button"
-                className={SUBTLE_LINK_CLASS}
-                onClick={() =>
-                  void navigate({
-                    to: "/settings/worktrees",
-                    search: { environment: environmentId },
-                  })
-                }
-              >
-                Open Worktrees settings
-              </button>
-            </span>
-          ) : null
+          <span className="text-[12.5px] leading-[18px]">
+            {nothingRuns
+              ? `Both automatic cleanups are off on ${label}, so this does nothing until one is on. `
+              : null}
+            <button
+              type="button"
+              className={SUBTLE_LINK_CLASS}
+              onClick={() =>
+                void navigate({
+                  to: "/settings/worktrees",
+                  search: { environment: environmentId },
+                })
+              }
+            >
+              Open Worktrees settings
+            </button>
+          </span>
         }
         control={
           <Switch

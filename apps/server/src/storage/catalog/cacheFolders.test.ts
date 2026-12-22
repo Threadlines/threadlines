@@ -205,7 +205,7 @@ describe("download caches", () => {
       );
       assert.deepStrictEqual(asked, []);
       assert.strictEqual(outcome?.status, "skipped");
-      assert.include(outcome?.message, "files the tool did not write");
+      assert.include(outcome?.message, "does not recognize everything in it");
     }),
   );
 
@@ -215,7 +215,20 @@ describe("download caches", () => {
         host: (at) => hostAt(at, "darwin", { UV_CACHE_DIR: at }),
       });
       put(NodePath.join(home, "archive-v1/photos.zip"));
+      put(NodePath.join(home, "CACHEDIR.TAG"));
       assert.deepStrictEqual((yield* source.collect).requests, []);
+    }),
+  );
+
+  it.effect("takes a folder for uv's cache only when uv marked it", () =>
+    Effect.gen(function* () {
+      const { home, source } = yield* setUp({
+        host: (at) => hostAt(at, "darwin", { UV_CACHE_DIR: NodePath.join(at, "work") }),
+      });
+      put(NodePath.join(home, "work/archive-v1/photos.zip"));
+      assert.deepStrictEqual((yield* source.collect).requests, []);
+      put(NodePath.join(home, "work/CACHEDIR.TAG"));
+      assert.strictEqual((yield* source.collect).requests.length, 1);
     }),
   );
 
@@ -252,6 +265,7 @@ describe("download caches", () => {
       const uv = NodePath.join(home, ".cache/uv");
       const npm = NodePath.join(home, ".npm");
       put(NodePath.join(uv, "archive-v0/x"));
+      put(NodePath.join(uv, "CACHEDIR.TAG"));
       put(NodePath.join(npm, "_cacache/tmp/x"));
       const { requests } = yield* source.collect;
       assert.deepStrictEqual(
@@ -300,9 +314,11 @@ describe("test browsers and device files", () => {
       const { home, asked, source } = yield* setUp({ folders: TEST_BROWSERS });
       const root = NodePath.join(home, "Library/Caches/ms-playwright");
       for (const name of ["chromium-1200", "webkit-2100", "mcp-chrome-profile", ".links"]) {
-        NodeFs.mkdirSync(NodePath.join(root, name), { recursive: true });
+        put(NodePath.join(root, name, "INSTALLATION_COMPLETE"));
       }
-      yield* clearSource(
+      // The user's own, in a folder a setting named.
+      put(NodePath.join(root, "android-14/app/main.kt"));
+      const outcome = yield* clearSource(
         source,
         "download-caches",
         new Map([["cache:playwright", measured(root, "chromium-1200", 1)]]),
@@ -311,6 +327,7 @@ describe("test browsers and device files", () => {
         "chromium-1200",
         "webkit-2100",
       ]);
+      assert.include(outcome?.message, "does not recognize everything in it");
     }),
   );
 

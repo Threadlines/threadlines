@@ -222,7 +222,7 @@ export function androidSource(deps: {
       Effect.gen(function* () {
         const rows = yield* deps.processes;
         if (rows === null) return skipped("Could not check whether an emulator is running.");
-        if (rows.some(({ command }) => /sdkmanager|avdmanager/u.test(command))) {
+        if (rows.some(({ command }) => /sdkmanager|avdmanager/iu.test(command))) {
           return skipped("The Android SDK manager is running.");
         }
         const now = yield* Effect.promise(() => readEmulators(avdHome));

@@ -35,7 +35,7 @@ import { simulatorSource } from "./catalog/simulators.ts";
 import type { StorageHost } from "./catalog/source.ts";
 import { makeRunTool } from "./catalog/tools.ts";
 import { worktreeSource } from "./catalog/worktrees.ts";
-import { isFitForWorktrees, offerFor, prepareFolder, roomierDrive } from "./driveOffer.ts";
+import { isFitForWorktrees, offerFor, prepareFolder, roomierDrives } from "./driveOffer.ts";
 import { makeFolderClearing } from "./folderClearing.ts";
 import { onBattery } from "./onBattery.ts";
 import { makeRemoveWorker } from "./removeWorker.ts";
@@ -158,11 +158,20 @@ const make = Effect.gen(function* () {
     offerDrive: (drives) =>
       Effect.gen(function* () {
         if (host.platform !== "win32") return null;
-        const drive = roomierDrive(drives, yield* activeWorktreesDir);
-        return drive !== null && (yield* isFitForWorktrees(ask, drive)) ? offerFor(drive) : null;
+        for (const drive of roomierDrives(drives, yield* activeWorktreesDir)) {
+          if (yield* isFitForWorktrees(ask, drive.id)) return offerFor(drive);
+        }
+        return null;
       }),
     useDrive: (offer) =>
       Effect.gen(function* () {
+        // The offer can be hours old, and the letter another drive's by now.
+        if (!(yield* isFitForWorktrees(ask, offer.driveId))) {
+          return yield* new StorageError({
+            code: "failed",
+            message: `${offer.driveName} can't hold worktrees any more.`,
+          });
+        }
         if (!(yield* prepareFolder(offer.directory))) {
           return yield* new StorageError({
             code: "failed",

@@ -55,6 +55,8 @@ export interface CacheFolder {
   readonly child: RegExp;
   /** What the tool writes at the top of such a folder. A folder with anything else stays. */
   readonly entry?: RegExp;
+  /** A file the tool always writes, in the cache itself or in each such folder. */
+  readonly proof?: { readonly in: "root" | "child"; readonly file: string };
   readonly tools: ReadonlyArray<ToolMatch>;
   /** Projects link to its files or clone them, so only what nothing shares comes free. */
   readonly shared?: boolean;
@@ -135,6 +137,7 @@ export const DOWNLOAD_CACHES: ReadonlyArray<CacheFolder> = [
     ],
     child:
       /^(?:archive|binaries|builds|built-wheels|environments|files|flat-index|git|interpreter|python|sdists|simple|wheels)-v\d+$/u,
+    proof: { in: "root", file: "CACHEDIR.TAG" },
     tools: [UV],
     shared: true,
   },
@@ -220,6 +223,7 @@ export const TEST_BROWSERS: ReadonlyArray<CacheFolder> = [
     // Not the profiles beside them: those can hold sign-ins.
     child:
       /^(?:chromium|chromium_headless_shell|chromium-tip-of-tree|chromium_headless_shell-tip-of-tree|chrome|msedge|firefox|firefox-beta|webkit|ffmpeg|winldd|android)-\d+$/u,
+    proof: { in: "child", file: "INSTALLATION_COMPLETE" },
     tools: [PLAYWRIGHT],
   },
   {
@@ -258,6 +262,12 @@ const isFolder = (target: string) =>
     () => false,
   );
 
+const isThere = (folder: string, file: string) =>
+  NodeFs.stat(NodePath.join(folder, file)).then(
+    (stat) => stat.isFile(),
+    () => false,
+  );
+
 /** A setting can name any folder. One with the user's own files in it is not a cache. */
 async function holdsHome(root: string, host: StorageHost): Promise<boolean> {
   const [cache, home] = await Promise.all(
@@ -291,6 +301,7 @@ export function cacheFolderSource(
       for (const root of folder.roots(deps.host)) {
         if (!NodePath.isAbsolute(root) || !(await isFolder(root))) continue;
         if (await holdsHome(root, deps.host)) continue;
+        if (folder.proof?.in === "root" && !(await isThere(root, folder.proof.file))) continue;
         found.push({ folder, root });
         break;
       }
@@ -342,10 +353,13 @@ export function cacheFolderSource(
       let freed: number | null = names.length === 0 ? 0 : null;
       const troubles = new Set<FolderCleared | "foreign">();
       for (const name of names) {
-        if (
-          folder.entry &&
-          !(yield* Effect.promise(() => onlyKnown(NodePath.join(root, name), folder.entry!)))
-        ) {
+        const at = NodePath.join(root, name);
+        const isTools = yield* Effect.promise(
+          async () =>
+            (!folder.entry || (await onlyKnown(at, folder.entry))) &&
+            (folder.proof?.in !== "child" || (await isThere(at, folder.proof.file))),
+        );
+        if (!isTools) {
           troubles.add("foreign");
           continue;
         }
@@ -356,7 +370,7 @@ export function cacheFolderSource(
         if (result !== "cleared" && result !== "missing") troubles.add(result);
       }
       const message = troubles.has("foreign")
-        ? `Some of the ${folder.title} folder was left alone, because it holds files the tool did not write.`
+        ? `Some of the ${folder.title} folder was left alone, because Threadlines does not recognize everything in it.`
         : troubles.has("in-use")
           ? `Some ${folder.title} files are in use.`
           : troubles.has("not-safe")

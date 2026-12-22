@@ -89,6 +89,9 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
 
     let saved: SavedReport | null = null;
     let jobs: ReadonlyArray<StorageJob> = [];
+    // One at a time, each with the newest list: a slow write would undo a later one.
+    const writing = yield* Semaphore.make(1);
+    const writeJobs = writing.withPermits(1)(Effect.suspend(() => deps.saved.writeJobs(jobs)));
 
     const keepReport = (next: SavedReport) =>
       Effect.sync(() => {
@@ -137,7 +140,7 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
         const last = jobs[0];
         if (last && last.finishedAt === null) {
           jobs = [cutShort(last, yield* now), ...jobs.slice(1)];
-          yield* deps.saved.writeJobs(jobs).pipe(Effect.ignore);
+          yield* writeJobs.pipe(Effect.ignore);
         }
         yield* change((before) => ({
           ...before,
@@ -254,10 +257,17 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
     const scanIfStale = Effect.gen(function* () {
       const before = yield* current;
       if (before.scan !== null || jobRuns(before)) return;
-      const age = before.report
-        ? (yield* Clock.currentTimeMillis) - Date.parse(before.report.scannedAt)
+      const { report, job } = before;
+      const age = report
+        ? (yield* Clock.currentTimeMillis) - Date.parse(report.scannedAt)
         : Number.POSITIVE_INFINITY;
-      if (age < STALE_AFTER_MS || (yield* deps.onBattery)) return;
+      // Nobody noted what a clear got done that a restart cut short.
+      const isUnsure =
+        report !== null &&
+        job?.interrupted === true &&
+        job.finishedAt !== null &&
+        Date.parse(job.finishedAt) > Date.parse(report.scannedAt);
+      if ((age < STALE_AFTER_MS && !isUnsure) || (yield* deps.onBattery)) return;
       yield* scan;
     }).pipe(Effect.ignore);
 
@@ -266,20 +276,18 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
     const keepJob = (job: StorageJob) =>
       Effect.sync(() => {
         jobs = [job, ...jobs.filter((other) => other.requestId !== job.requestId)];
-      }).pipe(
-        Effect.andThen(change((before) => ({ ...before, job }))),
-        Effect.andThen(Effect.suspend(() => deps.saved.writeJobs(jobs))),
-      );
+      }).pipe(Effect.andThen(change((before) => ({ ...before, job }))), Effect.andThen(writeJobs));
 
-    /** Free space and the last line of the bar, after something changed. */
+    /** The report with this free space, and a last line that makes the bar add up to it. */
+    const withSpace = (report: StorageReport, space: StorageSpace): StorageReport => {
+      const drive = space.drives.find((candidate) => candidate.id === report.drive.id);
+      return drive
+        ? { ...report, drive, categories: fillRest(report.categories, drive, deps.platform) }
+        : report;
+    };
     const settle = (report: StorageReport) =>
       refreshSpace.pipe(
-        Effect.map((space) => {
-          const drive = space.drives.find((candidate) => candidate.id === report.drive.id);
-          return drive
-            ? { ...report, drive, categories: fillRest(report.categories, drive, deps.platform) }
-            : report;
-        }),
+        Effect.map((space) => withSpace(report, space)),
         Effect.orElseSucceed(() => report),
       );
 
@@ -467,6 +475,11 @@ export const makeStorageJobs = (deps: StorageJobsDeps) =>
         Effect.gen(function* () {
           yield* load;
           const space = yield* refreshSpace;
+          yield* change((state) =>
+            state.report === null || jobRuns(state)
+              ? state
+              : { ...state, report: withSpace(state.report, space) },
+          );
           if ((yield* current).driveOffer === null) {
             const driveOffer = yield* deps.offerDrive(space.drives);
             yield* change((before) => ({ ...before, driveOffer }));

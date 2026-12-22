@@ -159,10 +159,14 @@ async function removeFolder(folder: string, dev: string, onlyLinks: boolean): Pr
       else files.push(child);
       continue;
     }
-    // Asked again: on Windows a mounted volume lists as a plain folder.
+    // Another volume can be mounted on it. On Windows that lists as a link
+    // instead, and `unlink` refuses it.
     const identity = await identityOf(child).catch(() => null);
-    if (identity === null) files.push(child);
-    else if (identity.dev !== dev) left += 1;
+    if (identity === null) {
+      // Replaced since it was listed.
+      if (onlyLinks) left += 1;
+      else files.push(child);
+    } else if (identity.dev !== dev) left += 1;
     else left += await removeFolder(child, dev, onlyLinks);
   }
   for (let index = 0; index < files.length; index += PARALLEL) {

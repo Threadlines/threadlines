@@ -8,6 +8,7 @@
 import * as NodeFs from "node:fs/promises";
 import * as NodePath from "node:path";
 
+import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import * as Effect from "effect/Effect";
 
 import type { ProcessRow } from "../../diagnostics/ProcessDiagnostics.ts";
@@ -77,7 +78,11 @@ export function pnpmStoreSource(deps: {
       const [store, measured] = yield* Effect.promise(() =>
         Promise.all([realpath(reported.stdout.trim()), realpath(root)]),
       );
-      if (store === null || measured === null || NodePath.dirname(store) !== measured) {
+      if (
+        store === null ||
+        measured === null ||
+        !areFilesystemPathsEqual(NodePath.dirname(store), measured)
+      ) {
         return skipped("pnpm uses a different store now. Scan again.");
       }
       const pruned = yield* deps.run("pnpm", ["store", "prune"], {

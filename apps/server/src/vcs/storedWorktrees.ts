@@ -29,6 +29,9 @@ export interface RestoredWorktree {
   readonly clearedPackages: boolean;
 }
 
+/** For a checkout that ran the project's setup script before it was edited. No command hashes to it. */
+export const SETUP_CHANGED = "changed";
+
 export function setupHash(command: string | undefined) {
   return command ? createHash("sha256").update(command).digest("hex") : null;
 }

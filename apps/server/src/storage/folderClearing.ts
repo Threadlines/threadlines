@@ -10,6 +10,7 @@ import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import { writeDurableFile } from "../vcs/clearedWorktrees.ts";
 import { readMountPoints } from "../vcs/removeFolderTree.ts";
 import { HOLDING_PREFIX, setAside } from "./removeFolder.ts";
 import type { RemoveFolder } from "./removeWorker.ts";
@@ -85,14 +86,11 @@ export const makeFolderClearing = (deps: {
           name: input.name,
           keep,
           mounts,
-          record: async (holding, identity) => {
-            await NodeFs.mkdir(deps.notesDir, { recursive: true, mode: 0o700 });
-            await NodeFs.writeFile(
+          record: (holding, identity) =>
+            writeDurableFile(
               note,
               JSON.stringify({ version: 1, original, holding, ...identity, onlyLinks }),
-              { mode: 0o600, flush: true },
-            );
-          },
+            ),
         }).catch(() => ({ ok: false, reason: "not-safe" }) as const),
       );
       if (!aside.ok) {

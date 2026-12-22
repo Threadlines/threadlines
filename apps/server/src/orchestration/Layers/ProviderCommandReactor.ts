@@ -927,9 +927,15 @@ const make = Effect.gen(function* () {
       });
     });
 
-  /** Checkout existence check, bound to the layer's filesystem. Never fails. */
+  /**
+   * Checkout existence check, bound to the layer's filesystem. Never fails.
+   * Held, because on Windows a clear moves the folder aside for a moment.
+   */
   const checkoutPresenceFor = (cwd: string) =>
-    checkoutPresence(cwd).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem));
+    holdWorktree(
+      cwd,
+      checkoutPresence(cwd).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem)),
+    );
   const handledTurnStartKeys = yield* Cache.make<string, true>({
     capacity: HANDLED_TURN_START_KEY_MAX,
     timeToLive: HANDLED_TURN_START_KEY_TTL,
@@ -12068,11 +12074,18 @@ const make = Effect.gen(function* () {
   const warmUpStandby: ProviderCommandReactorShape["warmUpStandby"] = (input) =>
     worker.enqueue(String(input.threadId), { type: "continue", run: warmUpStandbyThread(input) });
 
+  const prepareWorktree: ProviderCommandReactorShape["prepareWorktree"] = (threadId) =>
+    resolveThread(threadId).pipe(
+      Effect.flatMap((thread) => (thread?.worktreePath ? restoreForTurn(thread) : Effect.void)),
+      Effect.asVoid,
+    );
+
   return {
     start,
     drain: worker.drain,
     warmUp,
     warmUpStandby,
+    prepareWorktree,
     continueTurnsCutByRestart,
   } satisfies ProviderCommandReactorShape;
 });

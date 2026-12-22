@@ -21,6 +21,7 @@ import {
 import { claimsServerLineage } from "../orchestration/childThreadDecisions.ts";
 import type { OrchestrationEngineShape } from "../orchestration/Services/OrchestrationEngine.ts";
 import type { ProjectionSnapshotQueryShape } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import type { ProviderCommandReactorShape } from "../orchestration/Services/ProviderCommandReactor.ts";
 import type { ProviderServiceShape } from "./Services/ProviderService.ts";
 
 interface ProviderReviewCoordinatorServices {
@@ -36,6 +37,8 @@ interface ProviderReviewCoordinatorServices {
   readonly projectionSnapshotQuery: Pick<ProjectionSnapshotQueryShape, "getThreadShellById"> &
     Partial<Pick<ProjectionSnapshotQueryShape, "getProjectShellById">>;
   readonly orchestrationEngine: Pick<OrchestrationEngineShape, "dispatch">;
+  /** A turn does this by itself. A native review starts without one. */
+  readonly prepareWorktree?: ProviderCommandReactorShape["prepareWorktree"];
 }
 
 export function formatProviderReviewRequest(target: ProviderReviewTarget): string {
@@ -294,6 +297,15 @@ export function startProviderReviewForThread(
         mode: "prompt",
       } satisfies ProviderStartReviewResult;
     }
+
+    yield* (services.prepareWorktree?.(input.threadId) ?? Effect.void).pipe(
+      Effect.mapError(
+        (error) =>
+          new ProviderStartReviewError({
+            message: error._tag === "GitCommandError" ? error.detail : error.message,
+          }),
+      ),
+    );
 
     const previousSession = ownSession;
     const reviewSessionBase = {

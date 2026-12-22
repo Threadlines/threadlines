@@ -35,6 +35,7 @@ import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import { withPairedStatusReads } from "./GitVcsDriverCore.ts";
 import { checkoutPresence } from "./CheckoutPresence.ts";
 import { resolveJjWatchRootsSync } from "./jjLayout.ts";
+import { holdWorktree } from "./worktreeGate.ts";
 
 const DEFAULT_VCS_STATUS_REFRESH_INTERVAL = Duration.minutes(2);
 const REMOTE_REFRESH_CONCURRENCY = 4;
@@ -1306,7 +1307,8 @@ export const layer = Layer.effect(
             continue;
           }
           yield* Effect.sleep(CHECKOUT_MISSING_CONFIRMATION_WINDOW);
-          const confirmed = yield* checkoutPresence(cwd).pipe(withFileSystem);
+          // On Windows a clear moves the folder aside for a moment. Wait for it to end.
+          const confirmed = yield* holdWorktree(cwd, checkoutPresence(cwd).pipe(withFileSystem));
           if (confirmed === "missing") {
             announced = true;
             yield* Effect.logWarning("VCS checkout disappeared", { cwd });

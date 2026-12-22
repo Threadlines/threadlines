@@ -6,10 +6,16 @@
  *
  * @module ProviderCommandReactor
  */
-import type { OrchestrationWarmUpTurnInput } from "@threadlines/contracts";
+import type {
+  GitCommandError,
+  OrchestrationWarmUpTurnInput,
+  ThreadId,
+} from "@threadlines/contracts";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
+
+import type { ProjectionRepositoryError } from "../../persistence/Errors.ts";
 
 /**
  * ProviderCommandReactorShape - Service API for provider command reactors.
@@ -45,6 +51,15 @@ export interface ProviderCommandReactorShape {
    * never starting a full provider session. Only queues the work; never fails.
    */
   readonly warmUpStandby: (input: OrchestrationWarmUpTurnInput) => Effect.Effect<void>;
+
+  /**
+   * Readies a thread's worktree for an agent that starts without a turn, as a
+   * code review does: a stored worktree comes back, and setup starts for
+   * packages that were cleared.
+   */
+  readonly prepareWorktree: (
+    threadId: ThreadId,
+  ) => Effect.Effect<void, GitCommandError | ProjectionRepositoryError>;
 
   /**
    * Continues, or notes as stopped, each turn the previous server process was

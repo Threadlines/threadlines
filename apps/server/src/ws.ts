@@ -3058,6 +3058,7 @@ const makeCoreRpcLayer = (
               providerService,
               projectionSnapshotQuery,
               orchestrationEngine,
+              prepareWorktree: providerCommandReactor.prepareWorktree,
             }),
             { "rpc.aggregate": "server" },
           ),

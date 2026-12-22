@@ -5,7 +5,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
 import { fakeRun, GB, makeHome } from "./catalog/testKit.ts";
-import { isFitForWorktrees, offerFor, prepareFolder, roomierDrive } from "./driveOffer.ts";
+import { isFitForWorktrees, offerFor, prepareFolder, roomierDrives } from "./driveOffer.ts";
 import { onBattery } from "./onBattery.ts";
 
 describe("a roomier drive", () => {
@@ -21,18 +21,21 @@ describe("a roomier drive", () => {
   it("is offered only when this one is low and that one has twice the room", () => {
     const low = drive("C:\\", 2000, 100, true);
     const roomy = drive("D:\\", 1000, 600);
-    assert.strictEqual(roomierDrive([low, drive("E:\\", 500, 300), roomy], WORKTREES)?.id, "D:\\");
-    assert.isNull(roomierDrive([low, drive("D:\\", 1000, 150)], WORKTREES));
-    assert.isNull(roomierDrive([drive("C:\\", 2000, 900, true), roomy], WORKTREES));
+    const ids = (drives: ReadonlyArray<ReturnType<typeof drive>>, worktrees = WORKTREES) =>
+      roomierDrives(drives, worktrees).map(({ id }) => id);
+    // The roomiest one can turn out to be a USB drive, so the next one counts too.
+    assert.deepStrictEqual(ids([low, drive("E:\\", 500, 300), roomy]), ["D:\\", "E:\\"]);
+    assert.deepStrictEqual(ids([low, drive("D:\\", 1000, 150)]), []);
+    assert.deepStrictEqual(ids([drive("C:\\", 2000, 900, true), roomy]), []);
     // Already there.
-    assert.isNull(roomierDrive([low, roomy], "D:\\Threadlines worktrees"));
+    assert.deepStrictEqual(ids([low, roomy], "D:\\Threadlines worktrees"), []);
     assert.strictEqual(offerFor(roomy).directory, "D:\\Threadlines worktrees");
   });
 
   it.effect("has to be a fixed one that can hold links", () =>
     Effect.gen(function* () {
       const fits = (answer: string | null) =>
-        isFitForWorktrees(() => Effect.succeed(answer), drive("D:\\", 1, 1));
+        isFitForWorktrees(() => Effect.succeed(answer), "D:\\");
       assert.isTrue(yield* fits("Fixed NTFS\r\n"));
       assert.isTrue(yield* fits("Fixed ReFS"));
       assert.isFalse(yield* fits("Fixed exFAT"));

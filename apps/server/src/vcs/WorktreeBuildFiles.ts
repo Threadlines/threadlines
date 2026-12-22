@@ -49,6 +49,12 @@ export interface WorktreeBuildFilesShape {
   readonly surveyProjects: Effect.Effect<ReadonlyArray<WorktreeBuildFilesSurvey>, GitCommandError>;
   /** The user confirmed it. `path` is a project's main checkout. */
   readonly clearProject: (input: { readonly path: string }) => Effect.Effect<ClearWorktreeResult>;
+  /**
+   * False when a program stands in the worktree, on Windows, where nothing else
+   * tells. Elsewhere always true: the working directories of programs do.
+   * Needs the worktree closed to everything else, because it moves it for a moment.
+   */
+  readonly isFolderFree: (path: string) => Effect.Effect<boolean>;
 }
 
 export class WorktreeBuildFiles extends Context.Service<

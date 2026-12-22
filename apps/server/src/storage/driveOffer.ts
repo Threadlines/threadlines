@@ -12,21 +12,19 @@ import type { AskPowerShell } from "./catalog/recycleBin.ts";
 const LOW = 0.15;
 const FOLDER = "Threadlines worktrees";
 
-/** The drive to offer, going by room alone. */
-export function roomierDrive(
+/** The drives that could be offered, going by room alone. The roomiest is first. */
+export function roomierDrives(
   drives: ReadonlyArray<StorageDrive>,
   worktreesDir: string,
-): StorageDrive | null {
+): ReadonlyArray<StorageDrive> {
   const driveOf = (path: string) => NodePath.win32.parse(path).root.slice(0, 1).toUpperCase();
   const current = drives.find((drive) => driveOf(drive.id) === driveOf(worktreesDir));
   if (!current || current.totalBytes === 0 || current.freeBytes / current.totalBytes >= LOW) {
-    return null;
+    return [];
   }
-  return (
-    drives
-      .filter((drive) => drive !== current && drive.freeBytes >= current.freeBytes * 2)
-      .sort((left, right) => right.freeBytes - left.freeBytes)[0] ?? null
-  );
+  return drives
+    .filter((drive) => drive !== current && drive.freeBytes >= current.freeBytes * 2)
+    .sort((left, right) => right.freeBytes - left.freeBytes);
 }
 
 export const offerFor = (drive: StorageDrive): StorageDriveOffer => ({
@@ -37,8 +35,8 @@ export const offerFor = (drive: StorageDrive): StorageDriveOffer => ({
 });
 
 /** Fixed, and with a file system that has the links pnpm and Git need. */
-export const isFitForWorktrees = (ask: AskPowerShell, drive: StorageDrive) => {
-  const letter = drive.id.slice(0, 1).toUpperCase();
+export const isFitForWorktrees = (ask: AskPowerShell, driveId: string) => {
+  const letter = driveId.slice(0, 1).toUpperCase();
   if (!/^[A-Z]$/u.test(letter)) return Effect.succeed(false);
   return ask(
     `$d = [System.IO.DriveInfo]::new('${letter}'); "$($d.DriveType) $($d.DriveFormat)"`,

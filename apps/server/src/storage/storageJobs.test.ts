@@ -243,6 +243,56 @@ describe("clearing", () => {
     }),
   );
 
+  it.effect("keeps the next request on record while the last save is still under way", () =>
+    Effect.gen(function* () {
+      const folder = NodeFs.realpathSync.native(
+        NodeFs.mkdtempSync(NodePath.join(NodeOs.tmpdir(), "storage-jobs-")),
+      );
+      const state = makeSavedState(folder);
+      const hold = yield* Deferred.make<void>();
+      let held = false;
+      const inClear = yield* Deferred.make<void>();
+      const settled = Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 100)));
+      const { jobs, scanned, finished } = yield* setUp(
+        [
+          { id: "npm", mb: 100 },
+          {
+            id: "pip",
+            mb: 50,
+            clear: () => Deferred.succeed(inClear, undefined).pipe(Effect.andThen(Effect.never)),
+          },
+        ],
+        {
+          folder,
+          saved: {
+            ...state,
+            writeJobs: (list) => {
+              if (held || !list[0]?.finishedAt) return state.writeJobs(list);
+              held = true;
+              return Deferred.await(hold).pipe(Effect.andThen(state.writeJobs(list)));
+            },
+          },
+        },
+      );
+      const { scanId } = yield* scanned;
+      yield* jobs.run({ scanId, requestId: "one", items: [{ itemId: "npm" }] });
+      yield* finished;
+      const next = yield* jobs
+        .run({ scanId, requestId: "two", items: [{ itemId: "pip" }] })
+        .pipe(Effect.forkChild);
+      yield* settled;
+      yield* Deferred.succeed(hold, undefined);
+      yield* Fiber.join(next);
+      yield* Deferred.await(inClear);
+      yield* settled;
+      const kept = yield* state.readJobs;
+      assert.deepStrictEqual(
+        kept.map(({ requestId }) => requestId),
+        ["two", "one"],
+      );
+    }),
+  );
+
   it.effect("refuses an old list, a cleared row, and a second job", () =>
     Effect.gen(function* () {
       const hold = yield* Deferred.make<void>();
@@ -448,6 +498,39 @@ describe("scanning", () => {
       yield* open;
       yield* until(({ scan }) => scan === null);
       assert.strictEqual(disk.scans, 2);
+    }),
+  );
+});
+
+describe("opening the page", () => {
+  it.effect("adds the bar up to today's free space, not the last scan's", () =>
+    Effect.gen(function* () {
+      const { disk, scanned, until } = yield* setUp([{ id: "npm", mb: 100 }]);
+      yield* scanned;
+      disk.free -= 250 * MB;
+      const { report, space } = yield* until(() => true);
+      assert.strictEqual(space.drives[0]?.freeBytes, 150 * MB);
+      assert.strictEqual(
+        report?.categories.reduce((sum, category) => sum + category.bytes, 0),
+        850 * MB,
+      );
+    }),
+  );
+
+  it.effect("scans again after a restart cut a clear short", () =>
+    Effect.gen(function* () {
+      const first = yield* setUp([{ id: "npm", mb: 100, clear: () => Effect.never }]);
+      const { scanId } = yield* first.scanned;
+      yield* first.jobs.run({ scanId, requestId: "one", items: [{ itemId: "npm" }] });
+      yield* TestClock.adjust("1 minute");
+
+      const later = yield* setUp([{ id: "npm", mb: 100 }], { folder: first.folder });
+      const open = later.jobs.subscribe({ scanIfStale: true }).pipe(Stream.runHead);
+      yield* open;
+      yield* later.until(({ report, scan }) => scan === null && report?.scanId !== scanId);
+      assert.strictEqual(later.disk.scans, 1);
+      yield* open;
+      assert.strictEqual(later.disk.scans, 1);
     }),
   );
 });

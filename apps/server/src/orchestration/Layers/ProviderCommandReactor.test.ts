@@ -986,6 +986,7 @@ describe("ProviderCommandReactor", () => {
         Effect.runPromise(reactor.warmUp(warmUpInput)),
       warmUpStandby: (warmUpInput: OrchestrationWarmUpTurnInput) =>
         Effect.runPromise(reactor.warmUpStandby(warmUpInput)),
+      prepareWorktree: (threadId: ThreadId) => Effect.runPromise(reactor.prepareWorktree(threadId)),
       startSession,
       startEarlySession,
       warmUpStandbySpy: warmUpStandby,
@@ -1176,6 +1177,31 @@ describe("ProviderCommandReactor", () => {
         (a) => a.kind === "thread.checkout.missing",
       ),
     ).toBe(false);
+  });
+
+  it("restores the checkout for a code review, which starts without a turn", async () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "tl-restore-"));
+    const target = path.join(baseDir, "checkout");
+    const restored = vi.fn(() =>
+      Effect.sync(() => {
+        fs.mkdirSync(target);
+        return { setupHash: null, clearedPackages: false };
+      }),
+    );
+    const h = await createHarness({ baseDir, storedCheckout: target, restoreCheckout: restored });
+    const threadId = ThreadId.make("thread-1");
+    await Effect.runPromise(
+      h.engine.dispatch({
+        type: "thread.meta.update",
+        commandId: CommandId.make("store-branch"),
+        threadId,
+        branch: "topic",
+        worktreePath: target,
+      }),
+    );
+    await h.prepareWorktree(threadId);
+    expect(restored).toHaveBeenCalledOnce();
+    expect(h.startSession).not.toHaveBeenCalled();
   });
 
   describe("when cleanup cleared a worktree's packages", () => {
