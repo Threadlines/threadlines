@@ -45,6 +45,7 @@ import { Route as ChatEnvironmentIdThreadIdRouteImport } from './routes/_chat.$e
 import { Route as ChatDraftDraftIdRouteImport } from './routes/_chat.draft.$draftId'
 import { Route as ChatFleetIndexRouteImport } from './routes/_chat.fleet.index'
 import { Route as ChatFleetEnvironmentIdRouteImport } from './routes/_chat.fleet.$environmentId'
+import { Route as ChatFleetEnvironmentIdStorageRouteImport } from './routes/_chat.fleet.$environmentId_.storage'
 import { Route as ChatFleetDeviceDeviceIdRouteImport } from './routes/_chat.fleet.device.$deviceId'
 import { Route as ChatLinkedComputerIdLinkedThreadIdRouteImport } from './routes/_chat.linked.$computerId.$linkedThreadId'
 
@@ -228,6 +229,12 @@ const ChatFleetEnvironmentIdRoute = ChatFleetEnvironmentIdRouteImport.update({
   path: '/$environmentId',
   getParentRoute: () => ChatFleetRoute,
 } as any)
+const ChatFleetEnvironmentIdStorageRoute =
+  ChatFleetEnvironmentIdStorageRouteImport.update({
+    id: '/$environmentId_/storage',
+    path: '/$environmentId/storage',
+    getParentRoute: () => ChatFleetRoute,
+  } as any)
 const ChatFleetDeviceDeviceIdRoute = ChatFleetDeviceDeviceIdRouteImport.update({
   id: '/device/$deviceId',
   path: '/device/$deviceId',
@@ -276,6 +283,7 @@ export interface FileRoutesByFullPath {
   '/draft/$draftId': typeof ChatDraftDraftIdRoute
   '/fleet/$environmentId': typeof ChatFleetEnvironmentIdRoute
   '/fleet/': typeof ChatFleetIndexRoute
+  '/fleet/$environmentId/storage': typeof ChatFleetEnvironmentIdStorageRoute
   '/fleet/device/$deviceId': typeof ChatFleetDeviceDeviceIdRoute
   '/linked/$computerId/$linkedThreadId': typeof ChatLinkedComputerIdLinkedThreadIdRoute
 }
@@ -313,6 +321,7 @@ export interface FileRoutesByTo {
   '/draft/$draftId': typeof ChatDraftDraftIdRoute
   '/fleet/$environmentId': typeof ChatFleetEnvironmentIdRoute
   '/fleet': typeof ChatFleetIndexRoute
+  '/fleet/$environmentId/storage': typeof ChatFleetEnvironmentIdStorageRoute
   '/fleet/device/$deviceId': typeof ChatFleetDeviceDeviceIdRoute
   '/linked/$computerId/$linkedThreadId': typeof ChatLinkedComputerIdLinkedThreadIdRoute
 }
@@ -354,6 +363,7 @@ export interface FileRoutesById {
   '/_chat/draft/$draftId': typeof ChatDraftDraftIdRoute
   '/_chat/fleet/$environmentId': typeof ChatFleetEnvironmentIdRoute
   '/_chat/fleet/': typeof ChatFleetIndexRoute
+  '/_chat/fleet/$environmentId_/storage': typeof ChatFleetEnvironmentIdStorageRoute
   '/_chat/fleet/device/$deviceId': typeof ChatFleetDeviceDeviceIdRoute
   '/_chat/linked/$computerId/$linkedThreadId': typeof ChatLinkedComputerIdLinkedThreadIdRoute
 }
@@ -395,6 +405,7 @@ export interface FileRouteTypes {
     | '/draft/$draftId'
     | '/fleet/$environmentId'
     | '/fleet/'
+    | '/fleet/$environmentId/storage'
     | '/fleet/device/$deviceId'
     | '/linked/$computerId/$linkedThreadId'
   fileRoutesByTo: FileRoutesByTo
@@ -432,6 +443,7 @@ export interface FileRouteTypes {
     | '/draft/$draftId'
     | '/fleet/$environmentId'
     | '/fleet'
+    | '/fleet/$environmentId/storage'
     | '/fleet/device/$deviceId'
     | '/linked/$computerId/$linkedThreadId'
   id:
@@ -472,6 +484,7 @@ export interface FileRouteTypes {
     | '/_chat/draft/$draftId'
     | '/_chat/fleet/$environmentId'
     | '/_chat/fleet/'
+    | '/_chat/fleet/$environmentId_/storage'
     | '/_chat/fleet/device/$deviceId'
     | '/_chat/linked/$computerId/$linkedThreadId'
   fileRoutesById: FileRoutesById
@@ -738,6 +751,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ChatFleetEnvironmentIdRouteImport
       parentRoute: typeof ChatFleetRoute
     }
+    '/_chat/fleet/$environmentId_/storage': {
+      id: '/_chat/fleet/$environmentId_/storage'
+      path: '/$environmentId/storage'
+      fullPath: '/fleet/$environmentId/storage'
+      preLoaderRoute: typeof ChatFleetEnvironmentIdStorageRouteImport
+      parentRoute: typeof ChatFleetRoute
+    }
     '/_chat/fleet/device/$deviceId': {
       id: '/_chat/fleet/device/$deviceId'
       path: '/device/$deviceId'
@@ -758,12 +778,14 @@ declare module '@tanstack/react-router' {
 interface ChatFleetRouteChildren {
   ChatFleetEnvironmentIdRoute: typeof ChatFleetEnvironmentIdRoute
   ChatFleetIndexRoute: typeof ChatFleetIndexRoute
+  ChatFleetEnvironmentIdStorageRoute: typeof ChatFleetEnvironmentIdStorageRoute
   ChatFleetDeviceDeviceIdRoute: typeof ChatFleetDeviceDeviceIdRoute
 }
 
 const ChatFleetRouteChildren: ChatFleetRouteChildren = {
   ChatFleetEnvironmentIdRoute: ChatFleetEnvironmentIdRoute,
   ChatFleetIndexRoute: ChatFleetIndexRoute,
+  ChatFleetEnvironmentIdStorageRoute: ChatFleetEnvironmentIdStorageRoute,
   ChatFleetDeviceDeviceIdRoute: ChatFleetDeviceDeviceIdRoute,
 }
 

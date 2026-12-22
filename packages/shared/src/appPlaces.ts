@@ -1298,6 +1298,25 @@ const SECTIONS = [
     keywords: ["updates", "version", "agents"],
   },
   {
+    id: "fleet.storage",
+    kind: "section",
+    parent: "fleet",
+    title: "Storage",
+    about:
+      "Free space on this computer, what fills its disk, and a page to clear caches, build files and unused worktrees.",
+    keywords: [
+      "disk space",
+      "free space",
+      "disk full",
+      "clean up",
+      "cache",
+      "node_modules",
+      "build files",
+      "docker",
+      "worktree",
+    ],
+  },
+  {
     id: "fleet.sourceControl",
     kind: "section",
     parent: "fleet",
@@ -2465,7 +2484,7 @@ const ROWS = [
     parent: "worktrees.cleanup",
     title: "Clear packages and build files",
     about:
-      "Also clean up worktrees that still hold installed packages, build output or tool caches. Worktrees with any other ignored file, such as .env, are kept.",
+      "Also clean up worktrees that still hold installed packages, build output or tool caches. Worktrees with any other ignored file, such as .env, are kept. Kept worktrees nobody used for 7 days have only their packages and build files cleared.",
     keywords: ["dependencies", "node_modules", "dist", "rebuild", "cache", "worktree", "storage"],
     value: { kind: "switch", read: (settings) => settings.worktreeRebuildDependencies },
     widensAgents: true,
