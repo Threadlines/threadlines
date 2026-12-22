@@ -2,6 +2,7 @@ import { readToolImages, type ToolImagePreview } from "@threadlines/shared/chatM
 
 export { isWholeBase64 } from "@threadlines/shared/chatMedia";
 import { checkBackActivityLabel } from "./components/chat/checkBacks";
+import { saysBackgrounded } from "./components/chat/shellCommands";
 import * as Option from "effect/Option";
 import { formatWorkflowProgress } from "@threadlines/shared/workflowRuns";
 import * as Schema from "effect/Schema";
@@ -221,8 +222,9 @@ export interface WorkLogEntry {
   spawnedAgentIds?: ReadonlyArray<string>;
   requestKind?: PendingApproval["requestKind"];
   executionState?: "running" | "completed" | "failed";
-  /** The chat moved on while the command ran, so nobody knows how it ended. */
-  endUnseen?: boolean;
+  /** The command has no result, whatever `executionState` says: it went on in
+   *  the background or the chat moved on while it ran, or it was stopped. */
+  unfinished?: "running" | "stopped";
   /** Set on a failed step that never ran because something turned it down:
    *  it reads as blocked, not as something that went wrong. */
   blocked?: WorkLogStepBlock;
@@ -3256,6 +3258,7 @@ function toDerivedWorkLogEntry(
       const lifted = output ? liftLeadingExitCode(output) : { output: null };
       if (lifted.output) {
         entry.outputPreview = lifted.output;
+        if (endsInBackground(lifted.output)) entry.unfinished = "running";
       }
       const resolvedExitCode = exitCode ?? lifted.exitCode;
       if (resolvedExitCode !== undefined) {
@@ -3266,6 +3269,9 @@ function toDerivedWorkLogEntry(
     (activity.kind === "tool.updated" || activity.kind === "tool.completed") &&
     itemType === "command_execution"
   ) {
+    // A moved thread keeps the finished call, but not its output.
+    const reply = asRecord(asRecord(payload?.data)?.result)?.content;
+    if (typeof reply === "string" && endsInBackground(reply)) entry.unfinished = "running";
     const itemAggregatedOutput = asTrimmedString(
       asRecord(asRecord(payload?.data)?.item)?.aggregatedOutput,
     );
@@ -3435,20 +3441,22 @@ function deriveTransientWarningCollapseKey(
   return ["warning", warningKind, activity.turnId ?? "thread"].join("\u001f");
 }
 
-/** Claude's reply for a shell command it sent to the background, from the
- *  start or after its timeout ran out. */
-const BACKGROUNDED_COMMAND_REPLY =
-  /\b(?:running in background with ID|was moved to the background)\b/iu;
+/** Whether a command's output ends with the notice that it went on in the
+ *  background. Only the end is read, since every activity asks this of every
+ *  command, and what the command printed before can be long. */
+function endsInBackground(output: string): boolean {
+  return saysBackgrounded(output.slice(-1_000));
+}
 
 /**
  * Claude reports a long or backgrounded shell command twice: as the tool call,
  * and as a task that completes when the command really finishes. The task
  * carries the command's tool call id, so it folds into that command instead of
  * narrating the same step a second time. Only a command that went to the
- * background settles when its task does (a failed task fails it): its own
- * reply came back at once. A command that ran in the foreground already
- * reported how it ended, and its task can disagree (a final `grep -c` that
- * counts nothing fails the task, not the command).
+ * background settles when its task does (a failed task fails it, a stopped one
+ * leaves it unfinished): its own reply came back at once. A command that ran in
+ * the foreground already reported how it ended, and its task can disagree (a
+ * final `grep -c` that counts nothing fails the task, not the command).
  */
 function foldCommandTaskCompletions(
   entries: ReadonlyArray<DerivedWorkLogEntry>,
@@ -3462,11 +3470,13 @@ function foldCommandTaskCompletions(
         : undefined;
     const command = owner === undefined ? undefined : folded[owner];
     if (owner !== undefined && command) {
-      if (BACKGROUNDED_COMMAND_REPLY.test(command.outputPreview ?? "")) {
+      if (command.unfinished) {
+        const { unfinished: _unfinished, ...ended } = command;
         folded[owner] = {
-          ...command,
+          ...ended,
           completedAt: entry.createdAt,
           ...(entry.taskStatus === "failed" ? { executionState: "failed" as const } : {}),
+          ...(entry.taskStatus === "stopped" ? { unfinished: "stopped" as const } : {}),
         };
       }
       continue;

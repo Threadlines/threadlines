@@ -2078,9 +2078,15 @@ describe("finished turns and the live step", () => {
       failed: 0,
     });
     // The answer came before it ended, so nobody saw how it did.
-    expect(
-      checksAfter(["npx vitest run a.test.ts", "failed"], ["npm test", "running"])?.failed,
-    ).toBe(1);
+    expect(checksAfter(["npx vitest run a.test.ts", "failed"], ["npm test", "running"])).toEqual({
+      passed: 0,
+      failed: 1,
+    });
+    expect(checksAfter(["npm test", "failed"], ["npm test", "running"])).toEqual({
+      passed: 0,
+      failed: 1,
+    });
+    expect(checksAfter(["npm test", "running"])).toBeNull();
     expect(checksAfter(["npm test", "failed"], ["npx vitest run a.test.ts", "completed"])).toEqual({
       passed: 1,
       failed: 1,

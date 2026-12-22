@@ -2200,6 +2200,17 @@ function checkLiveLabel(checks: ReadonlyArray<CheckKind>): string {
 // Check results
 // ---------------------------------------------------------------------------
 
+/** Claude's reply for a shell command it sent to the background: from the start,
+ *  by hand, or after its timeout ran out. */
+const BACKGROUNDED_REPLY =
+  /^[ \t]*Command\b.{0,200}?(?:\b(?:running in background|backgrounded by user) with ID: \S|\bmoved to the background \(ID: \S)/imu;
+
+/** Whether a command's output says that it went on in the background, so that
+ *  nobody knows yet how it ends. */
+export function saysBackgrounded(output: string): boolean {
+  return output.includes("background") && BACKGROUNDED_REPLY.test(output);
+}
+
 function outputLines(output: string | undefined): string[] {
   if (!output) return [];
   return (
@@ -2208,10 +2219,7 @@ function outputLines(output: string | undefined): string[] {
       .map((line) => line.trim())
       // A backgrounded command's own output is only the notice that it went to
       // the background; its real output never reaches the tool result.
-      .filter(
-        (line) =>
-          line.length > 0 && line !== "..." && !/running in background with id/iu.test(line),
-      )
+      .filter((line) => line.length > 0 && line !== "..." && !BACKGROUNDED_REPLY.test(line))
   );
 }
 
@@ -2453,6 +2461,14 @@ export function checkWords(
     checks.map((check) => CHECK_WORDS[check]),
     conjunction,
   );
+}
+
+/** The label of checks without a result: "Started tests and the build". */
+export function unfinishedCheckLabel(checks: ReadonlyArray<CheckKind>, stopped: boolean): string {
+  const words = checks.map((check) =>
+    check === "build" ? "the build" : check === "format" ? "formatting" : CHECK_WORDS[check],
+  );
+  return `${stopped ? "Stopped" : "Started"} ${joinWords(words)}`;
 }
 
 /** The checks a check key names (the key leads with them: "test+lint:…"). */

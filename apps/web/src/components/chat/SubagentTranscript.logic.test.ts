@@ -158,6 +158,26 @@ describe("groupSubagentTranscriptSteps", () => {
     expect(notable.map((step) => step.label)).toEqual(["Edited router.ts"]);
   });
 
+  it("does not say that a check in the background passed", () => {
+    const notice =
+      "Command running in background with ID: b1. Output is being written to: /tmp/b1.output";
+    const labels = (outputPreview: string, ...commands: ReadonlyArray<string>) =>
+      groupSubagentTranscriptSteps(
+        buildSubagentTranscriptView([
+          entry({
+            role: "assistant",
+            toolUses: commands.map((summary) => ({ name: "Bash", summary })),
+          }),
+          entry({ role: "user", outputPreview }),
+        ]),
+      ).flatMap((step) => (step.kind === "tool-run" ? step.steps.map(({ label }) => label) : []));
+
+    expect(labels(notice, "npm test")).toEqual(["Started tests"]);
+    // The output of calls made together does not say which one it is from.
+    expect(labels(`${notice}\n/repo`, "npm test", "pwd")[0]).toBe("Started tests");
+    expect(labels("Tests  3 passed (3)", "npm test")).toEqual(["3 tests passed"]);
+  });
+
   it("words a shell call with the agent's own label and marks a failed check", () => {
     const view = buildSubagentTranscriptView([
       entry({
