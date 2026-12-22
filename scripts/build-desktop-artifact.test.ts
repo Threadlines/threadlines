@@ -7,6 +7,7 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import { APP_THREAD_LINK_SCHEMES } from "@threadlines/shared/appThreadLinks";
 import {
   DESKTOP_PASSKEY_KEYCHAIN_GROUP_FIELD,
@@ -28,6 +29,8 @@ import {
   filterPatchedDependenciesForStage,
   resolveMockUpdateServerPort,
   resolveMockUpdateServerUrl,
+  shipsBundledServer,
+  stageServer,
   retryTransientElectronPackaging,
   createDesktopArtifactBuildEnv,
   withMacMinimumSystemVersion,
@@ -92,6 +95,46 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       },
     );
   });
+
+  it("ships the bundled server only in the Windows app", () => {
+    assert.isTrue(shipsBundledServer("win"));
+    assert.isFalse(shipsBundledServer("mac"));
+    assert.isFalse(shipsBundledServer("linux"));
+  });
+
+  it.effect("stages either server build in the same place, with the web client", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "threadlines-stage-server-" });
+      const serverDist = path.join(root, "dist");
+      const bundledDist = path.join(root, "dist-bundled");
+      yield* fs.makeDirectory(path.join(serverDist, "client"), { recursive: true });
+      yield* fs.makeDirectory(bundledDist);
+      yield* fs.writeFileString(path.join(serverDist, "client/index.html"), "client");
+      yield* fs.writeFileString(path.join(serverDist, "bin.mjs"), "imports libraries");
+      yield* fs.writeFileString(path.join(serverDist, "bin-a.mjs"), "imports libraries");
+      yield* fs.writeFileString(path.join(bundledDist, "bin.mjs"), "bundled");
+      const stage = Effect.fn(function* (bundledServerDist: string | undefined) {
+        const target = path.join(root, bundledServerDist === undefined ? "stage" : "stage-bundled");
+        yield* stageServer({ serverDist, bundledServerDist, target });
+        return {
+          files: (yield* fs.readDirectory(target, { recursive: true })).toSorted(),
+          entry: yield* fs.readFileString(path.join(target, "bin.mjs")),
+        };
+      });
+
+      const clientIndex = path.join("client", "index.html");
+      assert.deepStrictEqual(yield* stage(undefined), {
+        files: ["bin-a.mjs", "bin.mjs", "client", clientIndex],
+        entry: "imports libraries",
+      });
+      assert.deepStrictEqual(yield* stage(bundledDist), {
+        files: ["bin.mjs", "client", clientIndex],
+        entry: "bundled",
+      });
+    }),
+  );
 
   it("keeps only staged dependency patches", () => {
     assert.deepStrictEqual(

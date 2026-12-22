@@ -308,7 +308,8 @@ jobs:
           vp exec vp run build:desktop
           tar -czf "$RUNNER_TEMP/desktop-js-bundles.tar.gz" \
             apps/desktop/dist-electron \
-            apps/server/dist
+            apps/server/dist \
+            apps/server/dist-bundled
 
       - name: Upload shared desktop/server/web bundles
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -163,6 +163,11 @@ jobs:
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         run: vp exec vp run build:desktop
 
+      - name: Start the bundled server
+        if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
+        # Only the Windows app ships this build, and no other job starts it.
+        run: node scripts/check-bundled-server.ts
+
       - name: Check web startup bundle size
         if: ${{ !(github.event_name == 'merge_group' && needs.precheck.result == 'success' && needs.precheck.outputs.reuse_pr_verdict == 'true') }}
         # The desktop build above also builds apps/web/dist.

@@ -44,6 +44,7 @@ squashfs-root/
 .wrangler/
 .gstack/
 dist-electron/
+apps/server/dist-bundled/
 apps/desktop/dist-native/
 apps/desktop/native/**/.build/
 .electron-runtime/

@@ -36,7 +36,7 @@
   },
   "scripts": {
     "dev": "node --watch src/bin.ts ../..",
-    "dev:bundle": "vp pack --watch",
+    "dev:bundle": "vp pack --watch --filter server",
     "build:bundle": "vp pack",
     "start": "node dist/bin.mjs",
     "typecheck": "tsc --noEmit",
