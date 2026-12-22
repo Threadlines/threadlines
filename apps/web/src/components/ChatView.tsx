@@ -77,6 +77,7 @@ import {
   verifyTimeoutSecondsOf,
 } from "@threadlines/shared/projectScripts";
 import {
+  buildCheckTrialFixPrompt,
   buildManualVerificationFixPrompt,
   isVerificationRunning,
   verificationFixMessageId,
@@ -476,7 +477,7 @@ import {
   useThreadMoveNotice,
 } from "./chat/threadMoveNotice";
 import { useOutsideWorkNotice } from "./chat/outsideWorkNotice";
-import { ProjectChecksDialog } from "./ProjectChecksDialog";
+import { ProjectChecksDialog, type FailedCheckTrial } from "./ProjectChecksDialog";
 import { openProjectSetupDialog } from "./ProjectSetupDialog";
 import { useProjectSetupTargets } from "../environments/projectSetups/projectSetupTargets";
 import { useComputerLabel } from "./sidebar/linkedComputers";
@@ -5241,12 +5242,22 @@ export default function ChatView(props: ChatViewProps) {
     },
     [activeProject, persistProjectScripts, severalChecks],
   );
-  const askAgentForChecks = useCallback(() => {
-    if (!activeProject) return;
-    void handleNewThread(scopeProjectRef(activeProject.environmentId, activeProject.id), {
-      initialPrompt: WRITE_CHECKS_PROMPT,
-    });
-  }, [activeProject, handleNewThread]);
+  const askAgentForChecks = useCallback(
+    (failed: FailedCheckTrial | null) => {
+      if (!activeProject) return;
+      const outcome = failed?.result.outcome;
+      void handleNewThread(scopeProjectRef(activeProject.environmentId, activeProject.id), {
+        initialPrompt: failed
+          ? buildCheckTrialFixPrompt({ ...failed, folder: activeProject.cwd })
+          : WRITE_CHECKS_PROMPT,
+        // What these two need is in the project folder. A new worktree can't fix it.
+        ...(outcome === "could_not_start" || outcome === "packages_missing"
+          ? { branch: null, worktreePath: null, envMode: "local" as const }
+          : {}),
+      });
+    },
+    [activeProject, handleNewThread],
+  );
   const updateProjectScript = useCallback(
     async (scriptId: string, input: NewProjectScriptInput) => {
       if (!activeProject) return;

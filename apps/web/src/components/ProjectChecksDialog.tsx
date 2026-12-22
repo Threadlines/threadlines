@@ -37,11 +37,18 @@ const OWN_COMMAND = "own-command";
 /** A check this slow holds up every turn that edits files. */
 const SLOW_CHECK_MS = 60_000;
 
+/** A command that was tried and didn't pass. */
+export interface FailedCheckTrial {
+  readonly command: string;
+  readonly result: ProjectChecksTryResult;
+}
+
 export interface ProjectChecksDialogProps {
   readonly projectRef: ScopedProjectRef;
   readonly scripts: ReadonlyArray<ProjectScript>;
   readonly onSave: (setup: ProjectChecksSetup) => Promise<void>;
-  readonly onAskAgent: () => void;
+  /** Asks an agent to fix a failed command, or to write tests when there is none. */
+  readonly onAskAgent: (failed: FailedCheckTrial | null) => void;
   /** A command to start with, filled in and ready to try. */
   readonly startWith?: ProjectCheckSuggestion | undefined;
 }
@@ -166,6 +173,10 @@ function ProjectChecksDialogContent({
         : { name: "Check", command: typed, icon: "test" });
   const running = trial.status === "running";
   const result = trial.status === "done" ? trial.result : null;
+  const failed: FailedCheckTrial | null =
+    picked !== null && result !== null && result.outcome !== "passed"
+      ? { command: picked.command, result }
+      : null;
 
   const pick = (value: string) => {
     setChoice(value);
@@ -350,10 +361,10 @@ function ProjectChecksDialogContent({
           className="sm:mr-auto"
           onClick={() => {
             onClose();
-            onAskAgent();
+            onAskAgent(failed);
           }}
         >
-          Ask an agent instead
+          {failed === null ? "Ask an agent instead" : "Ask an agent to fix it"}
         </Button>
         {running ? (
           <Button type="button" variant="outline" onClick={stopTrial}>

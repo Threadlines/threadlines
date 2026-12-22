@@ -16,6 +16,7 @@ import {
   MAX_VERIFICATION_RUNS_PER_THREAD,
   VERIFICATION_UI_OUTPUT_MAX_CHARS,
   applyVerificationEvent,
+  buildCheckTrialFixPrompt,
   buildManualVerificationFixPrompt,
   buildVerificationRetryPrompt,
   clipVerificationOutputTail,
@@ -238,6 +239,33 @@ describe("threadVerification", () => {
     expect(
       buildManualVerificationFixPrompt({ ...changedTests, exitCode: 1, testsDecision: "undone" }),
     ).toContain("I undid your edits to src/a.test.ts.");
+  });
+
+  it("asks about a command that didn't pass while a check was set up", () => {
+    const ask = (result: Partial<Parameters<typeof buildCheckTrialFixPrompt>[0]["result"]>) =>
+      buildCheckTrialFixPrompt({
+        command: "pnpm run typecheck",
+        folder: "/repo",
+        result: {
+          outcome: "could_not_start",
+          durationMs: 600_000,
+          outputTail: "exec: corepack: not found",
+          uncommittedChanges: false,
+          ...result,
+        },
+      });
+
+    const prompt = ask({});
+    expect(prompt).toContain("Command: `pnpm run typecheck`\nFolder: /repo\n");
+    expect(prompt).toContain("couldn't be found or started");
+    expect(prompt).toContain("```\nexec: corepack: not found\n```");
+    expect(prompt).toContain("ask me before you install or change anything outside this project");
+    expect(prompt).not.toContain("uncommitted");
+
+    const failed = ask({ outcome: "failed", outputTail: null, uncommittedChanges: true });
+    expect(failed).toContain("Don't discard them.");
+    expect(failed).not.toContain("```");
+    expect(ask({ outcome: "timed_out" })).toContain("still running after 600s");
   });
 
   it("counts only edits to tests from before the thread", () => {
