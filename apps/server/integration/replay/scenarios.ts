@@ -74,6 +74,10 @@ const assistantText = (thread: OrchestrationThread) =>
     .map((message) => message.text)
     .join("\n");
 
+/** The "no" the app offers for a command: Codex only takes one that also ends the turn. */
+const refusal = (provider: ReplayProvider): ProviderApprovalDecision =>
+  provider === "codex" ? "cancel" : "decline";
+
 export const REPLAY_SCENARIOS: ReadonlyArray<ReplayScenario> = [
   {
     name: "simple-turn",
@@ -109,6 +113,46 @@ export const REPLAY_SCENARIOS: ReadonlyArray<ReplayScenario> = [
         "the approval was answered",
       );
       expect(context.readFile("approved.txt")?.trim() === "approved", "the approved command ran");
+    },
+  },
+  {
+    name: "command-declined",
+    providers: ["codex", "claude"],
+    runtimeMode: "approval-required",
+    run: (context) =>
+      Effect.gen(function* () {
+        yield* context.send(
+          "Run this exact shell command: echo declined > declined.txt\nIf I decline it, do not try it again or do it another way. Reply with exactly SKIPPED.",
+        );
+        yield* context.answerApproval(refusal(context.provider));
+        yield* context.waitForTurn(1);
+        yield* context.send("Run no commands. Reply with exactly the word READY and nothing else.");
+        yield* context.waitForTurn(2);
+      }),
+    check: (thread, context) => {
+      const asked = thread.activities.filter(
+        (activity) => activity.kind === APPROVAL_ACTIVITY_KINDS.requested,
+      );
+      expect(asked.length === 1, `the agent asked once, not ${asked.length} times`);
+      // The buttons the app shows; "decline" when the request doesn't list any.
+      const offered = (asked[0]!.payload as { availableDecisions?: ReadonlyArray<unknown> } | null)
+        ?.availableDecisions ?? ["decline"];
+      expect(offered.includes(refusal(context.provider)), `the app offers a no: ${offered.join()}`);
+      const answers = thread.activities.flatMap((activity) => {
+        const decision =
+          activity.kind === APPROVAL_ACTIVITY_KINDS.resolved
+            ? (activity.payload as { decision?: unknown } | null)?.decision
+            : undefined;
+        return decision === undefined ? [] : [decision];
+      });
+      expect(
+        answers.length > 0 && answers.every((answer) => answer === refusal(context.provider)),
+        `the thread keeps the answer as a no, not ${answers.join(", ") || "nothing"}`,
+      );
+      expect(context.readFile("declined.txt") === null, "the declined command never ran");
+      expect(thread.latestTurn?.state === "completed", `turn ended ${thread.latestTurn?.state}`);
+      expect(assistantText(thread).includes("READY"), "the agent answers the next message");
+      expect(thread.session?.status === "ready", `session is ${thread.session?.status}`);
     },
   },
   {

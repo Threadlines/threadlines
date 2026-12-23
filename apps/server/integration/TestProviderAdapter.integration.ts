@@ -5,6 +5,7 @@ import {
   ProviderRuntimeEvent,
   RuntimeSessionId,
   ProviderSession,
+  type ProviderSessionStartInput,
   ProviderTurnStartResult,
   ThreadId,
   TurnId,
@@ -188,6 +189,8 @@ export interface TestProviderAdapterHarness {
     response: TestTurnResponse,
   ) => Effect.Effect<void, never>;
   readonly getStartCount: () => number;
+  /** What each session was started with, in order. */
+  readonly getStartInputs: () => ReadonlyArray<ProviderSessionStartInput>;
   readonly getRollbackCalls: (threadId: ThreadId) => ReadonlyArray<number>;
   readonly getInterruptCalls: (threadId: ThreadId) => ReadonlyArray<TurnId | undefined>;
   readonly listActiveSessionIds: () => ReadonlyArray<ThreadId>;
@@ -200,6 +203,8 @@ export interface TestProviderAdapterHarness {
 
 interface MakeTestProviderAdapterHarnessOptions {
   readonly provider?: ProviderDriverKind;
+  /** Turns are `<prefix>-1`, `<prefix>-2`… Absent: `turn`. */
+  readonly turnIdPrefix?: string;
 }
 
 function nowIso(): string {
@@ -228,6 +233,7 @@ export const makeTestProviderAdapterHarness = (options?: MakeTestProviderAdapter
     const provider = options?.provider ?? ProviderDriverKind.make("codex");
     const runtimeEvents = yield* Queue.unbounded<ProviderRuntimeEvent>();
     let sessionCount = 0;
+    const startInputs: ProviderSessionStartInput[] = [];
     const sessions = new Map<ThreadId, SessionState>();
     const queuedResponsesForNextSession: TestTurnResponse[] = [];
     const interruptCallsBySession = new Map<ThreadId, Array<TurnId | undefined>>();
@@ -253,6 +259,7 @@ export const makeTestProviderAdapterHarness = (options?: MakeTestProviderAdapter
         }
 
         sessionCount += 1;
+        startInputs.push(input);
         const threadId = input.threadId;
         const createdAt = nowIso();
 
@@ -295,7 +302,7 @@ export const makeTestProviderAdapterHarness = (options?: MakeTestProviderAdapter
 
         state.turnCount += 1;
         const turnCount = state.turnCount;
-        const turnId = TurnId.make(`turn-${turnCount}`);
+        const turnId = TurnId.make(`${options?.turnIdPrefix ?? "turn"}-${turnCount}`);
 
         const response = state.queuedResponses.shift();
         if (!response) {
@@ -527,6 +534,8 @@ export const makeTestProviderAdapterHarness = (options?: MakeTestProviderAdapter
 
     const getStartCount = (): number => sessionCount;
 
+    const getStartInputs = () => [...startInputs];
+
     const getInterruptCalls = (threadId: ThreadId): ReadonlyArray<TurnId | undefined> => {
       const calls = interruptCallsBySession.get(threadId);
       if (!calls) {
@@ -558,6 +567,7 @@ export const makeTestProviderAdapterHarness = (options?: MakeTestProviderAdapter
       queueTurnResponse,
       queueTurnResponseForNextSession,
       getStartCount,
+      getStartInputs,
       getRollbackCalls,
       getInterruptCalls,
       listActiveSessionIds,
