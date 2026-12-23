@@ -123,6 +123,7 @@ import {
   steerRejectedError,
 } from "../Errors.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
+import { PROGRESS_NOTE_INSTRUCTIONS } from "../progressNoteInstructions.ts";
 import {
   type OpenCodeClient,
   OpenCodeError,
@@ -3806,6 +3807,7 @@ export function makeOpenCodeAdapter(options: OpenCodeAdapterOptions) {
                 : []),
             ]
           : []),
+        PROGRESS_NOTE_INSTRUCTIONS,
         FILE_LINK_INSTRUCTIONS,
         ...(managedWorktree ? [MANAGED_WORKTREE_INSTRUCTION] : []),
         ...(ctx.projectInstructions !== undefined ? [ctx.projectInstructions] : []),

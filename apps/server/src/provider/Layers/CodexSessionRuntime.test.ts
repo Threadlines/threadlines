@@ -27,6 +27,7 @@ import {
   CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
 } from "../CodexDeveloperInstructions.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
+import { PROGRESS_NOTE_INSTRUCTIONS } from "../progressNoteInstructions.ts";
 import { browserDemoInstructions } from "../previewPanelInstructions.ts";
 import { CODEX_BROWSER_TOKEN_ENV_VAR } from "../codexAppServerArgs.ts";
 import { mcpSessionRegistry } from "../../mcp/McpSessionRegistry.ts";
@@ -244,6 +245,7 @@ describe("buildTurnStartParams", () => {
       kind: "application",
       value: CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
     },
+    threadlines_progress_instructions: { kind: "application", value: PROGRESS_NOTE_INSTRUCTIONS },
     threadlines_file_links_instructions: { kind: "application", value: FILE_LINK_INSTRUCTIONS },
   };
 
@@ -469,6 +471,7 @@ describe("buildTurnStartParams", () => {
       "threadlines_file_links_instructions",
       "threadlines_guide_instructions",
       "threadlines_pages_instructions",
+      "threadlines_progress_instructions",
       "threadlines_schedules_instructions",
       "threadlines_worktree_instructions",
     ]);

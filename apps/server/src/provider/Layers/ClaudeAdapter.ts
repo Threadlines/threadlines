@@ -142,6 +142,7 @@ import {
 } from "../../mcp/pageTools.ts";
 import { PAGE_ASSETS_DIR_NAME, ensurePageAssetsDir } from "../../pages/PageStore.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
+import { PROGRESS_NOTE_INSTRUCTIONS } from "../progressNoteInstructions.ts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -1319,6 +1320,7 @@ export function buildClaudeSystemPromptAppend(input: {
               : {}),
           }),
         ]),
+    ...(input.lockdown ? [] : [PROGRESS_NOTE_INSTRUCTIONS]),
     FILE_LINK_INSTRUCTIONS,
     ...(input.managedWorktree ? [MANAGED_WORKTREE_INSTRUCTION] : []),
   ].join("\n\n");

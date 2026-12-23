@@ -98,6 +98,7 @@ import {
 import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { browserDemoInstructions } from "../previewPanelInstructions.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
+import { PROGRESS_NOTE_INSTRUCTIONS } from "../progressNoteInstructions.ts";
 import { processExit, type TrackedAgentProcess } from "../agentProcessLedger.ts";
 import {
   CODEX_BROWSER_TOKEN_ENV_VAR,
@@ -886,6 +887,7 @@ function buildCodexApplicationContext(input: CodexContextInput) {
         threadlines_schedules_instructions:
           input.scheduleTools && buildScheduleInstructions(roomTools),
         threadlines_guide_instructions: input.guide && buildGuideInstructions(roomTools),
+        threadlines_progress_instructions: PROGRESS_NOTE_INSTRUCTIONS,
         threadlines_file_links_instructions: FILE_LINK_INSTRUCTIONS,
         threadlines_worktree_instructions: input.managedWorktree && MANAGED_WORKTREE_INSTRUCTION,
       };

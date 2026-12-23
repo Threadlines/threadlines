@@ -52,6 +52,7 @@ import { ServerSettingsService } from "../../serverSettings.ts";
 import { agentGitGuardLookup } from "../agentGitGuardLookup.ts";
 import { isProcessRunning } from "../testAgentProcess.ts";
 import { FILE_LINK_INSTRUCTIONS } from "../fileLinkInstructions.ts";
+import { PROGRESS_NOTE_INSTRUCTIONS } from "../progressNoteInstructions.ts";
 import { PROJECT_BRIEF_CLEARED_NOTE } from "../projectBriefPreface.ts";
 import { PROJECT_NOTE_WRITE_INSTRUCTION } from "../../projectContext/projectNotesAccess.ts";
 import { ensurePageAssetsDir, PAGE_ASSETS_DIR_NAME } from "../../pages/PageStore.ts";
@@ -3642,6 +3643,7 @@ it.effect(
       assert.include(appendNew, "mcp_threadlines_device_device_open");
       assert.include(appendNew, "mcp_threadlines_room_schedule_create");
       assert.include(appendNew, "mcp_threadlines_room_app_guide");
+      assert.include(appendNew, PROGRESS_NOTE_INSTRUCTIONS);
       assert.include(appendNew, FILE_LINK_INSTRUCTIONS);
       assert.isTrue(appendNew.endsWith(briefV1));
 
