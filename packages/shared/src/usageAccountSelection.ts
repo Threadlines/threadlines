@@ -94,7 +94,8 @@ function advertised(provider: ServerProvider, model: ServerProviderModel | undef
   );
 }
 
-function availableModel(
+/** The picked model when this account can run it now on its plan, whatever usage is left. */
+export function availableModel(
   provider: ServerProvider,
   selection: ModelSelection,
   mode: RuntimeMode,
@@ -441,6 +442,107 @@ function evaluateEligibility(
   return { ok: true, reset: activeResets.length > 0 ? Math.min(...activeResets) : Infinity };
 }
 
+/** A reading that says this model is out of room. An old one counts until its reset passes. */
+export function usageSpent(
+  provider: ServerProvider,
+  model: ServerProviderModel,
+  nowMs: number,
+): boolean {
+  const usage = provider.accountUsage;
+  return (
+    usage !== undefined &&
+    (readAccountUsageBlock(usage, nowMs).state === "blocked" ||
+      usage.limits.some((limit) => Boolean(limit.rateLimitReachedType)) ||
+      isModelUsageNearLimit(usage, model.name, nowMs, 100) ||
+      isModelUsageNearLimit(usage, model.slug, nowMs, 100))
+  );
+}
+
+/** The month or budget behind a refusal is still full. Its window names no model to match by. */
+function refusedUntilReset(usage: ServerProviderAccountUsage, nowMs: number): boolean {
+  return usage.limits.some(
+    (limit) =>
+      limit.rateLimitReachedType !== undefined &&
+      [
+        limit.individualLimit,
+        ...(limit.scoped ?? []).filter((window) => window.scopeModels === undefined),
+      ].some(
+        (window) =>
+          window?.remainingPercent === 0 && (usageResetTimeMs(window.resetsAt) ?? 0) > nowMs,
+      ),
+  );
+}
+
+/** `usageSpent` for leaving a login: a refusal lapses with age, or once a window beside it resets. */
+export function usageStillSpent(
+  provider: ServerProvider,
+  model: ServerProviderModel,
+  nowMs: number,
+): boolean {
+  const usage = provider.accountUsage;
+  if (!usage) return false;
+  // A window carries its own reset, so an old reading of a full one still counts.
+  const { ordinaryUsageAllowed: _refusal, ...windows } = usage;
+  if (
+    isModelUsageNearLimit(windows, model.name, nowMs, 100) ||
+    isModelUsageNearLimit(windows, model.slug, nowMs, 100) ||
+    refusedUntilReset(usage, nowMs)
+  ) {
+    return true;
+  }
+  const resetSince = usage.limits.some((limit) =>
+    [limit.primary, limit.secondary].some((window) => {
+      const reset = usageResetTimeMs(window?.resetsAt);
+      return reset !== undefined && reset <= nowMs;
+    }),
+  );
+  return !resetSince && fresh(usage.checkedAt, nowMs) && usageSpent(provider, model, nowMs);
+}
+
+/** A pick another account can take over unchanged: an advertised model on the plan's allowance. */
+function canChangeAccount(source: ServerProvider, selection: ModelSelection): boolean {
+  return (
+    source.auth.modelProvider === undefined &&
+    source.auth.modelProviderUnknown !== true &&
+    advertised(source, listedModel(source, selection.model)) &&
+    // Claude Fast Mode spends additional usage credits.
+    !(
+      source.driver === "claudeAgent" &&
+      selection.options?.some(({ id, value }) => id === "fastMode" && value === true)
+    )
+  );
+}
+
+/** Every included account this chat can use is at its cap or out. An unread one may have room. */
+export function usageExhausted(input: {
+  readonly accounts: readonly UsageSwitchAccount[];
+  readonly providers: readonly ServerProvider[];
+  readonly selection: ModelSelection;
+  readonly runtimeMode: RuntimeMode;
+  readonly nowMs: number;
+}): boolean {
+  const { accounts, providers, selection, runtimeMode, nowMs } = input;
+  const source = providers.find((provider) => provider.instanceId === selection.instanceId);
+  const movable = source !== undefined && canChangeAccount(source, selection);
+  let sawCurrent = false;
+  for (const account of accounts) {
+    const isCurrent = account.instanceId === selection.instanceId;
+    const provider = providers.find((entry) => entry.instanceId === account.instanceId);
+    if (!provider || !sharesUsageHistory(source, provider)) continue;
+    const model = availableModel(provider, selection, runtimeMode, { requireUsageVerified: false });
+    if (!model) continue;
+    // Room on an account the pool never moves this chat to is no use to it.
+    if (!isCurrent && (!movable || !advertised(provider, model))) continue;
+    const verdict = evaluateEligibility(provider, model, account, nowMs);
+    const out =
+      !verdict.ok && (verdict.reason === "cap_reached" || usageStillSpent(provider, model, nowMs));
+    if (!out) return false;
+    if (isCurrent) sawCurrent = true;
+  }
+  // A signed-out or missing account needs the user, whatever its peers have left.
+  return sawCurrent;
+}
+
 export type UsageAccountUnavailableReason =
   | "cap_reached"
   | "usage_stale"
@@ -491,16 +593,7 @@ export function selectUsageAccount(input: {
   // During the final recheck, current is already the prepared destination.
   const from = input.sourceInstanceId ?? current;
   const original = from === current ? source : pool.find((entry) => entry.instanceId === from);
-  const canSwitch =
-    original &&
-    original.auth.modelProvider === undefined &&
-    original.auth.modelProviderUnknown !== true &&
-    advertised(original, listedModel(original, selection.model)) &&
-    // Claude Fast Mode spends additional usage credits.
-    !(
-      original.driver === "claudeAgent" &&
-      selection.options?.some(({ id, value }) => id === "fastMode" && value === true)
-    );
+  const canSwitch = original !== undefined && canChangeAccount(original, selection);
 
   let best: { instanceId: ProviderInstanceId; reset: number } | undefined;
   let duplicateLogin = false;
@@ -563,19 +656,12 @@ export function selectUsageAccount(input: {
   const sourceModel = availableModel(source, selection, runtimeMode, {
     requireUsageVerified: false,
   });
-  const currentKnownBlocked =
-    source.accountUsage !== undefined &&
-    (readAccountUsageBlock(source.accountUsage, nowMs).state === "blocked" ||
-      source.accountUsage.limits.some((limit) => Boolean(limit.rateLimitReachedType)) ||
-      (sourceModel !== undefined &&
-        (isModelUsageNearLimit(source.accountUsage, sourceModel.name, nowMs, 100) ||
-          isModelUsageNearLimit(source.accountUsage, sourceModel.slug, nowMs, 100))));
   const currentAllowed =
     current === from &&
     !excluded?.includes(current) &&
     !hasConfiguredUsageCaps(currentAccount) &&
     sourceModel !== undefined &&
-    !currentKnownBlocked;
+    !usageSpent(source, sourceModel, nowMs);
   if (currentAllowed) {
     return { kind: "selected", instanceId: current, fallback: "usage_stale" };
   }

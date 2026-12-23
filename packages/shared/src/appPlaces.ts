@@ -2135,6 +2135,17 @@ const ROWS = [
     widensAgents: true,
   },
   {
+    id: "threads.usageSwitchBackups",
+    kind: "row",
+    parent: "threads.keepingGoing",
+    title: "Continue on another provider",
+    about:
+      "When no account of a thread's own provider has usage left, the thread goes on with the first of these that has room, starting from a recap.",
+    keywords: ["backup", "fallback", "usage limit", "switch provider", "recap"],
+    scope: "computer",
+    widensAgents: true,
+  },
+  {
     id: "threads.continueAfterUsageLimits",
     kind: "row",
     parent: "threads.keepingGoing",

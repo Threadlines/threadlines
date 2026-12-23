@@ -24,7 +24,7 @@ import {
 import { SystemWake } from "../../power/Services/SystemWake.ts";
 import { freshOrCurrentSnapshot } from "../../provider/freshProviderSnapshot.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
-import { readUsageSwitchAccounts, ServerSettingsService } from "../../serverSettings.ts";
+import { readUsageSwitchConfiguration, ServerSettingsService } from "../../serverSettings.ts";
 import { AnalyticsService } from "../../telemetry/Services/AnalyticsService.ts";
 import {
   ContinueAtResetSweeper,
@@ -165,16 +165,17 @@ const makeContinueAtResetSweeper = (options?: ContinueAtResetSweeperLiveOptions)
       providers: ReadonlyArray<ServerProvider>,
     ) => providers.find((candidate) => candidate.instanceId === entry.providerInstanceId);
 
-    /** Leave enrolled waits cancellable while the source or a compatible peer is still starting. */
+    /** Leave a wait cancellable while its login, or one it could move to, is still starting. */
     const awaitingInitialProbe = (entry: ProjectionThreadContinueAtReset) =>
       Effect.gen(function* () {
         if ((yield* Clock.monotonicTimeNanos) >= probeDeadline) return false;
-        const accounts = yield* readUsageSwitchAccounts(settings);
-        if (!accounts?.length) return false;
+        const config = yield* readUsageSwitchConfiguration(settings);
+        if ("blocked" in config) return false;
         return awaitingUsageProbe(
           entry.providerInstanceId,
-          accounts,
+          config.accounts,
           yield* providerRegistry.getProviders,
+          entry.continueAtReset.accountSwitch ? config.backups : [],
         );
       });
 
@@ -182,10 +183,12 @@ const makeContinueAtResetSweeper = (options?: ContinueAtResetSweeperLiveOptions)
     const stillWaiting = (entry: ProjectionThreadContinueAtReset) =>
       Effect.gen(function* () {
         if (!entry.continueAtReset.accountSwitch) {
-          const accounts = yield* readUsageSwitchAccounts(settings);
+          const config = yield* readUsageSwitchConfiguration(settings);
           if (
-            accounts &&
-            !accounts.some((account) => account.instanceId === entry.providerInstanceId)
+            !("blocked" in config) &&
+            ![...config.accounts, ...config.backups].some(
+              (login) => login.instanceId === entry.providerInstanceId,
+            )
           ) {
             return false;
           }

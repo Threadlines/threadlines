@@ -47,6 +47,10 @@
       "types": "./src/usageAccountSelection.ts",
       "import": "./src/usageAccountSelection.ts"
     },
+    "./usageBackupSelection": {
+      "types": "./src/usageBackupSelection.ts",
+      "import": "./src/usageBackupSelection.ts"
+    },
     "./preview": {
       "types": "./src/preview.ts",
       "import": "./src/preview.ts"

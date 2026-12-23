@@ -56,6 +56,7 @@ import {
 import {
   assistantMessageModel,
   currentAgentModel,
+  automaticSwitchSource,
   messageAgentModels,
   sentAgentModel,
 } from "./messageAgentModels.ts";
@@ -4737,11 +4738,13 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       // and delivery. Persist a switch as such so older servers don't grant
       // consent to retry at reset on the next failure. Proactive pre-send
       // switches on existing threads also record where they moved from so the
-      // transcript shows why the account changed.
+      // transcript shows why the account changed. So does a new thread that
+      // starts on a backup: its agent is not the one the user picked.
       const automaticSwitchFrom =
         usageRoute?.switched &&
         (command.trigger === "usageLimitReset" ||
           command.trigger === "serverRestart" ||
+          usageRoute.leaves !== undefined ||
           targetThread.messages.length > 0)
           ? usageRoute.binding?.sourceInstanceId
           : undefined;
@@ -4799,6 +4802,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
                     participantId,
                     modelSelection: messageModel,
                     ...(automaticSwitchFrom ? { automaticSwitchFrom } : {}),
+                    ...(usageRoute?.leaves ? { automaticSwitchFromModel: usageRoute.leaves } : {}),
                     ...(wait && wait.accountSwitch !== "only"
                       ? { resetAfterSwitch: wait.resetsAt }
                       : {}),
@@ -4995,10 +4999,12 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           messageId: command.message.messageId,
           ...(usageRoute?.binding ? { usageBinding: usageRoute.binding } : {}),
           // An automatic retry can find the target already prepared by a
-          // failed switch. Never pay a pending history debt with a recap.
-          ...(usageRoute?.switched ||
-          (usageRoute?.binding &&
-            (command.trigger === "usageLimitReset" || command.trigger === "serverRestart"))
+          // failed switch. Never pay a pending history debt with a recap,
+          // except on a backup the user listed: that one starts from a recap.
+          ...(!usageRoute?.binding?.handoff &&
+          (usageRoute?.switched ||
+            (usageRoute?.binding &&
+              (command.trigger === "usageLimitReset" || command.trigger === "serverRestart")))
             ? { requireSharedHistory: true as const }
             : {}),
           // The message carries a room backup until the provider accepts the turn.
@@ -7232,7 +7238,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       const cancelPreparedEvents: PlannedOrchestrationEvent[] = [];
       if (cancellingPreparedSwitch) {
         const startMsg = turnStartingMessage(thread, session);
-        const stamp = startMsg?.agentModels?.primary;
+        const restoredSelection = automaticSwitchSource(startMsg?.agentModels?.primary);
         cancelPreparedEvents.push(
           ...decideAgentChainStop(thread, base, command.createdAt, {
             holdsFamily: true,
@@ -7250,11 +7256,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             },
           });
         }
-        if (stamp?.automaticSwitchFrom) {
-          const restoredSelection = {
-            ...stamp.modelSelection,
-            instanceId: stamp.automaticSwitchFrom,
-          };
+        if (restoredSelection) {
           cancelPreparedEvents.push(
             {
               ...base(),
@@ -7374,6 +7376,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       if (command.restoreReset) {
         const session = thread.session;
         const stamp = message.agentModels?.primary;
+        const restoredSelection = automaticSwitchSource(stamp);
         const rearmSwitch = command.restoreReset.rearmSwitch;
         const resetsAt =
           stamp?.resetAfterSwitch ??
@@ -7381,13 +7384,21 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         const resetPassed =
           resetsAt !== undefined && Date.parse(resetsAt) <= Date.parse(command.createdAt);
         // Only the reactor can report a failure known to precede dispatch.
-        // Do not revive a cancelled wait or retry an ambiguous send.
+        // Do not revive a cancelled wait or retry an ambiguous send. A handoff
+        // to a backup may have closed the old conversation, so waiting to
+        // reopen it could never succeed: that failure shows with its Retry.
+        // The backup does not depend on that reset either, so a restart after
+        // it still tries the backup again.
+        const toBackup = stamp?.automaticSwitchFromModel !== undefined;
+        const lapsed = resetPassed && !toBackup;
         if (
           message.trigger !== "accountSwitch" ||
-          !stamp?.automaticSwitchFrom ||
+          !stamp ||
+          !restoredSelection ||
+          (!rearmSwitch && toBackup) ||
           !resetsAt ||
           (!rearmSwitch && resetPassed) ||
-          (rearmSwitch === "only" && resetPassed) ||
+          (rearmSwitch === "only" && lapsed) ||
           !session ||
           !preparingAccountSwitch(thread) ||
           turnStartingMessage(thread, session)?.id !== command.messageId ||
@@ -7414,15 +7425,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             occurredAt: command.createdAt,
             commandId: command.commandId,
           });
-        const restoredSelection = {
-          ...stamp.modelSelection,
-          instanceId: stamp.automaticSwitchFrom,
-        };
-        const shouldRearmSwitch = rearmSwitch !== undefined && !resetPassed;
+        const shouldRearmSwitch = rearmSwitch !== undefined && !lapsed;
         const restoredLimit: OrchestrationSessionUsageLimit = {
           window: session.lastErrorUsageLimit?.window ?? "other",
           resetsAt,
-          retryInstanceId: stamp.automaticSwitchFrom,
+          retryInstanceId: restoredSelection.instanceId,
           ...(shouldRearmSwitch ? { pendingSwitch: rearmSwitch } : {}),
         };
         return [

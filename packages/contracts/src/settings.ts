@@ -1057,13 +1057,16 @@ export const UsageSwitchAccount = Schema.Struct({
 });
 export type UsageSwitchAccount = typeof UsageSwitchAccount.Type;
 
-const UsageSwitchAccounts = Schema.Array(UsageSwitchAccount).check(
-  Schema.makeFilter((accounts) =>
-    new Set(accounts.map((account) => account.instanceId)).size === accounts.length
+const eachAccountOnce = Schema.makeFilter(
+  (rows: ReadonlyArray<{ readonly instanceId: ProviderInstanceId }>) =>
+    new Set(rows.map((row) => row.instanceId)).size === rows.length
       ? true
       : "Choose each account only once.",
-  ),
 );
+
+const UsageSwitchAccounts = Schema.Array(UsageSwitchAccount).check(eachAccountOnce);
+
+const UsageSwitchBackups = Schema.Array(ModelSelection).check(eachAccountOnce);
 
 export const SourceControlWritingStyleOverride = Schema.Struct({
   mode: SourceControlWritingStyleMode,
@@ -1520,6 +1523,11 @@ export const ServerSettings = Schema.Struct({
   /** Account IDs on this computer. Empty keeps manual selection and existing reset behavior. */
   usageSwitchAccounts: UsageSwitchAccounts.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   /**
+   * Where a chat goes, in order, once no account of its own provider has room.
+   * A backup starts from a recap of the chat. Empty never leaves the provider.
+   */
+  usageSwitchBackups: UsageSwitchBackups.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  /**
    * A turn the user started that a server restart (quit, update, crash) cut
    * off continues by itself when the server starts again, unless it waited on
    * the user or restarts keep cutting it off. Read at startup. Never chosen: on.
@@ -1800,6 +1808,7 @@ export const ServerSettingsPatch = Schema.Struct({
   opencodeMeteredSuggestions: Schema.optionalKey(Schema.Boolean),
   continueAfterUsageLimits: Schema.optionalKey(Schema.Boolean),
   usageSwitchAccounts: Schema.optionalKey(UsageSwitchAccounts),
+  usageSwitchBackups: Schema.optionalKey(UsageSwitchBackups),
   continueAfterRestart: Schema.optionalKey(Schema.Boolean),
   enableCommandRequests: Schema.optionalKey(Schema.Boolean),
   startAgentsWhileTyping: Schema.optionalKey(Schema.Boolean),

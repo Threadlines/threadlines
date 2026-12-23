@@ -1,5 +1,6 @@
-import { InfoIcon, PlusIcon, XIcon } from "lucide-react";
+import { ArrowUpIcon, InfoIcon, PlusIcon, XIcon } from "lucide-react";
 import {
+  ACP_REGISTRY_DRIVER_KIND,
   type ClaudeWorkflowSize,
   type ModelSelection,
   type NewThreadRoomAgent,
@@ -94,6 +95,7 @@ export function ThreadsSettingsPanel({ surface = "full" }: { surface?: "full" | 
 
       <SettingsSection place="threads.keepingGoing" description={computerNote}>
         <UsageSwitchAccountsRow />
+        <UsageSwitchBackupsRow />
         <ContinueAfterUsageLimitsRow />
         <ContinueAfterRestartRow />
         <StartAgentsWhileTypingRow />
@@ -240,6 +242,46 @@ export function NewThreadAgentRow() {
   );
 }
 
+/** A list's add button: the model picked in it joins the list. */
+function AddModelButton({
+  label,
+  instanceEntries,
+  disabled = false,
+  onAdd,
+}: {
+  label: string;
+  /** The accounts to pick from. With none, there is nothing to add. */
+  instanceEntries: ReturnType<typeof deriveDisplayProviderInstanceEntries>;
+  disabled?: boolean;
+  onAdd: (selection: ModelSelection) => void;
+}) {
+  const settings = useSettings();
+  const serverProviders = useServerProviders();
+  // Where the picker opens: a provider that is turned on.
+  const firstInstanceId = (instanceEntries.find((entry) => entry.enabled) ?? instanceEntries[0])
+    ?.instanceId;
+  if (firstInstanceId === undefined) return null;
+  return (
+    <ProviderModelPicker
+      activeInstanceId={firstInstanceId}
+      model=""
+      lockedProvider={null}
+      instanceEntries={instanceEntries}
+      modelOptionsByInstance={getCustomModelOptionsByInstance(settings, serverProviders)}
+      disabled={disabled}
+      triggerVariant="outline"
+      triggerClassName="min-w-0 max-w-none shrink-0 text-foreground/90 hover:text-foreground"
+      triggerContent={
+        <span className="flex items-center gap-1.5">
+          <PlusIcon aria-hidden="true" className="size-3.5" />
+          <span>{label}</span>
+        </span>
+      }
+      onInstanceModelChange={(instanceId, model) => onAdd(createModelSelection(instanceId, model))}
+    />
+  );
+}
+
 /** The agents every new thread starts with, beside its own. */
 export function NewThreadRoomRow() {
   const settings = useSettings();
@@ -248,9 +290,6 @@ export function NewThreadRoomRow() {
   const instanceEntries = deriveDisplayProviderInstanceEntries(serverProviders);
   const roomsOn = roomsEnabledFor(settings);
   const agents = settings.newThreadRoomAgents;
-  // Where the picker opens: a provider that is turned on.
-  const firstInstanceId = (instanceEntries.find((entry) => entry.enabled) ?? instanceEntries[0])
-    ?.instanceId;
   const write = (next: ReadonlyArray<NewThreadRoomAgent>) =>
     updateSettings({ newThreadRoomAgents: [...next] });
   const replaceAt = (index: number, agent: NewThreadRoomAgent) =>
@@ -270,27 +309,12 @@ export function NewThreadRoomRow() {
         ) : null
       }
       control={
-        firstInstanceId !== undefined ? (
-          <ProviderModelPicker
-            activeInstanceId={firstInstanceId}
-            model=""
-            lockedProvider={null}
-            instanceEntries={instanceEntries}
-            modelOptionsByInstance={getCustomModelOptionsByInstance(settings, serverProviders)}
-            disabled={!roomsOn}
-            triggerVariant="outline"
-            triggerClassName="min-w-0 max-w-none shrink-0 text-foreground/90 hover:text-foreground"
-            triggerContent={
-              <span className="flex items-center gap-1.5">
-                <PlusIcon aria-hidden="true" className="size-3.5" />
-                <span>Add agent</span>
-              </span>
-            }
-            onInstanceModelChange={(instanceId, model) =>
-              write([...agents, { modelSelection: createModelSelection(instanceId, model) }])
-            }
-          />
-        ) : null
+        <AddModelButton
+          label="Add agent"
+          instanceEntries={instanceEntries}
+          disabled={!roomsOn}
+          onAdd={(modelSelection) => write([...agents, { modelSelection }])}
+        />
       }
     >
       <div className={roomsOn ? "pt-1.5 pb-2.5" : "pointer-events-none pt-1.5 pb-2.5 opacity-50"}>
@@ -359,6 +383,118 @@ export function NewThreadRoomRow() {
             <p className="flex items-center gap-1.5 pt-1.5 text-[11.5px] text-muted-foreground">
               <InfoIcon aria-hidden="true" className="size-3 shrink-0" />
               Threads that start with other agents can't be reverted.
+            </p>
+          </>
+        )}
+      </div>
+    </SettingsRow>
+  );
+}
+
+/** Where a thread goes, in order, once no account of its own provider has usage left. */
+export function UsageSwitchBackupsRow() {
+  const settings = useSettings();
+  const { updateSettings } = useUpdateSettings();
+  const serverProviders = useServerProviders();
+  // A community agent's sign-in can't be verified, so the server never moves a thread to one.
+  const instanceEntries = deriveDisplayProviderInstanceEntries(serverProviders).filter(
+    (entry) => entry.driverKind !== ACP_REGISTRY_DRIVER_KIND,
+  );
+  const backups = settings.usageSwitchBackups;
+  // Each account is listed once, so a picker leaves out the ones other rows hold.
+  const unlisted = instanceEntries.filter(
+    (entry) => !backups.some((backup) => backup.instanceId === entry.instanceId),
+  );
+  const write = (next: ReadonlyArray<ModelSelection>) =>
+    updateSettings({ usageSwitchBackups: [...next] });
+
+  return (
+    <SettingsRow
+      place="threads.usageSwitchBackups"
+      resetAction={
+        backups.length > 0 ? (
+          <SettingResetButton label="other providers" onClick={() => write([])} />
+        ) : null
+      }
+      control={
+        <AddModelButton
+          label="Add backup"
+          instanceEntries={unlisted.filter((entry) => entry.enabled)}
+          onAdd={(backup) => write([...backups, backup])}
+        />
+      }
+    >
+      <div className="pt-1.5 pb-2.5">
+        {backups.length === 0 ? (
+          <p className="py-1 text-[12.5px] text-muted-foreground">
+            No other providers. Threads stay on their own.
+          </p>
+        ) : (
+          <>
+            <ol className="divide-y divide-group-divider" aria-label="Backups, first choice first">
+              {backups.map((backup, index) => {
+                const unusable = unusableDefaultNote(
+                  serverProviders,
+                  backup,
+                  "Threads skip it until it's back.",
+                );
+                return (
+                  <li key={backup.instanceId} className="flex flex-col gap-0.5 py-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        aria-hidden="true"
+                        className="w-4 shrink-0 text-[12.5px] text-muted-foreground tabular-nums"
+                      >
+                        {index + 1}
+                      </span>
+                      <ModelSelectionControl
+                        variant="ghost"
+                        selection={backup}
+                        settings={settings}
+                        serverProviders={serverProviders}
+                        instanceEntries={instanceEntries.filter(
+                          (entry) =>
+                            entry.instanceId === backup.instanceId || unlisted.includes(entry),
+                        )}
+                        onSelectionChange={(next) => write(backups.with(index, next))}
+                      />
+                      <div className="ms-auto flex shrink-0 items-center gap-0.5">
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          className="text-muted-foreground hover:text-foreground"
+                          aria-label={`Move backup ${index + 1} up`}
+                          disabled={index === 0}
+                          onClick={() =>
+                            write(backups.toSpliced(index, 1).toSpliced(index - 1, 0, backup))
+                          }
+                        >
+                          <ArrowUpIcon className="size-3.5" />
+                        </Button>
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          className="text-muted-foreground hover:text-foreground"
+                          aria-label={`Remove backup ${index + 1}`}
+                          onClick={() => write(backups.toSpliced(index, 1))}
+                        >
+                          <XIcon className="size-3.5" />
+                        </Button>
+                      </div>
+                    </div>
+                    {unusable ? (
+                      <p className="ps-7.5 text-[11.5px] text-muted-foreground">{unusable}</p>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ol>
+            <p className="flex items-start gap-1.5 pt-1.5 text-[11.5px] text-muted-foreground">
+              <InfoIcon aria-hidden="true" className="mt-0.5 size-3 shrink-0" />
+              Only threads on an account listed here or chosen above move, and they stay on the new
+              provider.
             </p>
           </>
         )}

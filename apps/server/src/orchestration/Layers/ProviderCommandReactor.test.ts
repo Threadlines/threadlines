@@ -3206,13 +3206,29 @@ describe("ProviderCommandReactor", () => {
         skills: [],
       };
     };
+    const backup = createModelSelection(ProviderInstanceId.make("claudeAgent"), "claude-opus-4-6");
+    /** A login of another provider, which shares no history with the enrolled accounts. */
+    const backupReading = (usedPercent = 25): ServerProvider => {
+      const login = reading(backup.instanceId, usedPercent);
+      return {
+        ...login,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        continuation: { groupKey: "claude:home:/shared-claude" },
+        accountUsage: { ...login.accountUsage!, source: "claude-oauth-usage" },
+        models: [{ slug: backup.model, name: "Claude", isCustom: false, capabilities: null }],
+      };
+    };
     const enrolled = (
       providers = [reading(primary), reading(alternate.instanceId)],
       beforeThreadRead?: () => Effect.Effect<void>,
+      usageSwitchBackups: readonly ModelSelection[] = [],
+      usageSwitchAccounts = accounts,
+      seedUnavailable = false,
     ) =>
       createHarness({
-        serverSettings: { usageSwitchAccounts: accounts },
+        serverSettings: { usageSwitchAccounts, usageSwitchBackups },
         getProviders: () => providers,
+        seedUnavailable: () => seedUnavailable,
         ...(beforeThreadRead ? { beforeThreadRead } : {}),
       });
 
@@ -3785,21 +3801,24 @@ describe("ProviderCommandReactor", () => {
     });
 
     const restartDuringProbe = async (
-      pending: "source" | "peer",
+      pending: "source" | "peer" | "backup",
       beforeThreadRead?: () => Effect.Effect<void>,
+      usedAtRestart = 25,
     ) => {
       const clockScope = await Effect.runPromise(Scope.make());
       onTestFinished(() => Effect.runPromise(Scope.close(clockScope, Exit.void)));
       const clock = await Effect.runPromise(TestClock.make().pipe(Scope.provide(clockScope)));
       await Effect.runPromise(clock.setTime(Date.now()));
       const advance = (duration: Duration.Input) => Effect.runPromise(clock.adjust(duration));
-      const providers = [reading(primary), reading(alternate.instanceId, 25, 22)];
+      const ready = pending === "backup" ? backupReading() : reading(alternate.instanceId, 25, 22);
+      const providers = [reading(primary), ready];
       const index = pending === "source" ? 0 : 1;
       const recovery = Effect.runSync(Deferred.make<Fiber.Fiber<unknown, unknown>>());
       const { harness, threadId } = await restartHarness({
         settingOn: true,
         restartClock: clock,
-        usageSwitchAccounts: pending === "source" ? accounts.slice(0, 1) : accounts,
+        usageSwitchAccounts: pending === "peer" ? accounts : accounts.slice(0, 1),
+        usageSwitchBackups: pending === "backup" ? [backup] : [],
         getProviders: () => providers,
         beforeThreadRead: () =>
           Effect.gen(function* () {
@@ -3811,8 +3830,9 @@ describe("ProviderCommandReactor", () => {
             if (beforeThreadRead) yield* beforeThreadRead();
           }),
         beforeRestart: () => {
+          providers[0] = reading(primary, usedAtRestart);
           providers[index] = {
-            ...reading(providers[index]!.instanceId),
+            ...providers[index]!,
             installed: false,
             status: "warning",
             statusReason: "provider_probe_pending",
@@ -3821,7 +3841,8 @@ describe("ProviderCommandReactor", () => {
         },
       });
       const finishProbe = () => {
-        providers[index] = reading(providers[index]!.instanceId, 25, 8);
+        providers[index] =
+          pending === "backup" ? ready : reading(providers[index]!.instanceId, 25, 8);
       };
       const awaitRecovery = () =>
         Effect.runPromise(
@@ -3885,6 +3906,33 @@ describe("ProviderCommandReactor", () => {
         expect(harness.seedBuildInputs).toHaveLength(0);
       },
     );
+
+    it("continues on a backup that was still starting when the turn's account has no room", async () => {
+      const { harness, threadId, finishProbe, advance } = await restartDuringProbe(
+        "backup",
+        undefined,
+        100,
+      );
+      finishProbe();
+
+      await advance("1 second");
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1, 3_000);
+
+      expect(harness.sendTurn.mock.calls[0]?.[0]).toMatchObject({
+        threadId,
+        modelSelection: backup,
+      });
+    });
+
+    it("continues at once on an account with room while a backup is still starting", async () => {
+      const { harness } = await restartDuringProbe("backup");
+
+      await waitFor(() => harness.startSession.mock.calls.length === 1, 3_000);
+
+      expect(harness.startSession.mock.calls[0]?.[1]).toMatchObject({
+        providerInstanceId: primary,
+      });
+    });
 
     it("leaves a newer message in charge while an enrolled restart waits for a probe", async () => {
       const { harness, threadId, finishProbe, awaitRecovery, advance } =
@@ -4004,9 +4052,22 @@ describe("ProviderCommandReactor", () => {
       },
     );
 
-    const pendingSwitch = async (retry = true, beforeThreadRead?: () => Effect.Effect<void>) => {
-      const providers = [reading(primary), reading(alternate.instanceId, 25, 22)];
-      const harness = await enrolled(providers, beforeThreadRead);
+    const pendingSwitch = async (
+      retry = true,
+      beforeThreadRead?: () => Effect.Effect<void>,
+      spare = reading(alternate.instanceId, 25, 22),
+      backups: readonly ModelSelection[] = [],
+      included = accounts,
+      seedUnavailable = false,
+    ) => {
+      const providers = [reading(primary), spare];
+      const harness = await enrolled(
+        providers,
+        beforeThreadRead,
+        backups,
+        included,
+        seedUnavailable,
+      );
       const threadId = ThreadId.make("thread-1");
       const createdAt = new Date().toISOString();
       const resetsAt = new Date(Date.now() + 13 * 3_600_000).toISOString();
@@ -4617,13 +4678,215 @@ describe("ProviderCommandReactor", () => {
       expect((await projectedSession(harness, fork))?.lastError).toContain("full conversation");
     });
 
-    it("re-arms a preparing automatic switch cut off by a server restart", async () => {
-      const providers = [reading(primary, 25), reading(alternate.instanceId, 25, 22)];
+    describe("a listed backup on another provider", () => {
+      const pendingHandoff = (seedUnavailable = false) =>
+        pendingSwitch(true, undefined, backupReading(), [backup], accounts, seedUnavailable);
+
+      it("starts from a recap and gets the message", async () => {
+        const { harness, fire } = await pendingHandoff();
+
+        await fire();
+        await harness.drain();
+
+        expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+          providerInstanceId: backup.instanceId,
+        });
+        expect(harness.startSession.mock.calls[1]?.[1]).not.toHaveProperty("resumePolicy");
+        expect(harness.seedBuildInputs).toHaveLength(1);
+        expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({ modelSelection: backup });
+      });
+
+      it("never starts without the recap", async () => {
+        const { harness, fire } = await pendingHandoff(true);
+
+        await fire();
+        await harness.drain();
+
+        expect(harness.startSession).toHaveBeenCalledTimes(1);
+        expect((await projectedSession(harness))?.lastError).toContain("recap");
+      });
+
+      it.each([
+        { live: { pendingBackgroundTaskCount: 1 }, reason: "background work" },
+        { live: { activeTurnId: asTurnId("live-agent-turn") }, reason: "current turn" },
+      ])("leaves a live agent alone while it still has its $reason", async ({ live, reason }) => {
+        const { harness, fire } = await pendingHandoff();
+        harness.runtimeSessions[0] = { ...harness.runtimeSessions[0]!, ...live };
+
+        await fire();
+        await harness.drain();
+
+        expect(harness.startSession).toHaveBeenCalledTimes(1);
+        expect((await projectedSession(harness))?.lastError).toContain(reason);
+      });
+
+      it.each([
+        { reason: "recap", seedUnavailable: true, live: {} },
+        {
+          reason: "background work",
+          seedUnavailable: false,
+          live: { pendingBackgroundTaskCount: 1 },
+        },
+      ])("checks again on Retry after the $reason held it back", async (held) => {
+        const { harness, threadId, fire } = await pendingHandoff(held.seedUnavailable);
+        harness.runtimeSessions[0] = { ...harness.runtimeSessions[0]!, ...held.live };
+        await fire();
+        await harness.drain();
+
+        await Effect.runPromise(
+          harness.engine.dispatch({
+            type: "thread.turn.retry",
+            commandId: CommandId.make("retry-handoff"),
+            threadId,
+            createdAt: new Date().toISOString(),
+          }),
+        );
+        await harness.drain();
+
+        expect(harness.startSession).toHaveBeenCalledTimes(1);
+        expect((await projectedSession(harness))?.lastError).toContain(held.reason);
+      });
+
+      it.each<{
+        readonly change: string;
+        readonly apply: (pending: Awaited<ReturnType<typeof pendingHandoff>>) => unknown;
+      }>([
+        {
+          change: "runs out",
+          apply: ({ providers }) => {
+            providers[1] = backupReading(100);
+          },
+        },
+        {
+          change: "leaves the list",
+          apply: ({ harness }) => harness.updateServerSettings({ usageSwitchBackups: [] }),
+        },
+        {
+          change: "is still listed but the chat's own login is not",
+          apply: ({ harness }) =>
+            harness.updateServerSettings({
+              usageSwitchAccounts: accounts.filter(({ instanceId }) => instanceId !== primary),
+            }),
+        },
+        {
+          change: "changes login",
+          apply: ({ providers }) => {
+            providers[1] = {
+              ...backupReading(),
+              auth: { status: "authenticated", email: "changed@example.invalid" },
+            };
+          },
+        },
+      ])("gets nothing when it $change during startup", async ({ apply }) => {
+        const pending = await pendingHandoff();
+        const { harness, fire } = pending;
+        const start = harness.startSession.getMockImplementation()!;
+        harness.startSession.mockImplementationOnce((key, input) =>
+          start(key, input).pipe(Effect.tap(() => Effect.promise(async () => apply(pending)))),
+        );
+
+        await fire();
+        await harness.drain();
+
+        expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+        const session = await projectedSession(harness);
+        expect(session?.lastError).toContain("Check Usage");
+        // The old conversation may be closed, so no wait for the reset is left behind.
+        expect(session?.continueAtReset ?? null).toBeNull();
+      });
+    });
+
+    it("reopens the chat on an included account when its own login is only a backup", async () => {
+      const spare = reading(alternate.instanceId, 25, 22);
+      const own = createModelSelection(primary, alternate.model);
+      const { harness, fire } = await pendingSwitch(
+        true,
+        undefined,
+        spare,
+        [own],
+        accounts.filter(({ instanceId }) => instanceId !== primary),
+      );
+      nextStart(harness, { resumed: true });
+
+      await fire();
+      await harness.drain();
+
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        modelSelection: alternate,
+        requireSharedHistory: true,
+      });
+      expect(harness.seedBuildInputs).toHaveLength(0);
+    });
+
+    it.each([
+      // Each row reads the login after the clock has moved, so a reading is a new one.
+      { usage: "a new reading", login: () => reading(primary) },
+      { usage: "no reading", login: () => ({ ...reading(primary), accountUsage: undefined }) },
+    ])("returns to a login that is only a backup after its reset, with $usage", async (row) => {
+      const own = createModelSelection(primary, alternate.model);
+      const { providers, harness, threadId, fire } = await pendingSwitch(
+        true,
+        undefined,
+        reading(alternate.instanceId, 25, 22),
+        [own],
+        accounts.filter(({ instanceId }) => instanceId !== primary),
+      );
+      // The included account reaches its cap while it starts, so the chat waits for the reset.
+      const start = harness.startSession.getMockImplementation()!;
+      harness.startSession.mockImplementationOnce((key, input) =>
+        start(key, input).pipe(
+          Effect.map((session) => {
+            providers[1] = reading(alternate.instanceId, 90);
+            return { ...session, resumed: true };
+          }),
+        ),
+      );
+      await fire();
+      await harness.drain();
+      const waiting = (await projectedSession(harness))!;
+      const due = waiting.continueAtReset!.at;
+      vi.useFakeTimers({ toFake: ["Date"], now: new Date(due) });
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      providers[0] = row.login();
+      providers[1] = reading(alternate.instanceId, 90);
+      nextStart(harness, { resumed: true });
+
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.continue-at-reset.fire",
+          commandId: CommandId.make("fire-reset-on-backup"),
+          threadId,
+          lastErrorAt: waiting.lastErrorAt!,
+          messageId: asMessageId("continue-on-backup"),
+          createdAt: due,
+        }),
+      );
+      await harness.drain();
+
+      expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+        modelSelection: own,
+        requireSharedHistory: true,
+      });
+    });
+
+    it.each([
+      {
+        target: "an account with the same history",
+        spare: reading(alternate.instanceId, 25, 22),
+        backups: [],
+        rearmed: "orReset",
+      },
+      { target: "a listed backup", spare: backupReading(), backups: [backup], rearmed: "only" },
+    ])("re-arms a switch to $target cut off by a server restart", async (scenario) => {
+      const { spare, backups, rearmed } = scenario;
+      const providers = [reading(primary, 25), spare];
       const threadId = ThreadId.make("thread-cut-switch");
       const now = new Date().toISOString();
       const resetsAt = new Date(Date.now() + 13 * 3_600_000).toISOString();
       const harness = await createHarness({
-        serverSettings: { usageSwitchAccounts: accounts },
+        serverSettings: { usageSwitchAccounts: accounts, usageSwitchBackups: backups },
         getProviders: () => providers,
         beforeStart: (engine) =>
           Effect.gen(function* () {
@@ -4700,19 +4963,25 @@ describe("ProviderCommandReactor", () => {
         id: "msg-cut-switch-auto",
         notSent: true,
       });
-      expect(thread?.session?.lastErrorUsageLimit?.pendingSwitch).toBe("orReset");
-      expect(thread?.modelSelection.instanceId).toBe(primary);
+      expect(thread?.session?.lastErrorUsageLimit?.pendingSwitch).toBe(rearmed);
+      expect(thread?.modelSelection).toEqual(createModelSelection(primary, alternate.model));
     });
 
     it("aborts a preparing automatic switch on Cancel or Stop-and-move-now after alternate binds, while Move-when-done lets turns finish", async () => {
       const threadId = ThreadId.make("thread-1");
-      for (const action of ["cancel", "stop-now"] as const) {
-        const providers = [reading(primary), reading(alternate.instanceId, 25, 22)];
+      const original = createModelSelection(primary, alternate.model);
+      const peer = reading(alternate.instanceId, 25, 22);
+      for (const { action, spare, backups, left } of [
+        { action: "cancel", spare: peer, backups: [], left: original },
+        { action: "stop-now", spare: peer, backups: [], left: alternate },
+        { action: "cancel", spare: backupReading(), backups: [backup], left: original },
+      ] as const) {
+        const providers = [reading(primary), spare];
         let harnessRef: Awaited<ReturnType<typeof createHarness>> | undefined;
         let triggered = false;
         const limitNow = new Date().toISOString();
         const harness = await createHarness({
-          serverSettings: { usageSwitchAccounts: accounts },
+          serverSettings: { usageSwitchAccounts: accounts, usageSwitchBackups: backups },
           getProviders: () => providers,
           checkpointStoreOverrides: {
             captureCheckpoint: () =>
@@ -4805,6 +5074,8 @@ describe("ProviderCommandReactor", () => {
         await harness.drain();
         expect(triggered).toBe(true);
         expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+        const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId);
+        expect(thread?.modelSelection).toEqual(left);
       }
 
       // Move-when-done landing during preparation must NOT abort an ordinary send.
@@ -11417,6 +11688,7 @@ describe("ProviderCommandReactor", () => {
     waitingOnApproval,
     choice,
     usageSwitchAccounts,
+    usageSwitchBackups,
     getProviders,
     beforeRestart,
     restartClock,
@@ -11426,6 +11698,7 @@ describe("ProviderCommandReactor", () => {
     waitingOnApproval?: boolean;
     choice?: boolean | undefined;
     usageSwitchAccounts?: ServerSettingsPatch["usageSwitchAccounts"];
+    usageSwitchBackups?: ServerSettingsPatch["usageSwitchBackups"];
     getProviders?: () => readonly ServerProvider[];
     beforeRestart?: () => void;
     restartClock?: Clock.Clock;
@@ -11438,6 +11711,7 @@ describe("ProviderCommandReactor", () => {
       serverSettings: {
         continueAfterRestart: settingOn,
         ...(usageSwitchAccounts ? { usageSwitchAccounts } : {}),
+        ...(usageSwitchBackups ? { usageSwitchBackups } : {}),
       },
       ...(getProviders ? { getProviders } : {}),
       ...(restartClock ? { restartClock } : {}),

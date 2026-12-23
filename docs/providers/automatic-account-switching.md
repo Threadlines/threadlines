@@ -41,6 +41,41 @@ will spend before the next usage reading.
   spent blindly. A stale-usage refusal triggers a background refresh automatically so you can
   retry in a moment, or pick another account manually.
 
+## Continue on another provider
+
+Accounts that share chat history keep the same model and conversation. When all of them are
+out, a thread can go on with a different provider instead of waiting for a reset. This is off
+until you list one. While one of those accounts is still starting, a new message asks you to
+retry in a moment instead of moving the thread.
+
+1. Open **Settings → Threads → Keeping going → Continue on another provider**.
+2. Choose **Add backup** and pick a model. Each account can be listed once.
+3. Put your first choice at the top with **Move up**.
+
+Threadlines goes down the list and uses the first backup that has room. The new agent starts
+from a recap of the thread, as when you pick another provider yourself, so some detail of the
+earlier work can be lost. The transcript marks the message **Automatic switch to a backup**.
+
+- **Which threads move.** Only a thread on an account you listed as a backup or chose under
+  **Switch accounts automatically**. An account in the second list also moves a thread before
+  a send, when a cap or a limit leaves it no room. One that is only a backup moves it once a
+  limit with a known reset stops a turn.
+- **Its own accounts come first.** Threadlines tries every account chosen under **Switch
+  accounts automatically** that shares the thread's history before it looks at the backups. A
+  backup that shares the history but isn't chosen there is skipped.
+- **Caps still hold.** A backup you also chose under **Switch accounts automatically** keeps
+  its caps, and the account in its group that resets first is used.
+- **Usage it can't see.** Some providers report no usage. Threadlines tries such a backup
+  unless a reading says it is out. Accounts it knows are billed per use are never picked, but
+  it can't tell this for every provider: check that an OpenCode model is one you want used.
+- **Community agents stay out.** Threadlines can't verify their sign-in, so they can't be
+  added as backups.
+- **It stays there.** A thread doesn't return to its first provider when that provider's limit
+  resets. List that provider too if threads may go back when the backup runs out.
+
+Rooms, scheduled runs and threads with an unfinished goal stay on their provider. So does a
+thread that is busy, such as one with an open approval.
+
 ## When a turn hits a limit
 
 If the provider reports a usage limit with a known reset, Threadlines tries another eligible
@@ -48,10 +83,11 @@ selected account right away, at most once per account in that sequence, even acr
 Stop, **Cancel automatic switch**, a new message, or moving the thread cancels a pending or
 preparing switch. **Continue at reset** stays independent.
 
-With **Continue at reset** on, a switch that fails before sending can still wait for the
-original reset. If a retry comes due and usage is stale or still at a cap, Threadlines
-checks again in five minutes. At startup it gives selected accounts up to 90 seconds to
-finish their first usage checks.
+With **Continue at reset** on, a switch between accounts that fails before sending can still
+wait for the original reset. A move to another provider that fails while starting shows the
+error with **Retry** instead. If a retry comes due and usage is stale, or still at a cap with no
+backup that has room, Threadlines checks again in five minutes. At startup it gives selected
+accounts and backups up to 90 seconds to finish their first usage checks.
 
 Switching applies to single-agent conversations, including compatible local child requests.
 It leaves rooms, active goals, scheduled runs, outside requests and threads awaiting a

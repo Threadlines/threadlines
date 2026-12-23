@@ -10,6 +10,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ScheduledTaskId,
   ThreadId,
   ThreadMoveId,
   ThreadMoveRequestId,
@@ -701,6 +702,7 @@ const routing = (used = 89, hours = 13): UsageRoutingSnapshot => {
       { instanceId: primary },
       { instanceId: alternate, capPercent: 90, modelCaps: { Fable: 90 } },
     ],
+    backups: [],
     providers: [primary, alternate].map((instanceId) => {
       const usedPercent = instanceId === primary ? 40 : used;
       const weekly = {
@@ -734,6 +736,35 @@ const routing = (used = 89, hours = 13): UsageRoutingSnapshot => {
         skills: [],
       };
     }),
+  };
+};
+
+/** `routing` with an included Codex login at 40% of its week, which is also the listed backup. */
+const pooled = (capPercent: number): UsageRoutingSnapshot => {
+  const snapshot = routing();
+  const login = snapshot.providers[0]!;
+  const { secondary } = login.accountUsage!.limits[0]!;
+  const instanceId = ProviderInstanceId.make("codex");
+  return {
+    ...snapshot,
+    accounts: [...snapshot.accounts, { instanceId, capPercent }],
+    backups: [{ instanceId, model: "gpt-5.5" }],
+    providers: [
+      ...snapshot.providers,
+      {
+        ...login,
+        accountUsage: {
+          source: "codex-rate-limits",
+          checkedAt: now,
+          limits: [secondary ? { secondary } : {}],
+        },
+        instanceId,
+        driver: ProviderDriverKind.make("codex"),
+        continuation: { groupKey: "codex-home" },
+        auth: { status: "authenticated", email: "codex@example.invalid" },
+        models: [{ slug: "gpt-5.5", name: "GPT-5.5", isCustom: false, capabilities: null }],
+      },
+    ],
   };
 };
 
@@ -1045,6 +1076,392 @@ describe("decider continue at reset", () => {
     expect(
       firstSend.readModel.threads[0]?.messages.at(-1)?.agentModels?.primary?.automaticSwitchFrom,
     ).toBeUndefined();
+  });
+
+  describe("a listed backup on another provider", () => {
+    const codex = ProviderInstanceId.make("codex");
+    const original = makeThread().modelSelection;
+    const backup = { instanceId: codex, model: "gpt-5.5" };
+    const cap = { instanceId: primary, capPercent: 40 };
+    /** Codex has room and reports no usage. `used` decides whether the second Claude login has. */
+    const withBackup = (used = 90): UsageRoutingSnapshot => {
+      const snapshot = routing(used);
+      const { accountUsage: _usage, ...login } = snapshot.providers[0]!;
+      return {
+        ...snapshot,
+        accounts: [cap, snapshot.accounts[1]!],
+        backups: [backup],
+        providers: [
+          ...snapshot.providers,
+          {
+            ...login,
+            instanceId: codex,
+            driver: ProviderDriverKind.make("codex"),
+            continuation: { groupKey: "codex-home" },
+            auth: { status: "authenticated", email: "codex@example.invalid" },
+            models: [{ slug: "gpt-5.5", name: "GPT-5.5", isCustom: false, capabilities: null }],
+          },
+        ],
+      };
+    };
+    const startOf = (events: ReadonlyArray<{ type: string; payload: unknown }>) =>
+      events.find((event) => event.type === "thread.turn-start-requested")?.payload;
+    const existing = makeReadModel(typed(makeThread()));
+    /** Every reading is an hour old, and every window still has its reset ahead. */
+    const aged = (snapshot: UsageRoutingSnapshot): UsageRoutingSnapshot => ({
+      ...snapshot,
+      nowMs: snapshot.nowMs + 3_600_000,
+    });
+    /** The chat's own login is only a backup. */
+    const onlyBackups = (snapshot = withBackup()): UsageRoutingSnapshot => ({
+      ...snapshot,
+      accounts: [],
+      backups: [original, backup],
+    });
+    /** The other Claude login is still starting, so what it has left is unknown. */
+    const starting = (snapshot = withBackup()): UsageRoutingSnapshot => ({
+      ...snapshot,
+      providers: snapshot.providers.map((provider) =>
+        provider.instanceId === alternate
+          ? { ...provider, status: "warning", statusReason: "provider_probe_pending" }
+          : provider,
+      ),
+    });
+    const goal = (status: "paused" | "blocked" | "complete"): OrchestrationThread["goal"] => ({
+      threadId,
+      objective: "Finish the tests",
+      status,
+      tokenBudget: null,
+      tokensUsed: 10,
+      timeUsedSeconds: 2,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    it("takes a send once every account of the chat's provider is at its cap", async () => {
+      const { events, readModel } = await run(existing, send, withBackup());
+
+      expect(startOf(events)).toMatchObject({
+        modelSelection: backup,
+        usageBinding: { sourceInstanceId: primary, handoff: true },
+      });
+      expect(startOf(events)).not.toHaveProperty("requireSharedHistory");
+      expect(readModel.threads[0]?.messages.at(-1)?.agentModels?.primary).toMatchObject({
+        modelSelection: backup,
+        automaticSwitchFrom: primary,
+        automaticSwitchFromModel: original,
+      });
+    });
+
+    it("waits while another account of the chat's provider has room", async () => {
+      const { events } = await run(existing, send, withBackup(89));
+
+      expect(startOf(events)).toMatchObject({
+        modelSelection: { ...original, instanceId: alternate },
+        requireSharedHistory: true,
+      });
+    });
+
+    it("starts a new chat on the backup and records the pick it left", async () => {
+      const empty = makeReadModel(typed(makeThread({ messages: [] })));
+
+      const { readModel } = await run(empty, send, withBackup());
+
+      expect(readModel.threads[0]?.messages.at(-1)?.agentModels?.primary).toMatchObject({
+        modelSelection: backup,
+        automaticSwitchFromModel: original,
+      });
+    });
+
+    it("continues a turn a limit stopped", async () => {
+      const armed = await run(existing, limitHit(false), withBackup());
+
+      const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+      const { events, readModel } = await run(armed.readModel, attempt, withBackup());
+
+      expect(startOf(events)).toMatchObject({
+        modelSelection: backup,
+        usageBinding: { sourceInstanceId: primary, handoff: true },
+      });
+      expect(startOf(events)).not.toHaveProperty("requireSharedHistory");
+      expect(readModel.threads[0]?.messages.at(-1)).toMatchObject({
+        trigger: "accountSwitch",
+        text: "Continue where you left off.",
+        agentModels: { primary: { automaticSwitchFromModel: original } },
+      });
+    });
+
+    it("asks for a retry while an old reading could hide room", async () => {
+      const sent = run(existing, send, aged(withBackup(50)));
+
+      await expect(sent).rejects.toThrow("fresh usage reading");
+    });
+
+    it("asks for a retry while another account of the chat's provider is still starting", async () => {
+      const sent = run(existing, send, starting());
+
+      await expect(sent).rejects.toThrow("Retry in a moment");
+    });
+
+    it.each([
+      { hidden: "an old reading", snapshot: aged(withBackup(50)) },
+      { hidden: "an account that is still starting", snapshot: starting() },
+    ])("goes on after a limit without waiting for $hidden", async ({ snapshot }) => {
+      const armed = await run(existing, limitHit(false), snapshot);
+
+      const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+      const { events } = await run(armed.readModel, attempt, snapshot);
+
+      expect(startOf(events)).toMatchObject({ modelSelection: backup });
+    });
+
+    it("leaves a send alone when the chat's spent login is only a backup", async () => {
+      const snapshot = onlyBackups();
+      const [spent, ...others] = snapshot.providers;
+      const refused = { ...spent!.accountUsage!, ordinaryUsageAllowed: false };
+
+      const { events } = await run(existing, send, {
+        ...snapshot,
+        providers: [{ ...spent!, accountUsage: refused }, ...others],
+      });
+
+      expect(startOf(events)).not.toHaveProperty("usageBinding");
+    });
+
+    it("moves a chat off a backup to an included account that shares its history", async () => {
+      const snapshot = { ...onlyBackups(withBackup(50)), accounts: [{ instanceId: alternate }] };
+      const armed = await run(existing, limitHit(false), snapshot);
+
+      const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+      const { events } = await run(armed.readModel, attempt, snapshot);
+
+      expect(startOf(events)).toMatchObject({
+        modelSelection: { ...original, instanceId: alternate },
+        requireSharedHistory: true,
+      });
+      expect(startOf(events)).not.toHaveProperty("usageBinding.handoff");
+    });
+
+    /** A chat whose first message records the login it went to. */
+    const stamped = makeReadModel(
+      makeThread({
+        messages: typed(makeThread()).messages.map((message) => ({
+          ...message,
+          agentModels: { primary: { modelSelection: original, nameIndex: 1 } },
+        })),
+      }),
+    );
+
+    it("never takes a second entry for a login this chain already used", async () => {
+      const twin = ProviderInstanceId.make("claude-twin");
+      const { providers, ...rest } = routing(50);
+      const snapshot: UsageRoutingSnapshot = {
+        ...rest,
+        accounts: [{ instanceId: alternate }, { instanceId: twin }],
+        backups: [original],
+        providers: [...providers, { ...providers[0]!, instanceId: twin }],
+      };
+      const armed = await run(stamped, limitHit(false), snapshot);
+      const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+      const moved = await run(armed.readModel, attempt, snapshot);
+      const again = limitHit(false, "2026-01-01T00:00:08.000Z");
+
+      const { session } = await run(
+        moved.readModel,
+        { ...again, session: { ...again.session, providerInstanceId: alternate } },
+        snapshot,
+      );
+
+      expect(session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+    });
+
+    it("never goes back to a login this chain already used once a wait is due", async () => {
+      const armed = await run(stamped, limitHit(false), onlyBackups());
+      const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+      const moved = await run(armed.readModel, attempt, onlyBackups());
+      const again = limitHit(true, "2026-01-01T00:00:08.000Z");
+      const waiting = await run(moved.readModel, {
+        ...again,
+        session: { ...again.session, providerName: "codex", providerInstanceId: codex },
+      });
+
+      const due = fire(waiting.session!.lastErrorAt!, "2026-01-01T05:01:00.000Z");
+      const { events } = await run(waiting.readModel, due, {
+        ...pooled(40),
+        backups: [original, backup],
+        accounts: [{ instanceId: codex, capPercent: 40 }],
+      });
+
+      expect(events.map((event) => event.type)).toEqual(["thread.continue-at-reset-set"]);
+    });
+
+    it.each(["paused", "blocked"] as const)(
+      "keeps a send with a %s goal on the chat's own provider",
+      async (status) => {
+        const withGoal = makeReadModel(typed(makeThread({ goal: goal(status) })));
+
+        await expect(run(withGoal, send, withBackup())).rejects.toThrow("usage cap");
+      },
+    );
+
+    it.each([
+      { status: "paused", pendingSwitch: undefined },
+      { status: "complete", pendingSwitch: "only" },
+    ] as const)("answers a limit on a chat with a $status goal", async (scenario) => {
+      const withGoal = makeReadModel(typed(makeThread({ goal: goal(scenario.status) })));
+
+      const { session } = await run(withGoal, limitHit(false), withBackup());
+
+      expect(session?.lastErrorUsageLimit?.pendingSwitch).toBe(scenario.pendingSwitch);
+    });
+
+    it("takes a wait whose reset passed while the caps still hold", async () => {
+      const waiting = await run(existing, limitHit(true));
+
+      const due = fire(waiting.session!.lastErrorAt!, "2026-01-01T05:01:00.000Z");
+      const { events } = await run(waiting.readModel, due, withBackup());
+
+      expect(startOf(events)).toMatchObject({
+        modelSelection: backup,
+        usageBinding: { handoff: true },
+      });
+    });
+
+    it("gives the chat back its whole pick when the user cancels the move", async () => {
+      const armed = await run(existing, limitHit(true), withBackup());
+      const { lastErrorAt } = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+      const attempt = fire(lastErrorAt, "2026-01-01T00:00:05.000Z");
+      const preparing = await run(armed.readModel, attempt, withBackup());
+
+      const cancelled = await run(preparing.readModel, {
+        type: "thread.continue-at-reset.set",
+        commandId: CommandId.make("cancel-handoff"),
+        threadId,
+        enabled: false,
+        lastErrorAt,
+        createdAt: "2026-01-01T00:00:06.000Z",
+      });
+
+      expect(cancelled.readModel.threads[0]?.modelSelection).toEqual(original);
+      expect(cancelled.readModel.threads[0]?.sentModels?.primary).toEqual(original);
+    });
+
+    it("never waits to reopen the conversation a failed move may have closed", async () => {
+      const armed = await run(existing, limitHit(true), withBackup());
+      const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+      const preparing = await run(armed.readModel, attempt, withBackup());
+
+      const refusal = refuseSwitch(threadId, attempt.messageId);
+
+      await expect(run(preparing.readModel, refusal)).rejects.toThrow("cannot return");
+    });
+
+    it.each([
+      { when: "before", at: "2026-01-01T00:00:15.000Z" },
+      { when: "after", at: "2026-01-01T06:00:00.000Z" },
+    ])("tries the backup again after a restart $when the old reset", async ({ at }) => {
+      const armed = await run(existing, limitHit(true), withBackup());
+      const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+      const preparing = await run(armed.readModel, attempt, withBackup());
+      // The new provider was already bound, so the old conversation is closed.
+      const bound = makeReadModel({
+        ...preparing.readModel.threads[0]!,
+        session: { ...preparing.session!, providerInstanceId: codex },
+      });
+      const { restoreReset, ...skip } = refuseSwitch(threadId, attempt.messageId);
+      const rearmed = await run(bound, {
+        ...skip,
+        createdAt: at,
+        restoreReset: { ...restoreReset, rearmSwitch: "only" },
+      });
+
+      const again = fire(rearmed.session!.lastErrorAt!, "2026-01-01T06:00:05.000Z");
+      const { events } = await run(rearmed.readModel, again, withBackup());
+
+      expect(rearmed.readModel.threads[0]?.modelSelection).toEqual(original);
+      expect(startOf(events)).toMatchObject({
+        modelSelection: backup,
+        usageBinding: { sourceInstanceId: primary, handoff: true },
+      });
+    });
+
+    it("leaves a chat with background work where it is", async () => {
+      const working = makeReadModel(
+        makeThread({ session: { ...failedSession, awaitedBackgroundTaskCount: 1 } }),
+      );
+
+      await expect(run(working, send, withBackup())).rejects.toThrow("cannot change accounts yet");
+    });
+
+    it("never takes a Retry the user pressed", async () => {
+      const failed = makeReadModel(makeThread());
+      const retry = {
+        type: "thread.turn.retry",
+        commandId: CommandId.make("retry-at-cap"),
+        threadId,
+        createdAt: now,
+      } as const;
+
+      await expect(run(failed, retry, withBackup())).rejects.toThrow("usage cap");
+    });
+
+    it("leaves a scheduled run on its own account", async () => {
+      const { events } = await run(
+        existing,
+        { ...send, scheduledTaskId: ScheduledTaskId.make("nightly") },
+        withBackup(),
+      );
+
+      expect(startOf(events)).not.toHaveProperty("usageBinding");
+    });
+  });
+
+  describe("a pick on another provider in the same pool", () => {
+    const pick = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.5" };
+    const onClaude = makeReadModel(makeThread({ session: failedSession }));
+
+    it("goes to exactly that account, as the user's own handoff", async () => {
+      const { events } = await run(onClaude, { ...send, modelSelection: pick }, pooled(90));
+
+      const start = events.find((event) => event.type === "thread.turn-start-requested")?.payload;
+      expect(start).toMatchObject({
+        modelSelection: pick,
+        usageBinding: { sourceInstanceId: pick.instanceId },
+      });
+      expect(start).not.toHaveProperty("requireSharedHistory");
+      expect(start).not.toHaveProperty("usageBinding.handoff");
+    });
+
+    it.each(["thread.turn.retry", "thread.turn.resend"] as const)(
+      "goes to the same account on %s after a move there failed to start",
+      async (type) => {
+        // The session keeps its old login until the new provider has started.
+        const failed = makeReadModel(
+          makeThread({ session: failedSession, sentModels: { primary: pick } }),
+        );
+        const again = { ...retryCommand, type, messageId: MessageId.make("message-user-2") };
+
+        const { events } = await run(failed, again, pooled(90));
+
+        expect(
+          events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+        ).toMatchObject({ modelSelection: pick });
+      },
+    );
+
+    it("is refused, as it was before backups, when none is listed", async () => {
+      const unlisted = { ...pooled(90), backups: [] };
+
+      const sent = run(onClaude, { ...send, modelSelection: pick }, unlisted);
+
+      await expect(sent).rejects.toThrow("same history");
+    });
+
+    it("is refused when that account is at its cap", async () => {
+      const capped = run(onClaude, { ...send, modelSelection: pick }, pooled(40));
+
+      await expect(capped).rejects.toThrow("usage cap");
+    });
   });
 
   it("refuses an enrolled send with no eligible account while leaving a manual send unchanged", async () => {
@@ -2108,6 +2525,39 @@ describe("decider continue at reset", () => {
       expect(waiting.session?.continueAtReset?.at).toBe("2026-01-01T05:06:00.000Z");
       expect(waiting.events.map((event) => event.type)).toEqual(["thread.continue-at-reset-set"]);
     }
+  });
+
+  it("returns to a login that is only a backup once its limit has reset", async () => {
+    const lists = {
+      accounts: [{ instanceId: alternate, capPercent: 90 }],
+      backups: [makeThread().modelSelection],
+    };
+    const before = makeReadModel(typed(makeThread()));
+    const armed = await run(before, limitHit(true), { ...routing(), ...lists });
+    const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+    const switched = await run(armed.readModel, attempt, { ...routing(), ...lists });
+    const prepared = makeReadModel({
+      ...switched.readModel.threads[0]!,
+      session: {
+        ...switched.session!,
+        status: "ready",
+        providerInstanceId: alternate,
+        lastError: null,
+      },
+    });
+    const refusal = refuseSwitch(threadId, attempt.messageId);
+    const restored = await run(prepared, refusal);
+
+    const due = fire(refusal.createdAt, "2026-01-01T05:01:00.000Z");
+    const { events } = await run(restored.readModel, due, { ...routing(90), ...lists });
+
+    expect(
+      events.find((event) => event.type === "thread.turn-start-requested")?.payload,
+    ).toMatchObject({
+      modelSelection: makeThread().modelSelection,
+      requireSharedHistory: true,
+      usageBinding: { sourceInstanceId: alternate },
+    });
   });
 
   it("move commands cancel both pending and preparing automatic switches", async () => {

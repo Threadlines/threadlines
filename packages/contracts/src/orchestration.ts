@@ -638,6 +638,8 @@ export const MessageAgentModel = Schema.Struct({
   modelSelection: ModelSelection,
   /** The account whose failed or interrupted turn this automatic switch continues. */
   automaticSwitchFrom: Schema.optionalKey(ProviderInstanceId),
+  /** The pick a switch to a backup left. A switch between accounts keeps its model. */
+  automaticSwitchFromModel: Schema.optionalKey(ModelSelection),
   /** The user also chose to retry at reset. An unsent switch can still wait for it. */
   resetAfterSwitch: Schema.optionalKey(IsoDateTime),
   /** An added agent's handle at the time. Its number survives a model switch. */
@@ -1500,7 +1502,8 @@ export type MessageComposer = typeof MessageComposer.Type;
  * limit stopped the thread's agent: `usageLimitReset`, the server sent it once
  * the limit reset. `accountSwitch` moves the thread to another account of
  * the same agent, either from the limit notice or automatically (marked
- * `automaticSwitchFrom` on the primary model). Older clients understand both triggers.
+ * `automaticSwitchFrom` on the primary model), or automatically to a backup the
+ * user listed (also `automaticSwitchFromModel`). Older clients understand both triggers.
  * `serverRestart`: the server restarted while the agent worked, and sent it at
  * startup so the agent picks its turn back up (RESTART_CONTINUE_MESSAGE).
  * Absent on every other message.
@@ -7976,13 +7979,15 @@ export const ThreadMessageSentPayload = Schema.Struct({
 export const ThreadTurnStartRequestedPayload = Schema.Struct({
   threadId: ThreadId,
   messageId: MessageId,
-  /** An automatic account choice never authorizes sending a recap. */
+  /** An automatic choice between accounts never authorizes sending a recap. */
   requireSharedHistory: Schema.optionalKey(Schema.Literal(true)),
   /** Both logins and their shared history must still match when dispatching the turn. */
   usageBinding: Schema.optionalKey(
     Schema.Struct({
       sourceInstanceId: ProviderInstanceId,
       fingerprint: TrimmedNonEmptyString,
+      /** The target is a listed backup, which starts from a recap instead of the history. */
+      handoff: Schema.optionalKey(Schema.Literal(true)),
     }),
   ),
   providerMessageId: Schema.optional(MessageId),

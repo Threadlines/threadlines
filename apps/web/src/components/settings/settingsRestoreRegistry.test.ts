@@ -21,24 +21,33 @@ describe("settings restore registry", () => {
     expect(settingsRestoreEntriesForPage("settings.general")).toHaveLength(15);
     expect(settingsRestoreEntriesForPage("settings.appearance")).toHaveLength(4);
     expect(settingsRestoreEntriesForPage("settings.browser")).toHaveLength(4);
-    expect(settingsRestoreEntriesForPage("settings.threads")).toHaveLength(19);
+    expect(settingsRestoreEntriesForPage("settings.threads")).toHaveLength(20);
     expect(settingsRestoreEntriesForPage("settings.abilities")).toHaveLength(8);
   });
 
-  it("leaves account switching to the user and clears the selection on restore", () => {
-    const id = "threads.usageSwitchAccounts";
+  it.each([
+    {
+      id: "threads.usageSwitchAccounts",
+      chosen: {
+        usageSwitchAccounts: [{ instanceId: ProviderInstanceId.make("example"), capPercent: 90 }],
+      },
+      restored: { usageSwitchAccounts: [] },
+    },
+    {
+      id: "threads.usageSwitchBackups",
+      chosen: {
+        usageSwitchBackups: [{ instanceId: ProviderInstanceId.make("example"), model: "model" }],
+      },
+      restored: { usageSwitchBackups: [] },
+    },
+  ] as const)("leaves $id to the user and clears it on restore", ({ id, chosen, restored }) => {
     expect(placeById(id)).toHaveProperty("widensAgents", true);
     expect(placeById(id)).not.toHaveProperty("edit");
     const entry = settingsRestoreEntriesForPage("settings.threads").find((row) => row.home === id);
     const state = { settings: DEFAULT_UNIFIED_SETTINGS, themeIsDefault: true };
     expect(entry?.changed(state)).toBe(false);
-    const usageSwitchAccounts = [
-      { instanceId: ProviderInstanceId.make("example"), capPercent: 90 },
-    ];
-    expect(entry?.changed({ ...state, settings: { ...state.settings, usageSwitchAccounts } })).toBe(
-      true,
-    );
-    expect(entry?.patch).toEqual({ usageSwitchAccounts: [] });
+    expect(entry?.changed({ ...state, settings: { ...state.settings, ...chosen } })).toBe(true);
+    expect(entry?.patch).toEqual(restored);
   });
 
   it("covers or excludes every row on a page with the button", () => {

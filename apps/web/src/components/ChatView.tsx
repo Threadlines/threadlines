@@ -440,8 +440,8 @@ import {
 import type { FilePreviewRequest } from "./chat/FilePreviewDialog";
 import { SuspenseEscapeTrap } from "./SuspenseEscapeTrap";
 
-// Track the last automatic-switch message synced into each thread's composer
-// draft so revisiting a thread never overwrites a deliberate account pick.
+// Track the latest message each thread's composer draft was checked against,
+// so an automatic switch never overwrites an account picked since then.
 const syncedAutoSwitchByThread = new Map<string, MessageId>();
 const MAX_SYNCED_AUTO_SWITCH_THREADS = 500;
 
@@ -563,6 +563,7 @@ import {
   existingWorktreeCreateFields,
   firstWorkNeedsWorktree,
   goalSavesModelPick,
+  automaticSwitchForDraft,
 } from "./ChatView.logic";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { selectThreadBrowserState, useBrowserPanelStore } from "../browserPanelStore";
@@ -8728,24 +8729,23 @@ export default function ChatView(props: ChatViewProps) {
     const latestUser = activeThread.messages.findLast(
       (message) => message.role === "user" && message.notSent !== true,
     );
-    const stamp = latestUser?.agentModels?.primary;
-    if (!latestUser || !stamp?.automaticSwitchFrom) return;
+    if (!latestUser) return;
     const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
     const threadKey = `${threadRef.environmentId}:${threadRef.threadId}`;
-    if (syncedAutoSwitchByThread.get(threadKey) === latestUser.id) return;
+    const followed = syncedAutoSwitchByThread.get(threadKey);
+    if (followed === latestUser.id) return;
     if (syncedAutoSwitchByThread.size >= MAX_SYNCED_AUTO_SWITCH_THREADS) {
       const oldestKey = syncedAutoSwitchByThread.keys().next().value;
       if (oldestKey !== undefined) syncedAutoSwitchByThread.delete(oldestKey);
     }
     syncedAutoSwitchByThread.set(threadKey, latestUser.id);
     const draft = useComposerDraftStore.getState().getComposerDraft(threadRef);
-    const draftProvider = draft?.activeProvider ?? null;
-    if (
-      draftProvider === stamp.automaticSwitchFrom &&
-      draftProvider !== stamp.modelSelection.instanceId
-    ) {
-      setComposerDraftModelSelection(threadRef, stamp.modelSelection);
-    }
+    const moved = automaticSwitchForDraft(
+      activeThread.messages,
+      draft?.activeProvider ?? null,
+      followed,
+    );
+    if (moved) setComposerDraftModelSelection(threadRef, moved);
   }, [activeThread, setComposerDraftModelSelection]);
   const usageLimitAccountSwitch = useMemo<UsageLimitAccountSwitch | null>(
     () =>

@@ -65,6 +65,7 @@ import {
   requestSetupTerminalReveal,
   settleSetupTerminalReveal,
   goalSavesModelPick,
+  automaticSwitchForDraft,
 } from "./ChatView.logic";
 import { deriveWorkLogEntries } from "../session-logic";
 import { commandOutputMessageId } from "@threadlines/shared/commandRuns";
@@ -646,6 +647,134 @@ describe("deriveProviderAuthReconnectPrompt", () => {
         threadError: "Sandbox setup failed",
       }),
     ).toBeNull();
+  });
+});
+
+describe("automaticSwitchForDraft", () => {
+  const login = (id: string) => ProviderInstanceId.make(id);
+  /** A sent message: its account, and the one an automatic switch took it from. */
+  const sent = (id: string, instance: string, from?: string): ChatMessage => ({
+    id: MessageId.make(id),
+    role: "user",
+    text: "",
+    turnId: null,
+    createdAt: "2026-12-22T00:00:00.000Z",
+    streaming: false,
+    agentModels: {
+      primary: {
+        modelSelection: { instanceId: login(instance), model: "m" },
+        nameIndex: 1,
+        ...(from === undefined ? {} : { automaticSwitchFrom: login(from) }),
+      },
+    },
+  });
+  /** A sent message that moved to a listed backup. */
+  const handoff = (id: string, instance: string, from: string): ChatMessage => {
+    const message = sent(id, instance, from);
+    const stamp = message.agentModels!.primary!;
+    const automaticSwitchFromModel = { instanceId: login(from), model: "m" };
+    return { ...message, agentModels: { primary: { ...stamp, automaticSwitchFromModel } } };
+  };
+  const twoMoves = [sent("1", "a"), sent("2", "b", "a"), handoff("3", "c", "b")];
+  /** A handoff from `a` to `b` that the user cancelled before it was sent. */
+  const cancelled: ChatMessage = { ...handoff("2", "b", "a"), notSent: true };
+
+  it.each<{
+    readonly name: string;
+    readonly messages: ChatMessage[];
+    readonly draft: string | null;
+    /** The last message this view already followed. */
+    readonly followed?: string;
+    readonly follows: string | undefined;
+  }>([
+    { name: "one move away from its account", messages: twoMoves, draft: "b", follows: "c" },
+    { name: "a move and then a handoff", messages: twoMoves, draft: "a", follows: "c" },
+    {
+      name: "two moves between accounts, when it left the first by hand",
+      messages: [sent("1", "a"), sent("2", "b", "a"), sent("3", "c", "b")],
+      draft: "a",
+      follows: undefined,
+    },
+    {
+      name: "a restart after a move between accounts, when it was picked by hand",
+      messages: [
+        sent("1", "a"),
+        sent("2", "b", "a"),
+        { ...sent("3", "b"), trigger: "serverRestart" },
+      ],
+      draft: "a",
+      follows: undefined,
+    },
+    { name: "a draft already there", messages: twoMoves, draft: "c", follows: undefined },
+    { name: "a draft on another account", messages: twoMoves, draft: "d", follows: undefined },
+    { name: "a draft with no pick", messages: twoMoves, draft: null, follows: undefined },
+    {
+      name: "a move before the user's own later message",
+      messages: [...twoMoves, sent("4", "c")],
+      draft: "a",
+      follows: undefined,
+    },
+    {
+      name: "a move that was never sent",
+      messages: [sent("1", "a"), { ...sent("2", "b", "a"), notSent: true }],
+      draft: "a",
+      follows: undefined,
+    },
+    {
+      name: "a restart that followed the move",
+      messages: [...twoMoves, { ...sent("4", "c"), trigger: "serverRestart" }],
+      draft: "a",
+      follows: "c",
+    },
+    {
+      name: "a reset that followed the move",
+      messages: [...twoMoves, { ...sent("4", "c"), trigger: "usageLimitReset" }],
+      draft: "a",
+      follows: "c",
+    },
+    {
+      name: "the user picked again since the last move it followed",
+      messages: twoMoves,
+      draft: "a",
+      followed: "2",
+      follows: undefined,
+    },
+    {
+      name: "a handoff it followed was cancelled",
+      messages: [sent("1", "a"), cancelled],
+      draft: "b",
+      followed: "2",
+      follows: "a",
+    },
+    {
+      name: "a cancelled handoff that was sent again",
+      messages: [sent("1", "a"), cancelled, handoff("3", "b", "a")],
+      draft: "b",
+      followed: "2",
+      follows: undefined,
+    },
+    {
+      name: "a cancelled handoff that then went to another backup",
+      messages: [sent("1", "a"), cancelled, handoff("3", "c", "a")],
+      draft: "b",
+      followed: "2",
+      follows: "c",
+    },
+    {
+      name: "a handoff was cancelled and the user picked another account",
+      messages: [sent("1", "a"), cancelled],
+      draft: "d",
+      followed: "2",
+      follows: undefined,
+    },
+  ])("settles a draft after $name", ({ messages, draft, followed, follows }) => {
+    const moved = automaticSwitchForDraft(
+      messages,
+      draft === null ? null : login(draft),
+      followed as MessageId | undefined,
+    );
+
+    expect(moved?.instanceId).toBe(follows);
   });
 });
 

@@ -48,6 +48,7 @@ import {
   type OutsideTurnOrigin,
   type LeadPassCeiling,
   type RuntimeMode,
+  type ServerProvider,
   ThreadAccessRaiseDeferredActivityKind,
   type ThreadAccessRaiseDeferredPayload,
   type ThreadContextSeed,
@@ -95,7 +96,8 @@ import { secretRequestNotesFor } from "@threadlines/shared/secretRequestState";
 import { secretRequestNote } from "@threadlines/shared/secretRequests";
 import { isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import { exceedsRuntimeMode, saferRuntimeMode } from "@threadlines/shared/runtimeMode";
-import { selectUsageAccount } from "@threadlines/shared/usageAccountSelection";
+import { selectUsageAccount, usageExhausted } from "@threadlines/shared/usageAccountSelection";
+import { usageBackupReady, usagePool } from "@threadlines/shared/usageBackupSelection";
 import { isOutsideMarked, outsideCeilingDetail, outsideWorkOf } from "../outsideTurns.ts";
 import { settingsChangeNote } from "../../settingsChanges/settingsChangeNotes.ts";
 import {
@@ -205,7 +207,12 @@ import {
 import { agentMessageFrame, buildRoomCatchUp } from "../roomCatchUp.ts";
 import { isAutomaticContinue, latestTurnStartFor, triggerHere } from "../continueTurns.ts";
 import { roomAgentName, sentAgentModel } from "../messageAgentModels.ts";
-import { awaitingUsageProbe, STARTUP_PROBE_GRACE_NS, usageBinding } from "../usageRouting.ts";
+import {
+  awaitingUsageProbe,
+  STARTUP_PROBE_GRACE_NS,
+  usageBinding,
+  type UsageRoute,
+} from "../usageRouting.ts";
 
 import { pauseActiveThreadGoalForStop } from "../threadGoalLifecycle.ts";
 import { canReplaceThreadTitle } from "../threadTitle.ts";
@@ -257,7 +264,7 @@ import {
 } from "../Services/ProviderCommandReactor.ts";
 import { ProviderRuntimeIngestionService } from "../Services/ProviderRuntimeIngestion.ts";
 import {
-  readUsageSwitchAccounts,
+  readUsageSwitchConfiguration,
   resolveSourceControlWriterModelSelection,
   ServerSettingsService,
 } from "../../serverSettings.ts";
@@ -403,8 +410,13 @@ interface SessionLaunch {
 
 interface EnsureSessionOptions {
   readonly modelSelection?: ModelSelection;
-  /** Only the first message can start without a native conversation to reopen. */
-  readonly automaticSwitch?: "first" | "resume";
+  /**
+   * Only the first message can start without a native conversation to reopen.
+   * A `handoff` goes to a backup the user listed, which starts from a recap.
+   */
+  readonly automaticSwitch?: "first" | "resume" | "handoff";
+  /** The chat has earlier messages, and nobody is there to notice a recap without them. */
+  readonly recapRequired?: boolean;
   /** A manual room backup must still share history when both instances are resolved. */
   readonly roomAccountSwitch?: boolean;
   readonly excludeContextSeedMessageId?: MessageId;
@@ -2427,7 +2439,10 @@ const make = Effect.gen(function* () {
       participantId !== null &&
       requestedModelSelection !== undefined;
     if (
-      (options?.roomAccountSwitch || returningFromBackup || goalSwitchesAccount) &&
+      (options?.roomAccountSwitch ||
+        returningFromBackup ||
+        goalSwitchesAccount ||
+        options?.automaticSwitch === "handoff") &&
       instanceSwitchRequested &&
       (turnInFlight ||
         hasBackgroundWork(projectedSession, "any") ||
@@ -2458,7 +2473,7 @@ const make = Effect.gen(function* () {
       currentInfo === undefined || (instanceSwitchRequested && !sharesResumeState);
     const requireResume = options?.automaticSwitch === "resume";
     if (
-      (options?.automaticSwitch && isSeededHandoff) ||
+      (options?.automaticSwitch && options.automaticSwitch !== "handoff" && isSeededHandoff) ||
       ((requireResume || options?.roomAccountSwitch) && !sharesResumeState)
     ) {
       return yield* new ProviderAdapterRequestError({
@@ -2868,6 +2883,13 @@ const make = Effect.gen(function* () {
           ...(participantId !== null ? { forParticipantId: participantId } : {}),
         })
         .pipe(Effect.map(Option.getOrUndefined));
+      if (options?.recapRequired && !contextSeed?.entries.length) {
+        return yield* new ProviderAdapterRequestError({
+          provider: preferredProvider,
+          method: "thread.turn.start",
+          detail: "Couldn't build a recap of this thread for the backup. Retry to try again.",
+        });
+      }
       yield* Effect.logInfo("provider command reactor seeded handoff", {
         threadId,
         reason:
@@ -3637,6 +3659,8 @@ const make = Effect.gen(function* () {
   const buildSendTurnRequestForThread = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;
     readonly requireSharedHistory?: boolean;
+    /** Usage moved the thread to a listed backup, which starts from a recap. */
+    readonly usageHandoff: boolean;
     readonly roomAccountSwitch: boolean;
     readonly messageId: MessageId;
     readonly providerMessageId?: MessageId;
@@ -3793,7 +3817,9 @@ const make = Effect.gen(function* () {
     const ensured = yield* ensureSessionForThread(input.threadId, input.createdAt, {
       ...(input.requireSharedHistory
         ? { automaticSwitch: requireResume ? "resume" : "first" }
-        : {}),
+        : input.usageHandoff
+          ? { automaticSwitch: "handoff", recapRequired: !turnThread.first }
+          : {}),
       roomAccountSwitch: input.roomAccountSwitch,
       participantId: input.participantId,
       // Ordinary Send reuses the freshly read thread; a fork's first turn
@@ -5108,15 +5134,35 @@ const make = Effect.gen(function* () {
 
   /** Recheck the prepared account after startup and checkpointing, without rerouting. */
   const canSendOnPreparedAccount = Effect.fnUntraced(function* (
-    binding: ReturnType<typeof usageBinding> | undefined,
+    binding: UsageRoute["binding"],
     selection: ModelSelection | undefined,
     runtimeMode: RuntimeMode,
   ) {
     if (!binding || !selection || Option.isNone(providerRegistry)) return false;
     const sourceId = binding.sourceInstanceId;
-    const accounts = yield* readUsageSwitchAccounts(serverSettingsService);
-    if (!accounts?.some((account) => account.instanceId === sourceId)) return false;
+    const config = yield* readUsageSwitchConfiguration(serverSettingsService);
+    if ("blocked" in config) return false;
+    const { accounts, backups } = config;
     const providers = yield* providerRegistry.value.getProviders;
+    if (binding.handoff) {
+      return (
+        binding.fingerprint ===
+          usageBinding(providers, sourceId, selection.instanceId).fingerprint &&
+        usageBackupReady(
+          {
+            accounts,
+            backups,
+            providers,
+            current: sourceId,
+            runtimeMode,
+            nowMs: yield* Clock.currentTimeMillis,
+          },
+          selection,
+        )
+      );
+    }
+    const pool = usagePool({ accounts, backups }, sourceId, selection.instanceId);
+    if (!pool.some((account) => account.instanceId === sourceId)) return false;
     const sources = providers.filter((provider) => provider.instanceId === sourceId);
     const source = sources[0];
     const target = providers.find((provider) => provider.instanceId === selection.instanceId);
@@ -5130,13 +5176,16 @@ const make = Effect.gen(function* () {
       return false;
     }
     const checked = selectUsageAccount({
-      accounts,
+      accounts: pool,
       providers,
       selection,
       runtimeMode,
       nowMs: yield* Clock.currentTimeMillis,
       onlyCurrent: true,
-      sourceInstanceId: sourceId,
+      // A return to a login that is only a backup needs no more proof of its usage than before it left.
+      sourceInstanceId: accounts.some((account) => account.instanceId === selection.instanceId)
+        ? sourceId
+        : selection.instanceId,
     });
     return checked.kind === "selected" && checked.instanceId === selection.instanceId;
   });
@@ -5793,6 +5842,10 @@ const make = Effect.gen(function* () {
                   : {}),
                 messageText: message.text,
                 requireSharedHistory: event.payload.requireSharedHistory === true,
+                // A Retry has no binding, but its message still names the handoff.
+                usageHandoff:
+                  event.payload.usageBinding?.handoff === true ||
+                  message.agentModels?.primary?.automaticSwitchFromModel !== undefined,
                 roomAccountSwitch: roomBackup !== undefined,
                 ...(message.attachments !== undefined ? { attachments: message.attachments } : {}),
                 ...(event.payload.skills !== undefined ? { skills: event.payload.skills } : {}),
@@ -10909,7 +10962,11 @@ const make = Effect.gen(function* () {
     readonly turnId: TurnId | null;
     readonly participantId: ThreadParticipantId | null;
     readonly waitingOnUser: boolean;
-    readonly source?: { instanceId: ProviderInstanceId; messageId: MessageId };
+    readonly source?: {
+      selection: ModelSelection;
+      runtimeMode: RuntimeMode;
+      messageId: MessageId;
+    };
   }> = [];
   // Stop does not always raise the chain epoch on a single-agent thread.
   const waitingRestarts = new Set<ThreadId>();
@@ -11087,7 +11144,11 @@ const make = Effect.gen(function* () {
             ) {
               return false;
             }
-            const rearmSwitch = stamp.resetAfterSwitch !== undefined ? "orReset" : "only";
+            // A handoff may have closed the old conversation, so no reset wait can reopen it.
+            const rearmSwitch =
+              stamp.resetAfterSwitch !== undefined && stamp.automaticSwitchFromModel === undefined
+                ? "orReset"
+                : "only";
             return yield* orchestrationEngine
               .dispatch({
                 type: "thread.continue-at-reset.skip",
@@ -11145,7 +11206,8 @@ const make = Effect.gen(function* () {
           ...(interrupted && message && !isRoomThread(interrupted)
             ? {
                 source: {
-                  instanceId: sentAgentModel(interrupted, null).instanceId,
+                  selection: sentAgentModel(interrupted, null),
+                  runtimeMode: interrupted.runtimeMode,
                   messageId: message.id,
                 },
               }
@@ -11210,9 +11272,22 @@ const make = Effect.gen(function* () {
       }
       const scope = reactorScope;
       const registry = Option.getOrUndefined(providerRegistry);
-      const accounts =
-        settingOn && registry ? yield* readUsageSwitchAccounts(serverSettingsService) : null;
-      const initial = accounts?.length && registry ? yield* registry.getProviders : [];
+      const config =
+        settingOn && registry
+          ? yield* readUsageSwitchConfiguration(serverSettingsService)
+          : undefined;
+      const lists = config && "accounts" in config ? config : { accounts: [], backups: [] };
+      const initial = lists.accounts.length && registry ? yield* registry.getProviders : [];
+      /** Backups hold a turn back only once its own accounts have no room. */
+      const awaitingProbe = Effect.fnUntraced(function* (
+        { selection, runtimeMode }: { selection: ModelSelection; runtimeMode: RuntimeMode },
+        providers: readonly ServerProvider[],
+      ) {
+        const { accounts, backups } = lists;
+        const nowMs = yield* Clock.currentTimeMillis;
+        const out = usageExhausted({ accounts, providers, selection, runtimeMode, nowMs });
+        return awaitingUsageProbe(selection.instanceId, accounts, providers, out ? backups : []);
+      });
       for (const { threadId, turnId, participantId, waitingOnUser, source } of cut) {
         // The message the cut turn was started with, from its turn record:
         // a check-back's turn has none and is never continued.
@@ -11246,19 +11321,19 @@ const make = Effect.gen(function* () {
           participantId === null &&
           turnId !== null &&
           !waitingOnUser &&
-          awaitingUsageProbe(source.instanceId, accounts, initial)
-            ? initial.find((provider) => provider.instanceId === source.instanceId)
+          (yield* awaitingProbe(source, initial))
+            ? initial.find((provider) => provider.instanceId === source.selection.instanceId)
             : undefined;
         const recover = Effect.gen(function* () {
           let enabled = settingOn;
           if (pendingSource && registry && source) {
-            const id = source.instanceId;
+            const id = source.selection.instanceId;
             yield* Effect.gen(function* () {
               do {
                 yield* Effect.sleep("1 second");
               } while (
                 waitingRestarts.has(threadId) &&
-                awaitingUsageProbe(id, accounts, yield* registry.getProviders)
+                (yield* awaitingProbe(source, yield* registry.getProviders))
               );
             }).pipe(Effect.timeoutOption(Duration.nanos(STARTUP_PROBE_GRACE_NS)));
             const latest = yield* resolveThreadWithAllMessages(threadId);

@@ -3,6 +3,7 @@ import {
   CommandId,
   EnvironmentId,
   EventId,
+  type ModelSelection,
   ProviderDriverKind,
   type ServerProvider,
   DEFAULT_PROVIDER_INTERACTION_MODE,
@@ -79,7 +80,8 @@ const asCheckpointRef = (value: string): CheckpointRef => CheckpointRef.make(val
 
 async function createOrchestrationSystem(
   usage?: readonly ServerProvider[],
-  options?: { readonly dbPath?: string },
+  /** With `backups`, no account is listed for switching inside one provider. */
+  options?: { readonly dbPath?: string; readonly backups?: readonly ModelSelection[] },
 ) {
   const ServerConfigLayer = ServerConfig.layerTest(process.cwd(), {
     prefix: "t3-orchestration-engine-test-",
@@ -88,7 +90,10 @@ async function createOrchestrationSystem(
   const usageLayer = Layer.merge(
     Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed(usage ?? []), refreshInstance }),
     ServerSettingsService.layerTest({
-      usageSwitchAccounts: (usage ?? []).map(({ instanceId }) => ({ instanceId })),
+      usageSwitchAccounts: options?.backups
+        ? []
+        : (usage ?? []).map(({ instanceId }) => ({ instanceId })),
+      usageSwitchBackups: options?.backups ?? [],
     }),
   );
   const persistenceLayer = options?.dbPath
@@ -341,6 +346,120 @@ describe("OrchestrationEngine", () => {
       },
     });
     expect(result.session?.lastErrorUsageLimit?.pendingSwitch).toBeUndefined();
+  });
+
+  it("moves a stopped chat to a listed backup when no account is listed for switching", async () => {
+    const createdAt = new Date().toISOString();
+    const login = (driver: string, model: string, usedPercent: number): ServerProvider => ({
+      instanceId: ProviderInstanceId.make(driver),
+      driver: ProviderDriverKind.make(driver),
+      continuation: { groupKey: driver },
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      checkedAt: createdAt,
+      auth: { status: "authenticated", email: `${driver}@example.invalid` },
+      accountUsage: {
+        source: driver === "codex" ? "codex-rate-limits" : "claude-oauth-usage",
+        checkedAt: createdAt,
+        limits: [
+          {
+            secondary: {
+              usedPercent,
+              remainingPercent: 100 - usedPercent,
+              windowDurationMins: 10_080,
+              resetsAt: Date.now() + 13 * 3_600_000,
+            },
+          },
+        ],
+      },
+      models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
+      slashCommands: [],
+      skills: [],
+    });
+    const picked = { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-fable-5" };
+    const backup = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.5" };
+    const providers = [login("claudeAgent", picked.model, 10), login("codex", backup.model, 10)];
+    const system = await createOrchestrationSystem(providers, { backups: [picked, backup] });
+    onTestFinished(() => system.dispose());
+    const { engine, run, readModel, sweep } = system;
+    const projectId = asProjectId("backup-project");
+    const threadId = ThreadId.make("backup-thread");
+    const commandId = CommandId.make("start-backup");
+    const modes = {
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "approval-required",
+    } as const;
+    await run(
+      engine.dispatch({
+        type: "project.create",
+        commandId: CommandId.make("backup-project"),
+        projectId,
+        title: "Test",
+        workspaceRoot: "/tmp/test",
+        defaultModelSelection: picked,
+        createdAt,
+      }),
+    );
+
+    await run(
+      engine.dispatch({
+        type: "thread.start",
+        commandId,
+        threadId,
+        create: {
+          projectId,
+          title: "Example",
+          modelSelection: picked,
+          ...modes,
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        },
+        first: {
+          type: "thread.turn.start",
+          commandId,
+          threadId,
+          modelSelection: picked,
+          ...modes,
+          composer: "typed",
+          message: {
+            messageId: asMessageId("ask"),
+            role: "user",
+            text: "Continue testing.",
+            attachments: [],
+          },
+          createdAt,
+        },
+      }),
+    );
+
+    providers[0] = login("claudeAgent", picked.model, 100);
+    await run(
+      engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("backup-limit"),
+        threadId,
+        session: {
+          ...(await readModel()).threads[0]!.session!,
+          providerName: "claudeAgent",
+          status: "error",
+          activeTurnId: null,
+          lastError: "Weekly limit reached",
+        },
+        usageLimit: {
+          window: "weekly",
+          resetsAt: new Date(Date.now() + 13 * 3_600_000).toISOString(),
+        },
+        continueAfterUsageLimits: false,
+        createdAt,
+      }),
+    );
+
+    expect(await sweep()).toBe(1);
+
+    expect((await readModel()).threads[0]?.modelSelection).toEqual(backup);
   });
 
   it("bootstraps command handling from persisted projections without reading the full snapshot", async () => {

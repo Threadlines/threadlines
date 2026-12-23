@@ -2327,6 +2327,18 @@ describe("MessagesTimeline", () => {
         timelineEntries={[
           row("switch", { trigger: "accountSwitch", agentModels: { primary } }),
           row("restart-switch", { trigger: "serverRestart", agentModels: { primary } }),
+          row("backup", {
+            trigger: "accountSwitch",
+            agentModels: {
+              primary: {
+                ...primary,
+                automaticSwitchFromModel: {
+                  instanceId: ProviderInstanceId.make("original"),
+                  model: "claude",
+                },
+              },
+            },
+          }),
           row("restart", { trigger: "serverRestart" }),
           row("reset", { trigger: "usageLimitReset" }),
           row("manual", { trigger: "accountSwitch" }),
@@ -2343,6 +2355,7 @@ describe("MessagesTimeline", () => {
       const label = (id: string) =>
         document.querySelector(`[data-message-id="${id}"]`)?.textContent;
       expect(label("restart-switch")).toContain("Automatic account switch after restart");
+      expect(label("backup")).toContain("Automatic switch to a backup");
       expect(label("restart")).toContain("Sent after a restart");
       expect(label("switch")).toContain("Automatic account switch");
       expect(label("switch")).not.toContain("after restart");

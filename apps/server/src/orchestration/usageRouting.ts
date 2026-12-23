@@ -22,7 +22,14 @@ import {
   compatibleUsageModel,
   selectUsageAccount,
   sharesUsageHistory,
+  usageExhausted,
 } from "@threadlines/shared/usageAccountSelection";
+import {
+  listedBackup,
+  selectUsageBackup,
+  usagePool,
+  usedLogins,
+} from "@threadlines/shared/usageBackupSelection";
 import { usageWorkspace } from "@threadlines/shared/usageLimits";
 import { hasPendingSecretRequest } from "@threadlines/shared/secretRequestState";
 import { hasPendingSettingsChange } from "@threadlines/shared/settingsChangeState";
@@ -45,6 +52,8 @@ import { messageQuestionClosures } from "./userInput.ts";
 
 export interface UsageRoutingSnapshot {
   readonly accounts: readonly UsageSwitchAccount[];
+  /** Where a chat may go, in order, once its own provider has no account with room. */
+  readonly backups: readonly ModelSelection[];
   readonly providers: readonly ServerProvider[];
   readonly nowMs: number;
   /** Non-blocking background refresh triggered when a capped account has stale usage. */
@@ -56,6 +65,15 @@ export type UsageRoutingState =
   | { readonly blocked: readonly ProviderInstanceId[] | null }
   | null;
 
+/** Where a turn goes, and the logins to compare again just before it is sent. */
+export interface UsageRoute {
+  readonly modelSelection: ModelSelection;
+  readonly switched: boolean;
+  readonly binding: (ReturnType<typeof usageBinding> & { readonly handoff?: true }) | undefined;
+  /** The pick a handoff to a backup leaves. */
+  readonly leaves?: ModelSelection;
+}
+
 /** Give startup probes three sweep intervals, without delaying unenrolled accounts. */
 export const STARTUP_PROBE_GRACE_NS = Duration.toNanosUnsafe(Duration.seconds(90));
 
@@ -63,21 +81,26 @@ export function awaitingUsageProbe(
   instanceId: ProviderInstanceId | null,
   accounts: readonly UsageSwitchAccount[] | null,
   providers: readonly ServerProvider[],
+  /** Given while a switch is due: a backup still starting could be the only one with room. */
+  backups: readonly ModelSelection[] = [],
 ): boolean {
-  if (!accounts?.some((account) => account.instanceId === instanceId)) return false;
+  if (instanceId === null) return false;
+  const pool = usagePool({ accounts: accounts ?? [], backups }, instanceId);
+  if (!pool.some((account) => account.instanceId === instanceId)) return false;
   const source = providers.find((provider) => provider.instanceId === instanceId);
   if (!source?.enabled) return false;
-  if (source.statusReason === "provider_probe_pending") return true;
-  const group = source.continuation?.groupKey;
-  if (!group) return false;
+  // The chat can go to one of these, or to an included login that shares its history.
+  const candidates = providers.filter(
+    (provider) =>
+      provider === source || backups.some((backup) => backup.instanceId === provider.instanceId),
+  );
   return providers.some(
-    (peer) =>
-      peer.instanceId !== source.instanceId &&
-      peer.enabled &&
-      peer.driver === source.driver &&
-      peer.continuation?.groupKey === group &&
-      peer.statusReason === "provider_probe_pending" &&
-      accounts.some((account) => account.instanceId === peer.instanceId),
+    (provider) =>
+      provider.enabled &&
+      provider.statusReason === "provider_probe_pending" &&
+      (candidates.includes(provider) ||
+        (pool.some((account) => account.instanceId === provider.instanceId) &&
+          candidates.some((candidate) => sharesUsageHistory(candidate, provider)))),
   );
 }
 
@@ -117,6 +140,34 @@ export function usageBinding(
   };
 }
 
+/** A listed backup keeps no history of the chat, so it starts from a recap of it. */
+function handoffRoute(
+  { providers }: UsageRoutingSnapshot,
+  leaves: ModelSelection,
+  modelSelection: ModelSelection,
+): UsageRoute {
+  return {
+    modelSelection,
+    switched: true,
+    binding: {
+      ...usageBinding(providers, leaves.instanceId, modelSelection.instanceId),
+      handoff: true,
+    },
+    leaves,
+  };
+}
+
+function sharedHistoryBetween(
+  providers: readonly ServerProvider[],
+  left: ProviderInstanceId | null | undefined,
+  right: ProviderInstanceId,
+): boolean {
+  return sharesUsageHistory(
+    providers.find((provider) => provider.instanceId === left),
+    providers.find((provider) => provider.instanceId === right),
+  );
+}
+
 function ownsSlot(thread: OrchestrationThread, session: OrchestrationSession | null): boolean {
   return (
     !isRoomThread(thread) &&
@@ -129,6 +180,11 @@ function ownsSlot(thread: OrchestrationThread, session: OrchestrationSession | n
     thread.goal?.status !== "active" &&
     thread.goal?.status !== "usageLimited"
   );
+}
+
+/** A goal lives with its provider, so a handoff would drop one that isn't finished. */
+function hasOpenGoal(thread: OrchestrationThread): boolean {
+  return thread.goal !== null && thread.goal.status !== "complete";
 }
 
 type TurnStart = Extract<OrchestrationCommand, { readonly type: "thread.turn.start" }>;
@@ -198,7 +254,7 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
   thread: OrchestrationThread,
   command: TurnStart,
   draining: boolean,
-) {
+): Effect.fn.Return<UsageRoute | undefined, OrchestrationCommandInvariantError> {
   if (isRoomAccountSwitch(command)) {
     // The normal send fallback would reuse a previous account without a choice.
     if (
@@ -225,7 +281,8 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
     if (!command.modelSelection) return undefined;
     // An unsent switch can have prepared another runtime. Returning to
     // the original account must also prove that runtime shares its history.
-    const previous = sentAgentModel(thread, null).instanceId;
+    const sent = sentAgentModel(thread, null);
+    const previous = sent.instanceId;
     const switched = command.modelSelection.instanceId !== previous;
     const source =
       !switched && thread.session?.lastErrorUsageLimit?.retryInstanceId
@@ -242,6 +299,16 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
           : !snapshot.accounts.some(({ instanceId }) => instanceId === source)))
     )
       return undefined;
+    // Only the user's own list lets a continuation leave the chat's history.
+    if (
+      switched &&
+      snapshot &&
+      "providers" in snapshot &&
+      listedBackup(snapshot, command.modelSelection) &&
+      !sharedHistoryBetween(snapshot.providers, previous, command.modelSelection.instanceId)
+    ) {
+      return handoffRoute(snapshot, sent, command.modelSelection);
+    }
     return {
       modelSelection: command.modelSelection,
       switched,
@@ -277,7 +344,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   commandType: OrchestrationCommand["type"],
   start?: TurnStart,
   sourceProposedPlan?: SourceProposedPlanReference,
-) {
+): Effect.fn.Return<UsageRoute | undefined, OrchestrationCommandInvariantError> {
   const manualChoice = start?.trigger === "accountSwitch";
   const thread = "session" in subject ? subject : undefined;
   // A direct room choice still needs a cap check when a goal precludes automatic switching.
@@ -336,14 +403,15 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     commandType === "thread.continue-at-reset.fire" &&
     thread?.session?.lastErrorUsageLimit?.retryInstanceId !== undefined;
   const prepared = thread?.session?.providerInstanceId;
+  const returning = restoring && !!prepared && prepared !== selection.instanceId;
+  const lists = snapshot && !("blocked" in snapshot) ? snapshot : { accounts: [], backups: [] };
+  // A chat that left a login which is only a backup can also go back to it.
+  const pool = returning ? usagePool(lists, selection.instanceId) : lists.accounts;
   if (
-    restoring &&
-    prepared &&
-    prepared !== selection.instanceId &&
-    (!snapshot ||
-      "blocked" in snapshot ||
-      !snapshot.accounts.some(({ instanceId }) => instanceId === prepared) ||
-      !snapshot.accounts.some(({ instanceId }) => instanceId === selection.instanceId))
+    returning &&
+    ![prepared, selection.instanceId].every((login) =>
+      pool.some(({ instanceId }) => instanceId === login),
+    )
   ) {
     return yield* refuse(
       "Check the selected accounts before returning to the previous conversation.",
@@ -369,10 +437,11 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   // wins over a probe that has not caught up with it yet.
   const prior =
     thread && start?.trigger === "serverRestart"
-      ? attempted(thread, selection.instanceId)
+      ? attempted(snapshot, thread, selection.instanceId)
       : undefined;
   const selected = selectUsageAccount({
     ...snapshot,
+    accounts: pool,
     selection,
     runtimeMode: subject.runtimeMode,
     onlyCurrent: manualChoice || !thread || prior === null,
@@ -384,7 +453,52 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
         snapshot.accounts.some(({ instanceId }) => instanceId === thread.modelSelection.instanceId),
     );
   }
+  const session = thread?.session ?? null;
+  // A draft can still name A after this conversation moved to B. Staying on
+  // the currently bound account is not a switch and must not hit the busy gate.
+  const bound =
+    session?.providerInstanceId ??
+    (thread ? sentAgentModel(thread, null).instanceId : selection.instanceId);
+  const changedBinding = !!thread?.messages.length && bound !== selection.instanceId;
+  const cannotSwitchYet =
+    "That account is unavailable or the thread cannot change accounts yet. Check Usage and finish any pending work.";
   if (selected.kind === "unavailable") {
+    // Leave the provider only for a send or a wait that is due, and only once
+    // no account here has room. A pick of another provider stays the user's own.
+    const leaves = { ...selection, instanceId: changedBinding ? bound : selection.instanceId };
+    const waitDue = commandType === "thread.continue-at-reset.fire";
+    // A wait belongs to the chain that hit the limit, which uses each login once.
+    const used = thread && waitDue ? attempted(snapshot, thread, leaves.instanceId) : prior;
+    const backup =
+      thread &&
+      !manualChoice &&
+      !restoring &&
+      !hasOpenGoal(thread) &&
+      used !== null &&
+      (start !== undefined || waitDue) &&
+      (!changedBinding || sharedHistoryBetween(snapshot.providers, bound, selection.instanceId)) &&
+      usageExhausted({ ...snapshot, selection: leaves, runtimeMode: subject.runtimeMode })
+        ? selectUsageBackup({
+            ...snapshot,
+            current: leaves.instanceId,
+            runtimeMode: subject.runtimeMode,
+            ...(used ? { excluded: used } : {}),
+          })
+        : null;
+    if (thread && backup) {
+      if (busy(thread, session, start, sourceProposedPlan)) return yield* refuse(cannotSwitchYet);
+      // An account here that is still starting may have room. Waits and restarts gave it time already.
+      if (
+        start &&
+        start.trigger === undefined &&
+        awaitingUsageProbe(leaves.instanceId, snapshot.accounts, snapshot.providers)
+      ) {
+        return yield* refuse(
+          "An account that could take this message is still starting. Retry in a moment or choose another account.",
+        );
+      }
+      return handoffRoute(snapshot, leaves, backup);
+    }
     if ((selected.reason === "usage_stale" || selected.hasStaleUsage) && snapshot.onStaleUsage) {
       yield* snapshot.onStaleUsage;
     }
@@ -415,12 +529,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
     binding: usageBinding(snapshot.providers, instanceId, instanceId),
   });
   if (!thread || manualChoice) return unchangedFor(selection.instanceId);
-  const session = thread.session;
-  // A draft can still name A after this conversation moved to B. Staying on
-  // the currently bound account is not a switch and must not hit the busy gate.
-  const bound = session?.providerInstanceId ?? sentAgentModel(thread, null).instanceId;
   const boundEnrolled = snapshot.accounts.some((account) => account.instanceId === bound);
-  const changedBinding = thread.messages.length > 0 && bound !== selection.instanceId;
   if (selected.instanceId === bound && (bound === selection.instanceId || boundEnrolled)) {
     return unchangedFor(bound);
   }
@@ -430,14 +539,27 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   // A manual choice of a different provider or history must go through its
   // own handoff. Never turn that consent into a handoff to a third account.
   if (changedBinding) {
-    const current = snapshot.providers.find((p) => p.instanceId === bound);
-    const source = snapshot.providers.find((p) => p.instanceId === selection.instanceId);
-    if (
-      !current?.continuation?.groupKey ||
-      current.driver !== source?.driver ||
-      current.continuation.groupKey !== source.continuation?.groupKey ||
-      !boundEnrolled
-    ) {
+    const sameHistory = sharedHistoryBetween(snapshot.providers, bound, selection.instanceId);
+    if (!sameHistory || !boundEnrolled) {
+      // With backups listed, the user's own pick goes to exactly that account.
+      // So does a Retry of a move that failed before the new provider started.
+      // The pool can route the next message.
+      const asPicked = start
+        ? start.trigger === undefined
+        : commandType === "thread.turn.retry" || commandType === "thread.turn.resend";
+      if (
+        !sameHistory &&
+        snapshot.backups.length > 0 &&
+        asPicked &&
+        selectUsageAccount({
+          ...snapshot,
+          selection,
+          runtimeMode: subject.runtimeMode,
+          onlyCurrent: true,
+        }).kind === "selected"
+      ) {
+        return unchangedFor(selection.instanceId);
+      }
       return yield* refuse(
         "Choose an account with the same history or finish the handoff manually outside automatic switching.",
         false,
@@ -464,9 +586,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
         return unchangedFor(bound);
       }
     }
-    return yield* refuse(
-      "That account is unavailable or the thread cannot change accounts yet. Check Usage and finish any pending work.",
-    );
+    return yield* refuse(cannotSwitchYet);
   }
   return {
     modelSelection: { ...selection, instanceId: selected.instanceId },
@@ -479,9 +599,14 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
   };
 });
 
-/** The original turn and each automatic continuation can use an account only once. */
-function attempted(thread: OrchestrationThread, current: ProviderInstanceId) {
+/** The original turn and each automatic continuation can use an account only once, by any entry for it. */
+function attempted(
+  { providers }: Pick<UsageRoutingSnapshot, "providers">,
+  thread: OrchestrationThread,
+  current: ProviderInstanceId,
+) {
   const used = new Set([current]);
+  const everyEntry = () => usedLogins({ providers, current, excluded: [...used] });
   let switched = false;
   for (let i = thread.messages.length - 1; i >= 0; i--) {
     const message = thread.messages[i]!;
@@ -501,13 +626,13 @@ function attempted(thread: OrchestrationThread, current: ProviderInstanceId) {
     if (instanceId) used.add(instanceId);
     if (message.trigger === "serverRestart") continue;
     // Proactive pre-send switches have trigger === undefined; they do not belong to a limit chain.
-    if (!stamp?.automaticSwitchFrom || message.trigger === undefined) return [...used];
+    if (!stamp?.automaticSwitchFrom || message.trigger === undefined) return everyEntry();
     // Retry and Resend keep the original message's stamp. A continuation
     // records which account actually reached the limit on that attempt.
     used.add(stamp.automaticSwitchFrom);
     switched = true;
   }
-  return switched ? null : [...used];
+  return switched ? null : everyEntry();
 }
 
 /** Called at the failure and again at dispatch, so a stale decision never starts a turn. */
@@ -529,32 +654,38 @@ export const nextUsageAccount = Effect.fn("nextUsageAccount")(function* (
   if (snapshot === null || "blocked" in snapshot) return null;
   const selection = sentAgentModel(thread, null);
   const prepared = session.providerInstanceId;
+  let poolHasHistory = true;
   if (prepared !== selection.instanceId) {
     // Allow retrying after an unsent switch bound another runtime and rolled back.
     if (session.lastErrorUsageLimit?.retryInstanceId !== selection.instanceId) return null;
-    const preparedProvider = snapshot.providers.find((entry) => entry.instanceId === prepared);
-    const sourceProvider = snapshot.providers.find(
-      (entry) => entry.instanceId === selection.instanceId,
-    );
-    if (
-      !preparedProvider?.continuation?.groupKey ||
-      preparedProvider.driver !== sourceProvider?.driver ||
-      preparedProvider.continuation.groupKey !== sourceProvider.continuation?.groupKey ||
-      !snapshot.accounts.some(({ instanceId }) => instanceId === prepared)
-    ) {
-      return null;
+    // An unsent handoff already closed the old conversation. Only a backup can go on.
+    poolHasHistory =
+      sharedHistoryBetween(snapshot.providers, prepared, selection.instanceId) &&
+      snapshot.accounts.some(({ instanceId }) => instanceId === prepared);
+  }
+  const excluded = attempted(snapshot, thread, selection.instanceId);
+  if (!excluded) return null;
+  if (poolHasHistory) {
+    const selected = selectUsageAccount({
+      ...snapshot,
+      accounts: usagePool(snapshot, selection.instanceId),
+      selection,
+      excluded,
+      runtimeMode: thread.runtimeMode,
+    });
+    if (selected.kind === "unavailable" && selected.hasStaleUsage && snapshot.onStaleUsage) {
+      yield* snapshot.onStaleUsage;
+    }
+    if (selected.kind === "selected") {
+      return { ...selection, instanceId: selected.instanceId };
     }
   }
-  const excluded = attempted(thread, selection.instanceId);
-  if (!excluded) return null;
-  const selected = selectUsageAccount({
+  if (hasOpenGoal(thread)) return null;
+  // Nobody is there to retry, so an old reading does not hold up a listed backup.
+  return selectUsageBackup({
     ...snapshot,
-    selection,
+    current: selection.instanceId,
     excluded,
     runtimeMode: thread.runtimeMode,
   });
-  if (selected.kind === "unavailable" && selected.hasStaleUsage && snapshot.onStaleUsage) {
-    yield* snapshot.onStaleUsage;
-  }
-  return selected.kind === "selected" ? { ...selection, instanceId: selected.instanceId } : null;
 });

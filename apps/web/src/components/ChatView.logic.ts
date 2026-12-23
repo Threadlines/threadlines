@@ -2022,6 +2022,39 @@ export function deriveProviderSendPreflight(input: {
   };
 }
 
+/** The model a draft follows to when automatic switches, one after another, left its account. */
+export function automaticSwitchForDraft(
+  messages: Thread["messages"],
+  draftInstanceId: ProviderInstanceId | null,
+  /** The latest message when the draft last followed. A pick made since then stays. */
+  followedId?: MessageId,
+): ModelSelection | undefined {
+  const sent = messages.filter((message) => message.role === "user" && message.notSent !== true);
+  const latest = sent.at(-1)?.agentModels?.primary?.modelSelection;
+  if (!latest || latest.instanceId === draftInstanceId) return undefined;
+  // A cancelled handoff gives the draft back the pick it left, to go on from there.
+  const undone = messages.find((message) => message.id === followedId && message.notSent === true)
+    ?.agentModels?.primary;
+  const returned =
+    undone?.modelSelection.instanceId === draftInstanceId
+      ? undone?.automaticSwitchFromModel
+      : undefined;
+  const left = returned?.instanceId ?? draftInstanceId;
+  // A message the user sent without a switch settles where the thread stood. One Threadlines
+  // sent after a restart or a reset only carries on from the last move.
+  const settled = sent.findLastIndex(
+    (message) =>
+      message.id === followedId ||
+      (message.agentModels?.primary?.automaticSwitchFrom === undefined &&
+        message.trigger !== "serverRestart" &&
+        message.trigger !== "usageLimitReset"),
+  );
+  const moves = sent.slice(settled + 1).map((message) => message.agentModels?.primary);
+  // Between accounts only the newest message counts, so an earlier pick by hand stays.
+  const counted = moves.some((move) => move?.automaticSwitchFromModel) ? moves : moves.slice(-1);
+  return counted.some((move) => move?.automaticSwitchFrom === left) ? latest : returned;
+}
+
 export function shouldShowThreadErrorNotice(input: {
   readonly threadError: string | null | undefined;
   readonly hasInlineProviderAuthError: boolean;

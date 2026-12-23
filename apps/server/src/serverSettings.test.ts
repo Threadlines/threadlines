@@ -16,7 +16,6 @@ import * as Schema from "effect/Schema";
 import { ServerConfig } from "./config.ts";
 import {
   CLAUDE_TOKEN_REFUSED_DETAIL,
-  readUsageSwitchAccounts,
   readUsageSwitchConfiguration,
   redactServerSettingsForClient,
   resolveSourceControlWriterModelSelection,
@@ -50,7 +49,6 @@ it.layer(NodeServices.layer)("server settings", (it) => {
         yield* fs.writeFileString(settingsPath, raw);
         const blocked = [ProviderInstanceId.make("claudeAgent")];
         assert.deepEqual(yield* readUsageSwitchConfiguration(settings), { blocked });
-        assert.strictEqual(yield* readUsageSwitchAccounts(settings), null);
         assert.strictEqual((yield* settings.readStored).usageAnalyticsEnabled, false);
         assert.strictEqual((yield* settings.readStored).continueAfterRestart, true);
         const refused = yield* Effect.flip(
@@ -60,11 +58,52 @@ it.layer(NodeServices.layer)("server settings", (it) => {
         assert.strictEqual(yield* fs.readFileString(settingsPath), raw);
         assert.deepEqual(yield* readUsageSwitchConfiguration(settings), { blocked });
         yield* settings.updateSettings({ usageSwitchAccounts: [] });
-        assert.deepEqual(yield* readUsageSwitchConfiguration(settings), { accounts: [] });
-        assert.deepEqual(yield* readUsageSwitchAccounts(settings), []);
+        assert.deepEqual(yield* readUsageSwitchConfiguration(settings), {
+          accounts: [],
+          backups: [],
+        });
         // Repairing invalid account caps preserves unrelated settings from disk.
         assert.strictEqual((yield* settings.readStored).continueAfterRestart, true);
       }).pipe(Effect.provide(makeServerSettingsLayer())),
+  );
+
+  it.effect("drops an unreadable backup list without losing the caps beside it", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { settingsPath } = yield* ServerConfig;
+      const settings = yield* ServerSettingsService;
+      const accounts = [{ instanceId: ProviderInstanceId.make("claudeAgent"), capPercent: 75 }];
+      yield* fs.writeFileString(
+        settingsPath,
+        JSON.stringify({
+          continueAfterRestart: true,
+          usageSwitchAccounts: accounts,
+          usageSwitchBackups: [{ instanceId: "codex" }],
+        }),
+      );
+
+      assert.deepEqual(yield* readUsageSwitchConfiguration(settings), { accounts, backups: [] });
+      assert.strictEqual((yield* settings.readStored).continueAfterRestart, true);
+    }).pipe(Effect.provide(makeServerSettingsLayer())),
+  );
+
+  it.effect("still blocks capped accounts when both switching lists are unreadable", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { settingsPath } = yield* ServerConfig;
+      const settings = yield* ServerSettingsService;
+      yield* fs.writeFileString(
+        settingsPath,
+        JSON.stringify({
+          usageSwitchAccounts: [{ instanceId: "claudeAgent", capPercent: -1 }],
+          usageSwitchBackups: [{ instanceId: "codex" }],
+        }),
+      );
+
+      assert.deepEqual(yield* readUsageSwitchConfiguration(settings), {
+        blocked: [ProviderInstanceId.make("claudeAgent")],
+      });
+    }).pipe(Effect.provide(makeServerSettingsLayer())),
   );
 
   it.effect(
@@ -102,7 +141,10 @@ it.layer(NodeServices.layer)("server settings", (it) => {
         const settings = yield* ServerSettingsService;
         const raw = '{"continueAfterRestart":true,"providerInstances":[';
         yield* fs.writeFileString(settingsPath, raw);
-        assert.deepEqual(yield* readUsageSwitchConfiguration(settings), { accounts: [] });
+        assert.deepEqual(yield* readUsageSwitchConfiguration(settings), {
+          accounts: [],
+          backups: [],
+        });
         const refused = yield* Effect.flip(
           settings.updateSettings({ usageAnalyticsEnabled: true }),
         );
@@ -130,12 +172,15 @@ it.layer(NodeServices.layer)("server settings", (it) => {
       assert.deepEqual(yield* readUsageSwitchConfiguration(settings), {
         blocked: [ProviderInstanceId.make("codex"), ProviderInstanceId.make("work")],
       });
-      assert.strictEqual(yield* readUsageSwitchAccounts(settings), null);
     }).pipe(Effect.provide(makeServerSettingsLayer())),
   );
 
   for (const [description, raw, expected] of [
-    ["unrelated value", '{"usageAnalyticsEnabled":"usageSwitchAccounts"}', { accounts: [] }],
+    [
+      "unrelated value",
+      '{"usageAnalyticsEnabled":"usageSwitchAccounts"}',
+      { accounts: [], backups: [] },
+    ],
     [
       "truncated list under an escaped key",
       String.raw`{"usageSwitch\u0041ccounts":[`,
@@ -161,10 +206,6 @@ it.layer(NodeServices.layer)("server settings", (it) => {
         const settings = yield* ServerSettingsService;
         yield* fs.writeFileString(settingsPath, raw);
         assert.deepEqual(yield* readUsageSwitchConfiguration(settings), expected);
-        assert.deepEqual(
-          yield* readUsageSwitchAccounts(settings),
-          "accounts" in expected ? [] : null,
-        );
       }).pipe(Effect.provide(makeServerSettingsLayer())),
     );
   }
@@ -176,7 +217,6 @@ it.layer(NodeServices.layer)("server settings", (it) => {
       const settings = yield* ServerSettingsService;
       yield* fs.makeDirectory(settingsPath);
       assert.deepEqual(yield* readUsageSwitchConfiguration(settings), { blocked: null });
-      assert.strictEqual(yield* readUsageSwitchAccounts(settings), null);
     }).pipe(Effect.provide(makeServerSettingsLayer())),
   );
 

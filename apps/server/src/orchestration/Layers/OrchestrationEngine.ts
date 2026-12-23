@@ -359,9 +359,9 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     if (Option.isNone(settings) || Option.isNone(registry)) return null;
     const config = yield* readUsageSwitchConfiguration(settings.value);
     if ("blocked" in config) return config;
-    const { accounts } = config;
+    const { accounts, backups } = config;
     // A room backup still needs its shared history checked before we save the choice.
-    if (accounts.length === 0 && !isRoomAccountSwitch(command)) return null;
+    if (accounts.length === 0 && backups.length === 0 && !isRoomAccountSwitch(command)) return null;
     const providers = yield* registry.value.getProviders;
     const nowMs = yield* Clock.currentTimeMillis;
     const reg = registry.value;
@@ -374,7 +374,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         { concurrency: "unbounded", discard: true },
       ).pipe(Effect.forkIn(engineScope), Effect.asVoid);
     });
-    return { accounts, providers, nowMs, onStaleUsage };
+    return { accounts, backups, providers, nowMs, onStaleUsage };
   });
 
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
