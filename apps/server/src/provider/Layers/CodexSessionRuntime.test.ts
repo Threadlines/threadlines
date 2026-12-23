@@ -240,11 +240,12 @@ function makeThreadOpenResponse(
 }
 
 describe("buildTurnStartParams", () => {
-  const panelContext = {
+  const ownContext = {
     threadlines_controls: {
       kind: "application",
-      value: `${CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS}\n\n${PROGRESS_NOTE_INSTRUCTIONS}`,
+      value: CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
     },
+    threadlines_progress_instructions: { kind: "application", value: PROGRESS_NOTE_INSTRUCTIONS },
   };
 
   it("delivers the platform's attached computer tools to Codex even without a collaboration mode", () => {
@@ -348,7 +349,7 @@ describe("buildTurnStartParams", () => {
       ],
       model: "gpt-5.3-codex",
       effort: "medium",
-      additionalContext: panelContext,
+      additionalContext: ownContext,
       collaborationMode: {
         mode: "plan",
         settings: {
@@ -395,7 +396,7 @@ describe("buildTurnStartParams", () => {
         },
       ],
       additionalContext: {
-        ...panelContext,
+        ...ownContext,
         threadlines_browser_demos: { kind: "application", value: browserDemoInstructions() },
       },
       model: "gpt-5.3-codex",
@@ -494,7 +495,7 @@ describe("buildTurnStartParams", () => {
     );
 
     assert.deepStrictEqual(params, {
-      additionalContext: panelContext,
+      additionalContext: ownContext,
       threadId: "provider-thread-1",
       approvalPolicy: "untrusted",
       approvalsReviewer: "user",
@@ -520,7 +521,7 @@ describe("buildTurnStartParams", () => {
     );
 
     assert.deepStrictEqual(params, {
-      additionalContext: panelContext,
+      additionalContext: ownContext,
       threadId: "provider-thread-1",
       approvalPolicy: "on-request",
       approvalsReviewer: "auto_review",

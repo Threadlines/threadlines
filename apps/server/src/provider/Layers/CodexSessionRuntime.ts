@@ -950,11 +950,15 @@ export function buildTurnStartParams(input: {
             kind: "application",
             value: [
               CODEX_PREVIEW_PANEL_DEVELOPER_INSTRUCTIONS,
-              PROGRESS_NOTE_INSTRUCTIONS,
               ...(input.computerTools ? [buildComputerInstructions()] : []),
             ]
               .filter((section) => section.length > 0)
               .join("\n\n"),
+          },
+          // Its own entry: Codex before 0.174 cuts one at 1,000 tokens.
+          threadlines_progress_instructions: {
+            kind: "application",
+            value: PROGRESS_NOTE_INSTRUCTIONS,
           },
           ...(input.interactionMode === "default"
             ? {
