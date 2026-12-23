@@ -578,7 +578,8 @@ describe("wsApi", () => {
       themeSameEverywhere: true,
       timestampFormat: "24-hour" as const,
       githubStarPromptStatus: "pending" as const,
-      githubStarProgress: { days: [], turnKeys: [] },
+      githubStarPromptLastDay: null,
+      githubStarProgress: { turnKeys: [] },
     };
     const getClientSettings = vi.fn().mockResolvedValue({
       ...clientSettings,
@@ -990,7 +991,8 @@ describe("wsApi", () => {
       themeSameEverywhere: true,
       timestampFormat: "24-hour" as const,
       githubStarPromptStatus: "pending" as const,
-      githubStarProgress: { days: [], turnKeys: [] },
+      githubStarPromptLastDay: null,
+      githubStarProgress: { turnKeys: [] },
     };
 
     await expect(api.persistence.updateClientSettings(clientSettings)).resolves.toEqual(

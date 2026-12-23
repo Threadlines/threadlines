@@ -182,9 +182,10 @@ Threadlines sends product and reliability events such as:
   star status on this computer, whether the GitHub CLI is signed in, signed
   out, missing, or unavailable (and whether this account already starred
   Threadlines), sent once per server run and again only if that answer changes;
-  for the one-time star prompt, when eligibility is reached, when it is skipped
-  because you already starred, when it is shown (one-click or external link,
-  plus GitHub CLI status), and when it is dismissed; when you click one-click
+  for the star prompt, when eligibility is reached, when it is skipped because
+  you already starred, when it is shown (one-click or external link, GitHub CLI
+  status, and whether it is asking a second and last time), and when it is
+  dismissed; when you click one-click
   Star on GitHub, which placement it came from (`popup`, `settings`,
   `empty_state`, or `command_palette`), whether it was a retry, and the
   categorized outcome (such as `starred`, `permission_denied`,
