@@ -59,6 +59,12 @@ ENV THREADLINES_HOME=/home/threadlines/.threadlines \
   THREADLINES_HOST=0.0.0.0 \
   THREADLINES_PORT=3773 \
   THREADLINES_NO_BROWSER=1 \
+  # The command that shrinks the database has to run in a second container of
+  # this image. With this set, the Storage page shows it that way.
+  THREADLINES_DOCKER_IMAGE=1 \
+  # Compacting the database writes a second copy of it. Keep that on the home
+  # volume, where the free space is checked, and not in the container's layer.
+  SQLITE_TMPDIR=/home/threadlines \
   # A service must not mint a project from its own working directory the way
   # a `npx` launch does; operators add projects from /workspace deliberately.
   THREADLINES_AUTO_BOOTSTRAP_PROJECT_FROM_CWD=false

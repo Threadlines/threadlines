@@ -10,6 +10,7 @@
  *
  * @module PictureMove
  */
+import * as NodeFs from "node:fs/promises";
 import * as NodeOs from "node:os";
 import * as NodePath from "node:path";
 
@@ -90,17 +91,40 @@ export interface PictureMoveOptions {
   readonly writeState?: typeof writePictureMoveState;
 }
 
+const compactDbArguments = (baseDir: string, platform: NodeJS.Platform) => {
+  if (baseDir === NodePath.join(NodeOs.homedir(), ".threadlines")) return "compact-db";
+  if (/^[\w./:\\-]+$/u.test(baseDir)) return `compact-db --base-dir ${baseDir}`;
+  return `compact-db --base-dir ${
+    platform === "win32" ? `"${baseDir}"` : `'${baseDir.replaceAll("'", `'\\''`)}'`
+  }`;
+};
+
 /**
  * Compacts this server's database, typed on its computer. It names the version,
  * because the server may have come from `npx` and left no command behind.
  */
-export const compactCommand = (baseDir: string, platform: NodeJS.Platform = process.platform) => {
-  const command = `npx -y @threadlines/server@${packageJson.version} compact-db`;
-  if (baseDir === NodePath.join(NodeOs.homedir(), ".threadlines")) return command;
-  if (/^[\w./:\\-]+$/u.test(baseDir)) return `${command} --base-dir ${baseDir}`;
-  return `${command} --base-dir ${
-    platform === "win32" ? `"${baseDir}"` : `'${baseDir.replaceAll("'", `'\\''`)}'`
-  }`;
+export const compactCommand = (baseDir: string, platform: NodeJS.Platform = process.platform) =>
+  `npx -y @threadlines/server@${packageJson.version} ${compactDbArguments(baseDir, platform)}`;
+
+/**
+ * The same for a server in our Docker image. Its container stops with it, so a
+ * second one of the same image does the work on the first one's volumes. One
+ * line does it all, because this page is gone while the server is stopped.
+ *
+ * The files Docker mounts into a container name its id. The hostname often is
+ * the id too, but people change that. Without an id the user fills in the name:
+ * a guess could stop another container.
+ */
+export const compactInDockerCommand = (mountinfo: string, baseDir: string) => {
+  const id = /\/containers\/([0-9a-f]{12})[0-9a-f]{52}\//u.exec(mountinfo)?.[1];
+  const container = id ?? "YOUR_CONTAINER";
+  return [
+    `docker stop ${container} &&`,
+    `docker run --rm --volumes-from ${container}`,
+    `"$(docker inspect --format '{{.Image}}' ${container})"`,
+    `${compactDbArguments(baseDir, "linux")};`,
+    `docker start ${container}`,
+  ].join(" ");
 };
 
 export const makePictureMove = (options: PictureMoveOptions = {}) =>
@@ -113,6 +137,16 @@ export const makePictureMove = (options: PictureMoveOptions = {}) =>
     const writeState = options.writeState ?? writePictureMoveState;
     const reclaimFreePages = yield* makeReclaimFreePages;
     const restartCompacts = compactsAtStart(config);
+    // docker/Dockerfile sets this.
+    const dockerCommand =
+      process.env.THREADLINES_DOCKER_IMAGE === "1"
+        ? compactInDockerCommand(
+            yield* Effect.promise(() =>
+              NodeFs.readFile("/proc/self/mountinfo", "utf8").catch(() => ""),
+            ),
+            config.baseDir,
+          )
+        : null;
     const running = yield* FiberHandle.make<void, never>();
     const lock = yield* Semaphore.make(1);
     const shown = yield* SubscriptionRef.make<StoragePictureMove | null>(null);
@@ -251,9 +285,13 @@ export const makePictureMove = (options: PictureMoveOptions = {}) =>
             title,
             detail: restartCompacts
               ? `The pictures are in files now. Restart Threadlines to get the space back. Restarting takes ${aboutMinutes} longer.`
-              : `The pictures are in files now. To get the space back, stop the Threadlines server and run this command on the same computer. It takes ${aboutMinutes}.`,
+              : dockerCommand !== null
+                ? `The pictures are in files now. To get the space back, run this command on the Docker host, not in Threadlines. It stops the container, shrinks the database and starts the container again. That takes ${aboutMinutes}.`
+                : `The pictures are in files now. To get the space back, stop the Threadlines server and run this command on the same computer. It takes ${aboutMinutes}.`,
             bytes,
-            ...(restartCompacts ? {} : { command: compactCommand(config.baseDir) }),
+            ...(restartCompacts
+              ? {}
+              : { command: dockerCommand ?? compactCommand(config.baseDir) }),
           } satisfies StoragePictureMove;
         }
 
@@ -278,7 +316,9 @@ export const makePictureMove = (options: PictureMoveOptions = {}) =>
                     : [
                         restartCompacts
                           ? `Then restart Threadlines to get the space back. Restarting takes ${aboutMinutes} longer.`
-                          : `Then stop the Threadlines server and run the command this row will show to get the space back. That takes ${aboutMinutes}.`,
+                          : dockerCommand !== null
+                            ? `Then run the command this row will show to get the space back. It stops the container for ${aboutMinutes}.`
+                            : `Then stop the Threadlines server and run the command this row will show to get the space back. That takes ${aboutMinutes}.`,
                       ]),
                   `The drive gets fuller before that, so this needs ${formatBytes(requiredBytes)} of free space.`,
                 ].join(" "),

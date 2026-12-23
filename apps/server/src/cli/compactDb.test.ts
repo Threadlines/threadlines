@@ -135,6 +135,14 @@ it.layer(NodeServices.layer)("compact-db", (it) => {
       } finally {
         source.close();
       }
+      // Killed in a container, the server left its number behind. This process, in
+      // the next container, got the same one.
+      yield* Effect.promise(() =>
+        NodeFs.writeFile(
+          NodePath.join(baseDir, "userdata", "server-runtime.json"),
+          JSON.stringify({ version: 1, pid: process.pid, port: 3773, startedAt: NOW_ISO }),
+        ),
+      );
       const run = Command.runWith(compactDbCommand, { version: "0.0.0" });
       // The Storage page asks for this until the state says it is done.
       const stateDir = NodePath.dirname(dbPath);
@@ -391,7 +399,8 @@ it.layer(NodeServices.layer)("compact-db", (it) => {
             runtimeStatePath,
             JSON.stringify({
               version: 1,
-              pid: process.pid,
+              // Another process that is certainly running.
+              pid: process.ppid,
               port: 3773,
               origin: "http://127.0.0.1:3773",
               startedAt: NOW_ISO,

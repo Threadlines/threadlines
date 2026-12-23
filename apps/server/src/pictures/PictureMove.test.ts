@@ -25,7 +25,12 @@ import { layerConfig as SqlitePersistenceConfigured } from "../persistence/Layer
 import { ProjectionThreadActivityRepository } from "../persistence/Services/ProjectionThreadActivities.ts";
 import { generatedPicturePayload, screenshotPayload, testPng } from "../testUtils/pictures.ts";
 import { readPictureFile } from "./pictureFiles.ts";
-import { compactCommand, makePictureMove, type PictureMoveOptions } from "./PictureMove.ts";
+import {
+  compactCommand,
+  compactInDockerCommand,
+  makePictureMove,
+  type PictureMoveOptions,
+} from "./PictureMove.ts";
 import { readPictureMoveState, writePictureMoveState } from "./pictureMoveState.ts";
 import { PictureWalkFailed } from "./pictureMoveWalk.ts";
 import { walkPicturesHere } from "./pictureMoveWorker.ts";
@@ -479,4 +484,19 @@ it("names the folder in the command when it isn't the usual one", () => {
     `${usual} --base-dir '/mnt/Kim'\\''s data'`,
   );
   assert.strictEqual(compactCommand("D:\\My data", "win32"), `${usual} --base-dir "D:\\My data"`);
+});
+
+it("shrinks from a second container in Docker, and starts the first one again", () => {
+  const home = NodePath.join(NodeOs.homedir(), ".threadlines");
+  const id = "8788b602226a";
+  const mounts = `154 144 254:1 /var/lib/docker/containers/${id}${"0".repeat(52)}/hostname /etc/hostname rw - ext4 /dev/vda1 rw`;
+  assert.strictEqual(
+    compactInDockerCommand(mounts, home),
+    `docker stop ${id} && docker run --rm --volumes-from ${id} "$(docker inspect --format '{{.Image}}' ${id})" compact-db; docker start ${id}`,
+  );
+  // Without an id it names no container, so it can't stop the wrong one.
+  assert.match(
+    compactInDockerCommand("", "/data"),
+    /^docker stop YOUR_CONTAINER && .* compact-db --base-dir \/data; docker start YOUR_CONTAINER$/,
+  );
 });
