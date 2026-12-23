@@ -345,6 +345,7 @@ describe("buildRoomCatchUp", () => {
     });
     const messages = [
       message("u1", "user", "fix retry, then have astra review it"),
+      message("t1", "user", "Continue where you left off.", null, { trigger: "serverRestart" }),
       message("r1", "user", "Review the retry change.", astraId, {
         fromAgent: { participantId: null },
         requestKind: "review",
@@ -362,6 +363,7 @@ describe("buildRoomCatchUp", () => {
     expect(note).toContain("asked GPT-6 Astra (gpt-6-astra) for an independent review");
     expect(catchUp?.agentTexts).toEqual([
       { text: expect.stringMatching(/^User, to /u) },
+      { from: "Threadlines", text: expect.stringMatching(/^Threadlines, to /u) },
       {
         from: "the thread's own agent (fable-5-1)",
         text: expect.stringMatching(/asked GPT-6 Astra .*:\nReview the retry change\.$/u),

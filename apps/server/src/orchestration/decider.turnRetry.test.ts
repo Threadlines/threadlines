@@ -1631,6 +1631,29 @@ describe("decider continue at reset", () => {
     await expect(run(stopped.readModel, attempt, routing())).rejects.toThrow("no longer waiting");
   });
 
+  it("switches to an account a moved message names, which only the other computer used", async () => {
+    const thread = makeThread();
+    const moved = makeReadModel({
+      ...thread,
+      session: null,
+      messages: thread.messages.map((message) => ({
+        ...message,
+        imported: true as const,
+        sentFrom: { kind: "computer" as const, place: "here" as const },
+        agentModels: {
+          primary: {
+            modelSelection: { ...thread.modelSelection, instanceId: alternate },
+            nameIndex: 1,
+          },
+        },
+      })),
+    });
+    const armed = await run(moved, limitHit(false), routing());
+    const attempt = fire(armed.session!.lastErrorAt!, "2026-01-01T00:00:05.000Z");
+    const switched = await run(armed.readModel, attempt, routing());
+    expect(switched.readModel.threads[0]?.modelSelection.instanceId).toBe(alternate);
+  });
+
   it("blocks unreadable caps only on accounts that may be affected", async () => {
     const before = makeReadModel(typed(makeThread()));
     for (const blocked of [null, [primary]]) {

@@ -227,6 +227,7 @@ import {
   latestTurnStartFor,
   RESTART_CONTINUE_MESSAGE,
   restartContinueVerdict,
+  triggerHere,
   turnStartingMessage,
   userAskedForTurn,
 } from "./continueTurns.ts";
@@ -888,7 +889,7 @@ function settleRoomSwitch(
     const backup = message?.agentModels?.[id]?.modelSelection;
     if (
       !backup ||
-      message?.trigger !== "accountSwitch" ||
+      triggerHere(message) !== "accountSwitch" ||
       agent.modelSelection.instanceId !== roomSwitchFrom ||
       agent.modelSelection.model !== backup.model ||
       backup.instanceId !== agent.pendingUsageSwitch ||
@@ -1120,8 +1121,10 @@ function preparingAccountSwitch(thread: OrchestrationThread): boolean {
   )
     return false;
   const message = turnStartingMessage(thread, session);
+  if (message === undefined) return false;
+  const trigger = triggerHere(message);
   return (
-    (message?.trigger === "accountSwitch" || message?.trigger === "serverRestart") &&
+    (trigger === "accountSwitch" || trigger === "serverRestart") &&
     message.notSent !== true &&
     message.agentModels?.primary?.automaticSwitchFrom !== undefined
   );
@@ -1187,19 +1190,20 @@ function withArmedContinueAtReset(
   if (startedBy === undefined) return session;
   // Restarting an interrupted continuation preserves its reset choice.
   const original =
-    startedBy.trigger === "serverRestart"
+    triggerHere(startedBy) === "serverRestart"
       ? thread.messages.findLast(
           (message) =>
             message.role === "user" &&
             !isTurnAside(message) &&
             (message.participantId ?? null) === (startedBy.participantId ?? null) &&
-            message.trigger !== "serverRestart",
+            triggerHere(message) !== "serverRestart",
         )
       : startedBy;
+  const originalTrigger = original && triggerHere(original);
   const continuing =
-    original?.trigger === "usageLimitReset" ||
-    (original?.trigger === "accountSwitch" &&
-      original.agentModels?.primary?.resetAfterSwitch !== undefined);
+    originalTrigger === "usageLimitReset" ||
+    (originalTrigger === "accountSwitch" &&
+      original?.agentModels?.primary?.resetAfterSwitch !== undefined);
   // Implement comes from a user's device but has no composer stamp.
   const fromUser =
     !continuing &&
@@ -1208,7 +1212,7 @@ function withArmedContinueAtReset(
   const ran = failedTurnMessage({ ...thread, session }) ?? startedBy;
   const forAnotherThread =
     !continuing &&
-    ran.trigger === undefined &&
+    triggerHere(ran) === undefined &&
     (answersHeldableRequest(readModel, thread, session, ran) ||
       reportsToTopLevel(thread, session, ran));
   if (!continuing && !((settingOn || switchAvailable) && (fromUser || forAnotherThread)))
@@ -5411,7 +5415,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command.type === "thread.turn.resend"
           ? turnStartOwesReport(readModel, targetThread, lastUserMessage, {
               origin:
-                lastUserMessage.trigger === undefined
+                triggerHere(lastUserMessage) === undefined
                   ? undefined
                   : continuedTurnMessage(targetThread, retryParticipantId, lastUserMessage.id),
               answersRequest: false,
@@ -6947,7 +6951,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         namedMessage !== undefined &&
         turnStartOwesReport(readModel, thread, namedMessage, {
           origin:
-            namedMessage.trigger === undefined
+            triggerHere(namedMessage) === undefined
               ? undefined
               : continuedTurnMessage(thread, namedMessage.participantId ?? null, namedMessage.id),
           answersRequest: (

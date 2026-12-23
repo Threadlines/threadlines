@@ -203,7 +203,7 @@ import {
   withRequesterQuestions,
 } from "../requesterQuestions.ts";
 import { agentMessageFrame, buildRoomCatchUp } from "../roomCatchUp.ts";
-import { isAutomaticContinue, latestTurnStartFor } from "../continueTurns.ts";
+import { isAutomaticContinue, latestTurnStartFor, triggerHere } from "../continueTurns.ts";
 import { roomAgentName, sentAgentModel } from "../messageAgentModels.ts";
 import { awaitingUsageProbe, STARTUP_PROBE_GRACE_NS, usageBinding } from "../usageRouting.ts";
 
@@ -5188,12 +5188,13 @@ const make = Effect.gen(function* () {
       return;
     }
 
+    const trigger = triggerHere(message);
     // Retries and resends have a new provider message ID and use the
     // agent's current settings. Only the original click uses its stamp.
     const roomBackup =
       event.payload.participantId != null &&
       event.payload.providerMessageId === undefined &&
-      message.trigger === "accountSwitch"
+      trigger === "accountSwitch"
         ? message.agentModels?.[event.payload.participantId]?.modelSelection
         : undefined;
     const roomSwitchFrom = roomBackup
@@ -5320,7 +5321,7 @@ const make = Effect.gen(function* () {
             detail,
             turnId: null,
             createdAt: event.payload.createdAt,
-            ...(message.trigger === "verificationRetry" ? { verificationRetry: true } : {}),
+            ...(trigger === "verificationRetry" ? { verificationRetry: true } : {}),
           }),
         ),
         Effect.asVoid,
@@ -5360,7 +5361,7 @@ const make = Effect.gen(function* () {
      * sent, and a request is settled by whatever took it back.
      */
     const failVerificationRetryIfUnstarted = (detail: string | null) =>
-      message.trigger !== "verificationRetry"
+      trigger !== "verificationRetry"
         ? Effect.void
         : Effect.gen(function* () {
             yield* orchestrationEngine.dispatch({
@@ -5547,7 +5548,7 @@ const make = Effect.gen(function* () {
       if (
         event.payload.chainEpoch === undefined &&
         event.payload.fromThread?.kind !== "report" &&
-        message.trigger !== "verificationRetry"
+        trigger !== "verificationRetry"
       ) {
         return false;
       }
@@ -5561,7 +5562,7 @@ const make = Effect.gen(function* () {
         event.payload.usageBinding !== undefined &&
         (latest.pendingMove?.mode === "stop-now" || latest.move != null);
       let verificationRetryCancelled = false;
-      if (message.trigger === "verificationRetry") {
+      if (trigger === "verificationRetry") {
         const latestDetail = yield* resolveThread(event.payload.threadId);
         verificationRetryCancelled =
           latestDetail === undefined ||
@@ -11080,7 +11081,7 @@ const make = Effect.gen(function* () {
             if (
               !latest ||
               !startMsg ||
-              startMsg.trigger !== "accountSwitch" ||
+              triggerHere(startMsg) !== "accountSwitch" ||
               startMsg.notSent === true ||
               !stamp?.automaticSwitchFrom
             ) {

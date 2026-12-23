@@ -155,6 +155,14 @@ describe("restartContinueVerdict", () => {
     const typed = userMessage("typed", minutesAgo(1), { composer: "typed" });
     expect(verdict(cutThread([typed]), { waitingOnUser: true }).kind).toBe("note");
 
+    // A continue the computer it moved from sent: nothing here goes on from it.
+    const continued = { trigger: "serverRestart" as const };
+    const there = userMessage("there", minutesAgo(1), { ...continued, imported: true });
+    expect(verdict(cutThread([there])).kind).toBe("note");
+    expect(verdict(cutThread([userMessage("here", minutesAgo(1), continued)])).kind).toBe(
+      "continue",
+    );
+
     // Another thread's request: continuing it would not answer that thread.
     const fromParent = userMessage("request", minutesAgo(1), {
       fromThread: {

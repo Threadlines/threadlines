@@ -2,6 +2,7 @@ import {
   ChildRequestId,
   OutsideAgentConnectionId,
   ProviderDriverKind,
+  ProviderInstanceId,
   ThreadId,
   type ThreadContextSeedEntry,
 } from "@threadlines/contracts";
@@ -16,7 +17,7 @@ import {
   withContextSeedPreamble,
 } from "./contextSeed.ts";
 import { agentTextsAt, findAgentTexts } from "./agentTexts.ts";
-import { transcriptAuthor } from "./messageAuthor.ts";
+import { messageAuthor, transcriptAuthor } from "./messageAuthor.ts";
 
 const CODEX = ProviderDriverKind.make("codex");
 
@@ -112,6 +113,39 @@ describe("renderSeedEntries with authors", () => {
     expect(
       transcriptAuthor({ role: "assistant", fromThread: { ...fromThread, kind: "report" } }),
     ).toBeUndefined();
+  });
+});
+
+describe("what Threadlines wrote, in a history", () => {
+  const primary = {
+    modelSelection: { instanceId: ProviderInstanceId.make("claude-2"), model: "opus-5-6" },
+    nameIndex: 1,
+  };
+
+  it.each([
+    ["about a move", { afterMove: true as const }, "Threadlines"],
+    ["to continue after a restart", { trigger: "serverRestart" as const }, "Threadlines"],
+    [
+      "to continue on the account it switched to",
+      {
+        trigger: "accountSwitch" as const,
+        agentModels: {
+          primary: { ...primary, automaticSwitchFrom: ProviderInstanceId.make("claude") },
+        },
+      },
+      "Threadlines",
+    ],
+    // The user pressed the button that moved it: their own choice.
+    [
+      "for the user's own account switch",
+      { trigger: "accountSwitch" as const, agentModels: { primary } },
+      undefined,
+    ],
+  ])("%s", (_, marks, author) => {
+    expect(transcriptAuthor({ role: "user", ...marks })).toBe(author);
+    expect(
+      messageAuthor({ role: "user", ...marks }, { agentName: () => "", threadTitle: () => "" }),
+    ).toEqual({ author: author ?? "User", origin: "user" });
   });
 });
 

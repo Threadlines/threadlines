@@ -88,6 +88,7 @@ import {
   VerificationReactor,
   type VerificationReactorShape,
 } from "../Services/VerificationReactor.ts";
+import { triggerHere } from "../continueTurns.ts";
 import { checkoutEndsTurnsWithCheckpoints } from "../turnEnd.ts";
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
@@ -802,7 +803,7 @@ export const makeVerificationReactor = Effect.gen(function* () {
         thread.messages
           .filter(
             (message) =>
-              message.trigger === "verificationRetry" || isVerificationFixMessage(message.id),
+              triggerHere(message) === "verificationRetry" || isVerificationFixMessage(message.id),
           )
           .map((message) => message.id),
       );
@@ -1007,7 +1008,8 @@ export const makeVerificationReactor = Effect.gen(function* () {
         turnRow?.pendingMessageId != null
           ? thread.messages.find((message) => message.id === turnRow.pendingMessageId)
           : undefined;
-      const isRetryTurn = startMessage?.trigger === "verificationRetry";
+      const isRetryTurn =
+        startMessage !== undefined && triggerHere(startMessage) === "verificationRetry";
       const priorRetryRun =
         isRetryTurn && startMessage
           ? verificationRunForRetryMessage(thread.verification, startMessage.id)

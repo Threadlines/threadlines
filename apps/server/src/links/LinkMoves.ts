@@ -107,7 +107,15 @@ import {
   movedPullRequestSwitchesWords,
   pullRequestSwitchesWords,
 } from "@threadlines/shared/threadMoveProjection";
+import {
+  commandOutputMessageId,
+  commandRunIdOfOutputMessage,
+} from "@threadlines/shared/commandRuns";
 import { findPastedRanges, pastedTextsIn } from "@threadlines/shared/pastedText";
+import {
+  secretAnswerMessageId,
+  secretRequestIdOfAnswerMessage,
+} from "@threadlines/shared/secretRequests";
 import {
   isValidParticipantId,
   participantSessionKey,
@@ -272,16 +280,22 @@ export const linkFamilyThreadId = (familyKey: string, sourceThreadId: string) =>
  * A moved message's id here: from the move's transfer key, or for a family
  * member from the family's key and the member's own thread there, so two
  * members never name a message alike whatever ids their manifests carry.
+ * A command's output and the word that a key was saved are known by their id
+ * alone, so theirs stay of that kind. The run or request they name stayed
+ * there: the id made up for it here names none.
  */
 export const linkMoveMessageId = (
   row: Pick<LinkMoveRow, "transferKey" | "familyKey" | "manifest">,
   id: string,
-) =>
-  MessageId.make(
+) => {
+  const here =
     row.familyKey === null
       ? derivedUuid("link-move-message", row.transferKey, id)
-      : derivedUuid("link-move-message", row.familyKey, row.manifest.source.threadId, id),
-  );
+      : derivedUuid("link-move-message", row.familyKey, row.manifest.source.threadId, id);
+  if (commandRunIdOfOutputMessage(id) !== null) return commandOutputMessageId(here);
+  if (secretRequestIdOfAnswerMessage(id) !== null) return secretAnswerMessageId(here);
+  return MessageId.make(here);
+};
 
 /**
  * A moved turn's id here, as linkMoveMessageId names messages. `sourceThreadId`
@@ -2750,6 +2764,9 @@ const make = Effect.gen(function* () {
         // An outside agent's: without it, a history here would call it the user's.
         ...(message.fromOutside !== undefined ? { fromOutside: message.fromOutside } : {}),
         ...(message.sentFrom !== undefined ? { sentFrom: message.sentFrom } : {}),
+        // Threadlines': without them, the chat here would show it as the user's.
+        ...(message.trigger !== undefined ? { trigger: message.trigger } : {}),
+        ...(message.afterMove === true ? { afterMove: true as const } : {}),
         // Never reached the agent there: no history here may carry it either.
         ...(message.notSent === true ? { notSent: true as const } : {}),
         // A room's (remapped below): who it was to or from, and its request.

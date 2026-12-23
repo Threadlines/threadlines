@@ -1717,13 +1717,42 @@ describe("what a moved thread is trusted with (Part 3e, security changes)", () =
     }
   });
 
-  it("another thread's old message limits a later turn only while that thread is the parent", async () => {
+  it("what Threadlines wrote there stays its own here, on the next move and to the next agent", async () => {
+    const messages = [
+      { messageId: MessageId.make("continue"), trigger: "serverRestart" as const },
+      { messageId: MessageId.make("about-the-last-move"), afterMove: true as const },
+    ];
+    const thread = threadOf(
+      await imported({
+        messages: messages.map((message) => ({
+          role: "user",
+          text: "Carry on.",
+          turnId: null,
+          createdAt: now,
+          ...message,
+        })),
+        queuedFollowUps: [],
+        arrival: undefined,
+      }),
+      ARRIVED,
+    );
+    expect(thread.messages).toMatchObject([{ trigger: "serverRestart" }, { afterMove: true }]);
+    expect(exportThreadHistory(thread).messages).toMatchObject(messages);
+    expect(thread.messages.map(transcriptAuthor)).toEqual(["Threadlines", "Threadlines"]);
+  });
+
+  it.each([
+    ["another thread's old message", {}],
+    // The other computer's word, which must not lift the parent's limit.
+    ["one that also says it is a continue", { trigger: "serverRestart" }],
+  ])("%s limits a later turn only while that thread is the parent", async (_, marks) => {
     // It came back to where the sender lives; the sender has less access.
     const model = await withSession(
       await importedFrom(
         {
           messageId: MessageId.make("from-local"),
           text: "Push it",
+          ...marks,
           fromThread: {
             threadId: THREAD,
             requestId: ChildRequestId.make("req"),
@@ -1745,18 +1774,22 @@ describe("what a moved thread is trusted with (Part 3e, security changes)", () =
     expect((await apply(asChild, continues)).refusal).toContain("access");
   });
 
-  it("another thread's old reply never makes a turn here continue at a usage limit's reset", async () => {
-    const model = await withSession(
-      await importedFrom({
-        messageId: MessageId.make("from-child"),
-        text: "Done",
+  it.each([
+    {
+      name: "another thread's old reply",
+      message: {
         fromThread: {
           threadId: ThreadId.make("child-there"),
           requestId: ChildRequestId.make("req"),
           kind: "report",
           environmentId: MAC_MINI.environmentId,
         },
-      }),
+      },
+    },
+    { name: "a continue the other computer sent", message: { trigger: "usageLimitReset" } },
+  ])("$name never makes a turn here continue at a usage limit's reset", async ({ message }) => {
+    const model = await withSession(
+      await importedFrom({ messageId: MessageId.make("from-there"), text: "Done", ...message }),
       "running",
       TurnId.make("turn-goal"),
     );

@@ -14,6 +14,7 @@ import {
   type OwedChildReport,
   type OwedReportKey,
   type OwedReportStamps,
+  type MessageTrigger,
   type ThreadMessageOrigin,
   type ThreadParticipantId,
   type TurnId,
@@ -30,6 +31,7 @@ import {
   personWrote,
 } from "./childThreadDecisions.ts";
 import { childDeliveryForQuietCandidate } from "./childThreadDelivery.ts";
+import { triggerHere } from "./continueTurns.ts";
 import { currentAgentModel, messageAgentModels } from "./messageAgentModels.ts";
 
 type PlannedEvent = Extract<ChildThreadDecision, ReadonlyArray<unknown>>[number];
@@ -76,7 +78,8 @@ export interface TurnStartOrigin {
   readonly fromOutside?: unknown;
   readonly composer?: unknown;
   readonly sentFrom?: unknown;
-  readonly trigger?: string | undefined;
+  readonly trigger?: MessageTrigger | undefined;
+  readonly imported?: true | undefined;
   readonly requestKind?: OrchestrationMessage["requestKind"];
 }
 
@@ -110,7 +113,7 @@ export function turnStartOwesReport(
 ): OwedReportStamps | undefined {
   const stamps = owedReportStamps(readModel, child);
   if (stamps === null) return undefined;
-  if (start.trigger !== undefined) {
+  if (triggerHere(start) !== undefined) {
     if (continued.answersRequest) return undefined;
     const origin = continued.origin;
     // A continue of a turn a request started reports: that request was
@@ -125,7 +128,9 @@ export function turnStartOwesReport(
 /**
  * The message a continue continues: the newest message that started a turn
  * for `participantId` before it, skipping continues, messages still queued,
- * messages beside a turn (isTurnAside) and the continue's own message.
+ * messages beside a turn (isTurnAside) and the continue's own message. One a
+ * move brought is never skipped as a continue (`triggerHere`): that is the
+ * other computer's word, and the turn's access limit is read from here.
  */
 export function continuedTurnMessage(
   thread: OrchestrationThread,
@@ -140,7 +145,7 @@ export function continuedTurnMessage(
       // A message steered into a turn (the user's, a room agent's reply) is
       // never the one that started it.
       !isTurnAside(message) &&
-      message.trigger === undefined &&
+      triggerHere(message) === undefined &&
       !queued.has(message.id) &&
       (message.participantId ?? null) === participantId,
   );
