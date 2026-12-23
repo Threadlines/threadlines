@@ -69,6 +69,11 @@ export interface TurnLatencySample {
   readonly routeMs?: number;
   /** Where that went, when the sender measured it. */
   readonly handoffSteps?: ProviderTurnHandoffSteps | undefined;
+  /**
+   * From then until the agent took the turn. What is left before the first
+   * output is the agent and its model working.
+   */
+  readonly agentAcceptMs?: number;
   /** Until the agent's first visible output. */
   readonly firstOutputMs: number;
 }
@@ -101,6 +106,7 @@ interface PendingTurn extends Omit<TurnLatencySample, "firstOutputMs"> {
   /** Which send this is; a send that finishes after a newer one began settles nothing. */
   readonly sendId: number;
   readonly requestedAtMs: number;
+  readonly handedOffAtMs: number;
   /** The provider instance running the turn; another one's exit is not this turn's. */
   readonly instanceId: string;
   /** Unknown until the adapter accepts the turn. */
@@ -140,6 +146,7 @@ export const makeTurnLatencyTracker = () => {
     handoffMs: turn.handoffMs,
     ...(turn.routeMs !== undefined ? { routeMs: turn.routeMs } : {}),
     ...(turn.handoffSteps !== undefined ? { handoffSteps: turn.handoffSteps } : {}),
+    ...(turn.agentAcceptMs !== undefined ? { agentAcceptMs: turn.agentAcceptMs } : {}),
     firstOutputMs: Math.max(0, firstOutputAtMs - turn.requestedAtMs),
   });
 
@@ -164,7 +171,14 @@ export const makeTurnLatencyTracker = () => {
       sessionKey: string,
       input: Omit<
         PendingTurn,
-        "sendId" | "handoffMs" | "sessionStarted" | "sessionStart" | "turnId" | "early"
+        | "sendId"
+        | "handoffMs"
+        | "handedOffAtMs"
+        | "agentAcceptMs"
+        | "sessionStarted"
+        | "sessionStart"
+        | "turnId"
+        | "early"
       > & {
         readonly nowMs: number;
       },
@@ -191,6 +205,7 @@ export const makeTurnLatencyTracker = () => {
         ...turn,
         sendId,
         handoffMs,
+        handedOffAtMs: nowMs,
         sessionStarted: ownStart !== undefined && ownStart.atMs >= turn.requestedAtMs,
         ...(namedStart !== undefined ? { sessionStart: namedStart } : {}),
         turnId: undefined,
@@ -203,12 +218,23 @@ export const makeTurnLatencyTracker = () => {
      * The adapter accepted the turn under `turnId`. Returns the sample when
      * the turn's first output already arrived while it was being sent.
      */
-    sent: (sessionKey: string, sendId: number, turnId: TurnId): TurnLatencySample | undefined => {
-      const turn = pending.get(sessionKey);
-      if (turn === undefined || turn.sendId !== sendId || turn.turnId !== undefined) {
+    sent: (
+      sessionKey: string,
+      sendId: number,
+      turnId: TurnId,
+      nowMs: number,
+    ): TurnLatencySample | undefined => {
+      const sending = pending.get(sessionKey);
+      if (sending === undefined || sending.sendId !== sendId || sending.turnId !== undefined) {
         return undefined;
       }
-      const early = turn.early.get(turnId);
+      const early = sending.early.get(turnId);
+      // An agent that already answered had taken the turn by then.
+      const acceptedAtMs = Math.min(nowMs, early?.firstOutputAtMs ?? nowMs);
+      const turn = {
+        ...sending,
+        agentAcceptMs: Math.max(0, acceptedAtMs - sending.handedOffAtMs),
+      };
       if (early === undefined) {
         pending.set(sessionKey, { ...turn, turnId, early: new Map() });
         return undefined;

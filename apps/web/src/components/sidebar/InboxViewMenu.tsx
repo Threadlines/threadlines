@@ -73,7 +73,8 @@ export interface InboxViewMenuProps {
   /** Whether the list shows only rooms. Null while Rooms is off: no Show section. */
   roomsOnly: boolean | null;
   onRoomsOnlyChange: (roomsOnly: boolean) => void;
-  grouping: SidebarGrouping;
+  /** Null while the list has sections of its own (sorted by whose turn it is): no Group section. */
+  grouping: SidebarGrouping | null;
   onGroupingChange: (grouping: SidebarGrouping) => void;
   sort: InboxSort;
   onSortChange: (sort: InboxSort) => void;
@@ -206,37 +207,39 @@ export const InboxViewMenu = memo(function InboxViewMenu(props: InboxViewMenuPro
       ),
     });
   }
-  sections.push({
-    key: "group",
-    node: (
-      <MenuGroup>
-        <MenuGroupLabel>Group</MenuGroupLabel>
-        <MenuRadioGroup
-          value={grouping}
-          onValueChange={(value) => {
-            if (value === "none" || value === "project" || value === "computer") {
-              onGroupingChange(value);
-            }
-          }}
-        >
-          <MenuRadioItem value="none" data-testid="inbox-grouping-none">
-            <ListIcon className={OPTION_ICON_CLASS_NAME} />
-            <span className="min-w-0 flex-1 truncate">Don&apos;t group</span>
-          </MenuRadioItem>
-          <MenuRadioItem value="project" data-testid="inbox-grouping-project">
-            <FolderIcon className={OPTION_ICON_CLASS_NAME} />
-            <span className="min-w-0 flex-1 truncate">By project</span>
-          </MenuRadioItem>
-          {showComputers ? (
-            <MenuRadioItem value="computer" data-testid="inbox-grouping-computer">
-              <MonitorSmartphoneIcon className={OPTION_ICON_CLASS_NAME} />
-              <span className="min-w-0 flex-1 truncate">By computer</span>
+  if (grouping !== null) {
+    sections.push({
+      key: "group",
+      node: (
+        <MenuGroup>
+          <MenuGroupLabel>Group</MenuGroupLabel>
+          <MenuRadioGroup
+            value={grouping}
+            onValueChange={(value) => {
+              if (value === "none" || value === "project" || value === "computer") {
+                onGroupingChange(value);
+              }
+            }}
+          >
+            <MenuRadioItem value="none" data-testid="inbox-grouping-none">
+              <ListIcon className={OPTION_ICON_CLASS_NAME} />
+              <span className="min-w-0 flex-1 truncate">Don&apos;t group</span>
             </MenuRadioItem>
-          ) : null}
-        </MenuRadioGroup>
-      </MenuGroup>
-    ),
-  });
+            <MenuRadioItem value="project" data-testid="inbox-grouping-project">
+              <FolderIcon className={OPTION_ICON_CLASS_NAME} />
+              <span className="min-w-0 flex-1 truncate">By project</span>
+            </MenuRadioItem>
+            {showComputers ? (
+              <MenuRadioItem value="computer" data-testid="inbox-grouping-computer">
+                <MonitorSmartphoneIcon className={OPTION_ICON_CLASS_NAME} />
+                <span className="min-w-0 flex-1 truncate">By computer</span>
+              </MenuRadioItem>
+            ) : null}
+          </MenuRadioGroup>
+        </MenuGroup>
+      ),
+    });
+  }
   sections.push({
     key: "sort",
     node: (

@@ -383,7 +383,7 @@ const WAITING_PILL: ThreadStatusPill = Object.freeze({
   pulse: true,
 });
 
-const COMPLETED_PILL: ThreadStatusPill = Object.freeze({
+export const COMPLETED_PILL: ThreadStatusPill = Object.freeze({
   label: "Completed",
   colorClass: "text-emerald-600 dark:text-emerald-300/90",
   dotClass: THREAD_STATUS_DOT_CLASSES.emerald,

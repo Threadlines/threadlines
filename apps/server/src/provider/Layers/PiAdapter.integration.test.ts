@@ -241,6 +241,78 @@ describe.skipIf(!piCli)("PiAdapter with a real Pi", () => {
   );
 
   it.live(
+    "shows a tool's row while the model still writes the call",
+    () =>
+      run(
+        Effect.gen(function* () {
+          const { adapter, nextEvent, turnEnd, start, send, seen } = yield* setup;
+          const threadId = ThreadId.make("pi-early-tool");
+          yield* start(threadId);
+          const command = (event: ProviderRuntimeEvent) =>
+            (event.type === "item.started" ||
+              event.type === "item.updated" ||
+              event.type === "item.completed") &&
+            event.payload.itemType === "command_execution"
+              ? [[event.type, event.payload.status, event.payload.detail, event.itemId]]
+              : [];
+
+          yield* send(threadId, 'SLOWTOOL 700 bash {"command":"echo late"}');
+          const opened = yield* nextEvent((event) => command(event).length > 0);
+          // What the model said first is a finished row above it, said once.
+          expect(
+            seen.some(
+              (event) =>
+                event.type === "item.completed" && event.payload.itemType === "assistant_message",
+            ),
+          ).toBe(true);
+          yield* turnEnd(threadId);
+          const id = opened.itemId;
+          expect(seen.flatMap(command)).toEqual([
+            ["item.started", "inProgress", undefined, id],
+            ["item.updated", "inProgress", "echo late", id],
+            ["item.completed", "completed", "echo late", id],
+          ]);
+          const text = seen.flatMap((event) =>
+            event.type === "content.delta" && event.payload.streamKind === "assistant_text"
+              ? [event.payload.delta]
+              : [],
+          );
+          expect(text.join("").match(/On it\./gu)).toHaveLength(1);
+
+          // A model that reuses a call's id in its next message still gets a row for each.
+          seen.length = 0;
+          yield* send(threadId, 'TWICE bash {"command":"echo again"}');
+          yield* turnEnd(threadId);
+          const finished = seen.flatMap(command).filter(([type]) => type === "item.completed");
+          expect(finished.map(([, status]) => status)).toEqual(["completed", "completed"]);
+          expect(new Set(finished.map(([, , , itemId]) => itemId)).size).toBe(2);
+
+          // Unwritten, two of these would say the same and share a row in the chat.
+          seen.length = 0;
+          yield* send(threadId, 'TOOL ls {"path":"."}');
+          yield* turnEnd(threadId);
+          const listed = seen.find(
+            (event) =>
+              event.type === "item.started" && event.payload.itemType === "dynamic_tool_call",
+          );
+          expect(listed?.type === "item.started" && listed.payload.detail).toBeUndefined();
+
+          // Stopped before the call was written: it never ran, so it doesn't read as done.
+          seen.length = 0;
+          const cut = yield* send(threadId, 'SLOWTOOL 20000 bash {"command":"echo never"}');
+          yield* nextEvent((event) => command(event).length > 0);
+          yield* adapter.interruptTurn(threadId, cut.turnId);
+          yield* turnEnd(threadId);
+          expect(seen.flatMap(command).map(([type, status]) => [type, status])).toEqual([
+            ["item.started", "inProgress"],
+            ["item.completed", "failed"],
+          ]);
+        }),
+      ),
+    60_000,
+  );
+
+  it.live(
     "plan mode declines writing and proposes the plan; steering joins the turn; Stop interrupts",
     () =>
       run(

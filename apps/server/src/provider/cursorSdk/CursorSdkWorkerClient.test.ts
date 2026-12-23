@@ -92,6 +92,12 @@ export const tempFs = () => ({ kind: "tempFs" });
 export const createInMemoryRunEventNotifier = () => ({ kind: "inMemory" });
 
 let prewarmCount = 0;
+// The SDK reuses a warmed workspace only when all of these match, order included.
+const warmedWorkspaces = new Set();
+const workspaceKey = ({ local, teamId }) => JSON.stringify([
+  local.cwd, teamId, local.settingSources, local.sandboxOptions, local.autoReview,
+  local.enableAgentRetries, local.hostMcpBridgeUrls,
+]);
 let agentCounter = 0;
 let runCounter = 0;
 
@@ -142,6 +148,7 @@ export async function createAgentPlatform({ localStore }) {
       // Ignore internal empty-source preload from counting against repo prewarms.
       if (opts?.local?.settingSources?.length > 0) {
         prewarmCount += 1;
+        warmedWorkspaces.add(workspaceKey(opts));
       }
       return async () => {};
     },
@@ -218,6 +225,17 @@ function makeAgentHandle(agentId, localStore, opts) {
             return { status: "finished", result: JSON.stringify(result) };
           },
           cancel: async () => controller.abort(),
+        };
+      }
+      if (text === "IS_WARM") {
+        return {
+          id: "warm-" + (++runCounter),
+          async *stream() {},
+          wait: async () => ({
+            status: "finished",
+            result: String(warmedWorkspaces.has(workspaceKey(opts))),
+          }),
+          cancel: async () => {},
         };
       }
       if (text === "TRIGGER_BENIGN_REJECTION") {
@@ -669,6 +687,47 @@ describe("CursorSdkWorkerClient (real Node worker + per-agent store)", () => {
       });
     },
   );
+
+  it("starts a session on the workspace that was warmed for it", async () => {
+    const tmp = await makeTempDir("cursor-worker-warm-");
+    const sdkEntry = NodePath.join(tmp, "fake-sdk.mjs");
+    await NodeFS.writeFile(sdkEntry, FAKE_SDK_MODULE);
+    const workspace = {
+      cwd: tmp,
+      autoReview: false,
+      sandboxEnabled: false,
+      hostMcpBridgeUrls: ["mcp", "mcp/room", "mcp/pages", "mcp/commands"].map(
+        (path) => `http://127.0.0.1:9999/${path}`,
+      ),
+    };
+    const result = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const client = yield* makeCursorSdkWorkerClient({
+            stateDir: tmp,
+            instanceId: "cursor",
+            isDefaultInstance: true,
+            apiEndpoint: "",
+            environment: {},
+            instanceEnvApiKey: "test-key",
+            runtime: makeStubRuntime(sdkEntry),
+          });
+          const events = yield* client.subscribeEvents;
+          yield* client.request("workspace.prewarm", workspace);
+          yield* client.request("agent.create", {
+            ...workspace,
+            sessionKey: "thread",
+            model: { id: "default" },
+            mode: "agent",
+          });
+          yield* client.request("agent.send", { sessionKey: "thread", text: "IS_WARM" });
+          const done = yield* PubSub.take(events).pipe(Effect.timeout("3 seconds"));
+          return done.type === "run.completed" ? done.result : done.type;
+        }),
+      ),
+    );
+    expect(result).toBe("true");
+  });
 
   it("survives SDK stdout noise and benign rejections, streams deltas, rewinds checkpoints, and cleans up disk state", async () => {
     const tmp = await makeTempDir("cursor-worker-test-");

@@ -479,8 +479,8 @@ reports is there, so nothing asks you to update for it.
 Anthropic occasionally gives subscription plans a limit reset, for example one saved reset with the
 Opus 5.5 launch. A reset refills the 5h or weekly limit right away without moving the weekly reset
 day. Anthropic's [help page](https://support.claude.com/en/articles/17007452-what-is-a-limit-reset)
-says to spend a reset from `Settings -> Usage` on claude.ai or in the Claude desktop app, and that
-the button isn't in Claude Mobile or in Claude Code in the terminal or IDE.
+says to spend a reset from `Settings -> Usage` on claude.ai, in the Claude desktop app or in Claude
+Mobile, and that the button isn't in Claude Code in the terminal or IDE.
 
 Anthropic offers no public way for another app to claim a reset, so Threadlines never claims one.
 Where Codex shows a `Reset` button, a Claude provider shows `Use on claude.ai`, which opens

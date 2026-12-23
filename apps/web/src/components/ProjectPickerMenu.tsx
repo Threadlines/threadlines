@@ -11,6 +11,7 @@ import { cn } from "../lib/utils";
 import { isProjectPinned, moveAmongPeers } from "../projectPickerOrder";
 import { useUiStateStore } from "../uiStateStore";
 import { ProjectFavicon } from "./ProjectFavicon";
+import { keepActivationKeys, PROJECT_SEARCH_MIN_PROJECTS } from "./projectMenu.logic";
 import {
   MENU_PICK_ITEM_CLASS_NAME,
   MENU_PICK_ITEM_SELECTED_CLASS_NAME,
@@ -24,12 +25,6 @@ import {
   MenuPopup,
   MenuSeparator,
 } from "./ui/menu";
-
-/**
- * Past this many projects a project menu gets a search line. Fewer fit on
- * screen at once, where a search box would only be one more row to look past.
- */
-export const PROJECT_SEARCH_MIN_PROJECTS = 9;
 
 /** One project in a ProjectPickerMenu. */
 export interface ProjectPickerRow {
@@ -45,17 +40,6 @@ export interface ProjectPickerRow {
   readonly selected: boolean;
   /** Drawn at the row's end, such as which computers the project is on. */
   readonly trailing?: ReactNode;
-}
-
-/**
- * For a button inside a menu row: Enter and Space press the button itself.
- * Left to bubble, the menu would read them as picking the row (or, while a
- * search holds focus, the highlighted match) instead.
- */
-export function keepActivationKeys(event: React.KeyboardEvent<HTMLButtonElement>) {
-  if (event.key === "Enter" || event.key === " ") {
-    event.stopPropagation();
-  }
 }
 
 function normalized(text: string): string {
