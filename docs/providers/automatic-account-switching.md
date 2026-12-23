@@ -43,27 +43,32 @@ will spend before the next usage reading.
 
 ## Continue on another provider
 
-Accounts that share chat history keep the same model and conversation. When all of them are
-out, a thread can go on with a different provider instead of waiting for a reset. This is off
-until you list one. While one of those accounts is still starting, a new message asks you to
-retry in a moment instead of moving the thread.
+The accounts a thread can switch to above keep its model and conversation. When its own account
+and all of those are out, it can go on with a different provider instead of waiting for a reset.
+This is off until you list one. While one of those accounts is still starting, a new message
+asks you to retry in a moment instead of moving the thread.
 
 1. Open **Settings → Threads → Keeping going → Continue on another provider**.
 2. Choose **Add backup** and pick a model. Each account can be listed once.
-3. Put your first choice at the top with **Move up**.
+3. Put your first choice at the top with the up arrow.
 
 Threadlines goes down the list and uses the first backup that has room. The new agent starts
 from a recap of the thread, as when you pick another provider yourself, so some detail of the
-earlier work can be lost. That recap goes to the backup's provider, which may be a different
-company. The transcript marks the message **Automatic switch to a backup**.
+earlier work can be lost. The transcript marks the message **Automatic switch to a backup**.
+
+The recap goes to the backup's provider, which may be a different company. It has the thread's
+recent messages word for word, a short log of the agent's steps (commands, edits, searches and
+other tools) with some command output, and up to eight attached files. Older messages that
+don't fit are left out.
 
 - **Which threads move.** Only a thread on an account you listed as a backup or chose under
   **Switch accounts automatically**. An account in the second list also moves a thread before
   a send, when a cap or a limit leaves it no room. One that is only a backup moves it once a
   limit with a known reset stops a turn.
 - **Its own accounts come first.** Threadlines tries every account chosen under **Switch
-  accounts automatically** that shares the thread's history before it looks at the backups. A
-  backup that shares the history but isn't chosen there is skipped.
+  accounts automatically** that shares the thread's history before it looks at the backups.
+  After a limit stops a turn, it passes over one whose usage it hasn't read in the last 15
+  minutes. A backup that shares the history but isn't chosen there is skipped.
 - **Caps still hold.** A backup you also chose under **Switch accounts automatically** keeps
   its caps, and the account in its group that resets first is used.
 - **Usage it can't see.** Some providers report no usage. Threadlines tries such a backup
@@ -71,11 +76,14 @@ company. The transcript marks the message **Automatic switch to a backup**.
   it can't tell this for every provider: check that an OpenCode model is one you want used.
 - **Community agents stay out.** Threadlines can't verify their sign-in, so they can't be
   added as backups.
-- **It stays there.** A thread doesn't return to its first provider when that provider's limit
-  resets. List that provider too if threads may go back when the backup runs out.
+- **It stays there.** Messages already waiting for the account the thread leaves, or for one it
+  could have switched to, go to the backup too. A thread doesn't return to its first provider
+  when that provider's limit resets. List that provider too if threads may go back when the
+  backup runs out.
 
 Rooms, scheduled runs and threads with an unfinished goal stay on their provider. So does a
-thread that is busy, such as one with an open approval.
+thread that is busy, such as one with an open approval. If messages are waiting when a limit
+stops a turn, the thread doesn't move by itself, to a backup or to another account.
 
 ## When a turn hits a limit
 

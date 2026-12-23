@@ -105,6 +105,7 @@ import { OrchestrationCommandInvariantError } from "./Errors.ts";
 import {
   isRoomAccountSwitch,
   nextUsageAccount,
+  redirectWaiting,
   routeUsageSelection,
   routeUsageSend,
 } from "./usageRouting.ts";
@@ -5133,6 +5134,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               childEventBase(command, command.createdAt),
               command.createdAt,
             )),
+        // The message being sent is still in the queue read here, and leaves it now.
+        ...(usageRoute?.redirected ?? [])
+          .filter((queued) => queued.messageId !== command.message.messageId)
+          .map((followUp) => ({
+            ...turnBase(),
+            type: "thread.follow-up-queued" as const,
+            payload: { threadId: targetThread.id, redirected: true as const, followUp },
+          })),
         userMessageEvent,
         ...(titleSeedEvent ? [titleSeedEvent] : []),
         ...(handsOverSlot
@@ -7238,7 +7247,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       const cancelPreparedEvents: PlannedOrchestrationEvent[] = [];
       if (cancellingPreparedSwitch) {
         const startMsg = turnStartingMessage(thread, session);
-        const restoredSelection = automaticSwitchSource(startMsg?.agentModels?.primary);
+        const stamp = startMsg?.agentModels?.primary;
+        const restoredSelection = automaticSwitchSource(stamp);
         cancelPreparedEvents.push(
           ...decideAgentChainStop(thread, base, command.createdAt, {
             holdsFamily: true,
@@ -7257,7 +7267,20 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           });
         }
         if (restoredSelection) {
+          // A message waiting for a cancelled backup would still take the chat there.
+          const returned = stamp?.automaticSwitchFromModel
+            ? redirectWaiting(
+                thread,
+                (login) => login === stamp.modelSelection.instanceId,
+                restoredSelection,
+              )
+            : [];
           cancelPreparedEvents.push(
+            ...returned.map((followUp) => ({
+              ...base(),
+              type: "thread.follow-up-queued" as const,
+              payload: { threadId: command.threadId, redirected: true as const, followUp },
+            })),
             {
               ...base(),
               type: "thread.sent-model-recorded",

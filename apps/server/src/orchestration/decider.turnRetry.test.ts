@@ -16,7 +16,9 @@ import {
   ThreadMoveRequestId,
   ThreadParticipantId,
   TurnId,
+  type ModelSelection,
   type OrchestrationCommand,
+  type OrchestrationQueuedFollowUp,
   type OrchestrationReadModel,
   type OrchestrationSession,
   type OrchestrationThread,
@@ -1160,6 +1162,123 @@ describe("decider continue at reset", () => {
         modelSelection: { ...original, instanceId: alternate },
         requireSharedHistory: true,
       });
+    });
+
+    const opencode = { instanceId: ProviderInstanceId.make("opencode"), model: "big-pickle" };
+    const unlisted = { ...original, instanceId: ProviderInstanceId.make("claude-unlisted") };
+    const waiting = (
+      id: string,
+      modelSelection: ModelSelection,
+      from: Partial<OrchestrationQueuedFollowUp> = {},
+    ): OrchestrationQueuedFollowUp => ({
+      messageId: MessageId.make(id),
+      text: "and then this",
+      attachments: [],
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      createdAt: now,
+      ...from,
+    });
+    const queueOf = (readModel: OrchestrationReadModel) =>
+      readModel.threads[0]?.queuedFollowUps?.map(({ messageId, modelSelection }) => ({
+        messageId,
+        modelSelection,
+      }));
+
+    // Each row waits behind the message that moves the chat to the backup.
+    it.each([
+      { waits: "for the account it leaves", picked: original, goesTo: backup },
+      {
+        waits: "for another included account with the same history",
+        picked: { ...original, instanceId: alternate },
+        goesTo: backup,
+      },
+      {
+        waits: "for an account that isn't included",
+        picked: unlisted,
+        goesTo: unlisted,
+      },
+      { waits: "for another provider", picked: opencode, goesTo: opencode },
+      {
+        waits: "from a scheduled run",
+        picked: original,
+        from: { scheduledTaskId: ScheduledTaskId.make("nightly") },
+        goesTo: original,
+      },
+    ])("moves the chat with a message waiting $waits", async ({ picked, from, goesTo }) => {
+      const queued = makeReadModel(
+        typed(
+          makeThread({
+            queuedFollowUps: [waiting("first", original), waiting("second", picked, from)],
+          }),
+        ),
+      );
+      const snapshot = withBackup();
+      const providers = [
+        ...snapshot.providers,
+        { ...snapshot.providers[1]!, instanceId: unlisted.instanceId },
+      ];
+
+      const { readModel } = await run(
+        queued,
+        {
+          type: "thread.follow-up.send-queued",
+          commandId: CommandId.make("drain-first"),
+          threadId,
+          messageId: MessageId.make("first"),
+          createdAt: "2026-01-01T00:00:08.000Z",
+        },
+        { ...snapshot, providers },
+      );
+
+      expect(queueOf(readModel)).toEqual([{ messageId: "second", modelSelection: goesTo }]);
+    });
+
+    it("marks a waiting message as redirected, so a paused queue stays paused", async () => {
+      const queued = makeReadModel(
+        typed(makeThread({ queuedFollowUps: [waiting("waiting", original)] })),
+      );
+
+      const { events } = await run(queued, send, withBackup());
+
+      expect(events.filter(({ type }) => type === "thread.follow-up-queued")).toMatchObject([
+        { payload: { redirected: true, followUp: { messageId: "waiting" } } },
+      ]);
+    });
+
+    it("gives waiting messages their account back when the user cancels the move", async () => {
+      const queued = makeReadModel(
+        typed(
+          makeThread({
+            queuedFollowUps: [waiting("same", original), waiting("other", opencode)],
+          }),
+        ),
+      );
+      const limited = await run(queued, limitHit(true));
+      const { lastErrorAt } = fire(limited.session!.lastErrorAt!, now);
+      const due = fire(lastErrorAt, "2026-01-01T05:01:00.000Z");
+      const preparing = await run(limited.readModel, due, withBackup());
+
+      const cancelled = await run(preparing.readModel, {
+        type: "thread.continue-at-reset.set",
+        commandId: CommandId.make("cancel-with-queue"),
+        threadId,
+        enabled: false,
+        lastErrorAt,
+        createdAt: "2026-01-01T05:01:01.000Z",
+      });
+
+      expect([queueOf(preparing.readModel), queueOf(cancelled.readModel)]).toEqual([
+        [
+          { messageId: "same", modelSelection: backup },
+          { messageId: "other", modelSelection: opencode },
+        ],
+        [
+          { messageId: "same", modelSelection: original },
+          { messageId: "other", modelSelection: opencode },
+        ],
+      ]);
     });
 
     it("starts a new chat on the backup and records the pick it left", async () => {

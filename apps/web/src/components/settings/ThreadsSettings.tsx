@@ -27,6 +27,7 @@ import {
   agentThreadsMode,
   agentThreadsShareWorktrees,
 } from "@threadlines/shared/serverSettings";
+import { billedPerUse } from "@threadlines/shared/usageBackupSelection";
 import * as Equal from "effect/Equal";
 import { useState } from "react";
 
@@ -391,7 +392,7 @@ export function NewThreadRoomRow() {
   );
 }
 
-/** Where a thread goes, in order, once no account of its own provider has usage left. */
+/** Where a thread goes, in order, once its account and any it can switch to are out. */
 export function UsageSwitchBackupsRow() {
   const settings = useSettings();
   const { updateSettings } = useUpdateSettings();
@@ -433,11 +434,15 @@ export function UsageSwitchBackupsRow() {
           <>
             <ol className="divide-y divide-group-divider" aria-label="Backups, first choice first">
               {backups.map((backup, index) => {
-                const unusable = unusableDefaultNote(
-                  serverProviders,
-                  backup,
-                  "Threads skip it until it's back.",
+                const perUse = serverProviders.some(
+                  (provider) => provider.instanceId === backup.instanceId && billedPerUse(provider),
                 );
+                const unusable =
+                  unusableDefaultNote(
+                    serverProviders,
+                    backup,
+                    "Threads skip it until it's back.",
+                  ) ?? (perUse ? "This account is billed per use, so threads skip it." : null);
                 return (
                   <li key={backup.instanceId} className="flex flex-col gap-0.5 py-1">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -493,8 +498,8 @@ export function UsageSwitchBackupsRow() {
             </ol>
             <p className="flex items-start gap-1.5 pt-1.5 text-[11.5px] text-muted-foreground">
               <InfoIcon aria-hidden="true" className="mt-0.5 size-3 shrink-0" />
-              Only threads on an account listed here or chosen above move, and they stay on the new
-              provider.
+              Only threads on an account listed here or in Switch accounts automatically move, and
+              they stay on the new provider.
             </p>
           </>
         )}

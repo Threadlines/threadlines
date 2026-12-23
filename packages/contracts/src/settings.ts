@@ -1523,7 +1523,7 @@ export const ServerSettings = Schema.Struct({
   /** Account IDs on this computer. Empty keeps manual selection and existing reset behavior. */
   usageSwitchAccounts: UsageSwitchAccounts.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   /**
-   * Where a chat goes, in order, once no account of its own provider has room.
+   * Where a chat goes, in order, once its account and any it can switch to are out.
    * A backup starts from a recap of the chat. Empty never leaves the provider.
    */
   usageSwitchBackups: UsageSwitchBackups.pipe(Schema.withDecodingDefault(Effect.succeed([]))),

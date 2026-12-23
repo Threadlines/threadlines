@@ -3,6 +3,7 @@ import { createHmac, randomBytes } from "node:crypto";
 
 import type {
   ModelSelection,
+  OrchestrationQueuedFollowUp,
   OrchestrationSession,
   OrchestrationThread,
   ProviderInstanceId,
@@ -17,7 +18,7 @@ import {
   collectOpenPendingRequests,
   USER_INPUT_ACTIVITY_KINDS,
 } from "@threadlines/shared/pendingRequests";
-import { awaitingInvite } from "@threadlines/shared/roomAgentRequests";
+import { awaitingInvite, isAgentOrigin } from "@threadlines/shared/roomAgentRequests";
 import {
   compatibleUsageModel,
   selectUsageAccount,
@@ -72,6 +73,8 @@ export interface UsageRoute {
   readonly binding: (ReturnType<typeof usageBinding> & { readonly handoff?: true }) | undefined;
   /** The pick a handoff to a backup leaves. */
   readonly leaves?: ModelSelection;
+  /** Messages waiting for what a handoff leaves, now for the backup. */
+  readonly redirected?: readonly OrchestrationQueuedFollowUp[];
 }
 
 /** Give startup probes three sweep intervals, without delaying unenrolled accounts. */
@@ -140,12 +143,37 @@ export function usageBinding(
   };
 }
 
+/** The user's waiting messages for the logins `from` accepts, now picked for `modelSelection`. */
+export function redirectWaiting(
+  thread: OrchestrationThread,
+  from: (login: ProviderInstanceId) => boolean,
+  modelSelection: ModelSelection,
+): readonly OrchestrationQueuedFollowUp[] {
+  // Agents' messages run on the chat's model, and scheduled runs on their task's.
+  return (thread.queuedFollowUps ?? [])
+    .filter(
+      (queued) =>
+        queued.modelSelection !== undefined &&
+        queued.participantId == null &&
+        queued.scheduledTaskId === undefined &&
+        !isAgentOrigin(queued) &&
+        from(queued.modelSelection.instanceId),
+    )
+    .map((queued) => ({ ...queued, modelSelection }));
+}
+
 /** A listed backup keeps no history of the chat, so it starts from a recap of it. */
 function handoffRoute(
-  { providers }: UsageRoutingSnapshot,
+  { accounts, providers }: UsageRoutingSnapshot,
+  thread: OrchestrationThread,
   leaves: ModelSelection,
   modelSelection: ModelSelection,
 ): UsageRoute {
+  // A message waiting for one of these would take the chat straight back.
+  const left = (login: ProviderInstanceId) =>
+    login === leaves.instanceId ||
+    (accounts.some((account) => account.instanceId === login) &&
+      sharedHistoryBetween(providers, leaves.instanceId, login));
   return {
     modelSelection,
     switched: true,
@@ -154,6 +182,7 @@ function handoffRoute(
       handoff: true,
     },
     leaves,
+    redirected: redirectWaiting(thread, left, modelSelection),
   };
 }
 
@@ -307,7 +336,7 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
       listedBackup(snapshot, command.modelSelection) &&
       !sharedHistoryBetween(snapshot.providers, previous, command.modelSelection.instanceId)
     ) {
-      return handoffRoute(snapshot, sent, command.modelSelection);
+      return handoffRoute(snapshot, thread, sent, command.modelSelection);
     }
     return {
       modelSelection: command.modelSelection,
@@ -497,7 +526,7 @@ export const routeUsageSelection = Effect.fn("routeUsageSelection")(function* (
           "An account that could take this message is still starting. Retry in a moment or choose another account.",
         );
       }
-      return handoffRoute(snapshot, leaves, backup);
+      return handoffRoute(snapshot, thread, leaves, backup);
     }
     if ((selected.reason === "usage_stale" || selected.hasStaleUsage) && snapshot.onStaleUsage) {
       yield* snapshot.onStaleUsage;

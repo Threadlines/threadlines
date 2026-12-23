@@ -103,7 +103,7 @@ function mayShareCap(
 }
 
 /** Sign-ins billed per use beyond those the account pool refuses: Google Cloud and AI gateways. */
-function billedPerUse(provider: ServerProvider): boolean {
+export function billedPerUse(provider: ServerProvider): boolean {
   const type = (provider.auth.type ?? "").toLowerCase().replace(/[\s_-]+/gu, "");
   return (
     hasPerUseBilling(provider) ||

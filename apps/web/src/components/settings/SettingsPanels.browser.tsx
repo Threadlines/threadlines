@@ -5145,6 +5145,16 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
     });
   });
 
+  it("says threads skip a backup that is billed per use", async () => {
+    await mountWith({ usageSwitchBackups: [astra] }, undefined, [
+      { ...codexWithAstra(), auth: { status: "authenticated", type: "apiKey" } },
+    ]);
+
+    await expect
+      .element(page.getByText("This account is billed per use, so threads skip it."))
+      .toBeInTheDocument();
+  });
+
   it("offers no backup to add while the only provider is turned off", async () => {
     await mountWith({}, undefined, [{ ...codexWithAstra(), enabled: false }]);
 
