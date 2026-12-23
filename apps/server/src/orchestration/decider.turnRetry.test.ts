@@ -1996,6 +1996,31 @@ describe("decider continue at reset", () => {
         await expect(sent).rejects.toThrow("This backup can no longer take the message");
       });
 
+      it("checks the backup again for a message the move took along, after a goal", async () => {
+        const chat = started(
+          await sendMoves({ queuedFollowUps: [waiting("next", original)] }),
+          { status: "ready", providerInstanceId: alternate },
+          { latestTurn: taken },
+        );
+        const sendWaiting = { ...sendOvertaking, messageId: MessageId.make("next") };
+
+        const sent = run(chat, sendWaiting, { ...withBackup(), backups: [] });
+
+        await expect(sent).rejects.toThrow("This backup can no longer take the message");
+      });
+
+      it("leaves the chat's pick alone on Stop after a goal ran elsewhere", async () => {
+        const chat = started(
+          await sendMoves(),
+          { status: "ready", providerInstanceId: alternate },
+          { latestTurn: taken },
+        );
+
+        const { readModel } = await run(chat, stop("thread.turn.interrupt"));
+
+        expect(readModel.threads[0]?.modelSelection).toEqual(backup);
+      });
+
       /** An account that shares the backup's history and has room, while the backup is full. */
       const sister = { ...backup, instanceId: ProviderInstanceId.make("codex-sister") };
       const full = backupUsing(100);

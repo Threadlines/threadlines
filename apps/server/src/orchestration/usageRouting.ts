@@ -491,10 +491,11 @@ export const routeUsageSend = Effect.fn("routeUsageSend")(function* (
   const move = standingHandoff(thread);
   // The message box shows the backup before it has a message, so one sent to it goes on with the move.
   // Another model there is the user's own pick. So is the backup itself once the chat went on
-  // elsewhere, but a message without a pick must not reach it unchecked.
+  // elsewhere, but a message without a pick must not reach it unchecked. Nor must a waiting one,
+  // which the move may have picked the backup for.
   const continuesMove =
     command.trigger !== "accountSwitch" &&
-    !(move?.wentElsewhere && command.modelSelection) &&
+    !(move?.wentElsewhere && command.modelSelection && !draining) &&
     ownsSlot(thread, thread.session) &&
     pick.instanceId === move?.backup.instanceId &&
     pick.model === move.backup.model;
